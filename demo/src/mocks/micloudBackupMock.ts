@@ -25,11 +25,15 @@ interface MockTask {
   name: string;
   accountId: string;
   accountLabel: string;
-  taskType: 'gallery' | 'recorder';
+  taskType: 'gallery' | 'recorder' | 'drive';
   targetDir: string;
   selectedAlbumIds: string[];
   selectedSharedAlbumIds: string[];
   selectedCategories: Array<'recorder' | 'phonecall' | 'fm' | 'app'>;
+  driveScope: 'all' | 'selected';
+  selectedDriveFolderIds: string[];
+  includeDriveRootFiles: boolean;
+  driveSyncMode: 'smart' | 'append_only' | 'strict';
   includePrivateAlbum: boolean;
   privateParentPath: string;
   privateFolderName: string;
@@ -124,7 +128,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
   private verifyReports = new Map<string, Record<string, unknown>>();
   private dirs = new Set<string>();
   private qrFlows = new Map<string, { polls: number; createdAt: number; reloginId?: string }>();
-  private seq = 3;
+  private seq = 4;
 
   constructor() {
     this.reset();
@@ -148,12 +152,13 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
 
   reset(): void {
     const now = Math.floor(Date.now() / 1000);
-    this.seq = 3;
+    this.seq = 4;
     this.qrFlows.clear();
     this.dirs = new Set<string>([
       `${DEMO_DATA_ROOT}/小米云相册`,
       `${DEMO_DATA_ROOT}/小米云相册/备用`,
       `${DEMO_DATA_ROOT}/小米云录音`,
+      `${DEMO_DATA_ROOT}/小米云盘`,
       `${DEMO_DATA_ROOT}/我的照片`,
     ]);
     this.accounts = [
@@ -203,6 +208,10 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         selectedAlbumIds: ['1', '2'],
         selectedSharedAlbumIds: [],
         selectedCategories: [],
+        driveScope: 'all',
+        selectedDriveFolderIds: [],
+        includeDriveRootFiles: false,
+        driveSyncMode: 'smart',
         includePrivateAlbum: true,
         privateParentPath: `${DEMO_DATA_ROOT}/小米云相册`,
         privateFolderName: '私密归档',
@@ -238,6 +247,10 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         selectedAlbumIds: [],
         selectedSharedAlbumIds: [],
         selectedCategories: ['recorder', 'phonecall', 'fm', 'app'],
+        driveScope: 'all',
+        selectedDriveFolderIds: [],
+        includeDriveRootFiles: false,
+        driveSyncMode: 'smart',
         includePrivateAlbum: false,
         privateParentPath: '',
         privateFolderName: '',
@@ -260,6 +273,45 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         lastRunAt: now - 3600 * 4,
         lastRunStatus: 'succeeded',
         lastRunMessage: '备份完成：新增 2，跳过 108',
+        runtimeState: 'idle',
+        progress: null,
+      },
+      {
+        id: 'task_demo_3',
+        name: '主力云盘智能备份',
+        accountId: 'mi_demo_main',
+        accountLabel: '主力小米账号（演示）',
+        taskType: 'drive',
+        targetDir: `${DEMO_DATA_ROOT}/小米云盘`,
+        selectedAlbumIds: [],
+        selectedSharedAlbumIds: [],
+        selectedCategories: [],
+        driveScope: 'all',
+        selectedDriveFolderIds: [],
+        includeDriveRootFiles: true,
+        driveSyncMode: 'smart',
+        includePrivateAlbum: false,
+        privateParentPath: '',
+        privateFolderName: '',
+        privateHideDot: true,
+        privateEffectivePath: '',
+        dirPreset: 'album_flat',
+        mediaFilter: 'all',
+        xmpSidecar: false,
+        metadataSidecar: false,
+        audioTagBackfillMp3: false,
+        schedule: 'daily',
+        dailyTime: '05:00',
+        speedLimitKBps: 0,
+        exifBackfillJpeg: false,
+        realtimeEnabled: false,
+        enabled: true,
+        syncedCount: 42,
+        failedCount: 0,
+        lastVerifySummary: null,
+        lastRunAt: now - 3600 * 3,
+        lastRunStatus: 'succeeded',
+        lastRunMessage: '备份完成：新增 1，跳过 41',
         runtimeState: 'idle',
         progress: null,
       },
@@ -377,6 +429,21 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           { category: 'fm', label: 'FM 录音', count: 3 },
           { category: 'app', label: '应用录音', count: 9 },
         ],
+      });
+    }
+
+    if (m === 'GET' && p === '/api/accounts/drive-folders') {
+      const now = Math.floor(Date.now() / 1000);
+      return jsonResponse({
+        ok: true,
+        cached: false,
+        folders: [
+          { folderId: 'drv_demo_work', name: '工作文档', modifyTime: now - 3600 },
+          { folderId: 'drv_demo_books', name: '电子书', modifyTime: now - 86400 },
+          { folderId: 'drv_demo_arch', name: '资料归档', modifyTime: now - 86400 * 7 },
+        ],
+        rootFileCount: 6,
+        totalRootCount: 9,
       });
     }
 
@@ -538,11 +605,13 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
 
     if (m === 'POST' && p === '/api/tasks/save') {
       const body = req.bodyJson<Record<string, unknown>>();
-      const taskType: MockTask['taskType'] = body.taskType === 'recorder' ? 'recorder' : 'gallery';
       const rawType = String(body.taskType || 'gallery');
-      if (rawType !== 'gallery' && rawType !== 'recorder') {
-        return errorResponse('不支持的任务类型，仅支持云相册或云录音', 400, { errorCode: 'TASK_TYPE_UNSUPPORTED' });
+      if (rawType !== 'gallery' && rawType !== 'recorder' && rawType !== 'drive') {
+        return errorResponse('不支持的任务类型，仅支持云相册、云录音或云盘', 400, {
+          errorCode: 'TASK_TYPE_UNSUPPORTED',
+        });
       }
+      const taskType = rawType as MockTask['taskType'];
       const acct = this.accounts.find((a) => a.accountId === body.accountId);
       const rawId = typeof body.id === 'string' ? body.id.trim() : '';
       const id = rawId || this.allocateTaskId();
@@ -584,6 +653,10 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           selectedAlbumIds: [],
           selectedSharedAlbumIds: [],
           selectedCategories: selectedCats,
+          driveScope: 'all',
+          selectedDriveFolderIds: [],
+          includeDriveRootFiles: false,
+          driveSyncMode: 'smart',
           includePrivateAlbum: false,
           privateParentPath: '',
           privateFolderName: '',
@@ -599,6 +672,65 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           speedLimitKBps: Number(body.speedLimitKBps || 0),
           exifBackfillJpeg: false,
           realtimeEnabled: false,
+          enabled: Boolean(body.enabled ?? true),
+          syncedCount: prevTask?.syncedCount ?? 0,
+          failedCount: prevTask?.failedCount ?? 0,
+          lastVerifySummary: prevTask?.lastVerifySummary ?? null,
+          lastRunAt: prevTask?.lastRunAt ?? null,
+          lastRunStatus: prevTask?.lastRunStatus ?? '',
+          lastRunMessage: prevTask?.lastRunMessage ?? '',
+          runtimeState: 'idle',
+          progress: null,
+        };
+        if (idx >= 0) this.tasks[idx] = { ...this.tasks[idx], ...task };
+        else this.tasks.push(task);
+        return jsonResponse({ ok: true, task, privateEffectivePath: '', cursorReset: false });
+      }
+      if (taskType === 'drive') {
+        const driveScope: MockTask['driveScope'] = body.driveScope === 'selected' ? 'selected' : 'all';
+        const selectedDriveFolderIds = Array.isArray(body.selectedDriveFolderIds)
+          ? Array.from(new Set(body.selectedDriveFolderIds.map(String).filter(Boolean)))
+          : [];
+        const includeDriveRootFiles =
+          driveScope === 'all' ? true : Boolean(body.includeDriveRootFiles);
+        if (driveScope === 'selected' && selectedDriveFolderIds.length === 0 && !includeDriveRootFiles) {
+          return errorResponse('选择「指定顶层文件夹」时，请至少勾选一个文件夹或包含根目录散落文件', 400, {
+            errorCode: 'TASK_NO_DRIVE_SCOPE',
+          });
+        }
+        const validModes = new Set(['smart', 'append_only', 'strict']);
+        const driveSyncMode = validModes.has(String(body.driveSyncMode))
+          ? (String(body.driveSyncMode) as MockTask['driveSyncMode'])
+          : 'smart';
+        const task: MockTask = {
+          id,
+          name: String(body.name || '未命名云盘任务'),
+          accountId: String(body.accountId || ''),
+          accountLabel: acct?.nickname || '演示账号',
+          taskType: 'drive',
+          targetDir: String(body.targetDir || `${DEMO_DATA_ROOT}/小米云盘`),
+          selectedAlbumIds: [],
+          selectedSharedAlbumIds: [],
+          selectedCategories: [],
+          driveScope,
+          selectedDriveFolderIds: driveScope === 'selected' ? selectedDriveFolderIds : [],
+          includeDriveRootFiles,
+          driveSyncMode,
+          includePrivateAlbum: false,
+          privateParentPath: '',
+          privateFolderName: '',
+          privateHideDot: true,
+          privateEffectivePath: '',
+          dirPreset: 'album_flat',
+          mediaFilter: 'all',
+          xmpSidecar: false,
+          metadataSidecar: false,
+          audioTagBackfillMp3: false,
+          schedule: (body.schedule as MockTask['schedule']) || 'manual',
+          dailyTime: String(body.dailyTime || '05:00'),
+          speedLimitKBps: Number(body.speedLimitKBps || 0),
+          exifBackfillJpeg: false,
+          realtimeEnabled: Boolean(body.realtimeEnabled),
           enabled: Boolean(body.enabled ?? true),
           syncedCount: prevTask?.syncedCount ?? 0,
           failedCount: prevTask?.failedCount ?? 0,
@@ -653,6 +785,10 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         selectedAlbumIds: selectedAlbums,
         selectedSharedAlbumIds: selectedShared,
         selectedCategories: [],
+        driveScope: 'all',
+        selectedDriveFolderIds: [],
+        includeDriveRootFiles: false,
+        driveSyncMode: 'smart',
         includePrivateAlbum: includePrivate,
         privateParentPath: String(body.privateParentPath || ''),
         privateFolderName: String(body.privateFolderName || ''),
@@ -731,7 +867,23 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
                 defaultAction: 'skip',
               },
             ]
-          : [
+          : task.taskType === 'drive'
+            ? [
+                {
+                  itemId: 'demo_drv_miss_1',
+                  albumId: 'drv_demo_work',
+                  isShared: false,
+                  fileName: '季度汇报.pdf',
+                  relPath: '工作文档/季度汇报.pdf',
+                  logicalPath: `${task.targetDir}/工作文档/季度汇报.pdf`,
+                  status: 'missing',
+                  expectedSize: 2097152,
+                  actualSize: null,
+                  suspectedCorrupted: false,
+                  defaultAction: 'redownload',
+                },
+              ]
+            : [
               {
                 itemId: 'demo_miss_1',
                 albumId: '1',

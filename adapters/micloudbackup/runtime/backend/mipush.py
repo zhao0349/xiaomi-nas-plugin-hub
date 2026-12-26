@@ -25,7 +25,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as _expat
 import zlib
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 try:
     from hub import log_utils as _mcb_log_utils
@@ -49,6 +49,15 @@ MIPUSH_GSLB_URL = (
     "&osver=23&protocol=TLS&sdkver=35&type=wifi&uuid=0&ver=4.0"
 )
 GALLERY_WATERMARK_NAME = "micloud.gallery.sync"
+DRIVE_WATERMARK_NAME = "micloud.cloud.disk.sync"
+TASK_TYPE_WATERMARKS: dict[str, tuple[str, ...]] = {
+    "gallery": (GALLERY_WATERMARK_NAME,),
+    "drive": (DRIVE_WATERMARK_NAME,),
+}
+WATERMARK_TO_TASK_TYPES: dict[str, tuple[str, ...]] = {
+    GALLERY_WATERMARK_NAME: ("gallery",),
+    DRIVE_WATERMARK_NAME: ("drive",),
+}
 
 DEFAULT_PING_INTERVAL_SEC = 180.0
 DEFAULT_PONG_TIMEOUT_SEC = 30.0
@@ -430,10 +439,10 @@ def _strip_ns(tag: str) -> str:
     return tag
 
 
-def parse_watermark_xml_and_build_ack(xml_bytes: bytes) -> tuple[str, str | None, bytes | None]:
-    """Safely parse a MiPush SECMSG watermark XML payload.
+def parse_watermarks_xml_and_build_ack(xml_bytes: bytes) -> tuple[str, dict[str, str], bytes | None]:
+    """Safely parse all watermark items from a MiPush SECMSG XML payload.
 
-    Returns (iq_type, gallery_watermark_or_none, ack_bytes_or_none).
+    Returns (iq_type, watermarks_dict, ack_bytes_or_none).
     Rejects oversized payloads, non-UTF-8 encodings, and DTD/ENTITY/NOTATION declarations.
     """
     if len(xml_bytes) > MAX_XML_BYTES:
@@ -456,11 +465,14 @@ def parse_watermark_xml_and_build_ack(xml_bytes: bytes) -> tuple[str, str | None
 
     root = ET.fromstring(xml_text)
     iq_type = str(root.attrib.get("type") or "")
-    gallery_wm: str | None = None
+    watermarks: dict[str, str] = {}
     for elem in root.iter():
-        if _strip_ns(elem.tag) == "item" and elem.attrib.get("name") == GALLERY_WATERMARK_NAME:
-            gallery_wm = str(elem.text or "").strip() or None
-            break
+        if _strip_ns(elem.tag) == "item":
+            name = str(elem.attrib.get("name") or "").strip()
+            if name:
+                val = str(elem.text or "").strip()
+                if val:
+                    watermarks[name] = val
 
     ack_bytes: bytes | None = None
     if iq_type == "set":
@@ -472,7 +484,13 @@ def parse_watermark_xml_and_build_ack(xml_bytes: bytes) -> tuple[str, str | None
                 elem.tag = _strip_ns(elem.tag)
         ack_bytes = ET.tostring(ack_root, encoding="unicode", xml_declaration=False).encode("utf-8")
 
-    return iq_type, gallery_wm, ack_bytes
+    return iq_type, watermarks, ack_bytes
+
+
+def parse_watermark_xml_and_build_ack(xml_bytes: bytes) -> tuple[str, str | None, bytes | None]:
+    """Backward-compatible wrapper returning (iq_type, gallery_watermark_or_none, ack_bytes_or_none)."""
+    iq_type, watermarks, ack_bytes = parse_watermarks_xml_and_build_ack(xml_bytes)
+    return iq_type, watermarks.get(GALLERY_WATERMARK_NAME), ack_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -589,8 +607,10 @@ class MiPushAccountListener:
         device_id: str,
         token_getter: Callable[[], str],
         renew_fn: Callable[[], dict[str, Any]],
-        on_gallery_change: Callable[[str], None],
+        on_gallery_change: Callable[[str], None] | None = None,
         on_auth_expired: Callable[[str], None],
+        on_watermark_change: Callable[[str, frozenset[str]], None] | None = None,
+        watched_watermarks: Iterable[str] | None = None,
         ping_interval_sec: float = DEFAULT_PING_INTERVAL_SEC,
         pong_timeout_sec: float = DEFAULT_PONG_TIMEOUT_SEC,
         endpoint_resolver: Callable[[], list[tuple[str, int]]] = resolve_mipush_endpoints,
@@ -608,7 +628,13 @@ class MiPushAccountListener:
         self._token_getter = token_getter
         self._renew_fn = renew_fn
         self._on_gallery_change = on_gallery_change
+        self._on_watermark_change = on_watermark_change
         self._on_auth_expired = on_auth_expired
+        self._watched_watermarks: frozenset[str] = (
+            frozenset(str(w).strip() for w in watched_watermarks if str(w).strip())
+            if watched_watermarks is not None
+            else frozenset(WATERMARK_TO_TASK_TYPES.keys())
+        )
         self.ping_interval_sec = max(10.0, float(ping_interval_sec))
         self.pong_timeout_sec = max(5.0, float(pong_timeout_sec))
         self._endpoint_resolver = endpoint_resolver
@@ -622,6 +648,7 @@ class MiPushAccountListener:
         self._status = "connecting"
         self._last_event_at: int | None = None
         self._last_watermark: str | None = None
+        self._last_watermarks: dict[str, str] = {}
         self._seq = 0
         self._rand5 = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(5))
         self._udid = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(10))
@@ -650,10 +677,22 @@ class MiPushAccountListener:
         return t is not None and t.is_alive()
 
     def _safe_on_gallery_change(self) -> None:
+        if self._on_gallery_change is None:
+            return
         try:
             self._on_gallery_change(self.account_id)
         except Exception as exc:
             self._log(logging.WARNING, "mipush_gallery_callback_error", exc_type=type(exc).__name__)
+
+    def _safe_on_watermark_change(self, changed: frozenset[str]) -> None:
+        if self._on_watermark_change is None:
+            if GALLERY_WATERMARK_NAME in changed:
+                self._safe_on_gallery_change()
+            return
+        try:
+            self._on_watermark_change(self.account_id, changed)
+        except Exception as exc:
+            self._log(logging.WARNING, "mipush_watermark_callback_error", exc_type=type(exc).__name__)
 
     def _safe_on_auth_expired(self) -> None:
         try:
@@ -789,28 +828,56 @@ class MiPushAccountListener:
                             pass
         raise RuntimeError(f"mipush_connect_failed:{type(last_exc).__name__ if last_exc else 'none'}")
 
-    def _handle_gallery_watermark(self, iq_type: str, gallery_wm: str | None) -> bool:
-        """Update in-memory watermark baseline and return True if sync callback should fire."""
-        if not gallery_wm:
-            return False
-        should_trigger = False
+    def set_watched_watermarks(self, watermarks: Iterable[str]) -> None:
+        cleaned = frozenset(str(w).strip() for w in watermarks if str(w).strip())
+        with self._state_lock:
+            self._watched_watermarks = cleaned
+
+    def _handle_watermarks(self, iq_type: str, watermarks: dict[str, str]) -> frozenset[str]:
+        """Update in-memory watermark baselines and return the set of changed watched watermarks."""
+        if not watermarks:
+            return frozenset()
+        changed: set[str] = set()
         now_ts = int(time.time())
         with self._state_lock:
-            prev = self._last_watermark
-            if iq_type == "result":
-                if prev is None:
-                    self._last_watermark = gallery_wm
-                    should_trigger = False
-                elif prev != gallery_wm:
-                    self._last_watermark = gallery_wm
-                    self._last_event_at = now_ts
-                    should_trigger = True
-            elif iq_type == "set":
-                if prev != gallery_wm:
-                    self._last_watermark = gallery_wm
-                    self._last_event_at = now_ts
-                    should_trigger = True
-        return should_trigger
+            tracked_names = self._watched_watermarks | frozenset(WATERMARK_TO_TASK_TYPES.keys())
+            for name, raw_val in watermarks.items():
+                if name not in tracked_names:
+                    continue
+                val = str(raw_val or "").strip()
+                if not val:
+                    continue
+                is_watched = name in self._watched_watermarks
+                prev = self._last_watermarks.get(name)
+                if name == GALLERY_WATERMARK_NAME and prev is None and self._last_watermark is not None:
+                    prev = self._last_watermark
+                if iq_type == "result":
+                    if prev is None:
+                        self._last_watermarks[name] = val
+                        if name == GALLERY_WATERMARK_NAME:
+                            self._last_watermark = val
+                    elif prev != val:
+                        self._last_watermarks[name] = val
+                        if name == GALLERY_WATERMARK_NAME:
+                            self._last_watermark = val
+                        if is_watched:
+                            self._last_event_at = now_ts
+                            changed.add(name)
+                elif iq_type == "set":
+                    if prev != val:
+                        self._last_watermarks[name] = val
+                        if name == GALLERY_WATERMARK_NAME:
+                            self._last_watermark = val
+                        if is_watched:
+                            self._last_event_at = now_ts
+                            changed.add(name)
+        return frozenset(changed)
+
+    def _handle_gallery_watermark(self, iq_type: str, gallery_wm: str | None) -> bool:
+        """Backward-compatible helper for gallery watermark baseline updates."""
+        if not gallery_wm:
+            return False
+        return GALLERY_WATERMARK_NAME in self._handle_watermarks(iq_type, {GALLERY_WATERMARK_NAME: gallery_wm})
 
     def _run(self) -> None:
         backoff = 2.0
@@ -941,15 +1008,16 @@ class MiPushAccountListener:
                         break
                     elif cmd == "SECMSG":
                         try:
-                            iq_type, gallery_wm, ack_bytes = parse_watermark_xml_and_build_ack(payload_bytes)
+                            iq_type, watermarks, ack_bytes = parse_watermarks_xml_and_build_ack(payload_bytes)
                         except ValueError:
                             continue
                         except ET.ParseError:
                             continue
                         if ack_bytes is not None:
                             self._send_secmsg(sock, ack_bytes)
-                        if self._handle_gallery_watermark(iq_type, gallery_wm):
-                            self._safe_on_gallery_change()
+                        changed = self._handle_watermarks(iq_type, watermarks)
+                        if changed:
+                            self._safe_on_watermark_change(changed)
 
                 if token_retry and not self._stop_event.is_set():
                     res = self._renew_fn()
@@ -993,14 +1061,16 @@ class RealtimePushManager:
     def __init__(
         self,
         *,
-        on_trigger: Callable[[str], None],
+        on_trigger: Callable[[str], None] | None = None,
         on_auth_expired: Callable[[str, int], None],
+        on_watermark_trigger: Callable[[str, frozenset[str]], None] | None = None,
         debounce_sec: float = DEFAULT_DEBOUNCE_SEC,
         max_wait_sec: float = DEFAULT_DEBOUNCE_MAX_WAIT_SEC,
         listener_factory: Callable[..., Any] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._on_trigger = on_trigger
+        self._on_watermark_trigger = on_watermark_trigger
         self._on_auth_expired = on_auth_expired
         self.debounce_sec = max(0.01, float(debounce_sec))
         self.max_wait_sec = max(self.debounce_sec, float(max_wait_sec))
@@ -1012,21 +1082,27 @@ class RealtimePushManager:
         self._timers: dict[str, threading.Timer] = {}
         self._first_event_mono: dict[str, float] = {}
         self._timer_gens: dict[str, int] = {}
+        self._pending_watermarks: dict[str, set[str]] = {}
         self._closed = False
 
     def _create_listener(self, account_id: str, spec: dict[str, Any], token: object) -> Any:
-        kwargs = {
+        kwargs: dict[str, Any] = {
             "account_id": account_id,
             "user_id": str(spec["user_id"]),
             "device_id": str(spec["device_id"]),
             "token_getter": spec["token_getter"],
             "renew_fn": spec["renew_fn"],
-            "on_gallery_change": lambda aid: self.notify_event(aid, token),
+            "on_gallery_change": lambda aid: self.notify_event(
+                aid, token, watermarks=frozenset({GALLERY_WATERMARK_NAME})
+            ),
             "on_auth_expired": lambda aid: self._handle_auth_expired(aid, token),
             "logger": self._logger,
         }
         if self._listener_factory is not None:
             return self._listener_factory(**kwargs)
+        kwargs["on_watermark_change"] = lambda aid, wms: self.notify_event(aid, token, watermarks=wms)
+        if spec.get("watched_watermarks") is not None:
+            kwargs["watched_watermarks"] = spec["watched_watermarks"]
         return MiPushAccountListener(**kwargs)
 
     def _handle_auth_expired(self, account_id: str, token: object) -> None:
@@ -1037,6 +1113,7 @@ class RealtimePushManager:
             session_gen = int(entry["session_gen"])
             timer = self._timers.pop(account_id, None)
             self._first_event_mono.pop(account_id, None)
+            self._pending_watermarks.pop(account_id, None)
             self._timer_gens[account_id] = self._timer_gens.get(account_id, 0) + 1
         if timer is not None:
             timer.cancel()
@@ -1052,13 +1129,27 @@ class RealtimePushManager:
                     exc_type=type(exc).__name__,
                 )
 
-    def notify_event(self, account_id: str, token: object | None = None) -> None:
-        """Coalesce burst gallery events with a trailing-edge debounce capped by max_wait_sec."""
+    def notify_event(
+        self,
+        account_id: str,
+        token: object | None = None,
+        *,
+        watermarks: Iterable[str] | None = None,
+    ) -> None:
+        """Coalesce burst watermark events with a trailing-edge debounce capped by max_wait_sec."""
         old_timer: threading.Timer | None = None
+        incoming = (
+            {str(w).strip() for w in watermarks if str(w).strip()}
+            if watermarks is not None
+            else {GALLERY_WATERMARK_NAME}
+        )
+        if not incoming:
+            return
         with self._lock:
             entry = self._entries.get(account_id)
             if self._closed or entry is None or (token is not None and entry["token"] is not token):
                 return
+            self._pending_watermarks.setdefault(account_id, set()).update(incoming)
             now = time.monotonic()
             first = self._first_event_mono.get(account_id)
             if first is None:
@@ -1082,10 +1173,16 @@ class RealtimePushManager:
                 return
             self._timers.pop(account_id, None)
             self._first_event_mono.pop(account_id, None)
+            changed = frozenset(self._pending_watermarks.pop(account_id, set())) or frozenset(
+                {GALLERY_WATERMARK_NAME}
+            )
             if account_id not in self._entries:
                 return
         try:
-            self._on_trigger(account_id)
+            if self._on_watermark_trigger is not None:
+                self._on_watermark_trigger(account_id, changed)
+            elif self._on_trigger is not None:
+                self._on_trigger(account_id)
         except Exception as exc:
             if self._logger is not None and _mcb_log_utils is not None:
                 _mcb_log_utils.log_event(
@@ -1111,6 +1208,7 @@ class RealtimePushManager:
                     to_stop.append(entry["listener"])
                     t = self._timers.pop(aid, None)
                     self._first_event_mono.pop(aid, None)
+                    self._pending_watermarks.pop(aid, None)
                     self._timer_gens[aid] = self._timer_gens.get(aid, 0) + 1
                     if t is not None:
                         timers_to_cancel.append(t)
@@ -1125,11 +1223,16 @@ class RealtimePushManager:
                     same_gen = int(existing["session_gen"]) == want_gen
                     alive = bool(listener.is_alive())
                     if same_gen and (alive or snap_status == "auth_expired"):
+                        if spec.get("watched_watermarks") is not None and hasattr(
+                            listener, "set_watched_watermarks"
+                        ):
+                            listener.set_watched_watermarks(spec["watched_watermarks"])
                         continue
                     to_stop.append(listener)
                     self._entries.pop(aid, None)
                     t = self._timers.pop(aid, None)
                     self._first_event_mono.pop(aid, None)
+                    self._pending_watermarks.pop(aid, None)
                     self._timer_gens[aid] = self._timer_gens.get(aid, 0) + 1
                     if t is not None:
                         timers_to_cancel.append(t)
@@ -1175,6 +1278,7 @@ class RealtimePushManager:
             timers = list(self._timers.values())
             self._timers.clear()
             self._first_event_mono.clear()
+            self._pending_watermarks.clear()
             listeners = [e["listener"] for e in self._entries.values()]
             self._entries.clear()
         for t in timers:

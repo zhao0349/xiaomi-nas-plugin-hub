@@ -13,19 +13,25 @@ import {
 } from '../../lib/pluginWorkbenches';
 import { mcbGet, mcbPost } from './client';
 import { computeTaskOverlaps, formatOverlapLabelPreview } from './overlap';
-import type {
-  MiCloudAccountSummary,
-  MiCloudAlbumItem,
-  MiCloudDirPreset,
-  MiCloudMediaFilter,
-  MiCloudPrivateAlbumSummary,
-  MiCloudRecorderCategory,
-  MiCloudRecorderCategoryItem,
-  MiCloudRecorderDirPreset,
-  MiCloudRecorderSummaryResp,
-  MiCloudSchedule,
-  MiCloudTaskSummary,
-  MiCloudTaskType,
+import {
+  driveSyncModeDesc,
+  driveSyncModeLabel,
+  type MiCloudAccountSummary,
+  type MiCloudAlbumItem,
+  type MiCloudDirPreset,
+  type MiCloudDriveFolderItem,
+  type MiCloudDriveFoldersResp,
+  type MiCloudDriveScope,
+  type MiCloudDriveSyncMode,
+  type MiCloudMediaFilter,
+  type MiCloudPrivateAlbumSummary,
+  type MiCloudRecorderCategory,
+  type MiCloudRecorderCategoryItem,
+  type MiCloudRecorderDirPreset,
+  type MiCloudRecorderSummaryResp,
+  type MiCloudSchedule,
+  type MiCloudTaskSummary,
+  type MiCloudTaskType,
 } from './types';
 
 interface AlbumsResp {
@@ -79,6 +85,18 @@ const MEDIA_FILTER_OPTIONS = [
   { value: 'video' as MiCloudMediaFilter, label: '仅视频' },
 ];
 
+const DRIVE_SYNC_MODE_OPTIONS: Array<{ value: MiCloudDriveSyncMode; recommended?: boolean }> = [
+  { value: 'smart', recommended: true },
+  { value: 'append_only' },
+  { value: 'strict' },
+];
+
+const TASK_TYPE_CARD_OPTIONS: Array<{ id: MiCloudTaskType; label: string; desc: string }> = [
+  { id: 'gallery', label: '云相册', desc: '照片、视频与可选私密相册隔离备份' },
+  { id: 'recorder', label: '云录音', desc: '普通、通话、FM 与应用录音归档' },
+  { id: 'drive', label: '云盘', desc: '按原目录树无损备份，支持三种同步模式' },
+];
+
 function expandsMediaFilter(prev: MiCloudMediaFilter | undefined, next: MiCloudMediaFilter): boolean {
   const from = prev || 'all';
   if (from === 'all') return false;
@@ -113,6 +131,10 @@ export function TaskModal({
   const [selectedAlbums, setSelectedAlbums] = useState<string[]>([]);
   const [selectedShared, setSelectedShared] = useState<string[]>([]);
   const [selectedCategories, setSelectedCategories] = useState<MiCloudRecorderCategory[]>(DEFAULT_RECORDER_CATEGORIES);
+  const [driveScope, setDriveScope] = useState<MiCloudDriveScope>('all');
+  const [selectedDriveFolderIds, setSelectedDriveFolderIds] = useState<string[]>([]);
+  const [includeDriveRootFiles, setIncludeDriveRootFiles] = useState(true);
+  const [driveSyncMode, setDriveSyncMode] = useState<MiCloudDriveSyncMode>('smart');
   const [dirPreset, setDirPreset] = useState<MiCloudDirPreset>('album_flat');
   const [mediaFilter, setMediaFilter] = useState<MiCloudMediaFilter>('all');
   const [xmpSidecar, setXmpSidecar] = useState(false);
@@ -144,6 +166,11 @@ export function TaskModal({
   const [recorderTotalCount, setRecorderTotalCount] = useState<number | null>(null);
   const [recorderLoading, setRecorderLoading] = useState(false);
   const [recorderError, setRecorderError] = useState('');
+  const [driveFolders, setDriveFolders] = useState<MiCloudDriveFolderItem[]>([]);
+  const [driveRootFileCount, setDriveRootFileCount] = useState<number | null>(null);
+  const [driveFoldersLoading, setDriveFoldersLoading] = useState(false);
+  const [driveFoldersError, setDriveFoldersError] = useState('');
+  const [driveFolderSearch, setDriveFolderSearch] = useState('');
 
   // Nested folder browser state
   const [browseTarget, setBrowseTarget] = useState<'main' | 'private' | null>(null);
@@ -160,6 +187,7 @@ export function TaskModal({
   const initializedTaskIdRef = useRef<string | null>(null);
   const albumsReqSeqRef = useRef(0);
   const recorderReqSeqRef = useRef(0);
+  const driveReqSeqRef = useRef(0);
   const nameTouchedRef = useRef(false);
   const dirTouchedRef = useRef(false);
 
@@ -173,6 +201,7 @@ export function TaskModal({
       initializedTaskIdRef.current = null;
       albumsReqSeqRef.current += 1;
       recorderReqSeqRef.current += 1;
+      driveReqSeqRef.current += 1;
       setBrowseTarget(null);
       setPrivateConfirmOpen(false);
       return;
@@ -189,12 +218,21 @@ export function TaskModal({
     setRecorderError('');
     setRecorderCategories(FALLBACK_RECORDER_CATEGORY_ITEMS);
     setRecorderTotalCount(null);
+    setDriveFolders([]);
+    setDriveRootFileCount(null);
+    setDriveFoldersError('');
+    setDriveFolderSearch('');
     setAlbumSearch('');
     nameTouchedRef.current = false;
     dirTouchedRef.current = false;
     if (editingTask) {
       const live = accountsRef.current.some((a) => a.accountId === editingTask.accountId);
-      const tType: MiCloudTaskType = editingTask.taskType === 'recorder' ? 'recorder' : 'gallery';
+      const tType: MiCloudTaskType =
+        editingTask.taskType === 'recorder'
+          ? 'recorder'
+          : editingTask.taskType === 'drive'
+            ? 'drive'
+            : 'gallery';
       setTaskType(tType);
       setName(editingTask.name);
       setAccountId(live ? editingTask.accountId : accountsRef.current[0]?.accountId || '');
@@ -206,6 +244,10 @@ export function TaskModal({
           ? editingTask.selectedCategories
           : DEFAULT_RECORDER_CATEGORIES,
       );
+      setDriveScope(editingTask.driveScope === 'selected' ? 'selected' : 'all');
+      setSelectedDriveFolderIds(editingTask.selectedDriveFolderIds || []);
+      setIncludeDriveRootFiles(editingTask.includeDriveRootFiles ?? true);
+      setDriveSyncMode(editingTask.driveSyncMode || 'smart');
       setDirPreset(editingTask.dirPreset || (tType === 'recorder' ? 'category_ym' : 'album_flat'));
       setMediaFilter(editingTask.mediaFilter || 'all');
       setXmpSidecar(Boolean(editingTask.xmpSidecar));
@@ -232,6 +274,10 @@ export function TaskModal({
       setSelectedAlbums([]);
       setSelectedShared([]);
       setSelectedCategories(DEFAULT_RECORDER_CATEGORIES);
+      setDriveScope('all');
+      setSelectedDriveFolderIds([]);
+      setIncludeDriveRootFiles(true);
+      setDriveSyncMode('smart');
       setDirPreset('album_flat');
       setMediaFilter('all');
       setXmpSidecar(false);
@@ -319,14 +365,49 @@ export function TaskModal({
     }
   }, []);
 
+  const loadDriveFolders = useCallback(async (aid: string, refresh: boolean) => {
+    const seq = ++driveReqSeqRef.current;
+    if (!aid) {
+      setDriveFolders([]);
+      setDriveRootFileCount(null);
+      setDriveFoldersLoading(false);
+      return;
+    }
+    if (!refresh) {
+      setDriveFolders([]);
+      setDriveRootFileCount(null);
+    }
+    setDriveFoldersLoading(true);
+    setDriveFoldersError('');
+    try {
+      const resp = await mcbGet<MiCloudDriveFoldersResp>(
+        `accounts/drive-folders?accountId=${encodeURIComponent(aid)}&refresh=${refresh ? '1' : '0'}`,
+      );
+      if (driveReqSeqRef.current !== seq) return;
+      setDriveFolders(resp.folders || []);
+      setDriveRootFileCount(typeof resp.rootFileCount === 'number' ? resp.rootFileCount : null);
+    } catch (e) {
+      if (driveReqSeqRef.current !== seq) return;
+      setDriveFolders([]);
+      setDriveRootFileCount(null);
+      setDriveFoldersError(e instanceof Error ? e.message : '读取云盘顶层文件夹失败');
+    } finally {
+      if (driveReqSeqRef.current === seq) {
+        setDriveFoldersLoading(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
     if (!isOpen || !accountId) return;
     if (taskType === 'recorder') {
       void loadRecorderSummary(accountId, false);
+    } else if (taskType === 'drive') {
+      void loadDriveFolders(accountId, false);
     } else {
       void loadAlbums(accountId, false);
     }
-  }, [isOpen, accountId, taskType, loadAlbums, loadRecorderSummary]);
+  }, [isOpen, accountId, taskType, loadAlbums, loadRecorderSummary, loadDriveFolders]);
 
   const handleBrowseDir = useCallback(async (dirPath: string) => {
     setBrowseLoading(true);
@@ -420,7 +501,21 @@ export function TaskModal({
     return map;
   }, [albums, privateAlbumInfo]);
 
+  const visibleDriveFolders = useMemo(() => {
+    const kw = driveFolderSearch.trim().toLowerCase();
+    return driveFolders.filter((f) => !kw || f.name.toLowerCase().includes(kw));
+  }, [driveFolders, driveFolderSearch]);
+
+  const driveFolderNameMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const f of driveFolders) {
+      map[f.folderId] = f.name;
+    }
+    return map;
+  }, [driveFolders]);
+
   const isRecorder = taskType === 'recorder';
+  const isDrive = taskType === 'drive';
 
   const handleTaskTypeChange = (nextType: MiCloudTaskType) => {
     if (editingTask || nextType === taskType) return;
@@ -428,10 +523,22 @@ export function TaskModal({
     setTaskType(nextType);
     const baseRoot = defaultDataRoot.replace(/\/+$/, '');
     if (!nameTouchedRef.current) {
-      setName(nextType === 'recorder' ? '小米云录音备份' : '小米云相册备份');
+      setName(
+        nextType === 'recorder'
+          ? '小米云录音备份'
+          : nextType === 'drive'
+            ? '小米云盘备份'
+            : '小米云相册备份',
+      );
     }
     if (!dirTouchedRef.current) {
-      setTargetDir(nextType === 'recorder' ? `${baseRoot}/小米云录音` : `${baseRoot}/小米云相册`);
+      setTargetDir(
+        nextType === 'recorder'
+          ? `${baseRoot}/小米云录音`
+          : nextType === 'drive'
+            ? `${baseRoot}/小米云盘`
+            : `${baseRoot}/小米云相册`,
+      );
     }
     setDirPreset(nextType === 'recorder' ? 'category_ym' : 'album_flat');
   };
@@ -458,11 +565,15 @@ export function TaskModal({
           selectedAlbumIds: selectedAlbums,
           selectedSharedAlbumIds: selectedShared,
           selectedCategories,
+          driveScope,
+          selectedDriveFolderIds,
+          includeDriveRootFiles,
           includePrivateAlbum: includePrivate,
           privateEffectivePath: includePrivate ? effectivePrivatePreview : '',
         },
         existingTasks ?? [],
         albumNameMap,
+        driveFolderNameMap,
       ),
     [
       editingTask?.id,
@@ -474,10 +585,14 @@ export function TaskModal({
       selectedAlbums,
       selectedShared,
       selectedCategories,
+      driveScope,
+      selectedDriveFolderIds,
+      includeDriveRootFiles,
       includePrivate,
       effectivePrivatePreview,
       existingTasks,
       albumNameMap,
+      driveFolderNameMap,
     ],
   );
   const sameDestOverlaps = overlaps.filter((o) => o.sameDestLabels.length > 0);
@@ -505,6 +620,37 @@ export function TaskModal({
           schedule,
           dailyTime,
           speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
+          enabled,
+        });
+        onSaved(Boolean(resp.cursorReset));
+      } catch (e) {
+        setError(e instanceof Error ? e.message : '保存任务失败，请检查配置');
+      } finally {
+        setSaving(false);
+      }
+      return;
+    }
+    if (isDrive) {
+      if (driveScope === 'selected' && selectedDriveFolderIds.length === 0 && !includeDriveRootFiles) {
+        setError('选择「指定顶层文件夹」时，请至少勾选一个文件夹或包含根目录散落文件');
+        return;
+      }
+      setSaving(true);
+      try {
+        const resp = await mcbPost<{ cursorReset?: boolean }>('tasks/save', {
+          id: editingTask?.id || undefined,
+          name: name.trim(),
+          accountId,
+          taskType: 'drive',
+          targetDir: targetDir.trim(),
+          driveScope,
+          selectedDriveFolderIds: driveScope === 'selected' ? selectedDriveFolderIds : [],
+          includeDriveRootFiles: driveScope === 'all' ? true : includeDriveRootFiles,
+          driveSyncMode,
+          schedule,
+          dailyTime,
+          speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
+          realtimeEnabled,
           enabled,
         });
         onSaved(Boolean(resp.cursorReset));
@@ -566,10 +712,12 @@ export function TaskModal({
         coveredByNestedModal={Boolean(browseTarget || privateConfirmOpen)}
         title={
           editingTask
-            ? `编辑${isRecorder ? '云录音' : '云相册'}任务：${editingTask.name}`
+            ? `编辑${isRecorder ? '云录音' : isDrive ? '云盘' : '云相册'}任务：${editingTask.name}`
             : isRecorder
               ? '新建云录音备份任务'
-              : '新建云相册备份任务'
+              : isDrive
+                ? '新建云盘备份任务'
+                : '新建云相册备份任务'
         }
         subtitle="配置保存时不会在存储池自动创建目录，实际写入文件时才按需创建。"
         onClose={onClose}
@@ -588,7 +736,11 @@ export function TaskModal({
                 !name.trim() ||
                 !accountId ||
                 !targetDir.trim() ||
-                (isRecorder ? selectedCategories.length === 0 : Boolean(privateFolderValidationError))
+                (isRecorder
+                  ? selectedCategories.length === 0
+                  : isDrive
+                    ? driveScope === 'selected' && selectedDriveFolderIds.length === 0 && !includeDriveRootFiles
+                    : Boolean(privateFolderValidationError))
               }
               data-testid="mcb-task-save-btn"
             >
@@ -603,23 +755,37 @@ export function TaskModal({
           {editingTask ? (
             <div className="mcb-field-row">
               <span className="mcb-field-label">任务类型：</span>
-              <span className={`mcb-badge ${isRecorder ? 'mcb-badge-recorder' : 'mcb-badge-primary'}`}>
-                {isRecorder ? '云录音' : '云相册'}
+              <span
+                className={`mcb-badge ${
+                  isRecorder ? 'mcb-badge-recorder' : isDrive ? 'mcb-badge-drive' : 'mcb-badge-primary'
+                }`}
+              >
+                {isRecorder ? '云录音' : isDrive ? '云盘' : '云相册'}
               </span>
               <span className="mcb-field-hint">编辑已有任务时不支持切换类型。</span>
             </div>
           ) : (
             <div className="mcb-field" data-testid="mcb-task-type-selector">
               <span className="mcb-field-label">备份数据类型</span>
-              <SegmentedControl
-                options={[
-                  { id: 'gallery', label: '云相册' },
-                  { id: 'recorder', label: '云录音' },
-                ]}
-                value={taskType}
-                onChange={(next) => handleTaskTypeChange(next as MiCloudTaskType)}
-                ariaLabel="选择备份数据类型"
-              />
+              <div className="mcb-type-cards" role="radiogroup" aria-label="选择备份数据类型">
+                {TASK_TYPE_CARD_OPTIONS.map((opt) => {
+                  const active = taskType === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={`mcb-type-card${active ? ' is-active' : ''}`}
+                      onClick={() => handleTaskTypeChange(opt.id)}
+                      data-testid={`mcb-task-type-${opt.id}`}
+                    >
+                      <span className="mcb-type-card-title">{opt.label}</span>
+                      <span className="mcb-type-card-desc">{opt.desc}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
 
@@ -634,7 +800,13 @@ export function TaskModal({
                   nameTouchedRef.current = true;
                   setName(e.target.value);
                 }}
-                placeholder={isRecorder ? '例如：主力手机云录音备份' : '例如：主力手机相册备份'}
+                placeholder={
+                  isRecorder
+                    ? '例如：主力手机云录音备份'
+                    : isDrive
+                      ? '例如：小米云盘智能备份'
+                      : '例如：主力手机相册备份'
+                }
                 data-testid="mcb-task-name-input"
               />
             </label>
@@ -652,6 +824,10 @@ export function TaskModal({
                   setRecorderCategories(FALLBACK_RECORDER_CATEGORY_ITEMS);
                   setRecorderTotalCount(null);
                   setRecorderError('');
+                  setDriveFolders([]);
+                  setDriveRootFileCount(null);
+                  setSelectedDriveFolderIds([]);
+                  setDriveFoldersError('');
                 }}
                 disabled={editingHasLiveAccount}
               />
@@ -659,7 +835,9 @@ export function TaskModal({
                 <span className="mcb-field-hint">
                   {isRecorder
                     ? '原所属小米账号已移除，请重新选择账号后保存。'
-                    : '原所属小米账号已移除，请重新选择账号并确认相册后保存。'}
+                    : isDrive
+                      ? '原所属小米账号已移除，请重新选择账号并确认范围后保存。'
+                      : '原所属小米账号已移除，请重新选择账号并确认相册后保存。'}
                 </span>
               ) : null}
             </div>
@@ -676,7 +854,7 @@ export function TaskModal({
                   dirTouchedRef.current = true;
                   setTargetDir(e.target.value);
                 }}
-                placeholder={`${defaultDataRoot}/${isRecorder ? '小米云录音' : '小米云相册'}`}
+                placeholder={`${defaultDataRoot}/${isRecorder ? '小米云录音' : isDrive ? '小米云盘' : '小米云相册'}`}
                 data-testid="mcb-task-dir-input"
               />
               <button
@@ -740,6 +918,125 @@ export function TaskModal({
                 云端回收站内的录音无法直接只读下载，因此不会纳入备份；云端删除录音不会影响 NAS 已备份文件。
               </p>
             </div>
+          ) : isDrive ? (
+            <>
+              <div className="mcb-album-box" data-testid="mcb-drive-scope-box">
+                <div className="mcb-field-row" style={{ justifyContent: 'space-between' }}>
+                  <span className="mcb-field-label">云盘备份范围</span>
+                  <SegmentedControl
+                    options={[
+                      { id: 'all', label: '全盘备份' },
+                      { id: 'selected', label: '指定顶层文件夹' },
+                    ]}
+                    value={driveScope}
+                    onChange={(next) => setDriveScope(next as MiCloudDriveScope)}
+                    ariaLabel="选择云盘备份范围"
+                  />
+                </div>
+                {driveScope === 'all' ? (
+                  <p className="mcb-field-hint">
+                    按云盘原始目录树无损备份全部普通文件和文件夹（自动排除私密文件夹与回收站）。
+                    {driveRootFileCount !== null ? `当前云盘根目录共有 ${driveFolders.length} 个文件夹、${driveRootFileCount} 个散落文件。` : ''}
+                  </p>
+                ) : (
+                  <div className="mcb-form-stack" style={{ gap: 8 }}>
+                    <div className="mcb-field-row" style={{ justifyContent: 'space-between' }}>
+                      <input
+                        type="text"
+                        className="hg-input mcb-grow"
+                        value={driveFolderSearch}
+                        onChange={(e) => setDriveFolderSearch(e.target.value)}
+                        placeholder="筛选顶层文件夹…"
+                      />
+                      <div className="mcb-field-row">
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          onClick={() => void loadDriveFolders(accountId, true)}
+                          disabled={driveFoldersLoading || !accountId}
+                        >
+                          {driveFoldersLoading ? '刷新中…' : '刷新目录'}
+                        </button>
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          onClick={() => setSelectedDriveFolderIds(visibleDriveFolders.map((f) => f.folderId))}
+                        >
+                          全选可见
+                        </button>
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm"
+                          onClick={() => setSelectedDriveFolderIds([])}
+                        >
+                          清空
+                        </button>
+                      </div>
+                    </div>
+                    {driveFoldersError ? <p className="mcb-field-error">{driveFoldersError}</p> : null}
+                    <div className="mcb-album-list">
+                      {visibleDriveFolders.length === 0 ? (
+                        <p className="mcb-field-hint">
+                          {driveFoldersLoading ? '正在读取云盘顶层文件夹…' : '当前云盘暂无匹配的顶层文件夹'}
+                        </p>
+                      ) : (
+                        visibleDriveFolders.map((folder) => {
+                          const checked = selectedDriveFolderIds.includes(folder.folderId);
+                          return (
+                            <div key={folder.folderId} className="mcb-album-item">
+                              <HyperGlassCheckbox
+                                checked={checked}
+                                onChange={(v) =>
+                                  setSelectedDriveFolderIds((prev) =>
+                                    v
+                                      ? Array.from(new Set([...prev, folder.folderId]))
+                                      : prev.filter((id) => id !== folder.folderId),
+                                  )
+                                }
+                                label={folder.name}
+                                testId={`mcb-drive-folder-${folder.folderId}`}
+                              />
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                    <HyperGlassCheckbox
+                      checked={includeDriveRootFiles}
+                      onChange={setIncludeDriveRootFiles}
+                      label={`包含云盘根目录散落文件${driveRootFileCount !== null ? `（当前 ${driveRootFileCount} 个）` : ''}`}
+                      testId="mcb-drive-root-files-checkbox"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="mcb-field" data-testid="mcb-drive-mode-box">
+                <span className="mcb-field-label">同步模式（三种模式均绝不因云端删除而删除 NAS 本地文件）</span>
+                <div className="mcb-mode-cards" role="radiogroup" aria-label="选择云盘同步模式">
+                  {DRIVE_SYNC_MODE_OPTIONS.map((opt) => {
+                    const active = driveSyncMode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        className={`mcb-mode-card${active ? ' is-active' : ''}`}
+                        onClick={() => setDriveSyncMode(opt.value)}
+                        data-testid={`mcb-drive-mode-${opt.value}`}
+                      >
+                        <span className="mcb-mode-card-head">
+                          {driveSyncModeLabel(opt.value)}
+                          {opt.recommended ? <span className="mcb-badge mcb-badge-drive">推荐</span> : null}
+                        </span>
+                        <span className="mcb-mode-card-desc">{driveSyncModeDesc(opt.value)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
           ) : (
             <>
               <div className="mcb-album-box">
@@ -903,14 +1200,20 @@ export function TaskModal({
               {sameDestOverlaps.length > 0 ? (
                 <div className="mcb-form-stack" style={{ gap: 6 }}>
                   <p style={{ margin: 0 }}>
-                    <strong>{isRecorder ? '检测到重叠分类（落盘路径一致）：' : '检测到重叠相册（落盘路径一致）：'}</strong>
+                    <strong>
+                      {isRecorder
+                        ? '检测到重叠分类（落盘路径一致）：'
+                        : isDrive
+                          ? '检测到重叠云盘范围（落盘路径一致）：'
+                          : '检测到重叠相册（落盘路径一致）：'}
+                    </strong>
                     {sameDestOverlaps
                       .map(
                         (o) =>
                           `「${o.task.name}」（${formatOverlapLabelPreview(
                             o.sameDestLabels,
                             3,
-                            isRecorder ? '个分类' : '个相册',
+                            isRecorder ? '个分类' : isDrive ? '项范围' : '个相册',
                           )}）`,
                       )
                       .join('；')}
@@ -932,35 +1235,43 @@ export function TaskModal({
               ) : null}
               {diffDestOverlaps.length > 0 ? (
                 <p style={{ margin: 0 }}>
-                  <strong>{isRecorder ? '检测到重叠分类（落盘路径不同）：' : '检测到重叠相册（落盘路径不同）：'}</strong>
+                  <strong>
+                    {isRecorder
+                      ? '检测到重叠分类（落盘路径不同）：'
+                      : isDrive
+                        ? '检测到重叠云盘范围（落盘路径不同）：'
+                        : '检测到重叠相册（落盘路径不同）：'}
+                  </strong>
                   {diffDestOverlaps
                     .map(
                       (o) =>
                         `「${o.task.name}」（${formatOverlapLabelPreview(
                           o.diffDestLabels,
                           3,
-                          isRecorder ? '个分类' : '个相册',
+                          isRecorder ? '个分类' : isDrive ? '项范围' : '个相册',
                         )}）`,
                     )
                     .join('；')}
-                  。因目标目录或目录组织方式不同，重叠{isRecorder ? '分类' : '相册'}会在各自目录分别保存副本。
+                  。因目标目录{isDrive ? '' : '或目录组织方式'}不同，重叠{isRecorder ? '分类' : isDrive ? '范围' : '相册'}会在各自目录分别保存副本。
                 </p>
               ) : null}
             </div>
           ) : null}
 
           <div className="mcb-field-row">
-            <div className="mcb-field mcb-grow">
-              <span className="mcb-field-label">目录组织方式</span>
-              <AdaptivePicker
-                sheetTitle="目录组织方式"
-                variant="wheel"
-                options={isRecorder ? RECORDER_DIR_PRESET_OPTIONS : DIR_PRESET_OPTIONS}
-                value={dirPreset}
-                onChange={(v) => setDirPreset(v)}
-              />
-            </div>
-            {!isRecorder ? (
+            {!isDrive ? (
+              <div className="mcb-field mcb-grow">
+                <span className="mcb-field-label">目录组织方式</span>
+                <AdaptivePicker
+                  sheetTitle="目录组织方式"
+                  variant="wheel"
+                  options={isRecorder ? RECORDER_DIR_PRESET_OPTIONS : DIR_PRESET_OPTIONS}
+                  value={dirPreset}
+                  onChange={(v) => setDirPreset(v)}
+                />
+              </div>
+            ) : null}
+            {!isRecorder && !isDrive ? (
               <div className="mcb-field mcb-grow">
                 <span className="mcb-field-label">媒体类型筛选</span>
                 <AdaptivePicker
@@ -992,7 +1303,7 @@ export function TaskModal({
               </div>
             ) : null}
           </div>
-          {!isRecorder && editingTask && expandsMediaFilter(editingTask.mediaFilter, mediaFilter) ? (
+          {!isRecorder && !isDrive && editingTask && expandsMediaFilter(editingTask.mediaFilter, mediaFilter) ? (
             <p className="hg-modal-info-box" style={{ margin: 0 }} data-testid="mcb-cursor-reset-hint">
               保存后将自动重置该任务的相册扫描游标以补拉新增媒体类型；已同步过的文件会命中本地账本零下载跳过。
             </p>
@@ -1048,6 +1359,21 @@ export function TaskModal({
                 ) : null}
               </div>
             </>
+          ) : isDrive ? (
+            <div className="mcb-field">
+              <HyperGlassCheckbox
+                checked={realtimeEnabled}
+                onChange={setRealtimeEnabled}
+                label="开启实时事件触发（云端云盘变化后约 60 秒自动同步，默认关闭）"
+                testId="mcb-drive-realtime-checkbox"
+              />
+              {realtimeEnabled ? (
+                <p className="mcb-field-hint">
+                  与云相册共用单账号小米推送长连接（MiPush，监听 micloud.cloud.disk.sync），自动合并 60 秒内的连续变动后再触发同步，并保留原有定时计划作为兜底。
+                  {!enabled ? '当前任务处于停用状态，重新启用后才会建立监听。' : ''}
+                </p>
+              ) : null}
+            </div>
           ) : (
             <>
               <div className="mcb-field">

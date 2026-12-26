@@ -112,6 +112,22 @@ class AccountLedger:
                     bytes_transferred INTEGER NOT NULL DEFAULT 0,
                     message TEXT NOT NULL DEFAULT ''
                 );
+                CREATE TABLE IF NOT EXISTS drive_nodes (
+                    task_id TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    parent_id TEXT NOT NULL,
+                    node_type TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'normal',
+                    privacy_status TEXT NOT NULL DEFAULT 'NORMAL',
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    sha1 TEXT NOT NULL DEFAULT '',
+                    create_time_ms INTEGER NOT NULL DEFAULT 0,
+                    modify_time_ms INTEGER NOT NULL DEFAULT 0,
+                    revision TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (task_id, node_id)
+                );
                 """
             )
             cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(synced_items)").fetchall()}
@@ -285,6 +301,35 @@ class AccountLedger:
                 cur = self._conn.execute(
                     f"UPDATE synced_items SET cloud_deleted = ? WHERE task_id = ? AND item_id IN ({placeholders})",
                     [flag, task_id, *chunk],
+                )
+                total += int(cur.rowcount or 0)
+            self._conn.commit()
+        return total
+
+    def mark_unlisted_items_cloud_deleted(self, task_id: str, active_ids: Iterable[str]) -> int:
+        active_set = {str(iid or "").strip() for iid in active_ids if str(iid or "").strip()}
+        with self._lock:
+            if not active_set:
+                cur = self._conn.execute(
+                    "UPDATE synced_items SET cloud_deleted = 1 WHERE task_id = ? AND cloud_deleted = 0",
+                    (task_id,),
+                )
+                self._conn.commit()
+                return int(cur.rowcount or 0)
+            rows = self._conn.execute(
+                "SELECT item_id FROM synced_items WHERE task_id = ? AND cloud_deleted = 0",
+                (task_id,),
+            ).fetchall()
+            to_mark = [str(r["item_id"]) for r in rows if str(r["item_id"]) not in active_set]
+            if not to_mark:
+                return 0
+            total = 0
+            for i in range(0, len(to_mark), 500):
+                chunk = to_mark[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"UPDATE synced_items SET cloud_deleted = 1 WHERE task_id = ? AND item_id IN ({placeholders})",
+                    [task_id, *chunk],
                 )
                 total += int(cur.rowcount or 0)
             self._conn.commit()
@@ -522,6 +567,139 @@ class AccountLedger:
             self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
             self._conn.commit()
 
+    def _drive_node_row_to_dict(self, r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": str(r["node_id"]),
+            "parentId": str(r["parent_id"]),
+            "type": str(r["node_type"]),
+            "name": str(r["name"]),
+            "status": str(r["status"] or "normal"),
+            "privacyStatus": str(r["privacy_status"] or "NORMAL"),
+            "size": int(r["size_bytes"] or 0),
+            "sha1": str(r["sha1"] or ""),
+            "createTimeMs": int(r["create_time_ms"] or 0),
+            "modifyTimeMs": int(r["modify_time_ms"] or 0),
+            "revision": str(r["revision"] or ""),
+            "updatedAt": int(r["updated_at"] or 0),
+        }
+
+    def _prepare_drive_node_rows(self, task_id: str, nodes: Iterable[dict[str, Any]]) -> list[tuple[Any, ...]]:
+        rows_to_write: list[tuple[Any, ...]] = []
+        now = int(time.time())
+        for n in nodes:
+            if not isinstance(n, dict):
+                continue
+            nid = str(n.get("id") or "").strip()
+            if not nid:
+                continue
+            rows_to_write.append(
+                (
+                    task_id,
+                    nid,
+                    str(n.get("parentId") if n.get("parentId") is not None else "0"),
+                    str(n.get("type") or "file").lower(),
+                    str(n.get("name") or ""),
+                    str(n.get("status") or "normal").lower(),
+                    str(n.get("privacyStatus") or "NORMAL").upper(),
+                    max(0, int(n.get("size") or 0)),
+                    str(n.get("sha1") or "").lower(),
+                    max(0, int(n.get("createTimeMs") or 0)),
+                    max(0, int(n.get("modifyTimeMs") or 0)),
+                    str(n.get("revision") or ""),
+                    now,
+                )
+            )
+        return rows_to_write
+
+    def upsert_drive_nodes(self, task_id: str, nodes: Iterable[dict[str, Any]]) -> int:
+        rows_to_write = self._prepare_drive_node_rows(task_id, nodes)
+        if not rows_to_write:
+            return 0
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO drive_nodes (
+                    task_id, node_id, parent_id, node_type, name, status, privacy_status,
+                    size_bytes, sha1, create_time_ms, modify_time_ms, revision, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, node_id) DO UPDATE SET
+                    parent_id = excluded.parent_id,
+                    node_type = excluded.node_type,
+                    name = excluded.name,
+                    status = excluded.status,
+                    privacy_status = excluded.privacy_status,
+                    size_bytes = excluded.size_bytes,
+                    sha1 = excluded.sha1,
+                    create_time_ms = excluded.create_time_ms,
+                    modify_time_ms = excluded.modify_time_ms,
+                    revision = excluded.revision,
+                    updated_at = excluded.updated_at
+                """,
+                rows_to_write,
+            )
+            self._conn.commit()
+        return len(rows_to_write)
+
+    def replace_drive_nodes(self, task_id: str, nodes: Iterable[dict[str, Any]]) -> int:
+        rows_to_write = self._prepare_drive_node_rows(task_id, nodes)
+        with self._lock:
+            self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
+            if rows_to_write:
+                self._conn.executemany(
+                    """
+                    INSERT INTO drive_nodes (
+                        task_id, node_id, parent_id, node_type, name, status, privacy_status,
+                        size_bytes, sha1, create_time_ms, modify_time_ms, revision, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(task_id, node_id) DO UPDATE SET
+                        parent_id = excluded.parent_id,
+                        node_type = excluded.node_type,
+                        name = excluded.name,
+                        status = excluded.status,
+                        privacy_status = excluded.privacy_status,
+                        size_bytes = excluded.size_bytes,
+                        sha1 = excluded.sha1,
+                        create_time_ms = excluded.create_time_ms,
+                        modify_time_ms = excluded.modify_time_ms,
+                        revision = excluded.revision,
+                        updated_at = excluded.updated_at
+                    """,
+                    rows_to_write,
+                )
+            self._conn.commit()
+        return len(rows_to_write)
+
+    def list_drive_nodes(self, task_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM drive_nodes WHERE task_id = ? ORDER BY node_type DESC, node_id ASC",
+                (task_id,),
+            ).fetchall()
+        return [self._drive_node_row_to_dict(r) for r in rows]
+
+    def get_drive_node(self, task_id: str, node_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM drive_nodes WHERE task_id = ? AND node_id = ?",
+                (task_id, str(node_id)),
+            ).fetchone()
+        return self._drive_node_row_to_dict(row) if row is not None else None
+
+    def reset_task_target_state(self, task_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM verify_probe_cursors WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM synced_items WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM failed_items WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
+            self._conn.commit()
+
+    def delete_drive_nodes(self, task_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
+            self._conn.commit()
+
     def delete_task_records(self, task_id: str) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
@@ -530,6 +708,7 @@ class AccountLedger:
             self._conn.execute("DELETE FROM failed_items WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM sync_runs WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
             self._conn.commit()
 
     def record_run_start(

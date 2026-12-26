@@ -87,6 +87,11 @@ def _dispatch_get(svc: MiCloudBackupService, path: str, query: dict[str, str]) -
             query.get("accountId", "").strip(),
             refresh=(query.get("refresh", "0").strip() == "1"),
         )
+    if path == "/api/accounts/drive-folders":
+        return svc.get_drive_folders(
+            query.get("accountId", "").strip(),
+            refresh=(query.get("refresh", "0").strip() == "1"),
+        )
     if path == "/api/storage/dirs":
         return svc.list_storage_dirs(query.get("parent", ""))
     if path == "/api/tasks/failed":
