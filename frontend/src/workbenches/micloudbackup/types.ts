@@ -52,9 +52,24 @@ export interface MiCloudTaskProgress {
   percent?: number | null;
 }
 
+export type MiCloudTaskType = 'gallery' | 'recorder';
+export type MiCloudRecorderCategory = 'recorder' | 'phonecall' | 'fm' | 'app';
 export type MiCloudSchedule = 'manual' | '1h' | '6h' | '12h' | '24h' | 'daily';
-export type MiCloudDirPreset = 'album_flat' | 'album_ym' | 'ym_flat' | 'ym_album' | 'album_ym_dash';
+export type MiCloudGalleryDirPreset = 'album_flat' | 'album_ym' | 'ym_flat' | 'ym_album' | 'album_ym_dash';
+export type MiCloudRecorderDirPreset = 'category_ym' | 'category_flat' | 'ym_category' | 'ym_flat' | 'flat';
+export type MiCloudDirPreset = MiCloudGalleryDirPreset | MiCloudRecorderDirPreset;
 export type MiCloudMediaFilter = 'all' | 'image' | 'video';
+
+export interface MiCloudRecorderCategoryItem {
+  category: MiCloudRecorderCategory;
+  label: string;
+  count: number;
+}
+
+export interface MiCloudRecorderSummaryResp {
+  totalCount: number;
+  categories: MiCloudRecorderCategoryItem[];
+}
 export type MiCloudVerifyMode = 'quick' | 'deep';
 export type MiCloudVerifyStatus = 'missing' | 'size_mismatch' | 'sha1_mismatch' | 'unreadable';
 export type MiCloudRepairAction = 'redownload' | 'overwrite' | 'copy' | 'forget';
@@ -99,10 +114,11 @@ export interface MiCloudTaskSummary {
   name: string;
   accountId: string;
   accountLabel: string;
-  taskType: 'gallery';
+  taskType: MiCloudTaskType;
   targetDir: string;
   selectedAlbumIds: string[];
   selectedSharedAlbumIds: string[];
+  selectedCategories?: MiCloudRecorderCategory[];
   includePrivateAlbum: boolean;
   privateParentPath: string;
   privateFolderName: string;
@@ -111,6 +127,8 @@ export interface MiCloudTaskSummary {
   dirPreset: MiCloudDirPreset;
   mediaFilter?: MiCloudMediaFilter;
   xmpSidecar?: boolean;
+  metadataSidecar?: boolean;
+  audioTagBackfillMp3?: boolean;
   schedule: MiCloudSchedule;
   dailyTime: string;
   speedLimitKBps: number;
@@ -207,16 +225,51 @@ export function scheduleLabel(schedule: MiCloudSchedule, dailyTime?: string): st
   }
 }
 
-export function dirPresetLabel(preset: MiCloudDirPreset | string | undefined): string {
+export function taskTypeLabel(taskType?: MiCloudTaskType | string): string {
+  return taskType === 'recorder' ? '云录音' : '云相册';
+}
+
+export function recorderCategoryLabel(category: MiCloudRecorderCategory | string): string {
+  switch (category) {
+    case 'recorder':
+      return '普通录音';
+    case 'phonecall':
+      return '通话录音';
+    case 'fm':
+      return 'FM 录音';
+    case 'app':
+      return '应用录音';
+    default:
+      return String(category || '普通录音');
+  }
+}
+
+export function formatRecorderCategoriesSummary(categories?: MiCloudRecorderCategory[]): string {
+  const list = categories && categories.length > 0 ? categories : (['recorder', 'phonecall', 'fm', 'app'] as MiCloudRecorderCategory[]);
+  if (list.length === 4) {
+    return '全部 4 类（普通 / 通话 / FM / 应用）';
+  }
+  return list.map((c) => recorderCategoryLabel(c)).join('、');
+}
+
+export function dirPresetLabel(preset: MiCloudDirPreset | string | undefined, taskType?: MiCloudTaskType): string {
   switch (preset) {
     case 'album_ym':
       return '相册名 / 年 / 月 / 文件名';
     case 'ym_flat':
-      return '年 / 月 / 文件名';
+      return taskType === 'recorder' ? '年-月 / 文件名' : '年 / 月 / 文件名';
     case 'ym_album':
       return '年 / 月 / 相册名 / 文件名';
     case 'album_ym_dash':
       return '相册名 / 年-月 / 文件名';
+    case 'category_ym':
+      return '分类 / 年-月 / 文件名';
+    case 'category_flat':
+      return '分类 / 文件名';
+    case 'ym_category':
+      return '年-月 / 分类 / 文件名';
+    case 'flat':
+      return '平铺目录';
     case 'album_flat':
     default:
       return '相册名 / 文件名';

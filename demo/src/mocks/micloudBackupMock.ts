@@ -25,18 +25,30 @@ interface MockTask {
   name: string;
   accountId: string;
   accountLabel: string;
-  taskType: 'gallery';
+  taskType: 'gallery' | 'recorder';
   targetDir: string;
   selectedAlbumIds: string[];
   selectedSharedAlbumIds: string[];
+  selectedCategories: Array<'recorder' | 'phonecall' | 'fm' | 'app'>;
   includePrivateAlbum: boolean;
   privateParentPath: string;
   privateFolderName: string;
   privateHideDot: boolean;
   privateEffectivePath: string;
-  dirPreset: 'album_flat' | 'album_ym' | 'ym_flat' | 'ym_album' | 'album_ym_dash';
+  dirPreset:
+    | 'album_flat'
+    | 'album_ym'
+    | 'ym_flat'
+    | 'ym_album'
+    | 'album_ym_dash'
+    | 'category_ym'
+    | 'category_flat'
+    | 'ym_category'
+    | 'flat';
   mediaFilter: 'all' | 'image' | 'video';
   xmpSidecar: boolean;
+  metadataSidecar: boolean;
+  audioTagBackfillMp3: boolean;
   schedule: 'manual' | '1h' | '6h' | '12h' | '24h' | 'daily';
   dailyTime: string;
   speedLimitKBps: number;
@@ -112,19 +124,36 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
   private verifyReports = new Map<string, Record<string, unknown>>();
   private dirs = new Set<string>();
   private qrFlows = new Map<string, { polls: number; createdAt: number; reloginId?: string }>();
-  private seq = 1;
+  private seq = 3;
 
   constructor() {
     this.reset();
   }
 
+  private allocateTaskId(): string {
+    let candidate = `task_demo_${this.seq++}`;
+    while (this.tasks.some((t) => t.id === candidate)) {
+      candidate = `task_demo_${this.seq++}`;
+    }
+    return candidate;
+  }
+
+  private allocateRunId(): string {
+    let candidate = `run_demo_${this.seq++}`;
+    while (this.runs.some((r) => r.runId === candidate)) {
+      candidate = `run_demo_${this.seq++}`;
+    }
+    return candidate;
+  }
+
   reset(): void {
     const now = Math.floor(Date.now() / 1000);
-    this.seq = 1;
+    this.seq = 3;
     this.qrFlows.clear();
     this.dirs = new Set<string>([
       `${DEMO_DATA_ROOT}/小米云相册`,
       `${DEMO_DATA_ROOT}/小米云相册/备用`,
+      `${DEMO_DATA_ROOT}/小米云录音`,
       `${DEMO_DATA_ROOT}/我的照片`,
     ]);
     this.accounts = [
@@ -173,6 +202,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         targetDir: `${DEMO_DATA_ROOT}/小米云相册`,
         selectedAlbumIds: ['1', '2'],
         selectedSharedAlbumIds: [],
+        selectedCategories: [],
         includePrivateAlbum: true,
         privateParentPath: `${DEMO_DATA_ROOT}/小米云相册`,
         privateFolderName: '私密归档',
@@ -181,6 +211,8 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         dirPreset: 'album_flat',
         mediaFilter: 'all',
         xmpSidecar: false,
+        metadataSidecar: false,
+        audioTagBackfillMp3: false,
         schedule: 'daily',
         dailyTime: '03:00',
         speedLimitKBps: 0,
@@ -193,6 +225,41 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         lastRunAt: now - 3600 * 5,
         lastRunStatus: 'partial',
         lastRunMessage: '备份完成（部分失败）：新增 12，跳过 1508，失败 1',
+        runtimeState: 'idle',
+        progress: null,
+      },
+      {
+        id: 'task_demo_2',
+        name: '主力云录音每日备份',
+        accountId: 'mi_demo_main',
+        accountLabel: '主力小米账号（演示）',
+        taskType: 'recorder',
+        targetDir: `${DEMO_DATA_ROOT}/小米云录音`,
+        selectedAlbumIds: [],
+        selectedSharedAlbumIds: [],
+        selectedCategories: ['recorder', 'phonecall', 'fm', 'app'],
+        includePrivateAlbum: false,
+        privateParentPath: '',
+        privateFolderName: '',
+        privateHideDot: true,
+        privateEffectivePath: '',
+        dirPreset: 'category_ym',
+        mediaFilter: 'all',
+        xmpSidecar: false,
+        metadataSidecar: false,
+        audioTagBackfillMp3: false,
+        schedule: 'daily',
+        dailyTime: '04:00',
+        speedLimitKBps: 0,
+        exifBackfillJpeg: false,
+        realtimeEnabled: false,
+        enabled: true,
+        syncedCount: 110,
+        failedCount: 0,
+        lastVerifySummary: null,
+        lastRunAt: now - 3600 * 4,
+        lastRunStatus: 'succeeded',
+        lastRunMessage: '备份完成：新增 2，跳过 108',
         runtimeState: 'idle',
         progress: null,
       },
@@ -230,6 +297,21 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         failedCount: 1,
         bytesTransferred: 148 * 1024 * 1024,
         message: '备份完成（部分失败）：新增 12，跳过 1508，失败 1',
+      },
+      {
+        runId: 'run_demo_2',
+        taskId: 'task_demo_2',
+        accountId: 'mi_demo_main',
+        taskName: '主力云录音每日备份',
+        triggerType: 'schedule',
+        status: 'succeeded',
+        startedAt: now - 3600 * 4 - 20,
+        finishedAt: now - 3600 * 4,
+        downloadedCount: 2,
+        skippedCount: 108,
+        failedCount: 0,
+        bytesTransferred: 6 * 1024 * 1024,
+        message: '备份完成：新增 2，跳过 108',
       },
     ];
   }
@@ -281,6 +363,20 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           { albumId: '20000000000000002', name: '空相册示例', count: 0, isShared: false, isSystem: false },
         ],
         privateAlbum: { present: true, albumId: '1000', name: '私密相册', count: 12 },
+      });
+    }
+
+    if (m === 'GET' && p === '/api/accounts/recorder-summary') {
+      return jsonResponse({
+        ok: true,
+        cached: false,
+        totalCount: 110,
+        categories: [
+          { category: 'recorder', label: '普通录音', count: 12 },
+          { category: 'phonecall', label: '通话录音', count: 86 },
+          { category: 'fm', label: 'FM 录音', count: 3 },
+          { category: 'app', label: '应用录音', count: 9 },
+        ],
       });
     }
 
@@ -442,6 +538,81 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
 
     if (m === 'POST' && p === '/api/tasks/save') {
       const body = req.bodyJson<Record<string, unknown>>();
+      const taskType: MockTask['taskType'] = body.taskType === 'recorder' ? 'recorder' : 'gallery';
+      const rawType = String(body.taskType || 'gallery');
+      if (rawType !== 'gallery' && rawType !== 'recorder') {
+        return errorResponse('不支持的任务类型，仅支持云相册或云录音', 400, { errorCode: 'TASK_TYPE_UNSUPPORTED' });
+      }
+      const acct = this.accounts.find((a) => a.accountId === body.accountId);
+      const rawId = typeof body.id === 'string' ? body.id.trim() : '';
+      const id = rawId || this.allocateTaskId();
+      const idx = this.tasks.findIndex((t) => t.id === id);
+      if (idx >= 0 && this.tasks[idx].taskType !== taskType) {
+        return errorResponse('编辑已有备份任务时不支持更换任务类型', 400, {
+          errorCode: 'TASK_TYPE_IMMUTABLE',
+        });
+      }
+      if (
+        idx >= 0 &&
+        this.tasks[idx].accountId !== String(body.accountId || '') &&
+        this.accounts.some((a) => a.accountId === this.tasks[idx].accountId)
+      ) {
+        return errorResponse('编辑已有备份任务时不支持更换所属小米账号', 400, {
+          errorCode: 'TASK_ACCOUNT_IMMUTABLE',
+        });
+      }
+      const prevTask = idx >= 0 ? this.tasks[idx] : null;
+      if (taskType === 'recorder') {
+        const validCats = ['recorder', 'phonecall', 'fm', 'app'] as const;
+        const selectedCats = Array.isArray(body.selectedCategories)
+          ? validCats.filter((c) => (body.selectedCategories as unknown[]).map(String).includes(c))
+          : [...validCats];
+        if (selectedCats.length === 0) {
+          return errorResponse('请至少选择一个录音分类', 400, { errorCode: 'TASK_NO_CATEGORIES' });
+        }
+        const validRecPresets = new Set(['category_ym', 'category_flat', 'ym_category', 'ym_flat', 'flat']);
+        const dirPreset = validRecPresets.has(String(body.dirPreset))
+          ? (String(body.dirPreset) as MockTask['dirPreset'])
+          : 'category_ym';
+        const task: MockTask = {
+          id,
+          name: String(body.name || '未命名录音任务'),
+          accountId: String(body.accountId || ''),
+          accountLabel: acct?.nickname || '演示账号',
+          taskType: 'recorder',
+          targetDir: String(body.targetDir || `${DEMO_DATA_ROOT}/小米云录音`),
+          selectedAlbumIds: [],
+          selectedSharedAlbumIds: [],
+          selectedCategories: selectedCats,
+          includePrivateAlbum: false,
+          privateParentPath: '',
+          privateFolderName: '',
+          privateHideDot: true,
+          privateEffectivePath: '',
+          dirPreset,
+          mediaFilter: 'all',
+          xmpSidecar: false,
+          metadataSidecar: Boolean(body.metadataSidecar),
+          audioTagBackfillMp3: Boolean(body.audioTagBackfillMp3),
+          schedule: (body.schedule as MockTask['schedule']) || 'manual',
+          dailyTime: String(body.dailyTime || '04:00'),
+          speedLimitKBps: Number(body.speedLimitKBps || 0),
+          exifBackfillJpeg: false,
+          realtimeEnabled: false,
+          enabled: Boolean(body.enabled ?? true),
+          syncedCount: prevTask?.syncedCount ?? 0,
+          failedCount: prevTask?.failedCount ?? 0,
+          lastVerifySummary: prevTask?.lastVerifySummary ?? null,
+          lastRunAt: prevTask?.lastRunAt ?? null,
+          lastRunStatus: prevTask?.lastRunStatus ?? '',
+          lastRunMessage: prevTask?.lastRunMessage ?? '',
+          runtimeState: 'idle',
+          progress: null,
+        };
+        if (idx >= 0) this.tasks[idx] = { ...this.tasks[idx], ...task };
+        else this.tasks.push(task);
+        return jsonResponse({ ok: true, task, privateEffectivePath: '', cursorReset: false });
+      }
       const includePrivate = Boolean(body.includePrivateAlbum);
       let privateEffectivePath = '';
       if (includePrivate) {
@@ -462,18 +633,6 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       if (selectedAlbums.length === 0 && selectedShared.length === 0 && !includePrivate) {
         return errorResponse('请至少选择一个相册或启用私密相册备份', 400, { errorCode: 'TASK_NO_ALBUMS' });
       }
-      const acct = this.accounts.find((a) => a.accountId === body.accountId);
-      const id = String(body.id || `task_demo_${this.seq++}`);
-      const idx = this.tasks.findIndex((t) => t.id === id);
-      if (
-        idx >= 0 &&
-        this.tasks[idx].accountId !== String(body.accountId || '') &&
-        this.accounts.some((a) => a.accountId === this.tasks[idx].accountId)
-      ) {
-        return errorResponse('编辑已有备份任务时不支持更换所属小米账号', 400, {
-          errorCode: 'TASK_ACCOUNT_IMMUTABLE',
-        });
-      }
       const validPresets = new Set(['album_flat', 'album_ym', 'ym_flat', 'ym_album', 'album_ym_dash']);
       const dirPreset = validPresets.has(String(body.dirPreset))
         ? (String(body.dirPreset) as MockTask['dirPreset'])
@@ -482,7 +641,6 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const mediaFilter = validFilters.has(String(body.mediaFilter))
         ? (String(body.mediaFilter) as MockTask['mediaFilter'])
         : 'all';
-      const prevTask = idx >= 0 ? this.tasks[idx] : null;
       const prevFilter = prevTask?.mediaFilter ?? 'all';
       const cursorReset = Boolean(prevTask && prevFilter !== 'all' && prevFilter !== mediaFilter);
       const task: MockTask = {
@@ -494,6 +652,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         targetDir: String(body.targetDir || `${DEMO_DATA_ROOT}/小米云相册`),
         selectedAlbumIds: selectedAlbums,
         selectedSharedAlbumIds: selectedShared,
+        selectedCategories: [],
         includePrivateAlbum: includePrivate,
         privateParentPath: String(body.privateParentPath || ''),
         privateFolderName: String(body.privateFolderName || ''),
@@ -502,6 +661,8 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         dirPreset,
         mediaFilter,
         xmpSidecar: Boolean(body.xmpSidecar),
+        metadataSidecar: false,
+        audioTagBackfillMp3: false,
         schedule: (body.schedule as MockTask['schedule']) || 'manual',
         dailyTime: String(body.dailyTime || '03:00'),
         speedLimitKBps: Number(body.speedLimitKBps || 0),
@@ -538,57 +699,92 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       if (!task) return errorResponse('任务不存在', 404, { errorCode: 'TASK_NOT_FOUND' });
       const mode = body.mode === 'deep' ? 'deep' : 'quick';
       const now = Math.floor(Date.now() / 1000);
-      const sampleItems = [
-        {
-          itemId: 'demo_miss_1',
-          albumId: '1',
-          isShared: false,
-          fileName: 'IMG_20261201_101500.jpg',
-          relPath: '相机/IMG_20261201_101500.jpg',
-          logicalPath: `${task.targetDir}/相机/IMG_20261201_101500.jpg`,
-          status: 'missing',
-          expectedSize: 4120000,
-          actualSize: null,
-          suspectedCorrupted: false,
-          defaultAction: 'redownload',
-        },
-        {
-          itemId: 'demo_corrupt_1',
-          albumId: '1',
-          isShared: false,
-          fileName: 'IMG_20261203_184022.jpg',
-          relPath: '相机/IMG_20261203_184022.jpg',
-          logicalPath: `${task.targetDir}/相机/IMG_20261203_184022.jpg`,
-          status: mode === 'deep' ? 'sha1_mismatch' : 'size_mismatch',
-          expectedSize: 5452595,
-          actualSize: 65536,
-          suspectedCorrupted: true,
-          defaultAction: 'overwrite',
-        },
-        {
-          itemId: 'demo_edited_1',
-          albumId: '1',
-          isShared: false,
-          fileName: 'IMG_20261205_091100.jpg',
-          relPath: '相机/IMG_20261205_091100.jpg',
-          logicalPath: `${task.targetDir}/相机/IMG_20261205_091100.jpg`,
-          status: mode === 'deep' ? 'sha1_mismatch' : 'size_mismatch',
-          expectedSize: 3250585,
-          actualSize: 3565158,
-          suspectedCorrupted: false,
-          defaultAction: 'skip',
-        },
-      ];
+      const sampleItems =
+        task.taskType === 'recorder'
+          ? [
+              {
+                itemId: 'demo_rec_miss_1',
+                albumId: 'phonecall',
+                isShared: false,
+                fileName: '演示联系人_20261201101500.mp3',
+                relPath: '通话录音/2026-12/演示联系人_20261201101500.mp3',
+                logicalPath: `${task.targetDir}/通话录音/2026-12/演示联系人_20261201101500.mp3`,
+                status: 'missing',
+                expectedSize: 512000,
+                actualSize: null,
+                suspectedCorrupted: false,
+                defaultAction: 'redownload',
+              },
+              {
+                itemId: 'demo_rec_del_1',
+                albumId: 'recorder',
+                isShared: false,
+                fileName: '会议纪要_20261118.m4a',
+                relPath: '普通录音/2026-11/会议纪要_20261118.m4a',
+                logicalPath: `${task.targetDir}/普通录音/2026-11/会议纪要_20261118.m4a`,
+                status: 'size_mismatch',
+                expectedSize: 2048000,
+                actualSize: 1024000,
+                suspectedCorrupted: false,
+                cloudDeleted: true,
+                error: '云端录音已删除（50202），无法补拉；本地文件已保留',
+                defaultAction: 'skip',
+              },
+            ]
+          : [
+              {
+                itemId: 'demo_miss_1',
+                albumId: '1',
+                isShared: false,
+                fileName: 'IMG_20261201_101500.jpg',
+                relPath: '相机/IMG_20261201_101500.jpg',
+                logicalPath: `${task.targetDir}/相机/IMG_20261201_101500.jpg`,
+                status: 'missing',
+                expectedSize: 4120000,
+                actualSize: null,
+                suspectedCorrupted: false,
+                defaultAction: 'redownload',
+              },
+              {
+                itemId: 'demo_corrupt_1',
+                albumId: '1',
+                isShared: false,
+                fileName: 'IMG_20261203_184022.jpg',
+                relPath: '相机/IMG_20261203_184022.jpg',
+                logicalPath: `${task.targetDir}/相机/IMG_20261203_184022.jpg`,
+                status: mode === 'deep' ? 'sha1_mismatch' : 'size_mismatch',
+                expectedSize: 5452595,
+                actualSize: 65536,
+                suspectedCorrupted: true,
+                defaultAction: 'overwrite',
+              },
+              {
+                itemId: 'demo_edited_1',
+                albumId: '1',
+                isShared: false,
+                fileName: 'IMG_20261205_091100.jpg',
+                relPath: '相机/IMG_20261205_091100.jpg',
+                logicalPath: `${task.targetDir}/相机/IMG_20261205_091100.jpg`,
+                status: mode === 'deep' ? 'sha1_mismatch' : 'size_mismatch',
+                expectedSize: 3250585,
+                actualSize: 3565158,
+                suspectedCorrupted: false,
+                defaultAction: 'skip',
+              },
+            ];
+      const missingCount = sampleItems.filter((it) => it.status === 'missing').length;
+      const mismatchCount = sampleItems.filter((it) => it.status !== 'missing').length;
+      const suspectedCorruptedCount = sampleItems.filter((it) => it.suspectedCorrupted).length;
       const report = {
         taskId: task.id,
         mode,
         status: 'succeeded',
         checkedAt: now,
-        totalChecked: task.syncedCount || 3,
-        okCount: Math.max(0, (task.syncedCount || 3) - sampleItems.length),
-        missingCount: 1,
-        mismatchCount: 2,
-        suspectedCorruptedCount: 1,
+        totalChecked: task.syncedCount || sampleItems.length,
+        okCount: Math.max(0, (task.syncedCount || sampleItems.length) - sampleItems.length),
+        missingCount,
+        mismatchCount,
+        suspectedCorruptedCount,
         unreadableCount: 0,
         prunedDeletedCount: 0,
         truncated: false,
@@ -599,7 +795,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       void _omit;
       task.lastVerifySummary = summary;
       this.runs.unshift({
-        runId: `run_demo_${this.seq++}`,
+        runId: this.allocateRunId(),
         taskId: task.id,
         accountId: task.accountId,
         taskName: task.name,
@@ -609,9 +805,9 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         finishedAt: now,
         downloadedCount: 0,
         skippedCount: summary.okCount,
-        failedCount: 3,
+        failedCount: sampleItems.length,
         bytesTransferred: 0,
-        message: `${mode === 'deep' ? '深度校验' : '快速校验'}发现 3 项异常：缺失 1，不匹配 2（疑似损坏 1）`,
+        message: `${mode === 'deep' ? '深度校验' : '快速校验'}发现 ${sampleItems.length} 项异常：缺失 ${missingCount}，不匹配 ${mismatchCount}（疑似损坏 ${suspectedCorruptedCount}）`,
       });
       return jsonResponse({ ok: true, queued: true, taskId: task.id, mode: 'verify' });
     }
@@ -666,7 +862,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       }
       const now = Math.floor(Date.now() / 1000);
       this.runs.unshift({
-        runId: `run_demo_${this.seq++}`,
+        runId: this.allocateRunId(),
         taskId: task.id,
         accountId: task.accountId,
         taskName: task.name,
@@ -702,7 +898,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         task.lastRunMessage = '备份完成：新增 3，跳过 12';
       }
       this.runs.unshift({
-        runId: `run_demo_${this.seq++}`,
+        runId: this.allocateRunId(),
         taskId: task.id,
         accountId: task.accountId,
         taskName: task.name,

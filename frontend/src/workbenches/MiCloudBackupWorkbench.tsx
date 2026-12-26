@@ -12,16 +12,19 @@ import { computeLatestVerifyRunMarker, VerifyModal } from './micloudbackup/Verif
 import {
   dirPresetLabel,
   formatBytes,
+  formatRecorderCategoriesSummary,
   formatTimestamp,
   mediaFilterLabel,
   realtimeStatusMeta,
   runStatusMeta,
   scheduleLabel,
+  taskTypeLabel,
   triggerLabel,
   type MiCloudAccountSummary,
   type MiCloudFailedItem,
   type MiCloudStateResponse,
   type MiCloudTaskSummary,
+  type MiCloudTaskType,
 } from './micloudbackup/types';
 import './micloudbackup/micloudbackup.css';
 
@@ -34,6 +37,7 @@ export function MiCloudBackupWorkbench() {
   const [error, setError] = useState('');
   const toast = useToast();
   const [accountFilter, setAccountFilter] = useState('all');
+  const [taskTypeFilter, setTaskTypeFilter] = useState<'all' | MiCloudTaskType>('all');
 
   // Modals
   const [loginModalOpen, setLoginModalOpen] = useState(false);
@@ -102,9 +106,21 @@ export function MiCloudBackupWorkbench() {
   );
 
   const filteredTasks = useMemo(() => {
-    if (accountFilter === 'all') return tasks;
-    return tasks.filter((t) => t.accountId === accountFilter);
-  }, [tasks, accountFilter]);
+    return tasks.filter((t) => {
+      if (accountFilter !== 'all' && t.accountId !== accountFilter) return false;
+      if (taskTypeFilter !== 'all' && (t.taskType || 'gallery') !== taskTypeFilter) return false;
+      return true;
+    });
+  }, [tasks, accountFilter, taskTypeFilter]);
+
+  const galleryTaskCount = useMemo(
+    () => tasks.filter((t) => (t.taskType || 'gallery') === 'gallery').length,
+    [tasks],
+  );
+  const recorderTaskCount = useMemo(
+    () => tasks.filter((t) => t.taskType === 'recorder').length,
+    [tasks],
+  );
 
   const filterOptions = useMemo(
     () => [
@@ -217,30 +233,48 @@ export function MiCloudBackupWorkbench() {
 
       {!loading && tab === 'tasks' ? (
         <section className="mcb-section" data-testid="mcb-tasks-section">
-          {accounts.length > 1 ? (
+          {tasks.length > 0 || accounts.length > 1 ? (
             <div className="mcb-filter-bar">
-              <AdaptivePicker
-                sheetTitle="按账号筛选任务"
-                variant="wheel"
-                options={filterOptions}
-                value={accountFilter}
-                onChange={setAccountFilter}
-              />
+              {tasks.length > 0 ? (
+                <SegmentedControl
+                  options={[
+                    { id: 'all', label: '全部任务', count: tasks.length },
+                    { id: 'gallery', label: '云相册', count: galleryTaskCount },
+                    { id: 'recorder', label: '云录音', count: recorderTaskCount },
+                  ]}
+                  value={taskTypeFilter}
+                  onChange={(next) => setTaskTypeFilter(next as 'all' | MiCloudTaskType)}
+                  ariaLabel="按类型筛选任务"
+                />
+              ) : null}
+              {accounts.length > 1 ? (
+                <AdaptivePicker
+                  sheetTitle="按账号筛选任务"
+                  variant="wheel"
+                  options={filterOptions}
+                  value={accountFilter}
+                  onChange={setAccountFilter}
+                />
+              ) : null}
             </div>
           ) : null}
 
           {filteredTasks.length === 0 ? (
             <div className="mcb-card mcb-empty">
-              <h3>暂无云相册备份任务</h3>
+              <h3>{tasks.length === 0 ? '暂无备份任务' : '当前筛选条件下暂无任务'}</h3>
               <p>
                 {accounts.length === 0
-                  ? '请先添加一个小米账号（支持扫码、密码及导入 cURL），随后即可创建云相册自动备份任务。'
-                  : '点击右上角「新建备份任务」，选择需要同步的云相册和 NAS 目标目录即可开始。'}
+                  ? '请先添加一个小米账号（支持扫码、密码及导入 cURL），随后即可创建云相册或云录音自动备份任务。'
+                  : tasks.length === 0
+                    ? '点击右上角「新建备份任务」，选择备份云相册或云录音以及 NAS 目标目录即可开始。'
+                    : '可切换上方类型或账号筛选条件查看全部任务。'}
               </p>
             </div>
           ) : (
             <div className="mcb-grid">
               {filteredTasks.map((task) => {
+                const isRecorder = task.taskType === 'recorder';
+                const overlapUnit = isRecorder ? '个分类' : '个相册';
                 const stMeta = runStatusMeta(
                   task.runtimeState !== 'idle' ? task.runtimeState : task.lastRunStatus,
                 );
@@ -248,12 +282,14 @@ export function MiCloudBackupWorkbench() {
                 const cardOverlaps = computeTaskOverlaps(
                   {
                     id: task.id,
+                    taskType: task.taskType,
                     accountId: task.accountId,
                     targetDir: task.targetDir,
                     dirPreset: task.dirPreset,
                     mediaFilter: task.mediaFilter,
                     selectedAlbumIds: task.selectedAlbumIds,
                     selectedSharedAlbumIds: task.selectedSharedAlbumIds,
+                    selectedCategories: task.selectedCategories,
                     includePrivateAlbum: task.includePrivateAlbum,
                     privateEffectivePath: task.includePrivateAlbum ? task.privateEffectivePath : '',
                   },
@@ -261,7 +297,7 @@ export function MiCloudBackupWorkbench() {
                 );
                 const sameOverlaps = cardOverlaps.filter((o) => o.sameDestLabels.length > 0);
                 const diffOverlaps = cardOverlaps.filter((o) => o.diffDestLabels.length > 0);
-                const hasPrivatePath = Boolean(task.includePrivateAlbum && task.privateEffectivePath);
+                const hasPrivatePath = Boolean(!isRecorder && task.includePrivateAlbum && task.privateEffectivePath);
                 const verifySum = task.lastVerifySummary;
                 const verifyAnomaly = verifySum
                   ? verifySum.missingCount + verifySum.mismatchCount + verifySum.unreadableCount
@@ -269,7 +305,8 @@ export function MiCloudBackupWorkbench() {
                 const parentAcct = accountById.get(task.accountId);
                 const rtUnavailable = Boolean(!task.enabled || !parentAcct);
                 const rtAuthExpired = Boolean(
-                  task.realtimeEnabled &&
+                  !isRecorder &&
+                    task.realtimeEnabled &&
                     !rtUnavailable &&
                     (parentAcct?.status === 'auth_expired' || parentAcct?.realtimeStatus === 'auth_expired'),
                 );
@@ -280,25 +317,36 @@ export function MiCloudBackupWorkbench() {
                         <div className="mcb-card-title-row">
                           <h3 className="mcb-card-title">{task.name}</h3>
                           <div className="mcb-badges">
-                            <span className="mcb-badge mcb-badge-primary">云相册</span>
-                            {task.mediaFilter && task.mediaFilter !== 'all' ? (
-                              <span className="mcb-badge mcb-badge-neutral">{mediaFilterLabel(task.mediaFilter)}</span>
-                            ) : null}
-                            {task.xmpSidecar ? <span className="mcb-badge mcb-badge-neutral">XMP</span> : null}
-                            {task.realtimeEnabled ? (
-                              <span
-                                className={`mcb-badge ${
-                                  rtUnavailable
-                                    ? 'mcb-badge-neutral'
-                                    : rtAuthExpired
-                                      ? 'mcb-badge-danger'
-                                      : 'mcb-badge-primary'
-                                }`}
-                              >
-                                {rtUnavailable ? '实时已暂停' : rtAuthExpired ? '实时需重登' : '实时触发'}
-                              </span>
-                            ) : null}
-                            {task.includePrivateAlbum ? <span className="mcb-badge mcb-badge-warning">含私密相册</span> : null}
+                            <span className={`mcb-badge ${isRecorder ? 'mcb-badge-recorder' : 'mcb-badge-primary'}`}>
+                              {taskTypeLabel(task.taskType)}
+                            </span>
+                            {isRecorder ? (
+                              <>
+                                {task.metadataSidecar ? <span className="mcb-badge mcb-badge-neutral">JSON</span> : null}
+                                {task.audioTagBackfillMp3 ? <span className="mcb-badge mcb-badge-neutral">ID3</span> : null}
+                              </>
+                            ) : (
+                              <>
+                                {task.mediaFilter && task.mediaFilter !== 'all' ? (
+                                  <span className="mcb-badge mcb-badge-neutral">{mediaFilterLabel(task.mediaFilter)}</span>
+                                ) : null}
+                                {task.xmpSidecar ? <span className="mcb-badge mcb-badge-neutral">XMP</span> : null}
+                                {task.realtimeEnabled ? (
+                                  <span
+                                    className={`mcb-badge ${
+                                      rtUnavailable
+                                        ? 'mcb-badge-neutral'
+                                        : rtAuthExpired
+                                          ? 'mcb-badge-danger'
+                                          : 'mcb-badge-primary'
+                                    }`}
+                                  >
+                                    {rtUnavailable ? '实时已暂停' : rtAuthExpired ? '实时需重登' : '实时触发'}
+                                  </span>
+                                ) : null}
+                                {task.includePrivateAlbum ? <span className="mcb-badge mcb-badge-warning">含私密相册</span> : null}
+                              </>
+                            )}
                             <span className={`mcb-badge mcb-badge-${stMeta.tone}`}>{stMeta.label}</span>
                           </div>
                         </div>
@@ -376,30 +424,38 @@ export function MiCloudBackupWorkbench() {
                         </div>
                       ) : null}
                       <div className="mcb-meta-item">
-                        <dt>相册范围</dt>
+                        <dt>{isRecorder ? '录音分类' : '相册范围'}</dt>
                         <dd>
-                          普通 {task.selectedAlbumIds.length} · 共享 {task.selectedSharedAlbumIds.length}
-                          {task.includePrivateAlbum ? ' · 私密相册' : ''}
-                          {' · '}{mediaFilterLabel(task.mediaFilter)}
+                          {isRecorder ? (
+                            formatRecorderCategoriesSummary(task.selectedCategories)
+                          ) : (
+                            <>
+                              普通 {task.selectedAlbumIds.length} · 共享 {task.selectedSharedAlbumIds.length}
+                              {task.includePrivateAlbum ? ' · 私密相册' : ''}
+                              {' · '}{mediaFilterLabel(task.mediaFilter)}
+                            </>
+                          )}
                         </dd>
                       </div>
                       <div className="mcb-meta-item">
                         <dt>目录与计划</dt>
                         <dd>
-                          {dirPresetLabel(task.dirPreset)} ·{' '}
+                          {dirPresetLabel(task.dirPreset, task.taskType)} ·{' '}
                           {!task.enabled
                             ? '已停用自动触发'
-                            : !parentAcct && task.realtimeEnabled
-                              ? '所属账号已移除（实时已暂停）'
-                              : rtAuthExpired && task.schedule === 'manual'
-                                ? '实时触发已暂停（需重新登录）'
-                                : rtAuthExpired
-                                  ? `${scheduleLabel(task.schedule, task.dailyTime)} · 实时需重登`
-                                  : task.realtimeEnabled && task.schedule === 'manual'
-                                    ? '实时触发（60 秒防抖）'
-                                    : task.realtimeEnabled
-                                      ? `${scheduleLabel(task.schedule, task.dailyTime)} + 实时触发`
-                                      : scheduleLabel(task.schedule, task.dailyTime)}
+                            : isRecorder
+                              ? scheduleLabel(task.schedule, task.dailyTime)
+                              : !parentAcct && task.realtimeEnabled
+                                ? '所属账号已移除（实时已暂停）'
+                                : rtAuthExpired && task.schedule === 'manual'
+                                  ? '实时触发已暂停（需重新登录）'
+                                  : rtAuthExpired
+                                    ? `${scheduleLabel(task.schedule, task.dailyTime)} · 实时需重登`
+                                    : task.realtimeEnabled && task.schedule === 'manual'
+                                      ? '实时触发（60 秒防抖）'
+                                      : task.realtimeEnabled
+                                        ? `${scheduleLabel(task.schedule, task.dailyTime)} + 实时触发`
+                                        : scheduleLabel(task.schedule, task.dailyTime)}
                         </dd>
                       </div>
                       <div className="mcb-meta-item">
@@ -431,7 +487,9 @@ export function MiCloudBackupWorkbench() {
                             aria-label={`${task.name} 备份进度`}
                             aria-valuetext={
                               prog.phase === 'scanning'
-                                ? '正在扫描云端相册'
+                                ? isRecorder
+                                  ? '正在扫描云端录音'
+                                  : '正在扫描云端相册'
                                 : prog.phase === 'verifying'
                                   ? '正在校验本地文件'
                                   : prog.phase === 'repairing'
@@ -444,7 +502,9 @@ export function MiCloudBackupWorkbench() {
                         )}
                         <span className="mcb-card-sub">
                           {prog.phase === 'scanning'
-                            ? '正在扫描云端相册…'
+                            ? isRecorder
+                              ? '正在扫描云端录音…'
+                              : '正在扫描云端相册…'
                             : prog.phase === 'verifying'
                               ? `正在校验：${prog.currentFile || '扫描中…'}`
                               : prog.phase === 'repairing'
@@ -466,11 +526,11 @@ export function MiCloudBackupWorkbench() {
                     {cardOverlaps.length > 0 ? (
                       <span className="mcb-card-sub" data-testid={`mcb-task-overlap-${task.id}`}>
                         {sameOverlaps.length > 0
-                          ? `与 ${sameOverlaps.map((o) => `「${o.task.name}」（${formatOverlapLabelPreview(o.sameDestLabels)}）`).join('、')} 路径重叠：自动 SHA-1 去重，建议合并或停用旧任务`
+                          ? `与 ${sameOverlaps.map((o) => `「${o.task.name}」（${formatOverlapLabelPreview(o.sameDestLabels, 3, overlapUnit)}）`).join('、')} 路径重叠：自动 SHA-1 去重，建议合并或停用旧任务`
                           : ''}
                         {sameOverlaps.length > 0 && diffOverlaps.length > 0 ? '；' : ''}
                         {diffOverlaps.length > 0
-                          ? `与 ${diffOverlaps.map((o) => `「${o.task.name}」（${formatOverlapLabelPreview(o.diffDestLabels)}）`).join('、')} 存在不同目录副本`
+                          ? `与 ${diffOverlaps.map((o) => `「${o.task.name}」（${formatOverlapLabelPreview(o.diffDestLabels, 3, overlapUnit)}）`).join('、')} 存在不同目录副本`
                           : ''}
                       </span>
                     ) : null}
@@ -487,7 +547,7 @@ export function MiCloudBackupWorkbench() {
           {accounts.length === 0 ? (
             <div className="mcb-card mcb-empty">
               <h3>尚未连接小米账号</h3>
-              <p>点击右上角「添加小米账号」，支持多账号同时常驻并独立管理云相册备份与端到端加密密钥。</p>
+              <p>点击右上角「添加小米账号」，支持多账号同时常驻并独立管理云相册/云录音备份与端到端加密密钥。</p>
             </div>
           ) : (
             <div className="mcb-grid">

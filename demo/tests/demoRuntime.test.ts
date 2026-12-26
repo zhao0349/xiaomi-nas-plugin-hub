@@ -1098,6 +1098,83 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   assert.equal(mcbStateAfterRelogin.accounts.find((a) => a.accountId === 'mi_demo_main')?.status, 'ok');
   assert.equal(mcbStateAfterRelogin.accounts.find((a) => a.accountId === 'mi_demo_main')?.loginMethod, 'qr');
   assert.equal(mcbRetry.queued, true);
+
+  // Recorder summary, seeded task_demo_2, create/validate recorder task, immutability, realtime forced false
+  const recSummary = (await (
+    await router.handleFetch('/demo/micloudbackup/api/accounts/recorder-summary?accountId=mi_demo_main')
+  ).json()) as {
+    ok: boolean;
+    totalCount: number;
+    categories: Array<{ category: string; count: number }>;
+  };
+  assert.equal(recSummary.ok, true);
+  assert.equal(recSummary.totalCount, 110);
+  assert.equal(recSummary.categories.length, 4);
+  const mcbStateWithRec = (await (await router.handleFetch('/demo/micloudbackup/api/state')).json()) as {
+    tasks: Array<{ id: string; taskType: string; dirPreset: string }>;
+  };
+  assert.ok(mcbStateWithRec.tasks.some((t) => t.id === 'task_demo_2' && t.taskType === 'recorder'));
+
+  const recImmutable = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      id: 'task_demo_2',
+      name: 'try change type',
+      accountId: 'mi_demo_main',
+      taskType: 'gallery',
+      targetDir: '/nas/pool0/u10001/data/小米云录音',
+      selectedAlbumIds: ['1'],
+    }),
+  });
+  assert.equal(recImmutable.status, 400);
+
+  const recSave = (await (
+    await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        name: '通话录音归档',
+        accountId: 'mi_demo_main',
+        taskType: 'recorder',
+        targetDir: '/nas/pool0/u10001/data/小米云录音',
+        selectedCategories: ['phonecall', 'app'],
+        dirPreset: 'category_ym',
+        metadataSidecar: true,
+        audioTagBackfillMp3: true,
+        realtimeEnabled: true,
+        schedule: 'manual',
+      }),
+    })
+  ).json()) as {
+    ok: boolean;
+    task: {
+      id: string;
+      taskType: string;
+      realtimeEnabled: boolean;
+      metadataSidecar: boolean;
+      audioTagBackfillMp3: boolean;
+    };
+  };
+  assert.equal(recSave.ok, true);
+  assert.equal(recSave.task.taskType, 'recorder');
+  assert.equal(recSave.task.realtimeEnabled, false);
+  assert.equal(recSave.task.metadataSidecar, true);
+  assert.equal(recSave.task.audioTagBackfillMp3, true);
+
+  const recVerify = (await (
+    await router.handleFetch('/demo/micloudbackup/api/tasks/verify', {
+      method: 'POST',
+      bodyText: JSON.stringify({ taskId: recSave.task.id, mode: 'quick' }),
+    })
+  ).json()) as { ok: boolean };
+  assert.equal(recVerify.ok, true);
+  const recReport = (await (
+    await router.handleFetch(`/demo/micloudbackup/api/tasks/verify-report?taskId=${recSave.task.id}`)
+  ).json()) as {
+    ok: boolean;
+    report: { items: Array<{ itemId: string; cloudDeleted?: boolean }> };
+  };
+  assert.equal(recReport.ok, true);
+  assert.ok(recReport.report.items.some((it) => it.cloudDeleted === true));
 });
 
 test('Hash routing, image data URL rewriting, inline contexts, and built dist invariants', () => {
@@ -2391,4 +2468,33 @@ test('Hub developer mode mock enforces PENDING countdown, expiry, demo SSH appro
     Date.now = realNow;
     unsubscribe();
   }
+});
+
+test('MiCloudBackup demo allocates non-colliding task IDs on first recorder creation', async () => {
+  const router = new DemoBackendRouter();
+  const res = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      name: '首次创建云录音任务',
+      accountId: 'mi_demo_main',
+      taskType: 'recorder',
+      targetDir: '/nas/pool0/u10001/data/小米云录音',
+      selectedCategories: ['phonecall'],
+      dirPreset: 'ym_flat',
+      schedule: 'manual',
+    }),
+  });
+  assert.equal(res.status, 200);
+  const body = (await res.json()) as { ok: boolean; task: { id: string; taskType: string } };
+  assert.equal(body.ok, true);
+  assert.equal(body.task.taskType, 'recorder');
+  assert.notEqual(body.task.id, 'task_demo_1');
+  assert.notEqual(body.task.id, 'task_demo_2');
+
+  const state = (await (await router.handleFetch('/demo/micloudbackup/api/state')).json()) as {
+    tasks: Array<{ id: string; taskType: string }>;
+  };
+  assert.ok(state.tasks.some((t) => t.id === 'task_demo_1' && t.taskType === 'gallery'));
+  assert.ok(state.tasks.some((t) => t.id === 'task_demo_2' && t.taskType === 'recorder'));
+  assert.ok(state.tasks.some((t) => t.id === body.task.id && t.taskType === 'recorder'));
 });

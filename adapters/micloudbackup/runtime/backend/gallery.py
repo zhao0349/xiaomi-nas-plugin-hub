@@ -419,7 +419,7 @@ def cleanup_stale_staging_dirs(
                 try:
                     if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
                         continue
-                    if name.endswith((".merged.tmp", ".downloading", ".xmp.tmp")):
+                    if name.endswith((".merged.tmp", ".downloading", ".xmp.tmp", ".json.tmp", ".id3.tmp")):
                         os.unlink(entry.path)
                         removed += 1
                     elif name.endswith(".part"):
@@ -445,7 +445,11 @@ def purge_staging_parts(
         return 0
     if include_active_tmp is None:
         include_active_tmp = item_ids is None
-    allowed_suffixes = (".part", ".downloading", ".merged.tmp", ".xmp.tmp") if include_active_tmp else (".part",)
+    allowed_suffixes = (
+        (".part", ".downloading", ".merged.tmp", ".xmp.tmp", ".json.tmp", ".id3.tmp")
+        if include_active_tmp
+        else (".part",)
+    )
     prefixes: tuple[str, ...] | None = None
     if item_ids is not None:
         cleaned = [f"{sanitize_id_segment(iid, default='item')}." for iid in item_ids if str(iid or "").strip()]
@@ -712,73 +716,50 @@ def _publish_verified_file(
         tmp.unlink(missing_ok=True)
 
 
-def download_and_decrypt_item(
+def download_and_decrypt_kss_file(
     client: MiCloudClient,
-    item: dict[str, Any],
     *,
-    is_shared: bool,
-    gallery_keys: dict[int, str],
+    item_id: str,
+    expected_sha1: str,
+    expected_size: int,
+    date_taken_ms: int,
+    app_keys: dict[int, str],
+    fetch_meta_fn: Callable[[], dict[str, Any]],
     sandbox: DataPoolSandbox,
     dest_dir: Path,
     final_filename: str,
     ensure_dest_dir: Callable[[], Path] | None = None,
     speed_limit_kbps: int = 0,
-    exif_backfill_jpeg: bool = False,
     cancel_event: threading.Event | None = None,
     on_bytes: Callable[[int], None] | None = None,
     known_disk_sha1s: set[str] | None = None,
     resume_enabled: bool = True,
-    xmp_sidecar: bool = False,
-    album_name: str = "",
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
-    allow_type_fallback: bool = False,
+    post_merge_hook: Callable[[Path, Path, int, str], tuple[bool, int, str]] | None = None,
+    after_commit_hook: Callable[[Path, Path | None, bool], None] | None = None,
+    preserve_sidecar_on_commit: bool = False,
 ) -> dict[str, Any]:
-    """Stream-download, decrypt (RC4 / E2EE AES-256-CTR), verify SHA-1, and atomically commit."""
+    """Shared KSS block downloader: resume, RC4/E2EE decrypt, SHA-1 verify, atomic no-overwrite commit."""
     if cancel_event is not None and cancel_event.is_set():
         raise TaskCancelledError("任务已停止")
 
-    item_id = str(item.get("id") or item.get("sharedGalleryId") or "").strip()
-    expected_sha1 = str(item.get("sha1") or "").strip().lower()
-    expected_size = int(item.get("size") or 0)
-    date_taken_raw = item.get("dateTaken")
-    date_taken_ms = 0
-    if (
-        isinstance(date_taken_raw, (int, float))
-        and not isinstance(date_taken_raw, bool)
-        and math.isfinite(date_taken_raw)
-        and date_taken_raw > 0
-    ):
-        try:
-            date_taken_ms = int(date_taken_raw)
-        except (OverflowError, ValueError):
-            date_taken_ms = 0
-    mime_type = str(item.get("mimeType") or "").lower()
+    clean_item_id = str(item_id or "").strip()
+    clean_expected_sha1 = str(expected_sha1 or "").strip().lower()
+    clean_expected_size = int(expected_size or 0)
+    clean_date_ms = int(date_taken_ms or 0)
     owner_ids = sandbox.data_owner_ids()
 
-    def _maybe_write_xmp(media_path: Path, *, staging: Path | None = None, only_if_missing: bool = False) -> None:
-        if not xmp_sidecar:
-            return
-        if only_if_missing and (xmp_sidecar_path_for(media_path).exists() or xmp_sidecar_path_for(media_path).is_symlink()):
-            return
-        try:
-            write_xmp_sidecar(
-                media_path,
-                item,
-                album_name=album_name,
-                staging_dir=staging,
-                owner_ids=owner_ids,
-                apply_mode_fn=_apply_owner_mode,
-            )
-        except (OSError, ValueError, OverflowError):
-            pass
+    def _run_sidecar(target_path: Path, *, staging: Path | None = None, only_if_missing: bool = False) -> None:
+        if after_commit_hook is not None:
+            after_commit_hook(target_path, staging, only_if_missing)
 
     skip_pre_dedup = repair_mode in ("overwrite", "copy") and force_target_path is not None
 
     # Local-first dedup before cloud /storage request, space check, or lazy mkdir.
     accepted_sha1s = {
         s.lower()
-        for s in (({expected_sha1} if expected_sha1 else set()) | set(known_disk_sha1s or ()))
+        for s in (({clean_expected_sha1} if clean_expected_sha1 else set()) | set(known_disk_sha1s or ()))
         if s
     }
     if repair_mode == "redownload" and force_target_path is not None:
@@ -789,7 +770,7 @@ def download_and_decrypt_item(
                 try:
                     actual = _file_sha1(force_target_path)
                     if actual in accepted_sha1s:
-                        _maybe_write_xmp(force_target_path, only_if_missing=True)
+                        _run_sidecar(force_target_path, only_if_missing=True)
                         return {
                             "status": "skipped_duplicate",
                             "path": force_target_path,
@@ -797,7 +778,7 @@ def download_and_decrypt_item(
                             "networkBytes": 0,
                             "reusedBlocks": 0,
                             "fileSize": int(force_target_path.stat().st_size),
-                            "sha1": expected_sha1 or actual,
+                            "sha1": clean_expected_sha1 or actual,
                             "diskSha1": actual,
                             "fileName": force_target_path.name,
                         }
@@ -812,12 +793,12 @@ def download_and_decrypt_item(
         matched_path, already_exists, matched_sha1, matched_size = _choose_final_path(
             dest_dir,
             final_filename,
-            item_id,
-            expected_sha1,
+            clean_item_id,
+            clean_expected_sha1,
             extra_accepted_sha1s=known_disk_sha1s,
         )
         if already_exists:
-            _maybe_write_xmp(matched_path, only_if_missing=True)
+            _run_sidecar(matched_path, only_if_missing=True)
             return {
                 "status": "skipped_duplicate",
                 "path": matched_path,
@@ -825,13 +806,13 @@ def download_and_decrypt_item(
                 "networkBytes": 0,
                 "reusedBlocks": 0,
                 "fileSize": matched_size,
-                "sha1": expected_sha1 or matched_sha1,
+                "sha1": clean_expected_sha1 or matched_sha1,
                 "diskSha1": matched_sha1,
                 "fileName": matched_path.name,
             }
 
-    sandbox.assert_pool_space_available(expected_size)
-    meta = _fetch_storage_meta(client, item, is_shared=is_shared, allow_type_fallback=allow_type_fallback)
+    sandbox.assert_pool_space_available(clean_expected_size)
+    meta = fetch_meta_fn()
     kss = meta["kss"]
     blocks = kss.get("blocks") or []
     if not blocks:
@@ -843,7 +824,7 @@ def download_and_decrypt_item(
     record_key: bytes | None = None
     record_iv: bytes | None = None
     if isinstance(encrypt_info, dict) and encrypt_info.get("encryptedRecordKey"):
-        record_key, record_iv = unwrap_record_key(encrypt_info, gallery_keys)
+        record_key, record_iv = unwrap_record_key(encrypt_info, app_keys)
 
     # Create destination and hidden staging dir lazily on actual file write via sandbox when provided.
     if ensure_dest_dir is not None:
@@ -867,17 +848,17 @@ def download_and_decrypt_item(
             )
         final_path = force_target_path
     elif repair_mode == "copy" and force_target_path is not None:
-        final_path = _choose_copy_path(force_target_path, item_id)
+        final_path = _choose_copy_path(force_target_path, clean_item_id)
     else:
         final_path, already_exists, matched_sha1, matched_size = _choose_final_path(
             dest_dir,
             final_filename,
-            item_id,
-            expected_sha1,
+            clean_item_id,
+            clean_expected_sha1,
             extra_accepted_sha1s=known_disk_sha1s,
         )
         if already_exists:
-            _maybe_write_xmp(final_path, only_if_missing=True)
+            _run_sidecar(final_path, only_if_missing=True)
             return {
                 "status": "skipped_duplicate",
                 "path": final_path,
@@ -885,7 +866,7 @@ def download_and_decrypt_item(
                 "networkBytes": 0,
                 "reusedBlocks": 0,
                 "fileSize": matched_size,
-                "sha1": expected_sha1 or matched_sha1,
+                "sha1": clean_expected_sha1 or matched_sha1,
                 "diskSha1": matched_sha1,
                 "fileName": final_path.name,
             }
@@ -899,7 +880,7 @@ def download_and_decrypt_item(
     _apply_owner_mode(staging_dir, owner_ids, is_dir=True)
 
     limiter = _RateLimiter(speed_limit_kbps)
-    safe_tmp_id = sanitize_id_segment(item_id, default="item")
+    safe_tmp_id = sanitize_id_segment(clean_item_id, default="item")
     use_block_resume = bool(resume_enabled and len(blocks) >= 2)
     block_paths: list[Path] = [staging_dir / f"{safe_tmp_id}.b{idx}.part" for idx in range(len(blocks))]
     dl_paths: list[Path] = [staging_dir / f"{safe_tmp_id}.b{idx}.downloading" for idx in range(len(blocks))]
@@ -1065,24 +1046,21 @@ def download_and_decrypt_item(
                         h_full.update(buf)
                         wf.write(buf)
         full_sha1 = h_full.hexdigest().lower()
-        if expected_sha1 and full_sha1 != expected_sha1:
+        if clean_expected_sha1 and full_sha1 != clean_expected_sha1:
             keep_verified_parts = False
             raise MiCloudError("FILE_SHA1_MISMATCH", "整文件明文 SHA-1 校验失败", 502)
 
-        exif_modified = False
+        bytes_modified = False
         disk_sha1 = full_sha1
-        is_jpeg = mime_type == "image/jpeg" or final_path.suffix.lower() in (".jpg", ".jpeg")
-        if exif_backfill_jpeg and is_jpeg and date_taken_ms > 0 and total_bytes <= 64 * 1024 * 1024:
-            raw_img = merged_tmp.read_bytes()
-            patched, modified = ensure_jpeg_datetime_original(raw_img, date_taken_ms)
+        if post_merge_hook is not None:
+            modified, new_size, new_sha1 = post_merge_hook(merged_tmp, staging_dir, total_bytes, full_sha1)
             if modified:
-                merged_tmp.write_bytes(patched)
-                exif_modified = True
-                total_bytes = len(patched)
-                disk_sha1 = hashlib.sha1(patched).hexdigest().lower()
+                bytes_modified = True
+                total_bytes = int(new_size)
+                disk_sha1 = str(new_sha1).lower()
 
-        if date_taken_ms > 0:
-            ts = date_taken_ms / 1000.0
+        if clean_date_ms > 0:
+            ts = clean_date_ms / 1000.0
             try:
                 os.utime(merged_tmp, (ts, ts))
             except (OSError, OverflowError, ValueError):
@@ -1107,10 +1085,10 @@ def download_and_decrypt_item(
                             409,
                         )
                     if repair_mode == "copy" and force_target_path is not None:
-                        alternate = _choose_copy_path(force_target_path, item_id)
+                        alternate = _choose_copy_path(force_target_path, clean_item_id)
                     else:
                         alternate, identical, _, _ = _choose_final_path(
-                            dest_dir, final_filename, item_id, disk_sha1,
+                            dest_dir, final_filename, clean_item_id, disk_sha1,
                         )
                         if identical:
                             final_path = alternate
@@ -1121,8 +1099,7 @@ def download_and_decrypt_item(
             else:
                 raise MiCloudError("TARGET_NAME_CONFLICT", "没有可用的文件名，已保留原文件", 409)
 
-        preserve_existing_xmp = repair_mode is not None or (not item.get("exifInfo") and not item.get("geoInfo"))
-        _maybe_write_xmp(final_path, staging=staging_dir, only_if_missing=preserve_existing_xmp)
+        _run_sidecar(final_path, staging=staging_dir, only_if_missing=preserve_sidecar_on_commit)
 
         return {
             "status": "downloaded",
@@ -1134,7 +1111,7 @@ def download_and_decrypt_item(
             "sha1": full_sha1,
             "diskSha1": disk_sha1,
             "fileName": final_path.name,
-            "exifModified": exif_modified,
+            "bytesModified": bytes_modified,
         }
     except TaskCancelledError:
         if use_block_resume:
@@ -1168,3 +1145,103 @@ def download_and_decrypt_item(
                 except OSError:
                     pass
         _remove_dir_if_empty(staging_dir)
+
+
+def download_and_decrypt_item(
+    client: MiCloudClient,
+    item: dict[str, Any],
+    *,
+    is_shared: bool,
+    gallery_keys: dict[int, str],
+    sandbox: DataPoolSandbox,
+    dest_dir: Path,
+    final_filename: str,
+    ensure_dest_dir: Callable[[], Path] | None = None,
+    speed_limit_kbps: int = 0,
+    exif_backfill_jpeg: bool = False,
+    cancel_event: threading.Event | None = None,
+    on_bytes: Callable[[int], None] | None = None,
+    known_disk_sha1s: set[str] | None = None,
+    resume_enabled: bool = True,
+    xmp_sidecar: bool = False,
+    album_name: str = "",
+    force_target_path: Path | None = None,
+    repair_mode: str | None = None,
+    allow_type_fallback: bool = False,
+) -> dict[str, Any]:
+    """Stream-download, decrypt (RC4 / E2EE AES-256-CTR), verify SHA-1, and atomically commit."""
+    item_id = str(item.get("id") or item.get("sharedGalleryId") or "").strip()
+    expected_sha1 = str(item.get("sha1") or "").strip().lower()
+    expected_size = int(item.get("size") or 0)
+    date_taken_raw = item.get("dateTaken")
+    date_taken_ms = 0
+    if (
+        isinstance(date_taken_raw, (int, float))
+        and not isinstance(date_taken_raw, bool)
+        and math.isfinite(date_taken_raw)
+        and date_taken_raw > 0
+    ):
+        try:
+            date_taken_ms = int(date_taken_raw)
+        except (OverflowError, ValueError):
+            date_taken_ms = 0
+    mime_type = str(item.get("mimeType") or "").lower()
+    owner_ids = sandbox.data_owner_ids()
+
+    def _exif_hook(merged_tmp: Path, _staging_dir: Path, cur_size: int, _full_sha1: str) -> tuple[bool, int, str]:
+        is_jpeg = mime_type == "image/jpeg" or final_filename.lower().endswith((".jpg", ".jpeg"))
+        if not (exif_backfill_jpeg and is_jpeg and date_taken_ms > 0 and cur_size <= 64 * 1024 * 1024):
+            return False, 0, ""
+        raw_img = merged_tmp.read_bytes()
+        patched, modified = ensure_jpeg_datetime_original(raw_img, date_taken_ms)
+        if not modified:
+            return False, 0, ""
+        merged_tmp.write_bytes(patched)
+        return True, len(patched), hashlib.sha1(patched).hexdigest().lower()
+
+    def _xmp_hook(media_path: Path, staging: Path | None, only_if_missing: bool) -> None:
+        if not xmp_sidecar:
+            return
+        if only_if_missing and (xmp_sidecar_path_for(media_path).exists() or xmp_sidecar_path_for(media_path).is_symlink()):
+            return
+        try:
+            write_xmp_sidecar(
+                media_path,
+                item,
+                album_name=album_name,
+                staging_dir=staging,
+                owner_ids=owner_ids,
+                apply_mode_fn=_apply_owner_mode,
+            )
+        except (OSError, ValueError, OverflowError):
+            pass
+
+    preserve_existing_xmp = repair_mode is not None or (not item.get("exifInfo") and not item.get("geoInfo"))
+    res = download_and_decrypt_kss_file(
+        client,
+        item_id=item_id,
+        expected_sha1=expected_sha1,
+        expected_size=expected_size,
+        date_taken_ms=date_taken_ms,
+        app_keys=gallery_keys,
+        fetch_meta_fn=lambda: _fetch_storage_meta(
+            client, item, is_shared=is_shared, allow_type_fallback=allow_type_fallback
+        ),
+        sandbox=sandbox,
+        dest_dir=dest_dir,
+        final_filename=final_filename,
+        ensure_dest_dir=ensure_dest_dir,
+        speed_limit_kbps=speed_limit_kbps,
+        cancel_event=cancel_event,
+        on_bytes=on_bytes,
+        known_disk_sha1s=known_disk_sha1s,
+        resume_enabled=resume_enabled,
+        force_target_path=force_target_path,
+        repair_mode=repair_mode,
+        post_merge_hook=_exif_hook if exif_backfill_jpeg else None,
+        after_commit_hook=_xmp_hook if xmp_sidecar else None,
+        preserve_sidecar_on_commit=preserve_existing_xmp,
+    )
+    if res["status"] == "downloaded":
+        res["exifModified"] = bool(res.get("bytesModified", False))
+    return res

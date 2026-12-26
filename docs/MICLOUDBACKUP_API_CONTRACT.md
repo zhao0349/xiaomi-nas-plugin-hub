@@ -1,9 +1,9 @@
 # 小米云备份（`micloudbackup`）接口与架构契约
 
-本文档定义第一方插件「小米云备份（`micloudbackup`）」首期（云相册备份）的部署参数、安全边界、核心协议约定与后端 HTTP API 契约。
+本文档定义第一方插件「小米云备份（`micloudbackup`）」的部署参数、安全边界、核心协议约定与后端 HTTP API 契约。
 
-- **定位**：直接从小米云服务（`i.mi.com` 及区域站点）拉取相册与视频备份到小米 NAS，不经过用户电脑或手机中转；支持多小米账号常驻、高可用冷换签、端到端加密（高级数据保护）6 位验证码解锁与私密相册（`1000`）隔离存储。
-- **阶段范围**：首期开放**云相册**备份任务，后端模块按账号鉴权、E2EE 解密、KSS 分块传输、本地账本与任务调度解耦，为后续按需扩展录音、云笔记等数据源预留清晰边界。
+- **定位**：直接从小米云服务（`i.mi.com` 及区域站点）拉取相册、视频与云录音备份到小米 NAS，不经过用户电脑或手机中转；支持多小米账号常驻、高可用冷换签、端到端加密（高级数据保护）6 位验证码解锁与私密相册（`1000`）隔离存储。
+- **阶段范围**：当前支持**云相册**与**云录音**两类备份任务（共用账号池、全局串行队列、运行记录、校验补拉与 Hub 通知中心），为后续按需扩展云笔记等数据源保留清晰边界。
 
 ## 1. 插件身份与部署契约
 
@@ -48,7 +48,13 @@
 3. **原生 MiPush 实时事件触发同步**：
    - 仅当某账号下至少存在 1 个同时满足「已启用（`enabled: true`）」且「开启实时触发（`realtimeEnabled: true`）」的任务时，后端才会为该账号启动 1 条零第三方依赖的 MiPush v7 守护线程；无需求时保持零连接、零线程。
    - 连接先经公开 HTTPS GSLB（`https://resolver.msg.xiaomi.net/gslb/...`，禁止跟随重定向）解析小米推送网关，仅接受公网单播 IP 且端口属于 `{5170, 5222, 443}` 的节点（显式拒绝 NAT64、保留段、内网与回环地址；解析失败时回退官方域名 `app.chat.xiaomi.net:5170`），并强制开启 TLS 1.2+ 证书与主机名校验。认证采用 `XIAOMI-PASS` 签名（小米线协议要求 SHA-1）绑定 `serviceToken`，空闲期间每 `180 s` 发送 16 字节 `PING` 保活（同时识别空载荷与 `cmd="PING"` 的响应帧为有效 `PONG`）。
-   - 监听器仅在内存中维护 `micloud.gallery.sync` 水位值：首次连接收到的 `iq type="result"` 快照仅建立基线而不触发同步；断线重连后收到的 `result` 快照或日常 `iq type="set"` 推送（先回发 `SECMSG` ACK）在水位于内存中发生变化时触发 `60 s` 尾缘防抖（连续变动最长等待 `300 s`），随后将对应账号下启用且开启实时触发的任务按 `triggerType: "realtime"` 入队。遇到 `token-expired`、`invalid-token` 或 `KICK` 时直接复用 `MiCloudClient.silent_renew()`；若确认凭据失效，则暂停该账号监听并标记 `auth_expired`，等待重新登录后恢复。
+   - 监听器仅在内存中维护 `micloud.gallery.sync` 水位值：首次连接收到的 `iq type="result"` 快照仅建立基线而不触发同步；断线重连后收到的 `result` 快照或日常 `iq type="set"` 推送（先回发 `SECMSG` ACK）在水位于内存中发生变化时触发 `60 s` 尾缘防抖（连续变动最长等待 `300 s`），随后将对应账号下启用且开启实时触发的云相册任务按 `triggerType: "realtime"` 入队。遇到 `token-expired`、`invalid-token` 或 `KICK` 时直接复用 `MiCloudClient.silent_renew()`；若确认凭据失效，则暂停该账号监听并标记 `auth_expired`，等待重新登录后恢复。
+4. **云录音（`sfs/ns/recorder`）协议与边界**：
+   - 沿用现有 `i.mi.com` 会话，通过 `GET /sfs/ns/recorder/dir/0/list?offset=...&limit=500&_dc=...` 分页拉取活跃录音条目，按官方前端 `mo()` 右向切分规则解析时长、类型码（`0` 普通录音、`1` 通话录音、`2` FM 录音、`3` 应用录音；未知码归入普通录音）、录制时间与联系人/号码，并剥离通话/应用录音的内部 `xx@` 前缀以获得干净原名。
+   - 下载凭证来自 `GET /sfs/ns/recorder/file/{id}/block/storage?ts=...`，未开启 E2EE 时使用 `kss.secure_key`（RC4），开启 E2EE 时使用既有 Keybag 解锁保存的 **`micloud` 命名空间** `appKey` 解包 `recordKey` 并按 4 MiB 分块执行 AES-256-CTR 解密；与云相册共用统一的续传、限速、明文 SHA-1 校验、原子无覆盖落盘与跨任务同目录去重管线。
+   - 云端已删除错误码为 **`50202`**（兼容 `50050`）。实测云端回收站（`/sfs/ns/recorder/deleted`）内的条目调用只读 `block/storage` 会直接返回 `50202`，因此插件**不开放**回收站备份开关，也不会擅自调用 `recover` 或 `delete` 篡改云端状态。
+   - 实测 MiPush v7 水位快照中不含录音专属水位，因此云录音任务不展示空壳实时开关（后端强制 `realtimeEnabled: false`），保留手动触发与定时策略作为触发方式。
+   - 默认严格保持音频原始字节不变（仅同步 `mtime = recordedAtMs`）。提供两个默认关闭的可选开关：① **无损 JSON 伴随文件（`metadataSidecar`）**：在音频旁原子写入 `<原文件名>.json`，仅输出白名单语义元数据，**严禁**写入 `extraInfo.encryptInfo` 等内部字段；② **MP3 专属 ID3v2.3 标签补写（`audioTagBackfillMp3`）**：仅作用于不含 `ID3` 头且通过 MPEG Layer III 帧头校验的 `.mp3` 文件（自动跳过 M4A / AAC / ADTS / AMR / WAV 等非 MP3 格式），流式补写后同步记录 `disk_sha1` 供深度校验与去重使用。
 
 ## 4. HTTP API 契约
 
@@ -70,6 +76,7 @@
 | `POST /api/accounts/e2ee/push` | 请求 `{"accountId": "..."}`。向机主小米设备推送 6 位 E2EE 验证码。 |
 | `POST /api/accounts/e2ee/unlock` | 请求 `{"accountId": "...", "code": "123456"}`。提交 6 位验证码并拉取 `gallery` 与 `micloud` 密钥。常见错误码：`E2EE_CODE_WRONG`（`14000000`）、`E2EE_CODE_EXPIRED`（`32002`）、`E2EE_RATE_LIMITED`（`10000000`）。 |
 | `GET /api/accounts/albums?accountId=...&refresh={0,1}` | 返回普通与共享相册列表 `albums`（**不含 `1000`**）以及独立的 `privateAlbum: {present, albumId: "1000", name, count}`；`refresh=0` 优先返回缓存，`refresh=1` 强制向云端重新拉取。 |
+| `GET /api/accounts/recorder-summary?accountId=...&refresh={0,1}` | 返回云端活跃录音总数 `totalCount` 与官方 4 类计数列表 `categories`（`recorder`、`phonecall`、`fm`、`app`）；`refresh=0` 优先返回缓存（300 秒），`refresh=1` 强制向云端重新拉取。 |
 
 ### 4.2 存储目录与备份任务
 
@@ -77,7 +84,7 @@
 | :--- | :--- |
 | `GET /api/storage/dirs?parent=...` | 只读浏览 `/nas/pool0/<owner>/data` 下的直接子目录，不自动创建目录。 |
 | `POST /api/storage/mkdir` | 请求 `{"parent": "...", "name": "..."}`。经 `validate_subfolder_name` 与 `DataPoolSandbox` 校验后创建子目录。 |
-| `POST /api/tasks/save` | 新建或更新云相册备份任务。字段：`id?`、`name`、`accountId`、`taskType: "gallery"`、`targetDir`、`selectedAlbumIds`（自动剔除 `"1000"`）、`selectedSharedAlbumIds`、`includePrivateAlbum`、`privateAlbumConfirmed`、`privateParentPath`、`privateFolderName`、`privateHideDot`、`dirPreset`（`"album_flat"` / `"album_ym"` / `"album_ym_dash"` / `"ym_flat"` / `"ym_album"`）、`mediaFilter`（`"all"` / `"image"` / `"video"`）、`xmpSidecar`（默认 `false`）、`realtimeEnabled`（默认 `false`，按需开启原生 MiPush 实时触发并保留定时兜底）、`schedule`（`"manual"` / `"1h"` / `"6h"` / `"12h"` / `"24h"` / `"daily"`）、`dailyTime`（`HH:MM`）、`speedLimitKBps`（`0..1048576`）、`exifBackfillJpeg`（默认 `false`）、`enabled`。返回 `task`、`privateEffectivePath` 与 `cursorReset`（当编辑已有任务并扩大 `mediaFilter` 范围时自动重置扫描游标并返回 `true`）。 |
+| `POST /api/tasks/save` | 新建或更新备份任务（`taskType` 为 `"gallery"` 或 `"recorder"`；编辑已有任务时不可更改 `taskType` 或所属在线账号）。<br>通用字段：`id?`、`name`、`accountId`、`taskType`、`targetDir`、`schedule`（`"manual"` / `"1h"` / `"6h"` / `"12h"` / `"24h"` / `"daily"`）、`dailyTime`（`HH:MM`）、`speedLimitKBps`（`0..1048576`）、`enabled`。<br>云相册字段：`selectedAlbumIds`（自动剔除 `"1000"`）、`selectedSharedAlbumIds`、`includePrivateAlbum`、`privateAlbumConfirmed`、`privateParentPath`、`privateFolderName`、`privateHideDot`、`dirPreset`（`"album_flat"` / `"album_ym"` / `"album_ym_dash"` / `"ym_flat"` / `"ym_album"`）、`mediaFilter`（`"all"` / `"image"` / `"video"`）、`xmpSidecar`（默认 `false`）、`realtimeEnabled`（默认 `false`）、`exifBackfillJpeg`（默认 `false`）。<br>云录音字段：`selectedCategories`（非空子集，取值 `"recorder"` / `"phonecall"` / `"fm"` / `"app"`）、`dirPreset`（`"category_ym"` 默认 / `"category_flat"` / `"ym_category"` / `"ym_flat"` / `"flat"`）、`metadataSidecar`（默认 `false`）、`audioTagBackfillMp3`（默认 `false`）；后端强制 `realtimeEnabled: false` 且不含私密相册。<br>返回 `task`、`privateEffectivePath` 与 `cursorReset`。 |
 | `POST /api/tasks/delete` | 请求 `{"taskId": "..."}`。若任务正在运行则先停止，再删除任务配置与账本记录（不删除已备份媒体文件）。 |
 | `POST /api/tasks/run` | 请求 `{"taskId": "..."}`。将任务加入全局串行队列（同一时刻仅运行 1 个任务，单文件下载并发 2 个 4 MiB 分块）。 |
 | `POST /api/tasks/stop` | 请求 `{"taskId": "..."}`。取消排队中或通知停止运行中的任务。 |
