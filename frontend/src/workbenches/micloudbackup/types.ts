@@ -52,13 +52,27 @@ export interface MiCloudTaskProgress {
   percent?: number | null;
 }
 
-export type MiCloudTaskType = 'gallery' | 'recorder';
+export type MiCloudTaskType = 'gallery' | 'recorder' | 'drive';
+export type MiCloudDriveScope = 'all' | 'selected';
+export type MiCloudDriveSyncMode = 'smart' | 'append_only' | 'strict';
 export type MiCloudRecorderCategory = 'recorder' | 'phonecall' | 'fm' | 'app';
 export type MiCloudSchedule = 'manual' | '1h' | '6h' | '12h' | '24h' | 'daily';
 export type MiCloudGalleryDirPreset = 'album_flat' | 'album_ym' | 'ym_flat' | 'ym_album' | 'album_ym_dash';
 export type MiCloudRecorderDirPreset = 'category_ym' | 'category_flat' | 'ym_category' | 'ym_flat' | 'flat';
 export type MiCloudDirPreset = MiCloudGalleryDirPreset | MiCloudRecorderDirPreset;
 export type MiCloudMediaFilter = 'all' | 'image' | 'video';
+
+export interface MiCloudDriveFolderItem {
+  folderId: string;
+  name: string;
+  modifyTime: number;
+}
+
+export interface MiCloudDriveFoldersResp {
+  folders: MiCloudDriveFolderItem[];
+  rootFileCount: number;
+  totalRootCount: number;
+}
 
 export interface MiCloudRecorderCategoryItem {
   category: MiCloudRecorderCategory;
@@ -134,6 +148,10 @@ export interface MiCloudTaskSummary {
   speedLimitKBps: number;
   exifBackfillJpeg: boolean;
   realtimeEnabled?: boolean;
+  driveScope?: MiCloudDriveScope;
+  selectedDriveFolderIds?: string[];
+  includeDriveRootFiles?: boolean;
+  driveSyncMode?: MiCloudDriveSyncMode;
   enabled: boolean;
   syncedCount: number;
   failedCount: number;
@@ -226,7 +244,51 @@ export function scheduleLabel(schedule: MiCloudSchedule, dailyTime?: string): st
 }
 
 export function taskTypeLabel(taskType?: MiCloudTaskType | string): string {
-  return taskType === 'recorder' ? '云录音' : '云相册';
+  if (taskType === 'recorder') return '云录音';
+  if (taskType === 'drive') return '云盘';
+  return '云相册';
+}
+
+export function driveSyncModeLabel(mode?: MiCloudDriveSyncMode | string): string {
+  switch (mode) {
+    case 'append_only':
+      return '只增不减';
+    case 'strict':
+      return '严格同步';
+    case 'smart':
+    default:
+      return '智能备份';
+  }
+}
+
+export function driveSyncModeDesc(mode: MiCloudDriveSyncMode): string {
+  switch (mode) {
+    case 'append_only':
+      return '云端重命名或移动时，保留原位置旧文件并在新位置再存一份副本；文件内容修改时，旧版归档至 _history/ 后写入新版；云端删除绝不删本地。';
+    case 'strict':
+      return '云端重命名或移动时，若本地旧文件未被修改则直接迁移到新路径；文件内容修改时直接覆盖为最新云端版本（不保留 _history/ 旧版）；云端删除仍绝不删本地。';
+    case 'smart':
+    default:
+      return '云端重命名或移动时，若本地旧文件未被修改则原子迁移至新路径（避免双份冗余）；文件内容修改时，将旧版归档至 _history/ 后写入新版；云端删除绝不删本地。';
+  }
+}
+
+export function formatDriveScopeSummary(task: Pick<MiCloudTaskSummary, 'driveScope' | 'selectedDriveFolderIds' | 'includeDriveRootFiles'>): string {
+  if ((task.driveScope || 'all') !== 'selected') {
+    return '全盘备份（不含私密文件夹）';
+  }
+  const count = (task.selectedDriveFolderIds || []).length;
+  const withRoot = Boolean(task.includeDriveRootFiles);
+  if (count > 0 && withRoot) {
+    return `已选 ${count} 个顶层文件夹 + 根目录文件`;
+  }
+  if (count > 0) {
+    return `已选 ${count} 个顶层文件夹`;
+  }
+  if (withRoot) {
+    return '仅根目录散落文件';
+  }
+  return '未选择范围';
 }
 
 export function recorderCategoryLabel(category: MiCloudRecorderCategory | string): string {

@@ -1,6 +1,7 @@
 import {
   recorderCategoryLabel,
   type MiCloudDirPreset,
+  type MiCloudDriveScope,
   type MiCloudMediaFilter,
   type MiCloudRecorderCategory,
   type MiCloudTaskSummary,
@@ -23,6 +24,9 @@ export interface TaskOverlapDraft {
   selectedAlbumIds: string[];
   selectedSharedAlbumIds: string[];
   selectedCategories?: MiCloudRecorderCategory[];
+  driveScope?: MiCloudDriveScope;
+  selectedDriveFolderIds?: string[];
+  includeDriveRootFiles?: boolean;
   includePrivateAlbum: boolean;
   privateEffectivePath: string;
 }
@@ -68,10 +72,62 @@ export function computeTaskOverlaps(
   draft: TaskOverlapDraft,
   existingTasks: MiCloudTaskSummary[],
   albumNameMap?: Record<string, string>,
+  driveFolderNameMap?: Record<string, string>,
 ): TaskOverlapEntry[] {
   if (!draft.accountId) return [];
-  const draftType: MiCloudTaskType = draft.taskType === 'recorder' ? 'recorder' : 'gallery';
+  const draftType: MiCloudTaskType =
+    draft.taskType === 'recorder' ? 'recorder' : draft.taskType === 'drive' ? 'drive' : 'gallery';
   const draftTarget = normalizeLogicalPath(draft.targetDir);
+
+  if (draftType === 'drive') {
+    const draftScope: MiCloudDriveScope = draft.driveScope === 'selected' ? 'selected' : 'all';
+    const draftFolders = new Set((draft.selectedDriveFolderIds || []).map(String).filter(Boolean));
+    const draftRoot = draftScope === 'all' ? true : Boolean(draft.includeDriveRootFiles);
+    if (draftScope === 'selected' && draftFolders.size === 0 && !draftRoot) return [];
+    const results: TaskOverlapEntry[] = [];
+    for (const other of existingTasks) {
+      if (draft.id && other.id === draft.id) continue;
+      if (other.accountId !== draft.accountId) continue;
+      if ((other.taskType || 'gallery') !== 'drive') continue;
+
+      const otherTarget = normalizeLogicalPath(other.targetDir);
+      const sameDest = draftTarget !== '' && draftTarget === otherTarget;
+      const otherScope: MiCloudDriveScope = other.driveScope === 'selected' ? 'selected' : 'all';
+      const otherFolders = new Set((other.selectedDriveFolderIds || []).map(String).filter(Boolean));
+      const otherRoot = otherScope === 'all' ? true : Boolean(other.includeDriveRootFiles);
+
+      const labels: string[] = [];
+      if (draftScope === 'all' && otherScope === 'all') {
+        labels.push('全盘');
+      } else if (draftScope === 'all') {
+        for (const fid of otherFolders) {
+          labels.push(driveFolderNameMap?.[fid] || `文件夹 ${fid.slice(-6)}`);
+        }
+        if (otherRoot) labels.push('根目录文件');
+      } else if (otherScope === 'all') {
+        for (const fid of draftFolders) {
+          labels.push(driveFolderNameMap?.[fid] || `文件夹 ${fid.slice(-6)}`);
+        }
+        if (draftRoot) labels.push('根目录文件');
+      } else {
+        for (const fid of draftFolders) {
+          if (otherFolders.has(fid)) {
+            labels.push(driveFolderNameMap?.[fid] || `文件夹 ${fid.slice(-6)}`);
+          }
+        }
+        if (draftRoot && otherRoot) labels.push('根目录文件');
+      }
+      if (labels.length > 0) {
+        results.push({
+          task: other,
+          sameDestLabels: sameDest ? labels : [],
+          diffDestLabels: sameDest ? [] : labels,
+          overlapCount: labels.length,
+        });
+      }
+    }
+    return results;
+  }
 
   if (draftType === 'recorder') {
     const draftCats = new Set((draft.selectedCategories || []).map(String).filter(Boolean));

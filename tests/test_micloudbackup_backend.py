@@ -4269,6 +4269,550 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             ("相机", "1970", "01", "a.jpg"),
         )
 
+    def test_drive_api_tree_resolution_privacy_filter_and_zero_byte(self) -> None:
+        import drive
+
+        # Path sanitization rules
+        self.assertEqual(paths.sanitize_drive_filename(".gitignore", "f1", is_root_child=True), ".gitignore")
+        self.assertTrue(paths.sanitize_drive_segment("_history", "d1", is_root_child=True).startswith("_history_"))
+        self.assertEqual(paths.sanitize_drive_segment("_history", "d1", is_root_child=False), "_history")
+        self.assertTrue(paths.sanitize_drive_segment("CON", "d2", is_root_child=True).startswith("CON_"))
+        self.assertTrue(paths.sanitize_drive_filename(".xmhub-bad", "f2", is_root_child=True).startswith(".xmhub-bad_"))
+
+        # Tree resolution & privacy/deleted/cycle filtering
+        nodes = [
+            {"id": "d_root", "parentId": "0", "type": "folder", "name": "工作", "status": "normal", "privacyStatus": "NORMAL"},
+            {"id": "d_sub", "parentId": "d_root", "type": "folder", "name": "2026", "status": "normal", "privacyStatus": "NORMAL"},
+            {"id": "d_priv", "parentId": "0", "type": "folder", "name": "私密", "status": "normal", "privacyStatus": "PRIVACY"},
+            {"id": "d_del", "parentId": "0", "type": "folder", "name": "已删", "status": "deleted", "privacyStatus": "NORMAL"},
+            {"id": "d_cyc_a", "parentId": "d_cyc_b", "type": "folder", "name": "A", "status": "normal", "privacyStatus": "NORMAL"},
+            {"id": "d_cyc_b", "parentId": "d_cyc_a", "type": "folder", "name": "B", "status": "normal", "privacyStatus": "NORMAL"},
+        ]
+        folder_map = {n["id"]: n for n in nodes}
+        segs, top = drive.resolve_drive_tree_rel_path(
+            {"id": "f1", "parentId": "d_sub", "type": "file", "name": "报告.pdf", "status": "normal", "privacyStatus": "NORMAL"},
+            folder_map,
+        )
+        self.assertEqual(segs, ("工作", "2026", "报告.pdf"))
+        self.assertEqual(top, "d_root")
+        self.assertEqual(
+            drive.resolve_drive_tree_rel_path(
+                {"id": "f_root", "parentId": "0", "type": "file", "name": "readme.txt", "status": "normal", "privacyStatus": "NORMAL"},
+                folder_map,
+            ),
+            (("readme.txt",), ""),
+        )
+        for bad_node in (
+            {"id": "f_p", "parentId": "d_priv", "type": "file", "name": "a.txt", "status": "normal", "privacyStatus": "NORMAL"},
+            {"id": "f_p2", "parentId": "0", "type": "file", "name": "b.txt", "status": "normal", "privacyStatus": "PRIVACY"},
+            {"id": "f_d", "parentId": "d_del", "type": "file", "name": "c.txt", "status": "normal", "privacyStatus": "NORMAL"},
+            {"id": "f_o", "parentId": "missing", "type": "file", "name": "d.txt", "status": "normal", "privacyStatus": "NORMAL"},
+            {"id": "f_c", "parentId": "d_cyc_a", "type": "file", "name": "e.txt", "status": "normal", "privacyStatus": "NORMAL"},
+        ):
+            self.assertEqual(drive.resolve_drive_tree_rel_path(bad_node, folder_map), (None, ""))
+
+        # Root summary + zero-byte commit
+        class _FakeClient:
+            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                if "/folders/children" in path:
+                    return 200, {
+                        "code": 0,
+                        "data": {
+                            "hasMore": False,
+                            "records": [
+                                {"id": "d1", "parentId": "0", "type": "folder", "name": "文档", "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000000000},
+                                {"id": "d_priv", "parentId": "0", "type": "folder", "name": "隐藏", "status": "normal", "privacyStatus": "PRIVACY"},
+                                {"id": "f_root", "parentId": "0", "type": "file", "name": "notes.txt", "status": "normal", "privacyStatus": "NORMAL"},
+                            ],
+                        },
+                    }
+                return 404, {"code": 404}
+
+        summary = drive.list_drive_root_summary(_FakeClient())  # type: ignore[arg-type]
+        self.assertEqual(len(summary["folders"]), 1)
+        self.assertEqual(summary["folders"][0]["folderId"], "d1")
+        self.assertEqual(summary["rootFileCount"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_dir = pool_mount / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
+            dest = data_dir / "drv"
+            res = drive.download_drive_file(
+                _FakeClient(),  # type: ignore[arg-type]
+                file_id="empty_1",
+                expected_sha1=drive.EMPTY_SHA1,
+                expected_size=0,
+                modify_time_ms=1700000000000,
+                micloud_keys={},
+                sandbox=sandbox,
+                dest_dir=dest,
+                final_filename="empty.txt",
+            )
+            self.assertEqual(res["status"], "downloaded")
+            self.assertEqual((dest / "empty.txt").read_bytes(), b"")
+            res2 = drive.download_drive_file(
+                _FakeClient(),  # type: ignore[arg-type]
+                file_id="empty_1",
+                expected_sha1=drive.EMPTY_SHA1,
+                expected_size=0,
+                modify_time_ms=1700000000000,
+                micloud_keys={},
+                sandbox=sandbox,
+                dest_dir=dest,
+                final_filename="empty.txt",
+            )
+            self.assertEqual(res2["status"], "skipped_duplicate")
+
+    def test_drive_service_three_sync_modes_history_relocate_and_no_local_delete(self) -> None:
+        import drive
+
+        for sync_mode in ("smart", "append_only", "strict"):
+            with self.subTest(sync_mode=sync_mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pool_mount = root / "pool0"
+                data_dir = pool_mount / "u100" / "data"
+                data_dir.mkdir(parents=True)
+                state_dir = root / "state"
+                sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
+
+                v1_bytes = b"drive-content-v1-" * 20
+                v2_bytes = b"drive-content-v2-modified-" * 20
+                v1_sha1 = hashlib.sha1(v1_bytes).hexdigest()
+                v2_sha1 = hashlib.sha1(v2_bytes).hexdigest()
+                phase = {"step": 1, "fail_download": False}
+                file_blobs = {v1_sha1: v1_bytes, v2_sha1: v2_bytes}
+
+                class _FakeDriveClient:
+                    def send_auto_renewal(self) -> bool:
+                        return True
+
+                    def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                        if "/drive/v2/user/records/sync" in path:
+                            if phase["step"] == 1:
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "hasMore": False,
+                                        "syncToken": "tok_1",
+                                        "list": [
+                                            {"id": "d1", "parentId": "0", "type": "folder", "name": "工作", "status": "normal", "privacyStatus": "NORMAL"},
+                                            {"id": "d2", "parentId": "0", "type": "folder", "name": "归档", "status": "normal", "privacyStatus": "NORMAL"},
+                                            {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v1_bytes), "sha1": v1_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000000000},
+                                        ],
+                                    },
+                                }
+                            if phase["step"] == 2:
+                                # Rename/move f1 to 归档/doc_moved.txt with same SHA-1
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "hasMore": False,
+                                        "syncToken": "tok_2",
+                                        "list": [
+                                            {"id": "f1", "parentId": "d2", "type": "file", "name": "doc_moved.txt", "size": len(v1_bytes), "sha1": v1_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000010000},
+                                        ],
+                                    },
+                                }
+                            if phase["step"] == 3:
+                                # Modify f1 content in place
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "hasMore": False,
+                                        "syncToken": "tok_3",
+                                        "list": [
+                                            {"id": "f1", "parentId": "d2", "type": "file", "name": "doc_moved.txt", "size": len(v2_bytes), "sha1": v2_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000020000},
+                                        ],
+                                    },
+                                }
+                            # Step 4: delete f1 on cloud
+                            return 200, {
+                                "code": 0,
+                                "data": {
+                                    "hasMore": False,
+                                    "syncToken": "tok_4",
+                                    "list": [
+                                        {"id": "f1", "parentId": "d2", "type": "file", "name": "doc_moved.txt", "size": len(v2_bytes), "sha1": v2_sha1, "status": "deleted", "privacyStatus": "NORMAL", "modifyTime": 1700000030000},
+                                    ],
+                                },
+                            }
+                        if "/drive/v2/user/files/download" in path:
+                            if phase["fail_download"]:
+                                return 500, {"code": 500, "description": "boom"}
+                            cur_sha = v2_sha1 if phase["step"] >= 3 else v1_sha1
+                            return 200, {
+                                "code": 0,
+                                "data": {
+                                    "downLoads": [
+                                        {
+                                            "kss": {
+                                                "secure_key": "",
+                                                "blocks": [{"sha1": cur_sha, "urls": [f"https://example.invalid/{cur_sha}"]}],
+                                            }
+                                        }
+                                    ]
+                                },
+                            }
+                        return 404, {"code": 404}
+
+                    def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                        import io
+
+                        key = url.rsplit("/", 1)[-1]
+                        return io.BytesIO(file_blobs[key])
+
+                svc = service.MiCloudBackupService(
+                    state_dir,
+                    sandbox,
+                    client_factory=lambda _s, _cb: _FakeDriveClient(),  # type: ignore[arg-type,return-value]
+                    start_scheduler=False,
+                    start_realtime=False,
+                )
+                try:
+                    aid = "acct_drv"
+                    svc._accounts_meta[aid] = {"userId": "100", "nickname": "Test", "status": "ok"}
+                    svc._sessions[aid] = {"userId": "100", "deviceId": "dev1", "cloudCookies": {"serviceToken": "tok"}}
+                    target_logical = "/nas/pool0/u100/data/drv"
+                    saved = svc.save_task(
+                        {
+                            "name": f"云盘-{sync_mode}",
+                            "accountId": aid,
+                            "taskType": "drive",
+                            "targetDir": target_logical,
+                            "driveScope": "all",
+                            "driveSyncMode": sync_mode,
+                            "schedule": "manual",
+                        }
+                    )
+                    tid = saved["task"]["id"]
+
+                    # Step 1: initial sync
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                    p_old = data_dir / "drv" / "工作" / "doc.txt"
+                    p_new = data_dir / "drv" / "归档" / "doc_moved.txt"
+                    self.assertEqual(p_old.read_bytes(), v1_bytes)
+
+                    # Step 2: rename/move with identical SHA-1 (zero network download)
+                    phase["step"] = 2
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                    self.assertEqual(p_new.read_bytes(), v1_bytes)
+                    if sync_mode == "append_only":
+                        self.assertEqual(p_old.read_bytes(), v1_bytes)
+                    else:
+                        self.assertFalse(p_old.exists())
+
+                    # Step 3a (smart): failed download must NOT archive existing local file prematurely
+                    phase["step"] = 3
+                    hist_dir = data_dir / "drv" / paths.DRIVE_HISTORY_DIR_NAME
+                    if sync_mode == "smart":
+                        phase["fail_download"] = True
+                        svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                        self.assertTrue(svc.run_next_job_sync())
+                        self.assertEqual(p_new.read_bytes(), v1_bytes)
+                        self.assertFalse(hist_dir.exists())
+                        phase["fail_download"] = False
+                        # Reset cursor so next sync re-sees step 3 modification
+                        svc._get_ledger(aid).set_cursor(tid, "__drive_sync__", "tok_2")
+
+                    # Step 3b: modify content succeeds
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                    self.assertEqual(p_new.read_bytes(), v2_bytes)
+                    if sync_mode in ("smart", "append_only"):
+                        hist_files = list(hist_dir.rglob("*.txt"))
+                        self.assertEqual(len(hist_files), 1)
+                        self.assertEqual(hist_files[0].read_bytes(), v1_bytes)
+                    else:
+                        self.assertFalse(hist_dir.exists())
+
+                    # Step 4: delete on cloud -> NEVER delete local file
+                    phase["step"] = 4
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                    self.assertEqual(p_new.read_bytes(), v2_bytes)
+                    row = svc._get_ledger(aid).get_synced_item(tid, "f1")
+                    self.assertIsNotNone(row)
+                    self.assertTrue(bool(row.get("cloudDeleted")))
+                finally:
+                    svc.close()
+
+    def test_drive_service_scope_filter_verify_cloud_deleted_and_repair(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_dir = pool_mount / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            state_dir = root / "state"
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
+
+            payload_keep = b"folder-work-file-bytes"
+            sha_keep = hashlib.sha1(payload_keep).hexdigest()
+            payload_root = b"root-file-bytes"
+            sha_root = hashlib.sha1(payload_root).hexdigest()
+            cloud_deleted = {"f_keep": False}
+
+            class _FakeClient:
+                def send_auto_renewal(self) -> bool:
+                    return True
+
+                def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                    if "/drive/v2/user/records/sync" in path:
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "hasMore": False,
+                                "syncToken": "t1",
+                                "list": [
+                                    {"id": "d_work", "parentId": "0", "type": "folder", "name": "工作", "status": "normal", "privacyStatus": "NORMAL"},
+                                    {"id": "d_other", "parentId": "0", "type": "folder", "name": "其他", "status": "normal", "privacyStatus": "NORMAL"},
+                                    {"id": "f_keep", "parentId": "d_work", "type": "file", "name": "keep.txt", "size": len(payload_keep), "sha1": sha_keep, "status": "normal", "privacyStatus": "NORMAL"},
+                                    {"id": "f_skip", "parentId": "d_other", "type": "file", "name": "skip.txt", "size": 5, "sha1": hashlib.sha1(b"12345").hexdigest(), "status": "normal", "privacyStatus": "NORMAL"},
+                                    {"id": "f_root", "parentId": "0", "type": "file", "name": "root.txt", "size": len(payload_root), "sha1": sha_root, "status": "normal", "privacyStatus": "NORMAL"},
+                                ],
+                            },
+                        }
+                    if "/drive/v2/user/files/download" in path:
+                        if "f_keep" in path and cloud_deleted["f_keep"]:
+                            return 200, {"code": 20001, "data": {}}
+                        if "f_keep" in path:
+                            return 200, {"code": 0, "data": {"downLoads": [{"kss": {"secure_key": "", "blocks": [{"sha1": sha_keep, "urls": ["https://example.invalid/keep"]}]}}]}}
+                        return 200, {"code": 0, "data": {"downLoads": [{"kss": {"secure_key": "", "blocks": [{"sha1": sha_root, "urls": ["https://example.invalid/root"]}]}}]}}
+                    return 404, {"code": 404}
+
+                def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                    import io
+
+                    return io.BytesIO(payload_keep if url.endswith("/keep") else payload_root)
+
+            svc = service.MiCloudBackupService(
+                state_dir,
+                sandbox,
+                client_factory=lambda _s, _cb: _FakeClient(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+            )
+            try:
+                aid = "acct_drv2"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "Test2", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "dev2", "cloudCookies": {"serviceToken": "tok"}}
+                saved = svc.save_task(
+                    {
+                        "name": "指定文件夹云盘",
+                        "accountId": aid,
+                        "taskType": "drive",
+                        "targetDir": "/nas/pool0/u100/data/drv2",
+                        "driveScope": "selected",
+                        "selectedDriveFolderIds": ["d_work"],
+                        "includeDriveRootFiles": True,
+                        "driveSyncMode": "smart",
+                        "schedule": "manual",
+                    }
+                )
+                tid = saved["task"]["id"]
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue((data_dir / "drv2" / "工作" / "keep.txt").is_file())
+                self.assertTrue((data_dir / "drv2" / "root.txt").is_file())
+                self.assertFalse((data_dir / "drv2" / "其他" / "skip.txt").exists())
+
+                # Remove root.txt locally and repair via redownload
+                (data_dir / "drv2" / "root.txt").unlink()
+                # Remove keep.txt locally and mark deleted on cloud -> verify auto-prunes it
+                (data_dir / "drv2" / "工作" / "keep.txt").unlink()
+                cloud_deleted["f_keep"] = True
+
+                svc.enqueue_verify(tid, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                rep = svc.get_verify_report(tid)["report"]
+                self.assertEqual(rep["prunedDeletedCount"], 1)
+                self.assertEqual(rep["missingCount"], 1)
+                self.assertEqual(rep["items"][0]["itemId"], "f_root")
+
+                svc.enqueue_repair(tid, [{"itemId": "f_root", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((data_dir / "drv2" / "root.txt").read_bytes(), payload_root)
+
+                # Changing scope resets cursor
+                upd = svc.save_task(
+                    {
+                        "id": tid,
+                        "name": "指定文件夹云盘",
+                        "accountId": aid,
+                        "taskType": "drive",
+                        "targetDir": "/nas/pool0/u100/data/drv2",
+                        "driveScope": "all",
+                        "driveSyncMode": "smart",
+                        "schedule": "manual",
+                    }
+                )
+                self.assertTrue(upd["cursorReset"])
+            finally:
+                svc.close()
+
+    def test_mipush_multi_watermark_dispatches_gallery_and_drive_independently(self) -> None:
+        # 1. XML parser extracts multiple watermarks and preserves ACK stripping
+        xml = (
+            b'<iq type="set" from="watermark@xiaomi.com" id="m1">'
+            b'<watermark xmlns="xiaomi:watermark">'
+            b'<item name="micloud.gallery.sync">101</item>'
+            b'<item name="micloud.cloud.disk.sync">202</item>'
+            b"</watermark></iq>"
+        )
+        iq_type, wms, ack = mipush.parse_watermarks_xml_and_build_ack(xml)
+        self.assertEqual(iq_type, "set")
+        self.assertEqual(wms["micloud.gallery.sync"], "101")
+        self.assertEqual(wms["micloud.cloud.disk.sync"], "202")
+        self.assertIsNotNone(ack)
+        self.assertIn(b'type="ack"', ack or b"")
+        self.assertNotIn(b"from=", ack or b"")
+
+        # 2. Listener baseline vs change triggers only matching watermark
+        seen: list[frozenset[str]] = []
+        listener = mipush.MiPushAccountListener(
+            account_id="a1",
+            user_id="100",
+            device_id="d1",
+            token_getter=lambda: "tok",
+            renew_fn=lambda: {"ok": False},
+            on_watermark_change=lambda _aid, ch: seen.append(ch),
+            on_auth_expired=lambda _aid: None,
+        )
+        ch_init = listener._handle_watermarks(
+            "result",
+            {"micloud.gallery.sync": "1", "micloud.cloud.disk.sync": "10"},
+        )
+        self.assertEqual(ch_init, frozenset())
+        ch_drv = listener._handle_watermarks("set", {"micloud.cloud.disk.sync": "11"})
+        self.assertEqual(ch_drv, frozenset({"micloud.cloud.disk.sync"}))
+
+        # 2b. Enabling drive watermark later on an active gallery listener updates watched set in place
+        created_listeners: list[Any] = []
+
+        class _FakeLiveListener:
+            def __init__(self, **_kw: Any) -> None:
+                self.watched: frozenset[str] = frozenset(_kw.get("watched_watermarks") or ())
+                self.started = False
+                self.stopped = False
+                created_listeners.append(self)
+
+            def start(self) -> None:
+                self.started = True
+
+            def stop(self) -> None:
+                self.stopped = True
+
+            def is_alive(self) -> bool:
+                return self.started and not self.stopped
+
+            def snapshot(self) -> dict[str, Any]:
+                return {"status": "connected", "lastEventAt": None}
+
+            def set_watched_watermarks(self, wms: Any) -> None:
+                self.watched = frozenset(wms)
+
+        mgr = mipush.RealtimePushManager(
+            on_watermark_trigger=lambda _aid, _wms: None,
+            on_auth_expired=lambda _aid, _gen: None,
+            listener_factory=lambda **kw: _FakeLiveListener(**kw),
+        )
+        base_spec = {
+            "user_id": "100",
+            "device_id": "d1",
+            "session_gen": 1,
+            "token_getter": lambda: "tok",
+            "renew_fn": lambda: {"ok": False},
+        }
+        mgr.reconcile({"a1": {**base_spec, "watched_watermarks": frozenset({"micloud.gallery.sync"})}})
+        self.assertEqual(len(created_listeners), 1)
+        mgr.reconcile(
+            {"a1": {**base_spec, "watched_watermarks": frozenset({"micloud.gallery.sync", "micloud.cloud.disk.sync"})}}
+        )
+        self.assertEqual(len(created_listeners), 1)
+        self.assertFalse(created_listeners[0].stopped)
+        self.assertEqual(
+            created_listeners[0].watched,
+            frozenset({"micloud.gallery.sync", "micloud.cloud.disk.sync"}),
+        )
+        mgr.close()
+
+        # Also confirm real MiPushAccountListener baselines unwatched known watermark without triggering
+        gal_only = mipush.MiPushAccountListener(
+            account_id="a1",
+            user_id="100",
+            device_id="d1",
+            token_getter=lambda: "tok",
+            renew_fn=lambda: {"ok": False},
+            on_watermark_change=lambda _aid, _ch: None,
+            on_auth_expired=lambda _aid: None,
+            watched_watermarks=frozenset({"micloud.gallery.sync"}),
+        )
+        self.assertEqual(
+            gal_only._handle_watermarks("result", {"micloud.gallery.sync": "1", "micloud.cloud.disk.sync": "50"}),
+            frozenset(),
+        )
+        gal_only.set_watched_watermarks(frozenset({"micloud.gallery.sync", "micloud.cloud.disk.sync"}))
+        self.assertEqual(
+            gal_only._handle_watermarks("set", {"micloud.cloud.disk.sync": "50"}),
+            frozenset(),
+        )
+        self.assertEqual(
+            gal_only._handle_watermarks("set", {"micloud.cloud.disk.sync": "51"}),
+            frozenset({"micloud.cloud.disk.sync"}),
+        )
+
+        # 3. Service dispatches drive watermark ONLY to drive realtime tasks, not gallery
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                start_scheduler=False,
+                start_realtime=False,
+            )
+            try:
+                aid = "acct_rt"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "RT", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
+                t_gal = svc.save_task(
+                    {
+                        "name": "实时相册",
+                        "accountId": aid,
+                        "taskType": "gallery",
+                        "targetDir": "/nas/pool0/u100/data/g",
+                        "selectedAlbumIds": ["1"],
+                        "realtimeEnabled": True,
+                        "schedule": "manual",
+                    }
+                )["task"]["id"]
+                t_drv = svc.save_task(
+                    {
+                        "name": "实时云盘",
+                        "accountId": aid,
+                        "taskType": "drive",
+                        "targetDir": "/nas/pool0/u100/data/d",
+                        "driveScope": "all",
+                        "driveSyncMode": "smart",
+                        "realtimeEnabled": True,
+                        "schedule": "manual",
+                    }
+                )["task"]["id"]
+
+                svc._handle_realtime_trigger(aid, frozenset({"micloud.cloud.disk.sync"}))
+                with svc._queue_cond:
+                    queued = [j["taskId"] for j in svc._queue]
+                self.assertEqual(queued, [t_drv])
+                self.assertNotIn(t_gal, queued)
+            finally:
+                svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

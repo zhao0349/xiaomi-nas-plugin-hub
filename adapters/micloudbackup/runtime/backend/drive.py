@@ -1,0 +1,630 @@
+"""Xiaomi Cloud Drive (`i.mi.com/drive/h5`) API client and safe file helpers.
+
+Uses the verified official Drive v2 endpoints with the existing `i.mi.com` session:
+  - Root children: `GET /drive/v2/user/folders/children?parentId=0&pageNo=...&limit=100`
+  - Incremental/full tree sync: `GET /drive/v2/user/records/sync?limit=200&syncToken=...`
+  - Download ticket: `GET /drive/v2/user/files/download?ids=["<id>"]`
+  - E2EE decryption uses the `micloud` keybag namespace appKeys.
+
+Cloud read-only guarantee:
+  - Only sends HTTP GET requests; never calls delete/rename/move/create/commit.
+  - Non-normal `privacyStatus` nodes (private folders/files) are filtered out.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import stat as _stat
+import tempfile
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, Callable
+
+from auth import MiCloudClient, MiCloudError
+from gallery import (
+    ItemDeletedOnCloudError,
+    TEMP_STAGING_DIR_NAME,
+    TaskCancelledError,
+    _apply_owner_mode,
+    _choose_final_path,
+    _copy_file_cancellable,
+    _file_sha1,
+    _publish_verified_file,
+    download_and_decrypt_kss_file,
+)
+from hub.security import DataPoolSandbox
+from paths import (
+    build_drive_history_rel_path,
+    sanitize_drive_filename,
+    sanitize_drive_segment,
+)
+
+DRIVE_ROOT_FOLDER_ID = "0"
+DRIVE_SYNC_CURSOR_KEY = "__drive_sync__"
+DRIVE_CLOUD_DELETED_CODES = frozenset({11004, 20001, 50050, 50202})
+DRIVE_PRIVACY_WITHDRAWN_CODE = 53003
+EMPTY_SHA1 = "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+MAX_DRIVE_TREE_DEPTH = 64
+_MAX_SAFE_INT_MS = 9_007_199_254_740_991
+
+
+def _safe_int(raw: Any, default: int = 0) -> int:
+    if isinstance(raw, bool) or raw is None:
+        return default
+    if isinstance(raw, (int, float)):
+        return int(raw) if math.isfinite(raw) else default
+    text = str(raw).strip()
+    if text and text.lstrip("-").isdigit():
+        return int(text)
+    return default
+
+
+def _safe_ms(raw: Any) -> int:
+    val = _safe_int(raw, 0)
+    if 0 < val <= _MAX_SAFE_INT_MS:
+        return val
+    return 0
+
+
+def _unwrap_drive_payload(payload: dict[str, Any]) -> tuple[int | None, dict[str, Any]]:
+    raw_code = payload.get("code")
+    if isinstance(raw_code, str) and raw_code.lstrip("-").isdigit():
+        code: int | None = int(raw_code)
+    elif isinstance(raw_code, int) and not isinstance(raw_code, bool):
+        code = raw_code
+    else:
+        code = None
+    data = payload.get("data")
+    if isinstance(data, dict):
+        return code, data
+    if "code" not in payload:
+        return code, payload
+    return code, {}
+
+
+def _raise_for_drive_error(st: int, code: int | None, context_msg: str) -> None:
+    if st == 401:
+        raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+    if code == DRIVE_PRIVACY_WITHDRAWN_CODE:
+        raise MiCloudError(
+            "DRIVE_PRIVACY_WITHDRAWN",
+            "当前账号已撤回小米云盘隐私授权，无法访问云盘数据",
+            403,
+        )
+    if st != 200 or code not in (0, None):
+        raise MiCloudError("DRIVE_API_FAILED", f"{context_msg}（HTTP {st}, code={code}）", 502)
+
+
+def _is_normal_active_node(node: dict[str, Any]) -> bool:
+    status = str(node.get("status") or "normal").strip().lower()
+    if status != "normal":
+        return False
+    privacy = str(node.get("privacyStatus") or "").strip().upper()
+    if privacy and privacy != "NORMAL":
+        return False
+    return True
+
+
+def _normalize_drive_record(raw: dict[str, Any]) -> dict[str, Any]:
+    nid = str(raw.get("id") if raw.get("id") is not None else raw.get("cloudId") or "").strip()
+    parent_raw = raw.get("parentId") if raw.get("parentId") is not None else raw.get("parentCloudId")
+    parent_id = str(parent_raw if parent_raw is not None else DRIVE_ROOT_FOLDER_ID).strip() or DRIVE_ROOT_FOLDER_ID
+    ntype = str(raw.get("type") or "file").strip().lower()
+    if ntype not in ("file", "folder"):
+        ntype = "file"
+    privacy = str(raw.get("privacyStatus") or "NORMAL").strip().upper() or "NORMAL"
+    status = str(raw.get("status") or "normal").strip().lower() or "normal"
+    return {
+        "id": nid,
+        "parentId": parent_id,
+        "type": ntype,
+        "name": str(raw.get("name") or ""),
+        "status": status,
+        "privacyStatus": privacy,
+        "size": max(0, _safe_int(raw.get("size"), 0)),
+        "sha1": str(raw.get("sha1") or "").strip().lower(),
+        "createTimeMs": _safe_ms(raw.get("createTime")),
+        "modifyTimeMs": _safe_ms(raw.get("modifyTime")),
+        "revision": str(raw.get("revision") or ""),
+    }
+
+
+def list_drive_root_summary(
+    client: MiCloudClient,
+    *,
+    cancel_event: threading.Event | None = None,
+    max_pages: int = 50,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Fetch top-level folders and root file count from `/drive/v2/user/folders/children`."""
+    folders: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    root_file_count = 0
+    page_limit = max(1, min(int(limit), 200))
+    pages = max(1, int(max_pages))
+    for page_no in range(1, pages + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("任务已停止")
+        qs = urllib.parse.urlencode(
+            {
+                "parentId": DRIVE_ROOT_FOLDER_ID,
+                "pageNo": str(page_no),
+                "limit": str(page_limit),
+            }
+        )
+        st, payload = client.get_json(f"/drive/v2/user/folders/children?{qs}")
+        code, data = _unwrap_drive_payload(payload)
+        _raise_for_drive_error(st, code, "获取云盘根目录列表失败")
+        if "records" in data and isinstance(data["records"], list):
+            batch = data["records"]
+        elif isinstance(data.get("list"), list):
+            batch = data["list"]
+        else:
+            batch = []
+        if not batch:
+            break
+        for raw_item in batch:
+            if not isinstance(raw_item, dict):
+                continue
+            norm = _normalize_drive_record(raw_item)
+            nid = norm["id"]
+            if not nid or nid in seen_ids:
+                continue
+            seen_ids.add(nid)
+            if not _is_normal_active_node(norm):
+                continue
+            if norm["type"] == "folder":
+                folders.append(
+                    {
+                        "folderId": nid,
+                        "name": norm["name"] or f"文件夹_{nid[-6:]}",
+                        "modifyTime": int(norm["modifyTimeMs"] // 1000) if norm["modifyTimeMs"] > 0 else 0,
+                    }
+                )
+            else:
+                root_file_count += 1
+        if not bool(data.get("hasMore")):
+            break
+
+    return {
+        "folders": folders,
+        "rootFileCount": root_file_count,
+        "totalRootCount": len(folders) + root_file_count,
+    }
+
+
+def sync_drive_records_ex(
+    client: MiCloudClient,
+    *,
+    sync_token: str = "",
+    cancel_event: threading.Event | None = None,
+    limit: int = 200,
+    max_pages: int = 500,
+) -> tuple[list[dict[str, Any]], str, bool]:
+    """Pull incremental or full Drive records, keeping the latest state per node ID."""
+    merged: dict[str, dict[str, Any]] = {}
+    cur_token = str(sync_token or "")
+    seen_tokens: set[str] = {cur_token} if cur_token else set()
+    page_limit = max(1, min(int(limit), 200))
+    pages = max(1, int(max_pages))
+    truncated = False
+
+    for page_idx in range(pages):
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("任务已停止")
+        qs = urllib.parse.urlencode({"limit": str(page_limit), "syncToken": cur_token})
+        st, payload = client.get_json(f"/drive/v2/user/records/sync?{qs}")
+        code, data = _unwrap_drive_payload(payload)
+        _raise_for_drive_error(st, code, "同步云盘变更记录失败")
+        raw_list = data.get("list")
+        batch = raw_list if isinstance(raw_list, list) else []
+        for raw_item in batch:
+            if not isinstance(raw_item, dict):
+                continue
+            norm = _normalize_drive_record(raw_item)
+            if norm["id"]:
+                merged[norm["id"]] = norm
+        next_token = str(data.get("syncToken") or cur_token)
+        has_more = bool(data.get("hasMore"))
+        if not has_more:
+            cur_token = next_token
+            break
+        if not next_token or next_token in seen_tokens:
+            cur_token = next_token or cur_token
+            break
+        if page_idx == pages - 1:
+            cur_token = next_token
+            truncated = True
+            break
+        seen_tokens.add(next_token)
+        cur_token = next_token
+
+    return list(merged.values()), cur_token, truncated
+
+
+def resolve_drive_tree_rel_path(
+    node: dict[str, Any],
+    folder_map: dict[str, dict[str, Any]],
+) -> tuple[tuple[str, ...] | None, str]:
+    """Resolve `(rel_segments, top_folder_id)` for an active normal-privacy Drive file.
+
+    Returns `(None, "")` when the file is deleted, non-normal privacy, orphaned,
+    cyclic, or deeper than `MAX_DRIVE_TREE_DEPTH`.
+    """
+    if str(node.get("type") or "").lower() != "file":
+        return None, ""
+    if not _is_normal_active_node(node):
+        return None, ""
+
+    file_id = str(node.get("id") or "").strip()
+    parent_id = str(node.get("parentId") if node.get("parentId") is not None else DRIVE_ROOT_FOLDER_ID).strip() or DRIVE_ROOT_FOLDER_ID
+    if not file_id:
+        return None, ""
+
+    if parent_id == DRIVE_ROOT_FOLDER_ID:
+        fname = sanitize_drive_filename(str(node.get("name") or ""), file_id, is_root_child=True)
+        return (fname,), ""
+
+    ancestors: list[dict[str, Any]] = []
+    visited: set[str] = {file_id}
+    cur_pid = parent_id
+    for _ in range(MAX_DRIVE_TREE_DEPTH):
+        if cur_pid == DRIVE_ROOT_FOLDER_ID:
+            break
+        if cur_pid in visited:
+            return None, ""
+        visited.add(cur_pid)
+        folder = folder_map.get(cur_pid)
+        if folder is None or str(folder.get("type") or "").lower() != "folder":
+            return None, ""
+        if not _is_normal_active_node(folder):
+            return None, ""
+        ancestors.append(folder)
+        cur_pid = str(folder.get("parentId") if folder.get("parentId") is not None else DRIVE_ROOT_FOLDER_ID).strip() or DRIVE_ROOT_FOLDER_ID
+    else:
+        return None, ""
+
+    ancestors.reverse()
+    top_folder_id = str(ancestors[0]["id"])
+    segs: list[str] = []
+    for idx, folder in enumerate(ancestors):
+        segs.append(
+            sanitize_drive_segment(
+                str(folder.get("name") or ""),
+                str(folder["id"]),
+                is_root_child=(idx == 0),
+            )
+        )
+    segs.append(sanitize_drive_filename(str(node.get("name") or ""), file_id, is_root_child=False))
+    return tuple(segs), top_folder_id
+
+
+def fetch_drive_download_meta(client: MiCloudClient, file_id: str) -> dict[str, Any]:
+    """Fetch KSS blocks and optional E2EE encryptInfo for a single Drive file."""
+    clean_id = str(file_id or "").strip()
+    if not clean_id:
+        raise ItemDeletedOnCloudError("云盘文件 ID 为空")
+    qs = urllib.parse.urlencode({"ids": json.dumps([clean_id])})
+    st, payload = client.get_json(f"/drive/v2/user/files/download?{qs}")
+    code, data = _unwrap_drive_payload(payload)
+    if st == 401:
+        raise MiCloudError("AUTH_EXPIRED", "小米账号登录凭据已失效，请重新登录", 401)
+    if code == DRIVE_PRIVACY_WITHDRAWN_CODE:
+        raise MiCloudError(
+            "DRIVE_PRIVACY_WITHDRAWN",
+            "当前账号已撤回小米云盘隐私授权，无法访问云盘数据",
+            403,
+        )
+    if code in DRIVE_CLOUD_DELETED_CODES:
+        raise ItemDeletedOnCloudError(f"云端文件已删除或不可用（code={code}）")
+    if st != 200 or code not in (0, None):
+        raise MiCloudError("DRIVE_DOWNLOAD_META_FAILED", f"获取云盘文件下载信息失败（HTTP {st}, code={code}）", 502)
+    downloads = data.get("downLoads")
+    if not isinstance(downloads, list) or not downloads:
+        raise ItemDeletedOnCloudError("云端未返回该文件的下载信息（可能已删除）")
+    dl0 = downloads[0] if isinstance(downloads[0], dict) else {}
+    kss = dl0.get("kss")
+    if not isinstance(kss, dict):
+        raise MiCloudError("DRIVE_STORAGE_INVALID", "云盘下载信息缺少 kss 数据", 502)
+    return {
+        "kss": kss,
+        "encryptInfo": dl0.get("encryptInfo") if isinstance(dl0.get("encryptInfo"), dict) else None,
+    }
+
+
+def check_drive_item_exists_on_cloud(client: MiCloudClient, file_id: str) -> bool:
+    """Return False only on explicit cloud-deleted signals; fail-open on transient errors."""
+    try:
+        fetch_drive_download_meta(client, file_id)
+        return True
+    except ItemDeletedOnCloudError:
+        return False
+    except MiCloudError as exc:
+        if exc.code == "AUTH_EXPIRED":
+            raise
+        return True
+    except Exception:
+        return True
+
+
+def _assert_regular_file_if_exists(path: Path) -> bool:
+    """Return True if path exists and is a regular non-symlink file; raise if symlink/dir."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
+        raise MiCloudError("DRIVE_TARGET_UNSAFE", "目标路径不是普通文件，已拒绝操作", 400)
+    return True
+
+
+def _apply_mtime(path: Path, ts_ms: int) -> None:
+    if ts_ms > 0:
+        try:
+            sec = float(ts_ms) / 1000.0
+            os.utime(path, (sec, sec))
+        except (OSError, OverflowError, ValueError):
+            pass
+
+
+def _commit_zero_byte_drive_file(
+    *,
+    sandbox: DataPoolSandbox,
+    dest_dir: Path,
+    final_filename: str,
+    file_id: str,
+    expected_sha1: str,
+    modify_time_ms: int,
+    ensure_dest_dir: Callable[[], Path] | None = None,
+    cancel_event: threading.Event | None = None,
+    force_target_path: Path | None = None,
+    repair_mode: str | None = None,
+    before_commit_hook: Callable[[Path], None] | None = None,
+) -> dict[str, Any]:
+    if cancel_event is not None and cancel_event.is_set():
+        raise TaskCancelledError("任务已停止")
+    owner_ids = sandbox.data_owner_ids()
+    eff_sha1 = expected_sha1.lower() if expected_sha1 else EMPTY_SHA1
+
+    if repair_mode == "redownload" and force_target_path is not None:
+        if _assert_regular_file_if_exists(force_target_path):
+            if _file_sha1(force_target_path) == EMPTY_SHA1:
+                return {
+                    "status": "skipped_duplicate",
+                    "path": force_target_path,
+                    "bytes": 0,
+                    "networkBytes": 0,
+                    "reusedBlocks": 0,
+                    "fileSize": 0,
+                    "sha1": eff_sha1,
+                    "diskSha1": EMPTY_SHA1,
+                    "fileName": force_target_path.name,
+                }
+            if before_commit_hook is None:
+                raise MiCloudError(
+                    "REPAIR_TARGET_EXISTS",
+                    "目标文件已存在且内容不一致，已拒绝静默覆盖，请重新校验后选择覆盖或另存副本",
+                    409,
+                )
+    elif repair_mode not in ("overwrite", "copy") and not dest_dir.is_symlink() and dest_dir.is_dir():
+        matched_path, already_exists, matched_sha1, matched_size = _choose_final_path(
+            dest_dir,
+            final_filename,
+            file_id,
+            EMPTY_SHA1,
+        )
+        if already_exists and matched_size == 0:
+            return {
+                "status": "skipped_duplicate",
+                "path": matched_path,
+                "bytes": 0,
+                "networkBytes": 0,
+                "reusedBlocks": 0,
+                "fileSize": 0,
+                "sha1": eff_sha1,
+                "diskSha1": matched_sha1 or EMPTY_SHA1,
+                "fileName": matched_path.name,
+            }
+
+    if ensure_dest_dir is not None:
+        dest_dir = ensure_dest_dir()
+    else:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        _apply_owner_mode(dest_dir, owner_ids, is_dir=True)
+
+    if repair_mode == "overwrite" and force_target_path is not None:
+        _assert_regular_file_if_exists(force_target_path)
+        final_path = force_target_path
+    elif repair_mode == "redownload" and force_target_path is not None:
+        if _assert_regular_file_if_exists(force_target_path) and before_commit_hook is None:
+            raise MiCloudError(
+                "REPAIR_TARGET_EXISTS",
+                "目标文件已存在且内容不一致，已拒绝静默覆盖，请重新校验后选择覆盖或另存副本",
+                409,
+            )
+        final_path = force_target_path
+    elif repair_mode == "copy" and force_target_path is not None:
+        final_path, _, _, _ = _choose_final_path(dest_dir, force_target_path.name, file_id, "")
+    else:
+        final_path, _, _, _ = _choose_final_path(dest_dir, final_filename, file_id, EMPTY_SHA1)
+
+    staging_dir = dest_dir / TEMP_STAGING_DIR_NAME
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    _apply_owner_mode(staging_dir, owner_ids, is_dir=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".xmhub-drive-empty-", suffix=".tmp", dir=staging_dir)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        _apply_mtime(tmp_path, modify_time_ms)
+        _apply_owner_mode(tmp_path, owner_ids, is_dir=False)
+        if before_commit_hook is not None:
+            before_commit_hook(final_path)
+        _publish_verified_file(
+            tmp_path,
+            final_path,
+            owner_ids,
+            cancel_event,
+            overwrite=(repair_mode == "overwrite"),
+        )
+    finally:
+        tmp_path.unlink(missing_ok=True)
+        try:
+            if staging_dir.is_dir() and not any(staging_dir.iterdir()):
+                staging_dir.rmdir()
+        except OSError:
+            pass
+
+    return {
+        "status": "downloaded",
+        "path": final_path,
+        "bytes": 0,
+        "networkBytes": 0,
+        "reusedBlocks": 0,
+        "fileSize": 0,
+        "sha1": eff_sha1,
+        "diskSha1": EMPTY_SHA1,
+        "fileName": final_path.name,
+    }
+
+
+def download_drive_file(
+    client: MiCloudClient,
+    *,
+    file_id: str,
+    expected_sha1: str,
+    expected_size: int,
+    modify_time_ms: int,
+    micloud_keys: dict[int, str],
+    sandbox: DataPoolSandbox,
+    dest_dir: Path,
+    final_filename: str,
+    ensure_dest_dir: Callable[[], Path] | None = None,
+    speed_limit_kbps: int = 0,
+    cancel_event: threading.Event | None = None,
+    on_bytes: Callable[[int], None] | None = None,
+    known_disk_sha1s: set[str] | None = None,
+    force_target_path: Path | None = None,
+    repair_mode: str | None = None,
+    before_commit_hook: Callable[[Path], None] | None = None,
+) -> dict[str, Any]:
+    """Download, decrypt (E2EE/RC4), SHA-1 verify, and atomically publish a Drive file."""
+    clean_size = max(0, int(expected_size or 0))
+    clean_sha1 = str(expected_sha1 or "").strip().lower()
+    if clean_size == 0 and clean_sha1 in ("", EMPTY_SHA1):
+        return _commit_zero_byte_drive_file(
+            sandbox=sandbox,
+            dest_dir=dest_dir,
+            final_filename=final_filename,
+            file_id=file_id,
+            expected_sha1=clean_sha1,
+            modify_time_ms=modify_time_ms,
+            ensure_dest_dir=ensure_dest_dir,
+            cancel_event=cancel_event,
+            force_target_path=force_target_path,
+            repair_mode=repair_mode,
+            before_commit_hook=before_commit_hook,
+        )
+    return download_and_decrypt_kss_file(
+        client,
+        item_id=file_id,
+        expected_sha1=clean_sha1,
+        expected_size=clean_size,
+        date_taken_ms=int(modify_time_ms or 0),
+        app_keys=micloud_keys,
+        fetch_meta_fn=lambda: fetch_drive_download_meta(client, file_id),
+        sandbox=sandbox,
+        dest_dir=dest_dir,
+        final_filename=final_filename,
+        ensure_dest_dir=ensure_dest_dir,
+        speed_limit_kbps=speed_limit_kbps,
+        cancel_event=cancel_event,
+        on_bytes=on_bytes,
+        known_disk_sha1s=known_disk_sha1s,
+        resume_enabled=True,
+        force_target_path=force_target_path,
+        repair_mode=repair_mode,
+        before_commit_hook=before_commit_hook,
+    )
+
+
+def archive_drive_file_to_history(
+    sandbox: DataPoolSandbox,
+    task_target_dir: str,
+    src_host_path: Path,
+    orig_rel_path: str,
+    cancel_event: threading.Event | None = None,
+    *,
+    ts_sec: int | None = None,
+) -> Path:
+    """Safely move an older local Drive file into `<targetDir>/_history/...` without overwriting."""
+    if not _assert_regular_file_if_exists(src_host_path):
+        raise FileNotFoundError(str(src_host_path))
+    base_segs = build_drive_history_rel_path(orig_rel_path, ts_sec=ts_sec)
+    parent_logical = f"{task_target_dir.rstrip('/')}/{'/'.join(base_segs[:-1])}"
+    parent_norm_logical, parent_host = sandbox.normalize_logical_and_host_path(parent_logical)
+    fname = base_segs[-1]
+    dot = fname.rfind(".")
+    stem, ext = (fname[:dot], fname[dot:]) if dot > 0 else (fname, "")
+
+    chosen_logical = f"{parent_norm_logical.rstrip('/')}/{fname}"
+    _, dst_host = sandbox.normalize_logical_and_host_path(chosen_logical)
+    counter = 1
+    while dst_host.exists() or dst_host.is_symlink():
+        cand_name = f"{stem}_{counter}{ext}"
+        chosen_logical = f"{parent_norm_logical.rstrip('/')}/{cand_name}"
+        _, dst_host = sandbox.normalize_logical_and_host_path(chosen_logical)
+        counter += 1
+        if counter > 1000:
+            raise MiCloudError("DRIVE_HISTORY_COLLISION", "历史归档目录同名文件过多", 500)
+
+    sandbox.ensure_host_dir(parent_norm_logical, validate_new_segments=False)
+    owner_ids = sandbox.data_owner_ids()
+    _publish_verified_file(src_host_path, dst_host, owner_ids, cancel_event, overwrite=False)
+    if src_host_path.exists() and not src_host_path.is_symlink() and dst_host.is_file():
+        src_host_path.unlink(missing_ok=True)
+    return dst_host
+
+
+def relocate_or_copy_drive_file(
+    sandbox: DataPoolSandbox,
+    src_host_path: Path,
+    dst_logical_path: str,
+    *,
+    keep_source: bool,
+    overwrite_dst: bool = False,
+    cancel_event: threading.Event | None = None,
+) -> Path:
+    """Move or copy an unchanged local Drive file safely within the DataPoolSandbox."""
+    if not _assert_regular_file_if_exists(src_host_path):
+        raise FileNotFoundError(str(src_host_path))
+    norm_logical, dst_host = sandbox.normalize_logical_and_host_path(dst_logical_path)
+    if src_host_path == dst_host:
+        return dst_host
+    parent_logical = norm_logical.rsplit("/", 1)[0]
+    sandbox.ensure_host_dir(parent_logical, validate_new_segments=False)
+    owner_ids = sandbox.data_owner_ids()
+
+    if keep_source:
+        fd, tmp_name = tempfile.mkstemp(prefix=".xmhub-drive-copy-", suffix=".tmp", dir=dst_host.parent)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            _copy_file_cancellable(src_host_path, tmp_path, cancel_event)
+            try:
+                st = src_host_path.stat()
+                os.utime(tmp_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            except (OSError, OverflowError, ValueError):
+                pass
+            _apply_owner_mode(tmp_path, owner_ids, is_dir=False)
+            _publish_verified_file(tmp_path, dst_host, owner_ids, cancel_event, overwrite=overwrite_dst)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    else:
+        _publish_verified_file(src_host_path, dst_host, owner_ids, cancel_event, overwrite=overwrite_dst)
+        if src_host_path.exists() and not src_host_path.is_symlink() and dst_host.is_file():
+            src_host_path.unlink(missing_ok=True)
+    return dst_host

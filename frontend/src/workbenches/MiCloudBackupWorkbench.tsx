@@ -11,7 +11,9 @@ import { TaskModal } from './micloudbackup/TaskModal';
 import { computeLatestVerifyRunMarker, VerifyModal } from './micloudbackup/VerifyModal';
 import {
   dirPresetLabel,
+  driveSyncModeLabel,
   formatBytes,
+  formatDriveScopeSummary,
   formatRecorderCategoriesSummary,
   formatTimestamp,
   mediaFilterLabel,
@@ -119,6 +121,10 @@ export function MiCloudBackupWorkbench() {
   );
   const recorderTaskCount = useMemo(
     () => tasks.filter((t) => t.taskType === 'recorder').length,
+    [tasks],
+  );
+  const driveTaskCount = useMemo(
+    () => tasks.filter((t) => t.taskType === 'drive').length,
     [tasks],
   );
 
@@ -241,6 +247,7 @@ export function MiCloudBackupWorkbench() {
                     { id: 'all', label: '全部任务', count: tasks.length },
                     { id: 'gallery', label: '云相册', count: galleryTaskCount },
                     { id: 'recorder', label: '云录音', count: recorderTaskCount },
+                    { id: 'drive', label: '云盘', count: driveTaskCount },
                   ]}
                   value={taskTypeFilter}
                   onChange={(next) => setTaskTypeFilter(next as 'all' | MiCloudTaskType)}
@@ -264,9 +271,9 @@ export function MiCloudBackupWorkbench() {
               <h3>{tasks.length === 0 ? '暂无备份任务' : '当前筛选条件下暂无任务'}</h3>
               <p>
                 {accounts.length === 0
-                  ? '请先添加一个小米账号（支持扫码、密码及导入 cURL），随后即可创建云相册或云录音自动备份任务。'
+                  ? '请先添加一个小米账号（支持扫码、密码及导入 cURL），随后即可创建云相册、云录音或云盘自动备份任务。'
                   : tasks.length === 0
-                    ? '点击右上角「新建备份任务」，选择备份云相册或云录音以及 NAS 目标目录即可开始。'
+                    ? '点击右上角「新建备份任务」，选择备份云相册、云录音或云盘以及 NAS 目标目录即可开始。'
                     : '可切换上方类型或账号筛选条件查看全部任务。'}
               </p>
             </div>
@@ -274,7 +281,8 @@ export function MiCloudBackupWorkbench() {
             <div className="mcb-grid">
               {filteredTasks.map((task) => {
                 const isRecorder = task.taskType === 'recorder';
-                const overlapUnit = isRecorder ? '个分类' : '个相册';
+                const isDrive = task.taskType === 'drive';
+                const overlapUnit = isRecorder ? '个分类' : isDrive ? '项范围' : '个相册';
                 const stMeta = runStatusMeta(
                   task.runtimeState !== 'idle' ? task.runtimeState : task.lastRunStatus,
                 );
@@ -290,6 +298,9 @@ export function MiCloudBackupWorkbench() {
                     selectedAlbumIds: task.selectedAlbumIds,
                     selectedSharedAlbumIds: task.selectedSharedAlbumIds,
                     selectedCategories: task.selectedCategories,
+                    driveScope: task.driveScope,
+                    selectedDriveFolderIds: task.selectedDriveFolderIds,
+                    includeDriveRootFiles: task.includeDriveRootFiles,
                     includePrivateAlbum: task.includePrivateAlbum,
                     privateEffectivePath: task.includePrivateAlbum ? task.privateEffectivePath : '',
                   },
@@ -297,7 +308,7 @@ export function MiCloudBackupWorkbench() {
                 );
                 const sameOverlaps = cardOverlaps.filter((o) => o.sameDestLabels.length > 0);
                 const diffOverlaps = cardOverlaps.filter((o) => o.diffDestLabels.length > 0);
-                const hasPrivatePath = Boolean(!isRecorder && task.includePrivateAlbum && task.privateEffectivePath);
+                const hasPrivatePath = Boolean(!isRecorder && !isDrive && task.includePrivateAlbum && task.privateEffectivePath);
                 const verifySum = task.lastVerifySummary;
                 const verifyAnomaly = verifySum
                   ? verifySum.missingCount + verifySum.mismatchCount + verifySum.unreadableCount
@@ -317,13 +328,34 @@ export function MiCloudBackupWorkbench() {
                         <div className="mcb-card-title-row">
                           <h3 className="mcb-card-title">{task.name}</h3>
                           <div className="mcb-badges">
-                            <span className={`mcb-badge ${isRecorder ? 'mcb-badge-recorder' : 'mcb-badge-primary'}`}>
+                            <span
+                              className={`mcb-badge ${
+                                isRecorder ? 'mcb-badge-recorder' : isDrive ? 'mcb-badge-drive' : 'mcb-badge-primary'
+                              }`}
+                            >
                               {taskTypeLabel(task.taskType)}
                             </span>
                             {isRecorder ? (
                               <>
                                 {task.metadataSidecar ? <span className="mcb-badge mcb-badge-neutral">JSON</span> : null}
                                 {task.audioTagBackfillMp3 ? <span className="mcb-badge mcb-badge-neutral">ID3</span> : null}
+                              </>
+                            ) : isDrive ? (
+                              <>
+                                <span className="mcb-badge mcb-badge-neutral">{driveSyncModeLabel(task.driveSyncMode)}</span>
+                                {task.realtimeEnabled ? (
+                                  <span
+                                    className={`mcb-badge ${
+                                      rtUnavailable
+                                        ? 'mcb-badge-neutral'
+                                        : rtAuthExpired
+                                          ? 'mcb-badge-danger'
+                                          : 'mcb-badge-primary'
+                                    }`}
+                                  >
+                                    {rtUnavailable ? '实时已暂停' : rtAuthExpired ? '实时需重登' : '实时触发'}
+                                  </span>
+                                ) : null}
                               </>
                             ) : (
                               <>
@@ -424,10 +456,12 @@ export function MiCloudBackupWorkbench() {
                         </div>
                       ) : null}
                       <div className="mcb-meta-item">
-                        <dt>{isRecorder ? '录音分类' : '相册范围'}</dt>
+                        <dt>{isRecorder ? '录音分类' : isDrive ? '云盘范围' : '相册范围'}</dt>
                         <dd>
                           {isRecorder ? (
                             formatRecorderCategoriesSummary(task.selectedCategories)
+                          ) : isDrive ? (
+                            formatDriveScopeSummary(task)
                           ) : (
                             <>
                               普通 {task.selectedAlbumIds.length} · 共享 {task.selectedSharedAlbumIds.length}
@@ -438,9 +472,9 @@ export function MiCloudBackupWorkbench() {
                         </dd>
                       </div>
                       <div className="mcb-meta-item">
-                        <dt>目录与计划</dt>
+                        <dt>{isDrive ? '模式与计划' : '目录与计划'}</dt>
                         <dd>
-                          {dirPresetLabel(task.dirPreset, task.taskType)} ·{' '}
+                          {isDrive ? driveSyncModeLabel(task.driveSyncMode) : dirPresetLabel(task.dirPreset, task.taskType)} ·{' '}
                           {!task.enabled
                             ? '已停用自动触发'
                             : isRecorder
@@ -489,7 +523,9 @@ export function MiCloudBackupWorkbench() {
                               prog.phase === 'scanning'
                                 ? isRecorder
                                   ? '正在扫描云端录音'
-                                  : '正在扫描云端相册'
+                                  : isDrive
+                                    ? '正在扫描云盘目录树'
+                                    : '正在扫描云端相册'
                                 : prog.phase === 'verifying'
                                   ? '正在校验本地文件'
                                   : prog.phase === 'repairing'
@@ -504,7 +540,9 @@ export function MiCloudBackupWorkbench() {
                           {prog.phase === 'scanning'
                             ? isRecorder
                               ? '正在扫描云端录音…'
-                              : '正在扫描云端相册…'
+                              : isDrive
+                                ? '正在扫描云盘目录树…'
+                                : '正在扫描云端相册…'
                             : prog.phase === 'verifying'
                               ? `正在校验：${prog.currentFile || '扫描中…'}`
                               : prog.phase === 'repairing'
@@ -547,7 +585,7 @@ export function MiCloudBackupWorkbench() {
           {accounts.length === 0 ? (
             <div className="mcb-card mcb-empty">
               <h3>尚未连接小米账号</h3>
-              <p>点击右上角「添加小米账号」，支持多账号同时常驻并独立管理云相册/云录音备份与端到端加密密钥。</p>
+              <p>点击右上角「添加小米账号」，支持多账号同时常驻并独立管理云相册/云录音/云盘备份与端到端加密密钥。</p>
             </div>
           ) : (
             <div className="mcb-grid">

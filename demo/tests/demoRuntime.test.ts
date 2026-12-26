@@ -2496,5 +2496,79 @@ test('MiCloudBackup demo allocates non-colliding task IDs on first recorder crea
   };
   assert.ok(state.tasks.some((t) => t.id === 'task_demo_1' && t.taskType === 'gallery'));
   assert.ok(state.tasks.some((t) => t.id === 'task_demo_2' && t.taskType === 'recorder'));
+  assert.ok(state.tasks.some((t) => t.id === 'task_demo_3' && t.taskType === 'drive'));
   assert.ok(state.tasks.some((t) => t.id === body.task.id && t.taskType === 'recorder'));
+});
+
+test('MiCloudBackup demo supports drive folders, 3 sync modes, verify, and validation', async () => {
+  const router = new DemoBackendRouter();
+  const folderRes = await router.handleFetch('/demo/micloudbackup/api/accounts/drive-folders?accountId=mi_demo_main');
+  assert.equal(folderRes.status, 200);
+  const folderBody = (await folderRes.json()) as {
+    ok: boolean;
+    folders: Array<{ folderId: string; name: string }>;
+    rootFileCount: number;
+  };
+  assert.equal(folderBody.ok, true);
+  assert.ok(folderBody.folders.length >= 2);
+  assert.ok(folderBody.rootFileCount > 0);
+
+  const badRes = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      name: '空范围云盘任务',
+      accountId: 'mi_demo_main',
+      taskType: 'drive',
+      targetDir: '/nas/pool0/u10001/data/小米云盘',
+      driveScope: 'selected',
+      selectedDriveFolderIds: [],
+      includeDriveRootFiles: false,
+      driveSyncMode: 'smart',
+    }),
+  });
+  assert.equal(badRes.status, 400);
+
+  const saveRes = await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      name: '工作文档只增不减',
+      accountId: 'mi_demo_main',
+      taskType: 'drive',
+      targetDir: '/nas/pool0/u10001/data/工作备份',
+      driveScope: 'selected',
+      selectedDriveFolderIds: [folderBody.folders[0].folderId],
+      includeDriveRootFiles: true,
+      driveSyncMode: 'append_only',
+      realtimeEnabled: true,
+      schedule: 'manual',
+    }),
+  });
+  assert.equal(saveRes.status, 200);
+  const saveBody = (await saveRes.json()) as {
+    ok: boolean;
+    task: { id: string; taskType: string; driveSyncMode: string; realtimeEnabled: boolean };
+  };
+  assert.equal(saveBody.ok, true);
+  assert.equal(saveBody.task.taskType, 'drive');
+  assert.equal(saveBody.task.driveSyncMode, 'append_only');
+  assert.equal(saveBody.task.realtimeEnabled, true);
+  assert.notEqual(saveBody.task.id, 'task_demo_3');
+
+  const runRes = await router.handleFetch('/demo/micloudbackup/api/tasks/run', {
+    method: 'POST',
+    bodyText: JSON.stringify({ taskId: saveBody.task.id }),
+  });
+  assert.equal(runRes.status, 200);
+
+  const verRes = await router.handleFetch('/demo/micloudbackup/api/tasks/verify', {
+    method: 'POST',
+    bodyText: JSON.stringify({ taskId: saveBody.task.id, mode: 'quick' }),
+  });
+  assert.equal(verRes.status, 200);
+  const repRes = await router.handleFetch(
+    `/demo/micloudbackup/api/tasks/verify-report?taskId=${encodeURIComponent(saveBody.task.id)}`,
+  );
+  const repBody = (await repRes.json()) as { ok: boolean; report: { missingCount: number } };
+  assert.equal(repBody.ok, true);
+  assert.equal(repBody.report.missingCount, 1);
 });

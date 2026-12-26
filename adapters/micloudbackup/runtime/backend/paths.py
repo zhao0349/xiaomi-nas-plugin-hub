@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import mimetypes
 import re
+import time
 from datetime import datetime, timezone
 from http import HTTPStatus
 from pathlib import Path
@@ -36,7 +37,13 @@ RECORDER_CATEGORY_LABELS = {
     "app": "应用录音",
 }
 VALID_RECORDER_DIR_PRESETS = ("category_ym", "category_flat", "ym_category", "ym_flat", "flat")
+DRIVE_HISTORY_DIR_NAME = "_history"
+VALID_DRIVE_SYNC_MODES = ("smart", "append_only", "strict")
+VALID_DRIVE_SCOPES = ("all", "selected")
 _WINDOWS_ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+_WINDOWS_RESERVED_STEMS = frozenset(
+    {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+)
 _MIME_EXT_MAP = {
     "image/jpeg": ".jpg",
     "image/heic": ".heic",
@@ -228,3 +235,100 @@ def compute_recorder_rel_path(
     if preset == "ym_flat":
         return (ym, file_name)
     return (cat_dir, ym, file_name)
+
+
+def _is_windows_reserved_name(name: str) -> bool:
+    stem = name.split(".", 1)[0].strip().lower()
+    return stem in _WINDOWS_RESERVED_STEMS
+
+
+def sanitize_drive_segment(name: str, node_id: str, *, is_root_child: bool = False) -> str:
+    """Normalize a cloud Drive folder name into a single safe SMB/Linux segment."""
+    safe_nid = sanitize_id_segment(node_id, default="folder")
+    short_tail = safe_nid[-4:] if len(safe_nid) >= 4 else safe_nid
+    cleaned = _WINDOWS_ILLEGAL_RE.sub("_", str(name or "")).rstrip(" .").lstrip(" ")
+    if not cleaned or cleaned in (".", ".."):
+        return f"folder_{safe_nid}"
+    while len(cleaned.encode("utf-8")) > 180 or len(cleaned) > 100:
+        cleaned = cleaned[:-1].rstrip(" .")
+    if not cleaned or cleaned in (".", ".."):
+        return f"folder_{safe_nid}"
+    lower = cleaned.lower()
+    if (
+        cleaned in RESERVED_INTERNAL_DIR_NAMES
+        or any(lower.startswith(prefix) for prefix in RESERVED_HIDDEN_PREFIXES)
+        or (is_root_child and lower == DRIVE_HISTORY_DIR_NAME.lower())
+    ):
+        return f"{cleaned}_{short_tail}"
+    if cleaned.startswith("."):
+        rest = cleaned.lstrip(".")
+        if not rest or _is_windows_reserved_name(rest):
+            return f"folder_{safe_nid}"
+        try:
+            validate_subfolder_name(rest)
+        except SecurityBoundaryError:
+            return f"folder_{safe_nid}"
+        return cleaned
+    if _is_windows_reserved_name(cleaned):
+        return f"{cleaned}_{short_tail}"
+    try:
+        validate_subfolder_name(cleaned)
+    except SecurityBoundaryError:
+        return f"folder_{safe_nid}"
+    return cleaned
+
+
+def sanitize_drive_filename(name: str, file_id: str, *, is_root_child: bool = False) -> str:
+    """Normalize a cloud Drive filename preserving legitimate dotfiles like `.gitignore`."""
+    safe_fid = sanitize_id_segment(file_id, default="file")
+    short_tail = safe_fid[-4:] if len(safe_fid) >= 4 else safe_fid
+    cleaned = _WINDOWS_ILLEGAL_RE.sub("_", str(name or "")).rstrip(" .").lstrip(" ")
+    if not cleaned or cleaned in (".", ".."):
+        return f"file_{safe_fid}"
+    if len(cleaned) > 180 or len(cleaned.encode("utf-8")) > 220:
+        dot = cleaned.rfind(".")
+        if 0 < dot and len(cleaned) - dot <= 16:
+            ext = cleaned[dot:]
+            stem = cleaned[:dot]
+        else:
+            ext = ""
+            stem = cleaned
+        while stem and (len(stem + ext) > 180 or len((stem + ext).encode("utf-8")) > 220):
+            stem = stem[:-1]
+        cleaned = (stem or f"file_{safe_fid[-8:]}") + ext
+    lower = cleaned.lower()
+    if (
+        cleaned in RESERVED_INTERNAL_DIR_NAMES
+        or any(lower.startswith(prefix) for prefix in RESERVED_HIDDEN_PREFIXES)
+        or (is_root_child and lower == DRIVE_HISTORY_DIR_NAME.lower())
+    ):
+        return f"{cleaned}_{short_tail}"
+    if _is_windows_reserved_name(cleaned.lstrip(".") if cleaned.startswith(".") else cleaned):
+        dot = cleaned.find(".")
+        if dot > 0:
+            cleaned = f"{cleaned[:dot]}_{short_tail}{cleaned[dot:]}"
+        else:
+            cleaned = f"{cleaned}_{short_tail}"
+    return cleaned
+
+
+def build_drive_history_rel_path(orig_rel_path: str, ts_sec: int | None = None) -> tuple[str, ...]:
+    """Return `("_history", *parent_segs, "<stem>.<YYYYMMDD_HHMMSS><ext>")`."""
+    raw_parts = [p for p in str(orig_rel_path or "").replace("\\", "/").split("/") if p and p not in (".", "..")]
+    if not raw_parts:
+        raw_parts = ["file"]
+    if raw_parts[0].lower() == DRIVE_HISTORY_DIR_NAME.lower():
+        raw_parts = raw_parts[1:] or ["file"]
+    parent_segs = raw_parts[:-1]
+    fname = raw_parts[-1]
+    dot = fname.rfind(".")
+    if 0 < dot:
+        stem = fname[:dot]
+        ext = fname[dot:]
+    else:
+        stem = fname
+        ext = ""
+    eff_ts = int(ts_sec) if ts_sec is not None else int(time.time())
+    dt = _safe_local_datetime_from_ms(eff_ts * 1000)
+    ts_str = dt.strftime("%Y%m%d_%H%M%S")
+    return (DRIVE_HISTORY_DIR_NAME, *parent_segs, f"{stem}.{ts_str}{ext}")

@@ -737,6 +737,7 @@ def download_and_decrypt_kss_file(
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
     post_merge_hook: Callable[[Path, Path, int, str], tuple[bool, int, str]] | None = None,
+    before_commit_hook: Callable[[Path], None] | None = None,
     after_commit_hook: Callable[[Path, Path | None, bool], None] | None = None,
     preserve_sidecar_on_commit: bool = False,
 ) -> dict[str, Any]:
@@ -784,11 +785,12 @@ def download_and_decrypt_kss_file(
                         }
                 except OSError:
                     pass
-            raise MiCloudError(
-                "REPAIR_TARGET_EXISTS",
-                "目标文件已存在且内容不一致，已拒绝静默覆盖，请重新校验后选择覆盖或另存副本",
-                409,
-            )
+            if before_commit_hook is None:
+                raise MiCloudError(
+                    "REPAIR_TARGET_EXISTS",
+                    "目标文件已存在且内容不一致，已拒绝静默覆盖，请重新校验后选择覆盖或另存副本",
+                    409,
+                )
     elif not skip_pre_dedup and accepted_sha1s and not dest_dir.is_symlink() and dest_dir.is_dir():
         matched_path, already_exists, matched_sha1, matched_size = _choose_final_path(
             dest_dir,
@@ -840,7 +842,7 @@ def download_and_decrypt_kss_file(
     elif repair_mode == "redownload" and force_target_path is not None:
         if force_target_path.is_symlink() or (force_target_path.exists() and not force_target_path.is_file()):
             raise MiCloudError("REPAIR_TARGET_UNSAFE", "目标路径不是普通文件，已拒绝写入", 400)
-        if force_target_path.exists():
+        if force_target_path.exists() and before_commit_hook is None:
             raise MiCloudError(
                 "REPAIR_TARGET_EXISTS",
                 "目标文件已存在且内容不一致，已拒绝静默覆盖，请重新校验后选择覆盖或另存副本",
@@ -1067,6 +1069,9 @@ def download_and_decrypt_kss_file(
                 pass
         _apply_owner_mode(merged_tmp, owner_ids, is_dir=False)
 
+        _check_cancelled(cancel_event)
+        if before_commit_hook is not None:
+            before_commit_hook(final_path)
         _check_cancelled(cancel_event)
         if repair_mode == "overwrite" and force_target_path is not None:
             _publish_verified_file(merged_tmp, final_path, owner_ids, cancel_event, overwrite=True)
