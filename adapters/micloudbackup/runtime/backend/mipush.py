@@ -994,7 +994,7 @@ class RealtimePushManager:
         self,
         *,
         on_trigger: Callable[[str], None],
-        on_auth_expired: Callable[[str], None],
+        on_auth_expired: Callable[[str, int], None],
         debounce_sec: float = DEFAULT_DEBOUNCE_SEC,
         max_wait_sec: float = DEFAULT_DEBOUNCE_MAX_WAIT_SEC,
         listener_factory: Callable[..., Any] | None = None,
@@ -1014,25 +1014,34 @@ class RealtimePushManager:
         self._timer_gens: dict[str, int] = {}
         self._closed = False
 
-    def _create_listener(self, account_id: str, spec: dict[str, Any]) -> Any:
+    def _create_listener(self, account_id: str, spec: dict[str, Any], token: object) -> Any:
         kwargs = {
             "account_id": account_id,
             "user_id": str(spec["user_id"]),
             "device_id": str(spec["device_id"]),
             "token_getter": spec["token_getter"],
             "renew_fn": spec["renew_fn"],
-            "on_gallery_change": self.notify_event,
-            "on_auth_expired": self._handle_auth_expired,
+            "on_gallery_change": lambda aid: self.notify_event(aid, token),
+            "on_auth_expired": lambda aid: self._handle_auth_expired(aid, token),
             "logger": self._logger,
         }
         if self._listener_factory is not None:
             return self._listener_factory(**kwargs)
         return MiPushAccountListener(**kwargs)
 
-    def _handle_auth_expired(self, account_id: str) -> None:
-        self._cancel_timer(account_id)
+    def _handle_auth_expired(self, account_id: str, token: object) -> None:
+        with self._lock:
+            entry = self._entries.get(account_id)
+            if self._closed or entry is None or entry["token"] is not token:
+                return
+            session_gen = int(entry["session_gen"])
+            timer = self._timers.pop(account_id, None)
+            self._first_event_mono.pop(account_id, None)
+            self._timer_gens[account_id] = self._timer_gens.get(account_id, 0) + 1
+        if timer is not None:
+            timer.cancel()
         try:
-            self._on_auth_expired(account_id)
+            self._on_auth_expired(account_id, session_gen)
         except Exception as exc:
             if self._logger is not None and _mcb_log_utils is not None:
                 _mcb_log_utils.log_event(
@@ -1043,19 +1052,12 @@ class RealtimePushManager:
                     exc_type=type(exc).__name__,
                 )
 
-    def _cancel_timer(self, account_id: str) -> None:
-        with self._lock:
-            timer = self._timers.pop(account_id, None)
-            self._first_event_mono.pop(account_id, None)
-            self._timer_gens[account_id] = self._timer_gens.get(account_id, 0) + 1
-        if timer is not None:
-            timer.cancel()
-
-    def notify_event(self, account_id: str) -> None:
+    def notify_event(self, account_id: str, token: object | None = None) -> None:
         """Coalesce burst gallery events with a trailing-edge debounce capped by max_wait_sec."""
         old_timer: threading.Timer | None = None
         with self._lock:
-            if self._closed or account_id not in self._entries:
+            entry = self._entries.get(account_id)
+            if self._closed or entry is None or (token is not None and entry["token"] is not token):
                 return
             now = time.monotonic()
             first = self._first_event_mono.get(account_id)
@@ -1131,7 +1133,8 @@ class RealtimePushManager:
                     self._timer_gens[aid] = self._timer_gens.get(aid, 0) + 1
                     if t is not None:
                         timers_to_cancel.append(t)
-                new_listener = self._create_listener(aid, spec)
+                token = object()
+                new_listener = self._create_listener(aid, spec, token)
                 try:
                     new_listener.start()
                 except Exception as exc:
@@ -1144,7 +1147,7 @@ class RealtimePushManager:
                             exc_type=type(exc).__name__,
                         )
                     continue
-                self._entries[aid] = {"listener": new_listener, "session_gen": want_gen}
+                self._entries[aid] = {"listener": new_listener, "session_gen": want_gen, "token": token}
 
         for t in timers_to_cancel:
             t.cancel()

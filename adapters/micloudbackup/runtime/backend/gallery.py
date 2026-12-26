@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import concurrent.futures
+import ctypes
 import errno
 import hashlib
 import math
 import os
 import shutil
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -632,6 +634,66 @@ def _choose_final_path(
     return dest_dir / f"{safe_iid}_{desired_name}", False, "", 0
 
 
+
+def _check_cancelled(cancel_event: threading.Event | None) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise TaskCancelledError("任务已停止")
+
+
+def _rename_noreplace(source: Path, target: Path) -> None:
+    """Publish atomically without replacing an occupied name (same semantics as NVR export)."""
+    if os.name == "nt":
+        os.rename(source, target)  # Windows rename refuses existing destinations.
+        return
+    libc = ctypes.CDLL(None, use_errno=True)
+    renameat2 = getattr(libc, "renameat2", None)
+    if renameat2 is not None:
+        # AT_FDCWD=-100, RENAME_NOREPLACE=1.
+        if renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1) == 0:
+            return
+        err = ctypes.get_errno()
+        if err not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP):
+            raise OSError(err, os.strerror(err), target)
+    # Hard-link creation is also atomic and refuses an occupied name. If the
+    # filesystem supports neither operation, fail rather than expose a partial file.
+    os.link(source, target)
+
+
+def _publish_verified_file(
+    source: Path, target: Path, owner_ids: tuple[int, int] | None,
+    cancel_event: threading.Event | None, *, overwrite: bool = False,
+) -> None:
+    def publish(src: Path) -> None:
+        _check_cancelled(cancel_event)
+        if overwrite:
+            if target.is_symlink() or (target.exists() and not target.is_file()):
+                raise MiCloudError("REPAIR_TARGET_UNSAFE", "目标路径不是普通文件，已拒绝写入", 400)
+            os.replace(src, target)
+        else:
+            _rename_noreplace(src, target)
+
+    try:
+        publish(source)
+        return
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+    # fuse.cfs may refuse cross-directory rename. Copy into a hidden sibling,
+    # never into the existing target; a failed copy or replace leaves it intact.
+    fd, tmp_name = tempfile.mkstemp(prefix=".xmhub-micloud-", suffix=".tmp", dir=target.parent)
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        shutil.copyfile(source, tmp)
+        _check_cancelled(cancel_event)
+        st = source.stat()
+        os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        _apply_owner_mode(tmp, owner_ids, is_dir=False)
+        publish(tmp)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def download_and_decrypt_item(
     client: MiCloudClient,
     item: dict[str, Any],
@@ -978,6 +1040,7 @@ def download_and_decrypt_item(
                 _assert_safe_staging_path(bp)
                 with bp.open("rb") as rf:
                     while True:
+                        _check_cancelled(cancel_event)
                         buf = rf.read(CHUNK_SIZE)
                         if not buf:
                             break
@@ -1008,35 +1071,37 @@ def download_and_decrypt_item(
                 pass
         _apply_owner_mode(merged_tmp, owner_ids, is_dir=False)
 
-        if repair_mode == "redownload" and (final_path.is_symlink() or final_path.exists()):
-            raise MiCloudError(
-                "REPAIR_TARGET_EXISTS",
-                "目标文件已存在且内容不一致，已拒绝静默覆盖，请重新校验后选择覆盖或另存副本",
-                409,
-            )
-        try:
-            os.replace(merged_tmp, final_path)
-        except OSError:
-            if final_path.is_symlink():
-                raise MiCloudError("REPAIR_TARGET_UNSAFE", "目标路径为符号链接，已拒绝写入", 400)
-            if repair_mode == "redownload" and final_path.exists():
-                raise MiCloudError(
-                    "REPAIR_TARGET_EXISTS",
-                    "目标文件已存在且内容不一致，已拒绝静默覆盖，请重新校验后选择覆盖或另存副本",
-                    409,
-                )
-            shutil.copyfile(merged_tmp, final_path)
-            _apply_owner_mode(final_path, owner_ids, is_dir=False)
-            if date_taken_ms > 0:
-                ts = date_taken_ms / 1000.0
+        _check_cancelled(cancel_event)
+        if repair_mode == "overwrite" and force_target_path is not None:
+            _publish_verified_file(merged_tmp, final_path, owner_ids, cancel_event, overwrite=True)
+        else:
+            # The target name was chosen before download. A concurrent SMB/App
+            # write may have claimed it since then; exclusive publication is authoritative.
+            for _ in range(1000):
                 try:
-                    os.utime(final_path, (ts, ts))
-                except (OSError, OverflowError, ValueError):
-                    pass
-            try:
-                merged_tmp.unlink()
-            except OSError:
-                pass
+                    _publish_verified_file(merged_tmp, final_path, owner_ids, cancel_event)
+                    break
+                except FileExistsError:
+                    if repair_mode == "redownload":
+                        raise MiCloudError(
+                            "REPAIR_TARGET_EXISTS",
+                            "目标文件已存在，已拒绝静默覆盖，请重新校验后选择覆盖或另存副本",
+                            409,
+                        )
+                    if repair_mode == "copy" and force_target_path is not None:
+                        alternate = _choose_copy_path(force_target_path, item_id)
+                    else:
+                        alternate, identical, _, _ = _choose_final_path(
+                            dest_dir, final_filename, item_id, disk_sha1,
+                        )
+                        if identical:
+                            final_path = alternate
+                            break
+                    if alternate == final_path:
+                        raise MiCloudError("TARGET_NAME_CONFLICT", "没有可用的文件名，已保留原文件", 409)
+                    final_path = alternate
+            else:
+                raise MiCloudError("TARGET_NAME_CONFLICT", "没有可用的文件名，已保留原文件", 409)
 
         preserve_existing_xmp = repair_mode is not None or (not item.get("exifInfo") and not item.get("geoInfo"))
         _maybe_write_xmp(final_path, staging=staging_dir, only_if_missing=preserve_existing_xmp)

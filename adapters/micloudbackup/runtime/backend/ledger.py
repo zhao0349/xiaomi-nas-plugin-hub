@@ -65,6 +65,10 @@ class AccountLedger:
                     synced_at INTEGER NOT NULL,
                     PRIMARY KEY (task_id, item_id)
                 );
+                CREATE TABLE IF NOT EXISTS verify_probe_cursors (
+                    task_id TEXT PRIMARY KEY,
+                    last_item_id TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS verify_reports (
                     task_id TEXT PRIMARY KEY,
                     mode TEXT NOT NULL,
@@ -425,6 +429,22 @@ class AccountLedger:
             self._conn.commit()
             return int(cur.rowcount or 0)
 
+    def get_verify_probe_cursor(self, task_id: str) -> str:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT last_item_id FROM verify_probe_cursors WHERE task_id = ?", (task_id,)
+            ).fetchone()
+            return str(row["last_item_id"]) if row else ""
+
+    def set_verify_probe_cursor(self, task_id: str, item_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO verify_probe_cursors (task_id, last_item_id) VALUES (?, ?) "
+                "ON CONFLICT(task_id) DO UPDATE SET last_item_id = excluded.last_item_id",
+                (task_id, item_id),
+            )
+            self._conn.commit()
+
     def save_verify_report(self, task_id: str, report: dict[str, Any]) -> None:
         items_json = json.dumps(list(report.get("items") or []), ensure_ascii=False)
         with self._lock:
@@ -505,6 +525,7 @@ class AccountLedger:
     def delete_task_records(self, task_id: str) -> None:
         with self._lock:
             self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM verify_probe_cursors WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM synced_items WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM failed_items WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM sync_runs WHERE task_id = ?", (task_id,))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import email.message
+import errno
 import hashlib
 import io
 import json
@@ -1669,6 +1670,139 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             self.assertFalse(fresh_part.exists())
             self.assertTrue(other_part.exists())
 
+    def test_verified_publication_conflict_copy_failure_and_merge_cancellation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            dest = pool / "u10001" / "data" / "Mi"
+            dest.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u10001", require_mount=False)
+            blocks = [b"first synthetic block", b"second synthetic block"]
+            full = b"".join(blocks)
+            item = {"id": "synthetic", "type": "image", "sha1": hashlib.sha1(full).hexdigest(), "size": len(full)}
+            target = dest / "sample.jpg"
+            local = b"local file created while download was running"
+
+            class Cloud:
+                def get_json(self, *_args, **_kwargs):
+                    return 200, {"code": 0, "data": {"kss": {"blocks": [
+                        {"sha1": hashlib.sha1(data).hexdigest(), "urls": [f"mock://synthetic/{i}"]}
+                        for i, data in enumerate(blocks)
+                    ]}}}
+
+                def open_download_stream(self, url, **_kwargs):
+                    if url.endswith("/0") and create_collision:
+                        target.write_bytes(local)
+                    return _make_fake_response(blocks[int(url.rsplit("/", 1)[1])])
+
+            def download(**kwargs):
+                return gallery.download_and_decrypt_item(
+                    Cloud(), item, is_shared=False, gallery_keys={}, sandbox=sandbox,
+                    dest_dir=dest, final_filename=target.name, **kwargs,
+                )
+
+            create_collision = True
+            result = download()
+            self.assertEqual(target.read_bytes(), local)
+            self.assertNotEqual(result["path"], target)
+            self.assertEqual(result["path"].read_bytes(), full)
+            result["path"].unlink()
+            create_collision = False
+
+            real_replace = gallery.os.replace
+
+            def cross_dir_replace(src, dst):
+                if Path(src).name.endswith(".merged.tmp"):
+                    raise OSError(errno.EXDEV, "simulated cross-directory rename")
+                return real_replace(src, dst)
+
+            def interrupted_copy(src, dst):
+                Path(dst).write_bytes(Path(src).read_bytes()[:4])
+                raise OSError(errno.ENOSPC, "simulated incomplete copy")
+
+            with mock.patch.object(gallery.os, "replace", side_effect=cross_dir_replace):
+                with mock.patch.object(gallery.shutil, "copyfile", side_effect=interrupted_copy):
+                    with self.assertRaises(OSError):
+                        download(force_target_path=target, repair_mode="overwrite")
+                self.assertEqual(target.read_bytes(), local)
+                self.assertEqual(list(dest.glob(".xmhub-micloud-*.tmp")), [])
+                download(force_target_path=target, repair_mode="overwrite")
+                self.assertEqual(target.read_bytes(), full)
+
+            # EXDEV on no-overwrite publication also uses an atomic sibling commit.
+            target.unlink()
+            real_publish = gallery._rename_noreplace
+
+            def cross_dir_publish(src, dst):
+                if src.name.endswith(".merged.tmp"):
+                    raise OSError(errno.EXDEV, "simulated cross-directory rename")
+                return real_publish(src, dst)
+
+            with mock.patch.object(gallery, "_rename_noreplace", side_effect=cross_dir_publish):
+                self.assertEqual(download()["path"].read_bytes(), full)
+            target.unlink()
+
+            cancel = threading.Event()
+            real_open = gallery._open_staging_write
+
+            def cancel_at_merge(path):
+                if path.name.endswith(".merged.tmp"):
+                    cancel.set()
+                return real_open(path)
+
+            with mock.patch.object(gallery, "_open_staging_write", side_effect=cancel_at_merge):
+                with self.assertRaises(gallery.TaskCancelledError):
+                    download(cancel_event=cancel)
+            self.assertFalse(target.exists())
+            staging = dest / gallery.TEMP_STAGING_DIR_NAME
+            self.assertEqual([p.read_bytes() for p in sorted(staging.glob("*.part"))], blocks)
+            self.assertEqual(download()["reusedBlocks"], 2)
+            self.assertEqual(target.read_bytes(), full)
+
+    def test_cloud_probe_round_robin_survives_ledger_reopen(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u10001" / "data" / "Mi").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u10001", require_mount=False)
+            svc = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False)
+            probes: list[str] = []
+
+            class Cloud:
+                def get_json(self, path, **_kwargs):
+                    iid = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)["id"][0]
+                    probes.append(iid)
+                    if iid == "item050":
+                        return 200, {"code": 50050}
+                    return 200, {"code": 0, "data": {"kss": {}}}
+
+            db = root / "ledger.db"
+            task = {"id": "synthetic", "targetDir": "/nas/pool0/u10001/data/Mi"}
+            acc = ledger.AccountLedger(db)
+            try:
+                for i in range(51):
+                    iid = f"item{i:03d}"
+                    acc.record_synced_item(task_id="synthetic", item_id=iid, album_id="1", is_shared=False,
+                                           file_name=iid + ".jpg", rel_path=iid + ".jpg", size_bytes=1,
+                                           sha1="a" * 40, media_type="image", date_taken_ms=0)
+                def verify():
+                    svc._run_verify_body(task=task, ledger=acc, verify_mode="quick", cancel_event=threading.Event(),
+                                         stats={"failed": 0}, client_getter=Cloud)
+                verify()
+                self.assertEqual(len(probes), 50)
+                self.assertEqual(acc.get_verify_report("synthetic")["prunedDeletedCount"], 0)
+                acc.close()
+                acc = ledger.AccountLedger(db)
+                verify()
+                self.assertEqual(len(probes), 100)
+                self.assertEqual(len(set(probes)), 51)
+                self.assertIsNone(acc.get_synced_item("synthetic", "item050"))
+                self.assertEqual(acc.get_verify_report("synthetic")["prunedDeletedCount"], 1)
+                self.assertEqual(acc.count_synced("synthetic"), 50)
+            finally:
+                acc.close()
+                svc.close()
+
     def test_notifications_media_filter_presets_and_xmp_sidecar(self) -> None:
         import xml.etree.ElementTree as ET
 
@@ -2978,7 +3112,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
 
         mgr = mipush.RealtimePushManager(
             on_trigger=lambda aid: (triggers.append(aid), trig_ev.set()),
-            on_auth_expired=lambda _aid: None,
+            on_auth_expired=lambda _aid, _gen: None,
             debounce_sec=0.06,
             max_wait_sec=0.14,
             listener_factory=_factory,
@@ -3264,6 +3398,10 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     "reloginAccountId": aid,
                 })
                 self.assertEqual(len(created_listeners), 3)
+                self.assertEqual(svc.get_state()["accounts"][0]["realtimeStatus"], "connected")
+                # A delayed callback from the replaced session must not expire the new login.
+                created_listeners[1].emit_auth_expired()
+                self.assertEqual(svc.get_state()["accounts"][0]["status"], "ok")
                 self.assertEqual(svc.get_state()["accounts"][0]["realtimeStatus"], "connected")
 
                 # Disabling task stops listener immediately and cancels pending debounce timer.
