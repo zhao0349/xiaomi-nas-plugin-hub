@@ -40,9 +40,12 @@ import {
 } from '../workbenches/DockerWorkbench.tsx';
 import { DownloadWorkbench } from '../workbenches/DownloadWorkbench.tsx';
 import {
+  computeDirectoryConflicts,
+  computeIntraTaskPrivateConflict,
   computeTaskOverlaps,
   formatOverlapLabelPreview,
   normalizeLogicalPath,
+  pathsOverlap,
 } from '../workbenches/micloudbackup/overlap.ts';
 import {
   computeLatestVerifyRunMarker,
@@ -2749,4 +2752,203 @@ test('MiCloudBackup recorder labels, presets, and overlap isolation', () => {
     formatOverlapLabelPreview(['普通录音', '通话录音', 'FM 录音', '应用录音'], 3, '个分类'),
     '普通录音、通话录音、FM 录音 等 4 个分类',
   );
+});
+
+test('MiCloudBackup directory conflict checks cover cross-type, nesting, case-insensitivity and private paths', () => {
+  assert.equal(pathsOverlap('/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/notes/todos'), true);
+  assert.equal(pathsOverlap('/nas/pool0/u10001/data/notes', '/nas/pool0/u10001/data/notes2'), false);
+
+  const noteTask: MiCloudTaskSummary = {
+    id: 'n1',
+    name: '云笔记主任务',
+    accountId: 'a1',
+    accountLabel: '账号1',
+    taskType: 'note',
+    targetDir: '/nas/pool0/u10001/data/Notes',
+    selectedAlbumIds: [],
+    selectedSharedAlbumIds: [],
+    includePrivateAlbum: false,
+    includePrivateNotes: true,
+    privateParentPath: '/nas/pool0/u10001/data/Notes',
+    privateFolderName: '私密笔记',
+    privateHideDot: true,
+    privateEffectivePath: '/nas/pool0/u10001/data/Notes/.私密笔记',
+    dirPreset: 'album_flat',
+    schedule: 'manual',
+    dailyTime: '03:00',
+    speedLimitKBps: 0,
+    exifBackfillJpeg: false,
+    enabled: true,
+    syncedCount: 0,
+    failedCount: 0,
+    lastRunAt: null,
+    lastRunStatus: '',
+    lastRunMessage: '',
+    runtimeState: 'idle',
+    progress: null,
+  };
+  const galleryTask: MiCloudTaskSummary = {
+    ...noteTask,
+    id: 'g1',
+    name: '相册任务',
+    taskType: 'gallery',
+    targetDir: '/nas/pool0/u10001/data/Photos',
+    selectedAlbumIds: ['1'],
+    includePrivateAlbum: true,
+    includePrivateNotes: false,
+    privateEffectivePath: '/nas/pool0/u10001/data/Photos/.私密',
+  };
+
+  // Editing self with its own hidden dot-private folder under targetDir must NOT conflict
+  const selfConflicts = computeDirectoryConflicts(
+    {
+      id: 'n1',
+      taskType: 'note',
+      accountId: 'a1',
+      targetDir: '/nas/pool0/u10001/data/Notes',
+      dirPreset: 'album_flat',
+      selectedAlbumIds: [],
+      selectedSharedAlbumIds: [],
+      includePrivateAlbum: true,
+      privateEffectivePath: '/nas/pool0/u10001/data/Notes/.私密笔记',
+    },
+    [noteTask, galleryTask],
+  );
+  assert.equal(selfConflicts.length, 0);
+
+  // Cross-type + case-insensitive nested directory conflict is caught
+  const cross = computeDirectoryConflicts(
+    {
+      taskType: 'contact',
+      accountId: 'a1',
+      targetDir: '/nas/pool0/u10001/data/notes/contacts',
+      dirPreset: 'album_flat',
+      selectedAlbumIds: [],
+      selectedSharedAlbumIds: [],
+      includePrivateAlbum: false,
+      privateEffectivePath: '',
+    },
+    [noteTask, galleryTask],
+  );
+  assert.equal(cross.length, 1);
+  assert.equal(cross[0].task.id, 'n1');
+  assert.equal(cross[0].reason, 'cross_type');
+
+  // Private path collision across types (note private -> gallery private) is caught
+  const privCollide = computeDirectoryConflicts(
+    {
+      taskType: 'note',
+      accountId: 'a1',
+      targetDir: '/nas/pool0/u10001/data/OtherNotes',
+      dirPreset: 'album_flat',
+      selectedAlbumIds: [],
+      selectedSharedAlbumIds: [],
+      includePrivateAlbum: true,
+      privateEffectivePath: '/nas/pool0/u10001/data/photos/.私密',
+    },
+    [noteTask, galleryTask],
+  );
+  assert.equal(privCollide.length, 1);
+  assert.equal(privCollide[0].task.id, 'g1');
+  assert.equal(privCollide[0].reason, 'cross_type');
+
+  // Same-type case-insensitive overlap is classified as sameDestLabels
+  const caseSame = computeTaskOverlaps(
+    {
+      taskType: 'note',
+      accountId: 'a1',
+      targetDir: '/nas/pool0/u10001/data/notes',
+      dirPreset: 'album_flat',
+      selectedAlbumIds: [],
+      selectedSharedAlbumIds: [],
+      includePrivateAlbum: false,
+      privateEffectivePath: '',
+    },
+    [noteTask],
+  );
+  assert.deepEqual(caseSame[0]?.sameDestLabels, ['云笔记']);
+
+  // Cross-type direct hidden child of another task's targetDir must NOT be exempted
+  const gSharedPriv: MiCloudTaskSummary = {
+    ...galleryTask,
+    id: 'g_shared',
+    privateEffectivePath: '/nas/pool0/u10001/data/Shared/.私密相册',
+  };
+  const crossHidden1 = computeDirectoryConflicts(
+    {
+      taskType: 'note',
+      accountId: 'a1',
+      targetDir: '/nas/pool0/u10001/data/Shared',
+      dirPreset: 'album_flat',
+      selectedAlbumIds: [],
+      selectedSharedAlbumIds: [],
+      includePrivateAlbum: false,
+      privateEffectivePath: '',
+    },
+    [gSharedPriv],
+  );
+  assert.equal(crossHidden1.length, 1);
+  assert.equal(crossHidden1[0].reason, 'private_collision');
+
+  const crossHidden2 = computeDirectoryConflicts(
+    {
+      taskType: 'note',
+      accountId: 'a1',
+      targetDir: '/nas/pool0/u10001/data/OtherNotes',
+      dirPreset: 'album_flat',
+      selectedAlbumIds: [],
+      selectedSharedAlbumIds: [],
+      includePrivateAlbum: true,
+      privateEffectivePath: '/nas/pool0/u10001/data/Photos/.私密笔记',
+    },
+    [galleryTask],
+  );
+  assert.equal(crossHidden2.length, 1);
+  assert.equal(crossHidden2[0].reason, 'private_collision');
+  assert.equal(crossHidden2[0].blocking, true);
+  assert.equal(crossHidden1[0].blocking, true);
+  assert.equal(cross[0].blocking, true);
+  assert.equal(privCollide[0].blocking, true);
+
+  // Same-type nested & exact-same conflicts are now blocking under unified exclusivity
+  const sameNested = computeDirectoryConflicts(
+    {
+      taskType: 'note',
+      accountId: 'a1',
+      targetDir: '/nas/pool0/u10001/data/Notes/sub',
+      dirPreset: 'album_flat',
+      selectedAlbumIds: [],
+      selectedSharedAlbumIds: [],
+      includePrivateAlbum: false,
+      privateEffectivePath: '',
+    },
+    [noteTask],
+  );
+  assert.equal(sameNested.length, 1);
+  assert.equal(sameNested[0].blocking, true);
+
+  const sameExact = computeDirectoryConflicts(
+    {
+      taskType: 'note',
+      accountId: 'a1',
+      targetDir: '/nas/pool0/u10001/data/Notes',
+      dirPreset: 'album_flat',
+      selectedAlbumIds: [],
+      selectedSharedAlbumIds: [],
+      includePrivateAlbum: false,
+      privateEffectivePath: '',
+    },
+    [noteTask],
+  );
+  assert.equal(sameExact.length, 1);
+  assert.equal(sameExact[0].reason, 'same_type');
+  assert.equal(sameExact[0].blocking, true);
+
+  // NFC, casefold (ß/SS), & trailing dot/space SMB path equivalence + intra-task private checks
+  assert.equal(pathsOverlap('/nas/pool0/u10001/data/Café ', '/nas/pool0/u10001/data/Cafe\u0301/sub'), true);
+  assert.equal(pathsOverlap('/nas/pool0/u10001/data/Straße', '/nas/pool0/u10001/data/STRASSE/sub'), true);
+  assert.ok(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes'));
+  assert.ok(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes/todos'));
+  assert.ok(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes/_history'));
+  assert.equal(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes/.私密'), null);
 });

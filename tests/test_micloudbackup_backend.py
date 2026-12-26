@@ -64,6 +64,26 @@ crypto_openssl, e2ee, auth, exif, paths, xmp, audio_meta, ledger, gallery, recor
 from hub.security import DataPoolSandbox, SecurityBoundaryError  # noqa: E402
 
 
+@contextlib.contextmanager
+def _isolated_micloud_fixture(client_factory, *, aid="fixture", user_id="100", **service_options):
+    """Offline service, synthetic account, and data pool with deterministic cleanup."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        pool = root / "pool0"
+        data = pool / "u100" / "data"
+        data.mkdir(parents=True)
+        svc = service.MiCloudBackupService(
+            root / "state", DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False),
+            client_factory=client_factory, start_scheduler=False, start_realtime=False, **service_options,
+        )
+        try:
+            svc._accounts_meta[aid] = {"userId": user_id, "nickname": "fixture", "status": "ok"}
+            svc._sessions[aid] = {"userId": user_id, "deviceId": "fixture", "cloudCookies": {"serviceToken": "fixture"}}
+            yield svc, root, data, aid
+        finally:
+            svc.close()
+
+
 def _make_fake_response(data: bytes, status: int = 200):
     class _Resp:
         def __init__(self, payload: bytes, code: int) -> None:
@@ -1408,42 +1428,45 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertIn(exif_cloud_sha1, known_exif_sha1s)
                 self.assertIn(patched_disk_sha1, known_exif_sha1s)
 
-                # Create overlapping Task 2 pointing at the exact same album & destination
-                t2_id = svc.save_task({
-                    "name": "全量任务",
-                    "accountId": aid,
-                    "targetDir": "/nas/pool0/u10001/data/MiPhotos",
-                    "selectedAlbumIds": ["1"],
-                    "dirPreset": "album_flat",
-                    "exifBackfillJpeg": False,
-                    "schedule": "manual",
-                })["task"]["id"]
+                # Same-dir Task 2 is now rejected under unified exclusivity (409 TASK_DIR_CONFLICT),
+                # and recreating over the non-empty folder after deleting Task 1 is rejected (409 TASK_DIR_NOT_EMPTY).
+                with self.assertRaises(service.MiCloudError) as ctx_dup:
+                    svc.save_task({
+                        "name": "全量任务",
+                        "accountId": aid,
+                        "targetDir": "/nas/pool0/u10001/data/MiPhotos",
+                        "selectedAlbumIds": ["1"],
+                        "dirPreset": "album_flat",
+                        "exifBackfillJpeg": False,
+                        "schedule": "manual",
+                    })
+                self.assertEqual(ctx_dup.exception.code, "TASK_DIR_CONFLICT")
 
+                # Re-running the same Task 1 skips everything with zero extra /storage calls or duplicates
                 client_holder["c"].storage_calls.clear()
-                svc.enqueue_task(t2_id)
+                svc.enqueue_task(t1_id)
                 self.assertTrue(svc.run_next_job_sync())
-
-                # Zero cloud /storage calls, zero re-downloads, zero duplicate files created
                 self.assertEqual(client_holder["c"].storage_calls, [])
-                runs_t2 = svc.list_runs(task_id=t2_id, limit=1)
-                self.assertEqual(runs_t2[0]["downloadedCount"], 0)
-                self.assertEqual(runs_t2[0]["skippedCount"], 3)
-                self.assertEqual(runs_t2[0]["failedCount"], 0)
+                runs_t1_r2 = svc.list_runs(task_id=t1_id, limit=1)
+                self.assertEqual(runs_t1_r2[0]["downloadedCount"], 0)
+                self.assertEqual(runs_t1_r2[0]["skippedCount"], 3)
+                self.assertEqual(runs_t1_r2[0]["failedCount"], 0)
                 files_after_t2 = sorted(p.name for p in cam_dir.iterdir() if p.is_file())
                 self.assertEqual(files_after_t2, files_after_t1)
 
-                # Deleting Task 1 must keep Task 2's ledger disk_sha1 continuity and non-zero size
+                # Deleting Task 1 keeps files on disk and blocks plain recreate on non-empty targetDir
                 svc.delete_task(t1_id)
-                known_after_delete = lgr.find_known_disk_sha1s("p_exif")
-                self.assertIn(patched_disk_sha1, known_after_delete)
-                with lgr._lock:
-                    row = lgr._conn.execute(
-                        "SELECT size_bytes, disk_sha1 FROM synced_items WHERE task_id = ? AND item_id = ?",
-                        (t2_id, "p_exif"),
-                    ).fetchone()
-                self.assertIsNotNone(row)
-                self.assertGreater(int(row["size_bytes"]), 0)
-                self.assertEqual(str(row["disk_sha1"]), patched_disk_sha1)
+                self.assertTrue((cam_dir / "noexif.jpg").is_file())
+                with self.assertRaises(service.MiCloudError) as ctx_ne:
+                    svc.save_task({
+                        "name": "重建任务",
+                        "accountId": aid,
+                        "targetDir": "/nas/pool0/u10001/data/MiPhotos",
+                        "selectedAlbumIds": ["1"],
+                        "dirPreset": "album_flat",
+                        "schedule": "manual",
+                    })
+                self.assertEqual(ctx_ne.exception.code, "TASK_DIR_NOT_EMPTY")
             finally:
                 svc.close()
 
@@ -2298,22 +2321,46 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             )
             try:
                 aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
-                tid_a = svc.save_task({
-                    "name": "父目录任务",
-                    "accountId": aid,
-                    "targetDir": "/nas/pool0/u10001/data/Backup",
-                    "selectedAlbumIds": ["1"],
-                    "dirPreset": "album_flat",
-                    "schedule": "manual",
-                })["task"]["id"]
-                svc.save_task({
-                    "name": "子目录任务",
-                    "accountId": aid,
-                    "targetDir": "/nas/pool0/u10001/data/Backup/Videos",
-                    "selectedAlbumIds": ["2"],
-                    "dirPreset": "album_flat",
-                    "schedule": "manual",
-                })
+                # Creating a new task over an already non-empty folder is rejected.
+                with self.assertRaises(service.MiCloudError) as ctx_ne:
+                    svc.save_task({
+                        "name": "父目录任务",
+                        "accountId": aid,
+                        "targetDir": "/nas/pool0/u10001/data/Backup",
+                        "selectedAlbumIds": ["1"],
+                        "dirPreset": "album_flat",
+                        "schedule": "manual",
+                    })
+                self.assertEqual(ctx_ne.exception.code, "TASK_DIR_NOT_EMPTY")
+                # Inject legacy nested configs directly to verify delete_task still protects child staging.
+                tid_a = "task_legacy_parent"
+                tid_b = "task_legacy_child"
+                with svc._lock:
+                    svc._tasks[tid_a] = {
+                        "id": tid_a,
+                        "name": "父目录任务",
+                        "accountId": aid,
+                        "taskType": "gallery",
+                        "targetDir": "/nas/pool0/u10001/data/Backup",
+                        "selectedAlbumIds": ["1"],
+                        "selectedSharedAlbumIds": [],
+                        "dirPreset": "album_flat",
+                        "schedule": "manual",
+                        "enabled": True,
+                    }
+                    svc._tasks[tid_b] = {
+                        "id": tid_b,
+                        "name": "子目录任务",
+                        "accountId": aid,
+                        "taskType": "gallery",
+                        "targetDir": "/nas/pool0/u10001/data/Backup/Videos",
+                        "selectedAlbumIds": ["2"],
+                        "selectedSharedAlbumIds": [],
+                        "dirPreset": "album_flat",
+                        "schedule": "manual",
+                        "enabled": True,
+                    }
+                    svc._save_config_locked()
 
                 # Deleting parent-dir task A MUST NOT wipe child-dir task B staging files.
                 svc.delete_task(tid_a)
@@ -4438,6 +4485,9 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 tid = svc.save_task({"name": "namespace", "accountId": aid, "taskType": "drive",
                     "targetDir": "/nas/pool0/u100/data/namespace", "driveScope": "all", "schedule": "manual"})["task"]["id"]
                 book = svc._get_ledger(aid)
+                # Simulate an existing legacy task whose directory already contains an unrelated file.
+                with svc._lock:
+                    svc._tasks[tid]["targetDirPendingEmptyCheck"] = False
                 (data / "namespace").mkdir(exist_ok=True)
                 (data / "namespace/occupied.txt").write_bytes(b"unrelated-local-file")
 
@@ -4570,6 +4620,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc._sessions[aid] = {"userId": "100", "deviceId": "fixture", "cloudCookies": {"serviceToken": "fixture"}}
                 tid = svc.save_task({"name": "legacy", "accountId": aid, "taskType": "drive",
                     "targetDir": "/nas/pool0/u100/data/legacy", "driveScope": "all", "schedule": "manual"})["task"]["id"]
+                # This fixture simulates an already-initialized task from an older config.
+                svc._tasks[tid].pop("targetDirPendingEmptyCheck", None)
                 book = svc._get_ledger(aid)
                 book.replace_drive_nodes(tid, nodes)
                 book.set_cursor(tid, drive.DRIVE_SYNC_CURSOR_KEY, "old")
@@ -4716,9 +4768,6 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 root = Path(tmp)
                 pool = root / "pool0"
                 target = pool / "u100" / "data" / "legacy"
-                (target / "Docs").mkdir(parents=True)
-                (target / "Docs/a.txt").write_bytes(b"")
-                (target / "Docs/local.txt").write_bytes(b"keep unrelated data")
                 # A legacy ledger can claim a root file name that SMB-equates
                 # to a directory containing another backed-up file.
                 nodes = [node("D", "0", "Docs", "folder"),
@@ -4743,6 +4792,10 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     svc._sessions[aid] = {"userId": "100", "deviceId": "fixture", "cloudCookies": {"serviceToken": "fixture"}}
                     tid = svc.save_task({"name": "legacy", "accountId": aid, "taskType": "drive",
                         "targetDir": "/nas/pool0/u100/data/legacy", "driveScope": "all", "schedule": "manual"})["task"]["id"]
+                    svc._tasks[tid].pop("targetDirPendingEmptyCheck", None)
+                    (target / "Docs").mkdir(parents=True)
+                    (target / "Docs/a.txt").write_bytes(b"")
+                    (target / "Docs/local.txt").write_bytes(b"keep unrelated data")
                     book = svc._get_ledger(aid)
                     book.replace_drive_nodes(tid, nodes)
                     book.set_cursor(tid, drive.DRIVE_SYNC_CURSOR_KEY, "old")
@@ -5771,6 +5824,2824 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertEqual(removed, 1)
                 self.assertFalse(stale_tmp.exists())
                 self.assertFalse(staging.exists())
+            finally:
+                svc.close()
+
+    def _make_text_e2ee_payload(self, plaintext: str, app_key_bytes: bytes, app_key_ver: int = 100) -> tuple[str, dict[str, Any]]:
+        import zlib
+
+        rk = os.urandom(32)
+        iv = os.urandom(16)
+        wrapped_rk = e2ee.aes_256_gcm_encrypt(app_key_bytes, iv, rk, b"") + struct.pack(">I", zlib.crc32(rk) & 0xFFFFFFFF)
+        ct = e2ee.TEXT_E2EE_HEADER + e2ee.aes_256_gcm_encrypt(rk, iv, plaintext.encode("utf-8"), b"")
+        return e2ee.b64u_encode(ct), {
+            "appKeyVersion": app_key_ver,
+            "encryptedRecordKey": e2ee.b64u_encode(wrapped_rk),
+            "recordIV": e2ee.b64u_encode(iv),
+        }
+
+    def test_e2ee_text_decryption_header_missing_key_and_tamper(self) -> None:
+        app_key = os.urandom(32)
+        keys = {100: e2ee.b64u_encode(app_key)}
+        cipher_b64, enc_info = self._make_text_e2ee_payload("你好，小米云 E2EE 文本", app_key, 100)
+        self.assertEqual(e2ee.decrypt_e2ee_text(cipher_b64, enc_info, keys), "你好，小米云 E2EE 文本")
+        # Plaintext passthrough when encryptInfo is absent
+        self.assertEqual(e2ee.decrypt_e2ee_text("plain text", None, keys), "plain text")
+        # Missing key raises E2EE_UNLOCK_REQUIRED
+        with self.assertRaises(e2ee.E2eeError) as ctx_miss:
+            e2ee.decrypt_e2ee_text(cipher_b64, enc_info, {})
+        self.assertEqual(ctx_miss.exception.code, "E2EE_UNLOCK_REQUIRED")
+        # Tampered magic-header ciphertext must raise (never silently fallback)
+        bad_raw = bytearray(e2ee.b64u_decode(cipher_b64))
+        bad_raw[-1] ^= 0xFF
+        with self.assertRaises(e2ee.E2eeError) as ctx_bad:
+            e2ee.decrypt_e2ee_text(e2ee.b64u_encode(bytes(bad_raw)), enc_info, keys)
+        self.assertEqual(ctx_bad.exception.code, "E2EE_DECRYPT_FAILED")
+        # Malformed base64 in encryptInfo must raise E2eeError instead of binascii.Error
+        with self.assertRaises(e2ee.E2eeError) as ctx_b64:
+            e2ee.unwrap_record_key(
+                {"appKeyVersion": 100, "encryptedRecordKey": "a", "recordIV": enc_info["recordIV"]},
+                keys,
+            )
+        self.assertEqual(ctx_b64.exception.code, "E2EE_METADATA_INVALID")
+
+    def test_note_lists_reject_malformed_active_rows_and_preserve_explicit_tombstones(self) -> None:
+        import notes as notes_mod
+
+        class _ListClient:
+            def __init__(self, data: dict[str, Any]) -> None:
+                self.data = data
+
+            def get_json(self, _path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                return 200, {"code": 0, "data": self.data}
+
+        normal = notes_mod.list_notes_and_folders
+        private = notes_mod.list_private_notes
+        todo = lambda c: notes_mod.list_todos(c, {})
+        for load_list, page in (
+            (normal, {"lastPage": True, "entries": [None]}),
+            (normal, {"lastPage": True, "entries": [{"subject": "no id"}]}),
+            (normal, {"lastPage": True, "entries": [], "folders": [None]}),
+            (normal, {"lastPage": True, "entries": [], "folders": [{"name": "no id"}]}),
+            (private, {"lastPage": True, "entries": [None]}),
+            (private, {"lastPage": True, "entries": [{"id": False}]}),
+            (todo, {"hasMore": False, "records": [None]}),
+            (todo, {"hasMore": False, "records": [{"contentJson": {"content": "no id"}}]}),
+            (todo, {"hasMore": False, "records": [{"id": "t", "contentJson": None}]}),
+            (todo, {"hasMore": False, "records": [{"id": "t", "contentJson": {"entity": []}}]}),
+        ):
+            with self.subTest(page=page):
+                with self.assertRaises(auth.MiCloudError) as err:
+                    load_list(_ListClient(page))
+                self.assertEqual(err.exception.code, "PAGINATION_INCOMPLETE")
+
+        entries, folders = normal(_ListClient({
+            "lastPage": True,
+            "entries": [
+                {"id": "n", "folderId": "4"},
+                {"id": "gone", "folderId": "0"},
+                {"id": "gone", "status": "deleted"},
+                {"folderId": "2"},  # private row is outside the ordinary list
+                {"status": "deleted"},
+            ],
+            "folders": [{"id": "4", "name": "work"}, {"status": "deleted"}, {"id": "2"}],
+        }))
+        self.assertEqual([e["id"] for e in entries], ["n"])
+        self.assertEqual(folders["4"], "work")
+        self.assertNotIn("2", folders)
+        self.assertEqual(private(_ListClient({
+            "lastPage": True, "entries": [{"id": "gone"}, {"id": "gone", "status": "deleted"}],
+        })), [])
+        records = todo(_ListClient({
+            "hasMore": False,
+            "records": [
+                {"id": "inactive", "contentJson": {"content": "old"}},
+                {"id": "inactive", "status": "deleted"},
+                {"status": "deleted"},
+                {"id": "direct", "contentJson": {"content": "direct"}},
+                {"id": "nested", "contentJson": {"entity": {"content": "nested"}}},
+            ],
+        }))
+        self.assertEqual({r["id"]: r["content"] for r in records}, {"direct": "direct", "nested": "nested"})
+        self.assertEqual(todo(_ListClient({"hasMore": False, "records": []})), [])
+
+    def test_note_malformed_todo_snapshot_and_shared_attachment_repair(self) -> None:
+        att_bytes = b"\x89PNG\r\n\x1a\nshared-note-fixture"
+        att_sha = hashlib.sha1(att_bytes).hexdigest()
+
+        class _NoteClient:
+            malformed_todo = False
+
+            def send_auto_renewal(self) -> bool:
+                return True
+
+            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                if path.startswith("/note/full/page"):
+                    return 200, {"code": 0, "data": {
+                        "lastPage": True,
+                        "folders": [{"id": "4", "subject": "work"}],
+                        "entries": [{"id": nid, "folderId": "4"} for nid in ("n1", "n2")],
+                    }}
+                if path.startswith("/note/note/"):
+                    nid = path.split("/")[3]
+                    return 200, {"code": 0, "data": {"entry": {
+                        "id": nid, "folderId": "4", "subject": f"note-{nid}", "content": "fixture",
+                        "setting": {"data": [{"fileId": "shared", "mimeType": "image/png", "digest": att_sha}]},
+                    }}}
+                if path.startswith("/file/full/v2"):
+                    return 200, {"code": 0, "data": {"kss": {
+                        "secure_key": "", "blocks": [{"sha1": att_sha, "urls": ["https://example.invalid/att.png"]}],
+                    }}}
+                if path.startswith("/todo/v1/user/records"):
+                    recs = [None] if self.malformed_todo else [{"id": "t1", "contentJson": {"content": "keep me"}}]
+                    return 200, {"code": 0, "data": {"hasMore": False, "records": recs}}
+                return 404, {"code": 404}
+
+            def open_download_stream(self, _url: str, **_kw: Any) -> Any:
+                return io.BytesIO(att_bytes)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            data_dir = pool / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            client = _NoteClient()
+            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: client, start_scheduler=False, start_realtime=False)  # type: ignore[arg-type,return-value]
+            try:
+                aid = "acct_note_shared"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "Note", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
+                svc._e2ee_keys[aid] = {"micloud": [{"appKeyVersion": 100, "appKey": e2ee.b64u_encode(b"\0" * 32)}]}
+                tid = svc.save_task({
+                    "name": "note fixtures", "accountId": aid, "taskType": "note",
+                    "targetDir": "/nas/pool0/u100/data/notes", "schedule": "manual",
+                    "includeTodo": True, "noteArchiveHistory": False,
+                })["task"]["id"]
+                lgr = svc._get_ledger(aid)
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "succeeded")
+
+                todo_dir = data_dir / "notes" / "todos"
+                initial_todos = {p.name: p.read_bytes() for p in todo_dir.iterdir() if p.is_file()}
+                self.assertEqual(json.loads(initial_todos["todos.json"])["count"], 1)
+                client.malformed_todo = True
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "failed")
+                svc.enqueue_repair(tid, [{"itemId": "todo:json", "action": "overwrite"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "failed")
+                self.assertEqual({p.name: p.read_bytes() for p in todo_dir.iterdir() if p.is_file()}, initial_todos)
+                client.malformed_todo = False
+
+                ids = ["note_att:n1:shared", "note_att:n2:shared"]
+                records = [lgr.get_synced_item(tid, iid) for iid in ids]
+                self.assertTrue(all(records))
+                rel = records[0]["relPath"]
+                self.assertEqual(records[1]["relPath"], rel)
+                p = data_dir / "notes" / rel
+                self.assertEqual(p.read_bytes(), att_bytes)
+
+                # Equal-length corruption is not repaired by a simple skip-on-size sync.
+                p.write_bytes(b"x" * len(att_bytes))
+                svc.enqueue_verify(tid, verify_mode="deep")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual({it["itemId"] for it in svc.get_verify_report(tid)["report"]["items"]}, set(ids))
+                svc.enqueue_repair(tid, [{"itemId": ids[0], "action": "copy"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(lgr.get_synced_item(tid, ids[0])["relPath"], rel)
+                self.assertNotEqual(p.read_bytes(), att_bytes)
+                self.assertEqual({it["itemId"] for it in svc.get_verify_report(tid)["report"]["items"]}, set(ids))
+                svc.enqueue_repair(tid, [{"itemId": ids[0], "action": "overwrite"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "succeeded")
+                self.assertEqual(p.read_bytes(), att_bytes)
+                self.assertEqual(svc.get_verify_report(tid)["report"]["items"], [])
+
+                # Both aliases also recover when their physical file is missing.
+                p.unlink()
+                svc.enqueue_verify(tid, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                svc.enqueue_repair(tid, [{"itemId": ids[1], "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(p.read_bytes(), att_bytes)
+                self.assertEqual(svc.get_verify_report(tid)["report"]["items"], [])
+                svc.enqueue_verify(tid, verify_mode="deep")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.get_verify_report(tid)["report"]["items"], [])
+
+                # A different attachment identity sharing the path remains a legacy conflict.
+                lgr.record_synced_item(task_id=tid, item_id="note_att:n3:other", album_id="4", is_shared=False,
+                    file_name=p.name, rel_path=rel, size_bytes=len(att_bytes), sha1=att_sha, disk_sha1=att_sha,
+                    media_type="attachment", mime_type="image/png", date_taken_ms=0)
+                p.write_bytes(b"another fixture")
+                svc.enqueue_verify(tid, verify_mode="deep")
+                self.assertTrue(svc.run_next_job_sync())
+                svc.enqueue_repair(tid, [{"itemId": ids[0], "action": "overwrite"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "failed")
+                self.assertEqual(p.read_bytes(), b"another fixture")
+            finally:
+                svc.close()
+
+    def test_note_service_markdown_mindmap_attachment_todo_private_history_verify_and_repair(self) -> None:
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_dir = pool_mount / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
+
+            app_key = os.urandom(32)
+            app_key_b64 = e2ee.b64u_encode(app_key)
+            png_bytes = b"\x89PNG\r\n\x1a\n" + b"note-img-data" * 5
+            png_sha = hashlib.sha1(png_bytes).hexdigest()
+            state = {"note1_rev": 1}
+
+            n1_ct_v1, n1_enc_v1 = self._make_text_e2ee_payload(
+                '<text>第一版笔记内容</text><input type="checkbox" checked="true">已完成事项</input><bullet>要点一</bullet>',
+                app_key,
+            )
+            n1_ct_v2, n1_enc_v2 = self._make_text_e2ee_payload(
+                '<text>第二版已修改内容</text>',
+                app_key,
+            )
+            priv_ct, priv_enc = self._make_text_e2ee_payload("<text>机密私密笔记</text>", app_key)
+            todo_ct, todo_enc = self._make_text_e2ee_payload("买牛奶", app_key)
+
+            class _FakeNoteClient:
+                def send_auto_renewal(self) -> bool:
+                    return True
+
+                def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                    if path.startswith("/note/full/page"):
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "lastPage": True,
+                                "syncTag": "nt1",
+                                "folders": [{"id": "4", "subject": "工作", "status": "normal"}],
+                                "entries": [
+                                    {"id": "n1", "folderId": "4", "status": "normal", "subject": "项目笔记"},
+                                    {"id": "n_mind", "folderId": "0", "status": "normal", "subject": "导图"},
+                                ],
+                            },
+                        }
+                    if path.startswith("/note/full/folder"):
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "lastPage": True,
+                                "lastNoteId": "np1",
+                                "entries": [{"id": "np1", "folderId": "2", "status": "normal", "subject": "私密日记"}],
+                            },
+                        }
+                    if path.startswith("/note/note/n1/"):
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "entry": {
+                                    "id": "n1",
+                                    "folderId": "4",
+                                    "subject": "项目笔记",
+                                    "createDate": 1700000000000,
+                                    "modifyDate": 1700000100000 if state["note1_rev"] == 1 else 1700000200000,
+                                    "content": n1_ct_v1 if state["note1_rev"] == 1 else n1_ct_v2,
+                                    "snippet": "摘要",
+                                    "encryptInfo": n1_enc_v1 if state["note1_rev"] == 1 else n1_enc_v2,
+                                    "setting": {
+                                        "data": [{"fileId": "att1", "mimeType": "image/png", "digest": png_sha}]
+                                    },
+                                }
+                            },
+                        }
+                    if path.startswith("/note/note/n_mind/"):
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "entry": {
+                                    "id": "n_mind",
+                                    "folderId": "0",
+                                    "subject": "架构导图",
+                                    "content": "",
+                                    "extraInfo": json.dumps(
+                                        {
+                                            "note_content_type": "mind",
+                                            "mind_content": {
+                                                "text": "中心主题",
+                                                "children": [{"text": "分支A"}, {"text": "分支B"}],
+                                            },
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                }
+                            },
+                        }
+                    if path.startswith("/note/note/np1/"):
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "entry": {
+                                    "id": "np1",
+                                    "folderId": "2",
+                                    "subject": "私密日记",
+                                    "content": priv_ct,
+                                    "snippet": priv_ct,
+                                    "encryptInfo": priv_enc,
+                                    "setting": {
+                                        "data": [{"fileId": "att_priv", "mimeType": "image/png", "digest": png_sha}]
+                                    },
+                                }
+                            },
+                        }
+                    if path.startswith("/file/full/v2"):
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "kss": {
+                                    "secure_key": "",
+                                    "blocks": [{"sha1": png_sha, "urls": ["https://example.invalid/att1.png"]}],
+                                }
+                            },
+                        }
+                    if path.startswith("/todo/v1/user/records"):
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "hasMore": False,
+                                "syncToken": "td1",
+                                "records": [
+                                    {
+                                        "id": "t1",
+                                        "status": "normal",
+                                        "contentJson": {
+                                            "entity": {
+                                                "id": "t1",
+                                                "content": todo_ct,
+                                                "plainText": todo_ct,
+                                                "isFinish": 0,
+                                                "encryptInfo": todo_enc,
+                                            }
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    return 404, {"code": 404}
+
+                def open_download_stream(self, _url: str, **_kw: Any) -> Any:
+                    return io.BytesIO(png_bytes)
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda _s, _cb: _FakeNoteClient(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+            )
+            try:
+                aid = "acct_note"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "Note", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
+                svc._e2ee_keys[aid] = {"micloud": [{"appKeyVersion": 100, "appKey": app_key_b64}]}
+
+                summary = svc.get_note_summary(aid)
+                self.assertEqual(summary["noteCount"], 2)
+                self.assertEqual(summary["privateNoteCount"], 1)
+                self.assertEqual(summary["todoCount"], 1)
+
+                # Private notes require confirmation & dot-forbidden validation
+                with self.assertRaises(service.MiCloudError) as ctx_conf:
+                    svc.save_task(
+                        {
+                            "name": "云笔记",
+                            "accountId": aid,
+                            "taskType": "note",
+                            "targetDir": "/nas/pool0/u100/data/notes",
+                            "includePrivateNotes": True,
+                            "privateNotesConfirmed": False,
+                            "privateFolderName": "私密笔记",
+                        }
+                    )
+                self.assertEqual(ctx_conf.exception.code, "PRIVATE_CONFIRM_REQUIRED")
+                with self.assertRaises(SecurityBoundaryError) as ctx_dot:
+                    svc.save_task(
+                        {
+                            "name": "云笔记",
+                            "accountId": aid,
+                            "taskType": "note",
+                            "targetDir": "/nas/pool0/u100/data/notes",
+                            "includePrivateNotes": True,
+                            "privateNotesConfirmed": True,
+                            "privateFolderName": ".hidden",
+                        }
+                    )
+                self.assertEqual(ctx_dot.exception.code, "PRIVATE_FOLDER_DOT_FORBIDDEN")
+
+                tid = svc.save_task(
+                    {
+                        "name": "云笔记完整备份",
+                        "accountId": aid,
+                        "taskType": "note",
+                        "targetDir": "/nas/pool0/u100/data/notes",
+                        "includeTodo": True,
+                        "noteArchiveHistory": True,
+                        "includePrivateNotes": True,
+                        "privateNotesConfirmed": True,
+                        "privateParentPath": "/nas/pool0/u100/data/notes_priv_parent",
+                        "privateFolderName": "私密笔记",
+                        "privateHideDot": True,
+                        "schedule": "manual",
+                    }
+                )["task"]["id"]
+
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+
+                notes_root = data_dir / "notes"
+                priv_root = data_dir / "notes_priv_parent" / ".私密笔记"
+                work_mds = list((notes_root / "工作").glob("*.md"))
+                self.assertEqual(len(work_mds), 1)
+                md_text = work_mds[0].read_text(encoding="utf-8")
+                self.assertIn("第一版笔记内容", md_text)
+                self.assertIn("- [x] 已完成事项", md_text)
+                self.assertIn("- 要点一", md_text)
+                self.assertIn("attachments/att1.png", md_text)
+                self.assertEqual((notes_root / "工作" / "attachments" / "att1.png").read_bytes(), png_bytes)
+                # Raw JSON must NOT contain encryptInfo
+                work_json = list((notes_root / "工作").glob("*.json"))[0].read_text(encoding="utf-8")
+                self.assertNotIn("encryptInfo", work_json)
+                # Mindmap rendered
+                mind_md = list((notes_root / "未分类").glob("*.md"))[0].read_text(encoding="utf-8")
+                self.assertIn("## 中心主题", mind_md)
+                self.assertIn("- 分支A", mind_md)
+                # Todos rendered
+                todo_md = (notes_root / "todos" / "todos.md").read_text(encoding="utf-8")
+                self.assertIn("买牛奶", todo_md)
+                # Private note isolated under .私密笔记
+                priv_mds = list(priv_root.glob("*.md"))
+                self.assertEqual(len(priv_mds), 1)
+                self.assertIn("机密私密笔记", priv_mds[0].read_text(encoding="utf-8"))
+                self.assertEqual(list(notes_root.rglob("*私密日记*")), [])
+
+                # Edit n1 -> old version archived to _history/
+                state["note1_rev"] = 2
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertIn("第二版已修改内容", work_mds[0].read_text(encoding="utf-8"))
+                hist_mds = list((notes_root / paths.DRIVE_HISTORY_DIR_NAME).rglob("*.md"))
+                self.assertEqual(len(hist_mds), 1)
+                self.assertIn("第一版笔记内容", hist_mds[0].read_text(encoding="utf-8"))
+
+                # Unchanged sync must download 0 files and must NOT bloat _history/todos/
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                latest_note_run = svc.list_runs(task_id=tid, limit=1)[0]
+                self.assertEqual(latest_note_run["downloadedCount"], 0)
+                todos_hist_dir = notes_root / paths.DRIVE_HISTORY_DIR_NAME / "todos"
+                self.assertFalse(todos_hist_dir.exists())
+
+                # Verify & repair private note attachment (with missing attachments dir)
+                priv_att = priv_root / "attachments" / "att_priv.png"
+                self.assertEqual(priv_att.read_bytes(), png_bytes)
+                priv_att.unlink()
+                (priv_root / "attachments").rmdir()
+                svc.enqueue_verify(tid, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                rep_priv = svc.get_verify_report(tid)["report"]
+                self.assertEqual(rep_priv["missingCount"], 1)
+                self.assertEqual(rep_priv["items"][0]["itemId"], "note_att:np1:att_priv")
+                svc.enqueue_repair(tid, [{"itemId": "note_att:np1:att_priv", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(priv_att.read_bytes(), png_bytes)
+
+                # Remove todo md -> quick verify detects missing -> repair restores
+                (notes_root / "todos" / "todos.md").unlink()
+                svc.enqueue_verify(tid, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                rep = svc.get_verify_report(tid)["report"]
+                self.assertEqual(rep["missingCount"], 1)
+                self.assertEqual(rep["items"][0]["itemId"], "todo:md")
+                svc.enqueue_repair(tid, [{"itemId": "todo:md", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertIn("买牛奶", (notes_root / "todos" / "todos.md").read_text(encoding="utf-8"))
+
+                # Reserved folder disambiguation (`_history`, `todos`/`TODOS`), XML <quote> & comparison operators,
+                # exact attachment ID precedence, and single corrupt E2EE note isolation
+                import notes as _notes_mod
+                import structured_io as _sio_mod
+
+                self.assertNotEqual(
+                    _sio_mod.sanitize_structured_name("_history", "123456", reserved_names=frozenset({"_history", "todos"})).lower(),
+                    "_history",
+                )
+                self.assertNotEqual(
+                    _sio_mod.sanitize_structured_name("TODOS", "123456", reserved_names=frozenset({"_history", "todos"})).lower(),
+                    "todos",
+                )
+                quote_md = _notes_mod.note_xml_to_markdown(
+                    {"id": "q1", "content": "<quote>引用文本</quote>"},
+                    "未分类",
+                )
+                self.assertIn("> 引用文本", quote_md)
+                bold_md = _notes_mod.note_xml_to_markdown(
+                    {"id": "b1", "content": "<b>Bold text</b>"},
+                    "未分类",
+                )
+                self.assertIn("**Bold text**", bold_md)
+                cmp_md = _notes_mod.note_xml_to_markdown(
+                    {"id": "c1", "content": "<text>if x < 5 then ok\nand y > 3"},
+                    "未分类",
+                )
+                self.assertIn("if x < 5 then ok", cmp_md)
+                self.assertIn("and y > 3", cmp_md)
+                used_att_keys: set[str] = set()
+                replaced = _notes_mod._replace_smiley_attachments(
+                    "☺ 12345678",
+                    {"1234567890": "attachments/long.png", "12345678": "attachments/exact.png"},
+                    used_att_keys,
+                )
+                self.assertIn("attachments/exact.png", replaced)
+                self.assertNotIn("long.png", replaced)
+
+                # Corrupt E2EE note must be recorded individually without aborting sibling notes
+                bad_ct_raw = bytearray(e2ee.b64u_decode(n1_ct_v2))
+                bad_ct_raw[-1] ^= 0xFF
+                orig_get_json = _FakeNoteClient.get_json
+
+                def _corrupt_note_get_json(self_c: Any, path: str, **kw: Any) -> tuple[int, dict[str, Any]]:
+                    if path.startswith("/note/note/n1/"):
+                        st, payload = orig_get_json(self_c, path, **kw)
+                        payload["data"]["entry"]["content"] = e2ee.b64u_encode(bytes(bad_ct_raw))
+                        return st, payload
+                    return orig_get_json(self_c, path, **kw)
+
+                _FakeNoteClient.get_json = _corrupt_note_get_json  # type: ignore[method-assign]
+                try:
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                    # Repair batch containing corrupt note + healthy todo must isolate corrupt note
+                    (notes_root / "todos" / "todos.md").unlink()
+                    svc.enqueue_repair(
+                        tid,
+                        [
+                            {"itemId": "note_md:n1", "action": "overwrite"},
+                            {"itemId": "todo:md", "action": "redownload"},
+                        ],
+                    )
+                    self.assertTrue(svc.run_next_job_sync())
+                    self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "partial")
+                    self.assertTrue((notes_root / "todos" / "todos.md").is_file())
+                finally:
+                    _FakeNoteClient.get_json = orig_get_json  # type: ignore[method-assign]
+                self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "partial")
+                self.assertTrue(any(it["itemId"] == "note:n1" for it in svc.list_failed_items(tid)["items"]))
+                # note-summary cache works and invalidates on refresh=True / refresh_account
+                self.assertTrue(svc.get_note_summary(aid, refresh=False)["cached"])
+                self.assertFalse(svc.get_note_summary(aid, refresh=True)["cached"])
+                # 409 TASK_RUNNING when changing targetDir while task is active
+                with svc._queue_cond:
+                    svc._active_job = {"taskId": tid, "accountId": aid, "cancel": threading.Event(), "progress": {}}
+                try:
+                    with self.assertRaises(service.MiCloudError) as ctx_run:
+                        svc.save_task(
+                            {
+                                "id": tid,
+                                "name": "云笔记完整备份",
+                                "accountId": aid,
+                                "taskType": "note",
+                                "targetDir": "/nas/pool0/u100/data/notes_moved",
+                                "schedule": "manual",
+                            }
+                        )
+                    self.assertEqual(ctx_run.exception.code, "TASK_RUNNING")
+                finally:
+                    with svc._queue_cond:
+                        svc._active_job = None
+            finally:
+                svc.close()
+
+    def test_contact_service_initdata_vcard_avatar_fallback_snapshots_retention_verify_and_repair(self) -> None:
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_dir = pool_mount / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
+
+            vcf_v1 = (
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:张三\r\nTEL;TYPE=CELL:13800001111\r\nEND:VCARD\r\n"
+            ).encode("utf-8")
+            vcf_v2 = (
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:张三\r\nTEL;TYPE=CELL:13800001111\r\nEND:VCARD\r\n"
+                "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:李四\r\nTEL;TYPE=CELL:13900002222\r\nEND:VCARD\r\n"
+            ).encode("utf-8")
+            avatar_jpg = b"\xff\xd8\xff\xe0avatar-bytes"
+            state = {"step": 1, "initdata_fail": False}
+
+            class _FakeContactClient:
+                origin = "https://i.mi.com"
+
+                def send_auto_renewal(self) -> bool:
+                    return True
+
+                def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                    if path.startswith("/contacts/initdata"):
+                        if state["initdata_fail"]:
+                            return 200, {"code": 10016, "description": "error"}
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "lastPage": True,
+                                "syncTag": "1",
+                                "syncIgnoreTag": "1",
+                                "group": [{"id": "g1", "name": "家人"}],
+                                "content": {
+                                    "c1": {
+                                        "id": "c1",
+                                        "content": {
+                                            "displayName": "张三",
+                                            "phoneNumbers": [{"value": "13800001111", "type": "mobile"}],
+                                            "photo": [{"type": "photo", "value": "av_123"}],
+                                        },
+                                    }
+                                },
+                            },
+                        }
+                    return 404, {"code": 404}
+
+                def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                    if "/contacts/export" in url:
+                        return io.BytesIO(vcf_v2 if state["step"] >= 2 else vcf_v1)
+                    if "fileid=av_123" in url:
+                        return io.BytesIO(avatar_jpg)
+                    return io.BytesIO(b"")
+
+                def open_session_stream(self, path_and_query: str, **_kw: Any) -> Any:
+                    return self.open_download_stream(path_and_query)
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda _s, _cb: _FakeContactClient(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+            )
+            try:
+                aid = "acct_ct"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "Ct", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
+                tid = svc.save_task(
+                    {
+                        "name": "通讯录",
+                        "accountId": aid,
+                        "taskType": "contact",
+                        "targetDir": "/nas/pool0/u100/data/contacts",
+                        "contactSnapshotRetention": 1,
+                        "schedule": "manual",
+                    }
+                )["task"]["id"]
+
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                cdir = data_dir / "contacts"
+                self.assertEqual((cdir / "contacts_latest.vcf").read_bytes(), vcf_v1)
+                j1 = json.loads((cdir / "contacts_latest.json").read_text(encoding="utf-8"))
+                self.assertEqual(j1["source"], "initdata")
+                self.assertEqual(len(list((cdir / "avatars").glob("*.jpg"))), 1)
+                self.assertEqual(len(list((cdir / "snapshots").glob("*.vcf"))), 1)
+
+                # Unchanged sync must skip avatar/vcf/json and keep snapshot count at 1
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["downloadedCount"], 0)
+                self.assertEqual(len(list((cdir / "snapshots").glob("*.vcf"))), 1)
+
+                # Step 2: initdata fails -> fallback to parsing vCard; retention=1 prunes older snapshot
+                state["step"] = 2
+                state["initdata_fail"] = True
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((cdir / "contacts_latest.vcf").read_bytes(), vcf_v2)
+                j2 = json.loads((cdir / "contacts_latest.json").read_text(encoding="utf-8"))
+                self.assertEqual(j2["source"], "vcard_fallback")
+                self.assertEqual(j2["contactCount"], 2)
+                self.assertEqual(len(list((cdir / "snapshots").glob("*.vcf"))), 1)
+
+                # Verify & repair missing vcf
+                (cdir / "contacts_latest.vcf").unlink()
+                svc.enqueue_verify(tid, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                rep = svc.get_verify_report(tid)["report"]
+                self.assertEqual(rep["missingCount"], 1)
+                self.assertEqual(rep["items"][0]["itemId"], "contact:vcf")
+                svc.enqueue_repair(tid, [{"itemId": "contact:vcf", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((cdir / "contacts_latest.vcf").read_bytes(), vcf_v2)
+
+                # Strict contactSnapshotRetention validation rejects bool & fractional float
+                for bad_ret in (True, 10.9, "abc"):
+                    with self.assertRaises(service.MiCloudError) as ctx_ret:
+                        svc.save_task(
+                            {
+                                "id": tid,
+                                "name": "通讯录",
+                                "accountId": aid,
+                                "taskType": "contact",
+                                "targetDir": "/nas/pool0/u100/data/contacts",
+                                "contactSnapshotRetention": bad_ret,
+                                "schedule": "manual",
+                            }
+                        )
+                    self.assertEqual(ctx_ret.exception.code, "TASK_INVALID_RETENTION")
+
+                # Lowering retention prunes older snapshots even when content is unchanged
+                snap_dir = cdir / "snapshots"
+                for idx in (1, 2, 10):
+                    (snap_dir / f"contacts_20260101_000000_{idx}.vcf").write_bytes(vcf_v1)
+                    (snap_dir / f"contacts_20260101_000000_{idx}.json").write_text(
+                        json.dumps({"contacts": [{"displayName": "张三"}]}), encoding="utf-8"
+                    )
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(len(list(snap_dir.glob("*.vcf"))), 1)
+
+                # vCard QP decoding (with soft line break), group prefix, multi-TYPE, escaping & semicolon split
+                import contacts as _contacts_mod
+
+                qp_vcf = (
+                    "BEGIN:VCARD\r\n"
+                    "VERSION:2.1\r\n"
+                    "FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:=E5=BC=A0=\r\n"
+                    "=E4=B8=89\r\n"
+                    "item1.TEL;TYPE=CELL;TYPE=PREF:13800009999\r\n"
+                    "ORG:研发\\;一部;二组\r\n"
+                    "NOTE:C:\\\\notes\r\n"
+                    "END:VCARD\r\n"
+                ).encode("utf-8")
+                parsed_qp = _contacts_mod.parse_vcard_contacts(qp_vcf)
+                self.assertEqual(len(parsed_qp), 1)
+                self.assertEqual(parsed_qp[0]["displayName"], "张三")
+                self.assertEqual(parsed_qp[0]["phoneNumbers"], [{"value": "13800009999", "type": "CELL,PREF"}])
+                self.assertEqual(parsed_qp[0]["organizations"][0]["value"], "研发;一部 / 二组")
+                self.assertEqual(parsed_qp[0]["note"], "C:\\notes")
+
+                # QP trailing '=' before END:VCARD must NOT swallow END:VCARD; mixed UTF-8 preserved
+                edge_vcf = (
+                    "BEGIN:VCARD\r\n"
+                    "VERSION:2.1\r\n"
+                    "FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:Alice=\r\n"
+                    "END:VCARD\r\n"
+                    "BEGIN:VCARD\r\n"
+                    "VERSION:2.1\r\n"
+                    "FN;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:张=E4=B8=89\r\n"
+                    "END:VCARD\r\n"
+                ).encode("utf-8")
+                parsed_edge = _contacts_mod.parse_vcard_contacts(edge_vcf)
+                self.assertEqual([c["displayName"] for c in parsed_edge], ["Alice", "张三"])
+            finally:
+                svc.close()
+
+    def test_sms_and_calllog_service_e2ee_contact_lookup_append_only_exports_verify_and_repair(self) -> None:
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            data_dir = pool_mount / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
+
+            app_key = os.urandom(32)
+            app_key_b64 = e2ee.b64u_encode(app_key)
+            sms_body_1, sms_enc_1 = self._make_text_e2ee_payload("验证码 123456", app_key)
+            sms_body_locked, sms_enc_locked = self._make_text_e2ee_payload("重要收藏短信", app_key)
+            call_num_1, call_enc_1 = self._make_text_e2ee_payload("+8613800001111", app_key)
+            state = {"cloud_has_m1": True, "cloud_has_c1": True}
+
+            vcf = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:王五\r\nTEL;TYPE=CELL:13800001111\r\nEND:VCARD\r\n".encode("utf-8")
+
+            class _FakeSmsCallClient:
+                origin = "https://i.mi.com"
+
+                def send_auto_renewal(self) -> bool:
+                    return True
+
+                def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                    if path.startswith("/contacts/initdata"):
+                        return 200, {"code": 10016}
+                    if path.startswith("/sms/full/thread?"):
+                        query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+                        entries = [] if query.get("syncTag") == ["1"] else [
+                            {"operation": "add", "entry": {"threadId": "th1", "snippet": sms_body_1}}
+                        ]
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "watermark": {"syncTag": "1", "syncThreadTag": "1"},
+                                "entries": entries,
+                            },
+                        }
+                    if "/pagination?" in path:
+                        msgs = []
+                        if state["cloud_has_m1"]:
+                            msgs.append(
+                                {
+                                    "id": "m1",
+                                    "threadId": "th1",
+                                    "address": "13800001111",
+                                    "body": sms_body_1,
+                                    "folder": 0,
+                                    "localTime": 1700000000000,
+                                    "locked": False,
+                                    "encryptInfo": sms_enc_1,
+                                }
+                            )
+                        return 200, {"code": 0, "data": {"nodata": True, "syncTag": "p1", "entries": msgs}}
+                    if path.startswith("/sms/locked?"):
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "watermark": {"syncTag": "", "syncSmsTag": ""},
+                                "hasMore": False,
+                                "entries": [
+                                    {
+                                        "id": "m_lock",
+                                        "threadId": "th1",
+                                        "address": "13800001111",
+                                        "body": sms_body_locked,
+                                        "folder": 0,
+                                        "localTime": 1700000100000,
+                                        "encryptInfo": sms_enc_locked,
+                                    }
+                                ],
+                            },
+                        }
+                    if path.startswith("/phonecall/full?"):
+                        recs = []
+                        if state["cloud_has_c1"]:
+                            recs.append(
+                                {
+                                    "id": "cl1",
+                                    "number": call_num_1,
+                                    "type": "incoming",
+                                    "duration": 125,
+                                    "date": 1700000200000,
+                                    "channel": 1,
+                                    "encryptInfo": call_enc_1,
+                                }
+                            )
+                        return 200, {"code": 0, "data": {"lastPage": True, "syncTag": "ct1", "entries": recs}}
+                    return 404, {"code": 404}
+
+                def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                    if "/contacts/export" in url:
+                        return io.BytesIO(vcf)
+                    return io.BytesIO(b"")
+
+                def open_session_stream(self, path_and_query: str, **_kw: Any) -> Any:
+                    return self.open_download_stream(path_and_query)
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda _s, _cb: _FakeSmsCallClient(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+            )
+            try:
+                aid = "acct_sc"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "SC", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
+                svc._e2ee_keys[aid] = {"micloud": [{"appKeyVersion": 100, "appKey": app_key_b64}]}
+
+                t_sms = svc.save_task(
+                    {
+                        "name": "短信归档",
+                        "accountId": aid,
+                        "taskType": "sms",
+                        "targetDir": "/nas/pool0/u100/data/sms",
+                        "smsIncludeLocked": True,
+                        "smsExportMarkdown": True,
+                        "smsExportCsv": True,
+                        "smsLookupContacts": True,
+                        "realtimeEnabled": True,
+                        "schedule": "manual",
+                    }
+                )["task"]["id"]
+                t_call_resp = svc.save_task(
+                    {
+                        "name": "通话记录归档",
+                        "accountId": aid,
+                        "taskType": "calllog",
+                        "targetDir": "/nas/pool0/u100/data/calllog",
+                        "calllogExportCsv": True,
+                        "calllogLookupContacts": True,
+                        "realtimeEnabled": True,
+                        "schedule": "manual",
+                    }
+                )
+                # calllog has no official MiPush watermark -> backend forces realtimeEnabled=False
+                self.assertFalse(t_call_resp["task"]["realtimeEnabled"])
+                t_call = t_call_resp["task"]["id"]
+
+                svc.enqueue_task(t_sms, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                sms_dir = data_dir / "sms"
+                sms_json = json.loads((sms_dir / "sms_archive.json").read_text(encoding="utf-8"))
+                self.assertEqual(sms_json["count"], 2)
+                self.assertEqual(sms_json["messages"][0]["contactName"], "王五")
+                self.assertEqual(sms_json["messages"][0]["body"], "验证码 123456")
+                self.assertTrue(sms_json["messages"][1]["locked"])
+                self.assertNotIn("encryptInfo", (sms_dir / "sms_archive.json").read_text(encoding="utf-8"))
+                conv_md = list((sms_dir / "conversations").glob("*.md"))[0].read_text(encoding="utf-8")
+                self.assertIn("# 王五 (13800001111)", conv_md)
+                self.assertIn("重要收藏短信", conv_md)
+
+                svc.enqueue_task(t_call, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                call_dir = data_dir / "calllog"
+                call_json = json.loads((call_dir / "calllog_archive.json").read_text(encoding="utf-8"))
+                self.assertEqual(call_json["count"], 1)
+                self.assertEqual(call_json["records"][0]["contactName"], "王五")
+                self.assertEqual(call_json["records"][0]["number"], "+8613800001111")
+                self.assertIn("王五", (call_dir / "calllog_archive.csv").read_bytes().decode("utf-8-sig"))
+
+                # Cloud deletes m1 and cl1 -> append-only merge MUST retain historical records locally
+                state["cloud_has_m1"] = False
+                state["cloud_has_c1"] = False
+                svc.enqueue_task(t_sms, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(json.loads((sms_dir / "sms_archive.json").read_text(encoding="utf-8"))["count"], 2)
+                svc.enqueue_task(t_call, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(json.loads((call_dir / "calllog_archive.json").read_text(encoding="utf-8"))["count"], 1)
+
+                # Verify & repair CSV for calllog
+                (call_dir / "calllog_archive.csv").unlink()
+                svc.enqueue_verify(t_call, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                rep = svc.get_verify_report(t_call)["report"]
+                self.assertEqual(rep["missingCount"], 1)
+                self.assertEqual(rep["items"][0]["itemId"], "calllog:csv")
+                svc.enqueue_repair(t_call, [{"itemId": "calllog:csv", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue((call_dir / "calllog_archive.csv").is_file())
+
+                # Multi-watermark dispatch: note (includeTodo on/off), contact, sms
+                t_note_no_todo = svc.save_task(
+                    {
+                        "name": "仅笔记",
+                        "accountId": aid,
+                        "taskType": "note",
+                        "targetDir": "/nas/pool0/u100/data/note_only",
+                        "includeTodo": False,
+                        "realtimeEnabled": True,
+                        "schedule": "manual",
+                    }
+                )["task"]["id"]
+                t_note_todo = svc.save_task(
+                    {
+                        "name": "笔记加待办",
+                        "accountId": aid,
+                        "taskType": "note",
+                        "targetDir": "/nas/pool0/u100/data/note_todo",
+                        "includeTodo": True,
+                        "realtimeEnabled": True,
+                        "schedule": "manual",
+                    }
+                )["task"]["id"]
+                t_ct = svc.save_task(
+                    {
+                        "name": "通讯录实时",
+                        "accountId": aid,
+                        "taskType": "contact",
+                        "targetDir": "/nas/pool0/u100/data/ct_rt",
+                        "realtimeEnabled": True,
+                        "schedule": "manual",
+                    }
+                )["task"]["id"]
+                svc._handle_realtime_trigger(aid, frozenset({mipush.TODO_WATERMARK_NAME}))
+                with svc._queue_cond:
+                    q_todo = [j["taskId"] for j in svc._queue]
+                    svc._queue.clear()
+                self.assertEqual(q_todo, [t_note_todo])
+                self.assertNotIn(t_note_no_todo, q_todo)
+
+                svc._handle_realtime_trigger(aid, frozenset({mipush.CONTACT_WATERMARK_NAME}))
+                with svc._queue_cond:
+                    q_ct = [j["taskId"] for j in svc._queue]
+                    svc._queue.clear()
+                self.assertEqual(q_ct, [t_ct])
+
+                svc._handle_realtime_trigger(aid, frozenset({mipush.SMS_WATERMARK_NAME}))
+                with svc._queue_cond:
+                    q_sms = [j["taskId"] for j in svc._queue]
+                    svc._queue.clear()
+                self.assertEqual(q_sms, [t_sms])
+
+                # Colliding sanitized SMS conversation filenames must stay distinct
+                import calllog as _calllog_mod
+                import sms as _sms_mod
+                import structured_io as _sio_mod
+
+                coll_mds = _sms_mod.build_sms_conversation_markdowns(
+                    [
+                        {"id": "x1", "address": "10086:1", "body": "a", "folder": 0, "localTime": 1700000000000},
+                        {"id": "x2", "address": "10086/1", "body": "b", "folder": 0, "localTime": 1700000001000},
+                    ],
+                    {},
+                )
+                self.assertEqual(len(coll_mds), 2)
+                self.assertNotEqual(coll_mds[0][1].lower(), coll_mds[1][1].lower())
+
+                # Fallback thread_<tid> must NOT match contact phone map, recipients list & multiline body format cleanly
+                fb_mds = _sms_mod.build_sms_conversation_markdowns(
+                    [
+                        {"id": "x3", "threadId": "13800001111", "body": "第一行\n第二行", "folder": 0, "localTime": "bad"},
+                    ],
+                    {"13800001111": "王五"},
+                )
+                self.assertEqual(fb_mds[0][0], "thread_13800001111")
+                self.assertTrue(fb_mds[0][2].startswith("# thread_13800001111\n"))
+                self.assertNotIn("王五", fb_mds[0][2])
+                self.assertIn("第一行\n  第二行", fb_mds[0][2])
+
+                # Empty/whitespace IDs do not overwrite each other; CSV neutralizes formula injection
+                merged_empty = _sms_mod.merge_sms_records(
+                    [],
+                    [
+                        {"id": "", "recipients": ["10086", "10010"], "body": "=1+1", "localTime": "not-a-num"},
+                        {"id": "  ", "address": "+8613800001111", "body": "@SUM(A1)", "localTime": 1700000000000},
+                    ],
+                    {},
+                )
+                self.assertEqual(len(merged_empty), 2)
+                csv_text = _sms_mod.render_sms_csv(merged_empty, {}).decode("utf-8-sig")
+                self.assertIn("'=1+1", csv_text)
+                self.assertIn("'@SUM(A1)", csv_text)
+                self.assertIn("+8613800001111", csv_text)
+                self.assertNotIn("'+8613800001111", csv_text)
+                self.assertEqual(_sio_mod._neutralize_csv_cell("\n=SUM(1,2)"), "'\n=SUM(1,2)")
+                self.assertEqual(_sio_mod._neutralize_csv_cell(" =SUM(1,2)"), "' =SUM(1,2)")
+
+                # Anonymous SMS with same timestamp/peer/body but different folder must not collide
+                merged_anon_dir = _sms_mod.merge_sms_records(
+                    [],
+                    [
+                        {"id": "", "address": "10086", "body": "same", "folder": 0, "localTime": 1700000000000},
+                        {"id": "", "address": "10086", "body": "same", "folder": 1, "localTime": 1700000000000},
+                    ],
+                    {},
+                )
+                self.assertEqual(len(merged_anon_dir), 2)
+
+                merged_calls_empty = _calllog_mod.merge_calllog_records(
+                    [],
+                    [
+                        {"id": "", "number": "10086", "type": "incoming", "duration": "12.5", "date": "bad"},
+                        {"id": " ", "number": "10010", "type": "outgoing", "duration": 30, "date": 1700000000000},
+                    ],
+                    {},
+                )
+                self.assertEqual(len(merged_calls_empty), 2)
+                self.assertIn("12", _calllog_mod.render_calllog_csv(merged_calls_empty, {}).decode("utf-8-sig"))
+                self.assertFalse(_sio_mod.safe_bool("false", True))
+
+                # Corrupt sms_archive.json must abort sync rather than silently wiping local history
+                sms_archive_path = sms_dir / "sms_archive.json"
+                sms_csv_path = sms_dir / "sms_archive.csv"
+                orig_csv_bytes = sms_csv_path.read_bytes()
+                sms_archive_path.write_bytes(b'{"count": 2, "messages": [')
+                svc.enqueue_task(t_sms, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=t_sms, limit=1)[0]["status"], "failed")
+                self.assertEqual(sms_archive_path.read_bytes(), b'{"count": 2, "messages": [')
+                # Batch repair with sms:json(copy) + sms:csv(overwrite) must NOT overwrite existing CSV
+                # and must keep the original corrupt sms_archive.json intact
+                svc.enqueue_repair(
+                    t_sms,
+                    [
+                        {"itemId": "sms:json", "action": "copy"},
+                        {"itemId": "sms:csv", "action": "overwrite"},
+                    ],
+                )
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=t_sms, limit=1)[0]["status"], "partial")
+                self.assertEqual(sms_archive_path.read_bytes(), b'{"count": 2, "messages": [')
+                self.assertEqual(sms_csv_path.read_bytes(), orig_csv_bytes)
+                # Explicit repair(overwrite) backs up corrupt file to _history/ before writing
+                svc.enqueue_repair(t_sms, [{"itemId": "sms:json", "action": "overwrite"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue(list((sms_dir / paths.DRIVE_HISTORY_DIR_NAME).rglob("*.json")))
+                self.assertEqual(json.loads(sms_archive_path.read_text(encoding="utf-8"))["count"], 1)
+
+                # Corrupt calllog_archive.json must also abort sync
+                cl_archive_path = call_dir / "calllog_archive.json"
+                cl_archive_path.write_bytes(b'{"broken":')
+                svc.enqueue_task(t_call, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=t_call, limit=1)[0]["status"], "failed")
+                self.assertEqual(cl_archive_path.read_bytes(), b'{"broken":')
+            finally:
+                svc.close()
+
+    def test_cross_type_dir_isolation_and_case_insensitive_overlap(self) -> None:
+        import drive
+
+        self.assertTrue(service._paths_overlap("/nas/pool0/u100/data/Backup", "/nas/pool0/u100/data/backup"))
+        self.assertTrue(service._paths_overlap("/nas/pool0/u100/data/Café", "/nas/pool0/u100/data/Cafe\u0301/sub"))
+
+        drv_bytes = b"drive-original-contacts-bytes-must-not-be-overwritten-123"
+        drv_sha = hashlib.sha1(drv_bytes).hexdigest()
+        vcf_bytes = b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Alice\r\nTEL:13800001111\r\nEND:VCARD\r\n"
+
+        class _Client:
+            def send_auto_renewal(self) -> bool:
+                return True
+
+            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                if "/drive/v2/user/records/sync" in path:
+                    return 200, {
+                        "code": 0,
+                        "data": {
+                            "hasMore": False,
+                            "syncToken": "t1",
+                            "list": [
+                                {
+                                    "id": "f1",
+                                    "parentId": "0",
+                                    "type": "file",
+                                    "name": "contacts_latest.vcf",
+                                    "status": "normal",
+                                    "privacyStatus": "NORMAL",
+                                    "size": len(drv_bytes),
+                                    "sha1": drv_sha,
+                                }
+                            ],
+                        },
+                    }
+                if "/files/download" in path:
+                    return 200, {
+                        "code": 0,
+                        "data": {
+                            "downLoads": [
+                                {"kss": {"secure_key": "", "blocks": [{"sha1": drv_sha, "urls": ["https://example.invalid/c"]}]}}
+                            ]
+                        },
+                    }
+                if "/contacts/initdata" in path:
+                    return 200, {"code": 10016}
+                return 404, {"code": 404}
+
+            def open_download_stream(self, _url: str, **_kw: Any) -> Any:
+                return io.BytesIO(drv_bytes)
+
+            def open_session_stream(self, path_and_query: str, **_kw: Any) -> Any:
+                if "/contacts/export" in path_and_query:
+                    return io.BytesIO(vcf_bytes)
+                raise auth.MiCloudError("HTTP_NOT_FOUND", "not found", 404)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda *_a: _Client(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+            )
+            try:
+                for aid in ("acct_a", "acct_b"):
+                    svc._accounts_meta[aid] = {"userId": "100", "nickname": aid, "status": "ok"}
+                    svc._sessions[aid] = {"userId": "100", "deviceId": "d", "cloudCookies": {"serviceToken": "s"}}
+
+                t_drv = svc.save_task(
+                    {
+                        "name": "云盘",
+                        "accountId": "acct_a",
+                        "taskType": "drive",
+                        "targetDir": "/nas/pool0/u100/data/Shared",
+                        "driveScope": "all",
+                        "schedule": "manual",
+                    }
+                )["task"]["id"]
+                svc.enqueue_task(t_drv, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                drv_file = pool / "u100" / "data" / "Shared" / "contacts_latest.vcf"
+                self.assertEqual(drv_file.read_bytes(), drv_bytes)
+
+                # Same dir, nested child, case-folded alias, cross-account, and private path crossover all blocked
+                for bad_target, acct in (
+                    ("/nas/pool0/u100/data/Shared", "acct_a"),
+                    ("/nas/pool0/u100/data/shared/sub", "acct_a"),
+                    ("/nas/pool0/u100/data/SHARED", "acct_b"),
+                ):
+                    with self.assertRaises(service.MiCloudError) as ctx:
+                        svc.save_task(
+                            {
+                                "name": "冲突通讯录",
+                                "accountId": acct,
+                                "taskType": "contact",
+                                "targetDir": bad_target,
+                                "schedule": "manual",
+                            }
+                        )
+                    self.assertEqual(ctx.exception.code, "TASK_DIR_CONFLICT")
+
+                with self.assertRaises(service.MiCloudError) as ctx_priv:
+                    svc.save_task(
+                        {
+                            "name": "冲突私密笔记",
+                            "accountId": "acct_a",
+                            "taskType": "note",
+                            "targetDir": "/nas/pool0/u100/data/NoteOnly",
+                            "includePrivateNotes": True,
+                            "privateNotesConfirmed": True,
+                            "privateParentPath": "/nas/pool0/u100/data/shared",
+                            "privateFolderName": "私密",
+                            "privateHideDot": True,
+                            "schedule": "manual",
+                        }
+                    )
+                self.assertEqual(ctx_priv.exception.code, "TASK_DIR_CONFLICT")
+
+                # Legacy overlapping config injected directly must refuse sync & non-forget repair
+                t_legacy = svc.save_task(
+                    {
+                        "name": "历史通讯录",
+                        "accountId": "acct_a",
+                        "taskType": "contact",
+                        "targetDir": "/nas/pool0/u100/data/ContactsOK",
+                        "schedule": "manual",
+                    }
+                )["task"]["id"]
+                with svc._lock:
+                    svc._tasks[t_legacy]["targetDir"] = "/nas/pool0/u100/data/Shared"
+                with self.assertRaises(service.MiCloudError) as ctx_enq:
+                    svc.enqueue_task(t_legacy, mode="sync", trigger_type="manual")
+                self.assertEqual(ctx_enq.exception.code, "TASK_DIR_CONFLICT")
+                with self.assertRaises(service.MiCloudError) as ctx_rep:
+                    svc.enqueue_repair(t_legacy, [{"itemId": "contact:vcf", "action": "overwrite"}])
+                self.assertEqual(ctx_rep.exception.code, "TASK_DIR_CONFLICT")
+                # Direct queue bypass inside _execute_job also refuses to touch Drive file
+                with svc._queue_cond:
+                    svc._queue.append(
+                        {
+                            "taskId": t_legacy,
+                            "taskName": "历史通讯录",
+                            "taskType": "contact",
+                            "accountId": "acct_a",
+                            "mode": "sync",
+                            "triggerType": "manual",
+                            "extra": {},
+                        }
+                    )
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=t_legacy, limit=1)[0]["status"], "failed")
+                self.assertEqual(drv_file.read_bytes(), drv_bytes)
+
+                # Separate dir succeeds cleanly
+                svc.save_task(
+                    {
+                        "id": t_legacy,
+                        "name": "历史通讯录",
+                        "accountId": "acct_a",
+                        "taskType": "contact",
+                        "targetDir": "/nas/pool0/u100/data/ContactsOK",
+                        "schedule": "manual",
+                    }
+                )
+                svc.enqueue_task(t_legacy, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((pool / "u100" / "data" / "ContactsOK" / "contacts_latest.vcf").read_bytes(), vcf_bytes)
+                self.assertEqual(drv_file.read_bytes(), drv_bytes)
+            finally:
+                svc.close()
+
+    def test_real_micloud_client_session_stream_auth_and_redirect_isolation(self) -> None:
+        import contacts as _contacts_mod
+        import notes as _notes_mod
+
+        class _FakeResp:
+            def __init__(self, body: bytes, status: int = 200, headers: dict[str, str] | None = None) -> None:
+                self._buf = io.BytesIO(body)
+                self.status = status
+                self.headers = headers or {}
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def close(self) -> None:
+                pass
+
+        seen_reqs: list[tuple[str, dict[str, str]]] = []
+        state = {"renew_called": 0, "step": "ok"}
+
+        def _fake_stream_open(req: urllib.request.Request, _timeout: float) -> Any:
+            hdrs = {k.lower(): v for k, v in req.header_items()}
+            seen_reqs.append((req.full_url, hdrs))
+            if "/contacts/export" in req.full_url:
+                if state["step"] == "401_then_ok" and state["renew_called"] == 0:
+                    raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", hdrs=None, fp=None)  # type: ignore[arg-type]
+                if state["step"] == "401_fail":
+                    raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", hdrs=None, fp=None)  # type: ignore[arg-type]
+                if state["step"] == "404":
+                    raise urllib.error.HTTPError(req.full_url, 404, "Not Found", hdrs=None, fp=None)  # type: ignore[arg-type]
+                return _FakeResp(b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Real\r\nEND:VCARD\r\n")
+            if "/file/full?" in req.full_url:
+                if "fileid=gone" in req.full_url:
+                    raise urllib.error.HTTPError(req.full_url, 404, "Not Found", hdrs=None, fp=None)  # type: ignore[arg-type]
+                if "fileid=bad_redir" in req.full_url:
+                    return _FakeResp(b"", status=302, headers={"Location": "http://127.0.0.1/secret"})
+                return _FakeResp(b"", status=302, headers={"Location": "https://cdn.example.com/file.png"})
+            if req.full_url == "https://cdn.example.com/file.png":
+                return _FakeResp(b"\x89PNG\r\n\x1a\nfallback")
+            raise AssertionError(req.full_url)
+
+        def _fake_http(url: str, **_kw: Any) -> tuple[int, dict[str, str], bytes]:
+            if "/file/full/v2" in url:
+                return 200, {}, json.dumps({"code": 0, "data": {}}).encode("utf-8")
+            return 404, {}, b"{}"
+
+        real_client = auth.MiCloudClient(
+            {
+                "origin": "https://i.mi.com",
+                "userId": "100",
+                "cloudCookies": {"serviceToken": "tok_secret"},
+                "accountCookies": {"passToken": "pt", "userId": "100"},
+            },
+            http_fn=_fake_http,
+            stream_open_fn=_fake_stream_open,
+        )
+        real_client.silent_renew = lambda **_kw: (state.__setitem__("renew_called", state["renew_called"] + 1) or {"ok": True})  # type: ignore[method-assign]
+
+        self.assertEqual(real_client.origin, "https://i.mi.com")
+        state["step"] = "401_then_ok"
+        vcf = _contacts_mod.fetch_contacts_vcard(real_client)
+        self.assertIn(b"FN:Real", vcf)
+        self.assertEqual(state["renew_called"], 1)
+        self.assertIn("serviceToken=tok_secret", seen_reqs[0][1].get("cookie", ""))
+        self.assertIn("https://i.mi.com/contact/h5", seen_reqs[0][1].get("referer", ""))
+
+        # 401 failure surfaces AUTH_EXPIRED
+        real_client.silent_renew = lambda **_kw: {"ok": False, "kind": "auth_expired"}  # type: ignore[method-assign]
+        state["step"] = "401_fail"
+        with self.assertRaises(auth.MiCloudError) as ctx_401:
+            _contacts_mod.fetch_contacts_vcard(real_client)
+        self.assertEqual(ctx_401.exception.code, "AUTH_EXPIRED")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            dest = pool / "u100" / "data" / "n"
+            dest.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+
+            # 404 avatar -> ItemDeletedOnCloudError
+            with self.assertRaises(gallery.ItemDeletedOnCloudError):
+                _contacts_mod.download_contact_avatar(
+                    real_client, file_id="gone", sandbox=sandbox,
+                    dest_logical_dir="/nas/pool0/u100/data/n", stem="a",
+                )
+            # Legacy note attachment fallback strips Cookie/Referer on cross-origin 302
+            seen_reqs.clear()
+            raw_att = b"\x89PNG\r\n\x1a\nfallback"
+            res = _notes_mod.download_note_attachment(
+                real_client,
+                file_id="legacy_ok",
+                mime_type="image/png",
+                digest=hashlib.sha1(raw_att).hexdigest(),
+                micloud_keys={},
+                sandbox=sandbox,
+                dest_dir=dest,
+                dest_logical_dir="/nas/pool0/u100/data/n",
+                final_filename="legacy.png",
+            )
+            self.assertEqual(res["status"], "downloaded")
+            self.assertIn("serviceToken=tok_secret", seen_reqs[0][1].get("cookie", ""))
+            self.assertEqual(seen_reqs[1][0], "https://cdn.example.com/file.png")
+            self.assertNotIn("cookie", seen_reqs[1][1])
+            self.assertNotIn("referer", seen_reqs[1][1])
+            # Cross-origin redirect to private IP is rejected
+            with self.assertRaises(auth.MiCloudError) as ctx_ssrf:
+                _notes_mod.download_note_attachment(
+                    real_client,
+                    file_id="bad_redir",
+                    mime_type="image/png",
+                    digest="",
+                    micloud_keys={},
+                    sandbox=sandbox,
+                    dest_dir=dest,
+                    dest_logical_dir="/nas/pool0/u100/data/n",
+                    final_filename="bad.png",
+                )
+            self.assertEqual(ctx_ssrf.exception.code, "NOTE_ATTACHMENT_HTTP")
+
+    def test_note_classification_isolation_collisions_history_moves_and_device_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            data_dir = pool / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            png_bytes = b"\x89PNG\r\n\x1a\n" + b"move-att" * 4
+            png_sha = hashlib.sha1(png_bytes).hexdigest()
+
+            state = {
+                "n_reclass_fid": "10",
+                "np_same_fid": "2",
+                "n_move_fid": "10",
+                "n_rev": 1,
+                "include_unknown": False,
+                "reverse_list": False,
+            }
+
+            class _Client:
+                def send_auto_renewal(self) -> bool:
+                    return True
+
+                def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                    if path.startswith("/note/full/page"):
+                        entries = [
+                            {"id": "100123456", "folderId": "10", "status": "normal"},
+                            {"id": "200123456", "folderId": "10", "status": "normal"},
+                            {"id": "n_move", "folderId": state["n_move_fid"], "status": "normal"},
+                            {"id": "n_con", "folderId": "f_con", "status": "normal"},
+                            {"id": "n_zw", "folderId": "f_zw", "status": "normal"},
+                        ]
+                        if state["n_reclass_fid"] == "10":
+                            entries.append({"id": "n_reclass", "folderId": "10", "status": "normal"})
+                        if state["include_unknown"]:
+                            entries.append({"id": "n_unk", "folderId": "10", "status": "normal"})
+                        if state["reverse_list"]:
+                            entries.reverse()
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "lastPage": True,
+                                "syncTag": "s1",
+                                "folders": [
+                                    {"id": "10", "subject": "家庭", "status": "normal"},
+                                    {"id": "20", "subject": "家庭", "status": "normal"},
+                                    {"id": "f_con", "subject": "CON.abc", "status": "normal"},
+                                    {"id": "f_zw", "subject": "工作\u200b", "status": "normal"},
+                                ],
+                                "entries": entries,
+                            },
+                        }
+                    if path.startswith("/note/full/folder"):
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "lastPage": True,
+                                "lastNoteId": "np_same",
+                                "entries": [{"id": "np_same", "folderId": "2", "status": "normal"}],
+                            },
+                        }
+                    if path.startswith("/note/note/100123456/"):
+                        return 200, {"code": 0, "data": {"entry": {"id": "100123456", "folderId": "10", "subject": "同名笔记", "content": f"alpha-v{state['n_rev']}"}}}
+                    if path.startswith("/note/note/200123456/"):
+                        return 200, {"code": 0, "data": {"entry": {"id": "200123456", "folderId": "20", "subject": "同名笔记", "content": "beta"}}}
+                    if path.startswith("/note/note/np_same/"):
+                        return 200, {"code": 0, "data": {"entry": {"id": "np_same", "folderId": state["np_same_fid"], "subject": "私密内容", "content": "top-secret"}}}
+                    if path.startswith("/note/note/n_reclass/"):
+                        return 200, {"code": 0, "data": {"entry": {"id": "n_reclass", "folderId": state["n_reclass_fid"], "subject": "迁移笔记", "content": f"reclass-{state['n_reclass_fid']}"}}}
+                    if path.startswith("/note/note/n_unk/"):
+                        return 200, {"code": 0, "data": {"entry": {"id": "n_unk", "subject": "缺分类", "content": "x"}}}
+                    if path.startswith("/note/note/n_move/"):
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "entry": {
+                                    "id": "n_move",
+                                    "folderId": state["n_move_fid"],
+                                    "subject": "移动带附件",
+                                    "content": "<text>图</text><img fileid=\"att_m\"/>",
+                                    "setting": {"data": [{"fileId": "att_m", "mimeType": "image/png", "digest": png_sha}]},
+                                }
+                            },
+                        }
+                    if path.startswith("/note/note/n_con/"):
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "entry": {
+                                    "id": "n_con",
+                                    "folderId": "f_con",
+                                    "subject": "设备名",
+                                    "content": "<text>x</text><img fileid=\"att_c\"/>",
+                                    "setting": {"data": [{"fileId": "att_c", "mimeType": "image/png", "digest": png_sha}]},
+                                }
+                            },
+                        }
+                    if path.startswith("/note/note/n_zw/"):
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "entry": {
+                                    "id": "n_zw",
+                                    "folderId": "f_zw",
+                                    "subject": "零宽",
+                                    "content": "<text>z</text><img fileid=\"att_z\"/>",
+                                    "setting": {"data": [{"fileId": "att_z", "mimeType": "image/png", "digest": png_sha}]},
+                                }
+                            },
+                        }
+                    if path.startswith("/file/full/v2"):
+                        return 200, {
+                            "code": 0,
+                            "data": {"kss": {"secure_key": "", "blocks": [{"sha1": png_sha, "urls": ["https://example.invalid/a.png"]}]}},
+                        }
+                    return 404, {"code": 404}
+
+                def open_download_stream(self, _url: str, **_kw: Any) -> Any:
+                    return io.BytesIO(png_bytes)
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda *_a: _Client(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+            )
+            try:
+                aid = "acct_n2"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "N2", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "d", "cloudCookies": {"serviceToken": "s"}}
+
+                # Item 16: reject string "false" for private flags
+                with self.assertRaises(service.MiCloudError) as ctx_bool:
+                    svc.save_task(
+                        {
+                            "name": "非法布尔",
+                            "accountId": aid,
+                            "taskType": "note",
+                            "targetDir": "/nas/pool0/u100/data/notes_x",
+                            "includePrivateNotes": "false",
+                            "privateNotesConfirmed": "false",
+                        }
+                    )
+                self.assertEqual(ctx_bool.exception.code, "TASK_INVALID_PARAM")
+
+                # Item 4: intra-task private root equal/ancestor or reserved _history/todos rejected
+                for bad_parent, bad_name, hide in (
+                    ("/nas/pool0/u100/data", "notes_main", False),
+                    ("/nas/pool0/u100/data/notes_main", "todos", False),
+                    ("/nas/pool0/u100/data/notes_main", "_history", False),
+                ):
+                    with self.assertRaises(service.MiCloudError) as ctx_ip:
+                        svc.save_task(
+                            {
+                                "name": "自冲突",
+                                "accountId": aid,
+                                "taskType": "note",
+                                "targetDir": "/nas/pool0/u100/data/notes_main",
+                                "includePrivateNotes": True,
+                                "privateNotesConfirmed": True,
+                                "privateParentPath": bad_parent,
+                                "privateFolderName": bad_name,
+                                "privateHideDot": hide,
+                            }
+                        )
+                    self.assertEqual(ctx_ip.exception.code, "PRIVATE_DIR_CONFLICT")
+
+                # Item 4: non-hidden private folder "家庭" inside targetDir + two same-named regular folders
+                tid = svc.save_task(
+                    {
+                        "name": "笔记全隔离",
+                        "accountId": aid,
+                        "taskType": "note",
+                        "targetDir": "/nas/pool0/u100/data/notes_main",
+                        "includeTodo": False,
+                        "noteArchiveHistory": True,
+                        "includePrivateNotes": True,
+                        "privateNotesConfirmed": True,
+                        "privateParentPath": "/nas/pool0/u100/data/notes_main",
+                        "privateFolderName": "家庭",
+                        "privateHideDot": False,
+                        "schedule": "manual",
+                    }
+                )["task"]["id"]
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                nroot = data_dir / "notes_main"
+                book = svc._get_ledger(aid)
+                r10 = book.get_synced_item(tid, "note_md:100123456")
+                r20 = book.get_synced_item(tid, "note_md:200123456")
+                rp = book.get_synced_item(tid, "note_md:np_same")
+                self.assertIsNotNone(r10)
+                self.assertIsNotNone(r20)
+                self.assertIsNotNone(rp)
+                dirs = {
+                    Path(r10["relPath"]).parts[0],  # type: ignore[index]
+                    Path(r20["relPath"]).parts[0],  # type: ignore[index]
+                    Path(rp["relPath"]).name if not str(rp["relPath"]).startswith("/") else Path(str(rp["relPath"])).parent.name,  # type: ignore[index]
+                }
+                self.assertEqual(len(dirs), 3, f"expected 3 isolated folders, got {dirs}")
+
+                # Item 13: moving note from folder 10 -> 20 materializes attachment in new folder
+                state["n_move_fid"] = "20"
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                moved_md = book.get_synced_item(tid, "note_md:n_move")
+                moved_att = book.get_synced_item(tid, "note_att:n_move:att_m")
+                self.assertIsNotNone(moved_md)
+                self.assertIsNotNone(moved_att)
+                self.assertEqual(
+                    Path(str(moved_md["relPath"])).parent,  # type: ignore[index]
+                    Path(str(moved_att["relPath"])).parent.parent,  # type: ignore[index]
+                )
+                self.assertEqual((nroot / str(moved_att["relPath"])).read_bytes(), png_bytes)  # type: ignore[index]
+
+                # D1: CON.abc & 工作\u200b sync -> delete attachment -> repair(redownload) succeeds
+                for att_id in ("note_att:n_con:att_c", "note_att:n_zw:att_z"):
+                    arow = book.get_synced_item(tid, att_id)
+                    self.assertIsNotNone(arow)
+                    apath = nroot / str(arow["relPath"])  # type: ignore[index]
+                    self.assertTrue(apath.is_file())
+                    for seg in Path(str(arow["relPath"])).parts:  # type: ignore[index]
+                        self.assertNotEqual(seg.split(".", 1)[0].upper(), "CON")
+                        self.assertNotIn("\u200b", seg)
+                    apath.unlink()
+                    apath.parent.rmdir()
+                    svc.enqueue_repair(tid, [{"itemId": att_id, "action": "redownload"}])
+                    self.assertTrue(svc.run_next_job_sync())
+                    self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "succeeded")
+                    self.assertEqual(apath.read_bytes(), png_bytes)
+
+                # Item 6: _history replaced by regular file fails item & keeps old version A intact
+                old_alpha_path = nroot / str(r10["relPath"])  # type: ignore[index]
+                old_alpha_text = old_alpha_path.read_text(encoding="utf-8")
+                hist_blocker = nroot / paths.DRIVE_HISTORY_DIR_NAME
+                hist_blocker.write_text("not-a-dir", encoding="utf-8")
+                state["n_rev"] = 2
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "partial")
+                self.assertEqual(old_alpha_path.read_text(encoding="utf-8"), old_alpha_text)
+                hist_blocker.unlink()
+
+                # Item 16: running note task rejects includeTodo toggle with 409; idle toggle preserves ledger
+                with svc._queue_cond:
+                    svc._active_job = {"taskId": tid, "accountId": aid, "cancel": threading.Event(), "progress": {}}
+                try:
+                    with self.assertRaises(service.MiCloudError) as ctx_run:
+                        svc.save_task(
+                            {
+                                "id": tid,
+                                "name": "笔记全隔离",
+                                "accountId": aid,
+                                "taskType": "note",
+                                "targetDir": "/nas/pool0/u100/data/notes_main",
+                                "includeTodo": True,
+                                "includePrivateNotes": True,
+                                "privateParentPath": "/nas/pool0/u100/data/notes_main",
+                                "privateFolderName": "家庭",
+                                "privateHideDot": False,
+                            }
+                        )
+                    self.assertEqual(ctx_run.exception.code, "TASK_RUNNING")
+                finally:
+                    with svc._queue_cond:
+                        svc._active_job = None
+                before_cnt = book.count_synced(tid)
+                t_off = svc.save_task(
+                    {
+                        "id": tid,
+                        "name": "笔记全隔离",
+                        "accountId": aid,
+                        "taskType": "note",
+                        "targetDir": "/nas/pool0/u100/data/notes_main",
+                        "includeTodo": True,
+                        "includePrivateNotes": False,
+                    }
+                )
+                self.assertFalse(t_off["cursorReset"])
+                self.assertEqual(book.count_synced(tid), before_cnt)
+
+                # Item 3: note moved regular -> private while disabled is skipped on sync & rejected on repair
+                reclass_row = book.get_synced_item(tid, "note_md:n_reclass")
+                self.assertIsNotNone(reclass_row)
+                reclass_path = nroot / str(reclass_row["relPath"])  # type: ignore[index]
+                orig_reclass_text = reclass_path.read_text(encoding="utf-8")
+                state["n_reclass_fid"] = "2"
+                state["include_unknown"] = True
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(reclass_path.read_text(encoding="utf-8"), orig_reclass_text)
+                self.assertTrue(any(it["itemId"] == "note:n_unk" for it in svc.list_failed_items(tid)["items"]))
+                reclass_path.unlink()
+                svc.enqueue_repair(tid, [{"itemId": "note_md:n_reclass", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "failed")
+                self.assertFalse(reclass_path.exists())
+                # Also private -> regular repair rejected with NOTE_SCOPE_CHANGED
+                np_same_rel = str(rp["relPath"])  # type: ignore[index]
+                np_same_host = data_dir / np_same_rel.removeprefix("/nas/pool0/u100/data/")
+                np_same_host.unlink()
+                svc.enqueue_verify(tid, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                state["np_same_fid"] = "10"
+                svc.enqueue_repair(tid, [{"itemId": "note_md:np_same", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "failed")
+                np_rep_items = [it for it in svc.get_verify_report(tid)["report"]["items"] if it["itemId"] == "note_md:np_same"]
+                self.assertEqual(len(np_rep_items), 1)
+                self.assertIn("NOTE_SCOPE_CHANGED", np_rep_items[0].get("error", ""))
+                self.assertFalse(np_same_host.exists())
+                state["np_same_fid"] = "2"
+                state["n_reclass_fid"] = "10"
+            finally:
+                svc.close()
+
+        # Item 5: Two same-title notes with same last-6-digits in SAME folder, both orders
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            order = {"rev": False}
+
+            class _CollClient:
+                def send_auto_renewal(self) -> bool:
+                    return True
+
+                def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                    if path.startswith("/note/full/page"):
+                        es = [
+                            {"id": "100123456", "folderId": "0", "status": "normal"},
+                            {"id": "200123456", "folderId": "0", "status": "normal"},
+                        ]
+                        if order["rev"]:
+                            es.reverse()
+                        return 200, {"code": 0, "data": {"lastPage": True, "syncTag": "1", "folders": [], "entries": es}}
+                    if path.startswith("/note/note/100123456/"):
+                        return 200, {"code": 0, "data": {"entry": {"id": "100123456", "folderId": "0", "subject": "重复标题", "content": "one"}}}
+                    if path.startswith("/note/note/200123456/"):
+                        return 200, {"code": 0, "data": {"entry": {"id": "200123456", "folderId": "0", "subject": "重复标题", "content": "two"}}}
+                    return 404, {"code": 404}
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda *_a: _CollClient(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+            )
+            try:
+                aid = "acct_c5"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "C5", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "d", "cloudCookies": {"serviceToken": "s"}}
+                tid = svc.save_task(
+                    {
+                        "name": "同名笔记",
+                        "accountId": aid,
+                        "taskType": "note",
+                        "targetDir": "/nas/pool0/u100/data/same_notes",
+                        "includeTodo": False,
+                        "noteArchiveHistory": False,
+                        "schedule": "manual",
+                    }
+                )["task"]["id"]
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                book = svc._get_ledger(aid)
+                p1 = book.get_synced_item(tid, "note_md:100123456")["relPath"]  # type: ignore[index]
+                p2 = book.get_synced_item(tid, "note_md:200123456")["relPath"]  # type: ignore[index]
+                self.assertNotEqual(p1, p2)
+                order["rev"] = True
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(book.get_synced_item(tid, "note_md:100123456")["relPath"], p1)  # type: ignore[index]
+                self.assertEqual(book.get_synced_item(tid, "note_md:200123456")["relPath"], p2)  # type: ignore[index]
+            finally:
+                svc.close()
+
+    def test_contacts_full_response_integrity_preserves_prior_backup(self) -> None:
+        import http.client
+        import contacts as _contacts_mod
+        import notes as _notes_mod
+
+        vcf1 = b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:One\r\nEND:VCARD\r\n"
+        vcf2 = b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Two\r\nEND:VCARD\r\n"
+        good_vcf = vcf1 + vcf2
+        good_avatar = b"\xff\xd8\xff\xe0synthetic-avatar"
+        good_content = {
+            "c1": {"content": {"displayName": "One", "photo": [{"type": "photo", "value": "avatar1abcdefgh"}]}},
+            "c2": {"content": {"displayName": "Two"}},
+        }
+        state: dict[str, Any] = {
+            "content": good_content,
+            "groups": {"g1": {"name": "Family"}},
+            "init_status": 200,
+            "init_body": None,
+            "vcf": good_vcf,
+            "vcf_status": 200,
+            "vcf_headers": {},
+            "avatar": good_avatar,
+            "avatar_status": 200,
+        }
+
+        def _http(url: str, **_kw: Any) -> tuple[int, dict[str, str], bytes]:
+            if "/contacts/initdata" in url:
+                if state["init_body"] is not None:
+                    return state["init_status"], {}, state["init_body"]
+                return state["init_status"], {}, json.dumps({
+                    "code": 0, "data": {"lastPage": True, "content": state["content"], "group": state["groups"]},
+                }).encode("utf-8")
+            if "/file/full/v2" in url:
+                return 200, {}, b'{"code":0,"data":{}}'
+            raise AssertionError(url)
+
+        def _response(body: bytes, status: int, extra_headers: dict[str, str]) -> Any:
+            headers = {"Content-Length": str(len(body)), **extra_headers}
+            raw_response = (
+                f"HTTP/1.1 {status} Synthetic\r\n"
+                + "".join(f"{key}: {value}\r\n" for key, value in headers.items())
+                + "\r\n"
+            ).encode("latin-1") + body
+
+            class _Socket:
+                def makefile(self, *_args: Any) -> Any:
+                    return io.BytesIO(raw_response)
+
+            resp = http.client.HTTPResponse(_Socket())  # type: ignore[arg-type]
+            resp.begin()
+            return resp
+
+        def _open(req: urllib.request.Request, _timeout: float) -> Any:
+            if "/contacts/export" in req.full_url:
+                return _response(state["vcf"], state["vcf_status"], state["vcf_headers"])
+            if "/file/full?" in req.full_url:
+                return _response(state["avatar"], state["avatar_status"], {})
+            raise AssertionError(req.full_url)
+
+        padded_vcf = b"BEGIN:VCARD  \r\nVERSION:3.0\r\nFN:Bob\r\nEND:VCARD  \r\n"
+        self.assertEqual(len(_contacts_mod.validate_vcard_export(padded_vcf)), 1)
+        real_client = auth.MiCloudClient(
+            {"origin": "https://i.mi.com", "userId": "1"},
+            http_fn=_http, stream_open_fn=_open,
+        )
+        real_client.send_auto_renewal = lambda: True  # type: ignore[method-assign]
+        with _isolated_micloud_fixture(lambda *_: real_client, aid="acct_synthetic", user_id="1") as (svc, _, data_dir, aid):
+            tid = svc.save_task({
+                "name": "通讯录完整性",
+                "accountId": aid,
+                "taskType": "contact",
+                "targetDir": "/nas/pool0/u100/data/contacts",
+                "contactSnapshotRetention": 1,
+                "schedule": "manual",
+            })["task"]["id"]
+            dest = data_dir / "contacts"
+
+            def _sync() -> str:
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                return svc.list_runs(task_id=tid, limit=1)[0]["status"]
+
+            def _disk_state() -> dict[str, bytes]:
+                return {str(p.relative_to(dest)): p.read_bytes() for p in dest.rglob("*") if p.is_file()}
+
+            def _ledger_state() -> dict[str, tuple[Any, ...]]:
+                return {
+                    row["itemId"]: (row["relPath"], row["sha1"], row["diskSha1"], row["sizeBytes"])
+                    for row in svc._get_ledger(aid).iter_synced_items(tid)
+                }
+
+            self.assertEqual(_sync(), "succeeded")
+            initial_json = json.loads((dest / "contacts_latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(initial_json["source"], "initdata")
+            self.assertEqual(initial_json["groups"], [{"id": "g1", "name": "Family"}])
+            self.assertTrue(any(p.suffix == ".jpg" for p in (dest / "avatars").iterdir()))
+            old_disk = _disk_state()
+            old_ledger = _ledger_state()
+
+            # A terminal page with a malformed nonempty collection must not confirm an empty export.
+            for bad_content in ({"c1": None}, ["bad"], [{}], [{"id": False}]):
+                with self.subTest(content=bad_content):
+                    state.update(content=bad_content, vcf=b"")
+                    with self.assertRaises(auth.MiCloudError) as ctx:
+                        _contacts_mod.fetch_contacts_initdata(real_client)
+                    self.assertEqual(ctx.exception.code, "CONTACT_INITDATA_FAILED")
+                    self.assertEqual(_sync(), "failed")
+                    self.assertEqual(_disk_state(), old_disk)
+                    self.assertEqual(_ledger_state(), old_ledger)
+
+            for bad_groups in ([None], {"g1": None}):
+                state.update(content=good_content, groups=bad_groups, vcf=b"")
+                self.assertEqual(_sync(), "failed")
+                self.assertEqual(_disk_state(), old_disk)
+                self.assertEqual(_ledger_state(), old_ledger)
+            state.update(groups={"g1": {"name": "Family"}})
+
+            # Invalid initdata or an invalid export cannot confirm a valid archive replacement.
+            for init_body, init_status, vcf in (
+                (b"<html>maintenance</html>", 200, b""),
+                (None, 503, b"<html>maintenance</html>"),
+                (None, 503, b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Cut"),
+            ):
+                state.update(init_body=init_body, init_status=init_status, vcf=vcf)
+                self.assertEqual(_sync(), "failed")
+                self.assertEqual(_disk_state(), old_disk)
+                self.assertEqual(_ledger_state(), old_ledger)
+            state.update(init_body=None)
+
+            # Real HTTP response reader: a complete-looking card can still be just a slice.
+            content_range = f"bytes 0-{len(vcf1) - 1}/{len(good_vcf)}"
+            for status, headers, body in (
+                (206, {}, vcf1),
+                (206, {"Content-Range": content_range}, vcf1),
+                (200, {"content-range": content_range}, vcf1),
+                (200, {"Content-Length": "²"}, vcf1),
+                (200, {"Content-Length": ""}, vcf1),
+                (200, {"Content-Length": str(len(good_vcf))}, vcf1),
+                # A truncated chunk produces an actual HTTPResponse IncompleteRead.
+                (200, {"Transfer-Encoding": "chunked"}, b"5\r\nab"),
+            ):
+                with self.subTest(status=status, headers=headers):
+                    state.update(init_status=503, vcf=body, vcf_status=status, vcf_headers=headers)
+                    with self.assertRaises(auth.MiCloudError) as ctx:
+                        _contacts_mod.fetch_contacts_vcard(real_client)
+                    self.assertEqual(ctx.exception.code, "CONTACT_EXPORT_INCOMPLETE")
+                    self.assertEqual(_sync(), "failed")
+                    self.assertEqual(_disk_state(), old_disk)
+                    self.assertEqual(_ledger_state(), old_ledger)
+
+            # Neither an HTML error page nor a partial image may replace the valid avatar.
+            for avatar, status in ((b"<html>error page</html>", 200), (good_avatar[:8], 206)):
+                state.update(content=good_content, init_status=200, vcf=good_vcf, vcf_status=200, vcf_headers={},
+                             avatar=avatar, avatar_status=status)
+                self.assertEqual(_sync(), "partial")
+                self.assertEqual(_disk_state(), old_disk)
+                self.assertEqual(_ledger_state(), old_ledger)
+
+            # The note legacy full-file fallback shares the same integrity check, not KSS range downloads.
+            note_dir = data_dir / "notes_fixture"
+            note_dir.mkdir()
+            with self.assertRaises(auth.MiCloudError) as ctx:
+                _notes_mod.download_note_attachment(
+                    real_client, file_id="legacy", mime_type="image/jpeg", digest="",
+                    micloud_keys={}, sandbox=svc.sandbox, dest_dir=note_dir,
+                    dest_logical_dir="/nas/pool0/u100/data/notes_fixture", final_filename="legacy.jpg",
+                )
+            self.assertEqual(ctx.exception.code, "NOTE_ATTACHMENT_INCOMPLETE")
+            self.assertFalse((note_dir / "legacy.jpg").exists())
+
+            # An older orphan must not be revived and immediately pruned instead of saving the current version.
+            snap_dir = dest / "snapshots"
+            (snap_dir / "contacts_20000101_000000.vcf").write_bytes(vcf1)
+            state.update(content={"c1": good_content["c1"]}, vcf=vcf1, avatar=good_avatar, avatar_status=200)
+            self.assertEqual(_sync(), "succeeded")
+            complete, _ = _contacts_mod.inspect_contact_snapshots(snap_dir)
+            self.assertEqual(len(complete), 1)
+            self.assertEqual(complete[0][1].read_bytes(), vcf1)
+            self.assertNotEqual(complete[0][0][0], "20000101_000000")
+
+            # A newer matching incomplete snapshot can be completed without evicting the previous good pair too early.
+            (snap_dir / "contacts_20990101_000000.vcf").write_bytes(vcf2)
+            self.assertEqual(_contacts_mod.prune_contact_snapshots(snap_dir, 1), 0)
+            self.assertEqual(len(_contacts_mod.inspect_contact_snapshots(snap_dir)[0]), 1)
+            second_avatar = b"\xff\xd8\xff\xe0second-avatar"
+            state.update(content={"c1": {"content": {"displayName": "Two", "photo": [
+                {"type": "photo", "value": "avatar2abcdefgh"},
+            ]}}}, vcf=vcf2, avatar=second_avatar)
+            self.assertEqual(_sync(), "succeeded")
+            complete, incomplete = _contacts_mod.inspect_contact_snapshots(snap_dir)
+            self.assertEqual(len(complete), 1)
+            self.assertFalse(incomplete)
+            self.assertEqual(complete[0][1].read_bytes(), vcf2)
+            # Distinct avatar IDs sharing their last eight characters remain verifiable.
+            self.assertEqual(sorted(p.read_bytes() for p in (dest / "avatars").glob("*.jpg")),
+                             sorted([good_avatar, second_avatar]))
+            svc.enqueue_verify(tid, verify_mode="deep")
+            self.assertTrue(svc.run_next_job_sync())
+            self.assertEqual(svc.get_verify_report(tid)["report"]["mismatchCount"], 0)
+
+            # Explicit empty collections and explicit deletion records remain valid empty address books.
+            for empty_content in ({}, [], {"c1": {"status": "deleted"}}, [{"id": "c1", "status": "deleted"}]):
+                with self.subTest(content=empty_content):
+                    state.update(content=empty_content, groups={"g1": {"status": "deleted"}}, vcf=b"",
+                                 avatar=good_avatar, avatar_status=200)
+                    self.assertEqual(_sync(), "succeeded")
+                    self.assertEqual((dest / "contacts_latest.vcf").read_bytes(), b"")
+                    current_json = json.loads((dest / "contacts_latest.json").read_text(encoding="utf-8"))
+                    self.assertEqual(current_json["contactCount"], 0)
+                    self.assertEqual(current_json["groups"], [])
+
+
+
+
+    def test_pagination_completeness_across_all_eight_list_apis(self) -> None:
+        import calllog as _calllog_mod
+        import contacts as _contacts_mod
+        import notes as _notes_mod
+        import sms as _sms_mod
+
+        class _TwoPageClient:
+            def __init__(self, mode: str = "advance") -> None:
+                self.mode = mode
+                self.calls = 0
+
+            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                self.calls += 1
+                second = self.calls >= 2
+                if path.startswith("/note/full/page"):
+                    return 200, {"code": 0, "data": {"lastPage": second if self.mode == "advance" else False, "syncTag": "t2" if self.mode == "advance" else "", "entries": [{"id": f"n{self.calls}", "folderId": "0"}], "folders": []}}
+                if path.startswith("/note/full/folder"):
+                    return 200, {"code": 0, "data": {"lastPage": second if self.mode == "advance" else False, "lastNoteId": "p2" if self.mode == "advance" else "", "entries": [{"id": f"p{self.calls}", "folderId": "2"}]}}
+                if path.startswith("/todo/v1/user/records"):
+                    return 200, {"code": 0, "data": {"hasMore": (not second) if self.mode == "advance" else True, "syncToken": "tok2" if self.mode == "advance" else "", "records": [{"id": f"td{self.calls}", "status": "normal", "contentJson": {"entity": {"content": "x"}}}]}}
+                if path.startswith("/contacts/initdata"):
+                    return 200, {"code": 0, "data": {"lastPage": second if self.mode == "advance" else False, "syncTag": "c2" if self.mode == "advance" else "0", "syncIgnoreTag": "i2" if self.mode == "advance" else "0", "content": {f"c{self.calls}": {"id": f"c{self.calls}"}}}}
+                if path.startswith("/sms/full/thread?"):
+                    return 200, {"code": 0, "data": {"watermark": {"syncTag": "w2" if self.mode == "advance" else "0", "syncThreadTag": "tw2" if self.mode == "advance" else "0"}, "hasMore": (not second) if self.mode == "advance" else True, "entries": [{"operation": "add", "entry": {"threadId": f"th{self.calls}"}}]}}
+                if "/pagination?" in path:
+                    return 200, {"code": 0, "data": {"nodata": second if self.mode == "advance" else False, "syncTag": "m2" if self.mode == "advance" else "", "entries": [{"id": f"m{self.calls}", "address": "10086", "body": "hi"}]}}
+                if path.startswith("/sms/locked?"):
+                    return 200, {"code": 0, "data": {"watermark": {"syncTag": "l2" if self.mode == "advance" else "", "syncSmsTag": "ls2" if self.mode == "advance" else ""}, "hasMore": (not second) if self.mode == "advance" else True, "entries": [{"id": f"lk{self.calls}", "address": "10086", "body": "lk"}]}}
+                if path.startswith("/phonecall/full?"):
+                    return 200, {"code": 0, "data": {"lastPage": second if self.mode == "advance" else False, "syncTag": "cl2" if self.mode == "advance" else "", "entries": [{"id": f"cl{self.calls}", "number": "10086", "type": "incoming", "date": 1700000000000}]}}
+                raise AssertionError(path)
+
+        checks = [
+            lambda c, mp: _notes_mod.list_notes_and_folders(c, max_pages=mp),
+            lambda c, mp: _notes_mod.list_private_notes(c, max_pages=mp),
+            lambda c, mp: _notes_mod.list_todos(c, {}, max_pages=mp),
+            lambda c, mp: _contacts_mod.fetch_contacts_initdata(c, max_pages=mp),
+            lambda c, mp: _sms_mod.list_sms_threads(c, max_pages=mp),
+            lambda c, mp: _sms_mod.list_thread_messages(c, "th1", {}, max_pages=mp),
+            lambda c, mp: _sms_mod.list_locked_sms(c, {}, max_pages=mp),
+            lambda c, mp: _calllog_mod.list_calllogs(c, {}, max_pages=mp),
+        ]
+        for fn in checks:
+            with self.assertRaises(auth.MiCloudError) as ctx_b:
+                fn(_TwoPageClient("advance"), 1)
+            self.assertEqual(ctx_b.exception.code, "PAGINATION_INCOMPLETE")
+            with self.assertRaises(auth.MiCloudError) as ctx_s:
+                fn(_TwoPageClient("stalled"), 3)
+            self.assertEqual(ctx_s.exception.code, "PAGINATION_INCOMPLETE")
+            # Reaching known end succeeds
+            fn(_TwoPageClient("advance"), 3)
+
+    def test_sms_calllog_missing_null_capacity_anon_ids_enospc_and_copy_report(self) -> None:
+        import structured_io as _sio_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            data_dir = pool / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            state = {"cloud_body": "live-msg", "include_anon": True}
+
+            class _Client:
+                def send_auto_renewal(self) -> bool:
+                    return True
+
+                def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                    if path.startswith("/sms/full/thread?"):
+                        query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+                        es = [] if query.get("syncTag") == ["1"] else [{"operation": "add", "entry": {"threadId": "th1"}}]
+                        return 200, {"code": 0, "data": {"watermark": {"syncTag": "1", "syncThreadTag": "1"}, "entries": es}}
+                    if "/pagination?" in path:
+                        es = [{"id": "m_live", "threadId": "th1", "address": "10086", "body": state["cloud_body"], "folder": 0, "localTime": 1700000001000}]
+                        if state["include_anon"]:
+                            es.append({"id": "", "threadId": "th1", "address": "10086", "body": "anon-same", "folder": 0, "localTime": 1700000002000})
+                            es.append({"id": "  ", "threadId": "th1", "address": "10010", "body": "anon-other", "folder": 1, "localTime": 1700000003000})
+                        return 200, {"code": 0, "data": {"nodata": True, "syncTag": "p1", "entries": es}}
+                    if path.startswith("/sms/locked?"):
+                        es = [{"id": "", "threadId": "th1", "address": "10086", "body": "anon-same", "folder": 0, "localTime": 1700000002000}] if state["include_anon"] else []
+                        return 200, {"code": 0, "data": {"watermark": {"syncTag": "", "syncSmsTag": ""}, "hasMore": False, "entries": es}}
+                    if path.startswith("/phonecall/full?"):
+                        es = [
+                            {"id": "", "number": "10086", "type": "incoming", "duration": 5, "date": 1700000001000},
+                            {"id": " ", "number": "10010", "type": "outgoing", "duration": 9, "date": 1700000002000},
+                        ]
+                        return 200, {"code": 0, "data": {"lastPage": True, "syncTag": "1", "entries": es}}
+                    return 404, {"code": 404}
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=lambda *_a: _Client(),  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+            )
+            try:
+                aid = "acct_sc2"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "SC2", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "d", "cloudCookies": {"serviceToken": "s"}}
+                t_sms = svc.save_task(
+                    {
+                        "name": "短信容灾",
+                        "accountId": aid,
+                        "taskType": "sms",
+                        "targetDir": "/nas/pool0/u100/data/sms2",
+                        "smsLookupContacts": False,
+                        "schedule": "manual",
+                    }
+                )["task"]["id"]
+                t_cl = svc.save_task(
+                    {
+                        "name": "通话容灾",
+                        "accountId": aid,
+                        "taskType": "calllog",
+                        "targetDir": "/nas/pool0/u100/data/cl2",
+                        "calllogLookupContacts": False,
+                        "schedule": "manual",
+                    }
+                )["task"]["id"]
+
+                # Item 12: anonymous messages & locked dedup wired at real fetch entrypoints
+                svc.enqueue_task(t_sms, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                sms_dir = data_dir / "sms2"
+                sms_j = json.loads((sms_dir / "sms_archive.json").read_text(encoding="utf-8"))
+                self.assertEqual(sms_j["count"], 3)
+                anon_locked = [m for m in sms_j["messages"] if m["body"] == "anon-same"]
+                self.assertEqual(len(anon_locked), 1)
+                self.assertTrue(anon_locked[0]["locked"])
+                svc.enqueue_task(t_cl, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                cl_dir = data_dir / "cl2"
+                self.assertEqual(json.loads((cl_dir / "calllog_archive.json").read_text(encoding="utf-8"))["count"], 2)
+
+                # Item 7: JSON `null` and missing primary archive both abort normal sync leaving CSV/MD untouched
+                sms_archive = sms_dir / "sms_archive.json"
+                sms_csv = sms_dir / "sms_archive.csv"
+                orig_sms_csv = sms_csv.read_bytes()
+                sms_archive.write_text("null", encoding="utf-8")
+                svc.enqueue_task(t_sms, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=t_sms, limit=1)[0]["status"], "failed")
+                self.assertEqual(sms_csv.read_bytes(), orig_sms_csv)
+
+                sms_archive.unlink()
+                svc.enqueue_task(t_sms, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=t_sms, limit=1)[0]["status"], "failed")
+                self.assertEqual(sms_csv.read_bytes(), orig_sms_csv)
+                # Explicit repair(redownload) restores missing sms_archive.json
+                svc.enqueue_repair(t_sms, [{"itemId": "sms:json", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue(sms_archive.is_file())
+
+                # Item 15: corrupt archive repair(copy) keeps canonical anomaly in verify report
+                sms_archive.write_bytes(b"{corrupt")
+                svc.enqueue_verify(t_sms, verify_mode="deep")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.get_verify_report(t_sms)["report"]["mismatchCount"], 1)
+                svc.enqueue_repair(t_sms, [{"itemId": "sms:json", "action": "copy"}])
+                self.assertTrue(svc.run_next_job_sync())
+                rep_after_copy = svc.get_verify_report(t_sms)["report"]
+                self.assertEqual(rep_after_copy["mismatchCount"], 1)
+                self.assertIn("已另存云端副本", rep_after_copy["items"][0]["error"])
+                self.assertEqual(sms_archive.read_bytes(), b"{corrupt")
+
+                # Item 6: ENOSPC during corrupt archive overwrite publish must NOT leave canonical vanished
+                with unittest.mock.patch.object(_sio_mod, "_publish_verified_file", side_effect=OSError(28, "No space left on device")):
+                    svc.enqueue_repair(t_sms, [{"itemId": "sms:json", "action": "overwrite"}])
+                    self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(sms_archive.read_bytes(), b"{corrupt")
+
+                # Item 11: unified write capacity check blocks publish before touching previous archive
+                svc.enqueue_repair(t_sms, [{"itemId": "sms:json", "action": "overwrite"}])
+                self.assertTrue(svc.run_next_job_sync())
+                good_bytes = sms_archive.read_bytes()
+                orig_limit = _sio_mod.MAX_STRUCTURED_JSON_BYTES
+                try:
+                    _sio_mod.MAX_STRUCTURED_JSON_BYTES = 128
+                    svc.enqueue_task(t_sms, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                    self.assertEqual(svc.list_runs(task_id=t_sms, limit=1)[0]["status"], "failed")
+                    self.assertEqual(sms_archive.read_bytes(), good_bytes)
+                    _sio_mod.MAX_STRUCTURED_JSON_BYTES = len(good_bytes) + 1024
+                    svc.enqueue_task(t_sms, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                    self.assertEqual(svc.list_runs(task_id=t_sms, limit=1)[0]["status"], "succeeded")
+                finally:
+                    _sio_mod.MAX_STRUCTURED_JSON_BYTES = orig_limit
+            finally:
+                svc.close()
+
+    def test_realtime_directory_conflict_catches_up_once_after_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u100", require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state", sandbox, start_scheduler=False, start_realtime=False
+            )
+            try:
+                aid = "acct_demo"
+                svc._accounts_meta[aid] = {"userId": "100", "status": "ok"}
+                base = sandbox.default_logical_root
+                note_config = {
+                    "name": "笔记", "accountId": aid, "taskType": "note",
+                    "targetDir": f"{base}/notes", "schedule": "manual", "realtimeEnabled": True,
+                }
+                drive_config = {
+                    "name": "云盘", "accountId": aid, "taskType": "drive",
+                    "targetDir": f"{base}/drive", "schedule": "manual",
+                }
+                note_id = svc.save_task(note_config)["task"]["id"]
+                drive_id = svc.save_task(drive_config)["task"]["id"]
+                with svc._lock:
+                    svc._tasks[drive_id]["targetDir"] = note_config["targetDir"]
+                with self.assertRaises(service.MiCloudError) as blocked:
+                    svc.enqueue_task(note_id, trigger_type="schedule")
+                svc._record_auto_trigger_block(note_id, "schedule", blocked.exception)
+                # The schedule warning and both pushes have the same error.
+                # Debouncing the warning must not discard the missed push.
+                for _ in range(2):
+                    svc._handle_realtime_trigger(aid, frozenset({mipush.NOTE_WATERMARK_NAME}))
+                self.assertEqual(len(svc.list_runs(task_id=note_id, limit=10)), 1)
+                self.assertEqual(svc.get_state()["queue"]["queuedTaskIds"], [])
+
+                svc.save_task({**drive_config, "id": drive_id})
+                svc._clear_resolved_block_alerts()
+                self.assertEqual(svc.get_state()["queue"]["queuedTaskIds"], [note_id])
+                self.assertEqual(svc._queue[0]["triggerType"], "realtime")
+                self.assertEqual(svc._queue[0]["mode"], "sync")
+
+                # A task that was switched off meanwhile must not catch up.
+                svc.stop_task(note_id)
+                with svc._lock:
+                    svc._tasks[drive_id]["targetDir"] = note_config["targetDir"]
+                svc._handle_realtime_trigger(aid, frozenset({mipush.NOTE_WATERMARK_NAME}))
+                with svc._lock:
+                    svc._tasks[note_id]["enabled"] = False
+                svc.save_task({**drive_config, "id": drive_id})
+                self.assertEqual(svc.get_state()["queue"]["queuedTaskIds"], [])
+            finally:
+                svc.close()
+
+    def test_round4_dir_exclusivity_empty_guard_running_snapshot_and_hist_private(self) -> None:
+        class _DummyClient:
+            def __init__(self, on_renew: Callable[[], None] | None = None, *, notes_mode: int = 1) -> None:
+                self._on_renew = on_renew
+                self.notes_mode = notes_mode
+
+            def send_auto_renewal(self) -> bool:
+                if self._on_renew is not None:
+                    self._on_renew()
+                return True
+
+            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                if "/gallery/user/album/list" in path:
+                    return 200, {"code": 0, "data": {"albums": [{"albumId": "1", "name": "相机", "mediaCount": 0}], "isLastPage": True}}
+                if "/gallery/allitems" in path:
+                    return 200, {"code": 0, "data": {"content": [], "syncTag": "0", "lastPage": True}}
+                if "/sfs/ns/recorder/dir/0/list" in path:
+                    return 200, {"code": 0, "data": {"list": [], "last_page": True}}
+                if "/drive/v2/user/records/sync" in path:
+                    return 200, {"code": 0, "data": {"list": [], "hasMore": False, "syncToken": "t1"}}
+                if path.startswith("/note/full/page"):
+                    entries = [{"id": "n_reg", "folderId": "4", "status": "normal", "subject": "普通"}]
+                    return 200, {"code": 0, "data": {"lastPage": True, "syncTag": "t1", "folders": [{"id": "4", "subject": "A", "status": "normal"}], "entries": entries}}
+                if path.startswith("/note/full/folder"):
+                    entries = [{"id": "n_priv", "folderId": "2", "status": "normal", "subject": "私密"}] if self.notes_mode == 1 else []
+                    return 200, {"code": 0, "data": {"lastPage": True, "lastNoteId": "n_priv", "entries": entries}}
+                if path.startswith("/note/note/n_reg/"):
+                    return 200, {"code": 0, "data": {"entry": {"id": "n_reg", "folderId": "4", "subject": "普通", "content": "reg-body"}}}
+                if path.startswith("/note/note/n_priv/"):
+                    return 200, {"code": 0, "data": {"entry": {"id": "n_priv", "folderId": "2", "subject": "私密", "content": "priv-body"}}}
+                if path.startswith("/todo/v1/user/records"):
+                    return 200, {"code": 0, "data": {"hasMore": False, "syncToken": "td1", "records": []}}
+                if path.startswith("/contacts/initdata"):
+                    return 200, {"code": 0, "data": {"lastPage": True, "content": {}}}
+                if path.startswith("/sms/full/thread"):
+                    return 200, {"code": 0, "data": {"watermark": {"syncTag": "0", "syncThreadTag": "0"}, "entries": []}}
+                if path.startswith("/sms/locked"):
+                    return 200, {"code": 0, "data": {"watermark": {"syncTag": "", "syncSmsTag": ""}, "entries": []}}
+                if path.startswith("/phonecall/full"):
+                    return 200, {"code": 0, "data": {"lastPage": True, "syncTag": "c1", "entries": []}}
+                return 404, {"code": 404}
+
+            def open_session_stream(self, path_and_query: str, **_kw: Any) -> Any:
+                if "/contacts/export" in path_and_query:
+                    return io.BytesIO(b"")
+                raise auth.MiCloudError("HTTP_NOT_FOUND", "not found", 404)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            data_dir = pool / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+
+            entered = threading.Event()
+            release = threading.Event()
+            state = {"pause": False, "notes_mode": 1}
+
+            def _on_renew() -> None:
+                if state["pause"]:
+                    entered.set()
+                    release.wait(timeout=3.0)
+
+            def _factory(*_a: Any) -> Any:
+                return _DummyClient(_on_renew, notes_mode=state["notes_mode"])
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_factory,  # type: ignore[arg-type,return-value]
+                start_scheduler=False,
+                start_realtime=False,
+            )
+            try:
+                aid = "acct_r4"
+                aid2 = "acct_r4_b"
+                for a in (aid, aid2):
+                    svc._accounts_meta[a] = {"userId": "100", "nickname": a, "status": "ok"}
+                    svc._sessions[a] = {"userId": "100", "deviceId": "d", "cloudCookies": {"serviceToken": "s"}}
+
+                # 1. All 7 task types: accept empty/missing target; reject non-empty target.
+                nonempty = data_dir / "nonempty_dir"
+                nonempty.mkdir()
+                (nonempty / "existing.txt").write_bytes(b"keep")
+                type_specs: list[tuple[str, dict[str, Any]]] = [
+                    ("gallery", {"selectedAlbumIds": ["1"]}),
+                    ("recorder", {"selectedCategories": ["recorder"]}),
+                    ("drive", {"driveScope": "all"}),
+                    ("note", {"includeTodo": True}),
+                    ("contact", {}),
+                    ("sms", {}),
+                    ("calllog", {}),
+                ]
+                created_ids: dict[str, str] = {}
+                for tt, extra in type_specs:
+                    with self.assertRaises(service.MiCloudError) as ctx_ne:
+                        svc.save_task({"name": f"ne_{tt}", "accountId": aid, "taskType": tt, "targetDir": f"/nas/pool0/u100/data/nonempty_dir", **extra})
+                    self.assertEqual(ctx_ne.exception.code, "TASK_DIR_NOT_EMPTY")
+                    created_ids[tt] = svc.save_task({"name": f"ok_{tt}", "accountId": aid, "taskType": tt, "targetDir": f"/nas/pool0/u100/data/d_{tt}", **extra})["task"]["id"]
+
+                # Same-type, cross-account, and nested overlap all return 409 TASK_DIR_CONFLICT
+                for bad_acct, bad_dir in ((aid, "/nas/pool0/u100/data/d_gallery"), (aid2, "/nas/pool0/u100/data/d_gallery"), (aid, "/nas/pool0/u100/data/d_gallery/sub")):
+                    with self.assertRaises(service.MiCloudError) as ctx_cf:
+                        svc.save_task({"name": "cf", "accountId": bad_acct, "taskType": "gallery", "targetDir": bad_dir, "selectedAlbumIds": ["1"]})
+                    self.assertEqual(ctx_cf.exception.code, "TASK_DIR_CONFLICT")
+
+                # Migrating an existing task to a non-empty directory rejects without clearing ledger
+                t_gal = created_ids["gallery"]
+                lgr = svc._get_ledger(aid)
+                lgr.record_synced_item(task_id=t_gal, item_id="keep1", album_id="1", is_shared=False, file_name="k.jpg", rel_path="相机/k.jpg", size_bytes=3, sha1=hashlib.sha1(b"abc").hexdigest(), media_type="image", date_taken_ms=0)
+                with self.assertRaises(service.MiCloudError) as ctx_mig:
+                    svc.save_task({"id": t_gal, "name": "ok_gallery", "accountId": aid, "taskType": "gallery", "targetDir": "/nas/pool0/u100/data/nonempty_dir", "selectedAlbumIds": ["1"]})
+                self.assertEqual(ctx_mig.exception.code, "TASK_DIR_NOT_EMPTY")
+                self.assertIsNotNone(lgr.get_synced_item(t_gal, "keep1"))
+
+                # External file dropped after save before first write blocks initial sync
+                t_drv = created_ids["drive"]
+                (data_dir / "d_drive").mkdir()
+                (data_dir / "d_drive" / "stranger.txt").write_bytes(b"stranger")
+                svc.enqueue_task(t_drv, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=t_drv, limit=1)[0]["status"], "failed")
+                self.assertIn("非空", svc.list_runs(task_id=t_drv, limit=1)[0]["message"])
+
+                # 2. Reviewer A #2: running Gallery and Recorder block targetDir/private edits & seizing active roots
+                for run_tid, run_type, extra in (
+                    (t_gal, "gallery", {"selectedAlbumIds": ["1"], "includePrivateAlbum": True, "privateAlbumConfirmed": True, "privateParentPath": "/nas/pool0/u100/data/d_gal_priv", "privateFolderName": "sec", "privateHideDot": True}),
+                    (created_ids["recorder"], "recorder", {"selectedCategories": ["recorder"]}),
+                ):
+                    state["pause"] = True
+                    entered.clear()
+                    release.clear()
+                    svc.enqueue_task(run_tid, mode="sync", trigger_type="manual")
+                    th = threading.Thread(target=svc.run_next_job_sync, daemon=True)
+                    th.start()
+                    self.assertTrue(entered.wait(timeout=3.0))
+                    try:
+                        with self.assertRaises(service.MiCloudError) as ctx_run:
+                            svc.save_task({"id": run_tid, "name": "mv", "accountId": aid, "taskType": run_type, "targetDir": f"/nas/pool0/u100/data/mv_{run_type}", **extra})
+                        self.assertEqual(ctx_run.exception.code, "TASK_RUNNING")
+                        with self.assertRaises(service.MiCloudError) as ctx_seize:
+                            svc.save_task({"name": "seize", "accountId": aid2, "taskType": "contact", "targetDir": f"/nas/pool0/u100/data/d_{run_type}"})
+                        self.assertEqual(ctx_seize.exception.code, "TASK_DIR_CONFLICT")
+                    finally:
+                        state["pause"] = False
+                        release.set()
+                        th.join(timeout=3.0)
+
+                # 3. Reviewer A #1: historical private root repair blocked when seized by Drive
+                old_priv_root = data_dir / "OutsidePrivate" / ".OldSec"
+                old_priv_root.mkdir(parents=True)
+                drv_file = old_priv_root / "secret.jpg"
+                drv_file.write_bytes(b"drive-31-bytes-untouched-123456")
+                lgr.record_synced_item(
+                    task_id=t_gal,
+                    item_id="p_hist",
+                    album_id=gallery.PRIVATE_ALBUM_ID,
+                    is_shared=False,
+                    file_name="secret.jpg",
+                    rel_path="/nas/pool0/u100/data/OutsidePrivate/.OldSec/secret.jpg",
+                    size_bytes=10,
+                    sha1=hashlib.sha1(b"old-secret").hexdigest(),
+                    media_type="image",
+                    date_taken_ms=0,
+                )
+                with svc._lock:
+                    svc._tasks[t_drv]["targetDir"] = "/nas/pool0/u100/data/OutsidePrivate/.OldSec"
+                svc.enqueue_repair(t_gal, [{"itemId": "p_hist", "action": "overwrite"}])
+                self.assertTrue(svc.run_next_job_sync())
+                rep_hist = svc.list_runs(task_id=t_gal, limit=1)[0]
+                self.assertEqual(rep_hist["failedCount"], 1)
+                self.assertEqual(drv_file.read_bytes(), b"drive-31-bytes-untouched-123456")
+
+                # 4. Reviewer A #4: blockedCode/blockedReason exposed + deduplicated auto-trigger alert + auto-clear
+                with svc._lock:
+                    svc._tasks[t_drv]["targetDir"] = "/nas/pool0/u100/data/d_gallery"
+                t_drv_view = [t for t in svc.get_state()["tasks"] if t["id"] == t_drv][0]
+                self.assertEqual(t_drv_view["blockedCode"], "TASK_DIR_CONFLICT")
+                self.assertIn("重叠", t_drv_view["blockedReason"])
+                with self.assertRaises(service.MiCloudError) as ctx_blk:
+                    svc.enqueue_task(t_drv, mode="sync", trigger_type="schedule")
+                svc._record_auto_trigger_block(t_drv, "schedule", ctx_blk.exception)
+                svc._record_auto_trigger_block(t_drv, "schedule", ctx_blk.exception)
+                blk_runs = [r for r in svc.list_runs(task_id=t_drv, limit=10) if r["triggerType"] == "schedule"]
+                self.assertEqual(len(blk_runs), 1)
+                svc.save_task({"id": t_drv, "name": "ok_drive", "accountId": aid, "taskType": "drive", "targetDir": "/nas/pool0/u100/data/d_drive_fixed", "driveScope": "all"})
+                self.assertEqual([t for t in svc.get_state()["tasks"] if t["id"] == t_drv][0]["blockedCode"], "")
+
+                # 5. Reviewer A #3: disabling private notes preserves old private root reservation
+                t_note = created_ids["note"]
+                svc.save_task({
+                    "id": t_note,
+                    "name": "ok_note",
+                    "accountId": aid,
+                    "taskType": "note",
+                    "targetDir": "/nas/pool0/u100/data/d_note",
+                    "includeTodo": False,
+                    "includePrivateNotes": True,
+                    "privateNotesConfirmed": True,
+                    "privateParentPath": "/nas/pool0/u100/data/d_note",
+                    "privateFolderName": "A",
+                    "privateHideDot": False,
+                })
+                svc.enqueue_task(t_note, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                priv_row = lgr.get_synced_item(t_note, "note_md:n_priv")
+                reg_row = lgr.get_synced_item(t_note, "note_md:n_reg")
+                self.assertIsNotNone(priv_row)
+                self.assertIsNotNone(reg_row)
+                self.assertTrue(str(priv_row["relPath"]).startswith("/nas/pool0/u100/data/d_note/A/"))
+                self.assertFalse(str(reg_row["relPath"]).startswith("A/"))
+                # Disable private notes and re-sync: regular folder A must STILL stay isolated!
+                state["notes_mode"] = 2
+                svc._clients.pop(aid, None)
+                svc.save_task({
+                    "id": t_note,
+                    "name": "ok_note",
+                    "accountId": aid,
+                    "taskType": "note",
+                    "targetDir": "/nas/pool0/u100/data/d_note",
+                    "includeTodo": False,
+                    "includePrivateNotes": False,
+                })
+                svc.enqueue_task(t_note, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                reg_row2 = lgr.get_synced_item(t_note, "note_md:n_reg")
+                self.assertIsNotNone(reg_row2)
+                self.assertFalse(str(reg_row2["relPath"]).startswith("A/"))
+                self.assertIn("priv-body", (data_dir / "d_note" / "A" / str(priv_row["fileName"])).read_text(encoding="utf-8"))
+            finally:
+                svc.close()
+
+    def test_pagination_empty_envelopes_and_malformed_session_redirects(self) -> None:
+        import calllog as _calllog_mod
+        import contacts as _contacts_mod
+        import notes as _notes_mod
+        import sms as _sms_mod
+
+        # Reviewer B M1 / L3: real MiCloudClient rejects malformed ports & whitespace Location as MiCloudError
+        for bad_loc in ("https://evil.example:99999/boom", "https://i.mi.com:abc/x", "   "):
+            def _bad_stream(req: Any, _timeout: float, loc: str = bad_loc) -> Any:
+                hdrs = {"Location": loc}
+                raise urllib.error.HTTPError(req.full_url, 302, "Found", hdrs, io.BytesIO(b""))  # type: ignore[arg-type]
+
+            mc = auth.MiCloudClient(
+                {"origin": "https://i.mi.com", "userId": "1", "cloudCookies": {"serviceToken": "tok"}},
+                http_fn=lambda *_a, **_kw: (200, {}, b"{}"),
+                allow_xiaomi_url=lambda u: "i.mi.com" in u,
+                allow_download_url=lambda u: True,
+                stream_open_fn=_bad_stream,
+            )
+            with self.assertRaises(auth.MiCloudError):
+                mc.open_session_stream("/contacts/export")
+
+        # Reviewer A #5: empty envelope {"code":0,"data":{}} fails on all 8 list APIs
+        class _EmptyEnvClient:
+            def get_json(self, _path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                return 200, {"code": 0, "data": {}}
+
+        for fn in (
+            lambda c: _notes_mod.list_notes_and_folders(c),
+            lambda c: _notes_mod.list_private_notes(c),
+            lambda c: _notes_mod.list_todos(c, {}),
+            lambda c: _contacts_mod.fetch_contacts_initdata(c),
+            lambda c: _sms_mod.list_sms_threads(c),
+            lambda c: _sms_mod.list_thread_messages(c, "th1", {}),
+            lambda c: _sms_mod.list_locked_sms(c, {}),
+            lambda c: _calllog_mod.list_calllogs(c, {}),
+        ):
+            with self.assertRaises(auth.MiCloudError) as ctx_p:
+                fn(_EmptyEnvClient())
+            self.assertIn(ctx_p.exception.code, ("PAGINATION_INCOMPLETE", "CONTACT_INITDATA_FAILED"))
+
+    def test_round4_history_eio_corrupt_archive_derived_repair_and_forget_cycle(self) -> None:
+        import sms as _sms_mod
+
+        # Reviewer B M2: anonymous SMS matches across normal thread (with threadId) and /sms/locked (no threadId)
+        m_norm = {"id": "", "threadId": "th9", "address": "10086", "body": "anon-dup", "folder": 0, "localTime": 1700000009000}
+        m_lock = {"id": "", "address": "10086", "body": "anon-dup", "folder": 0, "localTime": 1700000009000, "locked": True}
+        id_norm = _sms_mod._fallback_sms_id(m_norm)
+        id_lock = _sms_mod._fallback_sms_id(m_lock)
+        # Keep the raw thread-aware identity separate; merge only after finding
+        # an unambiguous candidate, not by deleting threadId from every key.
+        self.assertNotEqual(id_norm, id_lock)
+        merged_anon = _sms_mod.merge_sms_records([], [m_norm, m_lock], {})
+        self.assertEqual(len(merged_anon), 1)
+        self.assertEqual(merged_anon[0]["threadId"], "th9")
+        self.assertTrue(merged_anon[0]["locked"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            data_dir = pool / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            state = {"msgs": [{"id": "m1", "threadId": "th1", "address": "10086", "body": "first", "folder": 0, "localTime": 1700000001000}]}
+
+            class _SmsClient:
+                def send_auto_renewal(self) -> bool:
+                    return True
+
+                def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                    if path.startswith("/sms/full/thread?"):
+                        query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+                        es = [] if query.get("syncTag") == ["1"] else [{"operation": "add", "entry": {"threadId": "th1"}}]
+                        return 200, {"code": 0, "data": {"watermark": {"syncTag": "1", "syncThreadTag": "1"}, "entries": es}}
+                    if "/pagination?" in path:
+                        return 200, {"code": 0, "data": {"nodata": True, "syncTag": "p1", "entries": list(state["msgs"])}}
+                    if path.startswith("/sms/locked?"):
+                        return 200, {"code": 0, "data": {"watermark": {"syncTag": "", "syncSmsTag": ""}, "entries": []}}
+                    return 404, {"code": 404}
+
+            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: _SmsClient(), start_scheduler=False, start_realtime=False)  # type: ignore[arg-type,return-value]
+            try:
+                aid = "acct_sr4"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "sr4", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "d", "cloudCookies": {"serviceToken": "s"}}
+                t_sms = svc.save_task({"name": "sms4", "accountId": aid, "taskType": "sms", "targetDir": "/nas/pool0/u100/data/sms4", "smsLookupContacts": False, "schedule": "manual"})["task"]["id"]
+                svc.enqueue_task(t_sms, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+
+                sms_json = data_dir / "sms4" / "sms_archive.json"
+                sms_csv = data_dir / "sms4" / "sms_archive.csv"
+
+                # Reviewer A #9: existing file EIO must NOT silently skip history archiving
+                t_note_path = data_dir / "eio_test.json"
+                t_note_path.write_bytes(b'{"v":1}')
+                orig_open = os.open
+
+                def _eio_open(path_arg: Any, *args: Any, **kwargs: Any) -> int:
+                    if Path(path_arg) == t_note_path:
+                        raise OSError(5, "Input/output error")
+                    return orig_open(path_arg, *args, **kwargs)
+
+                with unittest.mock.patch.object(os, "open", side_effect=_eio_open):
+                    with self.assertRaises(service.MiCloudError) as ctx_eio:
+                        svc._inspect_existing_structured_file(t_note_path)
+                    self.assertEqual(ctx_eio.exception.code, "STRUCTURED_EXISTING_UNREADABLE")
+
+                # Reviewer A #10: non-object element and bad count rejected
+                good_json = sms_json.read_bytes()
+                bad_elem = json.loads(good_json.decode("utf-8"))
+                bad_elem["messages"].append(None)
+                bad_elem["count"] = len(bad_elem["messages"])
+                sms_json.write_bytes(json.dumps(bad_elem).encode("utf-8"))
+                svc.enqueue_task(t_sms, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=t_sms, limit=1)[0]["status"], "failed")
+
+                bad_cnt = json.loads(good_json.decode("utf-8"))
+                bad_cnt["count"] = 99
+                sms_json.write_bytes(json.dumps(bad_cnt).encode("utf-8"))
+                svc.enqueue_task(t_sms, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=t_sms, limit=1)[0]["status"], "failed")
+                sms_json.write_bytes(good_json)
+
+                # Reviewer A #11: derived-only repair of sms:csv does NOT export unpersisted cloud message m2
+                sms_csv.unlink()
+                state["msgs"].append({"id": "m2", "threadId": "th1", "address": "10086", "body": "unpersisted-m2", "folder": 0, "localTime": 1700000002000})
+                svc.enqueue_repair(t_sms, [{"itemId": "sms:csv", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertNotIn("unpersisted-m2", sms_csv.read_text(encoding="utf-8-sig"))
+                self.assertIn("first", sms_csv.read_text(encoding="utf-8-sig"))
+
+                # Reviewer A #11: batch [sms:json overwrite ENOSPC fail, sms:csv overwrite] must NOT leak m2 into CSV
+                import structured_io as _sio_mod
+                with unittest.mock.patch.object(_sio_mod, "_publish_verified_file", side_effect=OSError(28, "No space left on device")):
+                    svc.enqueue_repair(
+                        t_sms,
+                        [
+                            {"itemId": "sms:json", "action": "overwrite"},
+                            {"itemId": "sms:csv", "action": "overwrite"},
+                        ],
+                    )
+                    self.assertTrue(svc.run_next_job_sync())
+                self.assertNotIn("unpersisted-m2", sms_csv.read_text(encoding="utf-8-sig"))
+                self.assertNotIn("unpersisted-m2", sms_json.read_text(encoding="utf-8"))
+
+                # Reviewer A #12: missing master -> verify -> forget -> verify still reports missing -> repair restores
+                sms_json.unlink()
+                svc.enqueue_verify(t_sms, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.get_verify_report(t_sms)["report"]["missingCount"], 1)
+                svc.enqueue_repair(t_sms, [{"itemId": "sms:json", "action": "forget"}])
+                self.assertTrue(svc.run_next_job_sync())
+                svc.enqueue_verify(t_sms, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                rep_after_forget = svc.get_verify_report(t_sms)["report"]
+                self.assertEqual(rep_after_forget["missingCount"], 1)
+                self.assertEqual(rep_after_forget["items"][0]["itemId"], "sms:json")
+                svc.enqueue_repair(t_sms, [{"itemId": "sms:json", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue(sms_json.is_file())
+                self.assertIn("unpersisted-m2", sms_json.read_text(encoding="utf-8"))
+
+                # Reviewer A #12: empty ledger + CSV-only legacy directory triggers missing -> verify -> repair
+                csv_only_dir = data_dir / "sms_csv_only"
+                csv_only_dir.mkdir()
+                (csv_only_dir / "sms_archive.csv").write_text("时间,方向,号码,联系人,是否收藏,会话ID,内容\r\n", encoding="utf-8-sig")
+                t_csv_only = "task_sms_csv_only"
+                with svc._lock:
+                    svc._tasks[t_csv_only] = {
+                        "id": t_csv_only,
+                        "name": "sms_csv_only",
+                        "accountId": aid,
+                        "taskType": "sms",
+                        "targetDir": "/nas/pool0/u100/data/sms_csv_only",
+                        "targetDirPendingEmptyCheck": False,
+                        "smsLookupContacts": False,
+                        "schedule": "manual",
+                        "enabled": True,
+                    }
+                    svc._save_config_locked()
+                svc.enqueue_task(t_csv_only, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                run_csv_only = svc.list_runs(task_id=t_csv_only, limit=1)[0]
+                self.assertEqual(run_csv_only["status"], "failed")
+                self.assertIn("sms_archive.json", run_csv_only["message"])
+                svc.enqueue_verify(t_csv_only, verify_mode="quick")
+                self.assertTrue(svc.run_next_job_sync())
+                rep_csv_only = svc.get_verify_report(t_csv_only)["report"]
+                self.assertEqual(rep_csv_only["missingCount"], 1)
+                self.assertEqual(rep_csv_only["items"][0]["itemId"], "sms:json")
+                svc.enqueue_repair(t_csv_only, [{"itemId": "sms:json", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue((csv_only_dir / "sms_archive.json").is_file())
+            finally:
+                svc.close()
+
+    def test_shared_legacy_repair_and_note_case_rename(self) -> None:
+        # Reviewer A #13 & #15: shared legacy note path refuses overwrite/redownload; note_att copy keeps verify anomaly
+        # Reviewer A #14: folder A -> a rename materializes attachment via single-fd read and updates ledger
+        att_bytes = b"\x89PNG\r\n\x1a\natt-round4"
+        att_sha = hashlib.sha1(att_bytes).hexdigest()
+        av_a = b"\xff\xd8\xff\xe0avatar-A"
+        av_b = b"\xff\xd8\xff\xe0avatar-B-kept"
+        note_state = {"folder_name": "A"}
+
+        class _NoteClient:
+            def send_auto_renewal(self) -> bool:
+                return True
+
+            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                if path.startswith("/note/full/page"):
+                    return 200, {
+                        "code": 0,
+                        "data": {
+                            "lastPage": True,
+                            "syncTag": "nt_r4",
+                            "folders": [{"id": "4", "subject": note_state["folder_name"], "status": "normal"}],
+                            "entries": [{"id": "nMove", "folderId": "4", "status": "normal", "subject": "MoveNote"}],
+                        },
+                    }
+                if path.startswith("/note/note/nMove/"):
+                    return 200, {"code": 0, "data": {"entry": {"id": "nMove", "folderId": "4", "subject": "MoveNote", "content": "move-body", "setting": {"data": [{"fileId": "attMove", "mimeType": "image/png", "digest": att_sha}]}}}}
+                if path.startswith("/note/note/nA/") or path.startswith("/note/note/nB/"):
+                    nid = "nA" if "nA" in path else "nB"
+                    return 200, {"code": 0, "data": {"entry": {"id": nid, "folderId": "0", "subject": "Same", "content": f"body-{nid}", "setting": {"data": [{"fileId": "attR4", "mimeType": "image/png", "digest": att_sha}]}}}}
+                if path.startswith("/file/full/v2"):
+                    return 200, {"code": 0, "data": {"kss": {"secure_key": "", "blocks": [{"sha1": att_sha, "urls": ["https://example.invalid/att.png"]}]}}}
+                return 404, {"code": 404}
+
+            def open_download_stream(self, _url: str, **_kw: Any) -> Any:
+                return io.BytesIO(att_bytes)
+
+            def open_session_stream(self, path_and_query: str, **_kw: Any) -> Any:
+                if "av_shared_a" in path_and_query:
+                    return io.BytesIO(av_a)
+                if "av_shared_b" in path_and_query:
+                    return io.BytesIO(av_b)
+                raise auth.MiCloudError("HTTP_NOT_FOUND", "404", 404)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            data_dir = pool / "u100" / "data"
+            data_dir.mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: _NoteClient(), start_scheduler=False, start_realtime=False)  # type: ignore[arg-type,return-value]
+            try:
+                aid = "acct_nr4"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "nr4", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "d", "cloudCookies": {"serviceToken": "s"}}
+                tid = svc.save_task({"name": "nr4", "accountId": aid, "taskType": "note", "targetDir": "/nas/pool0/u100/data/nr4", "includeTodo": False, "schedule": "manual"})["task"]["id"]
+                # Already-initialized legacy path claims, not a new unchecked root.
+                svc._tasks[tid].pop("targetDirPendingEmptyCheck", None)
+                lgr = svc._get_ledger(aid)
+                shared_dir = data_dir / "nr4" / "未分类"
+                (shared_dir / "attachments").mkdir(parents=True)
+                shared_json = shared_dir / "Same.json"
+                shared_json.write_bytes(b'{"owner":"B"}')
+                for nid in ("nA", "nB"):
+                    lgr.record_synced_item(task_id=tid, item_id=f"note_json:{nid}", album_id="0", is_shared=False, file_name="Same.json", rel_path="未分类/Same.json", size_bytes=len(b'{"owner":"B"}'), sha1=hashlib.sha1(b'{"owner":"B"}').hexdigest(), media_type="document", date_taken_ms=0)
+                svc.enqueue_repair(tid, [{"itemId": "note_json:nA", "action": "overwrite"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(shared_json.read_bytes(), b'{"owner":"B"}')
+                self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["failedCount"], 1)
+
+                # Attachment copy keeps canonical anomaly & original file untouched
+                att_file = shared_dir / "attachments" / "attR4.png"
+                att_file.write_bytes(b"corrupt")
+                lgr.record_synced_item(task_id=tid, item_id="note_att:nA:attR4", album_id="0", is_shared=False, file_name="attR4.png", rel_path="未分类/attachments/attR4.png", size_bytes=len(att_bytes), sha1=att_sha, disk_sha1=att_sha, media_type="attachment", mime_type="image/png", date_taken_ms=0)
+                svc.enqueue_verify(tid, verify_mode="deep")
+                self.assertTrue(svc.run_next_job_sync())
+                svc.enqueue_repair(tid, [{"itemId": "note_att:nA:attR4", "action": "copy"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(att_file.read_bytes(), b"corrupt")
+                rep = svc.get_verify_report(tid)["report"]
+                att_issue = next((it for it in rep["items"] if it["itemId"] == "note_att:nA:attR4"), None)
+                self.assertIsNotNone(att_issue)
+                self.assertIn("已另存云端副本", att_issue["error"])
+
+                # Reviewer A #14: folder A -> a rename materializes attachment & updates ledger relPath
+                t_move = svc.save_task({"name": "nmove", "accountId": aid, "taskType": "note", "targetDir": "/nas/pool0/u100/data/nmove", "includeTodo": False, "schedule": "manual"})["task"]["id"]
+                svc.enqueue_task(t_move, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                att_row_1 = lgr.get_synced_item(t_move, "note_att:nMove:attMove")
+                self.assertIsNotNone(att_row_1)
+                self.assertTrue(str(att_row_1["relPath"]).startswith("A/attachments/"))
+                note_state["folder_name"] = "a"
+                with unittest.mock.patch.object(os.path, "samefile", return_value=False):
+                    svc.enqueue_task(t_move, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                att_row_2 = lgr.get_synced_item(t_move, "note_att:nMove:attMove")
+                self.assertIsNotNone(att_row_2)
+                self.assertTrue(str(att_row_2["relPath"]).startswith("a/attachments/"))
+                self.assertEqual(att_row_2["sha1"], att_sha)
+
+                # Reviewer A #13: shared legacy contact avatar refuses in-place overwrite
+                t_ct = svc.save_task({"name": "ct_shared", "accountId": aid, "taskType": "contact", "targetDir": "/nas/pool0/u100/data/ct_shared", "schedule": "manual"})["task"]["id"]
+                av_dir = data_dir / "ct_shared" / "avatars"
+                av_dir.mkdir(parents=True)
+                legacy_av = av_dir / "legacy.jpg"
+                legacy_av.write_bytes(av_b)
+                av_b_sha = hashlib.sha1(av_b).hexdigest()
+                for afid in ("av_shared_a", "av_shared_b"):
+                    lgr.record_synced_item(
+                        task_id=t_ct,
+                        item_id=f"contact_avatar:{afid}",
+                        album_id="contact",
+                        is_shared=False,
+                        file_name="legacy.jpg",
+                        rel_path="avatars/legacy.jpg",
+                        size_bytes=len(av_b),
+                        sha1=av_b_sha,
+                        disk_sha1=av_b_sha,
+                        media_type="image",
+                        mime_type="image/jpeg",
+                        date_taken_ms=0,
+                    )
+                svc.enqueue_repair(t_ct, [{"itemId": "contact_avatar:av_shared_a", "action": "overwrite"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(svc.list_runs(task_id=t_ct, limit=1)[0]["failedCount"], 1)
+                self.assertEqual(legacy_av.read_bytes(), av_b)
             finally:
                 svc.close()
 

@@ -12,7 +12,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from paths import drive_smb_name_key
 
@@ -248,6 +248,7 @@ class AccountLedger:
                     size_bytes, sha1, disk_sha1, media_type, mime_type, date_taken_ms, cloud_deleted, synced_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
                 ON CONFLICT(task_id, item_id) DO UPDATE SET
+                    album_id = excluded.album_id,
                     file_name = excluded.file_name,
                     rel_path = excluded.rel_path,
                     size_bytes = excluded.size_bytes,
@@ -740,8 +741,10 @@ class AccountLedger:
                 valid_keys.add(key)
                 occupied[slot] = nid
 
-    def reset_task_target_state(self, task_id: str) -> None:
-        with self._lock:
+    def reset_task_target_state(
+        self, task_id: str, *, before_commit: Callable[[], None] | None = None,
+    ) -> None:
+        with self._lock, self._conn:
             self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM verify_probe_cursors WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM synced_items WHERE task_id = ?", (task_id,))
@@ -749,7 +752,8 @@ class AccountLedger:
             self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM drive_path_segments WHERE task_id = ?", (task_id,))
-            self._conn.commit()
+            if before_commit is not None:
+                before_commit()
 
     def delete_drive_nodes(self, task_id: str) -> None:
         with self._lock:

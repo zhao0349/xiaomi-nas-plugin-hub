@@ -50,13 +50,24 @@ MIPUSH_GSLB_URL = (
 )
 GALLERY_WATERMARK_NAME = "micloud.gallery.sync"
 DRIVE_WATERMARK_NAME = "micloud.cloud.disk.sync"
+NOTE_WATERMARK_NAME = "micloud.note.sync"
+TODO_WATERMARK_NAME = "micloud.todo.sync"
+CONTACT_WATERMARK_NAME = "micloud.contact.sync"
+SMS_WATERMARK_NAME = "micloud.sms.sync"
 TASK_TYPE_WATERMARKS: dict[str, tuple[str, ...]] = {
     "gallery": (GALLERY_WATERMARK_NAME,),
     "drive": (DRIVE_WATERMARK_NAME,),
+    "note": (NOTE_WATERMARK_NAME, TODO_WATERMARK_NAME),
+    "contact": (CONTACT_WATERMARK_NAME,),
+    "sms": (SMS_WATERMARK_NAME,),
 }
 WATERMARK_TO_TASK_TYPES: dict[str, tuple[str, ...]] = {
     GALLERY_WATERMARK_NAME: ("gallery",),
     DRIVE_WATERMARK_NAME: ("drive",),
+    NOTE_WATERMARK_NAME: ("note",),
+    TODO_WATERMARK_NAME: ("note",),
+    CONTACT_WATERMARK_NAME: ("contact",),
+    SMS_WATERMARK_NAME: ("sms",),
 }
 
 DEFAULT_PING_INTERVAL_SEC = 180.0
