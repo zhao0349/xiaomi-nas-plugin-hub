@@ -4240,6 +4240,35 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             finally:
                 svc.close()
 
+    def test_recorder_staging_cleanup_and_extreme_timestamp_fallback(self) -> None:
+        # 1. cleanup_stale_staging and purge_staging_parts remove .json.tmp / .id3.tmp and empty staging dir
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staging = root / gallery.TEMP_STAGING_DIR_NAME
+            staging.mkdir()
+            (staging / "call.mp3.json.tmp").write_bytes(b"{}")
+            (staging / "call.mp3.id3.tmp").write_bytes(b"ID3")
+            removed_stale = gallery.cleanup_stale_staging_dirs(root)
+            self.assertEqual(removed_stale, 2)
+            self.assertFalse(staging.exists())
+
+            staging.mkdir()
+            (staging / "call2.mp3.json.tmp").write_bytes(b"{}")
+            (staging / "call2.mp3.id3.tmp").write_bytes(b"ID3")
+            removed_purge = gallery.purge_staging_parts(root)
+            self.assertEqual(removed_purge, 2)
+            self.assertFalse(staging.exists())
+
+        # 2. Out-of-range timestamps fall back cleanly to 1970-01 instead of raising ValueError
+        self.assertEqual(
+            paths.compute_recorder_rel_path("category_ym", "phonecall", "a.mp3", 999_999_999_999_999),
+            ("通话录音", "1970-01", "a.mp3"),
+        )
+        self.assertEqual(
+            paths.compute_target_rel_path("album_ym", "相机", "a.jpg", 999_999_999_999_999),
+            ("相机", "1970", "01", "a.jpg"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

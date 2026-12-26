@@ -2501,7 +2501,11 @@ class MiCloudBackupService:
         failed_errors: dict[str, str] = {}
 
         cloud_rec_map: dict[str, dict[str, Any]] = {}
-        if task_type == "recorder" and client is not None and any(str(e.get("action") or "") != "forget" for e in actions):
+        if (
+            task_type == "recorder"
+            and client is not None
+            and any(str(e.get("action") or "") in ("redownload", "overwrite", "copy") for e in actions)
+        ):
             try:
                 cloud_recs = list_recordings(client, cancel_event=cancel_event)
                 cloud_rec_map = {str(r["id"]): r for r in cloud_recs if r.get("id")}
