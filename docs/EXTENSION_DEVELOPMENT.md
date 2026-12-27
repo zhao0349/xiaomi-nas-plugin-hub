@@ -27,10 +27,10 @@
 
 ## 获取 SDK
 
-- **正式下载**：SDK 独立使用 `sdk-vX.Y.Z` 标签发布（版本号记录于 `plugin_sdk/VERSION`，从 `1.6.0` 起步），每个 Release 仅包含 `xmhub-plugin-<version>.pyz` 与 `xmhub-plugin-<version>.pyz.sig` 两个附件。将[下载脚本](../scripts/download_plugin_sdk.py)保存到你的开发目录并命名 `download_plugin_sdk.py`，运行以下命令即可自动验签下载（同时兼容下载 `1.3.2`–`1.6.0` 期间随 Hub `vX.Y.Z` 发布的 3 文件旧格式附件）：
+- **正式下载**：SDK 独立使用 `sdk-vX.Y.Z` 标签发布（版本号记录于 `plugin_sdk/VERSION`，从 `1.6.0` 起步），每个 Release 仅包含 `xmhub-plugin-<version>.pyz` 与 `xmhub-plugin-<version>.pyz.sig` 两个附件。将[下载脚本](../scripts/download_plugin_sdk.py)保存到你的开发目录并命名 `download_plugin_sdk.py`，选择已正式发布的 SDK 版本。以 1.6.1 独立发行版为例，正式发布后运行以下命令即可自动验签下载（同时兼容下载 `1.3.2`–`1.6.0` 期间随 Hub `vX.Y.Z` 发布的 3 文件旧格式附件）：
 
   ```sh
-  python download_plugin_sdk.py 1.6.0 --output xmhub-plugin.pyz
+  python download_plugin_sdk.py 1.6.1 --output xmhub-plugin.pyz
   ```
 
   单独下载和验签也可以使用 Python 3.10。下载脚本优先使用 `PATH` 中的 `openssl`。找不到时，Windows 会检查默认安装目录下的 Git for Windows（含 UCRT64）和 OpenSSL-Win64。macOS 会优先查找 Apple Silicon 和 Intel 版 Homebrew 的 OpenSSL 3。

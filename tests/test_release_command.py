@@ -228,8 +228,10 @@ class ReleaseCommandTest(unittest.TestCase):
             for name in ("LICENSE", "COPYING.md", ".gitattributes"):
                 shutil.copyfile(REPO_ROOT / name, source / name)
             (source / "docs/releases").mkdir(parents=True)
-            (source / "docs/releases/plugin-dockerctl-v1.0.3.md").write_text("- 改进 Compose 提示\n", encoding="utf-8")
-            (source / "docs/releases/v1.6.0.md").write_text("- Hub 精简发版\n", encoding="utf-8")
+            docker_version = json.loads((source / "adapters/dockerctl/spec.json").read_text(encoding="utf-8"))["version"]
+            hub_version = (source / "hub/VERSION").read_text(encoding="ascii").strip()
+            (source / f"docs/releases/plugin-dockerctl-v{docker_version}.md").write_text("- 改进 Compose 提示\n", encoding="utf-8")
+            (source / f"docs/releases/v{hub_version}.md").write_text("- Hub 精简发版\n", encoding="utf-8")
 
             private = work / "signing.pem"
             public = source / ".github/release-signing.pub"
@@ -574,7 +576,9 @@ class ReleaseCommandTest(unittest.TestCase):
                     set(git_raw(remote, "ls-tree", "--name-only", stable_head).splitlines()),
                     set(workflow.STABLE_FILES),
                 )
-                self.assertNotIn("SDK", releases[hub_tag]["body"])
+                # Auto-generated installation instructions must not advertise SDK
+                # attachments here; release notes may mention the independent SDK.
+                self.assertNotIn("SDK", releases[hub_tag]["body"].split("\n\n", 1)[0])
 
                 # 6. Standalone plugin-sdk release publishes ONLY 2 assets (.pyz + .pyz.sig).
                 sdk_ver = (source / sdk.VERSION_PATH).read_text(encoding="ascii").strip()
