@@ -19,6 +19,7 @@ from hub.security import (atomic_write_private_bytes, atomic_write_private_json,
 
 ENGINE_PORT = 18126
 MIOT_VERSION = "2026.12.21.0-hub.1"
+MANAGED_SHUTDOWN_SECONDS = 29.0  # Leave time before the systemd 30s stop limit.
 
 
 def _call(port, method, path, *, token=None, data=None, content_type="application/json", timeout=10):
@@ -71,6 +72,7 @@ class Engine:
         self.error = ""
         self.lock = threading.RLock()
         self.closed = threading.Event()
+        self._shutdown_deadline = None
         self.monitor = None
         self.enabled = True
 
@@ -152,6 +154,8 @@ class Engine:
                 pass
 
     def begin_shutdown(self):
+        if self._shutdown_deadline is None:
+            self._shutdown_deadline = time.monotonic() + MANAGED_SHUTDOWN_SECONDS
         self.closed.set()
         # The launch/health loop holds self.lock; do not wait for it before
         # sending EOF. _launch checks closed again after publishing a child.
@@ -168,8 +172,11 @@ class Engine:
         if child is None:
             return
         self._signal_child(child)
+        timeout = 17.0
+        if self._shutdown_deadline is not None:
+            timeout = min(timeout, max(0.0, self._shutdown_deadline - time.monotonic()))
         try:
-            child.wait(timeout=17)
+            child.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             child.kill()
             child.wait()

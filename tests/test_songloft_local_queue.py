@@ -151,6 +151,36 @@ class SongloftShutdownTest(unittest.TestCase):
                     child.stdin.close()
                     thread.join(3)
 
+    def test_managed_shutdown_child_wait_uses_original_remaining_budget(self):
+        engine = Engine()
+        child = Mock()
+        engine.process = child
+        with patch.object(_songloft_engine.time, "monotonic", return_value=100.0):
+            engine.begin_shutdown()
+        # HTTP draining has already consumed 15 seconds; repeating the hook
+        # through close() must not reset the service-wide 29-second budget.
+        with patch.object(_songloft_engine.time, "monotonic", return_value=115.0):
+            engine.close()
+        child.wait.assert_called_once_with(timeout=14.0)
+        child.kill.assert_not_called()
+
+        # A regular manual stop/restart still gets the original 17 seconds.
+        normal = Engine()
+        normal.process = Mock()
+        child = normal.process
+        normal._stop_child()
+        child.wait.assert_called_once_with(timeout=17.0)
+
+        # Once the service budget is exhausted, escalate rather than restart
+        # the 17-second grace wait. Let the existing systemd limit handle the
+        # exceptional case in which even forced process termination fails.
+        engine.process = child = Mock()
+        child.wait.side_effect = [subprocess.TimeoutExpired("songloft", 0.0), 0]
+        with patch.object(_songloft_engine.time, "monotonic", return_value=130.0):
+            engine.close()
+        self.assertEqual(child.wait.call_args_list[0].kwargs, {"timeout": 0.0})
+        child.kill.assert_called_once_with()
+
     def test_early_eof_releases_inflight_songloft_http_request(self):
         engine = Engine()
         child = self._child()
