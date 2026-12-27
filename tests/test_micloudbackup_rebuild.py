@@ -9,6 +9,7 @@ import errno
 import hashlib
 import importlib.util
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -136,7 +137,12 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         self.assertEqual(self.fetches, [])
         self.assertEqual(self.batches, [])
 
-        result = self.apply(plan)
+        with mock.patch("os.open", wraps=os.open) as opened:
+            result = self.apply(plan)
+        # Confirmation re-scan, entry check, final verification: no duplicate full-file read.
+        reads = [call.args[0] for call in opened.call_args_list]
+        for path in (local, empty):
+            self.assertLessEqual(reads.count(str(path)), 3)
         self.assertEqual({item.item_id for item in result.verified}, {"photo", "empty"})
         self.assertEqual(self.fetches, [])
         self.assertEqual(self.files(), before)
@@ -144,6 +150,86 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         self.assertEqual(self.book.count_synced("new"), 2)
         self.assertEqual(self.book.get_synced_item("new", "photo")["diskSha1"], sha1(b"fixture photo"))
         self.assertGreaterEqual(len(self.ownership_checks), 2)
+
+    def test_only_known_local_download_artifacts_are_skipped_without_cleanup(self) -> None:
+        self.local("album/a", b"same")
+        self.local("album/.xmhub-micloud-tmp/left.part", b"unfinished")
+        self.local("album/.xmhub-micloud-pending.tmp", b"temporary")
+        before = self.files()
+        manifest = [self.cloud("a", "album/a", b"same")]
+        plan = self.plan(manifest)
+        self.assertTrue(plan.complete, plan.issues)
+        self.assertEqual(self.by_path(plan), {"album": "identical", "album/a": "identical"})
+        result = self.apply(plan)
+        self.assertEqual([v.rel_path for v in result.verified], ["album/a"])
+        self.assertFalse(result.retained)
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.fetches, [])
+        for bad in ("album/.xmhub-micloud-tmp/file", "album/.xmhub-micloud-pending.tmp"):
+            self.assertFalse(self.plan([self.cloud("bad", bad, b"x")]).complete)
+        for name, make in ((".xmhub-foreign", lambda p: p.touch()),
+                           (".xmhub-micloud-link.tmp", lambda p: p.symlink_to("a")),
+                           (".xmhub-micloud-wrong.tmp", lambda p: p.mkdir())):
+            path = self.backup / "album" / name
+            make(path)
+            with self.subTest(name=name):
+                self.assertFalse(self.plan(manifest).complete)
+            (path.rmdir if path.is_dir() else path.unlink)()
+
+    def test_only_nested_directories_require_the_root_device(self) -> None:
+        self.local("a", b"same")
+        self.local("dir/b", b"child")
+        manifest = [self.cloud("a", "a", b"same"), self.cloud("b", "dir/b", b"child")]
+        real_stamp = rebuild._stamp
+        nested_inode = (self.backup / "dir").stat().st_ino
+        for nested in (False, True):
+            def stamp(st):
+                identity = real_stamp(st)
+                if stat.S_ISREG(st.st_mode) or (nested and st.st_ino == nested_inode):
+                    return (st.st_dev + 1, *identity[1:])
+                return identity
+            with self.subTest(nested=nested), mock.patch.object(rebuild, "_stamp", side_effect=stamp):
+                plan = self.plan(manifest)
+                self.assertEqual(plan.complete, not nested, plan.issues)
+                self.assertEqual(self.by_path(plan)["a"], "identical")
+                if nested:
+                    self.assertEqual(self.by_path(plan)["dir/b"], "unknown")
+                    with self.assertRaises(rebuild.RebuildError):
+                        self.apply(plan)
+                else:
+                    self.assertEqual(len(self.apply(plan).verified), 2)
+        self.assertEqual(self.fetches, [])
+
+    def test_blocked_history_fails_before_fetch_or_disk_writes(self) -> None:
+        self.local("nested/z", b"old")
+        manifest = [self.cloud("early", "0-first", b"first"), self.cloud("conflict", "nested/z", b"new")]
+        for name, is_dir in (("_history", False), ("_History", True),
+                             ("_history/nested", False), ("_history/Nested", True)):
+            path = self.backup / name
+            path.parent.mkdir(exist_ok=True)
+            (path.mkdir if is_dir else path.touch)()
+            with self.subTest(name=name):
+                before = self.files()
+                plan = self.plan(manifest)
+                self.assertTrue(plan.complete, plan.issues)
+                with self.assertRaisesRegex(rebuild.RebuildError, "_history"):
+                    self.apply(plan, decisions={"*": "keep_cloud"})
+                self.assertEqual(self.files(), before)
+                self.assertEqual(self.fetches, [])
+                self.assertEqual(self.batches, [])
+            (path.rmdir if is_dir else path.unlink)()
+
+    def test_history_copy_name_cannot_occupy_another_required_archive_directory(self) -> None:
+        local = b"first original"
+        folder = "a.rebuild-" + sha1(local)[:12]
+        self.local("a", local)
+        self.local(folder + "/n", b"second original")
+        manifest = [self.cloud("a", "a", b"new a"), self.cloud("n", folder + "/n", b"new n")]
+        result = self.apply(self.plan(manifest), decisions={"*": "keep_cloud"})
+        self.assertTrue((self.backup / "_history" / folder).is_dir())
+        self.assertCountEqual(((self.backup / p).read_bytes() for p in result.retained),
+                              [local, b"second original"])
+        self.assertEqual(len(result.verified), 2)
 
     def test_metadata_reuse_is_bound_to_both_item_identity_and_current_cloud_version(self) -> None:
         edited = b"fixture photo with locally inserted metadata"
@@ -302,7 +388,12 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
             self.assertEqual(self.files(), before)
             self.assertEqual(self.fetches, [])
             self.assertEqual(self.batches, [])
-        result = self.apply(plan, decisions={"*": "keep_local"})
+        for choice in ("keep_cloud", "keep_both"):
+            with self.subTest(child=choice), self.assertRaises(rebuild.RebuildError):
+                self.apply(plan, decisions={"*": "keep_local", "blocked/child.txt": choice})
+            self.assertEqual(self.files(), before)
+            self.assertFalse(self.batches)
+        result = self.apply(plan, decisions={"*": "keep_local", "blocked/child.txt": "keep_local"})
         self.assertEqual(self.files(), before)
         self.assertEqual(self.fetches, [])
         self.assertFalse(result.verified)
@@ -494,6 +585,7 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         # paths, rather than append new suffix files on each failed run.
         result = self.apply(self.plan(manifest), decisions={"*": "keep_both"})
         self.assertEqual(self.files(), copies)
+        self.assertCountEqual(result.retained, original)
         self.assertEqual({item.item_id for item in result.verified}, {"a", "b"})
         self.assertEqual(self.book.count_synced("new"), 2)
         for item in result.verified:

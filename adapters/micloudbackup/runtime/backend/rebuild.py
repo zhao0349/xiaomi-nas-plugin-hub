@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Mapping
 
 from auth import MiCloudError
+from gallery import TEMP_STAGING_DIR_NAME
 from hub.security import (
     DataPoolSandbox, FORBIDDEN_CONTROL_OR_INVISIBLE_NAME_RE,
     RESERVED_INTERNAL_DIR_NAMES, WINDOWS_FORBIDDEN_NAME_CHARS_RE,
@@ -219,13 +220,21 @@ def _scan(sandbox: DataPoolSandbox, logical_root: str, root: Path
                     issues.append(ScanIssue(child_rel, "SMB-equivalent sibling: " + siblings[key]))
                 siblings[key] = name
                 try:
+                    # Known downloader scratch is neither backup content nor ours to clean.
+                    if name == TEMP_STAGING_DIR_NAME:
+                        st = (parent / name).lstat()
+                        if stat.S_ISDIR(st.st_mode) and st.st_dev == root_stamp[0]:
+                            continue
+                    if re.fullmatch(r"\.xmhub-micloud-[a-z0-9_]+\.tmp", name):
+                        if stat.S_ISREG((parent / name).lstat().st_mode):
+                            continue
                     child = _checked_path(sandbox, root, logical_root, child_rel)
                     item, _ = _inspect(child, child_rel)
-                    local[child_rel] = item
-                    if item.stamp[0] != root_stamp[0]:
-                        raise RebuildError("nested filesystem is outside this scan")
                     if item.kind == "directory":
+                        if item.stamp[0] != root_stamp[0]:
+                            raise RebuildError("nested filesystem is outside this scan")
                         pending.append((child_rel, item.stamp))
+                    local[child_rel] = item
                 except Exception as exc:
                     issues.append(ScanIssue(child_rel, f"cannot inspect: {type(exc).__name__}: {exc}"))
             if _stamp(parent.lstat()) != expected:
@@ -338,8 +347,8 @@ def plan_rebuild(
                        root_stamp, tuple(entries), tuple(issues))
 
 
-def _validate_destination(sandbox: DataPoolSandbox, plan: RebuildPlan, rel: str,
-                          expected: LocalEntry | None, parents: dict[str, tuple[int, ...]]) -> Path:
+def _destination_path(sandbox: DataPoolSandbox, plan: RebuildPlan, rel: str,
+                      parents: dict[str, tuple[int, ...]]) -> Path:
     path = _checked_path(sandbox, plan.host_root, plan.logical_root, rel)
     parts = rel.split("/")
     for n in range(len(parts)):
@@ -352,6 +361,12 @@ def _validate_destination(sandbox: DataPoolSandbox, plan: RebuildPlan, rel: str,
             aliases = [e.name for e in iterator if drive_smb_name_key(e.name) == key]
         if any(alias != parts[n] for alias in aliases) or len(aliases) > 1:
             raise RebuildError("SMB-equivalent name appeared")
+    return path
+
+
+def _validate_destination(sandbox: DataPoolSandbox, plan: RebuildPlan, rel: str,
+                          expected: LocalEntry | None, parents: dict[str, tuple[int, ...]]) -> Path:
+    path = _destination_path(sandbox, plan, rel, parents)
     try:
         actual, _ = _inspect(path, rel)
     except FileNotFoundError:
@@ -395,6 +410,8 @@ def apply_rebuild(
     blocked: list[str] = []
     for entry in plan.entries:
         if any(entry.rel_path.startswith(parent + "/") for parent in blocked):
+            if decisions.get(entry.rel_path, "keep_local") != "keep_local":
+                raise RebuildError("child decision conflicts with retained parent: " + entry.rel_path)
             actions.append((entry, "keep_local"))
             continue
         if entry.status in ("different", "unknown", "type_conflict"):
@@ -413,9 +430,8 @@ def apply_rebuild(
     # No disk or ledger writes occur before the complete scan and decision validation.
     local = {e.rel_path: e.local for e in plan.entries if e.local is not None}
     parents = {p: item.stamp for p, item in local.items() if item.kind == "directory"}
-    reserved = {_key(e.rel_path) for e in plan.entries}
-    cloud_reserved = {_key(e.rel_path) for e in plan.entries if e.cloud is not None}
-    allocated: set[tuple[str, ...]] = set()
+    local_keys = {_key(rel): rel for rel in local}
+    unavailable = {_key(e.rel_path) for e in plan.entries if e.cloud is not None}
     verified: list[VerifiedItem] = []
     retained: list[str] = []
 
@@ -457,30 +473,49 @@ def apply_rebuild(
             raise RebuildError("published file failed verification")
         return written
 
-    def allocate_copy(rel: str, digest: str, data: bytes, *, history: bool) -> tuple[str, LocalEntry | None]:
+    # Plan derived destinations before writing even the first unrelated file.
+    # Reserve *all* required archive directories before assigning any file name.
+    for entry, action in actions:
+        if action == "keep_cloud":
+            parts = ["_history", *entry.rel_path.split("/")[:-1]]
+            for n in range(1, len(parts) + 1):
+                directory = "/".join(parts[:n])
+                key = _key(directory)
+                spelling = local_keys.get(key)
+                if spelling is not None and (spelling != directory or local[spelling].kind != "directory"):
+                    raise RebuildError("archive directory is blocked: " + directory)
+                unavailable.add(key)
+
+    copies: dict[str, tuple[str, LocalEntry | None]] = {}
+    for entry, action in actions:
+        if action not in ("keep_cloud", "keep_both"):
+            continue
+        rel, c, l = entry.rel_path, entry.cloud, entry.local
         parent, _, name = rel.rpartition("/")
-        if history:
+        if action == "keep_cloud":
             parent = "_history" + ("/" + parent if parent else "")
+            digest = content_sha = l.sha1
+            size = l.size
+        else:
+            content_sha, size = c.sha1.lower(), c.size
+            digest = hashlib.sha1((c.item_id + ":" + content_sha).encode()).hexdigest()
         for n in range(1000):
             suffix = ".rebuild-" + digest[:12] + (f"-{n}" if n else "")
             segment = drive_disambiguated_segment(name, suffix, is_folder=False)
             candidate = f"{parent}/{segment}" if parent else segment
             key = _key(candidate)
-            if key in cloud_reserved or key in allocated:
+            if key in unavailable:
                 continue
-            if key not in reserved:
-                allocated.add(key)
-                return candidate, None
-            # A previous interrupted apply may have already published this exact
-            # candidate. Reuse only a verified regular file at the stable path;
-            # never borrow a differently-spelled or reserved cloud path.
             existing = local.get(candidate)
-            if existing is not None and existing.kind == "file" and (
-                existing.size == len(data) and existing.sha1 == hashlib.sha1(data).hexdigest()
-            ):
-                allocated.add(key)
-                return candidate, existing
-        raise RebuildError("no free rebuild copy name")
+            if key in local_keys and not (existing and existing.kind == "file" and
+                                          (existing.size, existing.sha1) == (size, content_sha)):
+                continue
+            _checked_path(sandbox, plan.host_root, plan.logical_root, candidate)
+            copies[rel] = candidate, existing
+            unavailable.add(key)
+            break
+        else:
+            raise RebuildError("no free rebuild copy name")
 
     for entry, action in actions:
         rel, c, l = entry.rel_path, entry.cloud, entry.local
@@ -511,7 +546,7 @@ def apply_rebuild(
             actual, original = _inspect(path, rel, capture=True)
             if actual != l:
                 raise RebuildError("local file changed before history copy")
-            archive, existing_archive = allocate_copy(rel, l.sha1, original, history=True)
+            archive, existing_archive = copies[rel]
             if existing_archive is None:
                 write(archive, original)
             else:
@@ -521,8 +556,7 @@ def apply_rebuild(
         if action == "keep_both":
             ensure_parent(rel)
             _validate_destination(sandbox, plan, rel, l, parents)
-            digest = hashlib.sha1((c.item_id + ":" + c.sha1.lower()).encode()).hexdigest()
-            copy_path, existing_copy = allocate_copy(rel, digest, data, history=False)
+            copy_path, existing_copy = copies[rel]
             if existing_copy is None:
                 written = write(copy_path, data)
             else:
@@ -540,12 +574,12 @@ def apply_rebuild(
     sandbox.ensure_pool_ready()
     for item in verified:
         ensure_parent(item.rel_path)
-        path = _checked_path(sandbox, plan.host_root, plan.logical_root, item.rel_path)
+        path = _destination_path(sandbox, plan, item.rel_path, parents)
         actual, _ = _inspect(path, item.rel_path)
-        _validate_destination(sandbox, plan, item.rel_path, actual, parents)
         if actual.kind != "file" or (actual.sha1, actual.size) != (item.disk_sha1, item.size):
             raise RebuildError("verified file changed before ledger write")
-    result = RebuildResult(tuple(verified), tuple(retained))
+    verified_paths = {item.rel_path for item in verified}
+    result = RebuildResult(tuple(verified), tuple(dict.fromkeys(p for p in retained if p not in verified_paths)))
     if result.verified:
         record_verified(result.verified)
     return result
