@@ -875,7 +875,9 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 "assert callable(mod.application); "
                 "assert callable(mod.defer_update); "
                 "assert mod.defer_update() == (False, ''); "
-                "mod._service.close(); "
+                "assert callable(mod.shutdown); "
+                "mod.shutdown(); mod.shutdown(); "
+                "assert mod._service._stop_event.is_set(); "
                 "print('BOOTSTRAP_OK')"
             )
             res = subprocess.run(
@@ -1379,6 +1381,114 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             finally:
                 release_slow.set()
                 svc.close()
+
+    def test_shutdown_cancels_active_download_before_closing_ledger(self) -> None:
+        # Exercise both ordinary service stop and a read blocked beyond its stop
+        # budget. The first item must remain durable and the second must be
+        # retried on reopening the service, not reported as finished.
+        for timeout_case in (False, True):
+            with self.subTest(timeout=timeout_case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pool = root / "pool0"
+                data = pool / "u100" / "data"
+                data.mkdir(parents=True)
+                sandbox = DataPoolSandbox(pool, "u100", require_mount=False)
+                entered = threading.Event()
+                release = threading.Event()
+                media_store = {}
+                for iid in ("first", "slow"):
+                    plain = f"synthetic-media-{iid}".encode()
+                    sha = hashlib.sha1(plain).hexdigest()
+                    media_store[iid] = {
+                        "item": {"id": iid, "groupId": "1", "type": "image", "mimeType": "image/jpeg",
+                                 "fileName": f"{iid}.jpg", "size": len(plain), "sha1": sha,
+                                 "dateTaken": 1700000000000},
+                        "wire_blocks": [plain],
+                        "storage": {"kss": {"blocks": [{"sha1": sha, "urls": [f"mock://{iid}/0"],
+                                                       "size": len(plain)}]}},
+                    }
+
+                class SlowClient(_FakeMiCloudClient):
+                    def open_download_stream(self, url: str, timeout: float = 90.0):
+                        if "slow" in url:
+                            entered.set()
+                            release.wait(timeout=5.0)
+                        return super().open_download_stream(url, timeout=timeout)
+
+                svc = service.MiCloudBackupService(
+                    root / "state", sandbox,
+                    client_factory=lambda s, cb: SlowClient(s, cb, "", media_store),
+                    start_scheduler=True, start_realtime=False, retry_backoff_sec=0.0,
+                )
+                closer = None
+                try:
+                    aid = svc.import_credentials({"userId": "100000000", "passToken": "fixture"})["account"]["accountId"]
+                    tid = svc.save_task({
+                        "name": "fixture", "accountId": aid,
+                        "targetDir": "/nas/pool0/u100/data/Backup", "selectedAlbumIds": ["1"],
+                        "dirPreset": "album_flat", "schedule": "manual",
+                    })["task"]["id"]
+                    svc.enqueue_task(tid)
+                    self.assertTrue(entered.wait(timeout=5.0))
+                    book = svc._get_ledger(aid)
+                    self.assertIsNotNone(book.get_synced_item(tid, "first"))
+                    self.assertIsNone(book.get_synced_item(tid, "slow"))
+                    if timeout_case:
+                        before = time.monotonic()
+                        svc.close(timeout=0.05)
+                        self.assertLess(time.monotonic() - before, 1.0)
+                    else:
+                        closer = threading.Thread(target=svc.close, daemon=True)
+                        closer.start()
+                        self.assertTrue(svc._stop_event.wait(timeout=2.0))
+                        closer.join(timeout=0.1)
+                        self.assertTrue(closer.is_alive())
+                    self.assertTrue(svc._active_job["cancel"].is_set())
+                    self.assertEqual(book.list_runs(task_id=tid, limit=1)[0]["status"], "running")
+                    with self.assertRaises(auth.MiCloudError) as ctx:
+                        svc.enqueue_task(tid)
+                    self.assertEqual(ctx.exception.code, "SERVICE_STOPPING")
+                    self.assertFalse(svc.run_next_job_sync())
+
+                    release.set()
+                    if closer:
+                        closer.join(timeout=3.0)
+                        self.assertFalse(closer.is_alive())
+                    svc._worker_thread.join(timeout=3.0)
+                    self.assertFalse(svc._worker_thread.is_alive())
+                    svc.close()
+                    svc.close()  # repeated close is harmless
+                    self.assertEqual(svc._ledgers, {})
+                finally:
+                    release.set()
+                    if closer:
+                        closer.join(timeout=3.0)
+                    svc.close()
+
+                resumed = service.MiCloudBackupService(
+                    root / "state", sandbox,
+                    client_factory=lambda s, cb: _FakeMiCloudClient(s, cb, "", media_store),
+                    start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0,
+                )
+                try:
+                    prior = resumed.list_runs(task_id=tid, limit=1)[0]
+                    self.assertEqual(prior["status"], "cancelled")
+                    self.assertEqual(prior["downloadedCount"], 1)
+                    self.assertEqual(resumed._tasks[tid]["lastRunStatus"], "cancelled")
+                    book = resumed._get_ledger(aid)
+                    self.assertIsNotNone(book.get_synced_item(tid, "first"))
+                    self.assertIsNone(book.get_synced_item(tid, "slow"))
+                    target = data / "Backup" / "相机"
+                    self.assertEqual((target / "first.jpg").read_bytes(), media_store["first"]["wire_blocks"][0])
+                    self.assertFalse((target / "slow.jpg").exists())
+                    resumed.enqueue_task(tid)
+                    self.assertTrue(resumed.run_next_job_sync())
+                    self.assertEqual(resumed.list_runs(task_id=tid, limit=1)[0]["status"], "succeeded")
+                    self.assertIsNotNone(book.get_synced_item(tid, "slow"))
+                    self.assertEqual(resumed._get_client(aid).storage_calls, ["slow"])
+                    self.assertEqual((target / "slow.jpg").read_bytes(), media_store["slow"]["wire_blocks"][0])
+                finally:
+                    resumed.close()
 
     def test_album_ym_and_exif_use_local_timezone(self) -> None:
         ts_ms = 1767222000000  # 2025-12-31 23:00:00 UTC (2026-01-01 07:00:00 in UTC+8)

@@ -2356,7 +2356,7 @@ class MiCloudBackupService:
         sig = f"{exc.code}:{exc.message}"
         with self._lock:
             task = self._tasks.get(task_id)
-            if not task:
+            if self._stop_event.is_set() or not task:
                 return
             account_id = str(task.get("accountId") or "")
             task_name = str(task.get("name") or "")
@@ -2368,27 +2368,27 @@ class MiCloudBackupService:
             if self._blocked_alert_state.get(task_id) == sig:
                 return
             self._blocked_alert_state[task_id] = sig
-        try:
-            ledger = self._get_ledger(account_id)
-            run_id = f"run_{uuid.uuid4().hex[:12]}"
-            ledger.record_run_start(
-                run_id=run_id,
-                task_id=task_id,
-                account_id=account_id,
-                task_name=task_name,
-                trigger_type=trigger_type,
-            )
-            ledger.record_run_finish(
-                run_id=run_id,
-                status="failed",
-                downloaded_count=0,
-                skipped_count=0,
-                failed_count=0,
-                bytes_transferred=0,
-                message=str(exc),
-            )
-        except sqlite3.Error:
-            pass
+            try:
+                ledger = self._get_ledger(account_id)
+                run_id = f"run_{uuid.uuid4().hex[:12]}"
+                ledger.record_run_start(
+                    run_id=run_id,
+                    task_id=task_id,
+                    account_id=account_id,
+                    task_name=task_name,
+                    trigger_type=trigger_type,
+                )
+                ledger.record_run_finish(
+                    run_id=run_id,
+                    status="failed",
+                    downloaded_count=0,
+                    skipped_count=0,
+                    failed_count=0,
+                    bytes_transferred=0,
+                    message=str(exc),
+                )
+            except sqlite3.Error:
+                pass
         self._notify_terminal(
             task_id,
             task_name,
@@ -2671,6 +2671,8 @@ class MiCloudBackupService:
                     private_eff=priv_eff,
                 )
             with self._queue_cond:
+                if self._stop_event.is_set():
+                    raise MiCloudError("SERVICE_STOPPING", "服务正在停止，请稍后重试", 503)
                 if self._active_job is not None and self._active_job["taskId"] == task_id:
                     return {"queued": False, "alreadyRunning": True, "taskId": task_id}
                 for j in self._queue:
@@ -2720,7 +2722,7 @@ class MiCloudBackupService:
         """Execute a single queued job synchronously (used by worker thread and tests)."""
         with self._lock:
             with self._queue_cond:
-                if not self._queue or self._active_job is not None:
+                if self._stop_event.is_set() or not self._queue or self._active_job is not None:
                     return False
                 job = self._queue.popleft()
                 cancel_ev = threading.Event()
@@ -7016,24 +7018,47 @@ class MiCloudBackupService:
                 with self._queue_cond:
                     self._pending_realtime_tasks.difference_update(acct_tids)
 
-    def close(self) -> None:
-        self._stop_event.set()
-        self._realtime.close()
-        with self._reconcile_lock:
-            pass
-        self._qr_manager.close()
+    def close(self, timeout: float = 10.0) -> None:
+        """Stop scheduling and allow the active job to finish its cancellation writes."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
         with self._queue_cond:
+            self._stop_event.set()
             if self._active_job is not None:
                 self._active_job["cancel"].set()
             self._pending_realtime_tasks.clear()
             self._queue.clear()
             self._queue_cond.notify_all()
+
+        # The manager's closed flag also prevents an in-flight reconcile from
+        # starting new listeners. Signal every listener without waiting per account.
+        self._realtime.close(timeout=0.0)
+        self._qr_manager.close()
+        with self._queue_cond:
+            idle = self._queue_cond.wait_for(
+                lambda: self._active_job is None, timeout=max(0.0, deadline - time.monotonic())
+            )
+        current = threading.current_thread()
+        for thread in (self._worker_thread, self._scheduler_thread):
+            if thread is not None and thread is not current:
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+                idle = idle and not thread.is_alive()
+        if not idle:
+            # A blocked network operation may outlast the stop budget. Never
+            # close a database beneath that operation or claim a clean save.
+            self._log(logging.WARNING, "service_shutdown_timeout")
+            return
+
         if self._owns_notifier and self._notifier is not None:
             try:
-                self._notifier.close(timeout=1.5)
+                self._notifier.close(timeout=min(1.5, max(0.0, deadline - time.monotonic())))
             except Exception:
                 pass
-        with self._lock:
+        if not self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            self._log(logging.WARNING, "service_shutdown_timeout")
+            return
+        try:
             for ledger in self._ledgers.values():
                 ledger.close()
             self._ledgers.clear()
+        finally:
+            self._lock.release()

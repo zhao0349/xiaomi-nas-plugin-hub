@@ -278,7 +278,18 @@ if os.environ.get("XMHUB_PLUGIN_ID") == "micloudbackup":
         logger=_logger,
         enable_notifications=True,
     )
-    atexit.register(_service.close)
+    _shutdown_started = False
+
+    def shutdown() -> None:
+        # The SDK calls this before interpreter teardown (which can wait for
+        # download thread pools). Keep atexit for older installed SDK runtimes.
+        global _shutdown_started
+        if _shutdown_started:
+            return
+        _shutdown_started = True
+        _service.close()
+
+    atexit.register(shutdown)
     application = create_application(_service)
     defer_update = _service.defer_update
     _mcb_log(logging.INFO, "service_started", plugin="micloudbackup", persist=True)
