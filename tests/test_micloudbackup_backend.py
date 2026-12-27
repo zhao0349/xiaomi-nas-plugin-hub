@@ -274,6 +274,28 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
         self.assertEqual(cc_jar["passToken"], "hijack")
         self.assertIn("passToken=orig_pt", seen_cookies["https://cn.account.xiaomi.com/pass"])
 
+    def test_redirect_location_validates_raw_characters_before_urljoin(self) -> None:
+        start = "https://account.xiaomi.com/pass/login"
+        transport = mock.Mock()
+        with self.assertRaises(auth.MiCloudError) as caught:
+            auth.follow_redirects_collecting_cookies(start + "\t", account_cookies={}, cloud_cookies={}, http_fn=transport)
+        self.assertEqual(caught.exception.code, "UNTRUSTED_REDIRECT")
+        transport.assert_not_called()
+        for location in ("/pass/next\nstep", "/pass/next\x7fstep", "/pass/next\\step",
+                         "../step?opaque=%5C%0A", "https://i.mi.com/sts?opaque=%5C"):
+            with self.subTest(location=repr(location)):
+                transport = mock.Mock(side_effect=[(302, {"Location": location}, b""), (200, {}, b"")])
+                if any(ch in location for ch in ("\n", "\x7f", "\\")):
+                    with self.assertRaises(auth.MiCloudError) as caught:
+                        auth.follow_redirects_collecting_cookies(start, account_cookies={}, cloud_cookies={}, http_fn=transport)
+                    self.assertEqual(caught.exception.code, "UNTRUSTED_REDIRECT")
+                    self.assertEqual(transport.call_count, 1)
+                else:
+                    result = auth.follow_redirects_collecting_cookies(start, account_cookies={}, cloud_cookies={}, http_fn=transport)
+                    self.assertEqual(result[0], 200)
+                    self.assertEqual(transport.call_args.args[0], urllib.parse.urljoin(start, location))
+                    self.assertEqual(transport.call_count, 2)
+
     def test_response_date_cookie_expiration_and_max_age_precedence(self) -> None:
         server_ts = 1735689600.0  # 2025-01-01T00:00:00Z
         date = "Wed, 01 Jan 2025 00:00:00 GMT"

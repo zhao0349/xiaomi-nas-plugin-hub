@@ -352,7 +352,9 @@ export function MiCloudBackupWorkbench() {
         recentRuns: MiCloudRunRecord[];
       }>('runs/settings', { limit: nextLimit });
       const applied = normalizeRunHistoryLimit(resp.runHistoryLimit);
-      abortRef.current?.abort();
+      const stale = abortRef.current;
+      abortRef.current = null;
+      stale?.abort();
       setState((prev) =>
         prev
           ? {

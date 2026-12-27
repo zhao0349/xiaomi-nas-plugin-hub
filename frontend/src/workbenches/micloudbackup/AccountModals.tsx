@@ -164,6 +164,15 @@ interface PasswordStartResp {
   account?: MiCloudAccountSummary;
 }
 
+// Keep the entered code only when the same login flow confirms that the
+// previously sent channel is still available after a failed send.
+export function preserveTwofaCodeAfterSelect(
+  resp: Pick<PasswordStartResp, 'challengeSent' | 'channel' | 'sendError'>,
+  sentChannel: TwofaChannel | null,
+): boolean {
+  return sentChannel !== null && resp.challengeSent === true && Boolean(resp.sendError) && resp.channel === sentChannel;
+}
+
 // Absolute deadline: inactive tabs may throttle timers. An absent/invalid
 // hint must not disable sending, and it never disables entering a code.
 export function twofaResendDeadline(seconds: number | undefined, now: number): number {
@@ -517,11 +526,9 @@ export function AccountLoginModal({
       }, request.signal);
       if (!credentialRequests.current.isCurrent(request)) return;
       if (resp.status === 'twofa_required' && resp.flowId === pwFlowId) {
-        // A failed resend does not necessarily invalidate the preceding ticket.
-        // Only the backend may confirm that entry can still be attempted.
-        const preserveCode = Boolean(resp.sendError) && resp.challengeSent === true
-          && resp.channel === channel && channel === sentChannel;
-        applyTwofaResp(resp, preserveCode);
+        // A rejected send may restore the previously confirmed channel even
+        // when the user asked to switch. Trust the returned channel, not the request.
+        applyTwofaResp(resp, preserveTwofaCodeAfterSelect(resp, sentChannel));
       } else {
         clearPasswordChallenge();
         showError('切换验证方式响应不完整，请重新提交账号密码登录。');
@@ -782,12 +789,12 @@ export function AccountLoginModal({
                     if (busy || next === twofaChannel) return;
                     const chosen = twofaOptions.find((opt) => opt.channel === next);
                     if (!chosen) return;
-                    // Browsing a method does not replace an active push on the server.
+                    // Browsing another method does not replace a server challenge.
+                    // Retain the current channel's code until a send changes it.
                     setTwofaChannel(chosen.channel);
                     setTwofaTarget(chosen.maskedTarget || '');
                     setTwofaDevices(Array.isArray(chosen.devices) ? chosen.devices : []);
                     setNow(Date.now());
-                    setTwofaCode('');
                     setError('');
                   }}
                   ariaLabel="安全验证方式"

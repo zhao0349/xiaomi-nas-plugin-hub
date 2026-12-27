@@ -771,24 +771,29 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       if (!demoChallenge(flowId, flow).availableChannels.some((c) => c.channel === channel)) {
         return errorResponse('所选二次验证方式不可用', 400, { errorCode: 'LOGIN_INVALID_INPUT' });
       }
-      const priorTicket = flow.channel === channel && flow.sent === true;
-      flow.channel = channel;
-      flow.sent = false;
-      flow.pushPolls = 0;
+      const priorTicket = flow.sent === true && (flow.channel === 'phone' || flow.channel === 'email');
       flow.updatedAt = Date.now();
       if (channel === 'phone' || channel === 'email') {
         flow.cooldowns ??= {};
         const remaining = Math.ceil(((flow.cooldowns[channel] || 0) - flow.updatedAt) / 1000);
         if (remaining > 0) {
-          if (!priorTicket) {
-            return errorResponse(`二次验证码发送过于频繁，请等待 ${remaining} 秒后重试`, 429, { errorCode: 'LOGIN_2FA_SEND_FAILED' });
+          const error = `二次验证码发送过于频繁，请等待 ${remaining} 秒后重试`;
+          if (priorTicket) {
+            return jsonResponse({
+              ...demoChallenge(flowId, flow),
+              ...(flow.channel !== channel ? { sendError: error + '。可尝试输入此前收到的验证码' } : {}),
+            });
           }
-          flow.sent = true;
-          return jsonResponse(demoChallenge(flowId, flow));
+          flow.channel = channel;
+          flow.sent = false;
+          flow.pushPolls = 0;
+          return errorResponse(error, 429, { errorCode: 'LOGIN_2FA_SEND_FAILED' });
         }
         flow.cooldowns[channel] = flow.updatedAt + 30_000;
       }
+      flow.channel = channel;
       flow.sent = true;
+      flow.pushPolls = 0;
       return jsonResponse(demoChallenge(flowId, flow));
     }
 

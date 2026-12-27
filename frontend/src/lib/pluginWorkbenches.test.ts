@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { activeQrImage, LoginRequestGate, passwordAttemptRecovery, pollQrLoginStatus, pollTwofaPushStatus, startLoginStatusPolling, twofaChannelShortLabel, twofaResendDeadline } from '../workbenches/micloudbackup/AccountModals.tsx';
+import { activeQrImage, LoginRequestGate, passwordAttemptRecovery, pollQrLoginStatus, pollTwofaPushStatus, preserveTwofaCodeAfterSelect, startLoginStatusPolling, twofaChannelShortLabel, twofaResendDeadline } from '../workbenches/micloudbackup/AccountModals.tsx';
 import { MiCloudApiError } from '../workbenches/micloudbackup/client.ts';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
@@ -3259,6 +3259,16 @@ test('MiCloud login polling is serial and ignores a response that arrives after 
   } finally {
     cancel();
   }
+});
+
+test('MiCloud a rejected send retains input only when the original sent channel is confirmed', () => {
+  const restored = { channel: 'phone' as const, challengeSent: true, sendError: 'New send was rejected' };
+  assert.equal(preserveTwofaCodeAfterSelect(restored, 'phone'), true);
+  assert.equal(preserveTwofaCodeAfterSelect(restored, null), false);
+  assert.equal(preserveTwofaCodeAfterSelect(restored, 'email'), false);
+  assert.equal(preserveTwofaCodeAfterSelect({ ...restored, challengeSent: false }, 'phone'), false);
+  assert.equal(preserveTwofaCodeAfterSelect({ ...restored, challengeSent: undefined }, 'phone'), false);
+  assert.equal(preserveTwofaCodeAfterSelect({ ...restored, sendError: undefined }, 'phone'), false);
 });
 
 test('MiCloud resend uses only a bounded, positive server hint', () => {

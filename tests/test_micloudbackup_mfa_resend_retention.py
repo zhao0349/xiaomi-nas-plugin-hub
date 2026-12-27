@@ -15,7 +15,7 @@ class _TicketPassport:
     def __init__(self, *, options=(4, 8), trust=None):
         self.options = list(options)
         self.trust = trust
-        self.responses: dict[str, list[dict[str, Any]]] = {"phone": [], "email": []}
+        self.responses: dict[str, list[Any]] = {"phone": [], "email": []}
         self.verify_responses: list[dict[str, Any]] = [{"code": 0}]
         self.sends: list[tuple[str, str]] = []
         self.verifies: list[tuple[str, dict[str, list[str]], str]] = []
@@ -51,7 +51,10 @@ class _TicketPassport:
             if path == f"/identity/auth/send{suffix}Ticket":
                 self.sends.append((channel, form["retry"][0]))
                 result = self.responses[channel].pop(0)
-                return 200, _headers(f"session=send{len(self.sends)}"), _json(result)
+                if isinstance(result, Exception):
+                    raise result
+                status, body = result if isinstance(result, tuple) else (200, result)
+                return status, _headers(f"session=send{len(self.sends)}"), _json(body)
             if path == f"/identity/auth/verify{suffix}":
                 if method == "GET":
                     return 200, _headers(), _json({"code": 0})
@@ -92,26 +95,102 @@ class ResendRetentionTest(unittest.TestCase):
                     self.assertEqual(len(passport.verifies), 1)
                     self.assertIn("session=send2", passport.verifies[0][2])
 
-    def test_first_send_or_switch_during_cooldown_does_not_invent_sent_ticket(self):
+    def test_failed_switch_restores_only_the_previous_confirmed_ticket(self):
+        for code in (20024, 1006, 70022):
+            with self.subTest(code=code):
+                passport = _TicketPassport()
+                passport.responses["phone"] = [{"code": 0, "values": {"wt": 60}}]
+                passport.responses["email"] = [{"code": code, "values": {"wt": 60}}]
+                mgr = self.make_manager(passport)
+                fid = mgr.start("fixture", "fixture")["flowId"]
+                phone = mgr.select_2fa_channel(fid, "phone")
+                self.assertGreater(phone["resendCooldownSec"], 0)
+                restored = mgr.select_2fa_channel(fid, "email")
+                self.assertEqual(restored["channel"], "phone")
+                self.assertTrue(restored["challengeSent"])
+                self.assertIn("sendError", restored)
+                self.assertGreater(restored["resendCooldownSec"], 0)
+                if code in (20024, 1006):
+                    # Local rate limit won't send another message or abandon the confirmed original channel.
+                    self.assertEqual(mgr.select_2fa_channel(fid, "email")["channel"], "phone")
+                self.assertEqual(mgr.select_2fa_channel(fid, "phone")["channel"], "phone")
+                self.assertEqual(passport.sends, [("phone", "0"), ("email", "0")])
+                self.assertEqual(mgr.verify_2fa(fid, "123456")["status"], "completed")
+                self.assertEqual(passport.verifies[0][0], "phone")
+                self.assertIn("session=send2", passport.verifies[0][2])
+
+    def test_first_failure_and_successful_switch_do_not_invent_a_ticket(self):
         passport = _TicketPassport()
-        passport.responses["phone"] = [{"code": 0, "values": {"wt": 60}}]
-        passport.responses["email"] = [{"code": 20024, "values": {"wt": 60}}]
+        passport.responses["phone"] = [{"code": 20024, "values": {"wt": 60}}]
         mgr = self.make_manager(passport)
         fid = mgr.start("fixture", "fixture")["flowId"]
-        phone = mgr.select_2fa_channel(fid, "phone")
-        self.assertGreater(phone["resendCooldownSec"], 0)
-        self.assertTrue(mgr.select_2fa_channel(fid, "phone")["challengeSent"])
         with self.assertRaises(auth.MiCloudError):
-            mgr.select_2fa_channel(fid, "email")
-        for channel in ("email", "phone"):
-            with self.subTest(channel=channel):
-                with self.assertRaises(auth.MiCloudError):
-                    mgr.select_2fa_channel(fid, channel)
-                with self.assertRaises(auth.MiCloudError) as err:
-                    mgr.verify_2fa(fid, "123456")
-                self.assertEqual(err.exception.code, "LOGIN_INVALID_INPUT")
-        self.assertEqual(passport.sends, [("phone", "0"), ("email", "0")])
+            mgr.select_2fa_channel(fid, "phone")
+        with self.assertRaises(auth.MiCloudError) as err:
+            mgr.verify_2fa(fid, "123456")
+        self.assertEqual(err.exception.code, "LOGIN_INVALID_INPUT")
         self.assertFalse(passport.verifies)
+
+        passport = _TicketPassport()
+        passport.responses["phone"] = [{"code": 0, "data": {"wt": 60}}]
+        passport.responses["email"] = [{"code": 0}]
+        mgr = self.make_manager(passport)
+        fid = mgr.start("fixture", "fixture")["flowId"]
+        mgr.select_2fa_channel(fid, "phone")
+        self.assertEqual(mgr.select_2fa_channel(fid, "email")["channel"], "email")
+        retained = mgr.select_2fa_channel(fid, "phone")
+        # The previous SMS is no longer the current ticket after a *successful*
+        # switch. A cooldown rejection must preserve email, not revive SMS.
+        self.assertEqual(retained["channel"], "email")
+        self.assertTrue(retained["challengeSent"])
+        self.assertIn("sendError", retained)
+        self.assertEqual(passport.sends, [("phone", "0"), ("email", "0")])
+        self.assertEqual(mgr.verify_2fa(fid, "123456")["status"], "completed")
+        self.assertEqual(passport.verifies[0][0], "email")
+
+    def test_send_quota_is_distinct_from_account_lock_or_expired_session(self):
+        for response in ({"code": 70022}, {"code": 10023}, {"code": 21307},
+                         (401, {"code": 20024}), (403, {"code": 70022}), {}):
+            with self.subTest(response=response):
+                passport = _TicketPassport(options=(4,))
+                passport.responses["phone"] = [{"code": 0}, response]
+                mgr = self.make_manager(passport)
+                fid = mgr.start("fixture", "fixture")["flowId"]
+                if response == {"code": 70022}:
+                    retained = mgr.select_2fa_channel(fid, "phone")
+                    self.assertTrue(retained["challengeSent"])
+                    self.assertIn("sendError", retained)
+                    self.assertEqual(mgr.verify_2fa(fid, "123456")["status"], "completed")
+                else:
+                    with self.assertRaises(auth.MiCloudError):
+                        mgr.select_2fa_channel(fid, "phone")
+                    with self.assertRaises(auth.MiCloudError):
+                        mgr.verify_2fa(fid, "123456")
+                    self.assertFalse(passport.verifies)
+
+    def test_unknown_network_result_keeps_only_previously_confirmed_ticket(self):
+        for confirmed in (False, True):
+            passport = _TicketPassport()
+            passport.responses["phone"] = [{"code": 0}]
+            passport.responses["email"] = [TimeoutError("fixture")]
+            mgr = self.make_manager(passport)
+            fid = mgr.start("fixture", "fixture")["flowId"]
+            if confirmed:
+                mgr.select_2fa_channel(fid, "phone")
+                restored = mgr.select_2fa_channel(fid, "email")
+                self.assertEqual(restored["channel"], "phone")
+                self.assertTrue(restored["challengeSent"])
+                self.assertIn("结果未知", restored["sendError"])
+                self.assertEqual(mgr.verify_2fa(fid, "123456")["status"], "completed")
+                self.assertEqual(passport.verifies[0][0], "phone")
+                self.assertEqual(passport.sends, [("phone", "0"), ("email", "0")])
+            else:
+                with self.assertRaises(auth.MiCloudError):
+                    mgr.select_2fa_channel(fid, "email")
+                with self.assertRaises(auth.MiCloudError):
+                    mgr.verify_2fa(fid, "123456")
+                self.assertFalse(passport.verifies)
+                self.assertEqual(passport.sends, [("email", "0")])
 
     def test_chained_same_channel_cannot_reuse_a_consumed_ticket_or_rate_limit(self):
         passport = _TicketPassport(options=(4,))

@@ -3009,6 +3009,12 @@ test('MiCloudBackup demo supports 2FA device_push polling, channel switching, ve
   const unsent = await post('verify', { flowId: fid2, code: '123456' });
   assert.equal(unsent.status, 400);
   assert.equal(unsent.data.errorCode, 'LOGIN_INVALID_INPUT');
+  // A synthetic SMS send refusal before any confirmed ticket is still an error.
+  mock.passwordFlows.get(fid2)!.cooldowns = { phone: Date.now() + 30_000 };
+  const firstDenied = await post('twofa-select', { flowId: fid2, channel: 'phone' });
+  assert.equal(firstDenied.status, 429);
+  assert.equal((await post('verify', { flowId: fid2, code: '123456' })).status, 400);
+  mock.passwordFlows.get(fid2)!.cooldowns!.phone = Date.now() - 1;
   const switched = await post('twofa-select', { flowId: fid2, channel: 'phone' });
   assert.equal(switched.status, 200);
   assert.equal(switched.data.channel, 'phone');
@@ -3020,13 +3026,26 @@ test('MiCloudBackup demo supports 2FA device_push polling, channel switching, ve
   assert.equal(resend.status, 200);
   assert.equal(resend.data.challengeSent, true);
   assert.equal(mock.passwordFlows.get(fid2)!.cooldowns!.phone, phoneCooldown);
-  // Choosing another method invalidates the active ticket. Switching back
-  // during a previously issued cooldown cannot silently revive that ticket.
-  assert.equal((await post('twofa-select', { flowId: fid2, channel: 'email' })).status, 200);
+  // Explicit refusal to send to email must leave the prior SMS available.
+  mock.passwordFlows.get(fid2)!.cooldowns!.email = Date.now() + 30_000;
+  const deniedSwitch = await post('twofa-select', { flowId: fid2, channel: 'email' });
+  assert.equal(deniedSwitch.status, 200);
+  assert.equal(deniedSwitch.data.channel, 'phone');
+  assert.equal(deniedSwitch.data.challengeSent, true);
+  assert.ok(deniedSwitch.data.sendError);
+  const wrongAfterDenial = await post('verify', { flowId: fid2, code: '000000' });
+  assert.equal(wrongAfterDenial.data.errorCode, 'LOGIN_2FA_WRONG');
+  assert.equal(mock.passwordFlows.get(fid2)!.cooldowns!.phone, phoneCooldown);
+
+  // An actual successful switch replaces the active ticket. Trying to switch
+  // back in the earlier cooldown retains email, not the old SMS.
+  mock.passwordFlows.get(fid2)!.cooldowns!.email = Date.now() - 1;
+  assert.equal((await post('twofa-select', { flowId: fid2, channel: 'email' })).data.channel, 'email');
   const stillCooling = await post('twofa-select', { flowId: fid2, channel: 'phone' });
-  assert.equal(stillCooling.status, 429);
-  assert.equal(stillCooling.data.errorCode, 'LOGIN_2FA_SEND_FAILED');
-  assert.equal((await post('verify', { flowId: fid2, code: '123456' })).status, 400);
+  assert.equal(stillCooling.status, 200);
+  assert.equal(stillCooling.data.channel, 'email');
+  assert.equal(stillCooling.data.challengeSent, true);
+  assert.ok(stillCooling.data.sendError);
   mock.passwordFlows.get(fid2)!.cooldowns!.phone = Date.now() - 1;
   const freshPhone = await post('twofa-select', { flowId: fid2, channel: 'phone' });
   assert.equal(freshPhone.status, 200);

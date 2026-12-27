@@ -208,6 +208,8 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
             (ConnectionRefusedError("synthetic refusal"), True),
             (TimeoutError("synthetic timeout"), False),
             (http.client.IncompleteRead(b"partial"), False),
+            (http.client.BadStatusLine("synthetic"), False),
+            (http.client.ResponseNotReady(), False),
         ):
             with self.subTest(failure=type(failure).__name__):
                 passport = _Passport()
@@ -345,7 +347,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
     def test_two_factor_rejects_http_refusal_and_incomplete_redirect_chain(self) -> None:
         for where, status in (
             ("verify", 401), ("verify", 403), ("redirect", 401), ("redirect", 403),
-            ("redirect", 302), ("redirect", 200), ("timeout", 0),
+            ("redirect", 302), ("redirect", 200), ("timeout", 0), ("bad_status", 0), ("not_ready", 0),
         ):
             with self.subTest(where=where, status=status):
                 up = _Passport()
@@ -368,6 +370,10 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
                         verify_calls.append(form["trust"][0])
                         if where == "timeout":
                             raise TimeoutError("synthetic")
+                        if where == "bad_status":
+                            raise auth.http.client.BadStatusLine("synthetic")
+                        if where == "not_ready":
+                            raise auth.http.client.ResponseNotReady()
                         if where == "verify":
                             if len(verify_calls) == 1:
                                 # Explicit refusal must not cause an automatic
@@ -396,7 +402,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
                     with self.assertRaises(auth.MiCloudError) as err:
                         mgr.verify_2fa(twofa["flowId"], "123456")
                     expected = "LOGIN_FLOW_NOT_FOUND" if status in (401, 403) else "LOGIN_RESPONSE_INVALID"
-                    self.assertEqual(err.exception.code, "NETWORK_ERROR" if where == "timeout" else expected)
+                    self.assertEqual(err.exception.code, "NETWORK_ERROR" if where in ("timeout", "bad_status", "not_ready") else expected)
                     self.assertFalse(completed)
                     self.assertNotIn(twofa["flowId"], mgr._flows)
                 self.assertEqual(verify_calls, ["true"])
@@ -945,17 +951,14 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
             fid = initial["flowId"]
             self.assertEqual(mgr.select_2fa_channel(fid, "phone")["resendCooldownSec"], 60)
             clock.return_value = 110.5
-            with self.assertRaises(auth.MiCloudError) as rate:
-                mgr.select_2fa_channel(fid, "email")
-            self.assertEqual(rate.exception.status, 429)
-            # The phone ticket is not the current challenge after selecting
-            # email; its cooldown persists but selecting it cannot revive it.
-            with self.assertRaises(auth.MiCloudError) as phone_cooling:
-                mgr.select_2fa_channel(fid, "phone")
-            self.assertEqual(phone_cooling.exception.status, 429)
-            with self.assertRaises(auth.MiCloudError) as still_limited:
-                mgr.select_2fa_channel(fid, "email")
-            self.assertEqual(still_limited.exception.status, 429)
+            rate = mgr.select_2fa_channel(fid, "email")
+            self.assertEqual(rate["channel"], "phone")
+            self.assertTrue(rate["challengeSent"])
+            self.assertIn("sendError", rate)
+            self.assertEqual(mgr.select_2fa_channel(fid, "phone")["resendCooldownSec"], 50)
+            still_limited = mgr.select_2fa_channel(fid, "email")
+            self.assertEqual(still_limited["channel"], "phone")
+            self.assertIn("sendError", still_limited)
             clock.return_value = 116
             self.assertNotIn("resendCooldownSec", mgr.select_2fa_channel(fid, "email"))
             self.assertEqual(calls, [("phone", "0"), ("email", "0"), ("email", "1")])
