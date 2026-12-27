@@ -52,7 +52,14 @@ export interface MiCloudTaskProgress {
   percent?: number | null;
 }
 
-export type MiCloudTaskType = 'gallery' | 'recorder' | 'drive';
+export type MiCloudTaskType =
+  | 'gallery'
+  | 'recorder'
+  | 'drive'
+  | 'note'
+  | 'contact'
+  | 'sms'
+  | 'calllog';
 export type MiCloudDriveScope = 'all' | 'selected';
 export type MiCloudDriveSyncMode = 'smart' | 'append_only' | 'strict';
 export type MiCloudRecorderCategory = 'recorder' | 'phonecall' | 'fm' | 'app';
@@ -83,6 +90,20 @@ export interface MiCloudRecorderCategoryItem {
 export interface MiCloudRecorderSummaryResp {
   totalCount: number;
   categories: MiCloudRecorderCategoryItem[];
+}
+
+export interface MiCloudNoteFolderItem {
+  folderId: string;
+  name: string;
+  count: number;
+}
+
+export interface MiCloudNoteSummaryResp {
+  noteCount: number;
+  folderCount: number;
+  privateNoteCount: number;
+  todoCount: number;
+  folders: MiCloudNoteFolderItem[];
 }
 export type MiCloudVerifyMode = 'quick' | 'deep';
 export type MiCloudVerifyStatus = 'missing' | 'size_mismatch' | 'sha1_mismatch' | 'unreadable';
@@ -152,6 +173,16 @@ export interface MiCloudTaskSummary {
   selectedDriveFolderIds?: string[];
   includeDriveRootFiles?: boolean;
   driveSyncMode?: MiCloudDriveSyncMode;
+  includeTodo?: boolean;
+  noteArchiveHistory?: boolean;
+  includePrivateNotes?: boolean;
+  contactSnapshotRetention?: number;
+  smsIncludeLocked?: boolean;
+  smsExportMarkdown?: boolean;
+  smsExportCsv?: boolean;
+  smsLookupContacts?: boolean;
+  calllogExportCsv?: boolean;
+  calllogLookupContacts?: boolean;
   enabled: boolean;
   syncedCount: number;
   failedCount: number;
@@ -159,6 +190,8 @@ export interface MiCloudTaskSummary {
   lastRunAt: number | null;
   lastRunStatus: string;
   lastRunMessage: string;
+  blockedCode?: string;
+  blockedReason?: string;
   runtimeState: 'idle' | 'queued' | 'running';
   progress: MiCloudTaskProgress | null;
 }
@@ -244,9 +277,34 @@ export function scheduleLabel(schedule: MiCloudSchedule, dailyTime?: string): st
 }
 
 export function taskTypeLabel(taskType?: MiCloudTaskType | string): string {
-  if (taskType === 'recorder') return '云录音';
-  if (taskType === 'drive') return '云盘';
-  return '云相册';
+  switch (taskType) {
+    case 'recorder':
+      return '云录音';
+    case 'drive':
+      return '云盘';
+    case 'note':
+      return '云笔记';
+    case 'contact':
+      return '通讯录';
+    case 'sms':
+      return '短信';
+    case 'calllog':
+      return '通话记录';
+    case 'gallery':
+    default:
+      return '云相册';
+  }
+}
+
+export function isRealtimeSupportedTaskType(taskType?: MiCloudTaskType | string): boolean {
+  return (
+    taskType === 'gallery' ||
+    taskType === 'drive' ||
+    taskType === 'note' ||
+    taskType === 'contact' ||
+    taskType === 'sms' ||
+    !taskType
+  );
 }
 
 export function driveSyncModeLabel(mode?: MiCloudDriveSyncMode | string): string {

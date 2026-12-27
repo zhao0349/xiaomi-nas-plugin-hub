@@ -7,6 +7,7 @@ No raw encryption keys, captcha codes, or encryptTokens are ever logged.
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import json
 import os
@@ -29,6 +30,7 @@ CLIENT_SECURE_LEVEL = 900000
 APP_ID = "micloud"
 TAG = "1"
 SPKI_RSA2048_PREFIX_B64 = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A"
+TEXT_E2EE_HEADER = bytes([1, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 126])
 
 HSM_PUBLIC_KEY_MAP: dict[int, str] = {
     101: "MIIBCgKCAQEAt4ET+vSMB2D2DNJyL/WT1oAQJbk7O1z0xuK62ml5C+SIEFDBi8Sy1N740lfaE4mLjp+xT+faXLwcwgQeu36E+TjrVG9aQAS5WC2x7eIrEMRUv2VGkhPhinHhaLeT8iOm2s89Lg0PyKkdku9E5GCThFw3Q3BLQbL2qwPtNZ/IlL+xA1JtbEM/v8ZiTXloIlq0keGxgFvDRcA0ktUvcAEQ5rIcqaHu0/Uhh7HFbFc0S+4i+2XL3iFEGsDmq+guGTigvZ7agQIRM37rTtTNLwrQXLu9XufysdgE2MRyDczyWTS/XoBZjt9Rn7goy4qVLVIqs48VhXTfnBnv6Zw+5y1wgQIDAQAB",
@@ -230,22 +232,93 @@ def unwrap_record_key(encrypt_info: dict[str, Any], app_keys: dict[int, str]) ->
             409,
         )
 
-    raw = b64u_decode(enc_rk_b64)
+    try:
+        raw = b64u_decode(enc_rk_b64)
+    except (binascii.Error, ValueError) as exc:
+        raise E2eeError("E2EE_METADATA_INVALID", "云端返回的 encryptedRecordKey 编码无效", 502) from exc
     if len(raw) <= 20:
         raise E2eeError("E2EE_RECORD_KEY_CORRUPT", "encryptedRecordKey 长度异常", 502)
     ct_with_tag = raw[:-4]
     expected_crc = struct.unpack(">I", raw[-4:])[0]
-    record_iv = b64u_decode(rec_iv_b64)
+    try:
+        record_iv = b64u_decode(rec_iv_b64)
+    except (binascii.Error, ValueError) as exc:
+        raise E2eeError("E2EE_METADATA_INVALID", "云端返回的 recordIV 编码无效", 502) from exc
     if len(record_iv) != 16:
         raise E2eeError("E2EE_INVALID_IV", f"recordIV 长度异常：{len(record_iv)}", 502)
     try:
-        record_key = aes_256_gcm_decrypt(b64u_decode(app_key_b64), record_iv, ct_with_tag, b"")
+        app_key_bytes = b64u_decode(app_key_b64)
+    except (binascii.Error, ValueError) as exc:
+        raise E2eeError("E2EE_METADATA_INVALID", "本地保存的 appKey 编码无效", 502) from exc
+    try:
+        record_key = aes_256_gcm_decrypt(app_key_bytes, record_iv, ct_with_tag, b"")
     except CryptoError as exc:
         raise E2eeError("E2EE_DECRYPT_FAILED", "recordKey AES-GCM 解包失败", 502) from exc
     actual_crc = zlib.crc32(record_key) & 0xFFFFFFFF
     if actual_crc != expected_crc:
         raise E2eeError("E2EE_CRC_MISMATCH", "recordKey 大端序 CRC32 校验失败", 502)
     return record_key, record_iv
+
+
+def decrypt_e2ee_text_with_key(
+    ciphertext_b64: str,
+    record_key: bytes,
+    record_iv: bytes,
+    *,
+    allow_plaintext_fallback: bool = True,
+) -> str:
+    """Decrypt a Xiaomi Cloud E2EE text field using an unwrapped `(record_key, record_iv)`."""
+    if not ciphertext_b64:
+        return ""
+    text = str(ciphertext_b64)
+    try:
+        raw = b64u_decode(text)
+    except Exception as exc:
+        if allow_plaintext_fallback:
+            return text
+        raise E2eeError("E2EE_DECRYPT_FAILED", "文本密文 Base64 解码失败", 502) from exc
+
+    if raw.startswith(TEXT_E2EE_HEADER):
+        ct = raw[len(TEXT_E2EE_HEADER) :]
+        try:
+            plain = aes_256_gcm_decrypt(record_key, record_iv, ct, b"")
+        except CryptoError as exc:
+            raise E2eeError("E2EE_DECRYPT_FAILED", "文本端到端解密失败", 502) from exc
+        return plain.decode("utf-8", errors="replace")
+
+    if len(raw) > 16:
+        try:
+            plain = aes_256_gcm_decrypt(record_key, record_iv, raw, b"")
+            return plain.decode("utf-8", errors="replace")
+        except CryptoError as exc:
+            if not allow_plaintext_fallback:
+                raise E2eeError("E2EE_DECRYPT_FAILED", "文本端到端解密失败", 502) from exc
+            return text
+
+    if allow_plaintext_fallback:
+        return text
+    raise E2eeError("E2EE_DECRYPT_FAILED", "文本密文格式无效", 502)
+
+
+def decrypt_e2ee_text(
+    ciphertext_b64: str,
+    encrypt_info: dict[str, Any] | None,
+    app_keys: dict[int, str],
+    *,
+    allow_plaintext_fallback: bool = True,
+) -> str:
+    """Decrypt a Xiaomi Cloud E2EE text field using `encryptInfo` and `micloud` appKeys."""
+    if not ciphertext_b64:
+        return ""
+    if not isinstance(encrypt_info, dict) or not encrypt_info.get("encryptedRecordKey"):
+        return str(ciphertext_b64)
+    record_key, record_iv = unwrap_record_key(encrypt_info, app_keys)
+    return decrypt_e2ee_text_with_key(
+        ciphertext_b64,
+        record_key,
+        record_iv,
+        allow_plaintext_fallback=allow_plaintext_fallback,
+    )
 
 
 def keybag_unwrap_response(payload: dict[str, Any]) -> dict[str, Any]:
