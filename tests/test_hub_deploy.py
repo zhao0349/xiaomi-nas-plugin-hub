@@ -12,7 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -781,6 +781,28 @@ class HubDeployTest(unittest.TestCase):
             with self.assertRaises(deploy_mod.DeployError) as exc:
                 deploy_mod._read_install_password(from_stdin=False, max_attempts=2)
             self.assertEqual(exc.exception.code, "WEAK_PASSWORD")
+
+        invalid = UnicodeDecodeError("utf-8", b"\xb2", 0, 1, "invalid start byte")
+        escaped = b"\xb2\xe2".decode("utf-8", errors="surrogateescape")
+        for bad_input in (invalid, escaped):
+            with (self.subTest(value=type(bad_input).__name__),
+                  patch("hub.deploy.getpass.getpass", side_effect=["valid-pass-1234", bad_input]),
+                  patch("hub.deploy.open", side_effect=OSError("no controlling terminal")),
+                  contextlib.redirect_stderr(io.StringIO()) as stderr,
+                  self.assertRaisesRegex(deploy_mod.DeployError, "UTF-8") as exc):
+                deploy_mod._read_install_password(from_stdin=False)
+            self.assertEqual(exc.exception.code, "LAN_PASSWORD_REQUIRED")
+            self.assertEqual(stderr.getvalue(), "\n" if bad_input is invalid else "")
+
+        if os.name == "posix":
+            with (patch("hub.deploy.getpass.getpass", side_effect=invalid),
+                  patch("hub.deploy.open", mock_open()) as open_tty,
+                  contextlib.redirect_stderr(io.StringIO()) as log,
+                  self.assertRaisesRegex(deploy_mod.DeployError, "UTF-8")):
+                open_tty.return_value.isatty.return_value = True
+                deploy_mod._read_install_password(from_stdin=False)
+            open_tty.return_value.write.assert_called_once_with(b"\n")
+            self.assertEqual(log.getvalue(), "")
 
     def test_cli_auto_detects_user_id_default_catalog_and_cert_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
