@@ -18,6 +18,9 @@ Environment=XMHUB_PLUGIN_SOCKET=/run/xmhub-songloft/http.sock
 ExecStart=/usr/bin/python3 /data/plugin/songloft/current/sdk_http.py
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=30s
+# The SDK begin_shutdown hook closes the engine stdin before draining requests.
+KillMode=mixed
 
 [Install]
 WantedBy=multi-user.target

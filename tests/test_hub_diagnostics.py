@@ -334,18 +334,29 @@ class HubDiagnosticsTest(unittest.TestCase):
 
         fields = ("serviceToken=fixture_alpha ssecurity=fixture_beta passToken=fixture_gamma "
                   "trust_device_auth_token=fixture_delta lanPassword=fixture_epsilon "
-                  "account.serviceToken=fixture_zeta max_tokens=123 token_count=4")
-        for cleaned in (redact_secrets(fields), diag_mod.sanitize_log_message(fields)[0]):
+                  "account.serviceToken=fixture_zeta sessionToken=fixture_session "
+                  "SessionToken=fixture_capital idToken=fixture_id csrfToken=fixture_csrf "
+                  "cookieToken=fixture_cookie vendorSessionToken=fixture_vendor "
+                  "max_tokens=123 token_count=4 tokenCounter=2 appKeyVersion=1")
+        for cleaned in (redact_secrets(fields), diag_mod.sanitize_log_message(fields, max_chars=None)[0]):
             self.assertNotIn("fixture_", cleaned)
             self.assertIn("max_tokens=123", cleaned)
             self.assertIn("token_count=4", cleaned)
+            self.assertIn("tokenCounter=2 appKeyVersion=1", cleaned)
         self.assertNotIn("fixture_key", redact_secrets("private_key=fixture_key"))
         self.assertIsNone(diag_mod.sanitize_log_message("private_key=fixture_key")[0])
         for line in ('{"serviceToken":"fixture_alpha","ssecurity":"fixture_beta"}',
+                     '{"sessionToken":"fixture_session","stage":"safe"}',
+                     '{"raw_cookie":"a=fixture_alpha;b=fixture_beta","stage":"safe"}',
                      'Cookie: arbitrary=fixture_alpha; second=fixture_beta',
                      'Set-Cookie: alias=fixture_alpha; second=fixture_beta'):
             self.assertIsNone(diag_mod.sanitize_log_message(line)[0])
             self.assertNotIn("fixture_", redact_secrets(line))
+        for line in ("raw_cookie=a=fixture_alpha;b=fixture_beta",
+                     "upstream.set-cookie:a=fixture_alpha;b=fixture_beta"):
+            sanitized, reason = diag_mod.sanitize_log_message(line, max_chars=None)
+            self.assertIsNone(reason)
+            self.assertNotIn("fixture_", sanitized)
         # The export helper must not inherit the writer's 16 KiB input cap:
         # both a late credential and the useful tail have to be handled.
         long = "x" * 20000 + " serviceToken=fixture_late completed"
@@ -1292,6 +1303,148 @@ class HubDiagnosticsTest(unittest.TestCase):
         self.assertIn("stage=submit outcome=ok", stream.getvalue())
         self.assertIn("challenge_present=false identity_present=true", stream.getvalue())
         self.assertNotIn(marker, journal + stream.getvalue())
+
+    def test_micloud_password_identity_methods_code2_and_trust_device(self) -> None:
+        import io
+        import logging
+        from urllib.parse import urlsplit
+
+        from hub import log_utils
+        from tests.test_micloudbackup_backend import auth
+
+        stream = io.StringIO()
+        logger = log_utils.configure_service_logger(
+            "micloudbackup", stream=stream, level=logging.INFO,
+            enable_persistent=False, dedup_window_sec=0.0,
+        )
+        self.addCleanup(log_utils._close_handlers, logger)
+        secret = "SYNTHETIC_PRIVATE_VALUE"
+        otp = 654321
+        for methods, expected_selected, offered, known, unknown, malformed, send_code, auto_send in (
+            ({"code": 2, "options": [33554432, 4, 8]}, 33554432, "4,8,33554432", 3, 0, False, 0, False),
+            ({"code": 2, "flag": 4, "options": [4, 32, 32]}, 4, "4,32", 1, 1, False, 20024, True),
+            ({"code": 2, "options": [32, 8]}, 8, "8,32", 1, 1, False, 0, True),
+            ({"code": 2, "options": [4, otp]}, 4, "4", 1, 1, False, 0, True),
+            ({"code": 2, "options": [32]}, None, "32", 0, 1, False, 0, False),
+            ({"code": 2, "flag": secret, "options": [4]}, None, "4", 1, 0, True, 0, False),
+            ({"code": 2, "flag": True, "options": [4]}, None, "4", 1, 0, True, 0, False),
+            ({"code": 2, "flag": 4, "options": [4, otp, secret, {"deviceId": secret}]}, None, "4", 1, 1, True, 0, False),
+            ({"code": 2, "options": [4] * 25}, None, "none", 0, 0, True, 0, False),
+        ):
+            with self.subTest(methods=methods):
+                stream.truncate(0)
+                stream.seek(0)
+                calls = []
+                completed = []
+
+                def http(url, **_kw):
+                    path = urlsplit(url).path
+                    calls.append(path)
+                    if path == "/pass/serviceLogin":
+                        body = {"qs": secret, "callback": secret, "_sign": secret}
+                    elif path == "/pass/serviceLoginAuth2":
+                        body = {"notificationUrl": f"/fe/service/identity/authStart?ticket={secret}"}
+                    elif path == "/identity/list":
+                        body = {"deviceId": secret, "data": secret, **methods}
+                    elif path == "/identity/auth/deviceAuth":
+                        body = {
+                            "code": 0,
+                            "type": "code",
+                            "pushUrl": "https://account.xiaomi.com/identity/auth/pushCode",
+                            "devices": [secret],
+                        }
+                    elif path == "/identity/auth/verifyPhone":
+                        body = {"code": 0, "maskedPhone": secret}
+                    elif path == "/identity/auth/verifyEmail":
+                        body = {"code": 0, "maskedEmail": secret}
+                    elif path == "/identity/auth/pushCode":
+                        body = {"code": send_code, "desc": secret}
+                    elif path in ("/identity/auth/sendPhoneTicket", "/identity/auth/sendEmailTicket"):
+                        body = {"code": send_code, "ticket": secret, "desc": secret}
+                    else:
+                        self.fail(f"Unexpected fixture path: {path}")
+                    return 200, {"Set-Cookie": f"fixture={secret}"}, json.dumps(body).encode()
+
+                mgr = auth.PasswordLoginManager(
+                    http_fn=http, logger=logger, on_completed=lambda *_: completed.append(True)
+                )
+                if expected_selected is None or send_code:
+                    with self.assertRaises(auth.MiCloudError) as err:
+                        mgr.start(f"{secret}@example.invalid", secret)
+                    self.assertEqual(
+                        err.exception.code,
+                        "LOGIN_2FA_UNSUPPORTED" if expected_selected is None else "LOGIN_2FA_SEND_FAILED",
+                    )
+                    self.assertNotIn(secret, err.exception.message)
+                else:
+                    challenge = mgr.start(f"{secret}@example.invalid", secret)
+                    self.assertEqual(challenge["status"], "twofa_required")
+                    self.assertEqual(challenge["challengeSent"], auto_send)
+                self.assertFalse(completed)
+
+                journal = stream.getvalue()
+                result = next(
+                    line for line in journal.splitlines()
+                    if "stage=identity_list outcome=started" not in line and "stage=identity_list" in line
+                )
+                self.assertIn(f"identity_options={offered}", result)
+                self.assertIn(f"identity_known_count={known}", result)
+                self.assertIn(f"identity_unknown_count={unknown}", result)
+                self.assertIn(f"identity_malformed={str(malformed).lower()}", result)
+                self.assertIn(f"identity_selected={expected_selected if expected_selected is not None else 'none'}", result)
+                if expected_selected is None:
+                    self.assertEqual(calls[-1], "/identity/list")
+                    self.assertNotIn("stage=identity_send", journal)
+                elif not auto_send:
+                    self.assertIn("stage=identity_preflight outcome=ok http_status=200 mi_code=0", journal)
+                    self.assertNotIn("stage=identity_send", journal)
+                else:
+                    self.assertIn("stage=identity_preflight outcome=ok http_status=200 mi_code=0", journal)
+                    send_line = next(
+                        line for line in journal.splitlines()
+                        if "stage=identity_send" in line and "outcome=started" not in line
+                    )
+                    self.assertIn(f"mi_code={send_code}", send_line)
+                    self.assertIn(f"identity_selected={expected_selected}", send_line)
+                self.assertNotIn(secret, journal)
+                self.assertNotIn(str(otp), journal)
+                self.assertNotIn("ticket=", journal)
+                self.assertNotIn("https://", journal)
+
+        # Untrusted pushUrl on deviceAuth preflight MUST log outcome=failed (never outcome=ok)
+        stream.truncate(0)
+        stream.seek(0)
+
+        def http_bad_push(url, **_kw):
+            path = urlsplit(url).path
+            if path == "/pass/serviceLogin":
+                body = {"qs": secret, "callback": secret, "_sign": secret}
+            elif path == "/pass/serviceLoginAuth2":
+                body = {"notificationUrl": "/fe/service/identity/authStart"}
+            elif path == "/identity/list":
+                body = {"code": 2, "options": [33554432]}
+            elif path == "/identity/auth/deviceAuth":
+                body = {"code": 0, "type": "code", "pushUrl": f"https://evil.example/{secret}"}
+            else:
+                self.fail(f"Unexpected path: {path}")
+            return 200, {}, json.dumps(body).encode()
+
+        mgr_bad = auth.PasswordLoginManager(
+            http_fn=http_bad_push, logger=logger, on_completed=lambda *_: self.fail("unexpected login")
+        )
+        with self.assertRaises(auth.MiCloudError) as err:
+            mgr_bad.start(f"{secret}@example.invalid", secret)
+        self.assertEqual(err.exception.code, "UNTRUSTED_ENDPOINT")
+        bad_journal = stream.getvalue()
+        self.assertIn(
+            "stage=identity_preflight outcome=failed http_status=200 mi_code=0",
+            bad_journal,
+        )
+        self.assertIn("err_code=UNTRUSTED_ENDPOINT", bad_journal)
+        self.assertIn("identity_selected=33554432", bad_journal)
+        self.assertNotIn("stage=identity_preflight outcome=ok", bad_journal)
+        self.assertNotIn(secret, bad_journal)
+        self.assertNotIn("https://", bad_journal)
 
     def test_persistent_logs_collection_redaction_symlinks_and_budget(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

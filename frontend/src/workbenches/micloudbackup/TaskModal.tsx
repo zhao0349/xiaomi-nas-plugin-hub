@@ -11,7 +11,7 @@ import {
   MAX_SUBFOLDER_NAME_UTF8_BYTES,
   validateCreateSubfolderInput,
 } from '../../lib/pluginWorkbenches';
-import { mcbGet, mcbPost } from './client';
+import { mcbGet, mcbPost, MiCloudApiError } from './client';
 import {
   computeDirectoryConflicts,
   computeIntraTaskPrivateConflict,
@@ -135,6 +135,12 @@ export interface TaskModalProps {
   onSaved: (cursorReset?: boolean) => void;
 }
 
+// The backend appends the chosen directory path to this error. Only its
+// leading label is authoritative; a path component may itself say 私密目录.
+export function isPrivateDirectoryNotEmptyMessage(message: string): boolean {
+  return /^私密(?:相册|笔记)?目录非空/.test(message);
+}
+
 export function TaskModal({
   isOpen,
   editingTask,
@@ -215,6 +221,35 @@ export function TaskModal({
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [errorSeq, setErrorSeq] = useState(0);
+  const [errorDirTarget, setErrorDirTarget] = useState<'main' | 'private' | null>(null);
+
+  const clearSaveError = useCallback(() => {
+    setError('');
+    setErrorDirTarget(null);
+  }, []);
+
+  const showValidationError = useCallback((msg: string) => {
+    setError(msg);
+    setErrorDirTarget(null);
+    setErrorSeq((s) => s + 1);
+  }, []);
+
+  const reportSaveError = useCallback(
+    (e: unknown) => {
+      const msg = e instanceof Error ? e.message : '保存任务失败，请检查配置';
+      const isNotEmpty = e instanceof MiCloudApiError && e.code === 'TASK_DIR_NOT_EMPTY';
+      const privActive = taskType === 'note' ? includePrivateNotes : taskType === 'gallery' && includePrivate;
+      const isPrivateNotEmpty =
+        isNotEmpty &&
+        privActive &&
+        isPrivateDirectoryNotEmptyMessage(msg);
+      setError(msg);
+      setErrorDirTarget(isNotEmpty ? (isPrivateNotEmpty ? 'private' : 'main') : null);
+      setErrorSeq((s) => s + 1);
+    },
+    [taskType, includePrivateNotes, includePrivate],
+  );
 
   const accountsRef = useRef(accounts);
   accountsRef.current = accounts;
@@ -243,6 +278,7 @@ export function TaskModal({
       noteReqSeqRef.current += 1;
       setBrowseTarget(null);
       setPrivateConfirmOpen(false);
+      clearSaveError();
       return;
     }
     const nextTaskId = editingTask?.id ?? null;
@@ -252,7 +288,7 @@ export function TaskModal({
     wasOpenRef.current = true;
     initializedTaskIdRef.current = nextTaskId;
 
-    setError('');
+    clearSaveError();
     setAlbumsError('');
     setRecorderError('');
     setRecorderCategories(FALLBACK_RECORDER_CATEGORY_ITEMS);
@@ -622,7 +658,7 @@ export function TaskModal({
 
   const handleTaskTypeChange = (nextType: MiCloudTaskType) => {
     if (editingTask || nextType === taskType) return;
-    setError('');
+    clearSaveError();
     setTaskType(nextType);
     setRealtimeEnabled(false);
     setIncludePrivate(false);
@@ -761,214 +797,170 @@ export function TaskModal({
     [directoryConflicts],
   );
 
+  const submitPayload = async (payload: Record<string, unknown>) => {
+    setSaving(true);
+    try {
+      const resp = await mcbPost<{ cursorReset?: boolean }>('tasks/save', payload);
+      onSaved(Boolean(resp.cursorReset));
+    } catch (e) {
+      reportSaveError(e);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSave = async () => {
-    setError('');
+    clearSaveError();
     if (blockingDirectoryConflicts.length > 0) {
-      setError('所有备份任务均须使用互不重叠的独立目录，请先调整目标目录后再保存');
+      showValidationError('所有备份任务均须使用互不重叠的独立目录，请先调整目标目录后再保存');
       return;
     }
     if (isRecorder) {
       if (selectedCategories.length === 0) {
-        setError('请至少选择一个录音分类');
+        showValidationError('请至少选择一个录音分类');
         return;
       }
-      setSaving(true);
-      try {
-        const resp = await mcbPost<{ cursorReset?: boolean }>('tasks/save', {
-          id: editingTask?.id || undefined,
-          name: name.trim(),
-          accountId,
-          taskType: 'recorder',
-          targetDir: targetDir.trim(),
-          selectedCategories,
-          dirPreset,
-          metadataSidecar,
-          audioTagBackfillMp3,
-          schedule,
-          dailyTime,
-          speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
-          enabled,
-        });
-        onSaved(Boolean(resp.cursorReset));
-      } catch (e) {
-        setError(e instanceof Error ? e.message : '保存任务失败，请检查配置');
-      } finally {
-        setSaving(false);
-      }
+      await submitPayload({
+        id: editingTask?.id || undefined,
+        name: name.trim(),
+        accountId,
+        taskType: 'recorder',
+        targetDir: targetDir.trim(),
+        selectedCategories,
+        dirPreset,
+        metadataSidecar,
+        audioTagBackfillMp3,
+        schedule,
+        dailyTime,
+        speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
+        enabled,
+      });
       return;
     }
     if (isDrive) {
       if (driveScope === 'selected' && selectedDriveFolderIds.length === 0 && !includeDriveRootFiles) {
-        setError('选择「指定顶层文件夹」时，请至少勾选一个文件夹或包含根目录散落文件');
+        showValidationError('选择「指定顶层文件夹」时，请至少勾选一个文件夹或包含根目录散落文件');
         return;
       }
-      setSaving(true);
-      try {
-        const resp = await mcbPost<{ cursorReset?: boolean }>('tasks/save', {
-          id: editingTask?.id || undefined,
-          name: name.trim(),
-          accountId,
-          taskType: 'drive',
-          targetDir: targetDir.trim(),
-          driveScope,
-          selectedDriveFolderIds: driveScope === 'selected' ? selectedDriveFolderIds : [],
-          includeDriveRootFiles: driveScope === 'all' ? true : includeDriveRootFiles,
-          driveSyncMode,
-          schedule,
-          dailyTime,
-          speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
-          realtimeEnabled,
-          enabled,
-        });
-        onSaved(Boolean(resp.cursorReset));
-      } catch (e) {
-        setError(e instanceof Error ? e.message : '保存任务失败，请检查配置');
-      } finally {
-        setSaving(false);
-      }
+      await submitPayload({
+        id: editingTask?.id || undefined,
+        name: name.trim(),
+        accountId,
+        taskType: 'drive',
+        targetDir: targetDir.trim(),
+        driveScope,
+        selectedDriveFolderIds: driveScope === 'selected' ? selectedDriveFolderIds : [],
+        includeDriveRootFiles: driveScope === 'all' ? true : includeDriveRootFiles,
+        driveSyncMode,
+        schedule,
+        dailyTime,
+        speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
+        realtimeEnabled,
+        enabled,
+      });
       return;
     }
     if (isNote) {
       if (includePrivateNotes && privateFolderValidationError) {
-        setError(privateFolderValidationError);
+        showValidationError(privateFolderValidationError);
         return;
       }
-      setSaving(true);
-      try {
-        const resp = await mcbPost<{ cursorReset?: boolean }>('tasks/save', {
-          id: editingTask?.id || undefined,
-          name: name.trim(),
-          accountId,
-          taskType: 'note',
-          targetDir: targetDir.trim(),
-          includeTodo,
-          noteArchiveHistory,
-          includePrivateNotes,
-          privateNotesConfirmed,
-          privateParentPath: (privateParentPath || targetDir).trim(),
-          privateFolderName,
-          privateHideDot,
-          schedule,
-          dailyTime,
-          speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
-          realtimeEnabled,
-          enabled,
-        });
-        onSaved(Boolean(resp.cursorReset));
-      } catch (e) {
-        setError(e instanceof Error ? e.message : '保存任务失败，请检查配置');
-      } finally {
-        setSaving(false);
-      }
-      return;
-    }
-    if (isContact) {
-      setSaving(true);
-      try {
-        const resp = await mcbPost<{ cursorReset?: boolean }>('tasks/save', {
-          id: editingTask?.id || undefined,
-          name: name.trim(),
-          accountId,
-          taskType: 'contact',
-          targetDir: targetDir.trim(),
-          contactSnapshotRetention: Math.max(0, Math.min(365, Math.floor(Number(contactSnapshotRetention) || 0))),
-          schedule,
-          dailyTime,
-          realtimeEnabled,
-          enabled,
-        });
-        onSaved(Boolean(resp.cursorReset));
-      } catch (e) {
-        setError(e instanceof Error ? e.message : '保存任务失败，请检查配置');
-      } finally {
-        setSaving(false);
-      }
-      return;
-    }
-    if (isSms) {
-      setSaving(true);
-      try {
-        const resp = await mcbPost<{ cursorReset?: boolean }>('tasks/save', {
-          id: editingTask?.id || undefined,
-          name: name.trim(),
-          accountId,
-          taskType: 'sms',
-          targetDir: targetDir.trim(),
-          smsIncludeLocked,
-          smsExportMarkdown,
-          smsExportCsv,
-          smsLookupContacts,
-          schedule,
-          dailyTime,
-          realtimeEnabled,
-          enabled,
-        });
-        onSaved(Boolean(resp.cursorReset));
-      } catch (e) {
-        setError(e instanceof Error ? e.message : '保存任务失败，请检查配置');
-      } finally {
-        setSaving(false);
-      }
-      return;
-    }
-    if (isCalllog) {
-      setSaving(true);
-      try {
-        const resp = await mcbPost<{ cursorReset?: boolean }>('tasks/save', {
-          id: editingTask?.id || undefined,
-          name: name.trim(),
-          accountId,
-          taskType: 'calllog',
-          targetDir: targetDir.trim(),
-          calllogExportCsv,
-          calllogLookupContacts,
-          schedule,
-          dailyTime,
-          enabled,
-        });
-        onSaved(Boolean(resp.cursorReset));
-      } catch (e) {
-        setError(e instanceof Error ? e.message : '保存任务失败，请检查配置');
-      } finally {
-        setSaving(false);
-      }
-      return;
-    }
-    if (includePrivate && privateFolderValidationError) {
-      setError(privateFolderValidationError);
-      return;
-    }
-    setSaving(true);
-    try {
-      const resp = await mcbPost<{ cursorReset?: boolean }>('tasks/save', {
+      await submitPayload({
         id: editingTask?.id || undefined,
         name: name.trim(),
         accountId,
-        taskType: 'gallery',
+        taskType: 'note',
         targetDir: targetDir.trim(),
-        selectedAlbumIds: selectedAlbums,
-        selectedSharedAlbumIds: selectedShared,
-        includePrivateAlbum: includePrivate,
-        privateAlbumConfirmed: privateConfirmed,
+        includeTodo,
+        noteArchiveHistory,
+        includePrivateNotes,
+        privateNotesConfirmed,
         privateParentPath: (privateParentPath || targetDir).trim(),
         privateFolderName,
         privateHideDot,
-        dirPreset,
-        mediaFilter,
-        xmpSidecar,
         schedule,
         dailyTime,
         speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
-        exifBackfillJpeg,
         realtimeEnabled,
         enabled,
       });
-      onSaved(Boolean(resp.cursorReset));
-    } catch (e) {
-      setError(e instanceof Error ? e.message : '保存任务失败，请检查配置');
-    } finally {
-      setSaving(false);
+      return;
     }
+    if (isContact) {
+      await submitPayload({
+        id: editingTask?.id || undefined,
+        name: name.trim(),
+        accountId,
+        taskType: 'contact',
+        targetDir: targetDir.trim(),
+        contactSnapshotRetention: Math.max(0, Math.min(365, Math.floor(Number(contactSnapshotRetention) || 0))),
+        schedule,
+        dailyTime,
+        realtimeEnabled,
+        enabled,
+      });
+      return;
+    }
+    if (isSms) {
+      await submitPayload({
+        id: editingTask?.id || undefined,
+        name: name.trim(),
+        accountId,
+        taskType: 'sms',
+        targetDir: targetDir.trim(),
+        smsIncludeLocked,
+        smsExportMarkdown,
+        smsExportCsv,
+        smsLookupContacts,
+        schedule,
+        dailyTime,
+        realtimeEnabled,
+        enabled,
+      });
+      return;
+    }
+    if (isCalllog) {
+      await submitPayload({
+        id: editingTask?.id || undefined,
+        name: name.trim(),
+        accountId,
+        taskType: 'calllog',
+        targetDir: targetDir.trim(),
+        calllogExportCsv,
+        calllogLookupContacts,
+        schedule,
+        dailyTime,
+        enabled,
+      });
+      return;
+    }
+    if (includePrivate && privateFolderValidationError) {
+      showValidationError(privateFolderValidationError);
+      return;
+    }
+    await submitPayload({
+      id: editingTask?.id || undefined,
+      name: name.trim(),
+      accountId,
+      taskType: 'gallery',
+      targetDir: targetDir.trim(),
+      selectedAlbumIds: selectedAlbums,
+      selectedSharedAlbumIds: selectedShared,
+      includePrivateAlbum: includePrivate,
+      privateAlbumConfirmed: privateConfirmed,
+      privateParentPath: (privateParentPath || targetDir).trim(),
+      privateFolderName,
+      privateHideDot,
+      dirPreset,
+      mediaFilter,
+      xmpSidecar,
+      schedule,
+      dailyTime,
+      speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
+      exifBackfillJpeg,
+      realtimeEnabled,
+      enabled,
+    });
   };
 
   const accountOptions = useMemo(
@@ -992,35 +984,58 @@ export function TaskModal({
         onClose={onClose}
         dialogTestId="mcb-task-dialog"
         footer={
-          <div className="mcb-field-row">
-            <button type="button" className="hg-btn" onClick={onClose} disabled={saving}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="hg-btn hg-btn-primary"
-              onClick={() => void handleSave()}
-              disabled={
-                saving ||
-                !name.trim() ||
-                !accountId ||
-                !targetDir.trim() ||
-                blockingDirectoryConflicts.length > 0 ||
-                (isRecorder
-                  ? selectedCategories.length === 0
-                  : isDrive
-                    ? driveScope === 'selected' && selectedDriveFolderIds.length === 0 && !includeDriveRootFiles
-                    : Boolean(privateFolderValidationError))
-              }
-              data-testid="mcb-task-save-btn"
-            >
-              {saving ? '保存中…' : '保存任务'}
-            </button>
+          <div className="mcb-modal-footer-stack">
+            {error ? (
+              <div
+                key={errorSeq}
+                role="alert"
+                className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
+                data-testid="mcb-task-save-error"
+              >
+                <p className="mcb-footer-alert-text">{error}</p>
+                {errorDirTarget ? (
+                  <div className="mcb-field-row">
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm"
+                      onClick={() => setBrowseTarget(errorDirTarget)}
+                      data-testid="mcb-task-error-browse-btn"
+                    >
+                      {errorDirTarget === 'private' ? '重新选择私密父目录' : '重新选择目录'}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+            <div className="mcb-modal-footer-actions">
+              <button type="button" className="hg-btn" onClick={onClose} disabled={saving}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="hg-btn hg-btn-primary"
+                onClick={() => void handleSave()}
+                disabled={
+                  saving ||
+                  !name.trim() ||
+                  !accountId ||
+                  !targetDir.trim() ||
+                  blockingDirectoryConflicts.length > 0 ||
+                  (isRecorder
+                    ? selectedCategories.length === 0
+                    : isDrive
+                      ? driveScope === 'selected' && selectedDriveFolderIds.length === 0 && !includeDriveRootFiles
+                      : Boolean(privateFolderValidationError))
+                }
+                data-testid="mcb-task-save-btn"
+              >
+                {saving ? '保存中…' : '保存任务'}
+              </button>
+            </div>
           </div>
         }
       >
         <div className="mcb-form-stack">
-          {error ? <p role="alert" className="hg-modal-danger-box">{error}</p> : null}
 
           {editingTask ? (
             <div className="mcb-field-row">
@@ -1133,6 +1148,7 @@ export function TaskModal({
                 onChange={(e) => {
                   const nextVal = e.target.value;
                   dirTouchedRef.current = true;
+                  clearSaveError();
                   setTargetDir(nextVal);
                   if (!privateParentTouchedRef.current) {
                     setPrivateParentPath(nextVal);
@@ -1367,6 +1383,7 @@ export function TaskModal({
                     if (checked && !privateNotesConfirmed) {
                       setPrivateConfirmOpen(true);
                     } else if (!checked) {
+                      clearSaveError();
                       setIncludePrivateNotes(false);
                       setPrivateNotesConfirmed(false);
                     } else {
@@ -1392,6 +1409,7 @@ export function TaskModal({
                           value={privateParentPath}
                           onChange={(e) => {
                             privateParentTouchedRef.current = true;
+                            clearSaveError();
                             setPrivateParentPath(e.target.value);
                           }}
                           data-testid="mcb-private-parent-input"
@@ -1418,6 +1436,7 @@ export function TaskModal({
                           value={privateFolderName}
                           onChange={(e) => {
                             privateFolderTouchedRef.current = true;
+                            clearSaveError();
                             setPrivateFolderName(e.target.value);
                           }}
                           placeholder="例如：私密笔记"
@@ -1425,7 +1444,10 @@ export function TaskModal({
                         />
                         <HyperGlassCheckbox
                           checked={privateHideDot}
-                          onChange={setPrivateHideDot}
+                          onChange={(v) => {
+                            clearSaveError();
+                            setPrivateHideDot(v);
+                          }}
                           label="存为隐藏目录（自动加 . 前缀）"
                           testId="mcb-private-hidedot-checkbox"
                         />
@@ -1602,6 +1624,7 @@ export function TaskModal({
                 if (checked && !privateConfirmed) {
                   setPrivateConfirmOpen(true);
                 } else if (!checked) {
+                  clearSaveError();
                   setIncludePrivate(false);
                   setPrivateConfirmed(false);
                 } else {
@@ -1627,6 +1650,7 @@ export function TaskModal({
                       value={privateParentPath}
                       onChange={(e) => {
                         privateParentTouchedRef.current = true;
+                        clearSaveError();
                         setPrivateParentPath(e.target.value);
                       }}
                       data-testid="mcb-private-parent-input"
@@ -1653,6 +1677,7 @@ export function TaskModal({
                       value={privateFolderName}
                       onChange={(e) => {
                         privateFolderTouchedRef.current = true;
+                        clearSaveError();
                         setPrivateFolderName(e.target.value);
                       }}
                       placeholder="例如：私密相册"
@@ -1660,7 +1685,10 @@ export function TaskModal({
                     />
                     <HyperGlassCheckbox
                       checked={privateHideDot}
-                      onChange={setPrivateHideDot}
+                      onChange={(v) => {
+                        clearSaveError();
+                        setPrivateHideDot(v);
+                      }}
                       label="存为隐藏目录（自动加 . 前缀）"
                       testId="mcb-private-hidedot-checkbox"
                     />
@@ -1985,6 +2013,7 @@ export function TaskModal({
           onCreateSubfolder={handleCreateSubfolder}
           onCancel={() => setBrowseTarget(null)}
           onConfirm={(selected) => {
+            clearSaveError();
             if (browseTarget === 'main') {
               dirTouchedRef.current = true;
               setTargetDir(selected);

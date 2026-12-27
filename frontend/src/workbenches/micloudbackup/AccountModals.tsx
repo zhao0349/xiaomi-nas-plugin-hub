@@ -52,9 +52,9 @@ export function activeQrImage(status: string, url: string): string {
   return status === 'waiting' || status === 'scanned' ? url : '';
 }
 
-export async function pollQrLoginStatus(flowId: string, get = mcbGet): Promise<QrStatusResp | null> {
+export async function pollQrLoginStatus(flowId: string, get = mcbGet, signal?: AbortSignal): Promise<QrStatusResp | null> {
   try {
-    return await get<QrStatusResp>(`accounts/login-qr/status?flowId=${encodeURIComponent(flowId)}`);
+    return await get<QrStatusResp>(`accounts/login-qr/status?flowId=${encodeURIComponent(flowId)}`, signal);
   } catch (error) {
     if (error instanceof MiCloudApiError && error.code === 'QR_FLOW_NOT_FOUND') {
       return { flowId, status: 'expired', error: '扫码会话已失效，请刷新二维码。', account: null };
@@ -76,13 +76,108 @@ export function passwordAttemptRecovery(
   return stage === 'captcha' ? 'refresh' : 'check-account';
 }
 
+export type TwofaChannel = 'device_push' | 'device_code' | 'phone' | 'email';
+
+export interface TwofaChannelOption {
+  channel: TwofaChannel;
+  label: string;
+  maskedTarget?: string;
+  devices?: string[];
+}
+
+export function twofaChannelShortLabel(channel: TwofaChannel): string {
+  switch (channel) {
+    case 'device_push':
+    case 'device_code':
+      return '小米设备';
+    case 'phone':
+      return '手机短信';
+    case 'email':
+      return '邮箱';
+    default:
+      return channel;
+  }
+}
+
+export interface TwofaStatusResp {
+  flowId: string;
+  channel: TwofaChannel | null;
+  status: 'idle' | 'waiting' | 'completed' | 'expired' | 'error' | 'cancelled' | 'twofa_required';
+  challenge?: PasswordStartResp;
+  terminal?: boolean;
+  error: string | null;
+  account: MiCloudAccountSummary | null;
+}
+
+export async function pollTwofaPushStatus(flowId: string, get = mcbGet, signal?: AbortSignal): Promise<TwofaStatusResp | null> {
+  try {
+    return await get<TwofaStatusResp>(`accounts/login-password/twofa-status?flowId=${encodeURIComponent(flowId)}`, signal);
+  } catch (error) {
+    if (error instanceof MiCloudApiError && error.code === 'LOGIN_FLOW_NOT_FOUND') {
+      return {
+        flowId,
+        channel: 'device_push',
+        status: 'expired',
+        terminal: true,
+        error: '验证会话已过期，请重新提交账号密码登录。',
+        account: null,
+      };
+    }
+    return null; // Keep polling on a transient network failure.
+  }
+}
+
+// Schedule only after the preceding response. Cancelling also aborts any
+// in-flight request and prevents a late response from publishing state.
+export function startLoginStatusPolling<T>(
+  poll: (signal: AbortSignal) => Promise<T | null>,
+  onStatus: (status: T) => void,
+  intervalMs = 2000,
+): () => void {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout>;
+  const tick = async () => {
+    if (controller.signal.aborted) return;
+    const status = await poll(controller.signal);
+    if (controller.signal.aborted) return;
+    if (status !== null) onStatus(status);
+    if (!controller.signal.aborted) timer = setTimeout(() => void tick(), intervalMs);
+  };
+  timer = setTimeout(() => void tick(), intervalMs);
+  return () => {
+    controller.abort();
+    clearTimeout(timer);
+  };
+}
+
 interface PasswordStartResp {
   status: 'completed' | 'captcha_required' | 'twofa_required';
   flowId?: string;
   captchaDataUrl?: string;
-  channel?: 'phone' | 'email';
+  channel?: TwofaChannel;
   maskedTarget?: string;
+  devices?: string[];
+  challengeSent?: boolean;
+  resendCooldownSec?: number;
+  availableChannels?: TwofaChannelOption[];
+  sendError?: string;
   account?: MiCloudAccountSummary;
+}
+
+// Keep the entered code only when the same login flow confirms that the
+// previously sent channel is still available after a failed send.
+export function preserveTwofaCodeAfterSelect(
+  resp: Pick<PasswordStartResp, 'challengeSent' | 'channel' | 'sendError'>,
+  sentChannel: TwofaChannel | null,
+): boolean {
+  return sentChannel !== null && resp.challengeSent === true && Boolean(resp.sendError) && resp.channel === sentChannel;
+}
+
+// Absolute deadline: inactive tabs may throttle timers. An absent/invalid
+// hint must not disable sending, and it never disables entering a code.
+export function twofaResendDeadline(seconds: number | undefined, now: number): number {
+  return seconds !== undefined && Number.isInteger(seconds) && seconds > 0 && seconds <= 86400
+    ? now + seconds * 1000 : 0;
 }
 
 export interface AccountLoginModalProps {
@@ -101,12 +196,18 @@ export function AccountLoginModal({
   const [tab, setTab] = useState<LoginTab>('qr');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [errorSeq, setErrorSeq] = useState(0);
+
+  const showError = useCallback((msg: string) => {
+    setError(msg);
+    setErrorSeq((s) => s + 1);
+  }, []);
 
   // QR state
   const [qrFlowId, setQrFlowId] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [qrStatus, setQrStatus] = useState<string>('');
-  const pollTimerRef = useRef<number | null>(null);
+  const cancelQrPollRef = useRef<(() => void) | null>(null);
   const activeFlowRef = useRef<string>('');
   const qrReqSeqRef = useRef(0);
 
@@ -118,9 +219,30 @@ export function AccountLoginModal({
   const [captchaRefreshing, setCaptchaRefreshing] = useState(false);
   const credentialRequests = useRef(new LoginRequestGate());
   const [pwFlowId, setPwFlowId] = useState('');
-  const [twofaChannel, setTwofaChannel] = useState<'phone' | 'email' | null>(null);
+  const pwFlowRef = useRef('');
+  const [twofaChannel, setTwofaChannel] = useState<TwofaChannel | null>(null);
   const [twofaTarget, setTwofaTarget] = useState('');
+  const [twofaDevices, setTwofaDevices] = useState<string[]>([]);
+  const [twofaOptions, setTwofaOptions] = useState<TwofaChannelOption[]>([]);
+  const [sentChannel, setSentChannel] = useState<TwofaChannel | null>(null);
+  const twofaSent = twofaChannel !== null && twofaChannel === sentChannel;
+  const [resendDeadline, setResendDeadline] = useState(0);
+  const [now, setNow] = useState(Date.now);
+  const waitSec = twofaSent ? Math.max(0, Math.ceil((resendDeadline - now) / 1000)) : 0;
+  useEffect(() => {
+    if (!resendDeadline || !isOpen) return;
+    const tick = () => {
+      const current = Date.now();
+      setNow(current);
+      if (current >= resendDeadline) window.clearInterval(timer);
+    };
+    const timer = window.setInterval(tick, 1000);
+    tick();
+    return () => window.clearInterval(timer);
+  }, [resendDeadline, isOpen]);
+  const [twofaPushStatus, setTwofaPushStatus] = useState<string>('');
   const [twofaCode, setTwofaCode] = useState('');
+  const cancelPushPollRef = useRef<(() => void) | null>(null);
 
   // Import state
   const [curlText, setCurlText] = useState('');
@@ -130,10 +252,8 @@ export function AccountLoginModal({
 
   const stopQrPolling = useCallback((cancelRemote: boolean) => {
     qrReqSeqRef.current += 1;
-    if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
+    cancelQrPollRef.current?.();
+    cancelQrPollRef.current = null;
     const fid = activeFlowRef.current;
     activeFlowRef.current = '';
     if (cancelRemote && fid) {
@@ -141,15 +261,83 @@ export function AccountLoginModal({
     }
   }, []);
 
-  const clearPasswordChallenge = useCallback(() => {
+  const stopPushPolling = useCallback(() => {
+    cancelPushPollRef.current?.();
+    cancelPushPollRef.current = null;
+  }, []);
+
+  const cancelPasswordFlowRemote = useCallback(() => {
+    const fid = pwFlowRef.current;
+    pwFlowRef.current = '';
+    if (fid) {
+      void mcbPost('accounts/login-password/cancel', { flowId: fid }).catch(() => {});
+    }
+  }, []);
+
+  const clearPasswordChallenge = useCallback((cancelRemote = true) => {
+    stopPushPolling();
+    if (cancelRemote) cancelPasswordFlowRemote();
+    else pwFlowRef.current = '';
     setCaptchaUrl('');
     setCaptchaCode('');
     setCaptchaRefreshing(false);
     setPwFlowId('');
     setTwofaChannel(null);
     setTwofaTarget('');
+    setTwofaDevices([]);
+    setTwofaOptions([]);
+    setSentChannel(null);
+    setResendDeadline(0);
+    setTwofaPushStatus('');
     setTwofaCode('');
+  }, [stopPushPolling, cancelPasswordFlowRemote]);
+
+  const showChallenge = useCallback((resp: PasswordStartResp, preserveCode = false) => {
+    if (!resp.flowId) return;
+    const nextChannel: TwofaChannel = resp.channel || 'phone';
+    const sent = resp.challengeSent === true || (resp.challengeSent === undefined && !resp.sendError);
+    setError('');
+    pwFlowRef.current = resp.flowId;
+    setPwFlowId(resp.flowId);
+    setCaptchaUrl('');
+    setCaptchaCode('');
+    setTwofaChannel(nextChannel);
+    setTwofaTarget(resp.maskedTarget || '');
+    setTwofaDevices(Array.isArray(resp.devices) ? resp.devices : []);
+    setTwofaOptions(Array.isArray(resp.availableChannels) ? resp.availableChannels : []);
+    setSentChannel(sent ? nextChannel : null);
+    const time = Date.now();
+    setNow(time);
+    setResendDeadline(sent ? twofaResendDeadline(resp.resendCooldownSec, time) : 0);
+    if (!sent || !preserveCode) setTwofaCode('');
+    setTwofaPushStatus('');
   }, []);
+
+  const startPushPolling = useCallback((flowId: string) => {
+    stopPushPolling();
+    setTwofaPushStatus('waiting');
+    cancelPushPollRef.current = startLoginStatusPolling((signal) => pollTwofaPushStatus(flowId, mcbGet, signal), (st) => {
+      if (pwFlowRef.current !== flowId) return;
+      if (st.status === 'completed' && st.account) {
+        stopPushPolling();
+        pwFlowRef.current = '';
+        onSuccess(st.account);
+      } else if (st.status === 'twofa_required' && st.challenge?.flowId === flowId && st.challenge.challengeSent === false) {
+        stopPushPolling();
+        showChallenge(st.challenge);
+        if (st.challenge.sendError) showError(st.challenge.sendError);
+      } else if (st.terminal || st.status === 'twofa_required') {
+        clearPasswordChallenge(!st.terminal);
+        showError(st.error || '验证响应不完整，请重新登录。');
+      } else if (st.status === 'expired' || st.status === 'error' || st.status === 'cancelled') {
+        stopPushPolling();
+        setTwofaPushStatus(st.status);
+        showError(st.error || '设备确认未完成，请点击「重新推送」或切换其他验证方式。');
+      } else {
+        setTwofaPushStatus(st.status);
+      }
+    });
+  }, [onSuccess, showError, showChallenge, clearPasswordChallenge, stopPushPolling]);
 
   const resetAll = useCallback(() => {
     stopQrPolling(true);
@@ -161,7 +349,7 @@ export function AccountLoginModal({
     setQrStatus('');
     setAccountInput('');
     setPasswordInput('');
-    clearPasswordChallenge();
+    clearPasswordChallenge(true);
     setCurlText('');
     setManualUid('');
     setManualPassToken('');
@@ -172,17 +360,16 @@ export function AccountLoginModal({
   // queued credential response can publish state into a subsequent opening.
   useLayoutEffect(() => () => {
     credentialRequests.current.cancel();
-  }, [isOpen, reloginAccount?.accountId]);
+    stopQrPolling(true);
+    stopPushPolling();
+    cancelPasswordFlowRemote();
+  }, [isOpen, reloginAccount?.accountId, stopQrPolling, stopPushPolling, cancelPasswordFlowRemote]);
 
   useEffect(() => {
     resetAll();
     if (!isOpen) return;
     setTab('qr');
-    return () => {
-      stopQrPolling(true);
-      credentialRequests.current.cancel();
-    };
-  }, [isOpen, reloginAccount?.accountId, resetAll, stopQrPolling]);
+  }, [isOpen, reloginAccount?.accountId, resetAll]);
 
   const startQr = useCallback(async () => {
     stopQrPolling(true);
@@ -202,30 +389,27 @@ export function AccountLoginModal({
       activeFlowRef.current = resp.flowId;
       setQrDataUrl(resp.qrDataUrl || '');
       setQrStatus('waiting');
-      pollTimerRef.current = window.setInterval(async () => {
-        const fid = activeFlowRef.current;
-        if (!fid) return;
-        const st = await pollQrLoginStatus(fid);
-        if (!st || activeFlowRef.current !== fid) return;
+      cancelQrPollRef.current = startLoginStatusPolling((signal) => pollQrLoginStatus(resp.flowId, mcbGet, signal), (st) => {
+        if (activeFlowRef.current !== resp.flowId || qrReqSeqRef.current !== seq) return;
         setQrStatus(st.status);
         if (st.status === 'completed' && st.account) {
           stopQrPolling(false);
           onSuccess(st.account);
         } else if (st.status === 'expired' || st.status === 'error' || st.status === 'cancelled') {
           stopQrPolling(false);
-          setError(st.error || '扫码登录未完成，请刷新二维码。');
+          showError(st.error || '扫码登录未完成，请刷新二维码。');
         }
-      }, 2000);
+      });
     } catch (e) {
       if (qrReqSeqRef.current !== seq) return;
       setQrStatus('error');
-      setError(e instanceof Error ? e.message : '获取二维码失败');
+      showError(e instanceof Error ? e.message : '获取二维码失败');
     } finally {
       if (qrReqSeqRef.current === seq) {
         setBusy(false);
       }
     }
-  }, [onSuccess, reloginAccount?.accountId, stopQrPolling]);
+  }, [onSuccess, reloginAccount?.accountId, showError, stopQrPolling]);
 
   useEffect(() => {
     if (isOpen && tab === 'qr' && !qrFlowId && !qrStatus) {
@@ -251,20 +435,31 @@ export function AccountLoginModal({
   const handleClose = () => {
     credentialRequests.current.cancel();
     stopQrPolling(true);
+    stopPushPolling();
+    cancelPasswordFlowRemote();
     onClose();
+  };
+
+  const applyTwofaResp = (resp: PasswordStartResp, preserveCode = false) => {
+    stopPushPolling();
+    showChallenge(resp, preserveCode);
+    if (resp.sendError) showError(resp.sendError);
+    else if (resp.flowId && resp.channel === 'device_push' && resp.challengeSent !== false) {
+      startPushPolling(resp.flowId);
+    }
   };
 
   const handlePasswordError = (error: unknown, fallback: string, submitted?: 'captcha' | 'twofa'): boolean => {
     let message = error instanceof Error ? error.message : fallback;
     if (error instanceof MiCloudApiError && error.code === 'LOGIN_FLOW_NOT_FOUND') {
-      clearPasswordChallenge();
-      setError(message);
+      clearPasswordChallenge(false);
+      showError(message);
       return true;
     }
     if (submitted) {
       const recovery = passwordAttemptRecovery(error, submitted);
       if (recovery === 'restart' || recovery === 'check-account') {
-        clearPasswordChallenge();
+        clearPasswordChallenge(false);
       } else if (recovery === 'refresh') {
         setCaptchaUrl('');
         setCaptchaCode('');
@@ -275,7 +470,7 @@ export function AccountLoginModal({
         message += '（登录结果未知，请先关闭窗口查看账号列表，确认未登录后再登录。）';
       }
     }
-    setError(message);
+    showError(message);
     return false;
   };
 
@@ -295,26 +490,76 @@ export function AccountLoginModal({
       }, request.signal);
       if (!credentialRequests.current.isCurrent(request)) return;
       if (resp.status === 'completed' && resp.account) {
+        pwFlowRef.current = '';
         onSuccess(resp.account);
       } else if (resp.status === 'captcha_required' && resp.flowId) {
+        pwFlowRef.current = resp.flowId;
         setPwFlowId(resp.flowId);
         setCaptchaUrl(resp.captchaDataUrl || '');
         setCaptchaCode('');
       } else if (resp.status === 'twofa_required' && resp.flowId) {
-        setPwFlowId(resp.flowId);
-        setCaptchaUrl('');
-        setCaptchaCode('');
-        setTwofaChannel(resp.channel || 'phone');
-        setTwofaTarget(resp.maskedTarget || '');
-        setTwofaCode('');
+        applyTwofaResp(resp);
       } else {
         clearPasswordChallenge();
-        setError('登录验证响应不完整，请重新点击「登录」。');
+        showError('登录验证响应不完整，请重新点击「登录」。');
       }
     } catch (e) {
       if (credentialRequests.current.isCurrent(request)) {
         handlePasswordError(e, '登录失败，请检查账号和密码', pwFlowId ? 'captcha' : undefined);
       }
+    } finally {
+      if (credentialRequests.current.finish(request)) setBusy(false);
+    }
+  };
+
+  const displayTwofaOption = (option: TwofaChannelOption) => {
+    setTwofaChannel(option.channel);
+    setTwofaTarget(option.maskedTarget || '');
+    setTwofaDevices(Array.isArray(option.devices) ? option.devices : []);
+  };
+
+  const handleTwofaSelect = async (channel: TwofaChannel) => {
+    if (!pwFlowId || (channel === sentChannel && resendDeadline > Date.now())) return;
+    const request = credentialRequests.current.begin();
+    if (!request) return;
+    stopPushPolling();
+    setError('');
+    setBusy(true);
+    try {
+      const resp = await mcbPost<PasswordStartResp>('accounts/login-password/twofa-select', {
+        flowId: pwFlowId,
+        channel,
+      }, request.signal);
+      if (!credentialRequests.current.isCurrent(request)) return;
+      if (resp.status === 'twofa_required' && resp.flowId === pwFlowId) {
+        // A rejected send may restore the previously confirmed channel even
+        // when the user asked to switch. Trust the returned channel, not the request.
+        applyTwofaResp(resp, preserveTwofaCodeAfterSelect(resp, sentChannel));
+      } else {
+        clearPasswordChallenge();
+        showError('切换验证方式响应不完整，请重新提交账号密码登录。');
+      }
+    } catch (e) {
+      if (!credentialRequests.current.isCurrent(request)) return;
+      if (e instanceof MiCloudApiError && e.code === 'LOGIN_FLOW_NOT_FOUND') {
+        clearPasswordChallenge(false);
+      } else if (e instanceof MiCloudApiError && (e.code === 'LOGIN_FLOW_BUSY'
+        || (sentChannel === 'device_push' && e.code === 'LOGIN_INVALID_INPUT'))) {
+        if (sentChannel === 'device_push') {
+          // A busy handoff leaves the original push active; invalid input may mean a new stage.
+          if (e.code === 'LOGIN_FLOW_BUSY') {
+            const push = twofaOptions.find((option) => option.channel === 'device_push');
+            if (push) displayTwofaOption(push);
+          }
+          startPushPolling(pwFlowId);
+        }
+      } else {
+        // Selecting a method may already have invalidated the previous challenge.
+        setSentChannel(null);
+        setResendDeadline(0);
+        setTwofaCode('');
+      }
+      showError(e instanceof Error ? e.message : '切换或发送验证码失败，请重试');
     } finally {
       if (credentialRequests.current.finish(request)) setBusy(false);
     }
@@ -336,9 +581,10 @@ export function AccountLoginModal({
       if (!credentialRequests.current.isCurrent(request)) return;
       if (!resp.flowId || !resp.captchaDataUrl) {
         clearPasswordChallenge();
-        setError('刷新验证码响应不完整，请重新点击「登录」。');
+        showError('刷新验证码响应不完整，请重新点击「登录」。');
         return;
       }
+      pwFlowRef.current = resp.flowId;
       setPwFlowId(resp.flowId);
       setCaptchaUrl(resp.captchaDataUrl);
       setCaptchaCode('');
@@ -367,11 +613,21 @@ export function AccountLoginModal({
     setError('');
     setBusy(true);
     try {
-      const resp = await mcbPost<{ account: MiCloudAccountSummary }>('accounts/login-password/verify', {
+      const resp = await mcbPost<PasswordStartResp>('accounts/login-password/verify', {
         flowId: pwFlowId,
         code: twofaCode.trim(),
       }, request.signal);
-      if (credentialRequests.current.isCurrent(request)) onSuccess(resp.account);
+      if (!credentialRequests.current.isCurrent(request)) return;
+      if (resp.status === 'twofa_required' && resp.flowId === pwFlowId) {
+        applyTwofaResp(resp);
+      } else if (resp.status === 'completed' && resp.account) {
+        stopPushPolling();
+        pwFlowRef.current = '';
+        onSuccess(resp.account);
+      } else {
+        clearPasswordChallenge();
+        showError('验证响应不完整，请查看账号列表后重新登录。');
+      }
     } catch (e) {
       if (credentialRequests.current.isCurrent(request)) handlePasswordError(e, '二次验证失败，请重试', 'twofa');
     } finally {
@@ -392,10 +648,14 @@ export function AccountLoginModal({
         deviceId: manualDeviceId.trim() || undefined,
         reloginAccountId: reloginAccount?.accountId,
       }, request.signal);
-      if (credentialRequests.current.isCurrent(request)) onSuccess(resp.account);
+      if (credentialRequests.current.isCurrent(request)) {
+        stopPushPolling();
+        pwFlowRef.current = '';
+        onSuccess(resp.account);
+      }
     } catch (e) {
       if (credentialRequests.current.isCurrent(request)) {
-        setError(e instanceof Error ? e.message : '导入凭据验证失败');
+        showError(e instanceof Error ? e.message : '导入凭据验证失败');
       }
     } finally {
       if (credentialRequests.current.finish(request)) setBusy(false);
@@ -404,53 +664,87 @@ export function AccountLoginModal({
 
   const visibleQrImage = activeQrImage(qrStatus, qrDataUrl);
   const footer = (
-    <div className="mcb-field-row">
-      <button type="button" className="hg-btn" onClick={handleClose} disabled={busy && tab === 'qr'}>
-        取消
-      </button>
-      {tab === 'qr' ? (
-        <button
-          type="button"
-          className="hg-btn hg-btn-primary"
-          onClick={() => void startQr()}
-          disabled={busy}
-          data-testid="mcb-qr-refresh-btn"
+    <div className="mcb-modal-footer-stack">
+      {error ? (
+        <div
+          key={errorSeq}
+          role="alert"
+          className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
+          data-testid="mcb-login-error"
         >
-          刷新二维码
+          <p className="mcb-footer-alert-text">{error}</p>
+        </div>
+      ) : null}
+      <div className="mcb-modal-footer-actions">
+        <button type="button" className="hg-btn" onClick={handleClose} disabled={busy && tab === 'qr'}>
+          取消
         </button>
-      ) : tab === 'password' ? (
-        twofaChannel ? (
+        {tab === 'qr' ? (
           <button
             type="button"
             className="hg-btn hg-btn-primary"
-            onClick={() => void handleTwofaVerify()}
-            disabled={busy || !twofaCode.trim()}
-            data-testid="mcb-2fa-submit-btn"
+            onClick={() => void startQr()}
+            disabled={busy}
+            data-testid="mcb-qr-refresh-btn"
           >
-            {busy ? '验证中…' : '提交验证码'}
+            刷新二维码
           </button>
+        ) : tab === 'password' ? (
+          twofaChannel && !twofaSent ? (
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              onClick={() => void handleTwofaSelect(twofaChannel)}
+              disabled={busy}
+              data-testid="mcb-2fa-send-btn"
+            >
+              {twofaChannel === 'device_push'
+                ? (busy ? '推送中…' : '推送登录确认')
+                : (busy ? '发送中…' : '发送验证码')}
+            </button>
+          ) : twofaChannel === 'device_push' ? (
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              onClick={() => void handleTwofaSelect('device_push')}
+              disabled={busy || waitSec > 0}
+              data-testid="mcb-2fa-resend-btn"
+            >
+              {waitSec > 0 ? `${waitSec} 秒后可重推` : busy ? '推送中…' : '重新推送'}
+            </button>
+          ) : twofaChannel ? (
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              onClick={() => void handleTwofaVerify()}
+              disabled={busy || !twofaCode.trim()}
+              data-testid="mcb-2fa-submit-btn"
+            >
+              {busy ? '验证中…' : '提交验证码'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              onClick={() => void handlePasswordSubmit()}
+              disabled={busy || !accountInput.trim() || !passwordInput || Boolean(pwFlowId && (!captchaUrl || !captchaCode.trim()))}
+              data-testid="mcb-pw-submit-btn"
+            >
+              {captchaRefreshing ? '刷新中…' : busy ? '登录中…' : '登录'}
+            </button>
+          )
         ) : (
           <button
             type="button"
             className="hg-btn hg-btn-primary"
-            onClick={() => void handlePasswordSubmit()}
-            disabled={busy || !accountInput.trim() || !passwordInput || Boolean(pwFlowId && (!captchaUrl || !captchaCode.trim()))}
-            data-testid="mcb-pw-submit-btn"
+            onClick={() => void handleImportSubmit()}
+            disabled={busy || (!curlText.trim() && (!manualUid.trim() || !manualPassToken.trim()))}
+            data-testid="mcb-import-submit-btn"
           >
-            {captchaRefreshing ? '刷新中…' : busy ? '登录中…' : '登录'}
+            {busy ? '校验并保存…' : '验证并导入'}
           </button>
-        )
-      ) : (
-        <button
-          type="button"
-          className="hg-btn hg-btn-primary"
-          onClick={() => void handleImportSubmit()}
-          disabled={busy || (!curlText.trim() && (!manualUid.trim() || !manualPassToken.trim()))}
-          data-testid="mcb-import-submit-btn"
-        >
-          {busy ? '校验并保存…' : '验证并导入'}
-        </button>
-      )}
+        )}
+      </div>
     </div>
   );
 
@@ -476,8 +770,6 @@ export function AccountLoginModal({
           ariaLabel="登录方式"
         />
 
-        {error ? <p role="alert" className="hg-modal-danger-box">{error}</p> : null}
-
         {tab === 'qr' ? (
           <div className="mcb-qr-wrap">
             {visibleQrImage ? (
@@ -498,22 +790,81 @@ export function AccountLoginModal({
         {tab === 'password' ? (
           twofaChannel ? (
             <div className="mcb-form-stack">
-              <p className="hg-modal-info-box">
-                该账号已开启安全验证，验证码已发送至{twofaChannel === 'phone' ? '手机' : '邮箱'}（{twofaTarget || '已绑定目标'}）。
-              </p>
-              <label className="mcb-field">
-                <span className="mcb-field-label">二次验证码</span>
-                <input
-                  type="text"
-                  className="hg-input mcb-code-input"
-                  value={twofaCode}
-                  onChange={(e) => setTwofaCode(e.target.value)}
-                  disabled={busy}
-                  placeholder="请输入验证码"
-                  autoComplete="one-time-code"
-                  data-testid="mcb-2fa-input"
+              {twofaOptions.length > 1 ? (
+                <SegmentedControl
+                  options={twofaOptions.map((opt) => ({
+                    id: opt.channel,
+                    label: twofaChannelShortLabel(opt.channel),
+                  }))}
+                  value={twofaChannel}
+                  onChange={(next) => {
+                    if (busy || next === twofaChannel) return;
+                    const chosen = twofaOptions.find((opt) => opt.channel === next);
+                    if (!chosen) return;
+                    // Browsing another method does not replace a server challenge.
+                    // Retain the current channel's code until a send changes it.
+                    displayTwofaOption(chosen);
+                    setNow(Date.now());
+                    setError('');
+                  }}
+                  ariaLabel="安全验证方式"
                 />
-              </label>
+              ) : null}
+              {!twofaSent ? (
+                <p className="hg-modal-info-box">
+                  {twofaChannel === 'device_push'
+                    ? `点击下方「推送登录确认」后，将向您其他已登录的小米设备${twofaDevices.length > 0 ? `（${twofaDevices.join('、')}）` : ''}弹出登录确认请求。`
+                    : twofaChannel === 'device_code'
+                      ? `点击下方「发送验证码」后，将向您其他已登录的小米设备${twofaDevices.length > 0 ? `（${twofaDevices.join('、')}）` : ''}推送 6 位验证码。`
+                      : `点击下方「发送验证码」后，将向已绑定${twofaChannel === 'phone' ? '手机' : '邮箱'}（${twofaTarget || '已绑定目标'}）发送二次验证码。`}
+                </p>
+              ) : twofaChannel === 'device_push' ? (
+                <>
+                  <p className="hg-modal-info-box">
+                    该账号已开启安全验证，已向您其他已登录小米账号的设备
+                    {twofaDevices.length > 0 ? `（${twofaDevices.join('、')}）` : ''}
+                    发送登录确认弹窗，请在设备上点击「允许」。
+                  </p>
+                  <p className="mcb-field-hint" role="status">
+                    {twofaPushStatus === 'waiting' && '正在等待设备确认…确认后将继续登录。'}
+                    {twofaPushStatus === 'expired' && '等待确认已超时或失效，请点击下方「重新推送」或切换其他验证方式。'}
+                    {twofaPushStatus === 'error' && '未能完成设备推送或确认，请点击「重新推送」或切换其他验证方式。'}
+                    {!twofaPushStatus && '如未收到弹窗，请点击下方「重新推送」或切换其他验证方式。'}
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="hg-modal-info-box">
+                    {twofaChannel === 'device_code'
+                      ? `该账号已开启安全验证，已向您其他已登录的小米设备${twofaDevices.length > 0 ? `（${twofaDevices.join('、')}）` : ''}推送 6 位验证码。`
+                      : `该账号已开启安全验证，验证码已发送至${twofaChannel === 'phone' ? '手机' : '邮箱'}（${twofaTarget || '已绑定目标'}）。`}
+                  </p>
+                  <label className="mcb-field">
+                    <span className="mcb-field-label">二次验证码</span>
+                    <div className="mcb-twofa-code-row">
+                      <input
+                        type="text"
+                        className="hg-input mcb-code-input mcb-grow"
+                        value={twofaCode}
+                        onChange={(e) => setTwofaCode(e.target.value)}
+                        disabled={busy}
+                        placeholder="请输入验证码"
+                        autoComplete="one-time-code"
+                        data-testid="mcb-2fa-input"
+                      />
+                      <button
+                        type="button"
+                        className="hg-btn"
+                        onClick={() => void handleTwofaSelect(twofaChannel)}
+                        disabled={busy || waitSec > 0}
+                        data-testid="mcb-2fa-resend-btn"
+                      >
+                        {waitSec > 0 ? `${waitSec} 秒后可重发` : '重新发送'}
+                      </button>
+                    </div>
+                  </label>
+                </>
+              )}
             </div>
           ) : (
             <div className="mcb-form-stack">
@@ -658,6 +1009,12 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
   const [pushed, setPushed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [errorSeq, setErrorSeq] = useState(0);
+
+  const showError = useCallback((msg: string) => {
+    setError(msg);
+    setErrorSeq((s) => s + 1);
+  }, []);
 
   useEffect(() => {
     setCode('');
@@ -674,7 +1031,7 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
       await mcbPost('accounts/e2ee/push', { accountId: account.accountId });
       setPushed(true);
     } catch (e) {
-      setError(e instanceof Error ? e.message : '推送验证码失败，请重试');
+      showError(e instanceof Error ? e.message : '推送验证码失败，请重试');
     } finally {
       setBusy(false);
     }
@@ -691,7 +1048,7 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
       });
       onUnlocked(resp.account);
     } catch (e) {
-      setError(e instanceof Error ? e.message : '解锁失败，请核对 6 位验证码');
+      showError(e instanceof Error ? e.message : '解锁失败，请核对 6 位验证码');
     } finally {
       setBusy(false);
     }
@@ -706,24 +1063,35 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
       onClose={onClose}
       dialogTestId="mcb-e2ee-dialog"
       footer={
-        <div className="mcb-field-row">
-          <button type="button" className="hg-btn" onClick={onClose} disabled={busy}>
-            取消
-          </button>
-          <button
-            type="button"
-            className="hg-btn hg-btn-primary"
-            onClick={() => void handleUnlock()}
-            disabled={busy || !/^\d{6}$/.test(code.trim())}
-            data-testid="mcb-e2ee-submit-btn"
-          >
-            {busy ? '正在解锁…' : '验证并解锁'}
-          </button>
+        <div className="mcb-modal-footer-stack">
+          {error ? (
+            <div
+              key={errorSeq}
+              role="alert"
+              className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
+              data-testid="mcb-e2ee-error"
+            >
+              <p className="mcb-footer-alert-text">{error}</p>
+            </div>
+          ) : null}
+          <div className="mcb-modal-footer-actions">
+            <button type="button" className="hg-btn" onClick={onClose} disabled={busy}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              onClick={() => void handleUnlock()}
+              disabled={busy || !/^\d{6}$/.test(code.trim())}
+              data-testid="mcb-e2ee-submit-btn"
+            >
+              {busy ? '正在解锁…' : '验证并解锁'}
+            </button>
+          </div>
         </div>
       }
     >
       <div className="mcb-form-stack">
-        {error ? <p role="alert" className="hg-modal-danger-box">{error}</p> : null}
         <div className="hg-modal-info-box">
           <strong>第 1 步</strong>：点击下方按钮向您已登录的小米手机或平板推送 6 位验证码。解锁成功后，密钥仅保存在 NAS 本地 0600 状态文件中，仅当云端密钥版本更新时才需再次验证。
         </div>

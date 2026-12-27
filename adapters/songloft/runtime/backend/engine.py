@@ -20,6 +20,7 @@ from hub.security import (atomic_write_private_bytes, atomic_write_private_json,
 
 ENGINE_PORT = 18126
 MIOT_VERSION = "2026.12.21.0-hub.1"
+MANAGED_SHUTDOWN_SECONDS = 29.0  # Leave time before the systemd 30s stop limit.
 
 
 class _EngineHTTPError(RuntimeError):
@@ -117,6 +118,7 @@ class Engine:
         self.error = ""
         self.lock = threading.RLock()
         self.closed = threading.Event()
+        self._shutdown_deadline = None
         self.monitor = None
         self.enabled = True
 
@@ -128,6 +130,9 @@ class Engine:
                 pass  # Diagnostics must not change engine availability.
 
     def _record_launch_failure(self, exc):
+        if self.closed.is_set():
+            return  # EOF during service shutdown is not a startup failure.
+        self.error = str(exc)
         fields = {**self._launch_context, "exc_type": type(exc).__name__}
         errno = getattr(exc, "errno", None) or getattr(exc.__cause__, "errno", None)
         if errno is not None:
@@ -187,7 +192,6 @@ class Engine:
                     try:
                         self._launch()
                     except (OSError, ValueError, RuntimeError, http.client.HTTPException) as exc:
-                        self.error = str(exc)
                         self._record_launch_failure(exc)
             self.closed.wait(10)
 
@@ -198,7 +202,6 @@ class Engine:
             try:
                 self._launch()
             except (OSError, ValueError, RuntimeError, http.client.HTTPException) as exc:
-                self.error = str(exc)
                 self._record_launch_failure(exc)
                 raise
             return self.state()
@@ -212,8 +215,24 @@ class Engine:
             self._launch_failure = None
             return self.state()
 
-    def close(self):
+    @staticmethod
+    def _signal_child(child):
+        if child is not None:
+            try:
+                child.stdin.close()  # Songloft consumes EOF as a stop request.
+            except (OSError, ValueError):
+                pass
+
+    def begin_shutdown(self):
+        if self._shutdown_deadline is None:
+            self._shutdown_deadline = time.monotonic() + MANAGED_SHUTDOWN_SECONDS
         self.closed.set()
+        # The launch/health loop holds self.lock; do not wait for it before
+        # sending EOF. _launch checks closed again after publishing a child.
+        self._signal_child(self.process)
+
+    def close(self):
+        self.begin_shutdown()
         with self.lock:
             self._stop_child()
 
@@ -222,9 +241,12 @@ class Engine:
         self.process = None
         if child is None:
             return
-        child.stdin.close()  # Songloft's documented parent-watch also handles a dead parent.
+        self._signal_child(child)
+        timeout = 17.0
+        if self._shutdown_deadline is not None:
+            timeout = min(timeout, max(0.0, self._shutdown_deadline - time.monotonic()))
         try:
-            child.wait(timeout=17)
+            child.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             child.kill()
             child.wait()
@@ -275,6 +297,8 @@ class Engine:
             self._launch_context["stage"] = "health"
             deadline = time.monotonic() + 40
             while time.monotonic() < deadline:
+                if self.closed.is_set():
+                    raise RuntimeError("Songloft 正在停止")
                 rc = self.process.poll()
                 if rc is not None:
                     self._launch_context["rc"] = rc
@@ -283,11 +307,15 @@ class Engine:
                     _call(ENGINE_PORT, "GET", "health", timeout=1)
                     break
                 except (OSError, http.client.HTTPException):
-                    time.sleep(0.25)
+                    self.closed.wait(0.25)
             else:
                 raise RuntimeError("等待 Songloft 启动超时")
+            if self.closed.is_set():
+                raise RuntimeError("Songloft 正在停止")
             self._launch_context["stage"] = "miot"
             _activate_miot(ENGINE_PORT, password, RUNTIME / "miot.jsplugin.zip")
+            if self.closed.is_set():
+                raise RuntimeError("Songloft 正在停止")
             self.error = ""
             self._emit(logging.INFO, "songloft_engine_ready", persist=True,
                        recovered=restarted or self._launch_failure is not None)

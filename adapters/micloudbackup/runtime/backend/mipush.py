@@ -1283,7 +1283,8 @@ class RealtimePushManager:
             "lastEventAt": snap.get("lastEventAt"),
         }
 
-    def close(self) -> None:
+    def close(self, timeout: float | None = None) -> None:
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
         with self._lock:
             self._closed = True
             timers = list(self._timers.values())
@@ -1296,6 +1297,9 @@ class RealtimePushManager:
             t.cancel()
         for listener in listeners:
             try:
-                listener.stop()
+                if deadline is None:
+                    listener.stop()
+                else:
+                    listener.stop(timeout=min(3.0, max(0.0, deadline - time.monotonic())))
             except Exception:
                 pass

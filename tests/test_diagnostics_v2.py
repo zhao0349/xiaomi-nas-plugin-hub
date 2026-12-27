@@ -73,7 +73,9 @@ class DiagnosticsV2Test(unittest.TestCase):
         calls = []
         rows = {"xmhub-oneapp.service": [journal_line("later", 1700000003),
                                        journal_line("秘密 password=neverexport", 1700000002, "3"),
-                                       journal_line("auth stage=renew serviceToken=fixture_never_export ssecurity=fixture_other", 1700000002.5, "3")],
+                                       journal_line("auth stage=renew serviceToken=fixture_never_export ssecurity=fixture_other "
+                                                    "sessionToken=fixture_session max_tokens=123 "
+                                                    "raw_cookie=a=fixture_first;b=fixture_second", 1700000002.5, "3")],
                 "xmhub-twoapp.service": [journal_line("earlier", 1700000001), journal_line("长" * 40000, 1700000004)]}
         def runner(unit, *_):
             calls.append(unit)
@@ -94,6 +96,8 @@ class DiagnosticsV2Test(unittest.TestCase):
                 self.assertNotIn("fixture_", text)
                 self.assertNotIn("fixture_", json.dumps(result))
                 self.assertIn("serviceToken=[REDACTED]", text)
+                self.assertIn("sessionToken=[REDACTED] max_tokens=123", text)
+                self.assertIn("raw_cookie=[REDACTED]", text)
                 self.assertEqual(spool.runs, [])
                 self.assertEqual(spool.buffer, [])
                 self.assertEqual(calls, ["xmhub-oneapp.service", "xmhub-twoapp.service"])

@@ -10,6 +10,7 @@ Supports:
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import threading
@@ -120,6 +121,127 @@ def _locked_cursor(data: dict[str, Any], current: _Cursor) -> _Cursor:
     return primary, secondary
 
 
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+
+def sms_thread_fingerprint(thread: dict[str, Any]) -> str | None:
+    """Return a canonical change-detection fingerprint for a thread, or None if metadata is incomplete."""
+    if not isinstance(thread, dict):
+        return None
+    tag = str(thread.get("tag") or "").strip()
+    raw_total = thread.get("total")
+    raw_local_time = thread.get("localTime")
+    raw_last_update = thread.get("lastUpdateTime")
+    latest_id = str(thread.get("id") or "").strip()
+    has_total = isinstance(raw_total, int) and not isinstance(raw_total, bool)
+    has_local_time = isinstance(raw_local_time, int) and not isinstance(raw_local_time, bool)
+    if not tag or not (has_total or has_local_time or latest_id):
+        return None
+    return json.dumps(
+        {
+            "tag": tag,
+            "total": raw_total if has_total else None,
+            "localTime": raw_local_time if has_local_time else None,
+            "lastUpdateTime": (
+                raw_last_update if isinstance(raw_last_update, int) and not isinstance(raw_last_update, bool) else None
+            ),
+            "id": latest_id or None,
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
+class _SmsThrottle:
+    """Shared 429 cooldown coordinator across concurrent SMS fetch workers."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._cooldown_until = 0.0
+
+    def note_rate_limit(self, delay_sec: float) -> None:
+        if delay_sec <= 0:
+            return
+        until = time.monotonic() + delay_sec
+        with self._lock:
+            if until > self._cooldown_until:
+                self._cooldown_until = until
+
+    def wait_if_cooled_down(self, cancel_event: Any | None) -> None:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TaskCancelledError("任务已停止")
+            with self._lock:
+                remaining = self._cooldown_until - time.monotonic()
+            if remaining <= 0:
+                return
+            if cancel_event is not None:
+                if cancel_event.wait(min(remaining, 0.5)):
+                    raise TaskCancelledError("任务已停止")
+            else:
+                time.sleep(min(remaining, 0.5))
+
+
+class _CombinedCancelEvent:
+    """Event-like view that triggers when either caller cancellation or sibling abort fires."""
+
+    def __init__(self, primary: threading.Event | None, abort: threading.Event) -> None:
+        self._primary = primary
+        self._abort = abort
+
+    def is_set(self) -> bool:
+        return self._abort.is_set() or (self._primary is not None and self._primary.is_set())
+
+    def wait(self, timeout: float) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            if self.is_set():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return self.is_set()
+            step = min(remaining, 0.05)
+            if self._abort.wait(step):
+                return True
+
+
+def _get_json_with_retry(
+    client: MiCloudClient,
+    path_and_query: str,
+    *,
+    cancel_event: Any | None = None,
+    max_retries: int = 3,
+    retry_backoff_sec: float = 1.0,
+    throttle: _SmsThrottle | None = None,
+) -> tuple[int, Any]:
+    retries = max(0, int(max_retries))
+    base_backoff = max(0.0, float(retry_backoff_sec))
+    for attempt in range(retries + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("任务已停止")
+        if throttle is not None:
+            throttle.wait_if_cooled_down(cancel_event)
+        try:
+            st, payload = client.get_json(path_and_query)
+        except MiCloudError as exc:
+            if exc.code != "NETWORK_ERROR" or attempt >= retries:
+                raise
+            delay = min(8.0, base_backoff * (2 ** attempt))
+        else:
+            if st not in _TRANSIENT_HTTP_STATUSES or attempt >= retries:
+                return st, payload
+            delay = min(8.0, base_backoff * (2 ** attempt))
+            if st == 429 and throttle is not None and delay > 0:
+                throttle.note_rate_limit(delay)
+        if delay > 0:
+            if cancel_event is not None:
+                if cancel_event.wait(delay):
+                    raise TaskCancelledError("任务已停止")
+            else:
+                time.sleep(delay)
+    raise MiCloudError("NETWORK_ERROR", "连接小米云服务失败", 502)
+
+
 def _sms_pages(
     client: MiCloudClient,
     path: str,
@@ -128,8 +250,12 @@ def _sms_pages(
     read_cursor: Callable[[dict[str, Any], _Cursor], _Cursor],
     label: str,
     error_msg: str,
-    cancel_event: threading.Event | None,
+    cancel_event: Any | None,
     max_pages: int,
+    *,
+    max_retries: int = 3,
+    retry_backoff_sec: float = 1.0,
+    throttle: _SmsThrottle | None = None,
 ) -> Iterator[list[dict[str, Any]]]:
     """Yield validated pages; an advancing empty page is not an end marker."""
     cursor = tuple(params[key] for key in cursor_keys)
@@ -138,7 +264,14 @@ def _sms_pages(
         if cancel_event is not None and cancel_event.is_set():
             raise TaskCancelledError("任务已停止")
         query = urllib.parse.urlencode({**params, **dict(zip(cursor_keys, cursor)), "_dc": str(_millis())})
-        st, payload = client.get_json(f"{path}?{query}")
+        st, payload = _get_json_with_retry(
+            client,
+            f"{path}?{query}",
+            cancel_event=cancel_event,
+            max_retries=max_retries,
+            retry_backoff_sec=retry_backoff_sec,
+            throttle=throttle,
+        )
         data = _require_sms_data(st, payload, error_msg)
         entries = data.get("entries")
         if not isinstance(entries, list):
@@ -166,6 +299,8 @@ def list_sms_threads(
     *,
     cancel_event: threading.Event | None = None,
     max_pages: int = 200,
+    max_retries: int = 3,
+    retry_backoff_sec: float = 1.0,
 ) -> list[dict[str, Any]]:
     """Fetch all active SMS conversation threads from `/sms/full/thread`."""
     threads_by_id: dict[str, dict[str, Any]] = {}
@@ -174,6 +309,8 @@ def list_sms_threads(
         {"syncTag": "0", "syncThreadTag": "0", "limit": "50", "readMode": "older", "withPhoneCall": "false"},
         ("syncTag", "syncThreadTag"), _thread_cursor,
         "短信会话列表", "拉取短信会话列表失败", cancel_event, max_pages,
+        max_retries=max_retries,
+        retry_backoff_sec=retry_backoff_sec,
     )
     for entries in pages:
         for raw_item in entries:
@@ -227,8 +364,11 @@ def list_thread_messages(
     thread_id: str,
     micloud_keys: dict[int, str],
     *,
-    cancel_event: threading.Event | None = None,
+    cancel_event: Any | None = None,
     max_pages: int = 500,
+    max_retries: int = 3,
+    retry_backoff_sec: float = 1.0,
+    throttle: _SmsThrottle | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch and decrypt all messages in one thread via `/sms/full/thread/{tid}/pagination`."""
     clean_tid = str(thread_id or "").strip()
@@ -240,16 +380,126 @@ def list_thread_messages(
         {"readMode": "older", "limit": "50", "cnt": "50", "syncTag": ""},
         ("syncTag",), _message_cursor,
         "短信会话消息", "拉取短信会话详情失败", cancel_event, max_pages,
+        max_retries=max_retries,
+        retry_backoff_sec=retry_backoff_sec,
+        throttle=throttle,
     )
     return _collect_sms_messages(pages, micloud_keys, thread_id=clean_tid)
+
+
+def fetch_sms_threads_messages(
+    client: MiCloudClient,
+    threads: list[tuple[str, str | None]],
+    micloud_keys: dict[int, str],
+    *,
+    cancel_event: threading.Event | None = None,
+    max_workers: int = 1,
+    max_retries: int = 3,
+    retry_backoff_sec: float = 1.0,
+    on_thread_done: Callable[[str, str | None, list[dict[str, Any]]], None] | None = None,
+) -> list[dict[str, Any]]:
+    """Fetch multiple SMS threads sequentially or with bounded concurrency and shared 429 throttling."""
+    if not threads:
+        return []
+    eff_workers = max(1, min(4, int(max_workers)))
+    throttle = _SmsThrottle()
+    collected: list[dict[str, Any]] = []
+
+    if eff_workers == 1 or len(threads) <= 1:
+        for tid, fp in threads:
+            if cancel_event is not None and cancel_event.is_set():
+                raise TaskCancelledError("任务已停止")
+            msgs = list_thread_messages(
+                client,
+                tid,
+                micloud_keys,
+                cancel_event=cancel_event,
+                max_retries=max_retries,
+                retry_backoff_sec=retry_backoff_sec,
+                throttle=throttle,
+            )
+            collected.extend(msgs)
+            if on_thread_done is not None:
+                on_thread_done(tid, fp, msgs)
+        return collected
+
+    abort_event = threading.Event()
+    combined_cancel = _CombinedCancelEvent(cancel_event, abort_event)
+    max_in_flight = eff_workers * 2
+    pending_iter = iter(threads)
+    in_flight: dict[concurrent.futures.Future[list[dict[str, Any]]], tuple[str, str | None]] = {}
+    first_error: BaseException | None = None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers, thread_name_prefix="sms-fetch") as pool:
+        def _submit_next() -> bool:
+            try:
+                tid, fp = next(pending_iter)
+            except StopIteration:
+                return False
+            fut = pool.submit(
+                list_thread_messages,
+                client,
+                tid,
+                micloud_keys,
+                cancel_event=combined_cancel,
+                max_retries=max_retries,
+                retry_backoff_sec=retry_backoff_sec,
+                throttle=throttle,
+            )
+            in_flight[fut] = (tid, fp)
+            return True
+
+        for _ in range(max_in_flight):
+            if not _submit_next():
+                break
+
+        while in_flight:
+            done, _ = concurrent.futures.wait(
+                in_flight.keys(),
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            for fut in done:
+                tid, fp = in_flight.pop(fut)
+                if fut.cancelled():
+                    continue
+                try:
+                    msgs = fut.result()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+                    abort_event.set()
+                    for other in list(in_flight.keys()):
+                        other.cancel()
+                    continue
+                if first_error is None:
+                    collected.extend(msgs)
+                    if on_thread_done is not None:
+                        on_thread_done(tid, fp, msgs)
+                    if combined_cancel.is_set():
+                        abort_event.set()
+                        for other in list(in_flight.keys()):
+                            other.cancel()
+                    else:
+                        _submit_next()
+
+    if first_error is not None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("任务已停止") from first_error
+        raise first_error
+    if cancel_event is not None and cancel_event.is_set():
+        raise TaskCancelledError("任务已停止")
+    return collected
 
 
 def list_locked_sms(
     client: MiCloudClient,
     micloud_keys: dict[int, str],
     *,
-    cancel_event: threading.Event | None = None,
+    cancel_event: Any | None = None,
     max_pages: int = 200,
+    max_retries: int = 3,
+    retry_backoff_sec: float = 1.0,
+    throttle: _SmsThrottle | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch and decrypt favorited/locked SMS from `GET /sms/locked`."""
     pages = _sms_pages(
@@ -257,6 +507,9 @@ def list_locked_sms(
         {"readMode": "older", "limit": "50", "syncTag": "", "syncSmsTag": ""},
         ("syncTag", "syncSmsTag"), _locked_cursor,
         "收藏短信", "拉取收藏短信失败", cancel_event, max_pages,
+        max_retries=max_retries,
+        retry_backoff_sec=retry_backoff_sec,
+        throttle=throttle,
     )
     return _collect_sms_messages(pages, micloud_keys)
 

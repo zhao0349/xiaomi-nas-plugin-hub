@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import sys
+import time
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ from e2ee import E2eeError
 from service import MiCloudBackupService
 
 MAX_POST_BODY_BYTES = 65536
+MANAGED_SHUTDOWN_SECONDS = 29.0  # Leave a little time to emit logs before systemd's 30s stop limit.
 
 
 def _mcb_logger() -> logging.Logger | None:
@@ -75,8 +77,14 @@ def _read_json_body(environ: dict[str, Any]) -> dict[str, Any]:
 def _dispatch_get(svc: MiCloudBackupService, path: str, query: dict[str, str]) -> dict[str, Any]:
     if path == "/api/state":
         return svc.get_state()
+    if path == "/api/tasks":
+        return svc.get_tasks_state()
+    if path == "/api/accounts":
+        return svc.get_accounts_state()
     if path == "/api/accounts/login-qr/status":
         return svc.qr_login_status(query.get("flowId", "").strip())
+    if path == "/api/accounts/login-password/twofa-status":
+        return svc.password_login_twofa_status(query.get("flowId", "").strip())
     if path == "/api/accounts/albums":
         return svc.get_albums(
             query.get("accountId", "").strip(),
@@ -104,13 +112,16 @@ def _dispatch_get(svc: MiCloudBackupService, path: str, query: dict[str, str]) -
     if path == "/api/tasks/verify-report":
         return svc.get_verify_report(query.get("taskId", "").strip())
     if path == "/api/runs":
-        raw_lim = query.get("limit", "50").strip()
+        raw_lim = query.get("limit", "").strip()
+        task_id = query.get("taskId", "").strip() or None
+        run_limit = svc.get_run_history_limit()
+        if not raw_lim:
+            return {"runs": svc.list_runs(task_id=task_id), "runHistoryLimit": run_limit}
         try:
             lim = int(raw_lim)
         except ValueError:
-            lim = 50
-        task_id = query.get("taskId", "").strip() or None
-        return {"runs": svc.list_runs(task_id=task_id, limit=lim)}
+            lim = run_limit
+        return {"runs": svc.list_runs(task_id=task_id, limit=lim), "runHistoryLimit": run_limit}
     raise MiCloudError("NOT_FOUND", "未知的查询接口", 404)
 
 
@@ -126,6 +137,10 @@ def _dispatch_post(svc: MiCloudBackupService, path: str, body: dict[str, Any]) -
         return svc.password_login_captcha_refresh(body)
     if path == "/api/accounts/login-password/verify":
         return svc.password_login_verify(body)
+    if path == "/api/accounts/login-password/twofa-select":
+        return svc.password_login_twofa_select(body)
+    if path == "/api/accounts/login-password/cancel":
+        return svc.password_login_cancel(str(body.get("flowId") or "").strip())
     if path == "/api/accounts/import-credentials":
         return svc.import_credentials(body)
     if path == "/api/accounts/refresh":
@@ -167,6 +182,8 @@ def _dispatch_post(svc: MiCloudBackupService, path: str, body: dict[str, Any]) -
             str(body.get("taskId") or "").strip(),
             raw_actions if isinstance(raw_actions, list) else [],
         )
+    if path == "/api/runs/settings":
+        return svc.set_run_history_limit(body.get("limit"))
     raise MiCloudError("NOT_FOUND", "未知的操作接口", 404)
 
 
@@ -178,6 +195,9 @@ _LOGIN_API_STAGES = {
     "/api/accounts/login-password/start": ("password", "api_start"),
     "/api/accounts/login-password/verify": ("password", "api_verify"),
     "/api/accounts/login-password/captcha-refresh": ("password", "api_refresh"),
+    "/api/accounts/login-password/twofa-select": ("password", "api_twofa_select"),
+    "/api/accounts/login-password/twofa-status": ("password", "api_twofa_status"),
+    "/api/accounts/login-password/cancel": ("password", "api_cancel"),
     "/api/accounts/import-credentials": ("import", "api_import"),
 }
 
@@ -278,7 +298,27 @@ if os.environ.get("XMHUB_PLUGIN_ID") == "micloudbackup":
         logger=_logger,
         enable_notifications=True,
     )
-    atexit.register(_service.close)
+    _shutdown_started = False
+    _shutdown_result = False
+    _shutdown_deadline: float | None = None
+
+    def begin_shutdown() -> None:
+        # Include time spent draining HTTP requests in the managed stop budget.
+        global _shutdown_deadline
+        if _shutdown_deadline is None:
+            _shutdown_deadline = time.monotonic() + MANAGED_SHUTDOWN_SECONDS
+        _service.begin_shutdown()
+
+    def shutdown() -> bool:
+        # Keep atexit for older installed SDK runtimes, without doing cleanup twice.
+        global _shutdown_started, _shutdown_result
+        if not _shutdown_started:
+            _shutdown_started = True
+            begin_shutdown()
+            _shutdown_result = _service.close(timeout=max(0.0, _shutdown_deadline - time.monotonic()))
+        return _shutdown_result
+
+    atexit.register(shutdown)
     application = create_application(_service)
     defer_update = _service.defer_update
     _mcb_log(logging.INFO, "service_started", plugin="micloudbackup", persist=True)

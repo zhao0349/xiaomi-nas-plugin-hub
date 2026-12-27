@@ -292,8 +292,9 @@ class LogUtilsTest(unittest.TestCase):
         marker = "SYNTHETIC_CREDENTIAL_ONLY"
         names = ("serviceToken", "ssecurity", "passToken", "userToken", "auth_token",
                  "trust_device_auth_token", "vendor_refreshToken", "credentials.serviceToken", "deviceToken",
-                 "private_key", "lan_password", "lanPassword", "appKey")
-        ordinary = "max_tokens=12 token_count=9 appKeyVersion=2"
+                 "private_key", "lan_password", "lanPassword", "appKey",
+                 "sessionToken", "SessionToken", "idToken", "csrfToken", "cookieToken", "vendorSessionToken")
+        ordinary = "max_tokens=12 token_count=9 appKeyVersion=2 tokenCounter=3"
         fields = " ".join(f"{key}={marker}" for key in names) + " " + ordinary
         self.assertNotIn(marker, log_utils.redact_secrets(fields))
         self.assertIn(ordinary, log_utils.redact_secrets(fields))
@@ -310,7 +311,7 @@ class LogUtilsTest(unittest.TestCase):
         self.assertNotIn(marker, log_utils.redact_secrets(incomplete))
         escaped = 'passToken="before' + '\\"' + marker + '" after=safe'
         self.assertNotIn(marker, log_utils.redact_secrets(escaped))
-        for header in ("Cookie", "Set-Cookie"):
+        for header in ("Cookie", "Set-Cookie", "raw_cookie", "upstream.set-cookie"):
             text = f"{header}: first={marker}; unknown={marker}\r\n another={marker}"
             self.assertNotIn(marker, log_utils.redact_secrets(text))
             quoted_header = f'{{"{header}":"first={marker}; unknown={marker}","stage":"safe"}}'
@@ -318,10 +319,12 @@ class LogUtilsTest(unittest.TestCase):
             self.assertIn('"stage":"safe"', log_utils.redact_secrets(quoted_header))
         with tempfile.TemporaryDirectory() as tmp:
             logger, stream = self._make_logger("micloudbackup", root=Path(tmp))
-            log_utils.log_event(logger, logging.WARNING, "auth_fixture",
-                                **{key: marker for key in names}, token_count=8)
+            for group in (names[:10], names[10:]):
+                log_utils.log_event(logger, logging.WARNING, "auth_fixture", persist=True,
+                                    token_count=8, **{key: marker for key in group})
             log_utils.log_event(logger, logging.INFO, "http_fixture", persist=True,
-                                msg=f"Cookie: first={marker}; second={marker}")
+                                msg=f"raw_cookie=first={marker}; second={marker}")
+            logger.warning("raw_cookie=a=%s;b=%s", marker, marker)
             self._flush(logger)
             persisted = (Path(tmp) / "data/plugin/plugin-hub/logs/micloudbackup.log").read_text()
             self.assertNotIn(marker, persisted + stream.getvalue())
@@ -427,6 +430,26 @@ class LogUtilsTest(unittest.TestCase):
             self.assertIn("event=major_failure", log_file.read_text())
             log_utils.log_event(logger, logging.INFO, "specific_critical_event", flush=True)
             self.assertIn("event=specific_critical_event", log_file.read_text())
+
+    def test_oversized_persistent_record_reports_drop_without_disrupting_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logger, _ = self._make_logger("hub", root=root)
+            handler = self._persistent_handler(logger)
+            notices = io.StringIO()
+            log_utils.log_event(logger, logging.WARNING, "pending")
+            before = handler._pending_bytes
+            # Private queue guard: emulate a future/custom formatter returning
+            # larger records than the normal bounded formatter.
+            with patch.object(sys, "stderr", notices), handler._io_lock:
+                large = b"synthetic_private_record" + b"x" * log_utils.PERSISTENT_BUFFER_BYTES
+                handler._queue_line_locked(large)
+                handler._queue_line_locked(large)
+            self.assertEqual(handler._pending_bytes, before)
+            self.assertEqual(notices.getvalue().count("event=log_persist_batch_dropped batch_records=1"), 1)
+            self.assertNotIn("synthetic_private_record", notices.getvalue())
+            handler.flush()
+            self.assertIn("event=pending", (handler.log_dir / handler.filename).read_text())
 
     @unittest.skipIf(log_utils.fcntl is None, "Linux advisory directory locking")
     def test_independent_handler_waits_for_rotation_lock(self) -> None:

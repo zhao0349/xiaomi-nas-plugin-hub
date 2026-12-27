@@ -6,6 +6,7 @@ import mimetypes
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import socketserver
 import sys
@@ -108,7 +109,14 @@ def _emit_ext_log(level_prefix: str, plugin_id: str, event: str, **fields: objec
 
 
 class UnixServer(socketserver.ThreadingMixIn, WSGIServer):
-    daemon_threads = True
+    # Drain already accepted requests before Python runs backend atexit hooks.
+    # systemd imposes the overall stop deadline if a request never finishes.
+    daemon_threads = False
+    timeout = 0.2
+    stopping = False
+
+    def verify_request(self, request, client_address):
+        return not self.stopping
 
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)
@@ -257,6 +265,19 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
 
 
 def main():
+    stopping = False
+    server = None
+
+    def request_stop(_signum, _frame):
+        # Runs on the serving thread. shutdown() or joining threads here would
+        # deadlock. Keep repeated signals harmless while requests/atexit drain.
+        nonlocal stopping
+        stopping = True
+        if server is not None:
+            server.stopping = True
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
     program = Path(__file__).resolve().parent
     plugin_id = os.environ["XMHUB_PLUGIN_ID"]
     root = Path(os.environ["XMHUB_PLUGIN_ROOT"])
@@ -266,30 +287,70 @@ def main():
         raise ValueError("Missing plugin gateway token")
     backend = None
     defer_update = None
+    backend_begin_shutdown = None
+    backend_shutdown = None
     if (program / "backend" / "app.py").is_file():
         sys.path.insert(0, str(program / "backend"))
         backend_mod = importlib.import_module("app")
         backend = backend_mod.application
         defer_update = getattr(backend_mod, "defer_update", None)
-    app = plugin_application(
-        plugin_id,
-        os.environ["NAS_USER_ID"],
-        token,
-        program / "ui",
-        backend,
-        defer_update=defer_update,
-    )
-    if socket_path.is_socket():
-        socket_path.unlink()
-    UnixServer.address_family = socket.AF_UNIX
-    with UnixServer(str(socket_path), Request) as server:
-        socket_path.chmod(0o600)
-        server.set_app(app)
-        _emit_ext_log("<6>", plugin_id, "service_started", unix_socket=True)
-        try:
-            server.serve_forever()
-        finally:
-            _emit_ext_log("<6>", plugin_id, "service_stopped")
+        backend_begin_shutdown = getattr(backend_mod, "begin_shutdown", None)
+        backend_shutdown = getattr(backend_mod, "shutdown", None)
+    began = False
+    clean = True
+
+    def begin_shutdown():
+        # Called on the serving thread, outside the signal handler and before
+        # server_close() joins requests. This hook must only signal cancellation.
+        nonlocal began, clean
+        if began:
+            return
+        began = True
+        if callable(backend_begin_shutdown):
+            try:
+                backend_begin_shutdown()
+            except Exception as exc:
+                clean = False
+                _emit_ext_log("<3>", plugin_id, "backend_begin_shutdown_failed", exc_type=type(exc).__name__)
+
+    started = False
+    try:
+        app = plugin_application(
+            plugin_id,
+            os.environ["NAS_USER_ID"],
+            token,
+            program / "ui",
+            backend,
+            defer_update=defer_update,
+        )
+        if stopping:
+            return
+        if socket_path.is_socket():
+            socket_path.unlink()
+        UnixServer.address_family = socket.AF_UNIX
+        with UnixServer(str(socket_path), Request) as server:
+            socket_path.chmod(0o600)
+            server.set_app(app)
+            _emit_ext_log("<6>", plugin_id, "service_started", unix_socket=True)
+            started = True
+            try:
+                while not stopping:
+                    server.handle_request()
+            finally:
+                begin_shutdown()
+    finally:
+        begin_shutdown()  # Also handles stop during backend initialization.
+        # Requests have drained. Close backend state before Python itself waits
+        # on executors during interpreter exit. Existing atexit hooks still run.
+        if callable(backend_shutdown):
+            try:
+                if backend_shutdown() is False:
+                    clean = False
+            except Exception as exc:
+                clean = False
+                _emit_ext_log("<3>", plugin_id, "backend_shutdown_failed", exc_type=type(exc).__name__)
+        if started:
+            _emit_ext_log("<6>" if clean else "<4>", plugin_id, "service_stopped", clean=False if not clean else None)
 
 
 if __name__ == "__main__":

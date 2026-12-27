@@ -106,12 +106,15 @@ _LEVEL_ALIASES: dict[str, int] = {
     "DEBUG": logging.DEBUG,
 }
 
-# Single field vocabulary for emission and diagnostic export. A bounded prefix
-# handles compound credential keys without matching e.g. max_tokens or token_count.
+# Single field vocabulary for emission and diagnostic export. Bounded prefixes
+# cover compound and camel-case credential keys, but the key must end before
+# the separator (e.g. max_tokens and token_count are not credentials).
+_SECRET_FIELD_PREFIX = r"(?:[a-z0-9_.-]{1,64}[_.-])?"
+_COOKIE_FIELD = r"(?:set-cookie|cookie)"
 SECRET_FIELD_PATTERN = (
-    r"(?:[a-z0-9_.-]{1,64}[_.-])?(?:cookie|set-cookie|authorization|csrf|session|ssecurity|"
-    r"pair_?code|pairing_?bundle|lan_?password|password|passwd|secret|token|"
-    r"(?:access|refresh|service|pass|user|auth|device|proxy|admin|security)_?token|"
+    _SECRET_FIELD_PREFIX + r"(?:" + _COOKIE_FIELD + r"|authorization|csrf|session|ssecurity|"
+    r"pair_?code|pairing_?bundle|lan_?password|password|passwd|secret|"
+    r"[a-z0-9]{0,32}token|"
     r"(?:api|private|app)_?key|(?:client|app)_?secret)"
 )
 _PEM_HEADER_KEYWORDS = ("private", "ec", "rsa", "openssh", "encrypted", "certificate")
@@ -142,7 +145,7 @@ _KV_SECRET_RE = re.compile(
 # guessing which semicolon-separated pairs a plugin considers sensitive.
 # A quoted JSON key with a quoted value is handled by the normal KV rule.
 _COOKIE_HEADER_RE = re.compile(
-    r"""(?i)(?<![A-Za-z0-9_.-])((?:Set-Cookie|Cookie)\s*[:=]\s*)([\s\S]*)"""
+    rf"""(?i)(?<![A-Za-z0-9_.-])({_SECRET_FIELD_PREFIX}{_COOKIE_FIELD}\s*[:=]\s*)([\s\S]*)"""
 )
 _TOKEN_PREFIX_RE = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b"
@@ -637,18 +640,22 @@ class SafePersistentRotatingHandler(logging.Handler):
             # Journald already has the events. Never retry an uncertain partial
             # write, but make sink failure visible without recursively logging
             # or emitting exception/path/credential text.
-            now = time.monotonic()
-            if now - self._last_persist_notice >= DEDUP_WINDOW_SECONDS:
-                self._last_persist_notice = now
-                try:
-                    if sys.stderr is not None:
-                        sys.stderr.write(f"<3>[{self.service_id}] event=log_persist_batch_dropped batch_records={len(lines)}\n")
-                        sys.stderr.flush()
-                except Exception:
-                    pass
+            self._notice_dropped_locked(len(lines))
+
+    def _notice_dropped_locked(self, records: int) -> None:
+        now = time.monotonic()
+        if now - self._last_persist_notice >= DEDUP_WINDOW_SECONDS:
+            self._last_persist_notice = now
+            try:
+                if sys.stderr is not None:
+                    sys.stderr.write(f"<3>[{self.service_id}] event=log_persist_batch_dropped batch_records={records}\n")
+                    sys.stderr.flush()
+            except Exception:
+                pass
 
     def _queue_line_locked(self, line: bytes, *, immediate: bool = False) -> None:
         if len(line) > PERSISTENT_BUFFER_BYTES:
+            self._notice_dropped_locked(1)
             return
         if self._pending_bytes + len(line) > PERSISTENT_BUFFER_BYTES:
             self._flush_locked()

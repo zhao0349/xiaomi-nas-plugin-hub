@@ -16,6 +16,7 @@ Environment=XMHUB_PLUGIN_SOCKET=/run/xmhub-micloudbackup/http.sock
 ExecStart=/usr/bin/python3 /data/plugin/micloudbackup/current/sdk_http.py
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=30s
 
 [Install]
 WantedBy=multi-user.target
