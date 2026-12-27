@@ -160,14 +160,16 @@ def _check_root_aliases(sandbox: DataPoolSandbox, root: Path) -> None:
         parent = parent / segment
 
 
-def _inspect(path: Path, rel: str, *, capture: bool = False) -> tuple[LocalEntry, bytes | None]:
+def _inspect(path: Path, rel: str, *, capture_for: LocalEntry | None = None) -> tuple[LocalEntry, bytes | None]:
     before = path.lstat()
+    if capture_for is not None and _stamp(before) != capture_for.stamp:
+        raise RebuildError("local file changed before history copy")
     if stat.S_ISDIR(before.st_mode):
         return LocalEntry(rel, "directory", 0, None, _stamp(before)), None
     if not stat.S_ISREG(before.st_mode):
         raise RebuildError("not a regular file or directory")
     hasher = hashlib.sha1()
-    content = bytearray() if capture else None
+    content = bytearray() if capture_for is not None else None
     unsafe = MiCloudError("REBUILD_UNSAFE_FILE", "重建对象不是普通文件", 400)
     with open_regular_read(path, unsafe_error=unsafe) as opened:
         if opened is None:
@@ -180,6 +182,8 @@ def _inspect(path: Path, rel: str, *, capture: bool = False) -> tuple[LocalEntry
             hasher.update(chunk)
             size += len(chunk)
             if content is not None:
+                if size > before.st_size:
+                    raise RebuildError("file changed while reading")
                 content.extend(chunk)
         if _stamp(os.fstat(stream.fileno())) != _stamp(before) or size != before.st_size:
             raise RebuildError("file changed while reading")
@@ -225,7 +229,9 @@ def _scan(sandbox: DataPoolSandbox, logical_root: str, root: Path
                         st = (parent / name).lstat()
                         if stat.S_ISDIR(st.st_mode) and st.st_dev == root_stamp[0]:
                             continue
-                    if re.fullmatch(r"\.xmhub-micloud-[a-z0-9_]+\.tmp", name):
+                    if (re.fullmatch(r"\.xmhub-micloud-[a-z0-9_]+\.tmp", name) or
+                            (child_rel.startswith("_history/") and
+                             re.fullmatch(r"\.xmhub-hist-[a-z0-9_]+\.drive\.tmp", name))):
                         if stat.S_ISREG((parent / name).lstat().st_mode):
                             continue
                     child = _checked_path(sandbox, root, logical_root, child_rel)
@@ -542,8 +548,11 @@ def apply_rebuild(
             raise RebuildError("cloud content changed or failed SHA-1/size verification: " + rel)
         if action == "keep_cloud":
             ensure_parent(rel)
-            path = _validate_destination(sandbox, plan, rel, l, parents)
-            actual, original = _inspect(path, rel, capture=True)
+            path = _destination_path(sandbox, plan, rel, parents)
+            try:
+                actual, original = _inspect(path, rel, capture_for=l)
+            except FileNotFoundError:
+                actual, original = None, None
             if actual != l:
                 raise RebuildError("local file changed before history copy")
             archive, existing_archive = copies[rel]

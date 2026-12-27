@@ -155,22 +155,30 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         self.local("album/a", b"same")
         self.local("album/.xmhub-micloud-tmp/left.part", b"unfinished")
         self.local("album/.xmhub-micloud-pending.tmp", b"temporary")
+        hist_name = ".xmhub-hist-pending.drive.tmp"
+        self.local("_history/" + hist_name, b"unfinished archive")
+        self.local("_history/album/" + hist_name, b"nested archive temp")
         before = self.files()
         manifest = [self.cloud("a", "album/a", b"same")]
         plan = self.plan(manifest)
         self.assertTrue(plan.complete, plan.issues)
-        self.assertEqual(self.by_path(plan), {"album": "identical", "album/a": "identical"})
+        self.assertEqual(self.by_path(plan), {"album": "identical", "album/a": "identical",
+                                              "_history": "local_only", "_history/album": "local_only"})
         result = self.apply(plan)
         self.assertEqual([v.rel_path for v in result.verified], ["album/a"])
-        self.assertFalse(result.retained)
+        self.assertCountEqual(result.retained, ["_history", "_history/album"])
         self.assertEqual(self.files(), before)
         self.assertEqual(self.fetches, [])
-        for bad in ("album/.xmhub-micloud-tmp/file", "album/.xmhub-micloud-pending.tmp"):
+        for bad in ("album/.xmhub-micloud-tmp/file", "album/.xmhub-micloud-pending.tmp",
+                    "album/" + hist_name, "_history/" + hist_name):
             self.assertFalse(self.plan([self.cloud("bad", bad, b"x")]).complete)
-        for name, make in ((".xmhub-foreign", lambda p: p.touch()),
-                           (".xmhub-micloud-link.tmp", lambda p: p.symlink_to("a")),
-                           (".xmhub-micloud-wrong.tmp", lambda p: p.mkdir())):
-            path = self.backup / "album" / name
+        for name, make in (("album/.xmhub-foreign", lambda p: p.touch()),
+                           ("album/.xmhub-micloud-link.tmp", lambda p: p.symlink_to("a")),
+                           ("album/.xmhub-micloud-wrong.tmp", lambda p: p.mkdir()),
+                           ("album/" + hist_name, lambda p: p.touch()),
+                           ("_history/.xmhub-hist-dir.drive.tmp", lambda p: p.mkdir()),
+                           ("_history/.xmhub-hist-link.drive.tmp", lambda p: p.symlink_to(hist_name))):
+            path = self.backup / name
             make(path)
             with self.subTest(name=name):
                 self.assertFalse(self.plan(manifest).complete)
