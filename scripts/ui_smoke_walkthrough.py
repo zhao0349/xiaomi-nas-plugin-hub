@@ -863,10 +863,75 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             hub_menu_theme_ok = bool(cdp.eval_js("(()=>{const m=document.querySelector('[data-testid=\"hg-hub-more-menu\"]');if(!m)return false;const btns=[...m.querySelectorAll('.hg-theme-switch button')];const th=m.querySelector('.hg-theme-switch .hg-sliding-thumb');return btns.length===3 && btns.every((b)=>Boolean(b.querySelector('svg')) && (b.textContent||'').trim()==='') && Boolean(th && th.getBoundingClientRect().width>=20);})()"))
             cdp.eval_js("document.getElementById('diagnosticsBtn')?.click()")
             diag_open_ok = wait_u("Boolean(document.querySelector('[data-testid=\"hg-diagnostics-preview\"]'))", 5.0)
-            diag_check_ok = bool(diag_open_ok and cdp.eval_js("(()=>{const inp=document.getElementById('hg-diag-include-logs');const box=inp?.parentElement?.querySelector('.hg-check-box');if(!box)return false;const r=box.getBoundingClientRect();return r.width>=16 && r.height>=16;})()"))
-            hub_more_menu_ok = bool(hub_menu_btn_geometry_ok and hub_menu_theme_ok and diag_check_ok)
+            # V3 diagnostics replaced the include-logs checkbox with a scoped AdaptivePicker.
+            # Exercise the new path rather than simply checking that the dialog opens.
+            diag_overview_ok = bool(diag_open_ok and cdp.eval_js("""(()=>{
+                const modal=document.querySelector('[data-testid="hg-diagnostics-modal"]');
+                const dlg=modal?.closest('[role="dialog"]');
+                const picker=modal?.querySelector('button.hg-picker-trigger[aria-label="导出范围"]');
+                const rect=picker?.getBoundingClientRect();
+                const download=dlg?.querySelector('[data-testid="hg-diagnostics-download-btn"]');
+                const copy=[...(dlg?.querySelectorAll('button')||[])].find(b=>b.textContent?.trim()==='复制当前页 JSON');
+                if(!picker || picker.disabled || !rect || rect.width<34 || rect.height<34
+                    || !picker.textContent?.includes('系统概况（不含日志）') || !download || download.disabled
+                    || download.textContent?.trim()!=='下载诊断 ZIP' || !copy || copy.disabled) return false;
+                const report=JSON.parse(modal.querySelector('[data-testid="hg-diagnostics-preview"]').textContent);
+                return report.schemaVersion===3 && report.scope.kind==='overview' && report.scope.pluginIds.length===0
+                    && report.logs.enabled===false && report.logs.entries.length===0;
+            })()"""))
+            cdp.eval_js("""document.querySelector('[data-testid="hg-diagnostics-modal"] button.hg-picker-trigger[aria-label="导出范围"]')?.click()""")
+            wait_u("""Boolean(document.querySelector('[role="listbox"][aria-label="选择导出范围"] [role="option"]'))""", 5.0)
+            diag_scope_picker_ok = bool(cdp.eval_js("""(()=>{
+                const choices=[...document.querySelectorAll('[role="listbox"][aria-label="选择导出范围"] [role="option"]')];
+                const labels=choices.map(b=>b.querySelector('.hg-picker-option-primary')?.textContent?.trim());
+                const i=labels.indexOf('指定插件（含日志）');
+                if(i<0 || labels.length!==3 || !labels.includes('系统概况（不含日志）')
+                    || !labels.includes('全部（含日志）')) return false;
+                choices[i].click(); return true;
+            })()"""))
+            wait_u("""Boolean(document.getElementById('diag-scope-pcbackup') && document.getElementById('diag-scope-dockerctl'))""", 5.0)
+            diag_empty_scope_ok = bool(cdp.eval_js("""(()=>{
+                const inputs=['dockerctl','pcbackup'].map(id=>document.getElementById('diag-scope-'+id));
+                const download=document.querySelector('[data-testid="hg-diagnostics-download-btn"]');
+                return Boolean(download?.disabled) && !document.querySelector('[data-testid="hg-diagnostics-preview"]')
+                    && inputs.every(inp=>{
+                        const box=inp?.parentElement?.querySelector('.hg-check-box'), rect=box?.getBoundingClientRect();
+                        return inp && !inp.disabled && !inp.checked && rect && rect.width>=16 && rect.height>=16;
+                    });
+            })()"""))
+            # Each checkbox must remain selectable before generating; multi-selection must not trigger intermediate captures.
+            for pid in ("dockerctl", "pcbackup"):
+                cdp.eval_js(f"document.getElementById('diag-scope-{pid}')?.click()")
+                wait_u(f"Boolean(document.getElementById('diag-scope-{pid}')?.checked)", 5.0)
+            diag_generate_ok = bool(cdp.eval_js("""(()=>{
+                const modal=document.querySelector('[data-testid="hg-diagnostics-modal"]');
+                const download=document.querySelector('[data-testid="hg-diagnostics-download-btn"]');
+                const generate=[...(modal?.querySelectorAll('button')||[])].find(b=>b.textContent?.trim()==='生成预览');
+                if(!download?.disabled || modal?.querySelector('[data-testid="hg-diagnostics-preview"]')
+                    || !generate || generate.disabled) return false;
+                generate.click(); return true;
+            })()"""))
+            diag_scoped_open_ok = wait_u("""Boolean(document.querySelector('[data-testid="hg-diagnostics-preview"]'))""", 5.0)
+            diag_scoped_ok = bool(diag_scoped_open_ok and cdp.eval_js("""(()=>{
+                const modal=document.querySelector('[data-testid="hg-diagnostics-modal"]');
+                const dlg=modal?.closest('[role="dialog"]');
+                const download=dlg?.querySelector('[data-testid="hg-diagnostics-download-btn"]');
+                const copy=[...(dlg?.querySelectorAll('button')||[])].find(b=>b.textContent?.trim()==='复制当前页 JSON');
+                const report=JSON.parse(modal.querySelector('[data-testid="hg-diagnostics-preview"]').textContent);
+                const expected='dockerctl,pcbackup';
+                return report.schemaVersion===3 && report.scope.kind==='plugins' && report.logs.enabled===true
+                    && report.options.windowMinutes===60 && [...report.scope.pluginIds].sort().join(',')===expected
+                    && report.plugins.packages.map(p=>p.id).sort().join(',')===expected
+                    && report.logs.sources.map(source=>source.id).sort().join(',')===expected
+                    && !('host' in report) && !('preflight' in report)
+                    && download && !download.disabled && download.textContent?.trim()==='下载诊断 ZIP'
+                    && copy && !copy.disabled;
+            })()"""))
             esc()
-            wait_u("Boolean(!document.querySelector('[data-testid=\"hg-diagnostics-modal\"]'))", 5.0)
+            diag_closed_ok = wait_u("""Boolean(!document.querySelector('[data-testid="hg-diagnostics-modal"]'))""", 5.0)
+            hub_more_menu_ok = bool(hub_menu_btn_geometry_ok and hub_menu_theme_ok and diag_overview_ok
+                                    and diag_scope_picker_ok and diag_empty_scope_ok and diag_generate_ok
+                                    and diag_scoped_ok and diag_closed_ok)
             # Verify modal backdrop blur stays strictly bounded inside a smaller, offset desktop child window even after scrolling.
             cdp.eval_js("""(()=>{
                 const mv = document.getElementById('marketView');
