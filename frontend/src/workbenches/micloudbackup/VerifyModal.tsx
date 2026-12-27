@@ -165,7 +165,13 @@ export function VerifyModal({
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [errorSeq, setErrorSeq] = useState(0);
   const [actions, setActions] = useState<Record<string, RowActionChoice>>({});
+
+  const showError = useCallback((msg: string) => {
+    setError(msg);
+    setErrorSeq((s) => s + 1);
+  }, []);
 
   const requestSeqRef = useRef(0);
   const prevTriggerRef = useRef<VerifyReloadTrigger>({
@@ -207,13 +213,13 @@ export function VerifyModal({
       hydrateActions(resp.report ?? null);
     } catch (e) {
       if (seq !== requestSeqRef.current) return;
-      setError(e instanceof Error ? e.message : '读取校验报告失败');
+      showError(e instanceof Error ? e.message : '读取校验报告失败');
     } finally {
       if (seq === requestSeqRef.current) {
         setLoading(false);
       }
     }
-  }, [hydrateActions]);
+  }, [hydrateActions, showError]);
 
   useEffect(() => {
     const nextTrigger: VerifyReloadTrigger = { taskId, runtimeState, summaryKey, latestVerifyRunMarker };
@@ -267,7 +273,7 @@ export function VerifyModal({
         ),
       );
     } catch (e) {
-      setError(e instanceof Error ? e.message : '发起校验失败');
+      showError(e instanceof Error ? e.message : '发起校验失败');
     } finally {
       setBusy(false);
     }
@@ -281,7 +287,7 @@ export function VerifyModal({
       await mcbPost('tasks/stop', { taskId: task.id });
       onActionSubmitted(`已请求停止「${task.name}」当前操作`);
     } catch (e) {
-      setError(e instanceof Error ? e.message : '停止操作失败');
+      showError(e instanceof Error ? e.message : '停止操作失败');
     } finally {
       setBusy(false);
     }
@@ -312,7 +318,7 @@ export function VerifyModal({
         ),
       );
     } catch (e) {
-      setError(e instanceof Error ? e.message : actionCopy.errorFallback);
+      showError(e instanceof Error ? e.message : actionCopy.errorFallback);
     } finally {
       setBusy(false);
     }
@@ -367,35 +373,46 @@ export function VerifyModal({
       onClose={onClose}
       dialogTestId="mcb-verify-dialog"
       footer={
-        <div className="mcb-field-row" style={{ justifyContent: 'space-between', width: '100%' }}>
-          <span className="mcb-field-hint hg-tabular-nums">
-            {counts.total === 0
-              ? actionCopy.emptyHint
-              : counts.forget === counts.total
-                ? `待执行：移除记录 ${counts.forget}`
-                : `待执行：补拉 ${counts.redownload} / 覆盖 ${counts.overwrite} / 另存副本 ${counts.copy}${
-                    counts.forget > 0 ? ` / 移除记录 ${counts.forget}` : ''
-                  }`}
-          </span>
-          <div className="mcb-field-row">
-            <button type="button" className="hg-btn" onClick={onClose} disabled={busy}>
-              关闭
-            </button>
-            <button
-              type="button"
-              className="hg-btn hg-btn-primary"
-              disabled={busy || runtimeState !== 'idle' || counts.total === 0}
-              onClick={() => void handleStartRepair()}
-              data-testid="mcb-repair-submit-btn"
+        <div className="mcb-modal-footer-stack">
+          {error ? (
+            <div
+              key={errorSeq}
+              role="alert"
+              className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
+              data-testid="mcb-verify-error"
             >
-              {actionCopy.submitLabel}
-            </button>
+              <p className="mcb-footer-alert-text">{error}</p>
+            </div>
+          ) : null}
+          <div className="mcb-modal-footer-actions mcb-modal-footer-actions-split">
+            <span className="mcb-field-hint hg-tabular-nums">
+              {counts.total === 0
+                ? actionCopy.emptyHint
+                : counts.forget === counts.total
+                  ? `待执行：移除记录 ${counts.forget}`
+                  : `待执行：补拉 ${counts.redownload} / 覆盖 ${counts.overwrite} / 另存副本 ${counts.copy}${
+                      counts.forget > 0 ? ` / 移除记录 ${counts.forget}` : ''
+                    }`}
+            </span>
+            <div className="mcb-field-row">
+              <button type="button" className="hg-btn" onClick={onClose} disabled={busy}>
+                关闭
+              </button>
+              <button
+                type="button"
+                className="hg-btn hg-btn-primary"
+                disabled={busy || runtimeState !== 'idle' || counts.total === 0}
+                onClick={() => void handleStartRepair()}
+                data-testid="mcb-repair-submit-btn"
+              >
+                {actionCopy.submitLabel}
+              </button>
+            </div>
           </div>
         </div>
       }
     >
       <div className="mcb-form-stack">
-        {error ? <p role="alert" className="hg-modal-danger-box">{error}</p> : null}
 
         <div className="mcb-field-row">
           <div className="mcb-field mcb-grow">

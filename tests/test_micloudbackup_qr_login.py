@@ -36,15 +36,17 @@ def response(status: int, payload=None, *, content_type: str | None = None, body
 class QrLoginTest(unittest.TestCase):
     def test_init_http_refusal_and_missing_or_invalid_image_never_start_poll(self):
         for failure in ("init401", "qr403", "image401", "image_invalid", "image_empty",
-                        "short_init", "short_qr_url", "short_image"):
+                        "short_init", "short_qr_url", "short_image", "bad_init", "bad_qr_url", "bad_image"):
             with self.subTest(failure=failure):
                 calls = []
-                short_at = {"short_init": "/pass/serviceLogin", "short_qr_url": "/longPolling/loginUrl",
-                            "short_image": "/image"}.get(failure)
+                short_at = {"init": "/pass/serviceLogin", "qr_url": "/longPolling/loginUrl",
+                            "image": "/image"}.get(failure.removeprefix("short_").removeprefix("bad_"))
 
                 def request(url, **_kwargs):
                     calls.append(url)
                     if short_at and short_at in url:
+                        if failure.startswith("bad_"):
+                            raise http.client.BadStatusLine("synthetic")
                         raise http.client.IncompleteRead(b"partial")
                     if "/pass/serviceLogin" in url:
                         return response(401 if failure == "init401" else 200,
@@ -61,7 +63,7 @@ class QrLoginTest(unittest.TestCase):
                 with mock.patch.object(threading.Thread, "start") as start:
                     with self.assertRaises(auth.MiCloudError) as exc:
                         manager.start()
-                expected = "NETWORK_ERROR" if failure in ("short_init", "short_qr_url") else "QR_INIT_FAILED"
+                expected = "NETWORK_ERROR" if failure in ("short_init", "short_qr_url", "bad_init", "bad_qr_url") else "QR_INIT_FAILED"
                 self.assertEqual((exc.exception.code, exc.exception.status), (expected, 502))
                 self.assertFalse(manager._flows)
                 start.assert_not_called()
@@ -104,11 +106,14 @@ class QrLoginTest(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
 
     def test_waiting_scanned_and_expired_are_distinct(self):
-        flow, completed, calls = self.poll([(200, {"code": 70016}), (200, {"code": 70002}),
-                                           (200, {"code": 70008})])
-        self.assertEqual(flow["status"], "expired")
-        self.assertFalse(completed)
-        self.assertEqual(len(calls), 3)
+        for expired_code in (70008, 70024, 70031):
+            with self.subTest(expired_code=expired_code):
+                flow, completed, calls = self.poll([(200, {"code": 70016}), (200, {"code": 70002}),
+                                                   (200, {"code": expired_code})])
+                self.assertEqual(flow["status"], "expired")
+                self.assertIn("过期", flow["error"])
+                self.assertFalse(completed)
+                self.assertEqual(len(calls), 3)
         flow, completed, _ = self.poll([(503, {})], timepoints=[0, 0, 12])
         self.assertEqual(flow["status"], "error")
         self.assertIn("HTTP 503", flow["error"])
@@ -127,10 +132,11 @@ class QrLoginTest(unittest.TestCase):
         self.assertEqual(flow["status"], "error")
         self.assertIn("HTTP 503", flow["error"])
         self.assertFalse(completed)
-        flow, completed, _ = self.poll([http.client.IncompleteRead(b"", 24)])
-        self.assertEqual(flow["status"], "error")
-        self.assertIn("连接中断", flow["error"])
-        self.assertFalse(completed)
+        for disconnect in (http.client.IncompleteRead(b"", 24), http.client.BadStatusLine("synthetic"), http.client.ResponseNotReady()):
+            flow, completed, _ = self.poll([disconnect])
+            self.assertEqual(flow["status"], "error")
+            self.assertIn("连接中断", flow["error"])
+            self.assertFalse(completed)
 
     def test_confirmation_uses_only_existing_explicit_accepted_flow(self):
         flow, completed, calls = self.poll([(200, {"code": 70002}), (200, {"code": 0, "userId": "100",
@@ -204,6 +210,8 @@ class RenewalFailureTest(unittest.TestCase):
             with self.subTest(body=body):
                 client = self.client([response(200), response(200, body=body)])
                 self.assertEqual(client.silent_renew()["kind"], "network_error")
+        client = self.client([http.client.BadStatusLine("synthetic"), http.client.ResponseNotReady()])
+        self.assertEqual(client.silent_renew()["kind"], "network_error")
         client = self.client([response(503), response(403)])
         self.assertEqual(client.silent_renew()["kind"], "auth_expired")
 

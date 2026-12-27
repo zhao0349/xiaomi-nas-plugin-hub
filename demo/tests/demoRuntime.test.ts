@@ -2875,3 +2875,230 @@ test('MiCloudBackup password CAPTCHA supports manual refresh and rejects stale o
   assert.equal(restarted.data.status, 'captcha_required');
   assert.notEqual(restarted.data.flowId, expiredId);
 });
+
+test('MiCloudBackup demo supports configurable runHistoryLimit with immediate pruning', async () => {
+  const router = new DemoBackendRouter();
+  const stateRes = await (await router.handleFetch('/demo/micloudbackup/api/state')).json() as {
+    ok: boolean;
+    runHistoryLimit: number;
+    recentRuns: Array<{ runId: string }>;
+  };
+  assert.equal(stateRes.ok, true);
+  assert.equal(stateRes.runHistoryLimit, 30);
+
+  const badRes = await router.handleFetch('/demo/micloudbackup/api/runs/settings', {
+    method: 'POST',
+    bodyText: JSON.stringify({ limit: 42 }),
+  });
+  assert.equal(badRes.status, 400);
+  const badBody = await badRes.json() as { errorCode?: string };
+  assert.equal(badBody.errorCode, 'INVALID_RUN_HISTORY_LIMIT');
+
+  const set50Res = await router.handleFetch('/demo/micloudbackup/api/runs/settings', {
+    method: 'POST',
+    bodyText: JSON.stringify({ limit: 50 }),
+  });
+  assert.equal(set50Res.status, 200);
+  const set50Body = await set50Res.json() as { ok: boolean; runHistoryLimit: number; deletedCount: number };
+  assert.equal(set50Body.runHistoryLimit, 50);
+  assert.equal(set50Body.deletedCount, 0);
+
+  for (let i = 0; i < 40; i += 1) {
+    const runRes = await router.handleFetch('/demo/micloudbackup/api/tasks/run', {
+      method: 'POST',
+      bodyText: JSON.stringify({ taskId: 'task_demo_1' }),
+    });
+    assert.equal(runRes.status, 200);
+  }
+  const beforePrune = await (await router.handleFetch('/demo/micloudbackup/api/state')).json() as {
+    recentRuns: Array<{ runId: string }>;
+  };
+  assert.equal(beforePrune.recentRuns.length, 42);
+
+  const set30Res = await router.handleFetch('/demo/micloudbackup/api/runs/settings', {
+    method: 'POST',
+    bodyText: JSON.stringify({ limit: 30 }),
+  });
+  assert.equal(set30Res.status, 200);
+  const set30Body = await set30Res.json() as {
+    ok: boolean;
+    runHistoryLimit: number;
+    deletedCount: number;
+    recentRuns: Array<{ runId: string }>;
+  };
+  assert.equal(set30Body.runHistoryLimit, 30);
+  assert.equal(set30Body.deletedCount, 12);
+  assert.equal(set30Body.recentRuns.length, 30);
+
+  // Increasing back to 100 does not backfill pruned runs
+  const set100Body = await (await router.handleFetch('/demo/micloudbackup/api/runs/settings', {
+    method: 'POST',
+    bodyText: JSON.stringify({ limit: 100 }),
+  })).json() as { ok: boolean; runHistoryLimit: number; deletedCount: number; recentRuns: Array<{ runId: string }> };
+  assert.equal(set100Body.runHistoryLimit, 100);
+  assert.equal(set100Body.deletedCount, 0);
+  assert.equal(set100Body.recentRuns.length, 30);
+
+  const tasksOnly = await (await router.handleFetch('/demo/micloudbackup/api/tasks')).json() as Record<string, unknown>;
+  assert.equal(tasksOnly.ok, true);
+  assert.ok(Array.isArray(tasksOnly.tasks));
+  assert.ok('queue' in tasksOnly && 'defaultDataRoot' in tasksOnly);
+  assert.equal('accounts' in tasksOnly, false);
+  assert.equal('recentRuns' in tasksOnly, false);
+
+  const accountsOnly = await (await router.handleFetch('/demo/micloudbackup/api/accounts')).json() as Record<string, unknown>;
+  assert.equal(accountsOnly.ok, true);
+  assert.ok(Array.isArray(accountsOnly.accounts));
+  assert.equal('tasks' in accountsOnly, false);
+  assert.equal('recentRuns' in accountsOnly, false);
+
+  const runsOnly = await (await router.handleFetch('/demo/micloudbackup/api/runs')).json() as Record<string, unknown>;
+  assert.equal(runsOnly.ok, true);
+  assert.equal(runsOnly.runHistoryLimit, 100);
+  assert.ok(Array.isArray(runsOnly.runs));
+  assert.equal((runsOnly.runs as unknown[]).length, 30);
+  const readRuns = async (query: string) => (await (await router.handleFetch(`/demo/micloudbackup/api/runs${query}`)).json()) as { runs: Array<{ taskId: string }>; runHistoryLimit: number };
+  const filtered = await readRuns('?taskId=task_demo_1&limit=2');
+  assert.equal(filtered.runs.length, 2);
+  assert.ok(filtered.runs.every((r) => r.taskId === 'task_demo_1'));
+  assert.equal(filtered.runHistoryLimit, 100);
+  assert.equal((await readRuns('?taskId=no-such-task')).runs.length, 0);
+  assert.equal((await readRuns('?limit=-1')).runs.length, 1);
+  assert.equal((await readRuns('?limit=bad')).runs.length, 30);
+});
+
+test('MiCloudBackup demo supports 2FA device_push polling, channel switching, verify, and cancel', async () => {
+  const router = new DemoBackendRouter();
+  const mock = router.plugins.micloudbackup as unknown as {
+    passwordFlows: Map<string, { code: string; cooldowns?: Record<string, number> }>;
+  };
+  const post = async (path: string, body: Record<string, unknown>) => {
+    const resp = await router.handleFetch(`/demo/micloudbackup/api/accounts/login-password/${path}`, {
+      method: 'POST',
+      bodyText: JSON.stringify(body),
+    });
+    return { status: resp.status, data: await resp.json() as Record<string, unknown> };
+  };
+
+  // Flow 1: multi-channel defers send until user confirms, then device_push completes on second poll
+  const creds = { account: 'demo-2fa@example.invalid', password: 'pw' };
+  const cap = await post('start', creds);
+  const fid1 = String(cap.data.flowId);
+  const twofa1 = await post('start', { ...creds, flowId: fid1, captchaCode: mock.passwordFlows.get(fid1)!.code });
+  assert.equal(twofa1.status, 200);
+  assert.equal(twofa1.data.status, 'twofa_required');
+  assert.equal(twofa1.data.channel, 'device_push');
+  assert.equal(twofa1.data.challengeSent, false);
+  assert.equal(Array.isArray(twofa1.data.availableChannels), true);
+  const poll = async (id: string) => (await router.handleFetch(`/demo/micloudbackup/api/accounts/login-password/twofa-status?flowId=${id}`)).json();
+  assert.equal((await poll(fid1)).status, 'idle');
+  assert.equal((await poll(fid1)).account, null);
+  const triggeredPush = await post('twofa-select', { flowId: fid1, channel: 'device_push' });
+  assert.equal(triggeredPush.status, 200);
+  assert.equal(triggeredPush.data.challengeSent, true);
+  const poll1 = await (await router.handleFetch(`/demo/micloudbackup/api/accounts/login-password/twofa-status?flowId=${fid1}`)).json() as Record<string, unknown>;
+  assert.equal(poll1.status, 'waiting');
+  const poll2 = await (await router.handleFetch(`/demo/micloudbackup/api/accounts/login-password/twofa-status?flowId=${fid1}`)).json() as Record<string, unknown>;
+  assert.equal(poll2.status, 'completed');
+  assert.ok(poll2.account);
+
+  // Flow 2: switch to phone, verify before send rejected, wrong code fails cleanly, right code succeeds
+  const cap2 = await post('start', creds);
+  const fid2 = String(cap2.data.flowId);
+  await post('start', { ...creds, flowId: fid2, captchaCode: mock.passwordFlows.get(fid2)!.code });
+  const unsent = await post('verify', { flowId: fid2, code: '123456' });
+  assert.equal(unsent.status, 400);
+  assert.equal(unsent.data.errorCode, 'LOGIN_INVALID_INPUT');
+  // A synthetic SMS send refusal before any confirmed ticket is still an error.
+  mock.passwordFlows.get(fid2)!.cooldowns = { phone: Date.now() + 30_000 };
+  const firstDenied = await post('twofa-select', { flowId: fid2, channel: 'phone' });
+  assert.equal(firstDenied.status, 429);
+  assert.equal((await post('verify', { flowId: fid2, code: '123456' })).status, 400);
+  mock.passwordFlows.get(fid2)!.cooldowns!.phone = Date.now() - 1;
+  const switched = await post('twofa-select', { flowId: fid2, channel: 'phone' });
+  assert.equal(switched.status, 200);
+  assert.equal(switched.data.channel, 'phone');
+  assert.equal(switched.data.challengeSent, true);
+  assert.ok(Number(switched.data.resendCooldownSec) > 0);
+  // A resend of the same live challenge is a no-op during its cooldown.
+  const phoneCooldown = mock.passwordFlows.get(fid2)!.cooldowns!.phone;
+  const resend = await post('twofa-select', { flowId: fid2, channel: 'phone' });
+  assert.equal(resend.status, 200);
+  assert.equal(resend.data.challengeSent, true);
+  assert.equal(mock.passwordFlows.get(fid2)!.cooldowns!.phone, phoneCooldown);
+  // Explicit refusal to send to email must leave the prior SMS available.
+  mock.passwordFlows.get(fid2)!.cooldowns!.email = Date.now() + 30_000;
+  const deniedSwitch = await post('twofa-select', { flowId: fid2, channel: 'email' });
+  assert.equal(deniedSwitch.status, 200);
+  assert.equal(deniedSwitch.data.channel, 'phone');
+  assert.equal(deniedSwitch.data.challengeSent, true);
+  assert.ok(deniedSwitch.data.sendError);
+  const wrongAfterDenial = await post('verify', { flowId: fid2, code: '000000' });
+  assert.equal(wrongAfterDenial.data.errorCode, 'LOGIN_2FA_WRONG');
+  assert.equal(mock.passwordFlows.get(fid2)!.cooldowns!.phone, phoneCooldown);
+
+  // An actual successful switch replaces the active ticket. Trying to switch
+  // back in the earlier cooldown retains email, not the old SMS.
+  mock.passwordFlows.get(fid2)!.cooldowns!.email = Date.now() - 1;
+  assert.equal((await post('twofa-select', { flowId: fid2, channel: 'email' })).data.channel, 'email');
+  const stillCooling = await post('twofa-select', { flowId: fid2, channel: 'phone' });
+  assert.equal(stillCooling.status, 200);
+  assert.equal(stillCooling.data.channel, 'email');
+  assert.equal(stillCooling.data.challengeSent, true);
+  assert.ok(stillCooling.data.sendError);
+  mock.passwordFlows.get(fid2)!.cooldowns!.phone = Date.now() - 1;
+  const freshPhone = await post('twofa-select', { flowId: fid2, channel: 'phone' });
+  assert.equal(freshPhone.status, 200);
+  assert.equal(freshPhone.data.challengeSent, true);
+  assert.ok(Number(freshPhone.data.resendCooldownSec) > 0);
+  assert.equal((await poll(fid2)).status, 'idle');
+  const wrong = await post('verify', { flowId: fid2, code: '000000' });
+  assert.equal(wrong.status, 400);
+  assert.equal(wrong.data.errorCode, 'LOGIN_2FA_WRONG');
+  const done = await post('verify', { flowId: fid2, code: '123456' });
+  assert.equal(done.status, 200);
+  assert.equal(done.data.status, 'completed');
+
+  // A synthetic chained fixture asks for another factor only after the first
+  // succeeds. Both code and push paths require an explicit second send.
+  for (const first of ['phone', 'device_push']) {
+    const chain = { ...creds, account: 'demo-2fa-chain@example.invalid' };
+    const fid = String((await post('start', chain)).data.flowId);
+    await post('start', { ...chain, flowId: fid, captchaCode: mock.passwordFlows.get(fid)!.code });
+    await post('twofa-select', { flowId: fid, channel: first });
+    let next;
+    if (first === 'device_push') {
+      assert.equal((await poll(fid)).status, 'waiting');
+      const result = await poll(fid);
+      assert.equal(result.status, 'twofa_required');
+      assert.equal(result.account, null);
+      assert.equal(result.error, null);
+      // Repeated status reads retain the same complete response shape while
+      // the second factor is still waiting for an explicit send.
+      const repeated = await poll(fid);
+      assert.equal(repeated.status, 'twofa_required');
+      assert.equal(repeated.account, null);
+      assert.equal(repeated.error, null);
+      next = result.challenge;
+    } else {
+      next = (await post('verify', { flowId: fid, code: '123456' })).data;
+    }
+    assert.equal(next.flowId, fid);
+    assert.equal(next.status, 'twofa_required');
+    assert.equal(next.challengeSent, false);
+    assert.deepEqual(next.availableChannels.map((c: { channel: string }) => c.channel), ['email']);
+    assert.equal((await post('verify', { flowId: fid, code: '123456' })).status, 400);
+    assert.equal((await post('twofa-select', { flowId: fid, channel: 'phone' })).status, 400);
+    assert.equal((await post('twofa-select', { flowId: fid, channel: 'email' })).data.challengeSent, true);
+    assert.equal((await post('verify', { flowId: fid, code: '123456' })).data.status, 'completed');
+  }
+
+  // Flow 3: cancel removes flow
+  const cap3 = await post('start', creds);
+  const fid3 = String(cap3.data.flowId);
+  await post('start', { ...creds, flowId: fid3, captchaCode: mock.passwordFlows.get(fid3)!.code });
+  const cancelled = await post('cancel', { flowId: fid3 });
+  assert.equal(cancelled.status, 200);
+  const afterCancel = await router.handleFetch(`/demo/micloudbackup/api/accounts/login-password/twofa-status?flowId=${fid3}`);
+  assert.equal(afterCancel.status, 404);
+});

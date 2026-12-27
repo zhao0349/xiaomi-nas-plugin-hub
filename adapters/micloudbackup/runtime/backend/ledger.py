@@ -138,6 +138,15 @@ class AccountLedger:
                     updated_at INTEGER NOT NULL,
                     PRIMARY KEY (task_id, node_id)
                 );
+                CREATE TABLE IF NOT EXISTS sms_thread_cache (
+                    task_id TEXT NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    messages_json TEXT NOT NULL DEFAULT '',
+                    published INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (task_id, thread_id)
+                );
                 """
             )
             cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(synced_items)").fetchall()}
@@ -752,8 +761,112 @@ class AccountLedger:
             self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM drive_path_segments WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM sms_thread_cache WHERE task_id = ?", (task_id,))
             if before_commit is not None:
                 before_commit()
+
+    def get_sms_thread_cache_meta(self, task_id: str) -> dict[str, tuple[str, bool, bool]]:
+        """Return `{thread_id: (fingerprint, published, has_messages)}` without loading blobs."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT thread_id, fingerprint, published, LENGTH(messages_json) > 0 AS has_msgs "
+                "FROM sms_thread_cache WHERE task_id = ?",
+                (task_id,),
+            ).fetchall()
+        return {
+            str(r["thread_id"]): (str(r["fingerprint"]), bool(r["published"]), bool(r["has_msgs"]))
+            for r in rows
+        }
+
+    def save_sms_thread_checkpoints(
+        self,
+        task_id: str,
+        rows: Iterable[tuple[str, str, list[dict[str, Any]]]],
+    ) -> None:
+        now_ts = int(time.time())
+        payload = [
+            (task_id, str(tid), str(fp), json.dumps(msgs, ensure_ascii=False, separators=(",", ":")), now_ts)
+            for tid, fp, msgs in rows
+            if tid and fp
+        ]
+        if not payload:
+            return
+        with self._lock, self._conn:
+            self._conn.executemany(
+                """
+                INSERT INTO sms_thread_cache (task_id, thread_id, fingerprint, messages_json, published, updated_at)
+                VALUES (?, ?, ?, ?, 0, ?)
+                ON CONFLICT(task_id, thread_id) DO UPDATE SET
+                    fingerprint = excluded.fingerprint,
+                    messages_json = excluded.messages_json,
+                    published = 0,
+                    updated_at = excluded.updated_at
+                """,
+                payload,
+            )
+
+    def load_sms_thread_checkpoint_messages(
+        self,
+        task_id: str,
+        thread_ids: Iterable[str],
+    ) -> list[dict[str, Any]]:
+        ids = list(dict.fromkeys(str(tid) for tid in thread_ids if tid))
+        if not ids:
+            return []
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            for off in range(0, len(ids), 400):
+                chunk = ids[off : off + 400]
+                placeholders = ",".join("?" * len(chunk))
+                rows = self._conn.execute(
+                    f"SELECT messages_json FROM sms_thread_cache "
+                    f"WHERE task_id = ? AND thread_id IN ({placeholders}) AND published = 0 AND LENGTH(messages_json) > 0",
+                    [task_id, *chunk],
+                ).fetchall()
+                if len(rows) != len(chunk):
+                    raise ValueError("SMS checkpoint missing")
+                for r in rows:
+                    parsed = json.loads(str(r["messages_json"]))
+                    if not isinstance(parsed, list) or any(not isinstance(m, dict) for m in parsed):
+                        raise ValueError("SMS checkpoint invalid")
+                    out.extend(parsed)
+        return out
+
+    def mark_sms_threads_published(self, task_id: str, thread_fps: dict[str, str]) -> None:
+        """Persist published fingerprints, wipe cached message blobs, and prune deleted threads."""
+        now_ts = int(time.time())
+        with self._lock, self._conn:
+            existing_rows = self._conn.execute(
+                "SELECT thread_id FROM sms_thread_cache WHERE task_id = ?",
+                (task_id,),
+            ).fetchall()
+            to_delete = [str(r["thread_id"]) for r in existing_rows if str(r["thread_id"]) not in thread_fps]
+            if to_delete:
+                for off in range(0, len(to_delete), 400):
+                    chunk = to_delete[off : off + 400]
+                    placeholders = ",".join("?" * len(chunk))
+                    self._conn.execute(
+                        f"DELETE FROM sms_thread_cache WHERE task_id = ? AND thread_id IN ({placeholders})",
+                        [task_id, *chunk],
+                    )
+            if thread_fps:
+                self._conn.executemany(
+                    """
+                    INSERT INTO sms_thread_cache (task_id, thread_id, fingerprint, messages_json, published, updated_at)
+                    VALUES (?, ?, ?, '', 1, ?)
+                    ON CONFLICT(task_id, thread_id) DO UPDATE SET
+                        fingerprint = excluded.fingerprint,
+                        messages_json = '',
+                        published = 1,
+                        updated_at = excluded.updated_at
+                    """,
+                    [(task_id, str(tid), str(fp), now_ts) for tid, fp in thread_fps.items() if tid and fp],
+                )
+
+    def clear_sms_thread_cache(self, task_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM sms_thread_cache WHERE task_id = ?", (task_id,))
+            self._conn.commit()
 
     def delete_drive_nodes(self, task_id: str) -> None:
         with self._lock:
@@ -770,6 +883,7 @@ class AccountLedger:
             self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM drive_path_segments WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM sms_thread_cache WHERE task_id = ?", (task_id,))
             self._conn.commit()
 
     def record_run_start(
@@ -802,7 +916,9 @@ class AccountLedger:
         failed_count: int,
         bytes_transferred: int,
         message: str,
+        retain_limit: int = MAX_RUNS_RETAINED,
     ) -> None:
+        eff_limit = max(1, min(int(retain_limit), MAX_RUNS_RETAINED))
         with self._lock:
             self._conn.execute(
                 """
@@ -824,13 +940,43 @@ class AccountLedger:
             )
             self._conn.execute(
                 """
-                DELETE FROM sync_runs WHERE run_id NOT IN (
+                DELETE FROM sync_runs WHERE status != 'running' AND run_id NOT IN (
                     SELECT run_id FROM sync_runs ORDER BY started_at DESC, rowid DESC LIMIT ?
                 )
                 """,
-                (MAX_RUNS_RETAINED,),
+                (eff_limit,),
             )
             self._conn.commit()
+
+    def list_run_headers(self) -> list[tuple[int, int, str, str]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT rowid AS rid, run_id, started_at, status
+                FROM sync_runs
+                ORDER BY started_at DESC, rowid DESC
+                """
+            ).fetchall()
+        return [
+            (int(r["started_at"]), int(r["rid"]), str(r["run_id"]), str(r["status"]))
+            for r in rows
+        ]
+
+    def delete_runs_by_ids(self, run_ids: list[str]) -> int:
+        if not run_ids:
+            return 0
+        deleted = 0
+        with self._lock:
+            for idx in range(0, len(run_ids), 500):
+                chunk = run_ids[idx : idx + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"DELETE FROM sync_runs WHERE status != 'running' AND run_id IN ({placeholders})",
+                    chunk,
+                )
+                deleted += max(0, int(cur.rowcount or 0))
+            self._conn.commit()
+        return deleted
 
     def list_runs(self, *, task_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         lim = max(1, min(int(limit), MAX_RUNS_RETAINED))
