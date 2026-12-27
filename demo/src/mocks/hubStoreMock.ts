@@ -82,8 +82,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'devicemanager',
       name: '设备管家',
-      version: '1.0.3',
-      installedVersion: '1.0.3',
+      version: '1.0.4',
+      installedVersion: '1.0.4',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -111,8 +111,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'dockerctl',
       name: 'Docker 控制台',
-      version: '1.0.3',
-      installedVersion: '1.0.2',
+      version: '1.0.4',
+      installedVersion: '1.0.3',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -140,8 +140,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'nvr',
       name: '摄像头录像',
-      version: '0.1.5',
-      installedVersion: '0.1.5',
+      version: '0.1.6',
+      installedVersion: '0.1.6',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -169,8 +169,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'songloft',
       name: '小爱点歌台',
-      version: '0.1.12',
-      installedVersion: '0.1.12',
+      version: '0.1.13',
+      installedVersion: '0.1.13',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -198,8 +198,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'pcbackup',
       name: 'PC 备份',
-      version: '1.7.4',
-      installedVersion: '1.7.4',
+      version: '1.7.5',
+      installedVersion: '1.7.5',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -227,8 +227,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'webdav',
       name: 'WebDAV 文件桥',
-      version: '0.2.7',
-      installedVersion: '0.2.7',
+      version: '0.2.8',
+      installedVersion: '0.2.8',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -256,8 +256,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'motrix',
       name: 'Motrix 下载',
-      version: '0.3.33',
-      installedVersion: '0.3.33',
+      version: '0.3.34',
+      installedVersion: '0.3.34',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -285,7 +285,7 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'aliyundrivesync',
       name: '阿里云盘备份',
-      version: '0.1.12',
+      version: '0.1.13',
       installedVersion: null,
       dataVersion: 1,
       minDataVersion: 1,
@@ -314,8 +314,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: '115sync',
       name: '115 云备份',
-      version: '0.1.12',
-      installedVersion: '0.1.12',
+      version: '0.1.13',
+      installedVersion: '0.1.13',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -343,8 +343,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'micloudbackup',
       name: '小米云备份',
-      version: '0.3.0',
-      installedVersion: '0.3.0',
+      version: '1.0.0',
+      installedVersion: '1.0.0',
       dataVersion: 1,
       minDataVersion: 1,
       storedDataVersion: 1,
@@ -356,7 +356,7 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
       statusLabel: '已安装',
       managed: true,
       port: 18128,
-      summary: '直连拉取小米云相册、视频与云录音备份到 NAS，支持多账号、端到端加密 6 位验证码解锁与私密相册隔离。',
+      summary: '将小米云相册、云录音、云盘、云笔记、通讯录、短信和通话记录备份到 NAS，支持多账号、端到端加密解锁与私密内容隔离。',
       icon: 'icons/micloudbackup.png',
       signatureStatus: 'official',
       marketPackageAvailable: true,
@@ -372,8 +372,8 @@ function buildInitialPackages(nowMs: number): CatalogPackage[] {
     {
       id: 'qbittorrent',
       name: 'qB 下载',
-      version: '0.1.3',
-      installedVersion: '0.1.3',
+      version: '0.1.4',
+      installedVersion: '0.1.4',
       category: 'download',
       categoryLabel: '离线下载',
       status: 'external',
@@ -590,8 +590,8 @@ export class HubStoreMock implements DemoEndpointHandler {
   private officialApps: OfficialAppItem[] = [];
   private cacheClearedByPlugin = new Set<string>();
   private logSettings: LogSettings = { level: 'INFO', maxFileMiB: 1 };
-  private hubVersion = '1.6.0';
-  private hubLatestVersion = '1.6.1';
+  private hubVersion = '1.6.1';
+  private hubLatestVersion = '1.6.2';
   private lastUpdateCheckAt = Math.floor(Date.now() / 1000) - 600;
   private updateIgnores = new Map<string, { mode: 'version' | 'all'; version?: string; ignoredAt: number }>();
   private batchUpdate: {
@@ -705,8 +705,8 @@ export class HubStoreMock implements DemoEndpointHandler {
       this.batchTimer = null;
     }
     this.logSettings = { level: 'INFO', maxFileMiB: 1 };
-    this.hubVersion = '1.6.0';
-    this.hubLatestVersion = '1.6.1';
+    this.hubVersion = '1.6.1';
+    this.hubLatestVersion = '1.6.2';
     this.lastUpdateCheckAt = Math.floor(Date.now() / 1000) - 600;
     this.updateIgnores.clear();
     this.batchUpdate = null;
@@ -2467,7 +2467,7 @@ export class HubStoreMock implements DemoEndpointHandler {
         token,
         id: 'aliyundrivesync',
         name: '阿里云盘备份 (手动包预览)',
-        version: '0.1.12',
+        version: '0.1.13',
       };
       return jsonResponse({
         ok: true,
@@ -2475,7 +2475,7 @@ export class HubStoreMock implements DemoEndpointHandler {
           token,
           id: 'aliyundrivesync',
           name: '阿里云盘备份',
-          version: '0.1.12',
+          version: '0.1.13',
           dataVersion: 1,
           minDataVersion: 1,
           compatibility: {
