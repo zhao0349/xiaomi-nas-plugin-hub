@@ -986,7 +986,7 @@ class MiCloudBackupService:
                     headers.append((started_at, rid, aid, run_id, status))
             except Exception:
                 continue
-        headers.sort(key=lambda item: (item[0], item[1], item[3]), reverse=True)
+        headers.sort(key=lambda item: (item[0], item[2], item[1], item[3]), reverse=True)
         drop_by_account: dict[str, list[str]] = {}
         for idx, (_started_at, _rid, aid, run_id, status) in enumerate(headers):
             if idx < eff_limit or status == "running":
@@ -1071,6 +1071,21 @@ class MiCloudBackupService:
     # Account Auth & E2EE
     # ------------------------------------------------------------------
 
+    def _retire_client(self, client: MiCloudClient | None) -> None:
+        if client is None:
+            return
+        with self._lock:
+            if any(current is client for current in self._clients.values()):
+                return
+        # Pool.close() retires idle sockets only; a request already using the
+        # old client can finish, and later requests fall back to unpooled HTTP.
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
     def _finalize_login(self, session: dict[str, Any], relogin_account_id: str | None) -> dict[str, Any]:
         mode = session.get("loginMethod") or "unknown"
         user_id = str(session.get("userId") or "").strip()
@@ -1121,77 +1136,84 @@ class MiCloudBackupService:
 
         client = self._client_factory(copy.deepcopy(session), _persist_cb)
         client_ref.append(client)
-        if not (session.get("cloudCookies") or {}).get("serviceToken"):
-            renew = client.silent_renew(force=True)
-            renew_ok = bool(renew.get("ok"))
+        old_client: MiCloudClient | None = None
+        adopted = False
+        try:
+            if not (session.get("cloudCookies") or {}).get("serviceToken"):
+                renew = client.silent_renew(force=True)
+                renew_ok = bool(renew.get("ok"))
+                log_login_stage(
+                    self.logger, mode=mode, stage="cloud_renew", outcome="ok" if renew_ok else "failed",
+                    renew_required=True, cloud_credential_present=renew_ok,
+                    err_code=None if renew_ok else ("NETWORK_ERROR" if renew.get("kind") == "network_error" else "AUTH_RENEW_FAILED"),
+                )
+                if not renewal_succeeded(renew):
+                    raise MiCloudError("AUTH_RENEW_FAILED", "无法使用 passToken 换取小米云访问凭据，请检查网络或重新登录", 401)
+            try:
+                chk = client.common_check()
+            except MiCloudError as exc:
+                log_login_stage(self.logger, mode=mode, stage="cloud_check", outcome="failed", err_code=exc.code)
+                raise
+            check_ok = chk.get("http") == 200 and chk.get("code") == 0
+            retryable_check = is_retryable_login_http(chk.get("http"))
             log_login_stage(
-                self.logger, mode=mode, stage="cloud_renew", outcome="ok" if renew_ok else "failed",
-                renew_required=True, cloud_credential_present=renew_ok,
-                err_code=None if renew_ok else ("NETWORK_ERROR" if renew.get("kind") == "network_error" else "AUTH_RENEW_FAILED"),
+                self.logger, mode=mode, stage="cloud_check", outcome="ok" if check_ok else "failed",
+                http=chk.get("http"), mi_code=chk.get("code"),
+                err_code=None if check_ok else ("NETWORK_ERROR" if retryable_check else "AUTH_CHECK_FAILED"),
             )
-            if not renewal_succeeded(renew):
-                raise MiCloudError("AUTH_RENEW_FAILED", "无法使用 passToken 换取小米云访问凭据，请检查网络或重新登录", 401)
-        try:
-            chk = client.common_check()
-        except MiCloudError as exc:
-            log_login_stage(self.logger, mode=mode, stage="cloud_check", outcome="failed", err_code=exc.code)
-            raise
-        check_ok = chk.get("http") == 200 and chk.get("code") == 0
-        retryable_check = is_retryable_login_http(chk.get("http"))
-        log_login_stage(
-            self.logger, mode=mode, stage="cloud_check", outcome="ok" if check_ok else "failed",
-            http=chk.get("http"), mi_code=chk.get("code"),
-            err_code=None if check_ok else ("NETWORK_ERROR" if retryable_check else "AUTH_CHECK_FAILED"),
-        )
-        if not check_ok:
-            if retryable_check:
-                raise MiCloudError("NETWORK_ERROR", "小米云会话校验服务暂时不可用，请稍后重试", 502)
-            raise MiCloudError("AUTH_CHECK_FAILED", f"小米云会话校验失败（HTTP {chk.get('http')}, code={chk.get('code')}）", 401)
+            if not check_ok:
+                if retryable_check:
+                    raise MiCloudError("NETWORK_ERROR", "小米云会话校验服务暂时不可用，请稍后重试", 502)
+                raise MiCloudError("AUTH_CHECK_FAILED", f"小米云会话校验失败（HTTP {chk.get('http')}, code={chk.get('code')}）", 401)
 
-        info = fetch_profile_and_quota(client)
-        enc_status = "unknown"
-        max_ver: str | None = None
-        try:
-            enc_info = E2eeClient(client).get_enc_info()
-            enc_status = str(enc_info.get("e2eeStatus") or "unknown")
-            raw_mv = (enc_info.get("maxAppkey") or {}).get("appKeyVersion")
-            if raw_mv is not None:
-                max_ver = str(raw_mv)
-        except Exception:
-            pass
+            info = fetch_profile_and_quota(client)
+            enc_status = "unknown"
+            max_ver: str | None = None
+            try:
+                enc_info = E2eeClient(client).get_enc_info()
+                enc_status = str(enc_info.get("e2eeStatus") or "unknown")
+                raw_mv = (enc_info.get("maxAppkey") or {}).get("appKeyVersion")
+                if raw_mv is not None:
+                    max_ver = str(raw_mv)
+            except Exception:
+                pass
 
-        final_session = (
-            client.session_snapshot()
-            if hasattr(client, "session_snapshot")
-            else copy.deepcopy(getattr(client, "session", session))
-        )
-        with self._lock:
-            # Account state may have changed while Xiaomi checked the session.
-            if existing_id and existing_id not in self._accounts_meta:
-                raise MiCloudError("ACCOUNT_NOT_FOUND", "登录期间该账号已被删除，本次登录未保存", 404)
-            if not existing_id and any(str(meta.get("userId") or "") == user_id for meta in self._accounts_meta.values()):
-                raise MiCloudError("ACCOUNT_ALREADY_EXISTS", "该账号已由另一登录请求添加，本次登录未覆盖它", 409)
-            self._sessions[account_id] = final_session
-            self._clients[account_id] = client
-            self._session_gens[account_id] = self._session_gens.get(account_id, 0) + 1
-            prev_meta = self._accounts_meta.get(account_id) or {}
-            self._accounts_meta[account_id] = {
-                "accountId": account_id,
-                "userId": user_id,
-                "nickname": info["nickname"] or prev_meta.get("nickname") or f"小米账号 {mask_user_id(user_id)}",
-                "loginMethod": str(session.get("loginMethod") or "qr"),
-                "status": "ok",
-                "quotaUsedBytes": info["quotaUsedBytes"],
-                "quotaTotalBytes": info["quotaTotalBytes"],
-                "quotaLevel": info["quotaLevel"],
-                "quotaStatus": info["quotaStatus"],
-                "e2eeStatus": enc_status,
-                "maxAppKeyVersion": max_ver,
-                "lastCheckAt": _now_ts(),
-                "lastError": "",
-            }
-            self._save_config_locked()
-            self._save_secrets_locked()
+            final_session = (
+                client.session_snapshot()
+                if hasattr(client, "session_snapshot")
+                else copy.deepcopy(getattr(client, "session", session))
+            )
+            with self._lock:
+                # Account state may have changed while Xiaomi checked the session.
+                if existing_id and existing_id not in self._accounts_meta:
+                    raise MiCloudError("ACCOUNT_NOT_FOUND", "登录期间该账号已被删除，本次登录未保存", 404)
+                if not existing_id and any(str(meta.get("userId") or "") == user_id for meta in self._accounts_meta.values()):
+                    raise MiCloudError("ACCOUNT_ALREADY_EXISTS", "该账号已由另一登录请求添加，本次登录未覆盖它", 409)
+                self._sessions[account_id] = final_session
+                old_client = self._clients.get(account_id)
+                self._clients[account_id] = client
+                adopted = True
+                self._session_gens[account_id] = self._session_gens.get(account_id, 0) + 1
+                prev_meta = self._accounts_meta.get(account_id) or {}
+                self._accounts_meta[account_id] = {
+                    "accountId": account_id,
+                    "userId": user_id,
+                    "nickname": info["nickname"] or prev_meta.get("nickname") or f"小米账号 {mask_user_id(user_id)}",
+                    "loginMethod": str(session.get("loginMethod") or "qr"),
+                    "status": "ok",
+                    "quotaUsedBytes": info["quotaUsedBytes"],
+                    "quotaTotalBytes": info["quotaTotalBytes"],
+                    "quotaLevel": info["quotaLevel"],
+                    "quotaStatus": info["quotaStatus"],
+                    "e2eeStatus": enc_status,
+                    "maxAppKeyVersion": max_ver,
+                    "lastCheckAt": _now_ts(),
+                    "lastError": "",
+                }
+                self._save_config_locked()
+                self._save_secrets_locked()
+        finally:
+            self._retire_client(old_client if adopted else client)
         self._reconcile_realtime()
         with self._lock:
             view = self._public_account_view(account_id)
@@ -1349,51 +1371,55 @@ class MiCloudBackupService:
         if not self._wait_tasks_idle(acct_task_set, account_id=account_id, timeout=wait_timeout):
             raise MiCloudError("TASK_STOPPING", "该账号仍有正在停止中的备份任务，请稍后重试", 409)
 
-        with self._lock:
-            with self._queue_cond:
-                current_task_ids = [tid for tid, t in self._tasks.items() if t.get("accountId") == account_id]
-                current_task_set = set(current_task_ids)
-                if self._active_job is not None and (
-                    str(self._active_job.get("accountId") or "") == account_id
-                    or str(self._active_job.get("taskId") or "") in current_task_set
-                ):
-                    raise MiCloudError("TASK_STOPPING", "该账号仍有正在停止中的备份任务，请稍后重试", 409)
-                self._pending_realtime_tasks.difference_update(current_task_set)
-                self._queue = collections.deque(
-                    j
-                    for j in self._queue
-                    if str(j.get("accountId") or "") != account_id
-                    and str(j.get("taskId") or "") not in current_task_set
-                )
-                if delete_tasks:
-                    for tid in current_task_ids:
-                        self._tasks.pop(tid, None)
-                else:
-                    now_ts = _now_ts()
-                    for tid in current_task_ids:
-                        if tid in self._tasks:
-                            self._tasks[tid]["enabled"] = False
-                            self._tasks[tid]["updatedAt"] = now_ts
-                self._accounts_meta.pop(account_id, None)
-            self._sessions.pop(account_id, None)
-            self._e2ee_keys.pop(account_id, None)
-            self._clients.pop(account_id, None)
-            self._album_cache.pop(account_id, None)
-            self._recorder_summary_cache.pop(account_id, None)
-            self._drive_folders_cache.pop(account_id, None)
-            self._note_summary_cache.pop(account_id, None)
-            self._session_gens.pop(account_id, None)
-            ledger = self._ledgers.pop(account_id, None)
-            if ledger is not None:
-                ledger.close()
-            db_file = self._ledgers_dir / f"{account_id}.db"
-            if db_file.exists():
-                try:
-                    db_file.unlink()
-                except OSError:
-                    pass
-            self._save_config_locked()
-            self._save_secrets_locked()
+        retired_client: MiCloudClient | None = None
+        try:
+            with self._lock:
+                with self._queue_cond:
+                    current_task_ids = [tid for tid, t in self._tasks.items() if t.get("accountId") == account_id]
+                    current_task_set = set(current_task_ids)
+                    if self._active_job is not None and (
+                        str(self._active_job.get("accountId") or "") == account_id
+                        or str(self._active_job.get("taskId") or "") in current_task_set
+                    ):
+                        raise MiCloudError("TASK_STOPPING", "该账号仍有正在停止中的备份任务，请稍后重试", 409)
+                    self._pending_realtime_tasks.difference_update(current_task_set)
+                    self._queue = collections.deque(
+                        j
+                        for j in self._queue
+                        if str(j.get("accountId") or "") != account_id
+                        and str(j.get("taskId") or "") not in current_task_set
+                    )
+                    if delete_tasks:
+                        for tid in current_task_ids:
+                            self._tasks.pop(tid, None)
+                    else:
+                        now_ts = _now_ts()
+                        for tid in current_task_ids:
+                            if tid in self._tasks:
+                                self._tasks[tid]["enabled"] = False
+                                self._tasks[tid]["updatedAt"] = now_ts
+                    self._accounts_meta.pop(account_id, None)
+                self._sessions.pop(account_id, None)
+                self._e2ee_keys.pop(account_id, None)
+                retired_client = self._clients.pop(account_id, None)
+                self._album_cache.pop(account_id, None)
+                self._recorder_summary_cache.pop(account_id, None)
+                self._drive_folders_cache.pop(account_id, None)
+                self._note_summary_cache.pop(account_id, None)
+                self._session_gens.pop(account_id, None)
+                ledger = self._ledgers.pop(account_id, None)
+                if ledger is not None:
+                    ledger.close()
+                db_file = self._ledgers_dir / f"{account_id}.db"
+                if db_file.exists():
+                    try:
+                        db_file.unlink()
+                    except OSError:
+                        pass
+                self._save_config_locked()
+                self._save_secrets_locked()
+        finally:
+            self._retire_client(retired_client)
         self._reconcile_realtime()
         return {"deleted": True, "deletedTaskIds": current_task_ids if delete_tasks else []}
 
@@ -2717,12 +2743,14 @@ class MiCloudBackupService:
         eff_limit = self.get_run_history_limit() if limit is None else max(1, min(int(limit), 200))
         rows: list[dict[str, Any]] = []
         with self._lock:
-            account_ids = list(self._accounts_meta.keys())
+            account_ids = sorted(self._accounts_meta, reverse=True)
         for aid in account_ids:
             try:
                 rows.extend(self._get_ledger(aid).list_runs(task_id=task_id, limit=eff_limit))
             except Exception:
                 continue
+        # Stable sort keeps account-ID ties and each ledger's rowid-desc order
+        # consistent with retention, even for several runs in the same second.
         rows.sort(key=lambda r: r.get("startedAt", 0), reverse=True)
         return rows[:eff_limit]
 
@@ -4889,7 +4917,15 @@ class MiCloudBackupService:
 
         incoming: list[dict[str, Any]] = []
         if checkpoint_reuse_tids:
-            incoming.extend(ledger.load_sms_thread_checkpoint_messages(task_id, checkpoint_reuse_tids))
+            try:
+                incoming.extend(ledger.load_sms_thread_checkpoint_messages(task_id, checkpoint_reuse_tids))
+            except ValueError as exc:
+                raise MiCloudError(
+                    "SMS_CHECKPOINT_INVALID",
+                    "本地短信续传检查点损坏，已停止同步并保留原归档与检查点；"
+                    "请先完整备份任务目录与账本，再联系维护者排查或另选空目录重建任务",
+                    409,
+                ) from exc
         incoming.extend(fetched_msgs)
 
         if include_locked:

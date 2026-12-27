@@ -948,7 +948,11 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
             with self.assertRaises(auth.MiCloudError) as rate:
                 mgr.select_2fa_channel(fid, "email")
             self.assertEqual(rate.exception.status, 429)
-            self.assertEqual(mgr.select_2fa_channel(fid, "phone")["resendCooldownSec"], 50)
+            # The phone ticket is not the current challenge after selecting
+            # email; its cooldown persists but selecting it cannot revive it.
+            with self.assertRaises(auth.MiCloudError) as phone_cooling:
+                mgr.select_2fa_channel(fid, "phone")
+            self.assertEqual(phone_cooling.exception.status, 429)
             with self.assertRaises(auth.MiCloudError) as still_limited:
                 mgr.select_2fa_channel(fid, "email")
             self.assertEqual(still_limited.exception.status, 429)

@@ -771,14 +771,24 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       if (!demoChallenge(flowId, flow).availableChannels.some((c) => c.channel === channel)) {
         return errorResponse('所选二次验证方式不可用', 400, { errorCode: 'LOGIN_INVALID_INPUT' });
       }
+      const priorTicket = flow.channel === channel && flow.sent === true;
       flow.channel = channel;
-      flow.sent = true;
+      flow.sent = false;
       flow.pushPolls = 0;
       flow.updatedAt = Date.now();
       if (channel === 'phone' || channel === 'email') {
         flow.cooldowns ??= {};
-        if ((flow.cooldowns[channel] || 0) <= flow.updatedAt) flow.cooldowns[channel] = flow.updatedAt + 30_000;
+        const remaining = Math.ceil(((flow.cooldowns[channel] || 0) - flow.updatedAt) / 1000);
+        if (remaining > 0) {
+          if (!priorTicket) {
+            return errorResponse(`二次验证码发送过于频繁，请等待 ${remaining} 秒后重试`, 429, { errorCode: 'LOGIN_2FA_SEND_FAILED' });
+          }
+          flow.sent = true;
+          return jsonResponse(demoChallenge(flowId, flow));
+        }
+        flow.cooldowns[channel] = flow.updatedAt + 30_000;
       }
+      flow.sent = true;
       return jsonResponse(demoChallenge(flowId, flow));
     }
 
@@ -790,7 +800,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         return errorResponse('登录验证会话已失效，请重新登录', 404, { errorCode: 'LOGIN_FLOW_NOT_FOUND' });
       }
       if (flow.followup && !flow.sent) {
-        return jsonResponse({ ok: true, flowId, channel: flow.channel, status: 'twofa_required', challenge: demoChallenge(flowId, flow) });
+        return jsonResponse({ ok: true, flowId, channel: flow.channel, status: 'twofa_required', challenge: demoChallenge(flowId, flow), error: null, account: null });
       }
       if (!flow.sent || flow.channel !== 'device_push') {
         return jsonResponse({ ok: true, flowId, channel: flow.channel, status: 'idle', error: null, account: null });
@@ -1574,9 +1584,14 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     }
 
     if (m === 'GET' && p === '/api/runs') {
+      const taskId = (req.searchParams.get('taskId') || '').trim();
+      const rawLimit = (req.searchParams.get('limit') || '').trim();
+      const limit = /^[-+]?\d+$/.test(rawLimit)
+        ? Math.max(1, Math.min(Number(rawLimit), 200))
+        : this.runHistoryLimit;
       return jsonResponse({
         ok: true,
-        runs: this.runs.slice(0, this.runHistoryLimit),
+        runs: (taskId ? this.runs.filter((run) => run.taskId === taskId) : this.runs).slice(0, limit),
         runHistoryLimit: this.runHistoryLimit,
       });
     }

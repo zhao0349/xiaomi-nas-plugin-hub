@@ -113,7 +113,7 @@ export interface BatchManageTasksModalProps {
   tasks: readonly MiCloudTaskSummary[];
   accounts: readonly MiCloudAccountSummary[];
   onClose: () => void;
-  onTasksChanged: () => Promise<void> | void;
+  onTasksChanged: () => Promise<readonly MiCloudTaskSummary[] | null>;
   onNotify: (message: string) => void;
 }
 
@@ -139,8 +139,11 @@ export function BatchManageTasksModal({
   const [toolbarEl, setToolbarEl] = useState<HTMLDivElement | null>(null);
   const leftGroupRef = useRef<HTMLDivElement | null>(null);
   const rightGroupRef = useRef<HTMLDivElement | null>(null);
+  const activeRunRef = useRef<symbol | null>(null);
   const metricsRef = useRef<MiCloudBatchToolbarMetrics | null>(null);
   const [toolbarMode, setToolbarMode] = useState<MiCloudBatchToolbarMode>('full');
+
+  useLayoutEffect(() => () => { activeRunRef.current = null; }, [isOpen]);
 
   useEffect(() => {
     if (isOpen) {
@@ -156,7 +159,7 @@ export function BatchManageTasksModal({
     if (!isOpen || !toolbarEl) {
       return undefined;
     }
-    const MIN_GAP_PX = 12;
+    const currentGap = () => Number.parseFloat(window.getComputedStyle(toolbarEl).columnGap) || 0;
     let disposed = false;
 
     const syncClasses = (mode: MiCloudBatchToolbarMode) => {
@@ -181,7 +184,7 @@ export function BatchManageTasksModal({
         fullLeftWidth,
         compactLeftWidth,
         fullRightWidth,
-        minGap: MIN_GAP_PX,
+        minGap: currentGap(),
       };
       metricsRef.current = metrics;
 
@@ -196,7 +199,7 @@ export function BatchManageTasksModal({
         measureAndApply();
         return;
       }
-      const nextMode = resolveBatchToolbarMode(toolbarEl.clientWidth, metricsRef.current);
+      const nextMode = resolveBatchToolbarMode(toolbarEl.clientWidth, { ...metricsRef.current, minGap: currentGap() });
       syncClasses(nextMode);
       setToolbarMode((prev) => (prev === nextMode ? prev : nextMode));
     };
@@ -211,12 +214,12 @@ export function BatchManageTasksModal({
       window.addEventListener('resize', applyFromCache);
     }
 
-    const mq =
+    const mediaQueries =
       typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-        ? window.matchMedia('(max-width: 768px)')
-        : null;
+        ? ['(max-width: 768px)', '(max-width: 639px)'].map((query) => window.matchMedia(query))
+        : [];
     const handleMqChange = () => measureAndApply();
-    if (mq) {
+    for (const mq of mediaQueries) {
       if (typeof mq.addEventListener === 'function') {
         mq.addEventListener('change', handleMqChange);
       } else if (typeof mq.addListener === 'function') {
@@ -238,7 +241,7 @@ export function BatchManageTasksModal({
       if (!resizeObserver && typeof window !== 'undefined') {
         window.removeEventListener('resize', applyFromCache);
       }
-      if (mq) {
+      for (const mq of mediaQueries) {
         if (typeof mq.removeEventListener === 'function') {
           mq.removeEventListener('change', handleMqChange);
         } else if (typeof mq.removeListener === 'function') {
@@ -270,9 +273,13 @@ export function BatchManageTasksModal({
   };
 
   const executeBatchAction = async (action: MiCloudBatchTaskAction) => {
-    if (busy || selectedIds.length === 0) return;
+    if (!isOpen || busy || activeRunRef.current || selectedIds.length === 0) return;
     const targets = tasks.filter((t) => selectedSet.has(t.id));
     if (targets.length === 0) return;
+
+    const run = Symbol();
+    activeRunRef.current = run;
+    const isCurrent = () => activeRunRef.current === run;
 
     setBusy(true);
     setPendingPanel(null);
@@ -283,6 +290,9 @@ export function BatchManageTasksModal({
     const failures: BatchErrorEntry[] = [];
 
     for (let i = 0; i < targets.length; i += 1) {
+      // Requests already submitted may have completed on the NAS; stop only
+      // the remaining client-side sequence when this dialog no longer owns it.
+      if (!isCurrent()) return;
       const task = targets[i];
       setProgressText(`正在处理 ${i + 1} / ${targets.length}：${task.name}`);
       try {
@@ -322,12 +332,16 @@ export function BatchManageTasksModal({
       }
     }
 
+    if (!isCurrent()) return;
     setProgressText('正在刷新任务列表…');
+    let remaining: readonly MiCloudTaskSummary[] | null = null;
     try {
-      await onTasksChanged();
+      remaining = await onTasksChanged();
     } catch {
       // Errors refreshing the task list are surfaced by the parent workbench.
     }
+    if (!isCurrent()) return;
+    activeRunRef.current = null;
     setProgressText('');
     setBusy(false);
 
@@ -344,7 +358,7 @@ export function BatchManageTasksModal({
       setRawSelectedIds(failures.map((f) => f.taskId));
     } else {
       setRawSelectedIds([]);
-      if (action === 'delete' && succeeded >= tasks.length) {
+      if (action === 'delete' && remaining?.length === 0) {
         onClose();
       }
     }

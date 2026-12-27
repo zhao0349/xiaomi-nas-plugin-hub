@@ -135,6 +135,12 @@ export interface TaskModalProps {
   onSaved: (cursorReset?: boolean) => void;
 }
 
+// The backend appends the chosen directory path to this error. Only its
+// leading label is authoritative; a path component may itself say 私密目录.
+export function isPrivateDirectoryNotEmptyMessage(message: string): boolean {
+  return /^私密(?:相册|笔记)?目录非空/.test(message);
+}
+
 export function TaskModal({
   isOpen,
   editingTask,
@@ -237,10 +243,7 @@ export function TaskModal({
       const isPrivateNotEmpty =
         isNotEmpty &&
         privActive &&
-        (msg.startsWith('私密') ||
-          msg.includes('私密目录') ||
-          msg.includes('私密相册目录') ||
-          msg.includes('私密笔记目录'));
+        isPrivateDirectoryNotEmptyMessage(msg);
       setError(msg);
       setErrorDirTarget(isNotEmpty ? (isPrivateNotEmpty ? 'private' : 'main') : null);
       setErrorSeq((s) => s + 1);

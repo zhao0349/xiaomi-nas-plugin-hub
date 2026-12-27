@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { activeQrImage, LoginRequestGate, passwordAttemptRecovery, pollQrLoginStatus, pollTwofaPushStatus, twofaChannelShortLabel, twofaResendDeadline } from '../workbenches/micloudbackup/AccountModals.tsx';
+import { activeQrImage, LoginRequestGate, passwordAttemptRecovery, pollQrLoginStatus, pollTwofaPushStatus, startLoginStatusPolling, twofaChannelShortLabel, twofaResendDeadline } from '../workbenches/micloudbackup/AccountModals.tsx';
 import { MiCloudApiError } from '../workbenches/micloudbackup/client.ts';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
@@ -81,6 +81,7 @@ import {
   type MiCloudRunRecord,
   type MiCloudTaskSummary,
 } from '../workbenches/micloudbackup/types.ts';
+import { isPrivateDirectoryNotEmptyMessage } from '../workbenches/micloudbackup/TaskModal.tsx';
 import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBackupWorkbench.tsx';
 import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
 import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
@@ -2372,6 +2373,13 @@ test('NVR fullscreen window shortcut helper handles Shadow DOM retargeting, comp
   );
 });
 
+test('MiCloud non-empty directory errors use the leading label, not the user path', () => {
+  for (const label of ['私密目录', '私密相册目录', '私密笔记目录']) {
+    assert.equal(isPrivateDirectoryNotEmptyMessage(`${label}非空，须选择空目录：/normal`), true);
+    assert.equal(isPrivateDirectoryNotEmptyMessage(`目标目录非空，须选择空目录：/nas/${label}`), false);
+  }
+});
+
 test('MiCloudBackup task overlap detection distinguishes same vs different destinations', () => {
   assert.equal(normalizeLogicalPath('/nas/pool0/u10001/data/Mi///'), '/nas/pool0/u10001/data/Mi');
   assert.equal(normalizeLogicalPath('/nas/pool0//u10001///data/Mi///'), '/nas/pool0/u10001/data/Mi');
@@ -3203,6 +3211,54 @@ test('MiCloud two-factor push polling and short channel labels handle expiry and
     throw new MiCloudApiError('network', 'NETWORK_ERROR', 0);
   });
   assert.equal(transient, null);
+});
+
+test('MiCloud QR and push status requests forward their cancellation signal', async () => {
+  const controller = new AbortController();
+  const signals: (AbortSignal | undefined)[] = [];
+  for (const poll of [pollQrLoginStatus, pollTwofaPushStatus]) {
+    await poll('fixture', async (_path, signal) => {
+      signals.push(signal);
+      throw new MiCloudApiError('network', 'NETWORK_ERROR', 0);
+    }, controller.signal);
+  }
+  assert.deepEqual(signals, [controller.signal, controller.signal]);
+});
+
+test('MiCloud login polling is serial and ignores a response that arrives after cancellation', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let resolve: (status: string | null) => void = () => {};
+  const signals: AbortSignal[] = [];
+  const statuses: string[] = [];
+  const cancel = startLoginStatusPolling<string>(
+    (signal) => {
+      signals.push(signal);
+      return new Promise((done) => { resolve = done; });
+    },
+    (status) => statuses.push(status),
+  );
+  try {
+    t.mock.timers.tick(2000);
+    assert.equal(signals.length, 1);
+    t.mock.timers.tick(6000);
+    assert.equal(signals.length, 1, 'no overlapping status requests while the first is pending');
+    resolve('waiting');
+    await Promise.resolve();
+    assert.deepEqual(statuses, ['waiting']);
+    t.mock.timers.tick(1999);
+    assert.equal(signals.length, 1);
+    t.mock.timers.tick(1);
+    assert.equal(signals.length, 2);
+    cancel();
+    assert.equal(signals[1].aborted, true);
+    resolve('completed');
+    await Promise.resolve();
+    t.mock.timers.tick(10000);
+    assert.deepEqual(statuses, ['waiting'], 'late completion must not publish or restart polling');
+    assert.equal(signals.length, 2);
+  } finally {
+    cancel();
+  }
 });
 
 test('MiCloud resend uses only a bounded, positive server hint', () => {

@@ -501,6 +501,33 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
                 self.assertEqual(pool.request("https://i.mi.com/f")[2], b"fresh")
                 self.assertEqual(len(created), 4)
 
+                # TLS EOF / connection abort before response headers is an idle socket failure.
+                for failure in (auth.ssl.SSLEOFError("idle EOF"), ConnectionAbortedError("idle abort")):
+                    prior = created[-1]
+                    plan["actions"] = [("raise", failure), ("ok", 200, b"fresh", False)]
+                    self.assertEqual(pool.request("https://i.mi.com/g")[2], b"fresh")
+                    self.assertTrue(prior.closed)
+
+                plan["actions"] = [("ok", 200, b"explicit close", False)]
+                with mock.patch.object(_FakeConn, "request", autospec=True) as request:
+                    prior = created[-1]
+                    self.assertEqual(pool.request("https://i.mi.com/h", headers={"connection": "close"})[2], b"explicit close")
+                    self.assertEqual([(k.lower(), v) for k, v in request.call_args.kwargs["headers"].items() if k.lower() == "connection"], [("connection", "close")])
+                    self.assertIsNot(created[-1], prior)
+                    self.assertTrue(created[-1].closed)
+
+                # Retiring a pool must leave a borrowed connection alive until its request completes.
+                plan["actions"] = [("ok", 200, b"borrowed", False)]
+                def retire_during_request(conn, *args, **kwargs):
+                    pool.close()
+                    self.assertFalse(conn.closed)
+                with mock.patch.object(_FakeConn, "request", autospec=True, side_effect=retire_during_request):
+                    self.assertEqual(pool.request("https://i.mi.com/i")[2], b"borrowed")
+                self.assertTrue(created[-1].closed)
+                with mock.patch.object(auth, "default_http_request", return_value=(200, email.message.Message(), b"retired")) as fallback:
+                    self.assertEqual(pool.request("https://i.mi.com/j")[2], b"retired")
+                    fallback.assert_called_once()
+
             # Non-HTTPS or proxy present delegates to default_http_request.
             with mock.patch.object(auth.urllib.request, "getproxies", return_value={"https": "http://127.0.0.1:8080"}), \
                  mock.patch.object(auth, "default_http_request", return_value=(200, email.message.Message(), b"proxied")) as fb:
@@ -1154,8 +1181,18 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
     def test_login_cannot_duplicate_or_restore_account_changed_during_cloud_check(self) -> None:
         # Schedule each competing operation precisely between lookup and commit.
         during_check: list[Any] = []
+        clients: list[Any] = []
+        retired: list[tuple[Any, bool]] = []
 
         class Client(_FakeMiCloudClient):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                clients.append(self)
+
+            def close(self):
+                retired.append((self, svc._lock._is_owned()))
+                super().close()
+
             def common_check(self):
                 if during_check:
                     during_check.pop()()
@@ -1176,11 +1213,27 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             self.assertEqual((duplicate.exception.code, duplicate.exception.status), ("ACCOUNT_ALREADY_EXISTS", 409))
             [account] = svc.get_state()["accounts"]
             aid = account["accountId"]
+            self.assertEqual(retired, [(clients[0], False)])
+
+            # A failed ordinary re-login retires its candidate but leaves the current client.
+            def refuse():
+                raise auth.MiCloudError("NETWORK_ERROR", "synthetic")
+            during_check.append(refuse)
+            with self.assertRaises(auth.MiCloudError):
+                svc.import_credentials(dict(creds, reloginAccountId=aid))
+            self.assertEqual(retired[-1], (clients[2], False))
+            self.assertIs(svc._get_client(aid), clients[1])
+
+            svc.import_credentials(dict(creds, reloginAccountId=aid))
+            self.assertIs(svc._get_client(aid), clients[3])
+            self.assertEqual(retired[-1], (clients[1], False))
+
             during_check.append(lambda: svc.delete_account(aid))
             with self.assertRaises(auth.MiCloudError) as deleted:
                 svc.import_credentials(dict(creds, reloginAccountId=aid))
             self.assertEqual((deleted.exception.code, deleted.exception.status), ("ACCOUNT_NOT_FOUND", 404))
             self.assertEqual(svc.get_state()["accounts"], [])
+            self.assertCountEqual(retired, [(item, False) for item in clients])
 
     def test_relogin_mismatch_and_task_account_immutable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -9056,6 +9109,30 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertEqual(legacy_av.read_bytes(), av_b)
             finally:
                 svc.close()
+
+    def test_run_retention_preserves_running_and_same_second_display_order(self) -> None:
+        with _isolated_micloud_fixture(lambda *_: self.fail("offline")) as (svc, _, _, aid):
+            other = "zz_fixture"
+            svc._accounts_meta[other] = {"userId": "101", "status": "ok"}
+            a, b = svc._get_ledger(aid), svc._get_ledger(other)
+            with mock.patch.object(time, "time", return_value=1700000000):
+                a.record_run_start(run_id="old_running", task_id="t1", account_id=aid, task_name="T1", trigger_type="manual")
+            def complete(book, account, run, retain=100):
+                book.record_run_start(run_id=run, task_id="t1", account_id=account, task_name="T1", trigger_type="manual")
+                book.record_run_finish(run_id=run, status="succeeded", downloaded_count=1, skipped_count=0,
+                                       failed_count=0, bytes_transferred=1, message="ok", retain_limit=retain)
+            with mock.patch.object(time, "time", return_value=1700000001):
+                complete(a, aid, "a_first", retain=1)
+                self.assertEqual({r["runId"]: r["status"] for r in a.list_runs()}["old_running"], "running")
+                complete(a, aid, "a_last")
+                complete(b, other, "b_first")
+                complete(b, other, "b_last")
+            self.assertEqual(a.delete_runs_by_ids(["old_running"]), 0)
+            self.assertEqual([r["runId"] for r in svc.list_runs(limit=5)],
+                             ["b_last", "b_first", "a_last", "a_first", "old_running"])
+            keep = [r["runId"] for r in svc.list_runs(limit=2)]
+            self.assertEqual(svc._prune_runs_to_limit(2), 2)
+            self.assertEqual([r["runId"] for r in svc.list_runs(limit=5)], [*keep, "old_running"])
 
     def test_run_history_limit_validation_pruning_and_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

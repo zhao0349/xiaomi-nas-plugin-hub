@@ -810,7 +810,7 @@ class AccountLedger:
         task_id: str,
         thread_ids: Iterable[str],
     ) -> list[dict[str, Any]]:
-        ids = [str(tid) for tid in thread_ids if tid]
+        ids = list(dict.fromkeys(str(tid) for tid in thread_ids if tid))
         if not ids:
             return []
         out: list[dict[str, Any]] = []
@@ -820,16 +820,16 @@ class AccountLedger:
                 placeholders = ",".join("?" * len(chunk))
                 rows = self._conn.execute(
                     f"SELECT messages_json FROM sms_thread_cache "
-                    f"WHERE task_id = ? AND thread_id IN ({placeholders}) AND LENGTH(messages_json) > 0",
+                    f"WHERE task_id = ? AND thread_id IN ({placeholders}) AND published = 0 AND LENGTH(messages_json) > 0",
                     [task_id, *chunk],
                 ).fetchall()
+                if len(rows) != len(chunk):
+                    raise ValueError("SMS checkpoint missing")
                 for r in rows:
-                    try:
-                        parsed = json.loads(str(r["messages_json"]))
-                    except ValueError:
-                        continue
-                    if isinstance(parsed, list):
-                        out.extend(m for m in parsed if isinstance(m, dict))
+                    parsed = json.loads(str(r["messages_json"]))
+                    if not isinstance(parsed, list) or any(not isinstance(m, dict) for m in parsed):
+                        raise ValueError("SMS checkpoint invalid")
+                    out.extend(parsed)
         return out
 
     def mark_sms_threads_published(self, task_id: str, thread_fps: dict[str, str]) -> None:
@@ -940,7 +940,7 @@ class AccountLedger:
             )
             self._conn.execute(
                 """
-                DELETE FROM sync_runs WHERE run_id NOT IN (
+                DELETE FROM sync_runs WHERE status != 'running' AND run_id NOT IN (
                     SELECT run_id FROM sync_runs ORDER BY started_at DESC, rowid DESC LIMIT ?
                 )
                 """,
@@ -971,7 +971,7 @@ class AccountLedger:
                 chunk = run_ids[idx : idx + 500]
                 placeholders = ",".join("?" for _ in chunk)
                 cur = self._conn.execute(
-                    f"DELETE FROM sync_runs WHERE run_id IN ({placeholders})",
+                    f"DELETE FROM sync_runs WHERE status != 'running' AND run_id IN ({placeholders})",
                     chunk,
                 )
                 deleted += max(0, int(cur.rowcount or 0))

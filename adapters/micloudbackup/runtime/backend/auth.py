@@ -465,6 +465,24 @@ def _is_account_host(host: str) -> bool:
     return normalized == "account.xiaomi.com" or normalized.endswith(".account.xiaomi.com")
 
 
+def _resolve_login_url(raw_url: str, account_base: str, allow_url_fn: Callable[[str], bool],
+                       err_msg: str, *, account_service_only: bool = False) -> str:
+    # Validate the original text, before urljoin/urlsplit can remove controls.
+    raw = str(raw_url or "")
+    if not raw.strip() or any(ord(ch) < 32 or ord(ch) == 127 or ch == "\\" for ch in raw):
+        raise MiCloudError("UNTRUSTED_ENDPOINT", err_msg, 502)
+    try:
+        url = urllib.parse.urljoin(f"{account_base}/", raw.strip())
+        parsed = urllib.parse.urlsplit(url)
+        allowed = (allow_url_fn(url) and parsed.username is None and parsed.password is None
+                   and (not account_service_only or _is_account_host(parsed.hostname or "")))
+    except (TypeError, ValueError):
+        allowed = False
+    if not allowed:
+        raise MiCloudError("UNTRUSTED_ENDPOINT", err_msg, 502)
+    return url
+
+
 _CURL_OPTIONS_WITH_ARG = frozenset(
     {
         "-H",
@@ -768,7 +786,9 @@ class _KeepAliveHttpsPool:
         http.client.RemoteDisconnected,
         http.client.BadStatusLine,
         ConnectionResetError,
+        ConnectionAbortedError,
         BrokenPipeError,
+        ssl.SSLEOFError,
     )
 
     def __init__(self, *, max_per_host: int = 4, idle_ttl: float = 30.0) -> None:
@@ -851,15 +871,18 @@ class _KeepAliveHttpsPool:
         target = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
         upper_method = method.upper()
         req_headers = {"User-Agent": DEFAULT_UA, "Connection": "keep-alive"}
-        if headers:
-            req_headers.update(headers)
+        for name, value in (headers or {}).items():
+            req_headers["Connection" if name.lower() == "connection" else name] = value
         if upper_method != "GET":
             req_headers["Connection"] = "close"
+        allow_reuse = upper_method == "GET" and "close" not in {
+            part.strip().lower() for part in req_headers["Connection"].split(",")
+        }
 
         for attempt in range(2):
             reused = False
             conn: http.client.HTTPSConnection | None = None
-            if attempt == 0 and upper_method == "GET":
+            if attempt == 0 and allow_reuse:
                 conn = self._pop_idle(key, time.monotonic())
                 if conn is not None:
                     reused = True
@@ -910,7 +933,7 @@ class _KeepAliveHttpsPool:
 
             conn_hdr = str(resp.getheader("Connection") or "").lower()
             can_reuse = (
-                upper_method == "GET"
+                allow_reuse
                 and not resp.will_close
                 and "close" not in conn_hdr
                 and conn.sock is not None
@@ -1805,12 +1828,10 @@ class QrLoginManager:
         if timeout_sec <= 0:
             raise MiCloudError("QR_INIT_FAILED", "小米服务返回的二维码有效期异常", 502)
         timeout_sec = min(timeout_sec, 300)
-        try:
-            poll_allowed = self._allow_url_fn(lp_url)
-        except ValueError:
-            poll_allowed = False
-        if not poll_allowed:
-            raise MiCloudError("UNTRUSTED_ENDPOINT", "扫码轮询地址不在小米官方域名白名单内", 502)
+        lp_url = _resolve_login_url(
+            lp_url, self._account_base, self._allow_url_fn,
+            "扫码轮询地址不在小米官方域名白名单内",
+        )
 
         image_http: int | None = None
         image_headers: Any = None
@@ -2268,17 +2289,13 @@ class PasswordLoginManager:
             raise
 
     def _resolve_allowed_xiaomi_url(self, raw_url: str, err_msg: str) -> str:
-        candidate = str(raw_url or "").strip()
-        if not candidate or any(ord(ch) < 32 or ch == "\\" for ch in candidate):
-            raise MiCloudError("UNTRUSTED_ENDPOINT", err_msg, 502)
-        candidate = urllib.parse.urljoin(f"{self._account_base}/", candidate)
-        try:
-            allowed = self._allow_url_fn(candidate)
-        except (TypeError, ValueError):
-            allowed = False
-        if not allowed:
-            raise MiCloudError("UNTRUSTED_ENDPOINT", err_msg, 502)
-        return candidate
+        # These identity endpoints receive the account session cookie jar,
+        # not the cloud-service jar. Use the same account-service boundary
+        # as follow_redirects_collecting_cookies; captcha remains same-origin.
+        return _resolve_login_url(
+            raw_url, self._account_base, self._allow_url_fn, err_msg,
+            account_service_only=True,
+        )
 
     def _extract_device_names(self, payload: dict[str, Any]) -> list[str]:
         names: list[str] = []
@@ -2347,7 +2364,7 @@ class PasswordLoginManager:
         if flag == _IDENTITY_FLAG_TRUST_DEVICE:
             raw_type = str(jv.get("type") or "").strip()
             is_push = raw_type.lower() == "push"
-            raw_push = str(jv.get("pushUrl") or "").strip()
+            raw_push = str(jv.get("pushUrl") or "")
             try:
                 push_url = (
                     self._resolve_allowed_xiaomi_url(raw_push, "设备验证推送地址不在小米官方域名白名单内")
@@ -2431,17 +2448,27 @@ class PasswordLoginManager:
         flow: dict[str, Any],
         ac: dict[str, str],
         option: dict[str, Any],
-    ) -> None:
+    ) -> str | None:
         flag = int(option["flag"])
         channel = str(option["channel"])
+        prior_ticket = (channel in ("phone", "email") and flow.get("twofaChannel") == channel
+                        and flow.get("twofaSent") is True)
+        # A rate-limit response does not prove that a previously confirmed
+        # ticket is invalid. Only retain it for the same current challenge
+        # and channel; a previous selection must not revive an old ticket.
+        prior_hint = "。可尝试输入此前收到的验证码；是否仍有效以小米校验为准"
         if channel in ("phone", "email"):
             limited = math.ceil(option.get("rateLimitedUntil", 0) - time.monotonic())
             if limited > 0:
-                raise MiCloudError(*_format_identity_error(20024, stage="send", channel=channel, values={"wt": limited}))
-        if option.get("resendAt", 0) > time.monotonic():
-            # This challenge already sent a usable ticket. Selecting it again
-            # must not issue a second send before Xiaomi's wait has elapsed.
-            return
+                error = MiCloudError(*_format_identity_error(20024, stage="send", channel=channel, values={"wt": limited}))
+                if prior_ticket:
+                    return error.message + prior_hint
+                raise error
+            cooling = math.ceil(option.get("resendAt", 0) - time.monotonic())
+            if cooling > 0:
+                if prior_ticket:
+                    return None
+                raise MiCloudError(*_format_identity_error(20024, stage="send", channel=channel, values={"wt": cooling}))
         log_login_stage(
             self._logger,
             mode="password",
@@ -2485,16 +2512,21 @@ class PasswordLoginManager:
             if sent_ok or send_code == 20024:
                 option["sendRetryCount"] = retry + 1
             if not sent_ok:
-                if send_code == 20024 and (wait := _extract_wait_seconds(js.get("values"))):
-                    option["rateLimitedUntil"] = time.monotonic() + wait
-                raise MiCloudError(*_format_identity_error(send_code, stage="send", channel=channel, values=js.get("values")))
-            wait = _extract_wait_seconds(js.get("data")) or _extract_wait_seconds(js)
+                error = MiCloudError(*_format_identity_error(send_code, stage="send", channel=channel, values=js.get("values")))
+                if send_code in (20024, 1006):
+                    if wait := _extract_wait_seconds(js.get("values")):
+                        option["rateLimitedUntil"] = time.monotonic() + wait
+                    if prior_ticket:
+                        return error.message + prior_hint
+                raise error
+            wait = (_extract_wait_seconds(js.get("data")) or _extract_wait_seconds(js.get("values"))
+                    or _extract_wait_seconds(js))
             if wait:
                 option["resendAt"] = time.monotonic() + wait
             return
 
         # TRUST_DEVICE pushUrl (both device_code and device_push; optional per official IVCode/IVPush)
-        raw_push = str(option.get("pushUrl") or "").strip()
+        raw_push = str(option.get("pushUrl") or "")
         if channel == "device_code":
             if not raw_push:
                 log_login_stage(
@@ -2541,7 +2573,7 @@ class PasswordLoginManager:
                 raise MiCloudError(*_format_identity_error(send_code, stage="send", channel=channel, values=values))
             return
 
-        # device_push: trigger pushUrl when present; allow empty 200 body; reject non-zero JSON code.
+        # device_push: accept only an empty HTTP 200 or an explicit successful JSON/JSONP object.
         if raw_push:
             push_url = self._resolve_allowed_xiaomi_url(
                 raw_push,
@@ -2553,9 +2585,10 @@ class PasswordLoginManager:
                 timeout=20.0,
             )
             self._apply_login_cookies(ac, hs)
-            js_opt = self._parse_jsonp_or_json(bs) if bs and bs.strip() else None
-            send_code = _login_mi_code(js_opt.get("code")) if isinstance(js_opt, dict) and "code" in js_opt else 0
-            sent_ok = sts == 200 and send_code == 0
+            has_body = bool(bs and bs.strip())
+            js_opt = self._parse_jsonp_or_json(bs) if has_body else None
+            send_code = _login_mi_code(js_opt.get("code")) if js_opt is not None else None
+            sent_ok = sts == 200 and (not has_body or send_code == 0)
             log_login_stage(
                 self._logger,
                 mode="password",
@@ -2595,7 +2628,7 @@ class PasswordLoginManager:
 
         worker = threading.Thread(
             target=self._push_poll_loop,
-            args=(flow, lp_url, dict(ac), cancel_ev),
+            args=(flow, lp_url, cancel_ev),
             daemon=True,
             name=f"mcb-2fa-{str(flow['flowId'])[:8]}",
         )
@@ -2628,7 +2661,8 @@ class PasswordLoginManager:
             ],
         }
         if challenge_sent:
-            remaining = math.ceil(active.get("resendAt", 0) - time.monotonic())
+            remaining = math.ceil(max(active.get("resendAt", 0), active.get("rateLimitedUntil", 0))
+                                  - time.monotonic())
             if remaining > 0:
                 payload["resendCooldownSec"] = remaining
         if send_error:
@@ -2858,10 +2892,14 @@ class PasswordLoginManager:
             }
 
         if res.get("notificationUrl"):
-            id_list_url = self._resolve_allowed_xiaomi_url(
-                str(res["notificationUrl"]).replace("/fe/service/identity/authStart", "/identity/list"),
+            notification_url = self._resolve_allowed_xiaomi_url(
+                str(res["notificationUrl"]),
                 "二次验证地址不在小米官方域名白名单内",
             )
+            parsed = urllib.parse.urlsplit(notification_url)
+            id_list_url = parsed._replace(
+                path=parsed.path.replace("/fe/service/identity/authStart", "/identity/list")
+            ).geturl()
             log_login_stage(self._logger, mode="password", stage="identity_list", outcome="started")
             stl, hl, bl = self._http_fn(id_list_url, headers={"Cookie": format_cookie_header(ac)}, timeout=20.0)
             self._apply_login_cookies(ac, hl)
@@ -2985,7 +3023,7 @@ class PasswordLoginManager:
             twofaOptions={opt["channel"]: opt for opt in prepared_list},
             twofaOrder=[opt["channel"] for opt in prepared_list],
             twofaSent=False,
-            twofaTrustSelected=trust_selected is True,
+            twofaTrustSelected=trust_selected is True or trust_selected == "true",
             pushCancel=None,
             pushState=push_state,
         )
@@ -3012,27 +3050,31 @@ class PasswordLoginManager:
             if target not in options:
                 raise MiCloudError("LOGIN_INVALID_INPUT", "所选二次验证方式不可用", 400)
             active = options[target]
-            ac = dict(flow["ac"])
-            prev_cancel = flow.get("pushCancel")
-            if prev_cancel is not None:
-                prev_cancel.set()
             with self._lock:
                 if self._flows.get(fid) is not flow:
                     raise self._flow_not_found()
+                ac = dict(flow["ac"])
+                prev_cancel = flow.get("pushCancel")
+                if prev_cancel is not None:
+                    prev_cancel.set()
+                prior_ticket = (target in ("phone", "email") and flow.get("twofaChannel") == target
+                                and flow.get("twofaSent") is True)
                 flow["twofaKey"] = active["key"]
                 flow["twofaFlag"] = active["flag"]
                 flow["twofaChannel"] = active["channel"]
-                flow["twofaSent"] = False
-                if active["channel"] != "device_push":
-                    flow["pushCancel"] = None
-                    flow["pushState"] = {"status": "idle", "error": None, "account": None}
+                flow["twofaSent"] = prior_ticket
+                # Even a same-channel push restart cancels the previous worker.
+                flow["pushCancel"] = None
+                flow["pushState"] = {"status": "idle", "error": None, "account": None}
             try:
-                self._activate_twofa_channel(flow, ac, active)
-            except MiCloudError:
-                # A retained challenge must keep the server-updated session, even on a send error.
+                send_error = self._activate_twofa_channel(flow, ac, active)
+            except (MiCloudError, OSError, http.client.IncompleteRead):
+                # Keep server-updated cookies, but do not claim any current
+                # ticket on a first send or an unconfirmed non-rate-limit error.
                 with self._lock:
                     if self._flows.get(fid) is flow:
                         flow["ac"] = ac
+                        flow["twofaSent"] = False
                 raise
             with self._lock:
                 if self._flows.get(fid) is not flow:
@@ -3041,7 +3083,7 @@ class PasswordLoginManager:
                 flow["twofaSent"] = True
                 flow["updatedAt"] = time.monotonic()
             prepared_list = [options[ch] for ch in order if ch in options]
-            return self._twofa_payload(fid, active, prepared_list, challenge_sent=True)
+            return self._twofa_payload(fid, active, prepared_list, challenge_sent=True, send_error=send_error or "")
         except MiCloudError as exc:
             keep = exc.code in ("LOGIN_2FA_SEND_FAILED", "LOGIN_INVALID_INPUT")
             raise
@@ -3091,11 +3133,24 @@ class PasswordLoginManager:
             flow["pushState"] = {"status": status, "error": error, "account": account}
             flow["updatedAt"] = time.monotonic()
 
+    def _owns_push_locked(self, flow: dict[str, Any], cancel_ev: threading.Event) -> bool:
+        return (not cancel_ev.is_set()
+                and self._flows.get(flow["flowId"]) is flow
+                and flow.get("phase") == "twofa"
+                and flow.get("pushCancel") is cancel_ev)
+
+    def _publish_push_cookies(self, flow: dict[str, Any], cancel_ev: threading.Event,
+                              cookies: dict[str, str]) -> bool:
+        with self._lock:
+            if not self._owns_push_locked(flow, cancel_ev):
+                return False
+            flow["ac"] = dict(cookies)
+            return True
+
     def _push_poll_loop(
         self,
         flow: dict[str, Any],
         lp_url: str,
-        ac: dict[str, str],
         cancel_ev: threading.Event,
     ) -> None:
         deadline = time.monotonic() + _TWOFA_PUSH_TTL_SEC
@@ -3122,6 +3177,15 @@ class PasswordLoginManager:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            # The activation request may still be committing its cookie
+            # updates; do not poll until its flow claim has been released.
+            with self._lock:
+                if not self._owns_push_locked(flow, cancel_ev):
+                    return
+                ac = None if flow.get("busy") else dict(flow["ac"])
+            if ac is None:
+                cancel_ev.wait(0.05)
+                continue
             try:
                 st, headers, body = self._http_fn(
                     lp_url,
@@ -3136,7 +3200,7 @@ class PasswordLoginManager:
                 emit_poll("failed", err_code="NETWORK_ERROR")
                 self._set_push_state(flow, cancel_ev, "error", error="轮询设备确认状态时网络异常，请点击「重新推送」或切换其他验证方式")
                 return
-            except (OSError, http.client.IncompleteRead):
+            except (OSError, http.client.HTTPException):
                 emit_poll("failed", err_code="NETWORK_ERROR")
                 self._set_push_state(flow, cancel_ev, "error", error="轮询设备确认状态时连接中断，请点击「重新推送」或切换其他验证方式")
                 return
@@ -3157,6 +3221,11 @@ class PasswordLoginManager:
                 return
 
             self._apply_login_cookies(ac, headers)
+            # Publish even waiting/error-code responses before the next
+            # user selection takes a snapshot. A cancelled worker cannot
+            # overwrite the new activation's session.
+            if not self._publish_push_cookies(flow, cancel_ev, ac):
+                return
             payload = self._parse_jsonp_or_json(body)
             if payload is None:
                 emit_poll("failed", http=st, headers=headers, err_code="LOGIN_RESPONSE_INVALID")
@@ -3179,12 +3248,7 @@ class PasswordLoginManager:
                 acquired = False
                 for _ in range(100):
                     with self._lock:
-                        if (
-                            cancel_ev.is_set()
-                            or self._flows.get(fid) is not flow
-                            or flow.get("phase") != "twofa"
-                            or flow.get("pushCancel") is not cancel_ev
-                        ):
+                        if not self._owns_push_locked(flow, cancel_ev):
                             return
                         if flow.get("busy"):
                             pass
@@ -3192,9 +3256,7 @@ class PasswordLoginManager:
                             return
                         else:
                             flow["busy"] = True
-                            # The current worker owns this activation's
-                            # latest session cookies, including poll rotations.
-                            submit_ac = dict(ac)
+                            submit_ac = dict(flow["ac"])
                             acquired = True
                             break
                     cancel_ev.wait(0.05)
@@ -3223,6 +3285,10 @@ class PasswordLoginManager:
                         timeout=20.0,
                     )
                     self._apply_login_cookies(submit_ac, hv)
+                    # An unsuccessful confirmation can still rotate or clear
+                    # session state needed for the next available method.
+                    if not self._publish_push_cookies(flow, cancel_ev, submit_ac):
+                        return
                     if stv != 200:
                         log_login_stage(
                             self._logger,
@@ -3262,7 +3328,7 @@ class PasswordLoginManager:
                                 flow, submit_ac, dict(flow["sp"]), candidates, jv,
                                 auto_send_single=False, publish_push=True,
                             )
-                        except (MiCloudError, OSError, http.client.IncompleteRead) as exc:
+                        except (MiCloudError, OSError, http.client.HTTPException) as exc:
                             error = (exc.message if isinstance(exc, MiCloudError)
                                      else "准备后续身份验证时网络异常，请重新登录")
                             # The confirmed device challenge has been consumed.
@@ -3286,7 +3352,7 @@ class PasswordLoginManager:
                             flow["updatedAt"] = time.monotonic()
                 except MiCloudError as exc:
                     self._set_push_state(flow, cancel_ev, "error", error=exc.message)
-                except (OSError, http.client.IncompleteRead):
+                except (OSError, http.client.HTTPException):
                     self._set_push_state(flow, cancel_ev, "error", error="提交设备确认时网络异常，请重试")
                 finally:
                     with self._lock:

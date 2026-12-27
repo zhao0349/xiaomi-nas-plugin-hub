@@ -2957,12 +2957,20 @@ test('MiCloudBackup demo supports configurable runHistoryLimit with immediate pr
   assert.equal(runsOnly.runHistoryLimit, 100);
   assert.ok(Array.isArray(runsOnly.runs));
   assert.equal((runsOnly.runs as unknown[]).length, 30);
+  const readRuns = async (query: string) => (await (await router.handleFetch(`/demo/micloudbackup/api/runs${query}`)).json()) as { runs: Array<{ taskId: string }>; runHistoryLimit: number };
+  const filtered = await readRuns('?taskId=task_demo_1&limit=2');
+  assert.equal(filtered.runs.length, 2);
+  assert.ok(filtered.runs.every((r) => r.taskId === 'task_demo_1'));
+  assert.equal(filtered.runHistoryLimit, 100);
+  assert.equal((await readRuns('?taskId=no-such-task')).runs.length, 0);
+  assert.equal((await readRuns('?limit=-1')).runs.length, 1);
+  assert.equal((await readRuns('?limit=bad')).runs.length, 30);
 });
 
 test('MiCloudBackup demo supports 2FA device_push polling, channel switching, verify, and cancel', async () => {
   const router = new DemoBackendRouter();
   const mock = router.plugins.micloudbackup as unknown as {
-    passwordFlows: Map<string, { code: string }>;
+    passwordFlows: Map<string, { code: string; cooldowns?: Record<string, number> }>;
   };
   const post = async (path: string, body: Record<string, unknown>) => {
     const resp = await router.handleFetch(`/demo/micloudbackup/api/accounts/login-password/${path}`, {
@@ -3006,6 +3014,24 @@ test('MiCloudBackup demo supports 2FA device_push polling, channel switching, ve
   assert.equal(switched.data.channel, 'phone');
   assert.equal(switched.data.challengeSent, true);
   assert.ok(Number(switched.data.resendCooldownSec) > 0);
+  // A resend of the same live challenge is a no-op during its cooldown.
+  const phoneCooldown = mock.passwordFlows.get(fid2)!.cooldowns!.phone;
+  const resend = await post('twofa-select', { flowId: fid2, channel: 'phone' });
+  assert.equal(resend.status, 200);
+  assert.equal(resend.data.challengeSent, true);
+  assert.equal(mock.passwordFlows.get(fid2)!.cooldowns!.phone, phoneCooldown);
+  // Choosing another method invalidates the active ticket. Switching back
+  // during a previously issued cooldown cannot silently revive that ticket.
+  assert.equal((await post('twofa-select', { flowId: fid2, channel: 'email' })).status, 200);
+  const stillCooling = await post('twofa-select', { flowId: fid2, channel: 'phone' });
+  assert.equal(stillCooling.status, 429);
+  assert.equal(stillCooling.data.errorCode, 'LOGIN_2FA_SEND_FAILED');
+  assert.equal((await post('verify', { flowId: fid2, code: '123456' })).status, 400);
+  mock.passwordFlows.get(fid2)!.cooldowns!.phone = Date.now() - 1;
+  const freshPhone = await post('twofa-select', { flowId: fid2, channel: 'phone' });
+  assert.equal(freshPhone.status, 200);
+  assert.equal(freshPhone.data.challengeSent, true);
+  assert.ok(Number(freshPhone.data.resendCooldownSec) > 0);
   assert.equal((await poll(fid2)).status, 'idle');
   const wrong = await post('verify', { flowId: fid2, code: '000000' });
   assert.equal(wrong.status, 400);
@@ -3027,6 +3053,13 @@ test('MiCloudBackup demo supports 2FA device_push polling, channel switching, ve
       const result = await poll(fid);
       assert.equal(result.status, 'twofa_required');
       assert.equal(result.account, null);
+      assert.equal(result.error, null);
+      // Repeated status reads retain the same complete response shape while
+      // the second factor is still waiting for an explicit send.
+      const repeated = await poll(fid);
+      assert.equal(repeated.status, 'twofa_required');
+      assert.equal(repeated.account, null);
+      assert.equal(repeated.error, null);
       next = result.challenge;
     } else {
       next = (await post('verify', { flowId: fid, code: '123456' })).data;

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
@@ -133,46 +133,59 @@ export function MiCloudBackupWorkbench() {
     setModalErrorSeq((s) => s + 1);
   }, []);
 
+  // Full and partial reads publish to the same state; a later request owns it.
   const abortRef = useRef<AbortController | null>(null);
   const tabRefreshAbortRef = useRef<AbortController | null>(null);
+  const failedAbortRef = useRef<AbortController | null>(null);
 
-  const refreshState = useCallback(async (quiet = false) => {
+  const beginRefresh = useCallback(() => {
     abortRef.current?.abort();
     const ctrl = new AbortController();
     abortRef.current = ctrl;
+    return ctrl;
+  }, []);
+
+  const finishRefresh = useCallback((ctrl: AbortController) => {
+    if (abortRef.current === ctrl) abortRef.current = null;
+  }, []);
+
+  const refreshState = useCallback(async (quiet = false): Promise<MiCloudStateResponse | null> => {
+    const ctrl = beginRefresh();
     if (!quiet) setError('');
     try {
       const resp = await mcbGet<MiCloudStateResponse>('state', ctrl.signal);
       if (!ctrl.signal.aborted) {
         setState(resp);
         setLoading(false);
+        return resp;
       }
     } catch (e) {
       if (!ctrl.signal.aborted) {
         setError(e instanceof Error ? e.message : '无法读取小米云备份状态');
         setLoading(false);
       }
+    } finally {
+      finishRefresh(ctrl);
     }
-  }, []);
+    return null;
+  }, [beginRefresh, finishRefresh]);
 
-  const refreshTasksOnly = useCallback(async (signal?: AbortSignal) => {
+  const refreshTasksOnly = useCallback(async (signal: AbortSignal) => {
     const resp = await mcbGet<{
       defaultDataRoot?: string;
       queue: MiCloudStateResponse['queue'];
       tasks: MiCloudTaskSummary[];
     }>('tasks', signal);
-    if (!signal?.aborted) {
-      setState((prev) =>
-        prev
-          ? {
-              ...prev,
-              defaultDataRoot: resp.defaultDataRoot ?? prev.defaultDataRoot,
-              queue: resp.queue,
-              tasks: resp.tasks,
-            }
-          : prev,
-      );
-    }
+    if (signal.aborted) return null;
+    setState((prev) =>
+      prev ? {
+        ...prev,
+        defaultDataRoot: resp.defaultDataRoot ?? prev.defaultDataRoot,
+        queue: resp.queue,
+        tasks: resp.tasks,
+      } : prev,
+    );
+    return resp.tasks;
   }, []);
 
   const handleRefreshCurrentTab = useCallback(async () => {
@@ -180,8 +193,7 @@ export function MiCloudBackupWorkbench() {
       await refreshState(false);
       return;
     }
-    tabRefreshAbortRef.current?.abort();
-    const ctrl = new AbortController();
+    const ctrl = beginRefresh();
     tabRefreshAbortRef.current = ctrl;
     setTabRefreshing(true);
     try {
@@ -223,26 +235,39 @@ export function MiCloudBackupWorkbench() {
         toast(e instanceof Error ? e.message : fallback);
       }
     } finally {
+      finishRefresh(ctrl);
       if (tabRefreshAbortRef.current === ctrl) {
         tabRefreshAbortRef.current = null;
         setTabRefreshing(false);
       }
     }
-  }, [refreshState, refreshTasksOnly, state, tab, toast]);
+  }, [beginRefresh, finishRefresh, refreshState, refreshTasksOnly, state, tab, toast]);
+
+  useLayoutEffect(() => {
+    // Changing pages cancels that page's explicit read, not a global poll.
+    setTabRefreshing(false);
+    return () => {
+      const ctrl = tabRefreshAbortRef.current;
+      tabRefreshAbortRef.current = null;
+      ctrl?.abort();
+      if (ctrl) finishRefresh(ctrl);
+    };
+  }, [tab, finishRefresh]);
+
+  useLayoutEffect(() => () => {
+    abortRef.current?.abort();
+    failedAbortRef.current?.abort();
+  }, []);
 
   useEffect(() => {
     void refreshState(false);
-    return () => {
-      abortRef.current?.abort();
-      tabRefreshAbortRef.current?.abort();
-    };
   }, [refreshState]);
 
   const hasActiveQueue = Boolean(state?.queue.activeTaskId || (state?.queue.queuedTaskIds?.length ?? 0) > 0);
   useEffect(() => {
     const intervalMs = hasActiveQueue ? 2500 : 12000;
     const timer = window.setInterval(() => {
-      if (!document.hidden) void refreshState(true);
+      if (!document.hidden && !abortRef.current) void refreshState(true);
     }, intervalMs);
     return () => window.clearInterval(timer);
   }, [hasActiveQueue, refreshState]);
@@ -327,6 +352,7 @@ export function MiCloudBackupWorkbench() {
         recentRuns: MiCloudRunRecord[];
       }>('runs/settings', { limit: nextLimit });
       const applied = normalizeRunHistoryLimit(resp.runHistoryLimit);
+      abortRef.current?.abort();
       setState((prev) =>
         prev
           ? {
@@ -397,17 +423,27 @@ export function MiCloudBackupWorkbench() {
       />
     ) : null;
 
+  const closeFailedModal = () => {
+    failedAbortRef.current?.abort();
+    setModalError('');
+    setFailedTask(null);
+  };
+
   const openFailedModal = async (task: MiCloudTaskSummary) => {
+    failedAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    failedAbortRef.current = ctrl;
     setModalError('');
     setFailedTask(task);
+    setFailedItems([]);
     setFailedLoading(true);
     try {
-      const resp = await mcbGet<{ items: MiCloudFailedItem[] }>(`tasks/failed?taskId=${encodeURIComponent(task.id)}`);
-      setFailedItems(resp.items || []);
+      const resp = await mcbGet<{ items: MiCloudFailedItem[] }>(`tasks/failed?taskId=${encodeURIComponent(task.id)}`, ctrl.signal);
+      if (!ctrl.signal.aborted) setFailedItems(resp.items || []);
     } catch (e) {
-      showModalError(e instanceof Error ? e.message : '读取失败项列表出错');
+      if (!ctrl.signal.aborted) showModalError(e instanceof Error ? e.message : '读取失败项列表出错');
     } finally {
-      setFailedLoading(false);
+      if (!ctrl.signal.aborted) setFailedLoading(false);
     }
   };
 
@@ -1318,11 +1354,9 @@ export function MiCloudBackupWorkbench() {
       <HyperGlassModal
         isOpen={Boolean(failedTask)}
         modalId="mcb-failed-modal"
+        closeDisabled={modalBusy}
         title={`失败文件列表：${failedTask?.name || ''}`}
-        onClose={() => {
-          setModalError('');
-          setFailedTask(null);
-        }}
+        onClose={closeFailedModal}
         footer={
           <div className="mcb-modal-footer-stack">
             {modalError ? (
@@ -1346,8 +1380,7 @@ export function MiCloudBackupWorkbench() {
                   setModalError('');
                   try {
                     await mcbPost('tasks/clear-failed', { taskId: failedTask.id });
-                    setFailedTask(null);
-                    setModalError('');
+                    closeFailedModal();
                     toast('已清空失败项列表');
                     void refreshState(true);
                   } catch (e) {
@@ -1369,8 +1402,7 @@ export function MiCloudBackupWorkbench() {
                   setModalError('');
                   try {
                     await mcbPost('tasks/retry-failed', { taskId: failedTask.id });
-                    setFailedTask(null);
-                    setModalError('');
+                    closeFailedModal();
                     toast('已将失败文件加入重试队列');
                     void refreshState(true);
                   } catch (e) {
@@ -1407,6 +1439,7 @@ export function MiCloudBackupWorkbench() {
       <HyperGlassModal
         isOpen={Boolean(confirmDeleteAccount)}
         modalId="mcb-delete-account-modal"
+        closeDisabled={modalBusy}
         title={`移除账号：${confirmDeleteAccount?.nickname || ''}`}
         onClose={() => {
           setModalError('');
@@ -1475,6 +1508,7 @@ export function MiCloudBackupWorkbench() {
       <HyperGlassModal
         isOpen={Boolean(confirmDeleteTask)}
         modalId="mcb-delete-task-modal"
+        closeDisabled={modalBusy}
         title={`删除任务：${confirmDeleteTask?.name || ''}`}
         onClose={() => {
           setModalError('');
@@ -1543,10 +1577,14 @@ export function MiCloudBackupWorkbench() {
         accounts={accounts}
         onClose={() => setBatchModalOpen(false)}
         onTasksChanged={async () => {
+          const ctrl = beginRefresh();
           try {
-            await refreshTasksOnly();
+            return await refreshTasksOnly(ctrl.signal);
           } catch {
-            await refreshState(true);
+            if (ctrl.signal.aborted) return null;
+            return (await refreshState(true))?.tasks ?? null;
+          } finally {
+            finishRefresh(ctrl);
           }
         }}
         onNotify={(msg) => toast(msg)}

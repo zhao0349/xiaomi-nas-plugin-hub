@@ -807,6 +807,33 @@ class NoteSummaryTest(unittest.TestCase):
             svc.run_next_job_sync()
             self.assertEqual(client.fetched, [])
 
+            # A corrupted unpublished checkpoint must not be accepted as complete.
+            client.threads[0] = _make_th("t1", "tag_1_v2", 2, 1700000099998, "m1_2")
+            client.messages["t1"].append({"id": "m1_2", "address": "10081", "body": "msg-1-2", "folder": 0})
+            fingerprint = service.sms_thread_fingerprint(client.threads[0]["entry"])
+            ledger.save_sms_thread_checkpoints(tid, [("t1", fingerprint, client.messages["t1"])])
+            for corrupt in ("{", "{}", "[1]"):
+                with self.subTest(corrupt=corrupt):
+                    with ledger._lock, ledger._conn:
+                        ledger._conn.execute("UPDATE sms_thread_cache SET messages_json = ? WHERE task_id = ? AND thread_id = 't1'",
+                                             (corrupt, tid))
+                    before = archive_path.read_bytes()
+                    client.fetched.clear()
+                    svc.enqueue_task(tid)
+                    svc.run_next_job_sync()
+                    result = svc.list_runs(task_id=tid, limit=1)[0]
+                    self.assertEqual(result["status"], "failed")
+                    self.assertIn("保留原归档与检查点", result["message"])
+                    self.assertEqual(archive_path.read_bytes(), before)
+                    self.assertEqual(ledger.get_sms_thread_cache_meta(tid)["t1"][1:], (False, True))
+                    self.assertEqual(ledger._conn.execute("SELECT messages_json FROM sms_thread_cache WHERE task_id = ? AND thread_id = 't1'", (tid,)).fetchone()[0], corrupt)
+            ledger.save_sms_thread_checkpoints(tid, [("t1", fingerprint, client.messages["t1"])])
+            svc.enqueue_task(tid)
+            svc.run_next_job_sync()
+            self.assertEqual(client.fetched, [])
+            self.assertEqual(json.loads(archive_path.read_text(encoding="utf-8"))["count"], 6)
+            self.assertEqual(ledger.get_sms_thread_cache_meta(tid)["t1"][1:], (True, False))
+
             # Reset & delete clean up sms_thread_cache.
             ledger.reset_task_target_state(tid)
             self.assertEqual(ledger.get_sms_thread_cache_meta(tid), {})

@@ -52,9 +52,9 @@ export function activeQrImage(status: string, url: string): string {
   return status === 'waiting' || status === 'scanned' ? url : '';
 }
 
-export async function pollQrLoginStatus(flowId: string, get = mcbGet): Promise<QrStatusResp | null> {
+export async function pollQrLoginStatus(flowId: string, get = mcbGet, signal?: AbortSignal): Promise<QrStatusResp | null> {
   try {
-    return await get<QrStatusResp>(`accounts/login-qr/status?flowId=${encodeURIComponent(flowId)}`);
+    return await get<QrStatusResp>(`accounts/login-qr/status?flowId=${encodeURIComponent(flowId)}`, signal);
   } catch (error) {
     if (error instanceof MiCloudApiError && error.code === 'QR_FLOW_NOT_FOUND') {
       return { flowId, status: 'expired', error: '扫码会话已失效，请刷新二维码。', account: null };
@@ -109,9 +109,9 @@ export interface TwofaStatusResp {
   account: MiCloudAccountSummary | null;
 }
 
-export async function pollTwofaPushStatus(flowId: string, get = mcbGet): Promise<TwofaStatusResp | null> {
+export async function pollTwofaPushStatus(flowId: string, get = mcbGet, signal?: AbortSignal): Promise<TwofaStatusResp | null> {
   try {
-    return await get<TwofaStatusResp>(`accounts/login-password/twofa-status?flowId=${encodeURIComponent(flowId)}`);
+    return await get<TwofaStatusResp>(`accounts/login-password/twofa-status?flowId=${encodeURIComponent(flowId)}`, signal);
   } catch (error) {
     if (error instanceof MiCloudApiError && error.code === 'LOGIN_FLOW_NOT_FOUND') {
       return {
@@ -125,6 +125,29 @@ export async function pollTwofaPushStatus(flowId: string, get = mcbGet): Promise
     }
     return null; // Keep polling on a transient network failure.
   }
+}
+
+// Schedule only after the preceding response. Cancelling also aborts any
+// in-flight request and prevents a late response from publishing state.
+export function startLoginStatusPolling<T>(
+  poll: (signal: AbortSignal) => Promise<T | null>,
+  onStatus: (status: T) => void,
+  intervalMs = 2000,
+): () => void {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout>;
+  const tick = async () => {
+    if (controller.signal.aborted) return;
+    const status = await poll(controller.signal);
+    if (controller.signal.aborted) return;
+    if (status !== null) onStatus(status);
+    if (!controller.signal.aborted) timer = setTimeout(() => void tick(), intervalMs);
+  };
+  timer = setTimeout(() => void tick(), intervalMs);
+  return () => {
+    controller.abort();
+    clearTimeout(timer);
+  };
 }
 
 interface PasswordStartResp {
@@ -175,7 +198,7 @@ export function AccountLoginModal({
   const [qrFlowId, setQrFlowId] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [qrStatus, setQrStatus] = useState<string>('');
-  const pollTimerRef = useRef<number | null>(null);
+  const cancelQrPollRef = useRef<(() => void) | null>(null);
   const activeFlowRef = useRef<string>('');
   const qrReqSeqRef = useRef(0);
 
@@ -210,9 +233,7 @@ export function AccountLoginModal({
   }, [resendDeadline, isOpen]);
   const [twofaPushStatus, setTwofaPushStatus] = useState<string>('');
   const [twofaCode, setTwofaCode] = useState('');
-  const pushPollTimerRef = useRef<number | null>(null);
-  const activePushFlowRef = useRef('');
-  const pushReqSeqRef = useRef(0);
+  const cancelPushPollRef = useRef<(() => void) | null>(null);
 
   // Import state
   const [curlText, setCurlText] = useState('');
@@ -222,10 +243,8 @@ export function AccountLoginModal({
 
   const stopQrPolling = useCallback((cancelRemote: boolean) => {
     qrReqSeqRef.current += 1;
-    if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
+    cancelQrPollRef.current?.();
+    cancelQrPollRef.current = null;
     const fid = activeFlowRef.current;
     activeFlowRef.current = '';
     if (cancelRemote && fid) {
@@ -234,12 +253,8 @@ export function AccountLoginModal({
   }, []);
 
   const stopPushPolling = useCallback(() => {
-    pushReqSeqRef.current += 1;
-    if (pushPollTimerRef.current !== null) {
-      window.clearInterval(pushPollTimerRef.current);
-      pushPollTimerRef.current = null;
-    }
-    activePushFlowRef.current = '';
+    cancelPushPollRef.current?.();
+    cancelPushPollRef.current = null;
   }, []);
 
   const cancelPasswordFlowRemote = useCallback(() => {
@@ -268,10 +283,10 @@ export function AccountLoginModal({
     setTwofaCode('');
   }, [stopPushPolling, cancelPasswordFlowRemote]);
 
-  const showChallenge = useCallback((resp: PasswordStartResp) => {
+  const showChallenge = useCallback((resp: PasswordStartResp, preserveCode = false) => {
     if (!resp.flowId) return;
     const nextChannel: TwofaChannel = resp.channel || 'phone';
-    const sent = resp.challengeSent !== false && !resp.sendError;
+    const sent = resp.challengeSent === true || (resp.challengeSent === undefined && !resp.sendError);
     setError('');
     pwFlowRef.current = resp.flowId;
     setPwFlowId(resp.flowId);
@@ -285,27 +300,23 @@ export function AccountLoginModal({
     const time = Date.now();
     setNow(time);
     setResendDeadline(sent ? twofaResendDeadline(resp.resendCooldownSec, time) : 0);
-    setTwofaCode('');
+    if (!sent || !preserveCode) setTwofaCode('');
     setTwofaPushStatus('');
   }, []);
 
   const startPushPolling = useCallback((flowId: string) => {
     stopPushPolling();
-    const seq = pushReqSeqRef.current;
-    activePushFlowRef.current = flowId;
     setTwofaPushStatus('waiting');
-    pushPollTimerRef.current = window.setInterval(async () => {
-      const fid = activePushFlowRef.current;
-      if (!fid || pushReqSeqRef.current !== seq) return;
-      const st = await pollTwofaPushStatus(fid);
-      if (!st || activePushFlowRef.current !== fid || pushReqSeqRef.current !== seq) return;
+    cancelPushPollRef.current = startLoginStatusPolling((signal) => pollTwofaPushStatus(flowId, mcbGet, signal), (st) => {
+      if (pwFlowRef.current !== flowId) return;
       if (st.status === 'completed' && st.account) {
         stopPushPolling();
         pwFlowRef.current = '';
         onSuccess(st.account);
-      } else if (st.status === 'twofa_required' && st.challenge?.flowId === fid && st.challenge.challengeSent === false) {
+      } else if (st.status === 'twofa_required' && st.challenge?.flowId === flowId && st.challenge.challengeSent === false) {
         stopPushPolling();
         showChallenge(st.challenge);
+        if (st.challenge.sendError) showError(st.challenge.sendError);
       } else if (st.terminal || st.status === 'twofa_required') {
         clearPasswordChallenge(!st.terminal);
         showError(st.error || '验证响应不完整，请重新登录。');
@@ -316,7 +327,7 @@ export function AccountLoginModal({
       } else {
         setTwofaPushStatus(st.status);
       }
-    }, 2000);
+    });
   }, [onSuccess, showError, showChallenge, clearPasswordChallenge, stopPushPolling]);
 
   const resetAll = useCallback(() => {
@@ -340,19 +351,16 @@ export function AccountLoginModal({
   // queued credential response can publish state into a subsequent opening.
   useLayoutEffect(() => () => {
     credentialRequests.current.cancel();
-  }, [isOpen, reloginAccount?.accountId]);
+    stopQrPolling(true);
+    stopPushPolling();
+    cancelPasswordFlowRemote();
+  }, [isOpen, reloginAccount?.accountId, stopQrPolling, stopPushPolling, cancelPasswordFlowRemote]);
 
   useEffect(() => {
     resetAll();
     if (!isOpen) return;
     setTab('qr');
-    return () => {
-      stopQrPolling(true);
-      stopPushPolling();
-      cancelPasswordFlowRemote();
-      credentialRequests.current.cancel();
-    };
-  }, [isOpen, reloginAccount?.accountId, resetAll, stopQrPolling, stopPushPolling, cancelPasswordFlowRemote]);
+  }, [isOpen, reloginAccount?.accountId, resetAll]);
 
   const startQr = useCallback(async () => {
     stopQrPolling(true);
@@ -372,11 +380,8 @@ export function AccountLoginModal({
       activeFlowRef.current = resp.flowId;
       setQrDataUrl(resp.qrDataUrl || '');
       setQrStatus('waiting');
-      pollTimerRef.current = window.setInterval(async () => {
-        const fid = activeFlowRef.current;
-        if (!fid) return;
-        const st = await pollQrLoginStatus(fid);
-        if (!st || activeFlowRef.current !== fid) return;
+      cancelQrPollRef.current = startLoginStatusPolling((signal) => pollQrLoginStatus(resp.flowId, mcbGet, signal), (st) => {
+        if (activeFlowRef.current !== resp.flowId || qrReqSeqRef.current !== seq) return;
         setQrStatus(st.status);
         if (st.status === 'completed' && st.account) {
           stopQrPolling(false);
@@ -385,7 +390,7 @@ export function AccountLoginModal({
           stopQrPolling(false);
           showError(st.error || '扫码登录未完成，请刷新二维码。');
         }
-      }, 2000);
+      });
     } catch (e) {
       if (qrReqSeqRef.current !== seq) return;
       setQrStatus('error');
@@ -426,9 +431,9 @@ export function AccountLoginModal({
     onClose();
   };
 
-  const applyTwofaResp = (resp: PasswordStartResp) => {
+  const applyTwofaResp = (resp: PasswordStartResp, preserveCode = false) => {
     stopPushPolling();
-    showChallenge(resp);
+    showChallenge(resp, preserveCode);
     if (resp.sendError) showError(resp.sendError);
     else if (resp.flowId && resp.channel === 'device_push' && resp.challengeSent !== false) {
       startPushPolling(resp.flowId);
@@ -511,8 +516,12 @@ export function AccountLoginModal({
         channel,
       }, request.signal);
       if (!credentialRequests.current.isCurrent(request)) return;
-      if (resp.status === 'twofa_required' && resp.flowId) {
-        applyTwofaResp(resp);
+      if (resp.status === 'twofa_required' && resp.flowId === pwFlowId) {
+        // A failed resend does not necessarily invalidate the preceding ticket.
+        // Only the backend may confirm that entry can still be attempted.
+        const preserveCode = Boolean(resp.sendError) && resp.challengeSent === true
+          && resp.channel === channel && channel === sentChannel;
+        applyTwofaResp(resp, preserveCode);
       } else {
         clearPasswordChallenge();
         showError('切换验证方式响应不完整，请重新提交账号密码登录。');
@@ -556,6 +565,7 @@ export function AccountLoginModal({
         showError('刷新验证码响应不完整，请重新点击「登录」。');
         return;
       }
+      pwFlowRef.current = resp.flowId;
       setPwFlowId(resp.flowId);
       setCaptchaUrl(resp.captchaDataUrl);
       setCaptchaCode('');

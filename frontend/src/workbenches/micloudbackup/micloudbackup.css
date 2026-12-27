@@ -1114,6 +1114,10 @@
 
 .mcb-footer-alert-text {
   margin: 0;
+  overflow-wrap: anywhere;
+  max-height: 22vh;
+  max-height: 22dvh;
+  overflow-y: auto;
 }
 
 @keyframes mcb-danger-banner-arrive {
