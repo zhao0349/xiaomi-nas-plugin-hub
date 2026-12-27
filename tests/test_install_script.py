@@ -7,7 +7,9 @@ import importlib.util
 import io
 import json
 import os
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -22,6 +24,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from hub.deploy import detect_owner_user_ids
 from hub.installer import HubInstaller
 from hub.manifest import catalog_document, copy_catalog_index
 from hub.security import LanAuthManager
@@ -200,9 +203,14 @@ class InstallScriptTest(unittest.TestCase):
                 "owner-final-password-123",
             ])
             tty_output = io.StringIO()
+
+            def read_secret(prompt):
+                tty_output.write(prompt)
+                return next(secret_inputs)
+
             fake_tty = mod.InteractiveTerminal(
                 read_line=lambda: "",
-                read_secret=lambda _prompt: next(secret_inputs),
+                read_secret=read_secret,
                 write=tty_output.write,
                 close=lambda: None,
             )
@@ -427,6 +435,15 @@ class InstallScriptTest(unittest.TestCase):
             plugin_dir = root / "data/plugin"
             plugin_dir.mkdir(parents=True)
             (plugin_dir / "u10001.list").write_text("{}", encoding="utf-8")
+            # A native launcher can survive without native-access.json. Its info
+            # normally contains a version but no user_id.
+            hub_dir = plugin_dir / "plugin-hub"
+            hub_dir.mkdir()
+            for entry in ('{"info":{"version":"1.0.0"}}', '{"info":null}', '{'):
+                with self.subTest(entry=entry):
+                    (hub_dir / "native-entry.json").write_text(entry, encoding="utf-8")
+                    self.assertEqual(mod.resolve_owner_id(root, None, None), "u10001")
+                    self.assertEqual(detect_owner_user_ids(root), (None, ["u10001"]))
             (plugin_dir / "u10002.list").write_text("{}", encoding="utf-8")
 
             with self.assertRaises(mod.InstallerError) as exc:
@@ -434,21 +451,197 @@ class InstallScriptTest(unittest.TestCase):
             self.assertEqual(exc.exception.code, "AMBIGUOUS_USER_ID")
 
             buf = io.StringIO()
-            tty = mod.InteractiveTerminal(
-                read_line=lambda: "2\n",
-                read_secret=lambda _p: "",
-                write=buf.write,
-                close=lambda: None,
-            )
+            # Bad bytes must not select a default owner, cancel the prompt or confirm repair.
+            answers = io.BytesIO(b"\xff\n2\n\xff\nu10001\ny\xff\n")
+            tty = mod._wrap_tty_stream(0, answers, buf)
             self.assertEqual(mod.resolve_owner_id(root, None, tty), "u10002")
+            self.assertIn("输入无效", buf.getvalue())
             self.assertIn("[1] u10001", buf.getvalue())
             self.assertIn("[2] u10002", buf.getvalue())
+            self.assertEqual(mod.resolve_owner_id(root / "empty", None, tty), "u10001")
+            self.assertFalse(mod._confirm_repair(tty, HUB_VERSION))
 
-            access = root / "data/plugin/plugin-hub/native-access.json"
-            access.parent.mkdir(parents=True)
+            access = hub_dir / "native-access.json"
             access.write_text('{"user_id": "u10005"}', encoding="utf-8")
             self.assertEqual(mod.resolve_owner_id(root, None, None), "u10005")
             self.assertEqual(mod.resolve_owner_id(root, "10099", None), "u10099")
+
+    def test_initial_password_requires_echo_control_or_redirected_input(self) -> None:
+        reader = io.BytesIO(b"unread\n")
+        writer = io.StringIO()
+        tty = self.mod._wrap_tty_stream(0, reader, writer)
+        with patch.object(self.mod, "termios", None), self.assertRaises(self.mod.InstallerError) as error:
+            tty.read_secret("password: ")
+        self.assertEqual(error.exception.code, "LAN_PASSWORD_REQUIRED")
+        self.assertEqual(reader.tell(), 0)
+        self.assertEqual(writer.getvalue(), "")
+
+        # A piped shell script leaves no password on the saved stdin descriptor.
+        with tempfile.TemporaryFile() as source, patch.object(self.mod, "_ORIG_STDIN_FD", source.fileno()):
+            with self.assertRaises(self.mod.InstallerError) as error:
+                self.mod.read_password_from_stdin()
+            self.assertEqual(error.exception.code, "LAN_PASSWORD_REQUIRED")
+            self.assertIn("curl | sh", str(error.exception))
+            source.write("测试首次部署的非 ASCII 密码\n".encode("utf-8"))
+            source.seek(0)
+            self.assertEqual(self.mod.read_password_from_stdin(), "测试首次部署的非 ASCII 密码")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX SSH shell")
+    def test_invalid_password_encoding_stops_both_installers_before_saving(self) -> None:
+        mod = self.mod
+        tag = f"v{HUB_VERSION}"
+        opener = self._make_opener({
+            f"{mod.CNB_RAW_STABLE}/{mod.MANIFEST_NAME}": self.manifest,
+            f"{mod.CNB_RAW_STABLE}/{mod.MANIFEST_SIG_NAME}": self.manifest_sig,
+            mod.cnb_release_asset_url(tag, mod.ARCHIVE_NAME): self.archive,
+            mod.cnb_release_asset_url(tag, mod.SIGNATURE_NAME): self.archive_sig,
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nas"
+            (root / "data/plugin").mkdir(parents=True)
+            (root / "data/plugin/u10001.list").write_text("{}", encoding="utf-8")
+            auth_file = root / "data/plugin/plugin-hub/security/lan-auth.json"
+            args = mod.build_parser().parse_args(["--root", str(root), "--channel", "cnb", "--lan-password-stdin"])
+            # The longer input used to pass the length check after lossy decoding.
+            for count in (6, 12):
+                data = b"\xb2\xe2" * count + b"\n"
+                with self.subTest(count=count), tempfile.TemporaryFile() as source:
+                    source.write(data)
+                    source.seek(0)
+                    with (patch.object(mod, "OFFICIAL_PUBLIC_KEY_PEM", self.pub_pem),
+                          patch.object(mod, "OFFICIAL_PUBLIC_KEY_SHA256", self.fp),
+                          patch.object(mod, "_ORIG_STDIN_FD", source.fileno()),
+                          contextlib.redirect_stdout(io.StringIO()),
+                          self.assertRaisesRegex(mod.InstallerError, "UTF-8") as failure):
+                        mod.run_installer(args, opener=opener, tty_factory=lambda: None)
+                    self.assertEqual(failure.exception.code, "LAN_PASSWORD_REQUIRED")
+                    self.assertFalse(auth_file.exists())
+
+                    proc = subprocess.run(
+                        ["/bin/sh", str(REPO_ROOT / "scripts/deploy.sh"), "install", "--root", str(root),
+                         "--catalog", str(self.catalog_dir), "--trust-catalog-key", "--lan-password-stdin", "--json"],
+                        input=data, capture_output=True,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertNotIn(b"Traceback", proc.stderr)
+                    payload = json.loads(proc.stdout)
+                    self.assertEqual(payload["errorCode"], "LAN_PASSWORD_REQUIRED")
+                    self.assertIn("UTF-8", payload["error"])
+                    self.assertFalse(auth_file.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX SSH terminal")
+    def test_password_prompt_stops_on_echo_errors_and_restores_after_interrupt(self) -> None:
+        mod = self.mod
+        termios = mod.termios
+        reader, writer = io.BytesIO(b"unread\n"), io.StringIO()
+        tty = mod._wrap_tty_stream(0, reader, writer)
+        original = [0, 0, 0, termios.ECHO]
+        with (patch.object(os, "isatty", return_value=True),
+              patch.object(mod, "_ORIG_STDIN_FD", 0),
+              patch.object(termios, "tcgetattr", return_value=original),
+              patch.object(termios, "tcsetattr") as change):
+            with self.assertRaisesRegex(mod.InstallerError, "去掉 --lan-password-stdin") as failure:
+                mod.read_password_from_stdin()
+            self.assertEqual(failure.exception.code, "LAN_PASSWORD_REQUIRED")
+
+            change.side_effect = termios.error("cannot disable")
+            with self.assertRaisesRegex(mod.InstallerError, "关闭终端回显"):
+                mod.prompt_initial_password(tty)
+            self.assertEqual(change.call_count, 1)
+            self.assertEqual(writer.getvalue(), "")
+            self.assertEqual(reader.tell(), 0)
+
+            change.reset_mock(side_effect=True)
+            with patch.object(reader, "readline", side_effect=KeyboardInterrupt), self.assertRaises(mod.InstallerError) as failure:
+                mod.prompt_initial_password(tty)
+            self.assertEqual(failure.exception.code, "PASSWORD_INPUT_CANCELLED")
+            flags = termios.TCSAFLUSH | getattr(termios, "TCSASOFT", 0)
+            self.assertEqual([c.args for c in change.call_args_list], [(0, flags, [0, 0, 0, 0]), (0, flags, original)])
+
+            change.side_effect = [None, termios.error("cannot restore")]
+            with self.assertRaisesRegex(mod.InstallerError, "reset"):
+                tty.read_secret("password: ")
+            self.assertTrue(writer.getvalue().endswith("password: \n"))
+
+            change.side_effect = [None, termios.error("cannot restore")]
+            with (patch.object(writer, "flush", side_effect=[None, BrokenPipeError()]),
+                  self.assertRaisesRegex(mod.InstallerError, "reset")):
+                tty.read_secret("password: ")
+
+    @unittest.skipUnless(hasattr(os, "openpty"), "POSIX SSH terminal")
+    def test_tty_invalid_password_bytes_and_sigterm_at_echo_change(self) -> None:
+        mod = self.mod
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        os.set_blocking(slave, False)
+        with patch.object(mod, "_ORIG_STDIN_FD", slave), contextlib.redirect_stderr(io.StringIO()) as writer:
+            tty = mod.open_interactive_terminal()
+        self.addCleanup(tty.close)
+        original = mod.termios.tcgetattr(slave)
+        set_attrs = mod.termios.tcsetattr
+
+        def interrupt_after_change(fd, flags, attrs):
+            set_attrs(fd, flags, attrs)
+            if not attrs[3] & mod.termios.ECHO:
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+
+        # The terminal has changed, but tcsetattr has not returned to the caller yet.
+        previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+        with (patch.object(mod.termios, "tcsetattr", side_effect=interrupt_after_change),
+              patch.object(writer, "write", side_effect=BrokenPipeError()),
+              self.assertRaises(SystemExit) as exit_signal):
+            tty.read_secret("password: ")
+        self.assertEqual(exit_signal.exception.code, 143)
+        self.assertEqual(mod.termios.tcgetattr(slave), original)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+        def custom_handler(signum, frame):
+            self.fail("unexpected SIGTERM")
+
+        def enter_invalid_bytes(prompt):
+            if prompt.strip():
+                self.assertIs(signal.getsignal(signal.SIGTERM), custom_handler)
+                self.assertFalse(mod.termios.tcgetattr(slave)[3] & mod.termios.ECHO)
+                os.write(master, b"\xb2\xe2" * 12 + b"\n")
+                self.assertTrue(select.select([slave], [], [], 2)[0])
+
+        signal.signal(signal.SIGTERM, custom_handler)
+        with (patch.object(writer, "write", side_effect=enter_invalid_bytes),
+              self.assertRaisesRegex(mod.InstallerError, "UTF-8") as failure):
+            tty.read_secret("password: ")
+        self.assertEqual(failure.exception.code, "LAN_PASSWORD_REQUIRED")
+        self.assertEqual(mod.termios.tcgetattr(slave), original)
+        self.assertIs(signal.getsignal(signal.SIGTERM), custom_handler)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX SSH shell")
+    def test_shell_entrypoints_ignore_ssh_python_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            root = work / "测试 NAS"
+            (root / "data/plugin").mkdir(parents=True)
+            (root / "data/plugin/u10001.list").write_text("{}", encoding="utf-8")
+            (work / "json.py").write_text("raise RuntimeError('wrong json module')", encoding="ascii")
+            env = dict(os.environ, PYTHONHOME=str(work), PYTHONPATH=str(work),
+                       PYTHONUTF8="0", PYTHONIOENCODING="ascii", LC_ALL="C")
+            help_result = subprocess.run(
+                ["/bin/sh", "-s", "--", "--help"], cwd=work, env=env,
+                input=(REPO_ROOT / "install.sh").read_bytes(), capture_output=True,
+            )
+            self.assertEqual(help_result.returncode, 0, help_result.stderr)
+            self.assertIn("社区插件市场", help_result.stdout.decode("utf-8"))
+
+            password = "测试首次部署的非 ASCII 密码"
+            install = subprocess.run(
+                ["/bin/sh", str(REPO_ROOT / "scripts/deploy.sh"), "install", "--root", str(root),
+                 "--catalog", str(self.catalog_dir), "--trust-catalog-key", "--lan-password-stdin"],
+                cwd=work, env=env, input=password + "\n", capture_output=True, encoding="utf-8",
+            )
+            self.assertEqual(install.returncode, 0, install.stderr)
+            self.assertIn("已自动识别机主账号", install.stdout)
+            auth = LanAuthManager(root / "data/plugin/plugin-hub/security/lan-auth.json")
+            self.assertTrue(auth.authenticate_login(password)[0])
 
     def test_shell_preamble_and_deploy_env_supplement_sbin_path(self) -> None:
         mod = self.mod
@@ -475,7 +668,8 @@ class InstallScriptTest(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true}\n', stderr="")
 
         with patch.object(mod.os, "name", "posix"), \
-                patch.dict(mod.os.environ, {"PATH": "/usr/local/bin:/usr/bin:/bin"}, clear=False), \
+                patch.dict(mod.os.environ, {"PATH": "/usr/local/bin:/usr/bin:/bin", "PYTHONHOME": "/missing",
+                                            "PYTHONPATH": ".", "PYTHONIOENCODING": "ascii", "PYTHONUTF8": "0"}), \
                 patch.object(mod, "find_sh", return_value="/bin/sh"), \
                 patch.object(mod.subprocess, "run", side_effect=fake_run):
             result = mod._invoke_deploy_script(Path("/data/plugin/plugin-hub/current/scripts/deploy.sh"), ["repair"])
@@ -483,6 +677,10 @@ class InstallScriptTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         env = captured["env"]
         assert isinstance(env, dict)
+        self.assertNotIn("PYTHONHOME", env)
+        self.assertNotIn("PYTHONPATH", env)
+        self.assertNotIn("PYTHONIOENCODING", env)
+        self.assertEqual(env["PYTHONUTF8"], "1")
         path_parts = env["PATH"].split(":")
         self.assertIn("/usr/sbin", path_parts)
         self.assertIn("/sbin", path_parts)
