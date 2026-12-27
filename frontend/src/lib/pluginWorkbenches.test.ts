@@ -71,6 +71,7 @@ import {
   normalizeRunHistoryLimit,
   pruneTaskSelection,
   realtimeStatusMeta,
+  runStatusMeta,
   recorderCategoryLabel,
   resolveBatchToolbarMode,
   shouldAllowRunMessageExpand,
@@ -3184,6 +3185,11 @@ test('MiCloud login transport failure cannot reuse a possibly consumed CAPTCHA o
     assert.equal(passwordAttemptRecovery(error, 'captcha'), 'refresh');
     assert.equal(passwordAttemptRecovery(error, 'twofa'), 'check-account');
   }
+});
+
+test('MiCloud history displays recovered interrupted runs clearly', () => {
+  assert.deepEqual(runStatusMeta('interrupted'), { label: '运行中断', tone: 'warning' });
+  assert.equal(classifyRunStatusBucket({ status: 'interrupted', failedCount: 0 }), 'error');
 });
 
 test('MiCloud two-factor push polling and short channel labels handle expiry and transient errors', async () => {

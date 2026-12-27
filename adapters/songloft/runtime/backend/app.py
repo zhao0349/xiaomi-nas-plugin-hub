@@ -164,6 +164,8 @@ if os.environ.get("XMHUB_PLUGIN_ID") == "songloft":
     api = Songloft(engine, sandbox)
     application = create_application(api)
     defer_update = api.update_readiness
-    atexit.register(engine.close)
+    begin_shutdown = engine.begin_shutdown
+    shutdown = engine.close
+    atexit.register(shutdown)
     engine.restore()
     _songloft_log(logging.INFO, "service_started", plugin="songloft", persist=True)

@@ -19,6 +19,7 @@ from hub.security import (atomic_write_private_bytes, atomic_write_private_json,
 
 ENGINE_PORT = 18126
 MIOT_VERSION = "2026.12.21.0-hub.1"
+MANAGED_SHUTDOWN_SECONDS = 29.0  # Leave time before the systemd 30s stop limit.
 
 
 def _call(port, method, path, *, token=None, data=None, content_type="application/json", timeout=10):
@@ -71,6 +72,7 @@ class Engine:
         self.error = ""
         self.lock = threading.RLock()
         self.closed = threading.Event()
+        self._shutdown_deadline = None
         self.monitor = None
         self.enabled = True
 
@@ -143,8 +145,24 @@ class Engine:
             self.error = ""
             return self.state()
 
-    def close(self):
+    @staticmethod
+    def _signal_child(child):
+        if child is not None:
+            try:
+                child.stdin.close()  # Songloft consumes EOF as a stop request.
+            except (OSError, ValueError):
+                pass
+
+    def begin_shutdown(self):
+        if self._shutdown_deadline is None:
+            self._shutdown_deadline = time.monotonic() + MANAGED_SHUTDOWN_SECONDS
         self.closed.set()
+        # The launch/health loop holds self.lock; do not wait for it before
+        # sending EOF. _launch checks closed again after publishing a child.
+        self._signal_child(self.process)
+
+    def close(self):
+        self.begin_shutdown()
         with self.lock:
             self._stop_child()
 
@@ -153,9 +171,12 @@ class Engine:
         self.process = None
         if child is None:
             return
-        child.stdin.close()  # Songloft's documented parent-watch also handles a dead parent.
+        self._signal_child(child)
+        timeout = 17.0
+        if self._shutdown_deadline is not None:
+            timeout = min(timeout, max(0.0, self._shutdown_deadline - time.monotonic()))
         try:
-            child.wait(timeout=17)
+            child.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             child.kill()
             child.wait()
@@ -194,15 +215,19 @@ class Engine:
         try:
             deadline = time.monotonic() + 40
             while time.monotonic() < deadline:
+                if self.closed.is_set():
+                    raise RuntimeError("Songloft 正在停止")
                 if self.process.poll() is not None:
                     raise RuntimeError("Songloft 引擎启动后退出，请检查状态目录和媒体端口")
                 try:
                     _call(ENGINE_PORT, "GET", "health", timeout=1)
                     break
                 except (OSError, http.client.HTTPException):
-                    time.sleep(0.25)
+                    self.closed.wait(0.25)
             else:
                 raise RuntimeError("等待 Songloft 启动超时")
+            if self.closed.is_set():
+                raise RuntimeError("Songloft 正在停止")
             _activate_miot(ENGINE_PORT, password, RUNTIME / "miot.jsplugin.zip")
             self.error = ""
         except Exception:
