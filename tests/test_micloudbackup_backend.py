@@ -380,7 +380,7 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
                     self.assertFalse(result["ok"])
                     self.assertEqual(snap["cloudCookies"]["serviceToken"], "fixture-old-cloud")
                     self.assertEqual(persisted, [])
-                    self.assertEqual(result["kind"], "network_error" if terminal == 500 else "auth_expired")
+                    self.assertEqual(result["kind"], "network_error" if terminal in (302, 500) else "auth_expired")
                     self.assertEqual(client.silent_renew()["reason"], "cooldown")
                     self.assertEqual(len(calls), 3)
 

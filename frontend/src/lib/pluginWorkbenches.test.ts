@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { activeQrImage, LoginRequestGate, passwordAttemptEnded, pollQrLoginStatus } from '../workbenches/micloudbackup/AccountModals.tsx';
+import { activeQrImage, LoginRequestGate, passwordAttemptRecovery, pollQrLoginStatus } from '../workbenches/micloudbackup/AccountModals.tsx';
 import { MiCloudApiError } from '../workbenches/micloudbackup/client.ts';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
@@ -2794,10 +2794,24 @@ test('MiCloud QR images are only scannable while polling a live flow', async () 
 });
 
 test('MiCloud submitted password challenge resets on definitive failure, not retryable errors', () => {
-  for (const [code, status] of [['LOGIN_FAILED', 401], ['LOGIN_2FA_SEND_FAILED', 502], ['NETWORK_ERROR', 502]] as const) {
-    assert.equal(passwordAttemptEnded(new MiCloudApiError('保留这个错误原因', code, status)), true);
+  for (const stage of ['captcha', 'twofa'] as const) {
+    for (const [code, status] of [
+      ['LOGIN_FAILED', 401], ['LOGIN_FLOW_NOT_FOUND', 404], ['LOGIN_2FA_SEND_FAILED', 502], ['NETWORK_ERROR', 502],
+    ] as const) {
+      assert.equal(passwordAttemptRecovery(new MiCloudApiError('保留这个错误原因', code, status), stage), 'restart');
+    }
+    for (const [code, status] of [
+      ['LOGIN_FLOW_BUSY', 409], ['LOGIN_INVALID_CODE', 400], ['LOGIN_2FA_WRONG', 400],
+    ] as const) {
+      assert.equal(passwordAttemptRecovery(new MiCloudApiError('可重试', code, status), stage), 'keep');
+    }
   }
-  for (const [code, status] of [['LOGIN_FLOW_BUSY', 409], ['LOGIN_INVALID_CODE', 400], ['LOGIN_2FA_WRONG', 400], ['NETWORK_ERROR', 0], [null, 502]] as const) {
-    assert.equal(passwordAttemptEnded(new MiCloudApiError('可重试或结果未知', code, status)), false);
+});
+
+test('MiCloud login transport failure cannot reuse a possibly consumed CAPTCHA or two-factor ticket', () => {
+  for (const [code, status] of [['NETWORK_ERROR', 0], ['TIMEOUT', 0], [null, 502]] as const) {
+    const error = new MiCloudApiError('结果未知', code, status);
+    assert.equal(passwordAttemptRecovery(error, 'captcha'), 'refresh');
+    assert.equal(passwordAttemptRecovery(error, 'twofa'), 'check-account');
   }
 });

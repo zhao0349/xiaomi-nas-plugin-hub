@@ -19,10 +19,15 @@ ORIGIN = "https://i.mi.com"
 REGION = "https://us.i.mi.com"
 
 
-def response(status: int, payload=None, *, content_type: str | None = None, body: bytes | None = None):
+def response(status: int, payload=None, *, content_type: str | None = None, body: bytes | None = None,
+             cookies=(), location: str = ""):
     headers = email.message.Message()
     if content_type:
         headers["Content-Type"] = content_type
+    for cookie in cookies:
+        headers.add_header("Set-Cookie", cookie)
+    if location:
+        headers["Location"] = location
     raw = body if body is not None else json.dumps(payload or {}).encode()
     return status, headers, raw
 
@@ -105,6 +110,16 @@ class QrLoginTest(unittest.TestCase):
         self.assertEqual(flow["status"], "expired")
         self.assertIn("超时", flow["error"])
         self.assertFalse(completed)
+        flow, completed, _ = self.poll([(503, {}), TimeoutError(), TimeoutError()],
+                                       timepoints=[0, 0, 1, 2, 12])
+        self.assertEqual(flow["status"], "expired")
+        self.assertIn("超时", flow["error"])
+        self.assertFalse(completed)
+        flow, completed, _ = self.poll([(503, {}), TimeoutError(), (503, {})],
+                                       timepoints=[0, 0, 1, 2, 12])
+        self.assertEqual(flow["status"], "error")
+        self.assertIn("HTTP 503", flow["error"])
+        self.assertFalse(completed)
         flow, completed, _ = self.poll([http.client.IncompleteRead(b"", 24)])
         self.assertEqual(flow["status"], "error")
         self.assertIn("连接中断", flow["error"])
@@ -127,6 +142,42 @@ class QrLoginTest(unittest.TestCase):
             self.assertFalse(completed)
             self.assertEqual(len(calls), 1)
 
+    def test_qr_cookie_clears_follow_same_scope_through_init_and_poll(self):
+        waiting = {"code": 70016}
+        replies = [
+            response(200, {"qs": "fixture", "callback": "fixture", "_sign": "fixture"},
+                     cookies=["ick=init; Path=/", "unchanged=fixture; Path=/",
+                              "domainCookie=fixture; Domain=account.xiaomi.com; Path=/"]),
+            response(200, {"code": 0, "qr": ACCOUNT + "/image", "lp": "https://cn.account.xiaomi.com/poll"},
+                     cookies=["ick=; Max-Age=0; Path=/"]),
+            response(200, content_type="image/png", body=b"\x89PNG\r\n\x1a\nfixture"),
+            response(200, waiting, cookies=["passToken=provisional; Path=/", "rotating=old; Path=/"]),
+            # A failed response must not change the live QR flow's cookie state.
+            response(503, cookies=["rotating=; Max-Age=0; Path=/"]),
+            response(200, waiting, cookies=["passToken=EXPIRED; Path=/", "unchanged=; Max-Age=0; Path=/",
+                                            "domainCookie=; Max-Age=0; Domain=account.xiaomi.com; Path=/",
+                                            "rotating=; Max-Age=0; Path=/different"]),
+            response(200, waiting, cookies=["rotating=; Max-Age=0; Path=/", "rotating=new; Path=/"]),
+            response(200, {"code": 0, "userId": "100", "location": ORIGIN + "/fixture"}),
+        ]
+        http = mock.Mock(side_effect=replies)
+        completed = mock.Mock()
+        manager = auth.QrLoginManager(on_completed=completed, http_fn=http, poll_interval_sec=0.05)
+        with mock.patch.object(threading.Thread, "start", lambda worker: worker.run()):
+            flow = manager.start()
+        cookies = [call.kwargs["headers"].get("Cookie", "") for call in http.call_args_list]
+        self.assertIn("ick=init", cookies[1])
+        self.assertNotIn("ick=", cookies[2])
+        self.assertIn("passToken=provisional", cookies[4])
+        self.assertIn("rotating=old", cookies[5])
+        self.assertNotIn("passToken=", cookies[6])
+        self.assertNotIn("domainCookie=", cookies[6])
+        self.assertIn("unchanged=fixture", cookies[6])
+        self.assertIn("rotating=old", cookies[6])
+        self.assertIn("rotating=new", cookies[7])
+        self.assertEqual(manager.status(flow["flowId"])["status"], "error")
+        completed.assert_not_called()
+
 
 class RenewalFailureTest(unittest.TestCase):
     def client(self, replies):
@@ -148,6 +199,36 @@ class RenewalFailureTest(unittest.TestCase):
                 self.assertEqual(client.silent_renew()["kind"], "network_error")
         client = self.client([response(503), response(403)])
         self.assertEqual(client.silent_renew()["kind"], "auth_expired")
+
+    def test_only_initial_pc_refusal_can_try_the_existing_api_strategy(self):
+        api_entry = response(200, {"data": {"loginUrl": ORIGIN + "/sts"}})
+        api_success = response(200, cookies=["serviceToken=from_api; Path=/"])
+        for denial in (401, 403):
+            client = self.client([response(denial), api_entry, api_success])
+            client._on_session_change = mock.Mock()
+            self.assertEqual(client.silent_renew(), {"ok": True, "mode": "api"})
+            self.assertEqual(client._http_fn.call_count, 3)
+            self.assertEqual(client.session_snapshot()["cloudCookies"]["serviceToken"], "from_api")
+            client._on_session_change.assert_called_once()
+            client = self.client([response(denial), response(403)])
+            client._on_session_change = mock.Mock()
+            self.assertEqual(client.silent_renew()["kind"], "auth_expired")
+            self.assertEqual(client._http_fn.call_count, 2)
+            self.assertEqual(client.session_snapshot()["cloudCookies"]["serviceToken"], "previous")
+            client._on_session_change.assert_not_called()
+        for replies, kind in (
+            ([response(429)], "network_error"),
+            ([response(302, location=ORIGIN + "/sts"), response(403)], "auth_expired"),
+            ([response(403, cookies=["serviceToken=partial; Path=/"])], "auth_expired"),
+            ([response(302, location=ORIGIN + "/sts")] * auth.MAX_REDIRECTS, "network_error"),
+        ):
+            with self.subTest(kind=kind, hops=len(replies)):
+                client = self.client(replies)
+                client._on_session_change = mock.Mock()
+                self.assertEqual(client.silent_renew()["kind"], kind)
+                self.assertEqual(client._http_fn.call_count, len(replies))
+                self.assertEqual(client.session_snapshot()["cloudCookies"]["serviceToken"], "previous")
+                client._on_session_change.assert_not_called()
 
     def test_failed_renewal_reaches_get_post_and_regional_check(self):
         for operation in ("get", "post", "region"):
@@ -189,7 +270,7 @@ class RenewalFailureTest(unittest.TestCase):
     def test_finalize_distinguishes_unavailable_service_from_rejected_login(self):
         for cloud_token, replies, code in (
             ("", [response(503), response(503)], "NETWORK_ERROR"),
-            ("", [response(403)], "AUTH_RENEW_FAILED"),
+            ("", [response(403), response(403)], "AUTH_RENEW_FAILED"),
             ("fixture", [response(429)], "NETWORK_ERROR"),
             ("fixture", [response(403)], "AUTH_CHECK_FAILED"),
         ):

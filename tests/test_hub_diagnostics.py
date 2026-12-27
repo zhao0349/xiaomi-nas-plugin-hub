@@ -1077,6 +1077,80 @@ class HubDiagnosticsTest(unittest.TestCase):
             self.assertNotIn("flowId", exported)
             self.assertNotIn("[REDACTED]", exported)
 
+    def test_micloud_password_identity_diagnostics(self) -> None:
+        import io
+        import logging
+        from urllib.parse import urlsplit
+
+        from hub import log_utils
+        from tests.test_micloudbackup_backend import auth
+
+        stream = io.StringIO()
+        logger = log_utils.configure_service_logger(
+            "micloudbackup", stream=stream, level=logging.INFO,
+            enable_persistent=False, dedup_window_sec=0.0,
+        )
+        self.addCleanup(log_utils._close_handlers, logger)
+        marker = "SYNTHETIC_PRIVATE_VALUE"
+        direct = False
+        failure = ""
+
+        def http(url, **_kw):
+            path = urlsplit(url).path
+            status = 200
+            if path == "/pass/serviceLogin":
+                body = {"qs": marker, "callback": marker, "_sign": marker}
+            elif path == "/pass/serviceLoginAuth2":
+                body = (
+                    {"code": 0, "userId": marker, "passToken": marker}
+                    if direct else {"notificationUrl": f"/fe/service/identity/authStart?ticket={marker}"}
+                )
+            elif path == "/identity/list":
+                if failure == "list_timeout":
+                    raise TimeoutError(marker)
+                if failure == "list":
+                    status = 503
+                body = {"flag": 4, "code": 0, "data": marker}
+            elif path == "/identity/auth/verifyPhone":
+                body = {"maskedPhone": marker}
+            elif path == "/identity/auth/sendPhoneTicket":
+                if failure == "send_invalid":
+                    return 200, {}, marker.encode()
+                body = {"code": 70016 if failure == "send" else 0, "desc": marker}
+            else:
+                self.fail(f"unexpected HTTP fixture path: {path}")
+            return status, {"Set-Cookie": f"fixture={marker}"}, json.dumps(body).encode()
+
+        mgr = auth.PasswordLoginManager(http_fn=http, on_completed=lambda *_: {}, logger=logger)
+        challenge = mgr.start(f"{marker}@example.invalid", marker)
+        self.assertEqual(challenge["status"], "twofa_required")
+        journal = stream.getvalue()
+        self.assertIn("stage=submit outcome=challenge", journal)
+        self.assertIn("challenge_present=true identity_present=false", journal)
+        self.assertIn("stage=identity_list outcome=ok http_status=200 mi_code=0", journal)
+        self.assertIn("stage=identity_send outcome=ok http_status=200 mi_code=0", journal)
+        for failure, code, logged in (
+            ("list", "LOGIN_RESPONSE_INVALID", "stage=identity_list outcome=failed http_status=503"),
+            ("list_timeout", "NETWORK_ERROR", "stage=identity_list outcome=started"),
+            ("send", "LOGIN_2FA_SEND_FAILED", "stage=identity_send outcome=failed http_status=200 mi_code=70016"),
+            ("send_invalid", "LOGIN_RESPONSE_INVALID", "stage=identity_send outcome=started"),
+        ):
+            with self.subTest(failure=failure):
+                stream.truncate(0)
+                stream.seek(0)
+                with self.assertRaises(auth.MiCloudError) as err:
+                    mgr.start(f"{marker}@example.invalid", marker)
+                self.assertEqual(err.exception.code, code)
+                self.assertIn(logged, stream.getvalue())
+                self.assertNotIn(marker, stream.getvalue())
+        stream.truncate(0)
+        stream.seek(0)
+        direct = True
+        self.assertEqual(mgr.start(f"{marker}@example.invalid", marker)["status"], "completed")
+        self.assertIn("stage=submit outcome=ok", stream.getvalue())
+        self.assertIn("challenge_present=false identity_present=true", stream.getvalue())
+        self.assertNotIn(marker, journal + stream.getvalue())
+
     def test_persistent_logs_collection_redaction_symlinks_and_budget(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

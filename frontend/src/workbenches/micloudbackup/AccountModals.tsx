@@ -63,11 +63,17 @@ export async function pollQrLoginStatus(flowId: string, get = mcbGet): Promise<Q
   }
 }
 
-// The backend keeps the challenge after bad/empty codes or a busy response;
-// a client-side timeout (status 0) cannot tell us whether it consumed the flow.
-export function passwordAttemptEnded(error: unknown): boolean {
-  return error instanceof MiCloudApiError && error.status > 0 && error.code !== null
-    && !['LOGIN_FLOW_BUSY', 'LOGIN_INVALID_CODE', 'LOGIN_2FA_WRONG'].includes(error.code);
+// A browser-side timeout or malformed response cannot tell us whether the
+// backend consumed the challenge. Never resubmit the previous image or ticket.
+export function passwordAttemptRecovery(
+  error: unknown,
+  stage: 'captcha' | 'twofa',
+): 'keep' | 'restart' | 'refresh' | 'check-account' {
+  if (error instanceof MiCloudApiError && error.status > 0 && error.code !== null) {
+    return ['LOGIN_FLOW_BUSY', 'LOGIN_INVALID_CODE', 'LOGIN_2FA_WRONG'].includes(error.code)
+      ? 'keep' : 'restart';
+  }
+  return stage === 'captcha' ? 'refresh' : 'check-account';
 }
 
 interface PasswordStartResp {
@@ -248,14 +254,28 @@ export function AccountLoginModal({
     onClose();
   };
 
-  const handlePasswordError = (error: unknown, fallback: string, submitted = false): boolean => {
+  const handlePasswordError = (error: unknown, fallback: string, submitted?: 'captcha' | 'twofa'): boolean => {
+    let message = error instanceof Error ? error.message : fallback;
     if (error instanceof MiCloudApiError && error.code === 'LOGIN_FLOW_NOT_FOUND') {
       clearPasswordChallenge();
-      setError('登录验证会话已失效，请重新点击「登录」开始验证。');
+      setError(message);
       return true;
     }
-    if (submitted && passwordAttemptEnded(error)) clearPasswordChallenge();
-    setError(error instanceof Error ? error.message : fallback);
+    if (submitted) {
+      const recovery = passwordAttemptRecovery(error, submitted);
+      if (recovery === 'restart' || recovery === 'check-account') {
+        clearPasswordChallenge();
+      } else if (recovery === 'refresh') {
+        setCaptchaUrl('');
+        setCaptchaCode('');
+      }
+      if (recovery === 'refresh') {
+        message += '（验证码状态未知，请先刷新验证码再继续；也可关闭窗口查看账号是否已登录。）';
+      } else if (recovery === 'check-account') {
+        message += '（登录结果未知，请先关闭窗口查看账号列表，确认未登录后再登录。）';
+      }
+    }
+    setError(message);
     return false;
   };
 
@@ -293,7 +313,7 @@ export function AccountLoginModal({
       }
     } catch (e) {
       if (credentialRequests.current.isCurrent(request)) {
-        handlePasswordError(e, '登录失败，请检查账号和密码', Boolean(pwFlowId));
+        handlePasswordError(e, '登录失败，请检查账号和密码', pwFlowId ? 'captcha' : undefined);
       }
     } finally {
       if (credentialRequests.current.finish(request)) setBusy(false);
@@ -353,7 +373,7 @@ export function AccountLoginModal({
       }, request.signal);
       if (credentialRequests.current.isCurrent(request)) onSuccess(resp.account);
     } catch (e) {
-      if (credentialRequests.current.isCurrent(request)) handlePasswordError(e, '二次验证失败，请重试', true);
+      if (credentialRequests.current.isCurrent(request)) handlePasswordError(e, '二次验证失败，请重试', 'twofa');
     } finally {
       if (credentialRequests.current.finish(request)) setBusy(false);
     }

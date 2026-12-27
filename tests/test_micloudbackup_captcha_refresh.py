@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import email.message
+import http.client
 import json
+import socket
 import threading
 import unittest
+import urllib.error
 import urllib.parse
 from typing import Any
 from unittest import mock
@@ -168,13 +171,76 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
         up.invalid_submit = True
         with self.assertRaises(auth.MiCloudError) as err:
             mgr.start("fixture@example.invalid", "fixture", flow_id=first["flowId"], captcha_code="USER")
-        self.assertEqual(err.exception.code, "LOGIN_FLOW_NOT_FOUND")
-        with self.assertRaises(auth.MiCloudError):
+        self.assertEqual((err.exception.code, err.exception.status), ("LOGIN_FAILED", 401))
+        self.assertIn("challenge rejected", err.exception.message)
+        with self.assertRaises(auth.MiCloudError) as expired:
             mgr.refresh_captcha(first["flowId"])
+        self.assertEqual(expired.exception.code, "LOGIN_FLOW_NOT_FOUND")
+        with self.assertRaises(auth.MiCloudError) as expired:
+            mgr.start("fixture@example.invalid", "fixture", flow_id=first["flowId"], captcha_code="USER")
+        self.assertEqual(expired.exception.code, "LOGIN_FLOW_NOT_FOUND")
+        self.assertEqual(up.submit_count, 2)
         self.assertEqual(up.init_count, 1)
 
+    def test_password_continuation_binds_both_account_and_relogin_target(self) -> None:
+        for original, changed in ((None, "acc_1"), ("acc_1", None), ("acc_1", "acc_2")):
+            with self.subTest(original=original, changed=changed):
+                passport = _Passport()
+                completed: list[str | None] = []
+                mgr = auth.PasswordLoginManager(
+                    http_fn=passport.http,
+                    on_completed=lambda _session, relogin: completed.append(relogin) or {"accountId": "fixture"},
+                )
+                fid = mgr.start("fixture", "fixture", relogin_account_id=original)["flowId"]
+                with self.assertRaises(auth.MiCloudError) as err:
+                    mgr.start("fixture", "fixture", flow_id=fid, captcha_code="USER", relogin_account_id=changed)
+                self.assertEqual(err.exception.code, "LOGIN_FLOW_NOT_FOUND")
+                self.assertEqual(passport.submit_count, 1)
+                self.assertEqual(mgr.refresh_captcha(f" {fid} ")["flowId"], fid)
+                self.assertEqual(mgr.start(
+                    "fixture", "fixture", flow_id=f" {fid} ", captcha_code="USER", relogin_account_id=original,
+                )["status"], "completed")
+                self.assertEqual(completed, [original])
+
+    def test_refresh_only_keeps_flow_on_preconnection_failure(self) -> None:
+        for failure, keep in (
+            (urllib.error.URLError(socket.gaierror("synthetic DNS failure")), True),
+            (ConnectionRefusedError("synthetic refusal"), True),
+            (TimeoutError("synthetic timeout"), False),
+            (http.client.IncompleteRead(b"partial"), False),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                passport = _Passport()
+                fail = False
+
+                def transport(url: str, **kwargs: Any):
+                    if fail and urllib.parse.urlsplit(url).path == "/pass/getCode":
+                        raise failure
+                    return passport.http(url, **kwargs)
+
+                mgr = auth.PasswordLoginManager(http_fn=transport, on_completed=lambda *_: {"accountId": "fixture"})
+                challenge = mgr.start("fixture", "fixture")
+                fid = challenge["flowId"]
+                fail = True
+                with self.assertRaises(auth.MiCloudError) as err:
+                    mgr.refresh_captcha(fid)
+                expected = ("LOGIN_CAPTCHA_FETCH_FAILED", 502) if keep else ("LOGIN_FLOW_NOT_FOUND", 404)
+                self.assertEqual((err.exception.code, err.exception.status), expected)
+                fail = False
+                if keep:
+                    image = mgr.refresh_captcha(fid)
+                    self.assertNotEqual(image["captchaDataUrl"], challenge["captchaDataUrl"])
+                    self.assertEqual(mgr.start("fixture", "fixture", flow_id=fid, captcha_code="USER")["status"], "completed")
+                else:
+                    with self.assertRaises(auth.MiCloudError) as expired:
+                        mgr.refresh_captcha(fid)
+                    self.assertEqual(expired.exception.code, "LOGIN_FLOW_NOT_FOUND")
+                    self.assertEqual(passport.image_count, 1)
+
     def test_consumed_captcha_preserves_reason_for_login_or_ticket_failure(self) -> None:
-        for expected, status in (("LOGIN_FAILED", 401), ("LOGIN_2FA_SEND_FAILED", 502)):
+        for expected, status in (
+            ("LOGIN_FAILED", 401), ("LOGIN_2FA_SEND_FAILED", 502), ("LOGIN_2FA_UNSUPPORTED", 400),
+        ):
             with self.subTest(code=expected):
                 passport = _Passport()
 
@@ -185,7 +251,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
                                     else {"notificationUrl": "/fe/service/identity/authStart"})
                         return 200, _headers(), _json(response)
                     if path == "/identity/list":
-                        return 200, _headers(), _json({"flag": 4})
+                        return 200, _headers(), _json({"flag": 999 if expected == "LOGIN_2FA_UNSUPPORTED" else 4})
                     if path == "/identity/auth/verifyPhone":
                         return 200, _headers(), _json({"maskedPhone": "***"})
                     if path == "/identity/auth/sendPhoneTicket":
@@ -273,7 +339,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
             mgr.verify_2fa(twofa["flowId"], "000000")
         self.assertEqual(wrong.exception.code, "LOGIN_2FA_WRONG")
         self.assertFalse(completed)
-        self.assertEqual(mgr.verify_2fa(twofa["flowId"], "123456")["status"], "completed")
+        self.assertEqual(mgr.verify_2fa(f" {twofa['flowId']} ", "123456")["status"], "completed")
         self.assertEqual(completed, [True])
 
     def test_two_factor_rejects_http_refusal_and_incomplete_redirect_chain(self) -> None:
