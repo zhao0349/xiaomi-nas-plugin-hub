@@ -961,6 +961,9 @@ class UpsMonitor:
                 and state not in UPS_SUPPLY_MODES
             )
             if not preserve_accepted:
+                if self._policy_enabled and state not in UPS_SUPPLY_MODES:
+                    _dm_log(self._logger, logging.WARNING, "ups_countdown_cancelled",
+                            reason="unknown_supply", persist=True)
                 self._reset_timer_locked()
         self._sample_ready.notify_all()
 

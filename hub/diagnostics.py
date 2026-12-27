@@ -26,7 +26,8 @@ from . import deploy as deploy_mod
 from . import native_entry
 from .developer_mode import DeveloperModeStore
 from .docker_mount_guard import read_docker_mount_guard_status
-from .log_utils import ALLOWED_PERSISTENT_LOG_FILENAMES, SERVICE_LOG_FILENAMES
+from .log_utils import (ALLOWED_PERSISTENT_LOG_FILENAMES, SERVICE_LOG_FILENAMES,
+                        SECRET_FIELD_PATTERN, redact_secret_fields)
 from .manifest import PLUGIN_ID_RE, load_verified_catalog, validate_manifest, validate_github_mirrors
 from .market_sources import DEFAULT_GITHUB_MIRROR_PREFIXES, OFFICIAL, OFFICIAL_NAME, RAW_CATALOG
 from .security import SecurityBoundaryError, read_regular_file_bytes
@@ -68,21 +69,23 @@ _LEVEL_TO_PRIORITY: dict[str, str] = {
     "DEBUG": "7",
 }
 
-ALLOWED_DIAGNOSTIC_UNITS: frozenset[str] = frozenset({
-    "xiaomi-plugin-hub.service",
-    "xiaomi-plugin-hub-restore.service",
-    "xiaomi-plugin-hub-update.service",
-    "xiaomi-device-manager.service",
-    "xiaomi-dockerctl.service",
-    "xiaomi-pcbackup.service",
-    "motrix-web-proxy.service",
-    "xiaomi-webdav.service",
-    "xiaomi-qbittorrent.service",
-    "xiaomi-115-sync.service",
-    "xiaomi-aliyundrive-sync.service",
-    "xiaomi-nvr.service",
-    "xmhub-songloft.service",
-    "xmhub-micloudbackup.service",
+# Legacy built-ins predate the xmhub-<id>.service naming contract.
+PLUGIN_DIAGNOSTIC_UNITS = {
+    "devicemanager": "xiaomi-device-manager.service",
+    "dockerctl": "xiaomi-dockerctl.service",
+    "pcbackup": "xiaomi-pcbackup.service",
+    "motrix": "motrix-web-proxy.service",
+    "webdav": "xiaomi-webdav.service",
+    "qbittorrent": "xiaomi-qbittorrent.service",
+    "115sync": "xiaomi-115-sync.service",
+    "aliyundrivesync": "xiaomi-aliyundrive-sync.service",
+    "nvr": "xiaomi-nvr.service",
+    "songloft": "xmhub-songloft.service",
+    "micloudbackup": "xmhub-micloudbackup.service",
+}
+ALLOWED_DIAGNOSTIC_UNITS = frozenset({
+    "xiaomi-plugin-hub.service", "xiaomi-plugin-hub-restore.service",
+    "xiaomi-plugin-hub-update.service", *PLUGIN_DIAGNOSTIC_UNITS.values(),
 })
 
 EXTERNAL_SERVICE_UNIT_RE = re.compile(r"^xmhub-[a-z0-9][a-z0-9-]{2,39}\.service$")
@@ -106,13 +109,8 @@ REVIEW_NOTICE = (
     "（弹窗预览与复制按 512 KiB 动态分配日志空间，下载版在勾选日志后默认保留完整脱敏日志）。"
 )
 
-_SECRET_FIELD = (
-    r"password|passwd|secret|token|cookie|set-cookie|authorization|apikey|api_key|csrf|session|"
-    r"refresh_token|access_token|client_secret|app_secret|admin_token|proxy_token|"
-    r"pair_?code|device_?token|pairing_?bundle"
-)
 _DROP_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(rf"""["'](?:{_SECRET_FIELD})["']\s*:""", re.IGNORECASE), "structured_secret"),
+    (re.compile(rf"""["'](?:{SECRET_FIELD_PATTERN})["']\s*:""", re.IGNORECASE), "structured_secret"),
     (re.compile(r"-----BEGIN\s+[A-Z0-9 ]*(?:PRIVATE|EC|RSA|OPENSSH|ENCRYPTED|CERTIFICATE)", re.IGNORECASE), "pem_block"),
     (re.compile(r"(?:^|[\s,{;])(?:cookie|set-cookie|authorization)\s*:", re.IGNORECASE), "raw_auth_header"),
     (re.compile(r"\bXMHUB-PAIR-V\d+:[A-Za-z0-9_-]{8,}", re.IGNORECASE), "pairing_bundle"),
@@ -140,15 +138,11 @@ _DROP_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 _URL_CREDS_RE = re.compile(r"\b(https?|ftps?|socks5h?)://[^/\s@]+@", re.IGNORECASE)
 _URL_QUERY_RE = re.compile(r"((?:https?://[^\s?#]+|/(?:api|plugin|cgi-bin|apps)/[^\s?#]*))\?[^\s#\"'<>]+", re.IGNORECASE)
 _AUTH_SCHEME_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
-_KV_SECRET_RE = re.compile(
-    rf"(?i)\b({_SECRET_FIELD})"
-    r"(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;\"'}\]<]+)"
-)
 _POOL_PATH_RE = re.compile(r"(/nas/pool\d+)/[^\r\n]*")
 _TOKEN_PREFIX_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b")
 
 
-def sanitize_log_message(raw: Any) -> tuple[str | None, str | None]:
+def sanitize_log_message(raw: Any, *, max_chars: int | None = MAX_LOG_MESSAGE_CHARS) -> tuple[str | None, str | None]:
     """Sanitize a journald log line or drop it completely if unsafe secrets/headers are suspected."""
     if not isinstance(raw, str):
         return None, "non_string"
@@ -168,7 +162,7 @@ def sanitize_log_message(raw: Any) -> tuple[str | None, str | None]:
     cleaned = _URL_CREDS_RE.sub(r"\1://[REDACTED]@", cleaned)
     cleaned = _URL_QUERY_RE.sub(r"\1?[REDACTED]", cleaned)
     cleaned = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", cleaned)
-    cleaned = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", cleaned)
+    cleaned = redact_secret_fields(cleaned)
     cleaned = _POOL_PATH_RE.sub(r"\1/[REDACTED_USER_PATH]", cleaned)
     cleaned = _TOKEN_PREFIX_RE.sub("[REDACTED_TOKEN]", cleaned)
     cleaned = " ".join(cleaned.split())
@@ -180,8 +174,8 @@ def sanitize_log_message(raw: Any) -> tuple[str | None, str | None]:
         if pat.search(cleaned):
             return None, reason
 
-    if len(cleaned) > MAX_LOG_MESSAGE_CHARS:
-        cleaned = cleaned[: MAX_LOG_MESSAGE_CHARS - 1] + "…"
+    if max_chars is not None and len(cleaned) > max_chars:
+        cleaned = cleaned[: max_chars - 1] + "…"
     return cleaned, None
 
 
@@ -203,13 +197,16 @@ def sanitize_diagnostic_text(raw: Any, *, max_chars: int = 200) -> str | None:
     return cleaned
 
 
-def build_diagnostics_filename(generated_at: str | None = None) -> str:
+def build_diagnostics_filename(generated_at: str | None = None, plugin_id: str | None = None) -> str:
+    if plugin_id is not None and not PLUGIN_ID_RE.fullmatch(plugin_id):
+        raise ValueError("无效的插件 ID")
+    prefix = f"xmhub-{plugin_id}-diagnostics" if plugin_id else "xiaomi-nas-plugin-hub-diagnostics"
     if generated_at:
         compact = "".join(ch for ch in generated_at if ch.isalnum() or ch in ("T", "Z"))
         if len(compact) >= 16:
-            return f"xiaomi-nas-plugin-hub-diagnostics-{compact[:16]}.json"
+            return f"{prefix}-{compact[:16]}.json"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    return f"xiaomi-nas-plugin-hub-diagnostics-{stamp}.json"
+    return f"{prefix}-{stamp}.json"
 
 
 def _is_regular_present(path: Path) -> bool:
@@ -753,13 +750,14 @@ def _format_journal_timestamp(raw_usec: Any) -> str:
         return ""
 
 
-def _read_states_readonly(resolved_root: Path, user_id: str) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
+def _read_states_readonly(resolved_root: Path, user_id: str, plugin_id: str | None = None) -> dict[str, tuple[dict[str, Any], dict[str, Any]]]:
     hub_base = resolved_root / "data/plugin/plugin-hub"
     state_dir = hub_base / "state"
     states: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
-    if hub_base.is_symlink() or state_dir.is_symlink() or not state_dir.is_dir():
+    if not _has_non_symlink_ancestors(state_dir, resolved_root) or not state_dir.is_dir():
         return states
-    for state_file in sorted(state_dir.glob("*.json")):
+    files = [state_dir / f"{plugin_id}.json"] if plugin_id is not None else sorted(state_dir.glob("*.json"))
+    for state_file in files:
         if state_file.is_symlink() or not state_file.is_file():
             continue
         try:
@@ -1172,8 +1170,11 @@ def _collect_persistent_logs(
     *,
     logs_section: dict[str, Any],
     trunc_reasons: list[str],
+    plugin_id: str | None = None,
 ) -> bool:
     """Collect and strictly sanitize allowlisted persistent `/data` log entries."""
+    if plugin_id is not None and plugin_id not in PLUGIN_DIAGNOSTIC_UNITS:
+        return False  # Community services use the journal, not private files.
     logs_dir = hub_base / "logs"
     if logs_dir.is_symlink() or not _has_non_symlink_ancestors(logs_dir, resolved_root):
         if logs_dir.is_symlink() or logs_dir.exists():
@@ -1192,7 +1193,7 @@ def _collect_persistent_logs(
     degraded = False
     collected: list[dict[str, Any]] = []
     for service_id, base_name in SERVICE_LOG_FILENAMES.items():
-        if base_name not in ALLOWED_PERSISTENT_LOG_FILENAMES:
+        if (plugin_id is not None and plugin_id != service_id) or base_name not in ALLOWED_PERSISTENT_LOG_FILENAMES:
             continue
         service_entries: list[dict[str, Any]] = []
         for fname in (f"{base_name}.1", base_name):
@@ -1634,6 +1635,14 @@ def _read_web_apps_readonly(hub_base: Path, resolved_root: Path) -> dict[str, An
     }
 
 
+class InvalidDiagnosticPlugin(ValueError):
+    """The plugin selector is not a valid manifest ID."""
+
+
+class DiagnosticPluginNotFound(ValueError):
+    """No eligible managed state for this user and plugin."""
+
+
 def collect_diagnostics(
     *,
     installer: HubInstaller | None = None,
@@ -1642,6 +1651,7 @@ def collect_diagnostics(
     public_key: Path | None = None,
     user_id: str = "u10001",
     execute_system: bool = False,
+    plugin_id: str | None = None,
     include_logs: bool = False,
     window_minutes: int = DEFAULT_LOG_WINDOW_MINUTES,
     full_logs: bool = False,
@@ -1670,6 +1680,31 @@ def collect_diagnostics(
     eff_execute = False if isolated_root else raw_exec
 
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if plugin_id is not None:
+        if not isinstance(plugin_id, str) or not PLUGIN_ID_RE.fullmatch(plugin_id):
+            raise InvalidDiagnosticPlugin("无效的插件 ID")
+        state = _read_states_readonly(resolved_root, eff_uid, plugin_id).get(plugin_id)
+        if not state:
+            raise DiagnosticPluginNotFound("该用户没有可诊断的已安装受管插件")
+        unit = state[1]["service"]
+        unit_allowed = unit == PLUGIN_DIAGNOSTIC_UNITS.get(plugin_id, f"xmhub-{plugin_id}.service")
+        status = ((_normalize_service_inspector_result(unit, svc_fn(unit)) if svc_fn else
+                   _batch_inspect_services([unit], eff_execute)[unit]) if unit_allowed else
+                  _make_service_status(unit, allowed=False))
+        report = {
+            "scope": {"pluginId": plugin_id},
+            "reviewNotice": "仅包含所选插件的版本、服务状态，以及您主动勾选的日志。"
+                            "不会自动上传；分享前请预览并复核内容。",
+            "sectionStatus": {"plugins": "ok", "logs": "skipped"},
+            "hub": {"version": HUB_VERSION},
+            "plugins": {"packages": [{"id": plugin_id, "installedVersion": state[1]["version"],
+                                      "service": unit, "serviceStatus": status,
+                                      "managed": True, "status": "installed"}]},
+        }
+        return _finish_diagnostics(report, resolved_root, generated_at, [unit] if unit_allowed else [], include_logs,
+                                   window_minutes, full_logs, eff_execute, log_runner, plugin_id,
+                                   unsupported_unit=None if unit_allowed else unit)
+
     section_status: dict[str, str] = {
         "host": "ok",
         "preflight": "ok",
@@ -2076,7 +2111,23 @@ def collect_diagnostics(
             unhealthy_count += 1
     plugins_section["unhealthyCount"] = unhealthy_count
 
-    # 5. Optional bounded & sanitized managed unit + boot-restore logs (default OFF)
+    targets = ["xiaomi-plugin-hub.service", "xiaomi-plugin-hub-restore.service",
+               BOOT_RESTORE_SYSLOG_TARGET, "xiaomi-plugin-hub-update.service"]
+    targets.extend(manifest["service"] for pid, (_, manifest) in sorted(states.items())
+                   if _is_allowed_managed_unit(manifest["service"], pid))
+    report = {"sectionStatus": section_status, "reviewNotice": REVIEW_NOTICE, "host": host_info,
+              "preflight": preflight_section, "hub": hub_section, "plugins": plugins_section}
+    return _finish_diagnostics(report, resolved_root, generated_at, targets, include_logs,
+                               window_minutes, full_logs, eff_execute, log_runner)
+
+
+def _finish_diagnostics(
+    report: dict[str, Any], resolved_root: Path, generated_at: str, targets: list[str],
+    include_logs: bool, window_minutes: int, full_logs: bool, eff_execute: bool,
+    log_runner: Callable[[str, int, float], Any] | None, plugin_id: str | None = None,
+    unsupported_unit: str | None = None,
+) -> dict[str, Any]:
+    section_status = report["sectionStatus"]
     trunc_reasons: list[str] = []
     clamped_window = max(MIN_LOG_WINDOW_MINUTES, min(int(window_minutes), MAX_LOG_WINDOW_MINUTES))
     effective_full_logs = bool(full_logs)
@@ -2097,25 +2148,11 @@ def collect_diagnostics(
         "omittedUnits": [],
     }
     if include_logs:
-        candidate_targets: list[tuple[str, bool]] = [
-            ("xiaomi-plugin-hub.service", True),
-            ("xiaomi-plugin-hub-restore.service", True),
-            (BOOT_RESTORE_SYSLOG_TARGET, True),
-            ("xiaomi-plugin-hub-update.service", True),
-        ]
-        for pid, (_st_obj, manifest) in sorted(states.items()):
-            unit_name = manifest["service"]
-            if _is_allowed_managed_unit(unit_name, pid):
-                candidate_targets.append((unit_name, True))
-
-        target_units: list[str] = []
-        seen_units: set[str] = set()
-        for target, allowed in candidate_targets:
-            if allowed and _is_allowed_log_target(target) and target not in seen_units:
-                seen_units.add(target)
-                target_units.append(target)
-
-        if not eff_execute and log_runner is None:
+        target_units = list(dict.fromkeys(target for target in targets if _is_allowed_log_target(target)))
+        if unsupported_unit is not None:
+            logs_section["omittedUnits"].append({"unit": unsupported_unit, "reason": "unsupported_service_unit"})
+            section_status["logs"] = "degraded"
+        elif not eff_execute and log_runner is None:
             section_status["logs"] = "skipped_offline"
         else:
             section_status["logs"] = "ok"
@@ -2139,7 +2176,7 @@ def collect_diagnostics(
                             unit,
                             clamped_window,
                             unit_timeout,
-                            max_entries=fetch_limit,
+                            max_entries=fetch_limit + 1,  # Lookahead distinguishes an exact fit from truncation.
                         )
                 except subprocess.TimeoutExpired:
                     logs_section["omittedUnits"].append({"unit": unit, "reason": "timeout"})
@@ -2167,7 +2204,14 @@ def collect_diagnostics(
                 if isinstance(raw_stdout, bytes):
                     raw_stdout = raw_stdout.decode("utf-8", errors="replace")
                 unit_entries: list[dict[str, Any]] = []
-                for raw_line in raw_stdout.splitlines():
+                # Journal JSON is LF-delimited; U+2028 or U+0085 inside a JSON string
+                # is message content, not another journal entry.
+                raw_lines = raw_stdout.removesuffix("\n").split("\n") if raw_stdout else []
+                if len(raw_lines) > fetch_limit:
+                    raw_lines = raw_lines[-fetch_limit:]
+                    if "per_unit_fetch_limit_reached" not in trunc_reasons:
+                        trunc_reasons.append("per_unit_fetch_limit_reached")
+                for raw_line in raw_lines:
                     line = raw_line.strip()
                     if not line:
                         continue
@@ -2189,24 +2233,20 @@ def collect_diagnostics(
                         "priority": str(rec.get("PRIORITY", ""))[:4],
                         "message": sanitized,
                     })
-                if len(unit_entries) > fetch_limit:
-                    unit_entries = unit_entries[-fetch_limit:]
-                    if "per_unit_fetch_limit_reached" not in trunc_reasons:
-                        trunc_reasons.append("per_unit_fetch_limit_reached")
                 logs_section["entries"].extend(unit_entries)
 
-        if _collect_persistent_logs(
+        if unsupported_unit is None and _collect_persistent_logs(
             resolved_root,
-            hub_base,
+            resolved_root / "data/plugin/plugin-hub",
             logs_section=logs_section,
+            plugin_id=plugin_id,
             trunc_reasons=trunc_reasons,
         ):
             section_status["logs"] = "degraded"
 
-    report: dict[str, Any] = {
+    report.update({
         "schemaVersion": DIAGNOSTICS_SCHEMA_VERSION,
         "generatedAt": generated_at,
-        "reviewNotice": REVIEW_NOTICE,
         "options": {
             "includeLogs": bool(include_logs),
             "windowMinutes": clamped_window,
@@ -2215,12 +2255,7 @@ def collect_diagnostics(
         },
         "truncated": bool(trunc_reasons),
         "truncationReasons": trunc_reasons,
-        "sectionStatus": section_status,
-        "host": host_info,
-        "preflight": preflight_section,
-        "hub": hub_section,
-        "plugins": plugins_section,
         "logs": logs_section,
-    }
+    })
     _enforce_size_budget(report, max_bytes=effective_max_bytes, full_logs=effective_full_logs)
     return report

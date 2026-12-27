@@ -442,6 +442,17 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertEqual(page_request(env, io.BytesIO(), access, state_dir)[0], 200)
                 self.assertEqual(conn.return_value.request.call_args.args[1],
                                  "/plugin/u10001/pluginhub/api/diagnostics?includeLogs=1&windowMinutes=180")
+                for suffix in ("", "/download"):
+                    for query in ("includeLogs=1&windowMinutes=180&pluginId=quicknote",
+                                  "pluginId=quicknote&pluginId=webdav"):
+                        env["REQUEST_URI"] = uri + suffix + "?" + query
+                        self.assertEqual(page_request(env, io.BytesIO(), access, state_dir)[0], 200)
+                        # Do not silently discard an invalid or repeated scope before the
+                        # Hub's own validation; that could turn it into a global report.
+                        self.assertEqual(conn.return_value.request.call_args.args[1],
+                                         "/plugin/u10001/pluginhub/api/diagnostics" + suffix + "?" + query)
+                env["REQUEST_URI"] = uri + "?pluginId=%0Aquicknote"
+                self.assertEqual(page_request(env, io.BytesIO(), access, state_dir)[0], 400)
                 env["REQUEST_URI"] = uri + "?unexpected=1"
                 self.assertEqual(page_request(env, io.BytesIO(), access, state_dir)[0], 400)
             with self.subTest("hub_post_strips_spoofed_headers_and_forwards_proxy_token"):
@@ -921,6 +932,30 @@ class NativeEntryTest(unittest.TestCase):
                 zf.extractall(extract_v)
             help_proc = subprocess.run([sys.executable, str(extract_v / "runtime/server.py"), "--help"], cwd=str(work), capture_output=True, text=True, check=False)
             self.assertEqual(help_proc.returncode, 0, msg=help_proc.stderr)
+
+            # Import the *packaged* logger outside the Hub repository. Without
+            # the explicit opt-in it must ignore even a host-shaped decoy.
+            simulated = work / "standalone-root"
+            logs = simulated / "data/plugin/plugin-hub/logs"
+            decoy = logs.parent / "security/log-settings.json"
+            decoy.parent.mkdir(parents=True)
+            decoy.write_text('{"level":"CRITICAL","maxFileMiB":8}', encoding="utf-8")
+            explicit = work / "author-settings.json"
+            explicit.write_text('{"level":"DEBUG","maxFileMiB":3}', encoding="utf-8")
+            code = (
+                "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); "
+                "from hub.log_utils import configure_service_logger, SafePersistentRotatingHandler; "
+                "l=configure_service_logger('dockerctl',root=Path(sys.argv[2])); "
+                "h=next(h for h in l.handlers if isinstance(h,SafePersistentRotatingHandler)); "
+                "print(l.level,h.max_bytes)"
+            )
+            env = {**os.environ, "XMHUB_LOG_DIR": str(logs), "XMHUB_LOG_LEVEL": "",
+                   "XMHUB_LOG_SETTINGS_FILE": ""}
+            args = [sys.executable, "-B", "-c", code, str(extract_v / "runtime/_vendor"), str(simulated)]
+            for config, expected in (("", "20 1048576"), (str(explicit), "10 3145728")):
+                env["XMHUB_LOG_SETTINGS_FILE"] = config
+                proc = subprocess.run(args, cwd=work, env=env, capture_output=True, text=True, check=True)
+                self.assertEqual(proc.stdout.strip(), expected)
 
             # verify_release blocks missing security.py and plugin-hub/ coupling
             (adapters_v / "dockerctl" / "spec.json").write_text(json.dumps({**spec, "vendorModules": ["hub/services/dockerctl_service.py"]}), encoding="utf-8")

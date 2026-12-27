@@ -724,6 +724,51 @@ class HubDeployTest(unittest.TestCase):
             self.assertTrue(rep["ok"])
             self.assertIn("--pool-mounted", hotplug.read_text(encoding="utf-8"))
 
+    def test_deploy_withdraw_does_not_recreate_buffered_logs_at_shutdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nas"
+            root.mkdir()
+            code = """
+import logging
+from pathlib import Path
+import sys
+from hub import deploy
+root = Path(sys.argv[1])
+deploy.deploy_uninstall(user_id="u10001", root=root, execute_system=False)
+logging.shutdown()
+"""
+            completed = subprocess.run([sys.executable, "-B", "-c", code, str(root)],
+                                       cwd=REPO_ROOT, capture_output=True, text=True, timeout=20)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertIn("event=hub_uninstall_started", completed.stderr)
+            self.assertIn("event=hub_uninstall_succeeded", completed.stderr)
+            self.assertFalse((root / "data/plugin/plugin-hub/logs/hub-deploy.log").exists())
+
+            failed_root = Path(tmp) / "failed"
+            failed_root.mkdir()
+            code = """
+import logging
+from pathlib import Path
+import sys
+from unittest.mock import patch
+from hub import deploy
+root = Path(sys.argv[1])
+with patch.object(deploy.native_entry, "withdraw", side_effect=RuntimeError("synthetic failure")):
+    try:
+        deploy.deploy_uninstall(user_id="u10001", root=root, execute_system=False)
+    except deploy.DeployError:
+        pass
+    else:
+        raise AssertionError("expected withdrawal failure")
+logging.shutdown()
+"""
+            failed = subprocess.run([sys.executable, "-B", "-c", code, str(failed_root)],
+                                    cwd=REPO_ROOT, capture_output=True, text=True, timeout=20)
+            self.assertEqual(failed.returncode, 0, failed.stderr)
+            text = (failed_root / "data/plugin/plugin-hub/logs/hub-deploy.log").read_text()
+            self.assertIn("event=hub_uninstall_started", text)
+            self.assertIn("event=hub_uninstall_failed", text)
+
     def test_withdraw_cleans_persistent_logs_by_plugin_presence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "nas"

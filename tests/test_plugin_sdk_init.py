@@ -136,6 +136,44 @@ class PluginSdkInitTests(unittest.TestCase):
             self.assertNotIn("LeakQ", err_text)
             self.assertIn("<4>[xmhub-quicknote] event=gateway_auth_rejected", err_text)
             self.assertIn("<3>[xmhub-quicknote] event=wsgi_unhandled_exception", err_text)
+            self.assertNotIn("event=wsgi_error_response", err_text)
             self.assertFalse((root / "data/plugin/plugin-hub/logs").exists())
             # Pathological slash repetition must normalize cleanly in linear time
             self.assertEqual(len(sdk_runtime._sanitize_ext_text("/" * 10000)), 160)
+
+    def test_handled_wsgi_failures_emit_bounded_status_and_author_event(self) -> None:
+        # The author's own error is intentionally returned as a response, not raised.
+        # The private values in URL, headers, reason phrase, and body must not be logged.
+        def backend(environ, start):
+            if environ["QUERY_STRING"] == "case=success":
+                start("200 OK", [])
+                return [b"ok"]
+            if environ["QUERY_STRING"] == "case=client-error":
+                start("404 Not Found", [])
+                return [b"not found"]
+            if environ["QUERY_STRING"] != "case=raw-error":
+                print("<4>event=sync_failed stage=fetch code=UPSTREAM_TIMEOUT retryable=true",
+                      file=sys.stderr, flush=True)
+            start("503 SyntheticPrivateReason", [("X-Private", "SyntheticPrivateHeader")])
+            return [b"SyntheticPrivateBody"]
+
+        app = sdk_runtime.plugin_application("quicknote", "u10001", "GOOD_PROXY_TOKEN_XYZ", Path("."), backend)
+        captured_stderr = io.StringIO()
+        statuses = []
+        bodies = []
+        with patch.object(sys, "stderr", captured_stderr):
+            for query in ("case=success", "case=client-error", "case=raw-error", "token=SyntheticPrivateQuery"):
+                bodies.append(b"".join(app({
+                    "PATH_INFO": "/plugin/u10001/quicknote/api/SyntheticPrivatePath",
+                    "REQUEST_METHOD": "POST",
+                    "QUERY_STRING": query,
+                    "HTTP_X_XIAOMI_AUTHENTICATED_USER": "u10001",
+                    "HTTP_X_XIAOMI_PROXY_TOKEN": "GOOD_PROXY_TOKEN_XYZ",
+                }, lambda status, headers: statuses.append(status))))
+        self.assertEqual(statuses, ["200 OK", "404 Not Found", "503 SyntheticPrivateReason", "503 SyntheticPrivateReason"])
+        self.assertEqual(bodies, [b"ok", b"not found", b"SyntheticPrivateBody", b"SyntheticPrivateBody"])
+        self.assertEqual(captured_stderr.getvalue().splitlines(), [
+            "<3>[xmhub-quicknote] event=wsgi_error_response method=POST status=503",
+            "<4>event=sync_failed stage=fetch code=UPSTREAM_TIMEOUT retryable=true",
+            "<3>[xmhub-quicknote] event=wsgi_error_response method=POST status=503",
+        ])

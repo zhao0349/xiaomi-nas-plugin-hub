@@ -57,6 +57,13 @@ CODECS = {"h264": "h264", "hevc": "h265"}
 
 STORAGE_CACHE_SECONDS = 30
 LIVE_CACHE_SECONDS = 2
+LIVE_STARTUP_GRACE_SECONDS = 10
+
+
+class _EngineResponseError(SecurityBoundaryError):
+    def __init__(self, http_status):
+        super().__init__("ENGINE_API_FAILED", f"引擎返回 HTTP {http_status}", 502)
+        self.http_status = http_status
 
 
 @lru_cache(maxsize=1)
@@ -330,6 +337,7 @@ class ManagedNvrEngine:
         self._storage_cache = None
         self._live_lock = threading.Lock()
         self._live_cache = None
+        self._live_failure = None
         self._metrics_lock = threading.Lock()
         self.secrets = read_private_json(self.secrets_file)
         if self.secrets is None:
@@ -363,7 +371,7 @@ class ManagedNvrEngine:
                 conn.request("PUT", path, body=json.dumps(update).encode(), headers=headers)
             response = conn.getresponse()
             if response.status != 200:
-                raise SecurityBoundaryError("ENGINE_API_FAILED", f"引擎返回 HTTP {response.status}", 502)
+                raise _EngineResponseError(response.status)
             data = response.read(2 * 1024 * 1024 + 1)
             if len(data) > 2 * 1024 * 1024:
                 raise ValueError
@@ -994,12 +1002,25 @@ class ManagedNvrEngine:
             if cached and cached[0] == pid and time.monotonic() - cached[1] < LIVE_CACHE_SECONDS:
                 return cached[2]
             result = ({}, False)
+            if self._live_failure is not None and self._live_failure[0] != pid:
+                self._live_failure = None
             if pid is not None:
                 try:
                     summary = self.api_json("/api/cameras?view=summary")
                     result = ({cam["id"]: cam for cam in (summary or [])}, True)
-                except SecurityBoundaryError:
-                    pass
+                    if self._live_failure is not None:
+                        _log(logging.INFO, "nvr_engine_summary_recovered", persist=True)
+                        self._live_failure = None
+                except SecurityBoundaryError as exc:
+                    http_status = getattr(exc, "http_status", None)
+                    failure = (pid, exc.code, http_status)
+                    was_reachable = cached and cached[0] == pid and cached[2][1]
+                    if failure != self._live_failure and (
+                            self._live_failure is not None or was_reachable
+                            or time.monotonic() - self.started >= LIVE_STARTUP_GRACE_SECONDS):
+                        self._live_failure = failure
+                        _log(logging.WARNING, "nvr_engine_summary_failed", persist=True,
+                             error_code=exc.code, http_status=http_status)
             self._live_cache = (pid, time.monotonic(), result)
             return result
 

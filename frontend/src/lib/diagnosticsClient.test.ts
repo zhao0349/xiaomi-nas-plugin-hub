@@ -13,7 +13,8 @@ import {
   formatDiagnosticsBytes,
   serializeDiagnosticsSnapshot,
   summarizeDiagnosticsReport,
-  type DiagnosticsReport,
+  type DiagnosticsReport, type ScopedDiagnosticsReport,
+  newDiagnosticsQuery, buildScopedDiagnosticsEndpoint, diagnosticsExportOptions, serializeScopedDiagnosticsSnapshot,
 } from './diagnosticsClient.ts';
 
 function buildSampleReport(overrides: Partial<DiagnosticsReport> = {}): DiagnosticsReport {
@@ -304,60 +305,58 @@ test('summarizeDiagnosticsReport hides a failed operation once the same target l
   assert.deepEqual(failures.map((h) => h.title), ['plugin_install · webdav']);
 });
 
-test('DiagnosticsModal renders required DOM contract, summary card, window controls, and raw JSON preview', () => {
-  const report = buildSampleReport();
-  const snapshot = serializeDiagnosticsSnapshot(report, 'diag-sample.json');
-  const html = renderToStaticMarkup(
-    React.createElement(DiagnosticsModal, {
-      includeLogs: true,
-      windowMinutes: 180,
-      loading: false,
-      error: null,
-      downloadNotice: { tone: 'info', text: '客户端已响应下载请求' },
-      snapshot,
-      onToggleIncludeLogs: () => {},
-      onChangeWindowMinutes: () => {},
-      onRefresh: () => {},
-    }),
-  );
+test('scoped query rejects unscoped/mismatched reports and separates view filters from export', () => {
+  const full = buildSampleReport();
+  const { host, preflight, plugins, hub, ...base } = full;
+  const query = { ...newDiagnosticsQuery('demo-plugin'), pluginIds: ['demo-plugin', 'another'], keyword: 'needle',
+    source: 'another', level: 'unknown' as const, page: 2, cursorHistory: ['opaque-cursor'], from: '2026-12-27T01:00:00Z', to: '2026-12-27T02:00:00Z' };
+  const scoped = { ...base, scope: { kind: 'plugins' as const, pluginIds: ['another', 'demo-plugin'] },
+    hub: { version: hub.version || '' }, plugins: { packages: [] }, logs: { ...base.logs, entries: [] } };
+  assert.throws(() => serializeScopedDiagnosticsSnapshot(full as unknown as ScopedDiagnosticsReport, query), /范围/);
+  assert.throws(() => serializeScopedDiagnosticsSnapshot(scoped, newDiagnosticsQuery('another')), /范围/);
+  assert.throws(() => serializeScopedDiagnosticsSnapshot(scoped, { ...query, windowMinutes: 0 }), /范围/);
+  const snapshot = serializeScopedDiagnosticsSnapshot(scoped, query, 'native.json');
+  assert.equal(snapshot.filename.endsWith('.zip'), true);
+  assert.equal(snapshot.query.source, 'another');
+  const preview = new URL(buildScopedDiagnosticsEndpoint(query), 'https://test.invalid').searchParams;
+  const exportParams = new URL(buildScopedDiagnosticsEndpoint(query, true), 'https://test.invalid').searchParams;
+  assert.equal(preview.get('from'), query.from);
+  assert.equal(preview.get('to'), query.to);
+  assert.equal(preview.get('level'), 'unknown');
+  assert.equal(preview.get('page'), '2');
+  assert.equal(preview.get('cursor'), 'opaque-cursor');
+  assert.deepEqual([...exportParams.keys()].sort(), ['pluginIds', 'scope', 'windowMinutes']);
+  assert.deepEqual(diagnosticsExportOptions(query), { scope: 'plugins', pluginIds: ['demo-plugin','another'], windowMinutes: 60 });
+  const html = renderToStaticMarkup(React.createElement(DiagnosticsModal, {
+    query, packages: [], loading: false, error: null, snapshot,
+    onQueryChange() {}, requestLogSettings: async () => { throw new Error('not requested'); },
+  }));
+  assert.ok(html.includes('仅筛选当前查看内容') && html.includes('hg-diagnostics-preview'));
+  assert.ok(!html.includes('hg-diagnostics-summary') && !html.includes('软件源与存储池'));
+  assert.ok(html.includes('未知级别'));
+  assert.ok(html.includes('aria-label="查看日志级别"') && html.includes('aria-label="查看日志来源"'));
+  assert.ok(!html.includes('<select'));
+});
 
-  assert.ok(html.includes('data-testid="hg-diagnostics-modal"'));
-  assert.ok(html.includes('data-testid="hg-diagnostics-download-notice"'));
-  assert.ok(html.includes('客户端已响应下载请求'));
-  assert.ok(html.includes('id="hg-diag-include-logs"'));
-  assert.ok(html.includes('hg-diagnostics-toggle'));
-  assert.ok(html.includes('data-testid="hg-diagnostics-summary"'));
-  assert.ok(html.includes('data-testid="hg-diagnostics-preview"'));
-  assert.ok(html.includes('data-testid="hg-diag-window-180"'));
-  assert.ok(html.includes('Hub v1.3.4'));
-  assert.ok(html.includes('Schema v2'));
-  assert.ok(html.includes('跨重启关键日志'));
-
-  const withPersistent = buildSampleReport({
-    logs: {
-      enabled: true,
-      windowMinutes: 60,
-      unitsQueried: ['xiaomi-plugin-hub.service'],
-      entries: [],
-      persistentFilesRead: ['hub.log'],
-      persistentEntries: [
-        {
-          timestamp: '2026-12-10T03:00:00Z',
-          service: 'hub',
-          level: 'INFO',
-          priority: '6',
-          file: 'hub.log',
-          message: 'event=service_started',
-        },
-      ],
-      persistentOmittedFiles: [],
-      droppedUnsafeCount: 0,
-      omittedUnits: [],
-    },
-  });
-  const persistentSnap = serializeDiagnosticsSnapshot(withPersistent);
-  assert.ok(persistentSnap.text.includes('"persistentEntries"'));
-  assert.ok(persistentSnap.text.includes('"persistentFilesRead"'));
+test('DiagnosticsModal preserves overview summary and shows explicit time/export and paging controls', () => {
+  const report = { ...buildSampleReport(), scope: { kind: 'overview' as const, pluginIds: [] },
+    logs: { ...buildSampleReport().logs, entries: [] }, pagination: { page: 1, hasMore: true, nextCursor: "opaque", totalEntries: 210, pageSize: 200 } };
+  const settings = async () => { throw new Error('not requested'); };
+  const overview = newDiagnosticsQuery();
+  const overviewSnapshot = serializeScopedDiagnosticsSnapshot(report, overview, 'diag.zip');
+  const common = { packages: [], loading: false, error: null, downloadNotice: { tone: 'info' as const, text: '客户端已响应下载请求' },
+    onQueryChange() {}, requestLogSettings: settings };
+  const html = renderToStaticMarkup(React.createElement(DiagnosticsModal, { ...common, query: overview, snapshot: overviewSnapshot }));
+  for (const token of ['hg-diagnostics-modal','hg-diagnostics-download-notice','客户端已响应下载请求','hg-diagnostics-summary','hg-diagnostics-preview','Hub v1.3.4','Schema v2','系统概况（不含日志）']) assert.ok(html.includes(token), token);
+  assert.ok(!html.includes('hg-diag-window-180'));
+  assert.ok(html.includes('aria-label="导出范围"') && html.includes('hg-picker-trigger'));
+  const all = { ...overview, scope: 'all' as const, windowMinutes: 0 };
+  const allSnap = serializeScopedDiagnosticsSnapshot({ ...report, scope: { kind: 'all', pluginIds: [] },
+    options: { ...report.options, windowMinutes: 0, includeLogs: true },
+    logs: { ...report.logs, enabled: true, entries: [{ source: 'hub', level: 'UNKNOWN', message: 'example', truncated: true }] },
+  }, all);
+  const allHtml = renderToStaticMarkup(React.createElement(DiagnosticsModal, { ...common, query: all, snapshot: allSnap }));
+  for (const token of ['hg-diag-window-180','hg-diag-window-1440','全部可用','下一页','已截断','ZIP']) assert.ok(allHtml.includes(token), token);
 });
 
 test('ThemeSwitch renders compact icon-only controls and Hub overflow menu houses theme/diagnostics/logout', () => {
@@ -377,5 +376,5 @@ test('ThemeSwitch renders compact icon-only controls and Hub overflow menu house
   assert.ok(appSrc.includes('hg-menu-theme-section'));
   assert.ok(appSrc.includes('主题切换'));
   assert.ok(appSrc.includes('id="diagnosticsBtn"') && appSrc.includes('role="menuitem"'));
-  assert.ok(modalSrc.includes('id="hg-diag-include-logs"') && modalSrc.includes('hg-diagnostics-toggle'));
+  assert.ok(modalSrc.includes('ariaLabel="导出范围"') && modalSrc.includes('日志记录与保留设置'));
 });

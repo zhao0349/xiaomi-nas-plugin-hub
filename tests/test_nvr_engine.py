@@ -12,7 +12,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
-from hub import security
+from hub import log_utils, security
 from hub.security import DataPoolSandbox, SecurityBoundaryError
 from hub.services import nvr_engine
 
@@ -249,6 +249,36 @@ class NvrEngineTest(unittest.TestCase):
         self.assertIn("-9", self.engine.last_error)
         self.assertGreater(self.engine.next_attempt, time.monotonic())
         self.assertEqual(4, self.engine.retry_delay)
+
+    def test_live_summary_persists_status_transitions_without_logging_every_poll(self):
+        logger = log_utils.configure_service_logger("nvr", log_dir=self.base / "logs", root=self.base,
+                                                    level="INFO", stream=io.StringIO(), dedup_window_sec=3600)
+        self.addCleanup(log_utils._close_handlers, logger)
+        self.engine.started = 100
+        with patch.object(nvr_engine.time, "monotonic") as clock, \
+                patch.object(nvr_engine.http.client, "HTTPConnection") as http:
+            response = http.return_value.getresponse.return_value
+            response.read.return_value = b"[]"
+            for timestamp, pid, status in (
+                    (100, 7, 503), (103, 7, 503),  # Ordinary startup grace.
+                    (112, 7, 503), (115, 7, 503), (118, 7, 401),
+                    (121, 7, 200), (124, 7, 200), (127, 7, 503),
+                    (130, None, 200), (133, 8, 200)):  # New process isn't recovery of the old one.
+                clock.return_value = timestamp
+                response.status = status
+                self.assertEqual(self.engine._live_summary(pid), ({}, pid is not None and status == 200))
+        for handler in logger.handlers:
+            handler.flush()
+        lines = (self.base / "logs/nvr.log").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertIn("event=nvr_engine_summary_failed", lines[0])
+        self.assertIn("http_status=503", lines[0])
+        self.assertIn("event=nvr_engine_summary_failed", lines[1])
+        self.assertIn("http_status=401", lines[1])
+        self.assertIn("event=nvr_engine_summary_recovered", lines[2])
+        self.assertIn("event=nvr_engine_summary_failed", lines[3])
+        self.assertIn("http_status=503", lines[3])
+        self.assertNotIn(self.engine.secrets["key"], "\n".join(lines))
 
     def test_owner_identity_looks_up_nas_login_and_its_groups(self):
         account = Mock(pw_name="u01", pw_uid=37666, pw_gid=37666)

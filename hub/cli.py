@@ -6,9 +6,12 @@ import argparse
 import json
 import logging
 import os
+import shutil
+import tempfile
 from pathlib import Path
 
 from . import log_utils, native_entry
+from . import diagnostics_v2
 from .deploy import DeployError, _deploy_lock
 from .diagnostics import (
     DEFAULT_LOG_WINDOW_MINUTES,
@@ -20,9 +23,9 @@ from .diagnostics import (
 
 def _parse_window_minutes(raw: str) -> int:
     val = int(raw)
-    if val < MIN_LOG_WINDOW_MINUTES or val > MAX_LOG_WINDOW_MINUTES:
+    if val != 0 and not MIN_LOG_WINDOW_MINUTES <= val <= 1440:
         raise argparse.ArgumentTypeError(
-            f"--window-minutes must be between {MIN_LOG_WINDOW_MINUTES} and {MAX_LOG_WINDOW_MINUTES}"
+            "--window-minutes must be 0 or between 5 and 1440"
         )
     return val
 from .installer import HubError, HubInstaller, _atomic_write_file_bytes
@@ -116,6 +119,9 @@ def main(argv: list[str] | None = None) -> int:
     webapp_del.add_argument("key")
 
     diag_p = sub.add_parser("diagnostics")
+    diag_p.add_argument("--plugin-id", help="Limit the legacy report to one installed managed plugin")
+    diag_p.add_argument("--scope", choices=("overview", "all", "plugins"), help="Create a ZIP diagnostic snapshot")
+    diag_p.add_argument("--plugin-ids", nargs="+", help="Installed plugin IDs for --scope plugins")
     diag_p.add_argument(
         "--include-logs",
         action="store_true",
@@ -125,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
         "--window-minutes",
         type=_parse_window_minutes,
         default=DEFAULT_LOG_WINDOW_MINUTES,
-        help=f"Log lookback window in minutes ({MIN_LOG_WINDOW_MINUTES}..{MAX_LOG_WINDOW_MINUTES}, default {DEFAULT_LOG_WINDOW_MINUTES})",
+        help="Log lookback (legacy 5..180; ZIP 5..1440 or 0 for all retained, default 60)",
     )
     diag_p.add_argument(
         "--full-logs",
@@ -148,12 +154,36 @@ def main(argv: list[str] | None = None) -> int:
     cli_logger = None
     try:
         if args.command == "diagnostics":
+            if args.scope:
+                if args.plugin_id or args.include_logs or args.full_logs or args.output is None:
+                    raise ValueError("--scope requires --output and must not be mixed with legacy flags")
+                options = diagnostics_v2.parse_options({"scope": args.scope, "windowMinutes": args.window_minutes,
+                                                        "pluginIds": args.plugin_ids or []})
+                out = args.output
+                if out.suffix.lower() != ".zip" or out.is_symlink() or out.parent.is_symlink():
+                    raise ValueError("Choose a regular .zip output path")
+                with diagnostics_v2.capture_diagnostics(root=args.root, user_id=args.user_id,
+                            execute_system=not args.no_system, **options) as (report, spool, work):
+                    fd, temporary = tempfile.mkstemp(prefix=".diagnostics-", dir=out.parent)
+                    try:
+                        with os.fdopen(fd, "wb") as dest, diagnostics_v2.build_zip(report, spool, work) as source:
+                            shutil.copyfileobj(source, dest, 64 * 1024)
+                            dest.flush()
+                            os.fsync(dest.fileno())
+                        os.replace(temporary, out)
+                    finally:
+                        Path(temporary).unlink(missing_ok=True)
+                    print(json.dumps({"ok": True, "output": str(out), "bytes": out.stat().st_size}, ensure_ascii=False))
+                return 0
+            if args.plugin_ids is not None or not MIN_LOG_WINDOW_MINUTES <= args.window_minutes <= MAX_LOG_WINDOW_MINUTES:
+                parser.error("legacy diagnostics requires window-minutes between 5 and 180")
             report = collect_diagnostics(
                 root=args.root,
                 catalog_dir=args.catalog_dir,
                 public_key=args.public_key,
                 user_id=args.user_id,
                 execute_system=not args.no_system,
+                plugin_id=args.plugin_id,
                 include_logs=bool(args.include_logs),
                 window_minutes=args.window_minutes,
                 full_logs=bool(args.full_logs),
@@ -188,12 +218,14 @@ def main(argv: list[str] | None = None) -> int:
                 "hub-restore",
                 root=args.root,
                 default_log_dir=native_entry.hub_log_dir(args.root),
+                settings_path=native_entry.hub_log_settings_path(args.root),
             )
         elif args.command in ("install", "uninstall", "clean-data"):
             cli_logger = log_utils.configure_service_logger(
                 "hub",
                 root=args.root,
                 default_log_dir=native_entry.hub_log_dir(args.root),
+                settings_path=native_entry.hub_log_settings_path(args.root),
             )
 
         installer = HubInstaller(

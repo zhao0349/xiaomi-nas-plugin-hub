@@ -279,7 +279,6 @@ class WebdavShare:
                     )
                     return
                 time.sleep(.1)
-            self.close()
             raise SecurityBoundaryError("WEBDAV_SHARE_START_FAILED",
                                        "HTTPS 共享启动失败，请检查端口占用、目录权限和 rclone 安装。", 409)
 
@@ -298,6 +297,10 @@ class WebdavShare:
             try:
                 self._launch(c, directory, cert, key)
             except (SecurityBoundaryError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                fields = {}
+                if getattr(exc, "code", None) == "WEBDAV_SHARE_START_FAILED" and self._proc is not None:
+                    rc = self._proc.poll()  # Capture before close() terminates an unready child.
+                    fields = {"reason": "child_exit" if rc is not None else "probe_timeout", "rc": rc}
                 self.close()
                 self._error = str(exc)
                 _log(
@@ -305,7 +308,9 @@ class WebdavShare:
                     "webdav_share_error",
                     error_code=getattr(exc, "code", None),
                     exc_type=type(exc).__name__,
+                    stage="start",
                     error=str(exc),
+                    **fields,
                 )
         elif was_running:
             _log(logging.INFO, "webdav_share_stopped", persist=True)

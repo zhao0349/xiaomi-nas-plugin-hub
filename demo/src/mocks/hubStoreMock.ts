@@ -1,3 +1,5 @@
+import { diagnosticZip } from './diagnosticZip';
+import { buildScopedDiagnosticsEndpoint, DEFAULT_VIEW_FILTERS, type DiagnosticsScope, type DiagnosticsQuery, type LogSettings, buildDiagnosticsDownloadEndpoint } from '../../../frontend/src/lib/diagnosticsClient';
 import { buildHostPrivilegeChallengeTriplet } from '../../../frontend/src/lib/pluginWorkbenches';
 import {
   DEVELOPER_MODE_CLI_BASE,
@@ -587,6 +589,7 @@ export class HubStoreMock implements DemoEndpointHandler {
   private packages: CatalogPackage[] = [];
   private officialApps: OfficialAppItem[] = [];
   private cacheClearedByPlugin = new Set<string>();
+  private logSettings: LogSettings = { level: 'INFO', maxFileMiB: 1 };
   private hubVersion = '1.6.0';
   private hubLatestVersion = '1.6.1';
   private lastUpdateCheckAt = Math.floor(Date.now() / 1000) - 600;
@@ -701,6 +704,7 @@ export class HubStoreMock implements DemoEndpointHandler {
       clearTimeout(this.batchTimer);
       this.batchTimer = null;
     }
+    this.logSettings = { level: 'INFO', maxFileMiB: 1 };
     this.hubVersion = '1.6.0';
     this.hubLatestVersion = '1.6.1';
     this.lastUpdateCheckAt = Math.floor(Date.now() / 1000) - 600;
@@ -1315,7 +1319,7 @@ export class HubStoreMock implements DemoEndpointHandler {
     return null;
   }
 
-  private buildDiagnosticsReport(includeLogs: boolean, windowMinutes: number, fullLogs: boolean) {
+  private buildDiagnosticsReport(includeLogs: boolean, windowMinutes: number, fullLogs: boolean, pluginId?: string) {
     const mkSvc = (unit: string, activeState = 'active', subState = 'running') => ({
       unit,
       loadState: 'loaded',
@@ -1326,6 +1330,23 @@ export class HubStoreMock implements DemoEndpointHandler {
       nRestarts: 0,
       memoryCurrentBytes: 24 * 1024 * 1024,
     });
+    if (pluginId !== undefined) {
+      const pkg = this.packages.find((x) => x.id === pluginId && x.managed && x.installedVersion);
+      if (!pkg) return null;
+      const unit = `xmhub-${pkg.id}.service`;
+      const generatedAt = new Date().toISOString();
+      return {
+        schemaVersion: 2, generatedAt, scope: { pluginId }, reviewNotice: '本插件的合成诊断示例。',
+        options: { includeLogs, windowMinutes, fullLogs, maxBytes: (fullLogs ? 16384 : 512) * 1024 },
+        truncated: false, truncationReasons: [], sectionStatus: { plugins: 'ok', logs: includeLogs ? 'ok' : 'skipped' },
+        hub: { version: this.hubVersion },
+        plugins: { packages: [{ id: pkg.id, installedVersion: pkg.installedVersion, managed: true, status: 'installed',
+          service: unit, serviceStatus: mkSvc(unit) }] },
+        logs: { enabled: includeLogs, windowMinutes, unitsQueried: includeLogs ? [unit] : [],
+          entries: includeLogs ? [{ timestamp: generatedAt, unit, priority: '6', message: 'event=service_started' }] : [],
+          persistentEntries: [], omittedUnits: [], droppedUnsafeCount: 0 },
+      };
+    }
     const installedPkgs = this.packages.filter((x) => x.managed && x.status !== 'not_installed');
     return {
       schemaVersion: 2,
@@ -1955,53 +1976,113 @@ export class HubStoreMock implements DemoEndpointHandler {
         plugin: this.buildPluginInfo(pkg),
       });
     }
-    if (p === '/api/diagnostics' && req.method === 'GET') {
-      const includeLogs = req.searchParams.get('includeLogs') === '1';
-      const rawWin = Number.parseInt(req.searchParams.get('windowMinutes') ?? '60', 10);
-      const windowMinutes = Number.isFinite(rawWin) ? Math.max(5, Math.min(180, rawWin)) : 60;
-      return jsonResponse({
-        ok: true,
-        filename: 'xiaomi-nas-plugin-hub-demo-diagnostics.json',
-        downloadBridge: {
-          androidNormalDownload: false,
-          windowsMicroApp: false,
-          browserHttp: true,
-        },
-        diagnostics: this.buildDiagnosticsReport(includeLogs, windowMinutes, false),
-      });
+    if (p === '/api/log-settings' && ['GET', 'POST'].includes(req.method)) {
+      if (req.method === 'POST') {
+        const settings = req.bodyJson<LogSettings>();
+        if (!['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'].includes(settings.level)
+          || !Number.isInteger(settings.maxFileMiB) || settings.maxFileMiB < 1 || settings.maxFileMiB > 8) {
+          return errorResponse('日志设置无效', 400, { errorCode: 'INVALID_REQUEST' });
+        }
+        this.logSettings = settings;
+      }
+      return jsonResponse({ ok: true, settings: this.logSettings,
+        defaults: { level: 'INFO', maxFileMiB: 1 }, limits: { minFileMiB: 1, maxFileMiB: 8 } });
     }
-    if (p === '/api/diagnostics/download' && req.method === 'GET') {
-      const includeLogs = req.searchParams.get('includeLogs') === '1';
-      const rawWin = Number.parseInt(req.searchParams.get('windowMinutes') ?? '60', 10);
-      const windowMinutes = Number.isFinite(rawWin) ? Math.max(5, Math.min(180, rawWin)) : 60;
-      const filename = 'xiaomi-nas-plugin-hub-demo-diagnostics.json';
-      const text = `${JSON.stringify(this.buildDiagnosticsReport(includeLogs, windowMinutes, true), null, 2)}\n`;
-      return new Response(text, {
-        status: 200,
-        headers: {
-          'Content-Type': 'application/json; charset=utf-8',
-          'Content-Disposition': `attachment; filename="${filename}"`,
-        },
-      });
-    }
-    if (p === '/api/diagnostics/prepare-download' && req.method === 'POST') {
-      const body = req.bodyJson<{ includeLogs?: boolean; windowMinutes?: number }>();
-      const includeLogs = body.includeLogs === true;
-      const rawWin = typeof body.windowMinutes === 'number' ? body.windowMinutes : 60;
-      const windowMinutes = Math.max(5, Math.min(180, Math.round(rawWin)));
-      const filename = 'xiaomi-nas-plugin-hub-demo-diagnostics.json';
-      const text = `${JSON.stringify(this.buildDiagnosticsReport(includeLogs, windowMinutes, true), null, 2)}\n`;
-      const size = new TextEncoder().encode(text).length;
-      const q = `includeLogs=${includeLogs ? '1' : '0'}${windowMinutes !== 60 ? `&windowMinutes=${windowMinutes}` : ''}`;
-      return jsonResponse({
-        ok: true,
-        fileServicePath: `/pool0/data/PluginHub-Exports/diagnostics/${filename}`,
-        filename,
-        size,
-        mtime: Math.floor(Date.now() / 1000),
-        mimeType: 'application/json',
-        browserDownloadUrl: `api/diagnostics/download?${q}`,
-      });
+    const prepareDiag = p === '/api/diagnostics/prepare-download' && req.method === 'POST';
+    if (prepareDiag || (req.method === 'GET' && (p === '/api/diagnostics' || p === '/api/diagnostics/download'))) {
+      const body = prepareDiag ? req.bodyJson<{ pluginId?: string; includeLogs?: boolean; windowMinutes?: number }>() : undefined;
+      const scoped = prepareDiag ? req.bodyJson<Partial<DiagnosticsQuery>>() : null;
+      const scope = scoped?.scope ?? req.searchParams.get('scope');
+      if (scope !== null) {
+        if (!['overview', 'all', 'plugins'].includes(scope)) return errorResponse('范围无效', 400, { errorCode: 'INVALID_REQUEST' });
+        const pluginIds = scope === 'plugins' ? (scoped?.pluginIds ?? (req.searchParams.get('pluginIds') || '').split(',').filter(Boolean)) : [];
+        if (!Array.isArray(pluginIds) || (scope === 'plugins' && !pluginIds.length) || pluginIds.some(id => typeof id !== 'string' || !/^[a-z0-9][a-z0-9-]{2,39}$/.test(id))) {
+          return errorResponse('插件范围无效', 400, { errorCode: 'INVALID_REQUEST' });
+        }
+        const active = this.packages.filter(pkg => pkg.managed && pkg.installedVersion);
+        if (pluginIds.some(id => !active.some(pkg => pkg.id === id))) return errorResponse('找不到受管插件', 404, { errorCode: 'PLUGIN_NOT_FOUND' });
+        const selected = scope === 'plugins' ? active.filter(pkg => pluginIds.includes(pkg.id)) : active;
+        const preview = p === '/api/diagnostics';
+        const windowMinutes = Number(scoped?.windowMinutes ?? req.searchParams.get('windowMinutes') ?? 60);
+        if (!Number.isInteger(windowMinutes) || (windowMinutes !== 0 && (windowMinutes < 5 || windowMinutes > 1440))) return errorResponse('时间窗无效', 400);
+        const includeLogs = scope !== 'overview';
+        const full = this.buildDiagnosticsReport(false, windowMinutes, !preview)!;
+        const generatedAt = full.generatedAt;
+        const sources = includeLogs ? [
+          ...(scope === 'all' ? [{ id: 'hub', label: 'Hub' }] : []),
+          ...selected.map(pkg => ({ id: pkg.id, label: pkg.name })),
+        ] : [];
+        const logs = sources.flatMap(source => Array.from({ length: 32 }, (_, i) => ({
+          source: source.id, timestamp: new Date(Date.parse(generatedAt) - i * 1000).toISOString(),
+          level: i % 5 === 0 ? 'warning' : 'info', priority: i % 5 === 0 ? '4' : '6',
+          message: i % 5 === 0 ? 'event=retry_scheduled' : 'event=service_started', truncated: false,
+        })));
+        logs.sort((a, b) => b.timestamp.localeCompare(a.timestamp) || b.source.localeCompare(a.source));
+        const filters = req.searchParams;
+        const filtered = preview ? logs.filter(log =>
+          (!filters.has('source') || filters.get('source') === log.source) &&
+          (!filters.has('level') || filters.get('level') === 'all' || filters.get('level') === log.level.toLowerCase()) &&
+          (!filters.has('keyword') || log.message.toLowerCase().includes(filters.get('keyword')!.toLowerCase())) &&
+          (!filters.has('from') || Date.parse(log.timestamp) >= Date.parse(filters.get('from')!)) &&
+          (!filters.has('to') || Date.parse(log.timestamp) <= Date.parse(filters.get('to')!))) : [...logs].reverse();
+        const cursor = Number(filters.get('cursor') || '0');
+        if (!Number.isInteger(cursor) || cursor < 0) return errorResponse('分页范围无效', 400);
+        const page = Math.floor(cursor / 200) + 1;
+        const nextCursor = cursor + 200 < filtered.length ? String(cursor + 200) : null;
+        const report = {
+          ...(scope === 'plugins' ? { hub: { version: this.hubVersion }, plugins: { packages: selected.map(pkg => ({
+            id: pkg.id, name: pkg.name, installedVersion: pkg.installedVersion, managed: true, service: `xmhub-${pkg.id}.service`,
+            status: 'installed', serviceStatus: { activeState: 'active', allowed: true },
+          })) }, schemaVersion: 2, generatedAt, reviewNotice: '本插件范围的合成诊断示例。' } : full),
+          schemaVersion: 3, scope: { kind: scope, pluginIds },
+          options: { includeLogs, windowMinutes, maxBytes: 256 * 1024, maxRawBytes: 64 * 1024 * 1024 },
+          truncated: false, truncationReasons: [], sectionStatus: { plugins: 'ok', logs: includeLogs ? 'ok' : 'skipped' },
+          logs: { enabled: includeLogs, entries: preview ? filtered.slice(cursor, cursor + 200) : filtered,
+            sources, droppedUnsafeCount: 0, omittedUnits: [], persistentOmittedFiles: [], truncatedRecordCount: 0, unknownTimestampCount: 0 },
+          ...(preview ? { pagination: { page, pageSize: 200, totalEntries: filtered.length, hasMore: nextCursor !== null, nextCursor } } : {}),
+        };
+        const filename = `xiaomi-nas-plugin-hub-demo-diagnostics-${scope}.zip`;
+        if (preview) return jsonResponse({ ok: true, filename, diagnostics: report, downloadBridge: {
+          androidNormalDownload: false, windowsMicroApp: false, browserHttp: true,
+        } });
+        const zip = diagnosticZip({
+          'diagnostics.json': JSON.stringify(report, null, 2) + '\n',
+          'diagnostics.txt': `Generated: ${generatedAt} | Scope: ${scope} | ${pluginIds.join(',')}\n` +
+            filtered.map(log => `${log.timestamp} [${log.level}] [${log.source}] ${log.message}`).join('\n') + '\n',
+        });
+        if (prepareDiag) return jsonResponse({ ok: true, fileServicePath: `/pool0/data/PluginHub-Exports/diagnostics/${filename}`,
+          filename, size: zip.byteLength, mtime: Math.floor(Date.now() / 1000), mimeType: 'application/zip',
+          browserDownloadUrl: buildScopedDiagnosticsEndpoint({ ...DEFAULT_VIEW_FILTERS, scope: scope as DiagnosticsScope, pluginIds, windowMinutes }, true),
+        });
+        return new Response(zip, { status: 200, headers: { 'Content-Type': 'application/zip',
+          'Content-Disposition': `attachment; filename="${filename}"` } });
+      }
+      const pluginId = body ? body.pluginId : req.searchParams.get('pluginId') ?? undefined;
+      if (pluginId !== undefined && (typeof pluginId !== 'string' || !/^[a-z0-9][a-z0-9-]{2,39}$/.test(pluginId))) {
+        return errorResponse('插件 ID 无效', 400, { errorCode: 'INVALID_REQUEST' });
+      }
+      const includeLogs = body ? body.includeLogs === true : req.searchParams.get('includeLogs') === '1';
+      const rawWin = Number(body?.windowMinutes ?? req.searchParams.get('windowMinutes') ?? 60);
+      const windowMinutes = Number.isFinite(rawWin) ? Math.max(5, Math.min(180, Math.round(rawWin))) : 60;
+      const report = this.buildDiagnosticsReport(includeLogs, windowMinutes, p !== '/api/diagnostics', pluginId);
+      if (!report) return errorResponse('找不到已安装的受管插件', 404, { errorCode: 'PLUGIN_NOT_FOUND' });
+      const filename = `xiaomi-nas-plugin-hub-demo-diagnostics${pluginId ? '-' + pluginId : ''}.json`;
+      if (p === '/api/diagnostics') {
+        return jsonResponse({ ok: true, filename, diagnostics: report, downloadBridge: {
+          androidNormalDownload: false, windowsMicroApp: false, browserHttp: true,
+        } });
+      }
+      const text = `${JSON.stringify(report, null, 2)}\n`;
+      if (prepareDiag) {
+        return jsonResponse({
+          ok: true, fileServicePath: `/pool0/data/PluginHub-Exports/diagnostics/${filename}`, filename,
+          size: new TextEncoder().encode(text).length, mtime: Math.floor(Date.now() / 1000),
+          mimeType: 'application/json', browserDownloadUrl: buildDiagnosticsDownloadEndpoint(includeLogs, windowMinutes, pluginId),
+        });
+      }
+      return new Response(text, { status: 200, headers: {
+        'Content-Type': 'application/json; charset=utf-8', 'Content-Disposition': `attachment; filename="${filename}"`,
+      } });
     }
     if (p === '/api/updates' && req.method === 'GET') {
       return jsonResponse(this.buildUpdatesSnapshot());

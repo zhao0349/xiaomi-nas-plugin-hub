@@ -701,7 +701,9 @@ class WebAppProxyServer:
                 ),
                 timeout=UPSTREAM_CONNECT_TIMEOUT_SEC,
             )
-        except Exception:
+        except Exception as exc:
+            log_utils.log_event(self.logger, logging.WARNING, "webapp_upstream_connect_failed",
+                                card=key, exc_type=type(exc).__name__)
             await self._send_simple_response(
                 client_writer,
                 502,

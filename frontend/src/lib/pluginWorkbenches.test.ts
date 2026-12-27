@@ -830,6 +830,18 @@ test('Download task filter, fault-tolerant name parser, and SSR live isolation',
   );
   assert.equal(emptyActivity.activityText, '');
 
+  const confirmingModel = resolveDownloadTaskCardModel({
+    ...tasks[0],
+    status: 'confirming',
+    percent: 100,
+    serverConfirmedCompleted: false,
+    etaText: '分片接收完成 · 等待落盘完整性校验（尚未找到可校验的文件）',
+    peersText: '',
+  }, 'motrix');
+  assert.equal(confirmingModel.statusLabel, '校验中');
+  assert.equal(confirmingModel.isIndeterminateConfirm, true);
+  assert.equal(confirmingModel.activityText, '分片接收完成 · 等待落盘完整性校验（尚未找到可校验的文件）');
+
   const verifiedLegacy = resolveDownloadTaskCardModel(
     {
       id: 'd6',

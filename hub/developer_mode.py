@@ -14,14 +14,14 @@ from typing import Any
 
 from . import log_utils
 from .installer import HubError
-from .native_entry import hub_log_dir
+from .native_entry import hub_log_dir, hub_log_settings_path
 from .root_approval import RootApprovalStore
 from .security import SecurityBoundaryError
 
 
 def _dev_log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
     log_utils.log_event(
-        log_utils.get_service_logger("hub", default_log_dir=hub_log_dir()),
+        log_utils.get_service_logger("hub", default_log_dir=hub_log_dir(), settings_path=hub_log_settings_path()),
         level,
         event,
         persist=persist,

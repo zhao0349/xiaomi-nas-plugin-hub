@@ -414,6 +414,7 @@ class HubInstallerTest(unittest.TestCase):
                 encoding="utf-8"
             )
             self.assertIn("Environment=XMHUB_LOG_DIR=/data/plugin/plugin-hub/logs", dm_unit)
+            self.assertIn("Environment=XMHUB_LOG_SETTINGS_FILE=/data/plugin/plugin-hub/security/log-settings.json", dm_unit)
 
             with self.subTest("catalog_status_installed_and_update_states"):
                 dk_st = json.loads((inst.state_dir / "dockerctl.json").read_text(encoding="utf-8"))
@@ -1671,6 +1672,17 @@ class HubExternalAndEntryMissingTest(unittest.TestCase):
 class HubInstallerLoggingCleanupTest(unittest.TestCase):
     """Verify plugin uninstall & clean-data log retention/removal contracts without PIL full catalog."""
 
+    def test_managed_unit_log_settings_injection_preserves_explicit_log_environment(self) -> None:
+        unit = "[Service]\nEnvironment=XMHUB_LOG_DIR=/custom/logs\nExecStart=/example\n"
+        injected = installer_mod._inject_plugin_log_dir_env("dockerctl", unit)
+        self.assertIn("Environment=XMHUB_LOG_SETTINGS_FILE=/data/plugin/plugin-hub/security/log-settings.json", injected)
+        self.assertEqual(injected.count("XMHUB_LOG_DIR="), 1)
+        self.assertIn("XMHUB_LOG_DIR=/custom/logs", injected)
+        self.assertEqual(installer_mod._inject_plugin_log_dir_env("dockerctl", injected), injected)
+        self.assertEqual(installer_mod._inject_plugin_log_dir_env("external", unit), unit)
+        explicit = unit + "Environment=XMHUB_LOG_SETTINGS_FILE=/custom/settings.json\n"
+        self.assertEqual(installer_mod._inject_plugin_log_dir_env("dockerctl", explicit), explicit)
+
     def test_uninstall_and_clean_uninstalled_data_log_cleanup_tiers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -1692,6 +1704,7 @@ class HubInstallerLoggingCleanupTest(unittest.TestCase):
                 inst.install("dockerctl")
                 unit_text = (root / "etc/systemd/system/xiaomi-dockerctl.service").read_text(encoding="utf-8")
                 self.assertIn("Environment=XMHUB_LOG_DIR=/data/plugin/plugin-hub/logs", unit_text)
+                self.assertIn("Environment=XMHUB_LOG_SETTINGS_FILE=/data/plugin/plugin-hub/security/log-settings.json", unit_text)
                 (logs_dir / "dockerctl.log").write_text("warn line\n", encoding="utf-8")
                 (logs_dir / "dockerctl.log.1").write_text("old warn\n", encoding="utf-8")
                 (logs_dir / "hub.log").write_text("hub line\n", encoding="utf-8")

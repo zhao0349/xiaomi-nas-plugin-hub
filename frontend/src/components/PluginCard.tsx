@@ -22,6 +22,7 @@ export interface PluginCardProps {
   onToggleProjection: (pkg: CatalogPackage, nextEnabled: boolean) => void;
   onCheckUpdate?: (pkg: CatalogPackage, triggerId: string) => void;
   onSetUpdateIgnore?: (pkg: CatalogPackage, mode: 'none' | 'version' | 'all') => void;
+  onOpenDiagnostics?: (pkg: CatalogPackage, triggerId: string) => void;
   onOpenInfo: (pkg: CatalogPackage, triggerId: string) => void;
   onOpenPlugin: (pkg: CatalogPackage) => void;
   onShowSignature: (message: string) => void;
@@ -65,6 +66,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
   onToggleProjection,
   onCheckUpdate,
   onSetUpdateIgnore,
+  onOpenDiagnostics,
   onOpenInfo,
   onOpenPlugin,
   onShowSignature,
@@ -127,6 +129,16 @@ export const PluginCard: React.FC<PluginCardProps> = ({
             >
               <HyperGlassIcon name="pin" size={15} />
               <span>{pkg.nativeProjected ? '取消固定原生入口' : '固定到原生入口'}</span>
+            </button>
+          )}
+
+          {pkg.managed && pkg.installedVersion && vm.footer.layout === 'managed-active' && onOpenDiagnostics && (
+            <button type="button" role="menuitem" className="hg-card-menu-item" onClick={() => {
+              setMenuOpen(false);
+              onOpenDiagnostics(pkg, menuTriggerId);
+            }}>
+              <HyperGlassIcon name="diagnostics" size={15} />
+              <span>导出本插件诊断</span>
             </button>
           )}
 

@@ -104,7 +104,7 @@ def _emit_ext_log(level_prefix: str, plugin_id: str, event: str, **fields: objec
         if sys.stderr is not None:
             sys.stderr.write(line + "\n")
             sys.stderr.flush()
-    except OSError:
+    except (OSError, ValueError):
         pass
 
 
@@ -209,10 +209,22 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
                 if name.startswith("HTTP_") and name not in ("HTTP_ACCEPT", "HTTP_ACCEPT_LANGUAGE"):
                     del environ[name]
             started = [False]
+            error_response_logged = False
 
             def _tracked_start(status_line, headers, exc_info=None):
+                nonlocal error_response_logged
                 started[0] = True
-                return start(status_line, headers, exc_info) if exc_info is not None else start(status_line, headers)
+                result = start(status_line, headers, exc_info) if exc_info is not None else start(status_line, headers)
+                # A handled 5xx is not an exception. Record only its status (not the
+                # reason phrase, URL, headers, or body); the author owns business details.
+                status_code = status_line[:3]
+                if not error_response_logged and re.fullmatch(r"5[0-9]{2}", status_code):
+                    error_response_logged = True
+                    _emit_ext_log(
+                        "<3>", plugin_id, "wsgi_error_response",
+                        method=_sanitize_ext_text(method, max_chars=16), status=int(status_code),
+                    )
+                return result
 
             try:
                 return backend(environ, _tracked_start)
