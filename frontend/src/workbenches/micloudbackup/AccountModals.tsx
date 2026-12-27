@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { KeyboardEvent } from 'react';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../../components/HyperGlassTextarea';
 import { SegmentedControl } from '../../components/SegmentedControl';
@@ -662,6 +663,21 @@ export function AccountLoginModal({
     }
   };
 
+  const passwordSubmitDisabled = busy || !accountInput.trim() || !passwordInput
+    || Boolean(pwFlowId && (!captchaUrl || !captchaCode.trim()));
+  const twofaSubmitDisabled = busy || !twofaCode.trim();
+
+  const handleCredentialKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+    e.preventDefault();
+    if (e.repeat) return;
+    if (twofaChannel) {
+      if (twofaSent && twofaChannel !== 'device_push' && !twofaSubmitDisabled) void handleTwofaVerify();
+    } else if (!passwordSubmitDisabled) {
+      void handlePasswordSubmit();
+    }
+  };
+
   const visibleQrImage = activeQrImage(qrStatus, qrDataUrl);
   const footer = (
     <div className="mcb-modal-footer-stack">
@@ -717,7 +733,7 @@ export function AccountLoginModal({
               type="button"
               className="hg-btn hg-btn-primary"
               onClick={() => void handleTwofaVerify()}
-              disabled={busy || !twofaCode.trim()}
+              disabled={twofaSubmitDisabled}
               data-testid="mcb-2fa-submit-btn"
             >
               {busy ? '验证中…' : '提交验证码'}
@@ -727,7 +743,7 @@ export function AccountLoginModal({
               type="button"
               className="hg-btn hg-btn-primary"
               onClick={() => void handlePasswordSubmit()}
-              disabled={busy || !accountInput.trim() || !passwordInput || Boolean(pwFlowId && (!captchaUrl || !captchaCode.trim()))}
+              disabled={passwordSubmitDisabled}
               data-testid="mcb-pw-submit-btn"
             >
               {captchaRefreshing ? '刷新中…' : busy ? '登录中…' : '登录'}
@@ -847,6 +863,7 @@ export function AccountLoginModal({
                         className="hg-input mcb-code-input mcb-grow"
                         value={twofaCode}
                         onChange={(e) => setTwofaCode(e.target.value)}
+                        onKeyDown={handleCredentialKeyDown}
                         disabled={busy}
                         placeholder="请输入验证码"
                         autoComplete="one-time-code"
@@ -881,6 +898,7 @@ export function AccountLoginModal({
                     }
                     setAccountInput(e.target.value);
                   }}
+                  onKeyDown={handleCredentialKeyDown}
                   disabled={busy}
                   placeholder="手机号 / 邮箱 / 小米 ID"
                   autoComplete="username"
@@ -900,6 +918,7 @@ export function AccountLoginModal({
                     }
                     setPasswordInput(e.target.value);
                   }}
+                  onKeyDown={handleCredentialKeyDown}
                   disabled={busy}
                   placeholder="输入小米账号密码"
                   autoComplete="current-password"
@@ -909,33 +928,36 @@ export function AccountLoginModal({
               {pwFlowId ? (
                 <div className="mcb-field">
                   <span className="mcb-field-label">图形验证码</span>
-                  <div className="mcb-field-row">
+                  <div className="mcb-captcha-row">
                     <button
                       type="button"
-                      className="hg-btn mcb-field-row"
+                      className="hg-btn mcb-captcha-refresh"
                       onClick={() => void handleCaptchaRefresh()}
                       disabled={busy}
-                      aria-label="刷新图形验证码"
+                      title="点击刷新验证码"
+                      aria-label="点击刷新验证码"
                       data-testid="mcb-captcha-refresh-btn"
                     >
-                      {captchaUrl ? <img className="mcb-captcha-img" src={captchaUrl} alt="图形验证码" /> : null}
-                      <span>{captchaRefreshing ? '刷新中…' : '刷新验证码'}</span>
+                      {captchaUrl ? <img className="mcb-captcha-img" src={captchaUrl} alt="图形验证码" /> : (
+                        <span>{captchaRefreshing ? '刷新中…' : '点击重试'}</span>
+                      )}
                     </button>
+                    <input
+                      type="text"
+                      className="hg-input"
+                      value={captchaCode}
+                      onChange={(e) => setCaptchaCode(e.target.value)}
+                      onKeyDown={handleCredentialKeyDown}
+                      placeholder="输入图中字符"
+                      aria-label="图形验证码"
+                      autoComplete="off"
+                      disabled={busy || !captchaUrl}
+                      data-testid="mcb-captcha-input"
+                    />
                   </div>
-                  <input
-                    type="text"
-                    className="hg-input"
-                    value={captchaCode}
-                    onChange={(e) => setCaptchaCode(e.target.value)}
-                    placeholder="输入图中字符"
-                    aria-label="图形验证码"
-                    autoComplete="off"
-                    disabled={busy || !captchaUrl}
-                    data-testid="mcb-captcha-input"
-                  />
-                  <p className="mcb-field-hint" role="status">
-                    {captchaRefreshing ? '正在获取新的图形验证码…' : '看不清或验证码已经过期？请点击「刷新验证码」，再输入新图片中的字符。'}
-                  </p>
+                  {captchaRefreshing ? (
+                    <p className="mcb-field-hint" role="status">正在获取新的图形验证码…</p>
+                  ) : null}
                 </div>
               ) : null}
               <p className="mcb-field-hint">
