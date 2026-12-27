@@ -4,6 +4,7 @@ from __future__ import annotations
 import email.message
 import http.client
 import json
+import logging
 import threading
 import tempfile
 import unittest
@@ -34,12 +35,17 @@ def response(status: int, payload=None, *, content_type: str | None = None, body
 
 class QrLoginTest(unittest.TestCase):
     def test_init_http_refusal_and_missing_or_invalid_image_never_start_poll(self):
-        for failure in ("init401", "qr403", "image401", "image_invalid", "image_empty"):
+        for failure in ("init401", "qr403", "image401", "image_invalid", "image_empty",
+                        "short_init", "short_qr_url", "short_image"):
             with self.subTest(failure=failure):
                 calls = []
+                short_at = {"short_init": "/pass/serviceLogin", "short_qr_url": "/longPolling/loginUrl",
+                            "short_image": "/image"}.get(failure)
 
-                def http(url, **_kwargs):
+                def request(url, **_kwargs):
                     calls.append(url)
+                    if short_at and short_at in url:
+                        raise http.client.IncompleteRead(b"partial")
                     if "/pass/serviceLogin" in url:
                         return response(401 if failure == "init401" else 200,
                                         {"qs": "fixture", "callback": "fixture", "_sign": "fixture"})
@@ -51,11 +57,12 @@ class QrLoginTest(unittest.TestCase):
                                         body={"image_invalid": b"html", "image_empty": b""}.get(failure, b"\x89PNG\r\n\x1a\nfixture"))
                     self.fail("an unsuccessful initialization must not start a poll")
 
-                manager = auth.QrLoginManager(on_completed=lambda *_: self.fail("unexpected login"), http_fn=http)
+                manager = auth.QrLoginManager(on_completed=lambda *_: self.fail("unexpected login"), http_fn=request)
                 with mock.patch.object(threading.Thread, "start") as start:
                     with self.assertRaises(auth.MiCloudError) as exc:
                         manager.start()
-                self.assertEqual(exc.exception.code, "QR_INIT_FAILED")
+                expected = "NETWORK_ERROR" if failure in ("short_init", "short_qr_url") else "QR_INIT_FAILED"
+                self.assertEqual((exc.exception.code, exc.exception.status), (expected, 502))
                 self.assertFalse(manager._flows)
                 start.assert_not_called()
                 self.assertFalse(any(url.endswith("/poll") for url in calls))
@@ -244,6 +251,32 @@ class RenewalFailureTest(unittest.TestCase):
                     client.common_check()
             self.assertEqual((caught.exception.code, caught.exception.status), ("NETWORK_ERROR", 502))
 
+    def test_incomplete_cloud_response_is_network_error_without_retry(self):
+        for method, args in (("get_json", ("/fixture",)), ("post_form_json", ("/fixture", {}))):
+            with self.subTest(method=method):
+                client = self.client([http.client.IncompleteRead(b"partial")])
+                with self.assertRaises(auth.MiCloudError) as caught:
+                    getattr(client, method)(*args)
+                self.assertEqual((caught.exception.code, caught.exception.status), ("NETWORK_ERROR", 502))
+                self.assertEqual(client._http_fn.call_count, 1)
+
+    def test_account_rotation_only_persists_uncancelled_token(self):
+        issued = "passToken=rotated; Path=/"
+        clear = "passToken=; Max-Age=0; Path=/"
+        for updates, expected in (
+            ([issued, clear], "fixture"), ([clear, issued], "rotated"), ([clear], "fixture"),
+            ([issued, clear + "elsewhere"], "rotated"),
+            ([issued, clear + "; Domain=xiaomi.com"], "rotated"),
+        ):
+            with self.subTest(updates=updates):
+                client = self.client([response(302, cookies=updates, location=ORIGIN + "/sts"),
+                                      response(200, cookies=["serviceToken=fresh; Path=/"])])
+                client._on_session_change = mock.Mock()
+                self.assertTrue(client.silent_renew()["ok"])
+                saved, = client._on_session_change.call_args.args
+                self.assertEqual(saved["accountCookies"]["passToken"], expected)
+                self.assertEqual(saved["cloudCookies"]["serviceToken"], "fresh")
+
     def test_only_matching_last_cloud_cookie_clear_invalidates_new_token(self):
         def redirect(url, cookie=None):
             status, headers, body = response(302)
@@ -273,16 +306,21 @@ class RenewalFailureTest(unittest.TestCase):
             ("", [response(403), response(403)], "AUTH_RENEW_FAILED"),
             ("fixture", [response(429)], "NETWORK_ERROR"),
             ("fixture", [response(403)], "AUTH_CHECK_FAILED"),
+            ("fixture", [response(200, {"code": 308, "data": {"redirectUrl": REGION}}),
+                         response(401), response(503), response(503)], "NETWORK_ERROR"),
         ):
             with self.subTest(token=bool(cloud_token), code=code), tempfile.TemporaryDirectory() as tmp:
                 sandbox = fixture.DataPoolSandbox(Path(tmp) / "pool0", "u10001", require_mount=False)
-                service = fixture.service.MiCloudBackupService(Path(tmp) / "state", sandbox,
+                logger = logging.getLogger(__name__)
+                service = fixture.service.MiCloudBackupService(Path(tmp) / "state", sandbox, logger=logger,
                     client_factory=lambda s, cb: auth.MiCloudClient(s, http_fn=mock.Mock(side_effect=replies)),
                     start_scheduler=False)
                 try:
-                    with self.assertRaises(auth.MiCloudError) as error:
-                        service._finalize_login({"userId": "100", "accountCookies": {"passToken": "fixture"},
-                                                 "cloudCookies": {"serviceToken": cloud_token}}, None)
+                    with self.assertLogs(logger) as logs, self.assertRaises(auth.MiCloudError) as error:
+                        service.import_credentials({"userId": "10001", "passToken": "fixture",
+                                                    "serviceToken": cloud_token})
+                    stage = "cloud_check" if cloud_token else "cloud_renew"
+                    self.assertTrue(any(f"stage={stage}" in line and f"err_code={code}" in line for line in logs.output))
                     self.assertEqual(error.exception.code, code)
                     self.assertFalse(service._accounts_meta)
                 finally:

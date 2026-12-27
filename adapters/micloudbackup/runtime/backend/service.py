@@ -909,7 +909,11 @@ class MiCloudBackupService:
             )
             if not renewal_succeeded(renew):
                 raise MiCloudError("AUTH_RENEW_FAILED", "无法使用 passToken 换取小米云访问凭据，请检查网络或重新登录", 401)
-        chk = client.common_check()
+        try:
+            chk = client.common_check()
+        except MiCloudError as exc:
+            log_login_stage(self.logger, mode=mode, stage="cloud_check", outcome="failed", err_code=exc.code)
+            raise
         check_ok = chk.get("http") == 200 and chk.get("code") == 0
         retryable_check = is_retryable_login_http(chk.get("http"))
         log_login_stage(

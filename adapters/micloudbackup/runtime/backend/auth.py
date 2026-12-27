@@ -519,7 +519,8 @@ def follow_redirects_collecting_cookies(
     url = start_url
     hops: list[tuple[int, str]] = []
     status = 0
-    token_scope = None
+    # A flat, saved cookie has no known scope. Only revoke tokens set in this chain.
+    token_scopes: dict[str, tuple[str, str]] = {}
     for _ in range(max_hops):
         if not allow_url_fn(url):
             raise MiCloudError("UNTRUSTED_REDIRECT", "登录跳转地址不在小米官方域名白名单内", 502)
@@ -528,20 +529,19 @@ def follow_redirects_collecting_cookies(
         send_cookies = account_cookies if is_account else cloud_cookies
         hdrs = {"Cookie": format_cookie_header(send_cookies)} if send_cookies else {}
         status, resp_headers, _ = http_fn(url, headers=hdrs, timeout=timeout)
-        if is_account:
-            account_cookies.update(parse_set_cookie_pairs(resp_headers))
-        else:
-            for name, value, attrs in _set_cookie_updates(resp_headers):
-                if name == "serviceToken":
-                    scope = _cookie_scope(parsed, attrs)
-                    if scope is None:
-                        continue
-                    if value:
-                        token_scope = scope
-                    elif scope == token_scope:
-                        cloud_cookies.pop(name, None)
+        scoped_token = "passToken" if is_account else "serviceToken"
+        for name, value, attrs in _set_cookie_updates(resp_headers):
+            if name == scoped_token:
+                scope = _cookie_scope(parsed, attrs)
+                if scope is None:
+                    continue
                 if value:
-                    cloud_cookies[name] = value
+                    token_scopes[name] = scope
+                elif scope == token_scopes.get(name):
+                    send_cookies.pop(name, None)
+                    token_scopes.pop(name)
+            if value:
+                send_cookies[name] = value
         hops.append((status, f"{parsed.netloc}{parsed.path}"))
         if status not in (301, 302, 303, 307, 308):
             break
@@ -566,7 +566,7 @@ def _fetch_image_data_url(
         return ""
     try:
         st, headers, body = http_fn(url, headers={"Cookie": format_cookie_header(cookies)}, timeout=10.0)
-    except (OSError, urllib.error.URLError, TimeoutError):
+    except (OSError, http.client.IncompleteRead):
         return ""
     if update_cookies and headers is not None:
         cookies.update(parse_set_cookie_pairs(headers))
@@ -805,7 +805,7 @@ class MiCloudClient:
         }
         try:
             st, resp_headers, body = self._http_fn(url, headers=headers, timeout=timeout)
-        except (OSError, urllib.error.URLError, TimeoutError) as exc:
+        except (OSError, http.client.IncompleteRead) as exc:
             raise MiCloudError("NETWORK_ERROR", f"连接小米云服务失败：{type(exc).__name__}", 502) from exc
         self._harvest_cloud_cookies(resp_headers)
         try:
@@ -837,7 +837,7 @@ class MiCloudClient:
         }
         try:
             st, resp_headers, body = self._http_fn(url, method="POST", headers=headers, data=encoded, timeout=timeout)
-        except (OSError, urllib.error.URLError, TimeoutError) as exc:
+        except (OSError, http.client.IncompleteRead) as exc:
             raise MiCloudError("NETWORK_ERROR", f"请求小米云服务失败：{type(exc).__name__}", 502) from exc
         self._harvest_cloud_cookies(resp_headers)
         try:
@@ -1131,7 +1131,7 @@ class QrLoginManager:
         sl_url = f"{self._account_base}/pass/serviceLogin?sid=i.mi.com&_json=true&_locale=zh_CN"
         try:
             st1, h1, b1 = self._http_fn(sl_url, headers={"Cookie": format_cookie_header(ac)}, timeout=20.0)
-        except (OSError, urllib.error.URLError, TimeoutError) as exc:
+        except (OSError, http.client.IncompleteRead) as exc:
             raise MiCloudError("NETWORK_ERROR", f"连接小米登录服务失败：{type(exc).__name__}", 502) from exc
         if st1 != 200:
             self._log_stage("init", outcome="failed", http=st1, headers=h1, err_code="QR_INIT_FAILED")
@@ -1176,7 +1176,7 @@ class QrLoginManager:
                 headers={"Cookie": format_cookie_header(ac)},
                 timeout=20.0,
             )
-        except (OSError, urllib.error.URLError, TimeoutError) as exc:
+        except (OSError, http.client.IncompleteRead) as exc:
             raise MiCloudError("NETWORK_ERROR", f"获取小米二维码失败：{type(exc).__name__}", 502) from exc
         if st2 != 200:
             self._log_stage("qr_url", outcome="failed", http=st2, headers=h2, err_code="QR_INIT_FAILED")
