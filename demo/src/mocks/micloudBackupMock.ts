@@ -250,12 +250,25 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
   private accounts: MockAccount[] = [];
   private tasks: MockTask[] = [];
   private runs: Array<Record<string, unknown>> = [];
+  private runHistoryLimit: 30 | 50 | 100 = 30;
   private failedByTask = new Map<string, Array<Record<string, unknown>>>();
   private verifyReports = new Map<string, Record<string, unknown>>();
   private dirs = new Set<string>();
   private nonEmptyDirs = new Set<string>();
   private qrFlows = new Map<string, { polls: number; createdAt: number; reloginId?: string }>();
-  private passwordFlows = new Map<string, { account: string; code: string; updatedAt: number; reloginId?: string }>();
+  private passwordFlows = new Map<
+    string,
+    {
+      account: string;
+      code: string;
+      updatedAt: number;
+      reloginId?: string;
+      phase: 'captcha' | 'twofa';
+      channel?: 'device_push' | 'device_code' | 'phone' | 'email';
+      sent?: boolean;
+      pushPolls?: number;
+    }
+  >();
   private seq = 4;
 
   constructor() {
@@ -281,6 +294,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
   reset(): void {
     const now = Math.floor(Date.now() / 1000);
     this.seq = 4;
+    this.runHistoryLimit = 30;
     this.qrFlows.clear();
     this.passwordFlows.clear();
     this.dirs = new Set<string>([
@@ -531,10 +545,29 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       return jsonResponse({
         ok: true,
         defaultDataRoot: DEMO_DATA_ROOT,
+        runHistoryLimit: this.runHistoryLimit,
         queue: { activeTaskId: active?.id ?? null, queuedTaskIds: [] },
         accounts,
         tasks: this.tasks.map((t) => decorateDemoTask(t, this.tasks)),
-        recentRuns: this.runs,
+        recentRuns: this.runs.slice(0, this.runHistoryLimit),
+      });
+    }
+
+    if (m === 'GET' && p === '/api/tasks') {
+      const active = this.tasks.find((t) => t.runtimeState === 'running');
+      const queued = this.tasks.filter((t) => t.runtimeState === 'queued').map((t) => t.id);
+      return jsonResponse({
+        ok: true,
+        defaultDataRoot: DEMO_DATA_ROOT,
+        queue: { activeTaskId: active?.id ?? null, queuedTaskIds: queued },
+        tasks: this.tasks.map((t) => decorateDemoTask(t, this.tasks)),
+      });
+    }
+
+    if (m === 'GET' && p === '/api/accounts') {
+      return jsonResponse({
+        ok: true,
+        accounts: this.accounts.map((acct) => this.formatAccount(acct)),
       });
     }
 
@@ -682,13 +715,142 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const body = req.bodyJson<{ flowId?: string }>();
       const flowId = String(body.flowId || '').trim();
       const flow = this.passwordFlows.get(flowId);
-      if (!flow || Date.now() - flow.updatedAt > 600000) {
+      if (!flow || flow.phase !== 'captcha' || Date.now() - flow.updatedAt > 600000) {
         this.passwordFlows.delete(flowId);
         return errorResponse('登录验证会话已失效，请重新登录', 404, { errorCode: 'LOGIN_FLOW_NOT_FOUND' });
       }
       flow.code = `D${String(this.seq++).padStart(3, '0')}`;
       flow.updatedAt = Date.now();
       return jsonResponse({ ok: true, flowId, captchaDataUrl: demoCaptchaImage(flow.code) });
+    }
+
+    if (m === 'POST' && p === '/api/accounts/login-password/cancel') {
+      const body = req.bodyJson<{ flowId?: string }>();
+      if (body.flowId) this.passwordFlows.delete(String(body.flowId).trim());
+      return jsonResponse({ ok: true, cancelled: true });
+    }
+
+    if (m === 'POST' && p === '/api/accounts/login-password/twofa-select') {
+      const body = req.bodyJson<{ flowId?: string; channel?: string }>();
+      const flowId = String(body.flowId || '').trim();
+      const channel = String(body.channel || '').trim() as 'device_push' | 'phone' | 'email';
+      const flow = this.passwordFlows.get(flowId);
+      if (!flow || flow.phase !== 'twofa' || Date.now() - flow.updatedAt > 600000) {
+        this.passwordFlows.delete(flowId);
+        return errorResponse('登录验证会话已失效，请重新登录', 404, { errorCode: 'LOGIN_FLOW_NOT_FOUND' });
+      }
+      if (!['device_push', 'phone', 'email'].includes(channel)) {
+        return errorResponse('所选二次验证方式不可用', 400, { errorCode: 'LOGIN_INVALID_INPUT' });
+      }
+      flow.channel = channel;
+      flow.sent = true;
+      flow.pushPolls = 0;
+      flow.updatedAt = Date.now();
+      const availableChannels = [
+        { channel: 'device_push', label: '其他小米设备确认', maskedTarget: 'Xiaomi 14 Pro (演示)', devices: ['Xiaomi 14 Pro (演示)'] },
+        { channel: 'phone', label: '手机短信验证码', maskedTarget: '138****0000', devices: [] },
+        { channel: 'email', label: '邮箱验证码', maskedTarget: 'd***@example.com', devices: [] },
+      ];
+      const active = availableChannels.find((c) => c.channel === channel) || availableChannels[0];
+      return jsonResponse({
+        ok: true,
+        status: 'twofa_required',
+        flowId,
+        channel: active.channel,
+        maskedTarget: active.maskedTarget,
+        devices: active.devices,
+        challengeSent: true,
+        availableChannels,
+      });
+    }
+
+    if (m === 'GET' && p === '/api/accounts/login-password/twofa-status') {
+      const flowId = (req.searchParams.get('flowId') || '').trim();
+      const flow = this.passwordFlows.get(flowId);
+      if (!flow || flow.phase !== 'twofa' || Date.now() - flow.updatedAt > 600000) {
+        this.passwordFlows.delete(flowId);
+        return errorResponse('登录验证会话已失效，请重新登录', 404, { errorCode: 'LOGIN_FLOW_NOT_FOUND' });
+      }
+      flow.pushPolls = (flow.pushPolls || 0) + 1;
+      if (flow.pushPolls < 2) {
+        return jsonResponse({ ok: true, flowId, channel: flow.channel || 'device_push', status: 'waiting', error: null, account: null });
+      }
+      const reloginId = flow.reloginId;
+      this.passwordFlows.delete(flowId);
+      const now = Math.floor(Date.now() / 1000);
+      const existingIdx = reloginId ? this.accounts.findIndex((a) => a.accountId === reloginId) : -1;
+      let savedAcct: MockAccount;
+      if (existingIdx >= 0) {
+        savedAcct = { ...this.accounts[existingIdx], status: 'ok', loginMethod: 'password', lastCheckAt: now, lastError: '' };
+        this.accounts[existingIdx] = savedAcct;
+      } else {
+        savedAcct = {
+          accountId: `mi_demo_${this.seq++}`,
+          maskedUserId: '***7777',
+          nickname: '密码登录账号（演示）',
+          status: 'ok',
+          loginMethod: 'password',
+          quotaUsedBytes: 8 * 1024 ** 3,
+          quotaTotalBytes: 50 * 1024 ** 3,
+          quotaLevel: 'FirstLevel',
+          quotaStatus: 'none',
+          e2eeStatus: 'close',
+          e2eeUnlocked: true,
+          maxAppKeyVersion: null,
+          localMaxAppKeyVersion: null,
+          lastCheckAt: now,
+          lastError: '',
+        };
+        this.accounts.push(savedAcct);
+      }
+      return jsonResponse({ ok: true, flowId, channel: 'device_push', status: 'completed', error: null, account: this.formatAccount(savedAcct) });
+    }
+
+    if (m === 'POST' && p === '/api/accounts/login-password/verify') {
+      const body = req.bodyJson<{ flowId?: string; code?: string }>();
+      const flowId = String(body.flowId || '').trim();
+      const flow = this.passwordFlows.get(flowId);
+      if (!flow || flow.phase !== 'twofa' || Date.now() - flow.updatedAt > 600000) {
+        this.passwordFlows.delete(flowId);
+        return errorResponse('登录验证会话已失效，请重新登录', 404, { errorCode: 'LOGIN_FLOW_NOT_FOUND' });
+      }
+      if (!flow.sent) {
+        return errorResponse('请先选择验证方式并发送验证码', 400, { errorCode: 'LOGIN_INVALID_INPUT' });
+      }
+      if (String(body.code || '').trim() !== '123456') {
+        return errorResponse('二次验证码错误或已过期，请核对后重试（演示验证码：123456）', 400, {
+          errorCode: 'LOGIN_2FA_WRONG',
+        });
+      }
+      const reloginId = flow.reloginId;
+      this.passwordFlows.delete(flowId);
+      const now = Math.floor(Date.now() / 1000);
+      const existingIdx = reloginId ? this.accounts.findIndex((a) => a.accountId === reloginId) : -1;
+      let savedAcct: MockAccount;
+      if (existingIdx >= 0) {
+        savedAcct = { ...this.accounts[existingIdx], status: 'ok', loginMethod: 'password', lastCheckAt: now, lastError: '' };
+        this.accounts[existingIdx] = savedAcct;
+      } else {
+        savedAcct = {
+          accountId: `mi_demo_${this.seq++}`,
+          maskedUserId: '***7777',
+          nickname: '密码登录账号（演示）',
+          status: 'ok',
+          loginMethod: 'password',
+          quotaUsedBytes: 8 * 1024 ** 3,
+          quotaTotalBytes: 50 * 1024 ** 3,
+          quotaLevel: 'FirstLevel',
+          quotaStatus: 'none',
+          e2eeStatus: 'close',
+          e2eeUnlocked: true,
+          maxAppKeyVersion: null,
+          localMaxAppKeyVersion: null,
+          lastCheckAt: now,
+          lastError: '',
+        };
+        this.accounts.push(savedAcct);
+      }
+      return jsonResponse({ ok: true, status: 'completed', account: this.formatAccount(savedAcct) });
     }
 
     if (m === 'POST' && (p === '/api/accounts/login-password/start' || p === '/api/accounts/import-credentials')) {
@@ -719,17 +881,38 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
             const oldest = this.passwordFlows.keys().next().value;
             if (oldest) this.passwordFlows.delete(oldest);
           }
-          this.passwordFlows.set(flowId, { account, code, updatedAt: Date.now(), reloginId });
+          this.passwordFlows.set(flowId, { account, code, updatedAt: Date.now(), reloginId, phase: 'captcha' });
           return jsonResponse({ ok: true, status: 'captcha_required', flowId, captchaDataUrl: demoCaptchaImage(code) });
         }
         const flow = this.passwordFlows.get(suppliedFlowId);
-        if (!flow || flow.account !== account || flow.reloginId !== reloginId) {
+        if (!flow || flow.phase !== 'captcha' || flow.account !== account || flow.reloginId !== reloginId) {
           return errorResponse('登录验证会话已失效，请重新登录', 404, { errorCode: 'LOGIN_FLOW_NOT_FOUND' });
         }
         if (String(body.captchaCode || '').trim() !== flow.code) {
           flow.code = `D${String(this.seq++).padStart(3, '0')}`;
           flow.updatedAt = Date.now();
           return jsonResponse({ ok: true, status: 'captcha_required', flowId: suppliedFlowId, captchaDataUrl: demoCaptchaImage(flow.code) });
+        }
+        if (account.toLowerCase().includes('2fa')) {
+          flow.phase = 'twofa';
+          flow.channel = 'device_push';
+          flow.sent = false;
+          flow.pushPolls = 0;
+          flow.updatedAt = Date.now();
+          return jsonResponse({
+            ok: true,
+            status: 'twofa_required',
+            flowId: suppliedFlowId,
+            channel: 'device_push',
+            maskedTarget: 'Xiaomi 14 Pro (演示)',
+            devices: ['Xiaomi 14 Pro (演示)'],
+            challengeSent: false,
+            availableChannels: [
+              { channel: 'device_push', label: '其他小米设备确认', maskedTarget: 'Xiaomi 14 Pro (演示)', devices: ['Xiaomi 14 Pro (演示)'] },
+              { channel: 'phone', label: '手机短信验证码', maskedTarget: '138****0000', devices: [] },
+              { channel: 'email', label: '邮箱验证码', maskedTarget: 'd***@example.com', devices: [] },
+            ],
+          });
         }
         reloginId = flow.reloginId;
         this.passwordFlows.delete(suppliedFlowId);
@@ -1212,6 +1395,9 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         bytesTransferred: 0,
         message: `${mode === 'deep' ? '深度校验' : '快速校验'}发现 ${sampleItems.length} 项异常：缺失 ${missingCount}，不匹配 ${mismatchCount}（疑似损坏 ${suspectedCorruptedCount}）`,
       });
+      if (this.runs.length > this.runHistoryLimit) {
+        this.runs.length = this.runHistoryLimit;
+      }
       return jsonResponse({ ok: true, queued: true, taskId: task.id, mode: 'verify' });
     }
 
@@ -1298,6 +1484,9 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
             ? `异常补拉完成：成功 ${repairedCount}，跳过 ${forgetIds.size}，失败 0（已清理失效记录 ${forgetIds.size} 项）`
             : `异常补拉完成：成功 ${repairedCount}，跳过 0，失败 0`,
       });
+      if (this.runs.length > this.runHistoryLimit) {
+        this.runs.length = this.runHistoryLimit;
+      }
       return jsonResponse({ ok: true, queued: true, taskId: task.id, mode: 'repair' });
     }
 
@@ -1344,6 +1533,9 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         bytesTransferred: 18 * 1024 * 1024,
         message: task.lastRunMessage,
       });
+      if (this.runs.length > this.runHistoryLimit) {
+        this.runs.length = this.runHistoryLimit;
+      }
       return jsonResponse({ ok: true, queued: true, taskId: task.id });
     }
 
@@ -1367,7 +1559,32 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     }
 
     if (m === 'GET' && p === '/api/runs') {
-      return jsonResponse({ ok: true, runs: this.runs });
+      return jsonResponse({
+        ok: true,
+        runs: this.runs.slice(0, this.runHistoryLimit),
+        runHistoryLimit: this.runHistoryLimit,
+      });
+    }
+
+    if (m === 'POST' && p === '/api/runs/settings') {
+      const body = req.bodyJson<{ limit?: unknown }>();
+      const raw = body.limit;
+      if (typeof raw !== 'number' || (raw !== 30 && raw !== 50 && raw !== 100)) {
+        return errorResponse('运行记录保留条数仅支持 30、50 或 100', 400, {
+          errorCode: 'INVALID_RUN_HISTORY_LIMIT',
+        });
+      }
+      this.runHistoryLimit = raw;
+      const deletedCount = Math.max(0, this.runs.length - raw);
+      if (this.runs.length > raw) {
+        this.runs.length = raw;
+      }
+      return jsonResponse({
+        ok: true,
+        runHistoryLimit: this.runHistoryLimit,
+        deletedCount,
+        recentRuns: this.runs.slice(0, this.runHistoryLimit),
+      });
     }
 
     return errorResponse(`Unsupported micloudbackup endpoint: ${m} ${p}`, 404);

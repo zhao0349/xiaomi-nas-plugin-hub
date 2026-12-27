@@ -404,6 +404,106 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
                     self.assertEqual(client.silent_renew()["reason"], "cooldown")
                     self.assertEqual(len(calls), 3)
 
+    def test_keepalive_https_pool_reuse_stale_reconnect_and_fallback(self) -> None:
+        import http.client
+
+        created: list[Any] = []
+        plan: dict[str, list[Any]] = {
+            "actions": [
+                ("ok", 200, b'{"ok":1}', False),
+                ("ok", 200, b'{"ok":2}', False),
+                ("raise", http.client.RemoteDisconnected("stale")),
+                ("ok", 200, b'{"ok":3}', False),
+            ]
+        }
+
+        class _FakeResp:
+            def __init__(self, status: int, body: bytes, will_close: bool) -> None:
+                self.status = status
+                self._body = body
+                self.will_close = will_close
+                self.headers = email.message.Message()
+                self.headers["Connection"] = "close" if will_close else "keep-alive"
+
+            def getheader(self, name: str, default: Any = None) -> Any:
+                return self.headers.get(name, default)
+
+            def read(self) -> bytes:
+                return self._body
+
+            def close(self) -> None:
+                pass
+
+        class _FakeConn:
+            def __init__(self, host: str, port: int, timeout: float = 30.0, context: Any = None) -> None:
+                self.host = host
+                self.port = port
+                self.timeout = timeout
+                self.sock = mock.Mock()
+                self.closed = False
+                self.requests = 0
+                created.append(self)
+
+            def request(self, method: str, path: str, body: Any = None, headers: Any = None) -> None:
+                self.requests += 1
+
+            def getresponse(self) -> _FakeResp:
+                kind, *rest = plan["actions"].pop(0)
+                if kind == "raise":
+                    raise rest[0]
+                return _FakeResp(*rest)
+
+            def close(self) -> None:
+                self.closed = True
+                self.sock = None
+
+        pool = auth._KeepAliveHttpsPool(max_per_host=2, idle_ttl=30.0)
+        try:
+            with mock.patch.object(auth.urllib.request, "getproxies", return_value={}), \
+                 mock.patch.object(auth.http.client, "HTTPSConnection", _FakeConn):
+                # Two GETs reuse a single connection.
+                self.assertEqual(pool.request("https://i.mi.com/a")[2], b'{"ok":1}')
+                self.assertEqual(pool.request("https://i.mi.com/b")[2], b'{"ok":2}')
+                self.assertEqual(len(created), 1)
+                self.assertEqual(created[0].requests, 2)
+
+                # Reused stale socket retries once on a fresh connection.
+                self.assertEqual(pool.request("https://i.mi.com/c")[2], b'{"ok":3}')
+                self.assertEqual(len(created), 2)
+                self.assertTrue(created[0].closed)
+
+                # Fresh socket error must NOT retry.
+                plan["actions"] = [("raise", http.client.RemoteDisconnected("fresh"))]
+                with self.assertRaises(http.client.RemoteDisconnected):
+                    pool.request("https://i.mi.com/d?x=1", method="POST")
+                self.assertEqual(len(created), 3)
+
+                # IncompleteRead on reused socket must NOT retry.
+                plan["actions"] = [("ok", 200, b"partial", False)]
+                orig_getresp = _FakeConn.getresponse
+
+                def _incomplete_resp(self_c: _FakeConn) -> Any:
+                    plan["actions"].pop(0)
+                    raise http.client.IncompleteRead(b"partial")
+
+                with mock.patch.object(_FakeConn, "getresponse", _incomplete_resp):
+                    with self.assertRaises(http.client.IncompleteRead):
+                        pool.request("https://i.mi.com/e")
+                self.assertEqual(len(created), 3)
+                _FakeConn.getresponse = orig_getresp
+
+            # Non-HTTPS or proxy present delegates to default_http_request.
+            with mock.patch.object(auth.urllib.request, "getproxies", return_value={"https": "http://127.0.0.1:8080"}), \
+                 mock.patch.object(auth, "default_http_request", return_value=(200, email.message.Message(), b"proxied")) as fb:
+                self.assertEqual(pool.request("https://i.mi.com/p")[2], b"proxied")
+                fb.assert_called_once()
+            with mock.patch.object(auth.urllib.request, "getproxies", return_value={}), \
+                 mock.patch.object(auth, "default_http_request", return_value=(200, email.message.Message(), b"plain")) as fb2:
+                self.assertEqual(pool.request("http://example.invalid/p")[2], b"plain")
+                fb2.assert_called_once()
+        finally:
+            pool.close()
+
     def test_cold_renew_preserves_existing_fallback_but_stops_on_api_denial(self) -> None:
         session = {
             "userId": "100",
@@ -2297,6 +2397,84 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     any(ev == "upsert" and kw.get("status") == "interrupted" for ev, _, kw in notifier.events)
                 )
             finally:
+                svc.close()
+
+    def test_notification_labels_match_all_seven_task_types(self) -> None:
+        expected_titles = {
+            "gallery": "云相册备份：演示任务",
+            "recorder": "云录音备份：演示任务",
+            "drive": "云盘备份：演示任务",
+            "note": "云笔记备份：演示任务",
+            "contact": "通讯录备份：演示任务",
+            "sms": "短信备份：演示任务",
+            "calllog": "通话记录备份：演示任务",
+            "unknown_type": "小米云备份：演示任务",
+        }
+        expected_scans = {
+            "gallery": "正在扫描云端相册",
+            "recorder": "正在扫描云端录音",
+            "drive": "正在扫描云盘目录树",
+            "note": "正在扫描云笔记与待办",
+            "contact": "正在拉取云端通讯录",
+            "sms": "正在扫描云端短信",
+            "calllog": "正在拉取云端通话记录",
+            "unknown_type": "正在扫描云端数据",
+        }
+        for ttype, exp_title in expected_titles.items():
+            self.assertEqual(service.MiCloudBackupService._notif_title("演示任务", "sync", ttype), exp_title)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+
+            class _RecordingNotifier:
+                def __init__(self) -> None:
+                    self.events: list[tuple[str, str, dict[str, Any]]] = []
+
+                def upsert(self, nid: str, **kwargs: Any) -> None:
+                    self.events.append(("upsert", nid, kwargs))
+
+                def remove(self, nid: str) -> None:
+                    self.events.append(("remove", nid, {}))
+
+                def close(self, timeout: float = 0.0) -> None:
+                    pass
+
+            notifier = _RecordingNotifier()
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+                notification_reporter=notifier,
+                start_realtime=False,
+            )
+            try:
+                for ttype, exp_scan in expected_scans.items():
+                    with self.subTest(task_type=ttype):
+                        notifier.events.clear()
+                        svc._active_job = {
+                            "taskId": f"t_{ttype}",
+                            "taskName": "演示任务",
+                            "taskType": ttype,
+                            "mode": "sync",
+                            "progress": {"phase": "preparing"},
+                        }
+                        svc._update_progress(phase="scanning", processed=0, totalItems=None, percent=None)
+                        self.assertEqual(len(notifier.events), 1)
+                        ev, _nid, kw = notifier.events[0]
+                        self.assertEqual(ev, "upsert")
+                        self.assertEqual(kw["title"], expected_titles[ttype])
+                        self.assertEqual(kw["stage"], exp_scan)
+                        self.assertEqual(kw["detail"], exp_scan)
+                        if ttype != "gallery":
+                            for field in ("title", "stage", "detail"):
+                                self.assertNotIn("云相册", kw[field])
+                                self.assertNotIn("云端相册", kw[field])
+            finally:
+                svc._active_job = None
                 svc.close()
 
     def test_verify_quick_deep_and_controlled_repair_actions(self) -> None:
@@ -8869,6 +9047,106 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertEqual(legacy_av.read_bytes(), av_b)
             finally:
                 svc.close()
+
+    def test_run_history_limit_validation_pruning_and_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False, start_realtime=False)
+            try:
+                self.assertEqual(svc.get_state()["runHistoryLimit"], 30)
+                for bad in (0, 20, 40, 200, "30", True, None):
+                    with self.assertRaises(auth.MiCloudError) as ctx:
+                        svc.set_run_history_limit(bad)
+                    self.assertEqual(ctx.exception.code, "INVALID_RUN_HISTORY_LIMIT")
+                    self.assertEqual(ctx.exception.status, 400)
+
+                svc._accounts_meta["acct_a1"] = {"userId": "101", "nickname": "A1", "status": "ok"}
+                svc._accounts_meta["acct_a2"] = {"userId": "102", "nickname": "A2", "status": "ok"}
+                svc._save_config_locked()
+                l1 = svc._get_ledger("acct_a1")
+                l2 = svc._get_ledger("acct_a2")
+                base_ts = 1700000000
+                for idx in range(60):
+                    aid = "acct_a1" if idx % 2 == 0 else "acct_a2"
+                    lgr = l1 if aid == "acct_a1" else l2
+                    run_id = f"r_{idx:03d}"
+                    lgr.record_run_start(run_id=run_id, task_id="t1", account_id=aid, task_name="T1", trigger_type="manual")
+                    lgr._conn.execute("UPDATE sync_runs SET started_at = ? WHERE run_id = ?", (base_ts + idx, run_id))
+                    lgr._conn.commit()
+                    lgr.record_run_finish(
+                        run_id=run_id,
+                        status="succeeded",
+                        downloaded_count=1,
+                        skipped_count=0,
+                        failed_count=0,
+                        bytes_transferred=10,
+                        message="ok",
+                        retain_limit=100,
+                    )
+
+                res50 = svc.set_run_history_limit(50)
+                self.assertEqual(res50["runHistoryLimit"], 50)
+                self.assertEqual(res50["deletedCount"], 10)
+                self.assertEqual(len(res50["recentRuns"]), 50)
+
+                res100 = svc.set_run_history_limit(100)
+                self.assertEqual(res100["runHistoryLimit"], 100)
+                self.assertEqual(res100["deletedCount"], 0)
+                self.assertEqual(len(res100["recentRuns"]), 50)
+
+                res30 = svc.set_run_history_limit(30)
+                self.assertEqual(res30["runHistoryLimit"], 30)
+                self.assertEqual(res30["deletedCount"], 20)
+                self.assertEqual(len(res30["recentRuns"]), 30)
+                self.assertEqual(res30["recentRuns"][0]["runId"], "r_059")
+                self.assertEqual(res30["recentRuns"][-1]["runId"], "r_030")
+
+                # Finishing one more run while limit=30 keeps total capped at 30 across accounts
+                l1.record_run_start(run_id="r_060", task_id="t1", account_id="a1", task_name="T1", trigger_type="manual")
+                l1._conn.execute("UPDATE sync_runs SET started_at = ? WHERE run_id = ?", (base_ts + 60, "r_060"))
+                l1._conn.commit()
+                l1.record_run_finish(
+                    run_id="r_060",
+                    status="succeeded",
+                    downloaded_count=1,
+                    skipped_count=0,
+                    failed_count=0,
+                    bytes_transferred=10,
+                    message="ok",
+                    retain_limit=svc.get_run_history_limit(),
+                )
+                svc._prune_runs_to_limit(svc.get_run_history_limit())
+                self.assertEqual(len(svc.list_runs()), 30)
+                self.assertEqual(svc.list_runs()[0]["runId"], "r_060")
+            finally:
+                svc.close()
+
+            # Persistence across service reload
+            svc2 = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False, start_realtime=False)
+            try:
+                self.assertEqual(svc2.get_state()["runHistoryLimit"], 30)
+                self.assertEqual(len(svc2.get_state()["recentRuns"]), 30)
+
+                tasks_resp = mcb_app._dispatch_get(svc2, "/api/tasks", {})
+                self.assertIn("tasks", tasks_resp)
+                self.assertIn("queue", tasks_resp)
+                self.assertIn("defaultDataRoot", tasks_resp)
+                self.assertNotIn("accounts", tasks_resp)
+                self.assertNotIn("recentRuns", tasks_resp)
+
+                accounts_resp = mcb_app._dispatch_get(svc2, "/api/accounts", {})
+                self.assertIn("accounts", accounts_resp)
+                self.assertNotIn("tasks", accounts_resp)
+                self.assertNotIn("recentRuns", accounts_resp)
+
+                runs_resp = mcb_app._dispatch_get(svc2, "/api/runs", {})
+                self.assertEqual(runs_resp["runHistoryLimit"], 30)
+                self.assertEqual(len(runs_resp["runs"]), 30)
+            finally:
+                svc2.close()
 
 
 if __name__ == "__main__":
