@@ -61,6 +61,7 @@ import {
   formatRecorderCategoriesSummary,
   formatTimestamp,
   realtimeStatusMeta,
+  runStatusMeta,
   recorderCategoryLabel,
   taskTypeLabel,
   triggerLabel,
@@ -3015,4 +3016,8 @@ test('MiCloud login transport failure cannot reuse a possibly consumed CAPTCHA o
     assert.equal(passwordAttemptRecovery(error, 'captcha'), 'refresh');
     assert.equal(passwordAttemptRecovery(error, 'twofa'), 'check-account');
   }
+});
+
+test('MiCloud history displays recovered interrupted runs clearly', () => {
+  assert.deepEqual(runStatusMeta('interrupted'), { label: '运行中断', tone: 'warning' });
 });

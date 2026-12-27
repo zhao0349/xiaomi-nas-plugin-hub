@@ -772,6 +772,15 @@ class AccountLedger:
             self._conn.execute("DELETE FROM drive_path_segments WHERE task_id = ?", (task_id,))
             self._conn.commit()
 
+    def recover_interrupted_runs(self) -> None:
+        """On the service's first open, reconcile runs left by a dead predecessor."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE sync_runs SET status = 'interrupted', message = ? WHERE status = 'running'",
+                ("上次服务中断，未记录结束时间",),
+            )
+            self._conn.commit()
+
     def record_run_start(
         self,
         *,

@@ -57,6 +57,15 @@ if os.environ["SDK_TEST_SHUTDOWN"] == "pool":
         pool.shutdown(wait=True)
         record("shutdown-done")
 
+elif os.environ["SDK_TEST_SHUTDOWN"] == "begin":
+    def begin_shutdown():
+        record("begin")
+        (root / "finish-request").touch()
+
+    def shutdown():
+        record("shutdown")
+        return False
+
 elif os.environ["SDK_TEST_SHUTDOWN"] == "fail":
     def shutdown():
         record("shutdown")
@@ -243,6 +252,25 @@ class PluginSdkShutdownTests(unittest.TestCase):
             self.assertEqual(self._events(root), ["shutdown", "cleanup"])
             self.assertIn(b"event=backend_shutdown_failed exc_type=RuntimeError", stderr)
             self.assertNotIn(b"synthetic-secret-in-shutdown-error", stderr)
+
+    def test_early_shutdown_hook_releases_inflight_request_before_final_cleanup(self):
+        with self._process(shutdown="begin") as (root, path, proc):
+            self._wait_listening(path, proc, False)
+            with self._connect(path, False) as client:
+                client.sendall(
+                    b"POST /plugin/u10001/demo/api/hold HTTP/1.0\r\n"
+                    b"Host: localhost\r\nContent-Length: 0\r\n"
+                    b"X-Xiaomi-Authenticated-User: u10001\r\n"
+                    b"X-Xiaomi-Proxy-Token: synthetic-token\r\n\r\n"
+                )
+                self._wait_for(lambda: "request-start" in self._events(root), "request not accepted")
+                proc.send_signal(signal.SIGTERM)
+                with client.makefile("rb") as body:
+                    self.assertTrue(body.read().endswith(b"ok"))
+            _, stderr = proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0, stderr)
+            self.assertEqual(self._events(root), ["request-start", "begin", "request-finished", "shutdown", "cleanup"])
+            self.assertIn(b"event=service_stopped clean=false", stderr)
 
     def test_force_killed_during_hung_request_does_not_claim_cleanup(self):
         with self._process(shutdown="fail") as (root, path, proc):

@@ -868,16 +868,23 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 "XMHUB_LOG_DIR": str(root / "logs"),
             }
             script = (
-                "import importlib, sys; "
+                "import importlib, sys, time; "
                 f"sys.path.insert(0, {str(BACKEND_DIR)!r}); "
                 f"sys.path.insert(0, {str(REPO_ROOT)!r}); "
                 "mod = importlib.import_module('app'); "
                 "assert callable(mod.application); "
                 "assert callable(mod.defer_update); "
                 "assert mod.defer_update() == (False, ''); "
+                "assert callable(mod.begin_shutdown); "
                 "assert callable(mod.shutdown); "
-                "mod.shutdown(); mod.shutdown(); "
+                "assert mod.MANAGED_SHUTDOWN_SECONDS == 29.0; "
+                "mod.begin_shutdown(); "
                 "assert mod._service._stop_event.is_set(); "
+                "close=mod._service.close; budgets=[]; "
+                "mod._service.close=lambda timeout: budgets.append(timeout) or close(timeout=timeout); "
+                "time.sleep(0.05); "
+                "assert mod.shutdown() is True; assert mod.shutdown() is True; "
+                "assert len(budgets)==1 and 0 < budgets[0] < mod.MANAGED_SHUTDOWN_SECONDS-0.02; "
                 "print('BOOTSTRAP_OK')"
             )
             res = subprocess.run(
@@ -1386,8 +1393,8 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
         # Exercise both ordinary service stop and a read blocked beyond its stop
         # budget. The first item must remain durable and the second must be
         # retried on reopening the service, not reported as finished.
-        for timeout_case in (False, True):
-            with self.subTest(timeout=timeout_case), tempfile.TemporaryDirectory() as tmp:
+        for stop_mode in ("normal", "timeout", "managed"):
+            with self.subTest(stop_mode=stop_mode), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 pool = root / "pool0"
                 data = pool / "u100" / "data"
@@ -1412,7 +1419,12 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     def open_download_stream(self, url: str, timeout: float = 90.0):
                         if "slow" in url:
                             entered.set()
-                            release.wait(timeout=5.0)
+                            if stop_mode == "managed":
+                                # A blocked read returns on its own after early cancellation.
+                                svc._stop_event.wait(timeout=5.0)
+                                time.sleep(0.15)
+                            else:
+                                release.wait(timeout=5.0)
                         return super().open_download_stream(url, timeout=timeout)
 
                 svc = service.MiCloudBackupService(
@@ -1433,31 +1445,36 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     book = svc._get_ledger(aid)
                     self.assertIsNotNone(book.get_synced_item(tid, "first"))
                     self.assertIsNone(book.get_synced_item(tid, "slow"))
-                    if timeout_case:
-                        before = time.monotonic()
-                        svc.close(timeout=0.05)
-                        self.assertLess(time.monotonic() - before, 1.0)
+                    if stop_mode == "managed":
+                        svc.begin_shutdown()
+                        self.assertTrue(svc._stop_event.is_set())
+                        self.assertTrue(svc.close(timeout=2.0))  # no manual release or second close
                     else:
-                        closer = threading.Thread(target=svc.close, daemon=True)
-                        closer.start()
-                        self.assertTrue(svc._stop_event.wait(timeout=2.0))
-                        closer.join(timeout=0.1)
-                        self.assertTrue(closer.is_alive())
-                    self.assertTrue(svc._active_job["cancel"].is_set())
-                    self.assertEqual(book.list_runs(task_id=tid, limit=1)[0]["status"], "running")
-                    with self.assertRaises(auth.MiCloudError) as ctx:
-                        svc.enqueue_task(tid)
-                    self.assertEqual(ctx.exception.code, "SERVICE_STOPPING")
-                    self.assertFalse(svc.run_next_job_sync())
+                        if stop_mode == "timeout":
+                            before = time.monotonic()
+                            self.assertFalse(svc.close(timeout=0.05))
+                            self.assertLess(time.monotonic() - before, 1.0)
+                        else:
+                            closer = threading.Thread(target=svc.close, daemon=True)
+                            closer.start()
+                            self.assertTrue(svc._stop_event.wait(timeout=2.0))
+                            closer.join(timeout=0.1)
+                            self.assertTrue(closer.is_alive())
+                        self.assertTrue(svc._active_job["cancel"].is_set())
+                        self.assertEqual(book.list_runs(task_id=tid, limit=1)[0]["status"], "running")
+                        with self.assertRaises(auth.MiCloudError) as ctx:
+                            svc.enqueue_task(tid)
+                        self.assertEqual(ctx.exception.code, "SERVICE_STOPPING")
+                        self.assertFalse(svc.run_next_job_sync())
 
-                    release.set()
-                    if closer:
-                        closer.join(timeout=3.0)
-                        self.assertFalse(closer.is_alive())
-                    svc._worker_thread.join(timeout=3.0)
-                    self.assertFalse(svc._worker_thread.is_alive())
-                    svc.close()
-                    svc.close()  # repeated close is harmless
+                        release.set()
+                        if closer:
+                            closer.join(timeout=3.0)
+                            self.assertFalse(closer.is_alive())
+                        svc._worker_thread.join(timeout=3.0)
+                        self.assertFalse(svc._worker_thread.is_alive())
+                        self.assertTrue(svc.close())
+                        self.assertTrue(svc.close())  # repeated close is harmless
                     self.assertEqual(svc._ledgers, {})
                 finally:
                     release.set()
@@ -1489,6 +1506,49 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     self.assertEqual((target / "slow.jpg").read_bytes(), media_store["slow"]["wire_blocks"][0])
                 finally:
                     resumed.close()
+
+    def test_restart_reconciles_only_stale_running_history_after_process_exit(self) -> None:
+        with _isolated_micloud_fixture(lambda *_: None) as (original, root, data, aid):
+            original._tasks["fixture-task"] = {"lastRunAt": 123, "lastRunStatus": "succeeded"}
+            original._save_config_locked()
+            original.close()
+            db_path = root / "state" / "ledgers" / f"{aid}.db"
+            script = (
+                "import os,sys; "
+                f"sys.path.insert(0, {str(BACKEND_DIR)!r}); "
+                "from ledger import AccountLedger; "
+                f"book=AccountLedger({str(db_path)!r}); "
+                f"common=dict(task_id='fixture-task',account_id={aid!r},task_name='fixture',trigger_type='manual'); "
+                "book.record_run_start(run_id='completed',**common); "
+                "book.record_run_finish(run_id='completed',status='succeeded',downloaded_count=1,"
+                "skipped_count=0,failed_count=0,bytes_transferred=3,message=''); "
+                "book.record_run_start(run_id='unfinished',**common); "
+                "book.record_synced_item(task_id='fixture-task',item_id='saved',album_id='1',is_shared=False,"
+                "file_name='a.jpg',rel_path='a.jpg',size_bytes=3,sha1='fixture',date_taken_ms=0); "
+                "os._exit(17)"
+            )
+            proc = subprocess.run([sys.executable, "-B", "-c", script], capture_output=True, timeout=5)
+            self.assertEqual(proc.returncode, 17, proc.stderr)
+            resumed = service.MiCloudBackupService(
+                root / "state", DataPoolSandbox(root / "pool0", "u100", require_mount=False),
+                client_factory=lambda *_: None, start_scheduler=False, start_realtime=False,
+            )
+            try:
+                book = resumed._get_ledger(aid)
+                runs = book.list_runs(task_id="fixture-task")
+                self.assertEqual([r["runId"] for r in runs], ["unfinished", "completed"])
+                self.assertEqual(runs[0]["status"], "interrupted")
+                self.assertIsNone(runs[0]["finishedAt"])
+                self.assertEqual(runs[0]["downloadedCount"], 0)
+                self.assertEqual((runs[1]["status"], runs[1]["downloadedCount"]), ("succeeded", 1))
+                self.assertIsNotNone(book.get_synced_item("fixture-task", "saved"))
+                self.assertEqual(resumed._tasks["fixture-task"]["lastRunAt"], 123)
+                book.record_run_start(run_id="current", task_id="fixture-task", account_id=aid,
+                                      task_name="fixture", trigger_type="manual")
+                current = resumed.list_runs(task_id="fixture-task")
+                self.assertEqual({r["runId"]: r["status"] for r in current}["current"], "running")
+            finally:
+                resumed.close()
 
     def test_album_ym_and_exif_use_local_timezone(self) -> None:
         ts_ms = 1767222000000  # 2025-12-31 23:00:00 UTC (2026-01-01 07:00:00 in UTC+8)

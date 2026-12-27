@@ -275,13 +275,32 @@ def main():
         raise ValueError("Missing plugin gateway token")
     backend = None
     defer_update = None
+    backend_begin_shutdown = None
     backend_shutdown = None
     if (program / "backend" / "app.py").is_file():
         sys.path.insert(0, str(program / "backend"))
         backend_mod = importlib.import_module("app")
         backend = backend_mod.application
         defer_update = getattr(backend_mod, "defer_update", None)
+        backend_begin_shutdown = getattr(backend_mod, "begin_shutdown", None)
         backend_shutdown = getattr(backend_mod, "shutdown", None)
+    began = False
+    clean = True
+
+    def begin_shutdown():
+        # Called on the serving thread, outside the signal handler and before
+        # server_close() joins requests. This hook must only signal cancellation.
+        nonlocal began, clean
+        if began:
+            return
+        began = True
+        if callable(backend_begin_shutdown):
+            try:
+                backend_begin_shutdown()
+            except Exception as exc:
+                clean = False
+                _emit_ext_log("<3>", plugin_id, "backend_begin_shutdown_failed", exc_type=type(exc).__name__)
+
     started = False
     try:
         app = plugin_application(
@@ -302,18 +321,24 @@ def main():
             server.set_app(app)
             _emit_ext_log("<6>", plugin_id, "service_started", unix_socket=True)
             started = True
-            while not stopping:
-                server.handle_request()
+            try:
+                while not stopping:
+                    server.handle_request()
+            finally:
+                begin_shutdown()
     finally:
-        # Stop app workers before Python waits for non-daemon threads / executor
-        # workers during interpreter exit. Existing atexit hooks remain supported.
+        begin_shutdown()  # Also handles stop during backend initialization.
+        # Requests have drained. Close backend state before Python itself waits
+        # on executors during interpreter exit. Existing atexit hooks still run.
         if callable(backend_shutdown):
             try:
-                backend_shutdown()
+                if backend_shutdown() is False:
+                    clean = False
             except Exception as exc:
+                clean = False
                 _emit_ext_log("<3>", plugin_id, "backend_shutdown_failed", exc_type=type(exc).__name__)
         if started:
-            _emit_ext_log("<6>", plugin_id, "service_stopped")
+            _emit_ext_log("<6>" if clean else "<4>", plugin_id, "service_stopped", clean=False if not clean else None)
 
 
 if __name__ == "__main__":

@@ -460,6 +460,8 @@ export function runStatusMeta(status: string): { label: string; tone: 'success' 
       return { label: '登录已过期', tone: 'danger' };
     case 'cancelled':
       return { label: '已停止', tone: 'neutral' };
+    case 'interrupted':
+      return { label: '运行中断', tone: 'warning' };
     case 'failed':
       return { label: '失败', tone: 'danger' };
     default:

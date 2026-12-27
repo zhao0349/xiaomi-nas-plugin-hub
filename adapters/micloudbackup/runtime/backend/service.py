@@ -765,6 +765,9 @@ class MiCloudBackupService:
                 if not _SAFE_ID_RE.fullmatch(account_id):
                     raise MiCloudError("ACCOUNT_INVALID", "账号 ID 格式无效", 400)
                 ledger = AccountLedger(self._ledgers_dir / f"{account_id}.db")
+                # A new service's first opening cannot have an active run on
+                # this connection yet. Recover only stale history, not counts.
+                ledger.recover_interrupted_runs()
                 self._ledgers[account_id] = ledger
             return ledger
 
@@ -7018,9 +7021,8 @@ class MiCloudBackupService:
                 with self._queue_cond:
                     self._pending_realtime_tasks.difference_update(acct_tids)
 
-    def close(self, timeout: float = 10.0) -> None:
-        """Stop scheduling and allow the active job to finish its cancellation writes."""
-        deadline = time.monotonic() + max(0.0, float(timeout))
+    def begin_shutdown(self) -> None:
+        """Signal work to stop before the SDK drains already accepted requests."""
         with self._queue_cond:
             self._stop_event.set()
             if self._active_job is not None:
@@ -7029,24 +7031,31 @@ class MiCloudBackupService:
             self._queue.clear()
             self._queue_cond.notify_all()
 
+    def close(self, timeout: float = 10.0) -> bool:
+        """Allow the active job to finish cancellation writes within the budget."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        self.begin_shutdown()
+
         # The manager's closed flag also prevents an in-flight reconcile from
         # starting new listeners. Signal every listener without waiting per account.
         self._realtime.close(timeout=0.0)
         self._qr_manager.close()
         with self._queue_cond:
-            idle = self._queue_cond.wait_for(
+            self._queue_cond.wait_for(
                 lambda: self._active_job is None, timeout=max(0.0, deadline - time.monotonic())
             )
         current = threading.current_thread()
-        for thread in (self._worker_thread, self._scheduler_thread):
+        threads = (self._worker_thread, self._scheduler_thread)
+        for thread in threads:
             if thread is not None and thread is not current:
                 thread.join(timeout=max(0.0, deadline - time.monotonic()))
-                idle = idle and not thread.is_alive()
+        with self._queue_cond:
+            idle = self._active_job is None and not any(t is not None and t.is_alive() for t in threads)
         if not idle:
             # A blocked network operation may outlast the stop budget. Never
             # close a database beneath that operation or claim a clean save.
-            self._log(logging.WARNING, "service_shutdown_timeout")
-            return
+            self._log(logging.ERROR, "service_shutdown_timeout", persist=True)
+            return False
 
         if self._owns_notifier and self._notifier is not None:
             try:
@@ -7054,11 +7063,12 @@ class MiCloudBackupService:
             except Exception:
                 pass
         if not self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
-            self._log(logging.WARNING, "service_shutdown_timeout")
-            return
+            self._log(logging.ERROR, "service_shutdown_timeout", persist=True)
+            return False
         try:
             for ledger in self._ledgers.values():
                 ledger.close()
             self._ledgers.clear()
         finally:
             self._lock.release()
+        return True

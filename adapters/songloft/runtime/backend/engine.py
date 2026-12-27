@@ -143,8 +143,22 @@ class Engine:
             self.error = ""
             return self.state()
 
-    def close(self):
+    @staticmethod
+    def _signal_child(child):
+        if child is not None:
+            try:
+                child.stdin.close()  # Songloft consumes EOF as a stop request.
+            except (OSError, ValueError):
+                pass
+
+    def begin_shutdown(self):
         self.closed.set()
+        # The launch/health loop holds self.lock; do not wait for it before
+        # sending EOF. _launch checks closed again after publishing a child.
+        self._signal_child(self.process)
+
+    def close(self):
+        self.begin_shutdown()
         with self.lock:
             self._stop_child()
 
@@ -153,7 +167,7 @@ class Engine:
         self.process = None
         if child is None:
             return
-        child.stdin.close()  # Songloft's documented parent-watch also handles a dead parent.
+        self._signal_child(child)
         try:
             child.wait(timeout=17)
         except subprocess.TimeoutExpired:
@@ -194,15 +208,19 @@ class Engine:
         try:
             deadline = time.monotonic() + 40
             while time.monotonic() < deadline:
+                if self.closed.is_set():
+                    raise RuntimeError("Songloft 正在停止")
                 if self.process.poll() is not None:
                     raise RuntimeError("Songloft 引擎启动后退出，请检查状态目录和媒体端口")
                 try:
                     _call(ENGINE_PORT, "GET", "health", timeout=1)
                     break
                 except (OSError, http.client.HTTPException):
-                    time.sleep(0.25)
+                    self.closed.wait(0.25)
             else:
                 raise RuntimeError("等待 Songloft 启动超时")
+            if self.closed.is_set():
+                raise RuntimeError("Songloft 正在停止")
             _activate_miot(ENGINE_PORT, password, RUNTIME / "miot.jsplugin.zip")
             self.error = ""
         except Exception:
