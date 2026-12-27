@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { activeQrImage, LoginRequestGate, passwordAttemptRecovery, pollQrLoginStatus } from '../workbenches/micloudbackup/AccountModals.tsx';
+import { MiCloudApiError } from '../workbenches/micloudbackup/client.ts';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -2749,4 +2751,67 @@ test('MiCloudBackup recorder labels, presets, and overlap isolation', () => {
     formatOverlapLabelPreview(['普通录音', '通话录音', 'FM 录音', '应用录音'], 3, '个分类'),
     '普通录音、通话录音、FM 录音 等 4 个分类',
   );
+});
+
+
+test('MiCloud login requests reject duplicates and ignore responses from a cancelled opening', () => {
+  const gate = new LoginRequestGate();
+  const first = gate.begin();
+  assert.ok(first);
+  assert.equal(gate.begin(), null);
+  assert.equal(gate.isCurrent(first), true);
+  // Changing the login method, closing the dialog or discarding a flow aborts
+  // the pending request; a late result/finally must not affect the new one.
+  gate.cancel();
+  assert.equal(first.signal.aborted, true);
+  const second = gate.begin();
+  assert.ok(second);
+  assert.equal(gate.isCurrent(first), false);
+  assert.equal(gate.finish(first), false);
+  assert.equal(gate.begin(), null);
+  assert.equal(gate.isCurrent(second), true);
+  assert.equal(gate.finish(second), true);
+  assert.equal(gate.isCurrent(second), false);
+  assert.ok(gate.begin());
+  gate.cancel();
+});
+
+
+test('MiCloud QR images are only scannable while polling a live flow', async () => {
+  for (const status of ['waiting', 'scanned']) assert.equal(activeQrImage(status, 'old QR'), 'old QR');
+  for (const status of ['', 'loading', 'error', 'expired', 'cancelled', 'completed']) {
+    assert.equal(activeQrImage(status, 'old QR'), '');
+  }
+  const missing = await pollQrLoginStatus('gone', async () => {
+    throw new MiCloudApiError('会话不存在', 'QR_FLOW_NOT_FOUND', 404);
+  });
+  assert.equal(missing?.status, 'expired');
+  assert.equal(missing?.flowId, 'gone');
+  assert.match(missing?.error || '', /刷新二维码/);
+  assert.equal(await pollQrLoginStatus('live', async () => {
+    throw new MiCloudApiError('网络中断', 'NETWORK_ERROR', 0);
+  }), null);
+});
+
+test('MiCloud submitted password challenge resets on definitive failure, not retryable errors', () => {
+  for (const stage of ['captcha', 'twofa'] as const) {
+    for (const [code, status] of [
+      ['LOGIN_FAILED', 401], ['LOGIN_FLOW_NOT_FOUND', 404], ['LOGIN_2FA_SEND_FAILED', 502], ['NETWORK_ERROR', 502],
+    ] as const) {
+      assert.equal(passwordAttemptRecovery(new MiCloudApiError('保留这个错误原因', code, status), stage), 'restart');
+    }
+    for (const [code, status] of [
+      ['LOGIN_FLOW_BUSY', 409], ['LOGIN_INVALID_CODE', 400], ['LOGIN_2FA_WRONG', 400],
+    ] as const) {
+      assert.equal(passwordAttemptRecovery(new MiCloudApiError('可重试', code, status), stage), 'keep');
+    }
+  }
+});
+
+test('MiCloud login transport failure cannot reuse a possibly consumed CAPTCHA or two-factor ticket', () => {
+  for (const [code, status] of [['NETWORK_ERROR', 0], ['TIMEOUT', 0], [null, 502]] as const) {
+    const error = new MiCloudApiError('结果未知', code, status);
+    assert.equal(passwordAttemptRecovery(error, 'captcha'), 'refresh');
+    assert.equal(passwordAttemptRecovery(error, 'twofa'), 'check-account');
+  }
 });

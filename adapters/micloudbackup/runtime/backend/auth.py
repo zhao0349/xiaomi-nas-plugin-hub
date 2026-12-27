@@ -7,15 +7,117 @@ import email.utils
 import hashlib
 import ipaddress
 import json
+import logging
 import re
 import shlex
+import socket
 import threading
 import time
+import http.client
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from typing import Any, Callable
+from datetime import timezone
+from typing import Any, Callable, Iterator
+
+try:
+    from hub import log_utils as _auth_log_utils
+except ImportError:  # pragma: no cover - isolated auth harness
+    _auth_log_utils = None  # type: ignore[assignment]
+
+
+_LOGIN_LOG_MODES = frozenset({"qr", "password", "import", "unknown"})
+_LOGIN_LOG_STAGES = frozenset({
+    "init", "qr_url", "qr_image", "poll", "terminal", "submit", "captcha_image",
+    "captcha_refresh", "identity_list", "identity_send", "identity_verify", "finish",
+    "api_start", "api_status", "api_cancel", "api_verify", "api_refresh", "api_import",
+    "finalize_begin", "cloud_renew", "cloud_check", "finalize_done",
+    "renew_pc", "renew_api_entry", "renew_api",
+})
+_LOGIN_LOG_OUTCOMES = frozenset({
+    "started", "ok", "waiting", "challenge", "failed", "expired", "cancelled", "timeout",
+})
+_LOGIN_LOG_FLAGS = frozenset({
+    "params_present", "qr_present", "poll_present", "image_present",
+    "identity_present", "pass_credential_present", "cloud_credential_present",
+    "location_present", "challenge_present", "state_header_present",
+    "supplied_flow", "reused_flow", "captcha_present", "relogin_requested",
+    "renew_required",
+})
+_LOGIN_LOG_ERRORS = frozenset({
+    "NETWORK_ERROR", "QR_INIT_FAILED", "QR_FLOW_NOT_FOUND", "QR_EXPIRED",
+    "QR_POLL_FAILED", "QR_IMAGE_FAILED", "QR_LOGIN_FAILED",
+    "UNTRUSTED_ENDPOINT", "UNTRUSTED_REDIRECT", "LOGIN_INVALID_INPUT",
+    "LOGIN_INIT_FAILED", "LOGIN_FAILED", "LOGIN_INCOMPLETE",
+    "LOGIN_FLOW_NOT_FOUND", "LOGIN_FLOW_BUSY", "LOGIN_FLOW_EXPIRED",
+    "LOGIN_TOO_MANY_FLOWS", "LOGIN_CAPTCHA_FETCH_FAILED", "LOGIN_RESPONSE_INVALID",
+    "LOGIN_INVALID_CODE", "LOGIN_2FA_WRONG", "LOGIN_2FA_UNSUPPORTED",
+    "LOGIN_2FA_SEND_FAILED", "LOGIN_CAPTCHA_FAILED", "CAPTCHA_REFRESH_FAILED",
+    "CREDENTIALS_INVALID", "CREDENTIALS_PARSE_FAILED", "AUTH_MISSING_USER",
+    "AUTH_RENEW_FAILED", "AUTH_CHECK_FAILED", "AUTH_EXPIRED",
+    "ACCOUNT_NOT_FOUND", "ACCOUNT_ALREADY_EXISTS", "RELOGIN_USER_MISMATCH", "FORBIDDEN",
+    "UNSUPPORTED_MEDIA_TYPE", "INVALID_BODY_LENGTH", "BODY_TOO_LARGE",
+    "INVALID_JSON", "INTERNAL_ERROR", "OTHER_ERROR", "INVALID_RESPONSE",
+})
+
+
+def _login_mi_code(value: Any) -> int | None:
+    if type(value) is int:
+        return value if -99999999 <= value <= 99999999 else None
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,8}", value):
+        return int(value)
+    return None
+
+
+def _login_clock_delta(headers: Any) -> int | None:
+    """Return bounded server-minus-local seconds, never the original Date value."""
+    server_ts = _response_date_timestamp(headers)
+    if server_ts is None:
+        return None
+    return int(max(-31557600, min(31557600, server_ts - time.time())))
+
+
+def log_login_stage(
+    logger: logging.Logger | None,
+    *,
+    mode: str,
+    stage: str,
+    http: Any = None,
+    mi_code: Any = None,
+    err_code: Any = None,
+    outcome: str | None = None,
+    headers: Any = None,
+    **facts: Any,
+) -> None:
+    """Log only enumerated login stages and non-identifying diagnostic facts."""
+    if logger is None or _auth_log_utils is None or not isinstance(stage, str) or stage not in _LOGIN_LOG_STAGES:
+        return
+    fields: dict[str, Any] = {
+        "mode": mode if isinstance(mode, str) and mode in _LOGIN_LOG_MODES else "unknown",
+        "stage": stage,
+        "outcome": outcome if isinstance(outcome, str) and outcome in _LOGIN_LOG_OUTCOMES else None,
+        "http_status": http if type(http) is int and 100 <= http <= 599 else None,
+        "mi_code": _login_mi_code(mi_code),
+        "err_code": (
+            err_code if isinstance(err_code, str) and err_code in _LOGIN_LOG_ERRORS else "OTHER_ERROR"
+        ) if err_code is not None else None,
+        "server_clock_delta_sec": _login_clock_delta(headers),
+    }
+    fields.update({name: value for name, value in facts.items() if name in _LOGIN_LOG_FLAGS and type(value) is bool})
+    # Explicit persistence ensures the diagnostic survives a reboot even for successful
+    # upstream responses; call sites must log transitions, not every long-poll iteration.
+    level = logging.INFO
+    if outcome in ("failed", "expired"):
+        level = logging.ERROR if (fields["http_status"] or 0) >= 500 else logging.WARNING
+    _auth_log_utils.log_event(
+        logger,
+        level,
+        "login_stage",
+        persist=True,
+        **fields,
+    )
+
 
 DEFAULT_ORIGIN = "https://i.mi.com"
 ACCOUNT_BASE = "https://account.xiaomi.com"
@@ -33,6 +135,7 @@ PC_SILENT_LOGIN_URL = (
 MAX_REDIRECTS = 8
 MAX_QR_IMAGE_BYTES = 256 * 1024
 MAX_CONCURRENT_FLOWS = 8
+PASSWORD_FLOW_TTL_SEC = 600.0
 RENEW_COOLDOWN_SEC = 60.0
 
 
@@ -44,6 +147,16 @@ class MiCloudError(RuntimeError):
         self.code = code
         self.message = message
         self.status = status
+
+
+def is_retryable_login_http(status: int | None) -> bool:
+    return status in (408, 429) or (status is not None and 500 <= status < 600)
+
+
+def renewal_succeeded(result: dict[str, Any]) -> bool:
+    if result.get("kind") == "network_error":
+        raise MiCloudError("NETWORK_ERROR", "小米登录服务暂时不可用，请稍后重试", 502)
+    return bool(result.get("ok"))
 
 
 def _is_ip_non_public(hostname: str) -> bool:
@@ -59,10 +172,11 @@ def is_allowed_xiaomi_https_url(url: str) -> bool:
     """Allow only HTTPS URLs pointing to official Xiaomi / Mi domains."""
     try:
         parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
     except ValueError:
         return False
     host = (parsed.hostname or "").lower().rstrip(".")
-    if parsed.scheme != "https" or not host or parsed.port not in (None, 443):
+    if parsed.scheme != "https" or not host or port not in (None, 443) or parsed.username is not None or parsed.password is not None:
         return False
     if _is_ip_non_public(host):
         return False
@@ -204,12 +318,50 @@ def _raw_set_cookie_headers(headers: Any) -> list[str]:
     return [str(x) for x in values]
 
 
-def _is_expired_set_cookie(name: str, value: str, attrs: str) -> bool:
+def _http_date_timestamp(raw_value: Any) -> float | None:
+    """Parse an HTTP/cookie date, treating timezone-less legacy formats as UTC."""
+    if not isinstance(raw_value, str) or not raw_value.strip():
+        return None
+    try:
+        dt = email.utils.parsedate_to_datetime(raw_value)
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _response_date_timestamp(headers: Any) -> float | None:
+    if headers is None:
+        return None
+    if hasattr(headers, "get_all"):
+        values = headers.get_all("Date") or []
+    elif isinstance(headers, dict):
+        values = [v for k, v in headers.items() if str(k).lower() == "date"]
+    else:
+        values = []
+    # Duplicate Date headers are ambiguous. Fall back to local time instead of
+    # choosing one and possibly accepting a server-expired cookie.
+    if len(values) != 1 or not isinstance(values[0], str) or len(values[0]) > 100:
+        return None
+    return _http_date_timestamp(values[0])
+
+
+def _cookie_reference_timestamp(headers: Any) -> float:
+    server_ts = _response_date_timestamp(headers)
+    return time.time() if server_ts is None else server_ts
+
+
+def _is_expired_set_cookie(name: str, value: str, attrs: str, *, now_ts: float | None = None) -> bool:
     if not name or not value:
         return True
     if value.upper() == "EXPIRED":
         return True
-    now = time.time()
+    now = time.time() if now_ts is None else now_ts
+    positive_max_age = False
+    expired_by_date = False
     for attr in attrs.split(";"):
         piece = attr.strip()
         if not piece or "=" not in piece:
@@ -221,50 +373,80 @@ def _is_expired_set_cookie(name: str, value: str, attrs: str) -> bool:
             try:
                 if int(av_clean) <= 0:
                     return True
+                # Do not weaken an Expires clear because of a malformed age.
+                if re.fullmatch(r"[0-9]+", av_clean):
+                    positive_max_age = True
             except ValueError:
                 pass
         elif ak_low == "expires":
-            try:
-                dt = email.utils.parsedate_to_datetime(av_clean)
-                if dt is not None and dt.timestamp() <= now:
-                    return True
-            except (TypeError, ValueError, OverflowError):
-                pass
-    return False
+            expires_ts = _http_date_timestamp(av_clean)
+            if expires_ts is not None:
+                # Keep filtering historical clear dates even on a device with
+                # an uninitialized RTC. Expiry dates through 1980-01-01
+                # cannot represent an active modern Xiaomi login session.
+                if expires_ts <= now or expires_ts <= 315532800:
+                    expired_by_date = True
+    # A valid positive Max-Age takes precedence over Expires (RFC 6265).
+    # Explicit clears still win if the response has conflicting Max-Age fields.
+    return expired_by_date and not positive_max_age
+
+
+def _set_cookie_updates(headers: Any) -> Iterator[tuple[str, str, str]]:
+    """Yield sets and clears in wire order; an empty value represents a clear."""
+    reference_ts = _cookie_reference_timestamp(headers)
+    for sc in _raw_set_cookie_headers(headers):
+        parts = sc.split(";", 1)
+        first = parts[0].strip()
+        attrs = parts[1] if len(parts) > 1 else ""
+        if "=" not in first:
+            continue
+        name, value = first.split("=", 1)
+        name = name.strip()
+        value = value.strip()
+        if name:
+            yield name, "" if _is_expired_set_cookie(name, value, attrs, now_ts=reference_ts) else value, attrs
 
 
 def find_expired_set_cookies(headers: Any) -> list[str]:
-    expired: list[str] = []
-    for sc in _raw_set_cookie_headers(headers):
-        parts = sc.split(";", 1)
-        first = parts[0].strip()
-        attrs = parts[1] if len(parts) > 1 else ""
-        if "=" not in first:
-            continue
-        name, value = first.split("=", 1)
-        name = name.strip()
-        value = value.strip()
-        if name and _is_expired_set_cookie(name, value, attrs) and name not in expired:
-            expired.append(name)
-    return expired
+    return list(dict.fromkeys(name for name, value, _ in _set_cookie_updates(headers) if not value))
 
 
 def parse_set_cookie_pairs(headers: Any) -> dict[str, str]:
-    """Parse Set-Cookie headers while dropping empty, EXPIRED, Max-Age<=0, or past-Expires clears."""
-    out: dict[str, str] = {}
-    for sc in _raw_set_cookie_headers(headers):
-        parts = sc.split(";", 1)
-        first = parts[0].strip()
-        attrs = parts[1] if len(parts) > 1 else ""
-        if "=" not in first:
+    """Parse Set-Cookie, comparing Expires against response Date when available."""
+    return {name: value for name, value, _ in _set_cookie_updates(headers) if value}
+
+
+def _cookie_scope(url: urllib.parse.SplitResult, attrs: str) -> tuple[str, str] | None:
+    host = (url.hostname or "").lower()
+    domain = host
+    path = url.path.rpartition("/")[0] or "/"
+    for attribute in attrs.split(";"):
+        key, _, value = attribute.strip().partition("=")
+        if key.lower() == "domain" and value:
+            domain = value.strip().lower().lstrip(".")
+        elif key.lower() == "path" and value.strip().startswith("/"):
+            path = value.strip()
+    return (domain, path) if host == domain or host.endswith("." + domain) else None
+
+
+def _apply_qr_cookies(
+    cookies: dict[str, str],
+    scopes: dict[str, tuple[str, str]],
+    url: str,
+    headers: Any,
+) -> None:
+    """Track only this QR flow's server-issued cookies; do not clear across scopes."""
+    parsed = urllib.parse.urlsplit(url)
+    for name, value, attrs in _set_cookie_updates(headers):
+        scope = _cookie_scope(parsed, attrs)
+        if scope is None:
             continue
-        name, value = first.split("=", 1)
-        name = name.strip()
-        value = value.strip()
-        if _is_expired_set_cookie(name, value, attrs):
-            continue
-        out[name] = value
-    return out
+        if value:
+            cookies[name] = value
+            scopes[name] = scope
+        elif scopes.get(name) == scope:
+            cookies.pop(name, None)
+            scopes.pop(name, None)
 
 
 def format_cookie_header(cookies: dict[str, str]) -> str:
@@ -337,6 +519,8 @@ def follow_redirects_collecting_cookies(
     url = start_url
     hops: list[tuple[int, str]] = []
     status = 0
+    # A flat, saved cookie has no known scope. Only revoke tokens set in this chain.
+    token_scopes: dict[str, tuple[str, str]] = {}
     for _ in range(max_hops):
         if not allow_url_fn(url):
             raise MiCloudError("UNTRUSTED_REDIRECT", "登录跳转地址不在小米官方域名白名单内", 502)
@@ -345,11 +529,19 @@ def follow_redirects_collecting_cookies(
         send_cookies = account_cookies if is_account else cloud_cookies
         hdrs = {"Cookie": format_cookie_header(send_cookies)} if send_cookies else {}
         status, resp_headers, _ = http_fn(url, headers=hdrs, timeout=timeout)
-        got = parse_set_cookie_pairs(resp_headers)
-        if is_account:
-            account_cookies.update(got)
-        else:
-            cloud_cookies.update(got)
+        scoped_token = "passToken" if is_account else "serviceToken"
+        for name, value, attrs in _set_cookie_updates(resp_headers):
+            if name == scoped_token:
+                scope = _cookie_scope(parsed, attrs)
+                if scope is None:
+                    continue
+                if value:
+                    token_scopes[name] = scope
+                elif scope == token_scopes.get(name):
+                    send_cookies.pop(name, None)
+                    token_scopes.pop(name)
+            if value:
+                send_cookies[name] = value
         hops.append((status, f"{parsed.netloc}{parsed.path}"))
         if status not in (301, 302, 303, 307, 308):
             break
@@ -374,7 +566,7 @@ def _fetch_image_data_url(
         return ""
     try:
         st, headers, body = http_fn(url, headers={"Cookie": format_cookie_header(cookies)}, timeout=10.0)
-    except (OSError, urllib.error.URLError, TimeoutError):
+    except (OSError, http.client.IncompleteRead):
         return ""
     if update_cookies and headers is not None:
         cookies.update(parse_set_cookie_pairs(headers))
@@ -534,7 +726,9 @@ class MiCloudClient:
         allow_xiaomi_url: Callable[[str], bool] = is_allowed_xiaomi_https_url,
         allow_download_url: Callable[[str], bool] = is_allowed_download_https_url,
         account_base: str = ACCOUNT_BASE,
+        logger: logging.Logger | None = None,
     ) -> None:
+        self._logger = logger
         self._session_lock = threading.RLock()
         copied = dict(session)
         copied.setdefault("origin", DEFAULT_ORIGIN)
@@ -611,7 +805,7 @@ class MiCloudClient:
         }
         try:
             st, resp_headers, body = self._http_fn(url, headers=headers, timeout=timeout)
-        except (OSError, urllib.error.URLError, TimeoutError) as exc:
+        except (OSError, http.client.IncompleteRead) as exc:
             raise MiCloudError("NETWORK_ERROR", f"连接小米云服务失败：{type(exc).__name__}", 502) from exc
         self._harvest_cloud_cookies(resp_headers)
         try:
@@ -643,7 +837,7 @@ class MiCloudClient:
         }
         try:
             st, resp_headers, body = self._http_fn(url, method="POST", headers=headers, data=encoded, timeout=timeout)
-        except (OSError, urllib.error.URLError, TimeoutError) as exc:
+        except (OSError, http.client.IncompleteRead) as exc:
             raise MiCloudError("NETWORK_ERROR", f"请求小米云服务失败：{type(exc).__name__}", 502) from exc
         self._harvest_cloud_cookies(resp_headers)
         try:
@@ -655,8 +849,7 @@ class MiCloudClient:
     def get_json(self, path_and_query: str, *, timeout: float = 30.0, retry_auth: bool = True) -> tuple[int, dict[str, Any]]:
         st, payload = self._raw_get_json(path_and_query, timeout=timeout)
         if st == 401 and retry_auth:
-            renew = self.silent_renew()
-            if renew.get("ok"):
+            if renewal_succeeded(self.silent_renew()):
                 return self._raw_get_json(path_and_query, timeout=timeout)
         return st, payload
 
@@ -671,8 +864,7 @@ class MiCloudClient:
     ) -> tuple[int, dict[str, Any]]:
         st, payload = self._raw_post_form_json(path, form, include_service_token=include_service_token, timeout=timeout)
         if st == 401 and retry_auth:
-            renew = self.silent_renew()
-            if renew.get("ok"):
+            if renewal_succeeded(self.silent_renew()):
                 return self._raw_post_form_json(path, form, include_service_token=include_service_token, timeout=timeout)
         return st, payload
 
@@ -722,15 +914,40 @@ class MiCloudClient:
             return False
 
     def common_check(self) -> dict[str, Any]:
-        st, payload = self.get_json("/common/check")
-        if payload.get("code") == 308:
-            redir = str(((payload.get("data") or {}).get("redirectUrl")) or "")
-            parsed = urllib.parse.urlsplit(redir)
-            if parsed.hostname and self._allow_xiaomi_url(f"https://{parsed.hostname}/common/check"):
+        # Apply the existing one-time session renewal to the official regional
+        # destination too, without repeatedly renewing a rejected session.
+        renewal_attempted = False
+
+        def check() -> tuple[int, dict[str, Any]]:
+            nonlocal renewal_attempted
+            st, payload = self._raw_get_json("/common/check")
+            if st == 401 and not renewal_attempted and not payload.get("notificationUrl"):
+                renewal_attempted = True
+                if renewal_succeeded(self.silent_renew()):
+                    return self._raw_get_json("/common/check")
+            return st, payload
+
+        st, payload = check()
+        if st == 200 and payload.get("code") == 308:
+            data = payload.get("data")
+            redir = str(data.get("redirectUrl") or "") if isinstance(data, dict) else ""
+            try:
+                parsed = urllib.parse.urlsplit(redir)
+                trusted = (
+                    parsed.scheme == "https"
+                    and parsed.hostname
+                    and parsed.port in (None, 443)
+                    and parsed.username is None
+                    and parsed.password is None
+                    and self._allow_xiaomi_url(redir)
+                )
+            except ValueError:
+                trusted = False
+            if trusted:
                 with self._session_lock:
                     self.session["origin"] = f"https://{parsed.hostname}"
                 self._persist()
-                st, payload = self._raw_get_json("/common/check")
+                st, payload = check()
         return {
             "http": st,
             "code": payload.get("code"),
@@ -752,6 +969,7 @@ class MiCloudClient:
                 ac = minimal_account_cookies(self.session)
                 old_trust = str((self.session.get("cloudCookies") or {}).get("trust_device_auth_token") or "")
                 origin = str(self.session.get("origin") or DEFAULT_ORIGIN).rstrip("/")
+                login_mode = self.session.get("loginMethod") or "unknown"
             if not ac.get("passToken") or not ac.get("userId"):
                 self._last_renew_fail_at = now
                 self._last_renew_fail_kind = "auth_expired"
@@ -760,6 +978,8 @@ class MiCloudClient:
             saw_network_error = False
 
             for mode in ("pc_silent", "api"):
+                renew_stage = "renew_pc" if mode == "pc_silent" else "renew_api"
+                diag_logger = self._logger if force else None
                 try:
                     if mode == "pc_silent":
                         start_url = (
@@ -771,16 +991,32 @@ class MiCloudClient:
                     else:
                         follow_up = urllib.parse.quote(f"{origin}/", safe="")
                         step1_url = f"{origin}/api/user/login?ts={_millis()}&followUp={follow_up}&_locale=zh_CN"
-                        _, _, b1 = self._http_fn(
+                        st1, h1, b1 = self._http_fn(
                             step1_url,
                             headers={"Cookie": format_cookie_header(ac), "Referer": f"{origin}/"},
                             timeout=20.0,
                         )
+                        if not 200 <= st1 < 300:
+                            log_login_stage(diag_logger, mode=login_mode, stage="renew_api_entry",
+                                            http=st1, headers=h1, outcome="failed")
+                            if st1 in (401, 403):
+                                saw_network_error = False
+                            elif is_retryable_login_http(st1):
+                                saw_network_error = True
+                            break
                         try:
                             j1 = json.loads(b1.decode("utf-8", errors="replace"))
-                        except json.JSONDecodeError:
+                            if not isinstance(j1, dict) or not isinstance(j1.get("data", {}), dict):
+                                raise ValueError("unexpected API entry response")
+                        except ValueError:
+                            log_login_stage(diag_logger, mode=login_mode, stage="renew_api_entry", http=st1,
+                                            headers=h1, outcome="failed", err_code="INVALID_RESPONSE")
+                            saw_network_error = True
                             continue
                         start_url = str(((j1.get("data") or {}).get("loginUrl")) or "")
+                        log_login_stage(diag_logger, mode=login_mode, stage="renew_api_entry", http=st1,
+                                        mi_code=j1.get("code"), headers=h1,
+                                        location_present=bool(start_url), outcome="ok" if start_url else "failed")
                         if not start_url:
                             continue
 
@@ -788,7 +1024,7 @@ class MiCloudClient:
                     new_cc: dict[str, str] = {}
                     if mode == "pc_silent" and old_trust:
                         new_cc["trust_device_auth_token"] = old_trust
-                    follow_redirects_collecting_cookies(
+                    renew_http, _final_url, hops = follow_redirects_collecting_cookies(
                         start_url,
                         account_cookies=new_ac,
                         cloud_cookies=new_cc,
@@ -796,7 +1032,31 @@ class MiCloudClient:
                         allow_url_fn=self._allow_xiaomi_url,
                         timeout=25.0,
                     )
-                    if new_cc.get("serviceToken"):
+                    have_cloud = bool(new_cc.get("serviceToken"))
+                    renew_ok = 200 <= renew_http < 300 and have_cloud
+                    log_login_stage(diag_logger, mode=login_mode, stage=renew_stage, http=renew_http,
+                                    cloud_credential_present=have_cloud, outcome="ok" if renew_ok else "failed")
+                    # A cookie collected on an intermediate redirect is not sufficient
+                    # when the chain finishes with a refusal or fails to complete.
+                    # Only the initial PC request can fall back to the original
+                    # API strategy after a refusal without a provisional token.
+                    if renew_http in (401, 403):
+                        saw_network_error = False
+                        if (mode == "pc_silent" and len(hops) == 1
+                                and not have_cloud and not new_ac.get("serviceToken")):
+                            continue
+                        break
+                    if renew_http in (301, 302, 303, 307, 308):
+                        # An incomplete redirect chain is not evidence of credential expiry.
+                        saw_network_error = True
+                        break
+                    if is_retryable_login_http(renew_http):
+                        saw_network_error = True
+                        if renew_http == 429:  # Do not send another request after rate limiting.
+                            break
+                    if have_cloud and not renew_ok:
+                        break
+                    if renew_ok:
                         if old_trust and not new_cc.get("trust_device_auth_token"):
                             new_cc["trust_device_auth_token"] = old_trust
                         with self._session_lock:
@@ -810,10 +1070,12 @@ class MiCloudClient:
                         self._persist()
                         return {"ok": True, "mode": mode}
                 except MiCloudError as exc:
+                    log_login_stage(diag_logger, mode=login_mode, stage=renew_stage, outcome="failed", err_code=exc.code)
                     if exc.code == "NETWORK_ERROR":
                         saw_network_error = True
                     continue
-                except (OSError, urllib.error.URLError, TimeoutError):
+                except (OSError, http.client.IncompleteRead):
+                    log_login_stage(diag_logger, mode=login_mode, stage=renew_stage, outcome="failed", err_code="NETWORK_ERROR")
                     saw_network_error = True
                     continue
 
@@ -833,7 +1095,9 @@ class QrLoginManager:
         allow_url_fn: Callable[[str], bool] = is_allowed_xiaomi_https_url,
         account_base: str = ACCOUNT_BASE,
         poll_interval_sec: float = 0.5,
+        logger: logging.Logger | None = None,
     ) -> None:
+        self._logger = logger
         self._on_completed = on_completed
         self._http_fn = http_fn
         self._allow_url_fn = allow_url_fn
@@ -841,6 +1105,9 @@ class QrLoginManager:
         self._poll_interval_sec = max(0.05, float(poll_interval_sec))
         self._lock = threading.Lock()
         self._flows: dict[str, dict[str, Any]] = {}
+
+    def _log_stage(self, stage: str, **facts: Any) -> None:
+        log_login_stage(self._logger, mode="qr", stage=stage, **facts)
 
     def _prune_locked(self) -> None:
         now = time.time()
@@ -860,22 +1127,31 @@ class QrLoginManager:
     def start(self, *, relogin_account_id: str | None = None, device_id: str | None = None) -> dict[str, Any]:
         dev_id = device_id or f"wb_{uuid.uuid4()}"
         ac: dict[str, str] = {"deviceId": dev_id, "sdkVersion": "3.4.1"}
+        cookie_scopes: dict[str, tuple[str, str]] = {}
         sl_url = f"{self._account_base}/pass/serviceLogin?sid=i.mi.com&_json=true&_locale=zh_CN"
         try:
             st1, h1, b1 = self._http_fn(sl_url, headers={"Cookie": format_cookie_header(ac)}, timeout=20.0)
-        except (OSError, urllib.error.URLError, TimeoutError) as exc:
+        except (OSError, http.client.IncompleteRead) as exc:
             raise MiCloudError("NETWORK_ERROR", f"连接小米登录服务失败：{type(exc).__name__}", 502) from exc
-        ac.update(parse_set_cookie_pairs(h1))
+        if st1 != 200:
+            self._log_stage("init", outcome="failed", http=st1, headers=h1, err_code="QR_INIT_FAILED")
+            raise MiCloudError("QR_INIT_FAILED", f"小米登录接口请求失败（HTTP {st1}）", 502)
+        _apply_qr_cookies(ac, cookie_scopes, sl_url, h1)
         try:
             j1 = json.loads(strip_xiaomi_prefix(b1))
         except json.JSONDecodeError as exc:
             raise MiCloudError("QR_INIT_FAILED", f"小米登录接口返回异常（HTTP {st1}）", 502) from exc
 
+        if not isinstance(j1, dict):
+            raise MiCloudError("QR_INIT_FAILED", "小米登录接口未返回有效扫码参数", 502)
         qs_val = str(j1.get("qs") or "")
         callback = str(j1.get("callback") or "")
         sign = str(j1.get("_sign") or "")
         service_param = str(j1.get("serviceParam") or "")
-        if not (qs_val and callback and sign):
+        params_present = bool(qs_val and callback and sign)
+        self._log_stage("init", http=st1, headers=h1, mi_code=j1.get("code"),
+                        outcome="ok" if params_present else "failed", params_present=params_present)
+        if not params_present:
             raise MiCloudError("QR_INIT_FAILED", "获取小米扫码参数失败，请稍后重试", 502)
 
         lp_q = urllib.parse.urlencode(
@@ -893,29 +1169,67 @@ class QrLoginManager:
                 "bizDeviceType": "",
             }
         )
+        qr_init_url = f"{self._account_base}/longPolling/loginUrl?{lp_q}"
         try:
             st2, h2, b2 = self._http_fn(
-                f"{self._account_base}/longPolling/loginUrl?{lp_q}",
+                qr_init_url,
                 headers={"Cookie": format_cookie_header(ac)},
                 timeout=20.0,
             )
-        except (OSError, urllib.error.URLError, TimeoutError) as exc:
+        except (OSError, http.client.IncompleteRead) as exc:
             raise MiCloudError("NETWORK_ERROR", f"获取小米二维码失败：{type(exc).__name__}", 502) from exc
-        ac.update(parse_set_cookie_pairs(h2))
+        if st2 != 200:
+            self._log_stage("qr_url", outcome="failed", http=st2, headers=h2, err_code="QR_INIT_FAILED")
+            raise MiCloudError("QR_INIT_FAILED", f"小米二维码接口请求失败（HTTP {st2}）", 502)
+        _apply_qr_cookies(ac, cookie_scopes, qr_init_url, h2)
         try:
             j2 = json.loads(strip_xiaomi_prefix(b2))
         except json.JSONDecodeError as exc:
             raise MiCloudError("QR_INIT_FAILED", f"二维码接口返回异常（HTTP {st2}）", 502) from exc
 
+        if not isinstance(j2, dict):
+            raise MiCloudError("QR_INIT_FAILED", "小米服务未返回有效二维码或轮询地址", 502)
         qr_url = str(j2.get("qr") or "")
         lp_url = str(j2.get("lp") or "")
-        timeout_sec = min(max(int(j2.get("timeout") or 300), 30), 300)
-        if j2.get("code") != 0 or not qr_url or not lp_url:
+        qr_ok = j2.get("code") == 0 and bool(qr_url and lp_url)
+        self._log_stage("qr_url", http=st2, headers=h2, mi_code=j2.get("code"),
+                        outcome="ok" if qr_ok else "failed", qr_present=bool(qr_url), poll_present=bool(lp_url))
+        if not qr_ok:
             raise MiCloudError("QR_INIT_FAILED", "小米服务未返回有效二维码或轮询地址", 502)
-        if not self._allow_url_fn(lp_url):
+        try:
+            timeout_sec = int(j2.get("timeout") or 300)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise MiCloudError("QR_INIT_FAILED", "小米服务返回的二维码有效期异常", 502) from exc
+        if timeout_sec <= 0:
+            raise MiCloudError("QR_INIT_FAILED", "小米服务返回的二维码有效期异常", 502)
+        timeout_sec = min(timeout_sec, 300)
+        try:
+            poll_allowed = self._allow_url_fn(lp_url)
+        except ValueError:
+            poll_allowed = False
+        if not poll_allowed:
             raise MiCloudError("UNTRUSTED_ENDPOINT", "扫码轮询地址不在小米官方域名白名单内", 502)
 
-        qr_data_url = _fetch_image_data_url(qr_url, ac, http_fn=self._http_fn, allow_url_fn=self._allow_url_fn)
+        image_http: int | None = None
+        image_headers: Any = None
+
+        def fetch_image(url: str, **kwargs: Any) -> tuple[int, Any, bytes]:
+            nonlocal image_http, image_headers
+            image_http, image_headers, body = self._http_fn(url, **kwargs)
+            if not body.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")):
+                body = b""
+            return image_http, image_headers, body
+
+        try:
+            qr_data_url = _fetch_image_data_url(qr_url, ac, http_fn=fetch_image, allow_url_fn=self._allow_url_fn)
+        except ValueError:
+            qr_data_url = ""
+        self._log_stage("qr_image", http=image_http, headers=image_headers, image_present=bool(qr_data_url),
+                        outcome="ok" if qr_data_url else "failed",
+                        state_header_present=bool(_raw_set_cookie_headers(image_headers)),
+                        err_code=None if qr_data_url else "QR_IMAGE_FAILED")
+        if not qr_data_url:
+            raise MiCloudError("QR_INIT_FAILED", "无法取得有效的扫码二维码图像，请稍后重新获取", 502)
         flow_id = uuid.uuid4().hex
         cancel_ev = threading.Event()
         now = time.time()
@@ -937,7 +1251,7 @@ class QrLoginManager:
 
         worker = threading.Thread(
             target=self._poll_loop,
-            args=(flow_id, lp_url, ac, dev_id, timeout_sec, cancel_ev, relogin_account_id),
+            args=(flow_id, lp_url, ac, dev_id, timeout_sec, cancel_ev, relogin_account_id, cookie_scopes),
             daemon=True,
             name=f"mcb-qr-{flow_id[:8]}",
         )
@@ -959,6 +1273,10 @@ class QrLoginManager:
             item["updatedAt"] = time.time()
             if account is not None:
                 item["account"] = account
+        outcome = {"completed": "ok", "expired": "expired", "error": "failed", "cancelled": "cancelled"}.get(status)
+        if outcome:
+            self._log_stage("terminal", outcome=outcome,
+                            err_code="QR_EXPIRED" if status == "expired" else "QR_LOGIN_FAILED" if status == "error" else None)
 
     def _poll_loop(
         self,
@@ -969,41 +1287,94 @@ class QrLoginManager:
         timeout_sec: int,
         cancel_ev: threading.Event,
         relogin_account_id: str | None,
+        cookie_scopes: dict[str, tuple[str, str]] | None = None,
     ) -> None:
-        deadline = time.time() + timeout_sec + 10
-        while not cancel_ev.is_set() and time.time() < deadline:
+        if cookie_scopes is None:
+            cookie_scopes = {}
+        deadline = time.monotonic() + timeout_sec + 10
+        last_http_failure: int | None = None
+        last_log: tuple[Any, ...] | None = None
+
+        def poll_event(*, outcome: str, http: int | None = None, mi_code: Any = None,
+                       headers: Any = None, err_code: str | None = None, **facts: Any) -> None:
+            nonlocal last_log
+            key = (outcome, http, _login_mi_code(mi_code), err_code, tuple(sorted(facts.items())))
+            if key != last_log:
+                last_log = key
+                self._log_stage("poll", outcome=outcome, http=http, mi_code=mi_code,
+                                headers=headers, err_code=err_code, **facts)
+
+        while not cancel_ev.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
                 st, headers, body = self._http_fn(
                     lp_url,
                     headers={"Cookie": format_cookie_header(ac)},
-                    timeout=35.0,
+                    timeout=min(35.0, remaining),
                 )
             except (TimeoutError, urllib.error.URLError) as exc:
                 if "timed out" in str(exc).lower() or isinstance(exc, TimeoutError):
+                    last_http_failure = None
+                    poll_event(outcome="timeout")
+                    cancel_ev.wait(self._poll_interval_sec)
                     continue
                 self._set_state(flow_id, "error", error="轮询小米扫码状态时网络异常")
                 return
-            except OSError:
+            except (OSError, http.client.IncompleteRead):
                 self._set_state(flow_id, "error", error="轮询小米扫码状态时连接中断")
                 return
 
             if cancel_ev.is_set():
                 return
-            ac.update(parse_set_cookie_pairs(headers))
-            if st != 200:
+            if st in (401, 403):
+                poll_event(outcome="failed", http=st, headers=headers, err_code="QR_POLL_FAILED")
+                self._set_state(flow_id, "error", error=f"小米扫码服务拒绝本次登录请求（HTTP {st}），请核实登录状态后重试")
+                return
+            if st == 408 or 500 <= st < 600:
+                # Temporary upstream failure is not a QR expiry or confirmation.
+                last_http_failure = st
+                poll_event(outcome="failed", http=st, headers=headers, err_code="QR_POLL_FAILED")
                 cancel_ev.wait(self._poll_interval_sec)
                 continue
+            if st != 200:
+                poll_event(outcome="failed", http=st, headers=headers, err_code="QR_POLL_FAILED")
+                self._set_state(flow_id, "error", error=f"小米扫码状态接口请求失败（HTTP {st}）")
+                return
+            last_http_failure = None
+            _apply_qr_cookies(ac, cookie_scopes, lp_url, headers)
             try:
                 payload = json.loads(strip_xiaomi_prefix(body))
             except json.JSONDecodeError:
                 self._set_state(flow_id, "error", error="扫码确认接口返回了无法解析的响应")
                 return
 
-            if payload.get("notificationUrl"):
-                self._set_state(flow_id, "error", error="该账号触发了额外安全验证，请改用「账号密码」或「导入 cURL」方式登录")
+            if not isinstance(payload, dict):
+                self._set_state(flow_id, "error", error="扫码确认接口返回了无效响应")
                 return
-            code = payload.get("code")
+            raw_code = payload.get("code")
+            code = _login_mi_code(raw_code)
+            if raw_code is not None and code is None:
+                poll_event(outcome="failed", http=st, headers=headers, err_code="INVALID_RESPONSE")
+                self._set_state(flow_id, "error", error="扫码确认接口返回了无效状态")
+                return
+            challenge_present = bool(payload.get("notificationUrl"))
+            identity_present = bool(payload.get("userId"))
+            pass_credential_present = bool(payload.get("passToken") or ac.get("passToken"))
+            location_present = bool(payload.get("location"))
+            accepted = code in (0, None) and identity_present and bool(payload.get("passToken") or payload.get("location"))
+            outcome = ("challenge" if challenge_present else "expired" if code == 70008 else
+                       "ok" if accepted else "waiting" if code in (70016, 70002, 0, None) else "failed")
+            poll_event(outcome=outcome, http=st, mi_code=code, headers=headers,
+                       identity_present=identity_present, pass_credential_present=pass_credential_present,
+                       challenge_present=challenge_present, location_present=location_present,
+                       state_header_present=bool(_raw_set_cookie_headers(headers)))
+            if challenge_present:
+                self._set_state(flow_id, "error", error="小米账号要求额外安全验证，请按小米官方提示完成验证后重新登录")
+                return
             if code == 70016:
+                cancel_ev.wait(self._poll_interval_sec)
                 continue
             if code == 70002:
                 self._set_state(flow_id, "scanned")
@@ -1012,7 +1383,7 @@ class QrLoginManager:
             if code == 70008:
                 self._set_state(flow_id, "expired", error="二维码已过期，请重新获取")
                 return
-            if payload.get("userId") and (payload.get("passToken") or payload.get("location")):
+            if accepted:
                 user_id = str(payload.get("userId") or "")
                 c_user_id = str(payload.get("cUserId") or "")
                 pass_token = str(payload.get("passToken") or ac.get("passToken") or "")
@@ -1048,8 +1419,10 @@ class QrLoginManager:
 
         if cancel_ev.is_set():
             self._set_state(flow_id, "cancelled")
+        elif last_http_failure is not None:
+            self._set_state(flow_id, "error", error=f"小米扫码状态接口持续异常（HTTP {last_http_failure}），请稍后重试")
         else:
-            self._set_state(flow_id, "expired", error="二维码已超时，请重新获取")
+            self._set_state(flow_id, "expired", error="等待扫码确认超时，请重新获取二维码")
 
     def status(self, flow_id: str) -> dict[str, Any]:
         with self._lock:
@@ -1088,7 +1461,9 @@ class PasswordLoginManager:
         http_fn: Callable[..., tuple[int, Any, bytes]] = default_http_request,
         allow_url_fn: Callable[[str], bool] = is_allowed_xiaomi_https_url,
         account_base: str = ACCOUNT_BASE,
+        logger: logging.Logger | None = None,
     ) -> None:
+        self._logger = logger
         self._on_completed = on_completed
         self._http_fn = http_fn
         self._allow_url_fn = allow_url_fn
@@ -1096,13 +1471,220 @@ class PasswordLoginManager:
         self._lock = threading.Lock()
         self._flows: dict[str, dict[str, Any]] = {}
 
+    @staticmethod
+    def _flow_not_found() -> MiCloudError:
+        return MiCloudError("LOGIN_FLOW_NOT_FOUND", "登录验证码会话不存在、已过期或已失效，请重新提交账号密码登录", 404)
+
     def _prune_locked(self) -> None:
-        now = time.time()
-        for fid in [k for k, v in self._flows.items() if (now - v["updatedAt"]) > 600]:
+        now = time.monotonic()
+        for fid in [
+            key for key, value in self._flows.items()
+            if not value.get("busy") and now - value["updatedAt"] > PASSWORD_FLOW_TTL_SEC
+        ]:
             self._flows.pop(fid, None)
-        while len(self._flows) >= MAX_CONCURRENT_FLOWS:
-            oldest = min(self._flows.items(), key=lambda kv: kv[1]["updatedAt"])[0]
-            self._flows.pop(oldest, None)
+
+    def _claim_flow(
+        self, flow_id: str, phase: str, *, account: str | None = None,
+        relogin_account_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._prune_locked()
+            flow = self._flows.get(flow_id)
+            if (
+                flow is None or flow.get("phase") != phase
+                or (account is not None and (
+                    flow.get("account") != account or flow.get("reloginAccountId") != relogin_account_id
+                ))
+            ):
+                raise self._flow_not_found()
+            if flow.get("busy"):
+                raise MiCloudError("LOGIN_FLOW_BUSY", "该登录会话正在处理另一请求，请稍候重试", 409)
+            flow["busy"] = True
+            return flow
+
+    def _new_flow(self, account: str, relogin_account_id: str | None, device_id: str | None) -> dict[str, Any]:
+        with self._lock:
+            self._prune_locked()
+            if len(self._flows) >= MAX_CONCURRENT_FLOWS:
+                idle = [(fid, flow) for fid, flow in self._flows.items() if not flow.get("busy")]
+                if not idle:
+                    raise MiCloudError("LOGIN_TOO_MANY_FLOWS", "正在处理的登录请求过多，请稍候重试", 429)
+                oldest_id, _ = min(idle, key=lambda entry: entry[1]["updatedAt"])
+                self._flows.pop(oldest_id)
+            flow_id = uuid.uuid4().hex
+            flow: dict[str, Any] = {
+                "flowId": flow_id,
+                "account": account,
+                "deviceId": device_id or f"wb_{uuid.uuid4()}",
+                "reloginAccountId": relogin_account_id,
+                "phase": "starting",
+                "busy": True,
+                "updatedAt": time.monotonic(),
+            }
+            self._flows[flow_id] = flow
+            return flow
+
+    def _release_flow(self, flow: dict[str, Any], *, keep: bool) -> None:
+        with self._lock:
+            flow_id = flow["flowId"]
+            if self._flows.get(flow_id) is not flow:
+                return
+            if keep:
+                flow["busy"] = False
+            else:
+                self._flows.pop(flow_id, None)
+
+    def _require_current_flow(self, flow: dict[str, Any]) -> None:
+        with self._lock:
+            if self._flows.get(flow["flowId"]) is not flow:
+                raise self._flow_not_found()
+
+    def _set_challenge(
+        self,
+        flow: dict[str, Any],
+        phase: str,
+        ac: dict[str, str],
+        sp: dict[str, Any],
+        **fields: Any,
+    ) -> None:
+        with self._lock:
+            if self._flows.get(flow["flowId"]) is not flow:
+                raise self._flow_not_found()
+            for key in ("captchaUrl", "twofaKey", "twofaFlag"):
+                flow.pop(key, None)
+            flow.update(phase=phase, ac=ac, sp=sp, updatedAt=time.monotonic(), **fields)
+
+    @staticmethod
+    def _apply_login_cookies(cookies: dict[str, str], headers: Any) -> None:
+        # Apply Set-Cookie in response order, including explicit clears. In
+        # particular, do not keep a previous ick after Xiaomi has cleared it.
+        reference_ts = _cookie_reference_timestamp(headers)
+        for raw in _raw_set_cookie_headers(headers):
+            fields = raw.split(";", 1)
+            pair = fields[0].strip()
+            attrs = fields[1] if len(fields) > 1 else ""
+            if "=" not in pair:
+                continue
+            name, value = (part.strip() for part in pair.split("=", 1))
+            if _is_expired_set_cookie(name, value, attrs, now_ts=reference_ts):
+                cookies.pop(name, None)
+            else:
+                cookies[name] = value
+
+    @staticmethod
+    def _parse_login_json(body: bytes, error_code: str, message: str) -> dict[str, Any]:
+        try:
+            obj = json.loads(strip_xiaomi_prefix(body))
+        except (ValueError, TypeError, UnicodeError) as exc:
+            raise MiCloudError(error_code, message, 502) from exc
+        if not isinstance(obj, dict):
+            raise MiCloudError(error_code, message, 502)
+        return obj
+
+    def _validated_captcha_url(self, raw_url: str) -> str:
+        # Only the server-issued account-origin URL is used; never accept an
+        # image address from the frontend or forward account cookies cross-origin.
+        if not raw_url.strip() or any(ord(ch) < 32 or ch == "\\" for ch in raw_url):
+            raise MiCloudError("UNTRUSTED_ENDPOINT", "验证码地址不在受信任的小米账号登录域名内", 502)
+        try:
+            url = urllib.parse.urljoin(f"{self._account_base}/", raw_url.strip())
+            parsed = urllib.parse.urlsplit(url)
+            origin = urllib.parse.urlsplit(self._account_base)
+            same_origin = (
+                parsed.scheme == origin.scheme
+                and parsed.hostname == origin.hostname
+                and (parsed.port if parsed.port is not None else 443) == (
+                    origin.port if origin.port is not None else 443
+                )
+            )
+            allowed = self._allow_url_fn(url)
+        except (TypeError, ValueError):
+            allowed = False
+            same_origin = False
+        if not same_origin or not allowed or parsed.username is not None or parsed.password is not None:
+            raise MiCloudError("UNTRUSTED_ENDPOINT", "验证码地址不在受信任的小米账号登录域名内", 502)
+        return url
+
+    def _load_captcha(self, cap_url: str, ac: dict[str, str]) -> str:
+        cap_url = self._validated_captcha_url(cap_url)
+        try:
+            st, headers, body = self._http_fn(
+                cap_url,
+                headers={
+                    "Cookie": format_cookie_header(ac),
+                    "Cache-Control": "no-cache, no-store, max-age=0",
+                    "Pragma": "no-cache",
+                },
+                timeout=10.0,
+            )
+        except (OSError, urllib.error.URLError, TimeoutError, http.client.IncompleteRead) as exc:
+            if self._logger is not None:
+                log_login_stage(self._logger, mode="password", stage="captcha_image",
+                                image_present=False, outcome="failed", err_code="LOGIN_CAPTCHA_FETCH_FAILED")
+            raise MiCloudError("LOGIN_CAPTCHA_FETCH_FAILED", "获取图形验证码失败，请重新登录", 502) from exc
+        had_ick = bool(ac.get("ick"))
+        self._apply_login_cookies(ac, headers)
+        if had_ick and not ac.get("ick"):
+            # A server response explicitly cleared the challenge binding. Even a
+            # picture in that response cannot safely reuse the old binding.
+            raise MiCloudError("LOGIN_CAPTCHA_FETCH_FAILED", "图形验证码会话已失效，请重新登录", 502)
+        if st != 200 or not isinstance(body, bytes) or not body or len(body) > MAX_QR_IMAGE_BYTES:
+            if self._logger is not None:
+                log_login_stage(self._logger, mode="password", stage="captcha_image", http=st,
+                                headers=headers, image_present=False, outcome="failed",
+                                err_code="LOGIN_CAPTCHA_FETCH_FAILED")
+            raise MiCloudError("LOGIN_CAPTCHA_FETCH_FAILED", "未取得有效图形验证码，请重新登录", 502)
+        if body.startswith(b"\x89PNG\r\n\x1a\n"):
+            mime = "image/png"
+        elif body.startswith(b"\xff\xd8\xff"):
+            mime = "image/jpeg"
+        elif body.startswith((b"GIF87a", b"GIF89a")):
+            mime = "image/gif"
+        else:
+            if self._logger is not None:
+                log_login_stage(self._logger, mode="password", stage="captcha_image", http=st,
+                                headers=headers, image_present=False, outcome="failed",
+                                err_code="LOGIN_CAPTCHA_FETCH_FAILED")
+            raise MiCloudError("LOGIN_CAPTCHA_FETCH_FAILED", "小米登录服务未返回验证码图片，请重新登录", 502)
+        if self._logger is not None:
+            log_login_stage(self._logger, mode="password", stage="captcha_image", http=st,
+                            headers=headers, image_present=True, outcome="ok")
+        return f"data:{mime};base64,{base64.b64encode(body).decode('ascii')}"
+
+    def refresh_captcha(self, flow_id: str) -> dict[str, Any]:
+        """Request a new image from Xiaomi; the user must still solve it manually."""
+        flow = self._claim_flow(str(flow_id or "").strip(), "captcha")
+        keep = False
+        try:
+            ac = dict(flow["ac"])
+            cap_url = str(flow["captchaUrl"])
+            image = self._load_captcha(cap_url, ac)
+            self._set_challenge(flow, "captcha", ac, dict(flow["sp"]), captchaUrl=cap_url)
+            keep = True
+            if self._logger is not None:
+                log_login_stage(self._logger, mode="password", stage="captcha_refresh",
+                                image_present=True, reused_flow=True, outcome="ok")
+            return {"flowId": flow["flowId"], "captchaDataUrl": image}
+        except MiCloudError as exc:
+            if self._logger is not None:
+                log_login_stage(self._logger, mode="password", stage="captcha_refresh",
+                                reused_flow=True, outcome="failed", err_code=exc.code)
+            reason = exc.__cause__
+            if isinstance(reason, urllib.error.URLError):
+                reason = reason.reason
+            if exc.code == "LOGIN_CAPTCHA_FETCH_FAILED" and isinstance(reason, (socket.gaierror, ConnectionRefusedError)):
+                # No connection was established. Xiaomi could not have rotated
+                # this challenge; allow another explicit image refresh.
+                keep = True
+                raise MiCloudError("LOGIN_CAPTCHA_FETCH_FAILED", "暂时无法连接小米登录服务，请再次刷新验证码", 502) from exc
+            # A response may already have changed the challenge cookie even if
+            # the image could not be delivered (e.g. a timeout while reading).
+            # Do not expose a stale challenge when the outcome is unknown.
+            if exc.__cause__ is not None and exc.code == "LOGIN_CAPTCHA_FETCH_FAILED":
+                raise MiCloudError("LOGIN_FLOW_NOT_FOUND", "无法确认验证码刷新结果，请重新提交账号密码登录", 404) from exc
+            raise self._flow_not_found() from exc
+        finally:
+            self._release_flow(flow, keep=keep)
 
     def start(
         self,
@@ -1116,24 +1698,41 @@ class PasswordLoginManager:
     ) -> dict[str, Any]:
         user = str(account or "").strip()
         pw = str(password or "")
+        flow_id = str(flow_id or "").strip()
         if not user or not pw:
             raise MiCloudError("LOGIN_INVALID_INPUT", "请输入小米账号和密码", 400)
+        if flow_id:
+            flow = self._claim_flow(
+                flow_id, "captcha", account=user, relogin_account_id=relogin_account_id
+            )
+            if not captcha_code.strip():
+                self._release_flow(flow, keep=True)
+                raise MiCloudError("LOGIN_INVALID_CODE", "请输入图形验证码", 400)
+        else:
+            if captcha_code.strip():
+                raise self._flow_not_found()
+            flow = self._new_flow(user, relogin_account_id, device_id)
+        keep = False
+        try:
+            result = self._start_attempt(user, pw, captcha_code, flow)
+            keep = result.get("status") in ("captcha_required", "twofa_required")
+            return result
+        except (OSError, http.client.IncompleteRead) as exc:
+            raise MiCloudError("NETWORK_ERROR", "连接小米登录服务失败，请重试", 502) from exc
+        finally:
+            self._release_flow(flow, keep=keep)
 
-        with self._lock:
-            self._prune_locked()
-            flow = self._flows.get(flow_id) if flow_id else None
-
-        if flow is not None:
+    def _start_attempt(
+        self, user: str, pw: str, captcha_code: str, flow: dict[str, Any]
+    ) -> dict[str, Any]:
+        dev_id = str(flow["deviceId"])
+        relogin_id = flow.get("reloginAccountId")
+        cur_flow_id = str(flow["flowId"])
+        if flow["phase"] == "captcha":
             ac = dict(flow["ac"])
             sp = dict(flow["sp"])
-            dev_id = str(flow["deviceId"])
-            relogin_id = flow.get("reloginAccountId")
-            cur_flow_id = str(flow["flowId"])
         else:
-            dev_id = device_id or f"wb_{uuid.uuid4()}"
             ac = {"deviceId": dev_id, "sdkVersion": "4.2.29"}
-            relogin_id = relogin_account_id
-            cur_flow_id = uuid.uuid4().hex
             try:
                 st, h, b = self._http_fn(
                     f"{self._account_base}/pass/serviceLogin?_json=true&sid=i.mi.com&_locale=zh_CN",
@@ -1142,9 +1741,14 @@ class PasswordLoginManager:
                 )
             except (OSError, urllib.error.URLError, TimeoutError) as exc:
                 raise MiCloudError("NETWORK_ERROR", f"连接小米登录服务失败：{type(exc).__name__}", 502) from exc
-            ac.update(parse_set_cookie_pairs(h))
-            sp = json.loads(strip_xiaomi_prefix(b))
-            if st != 200 or not sp.get("_sign"):
+            self._apply_login_cookies(ac, h)
+            sp = self._parse_login_json(b, "LOGIN_INIT_FAILED", "初始化密码登录参数失败")
+            params_present = bool(sp.get("_sign") and "callback" in sp and "qs" in sp)
+            if self._logger is not None:
+                log_login_stage(self._logger, mode="password", stage="init", http=st,
+                                mi_code=sp.get("code"), headers=h, params_present=params_present,
+                                outcome="ok" if st == 200 and params_present else "failed")
+            if st != 200 or not params_present:
                 raise MiCloudError("LOGIN_INIT_FAILED", "初始化密码登录参数失败", 502)
 
         pw_hash = hashlib.md5(pw.encode("utf-8")).hexdigest().upper()
@@ -1161,7 +1765,7 @@ class PasswordLoginManager:
             form["captCode"] = captcha_code.strip()
 
         try:
-            _, h2, b2 = self._http_fn(
+            st2, h2, b2 = self._http_fn(
                 f"{self._account_base}/pass/serviceLoginAuth2",
                 method="POST",
                 headers={
@@ -1174,28 +1778,25 @@ class PasswordLoginManager:
         except (OSError, urllib.error.URLError, TimeoutError) as exc:
             raise MiCloudError("NETWORK_ERROR", f"提交登录请求失败：{type(exc).__name__}", 502) from exc
 
-        ac.update(parse_set_cookie_pairs(h2))
-        res = json.loads(strip_xiaomi_prefix(b2))
+        self._apply_login_cookies(ac, h2)
+        res = self._parse_login_json(b2, "LOGIN_RESPONSE_INVALID", "小米登录服务返回无效响应")
+        if self._logger is not None:
+            challenge = bool(res.get("captchaUrl") or res.get("notificationUrl"))
+            log_login_stage(self._logger, mode="password", stage="submit", http=st2,
+                            mi_code=res.get("code"), headers=h2,
+                            captcha_present=bool(captcha_code.strip()), challenge_present=challenge,
+                            identity_present=bool(res.get("userId")),
+                            pass_credential_present=bool(res.get("passToken")),
+                            location_present=bool(res.get("location")),
+                            outcome="challenge" if st2 == 200 and challenge else (
+                                "ok" if st2 == 200 and res.get("code") == 0 else "failed"))
+        if st2 != 200:
+            raise MiCloudError("LOGIN_RESPONSE_INVALID", "小米密码登录请求未正常完成，请重试", 502)
 
         if res.get("captchaUrl"):
-            raw_cap = str(res["captchaUrl"])
-            cap_url = raw_cap if raw_cap.startswith("http") else f"{self._account_base}{raw_cap}"
-            cap_data_url = _fetch_image_data_url(
-                cap_url,
-                ac,
-                http_fn=self._http_fn,
-                allow_url_fn=self._allow_url_fn,
-                update_cookies=True,
-            )
-            with self._lock:
-                self._flows[cur_flow_id] = {
-                    "flowId": cur_flow_id,
-                    "ac": ac,
-                    "sp": sp,
-                    "deviceId": dev_id,
-                    "reloginAccountId": relogin_id,
-                    "updatedAt": time.time(),
-                }
+            cap_url = self._validated_captcha_url(str(res["captchaUrl"]))
+            cap_data_url = self._load_captcha(cap_url, ac)
+            self._set_challenge(flow, "captcha", ac, sp, captchaUrl=cap_url)
             return {
                 "status": "captcha_required",
                 "flowId": cur_flow_id,
@@ -1209,9 +1810,16 @@ class PasswordLoginManager:
                 id_list_url = f"{self._account_base}{id_list_url}"
             if not self._allow_url_fn(id_list_url):
                 raise MiCloudError("UNTRUSTED_ENDPOINT", "二次验证地址不在小米官方域名白名单内", 502)
-            _, hl, bl = self._http_fn(id_list_url, headers={"Cookie": format_cookie_header(ac)}, timeout=20.0)
-            ac.update(parse_set_cookie_pairs(hl))
-            jl = json.loads(strip_xiaomi_prefix(bl))
+            log_login_stage(self._logger, mode="password", stage="identity_list", outcome="started")
+            stl, hl, bl = self._http_fn(id_list_url, headers={"Cookie": format_cookie_header(ac)}, timeout=20.0)
+            self._apply_login_cookies(ac, hl)
+            jl = self._parse_login_json(bl, "LOGIN_RESPONSE_INVALID", "小米身份验证服务返回无效响应")
+            log_login_stage(self._logger, mode="password", stage="identity_list", http=stl,
+                            mi_code=jl.get("code"), headers=hl,
+                            outcome="ok" if stl == 200 else "failed",
+                            err_code=None if stl == 200 else "LOGIN_RESPONSE_INVALID")
+            if stl != 200:
+                raise MiCloudError("LOGIN_RESPONSE_INVALID", "小米身份验证请求未正常完成，请重试", 502)
             flag = jl.get("flag")
             if flag not in (4, 8):
                 opts = jl.get("options") or []
@@ -1223,16 +1831,19 @@ class PasswordLoginManager:
                 raise MiCloudError("LOGIN_2FA_UNSUPPORTED", "该账号要求不支持的验证方式，请改用扫码登录", 400)
 
             key = "Phone" if flag == 4 else "Email"
-            _, hv, bv = self._http_fn(
+            stv, hv, bv = self._http_fn(
                 f"{self._account_base}/identity/auth/verify{key}?_flag={flag}&_json=true",
                 headers={"Cookie": format_cookie_header(ac)},
                 timeout=20.0,
             )
-            ac.update(parse_set_cookie_pairs(hv))
-            jv = json.loads(strip_xiaomi_prefix(bv))
+            self._apply_login_cookies(ac, hv)
+            jv = self._parse_login_json(bv, "LOGIN_RESPONSE_INVALID", "小米身份验证服务返回无效响应")
+            if stv != 200:
+                raise MiCloudError("LOGIN_RESPONSE_INVALID", "小米身份验证请求未正常完成，请重试", 502)
             masked = str(jv.get("maskedPhone") or jv.get("maskedEmail") or ("手机" if flag == 4 else "邮箱"))
 
-            _, hs, bs = self._http_fn(
+            log_login_stage(self._logger, mode="password", stage="identity_send", outcome="started")
+            sts, hs, bs = self._http_fn(
                 f"{self._account_base}/identity/auth/send{key}Ticket",
                 method="POST",
                 headers={
@@ -1242,22 +1853,16 @@ class PasswordLoginManager:
                 data=urllib.parse.urlencode({"retry": "0", "icode": "", "_json": "true"}).encode("utf-8"),
                 timeout=20.0,
             )
-            ac.update(parse_set_cookie_pairs(hs))
-            js = json.loads(strip_xiaomi_prefix(bs))
-            if js.get("code") not in (0, None):
+            self._apply_login_cookies(ac, hs)
+            js = self._parse_login_json(bs, "LOGIN_RESPONSE_INVALID", "小米身份验证服务返回无效响应")
+            sent_ok = sts == 200 and js.get("code") in (0, None)
+            log_login_stage(self._logger, mode="password", stage="identity_send", http=sts,
+                            mi_code=js.get("code"), headers=hs, outcome="ok" if sent_ok else "failed",
+                            err_code=None if sent_ok else "LOGIN_2FA_SEND_FAILED")
+            if not sent_ok:
                 raise MiCloudError("LOGIN_2FA_SEND_FAILED", f"发送二次验证码失败（code={js.get('code')}），请改用扫码登录", 502)
 
-            with self._lock:
-                self._flows[cur_flow_id] = {
-                    "flowId": cur_flow_id,
-                    "ac": ac,
-                    "sp": sp,
-                    "deviceId": dev_id,
-                    "reloginAccountId": relogin_id,
-                    "twofaKey": key,
-                    "twofaFlag": flag,
-                    "updatedAt": time.time(),
-                }
+            self._set_challenge(flow, "twofa", ac, sp, twofaKey=key, twofaFlag=flag)
             return {
                 "status": "twofa_required",
                 "flowId": cur_flow_id,
@@ -1269,19 +1874,29 @@ class PasswordLoginManager:
             desc = str(res.get("desc") or "账号或密码错误")
             raise MiCloudError("LOGIN_FAILED", f"登录失败：{desc}", 401)
 
-        with self._lock:
-            self._flows.pop(cur_flow_id, None)
+        self._require_current_flow(flow)
         return self._finish_login(res, ac, {}, dev_id, relogin_id)
 
     def verify_2fa(self, flow_id: str, code: str) -> dict[str, Any]:
         ticket = str(code or "").strip()
+        flow_id = str(flow_id or "").strip()
         if not ticket:
             raise MiCloudError("LOGIN_INVALID_CODE", "请输入二次验证码", 400)
-        with self._lock:
-            flow = self._flows.get(flow_id)
-        if not flow or not flow.get("twofaKey"):
-            raise MiCloudError("LOGIN_FLOW_NOT_FOUND", "二次验证会话不存在或已过期，请重新登录", 404)
+        flow = self._claim_flow(flow_id, "twofa")
+        keep = False
+        try:
+            return self._verify_2fa_attempt(flow_id, ticket, flow)
+        except MiCloudError as exc:
+            keep = exc.code == "LOGIN_2FA_WRONG"
+            raise
+        except (OSError, http.client.IncompleteRead) as exc:
+            raise MiCloudError("NETWORK_ERROR", "与小米验证服务通信失败，无法确认验证码是否已使用，请重新登录", 502) from exc
+        finally:
+            self._release_flow(flow, keep=keep)
 
+    def _verify_2fa_attempt(
+        self, flow_id: str, ticket: str, flow: dict[str, Any]
+    ) -> dict[str, Any]:
         ac = dict(flow["ac"])
         cc: dict[str, str] = {}
         key = str(flow["twofaKey"])
@@ -1292,7 +1907,7 @@ class PasswordLoginManager:
                 f"{self._account_base}/identity/auth/verify{key}?_flag={flag}"
                 f"&ticket={urllib.parse.quote(ticket, safe='')}&_json=true&trust={trust_val}"
             )
-            _, hv, bv = self._http_fn(
+            stv, hv, bv = self._http_fn(
                 ver_url,
                 method="POST",
                 headers={
@@ -1304,34 +1919,68 @@ class PasswordLoginManager:
                 ).encode("utf-8"),
                 timeout=20.0,
             )
-            ac.update(parse_set_cookie_pairs(hv))
-            jv = json.loads(strip_xiaomi_prefix(bv))
+            self._apply_login_cookies(ac, hv)
+            if stv != 200:
+                # An explicit HTTP refusal invalidates this verification attempt.
+                # Do not submit the user's ticket again with a different trust
+                # option, even if a stale response body appears successful.
+                if stv in (401, 403):
+                    error = self._flow_not_found()
+                else:
+                    error = MiCloudError("LOGIN_RESPONSE_INVALID", "小米二次验证请求未正常完成，请重新登录", 502)
+                if self._logger is not None:
+                    log_login_stage(self._logger, mode="password", stage="identity_verify",
+                                    http=stv, headers=hv, outcome="failed", err_code=error.code)
+                raise error
+            jv = self._parse_login_json(bv, "LOGIN_RESPONSE_INVALID", "小米身份验证服务返回无效响应")
+            if self._logger is not None:
+                log_login_stage(self._logger, mode="password", stage="identity_verify", http=stv,
+                                mi_code=jv.get("code"), headers=hv,
+                                location_present=bool(jv.get("location")),
+                                outcome="ok" if stv == 200 and jv.get("code") == 0 else "failed")
             if jv.get("code") == 0:
                 if jv.get("location"):
-                    follow_redirects_collecting_cookies(
+                    redirect_status, _, _ = follow_redirects_collecting_cookies(
                         str(jv["location"]),
                         account_cookies=ac,
                         cloud_cookies=cc,
                         http_fn=self._http_fn,
                         allow_url_fn=self._allow_url_fn,
                     )
+                    # Cookies collected on an intermediate hop do not establish
+                    # authentication if the final response denies or fails the
+                    # login. Match the terminal-status requirement in silent renewal.
+                    if not 200 <= redirect_status < 300:
+                        if redirect_status in (401, 403):
+                            error = self._flow_not_found()
+                        else:
+                            error = MiCloudError("LOGIN_RESPONSE_INVALID", "小米二次验证登录跳转未完成，请重新登录", 502)
+                        if self._logger is not None:
+                            log_login_stage(self._logger, mode="password", stage="identity_verify",
+                                            http=redirect_status, location_present=True,
+                                            outcome="failed", err_code=error.code)
+                        raise error
                 verified = True
                 break
         if not verified:
+            with self._lock:
+                if self._flows.get(flow_id) is flow:
+                    flow["ac"] = ac
             raise MiCloudError("LOGIN_2FA_WRONG", "二次验证码错误或已过期", 400)
 
         res: dict[str, Any] = {}
         if not ac.get("passToken") and not cc.get("serviceToken"):
-            _, hr, br = self._http_fn(
+            strenew, hr, br = self._http_fn(
                 f"{self._account_base}/pass/serviceLogin?_json=true&sid=i.mi.com&_locale=zh_CN",
                 headers={"Cookie": format_cookie_header(ac)},
                 timeout=20.0,
             )
-            ac.update(parse_set_cookie_pairs(hr))
-            res = json.loads(strip_xiaomi_prefix(br))
+            self._apply_login_cookies(ac, hr)
+            res = self._parse_login_json(br, "LOGIN_RESPONSE_INVALID", "小米登录服务返回无效响应")
+            if strenew != 200:
+                raise MiCloudError("LOGIN_RESPONSE_INVALID", "小米登录服务未正常完成，请重试", 502)
 
-        with self._lock:
-            self._flows.pop(flow_id, None)
+        self._require_current_flow(flow)
         return self._finish_login(res, ac, cc, str(flow["deviceId"]), flow.get("reloginAccountId"))
 
     def _finish_login(

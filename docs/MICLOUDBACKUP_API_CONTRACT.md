@@ -38,9 +38,9 @@
 
 1. **登录与无感冷换签**：
    - **扫码登录（主路径）**：直接请求 `account.xiaomi.com/pass/serviceLogin?sid=i.mi.com&_json=true&_locale=zh_CN` 与 `longPolling/loginUrl` 获取可复用 `passToken`，轮询确认后跳过未签名跳转链，立即通过 `pc_silent`（携带 `trust_device_auth_token`）与 `i.mi.com/api/user/login` 冷换签获取 `serviceToken`。
-   - **账号密码登录**：支持图形验证码与短信/邮箱二次验证（优先 `trust=true`），同样经冷换签获取 `serviceToken`。
+   - **账号密码登录**：支持手工输入、主动刷新图形验证码与短信/邮箱二次验证（优先 `trust=true`），同样经冷换签获取 `serviceToken`。
    - **导入 cURL / `passToken`（兜底）**：兼容 bash、PowerShell 与 cmd 风格的 DevTools cURL 或手动填写 `userId` + `passToken`，通过实时校验后才会落盘。
-   - **Cookie 保护**：解析 `Set-Cookie` 时过滤空值、`EXPIRED` 与 `Max-Age=0`，防止异常回包覆盖有效 `passToken`；冷换签具备单账号互斥锁与失败冷却，严格区分瞬时网络故障与凭据失效。
+   - **Cookie 保护**：临时登录会话遵循服务端对验证码状态及当前作用域内新签发凭据的明确撤销；冷换签仅在跳转完整成功并取得有效 `serviceToken` 后更新已保存的会话，防止异常回包覆盖原有凭据。冷换签具备单账号互斥锁与失败冷却，区分瞬时服务故障与凭据失效。
 2. **端到端加密（Keybag）解锁与分块解密**：
    - 通过 `GET /mic/keybag/v1/getEncInfo` 获取 `e2eeStatus`、`zone`（覆盖 15 个 HSM 区域公钥）、`serverSignZone`、`nonce` 与 `maxAppkey.appKeyVersion`；处理 `/common/check` 的 `code: 308` 区域重定向。
    - `POST /mic/keybag/v1/keybagCaptchaPush` 向机主小米设备推送 6 位验证码；用户输入后使用临时 RSA-2048 密钥对（OAEP-SHA1 + AES-256-GCM(AAD)）调用 `getAppkeyTokenByCaptcha` 与分页 `getAppkeyByToken`（每页 5 条），同时拉取并持久化 `gallery` 与 `micloud` 两个命名空间的全部历史版本密钥。
@@ -71,14 +71,17 @@
 
 ### 4.1 状态与账号管理
 
+登录换签或会话校验遇到明确的临时网络故障时返回 `502 NETWORK_ERROR`，不误报凭据失效；若并行登录期间同一账号已被另一请求新增，返回 `409 ACCOUNT_ALREADY_EXISTS`，不覆盖已有账号。异步扫码登录的此类失败通过扫码状态接口的 `error` 状态及说明返回。
+
 | 方法与路径 | 说明 |
 | :--- | :--- |
 | `GET /api/state` | 返回全局队列与运行态、全部账号脱敏摘要（`accountId`、`maskedUserId`、`nickname`、`status`、`quotaUsedBytes`、`quotaTotalBytes`、`quotaLevel`、`e2eeStatus`、`e2eeUnlocked`、`maxAppKeyVersion`、`localMaxAppKeyVersion`、`lastCheckAt`、`lastError`、`realtimeStatus`（枚举：`disabled` / `connecting` / `connected` / `reconnecting` / `auth_expired`）、`realtimeLastEventAt`）、全部任务摘要（含 `realtimeEnabled`）及最近运行记录。 |
 | `POST /api/accounts/login-qr/start` | 可选 `{"reloginAccountId"?: "..."}`。启动异步扫码会话，返回 `flowId`、`qrDataUrl`、`timeoutSec` 与 `status: "waiting"`。 |
-| `GET /api/accounts/login-qr/status?flowId=...` | 非阻塞查询扫码状态（`waiting` / `scanned` / `completed` / `expired` / `error`）；完成后附带 `account` 摘要。 |
+| `GET /api/accounts/login-qr/status?flowId=...` | 非阻塞查询扫码状态（`waiting` / `scanned` / `completed` / `expired` / `error` / `cancelled`）；完成后附带 `account` 摘要。扫码被拒绝或服务持续异常返回 `error`，不误报二维码过期；会话不存在返回 `404 QR_FLOW_NOT_FOUND`，需重新获取二维码。 |
 | `POST /api/accounts/login-qr/cancel` | 请求 `{"flowId": "..."}`，立即取消并清理扫码会话。 |
-| `POST /api/accounts/login-password/start` | 请求 `{"account": "...", "password": "...", "captchaCode"?: "...", "flowId"?: "...", "reloginAccountId"?: "..."}`。返回 `status`（`"completed"` / `"captcha_required"` / `"twofa_required"`）；如需图形验证码返回 `captchaDataUrl`，如需二次验证返回 `flowId` 与脱敏目标 `maskedTarget`。 |
-| `POST /api/accounts/login-password/verify` | 请求 `{"flowId": "...", "code": "..."}`，提交短信或邮箱二次验证码完成登录。 |
+| `POST /api/accounts/login-password/start` | 请求 `{"account": "...", "password": "...", "captchaCode"?: "...", "flowId"?: "...", "reloginAccountId"?: "..."}`。返回 `status`（`"completed"` / `"captcha_required"` / `"twofa_required"`）；如需图形验证码返回 `flowId` 与 `captchaDataUrl`，由用户手工输入图片中的字符；如需二次验证返回 `flowId` 与脱敏目标 `maskedTarget`。验证码会话失效时返回 `404 LOGIN_FLOW_NOT_FOUND`，须使用账号密码重新发起登录。 |
+| `POST /api/accounts/login-password/captcha-refresh` | 请求 `{"flowId": "..."}`，主动刷新当前密码登录的图形验证码，成功返回 `flowId` 与新的 `captchaDataUrl`；保留当前会话并由用户重新输入图片中的字符。明确未建立连接时返回 `502 LOGIN_CAPTCHA_FETCH_FAILED`（可继续刷新）；会话失效或无法确认刷新结果时返回 `404 LOGIN_FLOW_NOT_FOUND`（重新发起账号密码登录）；同一会话正在处理其他请求返回 `409 LOGIN_FLOW_BUSY`（稍后重试）。 |
+| `POST /api/accounts/login-password/verify` | 请求 `{"flowId": "...", "code": "..."}`，提交短信或邮箱二次验证码完成登录。短信或邮箱验证码错误时返回 `LOGIN_2FA_WRONG`，可在原会话内重试。 |
 | `POST /api/accounts/import-credentials` | 请求 `{"curlText"?: "...", "userId"?: "...", "passToken"?: "...", "deviceId"?: "...", "trustDeviceAuthToken"?: "...", "serviceToken"?: "...", "reloginAccountId"?: "..."}`。实时验证通过后保存或更新账号。 |
 | `POST /api/accounts/refresh` | 请求 `{"accountId": "..."}`。刷新账号资料、配额与 E2EE 状态（必要时触发冷换签）。 |
 | `POST /api/accounts/delete` | 请求 `{"accountId": "...", "deleteTasks"?: true}`。移除账号凭据、E2EE 密钥与可选关联任务（**不会**删除 NAS 上已备份的媒体文件）。 |
@@ -87,6 +90,8 @@
 | `GET /api/accounts/albums?accountId=...&refresh={0,1}` | 返回普通与共享相册列表 `albums`（**不含 `1000`**）以及独立的 `privateAlbum: {present, albumId: "1000", name, count}`；`refresh=0` 优先返回缓存，`refresh=1` 强制向云端重新拉取。 |
 | `GET /api/accounts/recorder-summary?accountId=...&refresh={0,1}` | 返回云端活跃录音总数 `totalCount` 与官方 4 类计数列表 `categories`（`recorder`、`phonecall`、`fm`、`app`）；`refresh=0` 优先返回缓存（300 秒），`refresh=1` 强制向云端重新拉取。 |
 | `GET /api/accounts/drive-folders?accountId=...&refresh={0,1}` | 返回云盘根目录下的普通活跃顶层文件夹列表 `folders`（`folderId`、`name`、`modifyTime`）、散落文件数 `rootFileCount` 与总条目数 `totalRootCount`；`refresh=0` 优先返回缓存（300 秒），`refresh=1` 强制向云端重新拉取。 |
+
+提交图形验证码或二次验证码后，若未继续进入下一验证阶段且登录失败，则保留具体错误信息，并重新发起登录；`LOGIN_FLOW_BUSY`、`LOGIN_INVALID_CODE` 和 `LOGIN_2FA_WRONG` 可在原会话内重试。
 
 ### 4.2 存储目录与备份任务
 
