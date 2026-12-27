@@ -63,7 +63,7 @@ function LogSettingsPanel({ request }: { request: (settings?: LogSettings) => Pr
           </div>
         </div>
         <p>默认 {data.defaults.level}。关键日志每服务保留当前文件和上一份，单文件 {data.limits.minFileMiB}–{data.limits.maxFileMiB} MiB。
-          DEBUG 会增加临时日志量，DEBUG 日志默认只进入易失日志；分享前请检查内容。</p>
+          低于记录级别的事件（包括关键生命周期事件）不会记录。DEBUG 日志只进入易失日志；分享前请检查内容。</p>
         <div className="hg-diag-field-row">
           <button type="button" className="hg-btn hg-btn-glass hg-btn-sm" disabled={busy}
             onClick={() => setDraft(data.defaults)}>恢复默认值</button>
@@ -164,7 +164,7 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
                 className={`hg-diag-window-btn${query.windowMinutes === minutes ? ' is-selected' : ''}`}
                 onClick={() => onQueryChange({ ...query, windowMinutes: minutes, page: 1, cursorHistory: [] })}>{windowLabel(minutes)}</button>)}
             </div>
-            <span className="hg-diagnostics-window-hint">易失日志可能在重启后丢失；持久日志只保留有限文件。全部可用不代表完整历史。</span>
+            <span className="hg-diagnostics-window-hint">易失日志可能在重启后丢失；持久日志只保留有限文件。同一事件可能出现在两种来源中。全部可用不代表完整历史。</span>
           </div>}
         </div>
         <button type="button" className="hg-btn hg-btn-glass hg-btn-sm" disabled={loading || (query.scope === 'plugins' && !query.pluginIds.length)}

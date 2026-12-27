@@ -329,6 +329,31 @@ class HubDiagnosticsTest(unittest.TestCase):
             self.assertFalse((virgin_root / "data").exists())
             self.assertTrue(mock_out.write.called)
 
+    def test_micloud_credential_fields_share_emit_and_export_redaction(self) -> None:
+        from hub.log_utils import redact_secrets
+
+        fields = ("serviceToken=fixture_alpha ssecurity=fixture_beta passToken=fixture_gamma "
+                  "trust_device_auth_token=fixture_delta lanPassword=fixture_epsilon "
+                  "account.serviceToken=fixture_zeta max_tokens=123 token_count=4")
+        for cleaned in (redact_secrets(fields), diag_mod.sanitize_log_message(fields)[0]):
+            self.assertNotIn("fixture_", cleaned)
+            self.assertIn("max_tokens=123", cleaned)
+            self.assertIn("token_count=4", cleaned)
+        self.assertNotIn("fixture_key", redact_secrets("private_key=fixture_key"))
+        self.assertIsNone(diag_mod.sanitize_log_message("private_key=fixture_key")[0])
+        for line in ('{"serviceToken":"fixture_alpha","ssecurity":"fixture_beta"}',
+                     'Cookie: arbitrary=fixture_alpha; second=fixture_beta',
+                     'Set-Cookie: alias=fixture_alpha; second=fixture_beta'):
+            self.assertIsNone(diag_mod.sanitize_log_message(line)[0])
+            self.assertNotIn("fixture_", redact_secrets(line))
+        # The export helper must not inherit the writer's 16 KiB input cap:
+        # both a late credential and the useful tail have to be handled.
+        long = "x" * 20000 + " serviceToken=fixture_late completed"
+        clean, reason = diag_mod.sanitize_log_message(long, max_chars=None)
+        self.assertIsNone(reason)
+        self.assertTrue(clean.endswith("serviceToken=[REDACTED] completed"))
+        self.assertGreater(len(clean), 20000)
+
     def test_malicious_log_redaction_dropping_and_non_managed_unit_exclusion(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "nas"

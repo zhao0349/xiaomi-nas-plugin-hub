@@ -106,10 +106,13 @@ _LEVEL_ALIASES: dict[str, int] = {
     "DEBUG": logging.DEBUG,
 }
 
-_SECRET_FIELD = (
-    r"password|passwd|secret|token|cookie|set-cookie|authorization|apikey|api_key|csrf|session|"
-    r"refresh_token|access_token|client_secret|app_secret|admin_token|proxy_token|"
-    r"pair_?code|device_?token|pairing_?bundle|private_?key|lan_?password"
+# Single field vocabulary for emission and diagnostic export. A bounded prefix
+# handles compound credential keys without matching e.g. max_tokens or token_count.
+SECRET_FIELD_PATTERN = (
+    r"(?:[a-z0-9_.-]{1,64}[_.-])?(?:cookie|set-cookie|authorization|csrf|session|ssecurity|"
+    r"pair_?code|pairing_?bundle|lan_?password|password|passwd|secret|token|"
+    r"(?:access|refresh|service|pass|user|auth|device|proxy|admin|security)_?token|"
+    r"(?:api|private|app)_?key|(?:client|app)_?secret)"
 )
 _PEM_HEADER_KEYWORDS = ("private", "ec", "rsa", "openssh", "encrypted", "certificate")
 _URL_QUERY_STOP_BEFORE = set(" \t\r\n\"'<>=")
@@ -120,23 +123,42 @@ _PAIR_BUNDLE_RE = re.compile(r"\bXMHUB-PAIR-V\d+:[A-Za-z0-9_-]{8,}", re.IGNORECA
 _AUTH_SCHEME_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
 _INTERNAL_HEADER_VAL_RE = re.compile(
     r"(?i)\b(X-[A-Za-z0-9]{1,24}(?:-[A-Za-z0-9]{1,24}){0,4}-Session|X-Xiaomi-(?:LAN-)?Proxy-Token|X-CSRF-Token|"
-    r"Set-Cookie|Cookie|Authorization)\s*([:=]\s*)"
+    r"Authorization)\s*([:=]\s*)"
     r"(?:\"[^\"]{0,512}\"|'[^']{0,512}'|(?:[^\"'\r\n,;}\[\]]|\[REDACTED(?:_[A-Z0-9_]+)?\]){1,512})"
 )
 _SESSION_COOKIE_RE = re.compile(
     r"(?i)\b(xiaomi_[a-z0-9_]*_session\s*=\s*)(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s;,\"']+)"
 )
 _URL_CREDS_RE = re.compile(r"\b(https?|ftps?|socks5h?|rtsps?)://[^/\s@]+@", re.IGNORECASE)
+# Quoted values may exceed the emit limit or end mid-quote after truncation.
+# Preserve neither their escaped quotes nor a truncated credential tail.
 _KV_SECRET_RE = re.compile(
-    rf"""(?i)(?<![A-Za-z0-9_])(["']?(?:{_SECRET_FIELD})["']?\s*[:=]\s*)(?:"[^"]{{0,512}}"|'[^']{{0,512}}'|(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s,;\"'}}\]<\[\]])+)"""
+    rf"""(?i)(?<![A-Za-z0-9_.-])(["']?(?:{SECRET_FIELD_PATTERN})["']?\s*[:=]\s*)"""
+    r"""(?:"(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|"""
+    r"""(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s,;"'}\]<\[\]])+)"""
+)
+# Cookie and Set-Cookie are lists, not a single token. Redact the remainder of
+# that log record (including obsolete multiline continuation) rather than
+# guessing which semicolon-separated pairs a plugin considers sensitive.
+# A quoted JSON key with a quoted value is handled by the normal KV rule.
+_COOKIE_HEADER_RE = re.compile(
+    r"""(?i)(?<![A-Za-z0-9_.-])((?:Set-Cookie|Cookie)\s*[:=]\s*)([\s\S]*)"""
 )
 _TOKEN_PREFIX_RE = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b"
 )
-_ENV_SECRET_RE = re.compile(
-    r"(?i)\b(ADMIN_TOKEN|SESSION_SECRET|GATEWAY_PROXY_TOKEN|REFRESH_TOKEN|ACCESS_TOKEN|"
-    r"PRIVATE_KEY|PASSWORD|PASSWD)\s*=\s*(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s,;\"']+)"
-)
+
+def redact_secret_fields(text: str) -> str:
+    """Redact credential fields without clipping a diagnostic record."""
+    def cookie_replacement(match: re.Match[str]) -> str:
+        # A second pass over a quoted, already-redacted value should not
+        # corrupt the formatting of that value.
+        value = match.group(2)
+        closing_quote = value[-1:] if value[-1:] in ('"', "'") else ""
+        return match.group(1) + "[REDACTED]" + closing_quote
+
+    cleaned = _COOKIE_HEADER_RE.sub(cookie_replacement, text)
+    return _KV_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
 
 
 def _strip_controls(text: str) -> str:
@@ -230,8 +252,7 @@ def redact_secrets(text: str) -> str:
     cleaned = _INTERNAL_HEADER_VAL_RE.sub(r"\1\2[REDACTED]", cleaned)
     cleaned = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", cleaned)
     cleaned = _SESSION_COOKIE_RE.sub(r"\1[REDACTED]", cleaned)
-    cleaned = _KV_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
-    cleaned = _ENV_SECRET_RE.sub(r"\1=[REDACTED]", cleaned)
+    cleaned = redact_secret_fields(cleaned)
     cleaned = _TOKEN_PREFIX_RE.sub("[REDACTED_TOKEN]", cleaned)
     return cleaned
 
@@ -328,10 +349,11 @@ def validate_log_settings(raw: Any) -> dict[str, Any]:
     return {"level": level, "maxFileMiB": capacity}
 
 
-def read_log_settings(path: Path, *, strict: bool = False) -> dict[str, Any]:
-    """Read bounded, non-secret settings from the explicitly provided file."""
+def read_log_settings(path: Path, *, strict: bool = False, stop_at: Path | None = None) -> dict[str, Any]:
+    """Read bounded, non-secret settings within the trusted directory boundary."""
     try:
-        if _has_symlink_component(path):
+        effective_stop = stop_at if stop_at is not None else _resolve_stop_at(path.parent)
+        if _has_symlink_component(path, stop_at=effective_stop):
             raise ValueError("Invalid log settings path")
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
@@ -513,6 +535,7 @@ class SafePersistentRotatingHandler(logging.Handler):
         self._pending_bytes = 0
         self._flush_timer: threading.Timer | None = None
         self._closing = False
+        self._last_persist_notice = float("-inf")
 
     def _should_persist(self, record: logging.LogRecord) -> bool:
         if record.levelno < logging.INFO:
@@ -537,7 +560,7 @@ class SafePersistentRotatingHandler(logging.Handler):
     def _write_bytes_locked(self, payload: bytes) -> None:
         resolved_dir = _ensure_private_log_dir(self.log_dir, stop_at=self.stop_at)
         if resolved_dir is None:
-            return
+            raise OSError("Persistent log directory unavailable")
         with _locked_log_directory(resolved_dir):
             self._append_payload_locked(resolved_dir, payload)
 
@@ -545,7 +568,7 @@ class SafePersistentRotatingHandler(logging.Handler):
         log_path = _safe_contained_log_path(resolved_dir, self.filename)
         backup_path = _safe_contained_log_path(resolved_dir, self.backup_filename)
         if log_path is None or backup_path is None:
-            return
+            raise OSError("Unsafe persistent log target")
 
         flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NONBLOCK", 0)
         if hasattr(os, "O_NOFOLLOW"):
@@ -555,23 +578,21 @@ class SafePersistentRotatingHandler(logging.Handler):
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
-                return
+                raise OSError("Unsafe persistent log file type")
             if os.name == "posix":
                 os.fchmod(fd, 0o600)
             if st.st_size > 0 and st.st_size + len(payload) > self.max_bytes:
                 os.close(fd)
                 fd = -1
-                if backup_path.is_symlink():
-                    return
-                if os.name == "posix" and log_path.is_symlink():
-                    return
+                if backup_path.is_symlink() or (os.name == "posix" and log_path.is_symlink()):
+                    raise OSError("Unsafe persistent log rotation target")
                 os.replace(log_path, backup_path)
                 if os.name == "posix" and backup_path.exists() and not backup_path.is_symlink():
                     os.chmod(backup_path, 0o600)
                 fd = os.open(log_path, flags, 0o600)
                 st2 = os.fstat(fd)
                 if not stat.S_ISREG(st2.st_mode):
-                    return
+                    raise OSError("Unsafe rotated log file type")
                 if os.name == "posix":
                     os.fchmod(fd, 0o600)
             remaining = memoryview(payload)
@@ -613,7 +634,18 @@ class SafePersistentRotatingHandler(logging.Handler):
             if chunk:
                 self._write_bytes_locked(bytes(chunk))
         except Exception:
-            pass  # Journald already has the events. Never retry an uncertain partial write.
+            # Journald already has the events. Never retry an uncertain partial
+            # write, but make sink failure visible without recursively logging
+            # or emitting exception/path/credential text.
+            now = time.monotonic()
+            if now - self._last_persist_notice >= DEDUP_WINDOW_SECONDS:
+                self._last_persist_notice = now
+                try:
+                    if sys.stderr is not None:
+                        sys.stderr.write(f"<3>[{self.service_id}] event=log_persist_batch_dropped batch_records={len(lines)}\n")
+                        sys.stderr.flush()
+                except Exception:
+                    pass
 
     def _queue_line_locked(self, line: bytes, *, immediate: bool = False) -> None:
         if len(line) > PERSISTENT_BUFFER_BYTES:
@@ -712,10 +744,12 @@ def _close_handlers(logger: logging.Logger) -> None:
 
 
 class _RuntimeLogSettings:
-    def __init__(self, path: Path, level: str | int | None, max_bytes: int | None):
+    def __init__(self, path: Path, level: str | int | None, max_bytes: int | None, *, stop_at: Path | None = None):
         self.path = path
-        self.level_override = (resolve_log_level(level) if level is not None
-                               or os.environ.get("XMHUB_LOG_LEVEL", "").strip() else None)
+        self.stop_at = stop_at
+        raw_env = os.environ.get("XMHUB_LOG_LEVEL", "").strip().upper()
+        self.level_override = resolve_log_level(level) if level is not None else _LEVEL_ALIASES.get(raw_env)
+        self.invalid_env = level is None and bool(raw_env) and self.level_override is None
         self.capacity_override = max_bytes
         self.next_check = float("-inf")
         self._lock = threading.Lock()
@@ -727,7 +761,7 @@ class _RuntimeLogSettings:
             now = time.monotonic()
             if not force and now < self.next_check:
                 return
-            settings = read_log_settings(self.path)
+            settings = read_log_settings(self.path, stop_at=self.stop_at)
             level = self.level_override if self.level_override is not None else resolve_log_level(settings["level"])
             capacity = self.capacity_override if self.capacity_override is not None else settings["maxFileMiB"] * MIB
             logger.setLevel(level)
@@ -799,8 +833,14 @@ def configure_service_logger(
         env_path = os.environ.get("XMHUB_LOG_SETTINGS_FILE", "").strip()
         config_path = Path(env_path) if env_path else None
     if config_path is not None:
-        logger._xmhub_log_settings = _RuntimeLogSettings(Path(config_path), level, max_bytes)
+        path = Path(config_path)
+        # The log root may describe an independent plugin sandbox; only use
+        # it for settings if it actually contains the supplied settings path.
+        stop_at = Path(root) if root is not None and path.is_relative_to(Path(root)) else None
+        logger._xmhub_log_settings = _RuntimeLogSettings(path, level, max_bytes, stop_at=stop_at)
         refresh_service_logger(logger, force=True)
+        if logger._xmhub_log_settings.invalid_env:
+            logger.warning("event=invalid_log_level_environment")
 
     return logger
 

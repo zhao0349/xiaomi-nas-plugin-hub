@@ -156,12 +156,22 @@ class RawBudget:
             raise _oversize()
 
 
-def _lines(chunks: Iterable[bytes], budget: RawBudget) -> Iterator[tuple[bytes, bool, int]]:
+class _PersistentScanLimit(Exception):
+    """The separate scan budget ended; already selected records remain valid."""
+
+
+def _lines(chunks: Iterable[bytes], budget: RawBudget, *,
+           limit_scan: bool = False) -> Iterator[tuple[bytes, bool, int]]:
     """Count raw bytes including delimiters and discarded/oversized records."""
     buf = bytearray()
     overflow = False
     raw_size = 0
     for chunk in chunks:
+        scan_exceeded = limit_scan and len(chunk) > budget.limit - budget.used
+        if scan_exceeded:
+            # Preserve completed lines inside the last allowed chunk, but
+            # never present a fragment cut by the scanning limit as a record.
+            chunk = chunk[:max(0, budget.limit - budget.used)]
         budget.consume(chunk)
         parts = chunk.split(b"\n")
         for i, part in enumerate(parts):
@@ -175,6 +185,8 @@ def _lines(chunks: Iterable[bytes], budget: RawBudget) -> Iterator[tuple[bytes, 
                 buf.clear()
                 overflow = False
                 raw_size = 0
+        if scan_exceeded:
+            raise _PersistentScanLimit
     if buf or overflow:
         yield bytes(buf), overflow, raw_size
 
@@ -337,6 +349,8 @@ class SortedRuns:
         for run in self.runs:
             run.close()
         self.runs.clear()
+        self.buffer.clear()
+        self.buffer_bytes = 0
 
     def entries(self) -> Iterator[bytes]:
         if not self.runs:
@@ -419,10 +433,13 @@ def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent:
                 path = logs_dir / name
                 if not path.exists() and not path.is_symlink():
                     continue
+                if scan_budget.used >= scan_budget.limit:
+                    logs["persistentOmittedFiles"].append({"file": name, "reason": "scan_limit"})
+                    continue
                 try:
                     chunks = _file_chunks(path)
                     try:
-                        for raw, overflow, raw_size in _lines(chunks, scan_budget):
+                        for raw, overflow, raw_size in _lines(chunks, scan_budget, limit_scan=True):
                             line = raw.decode("utf-8", errors="replace")
                             match = legacy._PERSISTENT_LINE_RE.match(line)
                             if match:
@@ -440,6 +457,8 @@ def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent:
                     finally:
                         chunks.close()
                     logs["persistentFilesRead"].append(name)
+                except _PersistentScanLimit:
+                    logs["persistentOmittedFiles"].append({"file": name, "reason": "scan_limit"})
                 except OSError as exc:
                     logs["persistentOmittedFiles"].append({"file": name, "reason": type(exc).__name__})
     elif persistent:
@@ -456,7 +475,8 @@ def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent:
 @contextmanager
 def _capture_diagnostics(*, installer=None, root: Path = Path("/"), user_id: str = "u10001",
                         execute_system: bool = False, scope: str, plugin_ids: list[str],
-                        window_minutes: int, journal_chunks=None, preview_filters: dict | None = None, export_parent: Path | None = None):
+                        window_minutes: int, journal_chunks=None, preview_filters: dict | None = None,
+                        export_parent: Path | None = None, export_boundary: Path | None = None):
     if installer is not None:
         root, user_id, execute_system = installer.root, installer.user_id, installer.execute_system
     root = root.resolve()
@@ -507,17 +527,20 @@ def _capture_diagnostics(*, installer=None, root: Path = Path("/"), user_id: str
         else:
             hub_dir = root / "data/plugin/plugin-hub"
             work_parent = export_parent or (hub_dir if hub_dir.is_dir() else root)
-            if not legacy._has_non_symlink_ancestors(work_parent, root):
+            boundary = export_boundary if export_parent is not None else root
+            if (boundary is None or not work_parent.is_relative_to(boundary)
+                    or ".." in work_parent.relative_to(boundary).parts
+                    or not legacy._has_non_symlink_ancestors(work_parent, boundary)):
                 raise DiagnosticsError("诊断临时目录不可用", 503, "DIAGNOSTICS_STORAGE_UNAVAILABLE")
             report["options"]["temporaryStorage"] = "data_pool" if export_parent else "hub_data"
-            with tempfile.TemporaryDirectory(prefix=".diagnostics-", dir=work_parent) as temp:
-                work = Path(temp)
-                spool = SortedRuns(work)
-                try:
-                    collect(spool)
-                    yield report, spool, work
-                finally:
-                    spool.close()
+            # Both sorting runs and the ZIP use anonymous TemporaryFile
+            # handles. No per-export directory is needed.
+            spool = SortedRuns(work_parent)
+            try:
+                collect(spool)
+                yield report, spool, work_parent
+            finally:
+                spool.close()
     except OSError as exc:
         raise DiagnosticsError("无法生成诊断临时文件，请检查可用空间后重试。",
                                503, "DIAGNOSTICS_STORAGE_UNAVAILABLE") from exc
@@ -545,6 +568,83 @@ def _matches(row: dict, filters: dict) -> bool:
             and (not filters["to"] or bool(row["timestamp"]) and _sort_timestamp(row["timestamp"]) <= _sort_timestamp(filters["to"], end=True)))
 
 
+def _pretty_size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def _preview_too_large() -> DiagnosticsError:
+    return DiagnosticsError("诊断概况过大，无法在单页内显示；请选择部分插件预览，或下载 ZIP。", 413,
+                            "DIAGNOSTICS_TOO_LARGE")
+
+
+def _compact_preview_metadata(report: dict) -> None:
+    """Preserve summary/count inputs; only rich preview metadata is compacted."""
+    def fields(value: dict, keys: tuple[str, ...]) -> dict:
+        return {key: value[key] for key in keys if key in value}
+
+    hub = report.get("hub")
+    if isinstance(hub, dict):
+        summary = fields(hub, ("version", "developerMode", "update", "autoUpdate", "recentOperations",
+                               "unixSocket", "healthz", "services", "dependencyServices"))
+        if "marketSources" in hub:
+            summary["marketSources"] = [fields(item, ("id", "enabled", "cacheVerified"))
+                                        for item in hub["marketSources"]]
+        report["hub"] = summary
+    plugins = report.get("plugins")
+    if isinstance(plugins, dict):
+        summary = fields(plugins, ("catalogAvailable", "catalogErrorCode", "officialAppCount",
+                                   "installedCount", "unhealthyCount"))
+        packages = []
+        for pkg in plugins.get("packages", []):
+            item = fields(pkg, ("id", "name", "status", "managed", "catalogVersion", "installedVersion", "service"))
+            for field, keys in (("serviceStatus", ("unit", "allowed", "loadState", "activeState", "result",
+                                                  "execMainStatus", "nRestarts")),
+                                ("healthz", ("status", "reachable")), ("unixSocket", ("present", "proxyAccessible"))):
+                if isinstance(pkg.get(field), dict):
+                    item[field] = fields(pkg[field], keys)
+            packages.append(item)
+        summary["packages"] = packages
+        report["plugins"] = summary
+    preflight = report.get("preflight")
+    if isinstance(preflight, dict):
+        summary = fields(preflight, ("ok", "error", "summary"))
+        summary["checks"] = [{**fields(check, ("id", "status")), "summary": str(check.get("summary") or "")[:80]}
+                             for check in preflight.get("checks", [])]
+        report["preflight"] = summary
+    report["truncated"] = True
+    report.setdefault("truncationReasons", []).append("preview_metadata_compacted")
+
+
+def _preview_row_size(row: dict) -> int:
+    pretty = json.dumps(row, ensure_ascii=False, indent=2)
+    return len(pretty.encode("utf-8")) + (pretty.count("\n") + 1) * 6 + 2
+
+
+_PREVIEW_CLIPPED_SUFFIX = "…（仅预览截短，完整采集结果请查看 ZIP）"
+
+
+def _fit_preview_row(row: dict, budget: int) -> tuple[dict, int]:
+    size = _preview_row_size(row)
+    if size <= budget:
+        return row, size
+    # Match against the full sanitized message before this display-only
+    # clipping. Preserve the same cursor key and do not skip long records.
+    message = row["message"].removesuffix(_PREVIEW_CLIPPED_SUFFIX) if row.get("previewTruncated") else row["message"]
+    clipped = {**row, "message": _PREVIEW_CLIPPED_SUFFIX, "previewTruncated": True}
+    if _preview_row_size(clipped) > budget:
+        raise _preview_too_large()
+    lo, hi = 0, len(message)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        clipped["message"] = message[:mid] + _PREVIEW_CLIPPED_SUFFIX
+        if _preview_row_size(clipped) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    clipped["message"] = message[:lo] + _PREVIEW_CLIPPED_SUFFIX
+    return clipped, _preview_row_size(clipped)
+
+
 class PreviewRows:
     """Select one latest page in memory; previews never spool the entire window."""
     def __init__(self, report: dict, filters: dict):
@@ -555,9 +655,14 @@ class PreviewRows:
         self.rows: list[tuple[tuple[str, str, int], int, dict]] = []
         self.cutoff: tuple[str, str, int] | None = None
         self.sequence: dict[str, int] = {}
-        self.budget = PREVIEW_LIMIT - len(json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")) - 2048
+        # Reserve enough room for large (up to 64 KiB) messages, including
+        # JSON escaping. Overview-only responses can retain richer metadata.
+        meta_limit = PREVIEW_LIMIT // 3 if report["logs"].get("enabled", True) else PREVIEW_LIMIT - 2048
+        if _pretty_size(report) > meta_limit:
+            _compact_preview_metadata(report)
+        self.budget = PREVIEW_LIMIT - _pretty_size(report) - 2048
         if self.budget <= 0:
-            raise _oversize()
+            raise _preview_too_large()
 
     def add(self, row: dict) -> None:
         source = row["source"]
@@ -576,10 +681,7 @@ class PreviewRows:
         # entry and skip it forever.
         if self.cutoff is not None and key <= self.cutoff:
             return
-        pretty = json.dumps(row, ensure_ascii=False, indent=2)
-        size = len(pretty.encode("utf-8")) + (pretty.count("\n") + 1) * 6 + 2
-        if size > self.budget:
-            raise _oversize()
+        row, size = _fit_preview_row(row, self.budget)
         heapq.heappush(self.rows, (key, size, row))
         self.used += size
         while len(self.rows) > PAGE_ROWS or self.used > self.budget:
@@ -597,10 +699,19 @@ class PreviewRows:
                            if self.omitted and ordered else None)
             report["pagination"] = {"page": self.filters["page"], "pageSize": PAGE_ROWS,
                                     "totalEntries": self.total, "hasMore": bool(next_cursor), "nextCursor": next_cursor}
-            if len(json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")) <= PREVIEW_LIMIT - 512:
+            actual_size = _pretty_size(report)
+            if actual_size <= PREVIEW_LIMIT - 512:
+                if any(row.get("previewTruncated") for _, _, row in ordered):
+                    report["truncated"] = True
+                    report.setdefault("truncationReasons", []).append("preview_record_size_limit")
                 return report
-            if len(ordered) <= 1:
-                raise _oversize()
+            if not ordered:
+                raise _preview_too_large()
+            if len(ordered) == 1:
+                key, size, row = ordered[0]
+                row, size = _fit_preview_row(row, size - (actual_size - (PREVIEW_LIMIT - 512)) - 64)
+                ordered[0] = (key, size, row)
+                continue
             ordered.pop()
             self.omitted = True
 
@@ -613,6 +724,9 @@ def build_zip(report: dict, spool: SortedRuns, work: Path) -> BinaryIO:
     archive = tempfile.TemporaryFile("w+b", dir=work)
     try:
         _write_zip(archive, report, spool)
+        # JSON and TXT have both been generated from the same snapshot.
+        # Drop the sorting runs before transferring or staging the ZIP.
+        spool.close()
         archive.seek(0)
         return archive
     except Exception:

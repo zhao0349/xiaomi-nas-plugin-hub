@@ -1,3 +1,4 @@
+import copy
 import http.cookiejar
 import io
 import json
@@ -71,7 +72,8 @@ class DiagnosticsV2Test(unittest.TestCase):
     def test_export_two_formats_same_sorted_capture_and_raw_limit(self):
         calls = []
         rows = {"xmhub-oneapp.service": [journal_line("later", 1700000003),
-                                       journal_line("秘密 password=neverexport", 1700000002, "3")],
+                                       journal_line("秘密 password=neverexport", 1700000002, "3"),
+                                       journal_line("auth stage=renew serviceToken=fixture_never_export ssecurity=fixture_other", 1700000002.5, "3")],
                 "xmhub-twoapp.service": [journal_line("earlier", 1700000001), journal_line("长" * 40000, 1700000004)]}
         def runner(unit, *_):
             calls.append(unit)
@@ -89,6 +91,11 @@ class DiagnosticsV2Test(unittest.TestCase):
                 self.assertTrue(entries[-1]["truncated"])
                 self.assertLessEqual(len(entries[-1]["message"].encode()), d.MESSAGE_LIMIT)
                 self.assertNotIn("neverexport", text)
+                self.assertNotIn("fixture_", text)
+                self.assertNotIn("fixture_", json.dumps(result))
+                self.assertIn("serviceToken=[REDACTED]", text)
+                self.assertEqual(spool.runs, [])
+                self.assertEqual(spool.buffer, [])
                 self.assertEqual(calls, ["xmhub-oneapp.service", "xmhub-twoapp.service"])
         self.assertFalse(any((self.root / "data/plugin/plugin-hub").glob(".diagnostics-*")))
         with patch.object(d, "RAW_LIMIT", 100):
@@ -109,6 +116,7 @@ class DiagnosticsV2Test(unittest.TestCase):
                                        window_minutes=0, journal_chunks=runner) as (report, spool, work):
                 with d.build_zip(report, spool, work) as fh, zipfile.ZipFile(fh) as archive:
                     result = json.loads(archive.read("diagnostics.json"))
+                    self.assertEqual(spool.runs, [])
         self.assertEqual([e["message"] for e in result["logs"]["entries"]], ["z begin", "z tie", "a tie", "a end"])
         self.assertEqual(result["logs"]["entries"][0]["timestamp"], "2023-11-14T22:13:20.100000Z")
         filters = d.query_options("scope=plugins&pluginIds=oneapp&from=2023-11-14T22:13:20Z&to=2023-11-14T22:13:20Z", preview=True)
@@ -171,6 +179,131 @@ class DiagnosticsV2Test(unittest.TestCase):
                 with d.capture_diagnostics(root=self.root, scope="plugins", plugin_ids=["nvr"], window_minutes=0,
                                            journal_chunks=lambda *_: iter(())):
                     self.fail("all retained entries exceed selected raw budget")
+
+    def test_scan_limit_returns_partial_preview_and_zip_without_half_line(self):
+        from datetime import datetime, timezone
+        _write_managed_state(self.root, plugin_id="nvr", name="NVR", version="1.0.0",
+                             plugin_num_id=59085, port=18885, service="xiaomi-nvr.service", nginx="nvr.conf")
+        logs = self.root / "data/plugin/plugin-hub/logs"
+        logs.mkdir()
+        recent = (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                  + " [INFO] [nvr] keep-this-record\n").encode()
+        old = b"2000-01-01T00:00:00Z [INFO] [nvr] old\n"
+        (logs / "nvr.log.1").write_bytes(recent + old)
+        (logs / "nvr.log").write_bytes(old + recent.replace(b"keep-this-record", b"must-not-appear") * 6)
+        scan_limit = len(recent) + len(old) * 2 + len(recent) - 4
+        filters = d.query_options("scope=plugins&pluginIds=nvr&windowMinutes=5", preview=True)
+        common = dict(root=self.root, scope="plugins", plugin_ids=["nvr"], window_minutes=5,
+                      journal_chunks=lambda *_: iter(()))
+        with patch.object(d, "PERSISTENT_SCAN_LIMIT", scan_limit):
+            for preview in (True, False):
+                with d.capture_diagnostics(**common, preview_filters=filters if preview else None) as (report, spool, work):
+                    if preview:
+                        result = d.page_diagnostics(report, spool, filters)
+                    else:
+                        with d.build_zip(report, spool, work) as fh, zipfile.ZipFile(fh) as archive:
+                            result = json.loads(archive.read("diagnostics.json"))
+                            self.assertIn("scan_limit", archive.read("diagnostics.txt").decode())
+                    self.assertEqual(result["sectionStatus"]["logs"], "degraded")
+                    self.assertEqual(result["logs"]["persistentOmittedFiles"], [{"file": "nvr.log", "reason": "scan_limit"}])
+                    self.assertEqual(result["logs"]["scannedPersistentBytes"], scan_limit)
+                    self.assertEqual(result["logs"]["rawBytes"], len(recent))
+                    self.assertEqual([row["message"] for row in result["logs"]["entries"]], ["keep-this-record"])
+        # The real selected/export budget remains fail-closed.
+        with patch.object(d, "RAW_LIMIT", len(recent) - 1):
+            with self.assertRaises(d.DiagnosticsError) as cm:
+                with d.capture_diagnostics(**common):
+                    self.fail("selected raw budget should still reject")
+            self.assertEqual(cm.exception.status, 413)
+
+    def test_preview_compacts_large_metadata_but_preserves_summary_and_zip(self):
+        full = {"host": {"architecture": "aarch64"}, "hub": {"version": "1.0.0",
+                "marketSources": [{"id": "source", "enabled": True, "url": "x" * 260000}]},
+                "preflight": {"ok": True, "summary": {"pass": 1}},
+                "plugins": {"installedCount": 2, "packages": [
+                    {"id": "oneapp", "managed": True, "installedVersion": "1.0.0", "status": "installed"},
+                    {"id": "twoapp", "managed": True, "installedVersion": "1.0.0", "status": "installed"}]},
+                "sectionStatus": {"logs": "skipped"}, "truncated": False, "truncationReasons": []}
+        def runner(unit, *_):
+            return [journal_line("\\" * 65000, 1700000001), journal_line("latest", 1700000002)] if unit == "xmhub-oneapp.service" else []
+        options = d.query_options("scope=all&windowMinutes=0", preview=True)
+        common = dict(root=self.root, scope="all", plugin_ids=[], window_minutes=0, journal_chunks=runner)
+        with patch.object(d.legacy, "collect_diagnostics", side_effect=lambda **_: copy.deepcopy(full)):
+            with d.capture_diagnostics(**common, preview_filters=options) as (report, spool, _):
+                result = d.page_diagnostics(report, spool, options)
+                self.assertLessEqual(len(json.dumps(result, ensure_ascii=False, indent=2).encode()), d.PREVIEW_LIMIT)
+                self.assertIn("preview_metadata_compacted", result["truncationReasons"])
+                self.assertEqual([pkg["id"] for pkg in result["plugins"]["packages"]], ["oneapp", "twoapp"])
+                self.assertEqual(result["hub"]["marketSources"][0]["enabled"], True)
+                self.assertEqual(result["pagination"]["totalEntries"], 2)
+                self.assertEqual(len(result["logs"]["entries"]), 2)
+            with d.capture_diagnostics(**common) as (report, spool, work):
+                with d.build_zip(report, spool, work) as fh, zipfile.ZipFile(fh) as archive:
+                    result = json.loads(archive.read("diagnostics.json"))
+                    self.assertEqual(result["hub"]["marketSources"][0]["url"], full["hub"]["marketSources"][0]["url"])
+                    self.assertEqual(len(result["logs"]["entries"]), 2)
+
+    def test_preview_clip_preserves_cursor_and_match_against_full_record(self):
+        def row(second, message):
+            return {"timestamp": f"2026-12-27T05:00:0{second}Z", "source": "oneapp",
+                    "priority": "6", "level": "info", "message": message,
+                    "truncated": False, "origin": "journal"}
+        records = [row(1, "old match"), row(2, "x" * 2000 + " match"), row(3, "new match")]
+        seen, cursor = [], ""
+        for page in range(1, 4):
+            options = d.query_options(f"scope=all&keyword=match&page={page}&cursor={cursor}", preview=True)
+            report = {"logs": {"entries": []}}
+            spool = d.PreviewRows(report, options)
+            spool.budget = 500
+            for record in records:
+                spool.add(record)
+            result = spool.finish(report)
+            seen.extend(result["logs"]["entries"])
+            self.assertEqual(result["pagination"]["totalEntries"], 3)
+            cursor = result["pagination"]["nextCursor"] or ""
+            if not cursor:
+                break
+        self.assertEqual([row["timestamp"] for row in seen], [row["timestamp"] for row in reversed(records)])
+        self.assertTrue(seen[1]["previewTruncated"])
+        self.assertIn("仅预览截短", seen[1]["message"])
+        self.assertFalse(records[1]["truncated"])
+        self.assertNotIn("previewTruncated", records[1])
+
+    def test_export_uses_explicit_boundary_and_anonymous_files(self):
+        from hub.security import DataPoolSandbox
+        pool = self.root / "pool"
+        (pool / "u10001/data").mkdir(parents=True)
+        sandbox = DataPoolSandbox(pool, "u10001", require_ready=True)
+        staging = sandbox.ensure_pool_staging_dir("diagnostics")
+        common = dict(root=self.root, scope="plugins", plugin_ids=["oneapp"], window_minutes=0,
+                      journal_chunks=lambda *_: [journal_line("event")])
+        with d.capture_diagnostics(**common, export_parent=staging, export_boundary=sandbox.pool_mount) as (report, spool, work):
+            self.assertEqual(work, staging)
+            self.assertEqual(report["options"]["temporaryStorage"], "data_pool")
+            with d.build_zip(report, spool, work) as fh, zipfile.ZipFile(fh) as archive:
+                self.assertEqual(len(json.loads(archive.read("diagnostics.json"))["logs"]["entries"]), 1)
+        self.assertEqual(list(staging.iterdir()), [])
+        self.assertEqual(list(sandbox.data_root.iterdir()), [])
+        with self.assertRaises(d.DiagnosticsError):
+            with d.capture_diagnostics(**common, export_parent=self.root, export_boundary=pool):
+                self.fail("export parent must be below its explicit pool boundary")
+        # The validated boundary itself may be reached through a system
+        # ancestor alias; no symlink below that boundary may be accepted.
+        alias = self.root / "alias"
+        try:
+            alias.symlink_to(self.root, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            return
+        alias_pool = alias / "pool"
+        alias_staging = alias_pool / staging.relative_to(pool)
+        with d.capture_diagnostics(**common, export_parent=alias_staging, export_boundary=alias_pool):
+            pass
+        symlink_inside = pool / "escape"
+        symlink_inside.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaises(d.DiagnosticsError):
+            with d.capture_diagnostics(**common, export_parent=symlink_inside, export_boundary=pool):
+                self.fail("symlinks below the trusted pool boundary must be rejected")
+
 
     def test_page_byte_cap_and_actual_levels(self):
         filters = d.query_options("scope=plugins&pluginIds=oneapp&keyword=甲", preview=True)
@@ -272,7 +405,13 @@ class DiagnosticsV2Test(unittest.TestCase):
         with opener(urllib.request.Request(base+"/"+response["browserDownloadUrl"], headers=headers), timeout=10) as dl:
             self.assertEqual(dl.headers["Content-Type"], "application/zip")
             with zipfile.ZipFile(io.BytesIO(dl.read())) as archive:
-                self.assertEqual(json.loads(archive.read("diagnostics.json"))["scope"]["pluginIds"], ["dockerctl"])
+                parsed = json.loads(archive.read("diagnostics.json"))
+                self.assertEqual(parsed["scope"]["pluginIds"], ["dockerctl"])
+                self.assertEqual(parsed["options"]["temporaryStorage"], "data_pool")
+        staging = fixture / "nas/pool0/.xiaomi-plugin-hub-staging/u10001/diagnostics"
+        self.assertTrue(staging.is_dir())
+        self.assertEqual(list(staging.iterdir()), [])
+        self.assertFalse(any((fixture / "nas/pool0/u10001/data").glob(".diagnostics-*")))
         for flags, filename in ((["--scope", "plugins", "--plugin-ids", "dockerctl"], "logs.zip"),
                                (["--plugin-id", "dockerctl"], "legacy.json")):
             self.assertEqual(cli.main(["--root", str(fixture), "--user-id", "u10001", "--no-system",

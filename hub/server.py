@@ -2565,7 +2565,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             log_utils.refresh_service_logger(self._logger(), force=True)
         else:
             try:
-                settings = log_utils.read_log_settings(path, strict=True)
+                settings = log_utils.read_log_settings(path, strict=True, stop_at=self.hub_server.installer.root)
             except (OSError, ValueError, RecursionError):
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {
                     "ok": False, "errorCode": "LOG_SETTINGS_READ_FAILED", "error": "无法读取日志设置",
@@ -2839,19 +2839,22 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _serve_diagnostics_v2(self, options: dict[str, Any], session: dict[str, Any], *,
                               download: bool, prepare: bool = False) -> None:
         scope = {key: options[key] for key in ("scope", "plugin_ids", "window_minutes")}
-        if prepare and session["channel"] == "lan_direct":
+        if download:
+            # Reject unknown or non-owned IDs before creating any spool
+            # directory; capture revalidates state before collecting logs.
             root = self.hub_server.installer.root.resolve()
             uid = self.hub_server.installer.user_id
             for pid in scope["plugin_ids"]:
                 if pid not in diagnostics_v2.legacy._read_states_readonly(root, uid, pid):
                     raise diagnostics_v2.DiagnosticsError("插件未安装或不属于当前用户", 404, "PLUGIN_NOT_FOUND")
+        if prepare and session["channel"] == "lan_direct":
             pid = scope["plugin_ids"][0] if len(scope["plugin_ids"]) == 1 else None
             filename = build_diagnostics_filename(plugin_id=pid).removesuffix(".json") + ".zip"
             self._send_json(HTTPStatus.OK, {"ok": True, "filename": filename,
                 "fileServicePath": "", "mimeType": "application/zip",
                 "browserDownloadUrl": "api/diagnostics/download?" + diagnostics_v2.download_query(scope)})
             return
-        export_parent = None
+        export_parent = export_boundary = None
         sandbox = None
         if download:
             pool_mount = self.hub_server.pool_mount or (self.hub_server.installer.root / "nas" / "pool0")
@@ -2859,15 +2862,31 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 require_mount=self.hub_server.installer.root.resolve() == Path("/") and self.hub_server.pool_mount is None)
             try:
                 sandbox.ensure_pool_ready()
-                if sandbox.data_root.is_dir() and not sandbox.data_root.is_symlink():
-                    export_parent = sandbox.data_root
             except SecurityBoundaryError as exc:
                 if prepare:
                     self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
                     return
+            else:
+                if sandbox.data_root.is_dir() and not sandbox.data_root.is_symlink():
+                    # Reuse the owner-private spool tree shared by other
+                    # modules, not the user's visible data directory.
+                    try:
+                        export_parent = sandbox.ensure_pool_staging_dir("diagnostics")
+                        export_boundary = sandbox.pool_mount
+                    except SecurityBoundaryError as exc:
+                        self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+                        return
+                    except OSError:
+                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False,
+                            "errorCode": "DIAGNOSTICS_STORAGE_UNAVAILABLE", "error": "无法使用数据池诊断暂存目录"})
+                        return
+                elif prepare:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False,
+                        "errorCode": "DATA_POOL_NOT_READY", "error": "外挂存储数据目录尚未就绪"})
+                    return
         with diagnostics_v2.capture_diagnostics(installer=self.hub_server.installer, **scope,
                 preview_filters=options if not download else None,
-                export_parent=export_parent) as (report, spool, work):
+                export_parent=export_parent, export_boundary=export_boundary) as (report, spool, work):
             pid = scope["plugin_ids"][0] if len(scope["plugin_ids"]) == 1 else None
             filename = build_diagnostics_filename(report["generatedAt"], pid).removesuffix(".json") + ".zip"
             if not download:

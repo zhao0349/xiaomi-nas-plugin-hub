@@ -26,7 +26,8 @@ from . import deploy as deploy_mod
 from . import native_entry
 from .developer_mode import DeveloperModeStore
 from .docker_mount_guard import read_docker_mount_guard_status
-from .log_utils import ALLOWED_PERSISTENT_LOG_FILENAMES, SERVICE_LOG_FILENAMES
+from .log_utils import (ALLOWED_PERSISTENT_LOG_FILENAMES, SERVICE_LOG_FILENAMES,
+                        SECRET_FIELD_PATTERN, redact_secret_fields)
 from .manifest import PLUGIN_ID_RE, load_verified_catalog, validate_manifest, validate_github_mirrors
 from .market_sources import DEFAULT_GITHUB_MIRROR_PREFIXES, OFFICIAL, OFFICIAL_NAME, RAW_CATALOG
 from .security import SecurityBoundaryError, read_regular_file_bytes
@@ -108,13 +109,8 @@ REVIEW_NOTICE = (
     "（弹窗预览与复制按 512 KiB 动态分配日志空间，下载版在勾选日志后默认保留完整脱敏日志）。"
 )
 
-_SECRET_FIELD = (
-    r"password|passwd|secret|token|cookie|set-cookie|authorization|apikey|api_key|csrf|session|"
-    r"refresh_token|access_token|client_secret|app_secret|admin_token|proxy_token|"
-    r"pair_?code|device_?token|pairing_?bundle"
-)
 _DROP_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(rf"""["'](?:{_SECRET_FIELD})["']\s*:""", re.IGNORECASE), "structured_secret"),
+    (re.compile(rf"""["'](?:{SECRET_FIELD_PATTERN})["']\s*:""", re.IGNORECASE), "structured_secret"),
     (re.compile(r"-----BEGIN\s+[A-Z0-9 ]*(?:PRIVATE|EC|RSA|OPENSSH|ENCRYPTED|CERTIFICATE)", re.IGNORECASE), "pem_block"),
     (re.compile(r"(?:^|[\s,{;])(?:cookie|set-cookie|authorization)\s*:", re.IGNORECASE), "raw_auth_header"),
     (re.compile(r"\bXMHUB-PAIR-V\d+:[A-Za-z0-9_-]{8,}", re.IGNORECASE), "pairing_bundle"),
@@ -142,10 +138,6 @@ _DROP_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 _URL_CREDS_RE = re.compile(r"\b(https?|ftps?|socks5h?)://[^/\s@]+@", re.IGNORECASE)
 _URL_QUERY_RE = re.compile(r"((?:https?://[^\s?#]+|/(?:api|plugin|cgi-bin|apps)/[^\s?#]*))\?[^\s#\"'<>]+", re.IGNORECASE)
 _AUTH_SCHEME_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
-_KV_SECRET_RE = re.compile(
-    rf"(?i)\b({_SECRET_FIELD})"
-    r"(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;\"'}\]<]+)"
-)
 _POOL_PATH_RE = re.compile(r"(/nas/pool\d+)/[^\r\n]*")
 _TOKEN_PREFIX_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b")
 
@@ -170,7 +162,7 @@ def sanitize_log_message(raw: Any, *, max_chars: int | None = MAX_LOG_MESSAGE_CH
     cleaned = _URL_CREDS_RE.sub(r"\1://[REDACTED]@", cleaned)
     cleaned = _URL_QUERY_RE.sub(r"\1?[REDACTED]", cleaned)
     cleaned = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", cleaned)
-    cleaned = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", cleaned)
+    cleaned = redact_secret_fields(cleaned)
     cleaned = _POOL_PATH_RE.sub(r"\1/[REDACTED_USER_PATH]", cleaned)
     cleaned = _TOKEN_PREFIX_RE.sub("[REDACTED_TOKEN]", cleaned)
     cleaned = " ".join(cleaned.split())

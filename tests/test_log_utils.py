@@ -6,6 +6,7 @@ import io
 import logging
 import os
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -287,6 +288,60 @@ class LogUtilsTest(unittest.TestCase):
                 "url=https://nas.local/api/test?[REDACTED]#frag",
             )
 
+    def test_shared_secret_fields_cookie_headers_and_long_quoted_values(self) -> None:
+        marker = "SYNTHETIC_CREDENTIAL_ONLY"
+        names = ("serviceToken", "ssecurity", "passToken", "userToken", "auth_token",
+                 "trust_device_auth_token", "vendor_refreshToken", "credentials.serviceToken", "deviceToken",
+                 "private_key", "lan_password", "lanPassword", "appKey")
+        ordinary = "max_tokens=12 token_count=9 appKeyVersion=2"
+        fields = " ".join(f"{key}={marker}" for key in names) + " " + ordinary
+        self.assertNotIn(marker, log_utils.redact_secrets(fields))
+        self.assertIn(ordinary, log_utils.redact_secrets(fields))
+        for name in names:
+            # The second stage also handles a secret beyond the writer's normal
+            # per-message cap when collecting third-party input.
+            value = ('prefix' * 3200) + marker
+            text = f'{name}="{value}" after=safe'
+            redacted = log_utils.redact_secret_fields(text)
+            self.assertNotIn(value, redacted)
+            self.assertNotIn(marker, redacted)
+            self.assertIn("after=safe", redacted)
+        incomplete = 'passToken="' + marker * 1000
+        self.assertNotIn(marker, log_utils.redact_secrets(incomplete))
+        escaped = 'passToken="before' + '\\"' + marker + '" after=safe'
+        self.assertNotIn(marker, log_utils.redact_secrets(escaped))
+        for header in ("Cookie", "Set-Cookie"):
+            text = f"{header}: first={marker}; unknown={marker}\r\n another={marker}"
+            self.assertNotIn(marker, log_utils.redact_secrets(text))
+            quoted_header = f'{{"{header}":"first={marker}; unknown={marker}","stage":"safe"}}'
+            self.assertNotIn(marker, log_utils.redact_secrets(quoted_header))
+            self.assertIn('"stage":"safe"', log_utils.redact_secrets(quoted_header))
+        with tempfile.TemporaryDirectory() as tmp:
+            logger, stream = self._make_logger("micloudbackup", root=Path(tmp))
+            log_utils.log_event(logger, logging.WARNING, "auth_fixture",
+                                **{key: marker for key in names}, token_count=8)
+            log_utils.log_event(logger, logging.INFO, "http_fixture", persist=True,
+                                msg=f"Cookie: first={marker}; second={marker}")
+            self._flush(logger)
+            persisted = (Path(tmp) / "data/plugin/plugin-hub/logs/micloudbackup.log").read_text()
+            self.assertNotIn(marker, persisted + stream.getvalue())
+            self.assertIn("token_count=8", persisted)
+
+    def test_large_message_stays_bounded_and_level_filters_explicit_persist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logger, stream = self._make_logger("nvr", root=root, level="WARNING")
+            handler = self._persistent_handler(logger)
+            log_utils.log_event(logger, logging.INFO, "below_selected_level", persist=True)
+            logger.warning("event=large " + "字" * (64 * 1024))
+            log_file = handler.log_dir / handler.filename
+            handler.close()
+            persisted = log_file.read_bytes()
+            self.assertIn(b"event=large", persisted)
+            self.assertLess(len(persisted), log_utils.PERSISTENT_BUFFER_BYTES)
+            self.assertNotIn(b"below_selected_level", persisted)
+            self.assertNotIn("below_selected_level", stream.getvalue())
+
     def test_persistent_buffer_deadline_threshold_and_close(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -359,9 +414,14 @@ class LogUtilsTest(unittest.TestCase):
                 handler.flush()
                 self.assertEqual(write.call_count, 1)
             self.assertIn("event=deadline", log_file.read_text())
-            with patch.object(handler, "_write_bytes_locked", side_effect=OSError("disk failure")):
+            failure_notices = io.StringIO()
+            with patch.object(handler, "_write_bytes_locked", side_effect=OSError("SYNTHETIC_PRIVATE_FAILURE")), \
+                    patch.object(sys, "stderr", failure_notices):
+                log_utils.log_event(logger, logging.ERROR, "failure", persist=True)
                 log_utils.log_event(logger, logging.ERROR, "failure", persist=True)
                 self.assertEqual(handler._pending_bytes, 0)
+            self.assertEqual(failure_notices.getvalue().count("event=log_persist_batch_dropped"), 1)
+            self.assertNotIn("SYNTHETIC_PRIVATE_FAILURE", failure_notices.getvalue())
             self.assertIn("event=failure", stream.getvalue())
             log_utils.log_event(logger, logging.ERROR, "major_failure", persist=True)
             self.assertIn("event=major_failure", log_file.read_text())
@@ -451,6 +511,46 @@ class LogUtilsTest(unittest.TestCase):
                 self.assertEqual(log_utils.read_log_settings(config), log_utils.LOG_SETTINGS_DEFAULTS)
                 with self.assertRaises(ValueError):
                     log_utils.read_log_settings(config, strict=True)
+
+    def test_log_settings_trusted_boundary_and_invalid_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+                "XMHUB_LOG_LEVEL": "INVALID_SYNTHETIC_LEVEL", "XMHUB_LOG_SETTINGS_FILE": ""}):
+            base = Path(tmp)
+            actual = base / "system"
+            actual.mkdir()
+            alias = actual
+            if os.name == "posix":
+                alias = base / "alias"
+                alias.symlink_to(actual, target_is_directory=True)
+            trusted_root = alias / "trusted"
+            config = trusted_root / "cfg" / "settings.json"
+            atomic_write_private_json(actual / "trusted/cfg/settings.json", {"level":"DEBUG","maxFileMiB":3})
+            # A normal OS-level alias above an explicitly trusted root isn't
+            # a symlink inside the root or a symlink to the settings file.
+            self.assertEqual(log_utils.read_log_settings(config, strict=True, stop_at=trusted_root)["level"], "DEBUG")
+            logger, stream = self._make_logger("hub", root=trusted_root, settings_path=config,
+                                              log_dir=actual / "logs")
+            self.assertEqual(logger.level, logging.DEBUG)
+            self.assertEqual(self._persistent_handler(logger).max_bytes, 3 * 1024 * 1024)
+            self.assertIn("event=invalid_log_level_environment", stream.getvalue())
+            self.assertNotIn("INVALID_SYNTHETIC_LEVEL", stream.getvalue())
+            log_utils._close_handlers(logger)
+            # A link inside the trust boundary must still fail closed.
+            if os.name == "posix":
+                link_parent = actual / "trusted/link"
+                link_parent.symlink_to(config.parent.resolve(), target_is_directory=True)
+                link_file = actual / "trusted/cfg/linked.json"
+                link_file.symlink_to(config.resolve())
+                for unsafe in (trusted_root / "link/settings.json", trusted_root / "cfg/linked.json"):
+                    self.assertEqual(log_utils.read_log_settings(unsafe, stop_at=trusted_root), log_utils.LOG_SETTINGS_DEFAULTS)
+                    with self.assertRaises(ValueError):
+                        log_utils.read_log_settings(unsafe, strict=True, stop_at=trusted_root)
+            # The log sandbox is not necessarily the settings directory.
+            external = base / "external/a/b/c/settings.json"
+            atomic_write_private_json(external, {"level":"ERROR","maxFileMiB":2})
+            independent, _ = self._make_logger("dockerctl", root=actual / "other-root", settings_path=external)
+            self.assertEqual(independent.level, logging.ERROR)
+            self.assertEqual(self._persistent_handler(independent).max_bytes, 2 * 1024 * 1024)
 
     def test_cleanup_service_logs_allowlist_and_dir_removal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
