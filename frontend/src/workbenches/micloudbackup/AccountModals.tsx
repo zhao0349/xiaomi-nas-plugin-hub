@@ -512,6 +512,12 @@ export function AccountLoginModal({
     }
   };
 
+  const displayTwofaOption = (option: TwofaChannelOption) => {
+    setTwofaChannel(option.channel);
+    setTwofaTarget(option.maskedTarget || '');
+    setTwofaDevices(Array.isArray(option.devices) ? option.devices : []);
+  };
+
   const handleTwofaSelect = async (channel: TwofaChannel) => {
     if (!pwFlowId || (channel === sentChannel && resendDeadline > Date.now())) return;
     const request = credentialRequests.current.begin();
@@ -539,8 +545,14 @@ export function AccountLoginModal({
         clearPasswordChallenge(false);
       } else if (e instanceof MiCloudApiError && (e.code === 'LOGIN_FLOW_BUSY'
         || (sentChannel === 'device_push' && e.code === 'LOGIN_INVALID_INPUT'))) {
-        // A push may have advanced to a different set of methods mid-click.
-        if (sentChannel === 'device_push') startPushPolling(pwFlowId);
+        if (sentChannel === 'device_push') {
+          // A busy handoff leaves the original push active; invalid input may mean a new stage.
+          if (e.code === 'LOGIN_FLOW_BUSY') {
+            const push = twofaOptions.find((option) => option.channel === 'device_push');
+            if (push) displayTwofaOption(push);
+          }
+          startPushPolling(pwFlowId);
+        }
       } else {
         // Selecting a method may already have invalidated the previous challenge.
         setSentChannel(null);
@@ -791,9 +803,7 @@ export function AccountLoginModal({
                     if (!chosen) return;
                     // Browsing another method does not replace a server challenge.
                     // Retain the current channel's code until a send changes it.
-                    setTwofaChannel(chosen.channel);
-                    setTwofaTarget(chosen.maskedTarget || '');
-                    setTwofaDevices(Array.isArray(chosen.devices) ? chosen.devices : []);
+                    displayTwofaOption(chosen);
                     setNow(Date.now());
                     setError('');
                   }}
