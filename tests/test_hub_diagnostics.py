@@ -770,6 +770,121 @@ class HubDiagnosticsTest(unittest.TestCase):
             self.assertIn("/nas/pool0/[REDACTED_USER_PATH]", report["hub"]["healthz"]["deferReason"])
             self.assertNotIn("export.zip", report["hub"]["healthz"]["deferReason"])
 
+    def test_scoped_collection_reads_only_owned_state_unit_and_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root / "data/plugin/plugin-hub/logs"
+            logs.mkdir(parents=True)
+            for i, (pid, unit) in enumerate((("nvr", "xiaomi-nvr.service"), ("quicknote", "xmhub-quicknote.service"))):
+                _write_managed_state(root, plugin_id=pid, name=pid, version="1.2.3", plugin_num_id=59071+i,
+                                     port=18871+i, service=unit, nginx=f"{pid}.conf")
+            (logs / "nvr.log").write_text("nvr-warning", encoding="utf-8")
+            (logs / "quicknote.log").write_text("private-file", encoding="utf-8")
+            (logs / "hub.log").write_text("other-scope", encoding="utf-8")
+            state_reader = diag_mod.read_regular_file_bytes
+            for pid, enabled in (("quicknote", True), ("nvr", True), ("nvr", False)):
+                unit = "xiaomi-nvr.service" if pid == "nvr" else "xmhub-quicknote.service"
+                with (
+                    self.subTest(pid=pid, enabled=enabled),
+                    patch.object(diag_mod, "read_regular_file_bytes", wraps=state_reader) as read_state,
+                    patch.object(diag_mod, "_read_tail_regular_file", wraps=diag_mod._read_tail_regular_file) as read_tail,
+                    patch.object(diag_mod, "_read_os_release_allowlist", side_effect=AssertionError),
+                    patch.object(diag_mod, "_read_market_sources_readonly", side_effect=AssertionError),
+                    patch.object(Path, "glob", side_effect=AssertionError),
+                ):
+                    inspected, queried = [], []
+                    def journal(target, *_):
+                        queried.append(target)
+                        return SimpleNamespace(returncode=0, stdout=_jlog("event=test token=private-sentinel"))
+                    report = diag_mod.collect_diagnostics(root=root, plugin_id=pid, include_logs=enabled,
+                                service_inspector=lambda u: inspected.append(u) or "active", log_runner=journal)
+                    self.assertEqual([c.args[0].name for c in read_state.call_args_list], [pid + ".json"])
+                    self.assertEqual([c.args[0].name for c in read_tail.call_args_list],
+                                     ["nvr.log"] if pid == "nvr" and enabled else [])
+                    self.assertEqual((inspected, queried), ([unit], [unit] if enabled else []))
+                    self.assertEqual(report["scope"], {"pluginId": pid})
+                    self.assertEqual(report["hub"], {"version": HUB_VERSION})
+                    self.assertEqual([p["id"] for p in report["plugins"]["packages"]], [pid])
+                    for forbidden in ("host", "preflight"):
+                        self.assertNotIn(forbidden, report)
+                    for marker in ("private-file", "private-sentinel", "other-scope"):
+                        self.assertNotIn(marker, json.dumps(report))
+            for invalid in ("", "../other", 3, []):
+                with self.assertRaises(ValueError):
+                    diag_mod.collect_diagnostics(root=root, plugin_id=invalid)
+            with self.assertRaises(diag_mod.DiagnosticPluginNotFound):
+                diag_mod.collect_diagnostics(root=root, plugin_id="nvr", user_id="u20001")
+            state_path = root / "data/plugin/plugin-hub/state/quicknote.json"
+            data = json.loads(state_path.read_text())
+            data["manifest"]["service"] = "xiaomi-plugin-hub.service"
+            state_path.write_text(json.dumps(data))
+            # A different, even otherwise allowlisted unit must never be queried for this ID.
+            with patch.object(diag_mod, "_collect_persistent_logs", side_effect=AssertionError):
+                report = diag_mod.collect_diagnostics(
+                    root=root, plugin_id="quicknote", include_logs=True,
+                    service_inspector=lambda *_: self.fail("unowned service query"),
+                    log_runner=lambda *_: self.fail("unowned journal query"),
+                )
+            self.assertFalse(report["plugins"]["packages"][0]["serviceStatus"]["allowed"])
+            self.assertEqual(report["logs"]["omittedUnits"], [{"unit": "xiaomi-plugin-hub.service",
+                                                               "reason": "unsupported_service_unit"}])
+
+    def test_scoped_nonstandard_service_installed_via_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog, key, _ = build_sample_catalog(root / "source", plugin_id="demoapp")
+            installer = HubInstaller(catalog, key, user_id="10001", root=root / "nas", execute_system=False)
+            installer.install("demoapp")
+            for enabled in (False, True):
+                report = diag_mod.collect_diagnostics(
+                    installer=installer, plugin_id="demoapp", include_logs=enabled,
+                    service_inspector=lambda *_: self.fail("unsupported service query"),
+                    log_runner=lambda *_: self.fail("unsupported journal query"),
+                )
+                pkg = report["plugins"]["packages"][0]
+                self.assertEqual((pkg["id"], pkg["installedVersion"], pkg["status"]),
+                                 ("demoapp", "0.1.0", "installed"))
+                self.assertEqual(pkg["service"], "xiaomi-demoapp.service")
+                self.assertFalse(pkg["serviceStatus"]["allowed"])
+                self.assertEqual(report["logs"]["unitsQueried"], [])
+                self.assertEqual(report["logs"]["persistentFilesRead"], [])
+                self.assertEqual(report["logs"]["omittedUnits"], [
+                    {"unit": "xiaomi-demoapp.service", "reason": "unsupported_service_unit"}
+                ] if enabled else [])
+                self.assertEqual(report["sectionStatus"]["logs"], "degraded" if enabled else "skipped")
+
+    def test_journal_fetch_lookahead_counts_raw_rows_before_filtering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for full, limit_name in ((False, "MAX_LOG_FETCH_ENTRIES_PER_UNIT"), (True, "MAX_FULL_LOG_FETCH_ENTRIES_PER_UNIT")):
+                for count in (2, 3):
+                    rows = [_jlog("first"), _jlog("Cookie: private-sentinel"), _jlog("last")][-count:]
+                    def fake_journal(cmd, **_kwargs):
+                        self.assertEqual(cmd[cmd.index("-n") + 1], "3")
+                        return SimpleNamespace(returncode=0, stdout="\n".join(rows))
+                    with patch.object(diag_mod, limit_name, 2), patch.object(diag_mod.subprocess, "run", fake_journal):
+                        report = diag_mod._finish_diagnostics(
+                            {"sectionStatus": {}}, root, "2026-01-01T00:00:00Z",
+                            ["xmhub-quicknote.service"], include_logs=True, window_minutes=60,
+                            full_logs=full, eff_execute=True, log_runner=None, plugin_id="quicknote",
+                        )
+                    self.assertEqual(report["truncated"], count == 3)
+                    self.assertEqual("per_unit_fetch_limit_reached" in report["truncationReasons"], count == 3)
+                    self.assertEqual([e["message"] for e in report["logs"]["entries"]], ["last"])
+                    self.assertEqual(report["logs"]["droppedUnsafeCount"], 1)
+
+            # A Unicode line separator within a valid JSON MESSAGE must not be counted
+            # as an extra row or cause one of the two actual entries to be dropped.
+            raw = "\n".join([_jlog("first"), _jlog("second\u2028message")]) + "\n"
+            with patch.object(diag_mod, "MAX_LOG_FETCH_ENTRIES_PER_UNIT", 2):
+                report = diag_mod._finish_diagnostics(
+                    {"sectionStatus": {}}, root, "2026-01-01T00:00:00Z", ["xmhub-quicknote.service"],
+                    include_logs=True, window_minutes=60, full_logs=False, eff_execute=False,
+                    log_runner=lambda *_: SimpleNamespace(returncode=0, stdout=raw), plugin_id="quicknote",
+                )
+            self.assertFalse(report["truncated"])
+            self.assertEqual([e["message"] for e in report["logs"]["entries"]], ["first", "second message"])
+
     def test_default_log_runner_flags_and_boot_restore_window(self) -> None:
         recorded_cmds: list[list[str]] = []
 
@@ -1052,6 +1167,8 @@ class HubDiagnosticsTest(unittest.TestCase):
                 cleaned, reason = diag_mod.sanitize_log_message(line)
                 self.assertIsNone(reason)
                 self.assertIsNotNone(cleaned)
+            for handler in logger.handlers:
+                handler.flush()
             report = diag_mod.collect_diagnostics(
                 root=root, catalog_dir=hub_base / "catalog",
                 public_key=hub_base / "trusted-repository-public.pem",
@@ -1157,6 +1274,12 @@ class HubDiagnosticsTest(unittest.TestCase):
             root = work / "nas"
             root.mkdir()
             self._prepare_nas_with_secrets(root, plant_corrupt_lan_auth=False)
+            # Deployment normally exits after these lifecycle events. The
+            # in-process fixture must flush the batched logger before testing
+            # the persisted log reader (and before planting its crafted files).
+            for service_id in ("hub-deploy", "hub"):
+                for handler in deploy_mod.log_utils.get_service_logger(service_id).handlers:
+                    handler.flush()
             hub_base = root / "data/plugin/plugin-hub"
             logs_dir = hub_base / "logs"
             logs_dir.mkdir(parents=True, exist_ok=True)
@@ -1587,6 +1710,32 @@ class HubDiagnosticsTest(unittest.TestCase):
                 )
                 lan_hdrs = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
 
+                for query, expected in (("pluginId=dockerctl", 200), ("pluginId=unknown", 404),
+                                        ("pluginId=", 400), ("pluginId=nvr&pluginId=dockerctl", 400)):
+                    st, body, _ = json_request(opener, f"{lan_base}/api/diagnostics?{query}", headers=lan_hdrs)
+                    self.assertEqual(st, expected)
+                    if st == 200:
+                        self.assertEqual(body["diagnostics"]["scope"], {"pluginId": "dockerctl"})
+                        self.assertIn("dockerctl", body["filename"])
+                for invalid in (None, "", 1):
+                    st, _, _ = json_request(opener, f"{lan_base}/api/diagnostics/prepare-download",
+                                            {"pluginId": invalid}, headers=lan_hdrs)
+                    self.assertEqual(st, 400)
+                st, prepared, _ = json_request(opener, f"{lan_base}/api/diagnostics/prepare-download",
+                                                {"pluginId": "dockerctl"}, headers=lan_hdrs)
+                self.assertEqual(st, 200)
+                url = prepared["browserDownloadUrl"]
+                self.assertIn("pluginId=dockerctl", url)
+                dl = urllib.request.Request(f"{lan_base}/{url}", headers=lan_hdrs)
+                with opener(dl, timeout=5) as resp:
+                    scoped = json.load(resp)
+                self.assertEqual(scoped["scope"], {"pluginId": "dockerctl"})
+                self.assertNotIn("host", scoped)
+                cli_output = work / "plugin-only.json"
+                self.assertEqual(hub_cli.main(["--user-id", "10001", "--root", str(root), "--no-system", "diagnostics",
+                                               "--plugin-id", "dockerctl", "--output", str(cli_output)]), 0)
+                self.assertEqual(json.loads(cli_output.read_text())["scope"], scoped["scope"])
+
                 st_diag, diag_body, _ = json_request(
                     opener, f"{lan_base}/api/diagnostics?includeLogs=0", headers=lan_hdrs
                 )
@@ -1661,6 +1810,16 @@ class HubDiagnosticsTest(unittest.TestCase):
                     self.assertEqual(r_dl.status, 403)
                     self.assertEqual(dl_err["errorCode"], "CLIENT_DOWNLOAD_BRIDGE_REQUIRED")
 
+                    # A duplicate scope is ambiguous and must fail rather than falling
+                    # through to a whole-device export or staging a file.
+                    ambiguous = b'{"pluginId":"dockerctl","pluginId":null}'
+                    conn.request("POST", "/api/diagnostics/prepare-download", body=ambiguous,
+                                 headers={**authed, "Content-Type": "application/json"})
+                    r_ambiguous = conn.getresponse()
+                    self.assertEqual(r_ambiguous.status, 400)
+                    self.assertEqual(json.loads(r_ambiguous.read())["errorCode"], "INVALID_REQUEST")
+                    self.assertFalse(proxy_pool_mount.exists())
+
                     # Pool missing -> 503 DATA_POOL_NOT_READY and zero directory auto-creation
                     payload_bytes = json.dumps({"includeLogs": False, "windowMinutes": 60}).encode()
                     conn.request(
@@ -1709,6 +1868,22 @@ class HubDiagnosticsTest(unittest.TestCase):
                     self.assertTrue(keep_other.exists())
                     remaining_jsons = list(diag_export_dir.glob("*.json"))
                     self.assertLessEqual(len(remaining_jsons), dl_bridge_mod.DEFAULT_MAX_RETAINED_FILES)
+
+                    # The app's native-download branch stages the selected plugin only.
+                    scoped_bytes = json.dumps({"includeLogs": True, "pluginId": "dockerctl"}).encode()
+                    conn.request("POST", "/api/diagnostics/prepare-download", body=scoped_bytes,
+                                 headers={**authed, "Content-Type": "application/json"})
+                    r_scoped = conn.getresponse()
+                    scoped_json = json.loads(r_scoped.read())
+                    self.assertEqual(r_scoped.status, 200, scoped_json)
+                    staged_scoped = json.loads((diag_export_dir / scoped_json["filename"]).read_text(encoding="utf-8"))
+                    self.assertEqual(staged_scoped["scope"], {"pluginId": "dockerctl"})
+                    self.assertTrue(staged_scoped["options"]["fullLogs"])
+                    self.assertTrue(staged_scoped["logs"]["enabled"])
+                    self.assertNotIn("host", staged_scoped)
+                    self.assertEqual([p["id"] for p in staged_scoped["plugins"]["packages"]], ["dockerctl"])
+                    self.assertTrue(set(staged_scoped["logs"]["persistentFilesRead"]) <=
+                                    {"dockerctl.log", "dockerctl.log.1"})
                 finally:
                     conn.close()
             finally:

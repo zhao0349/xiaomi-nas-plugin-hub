@@ -12,7 +12,7 @@ import stat
 import time
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from .security import DataPoolSandbox, SecurityBoundaryError
 
@@ -90,6 +90,14 @@ def _write_all_fd(fd: int, payload: bytes) -> None:
         written += n
 
 
+def _write_payload_fd(fd: int, payload: bytes | BinaryIO) -> None:
+    if isinstance(payload, bytes):
+        _write_all_fd(fd, payload)
+    else:
+        while chunk := payload.read(64 * 1024):
+            _write_all_fd(fd, chunk)
+
+
 def _cleanup_category_dir(
     category_dir: Path,
     *,
@@ -145,7 +153,7 @@ def stage_export_file(
     *,
     category: str,
     filename: str,
-    payload: bytes,
+    payload: bytes | BinaryIO,
     mime_type: str,
     allowed_extensions: tuple[str, ...],
     max_retained: int = DEFAULT_MAX_RETAINED_FILES,
@@ -209,7 +217,13 @@ def stage_export_file(
         free_bytes = shutil.disk_usage(category_dir).free
     except OSError:
         free_bytes = None
-    if free_bytes is not None and free_bytes < len(payload) + max(0, int(min_free_bytes)):
+    if isinstance(payload, bytes):
+        payload_size = len(payload)
+    else:
+        pos = payload.tell()
+        payload_size = payload.seek(0, os.SEEK_END) - pos
+        payload.seek(pos)
+    if free_bytes is not None and free_bytes < payload_size + max(0, int(min_free_bytes)):
         raise SecurityBoundaryError(
             "EXPORT_INSUFFICIENT_SPACE",
             "数据池剩余空间不足，无法暂存导出文件",
@@ -219,7 +233,7 @@ def stage_export_file(
     owner_ids = sandbox.data_owner_ids()
     final_name: str | None = None
     final_mtime: int = int(time.time())
-    final_size: int = len(payload)
+    final_size: int = payload_size
 
     if os.name == "posix":
         dir_flags = os.O_RDONLY
@@ -236,7 +250,7 @@ def stage_export_file(
             if hasattr(os, "O_NOFOLLOW"):
                 file_flags |= os.O_NOFOLLOW
             tmp_fd = os.open(tmp_name, file_flags, 0o600, dir_fd=dir_fd)
-            _write_all_fd(tmp_fd, payload)
+            _write_payload_fd(tmp_fd, payload)
             if os.geteuid() == 0 and owner_ids is not None:
                 os.fchown(tmp_fd, *owner_ids)
             os.fchmod(tmp_fd, 0o660)
@@ -325,7 +339,7 @@ def stage_export_file(
                     int(HTTPStatus.SERVICE_UNAVAILABLE),
                 ) from exc
             try:
-                _write_all_fd(fd, payload)
+                _write_payload_fd(fd, payload)
                 st = os.fstat(fd)
                 final_size = int(st.st_size)
                 final_mtime = int(st.st_mtime)

@@ -155,6 +155,19 @@ class DownloadBackendTest(unittest.TestCase):
 
                     media_host = pool_mount / "u10001" / "data" / "MediaLibrary"
                     payload_file, neighbor_file = media_host / "Ubuntu-24.04-arm64.iso", media_host / "KeepMyFamilyMovie.mkv"
+                    with mock.patch.object(dl_mod, "_dl_log") as log:
+                        gid = next(iter(backend.driver.tasks_by_gid))
+                        backend.driver.completion_by_gid[gid] = {"engineCompleted": True, "totalBytes": 12, "files": []}
+                        for _ in range(2):
+                            view = _http_req(f"{base}/api/tasks", get_h)[1]["tasks"][0]
+                            self.assertIn("引擎清单无效", view["etaText"])
+                            self.assertFalse(view["serverConfirmedCompleted"])
+                        del backend.driver.completion_by_gid[gid]
+                        view = _http_req(f"{base}/api/tasks", get_h)[1]["tasks"][0]
+                        self.assertIn("尚未找到可校验的文件", view["etaText"])
+                        self.assertEqual([c.kwargs["error_code"] for c in log.call_args_list],
+                                         ["ENGINE_MANIFEST_INVALID", "PAYLOAD_NOT_ON_DISK"])
+                        self.assertTrue(all(c.kwargs.get("task_id") == tid for c in log.call_args_list))
                     payload_file.write_bytes(b"iso-bytes-12"); neighbor_file.write_bytes(b"precious-movie")
                     st_v, v_doc = _http_req(f"{base}/api/tasks/action", post_h, {"taskId": tid, "action": "verify_complete"})
                     self.assertEqual((st_v, v_doc["task"]["serverConfirmedCompleted"], v_doc["task"]["status"], v_doc["task"]["category"]), (200, True, "completed", "completed"))

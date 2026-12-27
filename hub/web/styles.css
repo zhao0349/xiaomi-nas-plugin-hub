@@ -7083,6 +7083,7 @@ html {
 
 .hg-diagnostics-window-group {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }
@@ -7276,6 +7277,49 @@ html {
 
 .hg-diag-highlight-body strong {
   color: var(--text-primary);
+}
+
+
+.hg-diag-field-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.hg-diag-field-row label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.hg-diag-field-row input, .hg-diag-field-row select {
+  max-width: 100%;
+  min-width: 0;
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+  padding: 6px 8px;
+  border-radius: 7px;
+}
+.hg-diag-plugin-list, .hg-diag-view-filters, .hg-diag-settings-body {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 8px;
+}
+.hg-diag-view-filters, .hg-diag-settings-body {
+  flex-direction: column;
+}
+.hg-diag-settings-body p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.hg-diag-settings-body {
+  margin-top: 8px;
 }
 
 /* Hub-only custom Docker / local Web app cards & wizard styles */

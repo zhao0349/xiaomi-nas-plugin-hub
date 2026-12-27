@@ -1,13 +1,14 @@
 """Regression for L06A DLNA queue state, cross-mode renderer handoff, and MIoT status guards."""
-from io import BytesIO
+from io import BytesIO, StringIO
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, PropertyMock, patch
 from urllib.parse import urlencode
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -15,9 +16,11 @@ BACKEND = REPO_ROOT / "adapters/songloft/runtime/backend"
 PATCHES = REPO_ROOT / "adapters/songloft/patches"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
+from hub import log_utils
 from hub.security import DataPoolSandbox
 with patch.object(sys, "path", [str(BACKEND), str(REPO_ROOT), *sys.path]):
     import app as songloft_app
+    import engine as songloft_engine
     import library as _songloft_library  # noqa: F401
     import local_music as _songloft_local_music  # noqa: F401
     from dlna import Device
@@ -79,6 +82,108 @@ class _FakeSandbox:
 
 
 class LocalQueueTest(unittest.TestCase):
+    def test_engine_supervisor_persists_distinct_failures_and_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logger = log_utils.configure_service_logger("songloft", log_dir=root / "logs", root=root,
+                                                        level="INFO", stream=StringIO(), dedup_window_sec=3600)
+            self.addCleanup(log_utils._close_handlers, logger)
+            controller = songloft_engine.Engine(log_event=songloft_app._songloft_log)
+            controller.child_dir = MagicMock()
+            controller.child_dir.is_dir.return_value = controller.child_dir.samefile.return_value = True
+            children = [Mock() for _ in range(8)]
+            for child, rc in zip(children, (7, 7, 42, None, None, None, None, None)):
+                child.poll.return_value = rc
+
+            # Three attempts terminate during startup. The fourth reaches MIoT
+            # but receives an upstream error. The next two return invalid
+            # login payloads (same diagnostic reason), then recovery succeeds.
+            def response(status, value=None):
+                return Mock(status=status, read=Mock(return_value=json.dumps(value).encode()))
+            active = {"plugins": [{"entry_path": "miot", "version": songloft_engine.MIOT_VERSION,
+                                   "status": "active"}]}
+            healthy = [response(200, {}), response(200, {"access_token": "synthetic-secret-token"}),
+                       response(200, active), response(200, {})]
+            responses = [response(200, {}), response(503),
+                         response(200, {}), response(200, {"synthetic-secret-key": "synthetic-secret-value"}),
+                         response(200, {}), response(200, {"access_token": []}), *healthy, *healthy]
+            waits = 0
+
+            def next_retry(_):
+                nonlocal waits
+                waits += 1
+                if waits == 7:
+                    children[6].poll.return_value = -9  # Death after readiness.
+                if waits == 8:
+                    controller.closed.set()
+
+            with patch.dict(os.environ, {"NAS_USER_ID": "u01"}), \
+                    patch.object(songloft_engine, "resolve_data_owner_identity", return_value=(1, 1, [])), \
+                    patch.object(songloft_engine.os, "chown"), patch.object(songloft_engine.socket, "socket"), \
+                    patch.object(songloft_engine.Engine, "login_password", new_callable=PropertyMock,
+                                 return_value="synthetic-secret-password"), \
+                    patch.object(songloft_engine.subprocess, "Popen", side_effect=children) as launch, \
+                    patch.object(songloft_engine.http.client, "HTTPConnection") as http, \
+                    patch.object(controller.closed, "wait", side_effect=next_retry):
+                http.return_value.getresponse.side_effect = responses
+                controller._supervise()
+            self.assertTrue(controller.state()["running"])
+            self.assertEqual(controller.error, "")
+            self.assertEqual(launch.call_count, 8)
+            self.assertTrue(all(call.kwargs["stdout"] == call.kwargs["stderr"] == subprocess.DEVNULL
+                                for call in launch.call_args_list))
+            for handler in logger.handlers:
+                handler.flush()
+            lines = (root / "logs/songloft.log").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 7)
+            for line, event, fields in zip(lines,
+                    ("songloft_engine_start_failed", "songloft_engine_start_failed",
+                     "songloft_engine_start_failed", "songloft_engine_start_failed", "songloft_engine_ready",
+                     "songloft_engine_unexpected_exit", "songloft_engine_ready"),
+                    (("stage=health", "rc=7"), ("stage=health", "rc=42"),
+                     ("stage=miot", "http_status=503"), ("stage=miot", "reason=invalid_login_response"),
+                     ("recovered=true",),
+                     ("rc=-9",), ("recovered=true",))):
+                self.assertIn("event=" + event, line)
+                for item in fields:
+                    self.assertIn(item, line)
+            self.assertNotIn("synthetic-secret", "\n".join(lines))
+
+    def test_miot_setup_rejects_invalid_responses_at_json_consumption(self):
+        login = {"access_token": "synthetic-secret-token"}
+        miot = {"entry_path": "miot", "version": songloft_engine.MIOT_VERSION}
+        package = Mock()
+        package.read_bytes.return_value = b"synthetic-package"
+        for payloads, reason in (
+                ([b"{invalid JSON"], "invalid_json"),
+                ([None], "invalid_login_response"),
+                ([login, {"plugins": [{}]}, {}], "invalid_plugin_list"),
+                ([login, {"plugins": [miot]}, {}], "invalid_plugin_response"),
+                ([login, {"plugins": [{**miot, "status": "inactive", "id": []}]}, {}],
+                 "invalid_plugin_response"),
+                ([login, {"plugins": []}, {"success": 1, "results": []}, {}],
+                 "invalid_upload_response")):
+            with self.subTest(reason=reason), patch.object(songloft_engine.http.client, "HTTPConnection") as http:
+                http.return_value.getresponse.side_effect = [
+                    Mock(status=200, read=Mock(return_value=value if isinstance(value, bytes)
+                                              else json.dumps(value).encode())) for value in payloads
+                ]
+                with self.assertRaises(songloft_engine._EngineResponseError) as error:
+                    songloft_engine._activate_miot(1, "synthetic-secret-password", package)
+                self.assertEqual(error.exception.reason, reason)
+                self.assertNotIn("synthetic-secret", str(error.exception))
+
+        # A normal install followed by activation still accepts an upstream string ID.
+        with patch.object(songloft_engine.http.client, "HTTPConnection") as http:
+            payloads = [login, {"plugins": []}, {"success": 1, "results": [
+                {"plugin": {"status": "inactive", "id": "3"}}]}, {}, {}]
+            http.return_value.getresponse.side_effect = [
+                Mock(status=200, read=Mock(return_value=json.dumps(value).encode())) for value in payloads
+            ]
+            songloft_engine._activate_miot(1, "synthetic-secret-password", package)
+            self.assertEqual(http.return_value.request.call_args_list[-2].args[:2],
+                             ("POST", "/api/v1/jsplugins/3/enable"))
+
     def test_same_uri_repeats_at_end_but_not_after_an_ordinary_seek(self):
         device = Mock()
         player = LocalPlayer(device, lambda _, song: f"http://nas/songs/{song['id']}?hub_ticket=test")

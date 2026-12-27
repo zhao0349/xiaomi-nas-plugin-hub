@@ -7,12 +7,14 @@ import logging
 import os
 import stat
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from hub import log_utils
+from hub.security import atomic_write_private_json
 
 
 class LogUtilsTest(unittest.TestCase):
@@ -24,7 +26,7 @@ class LogUtilsTest(unittest.TestCase):
         root: Path | None = None,
         enable_persistent: bool = True,
         level: str | int | None = None,
-        max_bytes: int = log_utils.PERSISTENT_MAX_BYTES,
+        max_bytes: int | None = None,
         dedup_window_sec: float = 0.0,
     ) -> tuple[logging.Logger, io.StringIO]:
         stream = io.StringIO()
@@ -42,6 +44,15 @@ class LogUtilsTest(unittest.TestCase):
         )
         self.addCleanup(log_utils._close_handlers, logger)
         return logger, stream
+
+    @staticmethod
+    def _flush(logger: logging.Logger) -> None:
+        for handler in logger.handlers:
+            handler.flush()
+
+    @staticmethod
+    def _persistent_handler(logger: logging.Logger) -> log_utils.SafePersistentRotatingHandler:
+        return next(h for h in logger.handlers if isinstance(h, log_utils.SafePersistentRotatingHandler))
 
     def test_syslog_priority_prefixes_and_env_level_resolution(self) -> None:
         with patch.dict(os.environ, {"XMHUB_LOG_LEVEL": ""}, clear=False):
@@ -115,6 +126,7 @@ class LogUtilsTest(unittest.TestCase):
             self.assertIn("RuntimeError: boom token=[REDACTED]", stderr_text)
             self.assertNotIn("EXC_SECRET_123", stderr_text)
 
+            self._flush(logger)
             log_file = log_dir / "hub.log"
             self.assertTrue(log_file.is_file())
             persistent_text = log_file.read_text(encoding="utf-8")
@@ -140,6 +152,7 @@ class LogUtilsTest(unittest.TestCase):
                     detail="X" * 80,
                 )
 
+            self._flush(logger)
             files = sorted(p.name for p in log_dir.iterdir())
             self.assertEqual(files, ["dockerctl.log", "dockerctl.log.1"])
             self.assertLessEqual((log_dir / "dockerctl.log").stat().st_size, 4096)
@@ -189,6 +202,7 @@ class LogUtilsTest(unittest.TestCase):
                 log_utils.log_event(logger, logging.WARNING, "repeat_warn", code=99)
 
             self.assertEqual(stream.getvalue().count("event=repeat_warn"), 6)
+            self._flush(logger)
             lines = log_file.read_text(encoding="utf-8").splitlines()
             lifecycle_lines = [ln for ln in lines if "event=nvr_engine_started" in ln]
             self.assertEqual(len(lifecycle_lines), 5)
@@ -226,6 +240,7 @@ class LogUtilsTest(unittest.TestCase):
             )
 
             stderr_text = stream.getvalue()
+            self._flush(logger)
             persisted = (root / "data/plugin/plugin-hub/logs/pcbackup.log").read_text(encoding="utf-8")
             combined = stderr_text + "\n" + persisted
             for secret in (
@@ -269,6 +284,147 @@ class LogUtilsTest(unittest.TestCase):
                 log_utils.redact_secrets("url=https://nas.local/api/test?a=1&b=2#frag"),
                 "url=https://nas.local/api/test?[REDACTED]#frag",
             )
+
+    def test_persistent_buffer_deadline_threshold_and_close(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logger, stream = self._make_logger("hub", root=root, level="DEBUG")
+            handler = self._persistent_handler(logger)
+            log_file = handler.log_dir / handler.filename
+
+            # Timer is armed only for pending durable data. Simulate deadline and
+            # a cancelled timer racing a new batch without sleeping 60 seconds.
+            with patch.object(log_utils.threading, "Timer", side_effect=lambda delay, callback: Mock(
+                    delay=delay, callback=callback)) as timers:
+                log_utils.log_event(logger, logging.DEBUG, "debug_only", persist=True)
+                log_utils.log_event(logger, logging.INFO, "normal_info")
+                self.assertFalse(timers.called)
+                self.assertFalse(log_file.exists())
+                log_utils.log_event(logger, logging.WARNING, "first")
+                timer1 = handler._flush_timer
+                self.assertEqual(timer1.delay, 60.0)
+                self.assertFalse(log_file.exists())
+                log_utils.log_event(logger, logging.WARNING, "second")
+                self.assertEqual(timers.call_count, 1)
+                timer1.callback()
+                self.assertIn("event=first", log_file.read_text())
+                self.assertIn("event=second", log_file.read_text())
+                self.assertIsNone(handler._flush_timer)
+                log_utils.log_event(logger, logging.WARNING, "new_batch")
+                timer2 = handler._flush_timer
+                timer1.callback()
+                self.assertIs(handler._flush_timer, timer2)
+                self.assertNotIn("event=new_batch", log_file.read_text())
+                handler.close()
+                timer2.callback()
+                handler.close()  # Normal shutdown and a stale timeout may both occur.
+                self.assertEqual(log_file.read_text().count("event=new_batch"), 1)
+                self.assertNotIn("debug_only", log_file.read_text())
+                self.assertIn("event=debug_only", stream.getvalue())
+
+            # Verify the exact byte threshold and full-record single batch.
+            threshold_handler = log_utils.SafePersistentRotatingHandler("nvr", root / "threshold")
+            self.addCleanup(threshold_handler.close)
+            line = (b"x" * 1023) + b"\n"
+            with patch.object(log_utils.threading, "Timer"), \
+                    patch.object(threshold_handler, "_write_bytes_locked", wraps=threshold_handler._write_bytes_locked) as write:
+                with threshold_handler._io_lock:
+                    for _ in range(63):
+                        threshold_handler._queue_line_locked(line)
+                    self.assertEqual(threshold_handler._pending_bytes, 63 * 1024)
+                    self.assertFalse(write.called)
+                    threshold_handler._queue_line_locked(line)
+                    self.assertEqual(threshold_handler._pending_bytes, 0)
+                write.assert_called_once_with(line * 64)
+            self.assertEqual((root / "threshold/nvr.log").stat().st_size, 64 * 1024)
+
+    def test_persistent_timer_really_flushes_idle_batch_and_write_failure_is_best_effort(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logger, stream = self._make_logger("hub", root=root)
+            handler = self._persistent_handler(logger)
+            log_file = handler.log_dir / handler.filename
+            wrote = threading.Event()
+            original_write = handler._write_bytes_locked
+            def observed_write(payload):
+                original_write(payload)
+                wrote.set()
+            with patch.object(log_utils, "PERSISTENT_FLUSH_SECONDS", 0.02), \
+                    patch.object(handler, "_write_bytes_locked", side_effect=observed_write) as write:
+                log_utils.log_event(logger, logging.WARNING, "deadline")
+                self.assertTrue(wrote.wait(timeout=3), "pending log was not flushed while idle")
+                self.assertEqual(write.call_count, 1)
+                handler.flush()
+                self.assertEqual(write.call_count, 1)
+            self.assertIn("event=deadline", log_file.read_text())
+            with patch.object(handler, "_write_bytes_locked", side_effect=OSError("disk failure")):
+                log_utils.log_event(logger, logging.ERROR, "failure", persist=True)
+                self.assertEqual(handler._pending_bytes, 0)
+            self.assertIn("event=failure", stream.getvalue())
+            log_utils.log_event(logger, logging.ERROR, "major_failure", persist=True)
+            self.assertIn("event=major_failure", log_file.read_text())
+            log_utils.log_event(logger, logging.INFO, "specific_critical_event", flush=True)
+            self.assertIn("event=specific_critical_event", log_file.read_text())
+
+    @unittest.skipIf(log_utils.fcntl is None, "Linux advisory directory locking")
+    def test_independent_handler_waits_for_rotation_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "logs"
+            log_dir.mkdir()
+            handler = log_utils.SafePersistentRotatingHandler("hub", log_dir, max_bytes=4096)
+            self.addCleanup(handler.close)
+            entered = threading.Event()
+            completed = threading.Event()
+            def write():
+                entered.set()
+                handler._write_bytes_locked(b"next record\n")
+                completed.set()
+            thread = threading.Thread(target=write, daemon=True)
+            with log_utils._locked_log_directory(log_dir):
+                (log_dir / "hub.log").write_bytes(b"X" * 4096)
+                thread.start()
+                self.assertTrue(entered.wait(2))
+                self.assertFalse(completed.wait(0.05))
+                self.assertFalse((log_dir / "hub.log.1").exists())
+            self.assertTrue(completed.wait(2))
+            thread.join(timeout=2)
+            self.assertEqual((log_dir / "hub.log").read_bytes(), b"next record\n")
+            self.assertEqual((log_dir / "hub.log.1").stat().st_size, 4096)
+
+    def test_persistent_settings_refresh_and_reload_without_overriding_custom_logger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"XMHUB_LOG_LEVEL": ""}):
+            root = Path(tmp)
+            config = log_utils.log_settings_path(root)
+            clock = [10.0]
+            with patch.object(log_utils.time, "monotonic", side_effect=lambda: clock[0]):
+                logger, stream = self._make_logger("hub", root=root)
+                handler = self._persistent_handler(logger)
+                self.assertEqual((logger.level, handler.max_bytes), (logging.INFO, 1024 * 1024))
+                atomic_write_private_json(config, {"level": "DEBUG", "maxFileMiB": 2})
+                log_utils.log_event(logger, logging.DEBUG, "before_ttl")
+                self.assertNotIn("before_ttl", stream.getvalue())
+                clock[0] += log_utils.LOG_SETTINGS_CHECK_SECONDS
+                log_utils.log_event(logger, logging.DEBUG, "after_ttl", persist=True)
+                self.assertIn("after_ttl", stream.getvalue())
+                self.assertEqual(handler.max_bytes, 2 * 1024 * 1024)
+                self.assertFalse((handler.log_dir / handler.filename).exists())
+                log_utils._close_handlers(logger)
+                logger, _ = self._make_logger("hub", root=root)
+                self.assertEqual(logger.level, logging.DEBUG)
+                atomic_write_private_json(config, {"level": "ERROR", "maxFileMiB": 1})
+                clock[0] += log_utils.LOG_SETTINGS_CHECK_SECONDS
+                log_utils.log_event(logger, logging.WARNING, "next_setting")
+                self.assertEqual(logger.level, logging.ERROR)
+                self.assertEqual(self._persistent_handler(logger).max_bytes, 1024 * 1024)
+                ext, _ = self._make_logger("external", root=root)
+                self.assertEqual(ext.level, logging.INFO)
+                custom, _ = self._make_logger("webdav", root=root, level="WARNING", max_bytes=4096)
+                self.assertEqual(custom.level, logging.WARNING)
+                self.assertEqual(self._persistent_handler(custom).max_bytes, 4096)
+                config.write_text("not valid json", encoding="utf-8")
+                self.assertEqual(log_utils.read_log_settings(config), log_utils.LOG_SETTINGS_DEFAULTS)
+                with self.assertRaises(ValueError):
+                    log_utils.read_log_settings(config, strict=True)
 
     def test_cleanup_service_logs_allowlist_and_dir_removal(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

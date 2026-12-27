@@ -442,6 +442,17 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertEqual(page_request(env, io.BytesIO(), access, state_dir)[0], 200)
                 self.assertEqual(conn.return_value.request.call_args.args[1],
                                  "/plugin/u10001/pluginhub/api/diagnostics?includeLogs=1&windowMinutes=180")
+                for suffix in ("", "/download"):
+                    for query in ("includeLogs=1&windowMinutes=180&pluginId=quicknote",
+                                  "pluginId=quicknote&pluginId=webdav"):
+                        env["REQUEST_URI"] = uri + suffix + "?" + query
+                        self.assertEqual(page_request(env, io.BytesIO(), access, state_dir)[0], 200)
+                        # Do not silently discard an invalid or repeated scope before the
+                        # Hub's own validation; that could turn it into a global report.
+                        self.assertEqual(conn.return_value.request.call_args.args[1],
+                                         "/plugin/u10001/pluginhub/api/diagnostics" + suffix + "?" + query)
+                env["REQUEST_URI"] = uri + "?pluginId=%0Aquicknote"
+                self.assertEqual(page_request(env, io.BytesIO(), access, state_dir)[0], 400)
                 env["REQUEST_URI"] = uri + "?unexpected=1"
                 self.assertEqual(page_request(env, io.BytesIO(), access, state_dir)[0], 400)
             with self.subTest("hub_post_strips_spoofed_headers_and_forwards_proxy_token"):

@@ -43,6 +43,7 @@ HUB_CLEAN_SECURITY_FILES = (
     'lan-auth.json',
     'revoked-sessions.json',
     'trusted-login-sources.json',
+    'log-settings.json',
     'risk-freeze.json',
 )
 HUB_SESSION_SIGNING_KEY_FILE = 'session-signing.key'
@@ -1014,7 +1015,7 @@ def page_request(
                 headers[header] = val
     if app_id is None and subpath in ('/api/diagnostics', '/api/diagnostics/download'):
         options = parse_qsl(query, keep_blank_values=True)
-        if any(key not in ('includeLogs', 'windowMinutes') or _has_control_chars(value) for key, value in options):
+        if any(key not in ('includeLogs', 'windowMinutes', 'pluginId', 'scope', 'pluginIds', 'page', 'cursor', 'level', 'keyword', 'source', 'from', 'to') or _has_control_chars(value) for key, value in options):
             return 400, [('Content-Type', 'application/json')], b'{"ok":false,"errorCode":"INVALID_REQUEST"}'
         forwarded_query = urlencode(options)
     else:
@@ -1039,6 +1040,8 @@ def page_request(
             return 400, [], b'Incomplete request body'
     if is_upload:
         upstream_timeout = 300
+    elif app_id is None and subpath in ('/api/diagnostics', '/api/diagnostics/prepare-download'):
+        upstream_timeout = 85
     elif app_id == 'nvr' and subpath == '/api/recordings/prepare-download':
         upstream_timeout = 1815
     elif app_id is None and subpath in ('/api/install', '/api/uninstall', '/api/plugin/clean-data'):

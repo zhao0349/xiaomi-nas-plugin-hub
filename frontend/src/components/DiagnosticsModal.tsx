@@ -1,15 +1,70 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
-  DIAGNOSTICS_WINDOW_OPTIONS,
-  formatDiagnosticsBytes,
-  summarizeDiagnosticsReport,
-  type DiagnosticsSnapshot,
+  DEFAULT_VIEW_FILTERS, DIAGNOSTICS_WINDOW_OPTIONS, formatDiagnosticsBytes, summarizeDiagnosticsReport,
+  type DiagnosticsLogLevel, type DiagnosticsQuery, type DiagnosticsReport, type ScopedDiagnosticsSnapshot,
+  type LogSettings, type LogSettingsResponse, type LoggingLevel,
 } from '../lib/diagnosticsClient';
+import type { CatalogPackage } from '../lib/pluginCardState';
 import { HyperGlassCheckbox } from './HyperGlassCheckbox';
 import { HyperGlassIcon } from './HyperGlassIcon';
 
-const DEFAULT_REVIEW_NOTICE =
-  '本诊断快照按允许字段白名单实时生成（默认不包含日志），严禁采集密码、Token、Cookie、私钥、软件源 PEM 公钥或 /nas/pool0 用户业务文件。文件仅保存在当前设备本地；弹窗预览与「复制内容」使用 512 KiB 动态分配摘要，点击「下载诊断文件」将导出当前条件下的完整脱敏日志，公开分享前请先预览并复核。';
+const LEVELS: LoggingLevel[] = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'];
+
+function LogSettingsPanel({ request }: { request: (settings?: LogSettings) => Promise<LogSettingsResponse> }) {
+  const [open, setOpen] = useState(false);
+  const [data, setData] = useState<LogSettingsResponse | null>(null);
+  const [draft, setDraft] = useState<LogSettings | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  const [failed, setFailed] = useState(false);
+  async function load(settings?: LogSettings) {
+    setBusy(true); setMessage(''); setFailed(false);
+    try {
+      const response = await request(settings);
+      setData(response); setDraft(response.settings);
+      if (settings) setMessage('已保存。支持公共日志设置的服务将在后续记录日志时生效，无需重启。');
+    } catch (error) {
+      setFailed(true); setMessage(error instanceof Error ? error.message : '无法读取日志设置');
+    } finally { setBusy(false); }
+  }
+  const valid = draft && data && Number.isInteger(draft.maxFileMiB)
+    && draft.maxFileMiB >= data.limits.minFileMiB && draft.maxFileMiB <= data.limits.maxFileMiB;
+  return <div className="hg-diag-settings">
+    <button type="button" className="hg-btn hg-btn-glass hg-btn-sm" aria-expanded={open}
+      onClick={() => { setOpen(!open); if (!open && !data && !busy) void load(); }}>
+      日志记录与保留设置
+    </button>
+    {open && <div className="hg-diag-settings-body">
+      <p>此设置影响使用 Hub 公共日志器的服务。第三方插件及独立日志器可以有自己的设置。设置会保存，重启后仍有效。</p>
+      {data && draft && <>
+        <div className="hg-diag-field-row">
+          <label>记录级别
+            <select value={draft.level} disabled={busy} onChange={(e) => setDraft({ ...draft, level: e.target.value as LoggingLevel })}>
+              {LEVELS.map(level => <option key={level}>{level}</option>)}
+            </select>
+          </label>
+          <label>单文件容量 (MiB)
+            <input type="number" min={data.limits.minFileMiB} max={data.limits.maxFileMiB} step={1}
+              value={Number.isFinite(draft.maxFileMiB) ? draft.maxFileMiB : ''} disabled={busy}
+              onChange={(e) => setDraft({ ...draft, maxFileMiB: e.currentTarget.valueAsNumber })} />
+          </label>
+        </div>
+        <p>默认 {data.defaults.level}。关键日志每服务保留当前文件和上一份，单文件 {data.limits.minFileMiB}–{data.limits.maxFileMiB} MiB。
+          DEBUG 会增加临时日志量，DEBUG 日志默认只进入易失日志；分享前请检查内容。</p>
+        <div className="hg-diag-field-row">
+          <button type="button" className="hg-btn hg-btn-glass hg-btn-sm" disabled={busy}
+            onClick={() => setDraft(data.defaults)}>恢复默认值</button>
+          <button type="button" className="hg-btn hg-btn-primary hg-btn-sm"
+            disabled={busy || !valid || (draft.level === data.settings.level && draft.maxFileMiB === data.settings.maxFileMiB)}
+            onClick={() => void load(draft)}>保存设置</button>
+        </div>
+      </>}
+      {!data && !busy && <button type="button" className="hg-btn hg-btn-glass hg-btn-sm" onClick={() => void load()}>重试</button>}
+      {busy && <span role="status">正在读取或保存设置…</span>}
+      {message && <span role={failed ? 'alert' : 'status'}>{message}</span>}
+    </div>}
+  </div>;
+}
 
 const UPDATE_STATUS_LABELS: Record<string, string> = {
   idle: '未发现更新',
@@ -22,34 +77,40 @@ const UPDATE_STATUS_LABELS: Record<string, string> = {
 };
 
 export interface DiagnosticsModalProps {
-  includeLogs: boolean;
-  windowMinutes: number;
+  query: DiagnosticsQuery;
+  packages: CatalogPackage[];
   loading: boolean;
   error: string | null;
   downloadNotice?: { tone: 'info' | 'error'; text: string } | null;
-  snapshot: DiagnosticsSnapshot | null;
-  onToggleIncludeLogs: (next: boolean) => void;
-  onChangeWindowMinutes: (next: number) => void;
-  onRefresh: () => void;
+  snapshot: ScopedDiagnosticsSnapshot | null;
+  onQueryChange: (query: DiagnosticsQuery, generate?: boolean) => void;
+  requestLogSettings: (settings?: LogSettings) => Promise<LogSettingsResponse>;
+}
+
+const windowLabel = (minutes: number) => minutes === 0 ? '全部可用' : minutes === 1440 ? '24 小时' : `${minutes} 分钟`;
+function localTimeToUTC(value: string): string {
+  return value ? new Date(value).toISOString().replace(/\.\d+Z$/, 'Z') : '';
 }
 
 export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
-  includeLogs,
-  windowMinutes,
-  loading,
-  error,
-  downloadNotice,
-  snapshot,
-  onToggleIncludeLogs,
-  onChangeWindowMinutes,
-  onRefresh,
+  query, packages, loading, error, downloadNotice, snapshot, onQueryChange, requestLogSettings,
 }) => {
   const report = snapshot?.report;
   const summary = useMemo(
-    () => (report ? summarizeDiagnosticsReport(report) : null),
+    () => report && report.scope.kind !== 'plugins' && report.host && report.preflight
+      ? summarizeDiagnosticsReport(report as unknown as DiagnosticsReport) : null,
     [report],
   );
-
+  const installed = packages.filter(pkg => pkg.managed && pkg.installedVersion);
+  const [keyword, setKeyword] = useState('');
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const changeScope = (scope: DiagnosticsQuery['scope'], pluginIds = scope === 'plugins' ? query.pluginIds : [], generate = true) => {
+    setKeyword(''); setFrom(''); setTo('');
+    onQueryChange({ ...query, ...DEFAULT_VIEW_FILTERS, scope, pluginIds, windowMinutes: scope === 'overview' ? 60 : query.windowMinutes }, generate);
+  };
+  const page = report?.pagination;
+  const logCount = report?.logs.entries.length || 0;
   const updateLabel = summary
     ? summary.hubUpdateStatus === 'available' && summary.hubUpdateLatestVersion
       ? `可升级至 v${summary.hubUpdateLatestVersion}`
@@ -59,64 +120,78 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
   return (
     <div className="hg-diagnostics-wrap" data-testid="hg-diagnostics-modal">
       <div className="hg-modal-info-box" style={{ padding: '10px 12px', fontSize: 12.5 }}>
-        {report?.reviewNotice || DEFAULT_REVIEW_NOTICE}
+        {query.scope === 'overview' ? '系统概况不采集日志。' : '日志仅在此设备生成，可能包含插件作者记录的业务信息。'}
+        下载 ZIP 按所选范围和回溯窗口重新采集，TXT 和 JSON 来自同一次快照；查看筛选不影响导出。分享前请打开实际文件复核，Hub 不会自动上传。
       </div>
-
       <div className="hg-diagnostics-controls">
         <div className="hg-diagnostics-controls-main">
-          <HyperGlassCheckbox
-            id="hg-diag-include-logs"
-            className="hg-diagnostics-toggle"
-            checked={includeLogs}
-            disabled={loading}
-            onChange={onToggleIncludeLogs}
-            label="附带受管服务最近日志、本次开机恢复日志及跨重启关键日志（默认关闭，导出前严格脱敏）"
-          />
-          <div className="hg-diagnostics-window-row">
-            <span className="hg-diagnostics-window-label">日志回溯窗口</span>
-            <div
-              className="hg-diagnostics-window-group"
-              role="radiogroup"
-              aria-label="日志回溯窗口"
-            >
-              {DIAGNOSTICS_WINDOW_OPTIONS.map((optMinutes) => {
-                const selected = windowMinutes === optMinutes;
-                const disabled = !includeLogs || loading;
-                return (
-                  <button
-                    key={optMinutes}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    disabled={disabled}
-                    data-testid={`hg-diag-window-${optMinutes}`}
-                    className={`hg-diag-window-btn${selected ? ' is-selected' : ''}`}
-                    onClick={() => onChangeWindowMinutes(optMinutes)}
-                  >
-                    {optMinutes} 分钟
-                  </button>
-                );
-              })}
+          <label className="hg-diag-field-row">导出范围
+            <select aria-label="导出范围" value={query.scope} disabled={loading}
+              onChange={(e) => changeScope(e.target.value as DiagnosticsQuery['scope'])}>
+              <option value="overview">系统概况（不含日志）</option>
+              <option value="all">全部（含日志）</option>
+              <option value="plugins">指定插件（含日志）</option>
+            </select>
+          </label>
+          {query.scope === 'plugins' && <div className="hg-diag-plugin-list" aria-label="选择受管插件">
+            {installed.length ? installed.map(pkg => <HyperGlassCheckbox key={pkg.id}
+              id={`diag-scope-${pkg.id}`} label={pkg.name} checked={query.pluginIds.includes(pkg.id)} disabled={loading}
+              onChange={checked => changeScope('plugins', checked
+                ? [...query.pluginIds, pkg.id] : query.pluginIds.filter(id => id !== pkg.id), false)} />)
+              : <span>没有已安装的受管插件。</span>}
+            {query.pluginIds.length === 0 ? <span>请选择至少一个插件。</span> : !snapshot && !loading && <span>已选 {query.pluginIds.length} 个插件，点击生成预览。</span>}
+          </div>}
+          {query.scope !== 'overview' && <div className="hg-diagnostics-window-row">
+            <span className="hg-diagnostics-window-label">采集与导出回溯窗口</span>
+            <div className="hg-diagnostics-window-group" role="radiogroup" aria-label="采集与导出回溯窗口">
+              {DIAGNOSTICS_WINDOW_OPTIONS.map(minutes => <button key={minutes}
+                type="button" role="radio" aria-checked={query.windowMinutes === minutes} disabled={loading}
+                data-testid={`hg-diag-window-${minutes}`}
+                className={`hg-diag-window-btn${query.windowMinutes === minutes ? ' is-selected' : ''}`}
+                onClick={() => onQueryChange({ ...query, windowMinutes: minutes, page: 1, cursorHistory: [] })}>{windowLabel(minutes)}</button>)}
             </div>
-            {!includeLogs && (
-              <span className="hg-diagnostics-window-hint">勾选日志后生效（恢复日志始终查本次开机）</span>
-            )}
-          </div>
+            <span className="hg-diagnostics-window-hint">易失日志可能在重启后丢失；持久日志只保留有限文件。全部可用不代表完整历史。</span>
+          </div>}
         </div>
-        <button
-          type="button"
-          className="hg-btn hg-btn-glass hg-btn-sm"
-          disabled={loading}
-          onClick={onRefresh}
-        >
-          <HyperGlassIcon
-            name={loading ? 'spinner' : 'refresh'}
-            size={14}
-            className={loading ? 'hg-spin' : ''}
-          />
-          <span>{loading ? '生成中…' : '重新生成'}</span>
+        <button type="button" className="hg-btn hg-btn-glass hg-btn-sm" disabled={loading || (query.scope === 'plugins' && !query.pluginIds.length)}
+          onClick={() => onQueryChange({ ...query, page: 1, cursorHistory: [] })}>
+          <HyperGlassIcon name={loading ? 'spinner' : 'refresh'} size={14} className={loading ? 'hg-spin' : ''} />
+          {loading ? '生成中…' : snapshot ? '重新生成' : '生成预览'}
         </button>
       </div>
+      <LogSettingsPanel request={requestLogSettings} />
+      {query.scope !== 'overview' && <form className="hg-diag-view-filters" onSubmit={(e) => {
+        e.preventDefault();
+        onQueryChange({ ...query, keyword: keyword.trim(), from: localTimeToUTC(from), to: localTimeToUTC(to), page: 1, cursorHistory: [] });
+      }}>
+        <strong>仅筛选当前查看内容（不影响 ZIP 导出）</strong>
+        <div className="hg-diag-field-row">
+          <label>级别
+            <select value={query.level} disabled={loading} onChange={e => onQueryChange({ ...query, level: e.target.value as DiagnosticsLogLevel, page: 1, cursorHistory: [] })}>
+              <option value="all">全部级别</option>
+              {LEVELS.map(level => <option key={level} value={level.toLowerCase()}>{level}</option>)}
+              <option value="unknown">未知级别</option>
+            </select>
+          </label>
+          <label>来源
+            <select value={query.source} disabled={loading} onChange={e => onQueryChange({ ...query, source: e.target.value, page: 1, cursorHistory: [] })}>
+              <option value="">全部来源</option>
+              {(report?.logs.sources ?? []).map(source => <option key={source.id} value={source.id}>{source.label}</option>)}
+            </select>
+          </label>
+        </div>
+        <div className="hg-diag-field-row">
+          <label>开始时间（本地）<input type="datetime-local" value={from} disabled={loading} max={to || undefined} onChange={e => setFrom(e.target.value)} /></label>
+          <label>结束时间（本地）<input type="datetime-local" value={to} disabled={loading} min={from || undefined} onChange={e => setTo(e.target.value)} /></label>
+          <label>关键词<input type="search" value={keyword} maxLength={128} disabled={loading} onChange={e => setKeyword(e.target.value)} /></label>
+        </div>
+        <div className="hg-diag-field-row">
+          <button type="submit" className="hg-btn hg-btn-glass hg-btn-sm" disabled={loading || Boolean(from && to && from > to)}>应用时间与关键词</button>
+          <button type="button" className="hg-btn hg-btn-glass hg-btn-sm" disabled={loading} onClick={() => {
+            setKeyword(''); setFrom(''); setTo(''); onQueryChange({ ...query, ...DEFAULT_VIEW_FILTERS });
+          }}>清除查看筛选</button>
+        </div>
+      </form>}
 
       {error && (
         <div className="hg-modal-danger-box" role="alert">
@@ -139,9 +214,9 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
           <HyperGlassIcon name="spinner" size={18} className="hg-spin" />
           <span>正在按白名单采集只读诊断信息…</span>
         </div>
-      ) : snapshot && report && summary ? (
+      ) : snapshot && report ? (
         <>
-          <section
+          {summary && <section
             className={`hg-diag-summary is-${summary.overallTone}`}
             data-testid="hg-diagnostics-summary"
           >
@@ -229,11 +304,33 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
                 ))}
               </ul>
             )}
-          </section>
+          </section>}
 
+          {report.scope.kind === 'plugins' && report.plugins.packages?.map(pkg =>
+            <div className="hg-modal-info-box" key={pkg.id}>
+              {pkg.name || pkg.id} · {pkg.installedVersion || '版本未知'} · 服务状态：
+              {pkg.serviceStatus?.allowed === false ? '自定义服务名称，Hub 无法读取状态和日志' : pkg.serviceStatus?.activeState || '未知'}
+            </div>)}
+          {report.logs.enabled && <div className="hg-diagnostics-meta">
+            <span>当前页 {logCount} 条{page ? ` / 筛选后共 ${page.totalEntries} 条` : ''}</span>
+            {report.sectionStatus.logs !== 'ok' && <span role="status">部分来源无法读取，请检查下面的诊断详情。</span>}
+            {!!report.logs.droppedUnsafeCount && <span>已过滤 {report.logs.droppedUnsafeCount} 条疑似敏感日志</span>}
+            {!!report.logs.truncatedRecordCount && <span>采集时截断 {report.logs.truncatedRecordCount} 条过长记录</span>}
+            {!!report.logs.unknownTimestampCount && <span>{report.logs.unknownTimestampCount} 条记录时间未知</span>}
+            {logCount === 0 && <span>当前条件没有可显示日志（不代表没有发生故障）。</span>}
+          </div>}
+          {page && query.scope !== 'overview' && <div className="hg-diag-field-row" aria-label="日志分页">
+            <button type="button" className="hg-btn hg-btn-glass hg-btn-sm" disabled={loading || !query.cursorHistory.length}
+              onClick={() => onQueryChange({ ...query, page: query.page - 1, cursorHistory: query.cursorHistory.slice(0, -1) })}>上一页</button>
+            <span>第 {query.page} 页</span>
+            <button type="button" className="hg-btn hg-btn-glass hg-btn-sm" disabled={loading || !page.hasMore || !page.nextCursor}
+              onClick={() => {
+                if (page.nextCursor) onQueryChange({ ...query, page: query.page + 1, cursorHistory: [...query.cursorHistory, page.nextCursor] });
+              }}>下一页</button>
+          </div>}
           <div className="hg-diagnostics-meta tabular-nums">
             <span>Schema v{report.schemaVersion}</span>
-            <span>预览体积 {formatDiagnosticsBytes(snapshot.bytes)} / 512 KiB（下载导出完整版）</span>
+            <span>当前页 {formatDiagnosticsBytes(snapshot.bytes)}（最多 200 条 / 256 KiB，摘要不等于导出文件）</span>
             <span>
               状态：
               {Object.entries(report.sectionStatus)
@@ -246,12 +343,18 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
               </span>
             )}
           </div>
+          {report.logs.enabled && logCount > 0 && <pre className="hg-diagnostics-preview" aria-label="当前页日志">
+            {report.logs.entries.map(entry => `${entry.timestamp || '时间未知'} [${entry.level?.toUpperCase() || 'UNKNOWN'}] [${entry.source}] ${entry.message || ''}${entry.truncated ? '（已截断）' : ''}`).join('\n')}
+          </pre>}
+          <details open={!report.logs.enabled}>
+            <summary>查看当前页 JSON 详情</summary>
           <pre
             className="hg-diagnostics-preview"
             data-testid="hg-diagnostics-preview"
           >
             {snapshot.text}
           </pre>
+          </details>
         </>
       ) : null}
     </div>

@@ -1,0 +1,641 @@
+"""Bounded paged diagnostics and two representations of one exported snapshot."""
+from __future__ import annotations
+
+import base64
+import heapq
+import json
+import os
+import selectors
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+import zipfile
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, BinaryIO, Callable, Iterable, Iterator
+from urllib.parse import parse_qs, urlencode
+
+from . import diagnostics as legacy
+from .log_utils import SERVICE_LOG_FILENAMES, log_event
+import logging
+from .manifest import PLUGIN_ID_RE
+
+RAW_LIMIT = 64 * 1024 * 1024
+MESSAGE_LIMIT = 64 * 1024
+PREVIEW_LIMIT = 256 * 1024
+PAGE_ROWS = 200
+# Sorting runs contain only cleaned text; the separate limit bounds JSON overhead
+# from very short source lines and leaves room for the archive.
+SPOOL_LIMIT = 256 * 1024 * 1024
+PERSISTENT_SCAN_LIMIT = 256 * 1024 * 1024
+RUN_BYTES = 2 * 1024 * 1024
+RAW_LINE_LIMIT = 1024 * 1024
+CHUNK_BYTES = 64 * 1024
+JOURNAL_TIMEOUT = 10.0
+CAPTURE_TIMEOUT = 55.0
+PREVIEW_TIMEOUT = 12.0
+LEVELS = ("critical", "error", "warning", "info", "debug", "unknown")
+PRIORITY = {"0": "critical", "1": "critical", "2": "critical", "3": "error",
+            "4": "warning", "5": "info", "6": "info", "7": "debug"}
+CORE_TARGETS = {
+    "hub": "xiaomi-plugin-hub.service",
+    "hub-restore": "xiaomi-plugin-hub-restore.service",
+    "boot-restore": legacy.BOOT_RESTORE_SYSLOG_TARGET,
+    "hub-update": "xiaomi-plugin-hub-update.service",
+}
+_CAPTURE_LOCK = threading.Lock()
+
+
+class DiagnosticsError(ValueError):
+    def __init__(self, message: str, status: int = 400, code: str = "INVALID_REQUEST"):
+        super().__init__(message)
+        self.status, self.code = status, code
+
+
+def _oversize() -> DiagnosticsError:
+    return DiagnosticsError("日志超过单次诊断上限，请缩短时间范围或分批选择插件后重试。",
+                            413, "DIAGNOSTICS_TOO_LARGE")
+
+
+def _timestamp(value: str) -> datetime:
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError) as exc:
+        raise DiagnosticsError("时间筛选须为 UTC（YYYY-MM-DDTHH:mm:ssZ）") from exc
+
+
+def parse_options(values: dict[str, Any], *, query: bool = False, preview: bool = False) -> dict[str, Any]:
+    allowed = {"scope", "pluginIds", "windowMinutes"} | (
+        {"page", "cursor", "level", "keyword", "source", "from", "to"} if preview else set()
+    )
+    if set(values) - allowed:
+        raise DiagnosticsError("不支持的诊断范围或筛选参数")
+    scope = values.get("scope")
+    if scope not in ("overview", "all", "plugins"):
+        raise DiagnosticsError("请选择有效的诊断范围")
+    ids = values.get("pluginIds", "" if query else [])
+    if query and isinstance(ids, str):
+        ids = ids.split(",") if ids else []
+    if not isinstance(ids, list) or any(not isinstance(pid, str) or not PLUGIN_ID_RE.fullmatch(pid) for pid in ids):
+        raise DiagnosticsError("插件 ID 无效")
+    if len(ids) != len(set(ids)) or (scope == "plugins") != bool(ids):
+        raise DiagnosticsError("插件范围不能为空、重复或用于其他范围")
+
+    def integer(key: str, default: int) -> int:
+        raw = values.get(key, default)
+        if query and isinstance(raw, str) and raw.isascii() and raw.isdigit() and len(raw) <= 9:
+            raw = int(raw)
+        if type(raw) is not int:
+            raise DiagnosticsError(f"{key} 参数无效")
+        return raw
+
+    window = integer("windowMinutes", legacy.DEFAULT_LOG_WINDOW_MINUTES)
+    if window != 0 and not (5 <= window <= 1440):
+        raise DiagnosticsError("日志回溯窗口须为 5~1440 分钟；0 表示当前仍保留的全部日志")
+    options: dict[str, Any] = dict(scope=scope, plugin_ids=ids, window_minutes=window)
+    if preview:
+        page = integer("page", 1)
+        if page < 1:
+            raise DiagnosticsError("页码无效")
+        level = values.get("level", "all")
+        if level not in ("all", *LEVELS):
+            raise DiagnosticsError("日志级别无效")
+        filters = {}
+        for key in ("keyword", "source", "from", "to"):
+            item = values.get(key, "")
+            if not isinstance(item, str) or len(item) > 200:
+                raise DiagnosticsError(f"{key} 筛选无效")
+            if key in ("from", "to") and item:
+                item = _timestamp(item).strftime("%Y-%m-%dT%H:%M:%SZ")
+            filters[key] = item
+        if filters["from"] and filters["to"] and filters["from"] > filters["to"]:
+            raise DiagnosticsError("查看起始时间不得晚于结束时间")
+        cursor = values.get("cursor", "")
+        try:
+            if not isinstance(cursor, str) or len(cursor) > 256:
+                raise ValueError
+            boundary = tuple(json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))) if cursor else None
+            if boundary is not None and (len(boundary) != 3 or not isinstance(boundary[0], str)
+                                         or not isinstance(boundary[1], str) or type(boundary[2]) is not int):
+                raise ValueError
+        except (ValueError, TypeError, UnicodeDecodeError) as exc:
+            raise DiagnosticsError("分页游标无效，请重新生成预览") from exc
+        options.update(page=page, level=level, cursor=boundary, **filters)
+    return options
+
+
+def query_options(raw: str, *, preview: bool = False) -> dict[str, Any]:
+    items = parse_qs(raw, keep_blank_values=True)
+    if any(len(values) != 1 for values in items.values()):
+        raise DiagnosticsError("诊断参数不能重复")
+    return parse_options({key: val[0] for key, val in items.items()}, query=True, preview=preview)
+
+
+def download_query(options: dict[str, Any]) -> str:
+    params = {"scope": options["scope"], "windowMinutes": options["window_minutes"]}
+    if options["plugin_ids"]:
+        params["pluginIds"] = ",".join(options["plugin_ids"])
+    return urlencode(params)
+
+
+def _json_bytes(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+class RawBudget:
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.used = 0
+
+    def consume(self, data: bytes | int) -> None:
+        self.used += data if isinstance(data, int) else len(data)
+        if self.used > self.limit:
+            raise _oversize()
+
+
+def _lines(chunks: Iterable[bytes], budget: RawBudget) -> Iterator[tuple[bytes, bool, int]]:
+    """Count raw bytes including delimiters and discarded/oversized records."""
+    buf = bytearray()
+    overflow = False
+    raw_size = 0
+    for chunk in chunks:
+        budget.consume(chunk)
+        parts = chunk.split(b"\n")
+        for i, part in enumerate(parts):
+            raw_size += len(part)
+            remaining = RAW_LINE_LIMIT - len(buf)
+            if len(part) > remaining:
+                overflow = True
+            buf.extend(part[:remaining])
+            if i < len(parts) - 1:
+                yield bytes(buf), overflow, raw_size + 1
+                buf.clear()
+                overflow = False
+                raw_size = 0
+    if buf or overflow:
+        yield bytes(buf), overflow, raw_size
+
+
+def _journal_chunks(target: str, window: int, captured: int, deadline: float, *,
+                    since: int | None = None, max_entries: int | None = None) -> Iterator[bytes]:
+    if not legacy._is_allowed_log_target(target):
+        raise DiagnosticsError("不受支持的日志来源")
+    args = ["journalctl", "--no-pager", "--quiet", "--output=json", "--all",
+            "--output-fields=MESSAGE,PRIORITY,__REALTIME_TIMESTAMP", f"--until=@{captured + 1}"]
+    if target == legacy.BOOT_RESTORE_SYSLOG_TARGET:
+        args.append(f"--identifier={legacy.BOOT_RESTORE_SYSLOG_TAG}")
+    else:
+        args.append(f"--unit={target}")
+    if since is not None or window:
+        args.append(f"--since=@{since if since is not None else captured - window * 60}")
+    if max_entries is not None:
+        args.extend(["-n", str(max_entries)])
+    end = min(deadline, time.monotonic() + JOURNAL_TIMEOUT)
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        assert proc.stdout is not None
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    remain = end - time.monotonic()
+                    if remain <= 0 or not selector.select(remain):
+                        raise TimeoutError("journal timeout")
+                    data = os.read(proc.stdout.fileno(), CHUNK_BYTES)
+                    if not data:
+                        break
+                    yield data
+            if proc.wait(timeout=max(0.01, end - time.monotonic())):
+                raise OSError("journalctl failed")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+def record_initial_install_failure(logger, plugin_id: str, unit: str, started_at: int) -> None:
+    """Best effort: preserve a few sanitized lines before first-install rollback."""
+    if unit != legacy.PLUGIN_DIAGNOSTIC_UNITS.get(plugin_id, f"xmhub-{plugin_id}.service"):
+        return
+    try:
+        with closing(_journal_chunks(unit, 0, int(time.time()), time.monotonic() + 2,
+                                                             since=started_at, max_entries=12)) as chunks:
+            for raw, overflow, _raw_size in _lines(chunks, RawBudget(256 * 1024)):
+                if overflow:
+                    continue
+                try:
+                    row = json.loads(raw)
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                message, _ = legacy.sanitize_log_message(row.get("MESSAGE"), max_chars=160)
+                if message:
+                    priority = row.get("PRIORITY")
+                    log_event(logger, logging.WARNING, "plugin_initial_start_journal", plugin=plugin_id,
+                              source_priority=priority if isinstance(priority, str) and priority in PRIORITY else None,
+                              message=message, persist=True)
+    except Exception as exc:
+        log_event(logger, logging.WARNING, "plugin_initial_start_journal_unavailable",
+                  plugin=plugin_id, reason=type(exc).__name__, persist=True)
+
+
+def _file_chunks(path: Path) -> Iterator[bytes]:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("not a regular log file")
+        # Freeze the original file length, even if a running logger keeps appending.
+        remaining = st.st_size
+        while remaining:
+            data = os.read(fd, min(remaining, CHUNK_BYTES))
+            if not data:
+                break
+            remaining -= len(data)
+            yield data
+    finally:
+        os.close(fd)
+
+
+def _journal_timestamp(value: Any) -> str:
+    try:
+        secs, micros = divmod(int(value), 1_000_000)
+        return datetime.fromtimestamp(secs, timezone.utc).replace(microsecond=micros).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    except (TypeError, ValueError, OSError, OverflowError):
+        return ""
+
+
+def _sort_timestamp(value: str, *, end: bool = False) -> str:
+    # Preserve actual precision in exported records, but normalize the comparison key.
+    if len(value) == 20 and value.endswith("Z"):
+        return value[:-1] + (".999999Z" if end else ".000000Z")
+    return value
+
+
+def _record(source: str, timestamp: str, priority: str, raw: Any, overflow: bool = False, *, origin: str = "journal") -> dict | None:
+    if overflow:
+        message = "单条原始日志超长，内容无法安全解析"
+    else:
+        message, _ = legacy.sanitize_log_message(raw, max_chars=None)
+        if message is None:
+            return None
+    payload = message.encode("utf-8", errors="replace")
+    clipped = overflow or len(payload) > MESSAGE_LIMIT
+    if len(payload) > MESSAGE_LIMIT:
+        message = payload[:MESSAGE_LIMIT - 3].decode("utf-8", errors="ignore") + "…"
+    return {"timestamp": timestamp, "source": source, "origin": origin, "priority": priority,
+            "level": PRIORITY.get(priority, "unknown"), "message": message, "truncated": clipped}
+
+
+class SortedRuns:
+    """External merge of small sorted runs; no whole-window Python list."""
+    def __init__(self, path: Path):
+        self.path = path
+        self.runs: list[BinaryIO] = []
+        self.buffer: list[tuple[str, str, int, bytes]] = []
+        self.sequence: dict[str, int] = {}
+        self.buffer_bytes = self.total = self.count = 0
+
+    def add(self, record: dict) -> None:
+        line = _json_bytes(record)
+        source = record["source"]
+        seq = self.sequence.get(source, 0)
+        self.sequence[source] = seq + 1
+        self.buffer.append((_sort_timestamp(record["timestamp"]), source, seq, line))
+        self.total += len(line) + 24
+        if self.total > SPOOL_LIMIT:
+            raise _oversize()
+        self.buffer_bytes += len(line) + 24
+        self.count += 1
+        if self.buffer_bytes >= RUN_BYTES:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self.buffer:
+            return
+        self.buffer.sort()
+        out = tempfile.TemporaryFile("w+b", dir=self.path)
+        self.runs.append(out)
+        for _, _, seq, line in self.buffer:
+            out.write(str(seq).encode("ascii") + b"\t" + line + b"\n")
+        out.flush()
+        self.buffer.clear()
+        self.buffer_bytes = 0
+
+    @staticmethod
+    def _run(reader: BinaryIO) -> Iterator[tuple[str, str, int, bytes]]:
+        reader.seek(0)
+        for line in reader:
+            seq, encoded = line.split(b"\t", 1)
+            data = json.loads(encoded)
+            yield _sort_timestamp(data["timestamp"]), data["source"], int(seq), encoded.rstrip(b"\n")
+
+    def close(self) -> None:
+        for run in self.runs:
+            run.close()
+        self.runs.clear()
+
+    def entries(self) -> Iterator[bytes]:
+        if not self.runs:
+            yield from (item[3] for item in sorted(self.buffer))
+            return
+        self.flush()
+        yield from (item[3] for item in heapq.merge(*(self._run(p) for p in self.runs)))
+
+
+def _source_meta(report: dict, selected: dict[str, tuple[dict, dict]], scope: str) -> tuple[dict[str, str], set[str]]:
+    targets = dict(CORE_TARGETS) if scope == "all" else {}
+    persistent = set(legacy.SERVICE_LOG_FILENAMES) - set(legacy.PLUGIN_DIAGNOSTIC_UNITS) if scope == "all" else set()
+    for pid, (_, manifest) in selected.items():
+        unit = manifest["service"]
+        if unit == legacy.PLUGIN_DIAGNOSTIC_UNITS.get(pid, f"xmhub-{pid}.service") and pid not in CORE_TARGETS:
+            targets[pid] = unit
+            if pid in legacy.PLUGIN_DIAGNOSTIC_UNITS:
+                persistent.add(pid)
+        else:
+            report["logs"]["omittedUnits"].append({"unit": unit, "reason": "unsupported_service_unit"})
+    return targets, persistent
+
+
+def _log_snapshot(report: dict, root: Path, targets: dict[str, str], persistent: set[str],
+                  capture: int, budget: RawBudget, spool: SortedRuns, execute: bool,
+                  journal_chunks: Callable[..., Iterable[bytes]], capture_timeout: float) -> None:
+    logs = report["logs"]
+    window = report["options"]["windowMinutes"]
+    start = datetime.fromtimestamp(capture - window * 60, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if window else ""
+    stop = datetime.fromtimestamp(capture + 1, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    deadline = time.monotonic() + capture_timeout
+    logs["sources"] = [{"id": source, "label": source} for source in sorted(set(targets) | persistent)]
+
+    def add(record):
+        if record is None:
+            logs["droppedUnsafeCount"] += 1
+        else:
+            logs["truncatedRecordCount"] += int(record["truncated"])
+            spool.add(record)
+
+    if execute:
+        for source, unit in targets.items():
+            if time.monotonic() >= deadline:
+                logs["omittedUnits"].append({"unit": unit, "reason": "total_deadline_exceeded"})
+                continue
+            logs["unitsQueried"].append(unit)
+            try:
+                chunks = iter(journal_chunks(unit, window, capture, deadline))
+                try:
+                    for raw, overflow, _raw_size in _lines(chunks, budget):
+                        if overflow:
+                            add(_record(source, "", "", None, True))
+                            continue
+                        try:
+                            obj = json.loads(raw)
+                        except (ValueError, UnicodeDecodeError):
+                            add(None)
+                            continue
+                        if not isinstance(obj, dict):
+                            add(None)
+                            continue
+                        raw_priority = obj.get("PRIORITY")
+                        priority = raw_priority if isinstance(raw_priority, str) and raw_priority in PRIORITY else ""
+                        add(_record(source, _journal_timestamp(obj.get("__REALTIME_TIMESTAMP")), priority, obj.get("MESSAGE")))
+                finally:
+                    close = getattr(chunks, "close", None)
+                    if close:
+                        close()
+            except (OSError, subprocess.SubprocessError) as exc:
+                logs["omittedUnits"].append({"unit": unit, "reason": type(exc).__name__})
+    else:
+        report["sectionStatus"]["logs"] = "skipped_offline"
+
+    scan_budget = RawBudget(PERSISTENT_SCAN_LIMIT)
+    logs_dir = root / "data/plugin/plugin-hub/logs"
+    if persistent and legacy._has_non_symlink_ancestors(logs_dir, root):
+        for source in sorted(persistent):
+            base = SERVICE_LOG_FILENAMES[source]
+            for name in (base + ".1", base):
+                path = logs_dir / name
+                if not path.exists() and not path.is_symlink():
+                    continue
+                try:
+                    chunks = _file_chunks(path)
+                    try:
+                        for raw, overflow, raw_size in _lines(chunks, scan_budget):
+                            line = raw.decode("utf-8", errors="replace")
+                            match = legacy._PERSISTENT_LINE_RE.match(line)
+                            if match:
+                                timestamp, level, _, body = match.groups()
+                                if (start and timestamp < start) or timestamp > stop:
+                                    continue
+                                priority = legacy._LEVEL_TO_PRIORITY.get(level, "")
+                            else:
+                                timestamp, priority, body = "", "", line
+                                if window:
+                                    logs["unknownTimestampCount"] += 1
+                                    continue
+                            budget.consume(raw_size)
+                            add(_record(source, timestamp, priority, body, overflow, origin=name))
+                    finally:
+                        chunks.close()
+                    logs["persistentFilesRead"].append(name)
+                except OSError as exc:
+                    logs["persistentOmittedFiles"].append({"file": name, "reason": type(exc).__name__})
+    elif persistent:
+        logs["persistentOmittedFiles"].append({"file": "logs", "reason": "unsafe_symlink"})
+    logs["rawBytes"] = budget.used
+    logs["scannedPersistentBytes"] = scan_budget.used
+    if logs["omittedUnits"] or logs["persistentOmittedFiles"] or logs["unknownTimestampCount"]:
+        report["sectionStatus"]["logs"] = "degraded"
+    if logs["truncatedRecordCount"]:
+        report["truncated"] = True
+        report["truncationReasons"].append("record_size_limit")
+
+
+@contextmanager
+def _capture_diagnostics(*, installer=None, root: Path = Path("/"), user_id: str = "u10001",
+                        execute_system: bool = False, scope: str, plugin_ids: list[str],
+                        window_minutes: int, journal_chunks=None, preview_filters: dict | None = None, export_parent: Path | None = None):
+    if installer is not None:
+        root, user_id, execute_system = installer.root, installer.user_id, installer.execute_system
+    root = root.resolve()
+    uid = user_id if user_id.startswith("u") else f"u{user_id}"
+    if scope == "plugins":
+        # Resolve each selector to its owned, validated state before any collection.
+        selected = {}
+        for pid in plugin_ids:
+            state = legacy._read_states_readonly(root, uid, pid).get(pid)
+            if state is None:
+                raise DiagnosticsError("插件未安装或不属于当前用户", 404, "PLUGIN_NOT_FOUND")
+            selected[pid] = state
+        packages = []
+        for pid in plugin_ids:
+            one = legacy.collect_diagnostics(installer=installer, root=root, user_id=uid,
+                                              execute_system=execute_system, plugin_id=pid)
+            packages.extend(one["plugins"]["packages"])
+        report = {"hub": {"version": legacy.HUB_VERSION}, "plugins": {"packages": packages},
+                  "sectionStatus": {"plugins": "ok", "logs": "ok"}, "truncated": False, "truncationReasons": []}
+    else:
+        selected = legacy._read_states_readonly(root, uid) if scope == "all" else {}
+        report = legacy.collect_diagnostics(installer=installer, root=root, user_id=uid, execute_system=execute_system)
+    now = int(time.time())
+    report.update(schemaVersion=3, generatedAt=datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  scope={"kind": scope, "pluginIds": plugin_ids},
+                  options={"windowMinutes": window_minutes, "includeLogs": scope != "overview",
+                           "maxBytes": PREVIEW_LIMIT, "maxRawBytes": RAW_LIMIT},
+                  reviewNotice="仅采集所选范围；日志可能含业务信息，分享前请复核。"
+                               "日志取当前仍保留的记录；无法读取、过滤或截断会在报告标明。")
+    report["logs"] = {"enabled": scope != "overview", "windowMinutes": window_minutes, "entries": [],
+                      "sources": [], "unitsQueried": [], "persistentFilesRead": [], "persistentOmittedFiles": [],
+                      "omittedUnits": [], "droppedUnsafeCount": 0, "truncatedRecordCount": 0,
+                      "unknownTimestampCount": 0, "rawBytes": 0, "scannedPersistentBytes": 0}
+    try:
+        def collect(spool):
+            if scope != "overview":
+                report["sectionStatus"]["logs"] = "ok"
+                targets, persistent = _source_meta(report, selected, scope)
+                _log_snapshot(report, root, targets, persistent, now, RawBudget(RAW_LIMIT), spool,
+                              bool(execute_system and root == Path("/")) or journal_chunks is not None,
+                              journal_chunks or _journal_chunks,
+                              PREVIEW_TIMEOUT if preview_filters is not None else CAPTURE_TIMEOUT)
+
+        if preview_filters is not None:
+            spool = PreviewRows(report, preview_filters)
+            collect(spool)
+            yield report, spool, None
+        else:
+            hub_dir = root / "data/plugin/plugin-hub"
+            work_parent = export_parent or (hub_dir if hub_dir.is_dir() else root)
+            if not legacy._has_non_symlink_ancestors(work_parent, root):
+                raise DiagnosticsError("诊断临时目录不可用", 503, "DIAGNOSTICS_STORAGE_UNAVAILABLE")
+            report["options"]["temporaryStorage"] = "data_pool" if export_parent else "hub_data"
+            with tempfile.TemporaryDirectory(prefix=".diagnostics-", dir=work_parent) as temp:
+                work = Path(temp)
+                spool = SortedRuns(work)
+                try:
+                    collect(spool)
+                    yield report, spool, work
+                finally:
+                    spool.close()
+    except OSError as exc:
+        raise DiagnosticsError("无法生成诊断临时文件，请检查可用空间后重试。",
+                               503, "DIAGNOSTICS_STORAGE_UNAVAILABLE") from exc
+
+
+@contextmanager
+def capture_diagnostics(**options):
+    # A client may finish receiving a response just before its capture
+    # context closes temporary files. Give that short cleanup a chance to
+    # complete, while still rejecting genuinely concurrent long captures.
+    if not _CAPTURE_LOCK.acquire(timeout=0.25):
+        raise DiagnosticsError("已有诊断正在生成，请稍后重试", 409, "DIAGNOSTICS_BUSY")
+    try:
+        with _capture_diagnostics(**options) as snapshot:
+            yield snapshot
+    finally:
+        _CAPTURE_LOCK.release()
+
+
+def _matches(row: dict, filters: dict) -> bool:
+    return ((filters["level"] == "all" or row["level"] == filters["level"])
+            and (not filters["source"] or row["source"] == filters["source"])
+            and (not filters["keyword"] or filters["keyword"].casefold() in row["message"].casefold())
+            and (not filters["from"] or _sort_timestamp(row["timestamp"]) >= _sort_timestamp(filters["from"]))
+            and (not filters["to"] or bool(row["timestamp"]) and _sort_timestamp(row["timestamp"]) <= _sort_timestamp(filters["to"], end=True)))
+
+
+class PreviewRows:
+    """Select one latest page in memory; previews never spool the entire window."""
+    def __init__(self, report: dict, filters: dict):
+        self.filters = filters
+        self.total = 0
+        self.used = 0
+        self.omitted = False
+        self.rows: list[tuple[tuple[str, str, int], int, dict]] = []
+        self.cutoff: tuple[str, str, int] | None = None
+        self.sequence: dict[str, int] = {}
+        self.budget = PREVIEW_LIMIT - len(json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")) - 2048
+        if self.budget <= 0:
+            raise _oversize()
+
+    def add(self, row: dict) -> None:
+        source = row["source"]
+        number = self.sequence.get(source, 0)
+        self.sequence[source] = number + 1
+        if not _matches(row, self.filters):
+            return
+        self.total += 1
+        key = (_sort_timestamp(row["timestamp"]), source, number)
+        cursor = self.filters["cursor"]
+        if cursor is not None and key >= cursor:
+            return
+        # The scan visits different sources in turn, not always in global time
+        # order. Once an entry has been evicted, filling spare bytes with an
+        # even older short entry would put the next cursor below the omitted
+        # entry and skip it forever.
+        if self.cutoff is not None and key <= self.cutoff:
+            return
+        pretty = json.dumps(row, ensure_ascii=False, indent=2)
+        size = len(pretty.encode("utf-8")) + (pretty.count("\n") + 1) * 6 + 2
+        if size > self.budget:
+            raise _oversize()
+        heapq.heappush(self.rows, (key, size, row))
+        self.used += size
+        while len(self.rows) > PAGE_ROWS or self.used > self.budget:
+            omitted_key, omitted_size, _ = heapq.heappop(self.rows)
+            self.used -= omitted_size
+            self.cutoff = omitted_key if self.cutoff is None else max(self.cutoff, omitted_key)
+            self.omitted = True
+
+    def finish(self, report: dict) -> dict:
+        ordered = sorted(self.rows, reverse=True)
+        # Full omission/source metadata is available only after collection.
+        while True:
+            report["logs"]["entries"] = [row for _, _, row in ordered]
+            next_cursor = (base64.urlsafe_b64encode(_json_bytes(ordered[-1][0])).decode("ascii").rstrip("=")
+                           if self.omitted and ordered else None)
+            report["pagination"] = {"page": self.filters["page"], "pageSize": PAGE_ROWS,
+                                    "totalEntries": self.total, "hasMore": bool(next_cursor), "nextCursor": next_cursor}
+            if len(json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")) <= PREVIEW_LIMIT - 512:
+                return report
+            if len(ordered) <= 1:
+                raise _oversize()
+            ordered.pop()
+            self.omitted = True
+
+
+def page_diagnostics(report: dict, spool: PreviewRows, filters: dict) -> dict:
+    return spool.finish(report)
+
+
+def build_zip(report: dict, spool: SortedRuns, work: Path) -> BinaryIO:
+    archive = tempfile.TemporaryFile("w+b", dir=work)
+    try:
+        _write_zip(archive, report, spool)
+        archive.seek(0)
+        return archive
+    except Exception:
+        archive.close()
+        raise
+
+
+def _write_zip(archive: BinaryIO, report: dict, spool: SortedRuns) -> None:
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as zf:
+        metadata = {key: value for key, value in report.items() if key != "logs"}
+        logs = {key: value for key, value in report["logs"].items() if key != "entries"}
+        with zf.open("diagnostics.json", "w") as f:
+            f.write(_json_bytes(metadata)[:-1] + b',"logs":' + _json_bytes(logs)[:-1] + b',"entries":[')
+            first = True
+            for line in spool.entries():
+                if not first:
+                    f.write(b",\n")
+                first = False
+                f.write(line)
+            f.write(b"]}}\n")
+        with zf.open("diagnostics.txt", "w") as f:
+            f.write((json.dumps(report, ensure_ascii=False, indent=2) + "\n\n日志记录（按时间、来源）\n").encode("utf-8"))
+            for line in spool.entries():
+                row = json.loads(line)
+                clipped = " [单条已截断]" if row["truncated"] else ""
+                f.write(f"{row['timestamp'] or '时间未知'} [{row['level']}] [{row['source']}/{row['origin']}] {row['message']}{clipped}\n".encode("utf-8"))

@@ -2138,6 +2138,8 @@ class HubInstaller:
             )
             hub_restore_enabled_here = False
             service_enabled_here = False
+            failure_stage = "prepare_files"
+            service_started_at = 0
 
             try:
                 if clean_targets:
@@ -2157,7 +2159,9 @@ class HubInstaller:
                 created_hub_release = self._deploy_hub_restore_runtime(op_id)
 
                 _replace_tree_or_file(staging_dir / "runtime", release_dir)
+                failure_stage = "install_requirements"
                 self._install_requirements(staging_dir, manifest, release_dir)
+                failure_stage = "prepare_files"
                 _replace_tree_or_file(staging_dir / "ui", ui_cache)
                 _replace_tree_or_file(staging_dir / "ui", ui_target)
                 _link_or_copy_dir(ui_target, www_link)
@@ -2187,15 +2191,21 @@ class HubInstaller:
                 _link_or_copy_dir(release_dir, current_link)
                 self._ensure_plugin_gateway_credentials(release_root, created_gateway_paths)
 
+                failure_stage = "validate_nginx"
                 self._run_cmd(["nginx", "-t"])
+                failure_stage = "enable_services"
                 self._run_cmd(["systemctl", "daemon-reload"])
                 self._run_cmd(["systemctl", "enable", HUB_RESTORE_UNIT_NAME])
                 hub_restore_enabled_here = True
                 self._run_cmd(["systemctl", "enable", manifest["service"]])
                 service_enabled_here = True
                 new_service_started = True
+                service_started_at = int(time.time())
+                failure_stage = "start_service"
                 self._run_cmd(["systemctl", "restart", manifest["service"]])
+                failure_stage = "reload_nginx"
                 self._run_cmd(["systemctl", "reload", "nginx"])
+                failure_stage = "health_check"
                 if self.execute_system:
                     if not manifest.get("entry"):
                         self._wait_health(f"http://127.0.0.1:{manifest['port']}{manifest['healthPath']}")
@@ -2204,6 +2214,7 @@ class HubInstaller:
                             self._host(plugin_socket_path(package_id)), manifest['healthPath'] if manifest.get('entry') else '/healthz'
                         )
 
+                failure_stage = "publish_installation"
                 self._publish_plugin(manifest)
                 registry_modified = True
                 state_payload = {
@@ -2294,6 +2305,7 @@ class HubInstaller:
                     self.logger,
                     logging.ERROR,
                     "plugin_install_failed",
+                    stage=failure_stage,
                     plugin=manifest["id"],
                     version=manifest["version"],
                     channel=channel,
@@ -2313,6 +2325,15 @@ class HubInstaller:
                             f"{manifest['service']} could not be confirmed stopped ({stop_exc}); "
                             f"current program and user data were preserved to prevent concurrent writers"
                         ) from exc
+                if (self.execute_system and new_service_started and previous_state is None
+                        and signer_fingerprint and not had_existing["service"]):
+                    # Once stopped, preserve a few startup records from this verified,
+                    # exact service identity before its managed state disappears.
+                    try:
+                        from .diagnostics_v2 import record_initial_install_failure
+                        record_initial_install_failure(self.logger, package_id, manifest["service"], service_started_at)
+                    except Exception:
+                        pass  # Diagnostics must never obstruct rollback.
                 if self.execute_system:
                     if service_enabled_here and (not had_existing["service"] or not was_service_enabled):
                         self._run_cmd_best_effort(["systemctl", "disable", manifest["service"]])

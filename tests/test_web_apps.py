@@ -726,6 +726,34 @@ class NativeEntryAndProxyDataPlaneTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_upstream_connect_failure_identifies_cause_without_request_data(self) -> None:
+        import asyncio
+        import logging
+        from unittest.mock import AsyncMock, Mock
+
+        store = Mock()
+        store.get_app.return_value = {"openMode": "proxy", "target": {"scheme": "http", "port": 8500}}
+        store.reserved_ports.return_value = set()
+        logger = logging.getLogger("test.webapp.connect")
+        server = WebAppProxyServer(store=store, owner_uid="10001", tcp_bind=("127.0.0.1", 0),
+                                   lan_internal_token="fixture-token", logger=logger)
+
+        async def request(exc):
+            reader = asyncio.StreamReader()
+            reader.feed_data(b"GET /web-apps/xmhubweb59001/app/private?key=SENSITIVE HTTP/1.1\r\n"
+                             b"X-Xmhub-Lan-Proxy-Token: fixture-token\r\n\r\n")
+            reader.feed_eof()
+            writer = Mock(drain=AsyncMock())
+            with patch("asyncio.open_connection", new=AsyncMock(side_effect=exc)):
+                await server._handle_client(reader, writer)
+            return writer.write.call_args.args[0]
+
+        for err in (ConnectionRefusedError, TimeoutError, ssl.SSLCertVerificationError):
+            with self.assertLogs(logger, "WARNING") as records:
+                self.assertIn(b"502 Bad Gateway", asyncio.run(request(err("private detail"))))
+            msg = records.records[0].getMessage()
+            self.assertEqual(msg, f"event=webapp_upstream_connect_failed card=xmhubweb59001 exc_type={err.__name__}")
+
     def test_asyncio_proxy_methods_ws_tls_rewrite_isolation_epoch_and_loop(self) -> None:
         if not hasattr(socket, "AF_UNIX"):
             self.skipTest("AF_UNIX required for Unix socket proxy data-plane test")

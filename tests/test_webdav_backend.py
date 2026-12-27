@@ -660,6 +660,33 @@ class WebdavBackendTest(unittest.TestCase):
             finally:
                 release.set(); srv.shutdown(); srv.server_close(); b.close()
 
+    def test_share_start_reports_exit_or_readiness_timeout_without_process_output(self) -> None:
+        from hub.services import webdav_share as ws
+
+        for rc, reason in ((7, "child_exit"), (None, "probe_timeout")):
+            with self.subTest(rc=rc), tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+                sandbox = mock.Mock(default_logical_root="/data", data_root=Path(tmp))
+                sandbox.require_existing_host_dir.return_value = ("/data/share", Path(tmp))
+                share = ws.WebdavShare(Path(tmp), sandbox, "rclone")
+                stack.enter_context(mock.patch.object(share, "_prepare_tls", return_value=("cert", "key")))
+                if os.name == "posix":
+                    stack.enter_context(mock.patch.object(ws, "resolve_data_owner_identity",
+                                                          return_value=(os.getuid(), os.getgid(), [])))
+                sock = stack.enter_context(mock.patch.object(ws.socket, "socket"))
+                sock.return_value.__enter__.return_value.connect_ex.return_value = 1
+                proc = stack.enter_context(mock.patch.object(ws.subprocess, "Popen")).return_value
+                proc.poll.return_value = rc
+                stack.enter_context(mock.patch.object(ws.time, "monotonic", side_effect=[0, 0, 8]))
+                log = stack.enter_context(mock.patch.object(ws, "_log"))
+                status = share.configure({"enabled": True, "directory": "/data/share",
+                                          "username": "test", "password": "secret-fixture"})
+                self.assertFalse(status["running"])
+                self.assertIn("HTTPS 共享启动失败", status["error"])
+                log.assert_called_once()
+                self.assertEqual((log.call_args.kwargs["reason"], log.call_args.kwargs["rc"]), (reason, rc))
+                self.assertNotIn("secret-fixture", repr(log.call_args))
+                self.assertEqual(proc.terminate.call_count, int(rc is None))
+
     def test_webdav_remote_verify_share_certificate_enforces_tls_v1_2(self) -> None:
         from hub.services.webdav_remote import _verify_share_certificate
 

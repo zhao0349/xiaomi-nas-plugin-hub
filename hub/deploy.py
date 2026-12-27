@@ -1371,6 +1371,12 @@ def deploy_uninstall(
         if effective_execute_system and _safe_target(resolved_root, "/etc/systemd/system/xiaomi-plugin-hub.service").is_file():
             _run_sys([systemctl_bin, "disable", "--now", "xiaomi-plugin-hub.service"], check_label="stop and disable hub service")
 
+        # Finish this process's pending writes before withdraw removes Hub logs.
+        # If withdraw fails, leave the handler available to record that failure.
+        persistent_handlers = [h for h in deploy_logger.handlers
+                               if isinstance(h, log_utils.SafePersistentRotatingHandler)]
+        for handler in persistent_handlers:
+            handler.flush()
         try:
             native_entry.withdraw(
                 resolved_root,
@@ -1387,6 +1393,11 @@ def deploy_uninstall(
                 persist=True,
             )
             raise DeployError("UNINSTALL_FAILED", str(exc)) from exc
+
+        # The standard logging shutdown hook must not recreate withdrawn files.
+        for handler in persistent_handlers:
+            deploy_logger.removeHandler(handler)
+            handler.close()
 
         if effective_execute_system:
             _run_sys([systemctl_bin, "daemon-reload"], check_label="systemctl daemon-reload")

@@ -23,6 +23,67 @@ import {
 
 const DEMO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+test('plugin diagnostics stay scoped in preview, direct and prepared downloads', async () => {
+  const router = new DemoBackendRouter();
+  const query = 'includeLogs=1&windowMinutes=15&pluginId=devicemanager';
+  const preview = await (await router.handleFetch(`./api/diagnostics?${query}`)).json();
+  const prepared = await (await router.handleFetch('./api/diagnostics/prepare-download', {
+    method: 'POST', bodyText: JSON.stringify({ includeLogs: true, windowMinutes: 15, pluginId: 'devicemanager' }),
+  })).json();
+  assert.equal(prepared.browserDownloadUrl, `api/diagnostics/download?${query}`);
+  const download = await (await router.handleFetch(prepared.browserDownloadUrl)).json();
+  for (const report of [preview.diagnostics, download]) {
+    assert.equal(report.scope.pluginId, 'devicemanager');
+    assert.deepEqual(report.plugins.packages.map((p: { id: string }) => p.id), ['devicemanager']);
+    assert.equal(report.logs.entries[0].unit, report.plugins.packages[0].service);
+    assert.ok(!('host' in report) && !('preflight' in report) && !('marketSources' in report.hub));
+  }
+  assert.equal((await router.handleFetch('./api/diagnostics?pluginId=no-such-plugin')).status, 404);
+  assert.equal((await router.handleFetch('./api/diagnostics?pluginId=')).status, 400);
+});
+
+test('scoped v2 diagnostics preview and ZIP have independent filters and settings persist until reset', async () => {
+  const router = new DemoBackendRouter();
+  const root = './api/diagnostics';
+  const q = 'scope=plugins&pluginIds=devicemanager%2Cdockerctl&windowMinutes=0';
+  const preview = await (await router.handleFetch(`${root}?${q}&source=dockerctl&level=warning&page=1`)).json();
+  const report = preview.diagnostics;
+  assert.deepEqual(report.scope, { kind: 'plugins', pluginIds: ['devicemanager', 'dockerctl'] });
+  assert.equal(report.schemaVersion, 3);
+  assert.ok(!('host' in report) && report.logs.entries.length);
+  assert.ok(report.logs.entries.every((e: { source: string; level: string }) => e.source === 'dockerctl' && e.level === 'warning'));
+  const prepared = await (await router.handleFetch(`${root}/prepare-download`, {
+    method: 'POST', bodyText: JSON.stringify({ scope: 'plugins', pluginIds: ['devicemanager','dockerctl'], windowMinutes: 0 }),
+  })).json();
+  const res = await router.handleFetch(prepared.browserDownloadUrl);
+  assert.equal(res.headers.get('content-type'), 'application/zip');
+  const buf = new Uint8Array(await res.arrayBuffer());
+  const view = new DataView(buf.buffer);
+  const files: Record<string,string> = {};
+  for (let cursor=0; view.getUint32(cursor,true)===0x04034b50;) {
+    const size=view.getUint32(cursor+18,true), n=view.getUint16(cursor+26,true), start=cursor+30+n;
+    const decoder = new TextDecoder();
+    files[decoder.decode(buf.slice(cursor+30,start))]=decoder.decode(buf.slice(start,start+size));
+    cursor=start+size;
+  }
+  const exported=JSON.parse(files['diagnostics.json']);
+  assert.deepEqual(exported.scope, report.scope);
+  assert.ok(exported.logs.entries.some((e: { source: string; level: string })=>e.source==='devicemanager' && e.level==='info'));
+  assert.ok(files['diagnostics.txt'].includes(exported.generatedAt));
+  assert.ok(files['diagnostics.txt'].includes('event=service_started'));
+  assert.equal((await router.handleFetch(`${root}?scope=plugins&pluginIds=`)).status,400);
+  const all = await (await router.handleFetch(`${root}?scope=all&windowMinutes=60&page=2&cursor=200`)).json();
+  assert.equal(all.diagnostics.pagination.page, 2);
+  const overview=await (await router.handleFetch(`${root}?scope=overview&windowMinutes=60`)).json();
+  assert.equal(overview.diagnostics.logs.entries.length,0);
+  const endpoint='./api/log-settings';
+  assert.equal((await (await router.handleFetch(endpoint)).json()).settings.level,'INFO');
+  const saved=await router.handleFetch(endpoint,{method:'POST',bodyText:JSON.stringify({level:'DEBUG',maxFileMiB:3})});
+  assert.equal(saved.status,200);
+  assert.deepEqual((await (await router.handleFetch(endpoint)).json()).settings,{level:'DEBUG',maxFileMiB:3});
+  assert.equal((await router.handleFetch(endpoint,{method:'POST',bodyText:JSON.stringify({level:'DEBUG',maxFileMiB:100})})).status,400);
+});
+
 test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics, and reset', async () => {
   const router = new DemoBackendRouter();
 
