@@ -316,11 +316,6 @@ def _has_symlink_component(target: Path, *, stop_at: Path | None = None) -> bool
         cur = cur.parent
 
 
-def log_settings_path(root: Path = Path("/")) -> Path:
-    """One machine-wide setting; never stored on the user's data pool."""
-    return Path(root) / "data/plugin/plugin-hub/security/log-settings.json"
-
-
 def validate_log_settings(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict) or raw.keys() != LOG_SETTINGS_DEFAULTS.keys():
         raise ValueError("请选择日志级别和每份日志文件容量")
@@ -334,7 +329,7 @@ def validate_log_settings(raw: Any) -> dict[str, Any]:
 
 
 def read_log_settings(path: Path, *, strict: bool = False) -> dict[str, Any]:
-    """Read bounded, non-secret settings from the fixed private location."""
+    """Read bounded, non-secret settings from the explicitly provided file."""
     try:
         if _has_symlink_component(path):
             raise ValueError("Invalid log settings path")
@@ -757,6 +752,7 @@ def configure_service_logger(
     log_dir: Path | None = None,
     default_log_dir: Path | None = None,
     root: Path | None = None,
+    settings_path: Path | None = None,
     enable_persistent: bool = True,
     level: str | int | None = None,
     stream: Any = None,
@@ -795,16 +791,15 @@ def configure_service_logger(
         persistent_handler.addFilter(redaction_filter)
         logger.addHandler(persistent_handler)
 
-    # Opt only the existing managed loggers into the shared preference. Tests,
-    # explicit custom loggers and old/third-party packages keep their own setup.
-    config_path = None
-    if service_id in SERVICE_LOG_FILENAMES:
-        if root is not None:
-            config_path = log_settings_path(root)
-        elif resolved_dir is not None and resolved_dir.parts[-4:] == ("data", "plugin", "plugin-hub", "logs"):
-            config_path = resolved_dir.parent / "security/log-settings.json"
+    # Shared preferences are an explicit opt-in of the caller or service unit.
+    # This module is vendored by independent plugins: neither their log path
+    # nor sandbox root implies where the host's settings are located.
+    config_path = settings_path
+    if config_path is None:
+        env_path = os.environ.get("XMHUB_LOG_SETTINGS_FILE", "").strip()
+        config_path = Path(env_path) if env_path else None
     if config_path is not None:
-        logger._xmhub_log_settings = _RuntimeLogSettings(config_path, level, max_bytes)
+        logger._xmhub_log_settings = _RuntimeLogSettings(Path(config_path), level, max_bytes)
         refresh_service_logger(logger, force=True)
 
     return logger
@@ -815,6 +810,7 @@ def get_service_logger(
     *,
     default_log_dir: Path | None = None,
     root: Path | None = None,
+    settings_path: Path | None = None,
     enable_persistent: bool = True,
 ) -> logging.Logger:
     """Return a configured service logger, initializing defaults lazily if needed."""
@@ -827,6 +823,7 @@ def get_service_logger(
         service_id,
         default_log_dir=default_log_dir,
         root=root,
+        settings_path=settings_path,
         enable_persistent=enable_persistent,
     )
 

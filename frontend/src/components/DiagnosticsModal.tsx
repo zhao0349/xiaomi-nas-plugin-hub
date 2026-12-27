@@ -5,10 +5,23 @@ import {
   type LogSettings, type LogSettingsResponse, type LoggingLevel,
 } from '../lib/diagnosticsClient';
 import type { CatalogPackage } from '../lib/pluginCardState';
+import { AdaptivePicker } from './AdaptivePicker';
 import { HyperGlassCheckbox } from './HyperGlassCheckbox';
+import { HyperGlassNumberInput } from './HyperGlassNumberInput';
 import { HyperGlassIcon } from './HyperGlassIcon';
 
 const LEVELS: LoggingLevel[] = ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'];
+const RECORD_LEVEL_OPTIONS = LEVELS.map(level => ({ value: level, label: level }));
+const VIEW_LEVEL_OPTIONS: Array<{ value: DiagnosticsLogLevel; label: string }> = [
+  { value: 'all', label: '全部级别' },
+  ...LEVELS.map(level => ({ value: level.toLowerCase() as DiagnosticsLogLevel, label: level })),
+  { value: 'unknown', label: '未知级别' },
+];
+const SCOPE_OPTIONS: Array<{ value: DiagnosticsQuery['scope']; label: string }> = [
+  { value: 'overview', label: '系统概况（不含日志）' },
+  { value: 'all', label: '全部（含日志）' },
+  { value: 'plugins', label: '指定插件（含日志）' },
+];
 
 function LogSettingsPanel({ request }: { request: (settings?: LogSettings) => Promise<LogSettingsResponse> }) {
   const [open, setOpen] = useState(false);
@@ -38,16 +51,16 @@ function LogSettingsPanel({ request }: { request: (settings?: LogSettings) => Pr
       <p>此设置影响使用 Hub 公共日志器的服务。第三方插件及独立日志器可以有自己的设置。设置会保存，重启后仍有效。</p>
       {data && draft && <>
         <div className="hg-diag-field-row">
-          <label>记录级别
-            <select value={draft.level} disabled={busy} onChange={(e) => setDraft({ ...draft, level: e.target.value as LoggingLevel })}>
-              {LEVELS.map(level => <option key={level}>{level}</option>)}
-            </select>
-          </label>
-          <label>单文件容量 (MiB)
-            <input type="number" min={data.limits.minFileMiB} max={data.limits.maxFileMiB} step={1}
+          <AdaptivePicker label="记录级别" ariaLabel="记录级别" sheetTitle="选择记录级别" variant="dual-line"
+            value={draft.level} options={RECORD_LEVEL_OPTIONS} disabled={busy}
+            onChange={level => setDraft({ ...draft, level })} />
+          <div className="hg-diag-number-setting">
+            <label className="hg-picker-label" htmlFor="hg-diag-file-size">单文件容量 (MiB)</label>
+            <HyperGlassNumberInput id="hg-diag-file-size" aria-label="单文件容量 (MiB)"
+              min={data.limits.minFileMiB} max={data.limits.maxFileMiB} step={1}
               value={Number.isFinite(draft.maxFileMiB) ? draft.maxFileMiB : ''} disabled={busy}
-              onChange={(e) => setDraft({ ...draft, maxFileMiB: e.currentTarget.valueAsNumber })} />
-          </label>
+              onChange={value => setDraft({ ...draft, maxFileMiB: value.trim() === '' ? NaN : Number(value) })} />
+          </div>
         </div>
         <p>默认 {data.defaults.level}。关键日志每服务保留当前文件和上一份，单文件 {data.limits.minFileMiB}–{data.limits.maxFileMiB} MiB。
           DEBUG 会增加临时日志量，DEBUG 日志默认只进入易失日志；分享前请检查内容。</p>
@@ -109,6 +122,10 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
     setKeyword(''); setFrom(''); setTo('');
     onQueryChange({ ...query, ...DEFAULT_VIEW_FILTERS, scope, pluginIds, windowMinutes: scope === 'overview' ? 60 : query.windowMinutes }, generate);
   };
+  const sourceOptions = useMemo(() => [
+    { value: '', label: '全部来源' },
+    ...(report?.logs.sources ?? []).map(source => ({ value: source.id, label: source.label })),
+  ], [report?.logs.sources]);
   const page = report?.pagination;
   const logCount = report?.logs.entries.length || 0;
   const updateLabel = summary
@@ -125,14 +142,11 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
       </div>
       <div className="hg-diagnostics-controls">
         <div className="hg-diagnostics-controls-main">
-          <label className="hg-diag-field-row">导出范围
-            <select aria-label="导出范围" value={query.scope} disabled={loading}
-              onChange={(e) => changeScope(e.target.value as DiagnosticsQuery['scope'])}>
-              <option value="overview">系统概况（不含日志）</option>
-              <option value="all">全部（含日志）</option>
-              <option value="plugins">指定插件（含日志）</option>
-            </select>
-          </label>
+          <div className="hg-diag-field-row">
+            <AdaptivePicker label="导出范围" ariaLabel="导出范围" sheetTitle="选择导出范围" variant="dual-line"
+              value={query.scope} options={SCOPE_OPTIONS} disabled={loading}
+              onChange={scope => changeScope(scope)} />
+          </div>
           {query.scope === 'plugins' && <div className="hg-diag-plugin-list" aria-label="选择受管插件">
             {installed.length ? installed.map(pkg => <HyperGlassCheckbox key={pkg.id}
               id={`diag-scope-${pkg.id}`} label={pkg.name} checked={query.pluginIds.includes(pkg.id)} disabled={loading}
@@ -166,19 +180,12 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
       }}>
         <strong>仅筛选当前查看内容（不影响 ZIP 导出）</strong>
         <div className="hg-diag-field-row">
-          <label>级别
-            <select value={query.level} disabled={loading} onChange={e => onQueryChange({ ...query, level: e.target.value as DiagnosticsLogLevel, page: 1, cursorHistory: [] })}>
-              <option value="all">全部级别</option>
-              {LEVELS.map(level => <option key={level} value={level.toLowerCase()}>{level}</option>)}
-              <option value="unknown">未知级别</option>
-            </select>
-          </label>
-          <label>来源
-            <select value={query.source} disabled={loading} onChange={e => onQueryChange({ ...query, source: e.target.value, page: 1, cursorHistory: [] })}>
-              <option value="">全部来源</option>
-              {(report?.logs.sources ?? []).map(source => <option key={source.id} value={source.id}>{source.label}</option>)}
-            </select>
-          </label>
+          <AdaptivePicker label="级别" ariaLabel="查看日志级别" sheetTitle="筛选日志级别" variant="dual-line"
+            value={query.level} options={VIEW_LEVEL_OPTIONS} disabled={loading}
+            onChange={level => onQueryChange({ ...query, level, page: 1, cursorHistory: [] })} />
+          <AdaptivePicker label="来源" ariaLabel="查看日志来源" sheetTitle="筛选日志来源" variant="dual-line"
+            value={query.source} options={sourceOptions} disabled={loading}
+            onChange={source => onQueryChange({ ...query, source, page: 1, cursorHistory: [] })} />
         </div>
         <div className="hg-diag-field-row">
           <label>开始时间（本地）<input type="datetime-local" value={from} disabled={loading} max={to || undefined} onChange={e => setFrom(e.target.value)} /></label>

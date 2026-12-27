@@ -32,7 +32,7 @@ from hub import deploy as deploy_mod
 from hub import log_utils
 from hub.deploy import _deploy_lock
 from hub.installer import HubError, HubInstaller
-from hub.native_entry import MANAGED_APP_BRIDGES, page_request
+from hub.native_entry import MANAGED_APP_BRIDGES, hub_log_settings_path, page_request
 from hub.security import (
     BoundedRevocationStore,
     DataPoolSandbox,
@@ -828,20 +828,22 @@ class HubServerTest(unittest.TestCase):
                     {"level": "DEBUG", "maxFileMiB": 9}, {"level": "DEBUG", "maxFileMiB": 1, "path": "/tmp"},
                 ):
                     self.assertEqual(json_request(opener, url, invalid, headers=headers)[0], 400)
-                self.assertFalse(log_utils.log_settings_path(root).exists())
+                self.assertFalse(hub_log_settings_path(root).exists())
                 status, payload, _ = json_request(opener, url, updated, headers=headers)
                 self.assertEqual(status, 200)
                 self.assertEqual(payload["settings"], updated)
+                self.assertEqual(srv.logger.level, logging.DEBUG)
                 self.assertEqual(payload["limits"], {"minFileMiB": 1, "maxFileMiB": 8})
                 self.assertEqual(json_request(opener, url, headers=headers)[1]["settings"], updated)
-                self.assertEqual(log_utils.read_log_settings(log_utils.log_settings_path(root), strict=True), updated)
+                self.assertEqual(log_utils.read_log_settings(hub_log_settings_path(root), strict=True), updated)
                 if os.name == "posix":
-                    self.assertEqual(log_utils.log_settings_path(root).stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(hub_log_settings_path(root).stat().st_mode & 0o777, 0o600)
             finally:
                 srv.shutdown()
                 srv.server_close()
             restored = log_utils.configure_service_logger(
-                "hub", root=root, default_log_dir=root / "data/plugin/plugin-hub/logs")
+                "hub", root=root, default_log_dir=root / "data/plugin/plugin-hub/logs",
+                settings_path=hub_log_settings_path(root))
             self.assertEqual(restored.level, logging.DEBUG)
             log_utils._close_handlers(restored)
 

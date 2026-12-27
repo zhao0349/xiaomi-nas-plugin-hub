@@ -218,12 +218,14 @@ def main(argv: list[str] | None = None) -> int:
                 "hub-restore",
                 root=args.root,
                 default_log_dir=native_entry.hub_log_dir(args.root),
+                settings_path=native_entry.hub_log_settings_path(args.root),
             )
         elif args.command in ("install", "uninstall", "clean-data"):
             cli_logger = log_utils.configure_service_logger(
                 "hub",
                 root=args.root,
                 default_log_dir=native_entry.hub_log_dir(args.root),
+                settings_path=native_entry.hub_log_settings_path(args.root),
             )
 
         installer = HubInstaller(

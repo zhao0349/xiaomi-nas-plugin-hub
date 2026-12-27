@@ -36,6 +36,7 @@ from .native_entry import (
     TRUSTED_PUBLIC_KEY_FILE,
     build_plugin_projection_descriptor,
     hub_log_dir,
+    hub_log_settings_path,
     plugin_projection_key,
     plugin_socket_path,
     socket_bridge_enabled,
@@ -60,16 +61,13 @@ HUB_RESTORE_UNIT_NAME = "xiaomi-plugin-hub-restore.service"
 
 
 def _inject_plugin_log_dir_env(plugin_id: str, svc_content: str) -> str:
-    """Inject XMHUB_LOG_DIR into rendered first-party plugin units without coupling package templates."""
-    if plugin_id not in log_utils.PLUGIN_LOG_SERVICE_IDS:
+    """Pass host-owned log paths only when rendering managed first-party units."""
+    if plugin_id not in log_utils.PLUGIN_LOG_SERVICE_IDS or "[Service]\n" not in svc_content:
         return svc_content
-    if "XMHUB_LOG_DIR=" in svc_content or "[Service]\n" not in svc_content:
-        return svc_content
-    return svc_content.replace(
-        "[Service]\n",
-        "[Service]\nEnvironment=XMHUB_LOG_DIR=/data/plugin/plugin-hub/logs\n",
-        1,
-    )
+    paths = {"XMHUB_LOG_DIR": hub_log_dir(), "XMHUB_LOG_SETTINGS_FILE": hub_log_settings_path()}
+    additions = "".join(f"Environment={name}={path}\n" for name, path in paths.items()
+                        if f"{name}=" not in svc_content)
+    return svc_content.replace("[Service]\n", "[Service]\n" + additions, 1)
 UNINSTALLED_OFFICIAL_STATUSES = frozenset(
     {"not_installed", "uninstalled", "uninstall", "uninstall_offline", "removed", "available"}
 )
@@ -646,6 +644,7 @@ class HubInstaller:
                 "hub",
                 root=self.root,
                 default_log_dir=hub_log_dir(self.root),
+                settings_path=hub_log_settings_path(self.root),
             )
         )
 

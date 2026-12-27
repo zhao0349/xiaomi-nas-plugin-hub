@@ -184,7 +184,7 @@ python3 -m hub.cli --user-id u10001 diagnostics --include-logs --window-minutes 
   ls -la /data/plugin/plugin-hub/logs/
   tail -n 100 /data/plugin/plugin-hub/logs/hub.log
   ```
-- **调整日志设置**：在 Hub 内选择日志级别（`DEBUG`、`INFO`、`WARNING`、`ERROR` 或 `CRITICAL`）和每份持久文件容量，两项均跨重启保留。更新后的内置公共日志器无需重启即可在后续记录时采用设置。DEBUG 事件只进入内存 journal；持久文件按批次刷新，普通事件最多约等待 60 秒，重大故障及时刷写。降低容量不会立即删除旧记录，而是由后续轮转淘汰。若以往手动通过 systemd drop-in 设置过 `XMHUB_LOG_LEVEL`，该显式环境变量优先；第三方作者、自管独立进程和开机恢复脚本也可能有自己的日志配置。
+- **调整日志设置**：在 Hub 内选择日志级别（`DEBUG`、`INFO`、`WARNING`、`ERROR` 或 `CRITICAL`）和每份持久文件容量，两项均跨重启保留。新安装或更新的内置插件在服务启动时获得设置文件位置，此后调整参数无需重启；未更新的旧插件保持原行为。DEBUG 事件只进入内存 journal；持久文件按批次刷新，普通事件最多约等待 60 秒，重大故障及时刷写。降低容量不会立即删除旧记录，而是由后续轮转淘汰。若以往手动通过 systemd drop-in 设置过 `XMHUB_LOG_LEVEL`，该显式环境变量优先；第三方作者、自管独立进程和开机恢复脚本也可能有自己的日志配置。
 
 ### 手动安装第三方插件
 

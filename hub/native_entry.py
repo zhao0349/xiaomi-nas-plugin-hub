@@ -35,6 +35,12 @@ def hub_log_dir(root: Path = Path('/')) -> Path:
     if resolved == Path('/'):
         return Path(BASE / 'logs')
     return resolved / 'data' / 'plugin' / 'plugin-hub' / 'logs'
+
+
+def hub_log_settings_path(root: Path = Path('/')) -> Path:
+    """One Hub-owned setting, passed explicitly to managed loggers."""
+    return hub_log_dir(root).parent / 'security' / 'log-settings.json'
+
 PROXY_TOKEN_FILE = Path(BASE / 'gateway-proxy-token')
 TRUSTED_PUBLIC_KEY_FILE = 'trusted-repository-public.pem'
 TRUSTED_PUBLIC_KEY = Path(BASE / TRUSTED_PUBLIC_KEY_FILE)

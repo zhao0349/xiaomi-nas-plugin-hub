@@ -24,6 +24,7 @@ class LogUtilsTest(unittest.TestCase):
         *,
         log_dir: Path | None = None,
         root: Path | None = None,
+        settings_path: Path | None = None,
         enable_persistent: bool = True,
         level: str | int | None = None,
         max_bytes: int | None = None,
@@ -36,6 +37,7 @@ class LogUtilsTest(unittest.TestCase):
             log_dir=log_dir,
             default_log_dir=default_log_dir,
             root=root,
+            settings_path=settings_path,
             enable_persistent=enable_persistent,
             level=level,
             stream=stream,
@@ -392,12 +394,20 @@ class LogUtilsTest(unittest.TestCase):
             self.assertEqual((log_dir / "hub.log.1").stat().st_size, 4096)
 
     def test_persistent_settings_refresh_and_reload_without_overriding_custom_logger(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"XMHUB_LOG_LEVEL": ""}):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+                "XMHUB_LOG_LEVEL": "", "XMHUB_LOG_SETTINGS_FILE": ""}):
             root = Path(tmp)
-            config = log_utils.log_settings_path(root)
+            config = root / "explicit-settings" / "custom.json"
+            decoy = root / "data/plugin/plugin-hub/security/log-settings.json"
+            atomic_write_private_json(decoy, {"level": "CRITICAL", "maxFileMiB": 8})
+            # Even a root/log directory resembling the host must not imply a
+            # configuration path. An independent build may use that layout.
+            independent, _ = self._make_logger("webdav", root=root)
+            self.assertEqual(independent.level, logging.INFO)
+            self.assertEqual(self._persistent_handler(independent).max_bytes, 1024 * 1024)
             clock = [10.0]
             with patch.object(log_utils.time, "monotonic", side_effect=lambda: clock[0]):
-                logger, stream = self._make_logger("hub", root=root)
+                logger, stream = self._make_logger("hub", root=root, settings_path=config)
                 handler = self._persistent_handler(logger)
                 self.assertEqual((logger.level, handler.max_bytes), (logging.INFO, 1024 * 1024))
                 atomic_write_private_json(config, {"level": "DEBUG", "maxFileMiB": 2})
@@ -409,7 +419,7 @@ class LogUtilsTest(unittest.TestCase):
                 self.assertEqual(handler.max_bytes, 2 * 1024 * 1024)
                 self.assertFalse((handler.log_dir / handler.filename).exists())
                 log_utils._close_handlers(logger)
-                logger, _ = self._make_logger("hub", root=root)
+                logger, _ = self._make_logger("hub", root=root, settings_path=config)
                 self.assertEqual(logger.level, logging.DEBUG)
                 atomic_write_private_json(config, {"level": "ERROR", "maxFileMiB": 1})
                 clock[0] += log_utils.LOG_SETTINGS_CHECK_SECONDS
@@ -418,9 +428,25 @@ class LogUtilsTest(unittest.TestCase):
                 self.assertEqual(self._persistent_handler(logger).max_bytes, 1024 * 1024)
                 ext, _ = self._make_logger("external", root=root)
                 self.assertEqual(ext.level, logging.INFO)
-                custom, _ = self._make_logger("webdav", root=root, level="WARNING", max_bytes=4096)
+                custom, _ = self._make_logger("webdav", root=root, settings_path=config,
+                                              level="WARNING", max_bytes=4096)
                 self.assertEqual(custom.level, logging.WARNING)
                 self.assertEqual(self._persistent_handler(custom).max_bytes, 4096)
+                # First-party unit opt-in works at any explicitly provided path.
+                with patch.dict(os.environ, {"XMHUB_LOG_SETTINGS_FILE": str(decoy)}):
+                    managed, _ = self._make_logger("dockerctl", log_dir=root / "ordinary-logs")
+                    self.assertEqual(managed.level, logging.CRITICAL)
+                    self.assertEqual(self._persistent_handler(managed).max_bytes, 8 * 1024 * 1024)
+                    atomic_write_private_json(decoy, {"level": "DEBUG", "maxFileMiB": 3})
+                    clock[0] += log_utils.LOG_SETTINGS_CHECK_SECONDS
+                    log_utils.log_event(managed, logging.DEBUG, "managed_setting_changed")
+                    self.assertEqual(managed.level, logging.DEBUG)
+                    self.assertEqual(self._persistent_handler(managed).max_bytes, 3 * 1024 * 1024)
+                    explicit = log_utils.get_service_logger("nvr", root=root,
+                                                            default_log_dir=root / "lazy-logs", settings_path=config)
+                    self.addCleanup(log_utils._close_handlers, explicit)
+                    self.assertEqual(explicit.level, logging.ERROR)
+                    self.assertEqual(self._persistent_handler(explicit).max_bytes, 1024 * 1024)
                 config.write_text("not valid json", encoding="utf-8")
                 self.assertEqual(log_utils.read_log_settings(config), log_utils.LOG_SETTINGS_DEFAULTS)
                 with self.assertRaises(ValueError):

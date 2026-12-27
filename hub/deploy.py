@@ -866,6 +866,7 @@ def _execute_hub_deploy(
         "hub-deploy",
         root=resolved_root,
         default_log_dir=native_entry.hub_log_dir(resolved_root),
+        settings_path=native_entry.hub_log_settings_path(resolved_root),
     )
     log_utils.log_event(
         deploy_logger,
@@ -1213,6 +1214,7 @@ def deploy_repair(
         "hub-deploy",
         root=resolved_root,
         default_log_dir=native_entry.hub_log_dir(resolved_root),
+        settings_path=native_entry.hub_log_settings_path(resolved_root),
     )
     log_utils.log_event(
         deploy_logger,
@@ -1337,6 +1339,7 @@ def deploy_uninstall(
         "hub-deploy",
         root=resolved_root,
         default_log_dir=native_entry.hub_log_dir(resolved_root),
+        settings_path=native_entry.hub_log_settings_path(resolved_root),
     )
     log_utils.log_event(
         deploy_logger,
@@ -1808,6 +1811,7 @@ def main(argv: list[str] | None = None) -> int:
                     "hub-deploy",
                     root=args.root,
                     default_log_dir=native_entry.hub_log_dir(args.root),
+                    settings_path=native_entry.hub_log_settings_path(args.root),
                 )
                 log_utils.log_event(
                     err_logger,
@@ -1834,6 +1838,7 @@ def main(argv: list[str] | None = None) -> int:
                     "hub-deploy",
                     root=args.root,
                     default_log_dir=native_entry.hub_log_dir(args.root),
+                    settings_path=native_entry.hub_log_settings_path(args.root),
                 )
                 log_utils.log_event(
                     err_logger,

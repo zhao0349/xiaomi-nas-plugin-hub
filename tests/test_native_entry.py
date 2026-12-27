@@ -933,6 +933,30 @@ class NativeEntryTest(unittest.TestCase):
             help_proc = subprocess.run([sys.executable, str(extract_v / "runtime/server.py"), "--help"], cwd=str(work), capture_output=True, text=True, check=False)
             self.assertEqual(help_proc.returncode, 0, msg=help_proc.stderr)
 
+            # Import the *packaged* logger outside the Hub repository. Without
+            # the explicit opt-in it must ignore even a host-shaped decoy.
+            simulated = work / "standalone-root"
+            logs = simulated / "data/plugin/plugin-hub/logs"
+            decoy = logs.parent / "security/log-settings.json"
+            decoy.parent.mkdir(parents=True)
+            decoy.write_text('{"level":"CRITICAL","maxFileMiB":8}', encoding="utf-8")
+            explicit = work / "author-settings.json"
+            explicit.write_text('{"level":"DEBUG","maxFileMiB":3}', encoding="utf-8")
+            code = (
+                "import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); "
+                "from hub.log_utils import configure_service_logger, SafePersistentRotatingHandler; "
+                "l=configure_service_logger('dockerctl',root=Path(sys.argv[2])); "
+                "h=next(h for h in l.handlers if isinstance(h,SafePersistentRotatingHandler)); "
+                "print(l.level,h.max_bytes)"
+            )
+            env = {**os.environ, "XMHUB_LOG_DIR": str(logs), "XMHUB_LOG_LEVEL": "",
+                   "XMHUB_LOG_SETTINGS_FILE": ""}
+            args = [sys.executable, "-B", "-c", code, str(extract_v / "runtime/_vendor"), str(simulated)]
+            for config, expected in (("", "20 1048576"), (str(explicit), "10 3145728")):
+                env["XMHUB_LOG_SETTINGS_FILE"] = config
+                proc = subprocess.run(args, cwd=work, env=env, capture_output=True, text=True, check=True)
+                self.assertEqual(proc.stdout.strip(), expected)
+
             # verify_release blocks missing security.py and plugin-hub/ coupling
             (adapters_v / "dockerctl" / "spec.json").write_text(json.dumps({**spec, "vendorModules": ["hub/services/dockerctl_service.py"]}), encoding="utf-8")
             inc_cat = work / "inc_cat"

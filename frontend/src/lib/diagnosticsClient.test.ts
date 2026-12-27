@@ -334,6 +334,8 @@ test('scoped query rejects unscoped/mismatched reports and separates view filter
   assert.ok(html.includes('仅筛选当前查看内容') && html.includes('hg-diagnostics-preview'));
   assert.ok(!html.includes('hg-diagnostics-summary') && !html.includes('软件源与存储池'));
   assert.ok(html.includes('未知级别'));
+  assert.ok(html.includes('aria-label="查看日志级别"') && html.includes('aria-label="查看日志来源"'));
+  assert.ok(!html.includes('<select'));
 });
 
 test('DiagnosticsModal preserves overview summary and shows explicit time/export and paging controls', () => {
@@ -347,6 +349,7 @@ test('DiagnosticsModal preserves overview summary and shows explicit time/export
   const html = renderToStaticMarkup(React.createElement(DiagnosticsModal, { ...common, query: overview, snapshot: overviewSnapshot }));
   for (const token of ['hg-diagnostics-modal','hg-diagnostics-download-notice','客户端已响应下载请求','hg-diagnostics-summary','hg-diagnostics-preview','Hub v1.3.4','Schema v2','系统概况（不含日志）']) assert.ok(html.includes(token), token);
   assert.ok(!html.includes('hg-diag-window-180'));
+  assert.ok(html.includes('aria-label="导出范围"') && html.includes('hg-picker-trigger'));
   const all = { ...overview, scope: 'all' as const, windowMinutes: 0 };
   const allSnap = serializeScopedDiagnosticsSnapshot({ ...report, scope: { kind: 'all', pluginIds: [] },
     options: { ...report.options, windowMinutes: 0, includeLogs: true },
@@ -373,5 +376,5 @@ test('ThemeSwitch renders compact icon-only controls and Hub overflow menu house
   assert.ok(appSrc.includes('hg-menu-theme-section'));
   assert.ok(appSrc.includes('主题切换'));
   assert.ok(appSrc.includes('id="diagnosticsBtn"') && appSrc.includes('role="menuitem"'));
-  assert.ok(modalSrc.includes('aria-label="导出范围"') && modalSrc.includes('日志记录与保留设置'));
+  assert.ok(modalSrc.includes('ariaLabel="导出范围"') && modalSrc.includes('日志记录与保留设置'));
 });

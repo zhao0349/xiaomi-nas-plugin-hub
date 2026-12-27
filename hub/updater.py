@@ -275,7 +275,8 @@ def _verified_archive(
         return archive
     except HubUpdateError as exc:
         log_utils.log_event(
-            log_utils.get_service_logger("hub-update", default_log_dir=native_entry.hub_log_dir()),
+            log_utils.get_service_logger("hub-update", default_log_dir=native_entry.hub_log_dir(),
+                                         settings_path=native_entry.hub_log_settings_path()),
             logging.WARNING,
             "hub_update_download_or_verify_failed",
             error_code=exc.code,
@@ -284,7 +285,8 @@ def _verified_archive(
         raise
     except (OSError, http.client.HTTPException, ValueError, SignatureError) as exc:
         log_utils.log_event(
-            log_utils.get_service_logger("hub-update", default_log_dir=native_entry.hub_log_dir()),
+            log_utils.get_service_logger("hub-update", default_log_dir=native_entry.hub_log_dir(),
+                                         settings_path=native_entry.hub_log_settings_path()),
             logging.ERROR,
             "hub_update_assets_unavailable",
             exc_type=type(exc).__name__,
@@ -356,6 +358,7 @@ def _apply_release(
             "hub-update",
             root=root,
             default_log_dir=native_entry.hub_log_dir(root),
+            settings_path=native_entry.hub_log_settings_path(root),
         )
         try:
             failure = json.loads(proc.stdout)
@@ -813,6 +816,7 @@ def run_update(root: Path, user_id: str) -> bool:
         "hub-update",
         root=root,
         default_log_dir=native_entry.hub_log_dir(root),
+        settings_path=native_entry.hub_log_settings_path(root),
     )
     update_dir = root / HUB_BASE_POSIX.lstrip("/") / "update"
     state_file = update_dir / "status.json"

@@ -110,7 +110,7 @@ Go 可用 `fmt.Fprintln(os.Stderr, "<4>event=sync_failed stage=fetch code=UPSTRE
 
 请机主在 Hub 的插件诊断入口选取该插件，复现问题后导出最近的脱敏日志供你分析；分享前仍应人工核对。旧版本若只支持全局诊断，分享前请提取本插件相关信息，不要将整份全机报告公开发送。日志受时间窗口、条数和字节数限制；首次安装失败后若受管状态已回滚，报告可能只含 Hub 的安装失败记录。Hub 不读取插件自行保存的任意路径或独立服务的日志，不保证 journal 跨整机重启保留。请保留 SDK 默认生成的 `xmhub-<id>.service` 单元名称；自定义非标准单元仍可安装，但单插件诊断只提供版本，不读取该单元状态或日志。已有插件使用标准错误流输出即可，不需要更换包格式或迁移数据。
 
-Hub 的全局日志设置仅自动控制采用 Hub 公共 Python 日志工具的内置服务，不强制覆盖第三方自己的日志器。作者若愿意支持机主的统一级别，可以读取 `/data/plugin/plugin-hub/security/log-settings.json` 的 `level`（例如 `{"level":"INFO","maxFileMiB":1}`），缺失或读取失败时使用 INFO；只接受 DEBUG、INFO、WARNING、ERROR、CRITICAL 五种级别，并按自身需要在启动或后续操作时刷新。非 root 子进程可由作者的主服务传递级别，不必修改目录权限。该设置中的容量只管理 Hub 持久日志，不要求第三方建立额外文件或持久保存 DEBUG。
+Hub 的全局日志设置仅自动控制采用 Hub 公共 Python 日志工具的内置服务，不强制覆盖第三方自己的日志器。作者若愿意支持统一日志级别，可在运行环境明确提供 `XMHUB_LOG_SETTINGS_FILE` 时读取该文件的 `level`（例如 `{"level":"INFO","maxFileMiB":1}`），普通独立插件默认不提供此变量，缺失或读取失败时使用 INFO，不主动探查 Hub 私有目录；只接受 DEBUG、INFO、WARNING、ERROR、CRITICAL 五种级别，并按自身需要在启动或后续操作时刷新。非 root 子进程可由作者的主服务传递级别，不必修改目录权限。该设置中的容量只管理 Hub 持久日志，不要求第三方建立额外文件或持久保存 DEBUG。
 
 ## 签名并运行独立软件源
 

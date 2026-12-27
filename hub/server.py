@@ -481,6 +481,7 @@ class HubWebServer(ThreadingHTTPServer):
                             "hub",
                             root=installer.root,
                             default_log_dir=native_entry.hub_log_dir(installer.root),
+                            settings_path=native_entry.hub_log_settings_path(installer.root),
                         )
                     )
                 )
@@ -2542,7 +2543,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _handle_log_settings(self, *, mutate: bool) -> None:
         if not self._require_auth(mutate=mutate):
             return
-        path = log_utils.log_settings_path(self.hub_server.installer.root)
+        path = native_entry.hub_log_settings_path(self.hub_server.installer.root)
         if mutate:
             try:
                 body = self._read_strict_json_dict(max_bytes=1024, allowed_keys=set(log_utils.LOG_SETTINGS_DEFAULTS),
@@ -3871,6 +3872,7 @@ def main(argv: list[str] | None = None) -> int:
         "hub",
         root=args.root,
         default_log_dir=native_entry.hub_log_dir(args.root),
+        settings_path=native_entry.hub_log_settings_path(args.root),
     )
     installer = HubInstaller(
         catalog_dir=args.catalog_dir,

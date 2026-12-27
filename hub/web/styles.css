@@ -7286,13 +7286,18 @@ html {
   gap: 8px;
   align-items: center;
 }
-.hg-diag-field-row label {
+.hg-diag-field-row > label {
   display: flex;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
 }
-.hg-diag-field-row input, .hg-diag-field-row select {
+.hg-diag-field-row > .hg-adaptive-picker,
+.hg-diag-field-row > .hg-diag-number-setting {
+  flex: 1 1 150px;
+  min-width: 0;
+}
+.hg-diag-field-row > label > input {
   max-width: 100%;
   min-width: 0;
   font: inherit;
