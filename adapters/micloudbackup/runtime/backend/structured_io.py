@@ -419,6 +419,8 @@ def read_existing_json_file(
     sandbox: DataPoolSandbox,
     logical_path: str,
     max_bytes: int | None = None,
+    *,
+    digest_update: Callable[[bytes], None] | None = None,
 ) -> Any | None:
     """Safely read an existing regular JSON file inside `DataPoolSandbox`.
 
@@ -456,6 +458,8 @@ def read_existing_json_file(
                 f"本地归档 JSON 根节点为空（null），已中止覆盖以保护历史数据：{logical_path}",
                 500,
             )
+        if digest_update is not None:
+            digest_update(raw)
         return parsed
     except OSError as exc:
         raise MiCloudError("STRUCTURED_ARCHIVE_CORRUPT", f"读取本地归档文件失败，已中止覆盖以保护历史数据：{logical_path}", 500) from exc

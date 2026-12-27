@@ -38,7 +38,7 @@
 
 1. **登录与无感冷换签**：
    - **扫码登录（主路径）**：直接请求 `account.xiaomi.com/pass/serviceLogin?sid=i.mi.com&_json=true&_locale=zh_CN` 与 `longPolling/loginUrl` 获取可复用 `passToken`，轮询确认后跳过未签名跳转链，立即通过 `pc_silent`（携带 `trust_device_auth_token`）与 `i.mi.com/api/user/login` 冷换签获取 `serviceToken`。
-   - **账号密码登录**：支持手工输入、主动刷新图形验证码与短信/邮箱二次验证（优先 `trust=true`），同样经冷换签获取 `serviceToken`。
+   - **账号密码登录**：支持手工输入、主动刷新图形验证码、短信/邮箱二次验证（优先 `trust=true`）以及小米双重认证 `TRUST_DEVICE`（`_flag=33554432`，覆盖设备 6 位验证码与推送弹窗确认），同样经冷换签获取 `serviceToken`。上游返回 2 种及以上可用验证方式时，后端先完成预检而不自动发送短信、邮件或推送，待用户选定并确认后才触发发送，且尊重 `showFastUpdateEmailLink` 与 `code=0 + location`（`reason=2` 拦截）等上游标记。登录失败时按官方中文文案映射常见错误码，`identity_list`、`identity_preflight`、`identity_send`、`identity_verify` 与 `identity_push_poll` 仅记录有限的数字方式枚举与脱敏状态。
    - **导入 cURL / `passToken`（兜底）**：兼容 bash、PowerShell 与 cmd 风格的 DevTools cURL 或手动填写 `userId` + `passToken`，通过实时校验后才会落盘。
    - **Cookie 保护**：临时登录会话遵循服务端对验证码状态及当前作用域内新签发凭据的明确撤销；冷换签仅在跳转完整成功并取得有效 `serviceToken` 后更新已保存的会话，防止异常回包覆盖原有凭据。冷换签具备单账号互斥锁与失败冷却，区分瞬时服务故障与凭据失效。
 2. **端到端加密（Keybag）解锁与分块解密**：
@@ -82,13 +82,18 @@
 
 | 方法与路径 | 说明 |
 | :--- | :--- |
-| `GET /api/state` | 返回全局队列与运行态、全部账号脱敏摘要（`accountId`、`maskedUserId`、`nickname`、`status`、`quotaUsedBytes`、`quotaTotalBytes`、`quotaLevel`、`e2eeStatus`、`e2eeUnlocked`、`maxAppKeyVersion`、`localMaxAppKeyVersion`、`lastCheckAt`、`lastError`、`realtimeStatus`（枚举：`disabled` / `connecting` / `connected` / `reconnecting` / `auth_expired`）、`realtimeLastEventAt`）、全部任务摘要（含 `realtimeEnabled`）及最近运行记录。 |
+| `GET /api/state` | 返回全局队列与运行态、全部账号脱敏摘要（`accountId`、`maskedUserId`、`nickname`、`status`、`quotaUsedBytes`、`quotaTotalBytes`、`quotaLevel`、`e2eeStatus`、`e2eeUnlocked`、`maxAppKeyVersion`、`localMaxAppKeyVersion`、`lastCheckAt`、`lastError`、`realtimeStatus`（枚举：`disabled` / `connecting` / `connected` / `reconnecting` / `auth_expired`）、`realtimeLastEventAt`）、全部任务摘要（含 `realtimeEnabled`）、最近运行记录及 `runHistoryLimit`。 |
+| `GET /api/accounts` | 仅返回全部账号脱敏摘要 `accounts`，供工作台账号页签局部刷新。 |
+| `GET /api/tasks` | 仅返回 `defaultDataRoot`、`queue` 与全部任务摘要 `tasks`，供工作台任务页签局部刷新。 |
 | `POST /api/accounts/login-qr/start` | 可选 `{"reloginAccountId"?: "..."}`。启动异步扫码会话，返回 `flowId`、`qrDataUrl`、`timeoutSec` 与 `status: "waiting"`。 |
 | `GET /api/accounts/login-qr/status?flowId=...` | 非阻塞查询扫码状态（`waiting` / `scanned` / `completed` / `expired` / `error` / `cancelled`）；完成后附带 `account` 摘要。扫码被拒绝或服务持续异常返回 `error`，不误报二维码过期；会话不存在返回 `404 QR_FLOW_NOT_FOUND`，需重新获取二维码。 |
 | `POST /api/accounts/login-qr/cancel` | 请求 `{"flowId": "..."}`，立即取消并清理扫码会话。 |
-| `POST /api/accounts/login-password/start` | 请求 `{"account": "...", "password": "...", "captchaCode"?: "...", "flowId"?: "...", "reloginAccountId"?: "..."}`。返回 `status`（`"completed"` / `"captcha_required"` / `"twofa_required"`）；如需图形验证码返回 `flowId` 与 `captchaDataUrl`，由用户手工输入图片中的字符；如需二次验证返回 `flowId` 与脱敏目标 `maskedTarget`。验证码会话失效时返回 `404 LOGIN_FLOW_NOT_FOUND`，须使用账号密码重新发起登录。 |
+| `POST /api/accounts/login-password/start` | 请求 `{"account": "...", "password": "...", "captchaCode"?: "...", "flowId"?: "...", "reloginAccountId"?: "..."}`。返回 `status`（`"completed"` / `"captcha_required"` / `"twofa_required"`）；如需图形验证码返回 `flowId` 与 `captchaDataUrl`，由用户手工输入图片中的字符；如需二次验证返回 `flowId`、`channel`、`maskedTarget`、`devices`、`challengeSent` 与 `availableChannels`（存在 2 种及以上可用方式时 `challengeSent` 为 `false`，须由用户显式确认发送）。验证码会话失效时返回 `404 LOGIN_FLOW_NOT_FOUND`，须使用账号密码重新发起登录。 |
 | `POST /api/accounts/login-password/captcha-refresh` | 请求 `{"flowId": "..."}`，主动刷新当前密码登录的图形验证码，成功返回 `flowId` 与新的 `captchaDataUrl`；保留当前会话并由用户重新输入图片中的字符。明确未建立连接时返回 `502 LOGIN_CAPTCHA_FETCH_FAILED`（可继续刷新）；会话失效或无法确认刷新结果时返回 `404 LOGIN_FLOW_NOT_FOUND`（重新发起账号密码登录）；同一会话正在处理其他请求返回 `409 LOGIN_FLOW_BUSY`（稍后重试）。 |
-| `POST /api/accounts/login-password/verify` | 请求 `{"flowId": "...", "code": "..."}`，提交短信或邮箱二次验证码完成登录。短信或邮箱验证码错误时返回 `LOGIN_2FA_WRONG`，可在原会话内重试。 |
+| `POST /api/accounts/login-password/twofa-select` | 请求 `{"flowId": "...", "channel": "device_push" 或 "device_code" 或 "phone" 或 "email"}`，在当前 2FA 会话内选定验证方式并触发推送或发码（亦用于重新推送/重发）；成功发码后，上游若提供有效等待时间，响应会附带可选的 `resendCooldownSec`（秒，首次自动发码亦同）。当前方式的验证码已成功发送时，等待期间可输入验证码、切换方式或取消；若重发或切换方式被明确拒绝且此前当前短信/邮箱验证码已成功发送，则可能返回原方式的 `channel`、`challengeSent: true` 及 `sendError`：表示此次发送未成功，但可尝试提交此前收到的验证码，是否有效以小米校验为准。若发送时遇到网络异常且未确认会话失效，也可能保留此前明确已发的当前验证码，并提示本次发送结果未知，不将新发送冒认为成功。没有已确认发码的当前方式或会话已失效时，不声称旧码仍可提交。成功切换方式或进入新的验证步骤后，不复用先前的验证码。若设备推送上一条轮询仍在途，短时等待其结果；预算耗尽时返回 `409 LOGIN_FLOW_BUSY`，不发送新验证请求，保留原设备确认流程，用户可稍后重试或取消。会话仍有效时可以选择其他验证方式。 |
+| `GET /api/accounts/login-password/twofa-status?flowId=...` | 查询设备确认进度。返回 `twofa_required` 时，`challenge` 是同一会话的下一步验证要求；停止原轮询，等用户选择并确认。`completed` 附带 `account` 摘要；带 `terminal: true` 的错误表示不能重发旧步骤，其余状态为 `idle` / `waiting` / `expired` / `error`，会话不存在返回 `404 LOGIN_FLOW_NOT_FOUND`。 |
+| `POST /api/accounts/login-password/verify` | 请求 `{"flowId": "...", "code": "..."}`，提交设备、短信或邮箱验证码。只有 `completed` 且附带 `account` 时才算登录成功；如返回 `twofa_required`，沿用同一 `flowId`，清空前一步输入，根据新方式等待用户再次确认发送，即使只剩一种方式也不会自动发送。验证码错误时返回 `LOGIN_2FA_WRONG`，可在原会话内重试；未触发发送前提交返回 `400 LOGIN_INVALID_INPUT`。 |
+| `POST /api/accounts/login-password/cancel` | 请求 `{"flowId": "..."}`，取消密码登录会话并终止对应的设备推送轮询线程。 |
 | `POST /api/accounts/import-credentials` | 请求 `{"curlText"?: "...", "userId"?: "...", "passToken"?: "...", "deviceId"?: "...", "trustDeviceAuthToken"?: "...", "serviceToken"?: "...", "reloginAccountId"?: "..."}`。实时验证通过后保存或更新账号。 |
 | `POST /api/accounts/refresh` | 请求 `{"accountId": "..."}`。刷新账号资料、配额与 E2EE 状态（必要时触发冷换签）。 |
 | `POST /api/accounts/delete` | 请求 `{"accountId": "...", "deleteTasks"?: true}`。移除账号凭据、E2EE 密钥与可选关联任务（**不会**删除 NAS 上已备份的媒体文件）。 |
@@ -117,7 +122,8 @@
 | `POST /api/tasks/verify` | 请求 `{"taskId": "...", "mode": "quick" 或 "deep"}`。将本地完整性校验任务加入全局串行队列（`quick` 检查存在性与文件大小，`deep` 逐文件重算 SHA-1 比对账本 `disk_sha1`）。对于已确认云端与本地均已删除的文件（包括增量同步已标记 `cloud_deleted` 的条目，或校验时在线探测返回 `50050` 的本地缺失条目，单次校验在线探测上限 50 项，按持久化游标轮转；网络或认证异常时不判定为删除，下次校验从未完成的探测项继续），自动清理其账本记录且不计入缺失异常。 |
 | `GET /api/tasks/verify-report?taskId=...` | 返回最近一次校验摘要与异常明细列表 `report`（含 `status`、`expectedSize`、`actualSize`、`suspectedCorrupted`、`defaultAction`、`cloudDeleted` 及自动清理计数 `prunedDeletedCount`；当云端 >= 64 KiB 且本地为 0 B 或小于云端 50% 时标为疑似损坏并预选 `overwrite`）。 |
 | `POST /api/tasks/repair` | 请求 `{"taskId": "...", "actions": [{"itemId": "...", "action": "redownload" / "overwrite" / "copy" / "forget"}]}`。按用户显式确认逐项执行补拉、覆盖重下、保留原文件另存副本或仅移除失效账本记录（`forget`，不触碰本地文件且支持离线执行）；执行中若遇到云端已删除（`50050`），本地文件不存在时自动清理账本与报告记录，本地仍有文件时则保留文件并标记 `cloudDeleted: true` 供用户决定是否移除记录。 |
-| `GET /api/runs?taskId=...&limit=...` | 查询运行记录（状态、触发方式 `manual` / `schedule` / `realtime` / `retry` / `verify` / `repair`、开始/结束时间、下载/跳过/失败数、传输字节数、摘要信息）。 |
+| `GET /api/runs?taskId=...&limit=...` | 查询运行记录（状态、触发方式 `manual` / `schedule` / `realtime` / `retry` / `verify` / `repair`、开始/结束时间、下载/跳过/失败数、传输字节数、摘要信息）及当前保留上限 `runHistoryLimit`。 |
+| `POST /api/runs/settings` | 请求 `{"limit": 30 或 50 或 100}`。更新运行记录保留上限并立即裁剪超出条数的旧记录（调大上限时不回补已删除记录），返回 `runHistoryLimit`、`deletedCount` 与裁剪后的 `recentRuns`。 |
 | `GET /healthz` | 由 `sdk_http.py` 统一响应，任务运行期间返回 `deferUpdate: true` 以推迟自动更新。 |
 
 ## 5. 原位重建（离线原型）

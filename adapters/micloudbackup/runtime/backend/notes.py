@@ -229,7 +229,7 @@ def list_private_notes(
             "ts": str(_millis()),
         }
         if last_note_id:
-            params["lastNoteId"] = last_note_id
+            params["noteId"] = last_note_id
         st, payload = client.get_json(f"/note/full/folder?{urllib.parse.urlencode(params)}")
         data = _require_envelope_data(st, payload, "拉取私密笔记列表失败")
 
@@ -282,6 +282,18 @@ def fetch_note_detail(client: MiCloudClient, note_id: str) -> dict[str, Any]:
     return entry
 
 
+def _serialize_sync_token(raw: Any) -> str:
+    if raw is None or isinstance(raw, bool):
+        return ""
+    if isinstance(raw, dict):
+        if not raw:
+            return ""
+        return json.dumps(raw, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    if isinstance(raw, (str, int)):
+        return str(raw).strip()
+    return ""
+
+
 def _collect_todo_records(
     client: MiCloudClient,
     *,
@@ -324,7 +336,7 @@ def _collect_todo_records(
         if last_page:
             completed = True
             break
-        next_tok = str(data.get("syncToken") or "").strip()
+        next_tok = _serialize_sync_token(data.get("syncToken"))
         if not next_tok or next_tok == sync_token or next_tok in seen_tokens:
             raise MiCloudError("PAGINATION_INCOMPLETE", "待办清单分页游标停滞或循环，未到达末页", 502)
         if sync_token:
@@ -412,10 +424,30 @@ def decrypt_note_entry(entry: dict[str, Any], micloud_keys: dict[int, str]) -> d
     enc = out.get("encryptInfo") if isinstance(out.get("encryptInfo"), dict) else None
     if enc is not None and enc.get("encryptedRecordKey"):
         rkey, riv = unwrap_record_key(enc, micloud_keys)
-        for field in ("content", "snippet", "subject"):
-            raw_val = out.get(field)
-            if isinstance(raw_val, str) and raw_val:
-                out[field] = decrypt_e2ee_text_with_key(raw_val, rkey, riv)
+        raw_content = out.get("content")
+        content_decrypted = False
+        if isinstance(raw_content, str) and raw_content:
+            out["content"] = decrypt_e2ee_text_with_key(raw_content, rkey, riv)
+            content_decrypted = True
+        raw_snippet = out.get("snippet")
+        if isinstance(raw_snippet, str) and raw_snippet:
+            try:
+                out["snippet"] = decrypt_e2ee_text_with_key(raw_snippet, rkey, riv)
+            except E2eeError:
+                # Xiaomi Cloud truncates encrypted Base64 `content` into `snippet` (e.g. 512 chars),
+                # dropping the AES-GCM auth tag. Reuse verified plaintext only for strict prefixes.
+                if (
+                    content_decrypted
+                    and isinstance(raw_content, str)
+                    and len(raw_snippet) < len(raw_content)
+                    and raw_content.startswith(raw_snippet)
+                ):
+                    out["snippet"] = str(out["content"])[:200]
+                else:
+                    raise
+        raw_subject = out.get("subject")
+        if isinstance(raw_subject, str) and raw_subject:
+            out["subject"] = decrypt_e2ee_text_with_key(raw_subject, rkey, riv)
     extra_parsed = _parse_extra_info(out.get("extraInfo"))
     if extra_parsed:
         out["extraInfo"] = extra_parsed
