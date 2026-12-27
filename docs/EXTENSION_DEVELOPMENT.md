@@ -79,6 +79,8 @@
 
 SDK 默认打包生成 `entry.type = unix-http` 的 `bundle-v1` 格式插件包。安装器负责托管程序目录 `/data/plugin/<id>/current`、systemd 服务单元、Nginx 反向代理、入口图标及固件注册投影；适配器会自动监听专属路径 `/run/xmhub-<id>/http.sock`，将已经过 Hub 认证的请求（含 `GET` 与 `POST`）转发给插件后端，并通过 `GET /healthz` 返回存活状态、最近一次已认证用户活跃时间戳 `lastUserActivityAt`，以及是否需要推迟重启更新的 `deferUpdate`（及可选 `deferReason`）。带有后端的插件如需在特定任务执行期间阻止自动更新重启服务，可在 `backend/app.py` 中额外导出无参函数 `defer_update()`，返回布尔值或 `(defer: bool, reason: str)` 元组。后端代码可直接读取 WSGI 环境变量 `environ["REMOTE_USER"]` 获取当前已认证的机主 ID，也能正常读取随包打包的资源文件；但若后端用到额外解释器、二进制程序或第三方库，作者必须确保其兼容目标 NAS 固件环境并将依赖随包附上。
 
+受管 SDK 服务停止（例如升级、重启或 UPS 触发系统关机）时，运行时收到 SIGTERM/SIGINT 后不再接收新 HTTP 请求，等待已接受的请求返回，再正常退出 Python。后端可在 `backend/app.py` 导出两个可选的无参函数：`begin_shutdown()` 在停止受理请求后、等待在途请求之前调用，只用于发出停止或取消信号（不要等待线程或关闭仍在使用的资源）；`shutdown()` 在请求排空后、Python 退出前调用，用于保存已有断点并关闭资源，未能完整收尾可返回 `False`。两个函数均须幂等、尽量短时，不要覆盖 SDK 的停机信号处理。现有 `atexit.register(close)` 用法仍兼容，但对于需要显式取消的线程池等后台任务，应优先使用 `shutdown()`，避免 Python 在执行 atexit 前等待线程结束。新生成的 systemd 单元停机总上限为 30 秒，若正在处理的请求无法及时结束，可能连同退出函数一起被强制终止；突然断电也不会执行退出函数。插件的子进程可能同时收到 systemd 的停机信号，作者需自行处理子进程的正常退出。因此重要状态仍应在运行过程中原子持久化，并在启动时对账或恢复。既有插件包不需要迁移数据，但只有重新使用新版 SDK 打包安装后才具有此退出行为。
+
 需要注意，小米 Windows 客户端内的微应用资源有时会通过客户端本地 HTTPS 代理访问。因此需要请求后端接口的前端页面，应在 HTML `<head>` 中加入 `<meta name="plugin-base-path" content="__COMMUNITY_BASE_PATH__">`，交由 Hub 在渲染时注入真实入口前缀；构造接口请求地址时，Windows 微应用环境应相对于宿主提供的 HTTP(S) `window.__MICRO_APP_PUBLIC_PATH__` 解析，普通浏览器则可直接基于 `document.baseURI` 解析，并在调用 `fetch` 时统一携带 `credentials: 'include'` 以沿用客户端访问凭据。日后更新前端静态脚本时，建议更换带版本参数的 URL 以免客户端复用旧缓存（具体写法可参考[NAS 便笺的请求实现](https://github.com/zhao0349/xmhub-quicknote/blob/main/ui/note.js)）。
 
 在路由参数传递方面，例如请求 `GET /api/extensions?keyword=PNG` 时，Hub 会完整把 `keyword=PNG` 送入后端 WSGI 的 `environ["QUERY_STRING"]`，分页游标、重名参数及空值参数均可正常透传；但原生与局域网入口保留了固件自用的 `token`、`stok` 参数名，开发插件时请避开这两个字段名，同时 Hub 也会自动滤除包含控制字符的键值并拒绝总长度超过 8192 字节的查询串。
@@ -88,6 +90,29 @@ SDK 默认打包生成 `entry.type = unix-http` 的 `bundle-v1` 格式插件包�
 若插件同时包含 Python 后端与随包分发的独立二进制（如 Go、Rust 或静态构建程序）并打算共用 SQLite WAL 数据库，须格外注意小米 NAS 的固件特性：宿主机 `/usr/lib/libsqlite3.so.0` 会将 WAL `-shm` 改写到粘滞位目录 `/dev/shm/sqlite-shm-%x-%x`，并在 `fs.protected_regular = 1` 下拦截 `root` 访问非 `root` 属主的既有 `-shm` 文件；与此同时，独立二进制内嵌的上游 SQLite 仍使用同目录 `<db>-shm`。混合使用两者会同时引发只读报错与 `-shm` 锁分裂风险。建议保持由单一进程独享或由内嵌相同 SQLite 的组件统一代理全部数据库读写，避免跨驱动、跨 UID 混用 WAL 库。
 
 在本地开发阶段，`dev` 命令会同时拉起前端页面与后端服务，仅监听开发机回环地址，并使用项目内的 `.xmhub-dev/` 保存测试样本；按 `Ctrl+C` 结束调试即可执行打包。机主在开启开发者模式后，既可以在「自定义安装 → 手动安装」上传 `.mihub` 试装，也可以直接上传包结构相同的 `.zip` 开发压缩包（源码目录本身仍应先通过 `pack` 打好包再上传）。版本迭代时记得递增插件的补丁版本号再打包，正式发布前务必用同一签名身份完整演练一遍覆盖安装、沿用已有数据、卸载以及重装流程。[手动安装规则](DEPLOYMENT.md#手动安装第三方插件)
+
+### 日志与故障诊断
+
+在 Hub 托管的插件服务中，将关键诊断事件逐行输出到标准错误流（`stderr`）即可；子进程若沿用该服务的标准错误流，同样适用。Hub 已按受管服务收集本机日志，无需接入额外的库、HTTP 上报接口或日志文件目录。Python、Go 以及其他语言均可使用以下约定：
+
+- 每条事件一行，建议采用 `event=... stage=... code=...` 的键值形式；如需区分严重级别，可在行首使用 syslog 优先级前缀（`<6>` 信息、`<4>` 警告、`<3>` 错误）。
+- 服务启动与停止、重要操作的开始和结果、主动返回失败、重试以及最终失败是主要记录点。失败时应指出业务阶段和稳定错误代码，必要时附重试标记或本地生成的随机操作 ID。正常请求、逐个文件进度及持续轮询不必逐条记录。
+- 不记录访问凭据、请求头或请求体、完整 URL、云端返回正文、账号和用户文件名等敏感内容。使用固定事件与错误代码、计数和耗时，而不是直接转储异常文本或业务对象。Hub 导出时会再做脱敏，但不能替作者保证任意日志内容均安全。
+
+例如，在 Python 后端捕获上游超时并准备重试的分支中：
+
+```python
+import sys
+
+print("<4>event=sync_failed stage=fetch code=UPSTREAM_TIMEOUT retryable=true",
+      file=sys.stderr, flush=True)
+```
+
+Go 可用 `fmt.Fprintln(os.Stderr, "<4>event=sync_failed stage=fetch code=UPSTREAM_TIMEOUT retryable=true")`，其他语言同理。在本地 `dev` 预览中，这些事件可直接在启动终端查看；部署后由 systemd 收入该插件的 unit 日志。SDK 还会记录启动、停止、网关鉴权失败与调用 WSGI 后端时的未捕获异常，新 SDK 对后端主动返回的 HTTP 5xx 也会记录状态码作为兜底，但只有作者知道具体的业务阶段和失败原因。
+
+请机主在 Hub 的插件诊断入口选取该插件，复现问题后导出最近的脱敏日志供你分析；分享前仍应人工核对。旧版本若只支持全局诊断，分享前请提取本插件相关信息，不要将整份全机报告公开发送。日志受时间窗口、条数和字节数限制；首次安装失败后若受管状态已回滚，报告可能只含 Hub 的安装失败记录。Hub 不读取插件自行保存的任意路径或独立服务的日志，不保证 journal 跨整机重启保留。请保留 SDK 默认生成的 `xmhub-<id>.service` 单元名称；自定义非标准单元仍可安装，但单插件诊断只提供版本，不读取该单元状态或日志。已有插件使用标准错误流输出即可，不需要更换包格式或迁移数据。
+
+Hub 的全局日志设置仅自动控制采用 Hub 公共 Python 日志工具的内置服务，不强制覆盖第三方自己的日志器。作者若愿意支持统一日志级别，可在运行环境明确提供 `XMHUB_LOG_SETTINGS_FILE` 时读取该文件的 `level`（例如 `{"level":"INFO","maxFileMiB":1}`），普通独立插件默认不提供此变量，缺失或读取失败时使用 INFO，不主动探查 Hub 私有目录；只接受 DEBUG、INFO、WARNING、ERROR、CRITICAL 五种级别，并按自身需要在启动或后续操作时刷新。非 root 子进程可由作者的主服务传递级别，不必修改目录权限。该设置中的容量只管理 Hub 持久日志，不要求第三方建立额外文件或持久保存 DEBUG。
 
 ## 签名并运行独立软件源
 

@@ -3237,7 +3237,18 @@ class DownloadBackend:
                             task["engineStatus"] = str(engine_state.get("status") or "").lower()
                             task["downloadSpeedText"] = "0 B/s"
                             task["uploadSpeedText"] = _format_speed_compact(ul_speed)
-                            task["etaText"] = "分片接收完成 · 等待落盘完整性校验"
+                            reason = {
+                                "ENGINE_MANIFEST_INVALID": "引擎清单无效",
+                                "PAYLOAD_NOT_ON_DISK": "尚未找到可校验的文件",
+                                "PAYLOAD_SIZE_MISMATCH": "文件大小不符",
+                                "PREEXISTING_FILE_UNMODIFIED": "同名旧文件未更新",
+                                "NON_REGULAR_PAYLOAD": "目标不是普通文件或目录",
+                                "SANDBOX_VIOLATION": "目标超出保存目录",
+                            }.get(exc.code, exc.code)
+                            task["etaText"] = f"分片接收完成 · 等待落盘完整性校验（{reason}）"
+                            if task["etaText"] != task_prev.get("etaText"):
+                                _dl_log(self.provider_id, logging.INFO, "download_verify_pending", persist=True,
+                                        task_id=task["id"], stage="verify_disk", error_code=exc.code)
                             if task != task_prev:
                                 dirty = True
                             continue

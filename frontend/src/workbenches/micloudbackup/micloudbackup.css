@@ -391,7 +391,7 @@
   min-width: 0;
 }
 
-.mcb-captcha-refresh {
+.mcb-captcha-row > .mcb-captcha-refresh {
   padding: 0;
   overflow: hidden;
 }

@@ -165,7 +165,7 @@ python3 -m hub.cli --user-id u10001 diagnostics --output /tmp/xmhub-diag.json
 python3 -m hub.cli --user-id u10001 diagnostics --include-logs --window-minutes 180 --output /tmp/xmhub-diag.json
 ```
 
-也可直接在网页端顶栏菜单点击「导出诊断信息」，弹窗会在原始纯文本 JSON 上方展示结构化摘要卡片与异常高亮，并支持切换 `15` / `60` / `180` 分钟日志回溯窗口；确认无敏感内容后再复制或下载（预览与下载完全同字节，工具不会主动上传任何数据）。
+网页端顶栏菜单中的「导出诊断信息」提供三种范围：系统概况（默认，不读取日志）、全部（附带受管服务日志）和指定插件（仅选择已安装的受管插件）。也可从插件卡片「更多操作 → 导出本插件诊断」直接选中该插件。回溯窗口可选择 15 / 60 / 180 分钟、24 小时或全部可用；日志仍受到系统重启、文件轮转和采集上限限制，不代表完整历史。查看时可以按时间、级别、来源和关键词筛选，每页最多 200 条 / 256 KiB，复制只包含当前页 JSON。下载 ZIP 会按所选导出范围及回溯窗口重新采集，不受查看筛选影响，内含同一次采集的 TXT 和 JSON。分享前请打开 ZIP 中的实际文件复核，Hub 不会自动上传。
 
 ### 5. 日志排查与级别调整
 
@@ -179,20 +179,12 @@ python3 -m hub.cli --user-id u10001 diagnostics --include-logs --window-minutes 
   # 查看本次开机恢复脚本输出
   journalctl -b -t xiaomi-plugin-hub-restore --no-pager
   ```
-- **查看跨重启持久化关键日志**（位于 `/data/plugin/plugin-hub/logs/`，仅限 `root` 访问，保留告警、错误及关键生命周期记录，单服务上限 `256 KiB × 2`）：
+- **查看跨重启持久化关键日志**（位于 `/data/plugin/plugin-hub/logs/`，仅限 `root` 访问，保留告警、错误及关键生命周期记录，公共记录器默认单份 1 MiB、保留两份，可调整至每份 1–8 MiB；未刷新事件仍可能仅在 journal 中）：
   ```sh
   ls -la /data/plugin/plugin-hub/logs/
   tail -n 100 /data/plugin/plugin-hub/logs/hub.log
   ```
-- **临时提高日志级别至 `DEBUG`**：默认级别为 `INFO`。如需追踪更细粒度的调试事件，可通过 systemd drop-in 注入 `XMHUB_LOG_LEVEL=DEBUG`；`DEBUG` 日志只会输出到内存中的 `journald`，绝不会写入 `/data`，排查结束后请及时删除 drop-in 并重载单元以减少日志噪点：
-  ```sh
-  mkdir -p /etc/systemd/system/xiaomi-plugin-hub.service.d
-  printf '[Service]\nEnvironment=XMHUB_LOG_LEVEL=DEBUG\n' > /etc/systemd/system/xiaomi-plugin-hub.service.d/log-level.conf
-  systemctl daemon-reload && systemctl restart xiaomi-plugin-hub.service
-  # 排查完成后恢复默认 INFO：
-  rm -rf /etc/systemd/system/xiaomi-plugin-hub.service.d/log-level.conf
-  systemctl daemon-reload && systemctl restart xiaomi-plugin-hub.service
-  ```
+- **调整日志设置**：在 Hub 内选择日志级别（`DEBUG`、`INFO`、`WARNING`、`ERROR` 或 `CRITICAL`）和每份持久文件容量，两项均跨重启保留。新安装或更新的内置插件在服务启动时获得设置文件位置，此后调整参数无需重启；未更新的旧插件保持原行为。低于所选记录级别的事件（含持久生命周期事件）不记录；DEBUG 事件只进入内存 journal；持久文件按批次刷新，普通事件最多约等待 60 秒，重大故障及时刷写。降低容量不会立即删除旧记录，而是由后续轮转淘汰。若以往手动通过 systemd drop-in 设置过 `XMHUB_LOG_LEVEL`，该显式环境变量为有效级别时优先；第三方作者、自管独立进程和开机恢复脚本也可能有自己的日志配置。
 
 ### 手动安装第三方插件
 

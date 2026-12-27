@@ -71,6 +71,7 @@ import {
   normalizeRunHistoryLimit,
   pruneTaskSelection,
   realtimeStatusMeta,
+  runStatusMeta,
   recorderCategoryLabel,
   resolveBatchToolbarMode,
   shouldAllowRunMessageExpand,
@@ -828,6 +829,18 @@ test('Download task filter, fault-tolerant name parser, and SSR live isolation',
     'qbittorrent',
   );
   assert.equal(emptyActivity.activityText, '');
+
+  const confirmingModel = resolveDownloadTaskCardModel({
+    ...tasks[0],
+    status: 'confirming',
+    percent: 100,
+    serverConfirmedCompleted: false,
+    etaText: '分片接收完成 · 等待落盘完整性校验（尚未找到可校验的文件）',
+    peersText: '',
+  }, 'motrix');
+  assert.equal(confirmingModel.statusLabel, '校验中');
+  assert.equal(confirmingModel.isIndeterminateConfirm, true);
+  assert.equal(confirmingModel.activityText, '分片接收完成 · 等待落盘完整性校验（尚未找到可校验的文件）');
 
   const verifiedLegacy = resolveDownloadTaskCardModel(
     {
@@ -3184,6 +3197,11 @@ test('MiCloud login transport failure cannot reuse a possibly consumed CAPTCHA o
     assert.equal(passwordAttemptRecovery(error, 'captcha'), 'refresh');
     assert.equal(passwordAttemptRecovery(error, 'twofa'), 'check-account');
   }
+});
+
+test('MiCloud history displays recovered interrupted runs clearly', () => {
+  assert.deepEqual(runStatusMeta('interrupted'), { label: '运行中断', tone: 'warning' });
+  assert.equal(classifyRunStatusBucket({ status: 'interrupted', failedCount: 0 }), 'error');
 });
 
 test('MiCloud two-factor push polling and short channel labels handle expiry and transient errors', async () => {

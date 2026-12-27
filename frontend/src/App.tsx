@@ -81,13 +81,10 @@ import {
   type OperationSnapshot,
 } from './lib/operationState';
 import {
-  DEFAULT_DIAGNOSTICS_WINDOW_MINUTES,
   DIAGNOSTICS_PREPARE_DOWNLOAD_ENDPOINT,
-  buildDiagnosticsDownloadEndpoint,
-  buildDiagnosticsEndpoint,
-  serializeDiagnosticsSnapshot,
-  type DiagnosticsApiResponse,
-  type DiagnosticsSnapshot,
+  buildScopedDiagnosticsEndpoint, diagnosticsExportOptions, newDiagnosticsQuery, serializeScopedDiagnosticsSnapshot,
+  type DiagnosticsQuery, type ScopedDiagnosticsApiResponse, type ScopedDiagnosticsSnapshot,
+  type LogSettings, type LogSettingsResponse,
 } from './lib/diagnosticsClient';
 import { dispatchNasDownload, type NasPreparedNativeFile } from './lib/nasDownload';
 import { readMicroAppPublicPath } from './lib/workbenchClient';
@@ -198,11 +195,8 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [pluginInfoLoading, setPluginInfoLoading] = useState<boolean>(false);
   const [pluginInfoError, setPluginInfoError] = useState<string | null>(null);
   const [storageExpanded, setStorageExpanded] = useState<boolean>(false);
-  const [diagnosticsIncludeLogs, setDiagnosticsIncludeLogs] = useState<boolean>(false);
-  const [diagnosticsWindowMinutes, setDiagnosticsWindowMinutes] = useState<number>(
-    DEFAULT_DIAGNOSTICS_WINDOW_MINUTES,
-  );
-  const [diagnosticsSnapshot, setDiagnosticsSnapshot] = useState<DiagnosticsSnapshot | null>(null);
+  const [diagnosticsQuery, setDiagnosticsQuery] = useState<DiagnosticsQuery>(() => newDiagnosticsQuery());
+  const [diagnosticsSnapshot, setDiagnosticsSnapshot] = useState<ScopedDiagnosticsSnapshot | null>(null);
   const diagnosticsAbortRef = useRef<AbortController | null>(null);
   const [diagnosticsLoading, setDiagnosticsLoading] = useState<boolean>(false);
   const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
@@ -1756,7 +1750,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   }, []);
 
   const loadDiagnosticsSnapshot = useCallback(
-    async (includeLogs: boolean, windowMinutes: number = DEFAULT_DIAGNOSTICS_WINDOW_MINUTES) => {
+    async (query: DiagnosticsQuery) => {
       diagnosticsAbortRef.current?.abort();
       const controller = new AbortController();
       diagnosticsAbortRef.current = controller;
@@ -1764,8 +1758,13 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       setDiagnosticsSnapshot(null);
       setDiagnosticsError(null);
       setDiagnosticsDownloadNotice(null);
+      if (query.scope === 'plugins' && query.pluginIds.length === 0) {
+        diagnosticsAbortRef.current = null;
+        setDiagnosticsLoading(false);
+        return;
+      }
       try {
-        const resp = await fetch(hubUrl(buildDiagnosticsEndpoint(includeLogs, windowMinutes)), {
+        const resp = await fetch(hubUrl(buildScopedDiagnosticsEndpoint(query)), {
           cache: 'no-store',
           credentials: 'same-origin',
           headers: buildAuthedHeaders(false, false),
@@ -1774,7 +1773,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         if (controller.signal.aborted) {
           return;
         }
-        const body = (await resp.json().catch(() => null)) as DiagnosticsApiResponse | null;
+        const body = (await resp.json().catch(() => null)) as ScopedDiagnosticsApiResponse | null;
         if (controller.signal.aborted) {
           return;
         }
@@ -1788,7 +1787,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           throw new Error(body?.error || '生成诊断快照失败');
         }
         setDiagnosticsSnapshot(
-          serializeDiagnosticsSnapshot(body.diagnostics, body.filename, body.downloadBridge),
+          serializeScopedDiagnosticsSnapshot(body.diagnostics, query, body.filename, body.downloadBridge),
         );
       } catch (err) {
         if (controller.signal.aborted) {
@@ -1806,24 +1805,51 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   );
 
   const handleOpenDiagnostics = useCallback(
-    (triggerId: string) => {
-      setDiagnosticsIncludeLogs(false);
-      setDiagnosticsWindowMinutes(DEFAULT_DIAGNOSTICS_WINDOW_MINUTES);
+    (triggerId: string, pkg?: CatalogPackage) => {
+      const query = newDiagnosticsQuery(pkg?.id);
+      setDiagnosticsQuery(query);
       setDiagnosticsSnapshot(null);
       setDiagnosticsError(null);
       setDiagnosticsDownloadNotice(null);
       setModalState((prev) =>
         pushModal(prev, {
           id: 'hub-diagnostics',
-          title: '系统诊断信息导出',
+          title: '日志与诊断',
           triggerElementId: triggerId,
           payload: { kind: 'diagnostics' },
         }),
       );
-      void loadDiagnosticsSnapshot(false, DEFAULT_DIAGNOSTICS_WINDOW_MINUTES);
+      void loadDiagnosticsSnapshot(query);
     },
     [loadDiagnosticsSnapshot],
   );
+
+  const changeDiagnosticsQuery = useCallback((query: DiagnosticsQuery, generate = true) => {
+    setDiagnosticsQuery(query);
+    if (generate) void loadDiagnosticsSnapshot(query);
+    else {
+      diagnosticsAbortRef.current?.abort();
+      diagnosticsAbortRef.current = null;
+      setDiagnosticsLoading(false);
+      setDiagnosticsSnapshot(null);
+      setDiagnosticsError(null);
+      setDiagnosticsDownloadNotice(null);
+    }
+  }, [loadDiagnosticsSnapshot]);
+
+  const requestLogSettings = useCallback(async (settings?: LogSettings): Promise<LogSettingsResponse> => {
+    const resp = await fetch(hubUrl('api/log-settings'), {
+      method: settings ? 'POST' : 'GET', cache: 'no-store', credentials: 'same-origin',
+      headers: buildAuthedHeaders(Boolean(settings), Boolean(settings)),
+      ...(settings ? { body: JSON.stringify(settings) } : {}),
+    });
+    const body = await resp.json().catch(() => null);
+    if (resp.status === 401) clearAuthSession(body?.error);
+    if (!resp.ok || !body?.ok || !body.settings || !body.limits || !body.defaults) {
+      throw new Error(body?.error || '无法读取或保存日志设置');
+    }
+    return body;
+  }, [buildAuthedHeaders, clearAuthSession, hubUrl]);
 
   const handleCopyDiagnostics = useCallback(async () => {
     if (!diagnosticsSnapshot) {
@@ -1831,7 +1857,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     }
     try {
       await navigator.clipboard.writeText(diagnosticsSnapshot.text);
-      showToast('已复制诊断快照 JSON 至剪贴板');
+      showToast('已复制当前页诊断内容至剪贴板');
     } catch {
       showToast('当前环境不支持直接写入剪贴板，请全选文本复制或点击下载文件');
     }
@@ -1842,6 +1868,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       return;
     }
     const filename = diagnosticsSnapshot.filename;
+    const query = diagnosticsSnapshot.query;
     const notifId = `hub:diagnostics:${Date.now().toString(36)}`;
     const notifTitle = `导出诊断文件：${filename}`;
     setDiagnosticsDownloading(true);
@@ -1861,21 +1888,18 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       const dispatched = await dispatchNasDownload({
         filename,
         browserDownloadUrl: hubUrl(
-          buildDiagnosticsDownloadEndpoint(diagnosticsIncludeLogs, diagnosticsWindowMinutes),
+          buildScopedDiagnosticsEndpoint(query, true),
         ),
         capabilities: diagnosticsSnapshot.downloadBridge,
         ctx: { basePath: hubPrefix, assetBase },
-        clientUnavailableHint: '请改用「复制内容」复制 512 KiB 诊断摘要，或使用独立局域网浏览器下载完整诊断文件。',
+        clientUnavailableHint: '请复制当前页，或使用独立局域网浏览器下载诊断 ZIP 文件。',
         prepareNativeFile: async () => {
           const resp = await fetch(hubUrl(DIAGNOSTICS_PREPARE_DOWNLOAD_ENDPOINT), {
             method: 'POST',
             cache: 'no-store',
             credentials: 'same-origin',
             headers: buildAuthedHeaders(true, true),
-            body: JSON.stringify({
-              includeLogs: diagnosticsIncludeLogs,
-              windowMinutes: diagnosticsWindowMinutes,
-            }),
+            body: JSON.stringify(diagnosticsExportOptions(query)),
           });
           const body = (await resp.json().catch(() => null)) as
             | (NasPreparedNativeFile & { ok?: boolean; error?: string })
@@ -1901,11 +1925,11 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           id: notifId,
           title: notifTitle,
           status: 'succeeded',
-          stage: '已完成',
+          stage: '已发起下载',
           detail: resultText,
           testId: 'hub-diagnostics-notification-card',
         });
-        showToast(`已导出诊断文件：${filename}`);
+        showToast(`已发起下载：${filename}，请在下载列表中确认。`);
       } else {
         void notificationCenter.publish({
           id: notifId,
@@ -1936,9 +1960,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     buildAuthedHeaders,
     clearAuthSession,
     diagnosticsDownloading,
-    diagnosticsIncludeLogs,
     diagnosticsSnapshot,
-    diagnosticsWindowMinutes,
     hubPrefix,
     hubUrl,
     notificationCenter,
@@ -2410,6 +2432,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                             mode === 'version' ? target.version : undefined,
                           )
                         }
+                        onOpenDiagnostics={(target, triggerId) => handleOpenDiagnostics(triggerId, target)}
                         onOpenInfo={(target, triggerId) => void handleOpenPluginInfo(target, triggerId)}
                         onOpenPlugin={(target) => void handleOpenPlugin(target)}
                         onShowSignature={showToast}
@@ -2591,23 +2614,14 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           if (payload.kind === 'diagnostics') {
             return (
               <DiagnosticsModal
-                includeLogs={diagnosticsIncludeLogs}
-                windowMinutes={diagnosticsWindowMinutes}
-                loading={diagnosticsLoading}
+                query={diagnosticsQuery}
+                packages={catalog.packages}
+                loading={diagnosticsLoading || diagnosticsDownloading}
                 error={diagnosticsError}
                 downloadNotice={diagnosticsDownloadNotice}
                 snapshot={diagnosticsSnapshot}
-                onToggleIncludeLogs={(next) => {
-                  setDiagnosticsIncludeLogs(next);
-                  void loadDiagnosticsSnapshot(next, diagnosticsWindowMinutes);
-                }}
-                onChangeWindowMinutes={(nextWindow) => {
-                  setDiagnosticsWindowMinutes(nextWindow);
-                  void loadDiagnosticsSnapshot(diagnosticsIncludeLogs, nextWindow);
-                }}
-                onRefresh={() =>
-                  void loadDiagnosticsSnapshot(diagnosticsIncludeLogs, diagnosticsWindowMinutes)
-                }
+                onQueryChange={changeDiagnosticsQuery}
+                requestLogSettings={requestLogSettings}
               />
             );
           }
@@ -3042,7 +3056,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   onClick={() => void handleCopyDiagnostics()}
                 >
                   <HyperGlassIcon name="copy" size={15} />
-                  <span>复制内容</span>
+                  <span>复制当前页 JSON</span>
                 </button>
                 <button
                   type="button"
@@ -3056,7 +3070,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                     size={15}
                     className={diagnosticsDownloading ? 'hg-spin' : ''}
                   />
-                  <span>{diagnosticsDownloading ? '准备下载中…' : '下载诊断文件 (.json)'}</span>
+                  <span>{diagnosticsDownloading ? '准备下载中…' : '下载诊断 ZIP'}</span>
                 </button>
               </>
             );

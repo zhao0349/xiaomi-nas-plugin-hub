@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import sys
+import time
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,7 @@ from e2ee import E2eeError
 from service import MiCloudBackupService
 
 MAX_POST_BODY_BYTES = 65536
+MANAGED_SHUTDOWN_SECONDS = 29.0  # Leave a little time to emit logs before systemd's 30s stop limit.
 
 
 def _mcb_logger() -> logging.Logger | None:
@@ -296,7 +298,27 @@ if os.environ.get("XMHUB_PLUGIN_ID") == "micloudbackup":
         logger=_logger,
         enable_notifications=True,
     )
-    atexit.register(_service.close)
+    _shutdown_started = False
+    _shutdown_result = False
+    _shutdown_deadline: float | None = None
+
+    def begin_shutdown() -> None:
+        # Include time spent draining HTTP requests in the managed stop budget.
+        global _shutdown_deadline
+        if _shutdown_deadline is None:
+            _shutdown_deadline = time.monotonic() + MANAGED_SHUTDOWN_SECONDS
+        _service.begin_shutdown()
+
+    def shutdown() -> bool:
+        # Keep atexit for older installed SDK runtimes, without doing cleanup twice.
+        global _shutdown_started, _shutdown_result
+        if not _shutdown_started:
+            _shutdown_started = True
+            begin_shutdown()
+            _shutdown_result = _service.close(timeout=max(0.0, _shutdown_deadline - time.monotonic()))
+        return _shutdown_result
+
+    atexit.register(shutdown)
     application = create_application(_service)
     defer_update = _service.defer_update
     _mcb_log(logging.INFO, "service_started", plugin="micloudbackup", persist=True)

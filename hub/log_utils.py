@@ -7,7 +7,8 @@ Design goals:
      prefixes so `systemd-journald` captures them in volatile `tmpfs` (zero eMMC wear).
   2) Only WARNING+ messages and explicit `persist=True` critical lifecycle events (never
      DEBUG) are written to per-service bounded rotating files under the configured `log_dir`
-     (`XMHUB_LOG_DIR` env var or caller `default_log_dir`, 256 KiB * 2 max, 0700 dir / 0600 files).
+     (`XMHUB_LOG_DIR` env var or caller `default_log_dir`, 1 MiB * 2 by default, 0700 dir / 0600 files).
+     Persistent events are buffered up to 64 KiB or 60 seconds; explicit critical errors flush.
 - Emit-time redaction strips credentials, tokens, cookies, PEM blocks, query strings,
   and control characters while preserving local `/nas/pool0/...` error paths for root SSH
   debugging (Diagnostics v2 export applies a second fail-closed pass that strips pool paths).
@@ -15,6 +16,7 @@ Design goals:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
@@ -23,13 +25,25 @@ import sys
 import threading
 import time
 import traceback
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlsplit
 
-PERSISTENT_MAX_BYTES = 256 * 1024
+try:
+    import fcntl
+except ImportError:  # Native Windows developer tests use the in-process lock.
+    fcntl = None
+
+MIB = 1024 * 1024
+PERSISTENT_MAX_BYTES = MIB
 PERSISTENT_BACKUP_COUNT = 1
+PERSISTENT_BUFFER_BYTES = 64 * 1024
+PERSISTENT_FLUSH_SECONDS = 60.0
+LOG_SETTINGS_CHECK_SECONDS = 5.0
+LOG_SETTINGS_DEFAULTS = {"level": "INFO", "maxFileMiB": 1}
+LOG_SETTINGS_LIMITS = {"minFileMiB": 1, "maxFileMiB": 8}
 MAX_FIELD_VALUE_CHARS = 160
 MAX_LINE_MESSAGE_CHARS = 600
 MAX_TRACEBACK_FRAMES = 8
@@ -92,10 +106,16 @@ _LEVEL_ALIASES: dict[str, int] = {
     "DEBUG": logging.DEBUG,
 }
 
-_SECRET_FIELD = (
-    r"password|passwd|secret|token|cookie|set-cookie|authorization|apikey|api_key|csrf|session|"
-    r"refresh_token|access_token|client_secret|app_secret|admin_token|proxy_token|"
-    r"pair_?code|device_?token|pairing_?bundle|private_?key|lan_?password"
+# Single field vocabulary for emission and diagnostic export. Bounded prefixes
+# cover compound and camel-case credential keys, but the key must end before
+# the separator (e.g. max_tokens and token_count are not credentials).
+_SECRET_FIELD_PREFIX = r"(?:[a-z0-9_.-]{1,64}[_.-])?"
+_COOKIE_FIELD = r"(?:set-cookie|cookie)"
+SECRET_FIELD_PATTERN = (
+    _SECRET_FIELD_PREFIX + r"(?:" + _COOKIE_FIELD + r"|authorization|csrf|session|ssecurity|"
+    r"pair_?code|pairing_?bundle|lan_?password|password|passwd|secret|"
+    r"[a-z0-9]{0,32}token|"
+    r"(?:api|private|app)_?key|(?:client|app)_?secret)"
 )
 _PEM_HEADER_KEYWORDS = ("private", "ec", "rsa", "openssh", "encrypted", "certificate")
 _URL_QUERY_STOP_BEFORE = set(" \t\r\n\"'<>=")
@@ -106,23 +126,42 @@ _PAIR_BUNDLE_RE = re.compile(r"\bXMHUB-PAIR-V\d+:[A-Za-z0-9_-]{8,}", re.IGNORECA
 _AUTH_SCHEME_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
 _INTERNAL_HEADER_VAL_RE = re.compile(
     r"(?i)\b(X-[A-Za-z0-9]{1,24}(?:-[A-Za-z0-9]{1,24}){0,4}-Session|X-Xiaomi-(?:LAN-)?Proxy-Token|X-CSRF-Token|"
-    r"Set-Cookie|Cookie|Authorization)\s*([:=]\s*)"
+    r"Authorization)\s*([:=]\s*)"
     r"(?:\"[^\"]{0,512}\"|'[^']{0,512}'|(?:[^\"'\r\n,;}\[\]]|\[REDACTED(?:_[A-Z0-9_]+)?\]){1,512})"
 )
 _SESSION_COOKIE_RE = re.compile(
     r"(?i)\b(xiaomi_[a-z0-9_]*_session\s*=\s*)(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s;,\"']+)"
 )
 _URL_CREDS_RE = re.compile(r"\b(https?|ftps?|socks5h?|rtsps?)://[^/\s@]+@", re.IGNORECASE)
+# Quoted values may exceed the emit limit or end mid-quote after truncation.
+# Preserve neither their escaped quotes nor a truncated credential tail.
 _KV_SECRET_RE = re.compile(
-    rf"""(?i)(?<![A-Za-z0-9_])(["']?(?:{_SECRET_FIELD})["']?\s*[:=]\s*)(?:"[^"]{{0,512}}"|'[^']{{0,512}}'|(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s,;\"'}}\]<\[\]])+)"""
+    rf"""(?i)(?<![A-Za-z0-9_.-])(["']?(?:{SECRET_FIELD_PATTERN})["']?\s*[:=]\s*)"""
+    r"""(?:"(?:\\[^\r\n]|[^"\\\r\n])*"?|'(?:\\[^\r\n]|[^'\\\r\n])*'?|"""
+    r"""(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s,;"'}\]<\[\]])+)"""
+)
+# Cookie and Set-Cookie are lists, not a single token. Redact the remainder of
+# that log record (including obsolete multiline continuation) rather than
+# guessing which semicolon-separated pairs a plugin considers sensitive.
+# A quoted JSON key with a quoted value is handled by the normal KV rule.
+_COOKIE_HEADER_RE = re.compile(
+    rf"""(?i)(?<![A-Za-z0-9_.-])({_SECRET_FIELD_PREFIX}{_COOKIE_FIELD}\s*[:=]\s*)([\s\S]*)"""
 )
 _TOKEN_PREFIX_RE = re.compile(
     r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b"
 )
-_ENV_SECRET_RE = re.compile(
-    r"(?i)\b(ADMIN_TOKEN|SESSION_SECRET|GATEWAY_PROXY_TOKEN|REFRESH_TOKEN|ACCESS_TOKEN|"
-    r"PRIVATE_KEY|PASSWORD|PASSWD)\s*=\s*(?:\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s,;\"']+)"
-)
+
+def redact_secret_fields(text: str) -> str:
+    """Redact credential fields without clipping a diagnostic record."""
+    def cookie_replacement(match: re.Match[str]) -> str:
+        # A second pass over a quoted, already-redacted value should not
+        # corrupt the formatting of that value.
+        value = match.group(2)
+        closing_quote = value[-1:] if value[-1:] in ('"', "'") else ""
+        return match.group(1) + "[REDACTED]" + closing_quote
+
+    cleaned = _COOKIE_HEADER_RE.sub(cookie_replacement, text)
+    return _KV_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
 
 
 def _strip_controls(text: str) -> str:
@@ -216,8 +255,7 @@ def redact_secrets(text: str) -> str:
     cleaned = _INTERNAL_HEADER_VAL_RE.sub(r"\1\2[REDACTED]", cleaned)
     cleaned = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", cleaned)
     cleaned = _SESSION_COOKIE_RE.sub(r"\1[REDACTED]", cleaned)
-    cleaned = _KV_SECRET_RE.sub(r"\1[REDACTED]", cleaned)
-    cleaned = _ENV_SECRET_RE.sub(r"\1=[REDACTED]", cleaned)
+    cleaned = redact_secret_fields(cleaned)
     cleaned = _TOKEN_PREFIX_RE.sub("[REDACTED_TOKEN]", cleaned)
     return cleaned
 
@@ -300,6 +338,42 @@ def _has_symlink_component(target: Path, *, stop_at: Path | None = None) -> bool
         if cur.parent == cur:
             return False
         cur = cur.parent
+
+
+def validate_log_settings(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict) or raw.keys() != LOG_SETTINGS_DEFAULTS.keys():
+        raise ValueError("请选择日志级别和每份日志文件容量")
+    level = raw["level"]
+    capacity = raw["maxFileMiB"]
+    if not isinstance(level, str) or level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+        raise ValueError("无效的日志级别")
+    if type(capacity) is not int or not LOG_SETTINGS_LIMITS["minFileMiB"] <= capacity <= LOG_SETTINGS_LIMITS["maxFileMiB"]:
+        raise ValueError("日志文件容量须为 1–8 MiB 的整数")
+    return {"level": level, "maxFileMiB": capacity}
+
+
+def read_log_settings(path: Path, *, strict: bool = False, stop_at: Path | None = None) -> dict[str, Any]:
+    """Read bounded, non-secret settings within the trusted directory boundary."""
+    try:
+        effective_stop = stop_at if stop_at is not None else _resolve_stop_at(path.parent)
+        if _has_symlink_component(path, stop_at=effective_stop):
+            raise ValueError("Invalid log settings path")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError:
+            return dict(LOG_SETTINGS_DEFAULTS)
+        with os.fdopen(fd, "rb") as src:
+            if not stat.S_ISREG(os.fstat(src.fileno()).st_mode):
+                raise ValueError("Invalid log settings file")
+            raw = src.read(4097)
+        if len(raw) > 4096:
+            raise ValueError("Log settings too large")
+        return validate_log_settings(json.loads(raw.decode("utf-8")))
+    except (OSError, ValueError, RecursionError):
+        if strict:
+            raise
+        return dict(LOG_SETTINGS_DEFAULTS)
 
 
 def _ensure_private_log_dir(log_dir: Path, *, stop_at: Path | None = None) -> Path | None:
@@ -424,6 +498,20 @@ class JournalStreamHandler(logging.Handler):
             pass
 
 
+@contextmanager
+def _locked_log_directory(directory: Path):
+    """Serialize log appends and rotation across Hub processes on Linux."""
+    if fcntl is None:
+        yield
+        return
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)  # Kernel releases the advisory lock, including on exit.
+
+
 class SafePersistentRotatingHandler(logging.Handler):
     """Persist only WARNING+ or explicit `persist=True` (>= INFO) entries into `/data` safely."""
 
@@ -446,6 +534,11 @@ class SafePersistentRotatingHandler(logging.Handler):
         self.dedup_window_sec = max(0.0, float(dedup_window_sec))
         self._io_lock = threading.Lock()
         self._dedup: dict[tuple[str, str], dict[str, Any]] = {}
+        self._pending: list[bytes] = []
+        self._pending_bytes = 0
+        self._flush_timer: threading.Timer | None = None
+        self._closing = False
+        self._last_persist_notice = float("-inf")
 
     def _should_persist(self, record: logging.LogRecord) -> bool:
         if record.levelno < logging.INFO:
@@ -470,13 +563,17 @@ class SafePersistentRotatingHandler(logging.Handler):
     def _write_bytes_locked(self, payload: bytes) -> None:
         resolved_dir = _ensure_private_log_dir(self.log_dir, stop_at=self.stop_at)
         if resolved_dir is None:
-            return
+            raise OSError("Persistent log directory unavailable")
+        with _locked_log_directory(resolved_dir):
+            self._append_payload_locked(resolved_dir, payload)
+
+    def _append_payload_locked(self, resolved_dir: Path, payload: bytes) -> None:
         log_path = _safe_contained_log_path(resolved_dir, self.filename)
         backup_path = _safe_contained_log_path(resolved_dir, self.backup_filename)
         if log_path is None or backup_path is None:
-            return
+            raise OSError("Unsafe persistent log target")
 
-        flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY
+        flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NONBLOCK", 0)
         if hasattr(os, "O_NOFOLLOW"):
             flags |= os.O_NOFOLLOW
 
@@ -484,26 +581,29 @@ class SafePersistentRotatingHandler(logging.Handler):
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
-                return
+                raise OSError("Unsafe persistent log file type")
             if os.name == "posix":
                 os.fchmod(fd, 0o600)
             if st.st_size > 0 and st.st_size + len(payload) > self.max_bytes:
                 os.close(fd)
                 fd = -1
-                if backup_path.is_symlink():
-                    return
-                if os.name == "posix" and log_path.is_symlink():
-                    return
+                if backup_path.is_symlink() or (os.name == "posix" and log_path.is_symlink()):
+                    raise OSError("Unsafe persistent log rotation target")
                 os.replace(log_path, backup_path)
                 if os.name == "posix" and backup_path.exists() and not backup_path.is_symlink():
                     os.chmod(backup_path, 0o600)
                 fd = os.open(log_path, flags, 0o600)
                 st2 = os.fstat(fd)
                 if not stat.S_ISREG(st2.st_mode):
-                    return
+                    raise OSError("Unsafe rotated log file type")
                 if os.name == "posix":
                     os.fchmod(fd, 0o600)
-            os.write(fd, payload)
+            remaining = memoryview(payload)
+            while remaining:
+                written = os.write(fd, remaining)
+                if written <= 0:
+                    raise OSError("Incomplete log write")
+                remaining = remaining[written:]
         finally:
             if fd >= 0:
                 try:
@@ -511,17 +611,96 @@ class SafePersistentRotatingHandler(logging.Handler):
                 except OSError:
                     pass
 
+    def _cancel_timer_locked(self) -> None:
+        timer = self._flush_timer
+        self._flush_timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def _flush_locked(self) -> None:
+        self._cancel_timer_locked()
+        if not self._pending:
+            return
+        lines, self._pending = self._pending, []
+        self._pending_bytes = 0
+        # The normal batch fits comfortably inside one rotated file. Preserve
+        # whole lines even for a deliberately smaller test/custom file limit.
+        chunk = bytearray()
+        try:
+            for line in lines:
+                if len(line) > self.max_bytes:
+                    continue
+                if chunk and len(chunk) + len(line) > self.max_bytes:
+                    self._write_bytes_locked(bytes(chunk))
+                    chunk.clear()
+                chunk.extend(line)
+            if chunk:
+                self._write_bytes_locked(bytes(chunk))
+        except Exception:
+            # Journald already has the events. Never retry an uncertain partial
+            # write, but make sink failure visible without recursively logging
+            # or emitting exception/path/credential text.
+            self._notice_dropped_locked(len(lines))
+
+    def _notice_dropped_locked(self, records: int) -> None:
+        now = time.monotonic()
+        if now - self._last_persist_notice >= DEDUP_WINDOW_SECONDS:
+            self._last_persist_notice = now
+            try:
+                if sys.stderr is not None:
+                    sys.stderr.write(f"<3>[{self.service_id}] event=log_persist_batch_dropped batch_records={records}\n")
+                    sys.stderr.flush()
+            except Exception:
+                pass
+
+    def _queue_line_locked(self, line: bytes, *, immediate: bool = False) -> None:
+        if len(line) > PERSISTENT_BUFFER_BYTES:
+            self._notice_dropped_locked(1)
+            return
+        if self._pending_bytes + len(line) > PERSISTENT_BUFFER_BYTES:
+            self._flush_locked()
+        self._pending.append(line)
+        self._pending_bytes += len(line)
+        if immediate or self._pending_bytes >= PERSISTENT_BUFFER_BYTES:
+            self._flush_locked()
+        elif self._flush_timer is None:
+            # Only pending data starts a timer, never idle polling. A cancelled
+            # timer which raced a new batch may not flush that newer batch.
+            def deadline() -> None:
+                with self._io_lock:
+                    if self._flush_timer is timer:
+                        self._flush_locked()
+            timer = threading.Timer(PERSISTENT_FLUSH_SECONDS, deadline)
+            timer.daemon = True
+            self._flush_timer = timer
+            timer.start()
+
+    def flush(self) -> None:
+        with self._io_lock:
+            self._flush_locked()
+
+    def close(self) -> None:
+        with self._io_lock:
+            self._closing = True
+            self._flush_locked()
+        super().close()
+
     def emit(self, record: logging.LogRecord) -> None:
         if not self._should_persist(record):
             return
         is_explicit_lifecycle = bool(getattr(record, "persist", False))
+        immediate = (record.levelno >= logging.CRITICAL
+                     or (record.levelno >= logging.ERROR and is_explicit_lifecycle)
+                     or bool(getattr(record, "xmhub_flush", False)))
         event_key = str(getattr(record, "xmhub_event", "") or record.msg[:64])
         exc_key = str(getattr(record, "xmhub_exc_summary", "") or "").split(":", 1)[0]
         dedup_key = (event_key, exc_key)
 
         try:
             with self._io_lock:
-                if not is_explicit_lifecycle and self.dedup_window_sec > 0:
+                if self._closing:
+                    return
+                if not (is_explicit_lifecycle or immediate) and self.dedup_window_sec > 0:
                     now = time.monotonic()
                     state = self._dedup.get(dedup_key)
                     if state is not None and (now - state["window_start"]) < self.dedup_window_sec:
@@ -533,7 +712,7 @@ class SafePersistentRotatingHandler(logging.Handler):
                         state["suppressed"] = 0
                         state["window_start"] = now
                         payload = self._format_persistent_line(record, suffix=f"suppressed={suppressed}")
-                        self._write_bytes_locked(payload)
+                        self._queue_line_locked(payload)
                         return
 
                     flushed_prefix: bytes | None = None
@@ -552,10 +731,10 @@ class SafePersistentRotatingHandler(logging.Handler):
                         if oldest_key != dedup_key:
                             self._dedup.pop(oldest_key, None)
                     if flushed_prefix is not None:
-                        self._write_bytes_locked(flushed_prefix)
+                        self._queue_line_locked(flushed_prefix)
 
                 payload = self._format_persistent_line(record)
-                self._write_bytes_locked(payload)
+                self._queue_line_locked(payload, immediate=immediate)
         except OSError:
             pass
         except Exception:
@@ -571,16 +750,54 @@ def _close_handlers(logger: logging.Logger) -> None:
             pass
 
 
+class _RuntimeLogSettings:
+    def __init__(self, path: Path, level: str | int | None, max_bytes: int | None, *, stop_at: Path | None = None):
+        self.path = path
+        self.stop_at = stop_at
+        raw_env = os.environ.get("XMHUB_LOG_LEVEL", "").strip().upper()
+        self.level_override = resolve_log_level(level) if level is not None else _LEVEL_ALIASES.get(raw_env)
+        self.invalid_env = level is None and bool(raw_env) and self.level_override is None
+        self.capacity_override = max_bytes
+        self.next_check = float("-inf")
+        self._lock = threading.Lock()
+
+    def refresh(self, logger: logging.Logger, *, force: bool = False) -> None:
+        if not force and time.monotonic() < self.next_check:
+            return
+        with self._lock:
+            now = time.monotonic()
+            if not force and now < self.next_check:
+                return
+            settings = read_log_settings(self.path, stop_at=self.stop_at)
+            level = self.level_override if self.level_override is not None else resolve_log_level(settings["level"])
+            capacity = self.capacity_override if self.capacity_override is not None else settings["maxFileMiB"] * MIB
+            logger.setLevel(level)
+            for handler in logger.handlers:
+                if isinstance(handler, JournalStreamHandler):
+                    handler.setLevel(level)
+                elif isinstance(handler, SafePersistentRotatingHandler):
+                    with handler._io_lock:
+                        handler.max_bytes = max(4096, int(capacity))
+            self.next_check = now + LOG_SETTINGS_CHECK_SECONDS
+
+
+def refresh_service_logger(logger: logging.Logger | None, *, force: bool = False) -> None:
+    settings = getattr(logger, "_xmhub_log_settings", None)
+    if isinstance(settings, _RuntimeLogSettings):
+        settings.refresh(logger, force=force)
+
+
 def configure_service_logger(
     service_id: str,
     *,
     log_dir: Path | None = None,
     default_log_dir: Path | None = None,
     root: Path | None = None,
+    settings_path: Path | None = None,
     enable_persistent: bool = True,
     level: str | int | None = None,
     stream: Any = None,
-    max_bytes: int = PERSISTENT_MAX_BYTES,
+    max_bytes: int | None = None,
     dedup_window_sec: float = DEDUP_WINDOW_SECONDS,
 ) -> logging.Logger:
     """Configure an idempotent service logger with journald stderr + safe `/data` persistence."""
@@ -590,6 +807,7 @@ def configure_service_logger(
     logger_name = f"xmhub.{service_id}"
     logger = logging.getLogger(logger_name)
     _close_handlers(logger)
+    logger._xmhub_log_settings = None
     effective_level = resolve_log_level(level)
     logger.setLevel(effective_level)
     logger.propagate = False
@@ -608,11 +826,28 @@ def configure_service_logger(
             service_id,
             resolved_dir,
             stop_at=stop_at,
-            max_bytes=max_bytes,
+            max_bytes=PERSISTENT_MAX_BYTES if max_bytes is None else max_bytes,
             dedup_window_sec=dedup_window_sec,
         )
         persistent_handler.addFilter(redaction_filter)
         logger.addHandler(persistent_handler)
+
+    # Shared preferences are an explicit opt-in of the caller or service unit.
+    # This module is vendored by independent plugins: neither their log path
+    # nor sandbox root implies where the host's settings are located.
+    config_path = settings_path
+    if config_path is None:
+        env_path = os.environ.get("XMHUB_LOG_SETTINGS_FILE", "").strip()
+        config_path = Path(env_path) if env_path else None
+    if config_path is not None:
+        path = Path(config_path)
+        # The log root may describe an independent plugin sandbox; only use
+        # it for settings if it actually contains the supplied settings path.
+        stop_at = Path(root) if root is not None and path.is_relative_to(Path(root)) else None
+        logger._xmhub_log_settings = _RuntimeLogSettings(path, level, max_bytes, stop_at=stop_at)
+        refresh_service_logger(logger, force=True)
+        if logger._xmhub_log_settings.invalid_env:
+            logger.warning("event=invalid_log_level_environment")
 
     return logger
 
@@ -622,6 +857,7 @@ def get_service_logger(
     *,
     default_log_dir: Path | None = None,
     root: Path | None = None,
+    settings_path: Path | None = None,
     enable_persistent: bool = True,
 ) -> logging.Logger:
     """Return a configured service logger, initializing defaults lazily if needed."""
@@ -634,6 +870,7 @@ def get_service_logger(
         service_id,
         default_log_dir=default_log_dir,
         root=root,
+        settings_path=settings_path,
         enable_persistent=enable_persistent,
     )
 
@@ -678,6 +915,7 @@ def log_event(
     event: str,
     *,
     persist: bool = False,
+    flush: bool = False,
     exc_info: Any = False,
     **fields: Any,
 ) -> None:
@@ -685,6 +923,7 @@ def log_event(
     if logger is None:
         return
     try:
+        refresh_service_logger(logger)
         clean_event = _KEY_CLEAN_RE.sub("_", _strip_controls(str(event or "event"))).strip("_") or "event"
         msg = format_kv_message(clean_event, **fields)
         safe_msg = msg.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
@@ -693,7 +932,8 @@ def log_event(
             safe_msg,
             exc_info=exc_info,
             extra={
-                "persist": bool(persist) and level >= logging.INFO,
+                "persist": bool(persist or flush) and level >= logging.INFO,
+                "xmhub_flush": bool(flush) and level >= logging.INFO,
                 "xmhub_event": clean_event,
             },
         )

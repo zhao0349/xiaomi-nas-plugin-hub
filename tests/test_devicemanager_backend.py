@@ -415,6 +415,14 @@ class DeviceManagerBackendTest(unittest.TestCase):
             ups2 = dm.UpsMonitor(state_dir=state_dir, cmd_runner=fake_runner, clock=clock, wall_clock=clock.wall, boot_id_reader=lambda: current_boot[0], shutdown_executor=fake_shutdown)
             self.assertEqual(ups2.tick()["timer"]["remainingSec"], 120)
 
+            uci_values["system.ups.state"] = None
+            with patch.object(dm, "_dm_log") as log:
+                self.assertFalse(ups2.tick()["timer"]["active"])
+                self.assertFalse(ups2.tick()["timer"]["active"])
+                log.assert_called_once_with(None, dm.logging.WARNING, "ups_countdown_cancelled",
+                                            reason="unknown_supply", persist=True)
+            uci_values["system.ups.state"] = "UPS"
+            self.assertTrue(ups2.tick()["timer"]["active"])
             uci_values["system.device.power"] = "wake"
             for state, connected in (("ADAPTER", True), ("DISABLE", False), (None, None)):
                 uci_values["system.ups.state"] = state

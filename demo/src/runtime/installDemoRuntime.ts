@@ -328,9 +328,9 @@ function installDemoLinkClickInterceptor(
           const activeRouter = doc.__xmhubDemoLinkRouter ?? router;
           const dlName = anchor.getAttribute('download') || 'xiaomi-nas-plugin-hub-demo-diagnostics.json';
           void activeRouter.handleFetch(href).then(async (resp) => {
-            const text = await resp.text();
+            if (!resp.ok) return;
             triggerBrowserBlobDownload(
-              new Blob([text], { type: 'application/json;charset=utf-8' }),
+              await resp.blob(),
               dlName,
               doc,
             );

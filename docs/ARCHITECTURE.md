@@ -49,9 +49,10 @@ NAS 重启以及固件 OTA 后会清理易失目录 `/home/<user>/plugin/`，因
 - **`devicemanager`**：负责系统遥测与 UPS 保护，状态位于 `/data/plugin/xiaomi-device-manager/state/`，详见[设备管家设计](../adapters/devicemanager/DESIGN.md)。
 
 ### 4.4 双层结构化日志布局与清理边界
-为兼顾 SSH 即时排障与 eMMC 闪存寿命，Hub、部署/升级/恢复任务及第一方业务插件共用标准库日志工具 `hub/log_utils.py`（独立外部扩展插件仅在 `plugin_sdk/runtime.py` 内置最小 `stderr` 兜底日志，不写入 `/data` 日志目录）：
-- **内存日志流（`systemd-journald`）**：各服务将达到或高于 `XMHUB_LOG_LEVEL`（默认 `INFO`）的简洁 `key=value` 结构化事件附带 syslog `<N>` 优先级前缀输出到 `stderr`，进入 `tmpfs` 托管的 `journald`；临时排查开启 `DEBUG` 级别时同样只进入 `journald`，绝不写入持久化分区。
-- **跨重启关键日志（`/data/plugin/plugin-hub/logs/`）**：仅 `WARNING` 及以上告警/异常，以及标记了 `persist=True` 的关键生命周期事件（如服务启停、安装升级、开机恢复、设备配对与容器操作），写入白名单限定的 `/data/plugin/plugin-hub/logs/<service>.log`（目录权限 `0700`，文件权限 `0600`，单服务按 `256 KiB × 2` 上限双文件轮转，并带 60 秒高频重复告警折叠保护）。
+为兼顾 SSH 即时排障与 eMMC 闪存寿命，Hub 和更新后的内置 Python 服务共用标准库日志工具 `hub/log_utils.py`；独立外部扩展插件可直接输出 `stderr`，无需写入 Hub 持久目录。
+- **内存日志流（`systemd-journald`）**：事件以 `key=value` 形式和 syslog 优先级输出到 `stderr`。Hub 的日志设置为这些公共记录器统一选择级别（默认 `INFO`），保存在 `/data/plugin/plugin-hub/security/log-settings.json`。Hub 通过显式参数向自身记录器传递该路径，安装或更新内置插件时向服务单元注入 `XMHUB_LOG_SETTINGS_FILE`；独立插件不从记录目录推断宿主配置。使用新运行时且服务已收到配置路径后，运行中下次记录日志时按 5 秒缓存间隔读取，无需重启；有效的显式 `XMHUB_LOG_LEVEL` 或记录器级别参数仍优先；无效环境等级不覆盖保存值。低于记录级别的事件（包括 `persist=True` 生命周期事件）不会写入任一层。选择 `DEBUG` 可以长期保留该设置，但新增 DEBUG 事件只进入当前开机日志，不写持久文件。
+- **跨重启关键日志（`/data/plugin/plugin-hub/logs/`）**：`WARNING` 及以上告警、错误和标记 `persist=True` 的关键生命周期事件可进入持久文件（目录 `0700`、文件 `0600`）。每服务默认单份 1 MiB，可独立于级别调整至 1–8 MiB，保留当前文件与一份历史文件；降低上限后旧文件在自然轮转时淘汰。普通持久事件累计约 64 KiB 或首条待写后最长约 60 秒批量写入，空闲不写；明确的 `ERROR + persist=True`、`CRITICAL` 或 `flush=True` 立即刷新，正常退出时尽力刷新；插件须采用支持 SIGTERM 正常退出的 SDK/服务运行时；旧运行时直接终止时不能保证末批刷新。原有 60 秒高频告警折叠仍适用；持久写入失败时仅在 stderr 报告有界固定事件，不重试部分写入。诊断保留每条记录的来源，同一告警可能同时出现在 journal 和持久日志。异常断电或写入失败时，未落盘的普通事件可能丢失；即时 journal 不等同跨重启持久保存。
+- **适用边界**：开机恢复 shell 当前仍使用自身的小容量日志；Go、shell、第三方和未更新的既有插件不强制接管其独立日志器，Hub 不修改固件全局 journald 配置。
 - **清理归属**：插件执行常规或仅清配置的卸载时保留 `<plugin>.log*`；仅在 `--clean-all`（及对应已卸载残留清理）时清除该插件持久化日志。执行 `withdraw` 卸载 Hub 时，若宿主机仍有受管插件，仅清理 Hub 自身日志（`hub`、`hub-update`、`hub-deploy`）；若已无受管插件，则一并清除白名单持久化日志并移除空目录。
 
 ### 4.5 跨进程 SQLite WAL 驱动与权限一致约束

@@ -28,16 +28,19 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlparse, urlsplit
 
 from . import log_utils, native_entry
+from . import diagnostics_v2
 from .auto_updater import AutoUpdater
 from .deploy import DeployError, _deploy_lock
 from .diagnostics import (
     DEFAULT_LOG_WINDOW_MINUTES,
     MAX_LOG_WINDOW_MINUTES,
     MIN_LOG_WINDOW_MINUTES,
+    DiagnosticPluginNotFound,
+    InvalidDiagnosticPlugin,
     build_diagnostics_filename,
     collect_diagnostics,
 )
@@ -80,6 +83,7 @@ from .security import (
     LoginRateLimiter,
     SecurityBoundaryError,
     account_in_admin_users,
+    atomic_write_private_json,
     check_mutation_origin_headers,
     derive_domain_key,
     extract_cookie_value,
@@ -477,6 +481,7 @@ class HubWebServer(ThreadingHTTPServer):
                             "hub",
                             root=installer.root,
                             default_log_dir=native_entry.hub_log_dir(installer.root),
+                            settings_path=native_entry.hub_log_settings_path(installer.root),
                         )
                     )
                 )
@@ -905,11 +910,14 @@ class HubRequestHandler(BaseHTTPRequestHandler):
     def _send_bytes(
         self,
         status: int,
-        payload: bytes,
+        payload: bytes | BinaryIO,
         content_type: str,
         extra_headers: dict[str, str] | None = None,
         csp: str | None = None,
+        content_length: int | None = None,
     ) -> None:
+        if not isinstance(payload, (bytes, bytearray, memoryview)) and (content_length is None or content_length < 0):
+            raise ValueError("streaming response requires known length")
         safe_content_type = validate_http_header_part(content_type, label="Content-Type")
         safe_extra = [
             (
@@ -920,7 +928,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         ]
         self.send_response(status)
         self.send_header("Content-Type", safe_content_type)
-        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Content-Length", str(len(payload) if isinstance(payload, (bytes, bytearray, memoryview)) else content_length))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
@@ -933,7 +941,11 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self.send_header(header_name, header_val)
         try:
             self.end_headers()
-            self.wfile.write(payload)
+            if isinstance(payload, (bytes, bytearray, memoryview)):
+                self.wfile.write(payload)
+            else:
+                while chunk := payload.read(64 * 1024):
+                    self.wfile.write(chunk)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
@@ -1355,6 +1367,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         *,
         max_bytes: int = 4096,
         allowed_keys: set[str] | None = None,
+        reject_duplicates: bool = False,
     ) -> dict[str, Any]:
         if self._header_values("Transfer-Encoding"):
             self.close_connection = True
@@ -1374,8 +1387,15 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             raise HubError("Invalid request body length")
         raw = self._read_exact_body(content_len, timeout_sec=5.0)
+
+        def unique_object(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError("Duplicate JSON field")
+            return obj
+
         try:
-            body = json.loads(raw.decode("utf-8"))
+            body = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object if reject_duplicates else None)
         except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise HubError("Invalid JSON request body") from exc
         if not isinstance(body, dict):
@@ -2280,6 +2300,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if req_path == "/api/notifications":
             self._handle_notifications_get(base_prefix)
             return
+        if req_path == "/api/log-settings":
+            self._handle_log_settings(mutate=False)
+            return
         if req_path in ("/api/diagnostics", "/api/diagnostics/download"):
             session = self._require_auth(mutate=False)
             if not session:
@@ -2295,17 +2318,26 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
                 return
+            if "scope" in parse_qs(parsed_raw.query, keep_blank_values=True):
+                try:
+                    options = diagnostics_v2.query_options(parsed_raw.query, preview=not is_download)
+                    self._serve_diagnostics_v2(options, session, download=is_download)
+                except diagnostics_v2.DiagnosticsError as exc:
+                    self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": str(exc)})
+                return
             parsed_opts = self._parse_diagnostics_query(parsed_raw.query)
             if parsed_opts is None:
                 return
-            include_logs, window_minutes = parsed_opts
-            report = collect_diagnostics(
-                installer=self.hub_server.installer,
+            include_logs, window_minutes, plugin_id = parsed_opts
+            report = self._diagnostic_report(
+                plugin_id=plugin_id,
                 include_logs=include_logs,
                 window_minutes=window_minutes,
                 full_logs=is_download,
             )
-            filename = build_diagnostics_filename(report.get("generatedAt"))
+            if report is None:
+                return
+            filename = build_diagnostics_filename(report.get("generatedAt"), plugin_id)
             if is_download:
                 payload = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
                 self._send_bytes(
@@ -2508,6 +2540,42 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 _skip_error_log=True,
             )
 
+    def _handle_log_settings(self, *, mutate: bool) -> None:
+        if not self._require_auth(mutate=mutate):
+            return
+        path = native_entry.hub_log_settings_path(self.hub_server.installer.root)
+        if mutate:
+            try:
+                body = self._read_strict_json_dict(max_bytes=1024, allowed_keys=set(log_utils.LOG_SETTINGS_DEFAULTS),
+                                                   reject_duplicates=True)
+                settings = log_utils.validate_log_settings(body)
+            except (HubError, ValueError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {
+                    "ok": False, "errorCode": "INVALID_LOG_SETTINGS",
+                    "error": "请选择有效日志级别，容量须为 1–8 MiB 的整数",
+                })
+                return
+            try:
+                atomic_write_private_json(path, settings)
+            except (OSError, SecurityBoundaryError):
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {
+                    "ok": False, "errorCode": "LOG_SETTINGS_WRITE_FAILED", "error": "无法保存日志设置",
+                })
+                return
+            log_utils.refresh_service_logger(self._logger(), force=True)
+        else:
+            try:
+                settings = log_utils.read_log_settings(path, strict=True, stop_at=self.hub_server.installer.root)
+            except (OSError, ValueError, RecursionError):
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {
+                    "ok": False, "errorCode": "LOG_SETTINGS_READ_FAILED", "error": "无法读取日志设置",
+                })
+                return
+        self._send_json(HTTPStatus.OK, {
+            "ok": True, "settings": settings,
+            "defaults": log_utils.LOG_SETTINGS_DEFAULTS, "limits": log_utils.LOG_SETTINGS_LIMITS,
+        })
+
     def _handle_updates_mutation(self, action: str) -> None:
         if not self._require_auth(mutate=True):
             return
@@ -2701,9 +2769,18 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 )
             self._send_json(HTTPStatus.OK, {"ok": True, **result})
 
-    def _parse_diagnostics_query(self, raw_query: str) -> tuple[bool, int] | None:
+    def _diagnostic_report(self, **options: Any) -> dict[str, Any] | None:
+        try:
+            return collect_diagnostics(installer=self.hub_server.installer, **options)
+        except DiagnosticPluginNotFound as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "errorCode": "PLUGIN_NOT_FOUND", "error": str(exc)})
+        except InvalidDiagnosticPlugin as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_REQUEST", "error": str(exc)})
+        return None
+
+    def _parse_diagnostics_query(self, raw_query: str) -> tuple[bool, int, str | None] | None:
         qmap = parse_qs(raw_query, keep_blank_values=True)
-        unknown_keys = sorted(set(qmap.keys()) - {"includeLogs", "windowMinutes"})
+        unknown_keys = sorted(set(qmap.keys()) - {"includeLogs", "windowMinutes", "pluginId"})
         if unknown_keys:
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
@@ -2753,7 +2830,85 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
                 return None
-        return include_logs, window_minutes
+        scopes = qmap.get("pluginId")
+        if scopes is not None and len(scopes) != 1:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "errorCode": "INVALID_REQUEST", "error": "请只选择一个插件"})
+            return None
+        return include_logs, window_minutes, scopes[0] if scopes else None
+
+    def _serve_diagnostics_v2(self, options: dict[str, Any], session: dict[str, Any], *,
+                              download: bool, prepare: bool = False) -> None:
+        scope = {key: options[key] for key in ("scope", "plugin_ids", "window_minutes")}
+        if download:
+            # Reject unknown or non-owned IDs before creating any spool
+            # directory; capture revalidates state before collecting logs.
+            root = self.hub_server.installer.root.resolve()
+            uid = self.hub_server.installer.user_id
+            for pid in scope["plugin_ids"]:
+                if pid not in diagnostics_v2.legacy._read_states_readonly(root, uid, pid):
+                    raise diagnostics_v2.DiagnosticsError("插件未安装或不属于当前用户", 404, "PLUGIN_NOT_FOUND")
+        if prepare and session["channel"] == "lan_direct":
+            pid = scope["plugin_ids"][0] if len(scope["plugin_ids"]) == 1 else None
+            filename = build_diagnostics_filename(plugin_id=pid).removesuffix(".json") + ".zip"
+            self._send_json(HTTPStatus.OK, {"ok": True, "filename": filename,
+                "fileServicePath": "", "mimeType": "application/zip",
+                "browserDownloadUrl": "api/diagnostics/download?" + diagnostics_v2.download_query(scope)})
+            return
+        export_parent = export_boundary = None
+        sandbox = None
+        if download:
+            pool_mount = self.hub_server.pool_mount or (self.hub_server.installer.root / "nas" / "pool0")
+            sandbox = DataPoolSandbox(pool_mount, self.hub_server.user_id, require_ready=True,
+                require_mount=self.hub_server.installer.root.resolve() == Path("/") and self.hub_server.pool_mount is None)
+            try:
+                sandbox.ensure_pool_ready()
+            except SecurityBoundaryError as exc:
+                if prepare:
+                    self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+                    return
+            else:
+                if sandbox.data_root.is_dir() and not sandbox.data_root.is_symlink():
+                    # Reuse the owner-private spool tree shared by other
+                    # modules, not the user's visible data directory.
+                    try:
+                        export_parent = sandbox.ensure_pool_staging_dir("diagnostics")
+                        export_boundary = sandbox.pool_mount
+                    except SecurityBoundaryError as exc:
+                        self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+                        return
+                    except OSError:
+                        self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False,
+                            "errorCode": "DIAGNOSTICS_STORAGE_UNAVAILABLE", "error": "无法使用数据池诊断暂存目录"})
+                        return
+                elif prepare:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False,
+                        "errorCode": "DATA_POOL_NOT_READY", "error": "外挂存储数据目录尚未就绪"})
+                    return
+        with diagnostics_v2.capture_diagnostics(installer=self.hub_server.installer, **scope,
+                preview_filters=options if not download else None,
+                export_parent=export_parent, export_boundary=export_boundary) as (report, spool, work):
+            pid = scope["plugin_ids"][0] if len(scope["plugin_ids"]) == 1 else None
+            filename = build_diagnostics_filename(report["generatedAt"], pid).removesuffix(".json") + ".zip"
+            if not download:
+                report = diagnostics_v2.page_diagnostics(report, spool, options)
+                self._send_json(HTTPStatus.OK, {"ok": True, "filename": filename,
+                    "downloadBridge": build_download_bridge_capabilities(is_lan_direct=session["channel"] == "lan_direct"),
+                    "diagnostics": report})
+                return
+            with diagnostics_v2.build_zip(report, spool, work) as source:
+                if not prepare:
+                    self._send_bytes(HTTPStatus.OK, source, "application/zip",
+                        extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                        content_length=os.fstat(source.fileno()).st_size)
+                    return
+                assert sandbox is not None
+                try:
+                    staged = stage_export_file(sandbox, category="diagnostics", filename=filename,
+                        payload=source, mime_type="application/zip", allowed_extensions=(".json", ".zip"))
+                except SecurityBoundaryError as exc:
+                    self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+                    return
+                self._send_json(HTTPStatus.OK, {"ok": True, **staged})
 
     def _handle_diagnostics_prepare_download(self) -> None:
         session = self._require_auth(mutate=True)
@@ -2762,8 +2917,19 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         try:
             body = self._read_strict_json_dict(
                 max_bytes=2048,
-                allowed_keys={"includeLogs", "windowMinutes"},
+                allowed_keys={"includeLogs", "windowMinutes", "pluginId", "scope", "pluginIds"},
+                reject_duplicates=True,
             )
+            if "scope" in body:
+                try:
+                    options = diagnostics_v2.parse_options(body)
+                    self._serve_diagnostics_v2(options, session, download=True, prepare=True)
+                except diagnostics_v2.DiagnosticsError as exc:
+                    self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": str(exc)})
+                return
+            if "pluginIds" in body:
+                raise HubError("Missing diagnostics scope")
+            plugin_id = self._require_str_field(body, "pluginId") if "pluginId" in body else None
         except HubError as exc:
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
@@ -2796,17 +2962,21 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        report = collect_diagnostics(
-            installer=self.hub_server.installer,
+        report = self._diagnostic_report(
+            plugin_id=plugin_id,
             include_logs=include_logs,
             window_minutes=window_minutes,
             full_logs=True,
         )
-        filename = build_diagnostics_filename(report.get("generatedAt"))
+        if report is None:
+            return
+        filename = build_diagnostics_filename(report.get("generatedAt"), plugin_id)
         payload = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
         if session["channel"] == "lan_direct":
             q_parts = [f"includeLogs={'1' if include_logs else '0'}"]
+            if plugin_id is not None:
+                q_parts.append(f"pluginId={plugin_id}")
             if window_minutes != DEFAULT_LOG_WINDOW_MINUTES:
                 q_parts.append(f"windowMinutes={window_minutes}")
             self._send_json(
@@ -3172,6 +3342,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return
         if req_path == "/api/hub-update/auto":
             self._handle_auto_update_config()
+            return
+        if req_path == "/api/log-settings":
+            self._handle_log_settings(mutate=True)
             return
         if req_path.startswith("/api/sources/"):
             self._handle_sources(req_path.removeprefix("/api/sources/"))
@@ -3718,6 +3891,7 @@ def main(argv: list[str] | None = None) -> int:
         "hub",
         root=args.root,
         default_log_dir=native_entry.hub_log_dir(args.root),
+        settings_path=native_entry.hub_log_settings_path(args.root),
     )
     installer = HubInstaller(
         catalog_dir=args.catalog_dir,

@@ -77,6 +77,7 @@ Environment=XMHUB_PLUGIN_SOCKET=/run/xmhub-{pid}/http.sock
 ExecStart=/usr/bin/python3 {root}/current/sdk_http.py
 Restart=on-failure
 RestartSec=3
+TimeoutStopSec=30s
 
 [Install]
 WantedBy=multi-user.target

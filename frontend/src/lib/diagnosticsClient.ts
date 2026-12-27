@@ -1,7 +1,7 @@
 import type { NasDownloadBridgeCapabilities } from './nasDownload';
 
 export const DEFAULT_DIAGNOSTICS_WINDOW_MINUTES = 60;
-export const DIAGNOSTICS_WINDOW_OPTIONS = [15, 60, 180] as const;
+export const DIAGNOSTICS_WINDOW_OPTIONS = [15, 60, 180, 1440, 0] as const;
 export const DIAGNOSTICS_PREPARE_DOWNLOAD_ENDPOINT = 'api/diagnostics/prepare-download';
 
 export interface DiagnosticsSectionStatus {
@@ -213,6 +213,7 @@ export interface DiagnosticsPluginsSummary {
 }
 
 export interface DiagnosticsReport {
+  scope?: never;
   schemaVersion: number;
   generatedAt: string;
   reviewNotice: string;
@@ -254,11 +255,17 @@ export interface DiagnosticsReport {
   };
 }
 
+export type PluginDiagnosticsReport = Omit<DiagnosticsReport, 'scope' | 'host' | 'preflight' | 'hub' | 'plugins'> & {
+  scope: { pluginId: string };
+  hub: { version: string };
+  plugins: { packages: Pick<DiagnosticsPluginSummary, 'id' | 'managed' | 'installedVersion' | 'service' | 'serviceStatus' | 'status'>[] };
+};
+
 export interface DiagnosticsApiResponse {
   ok?: boolean;
   filename?: string;
   downloadBridge?: NasDownloadBridgeCapabilities;
-  diagnostics?: DiagnosticsReport;
+  diagnostics?: DiagnosticsReport | PluginDiagnosticsReport;
   error?: string;
   errorCode?: string;
 }
@@ -266,9 +273,114 @@ export interface DiagnosticsApiResponse {
 export interface DiagnosticsSnapshot {
   filename: string;
   downloadBridge?: NasDownloadBridgeCapabilities;
-  report: DiagnosticsReport;
+  report: DiagnosticsReport | PluginDiagnosticsReport;
   text: string;
   bytes: number;
+}
+
+export type DiagnosticsScope = 'overview' | 'all' | 'plugins';
+export type DiagnosticsLogLevel = 'all' | 'debug' | 'info' | 'warning' | 'error' | 'critical' | 'unknown';
+export interface DiagnosticsExportOptions {
+  scope: DiagnosticsScope;
+  pluginIds: string[];
+  windowMinutes: number;
+}
+export interface DiagnosticsViewFilters {
+  page: number;
+  cursorHistory: string[];
+  level: DiagnosticsLogLevel;
+  keyword: string;
+  source: string;
+  from: string;
+  to: string;
+}
+export type DiagnosticsQuery = DiagnosticsExportOptions & DiagnosticsViewFilters;
+export const DEFAULT_VIEW_FILTERS: DiagnosticsViewFilters = {
+  page: 1, cursorHistory: [], level: 'all', keyword: '', source: '', from: '', to: '',
+};
+export function newDiagnosticsQuery(pluginId?: string): DiagnosticsQuery {
+  return {
+    ...DEFAULT_VIEW_FILTERS,
+    scope: pluginId ? 'plugins' : 'overview',
+    pluginIds: pluginId ? [pluginId] : [],
+    windowMinutes: DEFAULT_DIAGNOSTICS_WINDOW_MINUTES,
+  };
+}
+// Export deliberately does not consume any viewing filter.
+export function diagnosticsExportOptions(query: DiagnosticsQuery): DiagnosticsExportOptions {
+  return { scope: query.scope, pluginIds: query.scope === 'plugins' ? query.pluginIds : [], windowMinutes: query.windowMinutes };
+}
+export function buildScopedDiagnosticsEndpoint(query: DiagnosticsQuery, download = false): string {
+  const selection = diagnosticsExportOptions(query);
+  const params = new URLSearchParams({ scope: selection.scope, windowMinutes: String(selection.windowMinutes) });
+  if (selection.scope === 'plugins') params.set('pluginIds', selection.pluginIds.join(','));
+  if (!download) {
+    params.set('page', String(query.page));
+    const cursor = query.cursorHistory[query.cursorHistory.length - 1];
+    if (cursor) params.set('cursor', cursor);
+    if (query.level !== 'all') params.set('level', query.level);
+    if (query.source) params.set('source', query.source);
+    if (query.keyword.trim()) params.set('keyword', query.keyword.trim());
+    if (query.from) params.set('from', query.from);
+    if (query.to) params.set('to', query.to);
+  }
+  return `api/diagnostics${download ? '/download' : ''}?${params.toString()}`;
+}
+
+export interface DiagnosticsLogEntry {
+  timestamp?: string;
+  source: string;
+  level?: string;
+  priority?: string;
+  message?: string;
+  truncated?: boolean;
+}
+export type ScopedDiagnosticsReport = Omit<DiagnosticsReport, 'scope' | 'host' | 'preflight' | 'hub' | 'plugins' | 'logs'> & {
+  scope: { kind: DiagnosticsScope; pluginIds: string[] };
+  host?: DiagnosticsHostSummary;
+  preflight?: DiagnosticsPreflightSummary;
+  hub: Partial<DiagnosticsHubSummary>;
+  plugins: {
+    packages?: Array<Partial<DiagnosticsPluginSummary> & Pick<DiagnosticsPluginSummary, 'id'>>;
+    [key: string]: unknown;
+  };
+  logs: Omit<DiagnosticsReport['logs'], 'entries' | 'unitsQueried'> & {
+    entries: DiagnosticsLogEntry[];
+    sources?: Array<{ id: string; label: string }>;
+    truncatedRecordCount?: number;
+    unknownTimestampCount?: number;
+    unitsQueried?: string[];
+  };
+  pagination?: { page: number; pageSize: number; totalEntries: number; hasMore: boolean; nextCursor?: string | null };
+};
+export interface ScopedDiagnosticsSnapshot extends Omit<DiagnosticsSnapshot, 'report'> {
+  report: ScopedDiagnosticsReport;
+  query: DiagnosticsQuery;
+}
+export interface ScopedDiagnosticsApiResponse extends Omit<DiagnosticsApiResponse, 'diagnostics'> {
+  diagnostics?: ScopedDiagnosticsReport;
+}
+export function serializeScopedDiagnosticsSnapshot(report: ScopedDiagnosticsReport, expected: DiagnosticsQuery,
+  filename?: string, downloadBridge?: NasDownloadBridgeCapabilities): ScopedDiagnosticsSnapshot {
+  const selection = diagnosticsExportOptions(expected);
+  const ids = report.scope?.pluginIds;
+  if (report.scope?.kind !== selection.scope || !Array.isArray(ids)
+      || [...ids].sort().join(',') !== [...selection.pluginIds].sort().join(',')
+      || report.options.windowMinutes !== selection.windowMinutes) {
+    throw new Error('诊断报告的范围与请求不一致。请刷新 Hub 后重试。');
+  }
+  const text = `${JSON.stringify(report, null, 2)}\n`;
+  return { report, query: { ...expected, pluginIds: [...expected.pluginIds] }, text,
+    filename: filename?.endsWith('.zip') ? filename : 'xiaomi-nas-plugin-hub-diagnostics.zip',
+    bytes: new TextEncoder().encode(text).length, downloadBridge };
+}
+
+export type LoggingLevel = 'DEBUG' | 'INFO' | 'WARNING' | 'ERROR' | 'CRITICAL';
+export interface LogSettings { level: LoggingLevel; maxFileMiB: number }
+export interface LogSettingsResponse {
+  settings: LogSettings;
+  defaults: LogSettings;
+  limits: { minFileMiB: number; maxFileMiB: number };
 }
 
 export interface DiagnosticsHighlightItem {
@@ -298,33 +410,35 @@ export interface DiagnosticsSummaryView {
   highlights: DiagnosticsHighlightItem[];
 }
 
-export function buildDiagnosticsEndpoint(
-  includeLogs: boolean,
-  windowMinutes: number = DEFAULT_DIAGNOSTICS_WINDOW_MINUTES,
-): string {
+function diagnosticsQuery(includeLogs: boolean, windowMinutes: number, pluginId?: string): string {
   const clamped = Math.max(5, Math.min(180, Math.round(windowMinutes)));
-  const base = `api/diagnostics?includeLogs=${includeLogs ? '1' : '0'}`;
-  return clamped !== DEFAULT_DIAGNOSTICS_WINDOW_MINUTES
-    ? `${base}&windowMinutes=${clamped}`
-    : base;
+  const query = new URLSearchParams({ includeLogs: includeLogs ? '1' : '0' });
+  if (clamped !== DEFAULT_DIAGNOSTICS_WINDOW_MINUTES) query.set('windowMinutes', String(clamped));
+  if (pluginId !== undefined) query.set('pluginId', pluginId);
+  return query.toString();
+}
+
+export function buildDiagnosticsEndpoint(
+  includeLogs: boolean, windowMinutes = DEFAULT_DIAGNOSTICS_WINDOW_MINUTES, pluginId?: string,
+): string {
+  return `api/diagnostics?${diagnosticsQuery(includeLogs, windowMinutes, pluginId)}`;
 }
 
 export function buildDiagnosticsDownloadEndpoint(
-  includeLogs: boolean,
-  windowMinutes: number = DEFAULT_DIAGNOSTICS_WINDOW_MINUTES,
+  includeLogs: boolean, windowMinutes = DEFAULT_DIAGNOSTICS_WINDOW_MINUTES, pluginId?: string,
 ): string {
-  const clamped = Math.max(5, Math.min(180, Math.round(windowMinutes)));
-  const base = `api/diagnostics/download?includeLogs=${includeLogs ? '1' : '0'}`;
-  return clamped !== DEFAULT_DIAGNOSTICS_WINDOW_MINUTES
-    ? `${base}&windowMinutes=${clamped}`
-    : base;
+  return `api/diagnostics/download?${diagnosticsQuery(includeLogs, windowMinutes, pluginId)}`;
 }
 
 export function serializeDiagnosticsSnapshot(
-  report: DiagnosticsReport,
+  report: DiagnosticsReport | PluginDiagnosticsReport,
   filename?: string,
   downloadBridge?: NasDownloadBridgeCapabilities,
+  expectedPluginId?: string,
 ): DiagnosticsSnapshot {
+  if (report.scope?.pluginId !== expectedPluginId) {
+    throw new Error('诊断报告的范围与请求不一致，未展示或导出。请刷新 Hub 后重试。');
+  }
   const text = `${JSON.stringify(report, null, 2)}\n`;
   const bytes = new TextEncoder().encode(text).length;
   const resolvedFilename =

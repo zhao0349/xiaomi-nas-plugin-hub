@@ -10,6 +10,7 @@ import http.cookiejar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import logging
 import os
 import re
 import shlex
@@ -31,7 +32,7 @@ from hub import deploy as deploy_mod
 from hub import log_utils
 from hub.deploy import _deploy_lock
 from hub.installer import HubError, HubInstaller
-from hub.native_entry import MANAGED_APP_BRIDGES, page_request
+from hub.native_entry import MANAGED_APP_BRIDGES, hub_log_settings_path, page_request
 from hub.security import (
     BoundedRevocationStore,
     DataPoolSandbox,
@@ -801,6 +802,51 @@ class HubServerTest(unittest.TestCase):
                     self.assertIsNone(captured[0].cgi_proxy_token)
                     captured[0].server_close()
 
+    def test_log_settings_owner_auth_validation_and_restart_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=root, execute_system=False)
+            srv = HubWebServer(("127.0.0.1", 0), installer=inst, admin_users={"u10001"})
+            secret = "owner-log-settings-password"
+            srv.lan_auth.reset_password(secret)
+            start_test_server(srv)
+            try:
+                base = f"http://127.0.0.1:{srv.server_address[1]}/plugin/u10001/pluginhub"
+                opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())).open
+                url = f"{base}/api/log-settings"
+                self.assertEqual(json_request(opener, url)[0], 401)
+                status, auth, _ = json_request(
+                    opener, f"{base}/api/auth/login", {"userId": "u10001", "password": secret})
+                self.assertEqual(status, 200)
+                headers = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
+                self.assertEqual(json_request(opener, url, headers=headers)[1]["settings"],
+                                 {"level": "INFO", "maxFileMiB": 1})
+                updated = {"level": "DEBUG", "maxFileMiB": 3}
+                self.assertEqual(json_request(opener, url, updated, headers={"X-Hub-Session": auth["sessionToken"]})[0], 403)
+                for invalid in (
+                    {"level": "TRACE", "maxFileMiB": 1}, {"level": "DEBUG", "maxFileMiB": True},
+                    {"level": "DEBUG", "maxFileMiB": 9}, {"level": "DEBUG", "maxFileMiB": 1, "path": "/tmp"},
+                ):
+                    self.assertEqual(json_request(opener, url, invalid, headers=headers)[0], 400)
+                self.assertFalse(hub_log_settings_path(root).exists())
+                status, payload, _ = json_request(opener, url, updated, headers=headers)
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["settings"], updated)
+                self.assertEqual(srv.logger.level, logging.DEBUG)
+                self.assertEqual(payload["limits"], {"minFileMiB": 1, "maxFileMiB": 8})
+                self.assertEqual(json_request(opener, url, headers=headers)[1]["settings"], updated)
+                self.assertEqual(log_utils.read_log_settings(hub_log_settings_path(root), strict=True), updated)
+                if os.name == "posix":
+                    self.assertEqual(hub_log_settings_path(root).stat().st_mode & 0o777, 0o600)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+            restored = log_utils.configure_service_logger(
+                "hub", root=root, default_log_dir=root / "data/plugin/plugin-hub/logs",
+                settings_path=hub_log_settings_path(root))
+            self.assertEqual(restored.level, logging.DEBUG)
+            log_utils._close_handlers(restored)
+
     def test_hub_web_server_lan_login_csrf_revocation_and_app_proxy_origin(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             nas_root = Path(tmp) / "nas-root"
@@ -1487,6 +1533,8 @@ class HubServerLoggingTest(unittest.TestCase):
                 srv.server_close()
 
             stderr_out = stream.getvalue()
+            for handler in logger.handlers:
+                handler.flush()
             hub_log = (hub_base / "logs/hub.log").read_text(encoding="utf-8")
             combined = stderr_out + "\n" + hub_log
             for secret in ("HubLogTestPassword99!", "SubmittedBadPassword88!", "QuerySecretToken99", "CrashSecretXYZ", "UrlQueryLeak77"):

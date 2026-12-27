@@ -159,11 +159,13 @@ def create_application(api):
 if os.environ.get("XMHUB_PLUGIN_ID") == "songloft":
     if _songloft_log_utils is not None:
         _songloft_log_utils.configure_service_logger("songloft")
-    engine = Engine()
+    engine = Engine(log_event=_songloft_log)
     sandbox = DataPoolSandbox(Path("/nas/pool0"), os.environ["NAS_USER_ID"], require_ready=True, require_mount=True)
     api = Songloft(engine, sandbox)
     application = create_application(api)
     defer_update = api.update_readiness
-    atexit.register(engine.close)
+    begin_shutdown = engine.begin_shutdown
+    shutdown = engine.close
+    atexit.register(shutdown)
     engine.restore()
     _songloft_log(logging.INFO, "service_started", plugin="songloft", persist=True)

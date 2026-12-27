@@ -668,7 +668,11 @@ export function AccountLoginModal({
   const twofaSubmitDisabled = busy || !twofaCode.trim();
 
   const handleCredentialKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+    if (
+      e.key !== 'Enter' || e.defaultPrevented
+      || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey
+      || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229
+    ) return;
     e.preventDefault();
     if (e.repeat) return;
     if (twofaChannel) {
@@ -935,10 +939,10 @@ export function AccountLoginModal({
                       onClick={() => void handleCaptchaRefresh()}
                       disabled={busy}
                       title="点击刷新验证码"
-                      aria-label="点击刷新验证码"
+                      aria-label={captchaUrl ? '点击刷新验证码' : '点击重试获取图形验证码'}
                       data-testid="mcb-captcha-refresh-btn"
                     >
-                      {captchaUrl ? <img className="mcb-captcha-img" src={captchaUrl} alt="图形验证码" /> : (
+                      {captchaUrl ? <img className="mcb-captcha-img" src={captchaUrl} alt="" /> : (
                         <span>{captchaRefreshing ? '刷新中…' : '点击重试'}</span>
                       )}
                     </button>
