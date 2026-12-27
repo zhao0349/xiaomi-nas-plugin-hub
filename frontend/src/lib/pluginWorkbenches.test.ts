@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { LoginRequestGate } from '../workbenches/micloudbackup/AccountModals.tsx';
+import { activeQrImage, LoginRequestGate, passwordAttemptEnded, pollQrLoginStatus } from '../workbenches/micloudbackup/AccountModals.tsx';
+import { MiCloudApiError } from '../workbenches/micloudbackup/client.ts';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -2773,4 +2774,30 @@ test('MiCloud login requests reject duplicates and ignore responses from a cance
   assert.equal(gate.isCurrent(second), false);
   assert.ok(gate.begin());
   gate.cancel();
+});
+
+
+test('MiCloud QR images are only scannable while polling a live flow', async () => {
+  for (const status of ['waiting', 'scanned']) assert.equal(activeQrImage(status, 'old QR'), 'old QR');
+  for (const status of ['', 'loading', 'error', 'expired', 'cancelled', 'completed']) {
+    assert.equal(activeQrImage(status, 'old QR'), '');
+  }
+  const missing = await pollQrLoginStatus('gone', async () => {
+    throw new MiCloudApiError('会话不存在', 'QR_FLOW_NOT_FOUND', 404);
+  });
+  assert.equal(missing?.status, 'expired');
+  assert.equal(missing?.flowId, 'gone');
+  assert.match(missing?.error || '', /刷新二维码/);
+  assert.equal(await pollQrLoginStatus('live', async () => {
+    throw new MiCloudApiError('网络中断', 'NETWORK_ERROR', 0);
+  }), null);
+});
+
+test('MiCloud submitted password challenge resets on definitive failure, not retryable errors', () => {
+  for (const [code, status] of [['LOGIN_FAILED', 401], ['LOGIN_2FA_SEND_FAILED', 502], ['NETWORK_ERROR', 502]] as const) {
+    assert.equal(passwordAttemptEnded(new MiCloudApiError('保留这个错误原因', code, status)), true);
+  }
+  for (const [code, status] of [['LOGIN_FLOW_BUSY', 409], ['LOGIN_INVALID_CODE', 400], ['LOGIN_2FA_WRONG', 400], ['NETWORK_ERROR', 0], [null, 502]] as const) {
+    assert.equal(passwordAttemptEnded(new MiCloudApiError('可重试或结果未知', code, status)), false);
+  }
 });

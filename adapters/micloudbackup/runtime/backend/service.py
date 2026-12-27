@@ -40,9 +40,11 @@ from auth import (
     MiCloudError,
     PasswordLoginManager,
     QrLoginManager,
+    is_retryable_login_http,
     log_login_stage,
     mask_user_id,
     parse_curl_or_manual_credentials,
+    renewal_succeeded,
 )
 from drive import (
     DRIVE_ROOT_FOLDER_ID,
@@ -903,17 +905,21 @@ class MiCloudBackupService:
             log_login_stage(
                 self.logger, mode=mode, stage="cloud_renew", outcome="ok" if renew_ok else "failed",
                 renew_required=True, cloud_credential_present=renew_ok,
-                err_code=None if renew_ok else "AUTH_RENEW_FAILED",
+                err_code=None if renew_ok else ("NETWORK_ERROR" if renew.get("kind") == "network_error" else "AUTH_RENEW_FAILED"),
             )
-            if not renew_ok:
+            if not renewal_succeeded(renew):
                 raise MiCloudError("AUTH_RENEW_FAILED", "无法使用 passToken 换取小米云访问凭据，请检查网络或重新登录", 401)
         chk = client.common_check()
         check_ok = chk.get("http") == 200 and chk.get("code") == 0
+        retryable_check = is_retryable_login_http(chk.get("http"))
         log_login_stage(
             self.logger, mode=mode, stage="cloud_check", outcome="ok" if check_ok else "failed",
-            http=chk.get("http"), mi_code=chk.get("code"), err_code=None if check_ok else "AUTH_CHECK_FAILED",
+            http=chk.get("http"), mi_code=chk.get("code"),
+            err_code=None if check_ok else ("NETWORK_ERROR" if retryable_check else "AUTH_CHECK_FAILED"),
         )
         if not check_ok:
+            if retryable_check:
+                raise MiCloudError("NETWORK_ERROR", "小米云会话校验服务暂时不可用，请稍后重试", 502)
             raise MiCloudError("AUTH_CHECK_FAILED", f"小米云会话校验失败（HTTP {chk.get('http')}, code={chk.get('code')}）", 401)
 
         info = fetch_profile_and_quota(client)
@@ -934,6 +940,11 @@ class MiCloudBackupService:
             else copy.deepcopy(getattr(client, "session", session))
         )
         with self._lock:
+            # Account state may have changed while Xiaomi checked the session.
+            if existing_id and existing_id not in self._accounts_meta:
+                raise MiCloudError("ACCOUNT_NOT_FOUND", "登录期间该账号已被删除，本次登录未保存", 404)
+            if not existing_id and any(str(meta.get("userId") or "") == user_id for meta in self._accounts_meta.values()):
+                raise MiCloudError("ACCOUNT_ALREADY_EXISTS", "该账号已由另一登录请求添加，本次登录未覆盖它", 409)
             self._sessions[account_id] = final_session
             self._clients[account_id] = client
             self._session_gens[account_id] = self._session_gens.get(account_id, 0) + 1

@@ -1023,6 +1023,7 @@ class HubDiagnosticsTest(unittest.TestCase):
                     raise auth.MiCloudError("LOGIN_FAILED", private_marker, 401)
 
                 for func, status in ((_bad_login, "500"), (_known_failure, "401")):
+                    logger.setLevel(logging.ERROR if status == "500" else logging.INFO)
                     svc.password_login_start = func
                     body = json.dumps({"account": private_marker, "password": private_marker,
                                        "flowId": private_marker}).encode("utf-8")
@@ -1057,8 +1058,13 @@ class HubDiagnosticsTest(unittest.TestCase):
                 user_id="u10001", include_logs=True,
                 log_runner=lambda *_a: SimpleNamespace(returncode=0, stdout="", stderr=""),
             )
-            entries = [e["message"] for e in report["logs"]["persistentEntries"] if e["service"] == "micloudbackup"]
-            exported = "\n".join(entries)
+            entries = [e for e in report["logs"]["persistentEntries"] if e["service"] == "micloudbackup"]
+            api_priorities = {
+                e["message"].split("err_code=")[-1]: e["priority"]
+                for e in entries if "stage=api_start " in e["message"]
+            }
+            self.assertEqual(api_priorities, {"LOGIN_FAILED": "4", "INTERNAL_ERROR": "3"})
+            exported = "\n".join(e["message"] for e in entries)
             self.assertIn("mode=qr stage=poll outcome=waiting http_status=401 mi_code=70016", exported)
             self.assertIn("identity_present=false challenge_present=true", exported)
             self.assertIn("mode=qr stage=renew_pc outcome=failed http_status=401", exported)

@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from datetime import timezone
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 try:
     from hub import log_utils as _auth_log_utils
@@ -55,7 +55,7 @@ _LOGIN_LOG_ERRORS = frozenset({
     "LOGIN_2FA_SEND_FAILED", "LOGIN_CAPTCHA_FAILED", "CAPTCHA_REFRESH_FAILED",
     "CREDENTIALS_INVALID", "CREDENTIALS_PARSE_FAILED", "AUTH_MISSING_USER",
     "AUTH_RENEW_FAILED", "AUTH_CHECK_FAILED", "AUTH_EXPIRED",
-    "ACCOUNT_NOT_FOUND", "RELOGIN_USER_MISMATCH", "FORBIDDEN",
+    "ACCOUNT_NOT_FOUND", "ACCOUNT_ALREADY_EXISTS", "RELOGIN_USER_MISMATCH", "FORBIDDEN",
     "UNSUPPORTED_MEDIA_TYPE", "INVALID_BODY_LENGTH", "BODY_TOO_LARGE",
     "INVALID_JSON", "INTERNAL_ERROR", "OTHER_ERROR", "INVALID_RESPONSE",
 })
@@ -106,9 +106,12 @@ def log_login_stage(
     fields.update({name: value for name, value in facts.items() if name in _LOGIN_LOG_FLAGS and type(value) is bool})
     # Explicit persistence ensures the diagnostic survives a reboot even for successful
     # upstream responses; call sites must log transitions, not every long-poll iteration.
+    level = logging.INFO
+    if outcome in ("failed", "expired"):
+        level = logging.ERROR if (fields["http_status"] or 0) >= 500 else logging.WARNING
     _auth_log_utils.log_event(
         logger,
-        logging.WARNING if outcome in ("failed", "expired") else logging.INFO,
+        level,
         "login_stage",
         persist=True,
         **fields,
@@ -143,6 +146,16 @@ class MiCloudError(RuntimeError):
         self.code = code
         self.message = message
         self.status = status
+
+
+def is_retryable_login_http(status: int | None) -> bool:
+    return status in (408, 429) or (status is not None and 500 <= status < 600)
+
+
+def renewal_succeeded(result: dict[str, Any]) -> bool:
+    if result.get("kind") == "network_error":
+        raise MiCloudError("NETWORK_ERROR", "小米登录服务暂时不可用，请稍后重试", 502)
+    return bool(result.get("ok"))
 
 
 def _is_ip_non_public(hostname: str) -> bool:
@@ -377,8 +390,8 @@ def _is_expired_set_cookie(name: str, value: str, attrs: str, *, now_ts: float |
     return expired_by_date and not positive_max_age
 
 
-def find_expired_set_cookies(headers: Any) -> list[str]:
-    expired: list[str] = []
+def _set_cookie_updates(headers: Any) -> Iterator[tuple[str, str, str]]:
+    """Yield sets and clears in wire order; an empty value represents a clear."""
     reference_ts = _cookie_reference_timestamp(headers)
     for sc in _raw_set_cookie_headers(headers):
         parts = sc.split(";", 1)
@@ -389,28 +402,30 @@ def find_expired_set_cookies(headers: Any) -> list[str]:
         name, value = first.split("=", 1)
         name = name.strip()
         value = value.strip()
-        if name and _is_expired_set_cookie(name, value, attrs, now_ts=reference_ts) and name not in expired:
-            expired.append(name)
-    return expired
+        if name:
+            yield name, "" if _is_expired_set_cookie(name, value, attrs, now_ts=reference_ts) else value, attrs
+
+
+def find_expired_set_cookies(headers: Any) -> list[str]:
+    return list(dict.fromkeys(name for name, value, _ in _set_cookie_updates(headers) if not value))
 
 
 def parse_set_cookie_pairs(headers: Any) -> dict[str, str]:
     """Parse Set-Cookie, comparing Expires against response Date when available."""
-    out: dict[str, str] = {}
-    reference_ts = _cookie_reference_timestamp(headers)
-    for sc in _raw_set_cookie_headers(headers):
-        parts = sc.split(";", 1)
-        first = parts[0].strip()
-        attrs = parts[1] if len(parts) > 1 else ""
-        if "=" not in first:
-            continue
-        name, value = first.split("=", 1)
-        name = name.strip()
-        value = value.strip()
-        if _is_expired_set_cookie(name, value, attrs, now_ts=reference_ts):
-            continue
-        out[name] = value
-    return out
+    return {name: value for name, value, _ in _set_cookie_updates(headers) if value}
+
+
+def _cookie_scope(url: urllib.parse.SplitResult, attrs: str) -> tuple[str, str] | None:
+    host = (url.hostname or "").lower()
+    domain = host
+    path = url.path.rpartition("/")[0] or "/"
+    for attribute in attrs.split(";"):
+        key, _, value = attribute.strip().partition("=")
+        if key.lower() == "domain" and value:
+            domain = value.strip().lower().lstrip(".")
+        elif key.lower() == "path" and value.strip().startswith("/"):
+            path = value.strip()
+    return (domain, path) if host == domain or host.endswith("." + domain) else None
 
 
 def format_cookie_header(cookies: dict[str, str]) -> str:
@@ -483,6 +498,7 @@ def follow_redirects_collecting_cookies(
     url = start_url
     hops: list[tuple[int, str]] = []
     status = 0
+    token_scope = None
     for _ in range(max_hops):
         if not allow_url_fn(url):
             raise MiCloudError("UNTRUSTED_REDIRECT", "登录跳转地址不在小米官方域名白名单内", 502)
@@ -491,11 +507,20 @@ def follow_redirects_collecting_cookies(
         send_cookies = account_cookies if is_account else cloud_cookies
         hdrs = {"Cookie": format_cookie_header(send_cookies)} if send_cookies else {}
         status, resp_headers, _ = http_fn(url, headers=hdrs, timeout=timeout)
-        got = parse_set_cookie_pairs(resp_headers)
         if is_account:
-            account_cookies.update(got)
+            account_cookies.update(parse_set_cookie_pairs(resp_headers))
         else:
-            cloud_cookies.update(got)
+            for name, value, attrs in _set_cookie_updates(resp_headers):
+                if name == "serviceToken":
+                    scope = _cookie_scope(parsed, attrs)
+                    if scope is None:
+                        continue
+                    if value:
+                        token_scope = scope
+                    elif scope == token_scope:
+                        cloud_cookies.pop(name, None)
+                if value:
+                    cloud_cookies[name] = value
         hops.append((status, f"{parsed.netloc}{parsed.path}"))
         if status not in (301, 302, 303, 307, 308):
             break
@@ -803,8 +828,7 @@ class MiCloudClient:
     def get_json(self, path_and_query: str, *, timeout: float = 30.0, retry_auth: bool = True) -> tuple[int, dict[str, Any]]:
         st, payload = self._raw_get_json(path_and_query, timeout=timeout)
         if st == 401 and retry_auth:
-            renew = self.silent_renew()
-            if renew.get("ok"):
+            if renewal_succeeded(self.silent_renew()):
                 return self._raw_get_json(path_and_query, timeout=timeout)
         return st, payload
 
@@ -819,8 +843,7 @@ class MiCloudClient:
     ) -> tuple[int, dict[str, Any]]:
         st, payload = self._raw_post_form_json(path, form, include_service_token=include_service_token, timeout=timeout)
         if st == 401 and retry_auth:
-            renew = self.silent_renew()
-            if renew.get("ok"):
+            if renewal_succeeded(self.silent_renew()):
                 return self._raw_post_form_json(path, form, include_service_token=include_service_token, timeout=timeout)
         return st, payload
 
@@ -879,7 +902,7 @@ class MiCloudClient:
             st, payload = self._raw_get_json("/common/check")
             if st == 401 and not renewal_attempted and not payload.get("notificationUrl"):
                 renewal_attempted = True
-                if self.silent_renew().get("ok"):
+                if renewal_succeeded(self.silent_renew()):
                     return self._raw_get_json("/common/check")
             return st, payload
 
@@ -957,14 +980,17 @@ class MiCloudClient:
                                             http=st1, headers=h1, outcome="failed")
                             if st1 in (401, 403):
                                 saw_network_error = False
-                            elif st1 >= 500:
+                            elif is_retryable_login_http(st1):
                                 saw_network_error = True
                             break
                         try:
                             j1 = json.loads(b1.decode("utf-8", errors="replace"))
-                        except json.JSONDecodeError:
+                            if not isinstance(j1, dict) or not isinstance(j1.get("data", {}), dict):
+                                raise ValueError("unexpected API entry response")
+                        except ValueError:
                             log_login_stage(diag_logger, mode=login_mode, stage="renew_api_entry", http=st1,
                                             headers=h1, outcome="failed", err_code="INVALID_RESPONSE")
+                            saw_network_error = True
                             continue
                         start_url = str(((j1.get("data") or {}).get("loginUrl")) or "")
                         log_login_stage(diag_logger, mode=login_mode, stage="renew_api_entry", http=st1,
@@ -995,9 +1021,11 @@ class MiCloudClient:
                     if renew_http in (401, 403):
                         saw_network_error = False
                         break
+                    if is_retryable_login_http(renew_http):
+                        saw_network_error = True
+                        if renew_http == 429:  # Do not send another request after rate limiting.
+                            break
                     if have_cloud and not renew_ok:
-                        if renew_http >= 500:
-                            saw_network_error = True
                         break
                     if renew_ok:
                         if old_trust and not new_cc.get("trust_device_auth_token"):
@@ -1017,7 +1045,7 @@ class MiCloudClient:
                     if exc.code == "NETWORK_ERROR":
                         saw_network_error = True
                     continue
-                except (OSError, urllib.error.URLError, TimeoutError):
+                except (OSError, http.client.IncompleteRead):
                     log_login_stage(diag_logger, mode=login_mode, stage=renew_stage, outcome="failed", err_code="NETWORK_ERROR")
                     saw_network_error = True
                     continue
@@ -1259,7 +1287,7 @@ class QrLoginManager:
                     continue
                 self._set_state(flow_id, "error", error="轮询小米扫码状态时网络异常")
                 return
-            except OSError:
+            except (OSError, http.client.IncompleteRead):
                 self._set_state(flow_id, "error", error="轮询小米扫码状态时连接中断")
                 return
 
@@ -1641,15 +1669,7 @@ class PasswordLoginManager:
             result = self._start_attempt(user, pw, captcha_code, flow)
             keep = result.get("status") in ("captcha_required", "twofa_required")
             return result
-        except MiCloudError as exc:
-            if flow_id and flow.get("phase") != "completing":
-                # A submitted challenge may have been consumed, including on a
-                # failed/expired response. Restart rather than reusing stale cookies.
-                raise self._flow_not_found() from exc
-            raise
-        except (OSError, urllib.error.URLError, TimeoutError) as exc:
-            if flow_id:
-                raise self._flow_not_found() from exc
+        except (OSError, http.client.IncompleteRead) as exc:
             raise MiCloudError("NETWORK_ERROR", "连接小米登录服务失败，请重试", 502) from exc
         finally:
             self._release_flow(flow, keep=keep)
@@ -1710,6 +1730,7 @@ class PasswordLoginManager:
         except (OSError, urllib.error.URLError, TimeoutError) as exc:
             raise MiCloudError("NETWORK_ERROR", f"提交登录请求失败：{type(exc).__name__}", 502) from exc
 
+        had_challenge_cookie = bool(ac.get("ick"))
         self._apply_login_cookies(ac, h2)
         res = self._parse_login_json(b2, "LOGIN_RESPONSE_INVALID", "小米登录服务返回无效响应")
         if self._logger is not None:
@@ -1793,11 +1814,13 @@ class PasswordLoginManager:
             }
 
         if res.get("code") != 0:
+            if captcha_code and had_challenge_cookie and not ac.get("ick"):
+                # Explicitly revoked, without a replacement challenge.
+                raise self._flow_not_found()
             desc = str(res.get("desc") or "账号或密码错误")
             raise MiCloudError("LOGIN_FAILED", f"登录失败：{desc}", 401)
 
         self._require_current_flow(flow)
-        flow["phase"] = "completing"
         return self._finish_login(res, ac, {}, dev_id, relogin_id)
 
     def verify_2fa(self, flow_id: str, code: str) -> dict[str, Any]:
@@ -1811,6 +1834,8 @@ class PasswordLoginManager:
         except MiCloudError as exc:
             keep = exc.code == "LOGIN_2FA_WRONG"
             raise
+        except (OSError, http.client.IncompleteRead) as exc:
+            raise MiCloudError("NETWORK_ERROR", "连接小米验证服务失败，请重新登录", 502) from exc
         finally:
             self._release_flow(flow, keep=keep)
 

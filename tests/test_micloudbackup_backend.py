@@ -1022,6 +1022,37 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
         self.assertGreaterEqual(len(seen_auth2_cookies), 2)
         self.assertIn("ick=cap_cookie_123", seen_auth2_cookies[1])
 
+    def test_login_cannot_duplicate_or_restore_account_changed_during_cloud_check(self) -> None:
+        # Schedule each competing operation precisely between lookup and commit.
+        during_check: list[Any] = []
+
+        class Client(_FakeMiCloudClient):
+            def common_check(self):
+                if during_check:
+                    during_check.pop()()
+                return super().common_check()
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as cleanup:
+            root = Path(tmp)
+            (root / "pool" / "u10001" / "data").mkdir(parents=True)
+            svc = service.MiCloudBackupService(
+                root / "state", DataPoolSandbox(root / "pool", "u10001", require_mount=False),
+                client_factory=lambda s, cb: Client(s, cb, "", {}), start_scheduler=False, start_realtime=False,
+            )
+            cleanup.callback(svc.close)
+            creds = {"userId": "123456", "passToken": "fixture"}
+            during_check.append(lambda: svc.import_credentials(creds))
+            with self.assertRaises(auth.MiCloudError) as duplicate:
+                svc.import_credentials(creds)
+            self.assertEqual((duplicate.exception.code, duplicate.exception.status), ("ACCOUNT_ALREADY_EXISTS", 409))
+            [account] = svc.get_state()["accounts"]
+            aid = account["accountId"]
+            during_check.append(lambda: svc.delete_account(aid))
+            with self.assertRaises(auth.MiCloudError) as deleted:
+                svc.import_credentials(dict(creds, reloginAccountId=aid))
+            self.assertEqual((deleted.exception.code, deleted.exception.status), ("ACCOUNT_NOT_FOUND", 404))
+            self.assertEqual(svc.get_state()["accounts"], [])
+
     def test_relogin_mismatch_and_task_account_immutable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

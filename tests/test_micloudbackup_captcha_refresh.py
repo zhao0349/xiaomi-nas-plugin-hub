@@ -173,6 +173,34 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
             mgr.refresh_captcha(first["flowId"])
         self.assertEqual(up.init_count, 1)
 
+    def test_consumed_captcha_preserves_reason_for_login_or_ticket_failure(self) -> None:
+        for expected, status in (("LOGIN_FAILED", 401), ("LOGIN_2FA_SEND_FAILED", 502)):
+            with self.subTest(code=expected):
+                passport = _Passport()
+
+                def http(url: str, **kwargs: Any):
+                    path = urllib.parse.urlsplit(url).path
+                    if path == "/pass/serviceLoginAuth2" and b"captCode=" in kwargs["data"]:
+                        response = ({"code": 1, "desc": "wrong password"} if expected == "LOGIN_FAILED"
+                                    else {"notificationUrl": "/fe/service/identity/authStart"})
+                        return 200, _headers(), _json(response)
+                    if path == "/identity/list":
+                        return 200, _headers(), _json({"flag": 4})
+                    if path == "/identity/auth/verifyPhone":
+                        return 200, _headers(), _json({"maskedPhone": "***"})
+                    if path == "/identity/auth/sendPhoneTicket":
+                        return 200, _headers(), _json({"code": 1})
+                    return passport.http(url, **kwargs)
+
+                mgr = auth.PasswordLoginManager(http_fn=http, on_completed=lambda *_: self.fail("unexpected login"))
+                fid = mgr.start("fixture", "fixture")["flowId"]
+                with self.assertRaises(auth.MiCloudError) as err:
+                    mgr.start("fixture", "fixture", flow_id=fid, captcha_code="USER")
+                self.assertEqual((err.exception.code, err.exception.status), (expected, status))
+                with self.assertRaises(auth.MiCloudError) as expired:
+                    mgr.refresh_captcha(fid)
+                self.assertEqual(expired.exception.code, "LOGIN_FLOW_NOT_FOUND")
+
     def test_same_flow_cannot_submit_while_challenge_refresh_is_in_flight(self) -> None:
         up = _Passport()
         mgr = self.make_manager(up)
@@ -251,7 +279,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
     def test_two_factor_rejects_http_refusal_and_incomplete_redirect_chain(self) -> None:
         for where, status in (
             ("verify", 401), ("verify", 403), ("redirect", 401), ("redirect", 403),
-            ("redirect", 302), ("redirect", 200),
+            ("redirect", 302), ("redirect", 200), ("timeout", 0),
         ):
             with self.subTest(where=where, status=status):
                 up = _Passport()
@@ -272,6 +300,8 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
                         return 200, _headers(), _json({"code": 0})
                     if path == "/identity/auth/verifyPhone" and method == "POST":
                         verify_calls.append(form["trust"][0])
+                        if where == "timeout":
+                            raise TimeoutError("synthetic")
                         if where == "verify":
                             if len(verify_calls) == 1:
                                 # Explicit refusal must not cause an automatic
@@ -300,7 +330,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
                     with self.assertRaises(auth.MiCloudError) as err:
                         mgr.verify_2fa(twofa["flowId"], "123456")
                     expected = "LOGIN_FLOW_NOT_FOUND" if status in (401, 403) else "LOGIN_RESPONSE_INVALID"
-                    self.assertEqual(err.exception.code, expected)
+                    self.assertEqual(err.exception.code, "NETWORK_ERROR" if where == "timeout" else expected)
                     self.assertFalse(completed)
                     self.assertNotIn(twofa["flowId"], mgr._flows)
                 self.assertEqual(verify_calls, ["true"])

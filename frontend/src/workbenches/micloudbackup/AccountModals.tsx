@@ -48,6 +48,28 @@ interface QrStatusResp {
   account: MiCloudAccountSummary | null;
 }
 
+export function activeQrImage(status: string, url: string): string {
+  return status === 'waiting' || status === 'scanned' ? url : '';
+}
+
+export async function pollQrLoginStatus(flowId: string, get = mcbGet): Promise<QrStatusResp | null> {
+  try {
+    return await get<QrStatusResp>(`accounts/login-qr/status?flowId=${encodeURIComponent(flowId)}`);
+  } catch (error) {
+    if (error instanceof MiCloudApiError && error.code === 'QR_FLOW_NOT_FOUND') {
+      return { flowId, status: 'expired', error: '扫码会话已失效，请刷新二维码。', account: null };
+    }
+    return null; // Keep polling on a transient network failure.
+  }
+}
+
+// The backend keeps the challenge after bad/empty codes or a busy response;
+// a client-side timeout (status 0) cannot tell us whether it consumed the flow.
+export function passwordAttemptEnded(error: unknown): boolean {
+  return error instanceof MiCloudApiError && error.status > 0 && error.code !== null
+    && !['LOGIN_FLOW_BUSY', 'LOGIN_INVALID_CODE', 'LOGIN_2FA_WRONG'].includes(error.code);
+}
+
 interface PasswordStartResp {
   status: 'completed' | 'captcha_required' | 'twofa_required';
   flowId?: string;
@@ -177,19 +199,15 @@ export function AccountLoginModal({
       pollTimerRef.current = window.setInterval(async () => {
         const fid = activeFlowRef.current;
         if (!fid) return;
-        try {
-          const st = await mcbGet<QrStatusResp>(`accounts/login-qr/status?flowId=${encodeURIComponent(fid)}`);
-          if (activeFlowRef.current !== fid) return;
-          setQrStatus(st.status);
-          if (st.status === 'completed' && st.account) {
-            stopQrPolling(false);
-            onSuccess(st.account);
-          } else if (st.status === 'expired' || st.status === 'error') {
-            stopQrPolling(false);
-            setError(st.error || '扫码登录未完成，请重试');
-          }
-        } catch {
-          // Keep polling quietly on transient network hiccup
+        const st = await pollQrLoginStatus(fid);
+        if (!st || activeFlowRef.current !== fid) return;
+        setQrStatus(st.status);
+        if (st.status === 'completed' && st.account) {
+          stopQrPolling(false);
+          onSuccess(st.account);
+        } else if (st.status === 'expired' || st.status === 'error' || st.status === 'cancelled') {
+          stopQrPolling(false);
+          setError(st.error || '扫码登录未完成，请刷新二维码。');
         }
       }, 2000);
     } catch (e) {
@@ -230,12 +248,13 @@ export function AccountLoginModal({
     onClose();
   };
 
-  const handlePasswordError = (error: unknown, fallback: string): boolean => {
+  const handlePasswordError = (error: unknown, fallback: string, submitted = false): boolean => {
     if (error instanceof MiCloudApiError && error.code === 'LOGIN_FLOW_NOT_FOUND') {
       clearPasswordChallenge();
       setError('登录验证会话已失效，请重新点击「登录」开始验证。');
       return true;
     }
+    if (submitted && passwordAttemptEnded(error)) clearPasswordChallenge();
     setError(error instanceof Error ? error.message : fallback);
     return false;
   };
@@ -274,7 +293,7 @@ export function AccountLoginModal({
       }
     } catch (e) {
       if (credentialRequests.current.isCurrent(request)) {
-        handlePasswordError(e, '登录失败，请检查账号和密码');
+        handlePasswordError(e, '登录失败，请检查账号和密码', Boolean(pwFlowId));
       }
     } finally {
       if (credentialRequests.current.finish(request)) setBusy(false);
@@ -334,7 +353,7 @@ export function AccountLoginModal({
       }, request.signal);
       if (credentialRequests.current.isCurrent(request)) onSuccess(resp.account);
     } catch (e) {
-      if (credentialRequests.current.isCurrent(request)) handlePasswordError(e, '二次验证失败，请重试');
+      if (credentialRequests.current.isCurrent(request)) handlePasswordError(e, '二次验证失败，请重试', true);
     } finally {
       if (credentialRequests.current.finish(request)) setBusy(false);
     }
@@ -363,6 +382,7 @@ export function AccountLoginModal({
     }
   };
 
+  const visibleQrImage = activeQrImage(qrStatus, qrDataUrl);
   const footer = (
     <div className="mcb-field-row">
       <button type="button" className="hg-btn" onClick={handleClose} disabled={busy && tab === 'qr'}>
@@ -440,8 +460,8 @@ export function AccountLoginModal({
 
         {tab === 'qr' ? (
           <div className="mcb-qr-wrap">
-            {qrDataUrl ? (
-              <img className="mcb-qr-img" src={qrDataUrl} alt="小米账号登录二维码" />
+            {visibleQrImage ? (
+              <img className="mcb-qr-img" src={visibleQrImage} alt="小米账号登录二维码" />
             ) : (
               <p className="mcb-field-hint">{qrStatus === 'loading' ? '正在获取登录二维码…' : '暂未获取到二维码'}</p>
             )}
@@ -468,7 +488,7 @@ export function AccountLoginModal({
                   className="hg-input mcb-code-input"
                   value={twofaCode}
                   onChange={(e) => setTwofaCode(e.target.value)}
-                disabled={busy}
+                  disabled={busy}
                   placeholder="请输入验证码"
                   autoComplete="one-time-code"
                   data-testid="mcb-2fa-input"

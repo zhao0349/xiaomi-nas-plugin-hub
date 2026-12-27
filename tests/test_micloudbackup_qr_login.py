@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import email.message
+import http.client
 import json
 import threading
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from tests import test_micloudbackup_backend as fixture
@@ -102,6 +105,10 @@ class QrLoginTest(unittest.TestCase):
         self.assertEqual(flow["status"], "expired")
         self.assertIn("超时", flow["error"])
         self.assertFalse(completed)
+        flow, completed, _ = self.poll([http.client.IncompleteRead(b"", 24)])
+        self.assertEqual(flow["status"], "error")
+        self.assertIn("连接中断", flow["error"])
+        self.assertFalse(completed)
 
     def test_confirmation_uses_only_existing_explicit_accepted_flow(self):
         flow, completed, calls = self.poll([(200, {"code": 70002}), (200, {"code": 0, "userId": "100",
@@ -119,6 +126,86 @@ class QrLoginTest(unittest.TestCase):
             self.assertEqual(flow["status"], "error")
             self.assertFalse(completed)
             self.assertEqual(len(calls), 1)
+
+
+class RenewalFailureTest(unittest.TestCase):
+    def client(self, replies):
+        session = {"userId": "100", "accountCookies": {"passToken": "fixture"},
+                   "cloudCookies": {"serviceToken": "previous"}}
+        return auth.MiCloudClient(session, http_fn=mock.Mock(side_effect=replies))
+
+    def test_temporary_http_errors_and_invalid_api_response_do_not_expire_account(self):
+        for status in (408, 429, 503):
+            with self.subTest(status=status):
+                # In particular, the final API hop can fail without ever setting a token.
+                client = self.client([response(200), response(200, {"data": {"loginUrl": ORIGIN + "/sts"}}),
+                                      response(status)])
+                self.assertEqual(client.silent_renew()["kind"], "network_error")
+                self.assertEqual(client.silent_renew()["kind"], "network_error")  # cooldown
+        for body in (b"null", b"[]", b'{"data":"busy"}', b'{"data":null}', b"<html>"):
+            with self.subTest(body=body):
+                client = self.client([response(200), response(200, body=body)])
+                self.assertEqual(client.silent_renew()["kind"], "network_error")
+        client = self.client([response(503), response(403)])
+        self.assertEqual(client.silent_renew()["kind"], "auth_expired")
+
+    def test_failed_renewal_reaches_get_post_and_regional_check(self):
+        for operation in ("get", "post", "region"):
+            replies = ([response(200, {"code": 308, "data": {"redirectUrl": REGION}})]
+                       if operation == "region" else [])
+            client = self.client([*replies, response(401), response(503), response(503)])
+            with self.subTest(operation=operation), self.assertRaises(auth.MiCloudError) as caught:
+                if operation == "get":
+                    fixture.gallery.fetch_profile_and_quota(client)
+                elif operation == "post":
+                    client.post_form_json("/fixture", {})
+                else:
+                    client.common_check()
+            self.assertEqual((caught.exception.code, caught.exception.status), ("NETWORK_ERROR", 502))
+
+    def test_only_matching_last_cloud_cookie_clear_invalidates_new_token(self):
+        def redirect(url, cookie=None):
+            status, headers, body = response(302)
+            headers["Location"] = url
+            if cookie:
+                headers["Set-Cookie"] = cookie
+            return status, headers, body
+
+        for origin, path, replacement, expected in (
+            (ORIGIN, "/", False, None), (ORIGIN, "/", True, "replacement"),
+            (ORIGIN, "/different", False, "provisional"), (REGION, "/", False, "provisional"),
+        ):
+            with self.subTest(origin=origin, path=path, replacement=replacement):
+                last = response(200)
+                last[1]["Set-Cookie"] = f"serviceToken=; Max-Age=0; Path={path}"
+                if replacement:
+                    last[1]["Set-Cookie"] = "serviceToken=replacement; Path=/"
+                client = self.client([redirect(ORIGIN + "/sts"),
+                                      redirect(origin + "/end", "serviceToken=provisional; Path=/"),
+                                      last, response(403)])
+                self.assertEqual(client.silent_renew()["ok"], bool(expected))
+                self.assertEqual(client.session_snapshot()["cloudCookies"]["serviceToken"], expected or "previous")
+
+    def test_finalize_distinguishes_unavailable_service_from_rejected_login(self):
+        for cloud_token, replies, code in (
+            ("", [response(503), response(503)], "NETWORK_ERROR"),
+            ("", [response(403)], "AUTH_RENEW_FAILED"),
+            ("fixture", [response(429)], "NETWORK_ERROR"),
+            ("fixture", [response(403)], "AUTH_CHECK_FAILED"),
+        ):
+            with self.subTest(token=bool(cloud_token), code=code), tempfile.TemporaryDirectory() as tmp:
+                sandbox = fixture.DataPoolSandbox(Path(tmp) / "pool0", "u10001", require_mount=False)
+                service = fixture.service.MiCloudBackupService(Path(tmp) / "state", sandbox,
+                    client_factory=lambda s, cb: auth.MiCloudClient(s, http_fn=mock.Mock(side_effect=replies)),
+                    start_scheduler=False)
+                try:
+                    with self.assertRaises(auth.MiCloudError) as error:
+                        service._finalize_login({"userId": "100", "accountCookies": {"passToken": "fixture"},
+                                                 "cloudCookies": {"serviceToken": cloud_token}}, None)
+                    self.assertEqual(error.exception.code, code)
+                    self.assertFalse(service._accounts_meta)
+                finally:
+                    service.close()
 
 
 class CommonCheckTest(unittest.TestCase):
