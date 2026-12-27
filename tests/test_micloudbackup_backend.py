@@ -492,6 +492,15 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
                 self.assertEqual(len(created), 3)
                 _FakeConn.getresponse = orig_getresp
 
+                # After concurrent reads, more than one idle socket may have expired at the peer.
+                for _ in range(2):
+                    stale = mock.Mock()
+                    stale.getresponse.side_effect = http.client.RemoteDisconnected("expired at peer")
+                    pool._return_idle(("i.mi.com", 443), stale)
+                plan["actions"] = [("ok", 200, b"fresh", False)]
+                self.assertEqual(pool.request("https://i.mi.com/f")[2], b"fresh")
+                self.assertEqual(len(created), 4)
+
             # Non-HTTPS or proxy present delegates to default_http_request.
             with mock.patch.object(auth.urllib.request, "getproxies", return_value={"https": "http://127.0.0.1:8080"}), \
                  mock.patch.object(auth, "default_http_request", return_value=(200, email.message.Message(), b"proxied")) as fb:

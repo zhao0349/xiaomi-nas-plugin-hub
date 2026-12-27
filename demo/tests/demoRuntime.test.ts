@@ -2982,6 +2982,9 @@ test('MiCloudBackup demo supports 2FA device_push polling, channel switching, ve
   assert.equal(twofa1.data.channel, 'device_push');
   assert.equal(twofa1.data.challengeSent, false);
   assert.equal(Array.isArray(twofa1.data.availableChannels), true);
+  const poll = async (id: string) => (await router.handleFetch(`/demo/micloudbackup/api/accounts/login-password/twofa-status?flowId=${id}`)).json();
+  assert.equal((await poll(fid1)).status, 'idle');
+  assert.equal((await poll(fid1)).account, null);
   const triggeredPush = await post('twofa-select', { flowId: fid1, channel: 'device_push' });
   assert.equal(triggeredPush.status, 200);
   assert.equal(triggeredPush.data.challengeSent, true);
@@ -3002,12 +3005,41 @@ test('MiCloudBackup demo supports 2FA device_push polling, channel switching, ve
   assert.equal(switched.status, 200);
   assert.equal(switched.data.channel, 'phone');
   assert.equal(switched.data.challengeSent, true);
+  assert.ok(Number(switched.data.resendCooldownSec) > 0);
+  assert.equal((await poll(fid2)).status, 'idle');
   const wrong = await post('verify', { flowId: fid2, code: '000000' });
   assert.equal(wrong.status, 400);
   assert.equal(wrong.data.errorCode, 'LOGIN_2FA_WRONG');
   const done = await post('verify', { flowId: fid2, code: '123456' });
   assert.equal(done.status, 200);
   assert.equal(done.data.status, 'completed');
+
+  // A synthetic chained fixture asks for another factor only after the first
+  // succeeds. Both code and push paths require an explicit second send.
+  for (const first of ['phone', 'device_push']) {
+    const chain = { ...creds, account: 'demo-2fa-chain@example.invalid' };
+    const fid = String((await post('start', chain)).data.flowId);
+    await post('start', { ...chain, flowId: fid, captchaCode: mock.passwordFlows.get(fid)!.code });
+    await post('twofa-select', { flowId: fid, channel: first });
+    let next;
+    if (first === 'device_push') {
+      assert.equal((await poll(fid)).status, 'waiting');
+      const result = await poll(fid);
+      assert.equal(result.status, 'twofa_required');
+      assert.equal(result.account, null);
+      next = result.challenge;
+    } else {
+      next = (await post('verify', { flowId: fid, code: '123456' })).data;
+    }
+    assert.equal(next.flowId, fid);
+    assert.equal(next.status, 'twofa_required');
+    assert.equal(next.challengeSent, false);
+    assert.deepEqual(next.availableChannels.map((c: { channel: string }) => c.channel), ['email']);
+    assert.equal((await post('verify', { flowId: fid, code: '123456' })).status, 400);
+    assert.equal((await post('twofa-select', { flowId: fid, channel: 'phone' })).status, 400);
+    assert.equal((await post('twofa-select', { flowId: fid, channel: 'email' })).data.challengeSent, true);
+    assert.equal((await post('verify', { flowId: fid, code: '123456' })).data.status, 'completed');
+  }
 
   // Flow 3: cancel removes flow
   const cap3 = await post('start', creds);

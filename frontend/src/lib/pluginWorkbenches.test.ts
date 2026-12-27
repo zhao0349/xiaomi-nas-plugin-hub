@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { activeQrImage, LoginRequestGate, passwordAttemptRecovery, pollQrLoginStatus, pollTwofaPushStatus, twofaChannelShortLabel } from '../workbenches/micloudbackup/AccountModals.tsx';
+import { activeQrImage, LoginRequestGate, passwordAttemptRecovery, pollQrLoginStatus, pollTwofaPushStatus, twofaChannelShortLabel, twofaResendDeadline } from '../workbenches/micloudbackup/AccountModals.tsx';
 import { MiCloudApiError } from '../workbenches/micloudbackup/client.ts';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
@@ -3197,9 +3197,17 @@ test('MiCloud two-factor push polling and short channel labels handle expiry and
     throw new MiCloudApiError('expired', 'LOGIN_FLOW_NOT_FOUND', 404);
   });
   assert.equal(expired?.status, 'expired');
+  assert.equal(expired?.terminal, true);
 
   const transient = await pollTwofaPushStatus('flow-3', async () => {
     throw new MiCloudApiError('network', 'NETWORK_ERROR', 0);
   });
   assert.equal(transient, null);
+});
+
+test('MiCloud resend uses only a bounded, positive server hint', () => {
+  assert.equal(twofaResendDeadline(30, 10_000), 40_000);
+  for (const wait of [undefined, 0, -1, 0.5, NaN, Infinity, 86401]) {
+    assert.equal(twofaResendDeadline(wait, 10_000), 0);
+  }
 });

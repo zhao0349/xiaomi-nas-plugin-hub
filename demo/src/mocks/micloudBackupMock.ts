@@ -246,6 +246,47 @@ function validateDemoPrivateFolder(parent: string, folderName: string, hideDot: 
   return { ok: true, effectivePath: `${parent.replace(/\/+$/, '')}/${eff}` };
 }
 
+interface DemoPasswordFlow {
+  account: string;
+  code: string;
+  updatedAt: number;
+  reloginId?: string;
+  phase: 'captcha' | 'twofa';
+  channel?: 'device_push' | 'device_code' | 'phone' | 'email';
+  sent?: boolean;
+  pushPolls?: number;
+  followup?: boolean;
+  cooldowns?: Partial<Record<'phone' | 'email', number>>;
+}
+
+const demoTwofaMethods = [
+  { channel: 'device_push', label: '其他小米设备确认', maskedTarget: 'Xiaomi 14 Pro (演示)', devices: ['Xiaomi 14 Pro (演示)'] },
+  { channel: 'phone', label: '手机短信验证码', maskedTarget: '138****0000', devices: [] },
+  { channel: 'email', label: '邮箱验证码', maskedTarget: 'd***@example.com', devices: [] },
+] as const;
+
+function demoChallenge(flowId: string, flow: DemoPasswordFlow) {
+  const availableChannels = demoTwofaMethods.filter((item) => !flow.followup || item.channel === 'email');
+  const active = availableChannels.find((item) => item.channel === flow.channel) || availableChannels[0];
+  const until = active.channel === 'device_push' ? 0 : flow.cooldowns?.[active.channel] || 0;
+  const seconds = Math.ceil((until - Date.now()) / 1000);
+  return {
+    ok: true, status: 'twofa_required', flowId, ...active, challengeSent: !!flow.sent, availableChannels,
+    ...(flow.sent && seconds > 0 ? { resendCooldownSec: seconds } : {}),
+  };
+}
+
+// An explicit synthetic account fixture keeps the ordinary one-step demo intact.
+function nextDemoChallenge(flowId: string, flow: DemoPasswordFlow) {
+  if (flow.followup || !flow.account.toLowerCase().includes('2fa-chain')) return null;
+  flow.followup = true;
+  flow.sent = false;
+  flow.channel = 'email';
+  flow.cooldowns = {};
+  flow.updatedAt = Date.now();
+  return demoChallenge(flowId, flow);
+}
+
 export class MiCloudBackupMock implements DemoEndpointHandler {
   private accounts: MockAccount[] = [];
   private tasks: MockTask[] = [];
@@ -256,19 +297,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
   private dirs = new Set<string>();
   private nonEmptyDirs = new Set<string>();
   private qrFlows = new Map<string, { polls: number; createdAt: number; reloginId?: string }>();
-  private passwordFlows = new Map<
-    string,
-    {
-      account: string;
-      code: string;
-      updatedAt: number;
-      reloginId?: string;
-      phase: 'captcha' | 'twofa';
-      channel?: 'device_push' | 'device_code' | 'phone' | 'email';
-      sent?: boolean;
-      pushPolls?: number;
-    }
-  >();
+  private passwordFlows = new Map<string, DemoPasswordFlow>();
   private seq = 4;
 
   constructor() {
@@ -739,29 +768,18 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         this.passwordFlows.delete(flowId);
         return errorResponse('登录验证会话已失效，请重新登录', 404, { errorCode: 'LOGIN_FLOW_NOT_FOUND' });
       }
-      if (!['device_push', 'phone', 'email'].includes(channel)) {
+      if (!demoChallenge(flowId, flow).availableChannels.some((c) => c.channel === channel)) {
         return errorResponse('所选二次验证方式不可用', 400, { errorCode: 'LOGIN_INVALID_INPUT' });
       }
       flow.channel = channel;
       flow.sent = true;
       flow.pushPolls = 0;
       flow.updatedAt = Date.now();
-      const availableChannels = [
-        { channel: 'device_push', label: '其他小米设备确认', maskedTarget: 'Xiaomi 14 Pro (演示)', devices: ['Xiaomi 14 Pro (演示)'] },
-        { channel: 'phone', label: '手机短信验证码', maskedTarget: '138****0000', devices: [] },
-        { channel: 'email', label: '邮箱验证码', maskedTarget: 'd***@example.com', devices: [] },
-      ];
-      const active = availableChannels.find((c) => c.channel === channel) || availableChannels[0];
-      return jsonResponse({
-        ok: true,
-        status: 'twofa_required',
-        flowId,
-        channel: active.channel,
-        maskedTarget: active.maskedTarget,
-        devices: active.devices,
-        challengeSent: true,
-        availableChannels,
-      });
+      if (channel === 'phone' || channel === 'email') {
+        flow.cooldowns ??= {};
+        if ((flow.cooldowns[channel] || 0) <= flow.updatedAt) flow.cooldowns[channel] = flow.updatedAt + 30_000;
+      }
+      return jsonResponse(demoChallenge(flowId, flow));
     }
 
     if (m === 'GET' && p === '/api/accounts/login-password/twofa-status') {
@@ -771,10 +789,18 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         this.passwordFlows.delete(flowId);
         return errorResponse('登录验证会话已失效，请重新登录', 404, { errorCode: 'LOGIN_FLOW_NOT_FOUND' });
       }
+      if (flow.followup && !flow.sent) {
+        return jsonResponse({ ok: true, flowId, channel: flow.channel, status: 'twofa_required', challenge: demoChallenge(flowId, flow) });
+      }
+      if (!flow.sent || flow.channel !== 'device_push') {
+        return jsonResponse({ ok: true, flowId, channel: flow.channel, status: 'idle', error: null, account: null });
+      }
       flow.pushPolls = (flow.pushPolls || 0) + 1;
       if (flow.pushPolls < 2) {
         return jsonResponse({ ok: true, flowId, channel: flow.channel || 'device_push', status: 'waiting', error: null, account: null });
       }
+      const next = nextDemoChallenge(flowId, flow);
+      if (next) return jsonResponse({ ok: true, flowId, channel: flow.channel, status: 'twofa_required', challenge: next, error: null, account: null });
       const reloginId = flow.reloginId;
       this.passwordFlows.delete(flowId);
       const now = Math.floor(Date.now() / 1000);
@@ -814,7 +840,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         this.passwordFlows.delete(flowId);
         return errorResponse('登录验证会话已失效，请重新登录', 404, { errorCode: 'LOGIN_FLOW_NOT_FOUND' });
       }
-      if (!flow.sent) {
+      if (!flow.sent || flow.channel === 'device_push') {
         return errorResponse('请先选择验证方式并发送验证码', 400, { errorCode: 'LOGIN_INVALID_INPUT' });
       }
       if (String(body.code || '').trim() !== '123456') {
@@ -822,6 +848,8 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           errorCode: 'LOGIN_2FA_WRONG',
         });
       }
+      const next = nextDemoChallenge(flowId, flow);
+      if (next) return jsonResponse(next);
       const reloginId = flow.reloginId;
       this.passwordFlows.delete(flowId);
       const now = Math.floor(Date.now() / 1000);
@@ -899,20 +927,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           flow.sent = false;
           flow.pushPolls = 0;
           flow.updatedAt = Date.now();
-          return jsonResponse({
-            ok: true,
-            status: 'twofa_required',
-            flowId: suppliedFlowId,
-            channel: 'device_push',
-            maskedTarget: 'Xiaomi 14 Pro (演示)',
-            devices: ['Xiaomi 14 Pro (演示)'],
-            challengeSent: false,
-            availableChannels: [
-              { channel: 'device_push', label: '其他小米设备确认', maskedTarget: 'Xiaomi 14 Pro (演示)', devices: ['Xiaomi 14 Pro (演示)'] },
-              { channel: 'phone', label: '手机短信验证码', maskedTarget: '138****0000', devices: [] },
-              { channel: 'email', label: '邮箱验证码', maskedTarget: 'd***@example.com', devices: [] },
-            ],
-          });
+          return jsonResponse(demoChallenge(suppliedFlowId, flow));
         }
         reloginId = flow.reloginId;
         this.passwordFlows.delete(suppliedFlowId);

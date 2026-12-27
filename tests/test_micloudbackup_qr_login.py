@@ -104,11 +104,14 @@ class QrLoginTest(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
 
     def test_waiting_scanned_and_expired_are_distinct(self):
-        flow, completed, calls = self.poll([(200, {"code": 70016}), (200, {"code": 70002}),
-                                           (200, {"code": 70008})])
-        self.assertEqual(flow["status"], "expired")
-        self.assertFalse(completed)
-        self.assertEqual(len(calls), 3)
+        for expired_code in (70008, 70024, 70031):
+            with self.subTest(expired_code=expired_code):
+                flow, completed, calls = self.poll([(200, {"code": 70016}), (200, {"code": 70002}),
+                                                   (200, {"code": expired_code})])
+                self.assertEqual(flow["status"], "expired")
+                self.assertIn("过期", flow["error"])
+                self.assertFalse(completed)
+                self.assertEqual(len(calls), 3)
         flow, completed, _ = self.poll([(503, {})], timepoints=[0, 0, 12])
         self.assertEqual(flow["status"], "error")
         self.assertIn("HTTP 503", flow["error"])

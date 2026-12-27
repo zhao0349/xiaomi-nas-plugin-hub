@@ -8,6 +8,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import re
 import shlex
 import socket
@@ -101,21 +102,6 @@ _IDENTITY_MAX_OPTIONS = 24
 _IDENTITY_MAX_FLAG = 1 << 44
 _TWOFA_PUSH_TTL_SEC = 300.0
 _TWOFA_COMPLETED_TTL_SEC = 120.0
-_IDENTITY_VERIFY_NO_RETRY_CODES = frozenset({
-    70014,
-    70016,
-    70001,
-    70012,
-    100005,
-    100006,
-    10023,
-    20024,
-    21307,
-    24017,
-    21317,
-    24018,
-})
-
 
 def _login_mi_code(value: Any) -> int | None:
     if type(value) is int:
@@ -312,8 +298,11 @@ def _format_identity_error(
     return "LOGIN_RESPONSE_INVALID", f"小米身份验证请求未正常完成{detail}，请重试", 502
 
 
+_QR_EXPIRED_CODES = (70008, 70024, 70031)
+
+
 def _format_qr_poll_error(code: int) -> str:
-    if code == 70024:
+    if code in _QR_EXPIRED_CODES:
         return "二维码已过期，请刷新后重新扫描"
     if code == 350008:
         return "此小米账号已被冻结，暂时无法登录"
@@ -867,10 +856,10 @@ class _KeepAliveHttpsPool:
         if upper_method != "GET":
             req_headers["Connection"] = "close"
 
-        for _attempt in range(2):
+        for attempt in range(2):
             reused = False
             conn: http.client.HTTPSConnection | None = None
-            if upper_method == "GET":
+            if attempt == 0 and upper_method == "GET":
                 conn = self._pop_idle(key, time.monotonic())
                 if conn is not None:
                     reused = True
@@ -1977,7 +1966,7 @@ class QrLoginManager:
             pass_credential_present = bool(payload.get("passToken") or ac.get("passToken"))
             location_present = bool(payload.get("location"))
             accepted = code in (0, None) and identity_present and bool(payload.get("passToken") or payload.get("location"))
-            outcome = ("challenge" if challenge_present else "expired" if code == 70008 else
+            outcome = ("challenge" if challenge_present else "expired" if code in _QR_EXPIRED_CODES else
                        "ok" if accepted else "waiting" if code in (70016, 70002, 0, None) else "failed")
             poll_event(outcome=outcome, http=st, mi_code=code, headers=headers,
                        identity_present=identity_present, pass_credential_present=pass_credential_present,
@@ -1993,8 +1982,8 @@ class QrLoginManager:
                 self._set_state(flow_id, "scanned")
                 cancel_ev.wait(self._poll_interval_sec)
                 continue
-            if code == 70008:
-                self._set_state(flow_id, "expired", error="二维码已过期，请重新获取")
+            if code in _QR_EXPIRED_CODES:
+                self._set_state(flow_id, "expired", error=_format_qr_poll_error(code))
                 return
             if accepted:
                 user_id = str(payload.get("userId") or "")
@@ -2200,6 +2189,7 @@ class PasswordLoginManager:
                 "twofaOptions",
                 "twofaOrder",
                 "twofaSent",
+                "twofaTrustSelected",
                 "pushCancel",
                 "pushState",
             ):
@@ -2243,6 +2233,7 @@ class PasswordLoginManager:
             return obj if isinstance(obj, dict) else None
         except (ValueError, TypeError):
             pass
+        # The official IVPush page registers this exact callback on window.
         match = re.fullmatch(r"\s*miAccFactorPushHandler\s*\(\s*(\{.*\})\s*\)\s*;?\s*", text, re.S)
         if not match:
             return None
@@ -2443,6 +2434,14 @@ class PasswordLoginManager:
     ) -> None:
         flag = int(option["flag"])
         channel = str(option["channel"])
+        if channel in ("phone", "email"):
+            limited = math.ceil(option.get("rateLimitedUntil", 0) - time.monotonic())
+            if limited > 0:
+                raise MiCloudError(*_format_identity_error(20024, stage="send", channel=channel, values={"wt": limited}))
+        if option.get("resendAt", 0) > time.monotonic():
+            # This challenge already sent a usable ticket. Selecting it again
+            # must not issue a second send before Xiaomi's wait has elapsed.
+            return
         log_login_stage(
             self._logger,
             mode="password",
@@ -2452,14 +2451,18 @@ class PasswordLoginManager:
         )
         if channel in ("phone", "email"):
             key = str(option["key"])
+            retry = option.get("sendRetryCount", 0)
+            url = f"{self._account_base}/identity/auth/send{key}Ticket"
+            if channel == "email":
+                url += f"?_dc={int(time.time() * 1000)}"
             sts, hs, bs = self._http_fn(
-                f"{self._account_base}/identity/auth/send{key}Ticket",
+                url,
                 method="POST",
                 headers={
                     "Cookie": format_cookie_header(ac),
                     "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
                 },
-                data=urllib.parse.urlencode({"retry": "0", "icode": "", "_json": "true"}).encode("utf-8"),
+                data=urllib.parse.urlencode({"retry": retry, "icode": "", "_json": "true"}).encode("utf-8"),
                 timeout=20.0,
             )
             self._apply_login_cookies(ac, hs)
@@ -2477,8 +2480,17 @@ class PasswordLoginManager:
                 err_code=None if sent_ok else "LOGIN_2FA_SEND_FAILED",
                 identity_selected=flag,
             )
+            # Both official ticket pages advance retry on success or 20024,
+            # not on arbitrary errors. Each newly prepared channel starts at 0.
+            if sent_ok or send_code == 20024:
+                option["sendRetryCount"] = retry + 1
             if not sent_ok:
+                if send_code == 20024 and (wait := _extract_wait_seconds(js.get("values"))):
+                    option["rateLimitedUntil"] = time.monotonic() + wait
                 raise MiCloudError(*_format_identity_error(send_code, stage="send", channel=channel, values=js.get("values")))
+            wait = _extract_wait_seconds(js.get("data")) or _extract_wait_seconds(js)
+            if wait:
+                option["resendAt"] = time.monotonic() + wait
             return
 
         # TRUST_DEVICE pushUrl (both device_code and device_push; optional per official IVCode/IVPush)
@@ -2615,6 +2627,10 @@ class PasswordLoginManager:
                 for opt in prepared_list
             ],
         }
+        if challenge_sent:
+            remaining = math.ceil(active.get("resendAt", 0) - time.monotonic())
+            if remaining > 0:
+                payload["resendCooldownSec"] = remaining
         if send_error:
             payload["sendError"] = send_error
         return payload
@@ -2908,59 +2924,8 @@ class PasswordLoginManager:
             )
             if not list_ok:
                 raise MiCloudError(*_format_identity_error(list_code, stage="list", values=jl.get("values")))
-            if not candidates:
-                raise MiCloudError(
-                    "LOGIN_2FA_UNSUPPORTED",
-                    "当前小米身份验证要求无法使用已支持的小米设备、手机短信或邮箱验证完成，请改用扫码登录",
-                    400,
-                )
-
-            prepared_list: list[dict[str, Any]] = []
-            first_preflight_err: MiCloudError | None = None
-            for cand_flag in candidates:
-                try:
-                    prepared_list.append(self._preflight_identity_flag(ac, cand_flag))
-                except MiCloudError as exc:
-                    if len(candidates) == 1:
-                        raise
-                    if first_preflight_err is None:
-                        first_preflight_err = exc
-            if not prepared_list:
-                assert first_preflight_err is not None
-                raise first_preflight_err
-
-            active = prepared_list[0]
-            twofa_options = {opt["channel"]: opt for opt in prepared_list}
-            twofa_order = [opt["channel"] for opt in prepared_list]
-            self._set_challenge(
-                flow,
-                "twofa",
-                ac,
-                sp,
-                twofaKey=active["key"],
-                twofaFlag=active["flag"],
-                twofaChannel=active["channel"],
-                twofaOptions=twofa_options,
-                twofaOrder=twofa_order,
-                twofaSent=False,
-                pushCancel=None,
-                pushState={"status": "idle", "error": None, "account": None},
-            )
-            challenge_sent = False
-            send_error = ""
-            if len(prepared_list) == 1:
-                self._activate_twofa_channel(flow, ac, active)
-                challenge_sent = True
-            with self._lock:
-                if self._flows.get(flow["flowId"]) is flow:
-                    flow["ac"] = ac
-                    flow["twofaSent"] = challenge_sent
-            return self._twofa_payload(
-                cur_flow_id,
-                active,
-                prepared_list,
-                challenge_sent=challenge_sent,
-                send_error=send_error,
+            return self._prepare_twofa_challenge(
+                flow, ac, sp, candidates, jl, auto_send_single=True
             )
 
         if res.get("code") != 0:
@@ -2969,6 +2934,72 @@ class PasswordLoginManager:
 
         self._require_current_flow(flow)
         return self._finish_login(res, ac, {}, dev_id, relogin_id)
+
+    def _prepare_twofa_challenge(
+        self,
+        flow: dict[str, Any],
+        ac: dict[str, str],
+        sp: dict[str, Any],
+        candidates: list[int],
+        payload: dict[str, Any],
+        *,
+        auto_send_single: bool,
+        publish_push: bool = False,
+    ) -> dict[str, Any]:
+        if not candidates:
+            raise MiCloudError(
+                "LOGIN_2FA_UNSUPPORTED",
+                "当前小米身份验证要求无法使用已支持的小米设备、手机短信或邮箱验证完成，请改用扫码登录",
+                400,
+            )
+
+        prepared_list: list[dict[str, Any]] = []
+        first_preflight_err: MiCloudError | None = None
+        for cand_flag in candidates:
+            self._require_current_flow(flow)
+            try:
+                prepared_list.append(self._preflight_identity_flag(ac, cand_flag))
+            except MiCloudError as exc:
+                if len(candidates) == 1:
+                    raise
+                if first_preflight_err is None:
+                    first_preflight_err = exc
+        if not prepared_list:
+            assert first_preflight_err is not None
+            raise first_preflight_err
+
+        active = prepared_list[0]
+        trust_selected = payload.get("trustCheckBoxSelected", flow.get("twofaTrustSelected", True))
+        challenge = self._twofa_payload(flow["flowId"], active, prepared_list, challenge_sent=False)
+        push_state: dict[str, Any] = {"status": "idle", "error": None, "account": None}
+        if publish_push:
+            push_state.update(status="twofa_required", challenge=challenge)
+        self._set_challenge(
+            flow,
+            "twofa",
+            ac,
+            sp,
+            twofaKey=active["key"],
+            twofaFlag=active["flag"],
+            twofaChannel=active["channel"],
+            twofaOptions={opt["channel"]: opt for opt in prepared_list},
+            twofaOrder=[opt["channel"] for opt in prepared_list],
+            twofaSent=False,
+            twofaTrustSelected=trust_selected is True,
+            pushCancel=None,
+            pushState=push_state,
+        )
+        # A chained challenge never replays a previous ticket or sends a new
+        # challenge before the user explicitly selects its new method.
+        if auto_send_single and len(prepared_list) == 1:
+            self._activate_twofa_channel(flow, ac, active)
+            with self._lock:
+                if self._flows.get(flow["flowId"]) is not flow:
+                    raise self._flow_not_found()
+                flow["ac"] = ac
+                flow["twofaSent"] = True
+            return self._twofa_payload(flow["flowId"], active, prepared_list, challenge_sent=True)
+        return challenge
 
     def select_2fa_channel(self, flow_id: str, channel: str) -> dict[str, Any]:
         fid = str(flow_id or "").strip()
@@ -2995,7 +3026,14 @@ class PasswordLoginManager:
                 if active["channel"] != "device_push":
                     flow["pushCancel"] = None
                     flow["pushState"] = {"status": "idle", "error": None, "account": None}
-            self._activate_twofa_channel(flow, ac, active)
+            try:
+                self._activate_twofa_channel(flow, ac, active)
+            except MiCloudError:
+                # A retained challenge must keep the server-updated session, even on a send error.
+                with self._lock:
+                    if self._flows.get(fid) is flow:
+                        flow["ac"] = ac
+                raise
             with self._lock:
                 if self._flows.get(fid) is not flow:
                     raise self._flow_not_found()
@@ -3021,13 +3059,18 @@ class PasswordLoginManager:
                 raise self._flow_not_found()
             ps = dict(flow.get("pushState") or {"status": "idle", "error": None, "account": None})
             channel = flow.get("twofaChannel")
-        return {
+        result = {
             "flowId": fid,
             "channel": channel,
             "status": ps.get("status") or "idle",
             "error": ps.get("error"),
             "account": ps.get("account"),
         }
+        if ps.get("status") == "twofa_required":
+            result["challenge"] = ps["challenge"]
+        if ps.get("terminal"):
+            result["terminal"] = True
+        return result
 
     def _set_push_state(
         self,
@@ -3149,9 +3192,9 @@ class PasswordLoginManager:
                             return
                         else:
                             flow["busy"] = True
-                            submit_ac = dict(flow["ac"])
-                            for ck, cv in ac.items():
-                                submit_ac.setdefault(ck, cv)
+                            # The current worker owns this activation's
+                            # latest session cookies, including poll rotations.
+                            submit_ac = dict(ac)
                             acquired = True
                             break
                     cancel_ev.wait(0.05)
@@ -3209,9 +3252,28 @@ class PasswordLoginManager:
                         mi_code=jv.get("code"),
                         headers=hv,
                         location_present=bool(jv.get("location")),
-                        outcome="ok" if ver_code == 0 else "failed",
+                        outcome="challenge" if ver_code == 2 else ("ok" if ver_code == 0 else "failed"),
                         identity_selected=_IDENTITY_FLAG_TRUST_DEVICE,
                     )
+                    if ver_code == 2:
+                        candidates, _ = _identity_method_candidates(jv)
+                        try:
+                            self._prepare_twofa_challenge(
+                                flow, submit_ac, dict(flow["sp"]), candidates, jv,
+                                auto_send_single=False, publish_push=True,
+                            )
+                        except (MiCloudError, OSError, http.client.IncompleteRead) as exc:
+                            error = (exc.message if isinstance(exc, MiCloudError)
+                                     else "准备后续身份验证时网络异常，请重新登录")
+                            # The confirmed device challenge has been consumed.
+                            # Keep a terminal status for the polling UI, but
+                            # invalidate all old methods and tickets.
+                            self._set_challenge(
+                                flow, "twofa", submit_ac, dict(flow["sp"]),
+                                twofaChannel="device_push", twofaSent=False,
+                                pushState={"status": "error", "error": error, "account": None, "terminal": True},
+                            )
+                        return
                     if ver_code != 0:
                         _, msg, _ = _format_identity_error(ver_code, stage="verify", channel="device_push", values=jv.get("values"))
                         self._set_push_state(flow, cancel_ev, "error", error=msg)
@@ -3249,7 +3311,9 @@ class PasswordLoginManager:
         flow = self._claim_flow(flow_id, "twofa")
         keep = False
         try:
-            return self._verify_2fa_attempt(flow_id, ticket, flow)
+            result = self._verify_2fa_attempt(flow_id, ticket, flow)
+            keep = result.get("status") == "twofa_required"
+            return result
         except MiCloudError as exc:
             keep = exc.code in ("LOGIN_2FA_WRONG", "LOGIN_INVALID_CODE", "LOGIN_INVALID_INPUT")
             raise
@@ -3336,86 +3400,85 @@ class PasswordLoginManager:
         if not flow.get("twofaSent"):
             raise MiCloudError("LOGIN_INVALID_INPUT", "请先选择验证方式并发送验证码", 400)
 
-        verified_jv: dict[str, Any] | None = None
-        last_code: int | None = None
-        last_values: Any = None
         if active_channel == "device_code":
             ver_url = f"{self._account_base}/identity/auth/deviceAuth?_dc={_millis()}"
             raw_dev_type = str(
                 ((flow.get("twofaOptions") or {}).get("device_code") or {}).get("rawDeviceType") or ""
             ).strip()
-            dev_form: dict[str, str] = {"_flag": str(flag), "ticket": ticket, "_json": "true"}
+            form_data: dict[str, str] = {"_flag": str(flag), "ticket": ticket, "_json": "true"}
             if raw_dev_type:
-                dev_form["type"] = raw_dev_type
-            attempts = (dev_form,)
+                form_data["type"] = raw_dev_type
         else:
             ver_url = f"{self._account_base}/identity/auth/verify{key}?_dc={_millis()}"
-            attempts = (
-                {"_flag": str(flag), "ticket": ticket, "trust": "true", "_json": "true"},
-                {"_flag": str(flag), "ticket": ticket, "trust": "false", "_json": "true"},
-            )
+            form_data = {
+                "_flag": str(flag), "ticket": ticket,
+                "trust": "true" if flow.get("twofaTrustSelected", True) else "false",
+                "_json": "true",
+            }
 
-        for form_data in attempts:
-            stv, hv, bv = self._http_fn(
-                ver_url,
-                method="POST",
-                headers={
-                    "Cookie": format_cookie_header(ac),
-                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                },
-                data=urllib.parse.urlencode(form_data).encode("utf-8"),
-                timeout=20.0,
-            )
-            self._apply_login_cookies(ac, hv)
-            if stv != 200:
-                if stv in (401, 403):
-                    error = self._flow_not_found()
-                else:
-                    error = MiCloudError("LOGIN_RESPONSE_INVALID", "小米二次验证请求未正常完成，请重新登录", 502)
-                if self._logger is not None:
-                    log_login_stage(
-                        self._logger,
-                        mode="password",
-                        stage="identity_verify",
-                        http=stv,
-                        headers=hv,
-                        outcome="failed",
-                        err_code=error.code,
-                        identity_selected=flag,
-                    )
-                raise error
-            jv = self._parse_identity_json(bv, stage="identity_verify", status=stv, headers=hv, selected=flag)
-            ver_code = _login_mi_code(jv.get("code"))
+        stv, hv, bv = self._http_fn(
+            ver_url,
+            method="POST",
+            headers={
+                "Cookie": format_cookie_header(ac),
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            },
+            data=urllib.parse.urlencode(form_data).encode("utf-8"),
+            timeout=20.0,
+        )
+        self._apply_login_cookies(ac, hv)
+        if stv != 200:
+            if stv in (401, 403):
+                error = self._flow_not_found()
+            else:
+                error = MiCloudError("LOGIN_RESPONSE_INVALID", "小米二次验证请求未正常完成，请重新登录", 502)
             if self._logger is not None:
                 log_login_stage(
                     self._logger,
                     mode="password",
                     stage="identity_verify",
                     http=stv,
-                    mi_code=jv.get("code"),
                     headers=hv,
-                    location_present=bool(jv.get("location")),
-                    outcome="ok" if ver_code == 0 else "failed",
+                    outcome="failed",
+                    err_code=error.code,
                     identity_selected=flag,
                 )
-            if ver_code == 0:
-                verified_jv = jv
-                break
-            last_code = ver_code
-            last_values = jv.get("values")
-            if ver_code in _IDENTITY_VERIFY_NO_RETRY_CODES:
-                break
-
-        if verified_jv is None:
+            raise error
+        jv = self._parse_identity_json(bv, stage="identity_verify", status=stv, headers=hv, selected=flag)
+        ver_code = _login_mi_code(jv.get("code"))
+        if self._logger is not None:
+            log_login_stage(
+                self._logger,
+                mode="password",
+                stage="identity_verify",
+                http=stv,
+                mi_code=jv.get("code"),
+                headers=hv,
+                location_present=bool(jv.get("location")),
+                outcome="challenge" if ver_code == 2 else ("ok" if ver_code == 0 else "failed"),
+                identity_selected=flag,
+            )
+        if ver_code == 2:
+            candidates, _ = _identity_method_candidates(jv)
+            try:
+                return self._prepare_twofa_challenge(
+                    flow, ac, dict(flow["sp"]), candidates, jv, auto_send_single=False
+                )
+            except MiCloudError:
+                # Never retain the already consumed previous challenge, even
+                # for an error normally eligible for an in-place ticket retry.
+                self._release_flow(flow, keep=False)
+                raise
+        if ver_code != 0:
             with self._lock:
                 if self._flows.get(flow_id) is flow:
                     flow["ac"] = ac
             err_code, err_msg, err_status = _format_identity_error(
-                last_code, stage="verify", channel=active_channel, values=last_values
+                ver_code, stage="verify", channel=active_channel, values=jv.get("values")
             )
             raise MiCloudError(err_code, err_msg, err_status)
 
-        return self._complete_verified_2fa(flow, ac, verified_jv)
+        return self._complete_verified_2fa(flow, ac, jv)
 
     def _finish_login(
         self,

@@ -322,14 +322,14 @@ export function BatchManageTasksModal({
       }
     }
 
-    setProgressText('');
-    setBusy(false);
-
+    setProgressText('正在刷新任务列表…');
     try {
       await onTasksChanged();
     } catch {
       // Errors refreshing the task list are surfaced by the parent workbench.
     }
+    setProgressText('');
+    setBusy(false);
 
     onNotify(
       formatBatchTaskActionToast(action, {

@@ -618,13 +618,14 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
             if path == "/identity/auth/verifyEmail":
                 return 200, _headers(), _json({"code": 0, "maskedEmail": "u***@example.com"})
             if path == "/identity/auth/sendEmailTicket":
-                return 200, _headers(), _json({"code": 0})
+                return 200, _headers(), _json({"code": 0, "data": {"wt": 25}})
             raise AssertionError(path)
 
         mgr_hs = auth.PasswordLoginManager(http_fn=http_hide_sms, on_completed=lambda *_: self.fail("unexpected login"))
         hs_res = mgr_hs.start("u@example.invalid", "pw")
         self.assertEqual(hs_res["channel"], "email")
         self.assertEqual(hs_res["challengeSent"], True)
+        self.assertEqual(hs_res["resendCooldownSec"], 25)
         self.assertEqual([c["channel"] for c in hs_res["availableChannels"]], ["email"])
 
         # preflight non-zero stops before sendPhoneTicket
@@ -732,6 +733,19 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
         self.assertEqual(device_verify_forms[-1]["type"], ["code"])
         self.assertEqual(device_verify_forms[-1]["ticket"], ["654321"])
         self.assertEqual(completed[0]["accountCookies"]["passToken"], "dev_pt")
+
+    def test_push_payload_accepts_only_json_or_the_official_single_jsonp_call(self) -> None:
+        parse = auth.PasswordLoginManager._parse_jsonp_or_json
+        for body in (b'{"code":70016}', b' miAccFactorPushHandler( {"code":70016} ); '):
+            self.assertEqual(parse(body), {"code": 70016})
+        for body in (
+            b'otherCallback({"code":0})',
+            b'miAccFactorPushHandler({"code":0}); more()',
+            b'miAccFactorPushHandler({"code":0}, {})',
+            b'miAccFactorPushHandler([{"code":0}])',
+        ):
+            with self.subTest(body=body):
+                self.assertIsNone(parse(body))
 
     def test_trust_device_push_poll_jsonp_and_cancel_and_router(self) -> None:
         polls = 0
@@ -894,3 +908,55 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
         with self.assertRaises(auth.MiCloudError) as err:
             mgr_evil.start("u@example.invalid", "pw")
         self.assertEqual(err.exception.code, "UNTRUSTED_ENDPOINT")
+
+    def test_ticket_retry_and_server_cooldown_are_scoped_to_channel_and_flow(self) -> None:
+        calls: list[tuple[str, str]] = []
+
+        def http(url: str, *, data: bytes | None = None, headers: dict[str, str] | None = None, **_kw: Any):
+            parsed = urllib.parse.urlsplit(url)
+            path = parsed.path
+            if path == "/pass/serviceLogin":
+                return 200, _headers(), _json({"sid": "i.mi.com", "callback": "https://i.mi.com/sts", "_sign": "s", "qs": "q"})
+            if path == "/pass/serviceLoginAuth2":
+                return 200, _headers(), _json({"notificationUrl": "/fe/service/identity/authStart"})
+            if path == "/identity/list":
+                return 200, _headers(), _json({"code": 2, "options": [4, 8]})
+            if path in ("/identity/auth/verifyPhone", "/identity/auth/verifyEmail"):
+                return 200, _headers(), _json({"code": 0})
+            if path in ("/identity/auth/sendPhoneTicket", "/identity/auth/sendEmailTicket"):
+                channel = "phone" if "Phone" in path else "email"
+                retry = urllib.parse.parse_qs((data or b"").decode())["retry"][0]
+                calls.append((channel, retry))
+                if channel == "email":
+                    self.assertEqual(parsed.query, "_dc=1700000000500")
+                    if retry == "0":
+                        return 200, _headers("fixture_session=renewed; Path=/"), _json({"code": 20024, "values": {"wt": 5}})
+                    self.assertIn("fixture_session=renewed", (headers or {}).get("Cookie", ""))
+                    return 200, _headers(), _json({"code": 0, "data": {"wt": "invalid"}})
+                return 200, _headers(), _json({"code": 0, "data": {"wt": "60"}})
+            raise AssertionError(path)
+
+        mgr = auth.PasswordLoginManager(http_fn=http, on_completed=lambda *_: self.fail("unexpected login"))
+        with mock.patch.object(auth.time, "time", return_value=1700000000.5), \
+                mock.patch.object(auth.time, "monotonic", return_value=100) as clock:
+            initial = mgr.start("fixture@example.invalid", "fixture")
+            self.assertFalse(initial["challengeSent"])
+            self.assertNotIn("resendCooldownSec", initial)
+            fid = initial["flowId"]
+            self.assertEqual(mgr.select_2fa_channel(fid, "phone")["resendCooldownSec"], 60)
+            clock.return_value = 110.5
+            with self.assertRaises(auth.MiCloudError) as rate:
+                mgr.select_2fa_channel(fid, "email")
+            self.assertEqual(rate.exception.status, 429)
+            self.assertEqual(mgr.select_2fa_channel(fid, "phone")["resendCooldownSec"], 50)
+            with self.assertRaises(auth.MiCloudError) as still_limited:
+                mgr.select_2fa_channel(fid, "email")
+            self.assertEqual(still_limited.exception.status, 429)
+            clock.return_value = 116
+            self.assertNotIn("resendCooldownSec", mgr.select_2fa_channel(fid, "email"))
+            self.assertEqual(calls, [("phone", "0"), ("email", "0"), ("email", "1")])
+            clock.return_value = 160
+            self.assertEqual(mgr.select_2fa_channel(fid, "phone")["resendCooldownSec"], 60)
+            fresh = mgr.start("fixture@example.invalid", "fixture")["flowId"]
+            mgr.select_2fa_channel(fresh, "phone")
+            self.assertEqual(calls[-2:], [("phone", "1"), ("phone", "0")])

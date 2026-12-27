@@ -794,7 +794,20 @@ class NoteSummaryTest(unittest.TestCase):
             self.assertEqual(arch2["count"], 5)
             self.assertIn("m2_2", {m["id"] for m in arch2["messages"]})
 
-            # 5. Reset & delete clean up sms_thread_cache.
+            # Restoring an older, valid JSON backup must not reuse fingerprints from the newer one.
+            archive_path = target / "sms_archive.json"
+            archive_path.write_text(json.dumps(arch, ensure_ascii=False, indent=2), encoding="utf-8")
+            client.fetched.clear()
+            svc.enqueue_task(tid)
+            svc.run_next_job_sync()
+            self.assertCountEqual(client.fetched, ["t1", "t2", "t3", "t4"])
+            self.assertEqual(json.loads(archive_path.read_text(encoding="utf-8")), arch2)
+            client.fetched.clear()
+            svc.enqueue_task(tid)
+            svc.run_next_job_sync()
+            self.assertEqual(client.fetched, [])
+
+            # Reset & delete clean up sms_thread_cache.
             ledger.reset_task_target_state(tid)
             self.assertEqual(ledger.get_sms_thread_cache_meta(tid), {})
             ledger.save_sms_thread_checkpoints(tid, [("t1", "fp1", [{"id": "x"}])])

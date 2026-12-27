@@ -4779,15 +4779,18 @@ class MiCloudBackupService:
 
         sms_json_logical = f"{target_dir}/sms_archive.json"
         self._prepare_pending_root_for_write(task, sms_json_logical, consume=False)
-        existing_raw = read_existing_json_file(self.sandbox, sms_json_logical)
-        has_existing_archive = False
+        archive_digest = hashlib.sha1()
+        existing_raw = read_existing_json_file(self.sandbox, sms_json_logical, digest_update=archive_digest.update)
+        published_archive_matches = False
         if existing_raw is not None:
             existing_msgs = validate_existing_archive_payload(
                 existing_raw,
                 list_key="messages",
                 logical_path=sms_json_logical,
             )
-            has_existing_archive = True
+            # Published fingerprints describe the last written archive, not an older restored copy.
+            row = ledger.get_synced_item(task_id, "sms:json") or {}
+            published_archive_matches = archive_digest.hexdigest() == (row.get("diskSha1") or row.get("sha1"))
         else:
             if self._has_prior_archive_evidence(task_id, ledger, target_dir, "sms"):
                 raise MiCloudError(
@@ -4824,7 +4827,7 @@ class MiCloudBackupService:
         for tid, fp in deduped_threads:
             if fp is not None and tid in cache_meta:
                 cached_fp, is_pub, has_msgs = cache_meta[tid]
-                if cached_fp == fp and is_pub and has_existing_archive:
+                if cached_fp == fp and is_pub and published_archive_matches:
                     published_skip_count += 1
                     continue
                 if cached_fp == fp and (not is_pub) and has_msgs:
