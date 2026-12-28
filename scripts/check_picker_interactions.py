@@ -36,7 +36,8 @@ function App() {
     <ModalStackHost stack={modal==='stack' ? [{id:'stack',title:'Stack',triggerElementId:'open-stack'}]:[]}
       lastRestoredTriggerId={null} onPopTop={()=>setModal('')}
       renderBody={()=> <><button id="before-anchor">Before</button><div tabIndex={-1} id="anchor">
-        <button id="after-anchor">After</button></div></>}
+        <button id="after-anchor">After</button></div>
+        <details><summary id="paths">Paths</summary><button id="per-path">Override</button></details></>}
       renderFooter={()=> <button id="footer">Done</button>}/>
   </>;
 }
@@ -149,7 +150,22 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
             focus('#anchor')
             press('Tab', shift)
             check_focus(neighbor)
-        focus('#footer')
+        # A closed path list must expose its disclosure, never its hidden controls.
+        focus('#after-anchor')
+        press('Tab')
+        check_focus('#paths')
+        press('Tab')
+        check_focus('#footer')
+        press('Tab', shift=True)
+        check_focus('#paths')
+        press('Enter')
+        press('Tab')
+        check_focus('#per-path')
+        press('Tab', shift=True)
+        check_focus('#paths')
+        press('Enter')
+        press('Tab')
+        check_focus('#footer')
         press('Tab')
         check_focus('.hg-modal-close-btn')
         press('Tab', shift=True)
