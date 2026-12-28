@@ -41,6 +41,7 @@ function hubLoginCookies(jar, url, headers) {
     // The SDK defaults to the whole request path. A cookie without Path
     // belongs to its directory, so a sibling endpoint can rotate or clear it.
     cookie.path = parsed.pathname.slice(0, parsed.pathname.lastIndexOf("/")) || "/";
+    delete cookie.expires; // Ignore the SDK parser's permissive parseInt/Date.parse result.
     let age, expires;
     for (const attr of raw.split(";").slice(1)) {
       const split = attr.indexOf("=");
@@ -76,7 +77,11 @@ function hubCookie(jar, target, name) {
     if (c.name !== name || (c.expires !== undefined && c.expires <= now) ||
         (host !== domain && (c.hubHostOnly || !host.endsWith("." + domain))) ||
         (path !== scope && !(path.startsWith(scope) && (scope.endsWith("/") || path[scope.length] === "/")))) continue;
-    if (!best || scope.length > best.path.length) best = c;
+    if (!best || scope.length > best.path.length ||
+        (scope.length === best.path.length && (domain.length > best.domain.length ||
+          (domain === best.domain && (c.hubHostOnly || !best.hubHostOnly))))) {
+      best = { ...c, path: scope };
+    }
   }
   return hubLoginValue(best?.value);
 }
@@ -259,7 +264,13 @@ async function hubExchangeServiceToken(auth, passToken, userId, sid, lifetime, r
         service_token: token, ssecurity: hubCookie(jar, target, "ssecurity") || security,
         expires_at: Date.now() + lifetime * 3600000,
       };
-      return { state: "success", tokenInfo: auth.tokenInfo, passToken: rotated || passToken };
+      // The verification-code flow reads passToken from the account jar, not
+      // the exchange result. Restore only this account after the STS hops.
+      const kept = rotated || passToken;
+      jar.clear();
+      jar.add([{ name: "passToken", value: kept, domain: "account.xiaomi.com", path: "/pass", secure: true, hubHostOnly: true },
+        { name: "userId", value: userId, domain: "account.xiaomi.com", path: "/pass", secure: true, hubHostOnly: true }]);
+      return { state: "success", tokenInfo: auth.tokenInfo, passToken: kept };
     }
   } catch (error) {
     if (error instanceof HubLoginError) return { state: "failed", error: error.message };
@@ -400,8 +411,7 @@ async function hubEndSession(manager, id, remove) {
 async function hubCommitRenewal(service, id, previous, result, epoch) {
   const a = await service.configManager.getAccount(id);
   if (!a || a.pass_token !== previous) return false;
-  const qrPass = a.login_method === "qrcode" && id === result.tokenInfo.user_id ? result.passToken : undefined;
-  return service.setupMinaClient(id, result.tokenInfo, qrPass, { epoch, previous });
+  return service.setupMinaClient(id, result.tokenInfo, result.passToken, { epoch, previous });
 }
 
 async function hubExchangeQr(qr, auth, Client, base, passToken, userId, cUserId) {
@@ -450,19 +460,23 @@ async function hubStartQr(service, id, qr) {
 function hubSaveQrAccount(config, id, tokenInfo, passToken, expected, publish) {
   return hubAccountWrite(config, async accounts => {
     const index = accounts.findIndex(a => a.id === id);
-    if (expected && (hubEpoch(config, id) !== expected.epoch ||
+    if (expected && (hubEpoch(config, id) !== expected.epoch || accounts[index]?.user_id !== tokenInfo.user_id ||
         (expected.previous !== undefined && accounts[index]?.pass_token !== expected.previous) ||
         (expected.cached !== undefined && accounts[index]?.services?.micoapi?.service_token !== expected.cached))) return false;
     if (index < 0 && !passToken) return false;
     const now = new Date().toISOString();
     const account = accounts[index] || { id, account: id, password: "", devices: [],
       last_selected_device_id: "", created_at: now };
+    // Refresh/restore owns the refreshed SIDs only. A fresh binding must not
+    // inherit the previous binding's grants, even if the row ID is reused.
+    const services = expected ? { ...account.services, ...tokenInfo.services } : tokenInfo.services;
     accounts[index < 0 ? accounts.length : index] = { ...account, updated_at: now,
-      auth_type: "token", user_id: tokenInfo.user_id || id, services: tokenInfo.services,
-      ...(passToken ? { login_method: "qrcode", pass_token: passToken } : {}) };
+      auth_type: "token", user_id: tokenInfo.user_id || id, services,
+      ...(passToken ? { pass_token: passToken } : {}),
+      ...(passToken && !expected ? { login_method: "qrcode" } : {}) };
     await config.saveAccounts(accounts);
     hubBump(config, id);
-    if (publish) publish();
+    if (publish) publish({ ...tokenInfo, services });
     return true;
   });
 }

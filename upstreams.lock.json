@@ -77,7 +77,7 @@
     "songloftMiot": {
       "version": "v2026.12.21.0",
       "hubVersion": "2026.12.21.0-hub.2",
-      "hubSha256": "5041701f83ba509e19f02d2a8260718c2872193f58efb8bb5e45158354484ccc",
+      "hubSha256": "eba10dbaa87a958dd283ed73020c35cd96c7a05e51d5db4457288f72f784ddcd",
       "patch": "adapters/songloft/patches/miot-short-track.js",
       "additionalPatches": ["adapters/songloft/patches/miot-observed-position.js", "adapters/songloft/patches/miot-l06a-offset.js", "adapters/songloft/patches/miot-paused-seek.js", "adapters/songloft/patches/miot-renderer-handoff.js", "adapters/songloft/patches/miot-qr-login.js"],
       "source": "https://github.com/songloft-org/songloft-plugin-miot/tree/745b4899ef24cc017f6335ce993a18be42578936",

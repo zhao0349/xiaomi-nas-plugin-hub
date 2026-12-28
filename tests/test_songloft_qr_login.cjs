@@ -17,7 +17,7 @@ function fixture(...steps) {
   const calls = [], cookies = new Map();
   const jar = {
     addFromHeaders() {}, clear: () => cookies.clear(), purgeExpired() {},
-    add: ([item]) => cookies.set(item.name, item), getValue: name => cookies.get(name)?.value,
+    add: items => items.forEach(item => cookies.set(item.name, item)), getValue: name => cookies.get(name)?.value,
     getCookieHeader: () => "", export: () => [...cookies.values()],
   };
   const ctx = {
@@ -216,11 +216,15 @@ test("server time guides cookie lifetime, and explicit clears win in wire order"
   headers.append("Set-Cookie", "b=old; Max-Age=0; Expires=Thu, 01 Jan 2099 00:00:00 GMT");
   headers.append("Set-Cookie", "c=old");
   headers.append("Set-Cookie", "c=EXPIRED");
+  const sdkParser = f.ctx.hubParseSetCookie;
+  f.ctx.hubParseSetCookie = (...args) => sdkParser(...args).map(c => ({ ...c, expires: Date.now() + 10000 }));
+  headers.append("Set-Cookie", "bad=live; Max-Age=10abc");
   f.ctx.hubLoginCookies(f.qr.cookieJar, account, headers);
   assert.ok(Math.abs(f.cookies.get("ick").expires - Date.now() - 3600000) < 1000);
   assert.equal(f.cookies.get("a").value, "live");
   assert.equal(f.cookies.get("b").value, "");
   assert.equal(f.cookies.get("c").value, "");
+  assert.equal(f.cookies.get("bad").expires, undefined);
   const slow = new Headers({ Date: "Thu, 01 Jan 2099 02:00:00 GMT" });
   slow.append("Set-Cookie", "ick=old; Expires=Thu, 01 Jan 2099 01:00:00 GMT");
   slow.append("Set-Cookie", "a=old; Max-Age=0; Max-Age=300");
@@ -305,6 +309,11 @@ test("credential cookie selection uses target host, path and expiry, not the fir
     {name:"t",value:"valid",domain:"api2.mina.mi.com",path:"/admin"},
   ] };
   assert.equal(ctx.hubCookie(jar, target, "t"), "valid");
+  const narrow = { name: "t", value: "specific", domain: "api2.mina.mi.com", path: "/" };
+  const broad = { ...narrow, domain: "mina.mi.com", value: "broad" };
+  for (const items of [[broad, narrow], [narrow, broad]]) {
+    assert.equal(ctx.hubCookie({ export: () => items }, target, "t"), "specific");
+  }
   const old = {buildApiCookies: () => "same"}, newer = {buildApiCookies: () => "same"};
   old.hubCurrent = () => newer;
   assert.equal(ctx.hubMarkRejected(old, old, "same"), false);
@@ -335,10 +344,10 @@ function miioFixture(...steps) {
     const seam = "globalThis.onInit=";
     assert.equal(entry.split(seam).length, 2);
     Object.assign(ctx, { crypto: require("node:crypto"), TextEncoder, TextDecoder, atob });
-    vm.runInNewContext(entry.replace(seam, "Object.assign(globalThis,{Auth:ke,Service:di});" + seam), ctx);
+    vm.runInNewContext(entry.replace(seam, "Object.assign(globalThis,{Auth:ke,Service:di,Login:ka});" + seam), ctx);
   }
   const mina = ctx.Auth ? new ctx.Auth() : { cookieJar: qr.cookieJar, tokenInfo: { services: {} } };
-  return { ctx, calls, exchange: sid => ctx.Auth ? mina.refreshByPassToken("fixture", "123", sid) :
+  return { ctx, calls, mina, exchange: sid => ctx.Auth ? mina.refreshByPassToken("fixture", "123", sid) :
     ctx.hubExchangeServiceToken(mina, "fixture", "123", sid, 12, 10, new URL(service).origin, "https://api.io.mi.com/app") };
 }
 
@@ -355,6 +364,59 @@ test("each SID accepts only a grant in scope for its own consumer", async () => 
     if (ok) assert.equal(result.tokenInfo.services[sid].service_token, "fresh");
     else assert.equal(result.error, "QR_EXCHANGE");
   }
+});
+
+test("ticket exchange leaves only the current account grant for legacy verification login", async () => {
+  for (const rotated of [false, true]) {
+    const { ctx, calls, mina, exchange } = miioFixture(reply({ code: 0, nonce: "123", ssecurity: "fixture", location: service },
+      200, rotated ? { "Set-Cookie": "passToken=rotated; Path=/pass" } : undefined),
+      reply({}, 200, { "Set-Cookie": "serviceToken=speaker; Path=/" }));
+    const kept = rotated ? "rotated" : "fixture";
+    if (ctx.Login) {
+      let row = { id: "user", devices: [], services: {} };
+      const config = { getAccounts: async () => [row], saveAccounts: async ([next]) => { row = next; },
+        updateAccount: async (_, edit) => { row = { ...row, ...edit }; } };
+      const login = new ctx.Login(config, { setMinaClient() {} });
+      login.startTokenRefresh = () => {}; // no real timers or network
+      login.sessionManager.getOrCreateSession("user").auth = mina;
+      mina.verifyUrl = account + "/fixture";
+      mina.verifyTicket = async () => account + "/fixture";
+      mina.followRedirectsForCookies = async () => mina.cookieJar.addFromHeaders(
+        ["passToken=fixture; Path=/pass", "userId=123; Path=/pass"], account);
+      assert.equal((await login.submitVerifyCode("user", "000000")).state, "success");
+      assert.equal(row.pass_token, kept);
+      assert.equal(row.login_method, "password");
+    } else {
+      assert.equal((await exchange("micoapi")).state, "success");
+    }
+    assert.equal(mina.cookieJar.getValue("passToken"), kept);
+    assert.equal(mina.cookieJar.getValue("serviceToken"), undefined);
+    assert.ok(!calls[1].headers.Cookie);
+  }
+});
+
+test("renewal preserves other current grants in storage and the published client, not across rebinds", async () => {
+  const { ctx } = miioFixture();
+  let row = { id: "user", user_id: "123", login_method: "password", pass_token: "old", services: {
+    micoapi: { service_token: "previous" }, xiaomiio: { service_token: "voice" },
+  } }, current;
+  const config = { getAccount: async () => row, getAccounts: async () => [row], saveAccounts: async ([next]) => { row = next; } };
+  const login = ctx.Login ? new ctx.Login(config, { setMinaClient: (_, client) => { current = client.getTokenInfo(); } }) :
+    { configManager: config, setupMinaClient: (id, info, pass, expected) =>
+      ctx.hubSaveQrAccount(config, id, info, pass, expected, committed => { current = committed; }) };
+  const info = { user_id: "123", services: { micoapi: { service_token: "new" } } };
+  assert.equal(await ctx.hubCommitRenewal(login, "user", "old", { tokenInfo: info, passToken: "rotated" }, 0), true);
+  assert.equal(row.services.micoapi.service_token, "new");
+  assert.equal(row.services.xiaomiio.service_token, "voice");
+  assert.deepEqual(current.services, row.services);
+  assert.equal(row.pass_token, "rotated");
+  assert.equal(row.login_method, "password");
+  assert.equal(await login.setupMinaClient("user", { ...info, user_id: "456" }, undefined,
+    { epoch: 1, previous: "rotated" }), false);
+  assert.equal(await login.setupMinaClient("user", info, "new-binding"), true);
+  assert.equal(row.services.xiaomiio, undefined);
+  assert.equal(current.services.xiaomiio, undefined);
+  assert.equal(row.login_method, "qrcode");
 });
 
 for (const outcome of ["save", "write error", "rebind", "logout"]) {

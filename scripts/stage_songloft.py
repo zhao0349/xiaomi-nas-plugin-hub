@@ -162,8 +162,8 @@ def _adapt_miot_login(script: str) -> str:
         ("async setupMinaClient(e,t){", "async setupMinaClient(e,t,qrPass,expected){"),
         ("this.accountManager.setMinaClient(e,i),await this.accountManager.setAccountLoggedIn(e,t)",
          "i.hubCurrent=()=>this.accountManager.getMinaClient(e);"
-         "return hubSaveQrAccount(this.configManager,e,t,qrPass,expected,()=>{"
-         "this.accountManager.setMinaClient(e,i);if(qrPass&&!expected)this.lastReloginTime.delete(e)})"),
+         "return hubSaveQrAccount(this.configManager,e,t,qrPass,expected,committed=>{"
+         "i.updateTokenInfo(committed);this.accountManager.setMinaClient(e,i);if(qrPass&&!expected)this.lastReloginTime.delete(e)})"),
         ('a.post("/auth/qrcode/poll",',
          'a.post("/auth/qrcode/cancel",async i=>{hubCancelQr(e,qt(i).account_id);return m({success:true})}),'
          'a.post("/auth/qrcode/poll",'),
