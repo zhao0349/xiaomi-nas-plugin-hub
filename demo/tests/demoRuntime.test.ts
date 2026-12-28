@@ -3163,3 +3163,94 @@ test('MiCloudBackup demo supports 2FA device_push polling, channel switching, ve
   const afterCancel = await router.handleFetch(`/demo/micloudbackup/api/accounts/login-password/twofa-status?flowId=${fid3}`);
   assert.equal(afterCancel.status, 404);
 });
+
+test('MiCloudBackup offline rebuild previews nonempty directories without weakening ordinary task creation', async () => {
+  const router = new DemoBackendRouter();
+  const base = '/demo/micloudbackup/api/';
+  const task = {
+    accountId: 'mi_demo_main', name: '原位样板', taskType: 'gallery', selectedAlbumIds: ['1'],
+    targetDir: '/nas/pool0/u10001/data/原位重建演示目录', enabled: true, schedule: '1h',
+  };
+  const post = (path: string, body: unknown) => router.handleFetch(base + path, {
+    method: 'POST', bodyText: JSON.stringify(body),
+  });
+  const count = async () => {
+    const state = await (await router.handleFetch(base + 'state')).json() as {
+      inPlaceRebuildAvailable: boolean; tasks: unknown[];
+    };
+    assert.equal(state.inPlaceRebuildAvailable, true);
+    return state.tasks.length;
+  };
+  const initialCount = await count();
+  const ordinary = await post('tasks/save', { ...task, allowRebuild: true });
+  assert.equal(ordinary.status, 409);
+  assert.equal((await ordinary.json() as { errorCode: string }).errorCode, 'TASK_DIR_NOT_EMPTY');
+
+  const start = async () => {
+    const response = await post('tasks/rebuild/preview', { task });
+    assert.equal(response.status, 200);
+    const snapshot = await response.json() as { previewId: string; state: string };
+    assert.equal(snapshot.state, 'scanning');
+    return snapshot.previewId;
+  };
+  const current = async (previewId: string) => await (await router.handleFetch(
+    base + 'tasks/rebuild/status?previewId=' + encodeURIComponent(previewId),
+  )).json() as import('../../frontend/src/workbenches/micloudbackup/rebuildState').RebuildSnapshot;
+  const { groupRebuildEntries, buildRebuildDecisions } = await import('../../frontend/src/workbenches/micloudbackup/rebuildState');
+
+  let previewId = await start();
+  assert.equal(await count(), initialCount);
+  assert.equal((await post('tasks/rebuild/preview', { task })).status, 409);
+  assert.equal((await post('tasks/rebuild/confirm', { previewId, decisions: {} })).status, 409);
+  assert.equal((await current(previewId)).state, 'scanning');
+  const ready = await current(previewId);
+  assert.equal(ready.state, 'ready');
+  assert.equal(ready.complete, true);
+  assert.equal(ready.entries?.length, 6);
+  assert.equal((await post('tasks/rebuild/confirm', { previewId, decisions: { '*': 'keep_cloud' } })).status, 400);
+  assert.equal((await post('tasks/rebuild/cancel', { previewId })).status, 200);
+  assert.equal((await current(previewId)).state, 'cancelled');
+  assert.equal(await count(), initialCount);
+
+  previewId = await start();
+  await current(previewId);
+  const refreshed = await current(previewId);
+  const selections: Record<string, import('../../frontend/src/workbenches/micloudbackup/rebuildState').RebuildDecision> = {};
+  for (const group of groupRebuildEntries(refreshed.entries ?? [])) {
+    if (group.choices.length) selections[group.id] = group.status === 'different' ? 'keep_both' : 'keep_local';
+  }
+  const decisions = buildRebuildDecisions(refreshed, selections);
+  assert.ok(decisions);
+  assert.equal((await post('tasks/rebuild/confirm', { previewId, decisions })).status, 200);
+  assert.equal((await post('tasks/rebuild/confirm', { previewId, decisions })).status, 409);
+  assert.equal((await current(previewId)).state, 'applying');
+  const completed = await current(previewId);
+  assert.equal(completed.state, 'completed');
+  assert.ok(completed.taskId);
+  assert.equal(await count(), initialCount + 1);
+  const state = await (await router.handleFetch(base + 'state')).json() as { tasks: Array<Record<string, unknown>> };
+  const sample = state.tasks.find(t => t.id === completed.taskId)!;
+  assert.equal(sample.enabled, false);
+  assert.equal(sample.schedule, 'manual');
+  assert.equal(sample.blockedCode, 'REBUILD_REVIEW_REQUIRED');
+  assert.equal((await post('tasks/run', { taskId: completed.taskId })).status, 409);
+  assert.equal((await post('tasks/verify', { taskId: completed.taskId })).status, 409);
+  assert.equal((await post('tasks/save', { ...task, id: completed.taskId })).status, 409);
+});
+
+test('MiCloudBackup offline rebuild refuses a competing directory after preview', async () => {
+  const router = new DemoBackendRouter();
+  const base = '/demo/micloudbackup/api/';
+  const post = (path: string, body: unknown) => router.handleFetch(base + path, { method: 'POST', bodyText: JSON.stringify(body) });
+  const task = { accountId: 'mi_demo_main', name: '重建', taskType: 'drive',
+    targetDir: '/nas/pool0/u10001/data/原位重建演示目录', driveScope: 'all' };
+  const response = await post('tasks/rebuild/preview', { task });
+  const snapshot = await response.json() as { previewId: string };
+  for (let i = 0; i < 2; i++) await router.handleFetch(base + 'tasks/rebuild/status?previewId=' + snapshot.previewId);
+  // A new independent ordinary task may invalidate the preview's directory reservation.
+  const competitor = await post('tasks/save', { ...task, name: '另一个任务', targetDir: task.targetDir + '/新目录' });
+  assert.equal(competitor.status, 200);
+  const result = await post('tasks/rebuild/confirm', { previewId: snapshot.previewId, decisions: { '*': 'keep_local' } });
+  assert.equal(result.status, 409);
+  assert.equal((await result.json() as { errorCode: string }).errorCode, 'REBUILD_CHANGED');
+});

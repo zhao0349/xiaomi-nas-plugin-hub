@@ -296,6 +296,9 @@ export function BatchManageTasksModal({
       const task = targets[i];
       setProgressText(`正在处理 ${i + 1} / ${targets.length}：${task.name}`);
       try {
+        if (task.blockedCode === 'REBUILD_REVIEW_REQUIRED' && action !== 'delete') {
+          throw new Error('离线重建样板暂不能备份或校验');
+        }
         if (action === 'delete') {
           await mcbPost('tasks/delete', { taskId: task.id });
           succeeded += 1;
@@ -602,7 +605,7 @@ export function BatchManageTasksModal({
                         </span>
                         {task.blockedCode ? (
                           <span className="mcb-badge mcb-badge-danger">
-                            {task.blockedCode === 'TASK_DIR_CONFLICT' ? '目录冲突' : '已阻塞'}
+                            {task.blockedCode === 'REBUILD_REVIEW_REQUIRED' ? '离线重建样板' : task.blockedCode === 'TASK_DIR_CONFLICT' ? '目录冲突' : '已阻塞'}
                           </span>
                         ) : null}
                       </div>

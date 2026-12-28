@@ -617,6 +617,7 @@ export function MiCloudBackupWorkbench() {
               {filteredTasks.map((task) => {
                 const isRecorder = task.taskType === 'recorder';
                 const isDrive = task.taskType === 'drive';
+                const rebuildSample = task.blockedCode === 'REBUILD_REVIEW_REQUIRED';
                 const isNote = task.taskType === 'note';
                 const isContact = task.taskType === 'contact';
                 const isSms = task.taskType === 'sms';
@@ -742,7 +743,7 @@ export function MiCloudBackupWorkbench() {
                             ) : null}
                             {task.blockedCode ? (
                               <span className="mcb-badge mcb-badge-danger" data-testid={`mcb-task-blocked-badge-${task.id}`}>
-                                {task.blockedCode === 'TASK_DIR_CONFLICT' ? '目录冲突' : '已阻塞'}
+                                {rebuildSample ? '离线重建样板' : task.blockedCode === 'TASK_DIR_CONFLICT' ? '目录冲突' : '已阻塞'}
                               </span>
                             ) : null}
                             <span className={`mcb-badge mcb-badge-${stMeta.tone}`}>{stMeta.label}</span>
@@ -755,6 +756,7 @@ export function MiCloudBackupWorkbench() {
                           <button
                             type="button"
                             className="hg-btn hg-btn-sm hg-btn-primary"
+                            disabled={rebuildSample}
                             onClick={() => void handleTaskAction('tasks/run', task, `已将任务「${task.name}」加入备份队列`)}
                             data-testid={`mcb-run-task-${task.id}`}
                           >
@@ -772,6 +774,7 @@ export function MiCloudBackupWorkbench() {
                         <button
                           type="button"
                           className="hg-btn hg-btn-sm"
+                          disabled={rebuildSample}
                           onClick={() => setVerifyTaskId(task.id)}
                           data-testid={`mcb-verify-btn-${task.id}`}
                         >
@@ -790,6 +793,7 @@ export function MiCloudBackupWorkbench() {
                         <button
                           type="button"
                           className="hg-btn hg-btn-sm"
+                          disabled={rebuildSample}
                           onClick={() => {
                             setEditingTask(task);
                             setTaskModalOpen(true);
@@ -904,10 +908,10 @@ export function MiCloudBackupWorkbench() {
                     {task.blockedCode ? (
                       <div className="hg-modal-danger-box mcb-form-stack" role="alert" data-testid={`mcb-task-blocked-${task.id}`}>
                         <p style={{ margin: 0 }}>
-                          <strong>自动备份已阻塞：</strong>
+                          <strong>{rebuildSample ? '离线重建待正式接入：' : '自动备份已阻塞：'}</strong>
                           {task.blockedReason || '目标目录存在冲突，请修改为独立目录后自动恢复。'}
                         </p>
-                        <div>
+                        {!rebuildSample ? <div>
                           <button
                             type="button"
                             className="hg-btn hg-btn-sm"
@@ -918,7 +922,7 @@ export function MiCloudBackupWorkbench() {
                           >
                             修改目录
                           </button>
-                        </div>
+                        </div> : null}
                       </div>
                     ) : null}
 
@@ -1331,6 +1335,12 @@ export function MiCloudBackupWorkbench() {
         accounts={accounts}
         defaultDataRoot={state?.defaultDataRoot || '/nas/pool0/u10001/data'}
         existingTasks={tasks}
+        inPlaceRebuildAvailable={state?.inPlaceRebuildAvailable === true}
+        onRebuilt={(retainedCount) => {
+          setTaskModalOpen(false);
+          toast(`离线重建样板已完成${typeof retainedCount === 'number' ? `，有 ${retainedCount} 项本地内容未纳入核验` : ''}。任务保持停用，不会自动同步`);
+          void refreshState(true);
+        }}
         onSwitchToEditTask={(existing) => {
           setEditingTask(existing);
           toast(`已切换为编辑「${existing.name}」，直接调整备份范围并保存即可保留已有同步记录`);

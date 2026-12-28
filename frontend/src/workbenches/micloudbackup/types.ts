@@ -225,6 +225,7 @@ export interface MiCloudFailedItem {
 
 export interface MiCloudStateResponse {
   ok: boolean;
+  inPlaceRebuildAvailable?: boolean;
   defaultDataRoot: string;
   runHistoryLimit?: MiCloudRunHistoryLimit;
   queue: {

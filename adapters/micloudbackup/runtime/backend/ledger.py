@@ -8,15 +8,133 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from paths import drive_smb_name_key
 
 MAX_RUNS_RETAINED = 200
+_SHA1_RE = re.compile(r"[0-9a-fA-F]{40}\Z")
+
+
+@dataclass(frozen=True)
+class RebuildLedgerScope:
+    """Internal identity of a retired, validated task; never built from a client proof."""
+
+    account_id: str
+    task_type: str
+    target_dir: str
+    private_dir: str
+    layout: str
+
+    @property
+    def source_key(self) -> str:
+        # One retired snapshot per account/type/root, not one for every old task ID.
+        return json.dumps((self.account_id, self.task_type, self.target_dir), ensure_ascii=False,
+                          separators=(",", ":"))
+
+    @property
+    def binding(self) -> str:
+        return json.dumps((self.private_dir, self.layout), ensure_ascii=False, separators=(",", ":"))
+
+
+def _relative_parts(path: str) -> tuple[str, ...]:
+    if not isinstance(path, str) or "\\" in path or "\x00" in path:
+        raise ValueError("invalid rebuild ledger path")
+    parts = tuple(path.split("/"))
+    if any(not part or part in (".", "..") for part in parts):
+        raise ValueError("invalid rebuild ledger path")
+    return parts
+
+
+def _root_path(path: Any) -> str:
+    value = str(path or "")
+    if not value.startswith("/"):
+        raise ValueError("rebuild task root was not normalized")
+    _relative_parts(value[1:])
+    return value
+
+
+def rebuild_scope(task: dict[str, Any]) -> RebuildLedgerScope:
+    """Bind evidence to saved task roots, content selection and output layout.
+
+    Caller supplies the service's validated task (not an untrusted request or
+    the local directory's contents). Names, schedules and speed limits are not
+    output settings. Defaults agree with save_task for pre-existing tasks.
+    """
+    account_id = str(task.get("accountId") or "")
+    task_type = str(task.get("taskType") or "gallery")
+    if not account_id:
+        raise ValueError("rebuild task has no account")
+    defaults: dict[str, dict[str, Any]] = {
+        "gallery": {"selectedAlbumIds": [], "selectedSharedAlbumIds": [],
+                    "dirPreset": "album_flat", "mediaFilter": "all", "xmpSidecar": False,
+                    "exifBackfillJpeg": False, "includePrivateAlbum": False},
+        "recorder": {"selectedCategories": [], "dirPreset": "category_ym",
+                     "metadataSidecar": False, "audioTagBackfillMp3": False},
+        "drive": {"driveScope": "all", "selectedDriveFolderIds": [],
+                  "includeDriveRootFiles": True, "driveSyncMode": "smart"},
+        "note": {"includeTodo": True, "noteArchiveHistory": True, "includePrivateNotes": False},
+        "contact": {"contactSnapshotRetention": 0},
+        "sms": {"smsIncludeLocked": True, "smsExportMarkdown": True,
+                "smsExportCsv": True, "smsLookupContacts": True},
+        "calllog": {"calllogExportCsv": True, "calllogLookupContacts": True},
+    }
+    if task_type not in defaults:
+        raise ValueError("unsupported rebuild task type")
+    layout: dict[str, Any] = {}
+    for name, default in defaults[task_type].items():
+        value = task.get(name, default)
+        if isinstance(default, list):
+            if not isinstance(value, list):
+                raise ValueError("invalid rebuild task selection")
+            value = sorted({str(part) for part in value})
+        elif type(value) is not type(default):
+            raise ValueError("invalid rebuild task layout")
+        layout[name] = value
+    if task_type == "drive" and layout["driveScope"] == "all":
+        layout["selectedDriveFolderIds"] = []
+        layout["includeDriveRootFiles"] = True
+    target_dir = _root_path(task.get("targetDir"))
+    private_dir = (_root_path(task.get("privateEffectivePath"))
+                   if layout.get("includePrivateAlbum") or layout.get("includePrivateNotes") else "")
+    return RebuildLedgerScope(account_id, task_type, target_dir, private_dir,
+                              json.dumps(layout, ensure_ascii=False, sort_keys=True, separators=(",", ":")))
+
+
+def _rebuild_row_rel(scope: RebuildLedgerScope, album_id: str, path: str,
+                     logical_root: str) -> str | None:
+    """Translate only rows actually belonging to the selected task root.
+
+    Legacy absolute private paths can outlive a destination change. Never turn
+    those into evidence for the new private directory or the main directory.
+    """
+    private = ((scope.task_type == "gallery" and album_id == "1000")
+               or (scope.task_type == "note" and album_id == "2"))
+    if private:
+        if not scope.private_dir or logical_root != scope.private_dir or not path.startswith(logical_root + "/"):
+            return None
+        path = path[len(logical_root) + 1:]
+    elif logical_root != scope.target_dir or path.startswith("/"):
+        return None
+    try:
+        _relative_parts(path)
+    except ValueError:
+        return None
+    if not private and scope.private_dir.startswith(scope.target_dir + "/"):
+        # Rows outside their current root (e.g. from a legacy overlapping task)
+        # cannot become evidence for that private subtree.
+        prefix = scope.private_dir[len(scope.target_dir) + 1:]
+        rel_keys = tuple(drive_smb_name_key(p) for p in path.split("/"))
+        private_keys = tuple(drive_smb_name_key(p) for p in prefix.split("/"))
+        if rel_keys[:len(private_keys)] == private_keys:
+            return None
+    return path
 
 
 class AccountLedger:
@@ -137,6 +255,33 @@ class AccountLedger:
                     revision TEXT NOT NULL DEFAULT '',
                     updated_at INTEGER NOT NULL,
                     PRIMARY KEY (task_id, node_id)
+                );
+                CREATE TABLE IF NOT EXISTS rebuild_sources (
+                    source_key TEXT PRIMARY KEY,
+                    binding TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS rebuild_source_items (
+                    source_key TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    album_id TEXT NOT NULL,
+                    is_shared INTEGER NOT NULL,
+                    file_name TEXT NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    sha1 TEXT NOT NULL,
+                    disk_sha1 TEXT NOT NULL,
+                    media_type TEXT NOT NULL,
+                    mime_type TEXT NOT NULL,
+                    date_taken_ms INTEGER NOT NULL,
+                    PRIMARY KEY (source_key, item_id)
+                );
+                CREATE TABLE IF NOT EXISTS rebuild_source_drive_segments (
+                    source_key TEXT NOT NULL,
+                    parent_id TEXT NOT NULL,
+                    node_id TEXT NOT NULL,
+                    base_key TEXT NOT NULL,
+                    segment TEXT NOT NULL,
+                    PRIMARY KEY (source_key, parent_id, node_id, base_key)
                 );
                 CREATE TABLE IF NOT EXISTS sms_thread_cache (
                     task_id TEXT NOT NULL,
@@ -873,18 +1018,160 @@ class AccountLedger:
             self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
             self._conn.commit()
 
-    def delete_task_records(self, task_id: str) -> None:
+    def _discard_rebuild_source_locked(self, source_key: str) -> None:
+        self._conn.execute("DELETE FROM rebuild_source_items WHERE source_key = ?", (source_key,))
+        self._conn.execute("DELETE FROM rebuild_source_drive_segments WHERE source_key = ?", (source_key,))
+        self._conn.execute("DELETE FROM rebuild_sources WHERE source_key = ?", (source_key,))
+
+    def _source_matches_locked(self, scope: RebuildLedgerScope) -> bool:
+        row = self._conn.execute("SELECT binding FROM rebuild_sources WHERE source_key = ?", (scope.source_key,)).fetchone()
+        return row is not None and row["binding"] == scope.binding
+
+    def _retain_rebuild_source_locked(self, task_id: str, scope: RebuildLedgerScope) -> None:
+        key = scope.source_key
+        self._discard_rebuild_source_locked(key)
+        self._conn.execute("INSERT INTO rebuild_sources VALUES (?, ?)", (key, scope.binding))
+        # Do not archive locally generated payloads, failed request contents,
+        # cursors or run records. Only copy the existing trusted ledger fields.
+        # A blank old disk_sha1 remains blank; it cannot prove a transformed file.
+        self._conn.execute(
+            """INSERT INTO rebuild_source_items
+                SELECT ?, item_id, album_id, is_shared, file_name, rel_path, size_bytes,
+                       sha1, disk_sha1, media_type, mime_type, date_taken_ms
+                FROM synced_items WHERE task_id = ? AND cloud_deleted = 0""", (key, task_id),
+        )
+        if scope.task_type == "drive":
+            self._conn.executemany(
+                "INSERT INTO rebuild_source_drive_segments VALUES (?, ?, ?, ?, ?)",
+                ((key, *row) for row in self._drive_path_segments_locked(task_id)),
+            )
+
+    def get_rebuild_evidence(self, scope: RebuildLedgerScope, logical_root: str | None = None) -> list[dict[str, Any]]:
+        """Return candidate proof rows for exactly this account, type, root and layout.
+
+        These rows are not a current cloud manifest. The planner must still
+        match item ID, relative path and a fresh known cloud digest as well as
+        the scanned disk digest/size. Local-only or deleted rows never prove
+        current cloud content.
+        """
+        root = logical_root or scope.target_dir
+        result: list[dict[str, Any]] = []
         with self._lock:
-            self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
-            self._conn.execute("DELETE FROM verify_probe_cursors WHERE task_id = ?", (task_id,))
-            self._conn.execute("DELETE FROM synced_items WHERE task_id = ?", (task_id,))
-            self._conn.execute("DELETE FROM failed_items WHERE task_id = ?", (task_id,))
-            self._conn.execute("DELETE FROM sync_runs WHERE task_id = ?", (task_id,))
-            self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
-            self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
-            self._conn.execute("DELETE FROM drive_path_segments WHERE task_id = ?", (task_id,))
-            self._conn.execute("DELETE FROM sms_thread_cache WHERE task_id = ?", (task_id,))
-            self._conn.commit()
+            if not self._source_matches_locked(scope):
+                return result
+            for row in self._conn.execute("SELECT * FROM rebuild_source_items WHERE source_key = ? ORDER BY item_id",
+                                          (scope.source_key,)):
+                path = _rebuild_row_rel(scope, row["album_id"], row["rel_path"], root)
+                if (path is None or not _SHA1_RE.fullmatch(row["sha1"] or "")
+                        or not _SHA1_RE.fullmatch(row["disk_sha1"] or "") or row["size_bytes"] < 0):
+                    continue
+                result.append({"itemId": row["item_id"], "albumId": row["album_id"],
+                               "isShared": bool(row["is_shared"]), "fileName": row["file_name"],
+                               "relPath": path, "sizeBytes": row["size_bytes"],
+                               "sha1": row["sha1"], "diskSha1": row["disk_sha1"],
+                               "mediaType": row["media_type"], "mimeType": row["mime_type"],
+                               "dateTakenMs": row["date_taken_ms"]})
+        return result
+
+    def get_rebuild_drive_segments(self, scope: RebuildLedgerScope) -> list[tuple[str, str, str, str]]:
+        """Old Drive reservations are useful to the current path allocator, not proof of bytes."""
+        with self._lock:
+            if scope.task_type != "drive" or not self._source_matches_locked(scope):
+                return []
+            return [tuple(row) for row in self._conn.execute(
+                "SELECT parent_id, node_id, base_key, segment FROM rebuild_source_drive_segments "
+                "WHERE source_key = ? ORDER BY parent_id, node_id, base_key", (scope.source_key,),
+            )]
+
+    def discard_rebuild_evidence(self, scope: RebuildLedgerScope) -> None:
+        """Explicitly forget a matching retired snapshot; no user files are touched."""
+        with self._lock, self._conn:
+            if self._source_matches_locked(scope):
+                self._discard_rebuild_source_locked(scope.source_key)
+
+    def commit_rebuild(
+        self, task_id: str, *, synced_items: Iterable[dict[str, Any]],
+        drive_segments: Iterable[tuple[str, str, str, str]] = (),
+        before_commit: Callable[[], None] | None = None, scope: RebuildLedgerScope | None = None,
+    ) -> None:
+        """Commit one new task's verified rows and Drive assignments together.
+
+        No old cursors, failures, or speculative conflict choices are copied.
+        The caller must pass only final verified outputs (including copy paths),
+        and retain the directory reservation until completion. SQLite rolls back
+        the entire batch if any write or the config publication callback fails.
+        """
+        if not task_id:
+            raise ValueError("new rebuild task ID is required")
+        now = int(time.time())
+        seen_items: set[str] = set()
+        seen_paths: set[tuple[str, ...]] = set()
+
+        def row_values(row: dict[str, Any]) -> tuple:
+            item_id, album_id, path = str(row.get("itemId") or ""), str(row.get("albumId") or ""), str(row.get("relPath") or "")
+            cloud_sha1, disk_sha1 = row.get("sha1"), row.get("diskSha1")
+            size = row.get("sizeBytes")
+            private_root = scope.private_dir if scope is not None else ""
+            root = private_root if path.startswith("/") else scope.target_dir if scope is not None else ""
+            rel = _rebuild_row_rel(scope, album_id, path, root) if scope is not None else path
+            if rel is None:
+                raise ValueError("verified rebuild row is outside task root")
+            _relative_parts(rel)
+            physical_rel = root.rstrip("/") + "/" + rel
+            path_key = tuple(drive_smb_name_key(part) for part in physical_rel.split("/"))
+            file_name = str(row.get("fileName") or rel.rsplit("/", 1)[-1])
+            if (not item_id or not album_id or item_id in seen_items or path_key in seen_paths
+                    or file_name != rel.rsplit("/", 1)[-1]
+                    or type(size) is not int or size < 0
+                    or not isinstance(cloud_sha1, str) or not _SHA1_RE.fullmatch(cloud_sha1)
+                    or not isinstance(disk_sha1, str) or not _SHA1_RE.fullmatch(disk_sha1)
+                    or row.get("cloudDeleted")):
+                raise ValueError("invalid or duplicate verified rebuild row")
+            seen_items.add(item_id)
+            seen_paths.add(path_key)
+            return (task_id, item_id, album_id, int(bool(row.get("isShared", False))), file_name, path,
+                    size, cloud_sha1.lower(), disk_sha1.lower(), str(row.get("mediaType") or "").lower(),
+                    str(row.get("mimeType") or "").lower(), int(row.get("dateTakenMs") or 0), now)
+
+        with self._lock, self._conn:
+            for table in ("synced_items", "drive_path_segments", "task_cursors", "drive_nodes",
+                          "failed_items", "verify_probe_cursors", "verify_reports", "sms_thread_cache", "sync_runs"):
+                if self._conn.execute(f"SELECT 1 FROM {table} WHERE task_id = ? LIMIT 1", (task_id,)).fetchone():
+                    raise ValueError("rebuild task ledger must be new")
+            self._conn.executemany(
+                """INSERT INTO synced_items (
+                    task_id,item_id,album_id,is_shared,file_name,rel_path,size_bytes,sha1,
+                    disk_sha1,media_type,mime_type,date_taken_ms,cloud_deleted,synced_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
+                (row_values(row) for row in synced_items),
+            )
+            occupied: dict[tuple[str, str], str] = {}
+            for parent, node, base, segment in drive_segments:
+                if not node or len(_relative_parts(segment)) != 1 or (scope is not None and scope.task_type != "drive"):
+                    raise ValueError("invalid rebuilt Drive reservation")
+                key = (parent, drive_smb_name_key(segment))
+                if key in occupied and occupied[key] != node:
+                    raise ValueError("conflicting rebuilt Drive reservation")
+                occupied[key] = node
+                self._conn.execute("INSERT INTO drive_path_segments VALUES (?, ?, ?, ?, ?)",
+                                   (task_id, parent, node, base, segment))
+            if scope is not None and self._source_matches_locked(scope):
+                self._discard_rebuild_source_locked(scope.source_key)
+            if before_commit is not None:
+                before_commit()
+
+    def delete_task_records(
+        self, task_id: str, *, retain_rebuild_scope: RebuildLedgerScope | None = None,
+        before_commit: Callable[[], None] | None = None,
+    ) -> None:
+        with self._lock, self._conn:
+            if retain_rebuild_scope is not None:
+                self._retain_rebuild_source_locked(task_id, retain_rebuild_scope)
+            for table in ("task_cursors", "verify_probe_cursors", "synced_items", "failed_items", "sync_runs",
+                          "verify_reports", "drive_nodes", "drive_path_segments", "sms_thread_cache"):
+                self._conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
+            if before_commit is not None:
+                before_commit()
 
     def recover_interrupted_runs(self) -> None:
         """On the service's first open, reconcile runs left by a dead predecessor."""

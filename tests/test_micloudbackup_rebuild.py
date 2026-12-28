@@ -12,7 +12,9 @@ import os
 import stat
 import sys
 import tempfile
+import threading
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -74,7 +76,7 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         )
         row = self.book.get_synced_item("old", item)
         assert row is not None
-        return rebuild.LedgerEvidence(row["itemId"], row["sha1"], row["diskSha1"], row["sizeBytes"])
+        return rebuild.LedgerEvidence(row["itemId"], row["sha1"], row["diskSha1"], row["sizeBytes"], row["relPath"])
 
     def check_owner(self, root: str) -> None:
         self.assertEqual(root, self.logical)
@@ -364,6 +366,111 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         self.assertEqual(self.fetches, [])
         self.assertEqual(self.batches, [])
 
+    def test_old_metadata_evidence_must_match_the_actual_disk_path(self) -> None:
+        data = b"jpeg with local metadata"
+        self.local("new.jpg", data)
+        prior = self.previous("photo", "different.jpg", b"cloud source", data)
+        plan = self.plan([self.cloud("photo", "new.jpg", b"cloud source")], evidence=[prior])
+        self.assertEqual(self.by_path(plan), {"new.jpg": "different"})
+
+    def test_large_cloud_and_history_use_bounded_streams(self) -> None:
+        count = 17 * rebuild.STREAM_CHUNK_BYTES + 13
+        chunk = b"x" * rebuild.STREAM_CHUNK_BYTES
+        digest = hashlib.sha1()
+        target = self.backup / "large.bin"
+        old_hash = hashlib.sha1()
+        with target.open("wb") as out:
+            for size in [rebuild.STREAM_CHUNK_BYTES] * 17 + [13]:
+                digest.update(chunk[:size])
+                old = b"y" * size
+                old_hash.update(old)
+                out.write(old)
+        entry = rebuild.CloudEntry("file", "large.bin", size=count, sha1=digest.hexdigest())
+        closed = []
+        requests = []
+
+        class GeneratedReader:
+            remaining = count
+            def read(self, size):
+                self_test.assertGreater(size, 0)
+                self_test.assertLessEqual(size, rebuild.STREAM_CHUNK_BYTES)
+                requests.append(size)
+                actual = min(size, self.remaining)
+                self.remaining -= actual
+                return chunk[:actual]
+
+        @contextmanager
+        def fetch(_entry):
+            try:
+                yield GeneratedReader()
+            finally:
+                closed.append(True)
+
+        self_test = self
+        plan = self.plan([entry])
+        result = rebuild.apply_rebuild(
+            self.sandbox, plan, confirmed=True, current_manifest=plan.manifest,
+            manifest_complete=True, decisions={"*": "keep_cloud"}, fetch=fetch,
+            check_ownership=self.check_owner, record_verified=self.remember,
+        )
+        self.assertEqual(closed, [True])
+        self.assertGreater(len(requests), 17)
+        self.assertEqual(result.verified[0].size, count)
+        self.assertEqual(result.verified[0].disk_sha1, digest.hexdigest())
+        # Verify saved history without loading the file into memory.
+        with (self.backup / result.retained[0]).open("rb") as old:
+            actual = hashlib.sha1()
+            for part in iter(lambda: old.read(rebuild.STREAM_CHUNK_BYTES), b""):
+                actual.update(part)
+        self.assertEqual(actual.hexdigest(), old_hash.hexdigest())
+
+    def test_stream_cancel_and_bad_size_never_replace_original_or_publish_rows(self) -> None:
+        target = self.local("movie", b"original")
+        entry = self.cloud("movie", "movie", b"known cloud")
+        for payload, cancelled in ((b"too short", False), (b"known cloud extra", False), (b"known cloud", True)):
+            with self.subTest(payload=payload, cancelled=cancelled):
+                stopped = threading.Event()
+
+                class Reader:
+                    def read(self, n):
+                        if cancelled:
+                            stopped.set()
+                        return payload[:n]
+
+                @contextmanager
+                def source(_):
+                    yield Reader()
+
+                plan = self.plan([entry])
+                with self.assertRaises(rebuild.RebuildError):
+                    rebuild.apply_rebuild(
+                        self.sandbox, plan, confirmed=True, current_manifest=plan.manifest,
+                        manifest_complete=True, decisions={"*": "keep_cloud"}, fetch=source,
+                        check_ownership=self.check_owner, record_verified=self.remember, cancel_event=stopped,
+                    )
+                self.assertEqual(target.read_bytes(), b"original")
+                self.assertEqual(self.batches, [])
+                self.assertFalse((self.backup / "_history").exists())
+
+    def test_converted_download_records_cloud_and_actual_disk_digest_separately(self) -> None:
+        entry = self.cloud("photo", "a.jpg", b"source jpeg")
+        plan = self.plan([entry])
+        def add_metadata(cloud, staged):
+            self.assertEqual(cloud, entry)
+            self.assertEqual(staged.read_bytes(), b"source jpeg")
+            with staged.open("ab") as out:
+                out.write(b" metadata")
+        result = rebuild.apply_rebuild(
+            self.sandbox, plan, confirmed=True, current_manifest=plan.manifest,
+            manifest_complete=True, decisions={}, fetch=self.fetch,
+            check_ownership=self.check_owner, record_verified=self.remember,
+            prepare_download=add_metadata,
+        )
+        row = self.book.get_synced_item("new", "photo")
+        self.assertEqual(row["sha1"], sha1(b"source jpeg"))
+        self.assertEqual(row["diskSha1"], sha1(b"source jpeg metadata"))
+        self.assertEqual(result.verified[0].size, len(b"source jpeg metadata"))
+
     def test_unknown_digest_never_claims_match_or_silently_downloads(self) -> None:
         self.local("archive.json", b'{"fixture": true}')
         plan = self.plan([
@@ -598,6 +705,34 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         self.assertEqual(self.book.count_synced("new"), 2)
         for item in result.verified:
             self.assertEqual((self.backup / item.rel_path).read_bytes(), self.payloads[item.item_id])
+
+    def test_transformed_keep_both_retry_rechecks_existing_copy_without_suffix_growth(self):
+        self.local("photo.jpg", b"local original")
+        entry = self.cloud("photo", "photo.jpg", b"cloud source")
+        def prepare(_, staged):
+            with staged.open("ab") as file:
+                file.write(b" metadata")
+        def apply(record):
+            plan = self.plan([entry])
+            return rebuild.apply_rebuild(
+                self.sandbox, plan, confirmed=True, current_manifest=plan.manifest,
+                manifest_complete=True, decisions={"*": "keep_both"}, fetch=self.fetch,
+                check_ownership=self.check_owner, record_verified=record, prepare_download=prepare,
+            )
+        for _ in range(2):
+            with self.assertRaises(OSError):
+                apply(mock.Mock(side_effect=OSError("synthetic ledger failure")))
+            self.assertCountEqual(self.files().values(), [b"local original", b"cloud source metadata"])
+            self.assertEqual(self.book.count_synced("new"), 0)
+        result = apply(self.remember)
+        self.assertEqual(result.verified[0].disk_sha1, sha1(b"cloud source metadata"))
+        self.assertEqual(self.book.count_synced("new"), 1)
+        # A different file with that stable name cannot be trusted or overwritten.
+        (self.backup / result.verified[0].rel_path).write_bytes(b"unrecognized transformed copy")
+        before = self.files()
+        with self.assertRaisesRegex(rebuild.RebuildError, "resolve manually"):
+            apply(self.remember)
+        self.assertEqual(self.files(), before)
 
     def test_failed_disk_publication_does_not_destroy_or_verify_original(self) -> None:
         target = self.local("present.txt", b"local original")

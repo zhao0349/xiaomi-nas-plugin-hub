@@ -3295,3 +3295,26 @@ test('MiCloud resend uses only a bounded, positive server hint', () => {
     assert.equal(twofaResendDeadline(wait, 10_000), 0);
   }
 });
+
+test('in-place rebuild requires a complete fresh report and explicit allowed choices by conflict group', async () => {
+  const { groupRebuildEntries, buildRebuildDecisions } = await import('../workbenches/micloudbackup/rebuildState');
+  const entries = [
+    { relPath: 'same.jpg', status: 'identical' as const },
+    { relPath: 'one.jpg', status: 'different' as const, allowedDecisions: ['keep_cloud', 'keep_local', 'keep_both'] as ('keep_cloud'|'keep_local'|'keep_both')[] },
+    { relPath: 'two.jpg', status: 'different' as const, allowedDecisions: ['keep_cloud', 'keep_local', 'keep_both'] as ('keep_cloud'|'keep_local'|'keep_both')[] },
+    { relPath: 'private.json', status: 'unknown' as const, allowedDecisions: ['keep_local'] as ('keep_local')[] },
+  ];
+  const snapshot = { previewId: 'offline', state: 'ready' as const, complete: true, entries, issues: [] };
+  const grouped = groupRebuildEntries(entries);
+  const different = grouped.find(g => g.status === 'different')!;
+  const unknown = grouped.find(g => g.status === 'unknown')!;
+  assert.equal(different.entries.length, 2);
+  assert.equal(buildRebuildDecisions(snapshot, {}), null);
+  assert.equal(buildRebuildDecisions(snapshot, { [different.id]: 'keep_both', [unknown.id]: 'keep_cloud' }), null);
+  const choices = { [different.id]: 'keep_both' as const, [unknown.id]: 'keep_local' as const };
+  assert.deepEqual({ ...buildRebuildDecisions(snapshot, choices) }, { '*': 'keep_both', 'private.json': 'keep_local' });
+  assert.equal(buildRebuildDecisions({ ...snapshot, state: 'expired' }, choices), null);
+  assert.equal(buildRebuildDecisions({ ...snapshot, complete: false }, choices), null);
+  assert.equal(buildRebuildDecisions({ ...snapshot, issues: [{ relPath: '', reason: 'unreadable' }] }, choices), null);
+  assert.equal(buildRebuildDecisions({ ...snapshot, entries: [...entries, { relPath: 'missing.json', status: 'unknown' }] }, choices), null);
+});
