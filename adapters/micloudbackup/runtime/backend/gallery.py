@@ -1275,6 +1275,7 @@ def download_and_decrypt_item(
     repair_mode: str | None = None,
     allow_type_fallback: bool = False,
     path_allowed: Callable[[Path], bool] | None = None,
+    before_commit_hook: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
     """Stream-download, decrypt (RC4 / E2EE AES-256-CTR), verify SHA-1, and atomically commit."""
     item_id = str(item.get("id") or item.get("sharedGalleryId") or "").strip()
@@ -1336,6 +1337,7 @@ def download_and_decrypt_item(
         known_disk_sha1s=known_disk_sha1s,
         resume_enabled=resume_enabled,
         path_allowed=path_allowed,
+        before_commit_hook=before_commit_hook,
         force_target_path=force_target_path,
         repair_mode=repair_mode,
         post_merge_hook=_exif_hook if exif_backfill_jpeg else None,

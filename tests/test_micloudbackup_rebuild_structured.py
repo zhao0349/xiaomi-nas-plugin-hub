@@ -22,6 +22,7 @@ class _Client(_StructuredClient):
     contacts_complete = True
     attachment_requests = 0
     include_digest = True
+    include_other_attachment = False
     image = b"\x89PNG\r\n\x1a\nsynthetic-image"
 
     def get_json(self, path, **kw):
@@ -43,6 +44,9 @@ class _Client(_StructuredClient):
             if private:
                 entry["setting"] = {"data": [{"fileId": "attachment", "mimeType": "image/png",
                                                "digest": hashlib.sha1(self.image).hexdigest() if self.include_digest else ""}]}
+                if self.include_other_attachment:
+                    entry["setting"]["data"].append({"fileId": "other", "mimeType": "image/png",
+                                                     "digest": hashlib.sha1(self.image).hexdigest()})
             data = {"entry": entry}
         elif p == "/file/full/v2":
             self.attachment_requests += 1
@@ -140,6 +144,13 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             source.close()
 
     def test_private_attachment_keep_both_links_cloud_markdown_on_commit_and_next_sync(self):
+        self._private_attachment_decision("keep_both")
+
+    def test_private_attachment_keep_local_preserves_verified_markdown_through_sync_and_repair(self):
+        self._private_attachment_decision("keep_local")
+
+    def _private_attachment_decision(self, action):
+        self.client.include_other_attachment = True
         private = self.data / "private"
         private.mkdir()
         opts = {"name": "笔记", "accountId": self.aid, "targetDir": self.task["targetDir"], "taskType": "note",
@@ -160,24 +171,31 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
         att.write_bytes(b"local image")
         pid = self.request("tasks/rebuild/preview", {"task": opts})["previewId"]
         self.wait(pid, "ready")
-        self.request("tasks/rebuild/confirm", {"previewId": pid, "decisions": {"*": "keep_both"}})
+        self.request("tasks/rebuild/confirm", {"previewId": pid, "decisions": {"*": action}})
         tid = self.wait(pid, "completed")["taskId"]
         book = self.svc._get_ledger(self.aid)
         m = book.get_synced_item(tid, "note_md:p")
         a = book.get_synced_item(tid, "note_att:p:attachment")
-        copy_name = a["fileName"]
-        self.assertNotEqual(copy_name, att.name)
+        if action == "keep_both":
+            copy_name = a["fileName"]
+            self.assertNotEqual(copy_name, att.name)
+        else:
+            self.assertIsNone(a)
         cloud_md = private / m["fileName"]
         self.assertNotEqual(cloud_md, md)
         def verify():
-            self.assertEqual((private / "attachments" / copy_name).read_bytes(), self.client.image)
+            if action == "keep_both":
+                self.assertEqual((private / "attachments" / copy_name).read_bytes(), self.client.image)
             self.assertEqual(md.read_bytes(), original_md)
             self.assertEqual(att.read_bytes(), b"local image")
             current = book.get_synced_item(tid, "note_md:p")
             self.assertEqual(current["sha1"], hashlib.sha1(original_md).hexdigest())
             self.assertEqual(current["diskSha1"], hashlib.sha1(cloud_md.read_bytes()).hexdigest())
             content = cloud_md.read_text(encoding="utf-8")
-            self.assertIn(f"](attachments/{copy_name})", content)
+            if action == "keep_both":
+                self.assertIn(f"](attachments/{copy_name})", content)
+            self.assertNotIn("](attachments/attachment.png)", content)
+            self.assertIn("](attachments/other.png)", content)
             self.assertIn("literal attachments/attachment.png", content)
         verify()
         self.request("tasks/run", {"taskId": tid})
@@ -185,6 +203,57 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
         run = self.svc.list_runs(task_id=tid, limit=1)[0]
         self.assertEqual(run["status"], "succeeded", run)
         verify()
+        cloud_md.unlink()
+        self.request("tasks/verify", {"taskId": tid, "mode": "deep"})
+        self.assertTrue(self.svc.run_next_job_sync())
+        self.request("tasks/repair", {"taskId": tid, "actions": [{"itemId": "note_md:p", "action": "redownload"}]})
+        self.assertTrue(self.svc.run_next_job_sync())
+        run = self.svc.list_runs(task_id=tid, limit=1)[0]
+        self.assertEqual(run["status"], "succeeded", run)
+        verify()
+
+    def test_shared_attachment_has_distinct_note_owners_after_confirmation_and_normal_sync(self):
+        get_json = self.client.get_json
+        ids = ["m", "n"]
+        def fetch(path, **kwargs):
+            endpoint = urlsplit(path).path.rstrip("/")
+            if endpoint == "/note/full/page":
+                return 200, {"code": 0, "data": {"lastPage": True, "folders": [],
+                            "entries": [{"id": nid, "folderId": "0"} for nid in ids]}}
+            if endpoint in ("/note/note/m", "/note/note/n"):
+                nid = endpoint.split("/")[-1]
+                return 200, {"code": 0, "data": {"entry": {"id": nid, "folderId": "0", "subject": nid,
+                            "content": "fixture", "setting": {"data": [{"fileId": "shared", "mimeType": "image/png",
+                            "digest": hashlib.sha1(self.client.image).hexdigest()}]}}}}
+            return get_json(path, **kwargs)
+        self.client.get_json = fetch
+        task = {"taskType": "note", "name": "笔记", "accountId": self.aid, "targetDir": self.task["targetDir"],
+                "includeTodo": False, "schedule": "manual"}
+        pid = self.request("tasks/rebuild/preview", {"task": task})["previewId"]
+        self.assertTrue(self.wait(pid, "ready")["complete"])
+        ids.reverse()  # Pagination order is not a change of cloud content or ownership.
+        self.request("tasks/rebuild/confirm", {"previewId": pid, "decisions": {}})
+        tid = self.wait(pid, "completed")["taskId"]
+        book = self.svc._get_ledger(self.aid)
+        def verify():
+            paths = []
+            for nid in ids:
+                att = book.get_synced_item(tid, f"note_att:{nid}:shared")
+                md = self.archive / book.get_synced_item(tid, f"note_md:{nid}")["relPath"]
+                path = self.archive / att["relPath"]
+                self.assertEqual(path.read_bytes(), self.client.image)
+                self.assertIn(f"]({path.relative_to(md.parent).as_posix()})", md.read_text(encoding="utf-8"))
+                paths.append(path)
+            self.assertNotEqual(*paths)
+            self.assertIn("shared.png", [p.name for p in paths])
+            return paths
+        original = verify()
+        next(path for path in original if path.name != "shared.png").unlink()
+        self.request("tasks/run", {"taskId": tid})
+        self.assertTrue(self.svc.run_next_job_sync())
+        run = self.svc.list_runs(task_id=tid, limit=1)[0]
+        self.assertEqual(run["status"], "succeeded", run)
+        self.assertEqual(verify(), original)
 
     def test_wsgi_contact_sms_calllog_adopt_generated_outputs_then_run_normal_backup(self):
         self.client.threads["t1"] = [{"id": "m1", "address": "10086", "body": "短信测试"}]

@@ -726,6 +726,22 @@ def note_xml_to_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def render_note_markdown_with_source(
+    note: dict[str, Any], folder: str, links: dict[str, str], original_links: dict[str, str], *, is_private: bool,
+) -> tuple[bytes, str | None]:
+    """Render actual links; the source digest still describes the canonical cloud export."""
+    data = note_xml_to_markdown(note, folder, links, is_private=is_private).encode("utf-8")
+    if not original_links:
+        return data, None
+    # The attachment appendix follows descriptor order. A retained first
+    # attachment must not be reinserted at the end when hashing the source.
+    candidates = {**links, **original_links}
+    ordered = {a["fileId"]: candidates[a["fileId"]] for a in extract_note_attachments(note)
+               if a["fileId"] in candidates}
+    canonical = note_xml_to_markdown(note, folder, ordered, is_private=is_private)
+    return data, hashlib.sha1(canonical.encode("utf-8")).hexdigest()
+
+
 def render_todos_markdown(todos: list[dict[str, Any]]) -> str:
     """Render decrypted Xiaomi Cloud Todos grouped into pending and completed."""
     pending = [

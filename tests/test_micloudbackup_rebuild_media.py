@@ -6,6 +6,7 @@ import io
 import threading
 import unittest
 import urllib.parse
+from unittest import mock
 
 from tests import test_micloudbackup_backend as fixture
 from tests.test_micloudbackup_rebuild_production_flow import RebuildWsgiMixin
@@ -19,7 +20,8 @@ MP3 = b"\xff\xfb\x90\x64" + b"recording" * 10000
 
 
 class _MediaClient:
-    def __init__(self):
+    def __init__(self, *, photo_name="photo.jpg", recording_name="clip.mp3"):
+        self.photo_name, self.recording_name = photo_name, recording_name
         self.fail_page = False
         self.downloads = []
 
@@ -31,7 +33,7 @@ class _MediaClient:
             payload = {"albums": [{"albumId": a, "name": a} for a in album_ids], "isLastPage": True}
         elif path == "/gallery/allitems" or path.endswith("/images"):
             aid = q.get("groupId", ["s1"])[0]
-            item = dict(fileName="photo.jpg", size=len(JPEG), sha1=digest(JPEG),
+            item = dict(fileName=self.photo_name, size=len(JPEG), sha1=digest(JPEG),
                         mimeType="image/jpeg", dateTaken=1700000000000)
             if aid == "s1":
                 payload = {"content": [dict(item, sharedGalleryId="s")], "lastPage": True}
@@ -43,7 +45,7 @@ class _MediaClient:
             else:
                 payload = {"content": [{"id": "gone", "status": "deleted"}], "lastPage": not self.fail_page, "syncTag": "p2"}
         elif path == "/sfs/ns/recorder/dir/0/list":
-            payload = {"list": [{"id": "r1", "name": "clip.mp3_10_0_1700000000000_1700000000001",
+            payload = {"list": [{"id": "r1", "name": self.recording_name + "_10_0_1700000000000_1700000000001",
                                  "size": len(MP3), "sha1": digest(MP3)}]}
         elif "storage" in path:
             iid = q.get("id", ["r1"])[0]
@@ -166,3 +168,80 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             self.assertTrue(target.read_bytes().startswith(b"ID3"))
             normal = fixture.audio_meta.write_recorder_sidecar(target, source.items["r1"])
             self.assertEqual(source.fetch(side, metadata=source.snapshot.item_metadata["sidecar:r1"], cancel=cancel), normal.read_bytes())
+
+    def test_reserved_cloud_names_match_normal_sync_without_renaming_external_files(self):
+        for kind, iid, expected, content in (("gallery", "a", "相机/AuX_a.photo.jpg", JPEG),
+                                             ("recorder", "r1", "con_r1.mp3", MP3)):
+            client = _MediaClient(photo_name="AuX.photo.jpg", recording_name="con.mp3")
+            with self.subTest(kind=kind), fixture._isolated_micloud_fixture(lambda *_: client) as (svc, _, data, aid):
+                self.svc, self.app = svc, fixture.mcb_app.create_application(svc)
+                layout = (dict(selectedAlbumIds=["1"], dirPreset="album_flat") if kind == "gallery"
+                          else dict(selectedCategories=["recorder"], dirPreset="flat"))
+                payload = dict(name="media", taskType=kind, accountId=aid, schedule="manual",
+                               targetDir="/nas/pool0/u100/data/archive", **layout)
+                root = data / "archive"
+                root.mkdir()
+                (root / "owner.txt").write_bytes(b"retain")
+                def preview():
+                    pid = self.request("tasks/rebuild/preview", {"task": payload})["previewId"]
+                    return pid, self.wait(pid, "ready")
+
+                # Only names supplied by the cloud may be translated; never adopt
+                # or rename an existing unsuitable owner file in the same way.
+                invalid = root / "COM1"
+                invalid.write_bytes(b"external")
+                pid, result = preview()
+                self.assertFalse(result["complete"], result)
+                self.assertEqual(invalid.read_bytes(), b"external")
+                self.request("tasks/rebuild/cancel", {"previewId": pid})
+                invalid.unlink()
+                pid, result = preview()
+                self.assertTrue(result["complete"], result)
+                self.assertIn(expected, [e["relPath"] for e in result["entries"]])
+                self.request("tasks/rebuild/confirm", {"previewId": pid, "decisions": {}})
+                tid = self.wait(pid, "completed")["taskId"]
+                book = svc._get_ledger(aid)
+                self.assertEqual(book.get_synced_item(tid, iid)["relPath"], expected)
+                self.assertEqual((root / expected).read_bytes(), content)
+                task = self.request("tasks/save", dict(payload, name="ordinary", targetDir=payload["targetDir"] + "-fresh"))["task"]
+                self.request("tasks/run", {"taskId": task["id"]})
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(book.get_synced_item(task["id"], iid)["relPath"], expected)
+                self.assertEqual((data / "archive-fresh" / expected).read_bytes(), content)
+
+    def test_next_media_sync_preserves_rebuild_copy_edited_during_download(self):
+        for kind, iid, album, name, new_bytes in (("gallery", "a", "1", "photo.jpg", JPEG),
+                                                   ("recorder", "r1", "recorder", "clip.mp3", MP3)):
+            client = _MediaClient()
+            with self.subTest(kind=kind), fixture._isolated_micloud_fixture(lambda *_: client) as (svc, _, data, aid):
+                task = dict(id="t", accountId=aid, taskType=kind, targetDir="/nas/pool0/u100/data/archive")
+                root = data / "archive"
+                root.mkdir()
+                original, copy = root / name, root / ("cloud-" + name)
+                original.write_bytes(b"owner original")
+                copy.write_bytes(b"previous cloud version")
+                previous = digest(copy.read_bytes())
+                book = svc._get_ledger(aid)
+                book.commit_rebuild("t", scope=fixture.ledger.rebuild_scope(task),
+                    synced_items=[dict(itemId=iid, albumId=album, relPath=copy.name, fileName=copy.name,
+                                       sizeBytes=copy.stat().st_size, sha1=previous, diskSha1=previous)],
+                    decisions=[dict(itemId=iid, albumId=album, relPath=name, action="keep_both",
+                                    actualPath=copy.name, cloudSha1=previous)])
+                item = dict(id=iid, fileName=name, size=len(new_bytes), sha1=digest(new_bytes))
+                stats = dict(downloaded=0, failed=0, skipped=0, bytes=0)
+                call = dict(task=task, client=client, ledger=book, item=item, cancel_event=threading.Event(), stats=stats)
+                open_stream = client.open_download_stream
+                def edit_then_download(url, **kw):
+                    copy.write_bytes(b"edited during transfer")
+                    return open_stream(url, **kw)
+                with mock.patch.object(client, "open_download_stream", side_effect=edit_then_download) as read:
+                    if kind == "gallery":
+                        svc._process_single_item(**call, album_id=album, is_shared=False, gallery_keys={}, album_names={})
+                    else:
+                        svc._process_single_recording(**call, micloud_keys={})
+                    read.assert_called_once()
+                self.assertEqual((stats["failed"], stats["downloaded"]), (1, 0))
+                self.assertEqual(book.list_failed_items("t")[0]["errorCode"], "REBUILD_COPY_CHANGED")
+                self.assertEqual(book.get_synced_item("t", iid)["sha1"], previous)
+                self.assertEqual(copy.read_bytes(), b"edited during transfer")
+                self.assertEqual(original.read_bytes(), b"owner original")

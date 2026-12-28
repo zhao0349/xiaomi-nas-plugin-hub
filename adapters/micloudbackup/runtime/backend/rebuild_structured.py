@@ -18,6 +18,7 @@ from tempfile import TemporaryDirectory
 
 from hub.security import DataPoolSandbox
 from ledger import AccountLedger
+from paths import drive_disambiguated_segment, drive_smb_name_key
 from notes import note_xml_to_markdown, stage_verified_attachment
 from rebuild import RebuildError, _checked_path
 from structured_io import MAX_STRUCTURED_JSON_BYTES, open_regular_read
@@ -30,6 +31,8 @@ class _RenderLedger(AccountLedger):
     def __init__(self, path):
         super().__init__(path)
         self.emitted = set()
+        self.attachment_names = {}
+        self.attachment_owners = {}
 
     def record_synced_item(self, **row):
         super().record_synced_item(**row)
@@ -37,6 +40,15 @@ class _RenderLedger(AccountLedger):
 
     def reserve_names(self, task_id, evidence):
         for row in evidence:
+            if row["itemId"].startswith("note_att:"):
+                # Reserve only the name, never old attachment contents. Legacy
+                # notes may share one physical file: just one keeps its plain name.
+                parent, _, name = row["relPath"].rpartition("/")
+                directory = row["logicalRoot"].rstrip("/") + "/" + parent
+                key = drive_smb_name_key(directory), drive_smb_name_key(name)
+                if self.attachment_owners.setdefault(key, row["itemId"]) == row["itemId"]:
+                    self.attachment_names[(key[0], row["itemId"])] = name
+                continue
             # Only these allocators look up old output names. In particular never
             # seed aggregate archives, SMS checkpoints, or old attachment content.
             if not row["itemId"].startswith(("note_md:", "note_json:", "contact_avatar:", "sms_conv:")):
@@ -50,6 +62,19 @@ class _RenderLedger(AccountLedger):
                 size_bytes=row["sizeBytes"], sha1=row["sha1"], disk_sha1=row["diskSha1"],
                 date_taken_ms=row["dateTakenMs"],
             )
+
+    def allocate_attachment(self, directory, item_id, preferred):
+        # Only rebuild needs one manifest path per item; ordinary backup keeps
+        # its compatible legacy aliases and reuses committed per-item paths.
+        directory = drive_smb_name_key(directory)
+        name = self.attachment_names.get((directory, item_id), preferred)
+        tag = hashlib.sha256(item_id.encode()).hexdigest()[:8]
+        for n in range(1000):
+            candidate = (name if n == 0 else drive_disambiguated_segment(
+                preferred, "_" + tag + (f"-{n}" if n > 1 else ""), is_folder=False))
+            if self.attachment_owners.setdefault((directory, drive_smb_name_key(candidate)), item_id) == item_id:
+                return candidate
+        raise RebuildError("笔记附件重名过多，无法分配独立路径")
 
 
 class _StructuredSource:
@@ -78,7 +103,7 @@ class _StructuredSource:
         mapping = self.bound.get(private, {})
         parent = posixpath.dirname(mapping.get(entry.item_id, entry.rel_path))
         paths = {fid: posixpath.relpath(mapping[f"note_att:{nid}:{fid}"], parent or ".")
-                 if f"note_att:{nid}:{fid}" in mapping else canonical for fid, canonical in original.items()}
+                 for fid in original if f"note_att:{nid}:{fid}" in mapping}
         if paths == original:
             return
         if cancel is not None and cancel.is_set():
@@ -165,6 +190,7 @@ def build_source(service, task, *, drive_segments, evidence, cancel):
                     def capture(nid, folder, private, paths):
                         links[f"note_md:{nid}"] = (nid, folder, private, dict(paths))
                     options["capture_links"] = capture
+                    options["allocate_attachment"] = book.allocate_attachment
                     options["matched_attachment"] = lambda *a: _matching_attachment(service, sandbox, args, cancel, *a)
                 status, _ = getattr(renderer, f"_execute_{kind}_sync")(
                     task=args, client=client, ledger=book, cancel_event=cancel, stats=stats,

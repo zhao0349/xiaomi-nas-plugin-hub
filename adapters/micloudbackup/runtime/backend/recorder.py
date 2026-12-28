@@ -375,6 +375,7 @@ def download_and_decrypt_recording(
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
     path_allowed: Callable[[Path], bool] | None = None,
+    before_commit_hook: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
     """Stream-download, decrypt (RC4 / E2EE `micloud` AES-256-CTR), verify, and commit one recording."""
     item_id = str(item.get("id") or "").strip()
@@ -426,6 +427,7 @@ def download_and_decrypt_recording(
         known_disk_sha1s=known_disk_sha1s,
         resume_enabled=resume_enabled,
         path_allowed=path_allowed,
+        before_commit_hook=before_commit_hook,
         force_target_path=force_target_path,
         repair_mode=repair_mode,
         post_merge_hook=_post_merge if audio_tag_backfill_mp3 else None,

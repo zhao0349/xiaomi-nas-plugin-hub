@@ -110,6 +110,65 @@ class RebuildTaskTests(unittest.TestCase):
             finally:
                 restarted.close()
 
+    def _rebuild_then_detach(self, svc, data, aid):
+        root = data / "archive"
+        root.mkdir()
+        (root / "old.txt").write_text("kept")
+        svc._accounts_meta["replacement"] = {"userId": "200", "nickname": "other", "status": "ok"}
+        pid = self._preview(svc, self._payload(aid))
+        svc.rebuild.confirm(pid, {})
+        tid = self._wait(svc, pid, "completed")["taskId"]
+        self.assertTrue(svc._get_ledger(aid).get_rebuild_committed(tid))
+        svc.delete_account(aid, delete_tasks=False)
+        return tid
+
+    def test_retained_rebuilt_task_survives_restart_without_an_account_ledger(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), _isolated_micloud_fixture(
+                Mock, rebuild_provider=FixtureProvider(),
+            ) as (svc, _, data, aid):
+                tid = self._rebuild_then_detach(svc, data, aid)
+                if legacy:  # Older configs kept the marker even after explicit detachment.
+                    svc._tasks[tid]["rebuildCommittedTask"] = True
+                    svc._save_config_locked()
+                self.assertTrue(svc.close())
+                restarted = service.MiCloudBackupService(svc.state_dir, svc.sandbox,
+                                                          start_realtime=False, start_scheduler=False)
+                try:
+                    self.assertFalse(restarted._tasks[tid]["enabled"])
+                    if not legacy:
+                        self.assertNotIn("rebuildCommittedTask", restarted._tasks[tid])
+                    with self.assertRaises(auth.MiCloudError) as got:
+                        restarted.save_task(self._payload("replacement"))
+                    self.assertEqual(got.exception.code, "TASK_DIR_CONFLICT")
+                    self.assertFalse((restarted._ledgers_dir / f"{aid}.db").exists())
+                    self.assertEqual((data / "archive" / "old.txt").read_text(), "kept")
+                finally:
+                    restarted.close()
+
+    def test_rebind_retained_rebuilt_task_survives_restart_with_new_account(self):
+        with _isolated_micloud_fixture(Mock, rebuild_provider=FixtureProvider()) as (svc, _, data, aid):
+            tid = self._rebuild_then_detach(svc, data, aid)
+            # A retained legacy task can also be edited before a restart.
+            svc._tasks[tid]["rebuildCommittedTask"] = True
+            payload = {**self._payload("replacement"), "id": tid}
+            with self.assertRaises(auth.MiCloudError) as got:
+                svc.save_task(payload)
+            self.assertEqual(got.exception.code, "TASK_DIR_NOT_EMPTY")
+            new_root = payload["targetDir"] + "-other"
+            svc.save_task({**payload, "targetDir": new_root})
+            self.assertTrue(svc.close())
+            restarted = service.MiCloudBackupService(svc.state_dir, svc.sandbox,
+                                                      start_realtime=False, start_scheduler=False)
+            try:
+                self.assertEqual(restarted._tasks[tid]["targetDir"], new_root)
+                self.assertEqual(restarted._tasks[tid]["accountId"], "replacement")
+                self.assertTrue(restarted.enqueue_task(tid)["queued"])
+                self.assertFalse(restarted._get_ledger("replacement").get_rebuild_committed(tid))
+                self.assertEqual((data / "archive" / "old.txt").read_text(), "kept")
+            finally:
+                restarted.close()
+
     def test_interrupted_config_without_sqlite_receipt_never_starts(self):
         with _isolated_micloud_fixture(Mock) as (svc, _, data, aid):
             saved = svc.save_task(self._payload(aid))["task"]["id"]

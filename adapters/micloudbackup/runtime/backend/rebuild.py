@@ -516,11 +516,11 @@ def apply_validated_root(
 
     # A renderer may refer to another output (e.g. a note links to an
     # attachment). Preserve an otherwise-identical original if its links
-    # would change as a consequence of the user's choice of a cloud copy.
-    copy_ids = {e.cloud.item_id for e, action in actions if e.cloud and action == "keep_both"}
+    # would change because an attachment was retained or a cloud copy was selected.
+    changed_links = {e.cloud.item_id for e, action in actions if e.cloud and action in ("keep_local", "keep_both")}
     if dependencies:
         actions = [(e, "keep_both" if action == "identical" and e.cloud and
-                    copy_ids.intersection(dependencies.get(e.cloud.item_id, ())) else action)
+                    changed_links.intersection(dependencies.get(e.cloud.item_id, ())) else action)
                    for e, action in actions]
 
     # No disk or ledger writes occur before the complete scan and decision validation.
@@ -668,7 +668,8 @@ def apply_validated_root(
                     # before its ledger transaction failed. Do not trust the
                     # name or allocate another suffix on every retry; re-create
                     # the checked representation and compare its actual bytes.
-                    if not _matches(c, existing, plan.evidence):
+                    if (changed_links.intersection((dependencies or {}).get(c.item_id, ()))
+                            or not _matches(c, existing, plan.evidence)):
                         recheck_copies.add(rel)
                 elif (existing.size, existing.sha1) != (size, content_sha):
                     continue
@@ -684,7 +685,8 @@ def apply_validated_root(
 
     if bind_paths:
         bind_paths({e.cloud.item_id: (copies[e.rel_path][0] if action == "keep_both" else e.rel_path)
-                    for e, action in actions if e.cloud and e.cloud.kind == "file" and e.rel_path not in companion_copies})
+                    for e, action in actions if e.cloud and e.cloud.kind == "file" and action != "keep_local"
+                    and e.rel_path not in companion_copies})
 
     for entry, action in actions:
         rel, c, l = entry.rel_path, entry.cloud, entry.local

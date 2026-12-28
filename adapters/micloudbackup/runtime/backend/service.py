@@ -127,7 +127,7 @@ from notes import (
     list_notes_and_folders,
     list_private_notes,
     list_todos,
-    note_xml_to_markdown,
+    render_note_markdown_with_source,
     render_todos_markdown,
     summarize_notes,
 )
@@ -563,8 +563,11 @@ class MiCloudBackupService:
         ), MiCloudError)
         # Config and SQLite cannot share a filesystem transaction. If interrupted
         # between publishing config and COMMIT, never schedule the orphaned task.
-        orphaned = [tid for tid, t in self._tasks.items() if t.get("rebuildCommittedTask") and
-                    not self._get_ledger(t["accountId"]).get_rebuild_committed(tid)]
+        # Older configs can also contain disabled tasks kept after their account
+        # was deleted. There is no ledger to recover (or recreate) for those.
+        orphaned = [tid for tid, t in self._tasks.items()
+                    if t.get("rebuildCommittedTask") and t.get("accountId") in self._accounts_meta
+                    and not self._get_ledger(t["accountId"]).get_rebuild_committed(tid)]
         if orphaned:
             for tid in orphaned:
                 self._tasks.pop(tid)
@@ -1421,6 +1424,7 @@ class MiCloudBackupService:
                             if tid in self._tasks:
                                 self._tasks[tid]["enabled"] = False
                                 self._tasks[tid]["updatedAt"] = now_ts
+                                self._tasks[tid].pop("rebuildCommittedTask", None)
                     self._accounts_meta.pop(account_id, None)
                 self._sessions.pop(account_id, None)
                 self._e2ee_keys.pop(account_id, None)
@@ -2086,7 +2090,7 @@ class MiCloudBackupService:
             }
             if _rebuild_draft_id is not None:
                 return next_task  # Internal read-only validated draft; never reachable via save HTTP.
-            if prev.get("rebuildCommittedTask"):
+            if prev.get("rebuildCommittedTask") and prev.get("accountId") == account_id:
                 next_task["rebuildCommittedTask"] = True
                 old_private = str(prev.get("privateEffectivePath") or "")
                 new_private = str(next_task.get("privateEffectivePath") or "")
@@ -3139,8 +3143,13 @@ class MiCloudBackupService:
         logical = rel if rel.startswith("/") else f"{task['targetDir'].rstrip('/')}/{rel}"
         _, host = self.sandbox.normalize_logical_and_host_path(logical)
         row = ledger.get_synced_item(task["id"], item_id) or {}
-        self._check_rebuild_copy(host, row.get("diskSha1"), cancel_event)
-        return rel, {"path_allowed": allowed, "force_target_path": host, "repair_mode": "overwrite"}
+
+        def check_copy(path: Path) -> None:
+            self._check_rebuild_copy(path, row.get("diskSha1"), cancel_event)
+
+        check_copy(host)
+        return rel, {"path_allowed": allowed, "force_target_path": host, "repair_mode": "overwrite",
+                     "before_commit_hook": check_copy}
 
     def _process_single_item(
         self,
@@ -3352,7 +3361,7 @@ class MiCloudBackupService:
                 if exc.code == "AUTH_EXPIRED":
                     raise
                 last_exc = exc
-                if exc.code == "STAGING_DIR_UNSAFE":
+                if exc.code in ("STAGING_DIR_UNSAFE", "REBUILD_COPY_CHANGED"):
                     break
             except SecurityBoundaryError:
                 raise
@@ -3372,7 +3381,7 @@ class MiCloudBackupService:
             file_name=file_name,
             error_code=getattr(last_exc, "code", "DOWNLOAD_FAILED"),
             error_message=str(last_exc or "下载失败"),
-            attempts=MAX_ITEM_ATTEMPTS,
+            attempts=attempt,
             item_json=json.dumps(item, ensure_ascii=False),
         )
 
@@ -3563,7 +3572,7 @@ class MiCloudBackupService:
                 if exc.code == "AUTH_EXPIRED":
                     raise
                 last_exc = exc
-                if exc.code == "STAGING_DIR_UNSAFE":
+                if exc.code in ("STAGING_DIR_UNSAFE", "REBUILD_COPY_CHANGED"):
                     break
             except SecurityBoundaryError:
                 raise
@@ -3583,7 +3592,7 @@ class MiCloudBackupService:
             file_name=file_name,
             error_code=getattr(last_exc, "code", "DOWNLOAD_FAILED"),
             error_message=str(last_exc or "下载失败"),
-            attempts=MAX_ITEM_ATTEMPTS,
+            attempts=attempt,
             item_json=json.dumps(item, ensure_ascii=False),
         )
 
@@ -4339,6 +4348,7 @@ class MiCloudBackupService:
         rebuild_snapshot: bool = False,
         capture_links: Callable[..., None] | None = None,
         matched_attachment: Callable[..., Any] | None = None,
+        allocate_attachment: Callable[[str, str, str], str] | None = None,
     ) -> tuple[str, str]:
         task_id = str(task["id"])
         target_dir = str(task["targetDir"]).rstrip("/")
@@ -4368,6 +4378,11 @@ class MiCloudBackupService:
                 if nid and nid not in seen_note_ids:
                     seen_note_ids.add(nid)
                     work_items.append((e, private_hint))
+
+        if rebuild_snapshot:
+            # Pagination order is not part of the cloud snapshot. Allocate the
+            # plain attachment name to the same note at preview and confirmation.
+            work_items.sort(key=lambda item: str(item[0]["id"]))
 
         # Item 4 + Historical Private Root Isolation:
         # Reserve internal names, active private root, historical configured private roots,
@@ -4656,6 +4671,14 @@ class MiCloudBackupService:
                         if saved_parent != att_parent:
                             raise MiCloudError("REBUILD_COPY_MOVED", "笔记目录已变化，原位重建副本未被覆盖。", 409)
                     existing_att = ledger.get_synced_item(task_id, att_item_id)
+                    if allocate_attachment is not None:
+                        att_fname = allocate_attachment(att_logical_dir, att_item_id, att_fname)
+                    elif existing_att and not choice:
+                        # If a claimed copy goes missing, redownload to that same
+                        # leaf, not a sibling note's canonical attachment.
+                        parent, _, leaf = existing_att["relPath"].rpartition("/")
+                        if parent == att_parent:
+                            att_fname = leaf
                     if existing_att is not None and not ledger.is_rebuild_path_retained(
                             task_id, str(existing_att["relPath"]), item_id=att_item_id):
                         try:
@@ -4763,13 +4786,9 @@ class MiCloudBackupService:
 
             if capture_links is not None and att_rel_map:
                 capture_links(nid, folder_name, is_private, att_rel_map)
-            md_text = note_xml_to_markdown(decrypted, folder_name, att_rel_map, is_private=is_private)
+            md_bytes, source_md_sha1 = render_note_markdown_with_source(
+                decrypted, folder_name, att_rel_map, original_attachment_links, is_private=is_private)
             json_bytes = json.dumps(decrypted, ensure_ascii=False, indent=2).encode("utf-8")
-            md_bytes = md_text.encode("utf-8")
-            source_md_sha1 = None
-            if original_attachment_links:
-                canonical = note_xml_to_markdown(decrypted, folder_name, {**att_rel_map, **original_attachment_links}, is_private=is_private)
-                source_md_sha1 = hashlib.sha1(canonical.encode("utf-8")).hexdigest()
             document_dir = base_logical_dir if is_private else rel_prefix
 
             # Final defense-in-depth check that neither path belongs to another note ID.
@@ -6401,21 +6420,30 @@ class MiCloudBackupService:
                             nid = item_id.split(":", 1)[1]
                             detail = note_detail_cache[nid]
                             decrypted = decrypt_note_entry(detail, gallery_keys)
+                            source_md_sha1 = None
                             if item_id.startswith("note_json:"):
                                 data = json.dumps(decrypted, ensure_ascii=False, indent=2).encode("utf-8")
                             else:
                                 is_priv = alb_id == PRIVATE_NOTE_FOLDER_ID
                                 f_name = "私密笔记" if is_priv else ((cached_note_folders or {}).get(alb_id) or NOTE_DEFAULT_FOLDER_LABEL)
-                                att_map: dict[str, str] = {}
+                                att_map = {}
+                                original_links = {}
                                 for a in extract_note_attachments(decrypted):
-                                    att_row = ledger.get_synced_item(task_id, f"note_att:{nid}:{a['fileId']}")
-                                    att_name = (
-                                        str(att_row["fileName"])
-                                        if att_row is not None and att_row.get("fileName")
-                                        else f"{sanitize_id_segment(a['fileId'], default='att')}{infer_attachment_extension(a['mimeType'], '.bin')}"
-                                    )
-                                    att_map[a["fileId"]] = f"attachments/{att_name}"
-                                data = note_xml_to_markdown(decrypted, f_name, att_map, is_private=is_priv).encode("utf-8")
+                                    fid = a["fileId"]
+                                    iid = f"note_att:{nid}:{fid}"
+                                    choice = ledger.get_rebuild_decision(task_id, iid)
+                                    if choice:
+                                        original_links[fid] = "attachments/" + choice["relPath"].rsplit("/", 1)[-1]
+                                        if choice["action"] == "keep_local":
+                                            continue
+                                    att_row = ledger.get_synced_item(task_id, iid)
+                                    if att_row:
+                                        att_logical, _ = self._resolve_synced_item_paths(task, att_row)
+                                        parent, _, name = att_logical.rpartition("/")
+                                        if parent == parent_logical + "/attachments":
+                                            att_map[fid] = "attachments/" + name
+                                data, source_md_sha1 = render_note_markdown_with_source(
+                                    decrypted, f_name, att_map, original_links, is_private=is_priv)
                             res = write_structured_for_repair(
                                 self.sandbox,
                                 logical_path,
@@ -6426,6 +6454,8 @@ class MiCloudBackupService:
                                 mtime_ms=int(row.get("dateTakenMs") or 0),
                                 path_allowed=_struct_path_allowed,
                             )
+                            if source_md_sha1:
+                                res["sha1"] = source_md_sha1
                         else:
                             raise ItemDeletedOnCloudError("不支持的笔记修复项")
                     elif task_type == "contact":
