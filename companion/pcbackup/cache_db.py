@@ -113,7 +113,9 @@ class CacheDB:
         with self._lock:
             self._close_locked()
 
-    def get_cached_hash(self, *, source_id: str, rel_path: str, size: int, mtime_ns: int, identity: str | None = None) -> str | None:
+    def get_cached_hash(self, *, source_id: str, rel_path: str, size: int, mtime_ns: int, identity: str | None) -> str | None:
+        if identity is None:
+            return None
         with self._lock:
             for attempt in range(2):
                 try:
@@ -125,7 +127,7 @@ class CacheDB:
                         (source_id, rel_path),
                     ).fetchone()
                     if (row and int(row[0]) == int(size) and int(row[1]) == int(mtime_ns)
-                            and (identity is None or row[3] == identity)):
+                            and row[3] == identity):
                         return str(row[2])
                     return None
                 except sqlite3.DatabaseError:

@@ -1033,7 +1033,10 @@ class WebAppProxyServer:
 
     @staticmethod
     def _chunk_length(size_line: bytes) -> int:
-        text = size_line[:-2].split(b";", 1)[0]
+        text, semicolon, _ = size_line[:-2].partition(b";")
+        if semicolon:
+            # RFC 9112 §7.1.1 allows BWS immediately before the extension delimiter.
+            text = text.rstrip(b" \t")
         if not re.fullmatch(rb"[0-9A-Fa-f]+", text):
             raise ValueError("Invalid HTTP chunk length")
         return int(text, 16)

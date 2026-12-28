@@ -761,7 +761,8 @@ class AutoUpdater:
             try:
                 hub_status = self.hub_updater.status()
             except SecurityBoundaryError:
-                hub_status = {"status": "failed", "message": "无法查询 Hub 更新服务状态"}
+                # A failed status read says nothing about the dispatched update.
+                return
             if hub_status.get("status") == "installing":
                 return
             msg = str(hub_status.get("message") or "Hub 自动更新未完成")

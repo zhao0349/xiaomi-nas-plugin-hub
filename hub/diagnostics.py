@@ -762,8 +762,11 @@ def _default_log_runner(
             "-n",
             bounded_entries,
         ]
+    # Read newest first so the byte cap keeps the latest failure, not the oldest rows.
+    cmd.append("--reverse")
     limit = MAX_FULL_DIAGNOSTICS_BYTES if max_entries > MAX_LOG_FETCH_ENTRIES_PER_UNIT + 1 else MAX_DIAGNOSTICS_BYTES
     output = bytearray()
+    reason = ""
     try:
         with closing(_journal_output_chunks(cmd, time.monotonic() + timeout_sec)) as chunks:
             for chunk in chunks:
@@ -771,11 +774,17 @@ def _default_log_runner(
                     output.extend(chunk[:limit - len(output)])
                     last = output.rfind(b"\n")
                     del output[last + 1:]
-                    return subprocess.CompletedProcess(cmd, 0, output.decode("utf-8", "replace"), "byte_limit")
+                    reason = "byte_limit"
+                    break
                 output.extend(chunk)
     except subprocess.CalledProcessError as exc:
         return subprocess.CompletedProcess(cmd, exc.returncode, "", "")
-    return subprocess.CompletedProcess(cmd, 0, output.decode("utf-8", "replace"), "")
+    # Keep the legacy output chronological; only LF delimits JSON journal records.
+    lines = output.decode("utf-8", "replace").removesuffix("\n").split("\n")
+    lines.reverse()
+    if output.endswith(b"\n"):
+        lines.append("")
+    return subprocess.CompletedProcess(cmd, 0, "\n".join(lines), reason)
 
 
 def _format_journal_timestamp(raw_usec: Any) -> str:

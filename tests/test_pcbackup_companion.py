@@ -24,9 +24,10 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from companion.pcbackup import scanner
 from companion.pcbackup.cache_db import CacheDB
 from companion.pcbackup.cli import main as companion_cli_main
-from companion.pcbackup.config import PairingBundleError, parse_pairing_bundle
+from companion.pcbackup.config import CompanionConfigStore, PairingBundleError, parse_pairing_bundle
 from companion.pcbackup.engine import CompanionController
 from companion.pcbackup.gui_entry import main as companion_gui_main
 from companion.pcbackup.paths import LocalPathSecurityError
@@ -118,6 +119,27 @@ class ConfigWriteConcurrencyTest(unittest.TestCase):
             self.assertEqual(a.exitcode, 0)
             if b.pid is not None:
                 self.assertEqual(b.exitcode, 0)
+
+    def test_edit_preserves_unreadable_or_malformed_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            store = CompanionConfigStore(path)
+            with store.edit() as cfg:
+                cfg.deviceId = "paired-fixture"
+            store.authorize_directory(tmp)
+            paired = path.read_bytes()
+            with mock.patch.object(Path, "read_text", side_effect=PermissionError("busy")), self.assertRaises(PermissionError):
+                with store.edit() as cfg:
+                    cfg.globalLocalPaused = True
+            self.assertEqual(path.read_bytes(), paired)
+            self.assertEqual(store.config.deviceId, "paired-fixture")
+            self.assertEqual(len(store.config.authorizedSources), 1)
+            for invalid in (b'{"deviceId":', b"[]", b'{"authorizedSources": "bad"}'):
+                with self.subTest(invalid=invalid):
+                    path.write_bytes(invalid)
+                    with self.assertRaises(ValueError), store.edit() as cfg:
+                        cfg.globalLocalPaused = True
+                    self.assertEqual(path.read_bytes(), invalid)
 
     def test_concurrent_pair_and_unpair_keep_credentials_consistent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -262,6 +284,41 @@ class PcBackupCompanionTest(unittest.TestCase):
                 second=scan_authorized_directory(src,cache_db=cache)
                 self.assertEqual(first.files[0].sha256,hashlib.sha256(b"one").hexdigest())
                 self.assertEqual(second.files[0].sha256,hashlib.sha256(b"two").hexdigest())
+
+    def test_cached_hash_after_in_place_rewrite_with_restored_mtime(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            data.mkdir()
+            path = data / "fixture"
+            path.write_bytes(b"one")
+            stamp = time.time_ns() - 5_000_000_000
+            os.utime(path, ns=(stamp, stamp))
+            before = path.stat()
+            source = SimpleNamespace(rootPath=str(data), sourceId="fixture")
+            with contextlib.closing(CacheDB(root / "cache.db")) as cache:
+                def scan():
+                    return scan_authorized_directory(source, cache_db=cache).files[0].sha256
+
+                with mock.patch.object(scanner, "_hash_open_fd", wraps=scanner._hash_open_fd) as read:
+                    self.assertEqual(scan(), hashlib.sha256(b"one").hexdigest())
+                    self.assertEqual(scan(), hashlib.sha256(b"one").hexdigest())
+                    self.assertEqual(read.call_count, 1, "unchanged file should hit the cache")
+                    # Keep this file object, its size and its last-write timestamp.
+                    time.sleep(0.03)
+                    with path.open("r+b") as out:
+                        out.write(b"two")
+                    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    after = path.stat()
+                    self.assertEqual((before.st_ino, before.st_mtime_ns), (after.st_ino, after.st_mtime_ns))
+                    self.assertEqual(scan(), hashlib.sha256(b"two").hexdigest())
+                    self.assertEqual(read.call_count, 2)
+                    # A filesystem without a change token must rehash, even
+                    # when a matching path/size/mtime row is already present.
+                    with mock.patch.object(scanner, "_file_identity", return_value=None):
+                        self.assertEqual(scan(), hashlib.sha256(b"two").hexdigest())
+                    self.assertEqual(read.call_count, 3)
 
     def test_web_link_can_only_open_the_gui(self) -> None:
         with mock.patch("companion.pcbackup.gui_entry.companion_main", return_value=0) as run:
@@ -434,14 +491,12 @@ class PcBackupCompanionTest(unittest.TestCase):
                 self.assertTrue(any(i.kind == "skipped" and "链接" in i.reason for i in scan1.issues))
 
             # SQLite cache hit vs full_verify
-            self.assertIsNotNone(
-                ctrl.cache_db.get_cached_hash(
-                    source_id=src_obj.sourceId,
-                    rel_path="keep.txt",
-                    size=(src_dir / "keep.txt").stat().st_size,
-                    mtime_ns=(src_dir / "keep.txt").stat().st_mtime_ns,
-                )
-            )
+            with (src_dir / "keep.txt").open("rb") as kept:
+                st = os.fstat(kept.fileno())
+                self.assertIsNotNone(ctrl.cache_db.get_cached_hash(
+                    source_id=src_obj.sourceId, rel_path="keep.txt", size=st.st_size,
+                    mtime_ns=st.st_mtime_ns, identity=scanner._file_identity(st, kept.fileno()),
+                ))
             # Corrupt SQLite cache file -> automatic quarantine & recovery
             ctrl.cache_db.close()
             ctrl.paths.cache_db.write_bytes(b"NOT A VALID SQLITE DB HEADER" * 16)

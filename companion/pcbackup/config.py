@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import socket
+import stat
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -212,15 +213,25 @@ class CompanionConfigStore:
             pass
         return "Windows-PC"
 
-    def _load(self) -> CompanionConfig:
+    def _load(self, *, for_edit: bool = False) -> CompanionConfig:
         cfg = CompanionConfig(deviceName=self._default_device_name())
-        if self.config_file.is_symlink() or not self.config_file.is_file():
+        try:
+            st = self.config_file.lstat()
+        except FileNotFoundError:
+            return cfg  # First-use configuration is the only fallback safe to write.
+        except OSError:
+            if for_edit:
+                raise
             return cfg
         try:
+            if not stat.S_ISREG(st.st_mode) or is_reparse_or_symlink(self.config_file, st):
+                raise ValueError("本机配置不是常规文件")
             raw = json.loads(self.config_file.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("本机配置必须是 JSON 对象")
         except (OSError, ValueError):
-            return cfg
-        if not isinstance(raw, dict):
+            if for_edit:
+                raise
             return cfg
         cfg.nasUrl = str(raw.get("nasUrl") or "")
         cfg.certSha256 = str(raw.get("certSha256") or "").strip().lower()
@@ -237,16 +248,22 @@ class CompanionConfigStore:
         if isinstance(raw_pats, list):
             cfg.filterPatterns = [str(p).strip()[:64] for p in raw_pats if isinstance(p, str) and p.strip()]
         raw_sources = raw.get("authorizedSources")
+        if for_edit and "authorizedSources" in raw and not isinstance(raw_sources, list):
+            raise ValueError("本机配置的授权目录列表格式无效")
         if isinstance(raw_sources, list):
             sources: list[AuthorizedSource] = []
             seen: set[str] = set()
             for entry in raw_sources:
                 if not isinstance(entry, dict):
+                    if for_edit:
+                        raise ValueError("本机配置的授权目录记录格式无效")
                     continue
                 sid = str(entry.get("sourceId") or "").strip()
                 rpath = str(entry.get("rootPath") or "").strip()
                 label = str(entry.get("label") or "").strip()[:120]
                 if not SAFE_ID_RE.fullmatch(sid) or sid in seen or not rpath:
+                    if for_edit:
+                        raise ValueError("本机配置的授权目录标识或路径无效")
                     continue
                 seen.add(sid)
                 sources.append(
@@ -265,7 +282,7 @@ class CompanionConfigStore:
     def edit(self) -> Iterator[CompanionConfig]:
         """Serialize a read-modify-write across GUI, daemon and CLI instances."""
         with self._lock, _config_file_lock(self.config_file):
-            cfg = self._load()
+            cfg = self._load(for_edit=True)
             before = asdict(cfg)
             yield cfg
             doc = asdict(cfg)

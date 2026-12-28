@@ -101,13 +101,16 @@ class LocalMusic:
 
     def _player(self, device_id):
         device = self.controller.get(device_id)
+        # IDs bind both UDN and peer; a discovery label change must not reset
+        # the queue when another renderer with the same UDN comes or goes.
         with self.players_lock:
-            player = self.players.get(device_id)
-            if player is None or player.device != device:
-                if player is not None:
-                    player.close()
-                self.players[device_id] = LocalPlayer(device, self._media_url)
-            return self.players[device_id]
+            player = self.players.get(device.id)
+            if player is None:
+                player = self.players[device.id] = LocalPlayer(device, self._media_url)
+        if player.device != device:
+            with player.lock:
+                player.device = device
+        return player
 
     def get(self, path, params):
         if path == "devices":

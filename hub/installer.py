@@ -515,9 +515,31 @@ def _atomic_write_file_bytes(path: Path, payload: bytes, *, mode: int = 0o644) -
                 pass
 
 
+def _copy_owned_snapshot(src: Path, dst: Path) -> None:
+    """Copy rollback data on a root-run POSIX installer, including link ownership."""
+    source = src.lstat()
+    if stat.S_ISDIR(source.st_mode):
+        dst.mkdir(mode=0o700)
+        for child in src.iterdir():
+            _copy_owned_snapshot(child, dst / child.name)
+    elif stat.S_ISLNK(source.st_mode):
+        dst.symlink_to(os.readlink(src))
+    else:
+        dst.touch(mode=0o600, exist_ok=False)
+        shutil.copyfile(src, dst, follow_symlinks=False)
+    target = dst.lstat()
+    if (source.st_uid, source.st_gid) != (target.st_uid, target.st_gid):
+        os.chown(dst, source.st_uid, source.st_gid, follow_symlinks=False)
+    # chown can clear set-ID bits and capabilities; restore mode and xattrs last.
+    shutil.copystat(src, dst, follow_symlinks=False)
+
+
 def _replace_tree_or_file(src: Path, dst: Path, *, snapshot: bool = False) -> None:
     _mkdir_traversable(dst.parent, 0o755)
     _remove_path(dst)
+    if snapshot and os.name == "posix" and os.geteuid() == 0:
+        _copy_owned_snapshot(src, dst)
+        return
     if src.is_symlink():
         try:
             dst.symlink_to(os.readlink(src))

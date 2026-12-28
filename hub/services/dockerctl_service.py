@@ -5089,11 +5089,14 @@ class DockerCtlBackend:
             raise SecurityBoundaryError("INVALID_TARGETS", "请指定 1 到 32 个目标容器", int(HTTPStatus.BAD_REQUEST))
         cleaned_targets = [self._validate_container_ref(t) for t in targets]
         for tx in self._load_all_container_upgrade_txs():
-            old_id = str(tx.get("originalContainerId") or "").lower()
+            ids = tuple(str(tx.get(k) or "").lower() for k in ("originalContainerId", "newContainerId"))
             reserved = {str(tx.get(k) or "") for k in ("backupContainerName", "containerName")} - {""}
-            if any(t in reserved or (old_id and re.fullmatch(r"[a-fA-F0-9]{4,64}", t)
-                                     and old_id.startswith(t.lower())) for t in cleaned_targets):
-                raise SecurityBoundaryError("UPGRADE_RECOVERY_PENDING", "该容器正在升级或等待恢复，请先处理升级事务", 409)
+            for target in cleaned_targets:
+                matches_id = re.fullmatch(r"[a-fA-F0-9]{4,64}", target) and any(
+                    cid.startswith(target.lower()) for cid in ids
+                )
+                if target in reserved or matches_id:
+                    raise SecurityBoundaryError("UPGRADE_RECOVERY_PENDING", "该容器正在升级或等待恢复，请先处理升级事务", 409)
         self._assert_not_protected_target(cleaned_targets, action)
         if action == "restart" and self._targets_include_protected_container(cleaned_targets) and not confirm_protected_restart:
             raise SecurityBoundaryError(

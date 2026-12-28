@@ -2698,6 +2698,23 @@ class DockerCtlBackendTest(unittest.TestCase):
                 dk.start_container_upgrade_operation(container_id="jellyfin")
             self.assertEqual((ctx_pend.exception.code, ctx_pend.exception.status), ("UPGRADE_PENDING_RECOVERY", 409))
 
+            # The dashboard submits IDs, not just names. Neither side of the
+            # pending upgrade can be touched, even as part of a batch.
+            unrelated_id = new_id[:11] + "f" * 53
+            with mock.patch.object(dk, "cmd_runner", return_value=(0, "", "")) as runner:
+                for action in ("stop", "remove"):
+                    for target in (orig_id, orig_id[:12], new_id, new_id[:12]):
+                        with self.subTest(action=action, target=target):
+                            runner.reset_mock()
+                            with self.assertRaises(SecurityBoundaryError) as pending:
+                                dk.container_action(targets=[unrelated_id[:12], target], action=action)
+                            self.assertEqual((pending.exception.code, pending.exception.status),
+                                             ("UPGRADE_RECOVERY_PENDING", 409))
+                            runner.assert_not_called()
+                for target in (unrelated_id, unrelated_id[:12]):
+                    self.assertTrue(dk.container_action(targets=[target], action="stop")["ok"])
+                    runner.assert_any_call([dk.docker_bin, "stop", target], 30.0)
+
             # A deleted replacement may be followed by a new independent container
             # with the same displayed name; it must not be removed by recovery.
             foreign_id = "3" * 64

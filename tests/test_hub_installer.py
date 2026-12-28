@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import http.cookiejar
 import io
 import json
@@ -676,6 +677,67 @@ class HubInstallerTest(unittest.TestCase):
                 self.assertTrue(inst.uninstall("dockerctl")["ok"])
                 self.assertNotIn(["systemctl","disable","--now","xiaomi-dockerctl.service"],[c.args[0] for c in cmd.call_args_list])
 
+    @unittest.skipUnless(os.name == "posix", "POSIX snapshot ownership")
+    def test_snapshot_copy_preserves_foreign_ownership_only_for_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "state", Path(tmp) / "copy"
+            src.mkdir(mode=0o700)
+            (src / "config").write_bytes(b"private")
+            (src / "config").chmod(0o2600)
+            (src / "link").symlink_to("../missing")
+            uid, gid = os.geteuid() + 1, os.getegid() + 1
+            lstat = Path.lstat
+            def foreign_source(path):
+                st = lstat(path)
+                if path == src or src in path.parents:
+                    return os.stat_result((*st[:4], uid, gid, *st[6:]))
+                return st
+            with (patch.object(Path, "lstat", foreign_source),
+                  patch.object(os, "chown") as chown,
+                  patch.object(os, "geteuid", return_value=0) as euid):
+                installer_mod._replace_tree_or_file(src, dst, snapshot=True)
+                self.assertCountEqual(
+                    [(call.args, call.kwargs) for call in chown.call_args_list],
+                    [((p, uid, gid), {"follow_symlinks": False}) for p in (dst, dst / "config", dst / "link")],
+                )
+                self.assertEqual((dst / "config").stat().st_mode & 0o7777, 0o2600)
+                self.assertEqual(os.readlink(dst / "link"), "../missing")
+                chown.reset_mock()
+                installer_mod._replace_tree_or_file(src, dst)
+                euid.return_value = 1000
+                installer_mod._replace_tree_or_file(src, dst, snapshot=True)
+                chown.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() == 0, "requires POSIX root")
+    def test_root_clean_rollback_restores_foreign_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nas"
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=root, execute_system=False)
+            inst.install("dockerctl")
+            self._seed_docker_clean_fixtures(root)
+            state = root / "data/backup/plugins/dockerctl/state"
+            config = state / "ui.json"
+            state.chmod(0o700)
+            config.chmod(0o600)
+            try:
+                for p in (state, config):
+                    os.chown(p, 65534, 65534)
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.EPERM):
+                    raise
+                self.skipTest("fixture needs a mapped non-root owner and CAP_CHOWN")
+            def fail_after_cleanup(cmd):
+                if cmd == ["nginx", "-t"]:
+                    self.assertFalse(state.exists())
+                    raise HubError("fixture rollback")
+            with patch.object(inst, "_run_cmd", side_effect=fail_after_cleanup):
+                with self.assertRaisesRegex(HubError, "fixture rollback"):
+                    inst.install("dockerctl", clean_mode="config")
+            for p, mode in ((state, 0o700), (config, 0o600)):
+                st = p.stat()
+                self.assertEqual((st.st_uid, st.st_gid, st.st_mode & 0o777), (65534, 65534, mode))
+            self.assertEqual(config.read_text(encoding="utf-8"), '{"theme":"dark"}')
+
     def test_rollback_copy_failure_preserves_original_backup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             nas_root = Path(tmp) / "nas"
@@ -1096,6 +1158,8 @@ class HubInstallerTest(unittest.TestCase):
             with self.subTest("clean_install_rollback_restores_backed_up_config"):
                 private = nas_root / "data/backup/plugins/dockerctl/state"
                 private.chmod(0o700)
+                config = private / "ui.json"
+                config.chmod(0o600)
                 inst_sys = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=nas_root, execute_system=True)
                 cmds: list[list[str]] = []
                 def _fail_re(cmd: list[str]) -> None:
@@ -1113,6 +1177,7 @@ class HubInstallerTest(unittest.TestCase):
                 self.assertEqual((private / "ui.json").read_text(encoding="utf-8"), '{"theme":"dark"}')
                 if os.name == "posix":
                     self.assertEqual(private.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual(config.stat().st_mode & 0o777, 0o600)
 
             with self.subTest("invalid_clean_mode_paths_and_symlink_guards"):
                 with self.assertRaisesRegex(HubError, "Invalid cleanMode"):

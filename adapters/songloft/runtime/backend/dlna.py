@@ -185,8 +185,11 @@ def _index_devices(candidates):
     devices = {}
     for peers in by_id.values():
         for device in peers.values():
-            if len(peers) > 1:
-                device = replace(device, id=f"{device.id}@{device.peer}", name=f"{device.name} ({device.peer})")
+            # Bind the public ID to the peer even when only one renderer has
+            # this UDN. A stale request must not silently target a different
+            # renderer after older peers leave discovery.
+            name = f"{device.name} ({device.peer})" if len(peers) > 1 else device.name
+            device = replace(device, id=f"{device.id}@{device.peer}", name=name)
             devices[device.id] = device
     return devices
 

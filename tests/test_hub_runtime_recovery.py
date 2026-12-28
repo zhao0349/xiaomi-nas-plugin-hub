@@ -54,6 +54,19 @@ class HubRuntimeRecoveryTests(unittest.TestCase):
         self.assertEqual(_sanitize_forwarded_query("q=red+shoes&%20token%20=placeholder", app_id="example"),
                          "q=red+shoes")
 
+    def test_proxy_relays_chunk_extensions_with_optional_whitespace(self):
+        async def relay():
+            reader = asyncio.StreamReader()
+            reader.feed_data(b"4 ;name=value\r\ndata\r\n0\t;done\r\n\r\n")
+            reader.feed_eof()
+            writer = Mock(drain=AsyncMock())
+            await WebAppProxyServer._pump_chunked_stream(reader, writer)
+            return b"".join(call.args[0] for call in writer.write.call_args_list)
+        self.assertEqual(asyncio.run(relay()), b"4\r\ndata\r\n0\r\n\r\n")
+        for size in (b"+4;name", b" 4;name", b"G;name", b"4 "):
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                WebAppProxyServer._chunk_length(size + b"\r\n")
+
     def test_proxy_uses_final_response_after_early_hints(self):
         async def scenario():
             reader = asyncio.StreamReader()
@@ -85,19 +98,41 @@ class HubRuntimeRecoveryTests(unittest.TestCase):
     def test_pending_async_update_reconciles_without_restart(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            hub_update = Mock()
-            hub_update.status.return_value = {"status": "installing"}
+            hub_update = HubUpdater(SimpleNamespace(hub_root=root))
+            au = self._auto(root, hub_update)
+            pending = {"fromVersion": HUB_VERSION, "toVersion": "99.0.0", "startedAt": 1}
+            au._state["pendingAutoHub"] = pending
+            atomic_write_private_json(hub_update._state_file, {"status": "installing"})
+            # The systemctl probe fails once, recovers, then confirms that the worker stopped.
+            with patch.object(hub_update, "_update_unit_active", side_effect=[OSError("unavailable"), True, False]) as probe:
+                for _ in range(2):
+                    au.run_once()
+                    self.assertEqual(au._state["pendingAutoHub"], pending)
+                    self.assertFalse(au._state["failures"])
+                    self.assertFalse(au.status()["history"])
+                au.run_once()
+                au.run_once()
+            self.assertEqual(probe.call_count, 3)
+            self.assertIsNone(au._state["pendingAutoHub"])
+            self.assertEqual(au._state["failures"]["hub"]["count"], 1)
+            self.assertEqual([h["status"] for h in au.status()["history"]], ["failed"])
+
+    def test_pending_async_failure_reconciles_after_manual_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hub_update = HubUpdater(SimpleNamespace(hub_root=root, root=root, execute_system=False))
             au = self._auto(root, hub_update)
             au._state["pendingAutoHub"] = {"fromVersion": HUB_VERSION, "toVersion": "99.0.0", "startedAt": 1}
+            atomic_write_private_json(hub_update._state_file, {"status": "failed", "message": "fixture failure"})
+            # A manual update check can replace the failed worker status with "available".
+            with (patch("hub.updater._trust_anchor", return_value=root / "public.pem"),
+                  patch("hub.updater._stable_release", return_value=({"version": "99.0.0"}, "", "e" * 64))):
+                self.assertEqual(hub_update.check()["status"], "available")
             au.run_once()
-            self.assertIsNotNone(au._state["pendingAutoHub"])
-            hub_update.status.return_value = {"status": "failed", "message": "synthetic failure"}
             au.run_once()
             self.assertIsNone(au._state["pendingAutoHub"])
-            self.assertEqual(au.status()["history"][0]["status"], "failed")
-            self.assertEqual(len(au.status()["history"]), 1)
-            au.run_once()
-            self.assertEqual(len(au.status()["history"]), 1)
+            self.assertEqual(au._state["failures"]["hub"]["count"], 1)
+            self.assertEqual([h["status"] for h in au.status()["history"]], ["failed"])
 
     def test_auto_state_persist_keeps_health_activity_and_probe_cache(self):
         with tempfile.TemporaryDirectory() as tmp:
