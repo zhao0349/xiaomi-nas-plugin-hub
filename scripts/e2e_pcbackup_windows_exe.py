@@ -10,7 +10,6 @@ import hashlib
 import json
 import os
 import secrets
-import socket
 import subprocess
 import sys
 import tempfile
@@ -28,7 +27,7 @@ if str(REPO_ROOT) not in sys.path:
 from companion.pcbackup.single_instance import ACTIVATION_EVENT_NAME, SingleInstanceGuard
 from hub.server import create_lan_ssl_context, ensure_lan_tls_certificate
 from scripts.verify_pcbackup_companion import verify_companion_release
-from tests._pcbackup_tls import start_live_tls_nas
+from tests._pcbackup_tls import observe_single_tls_peer, start_live_tls_nas
 
 
 def _activation_event_ready() -> bool:
@@ -137,48 +136,10 @@ def run_windows_exe_e2e(*, release_dir: Path, report_out: Path | None = None, pu
             m_cert, m_key = mitm_dir / "cert.pem", mitm_dir / "key.pem"
             ensure_lan_tls_certificate(m_cert, m_key, extra_sans=["IP:127.0.0.1"])
             mitm_ctx = create_lan_ssl_context(m_cert, m_key)
-            mitm_rx = bytearray()
-            m_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            m_sock.bind(("127.0.0.1", 0))
-            m_sock.listen(4)
-            m_port = m_sock.getsockname()[1]
-            m_stop = threading.Event()
-            tls_completed = threading.Event()
-            peer_closed = threading.Event()
-
-            def _serve_mitm() -> None:
-                while not m_stop.is_set():
-                    m_sock.settimeout(0.2)
-                    try:
-                        cli, _ = m_sock.accept()
-                    except TimeoutError:
-                        continue
-                    except OSError:
-                        break
-                    try:
-                        with mitm_ctx.wrap_socket(cli, server_side=True) as tc:
-                            tls_completed.set()
-                            tc.settimeout(0.5)
-                            while True:
-                                try:
-                                    b = tc.recv(4096)
-                                    if not b:
-                                        break
-                                    mitm_rx.extend(b)
-                                except Exception:
-                                    break
-                    except Exception:
-                        pass
-                    finally:
-                        if tls_completed.is_set():
-                            peer_closed.set()
-
-            mt = threading.Thread(target=_serve_mitm, daemon=True)
-            mt.start()
-            try:
+            with observe_single_tls_peer(mitm_ctx) as peer:
                 fake_bundle_obj = {
                     "v": 1,
-                    "nasUrl": f"https://127.0.0.1:{m_port}",
+                    "nasUrl": f"https://127.0.0.1:{peer['port']}",
                     "certSha256": nas["cert_fp"],  # expects real NAS fp while connecting to MITM cert
                     "pairCode": "secret-pair-code-never-send-to-mitm",
                     "expiresAt": int(time.time()) + 600,
@@ -193,12 +154,10 @@ def run_windows_exe_e2e(*, release_dir: Path, report_out: Path | None = None, pu
                 )
                 assert mitm_res["returncode"] != 0
                 assert (mitm_res["json"] or {}).get("errorCode") == "TlsPinMismatchError", "expected pin rejection"
-                assert tls_completed.wait(2) and peer_closed.wait(2), "test TLS exchange was not observed"
-                assert bytes(mitm_rx) == b"", f"MITM received plaintext bytes: {mitm_rx!r}"
-            finally:
-                m_stop.set()
-                m_sock.close()
-                mt.join(timeout=2.0)
+                assert peer["handshake"].wait(5), f"test TLS handshake did not complete: {peer['errors']}"
+                assert peer["closed"].wait(5), f"test TLS connection did not close: {peer['errors']}"
+                assert not peer["errors"], f"unexpected TLS observer error: {peer['errors']}"
+                assert bytes(peer["received"]) == b"", "MITM received unexpected application bytes"
             results["checks"]["mitmTlsPinZeroByteLeak"] = True
 
             # 3. Local folder authorization + NTFS junction escape exclusion + initial sync

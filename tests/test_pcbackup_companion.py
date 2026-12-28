@@ -43,7 +43,7 @@ from hub.native_entry import page_request
 from hub.server import create_lan_ssl_context, ensure_lan_tls_certificate
 from scripts.build_pcbackup_companion import package_and_sign_companion_dir
 from scripts.verify_pcbackup_companion import CompanionVerificationError, verify_companion_release
-from tests._pcbackup_tls import start_live_tls_nas
+from tests._pcbackup_tls import observe_single_tls_peer, start_live_tls_nas
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -308,52 +308,18 @@ class PcBackupCompanionTest(unittest.TestCase):
             cert_path, key_path = root / "mitm-cert.pem", root / "mitm-key.pem"
             ensure_lan_tls_certificate(cert_path, key_path, extra_sans=["IP:127.0.0.1"])
             srv_ctx = create_lan_ssl_context(cert_path, key_path)
-            received_plaintext = bytearray()
-            srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv_sock.bind(("127.0.0.1", 0))
-            srv_sock.listen(5)
-            port = srv_sock.getsockname()[1]
-
-            stop_flag = threading.Event()
-
-            def _serve_once() -> None:
-                while not stop_flag.is_set():
-                    srv_sock.settimeout(0.2)
-                    try:
-                        cli, _ = srv_sock.accept()
-                    except TimeoutError:
-                        continue
-                    except OSError:
-                        break
-                    try:
-                        with srv_ctx.wrap_socket(cli, server_side=True) as tls_c:
-                            tls_c.settimeout(0.5)
-                            while True:
-                                try:
-                                    chunk = tls_c.recv(4096)
-                                    if not chunk:
-                                        break
-                                    received_plaintext.extend(chunk)
-                                except Exception:
-                                    break
-                    except Exception:
-                        pass
-
-            t = threading.Thread(target=_serve_once, daemon=True)
-            t.start()
-            try:
+            with observe_single_tls_peer(srv_ctx) as peer:
                 client = PinnedNasClient(
-                    nas_url=f"https://127.0.0.1:{port}",
+                    nas_url=f"https://127.0.0.1:{peer['port']}",
                     cert_sha256="f" * 64,  # intentionally different from mitm cert!
                     device_token="super-secret-bearer-token-never-leak",
                 )
                 with self.assertRaises(TlsPinMismatchError):
                     client.get_jobs()
-                self.assertEqual(bytes(received_plaintext), b"")
-            finally:
-                stop_flag.set()
-                srv_sock.close()
-                t.join(timeout=2.0)
+                self.assertTrue(peer["handshake"].wait(5), peer["errors"])
+                self.assertTrue(peer["closed"].wait(5), peer["errors"])
+                self.assertEqual(peer["errors"], [])
+                self.assertEqual(bytes(peer["received"]), b"")
 
             # Redirect rejection (HTTP 302) using matching pin
             real_fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert_path.read_text(encoding="utf-8"))).hexdigest()

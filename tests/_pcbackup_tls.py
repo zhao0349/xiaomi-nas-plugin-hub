@@ -5,7 +5,9 @@ import hashlib
 import http.client
 import json
 import os
+import socket
 import ssl
+import threading
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
@@ -15,6 +17,63 @@ from hub.installer import HubInstaller
 from hub.server import HubWebServer, create_lan_ssl_context, ensure_lan_tls_certificate
 from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from tests._helpers import REPO_ROOT, build_sample_catalog, start_test_server
+
+
+@contextlib.contextmanager
+def observe_single_tls_peer(ctx: ssl.SSLContext) -> Iterator[dict[str, Any]]:
+    """Observe one complete TLS exchange and all decrypted application bytes."""
+    # A client rejecting the pin closes immediately after its handshake.
+    # Don't make the observer race that close by emitting TLS 1.3 session
+    # tickets; keep the real handshake and its negotiated version unchanged.
+    ctx.num_tickets = 0
+    received = bytearray()
+    handshake = threading.Event()
+    peer_closed = threading.Event()
+    stopped = threading.Event()
+    errors: list[str] = []
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(4)
+        listener.settimeout(0.2)
+
+        def serve() -> None:
+            try:
+                while not stopped.is_set():
+                    try:
+                        raw, _ = listener.accept()
+                        break
+                    except TimeoutError:
+                        continue
+                else:
+                    return
+                with raw:
+                    raw.settimeout(5.0)
+                    with ctx.wrap_socket(raw, server_side=True) as tls:
+                        handshake.set()
+                        while True:
+                            try:
+                                data = tls.recv(4096)
+                            except (ConnectionResetError, ssl.SSLEOFError, ssl.SSLZeroReturnError):
+                                peer_closed.set()
+                                return
+                            if not data:
+                                peer_closed.set()
+                                return
+                            received.extend(data)
+            except Exception as exc:
+                stage = "read" if handshake.is_set() else "handshake"
+                errors.append(f"{stage}: {type(exc).__name__}: {exc}")
+
+        worker = threading.Thread(target=serve, daemon=True)
+        worker.start()
+        try:
+            yield {
+                "port": listener.getsockname()[1], "received": received,
+                "handshake": handshake, "closed": peer_closed, "errors": errors,
+            }
+        finally:
+            stopped.set()
+            worker.join(timeout=6.0)
 
 
 @contextlib.contextmanager
