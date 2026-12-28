@@ -256,6 +256,30 @@ async function hubVerifySpeaker(client, base, timeout = 10000) {
   if (data.code == null || code !== 0) throw new HubLoginError("QR_EXCHANGE");
 }
 
+// An explicit 401 is stronger evidence than the local scheduled-refresh
+// threshold. Keep the SDK's per-account cooldown around this callback.
+async function hubRefreshRejected(service, id) {
+  const account = await service.configManager.getAccount(id);
+  if (account?.login_method !== "qrcode") return service.refreshToken(id);
+  const client = service.accountManager.getMinaClient(id);
+  if (client) client.hubRejected = true;
+  if (!account.pass_token || !account.user_id) return false;
+  return service.refreshServiceTokenByPassToken(id, account.pass_token, account.user_id);
+}
+
+async function hubCommitRenewal(service, id, previous, result) {
+  const account = await service.configManager.getAccount(id);
+  // Do not overwrite a newer binding while a background refresh was in flight.
+  if (!account || account.pass_token !== previous) return false;
+  if (account.login_method === "qrcode" && id === result.tokenInfo.user_id) {
+    await service.setupMinaClient(id, result.tokenInfo, result.passToken);
+  } else {
+    await service.setupMinaClient(id, result.tokenInfo);
+    await service.saveTokenInfo(id, result.tokenInfo);
+  }
+  return true;
+}
+
 async function hubExchangeQr(qr, auth, Client, base, passToken, userId, cUserId) {
   const deadline = Date.now() + 27000;
   auth.qr = qr;

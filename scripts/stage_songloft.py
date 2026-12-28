@@ -95,9 +95,16 @@ def _adapt_miot_login(script: str) -> str:
         begin = script.index(start)
         script = script[:begin] + replacement + script[script.index(end, begin):]
     hooks = (
-        (".validateToken()?(await this.setupMinaClient(e,s.tokenInfo),await this.saveTokenInfo(e,s.tokenInfo),!0",
-         ".validateToken()?(await this.setupMinaClient(e,s.tokenInfo),await this.saveTokenInfo(e,s.tokenInfo),"
-         "s.passToken!==t&&await this.configManager.updateAccount(e,{pass_token:s.passToken}),!0"),
+        ("await this.refreshToken(e)&&this.accountManager.getMinaClient(e)",
+         "await hubRefreshRejected(this,e)&&this.accountManager.getMinaClient(e)"),
+        ("let s=i.isTokenValid();return{id:e,logged_in:!0", "let s=!i.hubRejected&&i.isTokenValid();return{id:e,logged_in:!0"),
+        (".validateToken()?(await this.setupMinaClient(e,s.tokenInfo),await this.saveTokenInfo(e,s.tokenInfo),!0)",
+         ".validateToken()?await hubCommitRenewal(this,e,t,s)"),
+        # Reuse the normal callback after a restart too. It updates the client
+        # which made the rejected request before that request retries.
+        ("let o=e;return r.setOnTokenExpired(async()=>this.handleTokenExpired(o)),"
+         "this.accountManager.setMinaClient(e,r),await this.accountManager.setAccountLoggedIn(e,r.getTokenInfo()),!0",
+         "return await this.setupMinaClient(e,r.getTokenInfo()),!0"),
         ("async setupMinaClient(e,t){", "async setupMinaClient(e,t,qrPass){"),
         ("this.accountManager.setMinaClient(e,i),await this.accountManager.setAccountLoggedIn(e,t)",
          "qrPass&&await hubSaveQrAccount(this.configManager,e,t,qrPass),"

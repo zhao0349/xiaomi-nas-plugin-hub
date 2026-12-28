@@ -165,6 +165,28 @@ test("a failed storage write preserves the bound speaker and does not report suc
   assert.deepEqual(stored[0].devices, ["speaker"]);
 });
 
+test("a rejected QR credential renews before local expiry and cannot overwrite a newer binding", async () => {
+  const { ctx, auth, saved } = fixture();
+  const client = {};
+  const account = { login_method: "qrcode", user_id: "123", pass_token: "previous" };
+  auth.configManager = { async getAccount() { return account; } };
+  auth.accountManager = { getMinaClient: () => client };
+  auth.refreshToken = () => assert.fail("scheduled refresh ignores an early 401");
+  auth.refreshServiceTokenByPassToken = async (id, pass, uid) => {
+    assert.deepEqual([id, pass, uid], ["123", "previous", "123"]);
+    return false;
+  };
+  assert.equal(await ctx.hubRefreshRejected(auth, "123"), false);
+  assert.equal(client.hubRejected, true);
+  assert.equal(account.pass_token, "previous");
+  const result = { tokenInfo: { user_id: "123", services: {} }, passToken: "rotated" };
+  assert.equal(await ctx.hubCommitRenewal(auth, "123", "previous", result), true);
+  assert.deepEqual(saved[0], ["123", result.tokenInfo, "rotated"]);
+  account.pass_token = "rebound";
+  assert.equal(await ctx.hubCommitRenewal(auth, "123", "previous", result), false);
+  assert.equal(saved.length, 1);
+});
+
 test("no double poll or late account write after cancellation", async () => {
   for (const exchanging of [false, true]) {
     let finish;
