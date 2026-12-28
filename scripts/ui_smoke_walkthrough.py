@@ -818,6 +818,11 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             app_url = lambda pid: f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/apps/{pid}/index.html"
 
+            nav((REPO_ROOT / "tests/webapp_shell_copy.html").as_uri(), "[data-copy-result]")
+            copy_result = cdp.eval_js("document.documentElement.dataset.copyResult")
+            if copy_result != "passed":
+                raise AssertionError(f"Web app desktop copy fallback: {copy_result}")
+
             # ENV 1: PC Xiaomi App (/C:/plugin/... + 20px host font + Shadow DOM)
             set_env(1280, 800, 1.25, False, "light")
             nav(f"http://127.0.0.1:{gw_p}/C:/plugin/10001/pluginhub/index.html", "#pluginGrid")

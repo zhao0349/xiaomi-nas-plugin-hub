@@ -108,18 +108,21 @@
     return btn;
   }
 
-  function copyText(text, feedbackNode) {
-    var onOk = function () {
+  async function copyText(text, feedbackNode, manualInput) {
+    try {
+      await navigator.clipboard.writeText(text);
+      if (manualInput) manualInput.hidden = true;
       feedbackNode.textContent = '已复制到剪贴板';
-    };
-    var onErr = function () {
-      feedbackNode.textContent = '当前环境不支持自动复制，请长按或手动选中上方地址复制';
-    };
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-      navigator.clipboard.writeText(text).then(onOk, onErr);
-      return;
+    } catch (_err) {
+      if (!manualInput) {
+        feedbackNode.textContent = '未能自动复制，请手动选中上方地址复制';
+        return;
+      }
+      manualInput.hidden = false;
+      manualInput.focus();
+      manualInput.select();
+      feedbackNode.textContent = '未能自动复制，请手动复制已选中的地址';
     }
-    onErr();
   }
 
   function renderGuidanceCard(opts) {
@@ -206,18 +209,27 @@
 
     var feedback = document.createElement('span');
     feedback.className = 'wa-copy-feedback';
+    feedback.setAttribute('role', 'status');
     right.appendChild(feedback);
+
+    var manualInput = document.createElement('input');
+    manualInput.className = 'wa-url-box';
+    manualInput.setAttribute('aria-label', '局域网地址');
+    manualInput.readOnly = true;
+    manualInput.hidden = true;
+    manualInput.value = lanInfo.url;
 
     right.appendChild(makeButton('刷新', 'hg-btn-glass', onReload));
     right.appendChild(
       makeButton('复制局域网地址', 'hg-btn-glass', function () {
-        copyText(lanInfo.url, feedback);
+        copyText(lanInfo.url, feedback, manualInput);
       })
     );
 
     bar.appendChild(left);
     bar.appendChild(right);
     root.appendChild(bar);
+    root.appendChild(manualInput);
 
     var frameWrap = document.createElement('div');
     frameWrap.className = 'wa-frame-wrap';
