@@ -883,15 +883,22 @@ class PcBackupBackendTest(unittest.TestCase):
             root=Path(tmp)
             already=root/"existing"
             already.mkdir()
-            with mock.patch("hub.services.pcbackup_service.os.fchown") as fchown:
-                dest=PcBackupBackend._verify_safe_subpath(root,"existing/new/file",owner_ids=(1234,5678))
-                fchown.assert_called_once()
-                self.assertEqual(fchown.call_args.args[1:],(1234,5678))
-                fchown.reset_mock()
-                PcBackupBackend._stream_atomic_replace(None,dest,0,hashlib.sha256(b"").hexdigest(),owner_ids=(1234,5678))
-                fchown.assert_called_once()
-                self.assertEqual(fchown.call_args.args[1:],(1234,5678))
-            self.assertTrue(dest.is_file())
+            digest = hashlib.sha256(b"").hexdigest()
+            if os.name == "posix":
+                with mock.patch("hub.services.pcbackup_service.os.fchown") as fchown:
+                    dest=PcBackupBackend._verify_safe_subpath(root,"existing/new/file",owner_ids=(1234,5678))
+                    fchown.assert_called_once()
+                    self.assertEqual(fchown.call_args.args[1:],(1234,5678))
+                    fchown.reset_mock()
+                    PcBackupBackend._stream_atomic_replace(None,dest,0,digest,owner_ids=(1234,5678))
+                    fchown.assert_called_once()
+                    self.assertEqual(fchown.call_args.args[1:],(1234,5678))
+            else:
+                # The Windows test backend uses the commit path without POSIX owner IDs.
+                dest=PcBackupBackend._verify_safe_subpath(root,"existing/new/file")
+                PcBackupBackend._stream_atomic_replace(None,dest,0,digest)
+            self.assertEqual(dest, already / "new" / "file")
+            self.assertEqual(dest.read_bytes(), b"")
 
     def test_batch_dir_to_file_removes_old_descendant_ownership(self):
         with tempfile.TemporaryDirectory() as tmp:

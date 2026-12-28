@@ -209,16 +209,16 @@ class PcBackupCompanionTest(unittest.TestCase):
             path=source/"a.txt"; path.write_bytes(b"one")
             old_time=time.time_ns()-5_000_000_000
             os.utime(path,ns=(old_time,old_time))
-            cache=CacheDB(root/"cache.sqlite3")
-            self.addCleanup(cache.close)
-            src=SimpleNamespace(rootPath=str(source),sourceId="fixture")
-            first=scan_authorized_directory(src,cache_db=cache)
-            replacement=source/"replacement";replacement.write_bytes(b"two")
-            os.utime(replacement,ns=(old_time,old_time))
-            replacement.replace(path)
-            second=scan_authorized_directory(src,cache_db=cache)
-            self.assertEqual(first.files[0].sha256,hashlib.sha256(b"one").hexdigest())
-            self.assertEqual(second.files[0].sha256,hashlib.sha256(b"two").hexdigest())
+            # SQLite must release its handles before the temporary directory is removed.
+            with contextlib.closing(CacheDB(root/"cache.sqlite3")) as cache:
+                src=SimpleNamespace(rootPath=str(source),sourceId="fixture")
+                first=scan_authorized_directory(src,cache_db=cache)
+                replacement=source/"replacement";replacement.write_bytes(b"two")
+                os.utime(replacement,ns=(old_time,old_time))
+                replacement.replace(path)
+                second=scan_authorized_directory(src,cache_db=cache)
+                self.assertEqual(first.files[0].sha256,hashlib.sha256(b"one").hexdigest())
+                self.assertEqual(second.files[0].sha256,hashlib.sha256(b"two").hexdigest())
 
     def test_web_link_can_only_open_the_gui(self) -> None:
         with mock.patch("companion.pcbackup.gui_entry.companion_main", return_value=0) as run:
