@@ -86,7 +86,8 @@ export class SongloftMock implements DemoEndpointHandler {
   private playlists: PlaylistRecord[] = [];
   private nextPlaylistId = 10;
   private accounts: Array<{ id: string; name: string; loggedIn: boolean }> = [];
-  private qrPollCount = 0;
+  private qrSequence = 0;
+  private qrFlows = new Map<string, number>();
   private cloudPlayback!: PlaybackState;
   private localPlayback!: PlaybackState;
 
@@ -109,7 +110,7 @@ export class SongloftMock implements DemoEndpointHandler {
     ];
     this.nextPlaylistId = 10;
     this.accounts = [{ id: 'mi-10001', name: '机主小米账号 (188****8820)', loggedIn: true }];
-    this.qrPollCount = 0;
+    this.qrFlows.clear();
     this.cloudPlayback = {
       state: 'playing',
       position: 54,
@@ -287,24 +288,30 @@ export class SongloftMock implements DemoEndpointHandler {
       return okJson({ accounts: this.accounts });
     }
     if (p === '/api/auth/qrcode' && req.method === 'POST') {
-      this.qrPollCount = 0;
-      const acctId = `mi-demo-${Date.now()}`;
+      const acctId = `mi-demo-${++this.qrSequence}`;
+      this.qrFlows.set(acctId, 0);
       return okJson({
         accountId: acctId,
         loginUrl: `https://account.xiaomi.com/pass/serviceLogin?demo=${acctId}`,
         qrUrl: '',
       });
     }
+    if (p === '/api/auth/cancel' && req.method === 'POST') {
+      this.qrFlows.delete(req.bodyJson<{ accountId?: string }>().accountId || '');
+      return okJson();
+    }
     if (p === '/api/auth/poll' && req.method === 'POST') {
-      this.qrPollCount += 1;
-      if (this.qrPollCount === 1) {
+      const id = req.bodyJson<{ accountId?: string }>().accountId || '';
+      const polls = this.qrFlows.get(id);
+      if (polls === undefined) return okJson({ state: 'error', message: '本次扫码会话已结束，请重新绑定。' });
+      this.qrFlows.set(id, polls + 1);
+      if (polls === 0) {
         return okJson({ state: 'waiting', message: '等待扫码（演示模式将于下一轮自动确认）…' });
       }
-      if (this.qrPollCount === 2) {
+      if (polls === 1) {
         return okJson({ state: 'scanned', message: '已扫码，正在完成演示授权…' });
       }
-      const body = req.bodyJson<{ accountId?: string }>();
-      const id = body.accountId || 'mi-10002';
+      this.qrFlows.delete(id);
       if (!this.accounts.some((a) => a.id === id)) {
         this.accounts.push({ id, name: '书房小米账号 (Demo)', loggedIn: true });
       }
