@@ -3307,3 +3307,38 @@ test('only a changed recorded custom Compose digest reopens a confirmed challeng
   assert.equal(needsNewComposeDigestConfirmation(challenge, 'b'.repeat(64)), false);
   assert.equal(needsNewComposeDigestConfirmation({ ...challenge, actionKind: 'compose_up' }, 'a'.repeat(64)), false);
 });
+
+test('Songloft cancellation invalidates an old poll immediately and waits for remote settlement once', async () => {
+  const { BindingAttempt } = await import('../workbenches/songloft/bindingAttempt');
+  for (const reachesServer of [true, false]) {
+    let acknowledge!: () => void;
+    let calls = 0;
+    const flow = new BindingAttempt(id => {
+      calls++; assert.equal(id, 'old');
+      return new Promise<void>((resolve, reject) => { acknowledge = reachesServer ? resolve : reject; });
+    });
+    assert.ok(flow.attach('old'));
+    const pending = flow.cancel();
+    assert.equal(flow.signal.aborted, true);
+    assert.equal(flow.cancel(), pending, 'unmount or a late poll cannot submit another cancellation');
+    assert.equal(calls, 1);
+    acknowledge();
+    assert.equal(await pending, reachesServer);
+  }
+});
+
+test('Songloft abandoned creation cancels its own late QR session, never the next attempt', async () => {
+  const { BindingAttempt } = await import('../workbenches/songloft/bindingAttempt');
+  const ids: string[] = [];
+  const send = async (id: string) => { ids.push(id); };
+  const abandoned = new BindingAttempt(send);
+  await abandoned.cancel();
+  const next = new BindingAttempt(send);
+  assert.equal(next.attach('new'), true);
+  assert.equal(abandoned.attach('old'), false);
+  assert.deepEqual(ids, ['old']);
+  assert.equal(next.signal.aborted, false);
+  next.finish();
+  await next.cancel();
+  assert.deepEqual(ids, ['old'], 'a terminal successful session must not be cancelled');
+});

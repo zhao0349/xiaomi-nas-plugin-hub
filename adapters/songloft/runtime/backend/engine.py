@@ -19,7 +19,7 @@ from hub.security import (atomic_write_private_bytes, atomic_write_private_json,
                           read_private_json, read_regular_file_bytes, resolve_data_owner_identity)
 
 ENGINE_PORT = 18126
-MIOT_VERSION = "2026.12.21.0-hub.1"
+MIOT_VERSION = "2026.12.21.0-hub.2"
 MANAGED_SHUTDOWN_SECONDS = 29.0  # Leave time before the systemd 30s stop limit.
 
 

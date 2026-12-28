@@ -3,6 +3,8 @@ import base64
 import http.client
 import ipaddress
 import json
+import re
+import secrets
 import socket
 import threading
 import time
@@ -78,26 +80,62 @@ def server_url(value, port):
         raise ApiError(f"请选择或输入本机的局域网 IPv4 地址，端口为 {port}") from None
 
 
-def qr_image(url):
-    # Request only Xiaomi's own image. Deliberately do not follow redirects.
-    parsed = urlsplit(url)
-    if (parsed.scheme != "https" or not parsed.hostname
-            or not parsed.hostname.endswith(".xiaomi.com") or parsed.port not in (None, 443)):
+QR_MESSAGES = {
+    "QR_INIT": "小米未返回有效的扫码参数，请重新获取二维码。",
+    "QR_IMAGE": "无法获取有效的二维码，请重新绑定。",
+    "QR_NETWORK": "连接小米登录服务失败，请检查 NAS 网络后重试。",
+    "QR_HTTP_401": "小米账号服务拒绝了本次授权（HTTP 401），请重新扫码。",
+    "QR_HTTP_403": "小米账号服务拒绝了本次授权（HTTP 403），请核实账号状态后重试。",
+    "QR_LIMIT": "操作过于频繁，请稍后再试。",
+    "QR_UNAVAILABLE": "小米登录服务暂时不可用，请稍后重试。",
+    "QR_SESSION": "扫码验证信息已失效，请重新获取二维码。",
+    "QR_FROZEN": "此小米账号已被冻结，暂时无法登录。",
+    "QR_CHALLENGE": "请先按小米官方提示完成账号安全验证，再重新扫码。",
+    "QR_INVALID": "小米登录服务返回的信息无效，请重新扫码。",
+    "QR_REJECTED": "小米账号未通过扫码验证，请重新扫码。",
+    "QR_GONE": "本次扫码会话已结束，请重新绑定。",
+    "QR_TIMEOUT": "等待扫码确认超时，请重新获取二维码。",
+    "QR_EXPIRED": "二维码已过期，请重新获取二维码。",
+    "QR_EXCHANGE": "已扫码，但未能取得音箱服务授权，请重新绑定。",
+    "QR_SAVE": "无法保存账号授权，请检查 NAS 存储状态后重新绑定。",
+}
+
+
+def qr_image(value):
+    # MIoT fetches the image with the QR session. Never fetch the login page as an image.
+    if not isinstance(value, str) or len(value) > 350000:
         return ""
-    connection = http.client.HTTPSConnection(parsed.hostname, timeout=5)
+    prefix, _, encoded = value.partition(",")
+    signatures = {"data:image/png;base64": (b"\x89PNG\r\n\x1a\n",),
+                  "data:image/jpeg;base64": (b"\xff\xd8\xff",),
+                  "data:image/gif;base64": (b"GIF87a", b"GIF89a")}
+    if prefix not in signatures:
+        return ""
     try:
-        connection.request("GET", parsed.path + ("?" + parsed.query if parsed.query else ""))
-        response = connection.getresponse()
-        mime = response.getheader("Content-Type", "").split(";")[0].lower()
-        if response.status == 200 and mime in ("image/png", "image/jpeg", "image/gif"):
-            image = response.read(256 * 1024 + 1)
-            if 0 < len(image) <= 256 * 1024:
-                return f"data:{mime};base64," + base64.b64encode(image).decode("ascii")
-    except (http.client.HTTPException, OSError):
-        pass  # The caller can still open or encode loginUrl.
-    finally:
-        connection.close()
-    return ""
+        image = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return ""
+    return value if len(image) <= 256 * 1024 and image.startswith(signatures[prefix]) else ""
+
+
+def qr_status(result):
+    # Never forward upstream descriptions, URLs or exceptions to the workbench.
+    state = result.get("state")
+    reason = result.get("message")
+    account_id = result.get("account_id")
+    if state == "success" and isinstance(account_id, str) and re.fullmatch(r"[0-9]+", account_id):
+        return {"state": state, "message": "小米账号已绑定。"}
+    if state in ("waiting", "scanned"):
+        message = "已扫码，请在手机上确认。" if state == "scanned" else "等待扫码…"
+        if reason == "QR_RETRY":
+            message = "小米扫码服务暂时不可用，正在重试…"
+        if reason == "QR_CONFIRMING":
+            message = "已确认，正在获取音箱服务授权…"
+        return {"state": state, "message": message}
+    if state == "expired":
+        return {"state": state, "message": QR_MESSAGES["QR_TIMEOUT" if reason == "QR_TIMEOUT" else "QR_EXPIRED"]}
+    code = reason if isinstance(reason, str) and reason in QR_MESSAGES else "QR_INVALID"
+    return {"state": "error", "message": QR_MESSAGES[code], "errorCode": code}
 
 
 class Songloft:
@@ -220,9 +258,12 @@ class Songloft:
 
     def miot(self, path, data=None):
         result = self.call("/jsplugin/miot" + path, method="POST" if data is not None else "GET", data=data)
-        if result.get("success") is not True:
+        if not isinstance(result, dict) or result.get("success") is not True:
             # Upstream errors can include URLs and account parameters.
             if path.startswith("/auth/"):
+                reason = result.get("error") if isinstance(result, dict) else None
+                if isinstance(reason, str) and reason in QR_MESSAGES:
+                    raise ApiError(QR_MESSAGES[reason], 502, code=reason)
                 raise ApiError("小米账号请求失败，请检查 NAS 的网络连接或重新扫码", 502)
             if path.startswith(("/player/", "/mina/")):
                 raise ApiError("小爱音箱请求失败，请检查账号、设备在线状态和局域网地址", 502)
@@ -359,12 +400,23 @@ class Songloft:
                     self._scan_maybe_active = False
             return {}
         if path == "/api/auth/qrcode":
-            result = self.miot("/auth/qrcode", {})
-            return {"accountId": result["account_id"], "qrUrl": qr_image(result.get("qrcode_url", "")),
-                    "loginUrl": result.get("login_url", "")}
+            flow = "qr_" + secrets.token_hex(16)
+            result = self.miot("/auth/qrcode", {"account_id": flow})
+            image = qr_image(result.get("qrcode_url"))
+            link = result.get("login_url")
+            if not isinstance(link, str) or not re.fullmatch(
+                    r"https://(?:[a-z0-9-]+\.)*account\.xiaomi\.com(?::443)?(?:[/?#][^\s\\\x00-\x1f\x7f]*)?",
+                    link, re.IGNORECASE | re.ASCII):
+                link = ""
+            if result.get("account_id") != flow or not (image or link):
+                raise ApiError(QR_MESSAGES["QR_INIT"], 502, code="QR_INIT")
+            return {"accountId": flow, "qrUrl": image, "loginUrl": link}
         if path == "/api/auth/poll":
             result = self.miot("/auth/qrcode/poll", {"account_id": field(data, "accountId")})
-            return {"state": result["state"], "message": result.get("message", "")}
+            return qr_status(result)
+        if path == "/api/auth/cancel":
+            self.miot("/auth/qrcode/cancel", {"account_id": field(data, "accountId")})
+            return {}
         if path in ("/api/player/play", "/api/player/toggle", "/api/player/previous", "/api/player/next",
                     "/api/player/seek", "/api/player/mode"):
             command = {"account_id": field(data, "accountId"), "device_id": field(data, "deviceId")}

@@ -239,7 +239,7 @@ function CloudSettings({ revision, refresh, refreshDevices }: { revision: number
   const { busy, error, run } = useAction();
   useEffect(() => setServerUrl(savedUrl), [savedUrl]);
   return <>
-    <SongloftAccounts revision={revision} onBound={refreshDevices} />
+    <SongloftAccounts revision={revision} onRefresh={() => { refresh(); refreshDevices(); }} />
     <div className="sl-form"><h3>NAS 播放地址</h3>
       <p>小米云向音箱发送播放指令，音箱通过这个局域网地址读取 NAS 上的歌曲。</p>
       {address.data && <form className="sl-form" onSubmit={e => {
