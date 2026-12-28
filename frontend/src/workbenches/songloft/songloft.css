@@ -4,7 +4,7 @@ html, .hg-app-shell[data-host-channel="desktop_micro_app"] > .hg-desktop-scrollp
 .sl-loading { min-height: 180px; align-content: center; }
 .sl-toolbar, .sl-heading, .sl-row, .sl-login { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .sl-toolbar, .sl-heading { justify-content: space-between; }
-.sl-card { min-width: 0; display: grid; gap: 16px; padding: clamp(17px, 4vw, 28px); border-radius: 22px; background: var(--surface-glass-2); border: 1px solid var(--border-hairline); box-shadow: var(--shadow-card); }
+.sl-card { --picker-trigger-surface: var(--surface-recessed); min-width: 0; display: grid; gap: 16px; padding: clamp(17px, 4vw, 28px); border-radius: 22px; background: var(--surface-glass-2); border: 1px solid var(--border-hairline); box-shadow: var(--shadow-card); }
 .sl-card h2, .sl-card h3, .sl-card p { margin: 0; }
 .sl-card h2 { font-size: 20px; }
 .sl-card p { color: var(--text-secondary); font-size: 14px; line-height: 1.6; }

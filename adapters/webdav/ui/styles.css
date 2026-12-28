@@ -23,6 +23,9 @@
   --surface-glass-3-fallback: #FFFFFF;
   --surface-recessed: rgba(235, 240, 247, 0.92);
 
+  /* Picker boundaries stay visible on both the canvas and glass/recessed surfaces. */
+  --picker-trigger-surface: var(--surface-glass-3-fallback);
+  --picker-control-border: #718096;
   --border-hairline: rgba(15, 23, 42, 0.08);
   --border-control: rgba(15, 23, 42, 0.28);
   --border-specular: rgba(255, 255, 255, 0.78);
@@ -189,6 +192,8 @@
   --surface-glass-3-fallback: #222D42;
   --surface-recessed: rgba(11, 15, 25, 0.92);
 
+  --picker-trigger-surface: var(--surface-glass-3-fallback);
+  --picker-control-border: #7184A0;
   --border-hairline: rgba(255, 255, 255, 0.09);
   --border-control: rgba(248, 250, 252, 0.34);
   --border-specular: rgba(255, 255, 255, 0.12);
@@ -1808,6 +1813,7 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-modal-dialog {
+  --picker-trigger-surface: var(--surface-recessed);
   width: 100%;
   max-width: 480px;
   max-height: calc(100vh - 48px);
@@ -1900,6 +1906,7 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-modal-info-box {
+  --picker-trigger-surface: var(--surface-glass-3-fallback);
   min-width: 0;
   max-width: 100%;
   margin-top: 12px;
@@ -2369,6 +2376,7 @@ input[type="number"]::-webkit-outer-spin-button {
  * ============================================================================ */
 
 .hg-dm-panel {
+  --picker-trigger-surface: var(--surface-recessed);
   min-width: 0;
   padding: 20px 22px;
   border-radius: 20px;
@@ -3012,6 +3020,7 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-dm-docker-row {
+  --picker-trigger-surface: var(--surface-glass-3-fallback);
   min-width: 0;
   max-width: 100%;
   padding: 14px 16px;
@@ -3608,8 +3617,8 @@ input[type="number"]::-webkit-outer-spin-button {
   min-height: 38px;
   padding: 7px 12px;
   border-radius: 10px;
-  border: 1px solid var(--border-hairline);
-  background: var(--surface-recessed);
+  border: 1px solid var(--picker-control-border);
+  background: var(--picker-trigger-surface);
   color: var(--text-primary);
   display: flex;
   align-items: center;
@@ -3617,7 +3626,7 @@ input[type="number"]::-webkit-outer-spin-button {
   gap: 10px;
   text-align: left;
   cursor: pointer;
-  transition: border-color 160ms ease, box-shadow 160ms ease;
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
 }
 
 .hg-picker-trigger:hover:not(:disabled),
@@ -3626,7 +3635,8 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-picker-trigger:focus-visible {
-  outline: none;
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
   box-shadow: var(--focus-ring);
 }
 
@@ -3740,7 +3750,8 @@ input[type="number"]::-webkit-outer-spin-button {
 .hg-picker-popover[role="listbox"]:focus-visible .hg-picker-option.is-highlighted,
 .hg-sheet-dualline-list[role="listbox"]:focus-visible .hg-sheet-dualline-item.is-selected,
 .hg-picker-option:focus-visible {
-  outline: none;
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -2px;
   box-shadow: var(--focus-ring);
 }
 
@@ -4068,7 +4079,7 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-picker-sheet-action.is-confirm {
-  color: var(--accent-primary);
+  color: var(--status-system-text);
 }
 
 .hg-picker-sheet-action:disabled {
@@ -4204,18 +4215,18 @@ input[type="number"]::-webkit-outer-spin-button {
 
 .hg-wheel-row.is-center .hg-wheel-row-label {
   font-weight: 700;
-  color: var(--accent-primary);
+  color: var(--status-system-text);
   opacity: 1;
   transform: scale(1);
 }
 
 .hg-wheel-row.distance-1 .hg-wheel-row-label {
-  opacity: 0.68;
+  color: var(--text-secondary);
   transform: scale(0.91);
 }
 
 .hg-wheel-row.distance-2 .hg-wheel-row-label {
-  opacity: 0.36;
+  color: var(--text-muted);
   transform: scale(0.84);
 }
 
@@ -4251,7 +4262,8 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-sheet-dualline-item:focus-visible {
-  outline: none;
+  outline: 2px solid var(--accent-primary);
+  outline-offset: -2px;
   box-shadow: var(--focus-ring);
 }
 
@@ -5300,6 +5312,7 @@ html {
 }
 
 .hg-diagnostics-controls {
+  --picker-trigger-surface: var(--surface-glass-3-fallback);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
