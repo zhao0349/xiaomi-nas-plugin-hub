@@ -18,27 +18,48 @@ interface Props {
   onCompleted: (retainedCount?: number) => void;
 }
 
+function decisionLabel(choice: RebuildDecision | '' | undefined, fallback: string) {
+  return choice ? REBUILD_DECISION_LABELS[choice] : fallback;
+}
+
 function GroupPaths({ group, overrides, disabled, onOverride }: {
   group: RebuildGroup; overrides: ReadonlyMap<string, RebuildDecision>; disabled: boolean;
   onOverride: (key: string, value: RebuildDecision | '') => void;
 }) {
+  const [expanded, setExpanded] = useState(false);
   const [limit, setLimit] = useState(30);
+  // Unmount the controls on the same click that closes the list. Waiting for
+  // the native toggle event can leave a hidden picker next in the Tab order.
   return (
-    <details>
-      <summary>查看路径（共 {group.entries.length} 项）</summary>
-      <ul className="mcb-rebuild-paths">
-        {group.entries.slice(0, limit).map(entry => (
-          <li key={entry.decisionKey ?? entry.relPath}>
-            <span>{entry.private ? '私密目录 / ' : ''}{entry.relPath || '目标根目录'}</span>
-            {group.choices.length > 0 ? <AdaptivePicker variant="dual-line" sheetTitle="单项处理方式"
-              ariaLabel={entry.relPath + '处理方式'} disabled={disabled} value={overrides.get(entry.decisionKey ?? entry.relPath) ?? ''}
-              options={[{ value: '' as const, label: '使用本组选择' }, ...group.choices.map(value => ({ value, label: REBUILD_DECISION_LABELS[value] }))]}
-              onChange={value => onOverride(entry.decisionKey ?? entry.relPath, value)} /> : null}
-            {entry.reason ? <p className="mcb-field-hint">{entry.reason}</p> : null}
-          </li>
-        ))}
-      </ul>
-      {limit < group.entries.length ? (
+    <details open={expanded}>
+      <summary tabIndex={0} aria-label={`查看路径（${REBUILD_STATUS_LABELS[group.status]}，共 ${group.entries.length} 项）`}
+        onClick={event => {
+          event.preventDefault();
+          setExpanded(open => !open);
+        }}>
+        查看路径（共 {group.entries.length} 项）
+      </summary>
+      {expanded && (
+        <ul className="mcb-rebuild-paths">
+          {group.entries.slice(0, limit).map(entry => {
+            const key = entry.decisionKey ?? entry.relPath;
+            const path = (entry.private ? '私密目录 / ' : '') + (entry.relPath || '目标根目录');
+            const choice = overrides.get(key);
+            return (
+              <li key={key}>
+                <span>{path}</span>
+                {group.choices.length > 0 ? <AdaptivePicker variant="dual-line" sheetTitle="单项处理方式"
+                  ariaLabel={`${path} 处理方式：${decisionLabel(choice, '使用本组选择')}`}
+                  disabled={disabled} value={choice ?? ''}
+                  options={[{ value: '' as const, label: '使用本组选择' }, ...group.choices.map(value => ({ value, label: REBUILD_DECISION_LABELS[value] }))]}
+                  onChange={value => onOverride(key, value)} /> : null}
+                {entry.reason ? <p className="mcb-field-hint">{entry.reason}</p> : null}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {expanded && limit < group.entries.length ? (
         <button type="button" className="hg-btn hg-btn-sm" onClick={() => setLimit(n => n + 30)}>继续查看</button>
       ) : null}
     </details>
@@ -235,7 +256,8 @@ export function RebuildModal({ draft, privateDir, accountLabel, onClose, onCompl
                 <strong>{REBUILD_STATUS_LABELS[group.status]}（{group.entries.length} 项）</strong>
                 {isRebuildConflict(group.status) ? (
                   group.choices.length > 0 ? <AdaptivePicker sheetTitle="批量处理方式" variant="dual-line"
-                    ariaLabel={REBUILD_STATUS_LABELS[group.status] + '处理方式'} testId={`mcb-rebuild-choice-${group.status}`}
+                    ariaLabel={`${REBUILD_STATUS_LABELS[group.status]}处理方式：${decisionLabel(selections[group.id], '请选择处理方式')}`}
+                    testId={`mcb-rebuild-choice-${group.status}`}
                     options={[{ value: '' as const, label: '请选择处理方式' }, ...group.choices.map(value => ({ value, label: REBUILD_DECISION_LABELS[value] }))]}
                     value={selections[group.id] ?? ''}
                     disabled={busy || uncertain}
