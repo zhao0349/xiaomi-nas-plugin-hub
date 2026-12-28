@@ -73,6 +73,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
   const initialBrowseTriggeredRef = useRef<boolean>(false);
   const copyTimerRef = useRef<number | null>(null);
   const copyBtnRef = useRef<HTMLButtonElement | null>(null);
+  const directoryListRef = useRef<HTMLDivElement | null>(null);
   const currentDirRef = useRef<string>(currentDir);
   currentDirRef.current = currentDir;
   const mountedRef = useRef<boolean>(true);
@@ -167,6 +168,13 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
 
   const activeNotice = liveInputError ?? subfolderNotice;
   const activeNoticeIsError = liveInputError !== null ? true : subfolderNoticeIsError;
+
+  const navigateFromButton = (event: React.MouseEvent<HTMLButtonElement>, path: string) => {
+    // Navigation removes the activated child (or turns a breadcrumb into text).
+    // Keep keyboard/AT focus on the stable directory group while its list reloads.
+    if (event.detail === 0) directoryListRef.current?.focus({ preventScroll: true });
+    void handleNavigateToDirectory(path);
+  };
 
   const handleNavigateToDirectory = async (targetPath: string) => {
     const normalized = normalizeDirectoryPath(targetPath);
@@ -371,7 +379,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
                     className={`hg-folder-crumb ${isLast ? 'is-current' : ''}`}
                     aria-current={isLast ? 'page' : undefined}
                     disabled={loadingDirectories || creatingSubfolder}
-                    onClick={() => void handleNavigateToDirectory(crumb.path)}
+                    onClick={event => navigateFromButton(event, crumb.path)}
                     title={crumb.path}
                     data-testid={`folder-crumb-${index}`}
                   >
@@ -397,9 +405,9 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
           disabled={parentDir === null || loadingDirectories || creatingSubfolder}
           aria-label="上一级"
           title={parentDir === null ? '已在根目录' : '上一级'}
-          onClick={() => {
+          onClick={event => {
             if (parentDir !== null) {
-              void handleNavigateToDirectory(parentDir);
+              navigateFromButton(event, parentDir);
             }
           }}
           data-testid="folder-browser-up-btn"
@@ -451,7 +459,8 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
         </div>
       ) : null}
 
-      <div className="hg-folder-tree-list" role="listbox" aria-label={title}>
+      <div className="hg-folder-tree-list" ref={directoryListRef} role="group" tabIndex={-1}
+        aria-label={`${title}：${currentDir || '未选择目录'} 的子目录`} aria-busy={loadingDirectories}>
         {loadingDirectories && immediateChildren.length === 0 ? (
           <div className="hg-modal-info-box" data-testid="folder-browser-loading">
             正在读取当前目录子文件夹…
@@ -467,12 +476,10 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
             <button
               key={child.path}
               type="button"
-              role="option"
-              aria-selected={false}
               disabled={loadingDirectories || creatingSubfolder}
               className="hg-folder-tree-item"
               title={child.path}
-              onClick={() => void handleNavigateToDirectory(child.path)}
+              onClick={event => navigateFromButton(event, child.path)}
               data-testid={`folder-item-${child.path}`}
             >
               <span className="hg-folder-tree-main">

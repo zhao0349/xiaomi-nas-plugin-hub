@@ -758,7 +758,45 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 cdp.call("Page.navigate", {"url": url})
                 wait_u(f"location.href === {json.dumps(url)} && document.readyState === 'complete' && Boolean(document.querySelector({json.dumps(sel)}))")
 
+            checked_menu_keys: set[str] = set()
+
+            def check_menu_keys(trigger_id: str) -> None:
+                if trigger_id in checked_menu_keys:
+                    return
+                trigger = f"document.getElementById({json.dumps(trigger_id)})"
+                cdp.eval_js(f"{trigger}.focus()")
+
+                def press(key: str, virtual: int) -> None:
+                    for event_type in ("keyDown", "keyUp"):
+                        event: dict[str, Any] = {"type": event_type, "key": key, "code": key, "windowsVirtualKeyCode": virtual}
+                        # With no text, CDP keyDown does not synthesize Enter's
+                        # native button activation (Chromium's keypress event).
+                        if key == "Enter" and event_type == "keyDown":
+                            event.update(text="\r", unmodifiedText="\r")
+                        cdp.call("Input.dispatchKeyEvent", event)
+
+                def focused_edge(edge: str) -> str:
+                    return f"""(() => {{
+                        const menu = {trigger}?.parentElement?.querySelector('[role="menu"]');
+                        const items = [...(menu?.querySelectorAll('button[role^=menuitem]:not([disabled])') || [])];
+                        return items.length > 0 && items.every(item => item.tabIndex === -1)
+                            && document.activeElement === items[{edge}];
+                    }})()"""
+
+                press("Enter", 13)
+                wait_u(focused_edge("0"), 4.0)
+                press("End", 35)
+                wait_u(focused_edge("items.length - 1"), 4.0)
+                press("ArrowDown", 40)
+                wait_u(focused_edge("0"), 4.0)
+                press("ArrowUp", 38)
+                wait_u(focused_edge("items.length - 1"), 4.0)
+                press("Escape", 27)
+                wait_u(f"{trigger}.getAttribute('aria-expanded') === 'false' && document.activeElement === {trigger}", 4.0)
+                checked_menu_keys.add(trigger_id)
+
             def choose_menu_item(trigger_id: str, item_id: str) -> None:
+                check_menu_keys(trigger_id)
                 cdp.eval_js(f"document.getElementById({json.dumps(trigger_id)}).click()")
                 item = f"document.getElementById({json.dumps(item_id)})"
                 wait_u(f"Boolean({item}?.getClientRects().length)")
@@ -859,6 +897,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.querySelector('.hg-search-input')?.focus()"); cdp.call("Input.insertText", {"text": "Docker"}); time.sleep(0.18)
             snap("01_pc_app_hub_light", "pc_xiaomi_app", full=True)
             cdp.eval_js("document.querySelector('.hg-search-clear')?.click()"); set_theme("dark")
+            check_menu_keys("hubMoreMenuBtn")
             cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()"); time.sleep(0.15)
             hub_menu_theme_ok = bool(cdp.eval_js("(()=>{const m=document.querySelector('[data-testid=\"hg-hub-more-menu\"]');if(!m)return false;const btns=[...m.querySelectorAll('.hg-theme-switch button')];const th=m.querySelector('.hg-theme-switch .hg-sliding-thumb');return btns.length===3 && btns.every((b)=>Boolean(b.querySelector('svg')) && (b.textContent||'').trim()==='') && Boolean(th && th.getBoundingClientRect().width>=20);})()"))
             cdp.eval_js("document.getElementById('diagnosticsBtn')?.click()")

@@ -57,12 +57,13 @@ function LogSettingsPanel({ request }: { request: (settings?: LogSettings) => Pr
           <div className="hg-diag-number-setting">
             <label className="hg-picker-label" htmlFor="hg-diag-file-size">单文件容量 (MiB)</label>
             <HyperGlassNumberInput id="hg-diag-file-size" aria-label="单文件容量 (MiB)"
-              min={data.limits.minFileMiB} max={data.limits.maxFileMiB} step={1}
+              aria-describedby="hg-diag-file-size-hint" aria-invalid={!valid || undefined}
+              required min={data.limits.minFileMiB} max={data.limits.maxFileMiB} step={1}
               value={Number.isFinite(draft.maxFileMiB) ? draft.maxFileMiB : ''} disabled={busy}
               onChange={value => setDraft({ ...draft, maxFileMiB: value.trim() === '' ? NaN : Number(value) })} />
           </div>
         </div>
-        <p>默认 {data.defaults.level}。关键日志每服务保留当前文件和上一份，单文件 {data.limits.minFileMiB}–{data.limits.maxFileMiB} MiB。
+        <p>默认 {data.defaults.level}。关键日志每服务保留当前文件和上一份，<span id="hg-diag-file-size-hint">单文件 {data.limits.minFileMiB}–{data.limits.maxFileMiB} MiB。</span>
           低于记录级别的事件（包括关键生命周期事件）不会记录。DEBUG 日志只进入易失日志；分享前请检查内容。</p>
         <div className="hg-diag-field-row">
           <button type="button" className="hg-btn hg-btn-glass hg-btn-sm" disabled={busy}
@@ -157,12 +158,31 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
           </div>}
           {query.scope !== 'overview' && <div className="hg-diagnostics-window-row">
             <span className="hg-diagnostics-window-label">采集与导出回溯窗口</span>
-            <div className="hg-diagnostics-window-group" role="radiogroup" aria-label="采集与导出回溯窗口">
+            <div className="hg-diagnostics-window-group" role="radiogroup" aria-label="采集与导出回溯窗口" aria-busy={loading}
+              onKeyDown={event => {
+                const radios = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role=radio]'));
+                const current = radios.indexOf(event.target as HTMLButtonElement);
+                if (current < 0) return;
+                let next: number;
+                switch (event.key) {
+                  case 'ArrowDown': case 'ArrowRight': next = (current + 1) % radios.length; break;
+                  case 'ArrowUp': case 'ArrowLeft': next = (current - 1 + radios.length) % radios.length; break;
+                  case 'Home': next = 0; break;
+                  case 'End': next = radios.length - 1; break;
+                  default: return;
+                }
+                event.preventDefault();
+                event.stopPropagation();
+                if (loading) return;
+                radios[next].focus({ preventScroll: true });
+                radios[next].click();
+              }}>
               {DIAGNOSTICS_WINDOW_OPTIONS.map(minutes => <button key={minutes}
-                type="button" role="radio" aria-checked={query.windowMinutes === minutes} disabled={loading}
+                type="button" role="radio" aria-checked={query.windowMinutes === minutes} aria-disabled={loading}
+                tabIndex={query.windowMinutes === minutes || (!DIAGNOSTICS_WINDOW_OPTIONS.some(value => value === query.windowMinutes) && minutes === DIAGNOSTICS_WINDOW_OPTIONS[0]) ? 0 : -1}
                 data-testid={`hg-diag-window-${minutes}`}
                 className={`hg-diag-window-btn${query.windowMinutes === minutes ? ' is-selected' : ''}`}
-                onClick={() => onQueryChange({ ...query, windowMinutes: minutes, page: 1, cursorHistory: [] })}>{windowLabel(minutes)}</button>)}
+                onClick={() => { if (!loading) onQueryChange({ ...query, windowMinutes: minutes, page: 1, cursorHistory: [] }); }}>{windowLabel(minutes)}</button>)}
             </div>
             <span className="hg-diagnostics-window-hint">易失日志可能在重启后丢失；持久日志只保留有限文件。同一事件可能出现在两种来源中。全部可用不代表完整历史。</span>
           </div>}

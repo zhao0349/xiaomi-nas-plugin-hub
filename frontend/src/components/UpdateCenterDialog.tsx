@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useMenuKeyboard } from '../lib/useMenuKeyboard';
 import marketIcon from '../../../assets/icons/hub-store.svg?inline';
 import {
   autoUpdateHistoryStatusMeta,
@@ -55,6 +56,16 @@ const BATCH_STATUS_LABELS: Record<BatchItemStatus, string> = {
   interrupted: '已中断',
 };
 
+function UpdateRowMenu({ open, setOpen, children }: {
+  open: boolean;
+  setOpen: (next: boolean) => void;
+  children: (menu: ReturnType<typeof useMenuKeyboard>) => ReactNode;
+}) {
+  const wrap = useRef<HTMLDivElement | null>(null);
+  const menu = useMenuKeyboard(open, setOpen, wrap);
+  return <div className="hg-card-menu-wrap" ref={wrap} onBlur={menu.onBlur}>{children(menu)}</div>;
+}
+
 export function UpdateCenterDialog({
   snapshot,
   checkingAll,
@@ -81,7 +92,6 @@ export function UpdateCenterDialog({
   const [ignoredOpen, setIgnoredOpen] = useState(true);
   const [upToDateOpen, setUpToDateOpen] = useState(false);
   const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
-  const menuWrapRef = useRef<HTMLDivElement | null>(null);
 
   const { pendingUpdates, ignoredItems, upToDateItems } = useMemo(
     () => partitionUpdateItems(snapshot),
@@ -125,33 +135,6 @@ export function UpdateCenterDialog({
     });
   }, [eligibleKeysSig, pendingUpdates, snapshot]);
 
-  useEffect(() => {
-    if (!openMenuKey) {
-      return;
-    }
-    const ownerDoc = menuWrapRef.current?.ownerDocument ?? document;
-    const handlePointerDown = (event: PointerEvent) => {
-      const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
-      if (
-        menuWrapRef.current &&
-        !path.includes(menuWrapRef.current) &&
-        !menuWrapRef.current.contains(event.target as Node)
-      ) {
-        setOpenMenuKey(null);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setOpenMenuKey(null);
-      }
-    };
-    ownerDoc.addEventListener('pointerdown', handlePointerDown, true);
-    ownerDoc.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      ownerDoc.removeEventListener('pointerdown', handlePointerDown, true);
-      ownerDoc.removeEventListener('keydown', handleKeyDown, true);
-    };
-  }, [openMenuKey]);
 
   const batch = snapshot?.batch ?? null;
   const activeBatch = isBatchActive(batch);
@@ -241,7 +224,8 @@ export function UpdateCenterDialog({
         : entry.item.latestVersion;
 
     return (
-      <div className="hg-card-menu-wrap" ref={isOpen ? menuWrapRef : undefined}>
+      <UpdateRowMenu open={isOpen} setOpen={next => setOpenMenuKey(previous => next ? key : previous === key ? null : previous)}>
+        {menu => <>
         <button
           id={menuBtnId}
           type="button"
@@ -251,7 +235,9 @@ export function UpdateCenterDialog({
           aria-label={`${entry.item.name} 更多操作`}
           data-testid={`hg-uc-menu-btn-${key}`}
           disabled={rowBusy}
-          onClick={() => setOpenMenuKey((prev) => (prev === key ? null : key))}
+          onClick={menu.toggle}
+          onKeyDown={menu.onTriggerKeyDown}
+          aria-controls={isOpen ? menuBtnId + '-menu' : undefined}
         >
           {checkingTargetKey === key || ignoringTargetKey === key ? (
             <HyperGlassIcon name="spinner" size={14} className="hg-spin" />
@@ -261,15 +247,15 @@ export function UpdateCenterDialog({
         </button>
 
         {isOpen && (
-          <div className="hg-card-menu-popover" role="menu" aria-label={`${entry.item.name} 操作`}>
+          <div className="hg-card-menu-popover" role="menu" id={menuBtnId + '-menu'} onKeyDown={menu.onMenuKeyDown} aria-label={`${entry.item.name} 操作`}>
             {entry.item.canCheck && (
               <button
                 type="button"
-                role="menuitem"
+                role="menuitem" tabIndex={-1}
                 className="hg-card-menu-item"
                 disabled={rowBusy}
                 onClick={() => {
-                  setOpenMenuKey(null);
+                  menu.close();
                   void onCheckSingle(entry, menuBtnId);
                 }}
               >
@@ -280,11 +266,11 @@ export function UpdateCenterDialog({
             {section === 'ignored' ? (
               <button
                 type="button"
-                role="menuitem"
+                role="menuitem" tabIndex={-1}
                 className="hg-card-menu-item"
                 disabled={rowBusy}
                 onClick={() => {
-                  setOpenMenuKey(null);
+                  menu.close();
                   void onSetIgnore(key, 'none');
                 }}
               >
@@ -296,11 +282,11 @@ export function UpdateCenterDialog({
                 {section === 'pending' && targetVer && (
                   <button
                     type="button"
-                    role="menuitem"
+                    role="menuitem" tabIndex={-1}
                     className="hg-card-menu-item"
                     disabled={rowBusy}
                     onClick={() => {
-                      setOpenMenuKey(null);
+                      menu.close();
                       void onSetIgnore(key, 'version', targetVer);
                     }}
                   >
@@ -310,11 +296,11 @@ export function UpdateCenterDialog({
                 )}
                 <button
                   type="button"
-                  role="menuitem"
+                  role="menuitem" tabIndex={-1}
                   className="hg-card-menu-item"
                   disabled={rowBusy}
                   onClick={() => {
-                    setOpenMenuKey(null);
+                    menu.close();
                     void onSetIgnore(key, 'all');
                   }}
                 >
@@ -325,7 +311,8 @@ export function UpdateCenterDialog({
             )}
           </div>
         )}
-      </div>
+        </>}
+      </UpdateRowMenu>
     );
   };
 

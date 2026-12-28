@@ -284,6 +284,8 @@ function NvrSpeedMenu({
     clearCloseTimer();
     closeTimerRef.current = window.setTimeout(() => {
       closeTimerRef.current = null;
+      // Hover must not dismiss options while a keyboard user is navigating them.
+      if (optionRefs.current.some(option => option?.matches(':focus'))) return;
       setOpen(false);
     }, SPEED_HOVER_CLOSE_MS);
   };
@@ -295,10 +297,16 @@ function NvrSpeedMenu({
     optionRefs.current[nextIdx]?.focus({ preventScroll: true });
   };
 
-  const handleTriggerClick = () => {
+  const handleTriggerClick = (event: MouseEvent<HTMLButtonElement>) => {
     if (disabled) return;
     clearCloseTimer();
     onInteraction?.();
+    if (event.detail === 0) {
+      setOpen(true);
+      const activeIdx = Math.max(0, rates.findIndex((r) => Math.abs(r - rate) < 0.01));
+      window.requestAnimationFrame(() => focusOption(activeIdx));
+      return;
+    }
     if (open && Date.now() - openedByHoverAtRef.current < SPEED_HOVER_CLICK_GUARD_MS) {
       return;
     }
@@ -310,15 +318,19 @@ function NvrSpeedMenu({
     if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
       event.preventDefault();
       event.stopPropagation();
+      clearCloseTimer();
       onInteraction?.();
       setOpen(true);
-      const activeIdx = Math.max(0, rates.findIndex((r) => Math.abs(r - rate) < 0.01));
-      window.requestAnimationFrame(() => focusOption(activeIdx));
+      window.requestAnimationFrame(() => focusOption(event.key === 'ArrowDown' ? 0 : rates.length - 1));
     }
   };
 
   const handleMenuKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
-    if (event.key === 'ArrowDown') {
+    clearCloseTimer();
+    if (event.key === 'Tab') {
+      triggerRef.current?.focus({ preventScroll: true });
+      setOpen(false);
+    } else if (event.key === 'ArrowDown') {
       event.preventDefault();
       event.stopPropagation();
       focusOption(index + 1);
@@ -359,6 +371,7 @@ function NvrSpeedMenu({
         disabled={disabled}
         aria-haspopup="menu"
         aria-expanded={open}
+        aria-controls={open ? menuLayerId : undefined}
         title="播放倍速"
         aria-label={`倍速 ${rateLabel}，点击或悬浮选择`}
         data-testid={testIdPrefix ? `${testIdPrefix}-trigger` : undefined}
@@ -372,6 +385,7 @@ function NvrSpeedMenu({
       {open ? (
         <div
           role="menu"
+          id={menuLayerId}
           aria-label="播放倍速"
           className="nvr-speed-menu"
           onMouseDown={(event) => event.preventDefault()}
@@ -386,6 +400,7 @@ function NvrSpeedMenu({
                 }}
                 type="button"
                 role="menuitemradio"
+                tabIndex={-1}
                 aria-checked={active}
                 data-testid={testIdPrefix ? `${testIdPrefix}-${item}` : undefined}
                 className={`nvr-speed-option hg-tabular-nums${active ? ' is-active' : ''}`}

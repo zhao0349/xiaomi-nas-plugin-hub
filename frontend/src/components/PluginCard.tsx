@@ -1,3 +1,4 @@
+import { useMenuKeyboard } from '../lib/useMenuKeyboard';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   derivePluginCardModel,
@@ -74,6 +75,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
   const [imgFailed, setImgFailed] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  const menuKeys = useMenuKeyboard(menuOpen, setMenuOpen, menuWrapRef);
   const vm = derivePluginCardModel(pkg);
   const signature = pkg.managed && pkg.installedVersion ? pkg.signatureStatus : undefined;
   const isInstalling = busyAction === 'install';
@@ -91,7 +93,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
     showPin: boolean;
     dangerAction?: { id: string; label: string; onClick: () => void };
   }) => (
-    <div className="hg-card-menu-wrap" ref={menuWrapRef}>
+    <div className="hg-card-menu-wrap" ref={menuWrapRef} onBlur={menuKeys.onBlur}>
       <button
         id={menuTriggerId}
         type="button"
@@ -100,7 +102,9 @@ export const PluginCard: React.FC<PluginCardProps> = ({
         aria-haspopup="menu"
         aria-expanded={menuOpen}
         aria-label={`${pkg.name} 更多操作`}
-        onClick={() => setMenuOpen((prev) => !prev)}
+        onClick={menuKeys.toggle}
+        onKeyDown={menuKeys.onTriggerKeyDown}
+        aria-controls={menuOpen ? menuTriggerId + "-menu" : undefined}
       >
         {isUninstalling || isCleaningData || isMenuBusy ? (
           <HyperGlassIcon name="spinner" size={16} className="hg-spin" />
@@ -113,6 +117,8 @@ export const PluginCard: React.FC<PluginCardProps> = ({
         <div
           className="hg-card-menu-popover"
           role="menu"
+          id={menuTriggerId + "-menu"}
+          onKeyDown={menuKeys.onMenuKeyDown}
           aria-label={`${pkg.name} 操作菜单`}
         >
           {opts.showPin && (
@@ -120,10 +126,11 @@ export const PluginCard: React.FC<PluginCardProps> = ({
               id={`hg-projection-toggle-${pkg.id}`}
               type="button"
               role="menuitem"
+              tabIndex={-1}
               className="hg-card-menu-item"
               disabled={!pkg.nativeProjectionAvailable || lifecycleLocked}
               onClick={() => {
-                setMenuOpen(false);
+                menuKeys.close();
                 onToggleProjection(pkg, !pkg.nativeProjected);
               }}
             >
@@ -133,8 +140,8 @@ export const PluginCard: React.FC<PluginCardProps> = ({
           )}
 
           {pkg.managed && pkg.installedVersion && vm.footer.layout === 'managed-active' && onOpenDiagnostics && (
-            <button type="button" role="menuitem" className="hg-card-menu-item" onClick={() => {
-              setMenuOpen(false);
+            <button type="button" role="menuitem" tabIndex={-1} className="hg-card-menu-item" onClick={() => {
+              menuKeys.close();
               onOpenDiagnostics(pkg, menuTriggerId);
             }}>
               <HyperGlassIcon name="diagnostics" size={15} />
@@ -147,10 +154,11 @@ export const PluginCard: React.FC<PluginCardProps> = ({
               id={`hg-check-update-${pkg.id}`}
               type="button"
               role="menuitem"
+              tabIndex={-1}
               className="hg-card-menu-item"
               disabled={isAnyBusy}
               onClick={() => {
-                setMenuOpen(false);
+                menuKeys.close();
                 onCheckUpdate(pkg, menuTriggerId);
               }}
             >
@@ -165,10 +173,11 @@ export const PluginCard: React.FC<PluginCardProps> = ({
                 id={`hg-unignore-update-${pkg.id}`}
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
                 className="hg-card-menu-item"
                 disabled={isAnyBusy}
                 onClick={() => {
-                  setMenuOpen(false);
+                  menuKeys.close();
                   onSetUpdateIgnore(pkg, 'none');
                 }}
               >
@@ -182,10 +191,11 @@ export const PluginCard: React.FC<PluginCardProps> = ({
                     id={`hg-ignore-version-${pkg.id}`}
                     type="button"
                     role="menuitem"
+                    tabIndex={-1}
                     className="hg-card-menu-item"
                     disabled={isAnyBusy}
                     onClick={() => {
-                      setMenuOpen(false);
+                      menuKeys.close();
                       onSetUpdateIgnore(pkg, 'version');
                     }}
                   >
@@ -197,10 +207,11 @@ export const PluginCard: React.FC<PluginCardProps> = ({
                   id={`hg-ignore-all-${pkg.id}`}
                   type="button"
                   role="menuitem"
+                  tabIndex={-1}
                   className="hg-card-menu-item"
                   disabled={isAnyBusy}
                   onClick={() => {
-                    setMenuOpen(false);
+                    menuKeys.close();
                     onSetUpdateIgnore(pkg, 'all');
                   }}
                 >
@@ -215,10 +226,11 @@ export const PluginCard: React.FC<PluginCardProps> = ({
             id={infoBtnId}
             type="button"
             role="menuitem"
+            tabIndex={-1}
             className="hg-card-menu-item"
             disabled={isAnyBusy}
             onClick={() => {
-              setMenuOpen(false);
+              menuKeys.close();
               onOpenInfo(pkg, menuTriggerId);
             }}
           >
@@ -233,10 +245,11 @@ export const PluginCard: React.FC<PluginCardProps> = ({
                 id={opts.dangerAction.id}
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
                 className="hg-card-menu-item hg-card-menu-item-danger"
                 disabled={lifecycleLocked}
                 onClick={() => {
-                  setMenuOpen(false);
+                  menuKeys.close();
                   opts.dangerAction?.onClick();
                 }}
               >
@@ -250,35 +263,6 @@ export const PluginCard: React.FC<PluginCardProps> = ({
     </div>
   );
 
-  useEffect(() => {
-    if (!menuOpen) {
-      return;
-    }
-    const handlePointerDown = (event: PointerEvent) => {
-      const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
-      if (
-        menuWrapRef.current &&
-        !path.includes(menuWrapRef.current) &&
-        !menuWrapRef.current.contains(event.target as Node)
-      ) {
-        setMenuOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setMenuOpen(false);
-        const ownerDoc = menuWrapRef.current?.ownerDocument ?? document;
-        (ownerDoc.getElementById(menuTriggerId) as HTMLElement | null)?.focus?.();
-      }
-    };
-    const ownerDoc = menuWrapRef.current?.ownerDocument ?? document;
-    ownerDoc.addEventListener('pointerdown', handlePointerDown, true);
-    ownerDoc.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      ownerDoc.removeEventListener('pointerdown', handlePointerDown, true);
-      ownerDoc.removeEventListener('keydown', handleKeyDown, true);
-    };
-  }, [menuOpen, menuTriggerId]);
 
   useEffect(() => {
     if (isAnyBusy && menuOpen) {

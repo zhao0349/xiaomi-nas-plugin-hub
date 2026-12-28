@@ -32,6 +32,8 @@ export function resolvePickerPortalTarget(
 export interface MobilePickerSheetProps {
   isOpen: boolean;
   title: string;
+  id?: string;
+  confirmDisabled?: boolean;
   cancelLabel?: string;
   confirmLabel?: string;
   portalOriginRef: React.RefObject<PortalOriginLike | null>;
@@ -55,6 +57,8 @@ const SHEET_EXIT_FALLBACK_MS = 260;
 export function MobilePickerSheet({
   isOpen,
   title,
+  id,
+  confirmDisabled = false,
   cancelLabel = '取消',
   confirmLabel = '确定',
   portalOriginRef,
@@ -159,7 +163,7 @@ export function MobilePickerSheet({
   };
 
   const handleConfirm = () => {
-    if (!isOpen || closingRef.current) {
+    if (!isOpen || closingRef.current || confirmDisabled) {
       return;
     }
     onConfirm();
@@ -189,6 +193,7 @@ export function MobilePickerSheet({
     >
       <div
         ref={sheetRef}
+        id={id}
         className={`hg-picker-sheet${closing ? ' is-closing' : ''}`}
         role="dialog"
         aria-modal="true"
@@ -214,6 +219,7 @@ export function MobilePickerSheet({
           <button
             type="button"
             className="hg-picker-sheet-action is-confirm"
+            disabled={confirmDisabled}
             onClick={handleConfirm}
             data-testid={testId ? `${testId}-sheet-confirm` : undefined}
           >

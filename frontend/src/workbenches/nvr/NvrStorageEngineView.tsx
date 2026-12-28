@@ -62,27 +62,35 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   const usedPercent =
     poolTotal > 0 ? Math.max(0, Math.min(100, Math.round((poolUsed / poolTotal) * 100))) : 0;
 
+  const ret = Number(retentionDays);
+  const thr = Number(diskThreshold);
+  const seconds = Number(segmentSeconds);
+  const retentionInvalid = !Number.isInteger(ret) || ret < 1 || ret > 3650;
+  const thresholdInvalid = !Number.isInteger(thr) || thr < 50 || thr > 99;
+  const segmentInvalid = !Number.isInteger(seconds) || seconds < 30 || seconds > 600;
+  const retentionError = '保留天数需为 1 至 3650 之间的整数';
+  const thresholdError = '磁盘清理阈值需为 50 至 99 之间的整数';
+  const segmentError = '原片目标时长须为 30 到 600 之间的整数秒';
+  const formErrorId = React.useId();
+
   const handleSaveStorage = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
     const dir = selectedRecordingDir.trim();
-    const ret = Number(retentionDays);
-    const thr = Number(diskThreshold);
-    const seconds = Number(segmentSeconds);
     if (!dir) {
       setFormError('请先选择专用录像目录');
       return;
     }
-    if (!Number.isInteger(ret) || ret < 1 || ret > 3650) {
-      setFormError('保留天数需为 1 至 3650 之间的整数');
+    if (retentionInvalid) {
+      setFormError(retentionError);
       return;
     }
-    if (!Number.isInteger(thr) || thr < 50 || thr > 99) {
-      setFormError('磁盘清理阈值需为 50 至 99 之间的整数');
+    if (thresholdInvalid) {
+      setFormError(thresholdError);
       return;
     }
-    if (!Number.isInteger(seconds) || seconds < 30 || seconds > 600) {
-      setFormError('原片目标时长须为 30 到 600 之间的整数秒');
+    if (segmentInvalid) {
+      setFormError(segmentError);
       return;
     }
     if (!deviceTimeZone) {
@@ -154,7 +162,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   return (
     <div className="hg-nvr-storage-layout" data-testid="nvr-storage-engine-view">
       {formError ? (
-        <div className="hg-nvr-banner is-error" role="alert">
+        <div id={formErrorId} className="hg-nvr-banner is-error" role="alert">
           {formError}
         </div>
       ) : null}
@@ -206,6 +214,9 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
                 </label>
                 <HyperGlassNumberInput
                   id="nvr-retention-days"
+                  aria-invalid={retentionInvalid || undefined}
+                  aria-describedby={retentionInvalid && formError === retentionError ? formErrorId : undefined}
+                  required
                   stepperLabel="保留天数"
                   min={1}
                   max={3650}
@@ -220,6 +231,9 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
                 </label>
                 <HyperGlassNumberInput
                   id="nvr-disk-threshold"
+                  aria-invalid={thresholdInvalid || undefined}
+                  aria-describedby={thresholdInvalid && formError === thresholdError ? formErrorId : undefined}
+                  required
                   stepperLabel="容量上限"
                   min={50}
                   max={99}
@@ -234,7 +248,9 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
               <div>
                 <label className="hg-field-label" htmlFor="nvr-segment-seconds">原片目标时长（30–600 秒）</label>
                 <HyperGlassNumberInput id="nvr-segment-seconds" stepperLabel="原片时长" min={30} max={600} step={1} unit="秒"
-                  value={segmentSeconds} onChange={setSegmentSeconds} />
+                  aria-invalid={segmentInvalid || undefined}
+                  aria-describedby={segmentInvalid && formError === segmentError ? formErrorId : undefined}
+                  required value={segmentSeconds} onChange={setSegmentSeconds} />
               </div>
               <NvrTimeZonePicker value={deviceTimeZone} onChange={setDeviceTimeZone} ctx={runtimeCtx} />
             </div>

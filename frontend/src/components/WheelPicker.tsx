@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { prefersReducedMotion, stepWheelIndex } from '../lib/pluginWorkbenches';
+import { findEnabledPickerIndex, prefersReducedMotion, stepWheelIndex } from '../lib/pluginWorkbenches';
 
 export const WHEEL_ROW_HEIGHT = 40;
 
@@ -250,40 +250,40 @@ export function WheelColumn<T extends string = string>({
     if (disabled || options.length === 0) {
       return;
     }
+    let nextIndex = -1;
     switch (event.key) {
       case 'ArrowDown':
-        event.preventDefault();
-        commitIndex(stepWheelIndex(options.length, activeIndexRef.current, 1), true);
+      case 'ArrowUp': {
+        const direction = event.key === 'ArrowDown' ? 1 : -1;
+        nextIndex = findEnabledPickerIndex(options, activeIndexRef.current + direction, direction);
         break;
-      case 'ArrowUp':
-        event.preventDefault();
-        commitIndex(stepWheelIndex(options.length, activeIndexRef.current, -1), true);
-        break;
+      }
       case 'PageDown':
-        event.preventDefault();
-        commitIndex(stepWheelIndex(options.length, activeIndexRef.current, 5), true);
+      case 'PageUp': {
+        const direction = event.key === 'PageDown' ? 1 : -1;
+        const target = stepWheelIndex(options.length, activeIndexRef.current, 5 * direction);
+        nextIndex = findEnabledPickerIndex(options, target, direction);
+        if (nextIndex < 0) nextIndex = findEnabledPickerIndex(options, target, direction === 1 ? -1 : 1);
         break;
-      case 'PageUp':
-        event.preventDefault();
-        commitIndex(stepWheelIndex(options.length, activeIndexRef.current, -5), true);
-        break;
+      }
       case 'Home':
-        event.preventDefault();
-        commitIndex(0, true);
+        nextIndex = findEnabledPickerIndex(options, 0, 1);
         break;
       case 'End':
-        event.preventDefault();
-        commitIndex(options.length - 1, true);
+        nextIndex = findEnabledPickerIndex(options, options.length - 1, -1);
         break;
       case 'Enter':
-        if (onConfirmKey) {
+        if (onConfirmKey && !options[activeIndexRef.current]?.disabled) {
           event.preventDefault();
           onConfirmKey();
         }
-        break;
+        return;
       default:
-        break;
+        return;
     }
+    event.preventDefault();
+    if (nextIndex >= 0) commitIndex(nextIndex, true);
+
   };
 
   const activeOptionId = options[activeIndex] ? `${listboxId}-opt-${activeIndex}` : undefined;

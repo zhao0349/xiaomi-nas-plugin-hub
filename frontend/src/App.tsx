@@ -1,3 +1,4 @@
+import { useMenuKeyboard } from './lib/useMenuKeyboard';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   buildHubResourceUrl,
@@ -240,6 +241,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [editingWebApp, setEditingWebApp] = useState<WebAppCardItem | null>(null);
   const [busyWebAppKey, setBusyWebAppKey] = useState<string | null>(null);
   const hubMenuWrapRef = useRef<HTMLDivElement | null>(null);
+  const hubMenuKeys = useMenuKeyboard(hubMenuOpen, setHubMenuOpen, hubMenuWrapRef);
   const [hubOperations, setHubOperations] = useState<OperationSnapshot[]>([]);
   const prevActiveHubOpsRef = useRef<Map<string, OperationSnapshot>>(new Map());
   const pendingHubOpMetaRef = useRef(new Map<string, {
@@ -700,34 +702,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     return () => window.clearTimeout(timer);
   }, [catalog, marketVisible, loading, refreshing, fetchCatalog]);
 
-  useEffect(() => {
-    if (!hubMenuOpen) {
-      return;
-    }
-    const ownerDoc = hubMenuWrapRef.current?.ownerDocument ?? document;
-    const handlePointerDown = (event: PointerEvent) => {
-      const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
-      if (
-        hubMenuWrapRef.current &&
-        !path.includes(hubMenuWrapRef.current) &&
-        !hubMenuWrapRef.current.contains(event.target as Node)
-      ) {
-        setHubMenuOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setHubMenuOpen(false);
-        (ownerDoc.getElementById('hubMoreMenuBtn') as HTMLElement | null)?.focus?.();
-      }
-    };
-    ownerDoc.addEventListener('pointerdown', handlePointerDown, true);
-    ownerDoc.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      ownerDoc.removeEventListener('pointerdown', handlePointerDown, true);
-      ownerDoc.removeEventListener('keydown', handleKeyDown, true);
-    };
-  }, [hubMenuOpen]);
 
   const handlePasswordReset = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -2113,7 +2087,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
 
               {marketVisible && <NotificationBell />}
 
-              <div className="hg-topbar-menu-wrap" ref={hubMenuWrapRef}>
+              <div className="hg-topbar-menu-wrap" ref={hubMenuWrapRef} onBlur={hubMenuKeys.onBlur}>
                 <button
                   id="hubMoreMenuBtn"
                   data-testid="hg-hub-more-btn"
@@ -2122,7 +2096,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   aria-haspopup="menu"
                   aria-expanded={hubMenuOpen}
                   aria-label="更多操作"
-                  onClick={() => setHubMenuOpen((prev) => !prev)}
+                  onClick={hubMenuKeys.toggle}
+                  onKeyDown={hubMenuKeys.onTriggerKeyDown}
+                  aria-controls={hubMenuOpen ? "hubMoreMenuBtn-menu" : undefined}
                 >
                   <HyperGlassIcon name="menu-lines" size={18} />
                 </button>
@@ -2131,12 +2107,14 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   <div
                     className="hg-topbar-menu-popover"
                     role="menu"
+                    id={"hubMoreMenuBtn-menu"}
+                    onKeyDown={hubMenuKeys.onMenuKeyDown}
                     aria-label="插件中心更多操作"
                     data-testid="hg-hub-more-menu"
                   >
                     <div className="hg-menu-theme-section">
                       <div className="hg-menu-section-label">主题切换</div>
-                      <ThemeSwitch className="hg-menu-theme-switch" />
+                      <ThemeSwitch className="hg-menu-theme-switch" menu />
                     </div>
 
                     {marketVisible && (
@@ -2146,9 +2124,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                           id="addWebAppBtn"
                           type="button"
                           role="menuitem"
+                          tabIndex={-1}
                           className="hg-card-menu-item"
                           onClick={() => {
-                            setHubMenuOpen(false);
+                            hubMenuKeys.close();
                             handleOpenAddWebApp('hubMoreMenuBtn');
                           }}
                         >
@@ -2158,8 +2137,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                         <button
                           type="button"
                           role="menuitem"
+                          tabIndex={-1}
                           className="hg-card-menu-item"
-                          onClick={() => { setHubMenuOpen(false); setCustomInstallOpen(true); }}
+                          onClick={() => { hubMenuKeys.close(); setCustomInstallOpen(true); }}
                         >
                           <HyperGlassIcon name="download-install" size={15} />
                           <span>自定义安装</span>
@@ -2168,9 +2148,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                           id="diagnosticsBtn"
                           type="button"
                           role="menuitem"
+                          tabIndex={-1}
                           className="hg-card-menu-item"
                           onClick={() => {
-                            setHubMenuOpen(false);
+                            hubMenuKeys.close();
                             handleOpenDiagnostics('hubMoreMenuBtn');
                           }}
                         >
@@ -2180,9 +2161,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                         <button
                           type="button"
                           role="menuitem"
+                          tabIndex={-1}
                           className="hg-card-menu-item"
                           onClick={() => {
-                            setHubMenuOpen(false);
+                            hubMenuKeys.close();
                             setAboutOpen(true);
                           }}
                         >
@@ -2197,9 +2179,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                         id="changeLanPasswordBtn"
                         type="button"
                         role="menuitem"
+                        tabIndex={-1}
                         className="hg-card-menu-item"
                         onClick={() => {
-                          setHubMenuOpen(false);
+                          hubMenuKeys.close();
                           setAuthError(null);
                           setView('reset');
                         }}
@@ -2218,9 +2201,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                             id="lanLogoutBtn"
                             type="button"
                             role="menuitem"
+                            tabIndex={-1}
                             className="hg-card-menu-item hg-card-menu-item-danger"
                             onClick={() => {
-                              setHubMenuOpen(false);
+                              hubMenuKeys.close();
                               void handleLanLogout();
                             }}
                           >

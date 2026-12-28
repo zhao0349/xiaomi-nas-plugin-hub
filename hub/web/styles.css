@@ -3732,6 +3732,13 @@ input[type="number"]::-webkit-outer-spin-button {
   background: var(--surface-recessed);
 }
 
+/* A listbox keeps focus on its container; make its active row visibly focused. */
+.hg-picker-popover[role="listbox"]:focus-visible,
+.hg-sheet-dualline-list[role="listbox"]:focus-visible {
+  outline: none;
+}
+.hg-picker-popover[role="listbox"]:focus-visible .hg-picker-option.is-highlighted,
+.hg-sheet-dualline-list[role="listbox"]:focus-visible .hg-sheet-dualline-item.is-selected,
 .hg-picker-option:focus-visible {
   outline: none;
   box-shadow: var(--focus-ring);
@@ -3739,6 +3746,7 @@ input[type="number"]::-webkit-outer-spin-button {
 
 .hg-picker-option {
   width: 100%;
+  line-height: normal;
   padding: 8px 10px;
   border-radius: 9px;
   border: 1px solid transparent;
@@ -3755,6 +3763,12 @@ input[type="number"]::-webkit-outer-spin-button {
 .hg-picker-option:hover,
 .hg-picker-option.is-highlighted {
   background: var(--surface-recessed);
+}
+
+.hg-picker-option[aria-disabled="true"],
+.hg-sheet-dualline-item[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .hg-picker-option.is-selected {
@@ -4057,6 +4071,11 @@ input[type="number"]::-webkit-outer-spin-button {
   color: var(--accent-primary);
 }
 
+.hg-picker-sheet-action:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 /* Category II & Multi-Column Native Scroll-Snap Wheel */
 .hg-wheel-viewport {
   --hg-wheel-row-height: 40px;
@@ -4217,6 +4236,8 @@ input[type="number"]::-webkit-outer-spin-button {
 
 .hg-sheet-dualline-item {
   width: 100%;
+  line-height: normal;
+  color: var(--text-primary);
   padding: 12px 14px;
   border-radius: 12px;
   border: 1px solid var(--border-hairline);
@@ -7100,7 +7121,7 @@ html {
   transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
 
-.hg-diag-window-btn:hover:not(:disabled) {
+.hg-diag-window-btn:hover:not([aria-disabled="true"]) {
   color: var(--text-primary);
   border-color: var(--accent-primary);
 }
@@ -7112,7 +7133,7 @@ html {
   font-weight: 600;
 }
 
-.hg-diag-window-btn:disabled {
+.hg-diag-window-btn[aria-disabled="true"] {
   opacity: 0.48;
   cursor: not-allowed;
 }
