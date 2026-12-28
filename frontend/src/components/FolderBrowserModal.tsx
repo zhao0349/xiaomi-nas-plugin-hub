@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   deriveImmediateChildDirectories,
   getParentDirectoryPath,
@@ -65,6 +65,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
     }
     return directories[0] ? normalizeDirectoryPath(directories[0]) : '';
   });
+  const subfolderErrorId = useId();
   const [customSubfolder, setCustomSubfolder] = useState<string>('');
   const [subfolderNotice, setSubfolderNotice] = useState<string | null>(null);
   const [subfolderNoticeIsError, setSubfolderNoticeIsError] = useState<boolean>(false);
@@ -168,6 +169,8 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
 
   const activeNotice = liveInputError ?? subfolderNotice;
   const activeNoticeIsError = liveInputError !== null ? true : subfolderNoticeIsError;
+
+  const hasSubfolderError = activeNoticeIsError && Boolean(activeNotice);
 
   const navigateFromButton = (event: React.MouseEvent<HTMLButtonElement>, path: string) => {
     // Navigation removes the activated child (or turns a breadcrumb into text).
@@ -497,7 +500,8 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
           type="text"
           className="hg-input hg-folder-new-input"
           aria-label="新建子目录名称"
-          aria-invalid={activeNoticeIsError && Boolean(activeNotice)}
+          aria-invalid={hasSubfolderError}
+          aria-describedby={hasSubfolderError ? subfolderErrorId : undefined}
           disabled={!currentDir.trim() || creatingSubfolder}
           placeholder={
             currentDir.trim()
@@ -540,6 +544,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
       {activeNotice ? (
         <div
           className={activeNoticeIsError ? 'hg-modal-danger-box' : 'hg-modal-info-box'}
+          id={hasSubfolderError ? subfolderErrorId : undefined}
           role={activeNoticeIsError ? 'alert' : 'status'}
           data-testid="folder-browser-subfolder-notice"
         >

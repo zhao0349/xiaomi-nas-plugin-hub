@@ -1,13 +1,10 @@
 import React, { useCallback, useEffect, useRef } from 'react';
-import { cycleFocusIndex } from '../lib/modalStack';
+import { tabbableControls, nextModalTabStop } from '../lib/modalStack';
 import {
   isTopTransientModalLayer,
   pushTransientModalLayer,
   removeTransientModalLayer,
 } from '../lib/pluginWorkbenches';
-
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 let activeTransientModalStack: string[] = [];
 let nextTransientLayerGen = 0;
@@ -125,17 +122,9 @@ export function useModalKeyboardFocus({
       if (activeEl && container.contains(activeEl)) {
         return;
       }
-      const preferred = container.querySelector<HTMLElement>('[data-autofocus="true"]');
-      if (preferred) {
-        preferred.focus({ preventScroll: true });
-        return;
-      }
-      const focusables = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-      if (focusables.length > 0) {
-        focusables[0].focus({ preventScroll: true });
-      } else {
-        container.focus({ preventScroll: true });
-      }
+      const focusables = tabbableControls(container);
+      const preferred = focusables.find(el => el.dataset.autofocus === 'true');
+      (preferred ?? focusables[0] ?? container).focus({ preventScroll: true });
     });
 
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -154,25 +143,15 @@ export function useModalKeyboardFocus({
       }
 
       if (event.key === 'Tab' && dialogRef.current) {
-        const focusables = Array.from(
-          dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-        );
-        if (focusables.length === 0) {
-          event.preventDefault();
-          return;
-        }
         const currentRoot = dialogRef.current.getRootNode?.() as
           | (Document | ShadowRoot)
           | undefined;
         const activeEl =
           ((currentRoot && 'activeElement' in currentRoot ? currentRoot.activeElement : null) ??
             document.activeElement) as HTMLElement | null;
-        const currentIndex = activeEl ? focusables.indexOf(activeEl) : -1;
-        const nextIndex = cycleFocusIndex(currentIndex, focusables.length, event.shiftKey);
-        if (nextIndex >= 0) {
-          event.preventDefault();
-          focusables[nextIndex].focus();
-        }
+        const next = nextModalTabStop(dialogRef.current, activeEl, event.shiftKey);
+        event.preventDefault();
+        next?.focus();
       }
     };
 

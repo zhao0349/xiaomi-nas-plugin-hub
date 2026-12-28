@@ -24,6 +24,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.chromium_cdp import CDPClient, find_chromium_binary
+from scripts.check_picker_interactions import check_picker_interactions
 
 from hub.installer import HubInstaller
 from hub.manifest import CATEGORY_LABELS
@@ -548,6 +549,40 @@ def validate_expected_inner_checks(captures: list[dict[str, Any]]) -> list[str]:
     return failures
 
 
+def verify_update_check_focus(cdp: CDPClient, wait_u, press) -> None:
+    """Hold only the check response, so focus during and after a real keyboard action is observable."""
+    trigger = "document.getElementById('hg-uc-menu-btn-hub')"
+    section = "document.querySelector('[data-testid=hg-uc-uptodate-section] button')"
+    cdp.eval_js("document.getElementById('updateCenterBtn').click()")
+    wait_u(f"Boolean({trigger} || {section})")
+    if not cdp.eval_js(f"Boolean({trigger})"):
+        cdp.eval_js(f"{section}.click()")
+    wait_u(f"Boolean({trigger})")
+    cdp.eval_js("""(() => {
+        const original = window.fetch;
+        window.fetch = (url, init) => {
+            if (!String(url).endsWith('/api/updates/check')) return original(url, init);
+            // Return the local fixture's existing snapshot, without checking external sources.
+            window.fetch = original;
+            return new Promise(resolve => {
+                window.releaseSingleCheck = () => resolve(original(String(url).slice(0, -6), {
+                    credentials: 'same-origin', headers: init.headers,
+                }));
+            });
+        };
+    })()""")
+    cdp.eval_js(f"{trigger}.focus()")
+    press("Enter", 13)
+    wait_u("document.activeElement?.getAttribute('role') === 'menuitem' && document.activeElement.textContent.includes('检查更新')")
+    press("Enter", 13)
+    wait_u(f"{trigger}?.getAttribute('aria-disabled') === 'true' && document.activeElement === {trigger}")
+    press("Enter", 13)
+    wait_u(f"{trigger}?.getAttribute('aria-expanded') === 'false'")
+    cdp.eval_js("window.releaseSingleCheck(); delete window.releaseSingleCheck")
+    wait_u(f"{trigger}?.getAttribute('aria-disabled') !== 'true' && document.activeElement === {trigger}")
+    cdp.eval_js("document.querySelector('button[aria-label=关闭更新中心]').click()")
+
+
 def run_walkthrough(output_dir: Path) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     dm_mod, chrome_bin = _load_devicemanager_module(), find_chromium_binary()
@@ -740,6 +775,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         try:
             cdp = CDPClient(ws_url)
             cdp.call("Page.enable"); cdp.call("Runtime.enable"); cdp.call("DOM.enable")
+            check_picker_interactions(cdp, REPO_ROOT, root / "picker-interactions")
             gw_p, lan_p, cur_w = gw_srv.server_port, hub_lan.server_port, 1280
 
             def set_env(w: int, h: int, dpr: float, mob: bool, theme: str) -> None:
@@ -776,20 +812,20 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             checked_menu_keys: set[str] = set()
 
+            def press(key: str, virtual: int) -> None:
+                for event_type in ("keyDown", "keyUp"):
+                    event: dict[str, Any] = {"type": event_type, "key": key, "code": key, "windowsVirtualKeyCode": virtual}
+                    # With no text, CDP keyDown does not synthesize Enter's
+                    # native button activation (Chromium's keypress event).
+                    if key == "Enter" and event_type == "keyDown":
+                        event.update(text="\r", unmodifiedText="\r")
+                    cdp.call("Input.dispatchKeyEvent", event)
+
             def check_menu_keys(trigger_id: str) -> None:
                 if trigger_id in checked_menu_keys:
                     return
                 trigger = f"document.getElementById({json.dumps(trigger_id)})"
                 cdp.eval_js(f"{trigger}.focus()")
-
-                def press(key: str, virtual: int) -> None:
-                    for event_type in ("keyDown", "keyUp"):
-                        event: dict[str, Any] = {"type": event_type, "key": key, "code": key, "windowsVirtualKeyCode": virtual}
-                        # With no text, CDP keyDown does not synthesize Enter's
-                        # native button activation (Chromium's keypress event).
-                        if key == "Enter" and event_type == "keyDown":
-                            event.update(text="\r", unmodifiedText="\r")
-                        cdp.call("Input.dispatchKeyEvent", event)
 
                 def focused_edge(edge: str) -> str:
                     return f"""(() => {{
@@ -1140,6 +1176,8 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             esc()
             wait_u("Boolean(!document.querySelector('[data-testid=\"hg-diagnostics-modal\"]'))", 5.0)
 
+            verify_update_check_focus(cdp, wait_u, press)
+
             # Verify simplified plugin info modal and storage breakdown
             choose_menu_item("hg-card-menu-trigger-dockerctl", "hg-plugin-info-trigger-dockerctl")
             wait_u("Boolean(document.querySelector('[data-testid=\"hg-storage-toggle-dockerctl\"]'))", 5.0)
@@ -1246,6 +1284,17 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             time.sleep(0.35)
             cdp.eval_js("document.getElementById('webdav-select-nas-dir-btn')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-breadcrumbs\"]') && document.querySelector('[data-testid=\"folder-browser-refresh-btn\"]:not(:disabled)'))", 6.0)
+            field = "document.querySelector('input[aria-label=新建子目录名称]')"
+            cdp.eval_js(f"{field}.focus()")
+            cdp.call("Input.insertText", {"text": "A/B"})
+            wait_u(f"""(() => {{
+                const el = {field}, error = document.getElementById(el.getAttribute('aria-describedby'));
+                return el.getAttribute('aria-invalid') === 'true' && error?.getAttribute('role') === 'alert'
+                    && error.textContent.trim().length > 0;
+            }})()""")
+            cdp.eval_js(f"{field}.select()")
+            cdp.call("Input.insertText", {"text": "valid"})
+            wait_u(f"{field}.getAttribute('aria-invalid') === 'false' && !{field}.hasAttribute('aria-describedby')")
             # If opened in a child folder, navigate up to root first; wait until directory fetch settles before inspecting/clicking
             if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"folder-browser-up-btn\"]:not(:disabled)'))"):
                 cdp.eval_js("document.querySelector('[data-testid=\"folder-browser-up-btn\"]')?.click()")

@@ -1583,7 +1583,7 @@ input[type="number"]::-webkit-outer-spin-button {
   }
 }
 
-.hg-btn:hover:not(:disabled) {
+.hg-btn:hover:not(:disabled, [aria-disabled="true"]) {
   transform: translateY(-0.5px);
   background-color: var(--btn-glass-bg-hover-color);
   background-image: var(--btn-glass-sheen-hover);
@@ -1596,12 +1596,13 @@ input[type="number"]::-webkit-outer-spin-button {
   box-shadow: var(--focus-ring), var(--btn-glass-shadow);
 }
 
-.hg-btn:active:not(:disabled) {
+.hg-btn:active:not(:disabled, [aria-disabled="true"]) {
   transform: translateY(0.5px) scale(0.985);
   box-shadow: var(--btn-glass-shadow-active);
 }
 
-.hg-btn:disabled {
+.hg-btn:disabled,
+.hg-btn[aria-disabled="true"] {
   opacity: 0.55;
   cursor: not-allowed;
 }
@@ -1670,7 +1671,7 @@ input[type="number"]::-webkit-outer-spin-button {
   box-shadow: var(--btn-glass-shadow);
 }
 
-.hg-btn.hg-btn-glass:hover:not(:disabled) {
+.hg-btn.hg-btn-glass:hover:not(:disabled, [aria-disabled="true"]) {
   background-color: var(--btn-glass-bg-hover-color);
   background-image: var(--btn-glass-sheen-hover);
   border-color: var(--btn-glass-border-hover);

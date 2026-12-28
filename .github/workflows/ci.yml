@@ -109,6 +109,7 @@ jobs:
               "package.json",
               "package-lock.json",
               "scripts/chromium_cdp.py",
+              "scripts/check_picker_interactions.py",
               "scripts/ui_smoke_walkthrough.py",
               "tsconfig.json",
               "vite.config.mts",

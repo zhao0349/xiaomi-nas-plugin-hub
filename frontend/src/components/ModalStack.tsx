@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import { HyperGlassIcon } from './HyperGlassIcon';
-import { cycleFocusIndex, type ModalStackEntry } from '../lib/modalStack';
+import { tabbableControls, nextModalTabStop, type ModalStackEntry } from '../lib/modalStack';
 import { acquireModalScrollLock, resolveScrollLockTarget } from '../lib/modalScrollLock';
 import { isTransientModalLayerTop, registerTransientModalLayer } from './useModalKeyboardFocus';
 
@@ -54,9 +54,6 @@ export interface ModalStackHostProps<TPayload = unknown> {
   renderFooter: (props: ModalRenderProps<TPayload>) => React.ReactNode;
   busy?: boolean;
 }
-
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export function ModalStackHost<TPayload = unknown>({
   stack,
@@ -152,13 +149,11 @@ export function ModalStackHost<TPayload = unknown>({
     if (activeEl && dialogNode.contains(activeEl)) {
       return;
     }
-    const focusables = Array.from(
-      dialogNode.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-    );
+    const focusables = tabbableControls(dialogNode);
     if (focusables.length > 0) {
       // Focus the primary cancel or close button initially for safe keyboard operation
       const preferred =
-        dialogNode.querySelector<HTMLElement>('[data-autofocus="true"]') ??
+        focusables.find(el => el.dataset.autofocus === 'true') ??
         focusables[0];
       focusElementWithoutScroll(preferred);
     } else {
@@ -188,29 +183,15 @@ export function ModalStackHost<TPayload = unknown>({
       }
 
       if (event.key === 'Tab' && topDialogRef.current) {
-        const focusables = Array.from(
-          topDialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-        );
-        if (focusables.length === 0) {
-          event.preventDefault();
-          return;
-        }
         const currentRoot = topDialogRef.current.getRootNode?.() as
           | (Document | ShadowRoot)
           | undefined;
         const activeEl =
           ((currentRoot && 'activeElement' in currentRoot ? currentRoot.activeElement : null) ??
             (typeof document !== 'undefined' ? document.activeElement : null)) as HTMLElement | null;
-        const currentIndex = activeEl ? focusables.indexOf(activeEl) : -1;
-        const nextIndex = cycleFocusIndex(
-          currentIndex,
-          focusables.length,
-          event.shiftKey,
-        );
-        if (nextIndex >= 0) {
-          event.preventDefault();
-          focusables[nextIndex].focus();
-        }
+        const next = nextModalTabStop(topDialogRef.current, activeEl, event.shiftKey);
+        event.preventDefault();
+        next?.focus();
       }
     };
 

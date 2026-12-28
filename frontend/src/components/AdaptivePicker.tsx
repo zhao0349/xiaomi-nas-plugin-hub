@@ -1,3 +1,4 @@
+import { tabbableControls } from '../lib/modalStack';
 import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -64,11 +65,6 @@ export function useMobilePicker(): boolean {
 function activeElement(origin: Element): Element | null {
   const root = origin.getRootNode() as Document | ShadowRoot;
   return root.activeElement ?? origin.ownerDocument.activeElement;
-}
-
-function tabbableControls(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>('button, [href], input, select, textarea, [tabindex]'))
-    .filter(element => element.tabIndex >= 0 && !element.matches(':disabled') && element.getClientRects().length > 0);
 }
 
 function scrollActiveOption(list: HTMLElement, id?: string) {

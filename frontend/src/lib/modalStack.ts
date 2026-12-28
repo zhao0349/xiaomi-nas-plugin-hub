@@ -93,3 +93,26 @@ export function cycleFocusIndex(
   }
   return currentIndex === totalFocusable - 1 ? 0 : currentIndex + 1;
 }
+
+export function tabbableControls(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>('button, [href], input, select, textarea, [tabindex]'))
+    .filter(element => element.tabIndex >= 0 && !element.matches(':disabled') && element.getClientRects().length > 0);
+}
+
+/** Follow DOM order even if a widget moved focus to an in-dialog tabindex=-1
+ * element (for example, a directory list whose focused child was replaced). */
+export function nextModalTabStop(
+  container: HTMLElement,
+  activeEl: HTMLElement | null,
+  shiftKey: boolean,
+): HTMLElement | undefined {
+  const controls = tabbableControls(container);
+  const currentIndex = activeEl ? controls.indexOf(activeEl) : -1;
+  if (currentIndex < 0 && activeEl && container.contains(activeEl)) {
+    const direction = shiftKey ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING;
+    const ordered = shiftKey ? [...controls].reverse() : controls;
+    const neighbor = ordered.find(el => activeEl.compareDocumentPosition(el) & direction);
+    if (neighbor) return neighbor;
+  }
+  return controls[cycleFocusIndex(currentIndex, controls.length, shiftKey)];
+}

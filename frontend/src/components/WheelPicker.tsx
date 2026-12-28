@@ -157,16 +157,23 @@ export function WheelColumn<T extends string = string>({
       return;
     }
     const handleScrollEnd = () => {
-      if (programmaticTargetRef.current === null) {
-        return;
-      }
+      const wasProgrammatic = programmaticTargetRef.current !== null;
       clearProgrammaticTarget();
       if (disabled || optionsRef.current.length === 0) {
         return;
       }
       const settledIdx = resolveWheelIndexFromScrollTop(el.scrollTop, optionsRef.current.length);
       const settledOpt = optionsRef.current[settledIdx];
-      if (settledOpt && !settledOpt.disabled && settledIdx !== activeIndexRef.current) {
+      if (settledOpt?.disabled) {
+        // Let the gesture pass disabled rows; only recenter after it actually
+        // stops. Scrolling back to the last accepted row isn't a new choice.
+        const accepted = activeIndexRef.current;
+        if (optionsRef.current[accepted] && !optionsRef.current[accepted].disabled) {
+          el.scrollTop = accepted * WHEEL_ROW_HEIGHT;
+        }
+        return;
+      }
+      if (wasProgrammatic && settledOpt && settledIdx !== activeIndexRef.current) {
         activeIndexRef.current = settledIdx;
         lastScrolledIndexRef.current = settledIdx;
         setActiveIndex(settledIdx);
