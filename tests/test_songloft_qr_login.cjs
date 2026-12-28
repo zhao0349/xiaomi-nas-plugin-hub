@@ -18,7 +18,7 @@ function fixture(...steps) {
   const jar = {
     addFromHeaders() {}, clear: () => cookies.clear(), purgeExpired() {},
     add: ([item]) => cookies.set(item.name, item), getValue: name => cookies.get(name)?.value,
-    getCookieHeader: () => "",
+    getCookieHeader: () => "", export: () => [...cookies.values()],
   };
   const ctx = {
     URL, URLSearchParams, btoa, setTimeout, clearTimeout,
@@ -48,7 +48,7 @@ function fixture(...steps) {
     exchangeToken(pass, id, cUserId) {
       const mina = {
         cookieJar: jar, tokenInfo: { services: {} },
-        refreshByPassToken(p, uid, sid) { return ctx.hubExchangeServiceToken(this, p, uid, sid, 12, 10); },
+        refreshByPassToken(p, uid, sid) { return ctx.hubExchangeServiceToken(this, p, uid, sid, 12, 10, new URL(service).origin); },
       };
       class Client {
         constructor(info) { this.info = info; }
@@ -59,7 +59,7 @@ function fixture(...steps) {
   };
   const saved = [];
   const auth = { qrLogins: new Map([["flow", qr]]), startTokenRefresh() {},
-    async setupMinaClient(...args) { saved.push(args); } };
+    async setupMinaClient(...args) { saved.push(args); return true; } };
   // Mirror hubStartQr's first background poll. Drain synthetic fetch promises
   // before simulating the next workbench request.
   const poll = async () => {
@@ -167,7 +167,7 @@ test("a failed storage write preserves the bound speaker and does not report suc
 
 test("a rejected QR credential renews before local expiry and cannot overwrite a newer binding", async () => {
   const { ctx, auth, saved } = fixture();
-  const client = {};
+  const client = { buildApiCookies: () => "fixture" };
   const account = { login_method: "qrcode", user_id: "123", pass_token: "previous" };
   auth.configManager = { async getAccount() { return account; } };
   auth.accountManager = { getMinaClient: () => client };
@@ -176,14 +176,16 @@ test("a rejected QR credential renews before local expiry and cannot overwrite a
     assert.deepEqual([id, pass, uid], ["123", "previous", "123"]);
     return false;
   };
+  assert.equal(ctx.hubMarkRejected(client, client, "fixture"), true);
   assert.equal(await ctx.hubRefreshRejected(auth, "123"), false);
   assert.equal(client.hubRejected, true);
   assert.equal(account.pass_token, "previous");
   const result = { tokenInfo: { user_id: "123", services: {} }, passToken: "rotated" };
-  assert.equal(await ctx.hubCommitRenewal(auth, "123", "previous", result), true);
-  assert.deepEqual(saved[0], ["123", result.tokenInfo, "rotated"]);
+  assert.equal(await ctx.hubCommitRenewal(auth, "123", "previous", result, 0), true);
+  assert.deepEqual(saved[0].slice(0, 3), ["123", result.tokenInfo, "rotated"]);
+  assert.equal(saved[0][3].epoch, 0);
   account.pass_token = "rebound";
-  assert.equal(await ctx.hubCommitRenewal(auth, "123", "previous", result), false);
+  assert.equal(await ctx.hubCommitRenewal(auth, "123", "previous", result, 0), false);
   assert.equal(saved.length, 1);
 });
 
@@ -269,4 +271,56 @@ test("a trusted login link survives an unusable image and starts exactly one bou
   } finally {
     ctx.hubCancelQr(auth, "flow");
   }
+});
+
+test("concurrent account and device writes preserve other edits and reject an old generation", async () => {
+  const { ctx } = fixture();
+  let rows = [{ id: "one", pass_token: "same", devices: [{device_id:"d"}] }];
+  const config = { getAccounts: async () => rows, async saveAccounts(next) {
+    await new Promise(done => setImmediate(done)); rows = next;
+  }};
+  await Promise.all([
+    ctx.hubSaveQrAccount(config, "one", {user_id:"one", services:{}}, "same"),
+    ctx.hubSaveQrAccount(config, "two", {user_id:"two", services:{}}, "new"),
+    ctx.hubEditAccount(config, "device", "one", {name:"Speaker"}, "d"),
+  ]);
+  assert.deepEqual(Array.from(rows, r => r.id), ["one", "two"]);
+  assert.equal(rows[0].devices[0].name, "Speaker");
+  let published = false;
+  assert.equal(await ctx.hubSaveQrAccount(config, "one", {user_id:"one",services:{}}, "stale",
+    { epoch: 0, previous: "same" }, () => {published=true;}), false);
+  assert.equal(published, false);
+  assert.equal(rows[0].pass_token, "same");
+});
+
+test("credential cookie selection uses target host, path and expiry, not the first name", () => {
+  const { ctx } = fixture();
+  const target = "https://api2.mina.mi.com/admin/v2/device_list";
+  const jar = { export: () => [
+    {name:"t",value:"other",domain:"account.xiaomi.com",path:"/"},
+    {name:"t",value:"redirect",domain:"api2.mina.mi.com",path:"/sts"},
+    {name:"t",value:"expired",domain:"api2.mina.mi.com",path:"/admin/v2",expires:0},
+    {name:"t",value:"host-only",domain:"mi.com",path:"/admin/v2",hubHostOnly:true},
+    {name:"t",value:"global",domain:"mi.com",path:"/"},
+    {name:"t",value:"valid",domain:"api2.mina.mi.com",path:"/admin"},
+  ] };
+  assert.equal(ctx.hubCookie(jar, target, "t"), "valid");
+  const old = {buildApiCookies: () => "same"}, newer = {buildApiCookies: () => "same"};
+  old.hubCurrent = () => newer;
+  assert.equal(ctx.hubMarkRejected(old, old, "same"), false);
+  assert.equal(newer.hubRejected, undefined);
+  assert.equal(ctx.hubMarkRejected(old, newer, "same"), true);
+  assert.equal(newer.hubRejected, true);
+});
+
+test("logout invalidates the in-memory client even when storing the logout fails", async () => {
+  const { ctx } = fixture();
+  const manager = {minaClients: new Map([["a", {}]]), configManager: {
+    getAccounts: async () => [{id:"a"}],
+    saveAccounts: async () => { throw new Error("fixture write failure"); },
+  }};
+  const pending = ctx.hubEndSession(manager, "a", false);
+  assert.equal(manager.minaClients.has("a"), false);
+  await assert.rejects(pending, /fixture write failure/);
+  assert.equal(manager.minaClients.has("a"), false);
 });

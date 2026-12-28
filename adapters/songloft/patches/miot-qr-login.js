@@ -37,6 +37,7 @@ function hubLoginCookies(jar, url, headers) {
     if (!/(^|\.)(xiaomi\.com|mi\.com)$/.test(domain) ||
         (host !== domain && !host.endsWith("." + domain))) continue;
     cookie.domain = domain;
+    cookie.hubHostOnly = !raw.split(";").slice(1).some(s => /^\s*domain\s*=/i.test(s));
     // The SDK defaults to the whole request path. A cookie without Path
     // belongs to its directory, so a sibling endpoint can rotate or clear it.
     cookie.path = parsed.pathname.slice(0, parsed.pathname.lastIndexOf("/")) || "/";
@@ -62,6 +63,22 @@ function hubLoginCookies(jar, url, headers) {
     if (cookie.expires <= now || !hubLoginValue(cookie.value)) cookie.value = "";
     jar.add([cookie]);
   }
+}
+
+// Select the cookie the consuming endpoint can actually use; a successful
+// redirect may also have set the same name for another host or a narrower path.
+function hubCookie(jar, target, name) {
+  const url = new URL(target), path = url.pathname || "/", host = url.hostname.toLowerCase();
+  const now = Date.now();
+  let best;
+  for (const c of jar.export()) {
+    const domain = c.domain, scope = c.path || "/";
+    if (c.name !== name || (c.expires !== undefined && c.expires <= now) ||
+        (host !== domain && (c.hubHostOnly || !host.endsWith("." + domain))) ||
+        (path !== scope && !(path.startsWith(scope) && (scope.endsWith("/") || path[scope.length] === "/")))) continue;
+    if (!best || scope.length > best.path.length) best = c;
+  }
+  return hubLoginValue(best?.value);
 }
 
 async function hubLoginRequest(url, agent, cookies, timeout) {
@@ -181,7 +198,7 @@ async function hubPollQR(qr) {
   if (!(typeof data.userId === "string" || Number.isSafeInteger(data.userId)) ||
       (!data.passToken && typeof data.location !== "string")) throw new HubLoginError("QR_INVALID");
   qr.cookieJar.purgeExpired();
-  const passToken = hubLoginValue(data.passToken || qr.cookieJar.getValue("passToken"));
+  const passToken = hubLoginValue(data.passToken || hubCookie(qr.cookieJar, HUB_ACCOUNT + "/pass/serviceLogin", "passToken"));
   const userId = String(data.userId);
   if (!passToken || !/^\d+$/.test(userId)) throw new HubLoginError("QR_INVALID");
   // Never follow the unsigned confirmation location. Exchange only on the
@@ -193,11 +210,11 @@ async function hubPollQR(qr) {
 
 // Keep MinaAuth's nonce extraction, clientSign and token lifetime. Neither an
 // HTTP error with a cookie nor a cookie left over from serviceLogin is a grant.
-async function hubExchangeServiceToken(auth, passToken, userId, sid, lifetime, redirects) {
+async function hubExchangeServiceToken(auth, passToken, userId, sid, lifetime, redirects, apiBase) {
   const deadline = Date.now() + 26000;
   const service = HUB_ACCOUNT + "/pass/serviceLogin?sid=" + encodeURIComponent(sid) + "&_json=true";
   const cookies = ["passToken=" + passToken, "userId=" + userId, "deviceId=" + auth.deviceId, "sdkVersion=3.8.6"];
-  const cUserId = auth.cookieJar.getValue("cUserId");
+  const cUserId = hubCookie(auth.cookieJar, service, "cUserId");
   if (cUserId) cookies.push("cUserId=" + cUserId);
   try {
     const response = await hubLoginRequest(service, auth.userAgent, cookies.join("; "), 10000);
@@ -215,7 +232,7 @@ async function hubExchangeServiceToken(auth, passToken, userId, sid, lifetime, r
     const jar = auth.cookieJar;
     jar.clear();
     hubLoginCookies(jar, service, response.headers);
-    const rotated = hubLoginValue(jar.getValue("passToken"));
+    const rotated = hubLoginValue(hubCookie(jar, service, "passToken"));
     jar.clear();
     for (let hop = 0; hop <= redirects; hop++) {
       if (auth.qr?.cancelled) throw new HubLoginError("QR_GONE");
@@ -231,12 +248,13 @@ async function hubExchangeServiceToken(auth, passToken, userId, sid, lifetime, r
         continue;
       }
       jar.purgeExpired();
-      const token = hubLoginValue(jar.getValue("serviceToken"));
-      const id = jar.getValue("userId");
+      const target = apiBase + "/admin/v2/device_list";
+      const token = hubCookie(jar, target, "serviceToken");
+      const id = hubCookie(jar, target, "userId");
       if (!token || (id && id !== userId)) break;
       auth.tokenInfo.user_id = userId;
       auth.tokenInfo.services[sid] = {
-        service_token: token, ssecurity: jar.getValue("ssecurity") || security,
+        service_token: token, ssecurity: hubCookie(jar, target, "ssecurity") || security,
         expires_at: Date.now() + lifetime * 3600000,
       };
       return { state: "success", tokenInfo: auth.tokenInfo, passToken: rotated || passToken };
@@ -259,25 +277,90 @@ async function hubVerifySpeaker(client, base, timeout = 10000) {
 // An explicit 401 is stronger evidence than the local scheduled-refresh
 // threshold. Keep the SDK's per-account cooldown around this callback.
 async function hubRefreshRejected(service, id) {
-  const account = await service.configManager.getAccount(id);
+  const config = service.configManager, epoch = hubEpoch(config, id);
+  const current = service.accountManager.getMinaClient(id);
+  const account = await config.getAccount(id);
+  if (epoch !== hubEpoch(config, id) || current !== service.accountManager.getMinaClient(id)) return false;
   if (account?.login_method !== "qrcode") return service.refreshToken(id);
-  const client = service.accountManager.getMinaClient(id);
-  if (client) client.hubRejected = true;
   if (!account.pass_token || !account.user_id) return false;
   return service.refreshServiceTokenByPassToken(id, account.pass_token, account.user_id);
 }
 
-async function hubCommitRenewal(service, id, previous, result) {
-  const account = await service.configManager.getAccount(id);
-  // Do not overwrite a newer binding while a background refresh was in flight.
-  if (!account || account.pass_token !== previous) return false;
-  if (account.login_method === "qrcode" && id === result.tokenInfo.user_id) {
-    await service.setupMinaClient(id, result.tokenInfo, result.passToken);
-  } else {
-    await service.setupMinaClient(id, result.tokenInfo);
-    await service.saveTokenInfo(id, result.tokenInfo);
-  }
+// A cached token can be rejected before its advertised expiry. Only an
+// explicit 401 on the startup path permits a single standard QR renewal.
+async function hubColdRejected(service, id, userId, usedToken, epoch) {
+  const config = service.configManager, a = await config.getAccount(id);
+  if (!a || hubEpoch(config, id) !== epoch || a.login_method !== "qrcode" ||
+      a.user_id !== userId || a.services?.micoapi?.service_token !== usedToken || !a.pass_token) return false;
+  return service.refreshServiceTokenByPassToken(id, a.pass_token, userId);
+}
+
+function hubMarkRejected(client, dispatched, sentCookie) {
+  const current = client.hubCurrent ? client.hubCurrent() : client;
+  if (!current || current !== dispatched || current.buildApiCookies() !== sentCookie) return false;
+  current.hubRejected = true;
   return true;
+}
+
+function hubEpoch(config, id) { return config.hubEpochs?.get(id) || 0; }
+function hubBump(config, id) {
+  if (!config.hubEpochs) config.hubEpochs = new Map();
+  config.hubEpochs.set(id, hubEpoch(config, id) + 1);
+}
+
+// Cover the complete read/modify/save/publish operation, not just saveAccounts.
+// Never hold this queue over network validation. A failed writer releases it.
+function hubAccountWrite(config, operation) {
+  const result = (config.hubAccountsTail || Promise.resolve()).then(async () =>
+    operation((await config.getAccounts()).slice()));
+  config.hubAccountsTail = result.catch(() => {});
+  return result;
+}
+
+function hubEditAccount(config, kind, id, data, deviceId) {
+  return hubAccountWrite(config, async rows => {
+    const at = rows.findIndex(a => a.id === id);
+    if (kind === "add") {
+      if (at >= 0) throw new Error("Account already exists");
+      rows.push(data);
+    } else {
+      if (at < 0) throw new Error("Account not found");
+      if (kind === "remove") rows.splice(at, 1);
+      else {
+        if (kind === "merge") data = data(rows[at]);
+        if (kind === "device") {
+          const devices = rows[at].devices.slice(), pos = devices.findIndex(d => d.device_id === deviceId);
+          if (pos < 0) throw new Error("Device not found");
+          devices[pos] = { ...devices[pos], ...data };
+          data = { devices };
+        }
+        rows[at] = { ...rows[at], ...data, updated_at: new Date().toISOString() };
+      }
+    }
+    await config.saveAccounts(rows);
+    if (kind === "add" || kind === "remove" || ["services", "user_id", "pass_token", "password", "login_method"]
+        .some(k => Object.prototype.hasOwnProperty.call(data || {}, k))) hubBump(config, id);
+  });
+}
+
+async function hubEndSession(manager, id, remove) {
+  // Preserve the SDK's immediate local sign-out even when storage fails.
+  // A bind already waiting ahead of us may still publish while we wait.
+  manager.minaClients.delete(id);
+  try {
+    await hubEditAccount(manager.configManager, remove ? "remove" : "update", id,
+      remove ? undefined : { services: {}, pass_token: "" });
+  } finally {
+    manager.minaClients.delete(id);
+  }
+  if (remove) await manager.configManager.removePlaylistProgressByAccount(id);
+}
+
+async function hubCommitRenewal(service, id, previous, result, epoch) {
+  const a = await service.configManager.getAccount(id);
+  if (!a || a.pass_token !== previous) return false;
+  const qrPass = a.login_method === "qrcode" && id === result.tokenInfo.user_id ? result.passToken : undefined;
+  return service.setupMinaClient(id, result.tokenInfo, qrPass, { epoch, previous });
 }
 
 async function hubExchangeQr(qr, auth, Client, base, passToken, userId, cUserId) {
@@ -323,18 +406,24 @@ async function hubStartQr(service, id, qr) {
 
 // Publish the client only after saving the service and renewal credentials
 // together. Avoid mutating the SDK's cached accounts on a failed storage write.
-async function hubSaveQrAccount(config, id, tokenInfo, passToken) {
-  const accounts = (await config.getAccounts()).slice();
-  const index = accounts.findIndex(account => account.id === id);
-  const now = new Date().toISOString();
-  const previous = accounts[index] || {
-    id, account: id, password: "", devices: [], last_selected_device_id: "", created_at: now,
-  };
-  accounts[index < 0 ? accounts.length : index] = {
-    ...previous, updated_at: now, auth_type: "token", login_method: "qrcode",
-    user_id: id, pass_token: passToken, services: tokenInfo.services,
-  };
-  await config.saveAccounts(accounts);
+function hubSaveQrAccount(config, id, tokenInfo, passToken, expected, publish) {
+  return hubAccountWrite(config, async accounts => {
+    const index = accounts.findIndex(a => a.id === id);
+    if (expected && (hubEpoch(config, id) !== expected.epoch ||
+        (expected.previous !== undefined && accounts[index]?.pass_token !== expected.previous) ||
+        (expected.cached !== undefined && accounts[index]?.services?.micoapi?.service_token !== expected.cached))) return false;
+    if (index < 0 && !passToken) return false;
+    const now = new Date().toISOString();
+    const account = accounts[index] || { id, account: id, password: "", devices: [],
+      last_selected_device_id: "", created_at: now };
+    accounts[index < 0 ? accounts.length : index] = { ...account, updated_at: now,
+      auth_type: "token", user_id: tokenInfo.user_id || id, services: tokenInfo.services,
+      ...(passToken ? { login_method: "qrcode", pass_token: passToken } : {}) };
+    await config.saveAccounts(accounts);
+    hubBump(config, id);
+    if (publish) publish();
+    return true;
+  });
 }
 
 // Songloft serializes requests to a plugin. Keep slow Xiaomi requests off the

@@ -82,9 +82,10 @@ def _adapt_miot_login(script: str) -> str:
         ("async exchangeToken(e,t,i){", "updateState(e,t){",
          "async exchangeToken(e,t,i){return hubExchangeQr(this,new ke,gi,$i,e,t,i)}"),
         ("async exchangeServiceToken(e,t,i){", "async verifyTicket(e){",
-         "async exchangeServiceToken(e,t,i){return hubExchangeServiceToken(this,e,t,i,Oi,As)}"),
+         "async exchangeServiceToken(e,t,i){return hubExchangeServiceToken(this,e,t,i,Oi,As,$i)}"),
         ("async validateToken(){", "buildApiCookies(){",
-         "async validateToken(){try{await hubVerifySpeaker(this,$i);return true}catch{return false}}"),
+         "async validateToken(){try{await hubVerifySpeaker(this,$i);return true}"
+         "catch(err){this.hubValidationDenied=err.message===\"QR_HTTP_401\";return false}}"),
         ("async startQRCodeLogin(e){", "async getAuthStatus(e){",
          "async startQRCodeLogin(e){return hubStartQr(this,e,new Sa)}"
          "async pollQRCode(e){return hubPollQrLogin(this,e)}"),
@@ -94,21 +95,69 @@ def _adapt_miot_login(script: str) -> str:
             raise ValueError("Pinned MIoT authentication source does not match: " + start)
         begin = script.index(start)
         script = script[:begin] + replacement + script[script.index(end, begin):]
+    # The pinned SDK has four writers of its shared accounts.json. Serialize
+    # every read/modify/write, including account removal and device edits.
+    for anchor, body in (
+        ("async addAccount(e){let t=await this.getAccounts();", 'return hubEditAccount(this,"add",e.id,e)'),
+        ("async updateAccount(e,t){let i=await this.getAccounts(),", 'return hubEditAccount(this,"update",e,t)'),
+        ("async removeAccount(e){let t=await this.getAccounts(),", 'await hubEditAccount(this,"remove",e);await this.removePlaylistProgressByAccount(e)'),
+        ("async updateDevice(e,t,i){let n=await this.getAccounts(),", 'return hubEditAccount(this,"device",e,i,t)'),
+    ):
+        if script.count(anchor) != 1:
+            raise ValueError("Pinned MIoT account store method does not match: " + anchor)
+        start = script.index("{", script.index(anchor)) + 1
+        script = script[:start] + body + script[script.index("}async ", start):]
+
     hooks = (
+        # A discovered cloud device list merges with the *current* user's
+        # volume/alias/settings, not the cached list from before another edit.
+        ("async updateDeviceList(e,t){let i=await this.configManager.getAccount(e);",
+         'async updateDeviceList(e,t){return hubEditAccount(this.configManager,"merge",e,i=>{'),
+        ("await this.configManager.updateAccount(e,{devices:s})}",
+         "return {devices:s}})}"),
+        ("async deleteAccount(e){this.minaClients.delete(e),await this.configManager.removeAccount(e)}",
+         "async deleteAccount(e){await hubEndSession(this,e,true)}"),
+        ('this.minaClients.delete(e),await this.configManager.updateAccount(e,{services:{},pass_token:""})',
+         "await hubEndSession(this,e,false)"),
+        ("async refreshServiceTokenByPassToken(e,t,i){", "async refreshServiceTokenByPassToken(e,t,i){let epoch=hubEpoch(this.configManager,e);"),
+        ("async autoLoginAccount(e){", "async autoLoginAccount(e){let tried=false;"),
+        (",await this.refreshServiceTokenByPassToken(e,t.pass_token,t.user_id)){console.log(`[auth] autoLoginAccount:",
+         ",tried=true,await this.refreshServiceTokenByPassToken(e,t.pass_token,t.user_id)){console.log(`[auth] autoLoginAccount:"),
+        ("await this.autoLoginWithToken(e,t.user_id,i.service_token,i.ssecurity,i.expires_at)){console.log(`[auth] autoLoginAccount:",
+         "await this.autoLoginWithToken(e,t.user_id,i.service_token,i.ssecurity,i.expires_at,!tried)){console.log(`[auth] autoLoginAccount:"),
+        ("async autoLoginWithToken(e,t,i,n,s){", "async autoLoginWithToken(e,t,i,n,s,cold){let epoch=hubEpoch(this.configManager,e);"),
+        ("if(!await r.validateToken())return!1;",
+         "if(!await r.validateToken())return !!(cold&&r.hubValidationDenied&&await hubColdRejected(this,e,t,i,epoch));"),
+        # Preserve the initiating client and cookie on each attempt. A late 401
+        # for a replaced account/client must not invalidate the new binding.
+        ("async doGetRequest(e){let t=", "async doGetRequest(e){let sent=this.hubCurrent?.()||this,t="),
+        ("if(i.status===401)if(this.onTokenExpired)", "if(i.status===401)if(hubMarkRejected(this,sent,t.Cookie)&&this.onTokenExpired)"),
+        ("t.Cookie=this.buildApiCookies();try{i=", "sent=this.hubCurrent?.()||this;t.Cookie=this.buildApiCookies();try{i="),
+        ("if(i.status===401)return null}else return null;else return null;",
+         "if(i.status===401){hubMarkRejected(this,sent,t.Cookie);return null}}else return null;else return null;"),
+        ("async doPostRequest(e,t,i=\"\",n,s,r){", "async doPostRequest(e,t,i=\"\",n,s,r){let sent=this.hubCurrent?.()||this;"),
+        ("HTTP POST got 401, refreshing token`),this.onTokenExpired)", "HTTP POST got 401, refreshing token`),hubMarkRejected(this,sent,o.Cookie)&&this.onTokenExpired)"),
+        ("o.Cookie=this.buildApiCookies();try{u=", "sent=this.hubCurrent?.()||this;o.Cookie=this.buildApiCookies();try{u="),
+        ("if(u.status===401)return i&&songloft.log.warn", "if(u.status===401)return hubMarkRejected(this,sent,o.Cookie),i&&songloft.log.warn"),
+        ("async doGetLatestAskFromXiaoai(e,t){let i=", "async doGetLatestAskFromXiaoai(e,t){let sent=this.hubCurrent?.()||this,cookie=this.buildApiCookies(),i="),
+        ("Cookie:this.buildApiCookies()+`; deviceId=${e}`", "Cookie:cookie+`; deviceId=${e}`"),
+        ('doGetLatestAskFromXiaoai 401 token expired"),this.onTokenExpired&&',
+         'doGetLatestAskFromXiaoai 401 token expired"),hubMarkRejected(this,sent,cookie)&&this.onTokenExpired&&'),
         ("await this.refreshToken(e)&&this.accountManager.getMinaClient(e)",
          "await hubRefreshRejected(this,e)&&this.accountManager.getMinaClient(e)"),
         ("let s=i.isTokenValid();return{id:e,logged_in:!0", "let s=!i.hubRejected&&i.isTokenValid();return{id:e,logged_in:!0"),
         (".validateToken()?(await this.setupMinaClient(e,s.tokenInfo),await this.saveTokenInfo(e,s.tokenInfo),!0)",
-         ".validateToken()?await hubCommitRenewal(this,e,t,s)"),
+         ".validateToken()?await hubCommitRenewal(this,e,t,s,epoch)"),
         # Reuse the normal callback after a restart too. It updates the client
         # which made the rejected request before that request retries.
         ("let o=e;return r.setOnTokenExpired(async()=>this.handleTokenExpired(o)),"
          "this.accountManager.setMinaClient(e,r),await this.accountManager.setAccountLoggedIn(e,r.getTokenInfo()),!0",
-         "return await this.setupMinaClient(e,r.getTokenInfo()),!0"),
-        ("async setupMinaClient(e,t){", "async setupMinaClient(e,t,qrPass){"),
+         "return this.setupMinaClient(e,r.getTokenInfo(),undefined,{epoch,cached:i})"),
+        ("async setupMinaClient(e,t){", "async setupMinaClient(e,t,qrPass,expected){"),
         ("this.accountManager.setMinaClient(e,i),await this.accountManager.setAccountLoggedIn(e,t)",
-         "qrPass&&await hubSaveQrAccount(this.configManager,e,t,qrPass),"
-         "this.accountManager.setMinaClient(e,i),!qrPass&&await this.accountManager.setAccountLoggedIn(e,t)"),
+         "i.hubCurrent=()=>this.accountManager.getMinaClient(e);"
+         "return hubSaveQrAccount(this.configManager,e,t,qrPass,expected,()=>{"
+         "this.accountManager.setMinaClient(e,i);if(qrPass&&!expected)this.lastReloginTime.delete(e)})"),
         ('a.post("/auth/qrcode/poll",',
          'a.post("/auth/qrcode/cancel",async i=>{hubCancelQr(e,qt(i).account_id);return m({success:true})}),'
          'a.post("/auth/qrcode/poll",'),
