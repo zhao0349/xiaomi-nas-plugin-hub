@@ -1085,6 +1085,9 @@ class CloudSyncBackendTest(unittest.TestCase):
                         s["allow115"], s["acc115"] = False, "revoked"
                         st_rev = b115.check_connection_health()
                         self.assertEqual((st_rev["phase"], st_rev["exceptionType"], b115.tick_scheduler()), ("exception", "auth_expired", []))
+                        reauth = b115.start_qr_session()
+                        self.assertEqual((reauth["phase"], reauth["exceptionType"]), ("qr_connecting", "auth_expired"))
+                        self.assertEqual(b115.tick_scheduler(), [])
                     finally:
                         b115.close()
 
@@ -1251,7 +1254,10 @@ class CloudSyncBackendTest(unittest.TestCase):
                         data = act_f["pay"]; rng = self.headers.get("Range", ""); ranges.append(rng)
                         st_off = int(rng.split("=", 1)[1].split("-", 1)[0]) if rng.startswith("bytes=") else 0
                         sl = data[st_off:]
-                        self.send_response(206 if st_off > 0 else 200); self.send_header("Content-Type", "application/octet-stream"); self.send_header("Content-Length", str(len(sl))); self.end_headers()
+                        self.send_response(206 if st_off > 0 else 200); self.send_header("Content-Type", "application/octet-stream"); self.send_header("Content-Length", str(len(sl)))
+                        if st_off > 0:
+                            self.send_header("Content-Range", f"bytes {st_off}-{len(data)-1}/{len(data)}")
+                        self.end_headers()
                         if mode[0] == "fast":
                             self.wfile.write(sl); return
                         sent = 0

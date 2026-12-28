@@ -408,16 +408,9 @@ def _persist_guard_state(root: Path, payload: Mapping[str, Any]) -> dict[str, An
     sanitized = _sanitize_state_payload(payload)
     state_path = root / DOCKER_MOUNT_GUARD_STATE_POSIX.lstrip("/")
     if state_path.parent.is_symlink() or state_path.is_symlink():
-        return sanitized
+        raise OSError("Cannot persist Docker mount guard state to a symlink")
     atomic_write_json(state_path, sanitized, mode=0o600)
     return sanitized
-
-
-def _read_prior_guard_state(root: Path) -> dict[str, Any]:
-    prior = read_docker_mount_guard_status(root)
-    if prior.get("status") in ("not_run", "corrupted", "untrusted_state_file"):
-        return {}
-    return prior
 
 
 def _parse_main_pid(raw_out: str) -> int | None:
@@ -433,7 +426,7 @@ def check_and_correct_docker_mount(
     root: Path = Path("/"),
     docker_bin: str = "/data/docker/docker",
     systemctl_bin: str | None = None,
-    bridge_nat_replayer: Callable[[], None] | None = None,
+    bridge_nat_replayer: Callable[[], bool | None] | None = None,
     cmd_runner: CmdRunner | None = None,
     proc_root: Path = Path("/proc"),
     fd_link_reader: Callable[[Path], str] | None = None,
@@ -443,7 +436,10 @@ def check_and_correct_docker_mount(
     """Probe RP05 Docker `/nas` tmpfs fake-empty-DB state and run at most one `try-restart` per boot."""
     runner = cmd_runner or _default_cmd_runner
     sctl = systemctl_bin or _default_systemctl_bin()
-    prior = _read_prior_guard_state(root)
+    prior = read_docker_mount_guard_status(root)
+    if prior.get("status") in ("corrupted", "untrusted_state_file"):
+        # A previous attempt may already have run. Leave Docker and the evidence alone.
+        return prior
     prior_restart_attempted = prior.get("restartAttempted") is True
     prior_restart_succeeded = prior.get("restartSucceeded") if prior_restart_attempted else None
     prior_nat_replayed = prior.get("bridgeNatReplayed") if prior_restart_attempted else None
@@ -658,6 +654,15 @@ def check_and_correct_docker_mount(
     )
 
     restart_rc, _, restart_err = runner([sctl, "try-restart", "docker.service"], 45.0)
+    if restart_rc == 0:
+        for attempt in range(5):
+            active_rc, _, _ = runner([sctl, "is-active", "--quiet", "docker.service"], 5.0)
+            if active_rc == 0:
+                break
+            if attempt < 4:
+                sleep_fn(1.0)
+        else:
+            restart_rc, restart_err = active_rc, "服务在等待期内未进入 active 状态"
     if restart_rc != 0:
         err_note = (restart_err or f"exit {restart_rc}").strip()[:120]
         return _finish(
@@ -674,17 +679,10 @@ def check_and_correct_docker_mount(
             detail=f"systemctl try-restart docker.service 失败: {err_note}",
         )
 
-    for attempt in range(5):
-        post_rc, _, _ = runner([sctl, "is-active", "--quiet", "docker.service"], 5.0)
-        if post_rc == 0:
-            break
-        if attempt < 4:
-            sleep_fn(1.0)
-
     nat_replayed = True
     if bridge_nat_replayer is not None:
         try:
-            bridge_nat_replayer()
+            nat_replayed = bridge_nat_replayer() is not False
         except Exception:
             nat_replayed = False
 

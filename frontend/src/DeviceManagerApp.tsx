@@ -153,24 +153,39 @@ interface UpsObservation {
 
 const UPS_SAMPLE_TTL_MS = 3500;
 
-function preferUpsObservation(next: UpsObservation, other: UpsSnapshot | undefined, otherAt = other?.sampledAtMs) {
-  if (otherAt == null) return true;
-  if (next.sampledAtMs !== otherAt) return next.sampledAtMs > otherAt;
-  // A shutdown request can finish in between firmware samples.
+type UpsExpiry = { boot: string; tick: number };
+
+function upsSampleKey(ups: UpsSnapshot | undefined, wallMs: number | null | undefined): UpsExpiry | null {
+  if (ups?.sampleBootMs != null) return { boot: ups.timer?.bootId ?? 'boottime', tick: ups.sampleBootMs };
+  return wallMs == null ? null : { boot: 'legacy', tick: wallMs };
+}
+
+function isExpired(key: UpsExpiry | null, expiry: UpsExpiry | null) {
+  return key != null && expiry?.boot === key.boot && key.tick <= expiry.tick;
+}
+
+function preferUpsObservation(next: UpsObservation, other: UpsSnapshot | undefined, otherAt = other?.sampledAtMs, differentBoot = true) {
+  const a = upsSampleKey(next.ups, next.sampledAtMs);
+  const b = upsSampleKey(other, otherAt);
+  if (!a || !b) return Boolean(a);
+  if (a.boot !== b.boot) return differentBoot;
+  if (a.tick !== b.tick) return a.tick > b.tick;
   return (next.ups.requestRevision ?? 0) >= (other?.requestRevision ?? 0);
 }
 
 export function selectUpsReading(
-  live: LiveSnapshotPayload | null, observation: UpsObservation | null, liveFailed: boolean, expiredThrough: number | null,
+  live: LiveSnapshotPayload | null, observation: UpsObservation | null, liveFailed: boolean, expiry: UpsExpiry | null,
 ) {
-  // The host sampler can keep running after the independent UPS sampler stops.
   const liveAt = live?.ups?.sampledAtMs;
-  const fromWatch = observation && preferUpsObservation(observation, live?.ups);
+  // For different boots, prefer fresh live data; a stale/inaccessible live endpoint
+  // must not suppress a new observation on the independent channel.
+  const liveExpired = isExpired(upsSampleKey(live?.ups, liveAt), expiry) || (live?.ups?.sampleAgeMs ?? 0) >= UPS_SAMPLE_TTL_MS;
+  const fromWatch = observation && preferUpsObservation(observation, live?.ups, liveAt, liveFailed || liveExpired);
   const ups = fromWatch ? observation.ups : live?.ups;
   const sampledAtMs = fromWatch ? observation.sampledAtMs : liveAt;
   const sampleAgeMs = ups?.sampleAgeMs ?? 0;
   const stale = Boolean(liveFailed && !fromWatch) || sampleAgeMs >= UPS_SAMPLE_TTL_MS ||
-    (sampledAtMs != null && expiredThrough != null && sampledAtMs <= expiredThrough);
+    isExpired(upsSampleKey(ups, sampledAtMs), expiry);
   return { ups, sampledAtMs, sampleAgeMs, stale };
 }
 
@@ -911,7 +926,7 @@ export const DeviceManagerWorkbench: React.FC<{
     () => context?.initialDetails ?? null,
   );
   const [observedUps, setObservedUps] = useState<UpsObservation | null>(null);
-  const [expiredUpsSample, setExpiredUpsSample] = useState<number | null>(null);
+  const [expiredUpsSample, setExpiredUpsSample] = useState<UpsExpiry | null>(null);
   const acceptUpsReading = useCallback((next: UpsObservation | null) => {
     setObservedUps((prev) => !next || !prev || preferUpsObservation(next, prev.ups, prev.sampledAtMs) ? next : prev);
   }, []);
@@ -1008,15 +1023,17 @@ export const DeviceManagerWorkbench: React.FC<{
   const { ups: upsSample, sampledAtMs: upsSampleAt, sampleAgeMs, stale: upsStale } =
     selectUpsReading(live, observedUps, Boolean(liveError), expiredUpsSample);
   const upsTime = upsSampleAt != null ? formatWallClockTime(upsSampleAt, true) : undefined;
+  const expiryKey = upsSampleKey(upsSample, upsSampleAt);
+  const boot = expiryKey?.boot, tick = expiryKey?.tick;
   useEffect(() => {
-    if (upsSampleAt == null) return;
+    if (boot == null || tick == null) return;
     // Repeated delivery of this exact sample cannot restart its freshness window.
     const timeout = window.setTimeout(
-      () => setExpiredUpsSample((previous) => Math.max(previous ?? 0, upsSampleAt)),
+      () => setExpiredUpsSample(previous => previous?.boot === boot && previous.tick > tick ? previous : { boot, tick }),
       Math.max(0, UPS_SAMPLE_TTL_MS - sampleAgeMs),
     );
     return () => window.clearTimeout(timeout);
-  }, [upsSampleAt]);
+  }, [boot, tick]);
   const upsModel = deriveUpsPanelModel(upsSample, upsStale, upsTime);
 
   const driveModels = useMemo(

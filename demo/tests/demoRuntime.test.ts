@@ -1299,6 +1299,13 @@ test('Demo link and window.open interceptors handle unopenable links gracefully 
 
   // Default Portainer & Jellyfin proxy + LAN direct window.open interception
   const apps = router.hubStore.getWebApps();
+  const { buildLanDirectUrl } = await import('../src/shims/demoWebApps');
+  const jellyfin = apps.find(a => a.key === 'xmhubweb12002')!;
+  const offlineUrl = buildLanDirectUrl(jellyfin, '');
+  assert.ok(offlineUrl);
+  assert.equal(classifyDemoWindowOpen(offlineUrl, {
+    currentHref: 'file:///D:/demo/index.html', webApps: apps,
+  })?.key, jellyfin.key);
   const proxyMatch = classifyDemoWindowOpen('web-apps/xmhubweb12001/app/', {
     currentHref: 'https://zhao0349.github.io/xiaomi-nas-plugin-hub/',
     webApps: apps,
@@ -1424,6 +1431,14 @@ test('download mock validates deleteWithFiles boolean and returns deletedTaskId'
     });
     assert.equal(badDeleteRes.status, 400);
 
+    const stale = await router.handleFetch(`/demo/${pid}/api/tasks/action`, {
+      method: 'POST', bodyText: JSON.stringify({
+        taskId: pid === 'motrix' ? 'mx-task-2' : 'qb-task-2', action: 'delete',
+        deleteWithFiles: true, expectedCompleted: false,
+      }),
+    });
+    assert.equal(stale.status, 409);
+    assert.equal((await stale.json() as { errorCode: string }).errorCode, 'DELETE_SCOPE_CHANGED');
     const delRes = await router.handleFetch(`/demo/${pid}/api/tasks/action`, {
       method: 'POST',
       bodyText: JSON.stringify({

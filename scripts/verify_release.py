@@ -31,11 +31,11 @@ from hub.signing import (
 
 
 SECRET_PATTERNS: dict[str, re.Pattern[bytes]] = {
-    "private_key": re.compile(rb"-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----"),
+    "private_key": re.compile(rb"-----BEGIN (?:(?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----"),
     "github_token": re.compile(rb"\b(?:gh[pousr]_|github_pat_)[A-Za-z0-9_]{25,}\b"),
-    "api_token": re.compile(rb"\bsk-(?:proj-)?[A-Za-z0-9]{32,}\b"),
-    "local_macos_user_path": re.compile(rb"/Users/[A-Za-z0-9_-]+/"),
-    "local_windows_user_path": re.compile(rb"[A-Za-z]:\\Users\\[A-Za-z0-9_-]+\\"),
+    "api_token": re.compile(rb"\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b"),
+    "local_macos_user_path": re.compile(rb"/Users/[A-Za-z0-9_.-]+/"),
+    "local_windows_user_path": re.compile(rb"[A-Za-z]:\\Users\\[A-Za-z0-9_.-]+\\"),
 }
 FORBIDDEN_NAMES = {
     ".env",
@@ -46,6 +46,8 @@ FORBIDDEN_NAMES = {
     "signing.pem",
     "signing-key.pem",
     "nas-root-key",
+    "private.pem",
+    "server.key",
     "operator-token",
     "ws-ticket",
     "gateway-proxy-token",
@@ -57,6 +59,9 @@ FORBIDDEN_NAMES = {
     "nvr-secrets.json",
     "mibee-nvr.yaml",
     "nvr.db",
+    "qbittorrent-webui-credentials.json",
+    "webdav-frpc.token",
+    "songloft.db",
     "cloudsync-state.json",
     "micloudbackup-state.json",
     "micloudbackup-secrets.json",
@@ -308,6 +313,11 @@ def verify_catalog_integrity(catalog_dir: Path) -> dict[str, Any]:
     }
 
 
+def _private_path(parts) -> bool:
+    return any(part in FORBIDDEN_NAMES or (part.startswith(".env.") and part not in
+               {".env.example", ".env.sample", ".env.template"}) for part in parts)
+
+
 def _scan_source(repo_root: Path, catalog_dir: Path | None = None) -> tuple[int, list[tuple[str, str]]]:
     repo_root = repo_root.resolve()
     issues: list[tuple[str, str]] = []
@@ -320,11 +330,18 @@ def _scan_source(repo_root: Path, catalog_dir: Path | None = None) -> tuple[int,
             continue
         if catalog_dir is not None and item.is_relative_to(catalog_dir):
             continue
-        if set(rel.parts) & FORBIDDEN_NAMES:
+        if _private_path(rel.parts):
             issues.append((rel.as_posix(), "forbidden file name"))
         issues.extend(_scan_bytes(rel.as_posix(), item.read_bytes()))
         source_files_scanned += 1
     return source_files_scanned, issues
+
+
+def verify_public_member(name: str, data: bytes) -> None:
+    issues = _scan_bytes(name, data)
+    if _private_path(Path(name).parts):
+        issues.append((name, "forbidden file name"))
+    _raise_scan_issues(issues)
 
 
 def _raise_scan_issues(issues: list[tuple[str, str]]) -> None:
@@ -337,6 +354,7 @@ def verify_release_catalog(
     catalog_dir: Path,
     repo_root: Path | None = REPO_ROOT,
     *,
+    allow_missing_rclone: bool = False,
     allow_missing_mibee_nvr: bool = False,
     allow_missing_songloft: bool = False,
 ) -> dict[str, Any]:
@@ -358,19 +376,28 @@ def verify_release_catalog(
 
     for pkg in packages:
         pkg_id = pkg["id"]
+        # Only the known, hash-pinned vendored binary gets its narrowly scoped exception.
+        pinned = {}
+        if pkg_id == "webdav":
+            spec = json.loads((REPO_ROOT / "adapters/webdav/spec.json").read_bytes())
+            pinned = {"runtime/" + spec[k]["path"]: spec[k]["sha256"] for k in ("rcloneBinary", "frpcBinary")}
         bundle_file = catalog_dir / pkg["bundle"]
 
         with zipfile.ZipFile(bundle_file) as zf:
             if zf.testzip() is not None:
                 raise VerificationError(f"Corrupted ZIP archive: {pkg['bundle']}")
+            if not allow_missing_rclone and (missing := pinned.keys() - set(zf.namelist())):
+                raise VerificationError(f"Missing pinned WebDAV binary: {sorted(missing)}")
             for entry in zf.infolist():
                 if entry.is_dir():
                     continue
                 rel_p = validate_rel_posix_path(entry.filename)
-                if set(rel_p.parts) & FORBIDDEN_NAMES:
+                if _private_path(rel_p.parts):
                     issues.append((f"{pkg['bundle']}!{entry.filename}", "forbidden file in bundle"))
-                is_rclone = entry.filename.endswith("/bin/rclone")
                 entry_bytes = zf.read(entry)
+                if entry.filename in pinned and hashlib.sha256(entry_bytes).hexdigest() != pinned[entry.filename]:
+                    raise VerificationError(f"Vendored binary digest mismatch in {pkg_id}: {entry.filename}")
+                is_rclone = pkg_id == "webdav" and entry.filename == "runtime/bin/rclone" and entry.filename in pinned
                 if pkg_id == "songloft" and entry.filename == "runtime/bin/songloft":
                     # The original executable is hash-verified after extraction below.
                     entry_bytes = entry_bytes.replace(SONGLOFT_RODATA, b"<upstream-string-table>")
@@ -485,6 +512,7 @@ def main(argv: list[str] | None = None) -> int:
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--catalog-dir", type=Path, help="Built catalog directory")
     mode.add_argument("--scan-source-only", action="store_true", help="Run only the repository privacy scan")
+    parser.add_argument("--allow-missing-rclone", action="store_true", help="Accept an offline bundle without WebDAV binaries")
     parser.add_argument("--allow-missing-mibee-nvr", action="store_true", help="Accept an offline contract-test bundle without MiBee NVR")
     parser.add_argument("--allow-missing-songloft", action="store_true", help="Accept an offline contract-test bundle without Songloft or MIoT")
     parser.add_argument(
@@ -504,6 +532,7 @@ def main(argv: list[str] | None = None) -> int:
             report = verify_release_catalog(
                 catalog_dir=args.catalog_dir,
                 repo_root=None if args.no_repo_scan else REPO_ROOT,
+                allow_missing_rclone=args.allow_missing_rclone,
                 allow_missing_mibee_nvr=args.allow_missing_mibee_nvr,
                 allow_missing_songloft=args.allow_missing_songloft,
             )

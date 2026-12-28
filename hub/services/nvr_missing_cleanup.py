@@ -146,11 +146,15 @@ class MissingRecordingCleanup:
             raise SecurityBoundaryError("NVR_INVALID_QUERY", "需要清理任务编号", 400)
         with self.lock:
             notice, job = self.state["notice"], self.state["job"]
+            changed = False
             if notice and notice["id"] == job_id:
                 self.state["notice"] = None
+                changed = True
             if job and job["id"] == job_id and job["status"] != "running":
                 self.state["job"] = None
-            self._save()
+                changed = True
+            if changed:
+                self._save()
             return self.status()
 
     def close(self):
@@ -195,7 +199,7 @@ class MissingRecordingCleanup:
                 except FileNotFoundError:
                     continue  # An unused library need not have an index yet.
                 self._require_storage()
-                _, root = self.sandbox.normalize_logical_and_host_path(library)
+                _, root = self.sandbox.require_existing_host_dir(library)
                 with closing(self.engine.open_sqlite(index, writable=True)) as db:
                     self._scan_index(db, root)
         except (OSError, sqlite3.Error, SecurityBoundaryError, ValueError) as exc:
@@ -240,12 +244,19 @@ class MissingRecordingCleanup:
             _log(logging.INFO, "nvr_missing_cleanup_completed", removed=removed_count)
 
     def _scan_index(self, db, root):
+        self.sandbox._verify_no_symlink_escape(root)
+        root_identity = os.stat(root)
+        def require_library():
+            self._require_storage()
+            self.sandbox._verify_no_symlink_escape(root)
+            if not root.is_dir() or not os.path.samestat(root_identity, os.stat(root)):
+                raise SecurityBoundaryError("DATA_POOL_NOT_READY", "录像库暂不可用或已改变，请恢复后重试", 503)
         last = 0
         high = db.execute("SELECT max(rowid) FROM recordings").fetchone()[0] or 0
         while last < high:
             if self.stop.is_set():
                 raise InterruptedError()
-            self._require_storage()
+            require_library()
             rows = db.execute("SELECT rowid,id,file_path FROM recordings WHERE rowid>? AND rowid<=? AND "
                               + self.tracked + " ORDER BY rowid LIMIT ?", (last, high, self.batch_size)).fetchall()
             if not rows:
@@ -253,11 +264,13 @@ class MissingRecordingCleanup:
             missing = []
             parents = set()
             for rowid, recording_id, raw_path in rows:
+                # Do not touch old malformed or cross-library rows. They are
+                # excluded by normal recording queries too.
                 if not isinstance(raw_path, str):
-                    raise ValueError("invalid indexed path")
+                    continue
                 path = Path(raw_path)
                 if root not in path.parents or ".." in path.parts:
-                    raise ValueError("recording path outside its library")
+                    continue
                 if path.parent not in parents:
                     self.sandbox._verify_no_symlink_escape(path.parent)
                     parents.add(path.parent)
@@ -268,7 +281,7 @@ class MissingRecordingCleanup:
                 with db:
                     db.execute("BEGIN IMMEDIATE")
                     RecordingHistory._protect_originals(db)
-                    self._require_storage()
+                    require_library()
                     for record in missing:
                         if self._absent(record[2]):
                             removed += db.execute("UPDATE recordings SET archived=1,format='hub_untracked' "

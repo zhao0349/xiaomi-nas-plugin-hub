@@ -273,9 +273,12 @@ class DockerMountGuardTest(unittest.TestCase):
 
             recorded: list[list[str]] = []
             try_restart_rc = [0]
+            stays_active = True
 
             def _runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
                 recorded.append(argv)
+                if not stays_active and argv[1] == "is-active" and any("try-restart" in c for c in recorded):
+                    return 3, "", ""
                 if argv[0] == "uci":
                     return 0, data_root, ""
                 if argv[1] in ("is-active", "is-enabled"):
@@ -338,6 +341,25 @@ class DockerMountGuardTest(unittest.TestCase):
             self.assertTrue(res_fail["restartAttempted"])
             self.assertFalse(res_fail["restartSucceeded"])
             self.assertEqual(len(nat_replays), 1)
+
+            state_file.unlink()
+            recorded.clear()
+            stays_active = False
+            try_restart_rc[0] = 0
+            not_active = check_and_correct_docker_mount(
+                root=root, cmd_runner=_runner, proc_root=proc_root, fd_link_reader=lambda p: link_map[p],
+                sleep_fn=lambda _: None, bridge_nat_replayer=lambda: nat_replays.append(True),
+            )
+            self.assertEqual(not_active["status"], "restart_failed")
+            self.assertFalse(not_active["restartSucceeded"])
+            self.assertFalse(not_active["bridgeNatReplayed"])
+            self.assertEqual(len(nat_replays), 1)
+
+            state_file.write_text("{", encoding="utf-8")
+            recorded.clear()
+            self.assertEqual(check_and_correct_docker_mount(root=root, cmd_runner=_runner)["status"], "corrupted")
+            self.assertFalse(recorded)
+            self.assertEqual(state_file.read_text(), "{")
 
     def test_read_status_defaults_and_symlink_guards(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

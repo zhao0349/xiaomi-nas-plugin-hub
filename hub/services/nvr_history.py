@@ -12,7 +12,7 @@ import threading
 import time
 
 from ..security import SecurityBoundaryError
-from .nvr_media import _RECORD, ID, _date_range, _db_time, _db_time_upper, _denied, _iso, _param, _utc
+from .nvr_media import MAX_COVERAGE_INTERVALS, _RECORD, ID, _date_range, _db_time, _db_time_upper, _denied, _iso, _param, _utc
 
 try:
     from .. import log_utils as _log_utils
@@ -95,11 +95,15 @@ class RecordingHistory:
                     "WITH bounds AS (SELECT max(started_at,?) a,min(ended_at,?) b FROM recordings WHERE "
                     + where + " AND ended_at>? AND started_at<?),"
                     " spans AS (SELECT a,b,max(b) OVER (ORDER BY a,b ROWS BETWEEN UNBOUNDED PRECEDING"
-                    " AND 1 PRECEDING) prev FROM bounds),"
+                    " AND 1 PRECEDING) prev FROM bounds WHERE b>a),"
                     " groups AS (SELECT a,b,sum(CASE WHEN prev IS NULL OR round((julianday(a)-julianday(prev))*86400000)>=1000"
                     " THEN 1 ELSE 0 END) OVER (ORDER BY a,b ROWS UNBOUNDED PRECEDING) grp FROM spans)"
-                    " SELECT min(a),max(b) FROM groups GROUP BY grp ORDER BY min(a)", (a, b, *args, a, b))
-                spans = [{"startTime": _iso(_utc(left)), "endTime": _iso(_utc(right))} for left, right in rows]
+                    " SELECT min(a),max(b) FROM groups GROUP BY grp ORDER BY min(a) LIMIT ?",
+                    (a, b, *args, _db_time_upper(start), b, MAX_COVERAGE_INTERVALS + 1)).fetchall()
+                if len(rows) > MAX_COVERAGE_INTERVALS:
+                    raise invalid("该范围断档过多，请选择更短的时间范围")
+                spans = [{"startTime": _iso(_utc(left)), "endTime": _iso(_utc(right))}
+                         for left, right in rows if _utc(right) > _utc(left)]
         return {"cameraId": cam, "from": _iso(start), "to": _iso(end), "coverage": spans,
                 **self.media._calendar_info(start)}
 

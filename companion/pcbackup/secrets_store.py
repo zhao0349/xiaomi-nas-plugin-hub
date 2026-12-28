@@ -13,8 +13,9 @@ from typing import Any
 from .paths import atomic_write_bytes
 
 _ENTROPY = b"xiaomi-nas-pcbackup-dpapi-v1"
-# Always 0 -> Current-User DPAPI scope ONLY (never CRYPTPROTECT_LOCAL_MACHINE = 0x4).
-_DPAPI_USER_SCOPE_FLAGS = 0
+# Preserve Current-User scope (never CRYPTPROTECT_LOCAL_MACHINE = 0x4).
+# Non-interactive sync must never open credential UI.
+_DPAPI_USER_SCOPE_FLAGS = 0x1  # CRYPTPROTECT_UI_FORBIDDEN
 
 
 class SecretsStoreError(RuntimeError):
@@ -29,8 +30,8 @@ if os.name == "nt":
             ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
         ]
 
-    _crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
-    _kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    _crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _crypt32.CryptProtectData.argtypes = [
         ctypes.POINTER(_DATA_BLOB),
         wintypes.LPCWSTR,
@@ -73,7 +74,7 @@ def dpapi_protect_bytes(plaintext: bytes) -> bytes:
         ctypes.byref(out_blob),
     )
     if not ok:
-        raise SecretsStoreError(f"CryptProtectData failed: err={ctypes.GetLastError()}")
+        raise SecretsStoreError(f"CryptProtectData failed: err={ctypes.get_last_error()}")
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
@@ -98,7 +99,7 @@ def dpapi_unprotect_bytes(ciphertext: bytes) -> bytes:
         ctypes.byref(out_blob),
     )
     if not ok:
-        raise SecretsStoreError(f"CryptUnprotectData failed: err={ctypes.GetLastError()}")
+        raise SecretsStoreError(f"CryptUnprotectData failed: err={ctypes.get_last_error()}")
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:

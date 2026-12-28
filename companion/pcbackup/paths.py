@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import os
 import stat
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -217,11 +218,11 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
     if path.is_symlink():
         raise LocalPathSecurityError("SYMLINK_DENIED", f"Refusing symlink file: {path}")
     ensure_private_dir(path.parent)
-    tmp_path = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    tmp_path = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
     flags = (
         os.O_WRONLY
         | os.O_CREAT
-        | os.O_TRUNC
+        | os.O_EXCL
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
         | getattr(os, "O_BINARY", 0)
@@ -236,11 +237,18 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
                 raise OSError("short write")
             written += n
         os.fsync(fd)
-    finally:
+    except BaseException:
         os.close(fd)
-    if os.name != "nt":
-        try:
-            os.chmod(tmp_path, mode)
-        except OSError:
-            pass
-    os.replace(tmp_path, path)
+        tmp_path.unlink(missing_ok=True)
+        raise
+    else:
+        os.close(fd)
+    try:
+        if os.name != "nt":
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)

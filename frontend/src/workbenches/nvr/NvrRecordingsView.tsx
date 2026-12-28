@@ -391,7 +391,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
     const toMs = Date.parse(recordingLocalTimeToIso(selectedDate, exportEnd, zone, offset) || '');
     if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs ||
         fromMs < Date.parse(listing.from) || toMs > Date.parse(listing.to)) {
-      setExportValidationError('请选择当天有效的起止时间，结束时间须晚于开始时间。'); return;
+      setExportValidationError('请选择当天唯一有效的起止时间，结束须晚于开始。夏令时回拨的重复时段请按原片导出。'); return;
     }
     if (toMs - fromMs > 600_000) {
       setExportValidationError('单次范围导出最长 10 分钟，请缩小起止范围。大量原片可直接从录像库复制。'); return;

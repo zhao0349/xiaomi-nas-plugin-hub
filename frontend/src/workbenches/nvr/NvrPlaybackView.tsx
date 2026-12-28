@@ -39,7 +39,7 @@ function shiftDate(date: string, days: number) {
 function dayStart(date: string, zone: string | null | undefined, offset: number) {
   const n = Math.abs(offset);
   const fixed = `${offset < 0 ? '-' : '+'}${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`;
-  return Date.parse(recordingLocalTimeToIso(date, '00:00:00', zone, fixed) || '');
+  return Date.parse(recordingLocalTimeToIso(date, '00:00:00', zone, fixed, 'earliest') || '');
 }
 
 function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession, deviceTimeZone, onOpenRecordings }:

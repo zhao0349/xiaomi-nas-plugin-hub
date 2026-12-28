@@ -22,7 +22,7 @@ from hub.signing import SignatureError, ensure_signing_key, public_key_der_sha25
 from hub.version import parse_version
 from scripts import build_plugin_sdk as sdk
 from scripts import publish_signed_release as publication
-from scripts.build_bootstrap import ARCHIVE_NAME, SIGNATURE_NAME, build_bootstrap
+from scripts.build_bootstrap import ARCHIVE_NAME, SIGNATURE_NAME, build_bootstrap, external_signing_key
 from scripts.build_catalog import ALL_PLUGIN_IDS, PLUGINS_RELEASE_TAG, build_plugin_release
 from scripts.build_pcbackup_companion import sign_companion_zip
 from scripts.prepare_catalog_branch import (
@@ -154,6 +154,21 @@ def release_info(target: str, commit: str, *, source: Path = ROOT) -> tuple[str,
     if target != COMPANION_TARGET:
         notes += f"\n\n[下载本版对应的项目源码（GitHub ZIP）](https://github.com/{REPOSITORY}/archive/refs/tags/{tag}.zip)"
     return tag, names, title, notes
+
+
+def check_draft_source(tag: str, release: dict | None, commit: str) -> None:
+    # Only immutable component tags use this gate. The plugins tag is a rolling release.
+    if not release or not release["isDraft"] or release.get("targetCommitish") == commit:
+        return
+    # GitHub may report a branch for a draft whose immutable tag already exists.
+    # Do not create a tag here: a missing tag provides no independent evidence.
+    target = release.get("targetCommitish") or ""
+    ref = "refs/tags/" + tag
+    if not re.fullmatch(r"[0-9a-fA-F]{40}", target) and remote_head(ROOT, ref):
+        git(ROOT, "fetch", "--quiet", "--no-tags", "origin", ref)
+        if git(ROOT, "rev-parse", "FETCH_HEAD^{commit}") == commit:
+            return
+    raise ValueError(f"Draft {tag} does not identify this exact source commit; inspect the draft before retrying")
 
 
 def stage_assets(tag: str, commit: str, release: dict | None, assets: list[Path], title: str, notes: str) -> None:
@@ -533,9 +548,7 @@ def assemble(args, commit: str, work: Path) -> None:
     attest_checksums = getattr(args, "attest_checksums", None)
     if attest_checksums is not None and attest_checksums.resolve().is_relative_to(args.output.resolve()):
         raise ValueError("Keep attestation checksums outside the staged output directory")
-    key = args.signing_key.resolve()
-    if key.is_relative_to(ROOT) or key.is_relative_to(args.output.resolve()):
-        raise ValueError("Keep the signing key outside the checkout and release directory")
+    key = external_signing_key(args.signing_key, ROOT, args.output)
     public_key = args.output / "signer.pub"
     pin = ensure_signing_key(key, public_key)
     if not args.rehearsal and pin != public_key_der_sha256(OFFICIAL):
@@ -555,6 +568,7 @@ def assemble(args, commit: str, work: Path) -> None:
         if head:
             current = publication.export_index(head, work / "raw", cwd=ROOT)
     previous = None if args.rehearsal else existing_release(tag)
+    check_draft_source(tag, previous, commit)
     if args.target == "hub":
         names.extend(publication.retained_hub_assets(previous))
     uploaded = {a["name"] for a in (previous or {}).get("assets", []) if a["state"].lower() == "uploaded"}
@@ -768,6 +782,7 @@ def publish(target: str, commit: str, staged: Path, work: Path) -> None:
     tag, names, title, notes = release_info(target, commit)
     assets = staged / "assets"
     release = existing_release(tag)
+    check_draft_source(tag, release, commit)
     if target == "hub":
         names.extend(publication.retained_hub_assets(release))
     if {p.name for p in assets.iterdir()} != set(names):

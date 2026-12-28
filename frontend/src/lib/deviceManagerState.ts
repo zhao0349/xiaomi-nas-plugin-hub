@@ -427,6 +427,7 @@ export interface UpsTimerSnapshot {
 }
 
 export interface UpsSnapshot {
+  sampleBootMs?: number | null;
   sampledAtMs?: number | null;
   sampleAgeMs?: number | null;
   requestRevision?: number;

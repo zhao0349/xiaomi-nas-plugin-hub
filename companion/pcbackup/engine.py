@@ -84,6 +84,7 @@ class CompanionController:
         self.retry_delays = retry_delays
 
         self._lock = threading.RLock()
+        self._pairing_lock = threading.Lock()
         self._sync_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
@@ -180,12 +181,14 @@ class CompanionController:
             }
 
     def pair_with_bundle(self, bundle_str: str, *, device_name: str | None = None) -> dict[str, Any]:
+        with self._pairing_lock:
+            return self._pair_with_bundle(bundle_str, device_name=device_name)
+
+    def _pair_with_bundle(self, bundle_str: str, *, device_name: str | None = None) -> dict[str, Any]:
         parsed = parse_pairing_bundle(bundle_str)
         with self._lock:
             cfg = self.config_store.config
-            if device_name and device_name.strip():
-                cfg.deviceName = device_name.strip()[:80]
-            eff_name = cfg.deviceName
+            eff_name = device_name.strip()[:80] if device_name and device_name.strip() else cfg.deviceName
             sources_meta = [s.to_heartbeat_metadata() for s in cfg.authorizedSources]
 
         client = PinnedNasClient(
@@ -214,15 +217,16 @@ class CompanionController:
 
         device_id = str(res["deviceId"])
         device_token = str(res["deviceToken"])
-        self.secrets_store.save_token(device_id=device_id, device_token=device_token)
         with self._lock:
-            cfg = self.config_store.config
-            cfg.nasUrl = parsed["nasUrl"]
-            cfg.certSha256 = parsed["certSha256"]
-            cfg.deviceId = device_id
-            cfg.deviceName = str(res.get("deviceName") or eff_name)
-            cfg.ownerId = str(res.get("ownerId") or "")
-            self.config_store.save()
+            with self.config_store.edit() as cfg:
+                # Other companion processes share both files. Commit the local
+                # credential and its matching configuration under the same lock.
+                self.secrets_store.save_token(device_id=device_id, device_token=device_token)
+                cfg.nasUrl = parsed["nasUrl"]
+                cfg.certSha256 = parsed["certSha256"]
+                cfg.deviceId = device_id
+                cfg.deviceName = str(res.get("deviceName") or eff_name)
+                cfg.ownerId = str(res.get("ownerId") or "")
             self._connection_state = "connected"
             self._tls_status = f"TLS 指纹验证通过 ({cfg.certSha256[:12]}...)"
             self._last_error = None
@@ -235,14 +239,17 @@ class CompanionController:
         return self.get_snapshot()
 
     def unpair(self) -> dict[str, Any]:
-        self.secrets_store.clear_token()
+        with self._pairing_lock:
+            return self._unpair()
+
+    def _unpair(self) -> dict[str, Any]:
         with self._lock:
-            cfg = self.config_store.config
-            cfg.nasUrl = ""
-            cfg.certSha256 = ""
-            cfg.deviceId = ""
-            cfg.ownerId = ""
-            self.config_store.save()
+            with self.config_store.edit() as cfg:
+                self.secrets_store.clear_token()
+                cfg.nasUrl = ""
+                cfg.certSha256 = ""
+                cfg.deviceId = ""
+                cfg.ownerId = ""
             self._jobs = []
             self._connection_state = "unpaired"
             self._tls_status = "未配对"
@@ -288,14 +295,13 @@ class CompanionController:
 
     def set_local_paused(self, job_id: str, paused: bool) -> None:
         with self._lock:
-            cfg = self.config_store.config
-            cur = set(cfg.localPausedJobs)
-            if paused:
-                cur.add(job_id)
-            else:
-                cur.discard(job_id)
-            cfg.localPausedJobs = sorted(cur)
-            self.config_store.save()
+            with self.config_store.edit() as cfg:
+                cur = set(cfg.localPausedJobs)
+                if paused:
+                    cur.add(job_id)
+                else:
+                    cur.discard(job_id)
+                cfg.localPausedJobs = sorted(cur)
         try:
             if self._connection_state in ("ready", "connected"):
                 client = self._make_client()
@@ -312,23 +318,23 @@ class CompanionController:
 
     def set_global_paused(self, paused: bool) -> None:
         with self._lock:
-            self.config_store.config.globalLocalPaused = bool(paused)
-            self.config_store.save()
+            with self.config_store.edit() as cfg:
+                cfg.globalLocalPaused = bool(paused)
         self._wake_event.set()
         self._notify_listeners()
 
     def set_filter_patterns(self, patterns: list[str]) -> None:
         cleaned = [str(p).strip()[:64] for p in patterns if str(p).strip()]
         with self._lock:
-            self.config_store.config.filterPatterns = cleaned
-            self.config_store.save()
+            with self.config_store.edit() as cfg:
+                cfg.filterPatterns = cleaned
         self._notify_listeners()
 
     def set_autostart(self, enabled: bool) -> dict[str, Any]:
         res = apply_autostart(enabled)
         with self._lock:
-            self.config_store.config.autostartEnabled = bool(res.get("enabled"))
-            self.config_store.save()
+            with self.config_store.edit() as cfg:
+                cfg.autostartEnabled = bool(res.get("enabled"))
         self._notify_listeners()
         return res
 

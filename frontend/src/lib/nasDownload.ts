@@ -285,6 +285,7 @@ function invokeFlutterInAppWebView(
   bridge: NasFlutterInAppWebViewLike,
   handlerName: string,
   args: unknown[],
+  signal: AbortSignal,
 ): Promise<unknown> {
   if (typeof bridge.callHandler === 'function') {
     try {
@@ -309,25 +310,19 @@ function invokeFlutterInAppWebView(
       callId = fallbackFlutterCallSeq;
     }
     const activeCallId = callId;
-    const hadOwnSlot = Object.prototype.hasOwnProperty.call(bridge, activeCallId);
-    const prevSlot = bridge[activeCallId];
     return new Promise<unknown>((resolve, reject) => {
-      bridge[activeCallId] = (res: unknown) => {
-        if (hadOwnSlot) {
-          bridge[activeCallId] = prevSlot;
-        } else {
-          delete bridge[activeCallId];
-        }
-        resolve(res);
+      const cleanup = () => {
+        if (bridge[activeCallId] === callback) delete bridge[activeCallId];
+        signal.removeEventListener('abort', cancel);
       };
+      const callback = (value: unknown) => { cleanup(); resolve(value); };
+      const cancel = () => callback(undefined);
+      bridge[activeCallId] = callback;
+      signal.addEventListener('abort', cancel, { once: true });
       try {
         bridge._callHandler!(handlerName, activeCallId, JSON.stringify(args));
       } catch (err) {
-        if (hadOwnSlot) {
-          bridge[activeCallId] = prevSlot;
-        } else {
-          delete bridge[activeCallId];
-        }
+        cleanup();
         reject(err);
       }
     });
@@ -344,16 +339,18 @@ type AndroidBridgeInvoker = (
 
 function createHostBridgeInvoker(
   hostWin: NasWindowBridgeEnv,
-  send: (name: string, data: Record<string, unknown>, requestIdStr: string) => Promise<unknown>,
+  send: (name: string, data: Record<string, unknown>, requestIdStr: string, signal: AbortSignal) => Promise<unknown>,
 ): AndroidBridgeInvoker {
   return (name, data, onResponse, onInvokeFailed) => {
     const pending = ensureHostCallbackDispatcher(hostWin);
     const requestIdStr = nextHostRequestId(hostWin);
+    const control = new AbortController();
     let cleaned = false;
     const cleanup = () => {
       if (!cleaned) {
         cleaned = true;
         pending.delete(requestIdStr);
+        control.abort();
       }
     };
     pending.set(requestIdStr, (res) => {
@@ -362,7 +359,7 @@ function createHostBridgeInvoker(
     });
     let sendPromise: Promise<unknown>;
     try {
-      sendPromise = send(name, data, requestIdStr);
+      sendPromise = send(name, data, requestIdStr, control.signal);
     } catch (err) {
       sendPromise = Promise.reject(err);
     }
@@ -406,8 +403,8 @@ function getAndroidBridgeTransport(win?: NasWindowBridgeEnv | null): AndroidBrid
       flutterBridge &&
       (typeof flutterBridge.callHandler === 'function' || typeof flutterBridge._callHandler === 'function')
     ) {
-      return createHostBridgeInvoker(w, (name, data, requestIdStr) =>
-        invokeFlutterInAppWebView(flutterBridge, 'hs_webCallAppHandler', [name, data, requestIdStr]),
+      return createHostBridgeInvoker(w, (name, data, requestIdStr, signal) =>
+        invokeFlutterInAppWebView(flutterBridge, 'hs_webCallAppHandler', [name, data, requestIdStr], signal),
       );
     }
   }

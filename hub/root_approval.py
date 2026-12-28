@@ -73,14 +73,20 @@ class RootApprovalStore:
                 "授权有效期 (--ttl-hours) 必须为正数",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        hrs = float(ttl_hours)
+        try:
+            hrs = float(ttl_hours)
+        except OverflowError:
+            hrs = math.inf
         if not math.isfinite(hrs) or hrs <= 0 or hrs > MAX_TTL_HOURS:
             raise SecurityBoundaryError(
                 "INVALID_TTL_HOURS",
                 f"授权有效期 (--ttl-hours) 必须位于 (0, {int(MAX_TTL_HOURS)}] 小时之间",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        return now_ms + int(round(hrs * 3600 * 1000))
+        ttl_ms = int(round(hrs * 3600 * 1000))
+        if ttl_ms <= 0:
+            raise SecurityBoundaryError("INVALID_TTL_HOURS", "授权有效期过短", int(HTTPStatus.BAD_REQUEST))
+        return now_ms + ttl_ms
 
     def _read_raw_record(self) -> dict[str, Any]:
         # Always read fresh from disk and fail closed to DISABLED on symlink/permission/JSON corruption.

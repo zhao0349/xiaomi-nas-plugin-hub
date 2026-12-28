@@ -1,5 +1,5 @@
 """An IPv4 SSDP control point for native UPnP AVTransport speakers on the NAS LAN."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import http.client
 import ipaddress
@@ -178,6 +178,19 @@ def _describe(local_ip, peer, location):
             yield Device(key, node.findtext("{*}friendlyName") or peer, peer, local_ip, url, service)
 
 
+def _index_devices(candidates):
+    by_id = {}
+    for device in candidates:
+        by_id.setdefault(device.id, {})[device.peer] = device
+    devices = {}
+    for peers in by_id.values():
+        for device in peers.values():
+            if len(peers) > 1:
+                device = replace(device, id=f"{device.id}@{device.peer}", name=f"{device.name} ({device.peer})")
+            devices[device.id] = device
+    return devices
+
+
 class Controller:
     def __init__(self):
         self._devices = {}
@@ -216,12 +229,13 @@ class Controller:
                         locations.add((peer, location))
         except OSError as exc:
             raise DlnaError("无法在 NAS 的局域网接口上搜索音箱") from exc
-        devices = {}
+        candidates = []
         for peer, location in sorted(locations):
             try:
-                devices.update((dev.id, dev) for dev in _describe(local_ip, peer, location))
+                candidates.extend(_describe(local_ip, peer, location))
             except (DlnaError, ValueError):
                 continue  # A broken advertisement must not hide the other renderers.
+        devices = _index_devices(candidates)
         with self._lock:
             self._devices = devices
         return sorted(devices.values(), key=lambda dev: (dev.name, dev.id))

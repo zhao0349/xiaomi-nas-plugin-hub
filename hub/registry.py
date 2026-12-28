@@ -243,13 +243,20 @@ class RegistryCoordinator:
             atomic_write_json(self.registry_path, registry)
             return entry
 
-    def remove_plugin(self, plugin_key: str) -> bool:
+    def remove_plugin(self, plugin_key: str, *, expected_id: int | None = None) -> bool:
         with self._exclusive_lock():
             registry = self._read_unlocked()
-            existed = plugin_key in registry
-            registry.pop(plugin_key, None)
+            if plugin_key not in registry:
+                return False
+            if expected_id is not None:
+                entry = registry[plugin_key]
+                info = entry.get("info") if isinstance(entry, dict) else None
+                if (not isinstance(info, dict) or str(info.get("id")) != str(expected_id)
+                        or info.get("system") in (True, "true", "1")):
+                    return False  # A firmware or replacement entry belongs to another owner.
+            del registry[plugin_key]
             atomic_write_json(self.registry_path, registry)
-            return existed
+            return True
 
     def restore_plugin_entry(self, plugin_key: str, previous_entry: dict[str, Any] | None) -> None:
         """Roll back only the target plugin key under the exclusive lock, preserving other entries."""

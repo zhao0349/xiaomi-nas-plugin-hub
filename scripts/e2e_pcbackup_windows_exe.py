@@ -143,6 +143,8 @@ def run_windows_exe_e2e(*, release_dir: Path, report_out: Path | None = None, pu
             m_sock.listen(4)
             m_port = m_sock.getsockname()[1]
             m_stop = threading.Event()
+            tls_completed = threading.Event()
+            peer_closed = threading.Event()
 
             def _serve_mitm() -> None:
                 while not m_stop.is_set():
@@ -155,6 +157,7 @@ def run_windows_exe_e2e(*, release_dir: Path, report_out: Path | None = None, pu
                         break
                     try:
                         with mitm_ctx.wrap_socket(cli, server_side=True) as tc:
+                            tls_completed.set()
                             tc.settimeout(0.5)
                             while True:
                                 try:
@@ -166,6 +169,9 @@ def run_windows_exe_e2e(*, release_dir: Path, report_out: Path | None = None, pu
                                     break
                     except Exception:
                         pass
+                    finally:
+                        if tls_completed.is_set():
+                            peer_closed.set()
 
             mt = threading.Thread(target=_serve_mitm, daemon=True)
             mt.start()
@@ -186,6 +192,8 @@ def run_windows_exe_e2e(*, release_dir: Path, report_out: Path | None = None, pu
                     check=False,
                 )
                 assert mitm_res["returncode"] != 0
+                assert (mitm_res["json"] or {}).get("errorCode") == "TlsPinMismatchError", "expected pin rejection"
+                assert tls_completed.wait(2) and peer_closed.wait(2), "test TLS exchange was not observed"
                 assert bytes(mitm_rx) == b"", f"MITM received plaintext bytes: {mitm_rx!r}"
             finally:
                 m_stop.set()

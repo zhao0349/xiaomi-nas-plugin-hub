@@ -647,17 +647,25 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
     const live = { ok: true, sampledAtMs: 19000, ups: lastUps };
     assert.equal(selectUpsReading(live, null, false, null).stale, true);
     const restored = { sampledAtMs: 18000, ups: { ...lastUps, state: 'ADAPTER', sampledAtMs: 18000, sampleAgeMs: 0 } };
-    assert.deepEqual(selectUpsReading(live, restored, true, 12000), {
+    assert.deepEqual(selectUpsReading(live, restored, true, { boot: 'legacy', tick: 12000 }), {
       ups: restored.ups, sampledAtMs: 18000, sampleAgeMs: 0, stale: false,
     });
-    assert.equal(selectUpsReading(live, restored, false, 18000).stale, true);
+    assert.equal(selectUpsReading(live, restored, false, { boot: 'legacy', tick: 18000 }).stale, true);
     const pending = { ...lastUps, requestRevision: 1, sampleAgeMs: 0 };
     const accepted = { ...pending, requestRevision: 2 };
     const oldWatch = { sampledAtMs: 12000, ups: pending };
     const newWatch = { sampledAtMs: 12000, ups: accepted };
     assert.equal(selectUpsReading({ ups: accepted }, oldWatch, false, null).ups, accepted);
     assert.equal(selectUpsReading({ ups: pending }, newWatch, false, null).ups, accepted);
-    assert.equal(selectUpsReading({ ups: pending }, newWatch, false, 12000).stale, true);
+    assert.equal(selectUpsReading({ ups: pending }, newWatch, false, { boot: 'legacy', tick: 12000 }).stale, true);
+    const old = { ...lastUps, sampledAtMs: 90000, sampleBootMs: 1000 };
+    const fresh = { ...lastUps, sampledAtMs: 100, sampleBootMs: 1100, sampleAgeMs: 0 };
+    const oldExpiry = { boot: 'boottime', tick: 1000 };
+    const rolledBack = selectUpsReading({ ups: old }, { sampledAtMs: 100, ups: fresh }, false, oldExpiry);
+    assert.equal(rolledBack.ups, fresh);
+    assert.equal(rolledBack.stale, false);
+    const rebooted = { ...fresh, sampleBootMs: 5, timer: { active: false, elapsedSec: 0, remainingSec: null, startedAt: null, bootId: 'new' } };
+    assert.equal(selectUpsReading({ ups: rebooted }, { sampledAtMs: 90000, ups: old }, false, oldExpiry).ups, rebooted);
     assert.equal(monitorSampleUrl('https://nas.example:18443'), 'https://nas.example:18443/api/ups-monitor/sample');
     for (const origin of ['http://nas.example', 'https://owner:pw@nas.example', 'https://nas.example/login?x=1']) {
       assert.throws(() => monitorSampleUrl(origin));

@@ -27,6 +27,7 @@ from hub.mirror_transport import (
     apply_github_mirror_prefix,
     cnb_release_asset_url,
 )
+from hub import log_utils
 from hub.server import HubWebServer
 from hub.signing import ensure_signing_key, sign_detached
 from hub.updater import _asset_url
@@ -92,6 +93,13 @@ class MarketInstallTest(unittest.TestCase):
         _, auth, _ = json_request(urllib.request.urlopen, self.base + "/api/auth/login",
                                   {"userId": "u10001", "password": "distribution-test-password"})
         self.headers = {"X-Hub-Session": auth["sessionToken"], "X-CSRF-Token": auth["csrfToken"]}
+
+    def test_login_rejects_corrupt_revocation_state_and_busy_auth(self):
+        from hub.security import SecurityBoundaryError
+        with patch.object(self.server.revocation_store, "require_healthy", side_effect=SecurityBoundaryError("REVOCATION_STATE_CORRUPTED", "synthetic", 503)):
+            self.assertEqual(self.api("auth/login", {"userId":"u10001","password":"distribution-test-password"})[0], 503)
+        with patch.object(self.server.lan_auth, "authenticate_login", side_effect=SecurityBoundaryError("AUTH_BUSY", "synthetic", 429)):
+            self.assertEqual(self.api("auth/login", {"userId":"u10001","password":"distribution-test-password"})[0], 429)
 
     def test_developer_mode_http_and_root_approval(self):
         clock = FakeClock()
@@ -449,6 +457,7 @@ class MarketInstallTest(unittest.TestCase):
         return base + "/catalog.json", key, fingerprint
 
     def test_source_subscription_binding_cache_and_same_id_competitor(self):
+        self.assertEqual(self.api("install", {"id": "Not a package id"})[1]["errorCode"], "INVALID_PLUGIN_ID")
         url, key, fingerprint = self.publish_sample_source("author", "0.1.0")
         status, result = self.api("sources/preview", {"url": url})
         self.assertEqual(status, 200, result)
@@ -457,7 +466,13 @@ class MarketInstallTest(unittest.TestCase):
         status, denied = self.api("sources/add", {"url": url, "fingerprint": fingerprint})
         self.assertEqual((status, denied["errorCode"]), (403, "DEVELOPER_MODE_REQUIRED"))
         self.assertEqual(self.add_trusted_source(url, "0" * 64)[0], 409)
-        self.assertEqual(self.add_trusted_source(url, fingerprint)[0], 200)
+        with patch("hub.server.log_utils.log_event", wraps=log_utils.log_event) as logs:
+            self.assertEqual(self.add_trusted_source(url, fingerprint)[0], 200)
+        self.assertTrue(any(c.kwargs.get("action") == "add" and c.kwargs.get("source_id") == source["id"]
+                            for c in logs.call_args_list))
+        alias = url.replace("/example/author/", "/Example/Author/")
+        self.assertNotEqual(alias, url)
+        self.assertEqual(self.api("sources/preview", {"url": alias})[1]["errorCode"], "SOURCE_EXISTS")
         self.assertEqual(self.api("sources/enable", {"id": source["id"]})[0], 200)
         self.assertEqual(self.api("sources/remove", {"id": "official"})[0], 409)
         payload = {"id": "sample-app", "sourceId": source["id"]}
@@ -661,6 +676,64 @@ class MarketInstallTest(unittest.TestCase):
             except urllib.error.HTTPError as exc:
                 self.assertEqual(exc.code, 404)
                 exc.close()
+
+    def test_candidate_signature_is_checked_before_mirror_acceptance_and_catalog_reads_continue(self):
+        import io
+        import zipfile
+        from hub.mirror_transport import cnb_release_asset_url
+        from hub import distribution as dist_mod
+        import concurrent.futures
+        # A damaged signature from an otherwise correct envelope should fall back
+        # to another source. All files are signed synthetic fixture artifacts.
+        original=io.BytesIO(self.asset)
+        changed=io.BytesIO()
+        with zipfile.ZipFile(original) as src, zipfile.ZipFile(changed,"w") as dst:
+            for info in src.infolist():
+                content=src.read(info)
+                if info.filename=="package.sig":
+                    # Keep the exact member length but produce an invalid signature.
+                    content=bytes(len(content))
+                dst.writestr(info,content)
+        diff=len(self.asset)-len(changed.getvalue())
+        self.assertGreaterEqual(diff,0)
+        with zipfile.ZipFile(changed,"a") as dst:
+            dst.comment=b"X"*diff
+        self.assertEqual(len(changed.getvalue()),len(self.asset))
+        cnb=cnb_release_asset_url(self.pkg["releaseTag"],self.pkg["assetName"])
+        self.urls[cnb]=changed.getvalue()
+        github=_asset_url(self.pkg["releaseTag"],self.pkg["assetName"])
+        seen=[]
+        base_open=dist_mod._open_url
+        def delayed(url):
+            seen.append(url)
+            if url==github:
+                time.sleep(0.12)
+            return base_open(url)
+        dist=self.server.distribution
+        # Hold the actual install callback and verify that catalog cache reads
+        # can finish while source mutation remains serialized.
+        entered=threading.Event()
+        resume=threading.Event()
+        install=self.installer.install_artifact
+        def slow_install(*args,**kwargs):
+            entered.set()
+            self.assertTrue(resume.wait(5))
+            return install(*args,**kwargs)
+        details=[]
+        with patch.object(dist_mod,"_open_url",side_effect=delayed),patch.object(self.installer,"install_artifact",side_effect=slow_install),concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            future=executor.submit(dist.install_online,self.pkg["id"],progress=lambda _op,**kw:details.append(kw.get("detail","")))
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertTrue(dist.sources.state_lock.acquire(timeout=0.5))
+                dist.sources.state_lock.release()
+                self.assertFalse(dist.sources.mutation_lock.acquire(blocking=False))
+                self.assertTrue(executor.submit(dist.catalog,cached=True).result(timeout=2)[0]["packages"])
+            finally:
+                resume.set()
+            self.assertEqual(future.result(timeout=10)["id"],self.pkg["id"])
+        self.assertIn(cnb,seen)
+        self.assertIn(github,seen)
+        self.assertTrue(any("GitHub" in detail for detail in details))
 
     def test_official_source_auto_selects_fast_cnb_and_dynamic_proxies_with_fallback(self):
         # Populate CNB URLs for the official catalog, icon, and devicemanager .mihub asset.

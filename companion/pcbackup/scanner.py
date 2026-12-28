@@ -116,7 +116,7 @@ def scan_authorized_directory(
     root_dir = canonicalize_directory(source.rootPath)
     result = ScanResult(root_dir=root_dir)
     queue: deque[tuple[Path, str]] = deque([(root_dir, "")])
-    pending_cache_rows: list[tuple[str, str, int, int, str, int]] = []
+    pending_cache_rows: list[tuple[str, str, int, int, str, int, str]] = []
     seen_files = 0
 
     while queue:
@@ -192,6 +192,7 @@ def scan_authorized_directory(
 
             file_size = int(lst.st_size)
             mtime_ns = int(lst.st_mtime_ns)
+            identity = f"{lst.st_dev}:{lst.st_ino}:{lst.st_ctime_ns}"
             digest: str | None = None
 
             if (
@@ -204,6 +205,7 @@ def scan_authorized_directory(
                     rel_path=rel_posix,
                     size=file_size,
                     mtime_ns=mtime_ns,
+                    identity=identity,
                 )
 
             if digest is None:
@@ -219,9 +221,11 @@ def scan_authorized_directory(
                         if (
                             int(fst_before.st_size) == int(fst_after.st_size)
                             and int(fst_before.st_mtime_ns) == int(fst_after.st_mtime_ns)
+                            and int(fst_before.st_ctime_ns) == int(fst_after.st_ctime_ns)
                         ):
                             file_size = int(fst_after.st_size)
                             mtime_ns = int(fst_after.st_mtime_ns)
+                            identity = f"{fst_after.st_dev}:{fst_after.st_ino}:{fst_after.st_ctime_ns}"
                             digest = digest_cand
                             computed_ok = True
                             break
@@ -248,7 +252,7 @@ def scan_authorized_directory(
 
                 if cache_db is not None:
                     pending_cache_rows.append(
-                        (source.sourceId, rel_posix, file_size, mtime_ns, digest, int(time.time()))
+                        (source.sourceId, rel_posix, file_size, mtime_ns, digest, int(time.time()), identity)
                     )
                     if len(pending_cache_rows) >= 256:
                         cache_db.upsert_hashes(pending_cache_rows)

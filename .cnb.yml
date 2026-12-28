@@ -2,7 +2,7 @@ main:
   api_trigger_mirror:
     - name: sync-github-releases
       docker:
-        image: python:3.12-slim
+        image: python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
       stages:
         - name: Ensure git and openssl are installed
           script: |
@@ -15,7 +15,7 @@ main:
   web_trigger:
     - name: manual-sync-github-releases
       docker:
-        image: python:3.12-slim
+        image: python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
       stages:
         - name: Ensure git and openssl are installed
           script: |

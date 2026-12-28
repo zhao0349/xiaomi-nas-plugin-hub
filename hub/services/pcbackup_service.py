@@ -22,7 +22,6 @@ import os
 import re
 import secrets
 import socket
-import ssl
 import stat
 import threading
 import time
@@ -41,6 +40,7 @@ from ..security import (
     atomic_write_private_json,
     ensure_private_dir,
     load_native_access_and_proxy_token,
+    leaf_certificate_sha256,
     read_private_json,
     read_regular_file_bytes,
     sigterm_shutdown_context,
@@ -200,6 +200,7 @@ class PcBackupBackend:
         "archivedDeletes",
         "archivedDirDeletes",
         "publishedFiles",
+        "zeroPublishIntents",
     )
 
     def __init__(
@@ -428,6 +429,9 @@ class PcBackupBackend:
             ),
             "publishedFiles": (
                 dict(sess.get("publishedFiles")) if isinstance(sess.get("publishedFiles"), dict) else {}
+            ),
+            "zeroPublishIntents": (
+                dict(sess.get("zeroPublishIntents")) if isinstance(sess.get("zeroPublishIntents"), dict) else {}
             ),
         }
 
@@ -1766,6 +1770,9 @@ class PcBackupBackend:
             ):
                 continue
             prefix = f"{orig_rel}/"
+            for child in [k for k in committed if k.startswith(prefix)]:
+                committed.pop(child)
+                dirty = True
             for child_key in [k for k in file_tombs if k.startswith(prefix)]:
                 file_tombs.pop(child_key, None)
                 tombs_dirty = True
@@ -1867,6 +1874,18 @@ class PcBackupBackend:
                 and (sess_staging_dir / f"{part_key}.part").exists()
             )
             was_published_by_session = (rel in published_files) or (staging_accessible and not part_exists)
+            if exp_sz == 0 and not was_published_by_session:
+                intent = (active_sess.get("zeroPublishIntents") or {}).get(rel)
+                if isinstance(intent, list) and len(intent) == 3:
+                    existing = self._locate_existing_regular_file_no_symlink(host_target_root, rel)
+                    if existing is not None:
+                        try:
+                            identity = os.lstat(existing)
+                            was_published_by_session = (
+                                [identity.st_dev, identity.st_ino, identity.st_mtime_ns] == intent
+                            )
+                        except OSError:
+                            pass
             if not was_published_by_session:
                 continue
             cur_stat = self._verify_target_regular_file(
@@ -1964,6 +1983,8 @@ class PcBackupBackend:
                     self._reconcile_interrupted_commit_locked(job, host_target_root)
                 except SecurityBoundaryError:
                     host_target_root = None
+            if host_target_root is None:
+                raise SecurityBoundaryError("DATA_POOL_NOT_READY", "备份目标暂不可用，请稍后重试", int(HTTPStatus.SERVICE_UNAVAILABLE))
 
             staging_dir = (
                 self._locate_existing_session_staging_dir(host_target_root, active_sid)
@@ -2214,7 +2235,10 @@ class PcBackupBackend:
                 raise
 
             for stale_sid in stale_sids:
-                self._remove_session_artifacts_locked(stale_sid)
+                stale = popped_stale.get(stale_sid) or {}
+                self._remove_session_artifacts_locked(
+                    stale_sid, nas_target_path=str(stale.get("nasTargetPath") or norm_nas_target)
+                )
             if list(self._state.get("pendingStagingCleanup") or []) != prev_pending:
                 try:
                     self._persist_locked()
@@ -2793,7 +2817,7 @@ class PcBackupBackend:
         )
 
     @staticmethod
-    def _verify_safe_subpath(root_dir: Path, rel_posix: str) -> Path:
+    def _verify_safe_subpath(root_dir: Path, rel_posix: str, owner_ids=None) -> Path:
         parts = PurePosixPath(rel_posix).parts
         curr = root_dir
         for seg in parts[:-1]:
@@ -2819,6 +2843,12 @@ class PcBackupBackend:
                 if stat.S_ISLNK(lst_created.st_mode) or not stat.S_ISDIR(lst_created.st_mode):
                     raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "备份目标子目录不允许包含符号链接")
                 if created_here:
+                    if owner_ids is not None:
+                        fd = os.open(curr, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+                        try:
+                            os.fchown(fd, *owner_ids)
+                        finally:
+                            os.close(fd)
                     try:
                         os.chmod(curr, 0o755)
                     except OSError:
@@ -2898,6 +2928,7 @@ class PcBackupBackend:
         dest_file: Path,
         expected_size: int,
         expected_sha256: str,
+        *, owner_ids=None, before_publish=None,
     ) -> None:
         tmp_dest = dest_file.parent / f".pcbackup.{secrets.token_hex(12)}.tmp"
         wflags = (
@@ -2960,8 +2991,12 @@ class PcBackupBackend:
                     int(HTTPStatus.BAD_REQUEST),
                 )
             os.fsync(wfd)
+            if owner_ids is not None:
+                os.fchown(wfd, *owner_ids)
             if os.name != "nt" and hasattr(os, "fchmod"):
                 os.fchmod(wfd, 0o644)
+            if before_publish is not None:
+                before_publish(os.fstat(wfd))
         except Exception:
             try:
                 os.close(wfd)
@@ -3120,7 +3155,11 @@ class PcBackupBackend:
                 norm_nas_target, host_target_root, exclude_job_id=job_id
             )
             self._reconcile_interrupted_commit_locked(job, host_target_root)
+            owner_ids = self.sandbox.data_owner_ids() if os.name == "posix" and os.geteuid() == 0 else None
             staging_dir = self._locate_existing_session_staging_dir(host_target_root, session_id)
+            if (staging_dir is None and not sess.get("commitStarted")
+                    and any(int(effective_target_manifest[rel]["size"]) == 0 for rel in effective_upload_paths)):
+                staging_dir = self._target_session_staging_dir(host_target_root, session_id)
             self._fsync_dirty_session_parts_locked(session_id)
 
             # 1a. Re-verify all skipped `unchanged` entries still exist on NAS with verified content & stat identity!
@@ -3337,6 +3376,8 @@ class PcBackupBackend:
                 sess["deletePlan"] = delete_plan
                 sess["dirDeletePlan"] = dir_delete_plan
 
+            # Use the established NAS account/group policy only for freshly
+            # written files; do not recursively chown users' existing trees.
             # 2. Mark PC-deleted files on NAS as non-overwriting `.del` tombstones FIRST so File -> Dir transitions free parent paths
             working_manifest: dict[str, dict[str, Any]] = dict(committed_prev)
             mutated_on_nas = False
@@ -3439,18 +3480,19 @@ class PcBackupBackend:
                             if isinstance(planned_dir_entry, dict):
                                 planned_dir_entry["targetRel"] = dir_tomb_rel
                             prefix = f"{rel}/"
+                            for child in [k for k in working_manifest if k.startswith(prefix)]:
+                                working_manifest.pop(child)
                             for child_key in [k for k in file_tombs if k.startswith(prefix)]:
                                 file_tombs.pop(child_key, None)
                             for child_dir_key in [k for k in dir_tombs if k.startswith(prefix)]:
                                 dir_tombs.pop(child_dir_key, None)
                             dir_tombs[dir_tomb_rel] = dir_tomb_stat
                             archived_dir_deletes[dir_tomb_rel] = dir_tomb_stat
-                        dest_file = self._verify_safe_subpath(host_target_root, rel)
+                        dest_file = self._verify_safe_subpath(host_target_root, rel, owner_ids)
                         promoted_same_fs = False
                         if (
                             "_stream_atomic_replace" not in self.__dict__
                             and part_file is not None
-                            and expected_size > 0
                         ):
                             part_st = os.lstat(part_file)
                             if (
@@ -3461,10 +3503,18 @@ class PcBackupBackend:
                             ):
                                 if dest_file.is_symlink():
                                     raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接")
+                                part_fd = os.open(part_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
                                 try:
+                                    if not os.path.samestat(part_st, os.fstat(part_fd)):
+                                        raise SecurityBoundaryError("TARGET_DRIFT_DETECTED", "暂存分片已变化，请重试")
+                                    if owner_ids is not None:
+                                        os.fchown(part_fd, *owner_ids)
+                                    if os.name != "nt":
+                                        os.fchmod(part_fd, 0o644)
+                                finally:
+                                    os.close(part_fd)
+                                if os.name == "nt":
                                     os.chmod(part_file, 0o644)
-                                except OSError:
-                                    pass
                                 try:
                                     os.replace(part_file, dest_file)
                                     promoted_same_fs = True
@@ -3473,7 +3523,16 @@ class PcBackupBackend:
                                         raise
                                     promoted_same_fs = False
                         if not promoted_same_fs:
-                            self._stream_atomic_replace(part_file, dest_file, expected_size, expected_sha)
+                            copy_options = {"owner_ids": owner_ids} if owner_ids is not None else {}
+                            if expected_size == 0:
+                                def record_zero_intent(file_stat):
+                                    sess.setdefault("zeroPublishIntents", {})[rel] = [
+                                        file_stat.st_dev, file_stat.st_ino, file_stat.st_mtime_ns,
+                                    ]
+                                    self._write_commit_journal_json(
+                                        self._session_commit_file(session_id), self._extract_session_commit_doc(sess))
+                                copy_options["before_publish"] = record_zero_intent
+                            self._stream_atomic_replace(part_file, dest_file, expected_size, expected_sha, **copy_options)
                         mutated_on_nas = True
                         dest_st = os.lstat(dest_file)
                         stat_vec = [
@@ -3533,6 +3592,10 @@ class PcBackupBackend:
             # 4. Persist per-job committed manifest, finalize Type B `serverConfirmedCompleted = True`, then clean session/staging parts
             is_batch_mode = sess.get("mode", "full") == "batch"
             target_manifest: dict[str, dict[str, Any]] = dict(committed_prev) if is_batch_mode else {}
+            if is_batch_mode:
+                for child in list(target_manifest):
+                    if any(str(parent) in effective_target_manifest for parent in PurePosixPath(child).parents):
+                        target_manifest.pop(child)
             for rel, meta in effective_target_manifest.items():
                 entry = {"size": int(meta["size"]), "sha256": str(meta["sha256"])}
                 if rel in verified_nas_stats:
@@ -4014,8 +4077,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             try:
                 if not cert_path.parent.is_symlink() and not cert_path.is_symlink() and cert_path.is_file():
                     pem_text = read_regular_file_bytes(cert_path, max_bytes=65536).decode("utf-8")
-                    der_bytes = ssl.PEM_cert_to_DER_cert(pem_text)
-                    return hashlib.sha256(der_bytes).hexdigest(), port
+                    return leaf_certificate_sha256(pem_text), port
             except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
                 pass
         return None, port
@@ -4044,9 +4106,21 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             return default_info
         art = doc.get("artifact") if isinstance(doc.get("artifact"), dict) else {}
         raw_url = doc.get("downloadUrl")
-        safe_url = raw_url.strip() if isinstance(raw_url, str) and raw_url.strip().startswith("https://") else None
+        safe_url = None
+        if isinstance(raw_url, str):
+            try:
+                candidate = raw_url.strip()
+                parsed = urllib.parse.urlsplit(candidate)
+                if (parsed.scheme == "https" and parsed.hostname and not parsed.username and not parsed.password
+                        and not any(c.isspace() or ord(c) < 32 for c in candidate)
+                        and (parsed.port is None or 0 < parsed.port < 65536)):
+                    safe_url = candidate
+            except ValueError:
+                pass
+        sha256 = art.get("sha256")
+        verified_digest_format = sha256.lower() if isinstance(sha256, str) and re.fullmatch(r"[a-fA-F0-9]{64}", sha256) else None
         return {
-            "available": bool(safe_url and art.get("sha256")),
+            "available": bool(safe_url and verified_digest_format),
             "version": str(doc.get("version") or "0.1.0")[:40],
             "protocolVersion": _safe_int(doc.get("protocolVersion"), PCBACKUP_PROTOCOL_VERSION)
             or PCBACKUP_PROTOCOL_VERSION,
@@ -4055,7 +4129,7 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
             "authenticodeSigned": bool(doc.get("authenticodeSigned", False)),
             "signatureType": str(doc.get("signatureType") or "project-p256-detached")[:48],
             "downloadUrl": safe_url,
-            "sha256": str(art.get("sha256") or "").strip().lower() or None,
+            "sha256": verified_digest_format,
             "filename": str(art.get("filename") or "").strip() or None,
         }
 

@@ -215,6 +215,8 @@ class NvrMediaTests(unittest.TestCase):
             with self.assertRaises(SecurityBoundaryError):
                 self.media.serve(Response(), "/media/vod/cam/playlist.m3u8", {"recordingId":"long"})
             with self.assertRaises(SecurityBoundaryError):
+                self.media.serve(Response(), "/media/vod/cam/long/aac-init.mp4", {})
+            with self.assertRaises(SecurityBoundaryError):
                 self.media.serve(Response(), "/media/vod/cam/playlist.m3u8",
                                  {"from":"2026-01-01T00:00:00Z", "to":"2026-01-02T00:00:00Z"})
 
@@ -466,6 +468,100 @@ class NvrMediaTests(unittest.TestCase):
         self.assertIn("01-门口/", self.media.prepare_download({"recordingId":"midnight", "mode":"original"})["fileServicePath"])
         with self.assertRaises(SecurityBoundaryError):
             self.media.prepare_download({"recordingId":"foreign", "mode":"original"})
+
+    def test_calendar_and_coverage_exclude_zero_nanosecond_midnight_boundary(self):
+        self.engine.db.execute("DELETE FROM recordings")
+        self.engine.add("ends_at_midnight", self.src, start="2026-01-01 23:59:50",
+                        end="2026-01-02 00:00:00.000000000")
+        self.assertEqual(self.media.days({"cameraId":"cam","month":"2026-01"})["days"], ["2026-01-01"])
+        day = {"cameraId":"cam", "date":"2026-01-02"}
+        self.assertEqual(self.media.timeline(day)["segments"], [])
+        self.assertEqual(self.media.history.coverage(day)["coverage"], [])
+
+    def test_missing_live_cache_does_not_abort_reaper(self):
+        import time
+        from unittest.mock import Mock
+        from hub.services.nvr_renditions import Renditions
+        renditions = Renditions(self.engine, self.engine.sandbox)
+        missing = self.engine.state_dir / "absent-live"
+        idle = self.engine.state_dir / "idle-live"
+        idle.mkdir()
+        a, b = Mock(), Mock()
+        a.poll.return_value = b.poll.return_value = None
+        renditions.live = {("a","main"): [a,missing,time.monotonic()],
+                           ("b","main"): [b,idle,time.monotonic()-120]}
+        with patch.object(renditions.closed, "wait", side_effect=[False, True]):
+            renditions._reap()
+        self.assertFalse(renditions.live)
+        a.terminate.assert_called_once()
+        b.terminate.assert_called_once()
+
+    def test_bounded_keyframe_overrun_for_single_clip_export(self):
+        self.engine.add("late-keyframe",self.src,start="2026-01-10 00:00:00",end="2026-01-10 00:10:02")
+        with patch.object(self.media.renditions,"export",return_value=(self.src,self.src.stat())) as export:
+            self.media.prepare_download({"recordingId":"late-keyframe","mode":"compat_aac"})
+            export.assert_called_once()
+
+    def test_extending_legacy_playlist_leases_never_shortens_existing_lease(self):
+        directory=self.engine.state_dir/"cache"
+        directory.mkdir()
+        with patch("hub.services.nvr_renditions.time.monotonic", return_value=100):
+            self.media.renditions.extend_leases([directory], seconds=180)
+        with patch("hub.services.nvr_renditions.time.monotonic",return_value=110):
+            self.media.renditions.pin(directory)
+        self.assertEqual(self.media.renditions.leases[directory],280)
+
+    def test_media_slots_leave_control_capacity_and_started_response_is_not_rewritten(self):
+        from unittest.mock import Mock
+        from hub.services.nvr_service import NvrRequestHandler
+        handler=object.__new__(NvrRequestHandler)
+        handler.path="/apps/nvr/media/live/cam/ws"
+        handler.command="GET"
+        server=Mock()
+        server.uid_num="10001"; server.max_concurrent_requests=16
+        server._active_media_lock=threading.Lock()
+        server._active_media_streams=14
+        handler.server=server
+        handler._authorize_media=Mock(return_value=None)
+        handler._send_json=Mock()
+        handler.send_error=Mock()
+        self.assertTrue(handler._media_request())
+        self.assertEqual(handler._send_json.call_args.args[0],503)
+        server.media.serve.assert_not_called()
+
+        server._active_media_streams=13
+        def broken_stream(*args):
+            handler._media_response_started=True
+            raise OSError("synthetic read interruption after headers")
+        server.media.serve.side_effect=broken_stream
+        handler._send_json.reset_mock()
+        self.assertTrue(handler._media_request())
+        self.assertEqual(server._active_media_streams,13)
+        self.assertTrue(handler.close_connection)
+        handler._send_json.assert_not_called()
+        handler.send_error.assert_not_called()
+
+    def test_active_native_live_grant_checks_revocation_without_shortening_session(self):
+        from unittest.mock import Mock
+        from hub.services.nvr_service import NvrRequestHandler, MEDIA_COOKIE
+        handler=object.__new__(NvrRequestHandler)
+        server=Mock()
+        server.health_only=False
+        server.user_id="u10001"
+        server.installation.return_value="projection"
+        server.media_signature.return_value="fixture"
+        server.revocations.epoch=1
+        server.revocations.is_digest_revoked.return_value=False
+        handler.server=server
+        handler.headers={"Cookie":f"{MEDIA_COOKIE}=100.700.u10001.projection.1.projection.digest.fixture"}
+        with patch("hub.services.nvr_service.time.time",return_value=120), patch("hub.services.nvr_service.time.monotonic",return_value=1):
+            check=handler._authorize_media("projection")
+            self.assertTrue(check())
+        with patch("hub.services.nvr_service.time.time",return_value=900), patch("hub.services.nvr_service.time.monotonic",return_value=4):
+            self.assertTrue(check())  # regular connected viewing isn't cut at grant expiry
+        server.revocations.is_digest_revoked.return_value=True
+        with patch("hub.services.nvr_service.time.monotonic",return_value=7):
+            self.assertFalse(check())
 
     def test_fixed_offset_calendar_without_installed_zoneinfo(self):
         self.engine.db.execute("DELETE FROM recordings")

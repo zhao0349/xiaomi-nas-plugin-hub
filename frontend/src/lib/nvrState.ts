@@ -930,7 +930,7 @@ export function extractLocalCalendarMonth(dateStr: string): string {
 }
 
 /** Resolve a NAS-local wall clock without interpreting it in the phone's timezone. */
-export function recordingLocalTimeToIso(date: string, time: string, timeZone?: string | null, offset = 'Z'): string | null {
+export function recordingLocalTimeToIso(date: string, time: string, timeZone?: string | null, offset = 'Z', fold: 'reject' | 'earliest' = 'reject'): string | null {
   const dateParts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
   const timeParts = /^(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(time);
   if (!dateParts || !timeParts) return null;
@@ -943,14 +943,16 @@ export function recordingLocalTimeToIso(date: string, time: string, timeZone?: s
     try {
       const formatter = new Intl.DateTimeFormat('en-GB', { timeZone, year: 'numeric', month: '2-digit',
         day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
-      let instant = wallMs;
-      for (let attempt = 0; attempt < 4; attempt += 1) {
+      const localMs = (instant: number) => {
         const parts = Object.fromEntries(formatter.formatToParts(new Date(instant)).map((part) => [part.type, part.value]));
-        const observed = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute, +parts.second);
-        if (observed === wallMs) return new Date(instant).toISOString();
-        instant += wallMs - observed;
-      }
-      return null; // A missing local time during a clock jump must not silently shift the export.
+        return Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute, +parts.second);
+      };
+      // Sample both offsets around a clock change, including half-hour transitions.
+      const dayMs = 86400000;
+      const offsets = new Set([-dayMs, 0, dayMs].map(delta => localMs(wallMs + delta) - (wallMs + delta)));
+      const candidates = [...offsets].map(offsetMs => wallMs - offsetMs).filter(ms => localMs(ms) === wallMs);
+      return candidates.length === 1 || (fold === 'earliest' && candidates.length)
+        ? new Date(Math.min(...candidates)).toISOString() : null;
     } catch { /* Firmware labels may not be IANA names; use the day boundary's explicit offset. */ }
   }
   if (!/^(Z|[+-]\d{2}:\d{2})$/.test(offset)) return null;

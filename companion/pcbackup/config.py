@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import re
 import secrets
 import socket
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urlparse
 
 from . import PROTOCOL_VERSION
-from .paths import LocalPathSecurityError, atomic_write_bytes, canonicalize_directory, is_reparse_or_symlink
+from .paths import LocalPathSecurityError, atomic_write_bytes, canonicalize_directory, ensure_private_dir, is_reparse_or_symlink
 
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
@@ -151,11 +153,36 @@ class CompanionConfig:
         raise LocalPathSecurityError("SOURCE_NOT_AUTHORIZED", f"目录标识 {source_id} 未在本机授权")
 
 
+@contextlib.contextmanager
+def _config_file_lock(config_file: Path) -> Iterator[None]:
+    # Use a stable sibling, not the JSON inode that atomic writes replace.
+    lock_file = config_file.with_name(config_file.name + ".lock")
+    ensure_private_dir(lock_file.parent)
+    if lock_file.is_symlink():
+        raise LocalPathSecurityError("SYMLINK_DENIED", f"Refusing symlink configuration lock: {lock_file}")
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(lock_file, flags, 0o600)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            # The lock covers one byte at offset zero, even for an empty file.
+            # LK_LOCK retries contention for up to ten seconds.
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        # Closing the OS handle releases its lock on both platforms.
+        os.close(fd)
+
+
 class CompanionConfigStore:
     """Atomic JSON persistence for companion settings and local directory authority."""
 
     def __init__(self, config_file: Path) -> None:
         self.config_file = Path(config_file)
+        self._lock = threading.RLock()
         self._revision = self._file_revision()
         self._config = self._load()
 
@@ -169,11 +196,12 @@ class CompanionConfigStore:
     @property
     def config(self) -> CompanionConfig:
         # The GUI, daemon and CLI share one atomically replaced configuration.
-        revision = self._file_revision()
-        if revision != self._revision:
-            self._config = self._load()
-            self._revision = revision
-        return self._config
+        with self._lock:
+            revision = self._file_revision()
+            if revision != self._revision:
+                self._config = self._load()
+                self._revision = revision
+            return self._config
 
     def _default_device_name(self) -> str:
         try:
@@ -233,39 +261,47 @@ class CompanionConfigStore:
             cfg.authorizedSources = sources
         return cfg
 
-    def save(self) -> None:
-        doc = asdict(self._config)
-        encoded = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-        atomic_write_bytes(self.config_file, encoded, mode=0o600)
+    @contextlib.contextmanager
+    def edit(self) -> Iterator[CompanionConfig]:
+        """Serialize a read-modify-write across GUI, daemon and CLI instances."""
+        with self._lock, _config_file_lock(self.config_file):
+            cfg = self._load()
+            before = asdict(cfg)
+            yield cfg
+            doc = asdict(cfg)
+            if doc != before:
+                encoded = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+                atomic_write_bytes(self.config_file, encoded, mode=0o600)
+            self._config = cfg
+            self._revision = self._file_revision()
 
     def authorize_directory(self, raw_path: str | Path, *, label: str | None = None) -> AuthorizedSource:
         canonical = canonicalize_directory(raw_path)
         norm_key = os.path.normcase(str(canonical))
         clean_label = (label or "").strip()[:120] or canonical.name or str(canonical)
-        for existing in self.config.authorizedSources:
-            if os.path.normcase(existing.rootPath) == norm_key:
-                existing.rootPath = str(canonical)
-                existing.label = clean_label
-                existing.revoked = False
-                self.save()
-                return existing
-        new_src = AuthorizedSource(
-            sourceId=f"src-{secrets.token_hex(6)}",
-            rootPath=str(canonical),
-            label=clean_label,
-            createdAt=int(time.time()),
-            revoked=False,
-        )
-        self.config.authorizedSources.append(new_src)
-        self.save()
-        return new_src
+        with self.edit() as cfg:
+            for existing in cfg.authorizedSources:
+                if os.path.normcase(existing.rootPath) == norm_key:
+                    existing.rootPath = str(canonical)
+                    existing.label = clean_label
+                    existing.revoked = False
+                    return existing
+            new_src = AuthorizedSource(
+                sourceId=f"src-{secrets.token_hex(6)}",
+                rootPath=str(canonical),
+                label=clean_label,
+                createdAt=int(time.time()),
+                revoked=False,
+            )
+            cfg.authorizedSources.append(new_src)
+            return new_src
 
     def revoke_directory(self, source_id: str) -> AuthorizedSource:
-        for src in self.config.authorizedSources:
-            if src.sourceId == source_id:
-                src.revoked = True
-                self.save()
-                return src
+        with self.edit() as cfg:
+            for src in cfg.authorizedSources:
+                if src.sourceId == source_id:
+                    src.revoked = True
+                    return src
         raise LocalPathSecurityError("SOURCE_NOT_FOUND", f"未找到已授权目录 {source_id}")
 
     def resolve_authorized_source(self, source_id: str) -> AuthorizedSource:

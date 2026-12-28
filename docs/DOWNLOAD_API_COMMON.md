@@ -65,3 +65,5 @@
 | `ENGINE_RPC_ERROR / ENGINE_UNAVAILABLE / ENGINE_UNCONFIGURED` | 以响应中的错误和引擎状态为准，检查容器及本机控制接口。 |
 
 HTTP 路由、驱动与持久化由[下载后端](../hub/services/download_service.py)实现，目录、身份与请求体安全校验位于[插件服务公共实现](../hub/security.py)；[下载工作台](../frontend/src/workbenches/DownloadWorkbench.tsx)在存在活动传输且页面可见时自动刷新任务列表，受管引擎部署则通过独立进度卡按任务 ID 轮询。
+
+删除任务并清理文件时，客户端应传入弹窗显示的 `expectedCompleted` 布尔值；省略仅授权清理未完成文件。若落盘确认状态已变化，服务返回 409 `DELETE_SCOPE_CHANGED`，保持任务及文件不变，须刷新后重新确认。若引擎先于下一轮 NAS 核验完成，仍须重新确认；延后取消才得到的引擎完成结果会保留文件。仅移除任务记录不受此约束。

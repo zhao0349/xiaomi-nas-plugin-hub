@@ -568,7 +568,7 @@ test('NvrMediaSessionManager caches, deduplicates, and renews 60s before expiry'
     nowMs: () => currentNowMs,
     requestSession: async () => {
       calls += 1;
-      const expSec = Math.floor((currentNowMs + 600_000) / 1000);
+      const expSec = 601; // NAS clock is unrelated to the client monotonic clock.
       return {
         ok: true,
         data: { expiresAt: expSec, ttlSec: 600, mediaBasePath: '/apps/nvr/media/' },
@@ -623,6 +623,10 @@ test('recording clocks and exports use the NAS timezone instead of the phone tim
   assert.equal(recordingLocalTimeToIso('2026-12-01', '14:04', null, '+08:00'), '2026-12-01T06:04:00.000Z');
   assert.equal(recordingLocalTimeToIso('2026-02-30', '10:00', 'Asia/Shanghai'), null);
   assert.equal(recordingLocalTimeToIso('2026-03-08', '02:30', 'America/New_York'), null);
+  assert.equal(recordingLocalTimeToIso('2026-11-01', '01:30', 'America/New_York'), null);
+  assert.equal(recordingLocalTimeToIso('2026-04-05', '01:45', 'Australia/Lord_Howe'), null);
+  assert.equal(recordingLocalTimeToIso('2026-11-01', '00:00', 'America/Havana', 'Z', 'earliest'), '2026-11-01T04:00:00.000Z');
+  assert.equal(recordingLocalTimeToIso('2026-11-01', '02:15', 'America/New_York'), '2026-11-01T07:15:00.000Z');
 });
 
 test('continuous HLS skips gaps across midnight and resumes after the sealed fractional boundary', async () => {

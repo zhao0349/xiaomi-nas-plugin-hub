@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import io
 import json
+import multiprocessing
 import os
 import secrets
 import socket
@@ -47,7 +48,178 @@ from tests._pcbackup_tls import start_live_tls_nas
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def _config_writer_process(data_dir, operation, value, started, completed, release=None) -> None:
+    from companion.pcbackup import config as config_mod
+
+    ctrl = CompanionController(data_dir=data_dir)
+    try:
+        if operation == "authorize":
+            real_write = config_mod.atomic_write_bytes
+
+            def pause_before_write(*args, **kwargs):
+                started.set()
+                if not release.wait(20):
+                    raise RuntimeError("Timed out waiting for configuration write test")
+                return real_write(*args, **kwargs)
+
+            with mock.patch.object(config_mod, "atomic_write_bytes", side_effect=pause_before_write):
+                ctrl.authorize_directory(value)
+        elif operation == "pair":
+            real_save = ctrl.secrets_store.save_token
+
+            def pause_after_save(**kwargs):
+                real_save(**kwargs)
+                started.set()
+                if not release.wait(20):
+                    raise RuntimeError("Timed out waiting for credential write test")
+
+            with mock.patch.object(ctrl.secrets_store, "save_token", side_effect=pause_after_save), \
+                    mock.patch.object(PinnedNasClient, "exchange_pairing", return_value={
+                        "deviceId": "synthetic-device", "deviceToken": "synthetic-token-only-for-test",
+                    }), mock.patch.object(ctrl, "refresh_from_nas"):
+                ctrl.pair_with_bundle(value)
+        else:
+            started.set()
+            if operation == "unpair":
+                ctrl.unpair()
+            else:
+                ctrl.revoke_directory(value)
+                ctrl.set_local_paused("pc-job-1", True)
+        completed.set()
+    finally:
+        ctrl.close()
+
+
+class ConfigWriteConcurrencyTest(unittest.TestCase):
+    def _assert_serialized_writes(self, data_dir, first_op, first_value, second_op, second_value):
+        ctx = multiprocessing.get_context("spawn")
+        writing, first_done, second_started, second_done, release = (ctx.Event() for _ in range(5))
+        a = ctx.Process(target=_config_writer_process,
+                        args=(data_dir, first_op, first_value, writing, first_done, release))
+        b = ctx.Process(target=_config_writer_process,
+                        args=(data_dir, second_op, second_value, second_started, second_done))
+        a.start()
+        try:
+            self.assertTrue(writing.wait(15))
+            b.start()
+            self.assertTrue(second_started.wait(15))
+            self.assertFalse(second_done.wait(2), "A concurrent writer bypassed the configuration transaction")
+            release.set()
+            self.assertTrue(first_done.wait(15))
+            self.assertTrue(second_done.wait(15))
+        finally:
+            release.set()
+            for worker in (a, b):
+                if worker.pid is not None:
+                    worker.join(15)
+                    if worker.is_alive():
+                        worker.terminate()
+                        worker.join(5)
+            self.assertEqual(a.exitcode, 0)
+            if b.pid is not None:
+                self.assertEqual(b.exitcode, 0)
+
+    def test_concurrent_pair_and_unpair_keep_credentials_consistent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            bundle = "XMHUB-PAIR-V1:" + base64.urlsafe_b64encode(json.dumps({
+                "v": 1, "nasUrl": "https://example.invalid:18443", "certSha256": "a" * 64,
+                "pairCode": "synthetic-pairing-example", "expiresAt": int(time.time()) + 60,
+            }).encode("utf-8")).decode("ascii").rstrip("=")
+            # Pause pairing after its local credential write. Unpair must
+            # wait for the matching config write, not delete the credential
+            # and then leave an already-paired configuration on disk.
+            self._assert_serialized_writes(data_dir, "pair", bundle, "unpair", None)
+            ctrl = CompanionController(data_dir=data_dir)
+            try:
+                self.assertEqual(ctrl.config_store.config.deviceId, "")
+                self.assertIsNone(ctrl.secrets_store.load_token())
+            finally:
+                ctrl.close()
+
+    def test_concurrent_authorization_and_revocation_preserve_latest_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "companion"
+            old_dir, new_dir = root / "old", root / "new"
+            old_dir.mkdir()
+            new_dir.mkdir()
+            ctrl = CompanionController(data_dir=data_dir)
+            try:
+                source_id = ctrl.authorize_directory(old_dir)["sourceId"]
+            finally:
+                ctrl.close()
+
+            # Process A pauses at its real atomic-write call, after obtaining
+            # its configuration snapshot. Process B must not write a conflicting
+            # update until A commits; without the lock, A can restore B's
+            # revoked authorization when it writes its older snapshot.
+            self._assert_serialized_writes(data_dir, "authorize", new_dir, "revoke", source_id)
+
+            ctrl = CompanionController(data_dir=data_dir)
+            try:
+                with self.assertRaises(LocalPathSecurityError) as caught:
+                    ctrl.config_store.resolve_authorized_source(source_id)
+                self.assertEqual(caught.exception.code, "SOURCE_REVOKED")
+                cfg = ctrl.config_store.config
+                self.assertTrue(any(s.rootPath == str(new_dir.resolve()) and not s.revoked
+                                    for s in cfg.authorizedSources))
+                self.assertIn("pc-job-1", cfg.localPausedJobs)
+            finally:
+                ctrl.close()
+
+
 class PcBackupCompanionTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows-native DPAPI test")
+    def test_dpapi_refuses_ui_and_reports_native_error_for_invalid_fixture(self):
+        from companion.pcbackup import secrets_store
+        self.assertEqual(secrets_store._DPAPI_USER_SCOPE_FLAGS, 1)
+        self.assertEqual(secrets_store.dpapi_unprotect_bytes(secrets_store.dpapi_protect_bytes(b"fixture")), b"fixture")
+        with self.assertRaisesRegex(secrets_store.SecretsStoreError, r"CryptUnprotectData failed: err=[1-9][0-9]*"):
+            secrets_store.dpapi_unprotect_bytes(b"not a DPAPI blob")
+
+    def test_atomic_config_writes_use_distinct_exclusive_temporary_files(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from companion.pcbackup.paths import atomic_write_bytes
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state.json"
+            inputs=[bytes([65+i])*10000 for i in range(8)]
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(lambda data:atomic_write_bytes(path,data),inputs))
+            self.assertIn(path.read_bytes(),inputs)
+            self.assertEqual(list(path.parent.glob(".state.json.*.tmp")),[])
+
+    def test_certificate_leaf_fingerprint_matches_comment_and_chain(self):
+        from hub.security import leaf_certificate_sha256
+        from hub.native_entry import _read_lan_tls_cert_sha256
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            cert=root/"cert.pem"; key=root/"key.pem"
+            ensure_lan_tls_certificate(cert,key,extra_sans=["IP:127.0.0.1"])
+            pem=cert.read_text()
+            expected=leaf_certificate_sha256(pem)
+            cert.write_text("# normal PEM comment\n"+pem+pem)
+            self.assertEqual(_read_lan_tls_cert_sha256(cert_path=cert),expected)
+
+    def test_cache_replacement_with_preserved_timestamp_misses(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            source=root/"data"; source.mkdir()
+            path=source/"a.txt"; path.write_bytes(b"one")
+            old_time=time.time_ns()-5_000_000_000
+            os.utime(path,ns=(old_time,old_time))
+            cache=CacheDB(root/"cache.sqlite3")
+            self.addCleanup(cache.close)
+            src=SimpleNamespace(rootPath=str(source),sourceId="fixture")
+            first=scan_authorized_directory(src,cache_db=cache)
+            replacement=source/"replacement";replacement.write_bytes(b"two")
+            os.utime(replacement,ns=(old_time,old_time))
+            replacement.replace(path)
+            second=scan_authorized_directory(src,cache_db=cache)
+            self.assertEqual(first.files[0].sha256,hashlib.sha256(b"one").hexdigest())
+            self.assertEqual(second.files[0].sha256,hashlib.sha256(b"two").hexdigest())
+
     def test_web_link_can_only_open_the_gui(self) -> None:
         with mock.patch("companion.pcbackup.gui_entry.companion_main", return_value=0) as run:
             for args in (["xmhub-pcbackup://pair"], ["xmhub-pcbackup://open?folder=test"],
@@ -285,6 +457,18 @@ class PcBackupCompanionTest(unittest.TestCase):
             g1.release()
             self.assertTrue(g2.acquire())
             g2.release()
+
+            from companion.pcbackup import single_instance
+            with mock.patch.object(single_instance, "os") as platform_os, \
+                    mock.patch.object(single_instance, "_get_kernel32") as native, \
+                    mock.patch.object(single_instance.ctypes, "get_last_error", return_value=5, create=True):
+                platform_os.name = "nt"
+                native.return_value.CreateMutexW.return_value = None
+                with self.assertRaises(OSError) as denied:
+                    g1.acquire()
+                self.assertEqual(denied.exception.errno, 5)
+                self.assertFalse(g1.acquired)
+                native.return_value.CreateEventW.assert_not_called()
 
     def test_live_tls_e2e_sync_resume_modification_isolation_revocation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

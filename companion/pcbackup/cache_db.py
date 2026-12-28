@@ -52,12 +52,20 @@ class CacheDB:
                 rel_path TEXT NOT NULL,
                 size INTEGER NOT NULL,
                 mtime_ns INTEGER NOT NULL,
+                identity TEXT,
                 sha256 TEXT NOT NULL,
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (source_id, rel_path)
             );
             """
         )
+        if "identity" not in {row[1] for row in conn.execute("PRAGMA table_info(file_hashes)")}:
+            try:
+                conn.execute("ALTER TABLE file_hashes ADD COLUMN identity TEXT")
+            except sqlite3.OperationalError:
+                # Another companion process may have migrated the cache.
+                if "identity" not in {row[1] for row in conn.execute("PRAGMA table_info(file_hashes)")}:
+                    raise
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS run_history (
@@ -105,7 +113,7 @@ class CacheDB:
         with self._lock:
             self._close_locked()
 
-    def get_cached_hash(self, *, source_id: str, rel_path: str, size: int, mtime_ns: int) -> str | None:
+    def get_cached_hash(self, *, source_id: str, rel_path: str, size: int, mtime_ns: int, identity: str | None = None) -> str | None:
         with self._lock:
             for attempt in range(2):
                 try:
@@ -113,10 +121,11 @@ class CacheDB:
                         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
                         self._init_schema_locked(self._conn)
                     row = self._conn.execute(
-                        "SELECT size, mtime_ns, sha256 FROM file_hashes WHERE source_id = ? AND rel_path = ?",
+                        "SELECT size, mtime_ns, sha256, identity FROM file_hashes WHERE source_id = ? AND rel_path = ?",
                         (source_id, rel_path),
                     ).fetchone()
-                    if row and int(row[0]) == int(size) and int(row[1]) == int(mtime_ns):
+                    if (row and int(row[0]) == int(size) and int(row[1]) == int(mtime_ns)
+                            and (identity is None or row[3] == identity)):
                         return str(row[2])
                     return None
                 except sqlite3.DatabaseError:
@@ -126,7 +135,7 @@ class CacheDB:
                         return None
         return None
 
-    def upsert_hashes(self, rows: list[tuple[str, str, int, int, str, int]]) -> None:
+    def upsert_hashes(self, rows: list[tuple[str, str, int, int, str, int, str]]) -> None:
         if not rows:
             return
         with self._lock:
@@ -137,13 +146,14 @@ class CacheDB:
                         self._init_schema_locked(self._conn)
                     self._conn.executemany(
                         """
-                        INSERT INTO file_hashes (source_id, rel_path, size, mtime_ns, sha256, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?)
+                        INSERT INTO file_hashes (source_id, rel_path, size, mtime_ns, sha256, updated_at, identity)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(source_id, rel_path) DO UPDATE SET
                             size = excluded.size,
                             mtime_ns = excluded.mtime_ns,
                             sha256 = excluded.sha256,
-                            updated_at = excluded.updated_at
+                            updated_at = excluded.updated_at,
+                            identity = excluded.identity
                         """,
                         rows,
                     )

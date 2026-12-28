@@ -35,7 +35,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from http import HTTPStatus
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Protocol
 
 from ..download_labels import MANAGED_CONTAINER_LABEL_KEY, MANAGED_PROVIDER_LABEL_KEY
@@ -51,6 +51,7 @@ from ..operations import (
 )
 from ..security import (
     DataPoolSandbox,
+    WINDOWS_RESERVED_DEVICE_NAMES,
     SecurityBoundaryError,
     ZeroTrustPluginHTTPServer,
     ZeroTrustPluginRequestHandler,
@@ -436,7 +437,11 @@ def safe_decode_uri_component(raw: str) -> str:
 
 
 def _sanitize_inferred_name(raw_name: str, fallback_index: int) -> str:
-    cleaned = re.sub(r"[/\\\x00]", "_", raw_name).strip()
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]', "_", raw_name).strip(" .")
+    if cleaned.split(".", 1)[0].rstrip().upper() in WINDOWS_RESERVED_DEVICE_NAMES:
+        cleaned = "_" + cleaned
+    if cleaned.lower().endswith((".aria2", ".motrix", ".!qb")):
+        cleaned += "_"
     if not cleaned or cleaned in (".", ".."):
         return f"新建下载任务-{fallback_index}"
     encoded = cleaned.encode("utf-8")
@@ -525,7 +530,7 @@ def _host_dir_to_container_path(
         return str(host_dir)
     if not rel.parts:
         return clean_root
-    return f"{clean_root}/{rel.as_posix()}"
+    return f"{clean_root.rstrip('/')}/{rel.as_posix()}"
 
 
 def _container_path_to_host_path(
@@ -534,14 +539,14 @@ def _container_path_to_host_path(
     container_root: str = "/downloads",
 ) -> str:
     """Translate an in-container download path back to the host data pool when configured."""
-    raw_clean = (raw_path or "").strip()
-    if not raw_clean or host_data_root is None:
+    raw_clean = raw_path or ""
+    if not raw_clean.strip() or host_data_root is None:
         return raw_path
     posix_raw = raw_clean.replace("\\", "/")
     clean_root = "/" + (container_root or "/downloads").strip().strip("/")
     if posix_raw == clean_root:
         return str(host_data_root)
-    prefix = clean_root + "/"
+    prefix = clean_root.rstrip("/") + "/"
     if not posix_raw.startswith(prefix):
         return raw_path
     rel_part = posix_raw[len(prefix) :].strip("/")
@@ -562,7 +567,7 @@ def _hash_qbittorrent_pbkdf2(password: str) -> str:
     return f"@ByteArray({b64_salt}:{b64_dk})"
 
 
-def _upsert_qbittorrent_ini(existing_text: str, *, password_hash: str | None) -> str:
+def _upsert_qbittorrent_ini(existing_text: str, *, password_hash: str | None, username: str = "admin") -> str:
     """Idempotently ensure LegalNotice, WebUI, and idle-IO defaults inside `qBittorrent.conf`."""
     lines = existing_text.splitlines() if existing_text else []
     required_by_section: dict[str, list[tuple[str, str, bool]]] = {
@@ -576,7 +581,7 @@ def _upsert_qbittorrent_ini(existing_text: str, *, password_hash: str | None) ->
             ("WebUI\\Address", "*", True),
             ("WebUI\\Port", "18088", True),
             ("WebUI\\ServerDomains", "*", True),
-            ("WebUI\\Username", "admin", True),
+            ("WebUI\\Username", username, True),
         ],
     }
     if password_hash is not None:
@@ -645,9 +650,20 @@ def _parse_qbittorrent_ini_kv(ini_text: str) -> dict[str, dict[str, str]]:
     return sections
 
 
-def _has_qbittorrent_password_hash(ini_text: str) -> bool:
-    pw_val = _parse_qbittorrent_ini_kv(ini_text).get("Preferences", {}).get("WebUI\\Password_PBKDF2", "")
-    return bool(pw_val.strip('"'))
+def _qb_password_matches(ini_text: str, password: str) -> bool:
+    raw = _parse_qbittorrent_ini_kv(ini_text).get("Preferences", {}).get("WebUI\\Password_PBKDF2", "").strip('"')
+    if not raw.startswith("@ByteArray(") or not raw.endswith(")"):
+        return False
+    try:
+        salt_text, digest_text = raw[11:-1].split(":", 1)
+        salt = base64.b64decode(salt_text, validate=True)
+        digest = base64.b64decode(digest_text, validate=True)
+    except (ValueError, UnicodeError):
+        return False
+    if len(salt) != 16 or len(digest) != 64:
+        return False
+    expected = hashlib.pbkdf2_hmac("sha512", password.encode("utf-8"), salt, 100000, dklen=64)
+    return secrets.compare_digest(digest, expected)
 
 
 def _has_qbittorrent_idle_io_ini(ini_text: str) -> bool:
@@ -870,8 +886,12 @@ class MotrixServerRpcDriver:
             raw_val = task_item.get(key)
             if not isinstance(raw_val, str) or not raw_val.strip():
                 continue
-            norm_val = raw_val.strip().replace("\\", "/").rstrip("/")
-            if norm_val == expected_dir or norm_val.startswith(expected_dir + "/"):
+            norm_val = raw_val.replace("\\", "/").rstrip("/")
+            if ".." in PurePosixPath(norm_val).parts:
+                continue
+            norm_val = str(PurePosixPath(norm_val))
+            norm_expected = str(PurePosixPath(expected_dir))
+            if norm_val == norm_expected or (key == "diskPath" and norm_val.startswith(norm_expected + "/")):
                 return True
         return False
 
@@ -1093,7 +1113,7 @@ class MotrixServerRpcDriver:
             return {"engineCompleted": False, "files": []}
         detail = self._call_query("query:getTaskDetail", [engine_gid])
         if not isinstance(detail, dict):
-            return {"engineCompleted": False, "files": []}
+            return {"engineCompleted": False, "files": [], "engineMissing": detail is None}
 
         status_str = str(detail.get("status") or "").strip().lower()
         transition_phase = str(detail.get("transitionPhase") or "idle").strip().lower()
@@ -1619,7 +1639,7 @@ class QbittorrentWebApiDriver:
         )
         items = self._parse_json_response(raw_info, "[]")
         if not isinstance(items, list) or not items or not isinstance(items[0], dict):
-            return {"engineCompleted": False, "files": []}
+            return {"engineCompleted": False, "files": [], "engineMissing": bool(raw_info.strip()) and items == []}
         t_info = items[0]
         progress = _safe_finite_float(t_info.get("progress"), 0.0, lo=0.0, hi=1.0)
         amount_left = _safe_int(t_info.get("amount_left"), -1)
@@ -1884,6 +1904,7 @@ def _verify_engine_manifest_on_disk(
 
     total_verified_bytes = 0
     verified_rel_paths: list[str] = []
+    verified_set: set[str] = set()
     for entry in manifest_files:
         if not isinstance(entry, dict):
             raise SecurityBoundaryError(
@@ -1923,7 +1944,7 @@ def _verify_engine_manifest_on_disk(
 
         raw_p = Path(raw_path_str)
         cand = raw_p if raw_p.is_absolute() else (save_root / raw_p)
-        cand_in_parent = cand.parent.resolve(strict=False) / cand.name
+        cand_in_parent = cand
         try:
             rel_to_save = cand_in_parent.relative_to(save_root)
         except ValueError as exc:
@@ -1984,8 +2005,12 @@ def _verify_engine_manifest_on_disk(
                 f"落盘文件大小 ({lst.st_size} B) 与引擎清单预期 ({expected_file_sz} B) 不一致",
                 int(HTTPStatus.CONFLICT),
             )
+        rel_name = rel_to_save.as_posix()
+        if rel_name in verified_set:
+            raise SecurityBoundaryError("ENGINE_MANIFEST_INVALID", "引擎文件清单包含重复路径", int(HTTPStatus.CONFLICT))
+        verified_set.add(rel_name)
         total_verified_bytes += lst.st_size
-        verified_rel_paths.append(rel_to_save.as_posix())
+        verified_rel_paths.append(rel_name)
 
     if total_verified_bytes <= 0:
         raise SecurityBoundaryError(
@@ -2214,7 +2239,10 @@ class DownloadBackend:
             require_mount=require_pool_mount,
             mount_checker=mount_checker,
         )
-        self.driver: DownloadEngineDriver = driver or build_default_download_driver(provider_id)
+        self.driver: DownloadEngineDriver = driver or build_default_download_driver(
+            provider_id, state_dir=self.state_dir, engine_config_dir=self.engine_config_dir,
+            host_data_root=self.sandbox.data_root,
+        )
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._wake_reconciler = threading.Event()
@@ -2492,10 +2520,10 @@ class DownloadBackend:
         }
         raw_dp = manifest.get("diskPath")
         if isinstance(raw_dp, str) and raw_dp.strip():
-            base_doc["diskPath"] = raw_dp.strip()
+            base_doc["diskPath"] = raw_dp
         raw_dps = manifest.get("diskPaths")
         if isinstance(raw_dps, list):
-            clean_dps = [str(p).strip() for p in raw_dps if isinstance(p, str) and p.strip()]
+            clean_dps = [p for p in raw_dps if isinstance(p, str) and p.strip()]
             if clean_dps:
                 base_doc["diskPaths"] = list(dict.fromkeys(clean_dps))
         raw_ih = manifest.get("infoHash")
@@ -2949,7 +2977,10 @@ class DownloadBackend:
                                     break
                         if engine_unreachable:
                             break
+                    if pre_delete_manifest and item.get("deleteWithFiles"):
+                        self._save_task_cleanup_manifest_locked(item_id, pre_delete_manifest)
                     removed_any = False
+                    remove_failed = False
                     for stray_id in stray_ids:
                         try:
                             self.driver.apply_action(stray_id, "delete")
@@ -2963,24 +2994,36 @@ class DownloadBackend:
                                 info_hash=watch_btih,
                             )
                         except Exception as exc:
+                            remove_failed = True
                             if _is_engine_unreachable_exc(exc):
                                 remaining.append(item)
                                 remaining.extend(pending_list[idx + 1 :])
                                 engine_unreachable = True
                                 break
+                    if remove_failed and item.get("deleteWithFiles"):
+                        item["watchCleanupPending"] = True
+                        dirty = True
                     if engine_unreachable:
                         if removed_any:
                             dirty = True
                         break
+                    if remove_failed:
+                        remaining.append(item)
+                        continue
                     if item.get("deleteWithFiles"):
-                        if pre_delete_manifest and not item.get("serverConfirmedCompleted"):
-                            self._save_task_cleanup_manifest_locked(item_id, pre_delete_manifest)
+                        item.pop("watchCleanupPending", None)
                         if not self._cleanup_task_files_locked(item, pre_delete_manifest):
                             self._enqueue_pending_file_cleanup_locked(item, pre_delete_manifest)
                     remaining.append(item)
                     if removed_any:
                         dirty = True
                     continue
+                if item.pop("watchCleanupPending", False):
+                    if item.get("deleteWithFiles"):
+                        manifest = self._load_task_cleanup_manifest_locked(item)
+                        if not self._cleanup_task_files_locked(item, manifest):
+                            self._enqueue_pending_file_cleanup_locked(item, manifest)
+                    dirty = True
                 if int(self.wall_clock()) >= _safe_int(item.get("expiresAt"), 0):
                     if cleanup_ids is not None:
                         if item_id:
@@ -3201,6 +3244,10 @@ class DownloadBackend:
                     continue
                 task_prev = copy.deepcopy(task)
                 try:
+                    if engine_state.get("engineMissing") is True:
+                        task.update(status="error", engineStatus="missing", etaText="引擎中未找到此任务，请核对下载引擎", downloadSpeedText="--", uploadSpeedText="--")
+                        dirty |= task != task_prev
+                        continue
                     if engine_state.get("resolvedGid") and str(engine_state["resolvedGid"]) != gid:
                         task["engineGid"] = str(engine_state["resolvedGid"])
                         dirty = True
@@ -3392,6 +3439,10 @@ class DownloadBackend:
             except Exception:
                 self._state["downloadLimitMib"] = prev_dl
                 self._state["uploadLimitMib"] = prev_ul
+                try:
+                    self.driver.apply_speed_limits(prev_dl, prev_ul)
+                except Exception:
+                    _dl_log(self.provider_id, logging.ERROR, "speed_limits_rollback_failed", persist=True)
                 raise
             return {"downloadLimitMib": next_dl, "uploadLimitMib": next_ul}
 
@@ -3854,13 +3905,11 @@ class DownloadBackend:
         preexisting_map, snapshot_complete = self._load_task_snapshot_locked(task)
         confirmed_done = bool(task.get("serverConfirmedCompleted"))
         engine_done = bool(pre_delete_manifest.get("engineCompleted"))
-        task_any_progress = (
-            confirmed_done
-            or engine_done
-            or max(0, _safe_int(pre_delete_manifest.get("downloadedBytes"), 0)) > 0
-            or _safe_finite_float(pre_delete_manifest.get("progress"), 0.0, lo=0.0, hi=1.0) > 0.0
-            or _safe_int(task.get("percent"), 0) > 0
-        )
+        if engine_done and not confirmed_done:
+            # A deferred cancellation may learn the transfer finished only after
+            # the record was removed. Its temporary-file consent is not permission
+            # to unlink a finished payload. Leave it (and any sidecars) in place.
+            return True
 
         own_sidecar_ext = ".!qB" if self.provider_id == "qbittorrent" else ".aria2"
 
@@ -3882,11 +3931,11 @@ class DownloadBackend:
         raw_dps = pre_delete_manifest.get("diskPaths")
         if isinstance(raw_dps, list):
             for dp_val in raw_dps:
-                if isinstance(dp_val, str) and dp_val.strip() and dp_val.strip() not in manifest_disk_paths:
-                    manifest_disk_paths.append(dp_val.strip())
+                if isinstance(dp_val, str) and dp_val.strip() and dp_val not in manifest_disk_paths:
+                    manifest_disk_paths.append(dp_val)
         raw_dp_single = pre_delete_manifest.get("diskPath")
-        if isinstance(raw_dp_single, str) and raw_dp_single.strip() and raw_dp_single.strip() not in manifest_disk_paths:
-            manifest_disk_paths.append(raw_dp_single.strip())
+        if isinstance(raw_dp_single, str) and raw_dp_single.strip() and raw_dp_single not in manifest_disk_paths:
+            manifest_disk_paths.append(raw_dp_single)
 
         manifest_info_hash = ""
         raw_ih = pre_delete_manifest.get("infoHash")
@@ -3950,7 +3999,7 @@ class DownloadBackend:
                 dp_raw_p = Path(raw_dp)
                 dp_cand = dp_raw_p if dp_raw_p.is_absolute() else (save_root / dp_raw_p)
                 try:
-                    dp_parent = dp_cand.parent.resolve(strict=False)
+                    dp_parent = dp_cand.parent
                     rel_dp_parent = dp_parent.relative_to(save_root)
                 except (OSError, ValueError):
                     continue
@@ -3976,8 +4025,9 @@ class DownloadBackend:
                     continue
                 if stat.S_ISREG(dp_st.st_mode):
                     is_dp_temp = dp_target.name.endswith((".motrix", ".aria2", ".!qB"))
-                    if not engine_done or is_dp_temp:
-                        delete_plan.append((dp_target, True, is_dp_temp))
+                    if is_dp_temp:
+                        delete_plan.append((dp_target, True, True))
+                    if not engine_done:
                         _append_temp_variants(dp_target)
                 elif stat.S_ISDIR(dp_st.st_mode):
                     dp_rel = dp_target.relative_to(save_root).as_posix()
@@ -3988,38 +4038,11 @@ class DownloadBackend:
                         snapshot_complete
                         and not any(rel == dp_rel or rel.startswith(dp_rel + "/") for rel in preexisting_map)
                     ) or (bool(manifest_info_hash) and dp_target.name.lower() == manifest_info_hash)
-                    if dir_owned_by_task:
-                        if not has_overlapping_unknown_sibling:
-                            touched_dirs.add(dp_target)
-                        walked_files = 0
-                        max_walk_files = 4096
-
-                        def _walk_dp(cur_dir: Path, depth: int) -> None:
-                            nonlocal walked_files
-                            if depth > 8 or walked_files >= max_walk_files:
-                                return
-                            try:
-                                with os.scandir(cur_dir) as it:
-                                    for dent in it:
-                                        if walked_files >= max_walk_files:
-                                            return
-                                        try:
-                                            if dent.is_symlink():
-                                                continue
-                                            if dent.is_file(follow_symlinks=False):
-                                                fp = Path(dent.path)
-                                                is_f_temp = fp.name.endswith((".motrix", ".aria2", ".!qB"))
-                                                delete_plan.append((fp, True, is_f_temp))
-                                                _append_temp_variants(fp)
-                                                walked_files += 1
-                                            elif dent.is_dir(follow_symlinks=False):
-                                                _walk_dp(Path(dent.path), depth + 1)
-                                        except OSError:
-                                            continue
-                            except OSError:
-                                return
-
-                        _walk_dp(dp_target, 0)
+                    # A directory reported by the engine does not establish
+                    # ownership of every file below it. Only explicit manifest
+                    # files and known sidecars are eligible for deletion.
+                    if dir_owned_by_task and not has_overlapping_unknown_sibling:
+                        touched_dirs.add(dp_target)
 
             if manifest_info_hash:
                 if self.provider_id == "motrix":
@@ -4048,7 +4071,7 @@ class DownloadBackend:
         had_unlink_error = False
         for candidate_file, wrote_hint, _is_sidecar in delete_plan:
             try:
-                cand_parent = candidate_file.parent.resolve(strict=False)
+                cand_parent = candidate_file.parent
                 rel_parent = cand_parent.relative_to(save_root)
                 if ".." in rel_parent.parts:
                     continue
@@ -4087,14 +4110,23 @@ class DownloadBackend:
                     created_at_ns=created_at_ns,
                 ):
                     continue
-                if not wrote_hint and not _is_sidecar:
-                    if not (
-                        not confirmed_done
-                        and not engine_done
-                        and rel_target_posix not in preexisting_map
-                        and (snapshot_complete or task_any_progress)
-                    ):
+                if not _is_sidecar and not confirmed_done:
+                    # The snapshot is a boundary on our knowledge, not proof
+                    # of ownership when it is absent or incomplete.
+                    if not snapshot_complete and rel_target_posix not in verified_stats_raw:
                         continue
+                    if not wrote_hint:
+                        # Engines can create empty placeholders before reporting
+                        # progress. Retain ordinary payloads, but clean a known
+                        # new empty placeholder with corroborating sidecar evidence.
+                        sidecar = target_file.with_name(target_file.name + own_sidecar_ext)
+                        try:
+                            control = os.lstat(sidecar)
+                        except OSError:
+                            continue
+                        if (not snapshot_complete or rel_target_posix in preexisting_map
+                                or lst.st_size != 0 or not stat.S_ISREG(control.st_mode)):
+                            continue
                 if confirmed_done and not _is_sidecar:
                     rec_stat = verified_stats_raw.get(rel_target_posix)
                     if not isinstance(rec_stat, list) or len(rec_stat) != 3:
@@ -4205,10 +4237,7 @@ class DownloadBackend:
             except Exception:
                 has_overlapping_unknown_sibling = True
                 continue
-            if not isinstance(other_manifest, dict) or (
-                str(other_manifest.get("status") or "").strip().lower() == "fetching_metadata"
-                and not other_manifest.get("files")
-            ):
+            if not isinstance(other_manifest, dict) or not other_manifest.get("files"):
                 has_overlapping_unknown_sibling = True
                 continue
             for of_entry in other_manifest.get("files") or []:
@@ -4345,7 +4374,7 @@ class DownloadBackend:
 
         def _resolve_no_symlink(candidate: Path) -> Path | None:
             try:
-                cand_parent = candidate.parent.resolve(strict=False)
+                cand_parent = candidate.parent
                 rel_parent = cand_parent.relative_to(data_root)
             except (OSError, ValueError):
                 return None
@@ -4377,10 +4406,10 @@ class DownloadBackend:
                     return True
                 return False
 
-            save_root = data_root
+            save_root = None
             raw_save_dir = manifest.get("saveDir")
             if isinstance(raw_save_dir, str) and raw_save_dir.strip() and "\x00" not in raw_save_dir:
-                resolved_sd = _resolve_no_symlink(Path(raw_save_dir.strip()) / ".probe")
+                resolved_sd = _resolve_no_symlink(Path(raw_save_dir) / ".probe")
                 if resolved_sd is not None:
                     sd_dir = resolved_sd.parent
                     try:
@@ -4390,6 +4419,9 @@ class DownloadBackend:
                     except OSError:
                         pass
 
+            if save_root is None:
+                temp_cleanup_skipped = True
+                continue
             protected_paths, has_unknown_sibling = self._collect_sibling_protected_paths_locked(
                 save_root=save_root,
                 exclude_task_id="",
@@ -4414,12 +4446,10 @@ class DownloadBackend:
                 if _is_temp_artifact(safe_cand.name):
                     delete_candidates.append(safe_cand)
                 direct_aria2 = safe_cand.with_name(f"{safe_cand.name}.aria2")
-                has_direct_aria2 = False
                 try:
                     da_st = os.lstat(direct_aria2)
                     if stat.S_ISREG(da_st.st_mode) and not stat.S_ISLNK(da_st.st_mode):
                         delete_candidates.append(direct_aria2)
-                        has_direct_aria2 = True
                 except OSError:
                     pass
                 for m_side_name in (f"{safe_cand.name}.motrix", f"{safe_cand.name}.motrix.aria2"):
@@ -4430,16 +4460,16 @@ class DownloadBackend:
                             delete_candidates.append(mp)
                     except OSError:
                         pass
-                if has_direct_aria2:
-                    delete_candidates.append(safe_cand)
+                # An orphan control file alone does not prove the adjacent
+                # payload is owned by the orphaned job. Preserve that payload.
 
             raw_dps: list[str] = []
             if isinstance(manifest.get("diskPaths"), list):
                 for dp_v in manifest["diskPaths"]:
                     if isinstance(dp_v, str) and dp_v.strip():
-                        raw_dps.append(dp_v.strip())
+                        raw_dps.append(dp_v)
             if isinstance(manifest.get("diskPath"), str) and manifest["diskPath"].strip():
-                raw_dps.append(manifest["diskPath"].strip())
+                raw_dps.append(manifest["diskPath"])
             for raw_dp in raw_dps:
                 if "\x00" in raw_dp:
                     continue
@@ -4461,7 +4491,6 @@ class DownloadBackend:
                         a_st = os.lstat(dp_aria2)
                         if stat.S_ISREG(a_st.st_mode) and not stat.S_ISLNK(a_st.st_mode):
                             delete_candidates.append(dp_aria2)
-                            delete_candidates.append(safe_dp)
                     except OSError:
                         pass
                 elif stat.S_ISDIR(dp_st.st_mode) and manifest_ih and safe_dp.name.lower() == manifest_ih:
@@ -4483,7 +4512,7 @@ class DownloadBackend:
 
             for cand in delete_candidates:
                 safe_target = _resolve_no_symlink(cand)
-                if safe_target is None or safe_target in seen_unlinked:
+                if safe_target is None or not safe_target.is_relative_to(save_root) or safe_target in seen_unlinked:
                     continue
                 seen_unlinked.add(safe_target)
                 try:
@@ -4522,6 +4551,7 @@ class DownloadBackend:
         task_id: str,
         action: str,
         delete_with_files: bool = False,
+        expected_completed: bool | None = None,
     ) -> dict[str, Any]:
         if action not in ("pause", "resume", "delete", "verify_complete"):
             raise SecurityBoundaryError("INVALID_ACTION", "不支持的下载任务操作", int(HTTPStatus.BAD_REQUEST))
@@ -4553,6 +4583,11 @@ class DownloadBackend:
                         int(HTTPStatus.CONFLICT),
                     )
                 raise SecurityBoundaryError("TASK_NOT_FOUND", "下载任务不存在", int(HTTPStatus.NOT_FOUND))
+            if (action == "delete" and delete_with_files and expected_completed is not None
+                    and expected_completed != bool(task.get("serverConfirmedCompleted"))):
+                raise SecurityBoundaryError(
+                    "DELETE_SCOPE_CHANGED", "下载状态已变化，请重新确认要清理的文件", int(HTTPStatus.CONFLICT),
+                )
             gid = str(task.get("engineGid") or "")
             if gid.startswith(PENDING_TAG_PREFIX):
                 resolver = getattr(self.driver, "resolve_pending_gid", None)
@@ -4814,6 +4849,12 @@ class DownloadBackend:
                 if fallback_ih and not pre_delete_manifest.get("infoHash"):
                     pre_delete_manifest = {**pre_delete_manifest, "infoHash": fallback_ih}
 
+            if expected_completed is False and pre_delete_manifest.get("engineCompleted"):
+                raise SecurityBoundaryError(
+                    "DELETE_SCOPE_CHANGED", "下载引擎已完成，请刷新后重新确认，或取消勾选文件清理",
+                    int(HTTPStatus.CONFLICT),
+                )
+
             removed_engine_ids: set[str] = set()
             for target_gid in target_engine_ids:
                 self.driver.apply_action(target_gid, "delete")
@@ -4946,37 +4987,43 @@ class DownloadBackend:
             orphan_manifests: list[dict[str, Any]] = []
             max_passes = 2
             pending_batch = list(orphans)
-            for _ in range(max_passes):
-                if not pending_batch:
-                    break
-                for item in pending_batch:
-                    gid = str(item.get("engineTaskId") or "").strip()
-                    if not gid or gid in removed_ids:
-                        continue
-                    ih = str(item.get("infoHash") or "").strip().lower()
-                    if delete_temp_files and str(item.get("status") or "").lower() != "completed":
-                        try:
-                            queried = self.driver.query_task_completion(gid)
-                        except Exception as exc:
-                            if _is_engine_unreachable_exc(exc):
-                                raise
-                            queried = None
-                        if isinstance(queried, dict) and not queried.get("engineCompleted"):
-                            manifest_entry = dict(queried)
-                            if ih and not manifest_entry.get("infoHash"):
-                                manifest_entry["infoHash"] = ih
-                            orphan_manifests.append(manifest_entry)
-                        elif ih:
-                            orphan_manifests.append({"infoHash": ih, "files": []})
-                    self.driver.apply_action(gid, "delete")
-                    removed_ids.add(gid)
-                    if re.fullmatch(r"[0-9a-f]{40}", ih):
-                        removed_hashes.add(ih)
-                pending_batch = [
-                    row
-                    for row in self._detect_orphan_engine_tasks_locked(raise_on_error=True)
-                    if str(row.get("engineTaskId") or "").strip() not in removed_ids
-                ]
+            partial_failure = None
+            try:
+                for _ in range(max_passes):
+                    if not pending_batch:
+                        break
+                    for item in pending_batch:
+                        gid = str(item.get("engineTaskId") or "").strip()
+                        if not gid or gid in removed_ids:
+                            continue
+                        ih = str(item.get("infoHash") or "").strip().lower()
+                        if delete_temp_files and str(item.get("status") or "").lower() != "completed":
+                            try:
+                                queried = self.driver.query_task_completion(gid)
+                            except Exception as exc:
+                                if _is_engine_unreachable_exc(exc):
+                                    raise
+                                queried = None
+                            if isinstance(queried, dict) and not queried.get("engineCompleted"):
+                                manifest_entry = dict(queried)
+                                if ih and not manifest_entry.get("infoHash"):
+                                    manifest_entry["infoHash"] = ih
+                                orphan_manifests.append(manifest_entry)
+                            elif ih:
+                                orphan_manifests.append({"infoHash": ih, "files": []})
+                        self.driver.apply_action(gid, "delete")
+                        removed_ids.add(gid)
+                        if re.fullmatch(r"[0-9a-f]{40}", ih):
+                            removed_hashes.add(ih)
+                    pending_batch = [
+                        row
+                        for row in self._detect_orphan_engine_tasks_locked(raise_on_error=True)
+                        if str(row.get("engineTaskId") or "").strip() not in removed_ids
+                    ]
+            except Exception as exc:
+                if not removed_ids:
+                    raise
+                partial_failure = exc
 
             if removed_hashes:
                 tracked_btihs = {
@@ -5011,9 +5058,8 @@ class DownloadBackend:
                                 {
                                     "id": f"mx-orphan-{secrets.token_hex(4)}",
                                     "pendingGid": watch_gid,
-                                    "savePath": str(self._state["tasks"][0]["savePath"])
-                                    if self._state.get("tasks")
-                                    else "/nas/pool0/u10001/data",
+                                    # Engine-only watcher: never infer a filesystem owner.
+                                    "savePath": "",
                                     "name": btih,
                                     "createdAtNs": 0,
                                     "preexistingTarget": None,
@@ -5036,6 +5082,11 @@ class DownloadBackend:
 
             cleaned_files_count = 0
             temp_cleanup_skipped = False
+            if partial_failure is not None:
+                # Keep all local files until the engine inventory is complete.
+                raise SecurityBoundaryError("ORPHAN_CLEAR_PARTIAL",
+                    f"已清除 {len(removed_ids)} 个引擎任务；其余任务状态未确认，已保留临时文件，请刷新后重试。",
+                    409) from partial_failure
             if delete_temp_files and orphan_manifests:
                 cleaned_files_count, temp_cleanup_skipped = self._cleanup_orphan_temp_files_locked(
                     orphan_manifests
@@ -5388,6 +5439,7 @@ class DownloadBackend:
         raw_status = str(state_obj.get("Status") or ("running" if running else "exited")).strip().lower()
         return {
             "exists": True,
+            "id": str(entry.get("Id") or ""),
             "running": running,
             "status": raw_status if owned else "external_conflict",
             "image": str(cfg_obj.get("Image") or ""),
@@ -5611,6 +5663,8 @@ class DownloadBackend:
             and existing_creds["password"].strip()
         ):
             username = str(existing_creds.get("username") or "admin").strip() or "admin"
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in username):
+                raise SecurityBoundaryError("INVALID_ENGINE_CREDENTIALS", "已保存的引擎用户名格式无效", 400)
             password = str(existing_creds["password"])
         else:
             username = "admin"
@@ -5624,10 +5678,10 @@ class DownloadBackend:
         existing_ini = qb_conf.read_text(encoding="utf-8") if _path_present(qb_conf) else ""
         pw_hash = (
             _hash_qbittorrent_pbkdf2(password)
-            if (creds_created or not _has_qbittorrent_password_hash(existing_ini))
+            if (creds_created or not _qb_password_matches(existing_ini, password))
             else None
         )
-        updated_ini = _upsert_qbittorrent_ini(existing_ini, password_hash=pw_hash)
+        updated_ini = _upsert_qbittorrent_ini(existing_ini, password_hash=pw_hash, username=username)
         atomic_write_private_bytes(qb_conf, updated_ini.encode("utf-8"), mode=0o600)
 
     def _sync_motrix_idle_settings(self, cfg_dir: Path) -> None:
@@ -5887,6 +5941,10 @@ class DownloadBackend:
                 config_dir=cfg_dir,
                 owner_ids=owner_ids,
             )
+            backup_name = f"{cname}-previous-{secrets.token_hex(5)}" if existing["exists"] else ""
+            attempt_label = "io.xiaomi.pluginhub.deploy-attempt"
+            if backup_name:
+                run_argv[2:2] = ["--label", f"{attempt_label}={backup_name}"]
             prior_config_owner = None
             if existing["running"]:
                 rc, _, err = self.cmd_runner([self.docker_bin, "stop", cname], 30.0)
@@ -5906,10 +5964,10 @@ class DownloadBackend:
                         prior_config_owner = (st.st_uid, st.st_gid)
                     self._set_engine_config_owner(cfg_dir, owner_ids)
                 if existing["exists"]:
-                    rc, _, err = self.cmd_runner([self.docker_bin, "rm", cname], 30.0)
+                    rc, _, err = self.cmd_runner([self.docker_bin, "rename", cname, backup_name], 30.0)
                     if rc != 0:
                         raise SecurityBoundaryError(
-                            "ENGINE_DEPLOY_FAILED", f"清理旧受管容器失败: {err.strip()[:200]}",
+                            "ENGINE_DEPLOY_FAILED", f"保留旧受管容器失败: {err.strip()[:200]}",
                             int(HTTPStatus.INTERNAL_SERVER_ERROR),
                         )
             except Exception as exc:
@@ -5931,13 +5989,35 @@ class DownloadBackend:
                 raise
 
             # 6. Start container with least-privilege flags & ownership labels
-            r_rc, _, r_err = self.cmd_runner(run_argv, 60.0)
-            if r_rc != 0:
-                raise SecurityBoundaryError(
-                    "ENGINE_DEPLOY_FAILED",
-                    f"启动受管下载引擎容器失败: {(r_err or '').strip()[:220]}",
-                    int(HTTPStatus.INTERNAL_SERVER_ERROR),
-                )
+            try:
+                r_rc, _, r_err = self.cmd_runner(run_argv, 60.0)
+                if r_rc != 0:
+                    raise SecurityBoundaryError("ENGINE_DEPLOY_FAILED",
+                        f"启动受管下载引擎容器失败: {(r_err or '').strip()[:220]}", 500)
+                if backup_name:
+                    seen = self._inspect_managed_container()
+                    if not seen.get("running") or seen.get("labels", {}).get(attempt_label) != backup_name:
+                        raise SecurityBoundaryError("ENGINE_DEPLOY_FAILED", "新引擎未进入运行态，准备恢复旧容器", 502)
+            except Exception as exc:
+                if not backup_name:
+                    raise
+                # A failed docker run can leave a stopped candidate. Never remove
+                # by name: an unrelated container could have acquired the name.
+                candidate = self._inspect_managed_container()
+                if candidate.get("labels", {}).get(attempt_label) == backup_name and candidate.get("id"):
+                    self.cmd_runner([self.docker_bin, "rm", "-f", candidate["id"]], 30.0)
+                rc, _, _ = self.cmd_runner([self.docker_bin, "rename", backup_name, cname], 30.0)
+                if rc:
+                    raise SecurityBoundaryError("ENGINE_RECOVERY_REQUIRED",
+                        f"新容器未就绪；旧容器保留为 {backup_name}，请检查名称占用后恢复。", 409) from exc
+                if prior_config_owner is not None:
+                    self._set_engine_config_owner(cfg_dir, prior_config_owner)
+                if existing["running"]:
+                    rc, _, _ = self.cmd_runner([self.docker_bin, "start", cname], 30.0)
+                    if rc:
+                        raise SecurityBoundaryError("ENGINE_RECOVERY_REQUIRED",
+                            "旧容器已恢复原名，但未能启动，请查看引擎状态。", 409) from exc
+                raise
 
             self._update_engine_operation_progress(
                 op_id,
@@ -5970,6 +6050,10 @@ class DownloadBackend:
                 "image": final_image,
                 "engineStatus": status_payload,
             }
+            if backup_name:
+                rc, _, _ = self.cmd_runner([self.docker_bin, "rm", backup_name], 30.0)
+                if rc:
+                    res["retainedPreviousContainer"] = backup_name
             if owns_op:
                 self._finish_engine_operation_success(op_id, res)
             _dl_log(self.provider_id, logging.INFO, "engine_deploy_ok", image=final_image, container=cname, persist=True)
@@ -6139,7 +6223,11 @@ class DownloadBackend:
                 active_operation=self._find_active_engine_operation(),
             )
         try:
-            cidr = self._detect_docker0_cidr()
+            persisted = self._read_nat_persisted_state() or {}
+            previous = persisted.get("docker0Cidr") if persisted.get("enabled") else None
+            cidr = self._detect_docker0_cidr() if enabled or not previous else previous
+            if enabled and previous and cidr and previous != cidr:
+                raise SecurityBoundaryError("BRIDGE_CIDR_CHANGED", "docker0 网段已更改，请先撤销旧规则再启用。", 409)
             if not cidr:
                 raise SecurityBoundaryError(
                     "BRIDGE_CIDR_UNAVAILABLE",
@@ -6153,7 +6241,9 @@ class DownloadBackend:
                     [self.iptables_bin, "-t", "nat", "-C", "POSTROUTING", *rule_spec],
                     10.0,
                 )
-                if chk_rc != 0:
+                if chk_rc not in (0, 1):
+                    raise SecurityBoundaryError("BRIDGE_NAT_CHECK_FAILED", "无法确认 docker0 NAT 规则状态", 503)
+                if chk_rc == 1:
                     add_rc, _, add_err = self.cmd_runner(
                         [self.iptables_bin, "-t", "nat", "-A", "POSTROUTING", *rule_spec],
                         10.0,
@@ -6170,8 +6260,10 @@ class DownloadBackend:
                         [self.iptables_bin, "-t", "nat", "-C", "POSTROUTING", *rule_spec],
                         10.0,
                     )
-                    if chk_rc != 0:
+                    if chk_rc == 1:
                         break
+                    if chk_rc != 0:
+                        raise SecurityBoundaryError("BRIDGE_NAT_CHECK_FAILED", "无法确认 docker0 NAT 规则状态", 503)
                     del_rc, _, del_err = self.cmd_runner(
                         [self.iptables_bin, "-t", "nat", "-D", "POSTROUTING", *rule_spec],
                         10.0,
@@ -6182,15 +6274,24 @@ class DownloadBackend:
                             f"撤销 docker0 POSTROUTING MASQUERADE 规则失败: {(del_err or '').strip()[:200]}",
                             int(HTTPStatus.INTERNAL_SERVER_ERROR),
                         )
-            _atomic_write_json_0600_fsync(
-                self.nat_state_file,
-                {
-                    "enabled": bool(enabled),
-                    "docker0Cidr": validated_cidr,
-                    "updatedBy": self.provider_id,
-                    "updatedAtMs": int(self.wall_clock() * 1000),
-                },
-            )
+                else:
+                    chk_rc, _, _ = self.cmd_runner(
+                        [self.iptables_bin, "-t", "nat", "-C", "POSTROUTING", *rule_spec], 10.0)
+                    if chk_rc != 1:
+                        raise SecurityBoundaryError("BRIDGE_NAT_REVOKE_FAILED", "未能确认 docker0 NAT 规则已全部撤销", 409)
+            try:
+                _atomic_write_json_0600_fsync(
+                    self.nat_state_file,
+                    {
+                        "enabled": bool(enabled),
+                        "docker0Cidr": validated_cidr,
+                        "updatedBy": self.provider_id,
+                        "updatedAtMs": int(self.wall_clock() * 1000),
+                    },
+                )
+            except OSError as exc:
+                raise SecurityBoundaryError("BRIDGE_NAT_STATE_SAVE_FAILED",
+                    "本机 NAT 规则已变更，但状态记录写入失败。请检查存储，并刷新查看实际规则。", 503) from exc
             _dl_log(self.provider_id, logging.INFO, "bridge_nat_updated", enabled=bool(enabled), persist=True)
             return {
                 "ok": True,
@@ -6343,17 +6444,21 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(
-                allowed_keys={"taskId", "action", "deleteWithFiles"}
+                allowed_keys={"taskId", "action", "deleteWithFiles", "expectedCompleted"}
             )
             task_id_val = self._opt_str(body, "taskId")
             action_val = self._opt_str(body, "action")
             del_files = body.get("deleteWithFiles", False)
             if not isinstance(del_files, bool):
                 raise SecurityBoundaryError("INVALID_BOOLEAN", "deleteWithFiles 必须为布尔值", int(HTTPStatus.BAD_REQUEST))
+            expected = body.get("expectedCompleted", False)
+            if not isinstance(expected, bool):
+                raise SecurityBoundaryError("INVALID_BOOLEAN", "expectedCompleted 必须为布尔值", int(HTTPStatus.BAD_REQUEST))
             res = self.dl_server.backend.mutate_task(
                 task_id=task_id_val,
                 action=action_val,
                 delete_with_files=del_files,
+                expected_completed=expected,
             )
             self._send_json(HTTPStatus.OK, res)
             return

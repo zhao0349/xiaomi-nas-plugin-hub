@@ -264,16 +264,22 @@ class LogUtilsTest(unittest.TestCase):
             ):
                 self.assertNotIn(secret, combined)
 
-            self.assertNotIn("fake=injected", "fake=forged")
             self.assertIn('Authorization: [REDACTED]"', persisted)
             self.assertIn('Cookie: [REDACTED]"', persisted)
             self.assertIn('X-Hub-Session: [REDACTED]"', persisted)
             self.assertIn('X-CSRF-Token: [REDACTED]"', persisted)
             lines = stderr_text.splitlines()
-            self.assertEqual(len(lines), 14)
+            self.assertEqual(len(lines), len(samples) + 1)
             for line in lines:
                 self.assertTrue(line.startswith("<4>[pcbackup] ") or line.startswith("<3>[pcbackup] "))
                 self.assertFalse(line.startswith("<3>[hub]"))
+            persisted_lines = persisted.splitlines()
+            self.assertEqual(len(persisted_lines), len(samples) + 1)
+            for line in persisted_lines:
+                self.assertRegex(line, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[(?:WARNING|ERROR)\] \[pcbackup\] ")
+            injected = [line for line in persisted_lines if f"event=redact_{len(samples)-1} " in line]
+            self.assertEqual(len(injected), 1)
+            self.assertIn("fake=injected", injected[0])
             self.assertIn("/nas/pool0/u10001/data/Backup/report.pdf", persisted)
             self.assertEqual(
                 log_utils.sanitize_route_path("/plugin/u10001/hub/api/list?token=SecretQuery\r\nEvil"),

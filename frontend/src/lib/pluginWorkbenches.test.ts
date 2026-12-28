@@ -151,6 +151,7 @@ import {
   openCloudLogoutModal,
   openMobilePickerDraft,
   parseContainerUpgradeConfirmPayload,
+  needsNewComposeDigestConfirmation,
   parseHostPrivilegeConfirmPayload,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
   pushTransientModalLayer,
@@ -415,6 +416,7 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
   assert.ok(normImages !== null);
   assert.equal(normImages[0].pulledAtMs, 0);
 
+  assert.equal(normalizeDockerOverviewPayload({ containers: [{ state: 'paused' }] })?.containers[0].state, 'paused');
   assert.equal(normalizeDockerOverviewPayload(null), null);
   const clamped = normalizeDockerOverviewPayload({
     containers: [{ id: 'c1', name: 'web1', image: 'nginx:1.25', state: 'restarting', cpuPercent: Number.NaN }],
@@ -3294,4 +3296,14 @@ test('MiCloud resend uses only a bounded, positive server hint', () => {
   for (const wait of [undefined, 0, -1, 0.5, NaN, Infinity, 86401]) {
     assert.equal(twofaResendDeadline(wait, 10_000), 0);
   }
+});
+
+test('only a changed recorded custom Compose digest reopens a confirmed challenge', () => {
+  const challenge = parseHostPrivilegeConfirmPayload({
+    errorCode: 'HOST_PRIVILEGE_CONFIRM_REQUIRED', actionKind: 'compose_engine_install', sourceMode: 'custom',
+    digestTrustSource: 'host_privileged_recorded_sha256', actualSha256: 'b'.repeat(64),
+  }, 'compose_engine_install')!;
+  assert.equal(needsNewComposeDigestConfirmation(challenge, 'a'.repeat(64)), true);
+  assert.equal(needsNewComposeDigestConfirmation(challenge, 'b'.repeat(64)), false);
+  assert.equal(needsNewComposeDigestConfirmation({ ...challenge, actionKind: 'compose_up' }, 'a'.repeat(64)), false);
 });

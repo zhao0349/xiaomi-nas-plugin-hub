@@ -403,7 +403,10 @@ def _default_rclone_runner(
             popen_kwargs.update(user=uid, group=gid, umask=0o007)
             if os.geteuid() == 0:
                 # The owner's supplementary groups grant traversal through /nas/pool0.
-                popen_kwargs["extra_groups"] = os.getgrouplist(download_data_root.parent.name, gid)
+                try:
+                    popen_kwargs["extra_groups"] = os.getgrouplist(download_data_root.parent.name, gid)
+                except OSError:
+                    return 1, "", "Cannot determine supplementary NAS file groups"
         if active_procs_lock is not None:
             with active_procs_lock:
                 if stop_event is not None and stop_event.is_set():
@@ -1131,7 +1134,9 @@ class WebdavBackend:
                         else:
                             # Display-name-only update: keep completion/running state live and update matching summaries
                             active_run = task_item.get("activeRunTarget")
-                            if is_running and isinstance(active_run, dict):
+                            if (is_running and isinstance(active_run, dict)
+                                    and str(active_run.get("url") or "") == valid_url
+                                    and str(active_run.get("username") or "") == cleaned_user):
                                 active_run["connectionName"] = cleaned_name
                                 active_run["routeSummaryText"] = self._format_route_summary(
                                     conn_name=cleaned_name,
@@ -1765,8 +1770,8 @@ class WebdavBackend:
         try:
             runner_kwargs: dict[str, Any] = {"timeout_sec": self.stall_timeout_sec}
             if self.rclone_runner is _default_rclone_runner:
-                if direction == "download":
-                    runner_kwargs["download_data_root"] = self.sandbox.data_root
+                # Both transfer directions access the user's local files.
+                runner_kwargs["download_data_root"] = self.sandbox.data_root
                 runner_kwargs["stop_event"] = self._stop_event
                 runner_kwargs["active_procs"] = self._active_procs
                 runner_kwargs["active_procs_lock"] = self._active_procs_lock

@@ -366,6 +366,7 @@ class ReleaseCommandTest(unittest.TestCase):
                   patch.object(actions_release, "ALL_PLUGIN_IDS", ["devicemanager", "dockerctl", "pcbackup"]),
                   patch.object(actions_release, "output", side_effect=fake_output),
                   patch.object(actions_release, "existing_release", side_effect=fake_existing),
+                  patch.dict(workflow.os.environ, {"GH_TOKEN": ""}),
                   patch.object(workflow.urllib.request, "urlopen", side_effect=public_url),
                   patch("scripts.build_bootstrap.REPO_ROOT", source),
                   patch("scripts.build_catalog.REPO_ROOT", source),
@@ -730,6 +731,7 @@ class ReleaseCommandTest(unittest.TestCase):
                   patch.object(actions_release, "OFFICIAL", public),
                   patch.object(actions_release, "output", side_effect=fake_output),
                   patch.object(actions_release, "existing_release", side_effect=fake_existing),
+                  patch.dict(workflow.os.environ, {"GH_TOKEN": ""}),
                   patch.object(workflow.urllib.request, "urlopen", side_effect=public_url),
                   patch.dict(os.environ, {"GIT_ALLOW_PROTOCOL": "file"})):
 

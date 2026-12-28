@@ -26,7 +26,7 @@ jobs:
       force_full: ${{ steps.validation_scope.outputs.force_full }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -94,6 +94,7 @@ jobs:
               "adapters/devicemanager/assets/devicemanager.png",
               "hub/services/__init__.py",
               "hub/services/pcbackup_service.py",
+              "hub/services/cloudsync_service.py",
               "scripts/build_pcbackup_companion.py",
               "scripts/e2e_pcbackup_windows_exe.py",
               "scripts/verify_pcbackup_companion.py",
@@ -238,21 +239,23 @@ jobs:
 
       - name: Checkout repository
         if: ${{ success() && !cancelled() }}
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
         if: ${{ success() && !cancelled() }}
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
       - name: Install build-time PNG verification dependency
         if: ${{ success() && !cancelled() }}
-        run: python3 -m pip install Pillow
+        run: |
+          grep -i '^pillow==' companion/pcbackup/requirements-build.txt > "$RUNNER_TEMP/pillow.lock"
+          python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/pillow.lock"
 
       - name: Set up Node and npm cache
         if: ${{ success() && !cancelled() }}
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
           cache: npm
@@ -311,9 +314,9 @@ jobs:
               needs.changes.outputs.ui_smoke_needed != 'false'
             )
           }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ui-smoke-walkthrough-evidence
+          name: ui-smoke-walkthrough-evidence-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ui-smoke-evidence
           retention-days: 7
           if-no-files-found: ignore
@@ -337,7 +340,7 @@ jobs:
             --create-key \
             --output "${WORK_DIR}/catalog"
 
-          python3 scripts/verify_release.py --allow-missing-mibee-nvr --allow-missing-songloft --catalog-dir "${WORK_DIR}/catalog"
+          python3 scripts/verify_release.py --allow-missing-rclone --allow-missing-mibee-nvr --allow-missing-songloft --catalog-dir "${WORK_DIR}/catalog"
 
           NAS_ROOT="${WORK_DIR}/nas-root"
           mkdir -p "${NAS_ROOT}/data/plugin"
@@ -471,11 +474,11 @@ jobs:
 
       - name: Checkout repository
         if: ${{ success() && !cancelled() }}
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python 3.12
         if: ${{ success() && !cancelled() }}
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
@@ -512,9 +515,9 @@ jobs:
 
       - name: Upload Windows companion artifact and E2E report
         if: ${{ !cancelled() && needs.changes.result == 'success' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-pcbackup-companion-e2e
+          name: windows-pcbackup-companion-e2e-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/companion-dist
             ${{ runner.temp }}/companion-e2e-report.json

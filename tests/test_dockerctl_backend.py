@@ -370,7 +370,15 @@ class DockerCtlBackendTest(unittest.TestCase):
             out_dollar = json.loads(audit_and_rewrite_compose_yaml(legit_dollar, sb, stack_name="s-ok", create_host_dirs=True))
             self.assertTrue((data_root / "budget$2026").is_dir())
             self.assertFalse((data_root / "budget$$2026").exists())
-            self.assertTrue(out_dollar["services"]["app"]["volumes"][0].endswith("/budget$$2026:/data:ro"))
+            mount = out_dollar["services"]["app"]["volumes"][0]
+            self.assertTrue(mount["source"].endswith("/budget$$2026"))
+            self.assertEqual((mount["target"], mount["read_only"], mount["bind"]["create_host_path"]), ("/data", True, False))
+            file = data_root / "settings.txt"
+            file.write_text("regular bind source")
+            file_mounts = json.dumps({"services": {"app": {"image": "alpine", "volumes": ["/nas/pool0/u10001/data/settings.txt:/settings:ro"]}}})
+            file_doc = json.loads(audit_and_rewrite_compose_yaml(file_mounts, sb))
+            self.assertEqual(file_doc["services"]["app"]["volumes"][0]["source"], str(file))
+            self.assertEqual(file.read_text(), "regular bind source")
 
             try:
                 (data_root / "escape$link").symlink_to("/etc")
@@ -1572,6 +1580,23 @@ class DockerCtlBackendTest(unittest.TestCase):
                 self.assertIn("包含受保护路径 /data/docker", joined_hb)
                 self.assertIn("包含受保护路径 /nas/pool0/*/bak", joined_hb)
 
+            with self.subTest("ordinary_looking_plan_rechecks_live_volume_ownership_after_revoke"):
+                enabled = [True]
+                orig_probe = dk._probe_compose_engine
+                def revoke_after_probe():
+                    result = orig_probe()
+                    enabled[0] = False
+                    return result
+                def check_volume(_stack, _doc, *, allow_host_privilege=False):
+                    if not allow_host_privilege:
+                        raise SecurityBoundaryError("UNOWNED_DOCKER_VOLUME", "synthetic changed ownership", 403)
+                with mock.patch.object(dk, "is_host_privilege_enabled", side_effect=lambda: enabled[0]), \
+                     mock.patch.object(dk, "_probe_compose_engine", side_effect=revoke_after_probe), \
+                     mock.patch.object(dk, "_verify_compose_volume_ownership", side_effect=check_volume):
+                    with self.assertRaises(SecurityBoundaryError) as lost:
+                        dk.deploy_compose_stack(stack_name="ordinary", yaml_text="services:\n  app:\n    image: alpine:3.20")
+                    self.assertEqual(lost.exception.code, "UNOWNED_DOCKER_VOLUME")
+
             with self.subTest("queued_host_privilege_deploy_aborts_if_revoked_before_execution"):
                 queued_yaml = "name: queued-priv\nservices:\n  app:\n    image: alpine:3.20\n    privileged: true\n"
                 recorded_cmds.clear()
@@ -2227,6 +2252,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     "State": {"Running": False, "Status": "exited"},
                 },
             }
+            containers_seed["c" * 64]["State"] = {"Running": True, "Status": "paused"}
             fake_engine = self._build_fake_engine(containers_seed, {})
 
             def runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
@@ -2260,6 +2286,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 engine_client=fake_engine,
             )
             listed = {c["name"]: c for c in dk.list_containers()}
+            self.assertEqual(listed["legacy-managed"]["state"], "paused")
             self.assertEqual((listed["miot_central"]["upgradeSupported"], listed["miot_central"]["composeProject"]), (False, ""))
             self.assertEqual((listed["xiaomi-hub-qbittorrent"]["managedByHub"], listed["xiaomi-hub-qbittorrent"]["upgradeSupported"]), (True, False))
             self.assertEqual((listed["legacy-managed"]["managedByHub"], listed["legacy-managed"]["upgradeSupported"]), (True, False))
@@ -2583,6 +2610,18 @@ class DockerCtlBackendTest(unittest.TestCase):
             self.assertEqual(res_stop["healthVerificationMode"], "stopped_recreated")
             self.assertFalse(any(call[0] == "start_container" for call in eng_stop.calls))
             self.assertNotIn(cid_stop, eng_stop.containers)
+            # Docker applied "stop" but the success response was lost: retain the
+            # transaction instead of claiming the old running state is intact.
+            bk_lost, eng_lost, cid_lost = make_backend_and_engine([], running=True)
+            stop = eng_lost.stop_container
+            def lost_response(cid, timeout_sec=15):
+                stop(cid, timeout_sec)
+                raise TimeoutError("synthetic lost response")
+            eng_lost.stop_container = lost_response
+            with self.assertRaises(SecurityBoundaryError) as lost:
+                bk_lost.upgrade_container(container_id="web", target_image="nginx:1.27")
+            self.assertEqual(lost.exception.code, "CONTAINER_UPGRADE_RECOVERY_REQUIRED")
+            self.assertEqual(bk_lost._load_all_container_upgrade_txs()[0]["originalContainerId"], cid_lost)
 
     def test_container_upgrade_interrupted_recovery_and_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2659,6 +2698,17 @@ class DockerCtlBackendTest(unittest.TestCase):
                 dk.start_container_upgrade_operation(container_id="jellyfin")
             self.assertEqual((ctx_pend.exception.code, ctx_pend.exception.status), ("UPGRADE_PENDING_RECOVERY", 409))
 
+            # A deleted replacement may be followed by a new independent container
+            # with the same displayed name; it must not be removed by recovery.
+            foreign_id = "3" * 64
+            foreign = dict(eng1.containers.pop(new_id), Id=foreign_id)
+            eng1.containers[foreign_id] = foreign
+            with self.assertRaises(SecurityBoundaryError) as conflict:
+                dk.recover_container_upgrade(transaction_id=tx_id, action="rollback")
+            self.assertEqual(conflict.exception.code, "RECOVERY_CONTAINER_CONFLICT")
+            self.assertIn(foreign_id, eng1.containers)
+            self.assertTrue((tx_dir / f"{tx_id}.json").exists())
+            eng1.containers[new_id] = dict(eng1.containers.pop(foreign_id), Id=new_id)
             rec_rb = dk.recover_container_upgrade(transaction_id=tx_id, action="rollback")
             self.assertEqual((rec_rb["action"], rec_rb["pendingContainerUpgrades"]), ("rollback", []))
             self.assertNotIn(new_id, eng1.containers)

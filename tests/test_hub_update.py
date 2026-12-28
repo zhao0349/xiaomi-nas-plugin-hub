@@ -385,7 +385,11 @@ class HubUpdateTest(unittest.TestCase):
             hu = updater.HubUpdater(_MiniInstaller())
 
             state_file.write_text("{}", encoding="utf-8")
-            self.assertEqual(hu._saved_status(), {"status": "idle"})
+            with patch("hub.updater.subprocess.run", side_effect=AssertionError("isolated root must not query host")):
+                self.assertEqual(hu._saved_status(), {"status": "idle"})
+            with patch.object(hu, "_update_unit_active", return_value=True):
+                self.assertEqual(hu._saved_status()["status"], "installing")
+            self.assertEqual(state_file.read_text(), "{}")
 
             state_file.write_text(json.dumps({"status": "installing"}), encoding="utf-8")
 

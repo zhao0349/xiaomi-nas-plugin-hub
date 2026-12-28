@@ -296,12 +296,16 @@ def _verified_archive(
 
 
 def _unpack(archive: Path, destination: Path) -> None:
+    remaining = shutil.disk_usage(destination).free
     with tarfile.open(archive, "r|gz") as package:
         for entry in package:
             target = destination / validate_rel_posix_path(entry.name)
             if entry.isdir():
                 target.mkdir(parents=True, exist_ok=True)
             elif entry.isfile():
+                if entry.size > remaining:
+                    raise HubUpdateError("UPDATE_INSUFFICIENT_SPACE", "设备空间不足，无法解开 Hub 更新安装包。", 409)
+                remaining -= entry.size
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with package.extractfile(entry) as source, target.open("xb") as output:
                     shutil.copyfileobj(source, output)
@@ -333,6 +337,8 @@ def _apply_release(
     if (manifest["version"] != version or parse_version(version) <= parse_version(HUB_VERSION)
             or checked_digest is not None and checked_digest != digest):
         raise HubUpdateError("UPDATE_RELEASE_CHANGED", "Hub 稳定版清单已改变，请重新检查更新。", 409)
+    if shutil.disk_usage(work).free < manifest["assetSize"]:
+        raise HubUpdateError("UPDATE_INSUFFICIENT_SPACE", "设备空间不足，无法下载安装包。", 409)
     archive = _verified_archive(manifest, repository, anchor, work, on_status=on_status, github_mirrors=mirrors)
     if on_status is not None:
         on_status("正在校验签名并安装 Hub 更新…")
@@ -405,6 +411,8 @@ class HubUpdater:
         return self.installer.hub_root / "update" / "status.json"
 
     def _update_unit_active(self) -> bool:
+        if self.installer.root != Path("/") or not self.installer.execute_system:
+            return False
         result = subprocess.run(
             ["/usr/bin/systemctl", "show", UPDATE_UNIT, "--property=ActiveState"],
             capture_output=True, text=True, timeout=5, check=True,
@@ -418,8 +426,26 @@ class HubUpdater:
             ["/usr/bin/systemctl", "restart", UPDATE_UNIT], capture_output=True, timeout=15, check=True,
         )
 
+    def _read_status(self) -> dict:
+        try:
+            state = read_private_json(self._state_file, default={"status": "idle"})
+        except SecurityBoundaryError as exc:
+            if exc.code != "CORRUPTED_STATE_JSON":
+                raise
+            state = None
+        if not isinstance(state, dict) or not isinstance(state.get("status"), str):
+            try:
+                if self._update_unit_active():
+                    return {"status": "installing", "message": "更新服务正在执行，暂时无法读取进度。"}
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise HubUpdateError("UPDATE_SERVICE_UNAVAILABLE", "未能查询系统更新服务状态。", 503) from exc
+            if state == {}:  # Historical empty placeholder, not a malformed progress record.
+                return {"status": "idle"}
+            return {"status": "failed", "message": "上次 Hub 更新状态损坏，请重新检查更新。"}
+        return state
+
     def _saved_status(self) -> dict:
-        state = read_private_json(self._state_file, default={"status": "idle"})
+        state = self._read_status()
         if not isinstance(state, dict) or not isinstance(state.get("status"), str):
             state = {"status": "idle"}
         if state.get("status") == "installing":
@@ -429,9 +455,7 @@ class HubUpdater:
                 raise HubUpdateError("UPDATE_SERVICE_UNAVAILABLE", "未能查询系统更新服务状态。", 503) from exc
             if not active:
                 # The worker may have published its result just before systemd exited.
-                state = read_private_json(self._state_file, default={"status": "idle"})
-                if not isinstance(state, dict) or not isinstance(state.get("status"), str):
-                    state = {"status": "idle"}
+                state = self._read_status()
                 if state.get("status") == "installing":
                     state.update(status="failed", message="上次 Hub 更新已中断，请重新检查更新。")
                     atomic_write_private_json(self._state_file, state)
@@ -820,8 +844,15 @@ def run_update(root: Path, user_id: str) -> bool:
     )
     update_dir = root / HUB_BASE_POSIX.lstrip("/") / "update"
     state_file = update_dir / "status.json"
-    state = read_private_json(state_file, default={})
-    if state.get("status") != "installing":
+    try:
+        state = read_private_json(state_file, default={})
+    except SecurityBoundaryError as exc:
+        if exc.code != "CORRUPTED_STATE_JSON":
+            raise
+        log_utils.log_event(update_logger, logging.WARNING, "hub_update_state_unreadable",
+                            error_code=exc.code, persist=True)
+        return False
+    if not isinstance(state, dict) or state.get("status") != "installing":
         return False
     target_version = str(state.get("latestVersion") or "")
     trigger = str(state.get("trigger") or "manual")
@@ -844,7 +875,9 @@ def run_update(root: Path, user_id: str) -> bool:
 
     work = ensure_private_dir(update_dir) / "staging"
     try:
-        if work.exists():
+        if work.is_symlink():
+            work.unlink()
+        elif work.exists():
             shutil.rmtree(work)
         work.mkdir(mode=0o700)
         try:

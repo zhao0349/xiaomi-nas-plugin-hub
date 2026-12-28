@@ -7,6 +7,8 @@ import json
 import os
 import platform
 import re
+import selectors
+from contextlib import closing
 import shutil
 import stat
 import subprocess
@@ -14,6 +16,7 @@ import sys
 import tempfile
 import time
 from datetime import datetime, timezone
+from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -27,7 +30,7 @@ from . import native_entry
 from .developer_mode import DeveloperModeStore
 from .docker_mount_guard import read_docker_mount_guard_status
 from .log_utils import (ALLOWED_PERSISTENT_LOG_FILENAMES, SERVICE_LOG_FILENAMES,
-                        SECRET_FIELD_PATTERN, redact_secret_fields)
+                        SECRET_FIELD_PATTERN, redact_secret_fields, redact_url_queries)
 from .manifest import PLUGIN_ID_RE, load_verified_catalog, validate_manifest, validate_github_mirrors
 from .market_sources import DEFAULT_GITHUB_MIRROR_PREFIXES, OFFICIAL, OFFICIAL_NAME, RAW_CATALOG
 from .security import SecurityBoundaryError, read_regular_file_bytes
@@ -136,7 +139,6 @@ _DROP_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _URL_CREDS_RE = re.compile(r"\b(https?|ftps?|socks5h?)://[^/\s@]+@", re.IGNORECASE)
-_URL_QUERY_RE = re.compile(r"((?:https?://[^\s?#]+|/(?:api|plugin|cgi-bin|apps)/[^\s?#]*))\?[^\s#\"'<>]+", re.IGNORECASE)
 _AUTH_SCHEME_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
 _POOL_PATH_RE = re.compile(r"(/nas/pool\d+)/[^\r\n]*")
 _TOKEN_PREFIX_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:proj-)?[A-Za-z0-9_-]{20,})\b")
@@ -146,6 +148,9 @@ def sanitize_log_message(raw: Any, *, max_chars: int | None = MAX_LOG_MESSAGE_CH
     """Sanitize a journald log line or drop it completely if unsafe secrets/headers are suspected."""
     if not isinstance(raw, str):
         return None, "non_string"
+    # Drop the whole record: clipping input before redaction can retain a credential fragment.
+    if len(raw) > 1024 * 1024:
+        return None, "record_too_large"
     if not raw.strip():
         return None, "empty"
 
@@ -160,7 +165,7 @@ def sanitize_log_message(raw: Any, *, max_chars: int | None = MAX_LOG_MESSAGE_CH
     cleaned = raw.replace("\r", " ").replace("\n", " ").replace("\t", " ")
     cleaned = "".join(ch for ch in cleaned if ord(ch) >= 32 and ord(ch) != 127)
     cleaned = _URL_CREDS_RE.sub(r"\1://[REDACTED]@", cleaned)
-    cleaned = _URL_QUERY_RE.sub(r"\1?[REDACTED]", cleaned)
+    cleaned = redact_url_queries(cleaned)
     cleaned = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", cleaned)
     cleaned = redact_secret_fields(cleaned)
     cleaned = _POOL_PATH_RE.sub(r"\1/[REDACTED_USER_PATH]", cleaned)
@@ -247,7 +252,11 @@ def _read_json_safe(
 def _read_os_release_allowlist(resolved_root: Path) -> dict[str, str]:
     target = resolved_root / "etc/os-release"
     out: dict[str, str] = {}
+    # Linux permits /etc/os-release to be a link to the standard fallback.
+    # Read that known file directly; do not follow arbitrary link targets.
     if target.is_symlink() or not target.is_file():
+        target = resolved_root / "usr/lib/os-release"
+    if not _has_non_symlink_ancestors(target, stop_at=resolved_root) or not target.is_file():
         return out
     try:
         text = read_regular_file_bytes(target, max_bytes=16 * 1024).decode("utf-8", errors="replace")
@@ -691,6 +700,28 @@ def _default_healthz_prober(sock_posix: str, health_path: str, timeout_sec: floa
                 pass
 
 
+def _journal_output_chunks(args: list[str], end: float):
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+        assert proc.stdout is not None
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    remain = end - time.monotonic()
+                    if remain <= 0 or not selector.select(remain):
+                        raise TimeoutError("journal timeout")
+                    data = os.read(proc.stdout.fileno(), 64 * 1024)
+                    if not data:
+                        break
+                    yield data
+            if proc.wait(timeout=max(0.01, end - time.monotonic())):
+                raise subprocess.CalledProcessError(proc.returncode, args)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
 def _default_log_runner(
     target: str,
     window_minutes: int,
@@ -731,15 +762,20 @@ def _default_log_runner(
             "-n",
             bounded_entries,
         ]
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout_sec,
-        check=False,
-    )
+    limit = MAX_FULL_DIAGNOSTICS_BYTES if max_entries > MAX_LOG_FETCH_ENTRIES_PER_UNIT + 1 else MAX_DIAGNOSTICS_BYTES
+    output = bytearray()
+    try:
+        with closing(_journal_output_chunks(cmd, time.monotonic() + timeout_sec)) as chunks:
+            for chunk in chunks:
+                if len(output) + len(chunk) > limit:
+                    output.extend(chunk[:limit - len(output)])
+                    last = output.rfind(b"\n")
+                    del output[last + 1:]
+                    return subprocess.CompletedProcess(cmd, 0, output.decode("utf-8", "replace"), "byte_limit")
+                output.extend(chunk)
+    except subprocess.CalledProcessError as exc:
+        return subprocess.CompletedProcess(cmd, exc.returncode, "", "")
+    return subprocess.CompletedProcess(cmd, 0, output.decode("utf-8", "replace"), "")
 
 
 def _format_journal_timestamp(raw_usec: Any) -> str:
@@ -1130,11 +1166,11 @@ def _utf8_json_bytes(obj: Any) -> int:
     return len(json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")) + 1
 
 
-def _read_tail_regular_file(path: Path, *, max_bytes: int) -> str:
+def _read_tail_regular_file(path: Path, *, max_bytes: int) -> tuple[str, bool]:
     """Read up to the tail `max_bytes` of a regular file without following symlinks."""
     if path.is_symlink():
         raise SecurityBoundaryError("UNSAFE_SYMLINK", f"Refusing symlink: {path}", 400)
-    flags = os.O_RDONLY
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
     fd = os.open(path, flags)
@@ -1145,10 +1181,13 @@ def _read_tail_regular_file(path: Path, *, max_bytes: int) -> str:
             raise SecurityBoundaryError("NOT_REGULAR_FILE", f"Expected regular file: {path}", 400)
         size = max(0, int(st.st_size))
         read_from = max(0, size - max_bytes)
-        if read_from > 0:
-            os.lseek(fd, read_from, os.SEEK_SET)
+        clipped = read_from > 0
+        starts_mid_line = False
+        if clipped:
+            os.lseek(fd, read_from - 1, os.SEEK_SET)
+            starts_mid_line = os.read(fd, 1) != b"\n"
         chunks: list[bytes] = []
-        remaining = max_bytes + 4096
+        remaining = min(size, max_bytes)
         while remaining > 0:
             chunk = os.read(fd, min(16384, remaining))
             if not chunk:
@@ -1158,10 +1197,10 @@ def _read_tail_regular_file(path: Path, *, max_bytes: int) -> str:
     finally:
         os.close(fd)
     text = b"".join(chunks).decode("utf-8", errors="replace")
-    if read_from > 0:
+    if starts_mid_line:
         nl = text.find("\n")
         text = text[nl + 1 :] if nl >= 0 else ""
-    return text
+    return text, clipped
 
 
 def _collect_persistent_logs(
@@ -1219,7 +1258,9 @@ def _collect_persistent_logs(
                 degraded = True
                 continue
             try:
-                raw_text = _read_tail_regular_file(candidate, max_bytes=MAX_PERSISTENT_TAIL_BYTES_PER_FILE)
+                raw_text, clipped = _read_tail_regular_file(candidate, max_bytes=MAX_PERSISTENT_TAIL_BYTES_PER_FILE)
+                if clipped and "persistent_tail_limit" not in trunc_reasons:
+                    trunc_reasons.append("persistent_tail_limit")
             except PermissionError:
                 logs_section["persistentOmittedFiles"].append({"file": fname, "reason": "permission_denied"})
                 degraded = True
@@ -1506,8 +1547,19 @@ def _enforce_size_budget(
         if _utf8_json_bytes(report) > eff_max_bytes:
             plugins_obj["packages"] = []
 
+    if _utf8_json_bytes(report) > eff_max_bytes and hub_obj is not None:
+        for field in ("marketSources", "nativeProjectionKeys"):
+            arr = hub_obj.get(field)
+            if isinstance(arr, list) and arr:
+                arr.clear()
+                if "global_budget_trimmed_details" not in trunc_reasons:
+                    trunc_reasons.append("global_budget_trimmed_details")
+            if _utf8_json_bytes(report) <= eff_max_bytes:
+                break
     if trunc_reasons:
         report["truncated"] = True
+    if _utf8_json_bytes(report) > eff_max_bytes:
+        raise SecurityBoundaryError("DIAGNOSTICS_BUDGET_EXCEEDED", "诊断摘要超过导出上限，请缩小导出范围", int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE))
 
 
 def _probe_socket_healthz(
@@ -2178,7 +2230,7 @@ def _finish_diagnostics(
                             unit_timeout,
                             max_entries=fetch_limit + 1,  # Lookahead distinguishes an exact fit from truncation.
                         )
-                except subprocess.TimeoutExpired:
+                except (subprocess.TimeoutExpired, TimeoutError):
                     logs_section["omittedUnits"].append({"unit": unit, "reason": "timeout"})
                     section_status["logs"] = "degraded"
                     continue
@@ -2200,6 +2252,8 @@ def _finish_diagnostics(
                     section_status["logs"] = "degraded"
                     continue
 
+                if getattr(proc, "stderr", "") == "byte_limit" and "journal_byte_limit" not in trunc_reasons:
+                    trunc_reasons.append("journal_byte_limit")
                 raw_stdout = getattr(proc, "stdout", "") or ""
                 if isinstance(raw_stdout, bytes):
                     raw_stdout = raw_stdout.decode("utf-8", errors="replace")

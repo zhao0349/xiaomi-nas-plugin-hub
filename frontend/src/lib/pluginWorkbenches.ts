@@ -715,7 +715,7 @@ export interface DockerContainerItem {
   id: string;
   name: string;
   image: string;
-  state: 'running' | 'exited' | 'restarting';
+  state: 'running' | 'exited' | 'restarting' | 'paused';
   statusText: string;
   ports: string;
   cpuPercent: number;
@@ -853,6 +853,14 @@ export interface DockerHostPrivilegeConfirmPayload {
   requestedSha256?: string;
   actualSha256?: string;
   digestTrustSource?: DockerComposeDigestTrustSource;
+}
+
+export function needsNewComposeDigestConfirmation(
+  challenge: DockerHostPrivilegeConfirmPayload, confirmedSha: string | undefined,
+): boolean {
+  return challenge.actionKind === 'compose_engine_install' && challenge.sourceMode === 'custom' &&
+    challenge.digestTrustSource === 'host_privileged_recorded_sha256' &&
+    Boolean(confirmedSha && challenge.actualSha256 && confirmedSha !== challenge.actualSha256);
 }
 
 export interface DockerComposeEngineStatus {
@@ -1362,7 +1370,7 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
     const name = String(raw.name ?? `container-${idx}`);
     const rawState = raw.state;
     const state: DockerContainerItem['state'] =
-      rawState === 'running' ? 'running' : rawState === 'restarting' ? 'restarting' : 'exited';
+      rawState === 'running' || rawState === 'restarting' || rawState === 'paused' ? rawState : 'exited';
     const rawPolicy = raw.restartPolicy;
     const restartPolicy: DockerRestartPolicy =
       rawPolicy === 'no' ||

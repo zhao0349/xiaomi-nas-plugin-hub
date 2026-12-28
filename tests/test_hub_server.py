@@ -953,6 +953,12 @@ class HubServerTest(unittest.TestCase):
             cert_path, key_path = work / "tls/lan-cert.pem", work / "tls/lan-key.pem"
             ensure_lan_tls_certificate(cert_path, key_path, extra_sans=["IP:192.168.50.10", "DNS:nas.lan"])
             c_bytes, k_bytes = cert_path.read_bytes(), key_path.read_bytes()
+            if os.name == "posix":
+                key_path.chmod(0o640)
+                ensure_lan_tls_certificate(cert_path, key_path)
+                self.assertEqual(key_path.stat().st_mode & 0o777, 0o640)  # explicitly managed elsewhere
+                ensure_lan_tls_certificate(cert_path, key_path, managed_key=True)
+                self.assertEqual(key_path.stat().st_mode & 0o777, 0o600)
             ensure_lan_tls_certificate(cert_path, key_path)
             self.assertEqual((cert_path.read_bytes(), key_path.read_bytes()), (c_bytes, k_bytes))
             key_path.unlink()

@@ -66,6 +66,45 @@ def _write_bridge_state(
 
 class NativeEntryTest(unittest.TestCase):
     @unittest.skipUnless(hasattr(socket, 'AF_UNIX'), 'the installed plugin uses a Unix socket')
+    @unittest.skipUnless(os.name == "posix", "POSIX boot restore helper")
+    def test_probe_replays_restore_once_when_mount_arrives_during_start(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "data/plugin/plugin-hub/current").mkdir(parents=True)
+            commands = root / "bin"
+            commands.mkdir()
+            def command(name, script):
+                path = commands / name
+                path.write_text("#!/bin/sh\n" + script + "\n", encoding="utf-8")
+                path.chmod(0o755)
+            command("logger", "exit 0")
+            command("mountpoint", 'test -f "$TEST_ROOT/mounted"')
+            command("systemctl", """
+case "$1:$3" in
+  is-active:xiaomi-plugin-hub-restore.service) test -f "$TEST_ROOT/active" ;;
+  is-active:*|daemon-reload:*) exit 0 ;;
+  cat:*) exit 1 ;;
+  start:*|restart:*) echo "$1" >> "$TEST_ROOT/actions"; touch "$TEST_ROOT/mounted" "$TEST_ROOT/active" ;;
+  *) exit 1 ;;
+esac""")
+            text = installer_mod.DEFAULT_HUB_BOOT_SCRIPT_TEMPLATE
+            for path in ("/run/", "/data/"):
+                text = text.replace(path, tmp + path)
+            text = text.replace("PATH=/usr/local/sbin:", f"PATH={commands}:/usr/local/sbin:")
+            text = text.replace("SYSTEMCTL=/usr/bin/systemctl", f'SYSTEMCTL="{commands}/systemctl"')
+            script = root / "restore.sh"
+            script.write_text(text, encoding="utf-8")
+            def probe():
+                subprocess.run(["sh", str(script), "--probe"], env={**os.environ, "TEST_ROOT": tmp},
+                               check=True, timeout=10)
+            marker = root / "run/xiaomi-plugin-hub-pool-restored"
+            probe()
+            self.assertFalse(marker.exists(), "a late mount is not a completed restore")
+            probe()
+            self.assertTrue(marker.is_file())
+            probe()
+            self.assertEqual((root / "actions").read_text().splitlines(), ["start", "restart"])
+
     def test_external_backend_receives_business_query_through_bridge_and_redirect(self) -> None:
         class PluginServer(UnixServer):
             address_family = socket.AF_UNIX
@@ -209,7 +248,7 @@ class NativeEntryTest(unittest.TestCase):
             self.assertIn("HOME=/\n", cron_text)
             self.assertIn("@reboot root /data/plugin/plugin-hub/boot-restore.sh", cron_text)
             self.assertIn(
-                "*/2 * * * * root /usr/bin/systemctl is-active --quiet xiaomi-plugin-hub-restore.service || /data/plugin/plugin-hub/boot-restore.sh --probe",
+                "*/2 * * * * root test -f /run/xiaomi-plugin-hub-pool-restored && /usr/bin/systemctl is-active --quiet xiaomi-plugin-hub-restore.service || /data/plugin/plugin-hub/boot-restore.sh --probe",
                 cron_text,
             )
 
@@ -258,6 +297,8 @@ class NativeEntryTest(unittest.TestCase):
             tls_cert.write_text("CERT", encoding="utf-8")
             legacy_token = hub_base / "admin-token"
             legacy_token.write_text("obsolete-lan-credential", encoding="utf-8")
+            gateway_token = hub_base / "gateway-proxy-token"
+            gateway_token.write_bytes(b"synthetic")
             trust_anchor = hub_base / "trusted-repository-public.pem"
             trust_anchor.write_text("TRUSTED-PEM", encoding="utf-8")
             signing_key_file = hub_base / "session-signing.key"
@@ -279,6 +320,7 @@ class NativeEntryTest(unittest.TestCase):
                     self.assertTrue((sec_dir / name).is_file())
                 self.assertTrue(signing_key_file.is_file())
                 self.assertFalse(legacy_token.exists())
+                self.assertTrue(gateway_token.exists())
                 with self.assertRaises(SystemExit) as cm:
                     with patch.object(sys, "argv", ["hub.native_entry", "--root", str(root), "--clean-security"]):
                         native_entry_main()
@@ -303,6 +345,7 @@ class NativeEntryTest(unittest.TestCase):
                 for name in sec_names:
                     self.assertFalse((sec_dir / name).exists())
                 self.assertFalse(signing_key_file.exists())
+                self.assertFalse(gateway_token.exists())
                 self.assertFalse(nginx_conf.exists())
                 self.assertFalse(svc_unit.exists())
                 self.assertEqual(tls_cert.read_text(encoding="utf-8"), "CERT")
@@ -1027,7 +1070,7 @@ class NativeEntryTest(unittest.TestCase):
                 res_ok = inst.restore_managed()
             self.assertTrue(res_ok["ok"])
             self.assertNotIn("pendingBridgeRestart", json.loads(state_file.read_text(encoding="utf-8")))
-            self.assertIn(["systemctl", "restart", "xiaomi-device-manager.service"], [c.args[0] for c in mock_ok.call_args_list])
+            self.assertIn(["systemctl", "--no-block", "restart", "xiaomi-device-manager.service"], [c.args[0] for c in mock_ok.call_args_list])
 
             (inst.state_dir / "bad.json").write_text("{corrupt", encoding="utf-8")
             with patch("hub.installer.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
@@ -1056,6 +1099,8 @@ class NativeEntryTest(unittest.TestCase):
                 self.assertTrue(inst.restore_managed()["ok"])
             nat_cmds = [c.args[0] for c in mock_nat.call_args_list]
             self.assertIn(["/usr/sbin/iptables", "-t", "nat", "-A", "POSTROUTING", "-s", "172.17.0.0/16", "!", "-o", "docker0", "-j", "MASQUERADE"], nat_cmds)
+            with patch("hub.installer.subprocess.run", return_value=SimpleNamespace(returncode=1, stdout="", stderr="")):
+                self.assertFalse(inst._replay_persisted_bridge_nat())
 
             nat_state.write_text(json.dumps({"enabled": True, "docker0Cidr": "8.8.8.0/24"}), encoding="utf-8")
             with patch("hub.installer.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")) as mock_pub:

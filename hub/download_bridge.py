@@ -53,6 +53,10 @@ def sanitize_export_filename(
         stem = default_stem
     max_stem_len = max(1, 120 - len(norm_ext))
     stem = stem[:max_stem_len].rstrip(" .") or default_stem[:max_stem_len]
+    if re.fullmatch(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])", stem.split(".", 1)[0], re.I):
+        stem = "_" + stem
+    # Component limits are in bytes, including collision suffix and extension.
+    stem = stem.encode("utf-8")[:max(1, 240 - len(norm_ext.encode("utf-8")))].decode("utf-8", errors="ignore").rstrip(" .") or "export"
     return f"{stem}{norm_ext}"
 
 

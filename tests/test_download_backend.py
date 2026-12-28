@@ -169,6 +169,17 @@ class DownloadBackendTest(unittest.TestCase):
                                          ["ENGINE_MANIFEST_INVALID", "PAYLOAD_NOT_ON_DISK"])
                         self.assertTrue(all(c.kwargs.get("task_id") == tid for c in log.call_args_list))
                     payload_file.write_bytes(b"iso-bytes-12"); neighbor_file.write_bytes(b"precious-movie")
+                    # The engine finished before the service's next verification poll.
+                    task_before = next(t for t in backend._state["tasks"] if t["id"] == tid)
+                    self.assertFalse(task_before["serverConfirmedCompleted"])
+                    status, stale = _http_req(f"{base}/api/tasks/action", post_h, {
+                        "taskId": tid, "action": "delete", "deleteWithFiles": True, "expectedCompleted": False,
+                    })
+                    self.assertEqual((status, stale["errorCode"]), (409, "DELETE_SCOPE_CHANGED"))
+                    # Deferred cancellation handles the same late engine result without a modal.
+                    with backend._lock:
+                        self.assertTrue(backend._cleanup_task_files_locked(task_before, backend.driver.query_task_completion(gid)))
+                    self.assertEqual(payload_file.read_bytes(), b"iso-bytes-12")
                     st_v, v_doc = _http_req(f"{base}/api/tasks/action", post_h, {"taskId": tid, "action": "verify_complete"})
                     self.assertEqual((st_v, v_doc["task"]["serverConfirmedCompleted"], v_doc["task"]["status"], v_doc["task"]["category"]), (200, True, "completed", "completed"))
                     self.assertEqual((v_doc["task"]["sourceUri"], v_doc["task"]["downloadedBytes"], v_doc["task"]["totalBytes"], v_doc["task"]["downloadedSizeText"]), (source_uri, 12, 12, "12 B"))
@@ -176,7 +187,13 @@ class DownloadBackendTest(unittest.TestCase):
                     self.assertEqual(len(_http_req(f"{base}/api/tasks?filter=completed", get_h)[1]["tasks"]), 1)
                     self.assertEqual(len(_http_req(f"{base}/api/tasks?filter=stopped", get_h)[1]["tasks"]), 0)
 
-                    self.assertTrue(_http_req(f"{base}/api/tasks/action", post_h, {"taskId": tid, "action": "delete", "deleteWithFiles": True})[1]["ok"])
+                    # Both stale and legacy temporary-file confirmations must preserve completed output.
+                    delete_req = {"taskId": tid, "action": "delete", "deleteWithFiles": True}
+                    for scope in ({}, {"expectedCompleted": False}):
+                        status, error = _http_req(f"{base}/api/tasks/action", post_h, {**delete_req, **scope})
+                        self.assertEqual((status, error["errorCode"]), (409, "DELETE_SCOPE_CHANGED"))
+                        self.assertEqual(payload_file.read_bytes(), b"iso-bytes-12")
+                    self.assertTrue(_http_req(f"{base}/api/tasks/action", post_h, {**delete_req, "expectedCompleted": True})[1]["ok"])
                     self.assertFalse(payload_file.exists())
                     self.assertTrue(neighbor_file.is_file())
                 finally:
@@ -702,6 +719,7 @@ class DownloadBackendTest(unittest.TestCase):
                         return 0, "cid\n", ""
                     if sub in ("stop", "start"):
                         containers[argv[2]]["State"] = {"Running": sub == "start", "Status": "running" if sub == "start" else "exited"}
+                    if sub == "rename": containers[argv[3]] = containers.pop(argv[2])
                     if sub == "rm": containers.pop(argv[-1], None)
                     if sub == "network": return 0, "172.17.0.0/16\n", ""
                 if argv[0] == "/usr/sbin/ip": return 0, "3: docker0 inet 172.17.0.1/16 scope global docker0\n", ""
@@ -783,7 +801,20 @@ class DownloadBackendTest(unittest.TestCase):
                         cmd_log.clear()
                         self.assertTrue(qb.deploy_managed_engine()["ok"])
                         changes = [c[1] for c in cmd_log if c[1] in ("stop", "rm", "run", "start")]
-                        self.assertEqual(changes, ["stop", "rm", "run"])
+                        self.assertEqual(changes, ["stop", "run", "rm"])
+                        # If the replacement run fails, keep the working engine and
+                        # its current state rather than requiring a fresh reinstall.
+                        original_runner = qb.cmd_runner
+                        def run_failure(argv, timeout):
+                            if argv[1] == "run":
+                                return 1, "", "synthetic start failure"
+                            return original_runner(argv, timeout)
+                        with mock.patch.object(qb, "cmd_runner", side_effect=run_failure):
+                            with self.assertRaises(SecurityBoundaryError) as failed:
+                                qb.deploy_managed_engine()
+                            self.assertEqual(failed.exception.code, "ENGINE_DEPLOY_FAILED")
+                        self.assertTrue(containers[cname]["State"]["Running"])
+                        self.assertFalse(any("-previous-" in n for n in containers))
 
                 with self.subTest("unknown_owner_fail_closed_and_unmanaged_container_protected"):
                     for b_inst in (qb, mx):
@@ -1155,6 +1186,8 @@ class DownloadBackendTest(unittest.TestCase):
                 bt_dir = media_dir / btih1
                 bt_dir.mkdir()
                 (bt_dir / "meta.dat").write_bytes(b"tmp")
+                unrelated = bt_dir / "personal.txt"
+                unrelated.write_bytes(b"personal file")
                 torrent_meta = media_dir / f"{btih1}.torrent"
                 torrent_meta.write_bytes(b"d8:announce0:e")
                 pack_dir = media_dir / "MoviePack"
@@ -1190,7 +1223,8 @@ class DownloadBackendTest(unittest.TestCase):
                 self.assertFalse(part_aria2.exists())
                 self.assertFalse(pack_dir.exists())
                 self.assertFalse(torrent_meta.exists())
-                self.assertFalse(bt_dir.exists())
+                self.assertEqual(unrelated.read_bytes(), b"personal file")
+                self.assertTrue((bt_dir / "meta.dat").exists())
                 self.assertEqual(existing.read_bytes(), b"keep-me")
 
             with self.subTest("status_rebinds_followed_bt_task_and_routes_actions"):
@@ -1775,7 +1809,7 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertTrue(clr_body["ok"])
             self.assertEqual(clr_body["clearedCount"], 3)
             self.assertEqual(clr_body["orphanTasks"], [])
-            self.assertGreaterEqual(clr_body["cleanedFilesCount"], 5)
+            self.assertEqual(clr_body["cleanedFilesCount"], 4)
             self.assertFalse(clr_body["tempCleanupSkipped"])
 
             # Tracked task remains active on both Motrix and disk
@@ -1787,9 +1821,9 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertEqual(active_ep_aria2.read_bytes(), b"active-ctrl")
 
             # Orphan temps cleaned while preexisting/completed files stay intact
-            self.assertFalse(orphan_part.exists())
+            self.assertEqual(orphan_part.read_bytes(), b"orphan-partial")
             self.assertFalse(orphan_part_aria2.exists())
-            self.assertFalse(orphan_dir.exists())
+            self.assertTrue(orphan_dir.exists())
             self.assertFalse(orphan_torrent.exists())
             self.assertFalse(orphan_iso_motrix.exists())
             self.assertFalse(orphan_iso_motrix_aria2.exists())

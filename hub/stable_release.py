@@ -52,7 +52,10 @@ def parse_stable_release(payload: bytes) -> dict:
             raise ValueError("Duplicate Hub stable release field")
         return fields
 
-    release = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_fields)
+    try:
+        release = json.loads(payload.decode("utf-8"), object_pairs_hook=unique_fields)
+    except RecursionError as exc:
+        raise ValueError("Invalid nested Hub stable release JSON") from exc
     _validate(release)
     return release
 

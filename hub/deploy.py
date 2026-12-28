@@ -192,6 +192,13 @@ def _safe_hub_current_target(resolved_root: Path) -> Path:
     return cur_dir
 
 
+def _repair_runtime(resolved_root: Path) -> Path:
+    current = _safe_hub_current_target(resolved_root)
+    if not current.is_dir():
+        raise DeployError("HUB_RUNTIME_MISSING", f"Repair requires an installed runtime directory: {current}")
+    return current.resolve(strict=True)
+
+
 def _verify_anchor_permissions(anchor_path: Path, *, isolated_root: bool) -> None:
     if os.name == "nt":
         return
@@ -651,13 +658,6 @@ def _run_sys(cmd: list[str], *, check_label: str) -> None:
         raise DeployError("SYSTEM_COMMAND_FAILED", f"{check_label} failed: {detail}")
 
 
-def _run_sys_best_effort(cmd: list[str]) -> None:
-    try:
-        subprocess.run(cmd, capture_output=True, text=True, check=False)
-    except OSError:
-        pass
-
-
 def _probe_hub_health(resolved_root: Path, *, timeout_sec: float = 5.0) -> None:
     sock_path = _safe_target(resolved_root, native_entry.SOCKET)
     deadline = time.monotonic() + timeout_sec
@@ -733,17 +733,36 @@ def _sync_clean_catalog_dir(source_catalog: Path, dest_catalog: Path) -> None:
     if dest_catalog.is_symlink():
         raise DeployError("UNSAFE_SYMLINK", f"Refusing symlink catalog directory: {dest_catalog}")
     _mkdir_traversable(dest_catalog.parent, 0o755)
-    stage_dir = dest_catalog.parent / f".catalog.stage-{os.getpid()}"
-    _remove_path(stage_dir)
+    staging = Path(tempfile.mkdtemp(prefix=".catalog.stage-", dir=dest_catalog.parent))
+    stage_dir = staging / "new"
+    backup = staging / "previous"
+    keep_backup = False
     try:
         copy_catalog_index(source_catalog, stage_dir)
         for item in (stage_dir, *stage_dir.rglob("*")):
             if not item.is_symlink():
                 os.chmod(item, 0o755 if item.is_dir() else 0o644)
-        _remove_path(dest_catalog)
-        os.replace(stage_dir, dest_catalog)
+        if dest_catalog.exists():
+            os.replace(dest_catalog, backup)
+            keep_backup = True
+        try:
+            os.replace(stage_dir, dest_catalog)
+        except OSError:
+            if keep_backup:
+                try:
+                    os.replace(backup, dest_catalog)
+                    keep_backup = False
+                except OSError as exc:
+                    raise DeployError(
+                        "CATALOG_RESTORE_FAILED",
+                        f"Could not restore previous catalog; backup retained at {backup}",
+                    ) from exc
+            raise
+        keep_backup = False
     finally:
-        _remove_path(stage_dir)
+        # A normal failed publish restores the old catalog. If the restore
+        # itself failed, do not destroy the only remaining previous copy.
+        _remove_path(stage_dir if keep_backup else staging)
 
 
 def _ensure_hub_installed(resolved_root: Path) -> None:
@@ -971,7 +990,7 @@ def _execute_hub_deploy(
             existed_before = {k: p.exists() or p.is_symlink() for k, p in tracked_targets.items()}
             for k, target in tracked_targets.items():
                 if existed_before[k]:
-                    _replace_tree_or_file(target, backup_dir / k)
+                    _replace_tree_or_file(target, backup_dir / k, snapshot=True)
             backup_ready = True
 
             if tracked_targets["current"].resolve() != native_entry.SOURCE.resolve():
@@ -995,7 +1014,7 @@ def _execute_hub_deploy(
                 if not auth.public_status()["customPasswordConfigured"]:
                     existed_before["lan_auth"] = auth_path.exists()
                     if existed_before["lan_auth"]:
-                        _replace_tree_or_file(auth_path, backup_dir / "lan_auth")
+                        _replace_tree_or_file(auth_path, backup_dir / "lan_auth", snapshot=True)
                     tracked_targets["lan_auth"] = auth_path
                     auth.reset_password(initial_password)
                     result_base["lanPassword"] = "configured"
@@ -1016,24 +1035,37 @@ def _execute_hub_deploy(
             succeeded = True
         except Exception as exc:
             if backup_ready:
+                def recover_command(cmd: list[str]) -> bool:
+                    try:
+                        _run_sys(cmd, check_label="rollback " + " ".join(cmd[1:]))
+                    except DeployError as command_error:
+                        rollback_errors.append(str(command_error))
+                        return False
+                    return True
+
                 if started_system_changes:
-                    if not existed_before["hub_service"]:
-                        _run_sys_best_effort([systemctl_bin, "disable", "--now", "xiaomi-plugin-hub.service"])
+                    action_args = ["stop"] if existed_before["hub_service"] else ["disable", "--now"]
+                    if not recover_command([systemctl_bin, *action_args, "xiaomi-plugin-hub.service"]):
+                        raise DeployError(
+                            "ROLLBACK_INCOMPLETE", "Unable to stop Hub before restoring its runtime; backup retained",
+                            details={"backupPath": str(backup_dir), "rollbackErrors": rollback_errors},
+                        ) from exc
                     if not existed_before["restore_service"]:
-                        _run_sys_best_effort([systemctl_bin, "disable", "xiaomi-plugin-hub-restore.service"])
+                        recover_command([systemctl_bin, "disable", "xiaomi-plugin-hub-restore.service"])
                 for k, target in tracked_targets.items():
                     try:
                         if existed_before[k]:
-                            _replace_tree_or_file(backup_dir / k, target)
+                            _replace_tree_or_file(backup_dir / k, target, snapshot=True)
                         else:
                             _remove_path(target)
                     except Exception as restore_error:
                         rollback_errors.append(f"{k}: {restore_error}")
                 if started_system_changes:
-                    _run_sys_best_effort([systemctl_bin, "daemon-reload"])
-                    _run_sys_best_effort([systemctl_bin, "reload", "nginx"])
-                    if existed_before.get("hub_service"):
-                        _run_sys_best_effort([systemctl_bin, "restart", "xiaomi-plugin-hub.service"])
+                    recover_command([systemctl_bin, "daemon-reload"])
+                    if recover_command([_nginx_bin(), "-t"]):
+                        recover_command([systemctl_bin, "reload", "nginx"])
+                    if existed_before.get("hub_service") and not rollback_errors:
+                        recover_command([systemctl_bin, "restart", "xiaomi-plugin-hub.service"])
                 if rollback_errors:
                     log_utils.log_event(
                         deploy_logger,
@@ -1208,6 +1240,7 @@ def deploy_repair(
         "plannedActions": planned_actions,
     }
     if dry_run:
+        _repair_runtime(resolved_root)
         return result
 
     deploy_logger = log_utils.configure_service_logger(
@@ -1244,7 +1277,7 @@ def deploy_repair(
         anchor_path = Path(locked_anchor_res["anchorPath"])
         managed_ids = _list_valid_managed_plugin_ids(resolved_root, uid)
         result["managedPlugins"] = managed_ids
-        installed_runtime = _safe_hub_current_target(resolved_root).resolve(strict=True)
+        installed_runtime = _repair_runtime(resolved_root)
         native_entry.install(uid, resolved_root, installed_catalog, source_root=installed_runtime)
         installer = HubInstaller(
             catalog_dir=installed_catalog,
@@ -1332,7 +1365,17 @@ def deploy_uninstall(
         "willRemoveTrustAnchor": bool(remove_trust_anchor),
         "preservedResources": preserved,
     }
+    def check_withdrawal(packages: list[str]) -> bool:
+        try:
+            return native_entry.plan_withdrawal(
+                resolved_root, clean_security=clean_security, remove_trust_anchor=remove_trust_anchor,
+                removing=tuple(packages) if uninstall_plugins else (),
+            ).remove_restore
+        except (RuntimeError, OSError) as exc:
+            raise DeployError("UNINSTALL_FAILED", str(exc)) from exc
+
     if dry_run:
+        check_withdrawal(managed_ids)
         return result
 
     deploy_logger = log_utils.configure_service_logger(
@@ -1355,6 +1398,7 @@ def deploy_uninstall(
         managed_ids = _list_valid_managed_plugin_ids(resolved_root, uid)
         result["managedPlugins"] = managed_ids
         result["willUninstallPlugins"] = managed_ids if uninstall_plugins else []
+        withdraw_restore = check_withdrawal(managed_ids)
         uninstalled: list[str] = []
         if uninstall_plugins and managed_ids:
             installer = HubInstaller(
@@ -1371,8 +1415,13 @@ def deploy_uninstall(
         result["uninstalledPlugins"] = uninstalled
         systemctl_bin = _systemctl_bin()
 
-        if effective_execute_system and _safe_target(resolved_root, "/etc/systemd/system/xiaomi-plugin-hub.service").is_file():
-            _run_sys([systemctl_bin, "disable", "--now", "xiaomi-plugin-hub.service"], check_label="stop and disable hub service")
+        if effective_execute_system:
+            actions = {"xiaomi-plugin-hub.service": ["disable", "--now"], "xiaomi-plugin-hub-update.service": ["stop"]}
+            if withdraw_restore:
+                actions["xiaomi-plugin-hub-restore.service"] = ["disable", "--now"]
+            for unit, args in actions.items():
+                if _safe_target(resolved_root, f"/etc/systemd/system/{unit}").is_file():
+                    _run_sys([systemctl_bin, *args, unit], check_label=f"stop {unit}")
 
         # Finish this process's pending writes before withdraw removes Hub logs.
         # If withdraw fails, leave the handler available to record that failure.

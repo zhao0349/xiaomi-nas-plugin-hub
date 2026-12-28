@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import threading
@@ -273,6 +274,7 @@ def run_streaming_command(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
+            start_new_session=(os.name == "posix"),
             env=dict(env) if env is not None else None,
             bufsize=0,
         )
@@ -336,7 +338,13 @@ def run_streaming_command(
     try:
         rc = proc.wait(timeout=timeout_sec)
     except subprocess.TimeoutExpired as exc:
-        proc.kill()
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            proc.kill()
         try:
             proc.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
@@ -435,7 +443,14 @@ def reconcile_interrupted_operations(
     interrupted_ids: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Load persisted operations on startup and mark leftover running/queued items as interrupted."""
-    loaded = read_private_json(state_file)
+    try:
+        loaded = read_private_json(state_file)
+    except SecurityBoundaryError as exc:
+        if exc.code != "CORRUPTED_STATE_JSON":
+            raise
+        # These snapshots are display history, not the authoritative plugin state.
+        logging.getLogger(__name__).warning("Operation history is malformed; starting without old history")
+        return []
     if not isinstance(loaded, dict):
         return []
     raw_ops = loaded.get("operations")
@@ -532,8 +547,10 @@ class HubOperationCoordinator:
                 [self._operations[oid] for oid in self._op_order if oid in self._operations],
                 max_records=self._max_retained,
             )
-        except OSError:
-            pass
+        except (OSError, SecurityBoundaryError):
+            # Retain the in-memory operation and its normal lifecycle even if a
+            # display-history snapshot cannot safely be written.
+            logging.getLogger(__name__).warning("Could not persist operation history")
 
     def _prune_locked(self) -> None:
         finished = [
@@ -700,7 +717,11 @@ class HubOperationCoordinator:
                 finish_ms = int(self._wall_clock() * 1000)
                 exc_box.append(exc)
                 if error_mapper is not None:
-                    err_status, err_code, err_msg = error_mapper(exc)
+                    try:
+                        err_status, err_code, err_msg = error_mapper(exc)
+                        err_status = int(err_status) if err_status is not None else None
+                    except Exception:
+                        err_status, err_code, err_msg = 500, "PLUGIN_OPERATION_FAILED", "插件操作未完成"
                     if log_utils is not None and self._logger is not None:
                         log_utils.log_event(
                             self._logger,

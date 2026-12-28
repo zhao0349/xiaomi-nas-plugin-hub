@@ -25,7 +25,7 @@ with patch.object(sys, "path", [str(BACKEND), str(REPO_ROOT), *sys.path]):
     import engine as songloft_engine
     import library as _songloft_library  # noqa: F401
     import local_music as _songloft_local_music  # noqa: F401
-    from dlna import Device
+    from dlna import Device, _index_devices
     import engine as _songloft_engine
     from engine import Engine
     from local_player import LocalPlayer
@@ -237,6 +237,24 @@ class SongloftShutdownTest(unittest.TestCase):
 
 
 class LocalQueueTest(unittest.TestCase):
+    def test_scan_transient_error_keeps_readiness_until_queried_again(self):
+        api = Songloft(_FakeEngine(), _FakeSandbox())
+        api._scan_maybe_active = True
+        api.call = Mock(side_effect=[ApiError("timeout", 503), {"status": "idle"}])
+        self.assertTrue(api.update_readiness()[0])
+        self.assertFalse(api.update_readiness()[0])
+        self.assertEqual(api.call.call_count, 2)
+
+    def test_duplicate_udn_is_disambiguated_only_across_distinct_peers(self):
+        def device(peer):
+            return Device("dlna:test", "Speaker", peer, "127.0.0.1", "/ctl", "transport")
+        a, b = device("192.0.2.1"), device("192.0.2.2")
+        self.assertEqual(list(_index_devices([a, a])), ["dlna:test"])
+        indexed = _index_devices([b, a, a])
+        self.assertEqual(len(indexed), 2)
+        self.assertEqual({d.peer for d in indexed.values()}, {a.peer, b.peer})
+        self.assertTrue(all(d.peer in d.name for d in indexed.values()))
+
     def test_engine_supervisor_persists_distinct_failures_and_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -508,6 +526,21 @@ class LocalQueueTest(unittest.TestCase):
                 cloud["song"] = None
                 return {"success": True}
             if path == "/player/play":
+                # The local monitor must not acquire the queue lock before cloud takeover commits.
+                if api.local.players:
+                    player = next(iter(api.local.players.values()))
+                    acquired = []
+                    def try_monitor():
+                        ok = player.lock.acquire(blocking=False)
+                        acquired.append(ok)
+                        if ok:
+                            player.lock.release()
+                    monitor = threading.Thread(target=try_monitor)
+                    # This fixture suppresses LocalPlayer's recurring thread.
+                    # Thread.start is patched below; use the saved real start for this probe.
+                    real_thread_start(monitor)
+                    monitor.join(1)
+                    self.assertEqual(acquired, [False])
                 sid = (data or {}).get("song_id") or 101
                 cloud["state"] = "playing"
                 cloud["song"] = next(t for t in tracks if t["id"] == sid)
@@ -527,6 +560,7 @@ class LocalQueueTest(unittest.TestCase):
 
         api.miot = fake_miot
 
+        real_thread_start = threading.Thread.start
         with patch("local_player.threading.Thread.start"):
             try:
                 # 1. Cloud playing -> DLNA GET shows hint; DLNA playback requests require confirmation.
