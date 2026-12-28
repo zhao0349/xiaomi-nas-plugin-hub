@@ -6,6 +6,7 @@ import errno
 import os
 import stat
 import secrets
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -249,6 +250,17 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
                 os.chmod(tmp_path, mode)
             except OSError:
                 pass
-        os.replace(tmp_path, path)
+        # Windows can temporarily deny atomic replacement while another
+        # writer, reader or process holds a conflicting file handle. Retry the
+        # same staged file for a short, bounded period; never remove the target
+        # or hide a persistent filesystem error.
+        for attempt in range(6):
+            try:
+                os.replace(tmp_path, path)
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32) or attempt == 5:
+                    raise
+                time.sleep(0.05 * 2 ** attempt)
     finally:
         tmp_path.unlink(missing_ok=True)

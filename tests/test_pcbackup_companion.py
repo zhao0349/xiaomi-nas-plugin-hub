@@ -189,6 +189,49 @@ class PcBackupCompanionTest(unittest.TestCase):
             self.assertIn(path.read_bytes(),inputs)
             self.assertEqual(list(path.parent.glob(".state.json.*.tmp")),[])
 
+    def test_atomic_config_write_retries_only_windows_sharing_errors(self) -> None:
+        from companion.pcbackup import paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            original = b"previous contents"
+            replacement = b"new contents"
+            real_replace = os.replace
+            for winerror in (5, 32):
+                with self.subTest(transient=winerror):
+                    path.write_bytes(original)
+                    denied = PermissionError("simulated Windows sharing conflict")
+                    denied.winerror = winerror
+                    attempts = []
+
+                    def replace(src, dst):
+                        attempts.append(src)
+                        self.assertEqual(path.read_bytes(), original)
+                        self.assertEqual(Path(src).read_bytes(), replacement)
+                        if len(attempts) == 1:
+                            raise denied
+                        real_replace(src, dst)
+
+                    with mock.patch.object(paths.os, "replace", side_effect=replace), mock.patch.object(paths.time, "sleep"):
+                        paths.atomic_write_bytes(path, replacement)
+                    self.assertEqual(len(attempts), 2)
+                    self.assertEqual(attempts[0], attempts[1])
+                    self.assertEqual(path.read_bytes(), replacement)
+                    self.assertEqual(list(path.parent.glob(".state.json.*.tmp")), [])
+
+            path.write_bytes(original)
+            for winerror, expected_attempts in ((5, 6), (32, 6), (None, 1)):
+                with self.subTest(persistent=winerror):
+                    denied = PermissionError("simulated persistent failure")
+                    if winerror is not None:
+                        denied.winerror = winerror
+                    with mock.patch.object(paths.os, "replace", side_effect=denied) as replace, mock.patch.object(paths.time, "sleep"):
+                        with self.assertRaises(PermissionError):
+                            paths.atomic_write_bytes(path, replacement)
+                    self.assertEqual(replace.call_count, expected_attempts)
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(list(path.parent.glob(".state.json.*.tmp")), [])
+
     def test_certificate_leaf_fingerprint_matches_comment_and_chain(self):
         from hub.security import leaf_certificate_sha256
         from hub.native_entry import _read_lan_tls_cert_sha256
