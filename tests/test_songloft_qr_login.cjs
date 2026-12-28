@@ -48,7 +48,7 @@ function fixture(...steps) {
     exchangeToken(pass, id, cUserId) {
       const mina = {
         cookieJar: jar, tokenInfo: { services: {} },
-        refreshByPassToken(p, uid, sid) { return ctx.hubExchangeServiceToken(this, p, uid, sid, 12, 10, new URL(service).origin); },
+        refreshByPassToken(p, uid, sid) { return ctx.hubExchangeServiceToken(this, p, uid, sid, 12, 10, new URL(service).origin, "https://api.io.mi.com/app"); },
       };
       class Client {
         constructor(info) { this.info = info; }
@@ -324,3 +324,89 @@ test("logout invalidates the in-memory client even when storing the logout fails
   await assert.rejects(pending, /fixture write failure/);
   assert.equal(manager.minaClients.has("a"), false);
 });
+
+// With SONGLOFT_MIOT_ENTRY pointing at main.js from the staged plugin these
+// same fixtures call the pinned SDK classes, covering both packaging hooks.
+function miioFixture(...steps) {
+  const { ctx, qr, calls } = fixture(...steps);
+  ctx.songloft = { log: { info() {}, warn() {}, error() {} } };
+  if (process.env.SONGLOFT_MIOT_ENTRY) {
+    const entry = readFileSync(process.env.SONGLOFT_MIOT_ENTRY, "utf8");
+    const seam = "globalThis.onInit=";
+    assert.equal(entry.split(seam).length, 2);
+    Object.assign(ctx, { crypto: require("node:crypto"), TextEncoder, TextDecoder, atob });
+    vm.runInNewContext(entry.replace(seam, "Object.assign(globalThis,{Auth:ke,Service:di});" + seam), ctx);
+  }
+  const mina = ctx.Auth ? new ctx.Auth() : { cookieJar: qr.cookieJar, tokenInfo: { services: {} } };
+  return { ctx, calls, exchange: sid => ctx.Auth ? mina.refreshByPassToken("fixture", "123", sid) :
+    ctx.hubExchangeServiceToken(mina, "fixture", "123", sid, 12, 10, new URL(service).origin, "https://api.io.mi.com/app") };
+}
+
+test("each SID accepts only a grant in scope for its own consumer", async () => {
+  for (const [sid, host, path, ok] of [
+    ["xiaomiio", "api.io.mi.com", "/app/miotspec", true], ["micoapi", "api2.mina.mi.com", "/admin", true],
+    ["xiaomiio", "api2.mina.mi.com", "/", false], ["micoapi", "api.io.mi.com", "/", false],
+    ["xiaomiio", "api.io.mi.com", "/app/elsewhere", false], ["unknown", "api.io.mi.com", "/", false],
+  ]) {
+    const f = miioFixture(reply({ code: 0, location: "https://" + host + "/sts", ssecurity: "Zml4dHVyZQ==", nonce: 123 }),
+      reply({}, 200, { "Set-Cookie": "serviceToken=fresh; Path=" + path }));
+    const result = await f.exchange(sid);
+    assert.equal(result.state, ok ? "success" : "failed", sid + "/" + host + path);
+    if (ok) assert.equal(result.tokenInfo.services[sid].service_token, "fresh");
+    else assert.equal(result.error, "QR_EXCHANGE");
+  }
+});
+
+for (const outcome of ["save", "write error", "rebind", "logout"]) {
+  test("lazy MiIO grant: " + outcome, async () => {
+    const { ctx } = miioFixture();
+    const speaker = { service_token: "latest-speaker" }, grant = { service_token: "miio", ssecurity: "fixture" };
+    let rows = [{ id: "123", user_id: "123", pass_token: "old-pass", services: { micoapi: speaker }, devices: [] }];
+    let info = { user_id: "123", services: { micoapi: { service_token: "client-speaker" } } };
+    const client = { getTokenInfo: () => info, updateTokenInfo(next) { info = next; } };
+    const manager = { minaClients: new Map([["123", client]]), getMinaClient(id) { return this.minaClients.get(id); },
+      getAccount: async () => rows[0], configManager: { getAccounts: async () => rows, async saveAccounts(next) {
+        if (outcome === "write error") throw new Error("synthetic write error");
+        rows = next;
+      } } };
+    // Old SDK writer is deliberately available in packed red/green tests.
+    manager.setAccountLoggedIn = async (_, next) => manager.configManager.saveAccounts([{ ...rows[0], services: next.services }]);
+    let started, finish;
+    const entered = new Promise(resolve => { started = resolve; });
+    const exchange = () => { started(); return new Promise(resolve => { finish = resolve; }); };
+    if (ctx.Auth) ctx.Auth.prototype.refreshByPassToken = exchange;
+    const run = ctx.Service ? new ctx.Service(manager, manager.configManager).ensureXiaomiIOToken("123", client) :
+      ctx.hubEnsureXiaomiIO({ accountManager: manager, configManager: manager.configManager }, "123", client, exchange);
+    await entered;
+    if (outcome === "rebind") await ctx.hubSaveQrAccount(manager.configManager, "123", { user_id: "123", services:
+      { micoapi: { service_token: "new-speaker" } } }, "new-pass", null, () => manager.minaClients.set("123", {}));
+    if (outcome === "logout") await ctx.hubEndSession(manager, "123", false);
+    finish({ state: "success", tokenInfo: { user_id: "123", services: { xiaomiio: grant } } });
+    if (outcome === "write error") await assert.rejects(run, /write error/);
+    else assert.equal(await run, outcome === "save", outcome);
+    assert.equal(info.services.xiaomiio, outcome === "save" ? grant : undefined, outcome);
+    assert.equal(rows[0].services.xiaomiio, outcome === "save" ? grant : undefined, outcome);
+    assert.equal(rows[0].services.micoapi?.service_token,
+      outcome === "logout" ? undefined : outcome === "rebind" ? "new-speaker" : "latest-speaker");
+    assert.equal(rows[0].pass_token, outcome === "logout" ? "" : outcome === "rebind" ? "new-pass" : "old-pass");
+  });
+}
+
+test("packed TTS preserves the Mina fallback but never dispatches on a replaced client",
+  { skip: !process.env.SONGLOFT_MIOT_ENTRY }, async () => {
+    for (const rebind of [false, true]) {
+      const { ctx } = miioFixture();
+      let sent = 0;
+      const client = { textToSpeech(_device, _text, options) {
+        if (options.isCurrent?.() === false) return false;
+        sent++; return true;
+      } };
+      let current = client;
+      const svc = new ctx.Service({ getMinaClient() { return current; } }, {});
+      svc.cancelInterrupt = () => {};
+      svc.getDeviceIdentity = async () => ({ hardware: "L06A", miotDID: "fixture" });
+      svc.ensureXiaomiIOToken = async () => { if (rebind) current = {}; return false; };
+      assert.equal(await svc.textToSpeech("123", "speaker", "test"), !rebind);
+      assert.equal(sent, rebind ? 0 : 1);
+    }
+  });

@@ -210,7 +210,10 @@ async function hubPollQR(qr) {
 
 // Keep MinaAuth's nonce extraction, clientSign and token lifetime. Neither an
 // HTTP error with a cookie nor a cookie left over from serviceLogin is a grant.
-async function hubExchangeServiceToken(auth, passToken, userId, sid, lifetime, redirects, apiBase) {
+async function hubExchangeServiceToken(auth, passToken, userId, sid, lifetime, redirects, minaBase, miioBase) {
+  const target = sid === "micoapi" ? minaBase + "/admin/v2/device_list" :
+    sid === "xiaomiio" ? miioBase + "/miotspec/action" : "";
+  if (!target) return { state: "failed", error: "QR_EXCHANGE" };
   const deadline = Date.now() + 26000;
   const service = HUB_ACCOUNT + "/pass/serviceLogin?sid=" + encodeURIComponent(sid) + "&_json=true";
   const cookies = ["passToken=" + passToken, "userId=" + userId, "deviceId=" + auth.deviceId, "sdkVersion=3.8.6"];
@@ -248,7 +251,6 @@ async function hubExchangeServiceToken(auth, passToken, userId, sid, lifetime, r
         continue;
       }
       jar.purgeExpired();
-      const target = apiBase + "/admin/v2/device_list";
       const token = hubCookie(jar, target, "serviceToken");
       const id = hubCookie(jar, target, "userId");
       if (!token || (id && id !== userId)) break;
@@ -340,6 +342,45 @@ function hubEditAccount(config, kind, id, data, deviceId) {
     await config.saveAccounts(rows);
     if (kind === "add" || kind === "remove" || ["services", "user_id", "pass_token", "password", "login_method"]
         .some(k => Object.prototype.hasOwnProperty.call(data || {}, k))) hubBump(config, id);
+  });
+}
+
+// Old speaker bindings may lack the optional MiIO credential. The exchange
+// runs outside the account queue; it owns only this SID, not the whole row.
+async function hubEnsureXiaomiIO(service, id, client, exchange) {
+  const config = service.configManager, manager = service.accountManager;
+  const epoch = hubEpoch(config, id);
+  const current = () => hubEpoch(config, id) === epoch && manager.getMinaClient(id) === client;
+  const valid = grant => grant?.service_token && grant.ssecurity &&
+    (!grant.expires_at || grant.expires_at > Date.now());
+  const publish = (grant, user) => {
+    const info = client.getTokenInfo();
+    client.updateTokenInfo({ ...info, user_id: info.user_id || user, services: { ...info.services, xiaomiio: grant } });
+  };
+  if (!current()) return false;
+  if (valid(client.getTokenInfo().services.xiaomiio)) return true;
+  const account = await manager.getAccount(id);
+  if (!account || !current()) return false;
+  if (valid(account.services.xiaomiio)) {
+    publish(account.services.xiaomiio, account.user_id);
+    return true;
+  }
+  const { pass_token: pass, user_id: user } = account;
+  if (!pass || !user) return false;
+  const result = await exchange(pass, user);
+  const grant = result.tokenInfo?.services.xiaomiio;
+  if (result.state !== "success" || result.tokenInfo?.user_id !== user || !valid(grant)) {
+    songloft.log.warn("[MinaService] MiIO credential unavailable: " + (result.error || "QR_EXCHANGE"));
+    return false;
+  }
+  return hubAccountWrite(config, async rows => {
+    const at = rows.findIndex(a => a.id === id), row = rows[at];
+    if (!current() || !row || row.user_id !== user || row.pass_token !== pass) return false;
+    rows[at] = { ...row, updated_at: new Date().toISOString(), services: { ...row.services, xiaomiio: grant } };
+    await config.saveAccounts(rows);
+    if (!current()) return false;
+    publish(grant, user);
+    return true;
   });
 }
 

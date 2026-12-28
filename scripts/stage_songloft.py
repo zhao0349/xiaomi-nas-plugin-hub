@@ -82,7 +82,9 @@ def _adapt_miot_login(script: str) -> str:
         ("async exchangeToken(e,t,i){", "updateState(e,t){",
          "async exchangeToken(e,t,i){return hubExchangeQr(this,new ke,gi,$i,e,t,i)}"),
         ("async exchangeServiceToken(e,t,i){", "async verifyTicket(e){",
-         "async exchangeServiceToken(e,t,i){return hubExchangeServiceToken(this,e,t,i,Oi,As,$i)}"),
+         "async exchangeServiceToken(e,t,i){return hubExchangeServiceToken(this,e,t,i,Oi,As,$i,Jo)}"),
+        ("async ensureXiaomiIOToken(e,t){", "async buildDeviceInfoFromLocal(e){",
+         "async ensureXiaomiIOToken(e,t){return hubEnsureXiaomiIO(this,e,t,(p,u)=>new ke().refreshByPassToken(p,u,me))}"),
         ("async validateToken(){", "buildApiCookies(){",
          "async validateToken(){try{await hubVerifySpeaker(this,$i);return true}"
          "catch(err){this.hubValidationDenied=err.message===\"QR_HTTP_401\";return false}}"),
@@ -115,6 +117,10 @@ def _adapt_miot_login(script: str) -> str:
          'async updateDeviceList(e,t){return hubEditAccount(this.configManager,"merge",e,i=>{'),
         ("await this.configManager.updateAccount(e,{devices:s})}",
          "return {devices:s}})}"),
+        # MIoT exchange failure may fall back to Mina on the same binding, but
+        # never dispatch to a speaker on a binding replaced during the wait.
+        ("await s.textToSpeech(t,i,{...r,isCurrent:n})",
+         "await s.textToSpeech(t,i,{...r,isCurrent:()=>this.accountManager.getMinaClient(e)===s&&n?.()!==false})"),
         ("async deleteAccount(e){this.minaClients.delete(e),await this.configManager.removeAccount(e)}",
          "async deleteAccount(e){await hubEndSession(this,e,true)}"),
         ('this.minaClients.delete(e),await this.configManager.updateAccount(e,{services:{},pass_token:""})',
