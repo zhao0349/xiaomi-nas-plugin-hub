@@ -214,6 +214,7 @@ def sync_drive_records_ex(
     limit: int = 200,
     max_pages: int = 500,
     require_full_metadata: bool = False,
+    reject_ambiguous_empty: bool = False,
 ) -> tuple[list[dict[str, Any]], str, bool]:
     """Pull incremental or full Drive records, keeping the latest state per node ID."""
     merged: dict[str, dict[str, Any]] = {}
@@ -239,9 +240,8 @@ def sync_drive_records_ex(
                 truncated = True
                 continue
             norm = _normalize_drive_record(raw_item)
-            if require_full_metadata:
-                # Ordinary sync tolerates sparse records. Rebuild must not turn
-                # an absent file size into proof the cloud object is empty.
+            if require_full_metadata or reject_ambiguous_empty:
+                # Missing size is not evidence that an existing drive file is empty.
                 raw_size = raw_item.get("size")
                 if norm["type"] == "file" and not (
                     (type(raw_size) is int and raw_size >= 0) or
@@ -249,7 +249,7 @@ def sync_drive_records_ex(
                 ):
                     norm["size"] = None
                     norm["sha1"] = str(raw_item.get("sha1") or "").strip().lower()
-                if (str(raw_item.get("type") or "").lower() not in ("file", "folder")
+                if (require_full_metadata and str(raw_item.get("type") or "").lower() not in ("file", "folder")
                         and _is_normal_active_node(norm)):
                     truncated = True
             if norm["id"]:
@@ -275,6 +275,12 @@ def sync_drive_records_ex(
         seen_tokens.add(next_token)
         cur_token = next_token
 
+    if reject_ambiguous_empty and any(
+        node["type"] == "file" and _is_normal_active_node(node) and
+        node["size"] is None and not node["sha1"] for node in merged.values()
+    ):
+        raise MiCloudError("DRIVE_CONTENT_METADATA_INCOMPLETE",
+                           "云盘清单未提供文件大小或摘要，无法确认文件为空。本次未写入文件或更新同步进度，请稍后重试。", 502)
     return list(merged.values()), cur_token, truncated
 
 

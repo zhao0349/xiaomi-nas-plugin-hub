@@ -170,3 +170,61 @@ class DriveRebuildTest(unittest.TestCase):
             self.assertEqual(book.get_synced_item(tid, "z")["relPath"], rel)
             self.assertEqual({p.name for p in user_dir.iterdir()}, {original.name, copy_path.name})
             self.assertEqual(original.read_bytes(), b"preserve this local file")
+
+    def test_moved_cloud_item_updates_copy_in_its_original_parent_after_restart(self):
+        # After a keep-both decision, moving the cloud item does not move the
+        # user's local copy. The same basename in the new parent is unrelated.
+        v1 = b"cloud v1"
+        node = dict(file("f", "report.txt", "a"), size=len(v1), sha1=hashlib.sha1(v1).hexdigest())
+        parents = [folder("a", "Old"), folder("b", "New")]
+        self.inventory(*parents, node)
+        mod = fixture.proto.fixture
+
+        def transfer(_client, *, dest_dir, final_filename, expected_sha1, **_):
+            self.assertEqual(expected_sha1, node["sha1"])
+            (dest_dir / final_filename).write_bytes(v1)
+
+        with patch.object(sys, "path", [str(backend), *sys.path]), mod._isolated_micloud_fixture(
+                lambda *_: self.client, retry_backoff_sec=0) as (svc, _, data, account):
+            original = data / "rebuild/Old/report.txt"
+            original.parent.mkdir(parents=True)
+            original.write_bytes(b"user original")
+            task = dict(self.task, accountId=account, name="folder move", schedule="manual",
+                        enabled=True, driveSyncMode="strict")
+            task.pop("id")
+            post = lambda route, body: mod.mcb_app._dispatch_post(svc, "/api/tasks/" + route, body)
+            with patch("rebuild_drive.download_drive_file", side_effect=transfer):
+                pid = post("rebuild/preview", {"task": task})["previewId"]
+                svc.rebuild.thread.join(timeout=10)
+                post("rebuild/confirm", {"previewId": pid, "decisions": {"*": "keep_both"}})
+                svc.rebuild.thread.join(timeout=10)
+            completed = mod.mcb_app._dispatch_get(svc, "/api/tasks/rebuild/status", {"previewId": pid})
+            self.assertEqual(completed["state"], "completed", completed)
+            tid = completed["taskId"]
+            rel = svc._get_ledger(account).get_synced_item(tid, "f")["relPath"]
+            copy_path = data / "rebuild" / rel
+            self.assertEqual(copy_path.read_bytes(), v1)
+            post("run", {"taskId": tid})
+            self.assertTrue(svc.run_next_job_sync())
+            self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "succeeded")
+            svc._save_secrets_locked()
+            self.assertTrue(svc.close())
+            reopened = mod.service.MiCloudBackupService(svc.state_dir, svc.sandbox,
+                client_factory=lambda *_: self.client, start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0)
+            try:
+                changes = [file("f", "report.txt", "b"), file("other", copy_path.name, "b")]
+                self.pages["next"] = {"list": changes, "hasMore": False, "syncToken": "v2"}
+                reopened.enqueue_task(tid)
+                self.assertTrue(reopened.run_next_job_sync())
+                run = reopened.list_runs(task_id=tid, limit=1)[0]
+                self.assertEqual(self.tokens[-1], "next")  # persisted cursor; delta has no folder nodes
+                self.assertEqual(run["status"], "succeeded", run)
+                book = reopened._get_ledger(account)
+                self.assertEqual(book.get_synced_item(tid, "f")["relPath"], rel)
+                self.assertEqual(book.get_synced_item(tid, "other")["relPath"], "New/" + copy_path.name)
+                self.assertEqual(copy_path.read_bytes(), b"")
+                self.assertEqual((data / "rebuild/New" / copy_path.name).read_bytes(), b"")
+                self.assertEqual(original.read_bytes(), b"user original")
+            finally:
+                reopened.close()

@@ -67,6 +67,91 @@ class ContinuedRebuildTest(unittest.TestCase):
             book.commit_rebuild("empty", synced_items=())
             self.assertTrue(book.get_rebuild_committed("empty"))
 
+    def test_normal_drive_update_keeps_edited_rebuild_copy_and_original(self):
+        for mode in ("strict", "smart", "append_only"):
+            with self.subTest(mode=mode), f._isolated_micloud_fixture(None) as (svc, _, data, aid):
+                task = dict(id="t", accountId=aid, taskType="drive", targetDir=ROOT, driveSyncMode=mode)
+                book = svc._get_ledger(aid)
+                rel = "folder/cloud-copy"
+                disk = b"verified disk bytes"
+                book.commit_rebuild("t", scope=f.ledger.rebuild_scope(task),
+                    synced_items=[dict(verified("f", rel), diskSha1=digest(disk))],
+                    decisions=[decision("f", "folder/original", "keep_both", rel)])
+                svc._ledgers.pop(aid).close()
+                book = svc._get_ledger(aid)
+                folder = data / "backup/folder"
+                folder.mkdir(parents=True)
+                original, copy = folder / "original", folder / "cloud-copy"
+                original.write_bytes(b"local original")
+                copy.write_bytes(b"user edited the copy")
+
+                def sync():
+                    result = stats()
+                    # A genuine zero-byte cloud version exercises publishing without a network client.
+                    svc._process_single_drive_file(task=task, client=None, ledger=book, micloud_keys={},
+                        item={"id": "f", "parentId": "folder-id", "size": 0, "sha1": digest(b"")},
+                        rel_segs=("folder", "original"), top_folder_id="folder-id",
+                        cancel_event=threading.Event(), stats=result)
+                    return result
+
+                self.assertEqual(sync()["failed"], 1)
+                self.assertEqual(book.list_failed_items("t")[0]["errorCode"], "REBUILD_COPY_CHANGED")
+                self.assertEqual(book.get_synced_item("t", "f")["diskSha1"], digest(disk))
+                self.assertEqual(copy.read_bytes(), b"user edited the copy")
+                self.assertEqual(original.read_bytes(), b"local original")
+
+                # The same cloud version can still replace the previously verified disk bytes.
+                copy.write_bytes(disk)
+                self.assertEqual(sync()["downloaded"], 1)
+                self.assertEqual(copy.read_bytes(), b"")
+                self.assertEqual(original.read_bytes(), b"local original")
+                self.assertEqual(book.get_synced_item("t", "f")["relPath"], rel)
+                self.assertEqual(book.list_failed_items("t"), [])
+
+    def test_sparse_drive_delta_rechecks_full_inventory_without_publishing_a_fake_empty_file(self):
+        client, calls, pages = mock.Mock(), [], {}
+        def listing(url):
+            token = url.split("syncToken=", 1)[1]
+            calls.append(token)
+            nodes, cursor = pages[token]
+            return 200, {"code": 0, "data": {"list": nodes, "hasMore": False, "syncToken": cursor}}
+        client.get_json.side_effect = listing
+        with f._isolated_micloud_fixture(lambda *_: client) as (svc, _, data, aid):
+            tid = svc.save_task(dict(accountId=aid, name="drive", taskType="drive", targetDir=ROOT,
+                driveScope="all", driveSyncMode="strict", schedule="manual"))["task"]["id"]
+            task, book = svc._tasks[tid], svc._get_ledger(aid)
+            svc._prepare_pending_root_for_write(task, ROOT)
+            root = data / "backup"
+            root.mkdir(exist_ok=True)
+            (root / "local").write_bytes(b"retain me")
+            (root / "copy").write_bytes(b"version one")
+            book.commit_rebuild(tid, scope=f.ledger.rebuild_scope(task), synced_items=[verified("f", "copy")],
+                decisions=[decision("f", "local", "keep_both", "copy")])
+
+            def sync(status, cursor, expected):
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                run = svc.list_runs(task_id=tid, limit=1)[0]
+                self.assertEqual(run["status"], status, run)
+                self.assertEqual(book.get_cursor(tid, "__drive_sync__"), cursor)
+                self.assertEqual((root / "copy").read_bytes(), expected)
+                self.assertEqual((root / "local").read_bytes(), b"retain me")
+
+            sparse = {"id": "f", "type": "file", "name": "renamed", "parentId": "0"}
+            pages[""] = ([sparse], "first")
+            sync("failed", "0", b"version one")
+            self.assertEqual(book.list_drive_nodes(tid), [])
+            pages[""] = ([dict(sparse, sha1=digest(b"version one"))], "first")
+            sync("succeeded", "first", b"version one")  # Known content hash, no size.
+            pages["first"], pages[""] = ([sparse], "bad-delta"), ([sparse], "bad-full")
+            sync("failed", "first", b"version one")
+            self.assertEqual(calls[-2:], ["first", ""])
+            # A sparse rename event is harmless once a full listing confirms the new size.
+            pages[""] = ([dict(sparse, size=0), dict(id="dir", type="folder", name="folder"),
+                          dict(id="gone", type="file", status="deleted")], "resolved")
+            sync("succeeded", "resolved", b"")
+            self.assertEqual(calls[-2:], ["first", ""])
+
     def test_retained_gallery_version_changes_report_conflict_even_on_next_normal_run(self):
         with f._isolated_micloud_fixture(lambda *_: self.fail("unauthorized cloud access")) as (svc, _, data, aid):
             task = dict(accountId=aid, taskType="gallery", targetDir=ROOT, id="t")

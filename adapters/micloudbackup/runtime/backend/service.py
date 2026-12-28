@@ -21,6 +21,7 @@ import stat
 import threading
 import time
 import uuid
+from collections.abc import Collection
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -250,7 +251,7 @@ class _DrivePathClaims:
             self.physical[key].add(str(row["itemId"]))
             self.physical_dirs.update(key[:depth] for depth in range(1, len(key)))
 
-    def parent_for_prefix(self, prefix: tuple[str, ...], folder_ids: set[str]) -> str | None:
+    def parent_for_prefix(self, prefix: tuple[str, ...], folder_ids: Collection[str]) -> str | None:
         parent = DRIVE_ROOT_FOLDER_ID
         for depth, part in enumerate(prefix, start=1):
             owner = self.reserved.get(parent, {}).get(part)
@@ -3117,6 +3118,12 @@ class MiCloudBackupService:
                 error_message=str(exc), attempts=1, item_json="{}")
             stats["failed"] += 1
 
+    @staticmethod
+    def _check_rebuild_copy(host, disk_sha1, cancel_event):
+        if (host.is_symlink() or (host.exists() and
+                (not host.is_file() or _file_sha1_cancellable(host, cancel_event) != disk_sha1))):
+            raise MiCloudError("REBUILD_COPY_CHANGED", "云端副本已被本地修改，未覆盖。请重新预览原位重建。", 409)
+
     def _rebuild_media_output(self, task, ledger, item_id, choice, default_rel, sidecar, cancel_event):
         """Use the verified copy, including its parent, for future cloud versions."""
         if not ledger.get_rebuild_committed(task["id"]):
@@ -3132,9 +3139,7 @@ class MiCloudBackupService:
         logical = rel if rel.startswith("/") else f"{task['targetDir'].rstrip('/')}/{rel}"
         _, host = self.sandbox.normalize_logical_and_host_path(logical)
         row = ledger.get_synced_item(task["id"], item_id) or {}
-        if (host.is_symlink() or (host.exists() and
-                (not host.is_file() or _file_sha1_cancellable(host, cancel_event) != row.get("diskSha1")))):
-            raise MiCloudError("REBUILD_COPY_CHANGED", "云端副本已被本地修改，未覆盖。请重新预览原位重建。", 409)
+        self._check_rebuild_copy(host, row.get("diskSha1"), cancel_event)
         return rel, {"path_allowed": allowed, "force_target_path": host, "repair_mode": "overwrite"}
 
     def _process_single_item(
@@ -3598,6 +3603,7 @@ class MiCloudBackupService:
         allow_complete: bool = False,
         shared_previous_paths: set[tuple[str, ...]] | None = None,
         path_claims: _DrivePathClaims | None = None,
+        folder_ids: Collection[str] = (),
     ) -> None:
         task_id = str(task["id"])
         file_id = str(item.get("id") or "").strip()
@@ -3626,8 +3632,11 @@ class MiCloudBackupService:
         dest_dir = target_host.parent
         known_disk_sha1s = ledger.find_known_disk_sha1s(file_id)
 
-        parent_id = drive_parent_id(item)
         prefix = _drive_rel_key(rel_path_display)[:-1]
+        # A rebuilt copy stays in its confirmed directory after a cloud move.
+        # Its basename must never consult or claim a slot in the new parent.
+        parent_id = (path_claims.parent_for_prefix(prefix, folder_ids)
+                     if choice and path_claims is not None else drive_parent_id(item))
 
         def _allowed(path: Path) -> bool:
             rel = "/".join((*rel_segs[:-1], path.name))
@@ -3879,6 +3888,17 @@ class MiCloudBackupService:
                 post_commit_prev_rel = prev_rel
                 post_commit_prev_accepted = prev_accepted
 
+        if choice and force_target is not None:
+            # Check the bytes about to be replaced, after downloading and before archiving/publishing.
+            archive = before_commit_hook
+
+            def _guard_rebuild_copy(final_path: Path) -> None:
+                self._check_rebuild_copy(final_path, prev_disk_sha1, cancel_event)
+                if archive is not None:
+                    archive(final_path)
+
+            before_commit_hook = _guard_rebuild_copy
+
         base_bytes = stats["bytes"]
         file_bytes_acc = 0
         progress_lock = threading.Lock()
@@ -3996,7 +4016,7 @@ class MiCloudBackupService:
                 if exc.code in ("AUTH_EXPIRED", "DRIVE_PRIVACY_WITHDRAWN"):
                     raise
                 last_exc = exc
-                if exc.code in ("STAGING_DIR_UNSAFE", "REPAIR_TARGET_EXISTS", "DRIVE_TARGET_UNSAFE"):
+                if exc.code in ("STAGING_DIR_UNSAFE", "REPAIR_TARGET_EXISTS", "DRIVE_TARGET_UNSAFE", "REBUILD_COPY_CHANGED"):
                     break
             except SecurityBoundaryError:
                 raise
@@ -4019,7 +4039,7 @@ class MiCloudBackupService:
             file_name=file_name,
             error_code=getattr(last_exc, "code", "DOWNLOAD_FAILED"),
             error_message=str(last_exc or "下载失败"),
-            attempts=MAX_ITEM_ATTEMPTS,
+            attempts=attempt,
             item_json=json.dumps(payload_with_rel, ensure_ascii=False),
         )
 
@@ -6938,6 +6958,7 @@ class MiCloudBackupService:
                                 total_items=total_items,
                                 shared_previous_paths=shared_previous_paths,
                                 path_claims=path_claims,
+                                folder_ids=folder_map.keys(),
                             )
                         if stats["failed"] > 0:
                             status = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"
@@ -6957,11 +6978,23 @@ class MiCloudBackupService:
                             old_nodes = ledger.list_drive_nodes(task_id)
                             if old_nodes:
                                 _drive_segment_map(ledger, task_id, old_nodes, old_rows)
-                        changes, next_token, truncated = sync_drive_records_ex(
-                            client,
-                            sync_token=cur_token,
-                            cancel_event=cancel_event,
-                        )
+                        rebuilt = ledger.get_rebuild_committed(task_id)
+                        try:
+                            changes, next_token, truncated = sync_drive_records_ex(
+                                client, sync_token=cur_token, cancel_event=cancel_event,
+                                reject_ambiguous_empty=rebuilt,
+                            )
+                        except MiCloudError as exc:
+                            if not cur_token or exc.code != "DRIVE_CONTENT_METADATA_INCOMPLETE":
+                                raise
+                            # A rename-only delta may omit content metadata. Get a fresh inventory
+                            # before modifying the node cache, the ledger, or the retained copy.
+                            changes, next_token, truncated = sync_drive_records_ex(
+                                client, cancel_event=cancel_event, require_full_metadata=True, reject_ambiguous_empty=True,
+                            )
+                            if truncated:
+                                raise exc
+                            cur_token = ""
                         if not cur_token and not truncated:
                             ledger.replace_drive_nodes(task_id, changes)
                         elif changes:
@@ -7032,6 +7065,7 @@ class MiCloudBackupService:
                                 allow_complete=(not truncated),
                                 shared_previous_paths=shared_previous_paths,
                                 path_claims=path_claims,
+                                folder_ids=folder_map.keys(),
                             )
                         if not cancel_event.is_set():
                             ledger.set_cursor(task_id, DRIVE_SYNC_CURSOR_KEY, next_token)
