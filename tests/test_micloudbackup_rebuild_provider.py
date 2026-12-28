@@ -10,6 +10,7 @@ import threading
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from hub.security import DataPoolSandbox
@@ -55,7 +56,7 @@ class RebuildProviderTest(unittest.TestCase):
         self.config = []
 
     def own(self, root):
-        self.assertEqual(root, self.logical)
+        self.assertIn(root, (self.logical, self.task.get("privateEffectivePath")))
 
     def row(self, path, cloud_data, **other):
         return {"id": "item", "relPath": path, "size": len(cloud_data),
@@ -80,8 +81,11 @@ class RebuildProviderTest(unittest.TestCase):
             self.reads.append(entry.item_id)
             return io.BytesIO(bodies[entry.item_id])
 
-        return provider.OfflineRebuildProvider(self.sandbox, get_ledger=get_ledger, manifest=enumerate_manifest,
-                                               fetch=fetch, prepare_download=prepare)
+        def source(task, *, drive_segments, evidence, cancel):
+            return SimpleNamespace(snapshot=enumerate_manifest(task, drive_segments=drive_segments),
+                                   fetch=lambda entry, **kw: fetch(task, entry, **kw),
+                                   prepare=(lambda entry, path, **kw: prepare(task, entry, path, **kw)) if prepare else None)
+        return provider.TaskRebuildProvider(self.sandbox, get_ledger=get_ledger, source_factory=source)
 
     def preview(self, instance):
         return instance.preview(self.task, cancel=self.cancel, check_ownership=self.own)
@@ -160,6 +164,51 @@ class RebuildProviderTest(unittest.TestCase):
         self.assertEqual(result.verified, ())
         self.assertEqual(self.reads, [])
         self.assertEqual(self.book.count_synced("new"), 0)
+
+    def test_private_subtree_is_scanned_once_and_has_independent_choices(self):
+        private = self.logical + "/私密"
+        self.task.update(includePrivateAlbum=True, privateEffectivePath=private)
+        (self.backup / "私密").mkdir()
+        for file in (self.backup / "same.jpg", self.backup / "私密/same.jpg"):
+            file.write_bytes(b"old")
+        rows = [self.row("same.jpg", b"new-main"),
+                self.row("same.jpg", b"new-private", id="p", albumId="1000", private=True)]
+        inst = self.make_provider(rows, {"item": b"new-main", "p": b"new-private"})
+        plan = self.preview(inst)
+        self.assertEqual([[e.rel_path for e in r.entries] for r in plan.roots], [["same.jpg"], ["same.jpg"]])
+        (self.backup / "私密/same.jpg").write_bytes(b"edited after preview")
+        choice = {"same.jpg": "keep_cloud", private + "/same.jpg": "keep_local"}
+        with self.assertRaises(rebuild.RebuildError) as changed:
+            self.apply(inst, plan, choice)
+        self.assertEqual(changed.exception.code, "REBUILD_CHANGED")
+        self.assertEqual((self.backup / "same.jpg").read_bytes(), b"old")
+        self.assertFalse(self.reads)
+        self.apply(inst, self.preview(inst), choice)
+        self.assertEqual((self.backup / "same.jpg").read_bytes(), b"new-main")
+        self.assertEqual((self.backup / "私密/same.jpg").read_bytes(), b"edited after preview")
+        self.assertEqual(self.book.count_synced("new"), 1)
+
+    def test_fresh_gallery_cursor_is_atomic_and_unknown_digest_is_revisited(self):
+        (self.backup / "file").write_bytes(b"local")
+        p = self.make_provider([self.row("file", b"cloud", sha1=None)], {})
+        self.snapshots[-1] = replace(self.snapshots[-1], gallery_cursors=(("album", "fresh"), ("empty", "checked")))
+        plan = self.preview(p)
+        with self.assertRaises(OSError):
+            self.apply(p, plan, {"*": "keep_local"}, mock.Mock(side_effect=OSError("disk full")))
+        self.assertEqual(self.book.get_cursor("new", "empty"), "0")
+        self.assertFalse(self.book.get_rebuild_committed("new"))
+        self.apply(p, self.preview(p), {"*": "keep_local"})
+        self.assertEqual(self.book.get_cursor("new", "album"), "0")
+        self.assertEqual(self.book.get_cursor("new", "empty"), "checked")
+        self.assertEqual(self.book.get_rebuild_decision("new", "item")["action"], "keep_local")
+
+    def test_public_manifest_file_cannot_be_parent_of_private_root(self):
+        self.task.update(includePrivateAlbum=True, privateEffectivePath=self.logical + "/x/y")
+        inst = self.make_provider([self.row("x", b"not a directory")], {})
+        plan = self.preview(inst)
+        self.assertFalse(plan.complete)
+        self.assertTrue(any("overlap" in i.reason for i in plan.roots[0].issues))
+        self.assertFalse(self.reads)
 
     def test_drive_keep_both_keeps_allocated_path_and_actual_copy_reservation(self):
         with mock.patch.object(sys, "path", [str(proto.fixture.BACKEND_DIR), *sys.path]):

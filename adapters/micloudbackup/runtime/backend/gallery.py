@@ -147,10 +147,46 @@ def fetch_profile_and_quota(client: MiCloudClient) -> dict[str, Any]:
     }
 
 
-def _fetch_album_pages(client: MiCloudClient, is_shared: bool) -> list[dict[str, Any]]:
+def item_matches_media_filter(item: dict[str, Any], media_filter: str) -> bool:
+    if media_filter == "all":
+        return True
+    is_video = str(item.get("type") or "image").lower() == "video"
+    return is_video if media_filter == "video" else not is_video
+
+
+_MAX_SAFE_INT_MS = 9_007_199_254_740_991  # 2**53 - 1, exact in IEEE-754 and fits SQLite INT64
+
+
+def safe_date_taken_ms(raw: Any) -> int:
+    if (
+        isinstance(raw, (int, float))
+        and not isinstance(raw, bool)
+        and math.isfinite(raw)
+        and 0 < raw <= _MAX_SAFE_INT_MS
+    ):
+        return int(raw)
+    return 0
+
+
+def _checked_gallery_page(data: Any, rows: str, last: str, *, album: bool = False) -> None:
+    def valid_item(item):
+        if not isinstance(item, dict):
+            return False
+        key = item.get("albumId") if album else item.get("id") or item.get("sharedGalleryId")
+        return type(key) in (str, int) and bool(str(key).strip())
+
+    if (not isinstance(data, dict) or not isinstance(data.get(rows), list)
+            or not isinstance(data.get(last), bool) or not all(valid_item(item) for item in data[rows])):
+        raise MiCloudError("REBUILD_INCOMPLETE", "云相册列表的结构不完整，未执行重建", 409)
+
+
+def _fetch_album_pages(client: MiCloudClient, is_shared: bool, *, strict_complete: bool = False,
+                       cancel_event: threading.Event | None = None) -> list[dict[str, Any]]:
     albums: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     page_num = 0
     for _ in range(100):
+        _check_cancelled(cancel_event)
         q = urllib.parse.urlencode(
             {
                 "ts": _millis(),
@@ -166,18 +202,29 @@ def _fetch_album_pages(client: MiCloudClient, is_shared: bool) -> list[dict[str,
         if st != 200 or payload.get("code") != 0:
             raise MiCloudError("ALBUM_LIST_FAILED", f"获取相册列表失败（HTTP {st}, code={payload.get('code')}）", 502)
         data = payload.get("data") or {}
+        if strict_complete:
+            _checked_gallery_page(data, "albums", "isLastPage", album=True)
+            for album in data["albums"]:
+                aid = str(album["albumId"]).strip()
+                if aid in seen_ids:
+                    raise MiCloudError("REBUILD_INCOMPLETE", "云相册分页过程中相册重复，请重新扫描", 409)
+                seen_ids.add(aid)
         batch = data.get("albums") or []
         albums.extend(batch)
-        if data.get("isLastPage", True) or not batch:
+        if data.get("isLastPage", True) or (not batch and not strict_complete):
             break
         page_num += 1
+    else:
+        if strict_complete:
+            raise MiCloudError("REBUILD_INCOMPLETE", "云相册列表超过分页上限，未执行重建", 409)
     return albums
 
 
-def list_albums(client: MiCloudClient) -> dict[str, Any]:
+def list_albums(client: MiCloudClient, *, strict_complete: bool = False,
+                cancel_event: threading.Event | None = None) -> dict[str, Any]:
     """Return regular/shared albums explicitly excluding Private Album (1000)."""
-    personal = _fetch_album_pages(client, is_shared=False)
-    shared = _fetch_album_pages(client, is_shared=True)
+    personal = _fetch_album_pages(client, is_shared=False, strict_complete=strict_complete, cancel_event=cancel_event)
+    shared = _fetch_album_pages(client, is_shared=True, strict_complete=strict_complete, cancel_event=cancel_event)
 
     normal_albums: list[dict[str, Any]] = []
     private_summary: dict[str, Any] = {
@@ -239,6 +286,8 @@ def iter_all_items_batches(
     sync_tag: str = "0",
     limit: int = 100,
     cancel_event: threading.Event | None = None,
+    strict_complete: bool = False,
+    on_complete=None,
 ) -> Iterator[tuple[list[dict[str, Any]], str, bool]]:
     """Yield (items, next_sync_tag, is_last_page) from /gallery/allitems for one album."""
     cur_tag = str(sync_tag or "0")
@@ -263,13 +312,22 @@ def iter_all_items_batches(
         if st != 200 or payload.get("code") != 0:
             raise MiCloudError("GALLERY_LIST_FAILED", f"拉取云相册列表失败（HTTP {st}, code={payload.get('code')}）", 502)
         data = payload.get("data") or {}
+        if strict_complete:
+            _checked_gallery_page(data, "content", "lastPage")
         content = data.get("content") or []
         last_page = bool(data.get("lastPage", True))
         next_tag = str(data.get("syncTag") or cur_tag)
         yield list(content), next_tag, last_page
-        if last_page or next_tag == cur_tag or next_tag in seen_tags:
+        if last_page:
+            token = data.get("syncTag")
+            if on_complete is not None and type(token) in (str, int) and str(token).strip() not in ("", "0"):
+                on_complete(str(token))
+            return
+        if next_tag == cur_tag or next_tag in seen_tags:
             break
         cur_tag = next_tag
+    if strict_complete:
+        raise MiCloudError("REBUILD_INCOMPLETE", "云相册分页未完整结束，未执行重建", 409)
 
 
 def iter_shared_album_items(
@@ -278,6 +336,7 @@ def iter_shared_album_items(
     *,
     limit: int = 100,
     cancel_event: threading.Event | None = None,
+    strict_complete: bool = False,
 ) -> Iterator[list[dict[str, Any]]]:
     """Yield batches of media items from a shared album."""
     cur_tag = "0"
@@ -294,14 +353,20 @@ def iter_shared_album_items(
         if st != 200 or payload.get("code") != 0:
             raise MiCloudError("SHARED_ALBUM_LIST_FAILED", f"拉取共享相册失败（HTTP {st}, code={payload.get('code')}）", 502)
         data = payload.get("data") or {}
+        if strict_complete:
+            _checked_gallery_page(data, "content", "lastPage")
         content = data.get("content") or []
         if content:
             yield list(content)
         last_page = bool(data.get("lastPage", True))
         next_tag = str(data.get("syncTag") or cur_tag)
-        if last_page or next_tag == cur_tag or next_tag in seen_tags:
+        if last_page:
+            return
+        if next_tag == cur_tag or next_tag in seen_tags:
             break
         cur_tag = next_tag
+    if strict_complete:
+        raise MiCloudError("REBUILD_INCOMPLETE", "云相册分页未完整结束，未执行重建", 409)
 
 
 def _fetch_storage_meta(
@@ -574,6 +639,14 @@ def _expand_block_download_urls(urls: list[Any]) -> list[str]:
     return expanded
 
 
+def media_collision_name(desired_name: str, item_id: str, counter: int = 0) -> str:
+    """Readable sibling name used by both incremental sync and rebuild."""
+    safe_id = sanitize_id_segment(item_id, default="item")
+    dot = desired_name.rfind(".")
+    stem, ext = (desired_name[:dot], desired_name[dot:]) if dot > 0 else (desired_name, "")
+    return f"{stem}_{safe_id[-6:]}{('_' + str(counter)) if counter else ''}{ext}"
+
+
 def _choose_final_path(
     dest_dir: Path,
     desired_name: str,
@@ -609,17 +682,7 @@ def _choose_final_path(
     if matched:
         return candidate, True, matched_sha1, matched_size
 
-    safe_iid = sanitize_id_segment(item_id, default="item")
-    dot = desired_name.rfind(".")
-    suffix = f"_{safe_iid[-6:]}" if len(safe_iid) >= 6 else f"_{safe_iid}"
-    if 0 < dot:
-        stem = desired_name[:dot]
-        ext = desired_name[dot:]
-    else:
-        stem = desired_name
-        ext = ""
-
-    alt = dest_dir / f"{stem}{suffix}{ext}"
+    alt = dest_dir / media_collision_name(desired_name, item_id)
     matched, matched_sha1, matched_size = _match_existing(alt)
     if matched:
         return alt, True, matched_sha1, matched_size
@@ -627,7 +690,7 @@ def _choose_final_path(
     first_free_numbered: Path | None = None
     counter = 1
     while counter < 1000:
-        numbered = dest_dir / f"{stem}{suffix}_{counter}{ext}"
+        numbered = dest_dir / media_collision_name(desired_name, item_id, counter)
         if not _allowed(numbered):
             counter += 1
             continue
@@ -646,7 +709,7 @@ def _choose_final_path(
         return alt, False, "", 0
     if first_free_numbered is not None:
         return first_free_numbered, False, "", 0
-    fallback = dest_dir / f"{safe_iid}_{desired_name}"
+    fallback = dest_dir / f"{sanitize_id_segment(item_id, default='item')}_{desired_name}"
     if not _allowed(fallback):
         raise MiCloudError("TARGET_NAME_CONFLICT", "没有可用的文件名，已保留原文件", 409)
     return fallback, False, "", 0
@@ -1083,12 +1146,7 @@ def download_and_decrypt_kss_file(
                 total_bytes = int(new_size)
                 disk_sha1 = str(new_sha1).lower()
 
-        if clean_date_ms > 0:
-            ts = clean_date_ms / 1000.0
-            try:
-                os.utime(merged_tmp, (ts, ts))
-            except (OSError, OverflowError, ValueError):
-                pass
+        apply_media_timestamp(merged_tmp, clean_date_ms)
         _apply_owner_mode(merged_tmp, owner_ids, is_dir=False)
 
         _check_cancelled(cancel_event)
@@ -1174,6 +1232,27 @@ def download_and_decrypt_kss_file(
         _remove_dir_if_empty(staging_dir)
 
 
+def apply_media_timestamp(path: Path, date_ms: int) -> None:
+    if date_ms > 0:
+        ts = date_ms / 1000.0
+        try:
+            os.utime(path, (ts, ts))
+        except (OSError, OverflowError, ValueError):
+            pass
+
+
+def backfill_gallery_jpeg(path: Path, filename: str, mime_type: str, date_ms: int,
+                          size: int) -> tuple[bool, int, str]:
+    is_jpeg = mime_type == "image/jpeg" or filename.lower().endswith((".jpg", ".jpeg"))
+    if not (is_jpeg and date_ms > 0 and size <= 64 * 1024 * 1024):
+        return False, 0, ""
+    patched, modified = ensure_jpeg_datetime_original(path.read_bytes(), date_ms)
+    if not modified:
+        return False, 0, ""
+    path.write_bytes(patched)
+    return True, len(patched), hashlib.sha1(patched).hexdigest().lower()
+
+
 def download_and_decrypt_item(
     client: MiCloudClient,
     item: dict[str, Any],
@@ -1195,6 +1274,7 @@ def download_and_decrypt_item(
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
     allow_type_fallback: bool = False,
+    path_allowed: Callable[[Path], bool] | None = None,
 ) -> dict[str, Any]:
     """Stream-download, decrypt (RC4 / E2EE AES-256-CTR), verify SHA-1, and atomically commit."""
     item_id = str(item.get("id") or item.get("sharedGalleryId") or "").strip()
@@ -1216,15 +1296,7 @@ def download_and_decrypt_item(
     owner_ids = sandbox.data_owner_ids()
 
     def _exif_hook(merged_tmp: Path, _staging_dir: Path, cur_size: int, _full_sha1: str) -> tuple[bool, int, str]:
-        is_jpeg = mime_type == "image/jpeg" or final_filename.lower().endswith((".jpg", ".jpeg"))
-        if not (exif_backfill_jpeg and is_jpeg and date_taken_ms > 0 and cur_size <= 64 * 1024 * 1024):
-            return False, 0, ""
-        raw_img = merged_tmp.read_bytes()
-        patched, modified = ensure_jpeg_datetime_original(raw_img, date_taken_ms)
-        if not modified:
-            return False, 0, ""
-        merged_tmp.write_bytes(patched)
-        return True, len(patched), hashlib.sha1(patched).hexdigest().lower()
+        return backfill_gallery_jpeg(merged_tmp, final_filename, mime_type, date_taken_ms, cur_size)
 
     def _xmp_hook(media_path: Path, staging: Path | None, only_if_missing: bool) -> None:
         if not xmp_sidecar:
@@ -1263,6 +1335,7 @@ def download_and_decrypt_item(
         on_bytes=on_bytes,
         known_disk_sha1s=known_disk_sha1s,
         resume_enabled=resume_enabled,
+        path_allowed=path_allowed,
         force_target_path=force_target_path,
         repair_mode=repair_mode,
         post_merge_hook=_exif_hook if exif_backfill_jpeg else None,

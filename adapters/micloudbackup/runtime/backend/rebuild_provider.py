@@ -1,23 +1,18 @@
-"""Server-injected, offline-only boundary for the original-location rebuild flow.
-
-The provider is intentionally not a Xiaomi client. An adapter must supply a complete,
-already path-allocated snapshot and a verified-content stream. The normal service
-does not construct such an adapter by default.
-"""
+"""Plan, verify and publish in-place rebuilds with the task’s normal cloud source and account ledger."""
 from __future__ import annotations
 
+import hashlib
+import logging
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from pathlib import Path
-from typing import Any, BinaryIO, Callable, ContextManager, Iterable, Mapping, Protocol
+from typing import Any, Iterable, Mapping
 
-from hub.security import DataPoolSandbox
-from ledger import AccountLedger, rebuild_scope
+from ledger import RebuildLedgerScope, rebuild_scope
 from paths import drive_smb_name_key
 from rebuild import (
     CloudEntry, LedgerEvidence, RebuildError, RebuildPlan, RebuildResult,
-    apply_rebuild, plan_rebuild,
+    apply_validated_root, plan_rebuild, recheck_verified_outputs,
 )
 
 
@@ -27,25 +22,19 @@ class ManifestSnapshot:
     complete: bool
     item_metadata: Mapping[str, Mapping[str, Any]]
     drive_segments: tuple[tuple[str, str, str, str], ...] = ()
-
-
-class RebuildProvider(Protocol):
-    def preview(self, task: dict[str, Any], *, cancel, check_ownership: Callable[[str], None]) -> RebuildPlan: ...
-
-    def apply(self, task: dict[str, Any], plan: RebuildPlan, decisions: Mapping[str, str],
-              *, cancel, check_ownership: Callable[[str], None], publish_config: Callable[[tuple[str, ...]], None],
-              commit_lock=None) -> RebuildResult: ...
+    gallery_cursors: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
 class _ProviderContext:
-    scope: object
+    scope: RebuildLedgerScope
     task_id: str
     snapshot: ManifestSnapshot
 
 
 def snapshot_from_allocated_rows(rows: Iterable[Mapping[str, Any]], *, complete: bool,
-                                 drive_segments: Iterable[tuple[str, str, str, str]] = ()) -> ManifestSnapshot:
+                                 drive_segments: Iterable[tuple[str, str, str, str]] = (),
+                                 gallery_cursors: Iterable[tuple[str, str]] = ()) -> ManifestSnapshot:
     """Adapt normalized enumerator rows after the task's path allocator.
 
     relPath must be the allocated path (and relative to the normal task root).
@@ -67,9 +56,10 @@ def snapshot_from_allocated_rows(rows: Iterable[Mapping[str, Any]], *, complete:
                                   raw_sha if isinstance(raw_sha, str) else None))
         if item_id and item_id not in metadata:
             metadata[item_id] = {k: deepcopy(row[k]) for k in
-                                 ("albumId", "isShared", "mediaType", "mimeType", "dateTakenMs", "parentId")
+                                 ("albumId", "isShared", "mediaType", "mimeType", "dateTakenMs", "parentId",
+                                  "private", "ledger", "generated", "revision", "anchor", "suffix", "sourceSha1", "dependsOn")
                                  if k in row}
-    return ManifestSnapshot(tuple(entries), complete is True, metadata, tuple(drive_segments))
+    return ManifestSnapshot(tuple(entries), complete is True, metadata, tuple(drive_segments), tuple(sorted(gallery_cursors)))
 
 
 def _drive_slots(segments):
@@ -94,147 +84,215 @@ def _merge_drive_segments(old, new):
     return result
 
 
-class OfflineRebuildProvider:
-    def __init__(self, sandbox: DataPoolSandbox, *, get_ledger: Callable[[str], AccountLedger],
-                 manifest: Callable[..., ManifestSnapshot],
-                 fetch: Callable[..., bytes | ContextManager[BinaryIO]],
-                 prepare_download: Callable[..., None] | None = None) -> None:
+@dataclass(frozen=True)
+class TaskPlan:
+    roots: tuple[RebuildPlan, ...]
+    context: _ProviderContext
+
+    @property
+    def logical_root(self):
+        return self.roots[0].logical_root
+
+    @property
+    def complete(self):
+        return all(p.complete for p in self.roots)
+
+    @property
+    def evidence(self):
+        return any(p.evidence for p in self.roots)
+
+    @property
+    def entries(self):
+        return tuple(e for p in self.roots for e in p.entries)
+
+    def key(self, root, path):
+        return path if root == self.logical_root else root + "/" + path
+
+
+def _close(source):
+    # Cleanup cannot invalidate an already committed task. Log the type, not
+    # staging paths or untrusted cloud names.
+    close = getattr(source, "close", None)
+    if close:
+        try:
+            close()
+        except OSError as exc:
+            logging.getLogger("micloudbackup").warning("rebuild_staging_cleanup_failed: %s", type(exc).__name__)
+
+
+class TaskRebuildProvider:
+    def __init__(self, sandbox, *, get_ledger, source_factory):
         self._sandbox = sandbox
         self._get_ledger = get_ledger
-        self._manifest = manifest
-        self._fetch = fetch
-        self._prepare_download = prepare_download
+        self._source_factory = source_factory
 
     @staticmethod
-    def _cancelled(cancel) -> None:
+    def _cancelled(cancel):
         if cancel is not None and cancel.is_set():
             raise RebuildError("rebuild cancelled", code="REBUILD_CANCELLED")
 
-    def _read_inputs(self, task: dict[str, Any], cancel, check_ownership):
+    def _read(self, task, cancel, own):
         self._cancelled(cancel)
-        check_ownership(str(task["targetDir"]))
         scope = rebuild_scope(task)
-        if scope.private_dir:
-            raise RebuildError("multiple/private rebuild roots require separate validation")
-        book = self._get_ledger(str(task["accountId"]))
-        prior = book.get_rebuild_evidence(scope, logical_root=str(task["targetDir"]))
-        evidence = tuple(sorted(
-            (LedgerEvidence(str(row["itemId"]), str(row["sha1"]), str(row["diskSha1"]),
-                            row["sizeBytes"], str(row["relPath"])) for row in prior),
-            key=lambda row: (row.item_id, row.rel_path, row.cloud_sha1, row.disk_sha1, row.disk_size),
-        ))
-        old_segments = tuple(book.get_rebuild_drive_segments(scope)) if task["taskType"] == "drive" else ()
-        snapshot = self._manifest(deepcopy(task), drive_segments=old_segments)
-        self._cancelled(cancel)
-        if not isinstance(snapshot, ManifestSnapshot):
-            raise RebuildError("invalid provider manifest")
-        snapshot = ManifestSnapshot(
-            tuple(sorted(snapshot.entries, key=lambda entry: (entry.rel_path, entry.item_id))),
-            snapshot.complete is True,
-            deepcopy(dict(snapshot.item_metadata)),
-            _merge_drive_segments(old_segments, snapshot.drive_segments),
-        )
-        if task["taskType"] != "drive" and snapshot.drive_segments:
-            raise RebuildError("drive reservations on a non-drive manifest")
-        # Validate the ledger projection before execution, not after changing files.
-        reserved_slots = _drive_slots(snapshot.drive_segments)
-        for entry in snapshot.entries:
-            if entry.kind != "file":
-                continue
-            metadata = snapshot.item_metadata.get(entry.item_id)
-            if (not isinstance(metadata, Mapping) or
-                    not isinstance(metadata.get("albumId"), str) or not metadata["albumId"]):
-                raise RebuildError("provider must supply ledger item identity metadata")
-            if not isinstance(metadata.get("isShared", False), bool):
-                raise RebuildError("invalid ledger shared-item flag")
-            date = metadata.get("dateTakenMs", 0)
-            if type(date) is not int or not 0 <= date <= 9_007_199_254_740_991:
-                raise RebuildError("invalid ledger date metadata")
-            if task["taskType"] == "drive":
-                parent = metadata.get("parentId")
-                if not isinstance(parent, str) or not parent:
-                    raise RebuildError("drive manifest requires the allocated parent identity")
-                slot = (parent, drive_smb_name_key(entry.rel_path.rsplit("/", 1)[-1]))
-                if reserved_slots.get(slot) != entry.item_id:
-                    raise RebuildError("drive manifest path lacks its allocated reservation")
-        return scope, book, evidence, snapshot
-
-    def preview(self, task: dict[str, Any], *, cancel, check_ownership) -> RebuildPlan:
-        scope, _, evidence, snapshot = self._read_inputs(task, cancel, check_ownership)
-        plan = plan_rebuild(self._sandbox, str(task["targetDir"]), snapshot.entries,
-                            manifest_complete=snapshot.complete,
-                            evidence=evidence, check_ownership=check_ownership, cancel_event=cancel)
-        return replace(plan, provider_context=_ProviderContext(scope, str(task["id"]), snapshot))
-
-    def apply(self, task: dict[str, Any], plan: RebuildPlan, decisions: Mapping[str, str],
-              *, cancel, check_ownership, publish_config, commit_lock=None) -> RebuildResult:
-        scope, book, evidence, snapshot = self._read_inputs(task, cancel, check_ownership)
-        expected = _ProviderContext(scope, str(task["id"]), snapshot)
-        if plan.provider_context != expected or plan.evidence != evidence:
-            raise RebuildError("cloud metadata or rebuild evidence changed since confirmation", code="REBUILD_CHANGED")
-
-        def fetch(entry: CloudEntry):
+        roots = [scope.target_dir] + ([scope.private_dir] if scope.private_dir else [])
+        prior = []
+        evidence = {}
+        book = self._get_ledger(scope.account_id)
+        for root in roots:
+            own(root)
+            rows = book.get_rebuild_evidence(scope, logical_root=root)
+            evidence[root] = tuple(LedgerEvidence(r["itemId"], r["sha1"], r["diskSha1"],
+                                                   r["sizeBytes"], r["relPath"]) for r in rows)
+            prior.extend(dict(r, logicalRoot=root, private=root != scope.target_dir) for r in rows)
+        old = book.get_rebuild_drive_segments(scope) if scope.task_type == "drive" else ()
+        source = self._source_factory(deepcopy(task), drive_segments=tuple(old), evidence=tuple(prior), cancel=cancel)
+        try:
             self._cancelled(cancel)
-            return self._fetch(deepcopy(task), entry, metadata=deepcopy(snapshot.item_metadata[entry.item_id]), cancel=cancel)
+            snap = source.snapshot
+            if not isinstance(snap, ManifestSnapshot):
+                raise RebuildError("invalid provider manifest")
+            snapshot = ManifestSnapshot(tuple(sorted(snap.entries, key=lambda e: (e.rel_path, e.item_id))),
+                                        snap.complete is True, deepcopy(dict(snap.item_metadata)),
+                                        _merge_drive_segments(old, snap.drive_segments), tuple(sorted(snap.gallery_cursors)))
+            if scope.task_type != "drive" and snapshot.drive_segments:
+                raise RebuildError("drive reservations on a non-drive manifest")
+            slots = _drive_slots(snapshot.drive_segments)
+            per_root = {r: [] for r in roots}
+            ids = set()
+            for e in snapshot.entries:
+                m = snapshot.item_metadata.get(e.item_id, {})
+                if e.item_id in ids or (m.get("private") and not scope.private_dir):
+                    raise RebuildError("ambiguous manifest identity or root")
+                ids.add(e.item_id)
+                per_root[scope.private_dir if m.get("private") else scope.target_dir].append(e)
+                if e.kind != "file":
+                    continue
+                if m.get("ledger", True) and (not isinstance(m.get("albumId"), str) or not m["albumId"]):
+                    raise RebuildError("missing ledger identity")
+                date = m.get("dateTakenMs", 0)
+                if type(m.get("isShared", False)) is not bool or type(date) is not int or not 0 <= date <= 9_007_199_254_740_991:
+                    raise RebuildError("invalid ledger metadata")
+                if scope.task_type == "drive":
+                    slot = (m.get("parentId"), drive_smb_name_key(e.rel_path.rsplit("/", 1)[-1]))
+                    if not slot[0] or slots.get(slot) != e.item_id:
+                        raise RebuildError("drive manifest lacks an allocated reservation")
+            prefix = scope.target_dir + "/"
+            nested = scope.private_dir.removeprefix(prefix) if scope.private_dir.startswith(prefix) else ""
+            plans = tuple(plan_rebuild(self._sandbox, root, entries, manifest_complete=snapshot.complete,
+                                       evidence=evidence[root], check_ownership=own, cancel_event=cancel,
+                                       excluded_subtree=nested if root == scope.target_dir else "")
+                          for root, entries in per_root.items())
+            return book, source, TaskPlan(plans, _ProviderContext(scope, str(task["id"]), snapshot))
+        except BaseException:
+            _close(source)
+            raise
 
-        def prepare(entry: CloudEntry, path: Path):
-            self._cancelled(cancel)
-            self._prepare_download(deepcopy(task), entry, path,
-                                   metadata=deepcopy(snapshot.item_metadata[entry.item_id]), cancel=cancel)
+    def preview(self, task, *, cancel, check_ownership):
+        _, source, plan = self._read(task, cancel, check_ownership)
+        _close(source)
+        return plan
 
-        slots = _drive_slots(snapshot.drive_segments)
+    def apply(self, task, plan, decisions, *, cancel, check_ownership, publish_config, commit_lock=None):
+        book, source, fresh = self._read(task, cancel, check_ownership)
+        try:
+            if not plan.complete:
+                raise RebuildError("scan incomplete", code="REBUILD_INCOMPLETE")
+            if fresh != plan:
+                raise RebuildError("cloud, local data or evidence changed", code="REBUILD_CHANGED")
+            scope, snap = fresh.context.scope, fresh.context.snapshot
+            slots = _drive_slots(snap.drive_segments)
+            segments = set(snap.drive_segments)
+            rows, policies, verified, retained, checked = [], [], [], [], []
+            for rp in fresh.roots:
+                def logical(path):
+                    return fresh.key(rp.logical_root, path)
 
-        def allows_copy(entry: CloudEntry, path: str) -> bool:
-            if task["taskType"] != "drive":
-                return True
-            slot = (snapshot.item_metadata[entry.item_id]["parentId"],
-                    drive_smb_name_key(path.rsplit("/", 1)[-1]))
-            return slots.get(slot, entry.item_id) == entry.item_id
+                scoped = {e.rel_path: decisions[logical(e.rel_path)] for e in rp.entries if logical(e.rel_path) in decisions}
+                if "*" in decisions:
+                    scoped["*"] = decisions["*"]
 
-        def commit(result: RebuildResult):
-            rows = []
-            segments = set(snapshot.drive_segments)
-            actual_slots = dict(slots)
-            for item in result.verified:
-                info = snapshot.item_metadata[item.item_id]
-                name = item.rel_path.rsplit("/", 1)[-1]
-                if task["taskType"] == "drive":
-                    parent = info["parentId"]
-                    key = drive_smb_name_key(name)
-                    slot = (parent, key)
-                    owner = actual_slots.get(slot)
-                    if owner is None:
-                        segments.add((parent, item.item_id, "\x00actual:" + key, name))
-                        actual_slots[slot] = item.item_id
-                    elif owner != item.item_id:
-                        raise RebuildError("drive rebuild destination belongs to another item")
-                rows.append({
-                    "itemId": item.item_id,
-                    "albumId": info["albumId"],
-                    "isShared": info.get("isShared", False),
-                    "fileName": name,
-                    "relPath": item.rel_path,
-                    "sizeBytes": item.size,
-                    "sha1": item.cloud_sha1,
-                    "diskSha1": item.disk_sha1,
-                    "mediaType": str(info.get("mediaType") or ""),
-                    "mimeType": str(info.get("mimeType") or ""),
-                    "dateTakenMs": info.get("dateTakenMs", 0),
-                })
-            # Existing service code always acquires its own lock before the
-            # ledger lock. Keep that order for config publication too.
+                def fetch(entry):
+                    return source.fetch(entry, metadata=snap.item_metadata[entry.item_id], cancel=cancel)
+
+                def prepare(entry, path):
+                    source.prepare(entry, path, metadata=snap.item_metadata[entry.item_id], cancel=cancel)
+
+                def can_copy(entry, path):
+                    if scope.task_type != "drive":
+                        return True
+                    key = (snap.item_metadata[entry.item_id]["parentId"], drive_smb_name_key(path.rsplit("/", 1)[-1]))
+                    return slots.get(key, entry.item_id) == entry.item_id
+
+                root_info = {e.item_id: snap.item_metadata.get(e.item_id, {}) for e in rp.manifest}
+                private = rp.logical_root != fresh.logical_root
+                res = apply_validated_root(
+                    self._sandbox, rp, decisions=scoped, fetch=fetch, check_ownership=check_ownership,
+                    record_verified=lambda _: None, cancel_event=cancel, allow_copy_destination=can_copy,
+                    prepare_download=prepare if callable(getattr(source, "prepare", None)) else None,
+                    bind_paths=(lambda paths: source.bind_paths(paths, private=private))
+                               if hasattr(source, "bind_paths") else None,
+                    dependencies={iid: m["dependsOn"] for iid, m in root_info.items() if m.get("dependsOn")},
+                    companions={iid: (m["anchor"], m["suffix"]) for iid, m in root_info.items() if m.get("anchor")},
+                )
+                checked.append((rp, res.verified))
+                retained.extend(map(logical, res.retained))
+                by_id = {v.item_id: v for v in res.verified}
+                for v in res.verified:
+                    m = snap.item_metadata[v.item_id]
+                    verified.append(replace(v, rel_path=logical(v.rel_path)))
+                    if not m.get("ledger", True):
+                        continue
+                    name = v.rel_path.rsplit("/", 1)[-1]
+                    if scope.task_type == "drive":
+                        parent, key = m["parentId"], drive_smb_name_key(name)
+                        if slots.get((parent, key), v.item_id) != v.item_id:
+                            raise RebuildError("Drive copy belongs to another item")
+                        if (parent, key) not in slots:
+                            segments.add((parent, v.item_id, "\x00actual:" + key, name))
+                            slots[parent,key] = v.item_id
+                    rows.append(dict(itemId=v.item_id, albumId=m["albumId"], isShared=m.get("isShared", False),
+                                     fileName=name, relPath=logical(v.rel_path), sizeBytes=v.size,
+                                     sha1=m.get("sourceSha1") or v.cloud_sha1, diskSha1=v.disk_sha1,
+                                     mediaType=m.get("mediaType", ""), mimeType=m.get("mimeType", ""), dateTakenMs=m.get("dateTakenMs", 0)))
+                retained_here = set(res.retained)
+                for e in rp.entries:
+                    c = e.cloud
+                    m = snap.item_metadata.get(c.item_id, {}) if c else {}
+                    action = None
+                    if e.status in ("unknown", "different", "type_conflict"):
+                        action = scoped.get(e.rel_path, scoped.get("*"))
+                    if e.status == "local_only" and e.local.kind == "file" and e.rel_path in retained_here:
+                        action = "keep_local"
+                    v = by_id.get(c.item_id) if c else None
+                    if v and v.rel_path != e.rel_path:
+                        action = "keep_both"
+                    if action not in ("keep_local", "keep_both"):
+                        continue
+                    path = logical(e.rel_path)
+                    album = m.get("albumId") or (("1000" if scope.task_type == "gallery" else "2") if private else "local")
+                    iid = c.item_id if c else ""
+                    if not iid:
+                        iid = "local:" + hashlib.sha256((rp.logical_root + "/" + e.rel_path).encode()).hexdigest()
+                    policies.append(dict(itemId=iid, albumId=album, relPath=path, action=action,
+                                         cloudSha1=m.get("sourceSha1") or (c.sha1 if c else "") or "",
+                                         generated=bool(m.get("generated") and not m.get("ledger", True)),
+                                         actualPath=logical(v.rel_path) if v and action == "keep_both" else ""))
+            for root, outputs in checked:
+                self._cancelled(cancel)
+                recheck_verified_outputs(self._sandbox, root, outputs)
+            result = RebuildResult(tuple(verified), tuple(retained))
             with (commit_lock if commit_lock is not None else nullcontext()):
                 self._cancelled(cancel)
-                check_ownership(plan.logical_root)
-                book.commit_rebuild(
-                    str(task["id"]), synced_items=rows, drive_segments=sorted(segments),
-                    before_commit=lambda: publish_config(result.retained), scope=scope,
-                )
-
-        return apply_rebuild(
-            self._sandbox, plan, confirmed=True, current_manifest=snapshot.entries,
-            manifest_complete=snapshot.complete, decisions=decisions, fetch=fetch,
-            check_ownership=check_ownership, record_verified=lambda _: None,
-            cancel_event=cancel, prepare_download=prepare if self._prepare_download is not None else None,
-            commit_result=commit, allow_copy_destination=allows_copy,
-        )
+                for rp in fresh.roots:
+                    check_ownership(rp.logical_root)
+                # Never carry an old cursor forward. With no reliable cloud
+                # digest, leave that album at zero so the next sync can revisit
+                # the unresolved object under its retained path decision.
+                unresolved = {snap.item_metadata[e.cloud.item_id].get("albumId") for root in fresh.roots
+                              for e in root.entries if e.status == "unknown" and e.cloud}
+                cursors = [(aid, tag) for aid, tag in snap.gallery_cursors if aid not in unresolved]
+                book.commit_rebuild(str(task["id"]), synced_items=rows, drive_segments=sorted(segments),
+                                    decisions=policies, gallery_cursors=cursors, before_commit=lambda: publish_config(result.retained), scope=scope)
+            return result
+        finally:
+            _close(source)

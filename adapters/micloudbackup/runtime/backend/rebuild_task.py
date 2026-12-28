@@ -1,10 +1,4 @@
-"""One ephemeral, explicitly injected rebuild workflow; not enabled in production.
-
-The provider must enumerate a complete read-only cloud snapshot, using a temporary
-path allocator, then re-enumerate cloud/evidence before applying the confirmed plan.
-Its apply implementation publishes configuration through a callback inside the
-ledger transaction, after all filesystem work. No client can inject a provider.
-"""
+"""Single in-place rebuild slot: read-only preview, confirmation and atomic task activation."""
 from __future__ import annotations
 
 import copy
@@ -35,7 +29,7 @@ class RebuildWorkflow:
 
     def require_available(self) -> None:
         if not self.available:
-            raise self.error_type("REBUILD_UNAVAILABLE", "原位重建尚未正式启用", 409)
+            raise self.error_type("REBUILD_UNAVAILABLE", "当前服务不支持原位重建", 409)
 
     def _identity(self, task: dict[str, Any]) -> tuple[str, int]:
         aid = task["accountId"]
@@ -56,8 +50,8 @@ class RebuildWorkflow:
                 return False
             n = min(len(a), len(b))
             return a[:n] == b[:n]
-        ol, oh = rec["reservedKeys"]
-        if any(overlap(cl, ol) or overlap(ch, oh) for cl, ch in candidate_keys):
+        if any(overlap(cl, ol) or overlap(ch, oh) for cl, ch in candidate_keys
+               for ol, oh in rec["reservedKeys"].values()):
             return rec["task"]
         return None
 
@@ -90,18 +84,18 @@ class RebuildWorkflow:
             if rec["cancel"].is_set() or svc._stop_event.is_set():
                 raise self.error_type("REBUILD_CANCELLED", "已取消原位重建", 409)
             if (self.record is not rec or self._identity(task) != rec["identity"]
-                    or logical_root != task["targetDir"]
-                    or svc._resolve_path_keys(logical_root) != rec["rootKeys"]):
+                    or logical_root not in rec["rootKeys"]
+                    or any(svc._resolve_path_keys(root) != keys for root, keys in rec["rootKeys"].items())):
                 raise self.error_type("REBUILD_CHANGED", "账号或目标目录已变化，请重新扫描", 409)
             svc._assert_no_cross_type_dir_conflict_locked(
-                task_id=task["id"], task_type=task["taskType"], target_dir=logical_root, private_eff="",
+                task_id=task["id"], task_type=task["taskType"], target_dir=task["targetDir"], private_eff=task.get("privateEffectivePath") or "",
             )
 
     @staticmethod
     def _allowed(item: Any) -> list[str]:
         if item.status == "different":
             return list(DECISIONS)
-        if item.status in ("unknown", "type_conflict") and item.local is not None:
+        if item.status == "type_conflict" or (item.status == "unknown" and item.local is not None):
             return ["keep_local"]
         return []
 
@@ -123,15 +117,22 @@ class RebuildWorkflow:
             view.update(taskId=rec["task"]["id"], retainedCount=rec["retainedCount"], verifiedCount=rec["verifiedCount"])
         if rec["state"] == "ready":
             plan = rec["plan"]
-            view.update(
-                complete=plan.complete,
-                evidenceStatus="same_task_archive" if plan.evidence else "none",
-                entries=[{"relPath": item.rel_path, "status": item.status, "reason": item.reason,
-                          "hasLocal": item.local is not None,
-                          "allowedDecisions": self._allowed(item)}
-                         for item in plan.entries],
-                issues=[{"relPath": issue.rel_path, "reason": self._issue_reason(issue, plan)} for issue in plan.issues],
-            )
+            entries, issues = [], []
+            for rp in getattr(plan, "roots", (plan,)):
+                private = rp.logical_root != plan.logical_root
+                for e in rp.entries:
+                    reason = e.reason
+                    if (getattr(plan, "context", None) and e.cloud and
+                            plan.context.snapshot.item_metadata.get(e.cloud.item_id, {}).get("generated")):
+                        reason = "根据本次云端数据生成的文件内容比较，并非云端文件 SHA-1。" + reason
+                    entries.append({"decisionKey": rp.logical_root + "/" + e.rel_path if private else e.rel_path,
+                                    "private": private, "relPath": e.rel_path, "status": e.status,
+                                    "reason": reason, "hasLocal": e.local is not None,
+                                    "allowedDecisions": self._allowed(e)})
+                issues.extend({"relPath": issue.rel_path, "private": private, "reason": self._issue_reason(issue, rp)}
+                              for issue in rp.issues)
+            view.update(complete=plan.complete, evidenceStatus="same_task_archive" if plan.evidence else "none",
+                        entries=entries, issues=issues)
         return view
 
     def status(self, preview_id: str) -> dict[str, Any]:
@@ -153,7 +154,7 @@ class RebuildWorkflow:
                     raise self.error_type("REBUILD_BUSY", "请等待现有备份任务完成后重试", 409)
             task = svc.save_task(payload, _rebuild_draft_id=f"task_{uuid.uuid4().hex[:10]}")
             rec = {"id": uuid.uuid4().hex, "state": "scanning", "task": task,
-                   "identity": self._identity(task), "rootKeys": svc._resolve_path_keys(task["targetDir"]),
+                   "identity": self._identity(task), "rootKeys": {r: svc._resolve_path_keys(r) for r in (task["targetDir"], task.get("privateEffectivePath")) if r},
                    "cancel": threading.Event()}
             self.record = rec
 
@@ -207,7 +208,8 @@ class RebuildWorkflow:
                 raise self.error_type("REBUILD_INCOMPLETE", "存在未完成或无法核实的扫描", 409)
             if not isinstance(decisions, dict) or any(not isinstance(v, str) or v not in DECISIONS for v in decisions.values()):
                 raise self.error_type("REBUILD_INVALID_DECISIONS", "请明确选择冲突处理方式", 400)
-            conflicts = {entry.rel_path: self._allowed(entry) for entry in plan.entries if entry.status in CONFLICTS}
+            conflicts = {(e.rel_path if rp.logical_root == plan.logical_root else rp.logical_root + "/" + e.rel_path):
+                         self._allowed(e) for rp in getattr(plan, "roots", (plan,)) for e in rp.entries if e.status in CONFLICTS}
             if set(decisions) - (set(conflicts) | {"*"}) or any(
                     decisions.get(path, decisions.get("*")) not in allowed for path, allowed in conflicts.items()):
                 raise self.error_type("REBUILD_INVALID_DECISIONS", "请明确选择各冲突的处理方式", 400)
@@ -230,12 +232,7 @@ class RebuildWorkflow:
                         if config_saved or task["id"] in svc._tasks:
                             raise self.error_type("REBUILD_CHANGED", "任务 ID 已占用", 409)
                         next_task = copy.deepcopy(task)
-                        # Future normal sync cannot silently overwrite retained conflicts.
-                        # This is an offline acceptance object, not a production task.
-                        # Until ordinary sync consumes retained decisions, every
-                        # sample remains non-runnable, including after restart.
-                        next_task.update(enabled=False, schedule="manual",
-                                         realtimeEnabled=False, rebuildReviewRequired=True)
+                        next_task["rebuildCommittedTask"] = True
                         svc._persist_task_locked(task["id"], next_task, reset_target=False)
                         config_saved = True
 
@@ -261,6 +258,8 @@ class RebuildWorkflow:
                                 svc._log(logging.ERROR, "rebuild_config_rollback_failed",
                                          exc_type=type(rollback_exc).__name__, persist=True)
                     self._failed(rec, exc)
+                    return
+                svc._reconcile_realtime()
             self._launch(apply)
             return self._view(rec)
 

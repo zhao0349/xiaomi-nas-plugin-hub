@@ -12,20 +12,28 @@ import {
 
 interface Props {
   draft: Readonly<Record<string, unknown>>;
+  privateDir?: string;
   accountLabel: string;
   onClose: () => void;
   onCompleted: (retainedCount?: number) => void;
 }
 
-function GroupPaths({ group }: { group: RebuildGroup }) {
+function GroupPaths({ group, overrides, disabled, onOverride }: {
+  group: RebuildGroup; overrides: ReadonlyMap<string, RebuildDecision>; disabled: boolean;
+  onOverride: (key: string, value: RebuildDecision | '') => void;
+}) {
   const [limit, setLimit] = useState(30);
   return (
     <details>
       <summary>查看路径（共 {group.entries.length} 项）</summary>
       <ul className="mcb-rebuild-paths">
         {group.entries.slice(0, limit).map(entry => (
-          <li key={entry.relPath}>
-            <span>{entry.relPath || '目标根目录'}</span>
+          <li key={entry.decisionKey ?? entry.relPath}>
+            <span>{entry.private ? '私密目录 / ' : ''}{entry.relPath || '目标根目录'}</span>
+            {group.choices.length > 0 ? <AdaptivePicker variant="dual-line" sheetTitle="单项处理方式"
+              ariaLabel={entry.relPath + '处理方式'} disabled={disabled} value={overrides.get(entry.decisionKey ?? entry.relPath) ?? ''}
+              options={[{ value: '' as const, label: '使用本组选择' }, ...group.choices.map(value => ({ value, label: REBUILD_DECISION_LABELS[value] }))]}
+              onChange={value => onOverride(entry.decisionKey ?? entry.relPath, value)} /> : null}
             {entry.reason ? <p className="mcb-field-hint">{entry.reason}</p> : null}
           </li>
         ))}
@@ -39,10 +47,12 @@ function GroupPaths({ group }: { group: RebuildGroup }) {
 
 const unknownOutcome = '尚未收到明确结果，请等待读取服务端状态。不要重复发起操作。';
 
-export function RebuildModal({ draft, accountLabel, onClose, onCompleted }: Props) {
+export function RebuildModal({ draft, privateDir, accountLabel, onClose, onCompleted }: Props) {
   const [snapshot, setSnapshot] = useState<RebuildSnapshot | null>(null);
   const [selections, setSelections] = useState<Record<string, RebuildDecision | ''>>({});
+  const [overrides, setOverrides] = useState<Map<string, RebuildDecision>>(() => new Map());
   const [confirmed, setConfirmed] = useState(false);
+  const [issueLimit, setIssueLimit] = useState(30);
   const [busy, setBusy] = useState(false);
   const [uncertain, setUncertain] = useState(false);
   const [cancelRequested, setCancelRequested] = useState(false);
@@ -54,7 +64,7 @@ export function RebuildModal({ draft, accountLabel, onClose, onCompleted }: Prop
   const phase = snapshot?.state;
   const previewId = snapshot?.previewId;
   const groups = useMemo(() => groupRebuildEntries(snapshot?.entries ?? []), [snapshot?.entries]);
-  const decisions = useMemo(() => buildRebuildDecisions(snapshot, selections), [snapshot, selections]);
+  const decisions = useMemo(() => buildRebuildDecisions(snapshot, selections, overrides), [snapshot, selections, overrides]);
 
   useEffect(() => () => requestRef.current?.abort(), []);
   useEffect(() => {
@@ -67,7 +77,7 @@ export function RebuildModal({ draft, accountLabel, onClose, onCompleted }: Prop
         if (ctrl.signal.aborted || next.previewId !== previewId) return;
         setSnapshot(next);
         setUncertain(false);
-        setError(prev => next.error ?? (next.state === 'ready' ? prev : ''));
+        setError(next.error ?? '');
         if (!rebuildIsActive(next.state)) return;
       } catch (e) {
         if (ctrl.signal.aborted) return;
@@ -104,8 +114,10 @@ export function RebuildModal({ draft, accountLabel, onClose, onCompleted }: Prop
     if (action === 'preview') {
       setSnapshot(null);
       setSelections({});
+      setOverrides(new Map());
       setConfirmed(false);
       setCancelRequested(false);
+      setIssueLimit(30);
     }
     const ctrl = new AbortController();
     requestRef.current = ctrl;
@@ -151,7 +163,7 @@ export function RebuildModal({ draft, accountLabel, onClose, onCompleted }: Prop
   return (
     <HyperGlassModal
       isOpen nested size="wide" modalId="mcb-rebuild-modal"
-      title="原位重建备份任务（离线样板）" subtitle="仅验证合成数据流程，不执行真实账号同步"
+      title="原位重建备份任务" subtitle="先核对现有文件，再决定如何处理差异"
       triggerElementId="mcb-task-rebuild-btn" closeDisabled={!canClose} onClose={onClose}
       dialogTestId="mcb-rebuild-dialog"
       footer={({ onRequestClose }) => (
@@ -175,8 +187,9 @@ export function RebuildModal({ draft, accountLabel, onClose, onCompleted }: Prop
         <div className="hg-modal-info-box">
           <p>所属账号：{accountLabel}</p>
           <p className="mcb-rebuild-paths">目标目录：{String(draft.targetDir ?? '')}</p>
-          <p>必须使用未被其他任务占用的目录。扫描将逐项核对本地结构、云端清单与 SHA-1；只有实际内容一致或存在同账号、同任务类型的可信旧证据时才能复用。缺少摘要不代表内容相同。</p>
-          {!phase ? <p>此步只扫描，不下载、不覆盖文件，也不创建新任务。</p> : null}
+          {privateDir ? <p className="mcb-rebuild-paths">私密目录：{privateDir}</p> : null}
+          <p>扫描会对照所选的云端内容，核对目录、文件摘要和可用的旧备份记录。仅凭同名或相同大小不会跳过下载。仅本地存在的文件不会被删除。</p>
+          {!phase ? <p>扫描不会改写目标目录，也不会创建新任务。</p> : null}
         </div>
         {error ? <div className="hg-modal-danger-box" role="alert">{error}
           {canLeaveUnconfirmed ? <p>离开界面不代表执行已停止。若已提交操作，请返回任务列表核对结果，不要重复提交。</p> : null}
@@ -211,7 +224,10 @@ export function RebuildModal({ draft, accountLabel, onClose, onCompleted }: Prop
             {(snapshot?.issues?.length ?? 0) > 0 ? (
               <div className="hg-modal-danger-box" role="alert">
                 扫描存在 {snapshot?.issues?.length} 项问题，不能执行。请处理后取消本预览并重新扫描。
-                <ul className="mcb-rebuild-paths">{snapshot?.issues?.slice(0,30).map((issue,i) => <li key={i}>{issue.relPath || '目标根目录'}：{issue.reason}</li>)}</ul>
+                <ul className="mcb-rebuild-paths">{snapshot?.issues?.slice(0, issueLimit).map((issue,i) =>
+                  <li key={i}>{issue.private ? '私密目录 / ' : ''}{issue.relPath || '目标根目录'}：{issue.reason}</li>)}</ul>
+                {issueLimit < (snapshot?.issues?.length ?? 0) ? <button type="button" className="hg-btn hg-btn-sm"
+                  onClick={() => setIssueLimit(n => n + 30)}>继续查看问题</button> : null}
               </div>
             ) : null}
             {groups.map(group => (
@@ -226,13 +242,16 @@ export function RebuildModal({ draft, accountLabel, onClose, onCompleted }: Prop
                     onChange={choice => { setSelections(prev => ({...prev,[group.id]:choice})); setConfirmed(false); }}
                   /> : <p className="mcb-field-error">无可安全执行的处理方式；请手动处理后再扫描。</p>
                 ) : <p>{group.status === 'identical' ? '不重新下载。' : group.status === 'local_only' ? '保留现有文件。' : '执行时下载缺少的云端文件。'}</p>}
-                <GroupPaths group={group} />
+                <GroupPaths group={group} overrides={overrides} disabled={busy || uncertain} onOverride={(key, value) => {
+                  setOverrides(prev => { const next = new Map(prev); if (value) next.set(key, value); else next.delete(key); return next; });
+                  setConfirmed(false);
+                }} />
               </section>
             ))}
             <div className="hg-modal-warn-box">
               <p>保留云端会先保护旧文件，再采用云端版本；保留本地不等于已验证云端内容；保留两者将另存云端副本。预览到执行之间的变化会触发重新确认。</p>
               <HyperGlassCheckbox checked={confirmed} disabled={busy || uncertain || !decisions}
-                onChange={setConfirmed} label="我已核对账号、目录与批量处理方式，确认执行本地重建"
+                onChange={setConfirmed} label="我已核对账号、目录与批量处理方式，确认执行重建并按原配置创建任务"
                 testId="mcb-rebuild-explicit-confirm" />
             </div>
           </>

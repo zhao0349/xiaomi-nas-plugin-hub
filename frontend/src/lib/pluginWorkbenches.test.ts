@@ -3318,3 +3318,19 @@ test('in-place rebuild requires a complete fresh report and explicit allowed cho
   assert.equal(buildRebuildDecisions({ ...snapshot, issues: [{ relPath: '', reason: 'unreadable' }] }, choices), null);
   assert.equal(buildRebuildDecisions({ ...snapshot, entries: [...entries, { relPath: 'missing.json', status: 'unknown' }] }, choices), null);
 });
+
+test('rebuild choices distinguish private roots, per-path overrides, and a literal wildcard filename', async () => {
+  const { buildRebuildDecisions, groupRebuildEntries } = await import('../workbenches/micloudbackup/rebuildState');
+  const all = ['keep_cloud', 'keep_local', 'keep_both'] as ('keep_cloud'|'keep_local'|'keep_both')[];
+  const entries = ['memo', '/private/memo', '*', '__proto__'].map(decisionKey => ({
+    relPath: decisionKey.split('/').at(-1)!, decisionKey, private: decisionKey.includes('/'),
+    status: 'different' as const, allowedDecisions: all,
+  }));
+  const report = { previewId: 'p', state: 'ready' as const, complete: true, entries, issues: [] };
+  const batch = { [groupRebuildEntries(entries)[0].id]: 'keep_cloud' as const };
+  const result = buildRebuildDecisions(report, batch, new Map([['*', 'keep_local'], ['/private/memo', 'keep_both']]))!;
+  assert.equal(result['*'], 'keep_local');
+  assert.equal(result['/private/memo'], 'keep_both');
+  assert.equal(result['memo'], 'keep_cloud');
+  assert.equal(result['__proto__'], 'keep_cloud');
+});

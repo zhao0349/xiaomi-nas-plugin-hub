@@ -1,4 +1,4 @@
-"""Offline original-location rebuild planner; not connected to task creation or cloud APIs."""
+"""Inspect backup destinations and publish verified files without overwriting unconfirmed data."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import re
 import stat
 import tempfile
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Callable, ContextManager, Iterable, Mapping
 
@@ -91,7 +91,7 @@ class RebuildPlan:
     root_stamp: tuple[int, ...] | None
     entries: tuple[PlanEntry, ...]
     issues: tuple[ScanIssue, ...]
-    provider_context: object = field(default=None, compare=False, repr=False)
+    excluded_subtree: str = ""
 
     @property
     def complete(self) -> bool:
@@ -105,6 +105,7 @@ class VerifiedItem:
     cloud_sha1: str
     disk_sha1: str
     size: int
+    stamp: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -202,7 +203,7 @@ def _inspect(path: Path, rel: str, *, cancel_event=None) -> tuple[LocalEntry, No
     return LocalEntry(rel, "file", size, hasher.hexdigest(), _stamp(before)), None
 
 
-def _scan(sandbox: DataPoolSandbox, logical_root: str, root: Path, *, cancel_event=None
+def _scan(sandbox: DataPoolSandbox, logical_root: str, root: Path, *, cancel_event=None, excluded_subtree=""
           ) -> tuple[dict[str, LocalEntry], tuple[int, ...] | None, list[ScanIssue]]:
     local: dict[str, LocalEntry] = {}
     issues: list[ScanIssue] = []
@@ -236,6 +237,8 @@ def _scan(sandbox: DataPoolSandbox, logical_root: str, root: Path, *, cancel_eve
                 if key in siblings:
                     issues.append(ScanIssue(child_rel, "SMB-equivalent sibling: " + siblings[key]))
                 siblings[key] = name
+                if child_rel == excluded_subtree:
+                    continue  # Private destination has its own independent scan.
                 try:
                     # Known downloader scratch is neither backup content nor ours to clean.
                     if name == TEMP_STAGING_DIR_NAME:
@@ -286,7 +289,7 @@ def plan_rebuild(
     sandbox: DataPoolSandbox, logical_root: str, manifest: Iterable[CloudEntry], *,
     manifest_complete: bool, check_ownership: Callable[[str], None],
     evidence: Iterable[LedgerEvidence] = (),
-    cancel_event=None,
+    cancel_event=None, excluded_subtree: str = "",
 ) -> RebuildPlan:
     """Only reads disk. Cloud paths must come from the task's existing path allocator,
     including Drive reservations, not be guessed by matching file names."""
@@ -295,7 +298,7 @@ def plan_rebuild(
     check_ownership(logical_root)
     manifest = tuple(sorted(manifest, key=lambda e: (str(e.rel_path), str(e.item_id))))
     evidence = tuple(evidence)
-    local, root_stamp, issues = _scan(sandbox, logical_root, root, cancel_event=cancel_event)
+    local, root_stamp, issues = _scan(sandbox, logical_root, root, cancel_event=cancel_event, excluded_subtree=excluded_subtree)
     try:
         _check_root_aliases(sandbox, root)
     except (OSError, RebuildError) as exc:
@@ -312,6 +315,10 @@ def plan_rebuild(
                 raise RebuildError("missing or duplicate cloud item identity")
             ids.add(entry.item_id)
             parts = _parts(rel)
+            if excluded_subtree:
+                excl, key = _key(excluded_subtree), _key(rel)
+                if key[:len(excl)] == excl or (entry.kind != "directory" and excl[:len(key)] == key):
+                    raise RebuildError("cloud output overlaps the private destination")
             if len(os.fsencode(root.joinpath(*parts))) >= 4096:
                 raise RebuildError("path too long")
             if drive_smb_name_key(parts[0]) == "_history":
@@ -368,7 +375,7 @@ def plan_rebuild(
             status, reason = "different", "content mismatch"
         entries.append(PlanEntry(rel, status, c, l, reason))
     return RebuildPlan(logical_root, root, manifest, manifest_complete is True, evidence,
-                       root_stamp, tuple(entries), tuple(issues))
+                       root_stamp, tuple(entries), tuple(issues), excluded_subtree)
 
 
 def _destination_path(sandbox: DataPoolSandbox, plan: RebuildPlan, rel: str,
@@ -401,7 +408,15 @@ def _validate_destination(sandbox: DataPoolSandbox, plan: RebuildPlan, rel: str,
 
 
 def _verified(entry: CloudEntry, rel: str, local: LocalEntry) -> VerifiedItem:
-    return VerifiedItem(entry.item_id, rel, entry.sha1.lower(), local.sha1, local.size)
+    return VerifiedItem(entry.item_id, rel, entry.sha1.lower(), local.sha1, local.size, local.stamp)
+
+
+def recheck_verified_outputs(sandbox, plan, items):
+    """Detect replacement of an earlier root while a later root was being processed."""
+    for item in items:
+        path = _checked_path(sandbox, plan.host_root, plan.logical_root, item.rel_path)
+        if _stamp(path.lstat()) != item.stamp:
+            raise RebuildError("verified output changed before ledger commit", code="REBUILD_CHANGED")
 
 
 def _stream_to_staging(source: BinaryIO, target: BinaryIO, *, size: int, sha1: str, cancel_event=None) -> None:
@@ -441,9 +456,24 @@ def _history_source(path: Path, original: LocalEntry):
             raise RebuildError("local file changed during history copy", code="REBUILD_CHANGED")
 
 
-def apply_rebuild(
-    sandbox: DataPoolSandbox, plan: RebuildPlan, *, confirmed: bool,
-    current_manifest: Iterable[CloudEntry], manifest_complete: bool,
+def apply_rebuild(sandbox: DataPoolSandbox, plan: RebuildPlan, *, confirmed: bool,
+                  current_manifest: Iterable[CloudEntry], manifest_complete: bool,
+                  check_ownership: Callable[[str], None], cancel_event=None, **options) -> RebuildResult:
+    """Revalidate a standalone plan. Production revalidates all roots together before any writes."""
+    if confirmed is not True:
+        raise RebuildError("explicit confirmation required")
+    if not plan.complete:
+        raise RebuildError("cannot apply an incomplete or ambiguous scan", code="REBUILD_INCOMPLETE")
+    current = plan_rebuild(sandbox, plan.logical_root, current_manifest,
+                           manifest_complete=manifest_complete, check_ownership=check_ownership,
+                           evidence=plan.evidence, cancel_event=cancel_event, excluded_subtree=plan.excluded_subtree)
+    if current != plan:
+        raise RebuildError("local scan or cloud manifest changed since confirmation", code="REBUILD_CHANGED")
+    return apply_validated_root(sandbox, current, check_ownership=check_ownership, cancel_event=cancel_event, **options)
+
+
+def apply_validated_root(
+    sandbox: DataPoolSandbox, plan: RebuildPlan, *,
     decisions: Mapping[str, str], fetch: Callable[[CloudEntry], bytes | ContextManager[BinaryIO]],
     check_ownership: Callable[[str], None],
     record_verified: Callable[[tuple[VerifiedItem, ...]], None],
@@ -451,23 +481,12 @@ def apply_rebuild(
     prepare_download: Callable[[CloudEntry, Path], None] | None = None,
     commit_result: Callable[[RebuildResult], None] | None = None,
     allow_copy_destination: Callable[[CloudEntry, str], bool] | None = None,
+    companions: Mapping[str, tuple[str, str]] | None = None,
+    dependencies: Mapping[str, Iterable[str]] | None = None, bind_paths=None,
 ) -> RebuildResult:
-    """Apply a confirmed plan offline. Caller must hold exclusive task/root ownership
-    through this call and atomically persist the final verified batch (no cursor advance).
-    Providers open a bounded-read, context-managed plaintext stream for a selected
-    entry; the legacy bytes provider remains supported for small synthetic fixtures.
-    Optional metadata processing runs only after verifying the raw cloud SHA-1.
-    The verified batch contains separate cloud and actual post-processing disk SHA-1."""
-    if confirmed is not True:
-        raise RebuildError("explicit confirmation required")
+    """Apply a just-revalidated root while its owner holds the task reservation."""
     if not plan.complete:
         raise RebuildError("cannot apply an incomplete or ambiguous scan", code="REBUILD_INCOMPLETE")
-    current = plan_rebuild(sandbox, plan.logical_root, current_manifest,
-                           manifest_complete=manifest_complete,
-                           check_ownership=check_ownership, evidence=plan.evidence, cancel_event=cancel_event)
-    if current != plan:
-        raise RebuildError("local scan or cloud manifest changed since confirmation", code="REBUILD_CHANGED")
-
     conflict_paths = {e.rel_path for e in plan.entries if e.status in ("different", "unknown", "type_conflict")}
     if set(decisions) - (conflict_paths | {"*"}) or any(
         choice not in ("keep_cloud", "keep_local", "keep_both") for choice in decisions.values()
@@ -494,6 +513,15 @@ def apply_rebuild(
             actions.append((entry, choice))
         else:
             actions.append((entry, entry.status))
+
+    # A renderer may refer to another output (e.g. a note links to an
+    # attachment). Preserve an otherwise-identical original if its links
+    # would change as a consequence of the user's choice of a cloud copy.
+    copy_ids = {e.cloud.item_id for e, action in actions if e.cloud and action == "keep_both"}
+    if dependencies:
+        actions = [(e, "keep_both" if action == "identical" and e.cloud and
+                    copy_ids.intersection(dependencies.get(e.cloud.item_id, ())) else action)
+                   for e, action in actions]
 
     # No disk or ledger writes occur before the complete scan and decision validation.
     local = {e.rel_path: e.local for e in plan.entries if e.local is not None}
@@ -585,10 +613,19 @@ def apply_rebuild(
                     raise RebuildError("archive directory is blocked: " + directory)
                 unavailable.add(key)
 
+    companions = companions or {}
+    children = {}
+    for item in plan.entries:
+        if item.cloud and item.cloud.item_id in companions:
+            parent_id, ext = companions[item.cloud.item_id]
+            if not ext.startswith(".") or "/" in ext:
+                raise RebuildError("invalid companion suffix")
+            children.setdefault(parent_id, []).append((item, ext))
+    companion_copies = {}
     copies: dict[str, tuple[str, LocalEntry | None]] = {}
     recheck_copies: set[str] = set()
     for entry, action in actions:
-        if action not in ("keep_cloud", "keep_both"):
+        if entry.rel_path in companion_copies or action not in ("keep_cloud", "keep_both"):
             continue
         rel, c, l = entry.rel_path, entry.cloud, entry.local
         parent, _, name = rel.rpartition("/")
@@ -609,6 +646,19 @@ def apply_rebuild(
                 and not allow_copy_destination(c, candidate)
             ):
                 continue
+            linked = []
+            if action == "keep_both":
+                for child, ext in children.get(c.item_id, ()):
+                    dest = candidate + ext
+                    _checked_path(sandbox, plan.host_root, plan.logical_root, dest)
+                    k = _key(dest)
+                    old = local.get(dest)
+                    if k in unavailable or (k in local_keys and (not old or old.kind != "file" or
+                            (old.size, old.sha1) != (child.cloud.size, child.cloud.sha1))):
+                        break
+                    linked.append((child.rel_path, dest, old))
+                if len(linked) != len(children.get(c.item_id, ())):
+                    continue
             existing = local.get(candidate)
             if key in local_keys:
                 if existing is None or existing.kind != "file":
@@ -623,14 +673,38 @@ def apply_rebuild(
                 elif (existing.size, existing.sha1) != (size, content_sha):
                     continue
             _checked_path(sandbox, plan.host_root, plan.logical_root, candidate)
+            for child_path, dest, old in linked:
+                companion_copies[child_path] = (dest, old)
+                unavailable.add(_key(dest))
             copies[rel] = candidate, existing
             unavailable.add(key)
             break
         else:
             raise RebuildError("no free rebuild copy name")
 
+    if bind_paths:
+        bind_paths({e.cloud.item_id: (copies[e.rel_path][0] if action == "keep_both" else e.rel_path)
+                    for e, action in actions if e.cloud and e.cloud.kind == "file" and e.rel_path not in companion_copies})
+
     for entry, action in actions:
         rel, c, l = entry.rel_path, entry.cloud, entry.local
+        if rel in companion_copies:
+            # The original sidecar belongs to the retained original. Put the
+            # generated sidecar next to the chosen media copy, even on retries.
+            destination, current_sidecar = companion_copies[rel]
+            if l:
+                retained.append(rel)
+            if current_sidecar:
+                ensure_parent(destination)
+                _validate_destination(sandbox, plan, destination, current_sidecar, parents, cancel_event=cancel_event)
+                written = current_sidecar
+            else:
+                raw = fetch(c)
+                src = io.BytesIO(raw) if isinstance(raw, bytes) else raw
+                with stage(destination, src, size=c.size, sha1=c.sha1, cloud_entry=c) as (publish, _):
+                    written = publish()
+            verified.append(_verified(c, destination, written))
+            continue
         if action in ("local_only", "keep_local"):
             if l is not None:
                 retained.append(rel)

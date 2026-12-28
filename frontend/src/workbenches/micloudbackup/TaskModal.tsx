@@ -816,12 +816,11 @@ export function TaskModal({
     }
   };
 
-  const canOfferRebuild = inPlaceRebuildAvailable && !editingTask && !anyPrivateEnabled &&
-    (taskType === 'gallery' || taskType === 'recorder' || taskType === 'drive');
+  const canOfferRebuild = inPlaceRebuildAvailable && !editingTask;
   const handleSave = async (rebuild = false) => {
     if (!rebuild) clearSaveError();
     if (rebuild && !canOfferRebuild) {
-      showValidationError('当前任务不支持单目录离线重建，请选择空目录');
+      showValidationError('当前任务不支持原位重建，请选择空目录');
       return;
     }
     if (!name.trim() || !accountId || !targetDir.trim()) {
@@ -1029,10 +1028,10 @@ export function TaskModal({
                     >
                       {errorDirTarget === 'private' ? '重新选择私密父目录' : '重新选择目录'}
                     </button>
-                    {errorDirTarget === 'main' && canOfferRebuild && (
+                    {canOfferRebuild && (
                       <button type="button" className="hg-btn hg-btn-sm" disabled={saving || blockingDirectoryConflicts.length > 0}
-                        onClick={() => void handleSave(true)} data-testid="mcb-task-rebuild-btn">
-                        原位重建（离线样板）
+                        onClick={() => void handleSave(true)} id="mcb-task-rebuild-btn" data-testid="mcb-task-rebuild-btn">
+                        核对现有文件并重建
                       </button>
                     )}
                   </div>
@@ -2031,7 +2030,7 @@ export function TaskModal({
       </HyperGlassModal>
 
       {isOpen && rebuildDraft && (
-        <RebuildModal draft={rebuildDraft}
+        <RebuildModal draft={rebuildDraft} privateDir={anyPrivateEnabled ? effectivePrivatePreview : undefined}
           accountLabel={accountOptions.find(option => option.value === rebuildDraft.accountId)?.label || '所选小米账号'}
           onClose={() => setRebuildDraft(null)}
           onCompleted={(retainedCount) => {

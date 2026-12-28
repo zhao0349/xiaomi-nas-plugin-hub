@@ -256,6 +256,14 @@ class AccountLedger:
                     updated_at INTEGER NOT NULL,
                     PRIMARY KEY (task_id, node_id)
                 );
+                CREATE TABLE IF NOT EXISTS rebuild_receipts (task_id TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS rebuild_choices (
+                    task_id TEXT NOT NULL, item_id TEXT NOT NULL, action TEXT NOT NULL,
+                    original TEXT NOT NULL, path_key TEXT NOT NULL, actual TEXT NOT NULL, actual_key TEXT NOT NULL,
+                    cloud_sha1 TEXT NOT NULL, PRIMARY KEY(task_id, item_id)
+                );
+                CREATE INDEX IF NOT EXISTS rebuild_choices_paths ON rebuild_choices(task_id, path_key);
+                CREATE INDEX IF NOT EXISTS rebuild_choices_actual ON rebuild_choices(task_id, actual_key);
                 CREATE TABLE IF NOT EXISTS rebuild_sources (
                     source_key TEXT PRIMARY KEY,
                     binding TEXT NOT NULL
@@ -901,6 +909,7 @@ class AccountLedger:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM verify_probe_cursors WHERE task_id = ?", (task_id,))
+            self._conn.execute("DELETE FROM rebuild_choices WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM synced_items WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM failed_items WHERE task_id = ?", (task_id,))
             self._conn.execute("DELETE FROM verify_reports WHERE task_id = ?", (task_id,))
@@ -1089,10 +1098,54 @@ class AccountLedger:
             if self._source_matches_locked(scope):
                 self._discard_rebuild_source_locked(scope.source_key)
 
+    @staticmethod
+    def _choice_path_key(path: str) -> str:
+        return "/".join(drive_smb_name_key(part) for part in path.split("/"))
+
+    def get_rebuild_committed(self, task_id: str) -> bool:
+        with self._lock:
+            return self._conn.execute("SELECT 1 FROM rebuild_receipts WHERE task_id=?", (task_id,)).fetchone() is not None
+
+    def update_generated_copy_digest(self, task_id: str, item_id: str, digest: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE rebuild_choices SET cloud_sha1=? WHERE task_id=? AND item_id=? AND action='keep_both'",
+                (digest, task_id, item_id),
+            )
+
+    def has_private_rebuild_choices(self, task_id: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM rebuild_choices WHERE task_id=? AND original LIKE '/%' LIMIT 1", (task_id,),
+            ).fetchone() is not None
+
+    def get_rebuild_decision(self, task_id: str, item_id: str) -> dict[str, str] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT action,original AS relPath,actual AS actualPath,cloud_sha1 AS cloudSha1 "
+                "FROM rebuild_choices WHERE task_id=? AND item_id=?", (task_id, item_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def is_rebuild_path_retained(self, task_id: str, path: str, *, item_id: str | None = None) -> bool:
+        # A retained file or unsafe directory also bars writes below that name.
+        key = self._choice_path_key(path)
+        prefixes = [key[:i] for i, c in enumerate(key) if c == "/" and i] + [key]
+        with self._lock:
+            placeholders = ",".join("?" for _ in prefixes)
+            if self._conn.execute(f"SELECT 1 FROM rebuild_choices WHERE task_id=? AND path_key IN ({placeholders}) LIMIT 1",
+                                  (task_id, *prefixes)).fetchone() is not None:
+                return True
+            return item_id is not None and self._conn.execute(
+                f"SELECT 1 FROM rebuild_choices WHERE task_id=? AND actual_key IN ({placeholders}) AND item_id!=? LIMIT 1",
+                (task_id, *prefixes, item_id),
+            ).fetchone() is not None
+
     def commit_rebuild(
         self, task_id: str, *, synced_items: Iterable[dict[str, Any]],
-        drive_segments: Iterable[tuple[str, str, str, str]] = (),
+        drive_segments: Iterable[tuple[str, str, str, str]] = (), decisions: Iterable[dict[str, Any]] = (),
         before_commit: Callable[[], None] | None = None, scope: RebuildLedgerScope | None = None,
+        gallery_cursors: Iterable[tuple[str, str]] = (),
     ) -> None:
         """Commit one new task's verified rows and Drive assignments together.
 
@@ -1145,6 +1198,48 @@ class AccountLedger:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
                 (row_values(row) for row in synced_items),
             )
+            for album, tag in gallery_cursors:
+                if not scope or scope.task_type != "gallery" or not album or not tag:
+                    raise ValueError("invalid live gallery checkpoint")
+                self._conn.execute("INSERT INTO task_cursors VALUES (?, ?, ?, ?)", (task_id, album, tag, now))
+            self._conn.execute("INSERT INTO rebuild_receipts VALUES (?)", (task_id,))
+            originals = set()
+            for choice in decisions:
+                iid, album, path = (str(choice.get(k) or "") for k in ("itemId", "albumId", "relPath"))
+                action = choice.get("action")
+                actual, digest = str(choice.get("actualPath") or ""), str(choice.get("cloudSha1") or "").lower()
+                root = scope.private_dir if scope and path.startswith("/") else scope.target_dir if scope else ""
+                rel = _rebuild_row_rel(scope, album, path, root) if scope else path
+                if not iid or not album or not rel or action not in ("keep_local", "keep_both") or (digest and not _SHA1_RE.fullmatch(digest)):
+                    raise ValueError("invalid path or evidence in rebuild decision")
+                _relative_parts(rel)
+                phys = tuple(drive_smb_name_key(p) for p in (root.rstrip("/") + "/" + rel).split("/"))
+                if phys in originals:
+                    raise ValueError("duplicate retained path")
+                originals.add(phys)
+                if action == "keep_both":
+                    stored = self._conn.execute("SELECT rel_path FROM synced_items WHERE task_id=? AND item_id=?", (task_id,iid)).fetchone()
+                    generated = choice.get("generated") is True and iid.startswith("sidecar:") and stored is None
+                    actual_rel = (_rebuild_row_rel(scope, album, actual, root) if scope else actual)
+                    if (not actual_rel or not actual or (not generated and (not stored or stored[0] != actual))):
+                        raise ValueError("invalid rebuild copy path")
+                    _relative_parts(actual_rel)
+                    if actual_rel.rpartition("/")[0] != rel.rpartition("/")[0]:
+                        raise ValueError("rebuild copy must have same parent as original")
+                    actual_key = tuple(drive_smb_name_key(p) for p in (root.rstrip("/") + "/" + actual_rel).split("/"))
+                    if generated and (actual_key in seen_paths or actual_key == phys):
+                        raise ValueError("generated copy path already claimed")
+                    if generated:
+                        seen_paths.add(actual_key)
+                    if actual_key == phys:
+                        raise ValueError("keep_both needs a verified copy row")
+                elif actual or iid in seen_items:
+                    raise ValueError("keep_local is not a verified output")
+                self._conn.execute("INSERT INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)",
+                                   (task_id, iid, action, path, self._choice_path_key(path), actual, self._choice_path_key(actual), digest))
+            for paths, other in ((seen_paths, originals), (originals, seen_paths)):
+                if any(path[:n] in other for path in paths for n in range(1, len(path) + 1)):
+                    raise ValueError("retained original overlaps a managed output")
             occupied: dict[tuple[str, str], str] = {}
             for parent, node, base, segment in drive_segments:
                 if not node or len(_relative_parts(segment)) != 1 or (scope is not None and scope.task_type != "drive"):
@@ -1168,7 +1263,7 @@ class AccountLedger:
             if retain_rebuild_scope is not None:
                 self._retain_rebuild_source_locked(task_id, retain_rebuild_scope)
             for table in ("task_cursors", "verify_probe_cursors", "synced_items", "failed_items", "sync_runs",
-                          "verify_reports", "drive_nodes", "drive_path_segments", "sms_thread_cache"):
+                          "verify_reports", "drive_nodes", "drive_path_segments", "sms_thread_cache", "rebuild_choices", "rebuild_receipts"):
                 self._conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
             if before_commit is not None:
                 before_commit()

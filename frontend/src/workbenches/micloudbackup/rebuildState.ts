@@ -1,10 +1,12 @@
-/** Shared offline rebuild UI contract. Server remains authoritative for directory ownership and every conflict choice. */
+/** Shared rebuild UI contract. Server remains authoritative for directory ownership and every conflict choice. */
 export type RebuildDecision = 'keep_cloud' | 'keep_local' | 'keep_both';
 export type RebuildPhase = 'scanning' | 'ready' | 'applying' | 'completed' | 'failed' | 'cancelled' | 'expired';
 export type RebuildEntryStatus = 'identical' | 'local_only' | 'cloud_only' | 'different' | 'unknown' | 'type_conflict';
 
 export interface RebuildEntry {
   relPath: string;
+  decisionKey?: string;
+  private?: boolean;
   status: RebuildEntryStatus;
   reason?: string;
   hasLocal?: boolean;
@@ -18,7 +20,7 @@ export interface RebuildSnapshot {
   progress?: { phase?: string; scanned?: number; total?: number };
   complete?: boolean;
   entries?: RebuildEntry[];
-  issues?: { relPath: string; reason: string }[];
+  issues?: { relPath: string; reason: string; private?: boolean }[];
   evidenceStatus?: string;
   taskId?: string;
   retainedCount?: number;
@@ -65,34 +67,30 @@ export function isRebuildConflict(status: RebuildEntryStatus): boolean {
   return status !== 'identical' && status !== 'local_only' && status !== 'cloud_only';
 }
 
-/** Explicit group choices only; do not submit partial plans or implicitly choose a default.
- * Compress the most common explicit choice into the legacy planner's wildcard. */
+/** Only explicit choices (group or per-path override) can reach confirmation. */
 export function buildRebuildDecisions(
   snapshot: RebuildSnapshot | null, selections: Readonly<Record<string, RebuildDecision | ''>>,
+  overrides: ReadonlyMap<string, RebuildDecision> = new Map(),
 ): Record<string, RebuildDecision> | null {
   if (snapshot?.state !== 'ready' || snapshot.complete !== true || !snapshot.entries || !snapshot.issues || snapshot.issues.length) return null;
-  const groups = groupRebuildEntries(snapshot.entries).filter(g => isRebuildConflict(g.status));
-  if (groups.length === 0) return {};
+  const choices = new Map<string, RebuildDecision>();
   const counts = new Map<RebuildDecision, number>();
-  for (const group of groups) {
-    const value = selections[group.id];
-    if (!value || !group.choices.includes(value)) return null;
-    counts.set(value, (counts.get(value) ?? 0) + group.entries.length);
-  }
-  const common = [...counts].sort((a,b) => b[1] - a[1])[0][0];
-  // An arbitrary valid filename can equal a JavaScript object prototype property.
-  // Use a null-prototype dictionary, and refuse an unrepresentable wildcard override.
-  const choices = Object.create(null) as Record<string, RebuildDecision>;
-  choices['*'] = common;
-  for (const group of groups) {
-    const value = selections[group.id] as RebuildDecision;
-    if (value === common) continue;
+  for (const group of groupRebuildEntries(snapshot.entries).filter(g => isRebuildConflict(g.status))) {
     for (const entry of group.entries) {
-      if (entry.relPath === '*') return null;
-      choices[entry.relPath] = value;
+      const key = entry.decisionKey ?? entry.relPath;
+      const value = overrides.get(key) || selections[group.id];
+      if (!value || !group.choices.includes(value) || choices.has(key)) return null;
+      choices.set(key, value);
+      counts.set(value, (counts.get(value) ?? 0) + 1);
     }
   }
-  return choices;
+  if (!choices.size) return {};
+  // A normal local filename may itself be '*'. Make its choice the default.
+  const common = choices.get('*') ?? [...counts].sort((a, b) => b[1] - a[1])[0][0];
+  const encoded = Object.create(null) as Record<string, RebuildDecision>;
+  encoded['*'] = common;
+  for (const [key, value] of choices) if (value !== common) encoded[key] = value;
+  return encoded;
 }
 
 export function rebuildIsActive(state?: RebuildPhase): boolean {

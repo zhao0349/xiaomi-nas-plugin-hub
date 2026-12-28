@@ -3164,11 +3164,11 @@ test('MiCloudBackup demo supports 2FA device_push polling, channel switching, ve
   assert.equal(afterCancel.status, 404);
 });
 
-test('MiCloudBackup offline rebuild previews nonempty directories without weakening ordinary task creation', async () => {
+test('MiCloudBackup rebuild previews nonempty directories without weakening ordinary task creation', async () => {
   const router = new DemoBackendRouter();
   const base = '/demo/micloudbackup/api/';
   const task = {
-    accountId: 'mi_demo_main', name: '原位样板', taskType: 'gallery', selectedAlbumIds: ['1'],
+    accountId: 'mi_demo_main', name: '原位重建', taskType: 'gallery', selectedAlbumIds: ['1'],
     targetDir: '/nas/pool0/u10001/data/原位重建演示目录', enabled: true, schedule: '1h',
   };
   const post = (path: string, body: unknown) => router.handleFetch(base + path, {
@@ -3230,15 +3230,14 @@ test('MiCloudBackup offline rebuild previews nonempty directories without weaken
   assert.equal(await count(), initialCount + 1);
   const state = await (await router.handleFetch(base + 'state')).json() as { tasks: Array<Record<string, unknown>> };
   const sample = state.tasks.find(t => t.id === completed.taskId)!;
-  assert.equal(sample.enabled, false);
-  assert.equal(sample.schedule, 'manual');
-  assert.equal(sample.blockedCode, 'REBUILD_REVIEW_REQUIRED');
-  assert.equal((await post('tasks/run', { taskId: completed.taskId })).status, 409);
-  assert.equal((await post('tasks/verify', { taskId: completed.taskId })).status, 409);
-  assert.equal((await post('tasks/save', { ...task, id: completed.taskId })).status, 409);
+  assert.equal(sample.enabled, true);
+  assert.equal(sample.schedule, '1h');
+  assert.equal(sample.blockedCode, '');
+  assert.equal((await post('tasks/save', { ...task, id: completed.taskId })).status, 200);
+  assert.equal((await post('tasks/run', { taskId: completed.taskId })).status, 200);
 });
 
-test('MiCloudBackup offline rebuild refuses a competing directory after preview', async () => {
+test('MiCloudBackup rebuild refuses a competing directory after preview', async () => {
   const router = new DemoBackendRouter();
   const base = '/demo/micloudbackup/api/';
   const post = (path: string, body: unknown) => router.handleFetch(base + path, { method: 'POST', bodyText: JSON.stringify(body) });
@@ -3253,4 +3252,30 @@ test('MiCloudBackup offline rebuild refuses a competing directory after preview'
   const result = await post('tasks/rebuild/confirm', { previewId: snapshot.previewId, decisions: { '*': 'keep_local' } });
   assert.equal(result.status, 409);
   assert.equal((await result.json() as { errorCode: string }).errorCode, 'REBUILD_CHANGED');
+});
+
+test('MiCloudBackup structured and private-root rebuilds respect ordinary empty-directory and ownership checks', async () => {
+  const router = new DemoBackendRouter();
+  const base = '/demo/micloudbackup/api/';
+  const post = (path: string, body: unknown) => router.handleFetch(base + path, { method: 'POST', bodyText: JSON.stringify(body) });
+  const parent = '/nas/pool0/u10001/data';
+  const config = { accountId: 'mi_demo_main', name: '已有笔记', targetDir: parent + '/新的笔记',
+    taskType: 'note', includePrivateNotes: true, privateNotesConfirmed: true,
+    privateFolderName: '原位重建演示目录', privateParentPath: parent, privateHideDot: false };
+  const normal = await post('tasks/save', config);
+  assert.equal((await normal.json() as { errorCode: string }).errorCode, 'TASK_DIR_NOT_EMPTY');
+  assert.equal((await post('tasks/rebuild/preview', { task: { ...config, privateNotesConfirmed: false } })).status, 400);
+  const preview = await post('tasks/rebuild/preview', { task: config });
+  assert.equal(preview.status, 200);
+  const { previewId } = await preview.json() as { previewId: string };
+  assert.equal((await post('tasks/rebuild/cancel', { previewId })).status, 200);
+  assert.equal((await post('tasks/rebuild/preview', { task: { ...config, includePrivateNotes: false } })).status, 409);
+
+  for (const taskType of ['contact', 'sms', 'calllog']) {
+    const next = await post('tasks/rebuild/preview', { task: { name: '已有记录', taskType, accountId: 'mi_demo_main',
+      targetDir: parent + '/原位重建演示目录' } });
+    assert.equal(next.status, 200, taskType);
+    const { previewId: id } = await next.json() as { previewId: string };
+    assert.equal((await post('tasks/rebuild/cancel', { previewId: id })).status, 200);
+  }
 });

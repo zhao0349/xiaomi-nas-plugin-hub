@@ -213,6 +213,7 @@ def sync_drive_records_ex(
     cancel_event: threading.Event | None = None,
     limit: int = 200,
     max_pages: int = 500,
+    require_full_metadata: bool = False,
 ) -> tuple[list[dict[str, Any]], str, bool]:
     """Pull incremental or full Drive records, keeping the latest state per node ID."""
     merged: dict[str, dict[str, Any]] = {}
@@ -238,10 +239,26 @@ def sync_drive_records_ex(
                 truncated = True
                 continue
             norm = _normalize_drive_record(raw_item)
+            if require_full_metadata:
+                # Ordinary sync tolerates sparse records. Rebuild must not turn
+                # an absent file size into proof the cloud object is empty.
+                raw_size = raw_item.get("size")
+                if norm["type"] == "file" and not (
+                    (type(raw_size) is int and raw_size >= 0) or
+                    (isinstance(raw_size, str) and raw_size.isascii() and raw_size.isdecimal())
+                ):
+                    norm["size"] = None
+                    norm["sha1"] = str(raw_item.get("sha1") or "").strip().lower()
+                if (str(raw_item.get("type") or "").lower() not in ("file", "folder")
+                        and _is_normal_active_node(norm)):
+                    truncated = True
             if norm["id"]:
                 merged[norm["id"]] = norm
             else:
                 truncated = True
+        if require_full_metadata and (type(data.get("hasMore")) not in (int, bool)
+                                      or data["hasMore"] not in (False, True)):
+            truncated = True
         next_token = str(data.get("syncToken") or cur_token)
         has_more = bool(data.get("hasMore"))
         if not has_more:
@@ -459,13 +476,15 @@ def resolve_drive_tree_rel_path(
     node: dict[str, Any],
     folder_map: dict[str, dict[str, Any]],
     segment_map: dict[str, str] | None = None,
+    *, include_folders: bool = False,
 ) -> tuple[tuple[str, ...] | None, str]:
-    """Resolve `(rel_segments, top_folder_id)` for an active normal-privacy Drive file.
+    """Resolve `(rel_segments, top_folder_id)` for a public, active Drive file or requested folder.
 
     Returns `(None, "")` when the file is deleted, non-normal privacy, orphaned,
     cyclic, or deeper than `MAX_DRIVE_TREE_DEPTH`.
     """
-    if str(node.get("type") or "").lower() != "file":
+    node_type = str(node.get("type") or "").lower()
+    if node_type != "file" and not (include_folders and node_type == "folder"):
         return None, ""
     if not _is_normal_active_node(node):
         return None, ""
@@ -480,7 +499,7 @@ def resolve_drive_tree_rel_path(
 
     if parent_id == DRIVE_ROOT_FOLDER_ID:
         fname = segment_map.get(file_id, _drive_base_segment(node))
-        return (fname,), ""
+        return (fname,), file_id if node_type == "folder" else ""
 
     ancestors: list[dict[str, Any]] = []
     visited: set[str] = {file_id}
@@ -727,6 +746,7 @@ def download_drive_file(
     speed_limit_kbps: int = 0,
     cancel_event: threading.Event | None = None,
     on_bytes: Callable[[int], None] | None = None,
+    resume_enabled: bool = True,
     known_disk_sha1s: set[str] | None = None,
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
@@ -767,7 +787,7 @@ def download_drive_file(
         cancel_event=cancel_event,
         on_bytes=on_bytes,
         known_disk_sha1s=known_disk_sha1s,
-        resume_enabled=True,
+        resume_enabled=resume_enabled,
         force_target_path=force_target_path,
         repair_mode=repair_mode,
         before_commit_hook=before_commit_hook,

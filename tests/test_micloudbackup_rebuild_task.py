@@ -1,4 +1,4 @@
-"""Gate and lifecycle tests for the injected offline-only rebuild provider."""
+"""Production activation and reservation lifecycle, with a controllable cloud boundary."""
 from __future__ import annotations
 
 import threading
@@ -28,9 +28,10 @@ class FixtureProvider:
             raise RuntimeError("fixture timed out")
         check_ownership(task["targetDir"])
         with commit_lock:
-            publish_config(())
             if self.fail_commit:
+                publish_config(())
                 raise RuntimeError("fixture transaction failure")
+            self.book.commit_rebuild(task["id"], synced_items=[], before_commit=lambda: publish_config(()))
         return SimpleNamespace(retained=(), verified=())
 
 
@@ -47,27 +48,26 @@ class RebuildTaskTests(unittest.TestCase):
         return state
 
     def _preview(self, svc, payload):
+        if isinstance(svc.rebuild.provider, FixtureProvider):
+            svc.rebuild.provider.book = svc._get_ledger(payload["accountId"])
         response = mcb_app._dispatch_post(svc, "/api/tasks/rebuild/preview", {"task": payload})
         pid = response["previewId"]
         self.assertTrue(self._wait(svc, pid, "ready")["complete"])
         return pid
 
-    def test_normal_save_still_empty_and_default_capability_off(self):
+    def test_default_production_rebuild_does_not_relax_normal_create(self):
         with _isolated_micloud_fixture(Mock) as (svc, _, data, aid):
             payload = self._payload(aid)
             root = data / "archive"
             root.mkdir()
             (root / "old.txt").write_text("kept")
-            self.assertFalse(svc.get_tasks_state()["inPlaceRebuildAvailable"])
+            self.assertTrue(svc.get_tasks_state()["inPlaceRebuildAvailable"])
             with self.assertRaises(auth.MiCloudError):
                 mcb_app._dispatch_post(svc, "/api/tasks/save", {**payload, "_rebuild_draft_id": "ignored"})
-            with self.assertRaises(auth.MiCloudError) as got:
-                mcb_app._dispatch_post(svc, "/api/tasks/rebuild/preview", {"task": payload})
-            self.assertEqual(got.exception.code, "REBUILD_UNAVAILABLE")
             self.assertFalse(svc._tasks)
             self.assertEqual((root / "old.txt").read_text(), "kept")
 
-    def test_preview_no_config_write_then_exclusive_confirmation_disabled_task(self):
+    def test_preview_no_config_write_then_exclusive_normal_scheduled_task(self):
         provider = FixtureProvider()
         with _isolated_micloud_fixture(Mock, rebuild_provider=provider) as (svc, _, data, aid):
             payload = self._payload(aid)
@@ -95,22 +95,32 @@ class RebuildTaskTests(unittest.TestCase):
                 provider.resume.set()
             completed = self._wait(svc, pid, "completed")
             task = svc._tasks[completed["taskId"]]
-            self.assertFalse(task["enabled"])
-            self.assertEqual(task["schedule"], "manual")
-            with self.assertRaises(auth.MiCloudError):
-                svc.enqueue_task(task["id"])
-            with self.assertRaises(auth.MiCloudError):
-                svc.save_task({**payload, "id": task["id"]})
+            self.assertTrue(task["enabled"])
+            self.assertEqual(task["schedule"], "daily")
+            self.assertTrue(svc._get_ledger(aid).get_rebuild_committed(task["id"]))
             self.assertEqual((root / "old.txt").read_text(), "kept")
             self.assertTrue(svc.close())
             restarted = service.MiCloudBackupService(
                 svc.state_dir, svc.sandbox, start_realtime=False, start_scheduler=False,
             )
             try:
-                self.assertFalse(restarted.get_tasks_state()["inPlaceRebuildAvailable"])
-                self.assertTrue(restarted._tasks[task["id"]]["rebuildReviewRequired"])
-                with self.assertRaises(auth.MiCloudError):
-                    restarted.enqueue_task(task["id"])
+                self.assertTrue(restarted.get_tasks_state()["inPlaceRebuildAvailable"])
+                self.assertEqual(restarted._tasks[task["id"]]["schedule"], "daily")
+                restarted.enqueue_task(task["id"])
+            finally:
+                restarted.close()
+
+    def test_interrupted_config_without_sqlite_receipt_never_starts(self):
+        with _isolated_micloud_fixture(Mock) as (svc, _, data, aid):
+            saved = svc.save_task(self._payload(aid))["task"]["id"]
+            with svc._lock:
+                svc._tasks[saved]["rebuildCommittedTask"] = True
+                svc._save_config_locked()
+            self.assertTrue(svc.close())
+            restarted = service.MiCloudBackupService(svc.state_dir, svc.sandbox,
+                                                      start_realtime=False, start_scheduler=False)
+            try:
+                self.assertNotIn(saved, restarted._tasks)
             finally:
                 restarted.close()
 

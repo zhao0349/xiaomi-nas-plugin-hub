@@ -89,7 +89,6 @@ interface MockTask {
   exifBackfillJpeg: boolean;
   realtimeEnabled: boolean;
   enabled: boolean;
-  rebuildReviewRequired?: boolean;
   syncedCount: number;
   failedCount: number;
   lastVerifySummary: Record<string, unknown> | null;
@@ -207,9 +206,6 @@ function findDemoDirConflict(
 }
 
 function decorateDemoTask(task: MockTask, allTasks: MockTask[]): MockTask & { blockedCode: string; blockedReason: string } {
-  if (task.rebuildReviewRequired) {
-    return { ...task, blockedCode: 'REBUILD_REVIEW_REQUIRED', blockedReason: '原位重建离线样板任务：保持停用，不能启动真实同步。' };
-  }
   const privEff = task.includePrivateAlbum || task.includePrivateNotes ? task.privateEffectivePath : '';
   const conflict = findDemoDirConflict(allTasks, task.id, task.targetDir, privEff);
   if (conflict) {
@@ -605,10 +601,8 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     });
     const validate = async (task: Record<string, unknown>) => {
       const account = this.accounts.find(a => a.accountId === task.accountId && a.status === 'ok');
-      const root = typeof task.targetDir === 'string' ? normalizeDemoPathKey(task.targetDir) : '';
-      if (!account || !this.nonEmptyDirs.has(root) || task.id || task.includePrivateNotes || task.includePrivateAlbum ||
-          !['gallery', 'recorder', 'drive'].includes(String(task.taskType))) {
-        return errorResponse('离线样板仅支持已连接账号名下的单个非空普通目标目录', 409, { errorCode: 'REBUILD_UNSUPPORTED' });
+      if (!account || task.id || !['gallery','recorder','drive','note','contact','sms','calllog'].includes(String(task.taskType))) {
+        return errorResponse('重建需要已连接的账号和有效的新任务配置', 409, { errorCode: 'REBUILD_UNSUPPORTED' });
       }
       return this.handleRequest(taskRequest(task), 'preview');
     };
@@ -649,12 +643,11 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         if (!checked.ok) {
           sample.snapshot = { ...sample.snapshot, state: 'expired', error: '任务归属或目标目录已变化，请重新扫描' };
         } else {
-          // Only this private simulated execution can create a disabled sample
-          // in the existing folder. Ordinary tasks/save never bypasses its guard.
-          const config = { ...sample.task, enabled: false, schedule: 'manual', realtimeEnabled: false };
-          const saved = await this.handleRequest(taskRequest(config), 'confirm');
+          // The preview endpoint authorizes this simulated commit only; tasks/save
+          // always enforces independent, empty roots for ordinary new tasks.
+          const saved = await this.handleRequest(taskRequest(sample.task), 'confirm');
           if (!saved.ok) {
-            sample.snapshot = { ...sample.snapshot, state: 'failed', error: '离线样板未能创建任务' };
+            sample.snapshot = { ...sample.snapshot, state: 'failed', error: '未能创建重建任务' };
           } else {
             const { task } = (await saved.json()) as { task: MockTask };
             const retainedCount = REBUILD_ENTRY_FIXTURE.filter(entry => entry.status === 'local_only' || isRebuildConflict(entry.status)).length;
@@ -1178,9 +1171,6 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const id = (typeof body.id === 'string' ? body.id.trim() : '') || (mode === 'preview' ? 'rebuild-preview-only' : this.allocateTaskId());
       const idx = this.tasks.findIndex((t) => t.id === id);
       const prevTask = idx >= 0 ? this.tasks[idx] : null;
-      if (prevTask?.rebuildReviewRequired) {
-        return errorResponse('离线样板不能编辑或启用普通同步', 409, { errorCode: 'REBUILD_REVIEW_REQUIRED' });
-      }
       if (prevTask && prevTask.taskType !== taskType) {
         return errorResponse('编辑已有备份任务时不支持更换任务类型', 400, { errorCode: 'TASK_TYPE_IMMUTABLE' });
       }
@@ -1318,13 +1308,18 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           errorCode: 'TASK_DIR_NOT_EMPTY',
         });
       }
-      if (includePrivate && privChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(privateEffectivePath))) {
+      if (mode === 'normal' && includePrivate && privChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(privateEffectivePath))) {
         return errorResponse(`私密${isNote ? '笔记' : '相册'}目录非空，须选择空目录或尚未创建的目录`, 409, {
           errorCode: 'TASK_DIR_NOT_EMPTY',
         });
       }
 
-      if (mode === 'preview') return jsonResponse({ ok: true });
+      if (mode === 'preview') {
+        if (![targetDir, privateEffectivePath].some(path => path && this.nonEmptyDirs.has(normalizeDemoPathKey(path)))) {
+          return errorResponse('目录为空，请直接创建普通任务', 409, { errorCode: 'REBUILD_UNSUPPORTED' });
+        }
+        return jsonResponse({ ok: true });
+      }
       const prevFilter = prevTask?.mediaFilter || 'all';
       const cursorReset = Boolean(isGallery && prevTask && prevFilter !== 'all' && prevFilter !== mediaFilter);
       const task: MockTask = {
@@ -1366,8 +1361,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         speedLimitKBps: isGallery || isRecorder || isDrive || isNote ? Number(body.speedLimitKBps || 0) : 0,
         exifBackfillJpeg: isGallery && Boolean(body.exifBackfillJpeg),
         realtimeEnabled: !isRecorder && !isCalllog && Boolean(body.realtimeEnabled),
-        enabled: mode === 'confirm' ? false : Boolean(body.enabled ?? true),
-        rebuildReviewRequired: mode === 'confirm',
+        enabled: Boolean(body.enabled ?? true),
         syncedCount: prevTask?.syncedCount ?? 0,
         failedCount: prevTask?.failedCount ?? 0,
         lastVerifySummary: prevTask?.lastVerifySummary ?? null,
@@ -1396,9 +1390,6 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const body = req.bodyJson<{ taskId?: string; mode?: string }>();
       const task = this.tasks.find((t) => t.id === body.taskId);
       if (!task) return errorResponse('任务不存在', 404, { errorCode: 'TASK_NOT_FOUND' });
-      if (task.rebuildReviewRequired) {
-        return errorResponse('离线样板禁止真实同步或修复', 409, { errorCode: 'REBUILD_REVIEW_REQUIRED' });
-      }
       const mode = body.mode === 'deep' ? 'deep' : 'quick';
       const now = Math.floor(Date.now() / 1000);
       const sampleItems =
@@ -1583,9 +1574,6 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const body = req.bodyJson<{ taskId?: string; actions?: Array<{ itemId?: string; action?: string }> }>();
       const task = this.tasks.find((t) => t.id === body.taskId);
       if (!task) return errorResponse('任务不存在', 404, { errorCode: 'TASK_NOT_FOUND' });
-      if (task.rebuildReviewRequired) {
-        return errorResponse('离线样板禁止真实同步或修复', 409, { errorCode: 'REBUILD_REVIEW_REQUIRED' });
-      }
       const actions = Array.isArray(body.actions) ? body.actions : [];
       if (actions.length === 0) {
         return errorResponse('请至少勾选一项要补拉或处理的文件', 400, { errorCode: 'REPAIR_NO_ACTIONS' });
@@ -1670,9 +1658,6 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const body = req.bodyJson<{ taskId?: string }>();
       const task = this.tasks.find((t) => t.id === body.taskId);
       if (!task) return errorResponse('任务不存在', 404, { errorCode: 'TASK_NOT_FOUND' });
-      if (task.rebuildReviewRequired) {
-        return errorResponse('离线样板禁止真实同步或修复', 409, { errorCode: 'REBUILD_REVIEW_REQUIRED' });
-      }
       const runConflict = findDemoDirConflict(
         this.tasks,
         task.id,

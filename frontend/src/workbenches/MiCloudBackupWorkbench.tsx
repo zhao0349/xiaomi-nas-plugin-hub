@@ -617,7 +617,7 @@ export function MiCloudBackupWorkbench() {
               {filteredTasks.map((task) => {
                 const isRecorder = task.taskType === 'recorder';
                 const isDrive = task.taskType === 'drive';
-                const rebuildSample = task.blockedCode === 'REBUILD_REVIEW_REQUIRED';
+                const legacyRebuild = task.blockedCode === 'REBUILD_REVIEW_REQUIRED';
                 const isNote = task.taskType === 'note';
                 const isContact = task.taskType === 'contact';
                 const isSms = task.taskType === 'sms';
@@ -743,7 +743,7 @@ export function MiCloudBackupWorkbench() {
                             ) : null}
                             {task.blockedCode ? (
                               <span className="mcb-badge mcb-badge-danger" data-testid={`mcb-task-blocked-badge-${task.id}`}>
-                                {rebuildSample ? '离线重建样板' : task.blockedCode === 'TASK_DIR_CONFLICT' ? '目录冲突' : '已阻塞'}
+                                {legacyRebuild ? '旧版重建记录' : task.blockedCode === 'TASK_DIR_CONFLICT' ? '目录冲突' : '已阻塞'}
                               </span>
                             ) : null}
                             <span className={`mcb-badge mcb-badge-${stMeta.tone}`}>{stMeta.label}</span>
@@ -756,7 +756,7 @@ export function MiCloudBackupWorkbench() {
                           <button
                             type="button"
                             className="hg-btn hg-btn-sm hg-btn-primary"
-                            disabled={rebuildSample}
+                            disabled={legacyRebuild}
                             onClick={() => void handleTaskAction('tasks/run', task, `已将任务「${task.name}」加入备份队列`)}
                             data-testid={`mcb-run-task-${task.id}`}
                           >
@@ -774,7 +774,7 @@ export function MiCloudBackupWorkbench() {
                         <button
                           type="button"
                           className="hg-btn hg-btn-sm"
-                          disabled={rebuildSample}
+                          disabled={legacyRebuild}
                           onClick={() => setVerifyTaskId(task.id)}
                           data-testid={`mcb-verify-btn-${task.id}`}
                         >
@@ -793,7 +793,7 @@ export function MiCloudBackupWorkbench() {
                         <button
                           type="button"
                           className="hg-btn hg-btn-sm"
-                          disabled={rebuildSample}
+                          disabled={legacyRebuild}
                           onClick={() => {
                             setEditingTask(task);
                             setTaskModalOpen(true);
@@ -908,10 +908,10 @@ export function MiCloudBackupWorkbench() {
                     {task.blockedCode ? (
                       <div className="hg-modal-danger-box mcb-form-stack" role="alert" data-testid={`mcb-task-blocked-${task.id}`}>
                         <p style={{ margin: 0 }}>
-                          <strong>{rebuildSample ? '离线重建待正式接入：' : '自动备份已阻塞：'}</strong>
+                          <strong>{legacyRebuild ? '旧版重建记录未启用：' : '自动备份已阻塞：'}</strong>
                           {task.blockedReason || '目标目录存在冲突，请修改为独立目录后自动恢复。'}
                         </p>
-                        {!rebuildSample ? <div>
+                        {!legacyRebuild ? <div>
                           <button
                             type="button"
                             className="hg-btn hg-btn-sm"
@@ -1338,7 +1338,7 @@ export function MiCloudBackupWorkbench() {
         inPlaceRebuildAvailable={state?.inPlaceRebuildAvailable === true}
         onRebuilt={(retainedCount) => {
           setTaskModalOpen(false);
-          toast(`离线重建样板已完成${typeof retainedCount === 'number' ? `，有 ${retainedCount} 项本地内容未纳入核验` : ''}。任务保持停用，不会自动同步`);
+          toast(`已完成原位重建并创建任务${typeof retainedCount === 'number' ? `，有 ${retainedCount} 项本地内容未纳入核验` : ''}。后续备份按所选任务配置执行`);
           void refreshState(true);
         }}
         onSwitchToEditTask={(existing) => {

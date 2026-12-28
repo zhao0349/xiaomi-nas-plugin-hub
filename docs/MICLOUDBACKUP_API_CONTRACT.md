@@ -126,21 +126,15 @@
 | `POST /api/runs/settings` | 请求 `{"limit": 30 或 50 或 100}`。更新运行记录保留上限并立即裁剪超出条数的旧记录（调大上限时不回补已删除记录），返回 `runHistoryLimit`、`deletedCount` 与裁剪后的 `recentRuns`。 |
 | `GET /healthz` | 由 `sdk_http.py` 统一响应，任务运行期间返回 `deferUpdate: true` 以推迟自动更新。 |
 
-## 5. 原位重建（独立离线样板）
+## 5. 原位重建
 
-删除旧任务后，用户可以保留原目录中的备份文件。原位重建先核验旧文件以及完整云清单，再按用户明确确认的策略处理冲突，并尽量免下载。七类任务普通新建、目录迁移验空及目录独占规则保持不变。当前已提供正式接入所需的 HTTP/任务样板与服务端 provider 接口，不等于真实小米云账号可使用原位重建。详细设计、未启用生产能力的原因和离线验证见 [原位重建设计](MICLOUDBACKUP_REBUILD.md)。
+当普通新建返回 `TASK_DIR_NOT_EMPTY`，且 `GET /api/tasks` 或状态接口的 `inPlaceRebuildAvailable` 为真时，前端可提供独立的重建入口。普通保存、不相关的任务编辑和目录独占检查不放宽。重建使用普通新建的完整任务配置，不接受客户端提供的云清单或旧账本证明。操作步骤与验证方法见[用已有目录重建任务](MICLOUDBACKUP_REBUILD.md)。
 
-生产启动时没有 provider，任务状态仍报告 inPlaceRebuildAvailable 为 false，重建请求返回 REBUILD_UNAVAILABLE；客户端不能主动开启能力。离线独立样板由宿主显式注入已准备好的合成清单与内容流，仅支持单个普通任务根，不支持额外私密目录的自动重建。
-
-| API | 请求及响应 |
+| API | 请求与结果 |
 | --- | --- |
-| POST /api/tasks/rebuild/preview | 请求 {"task": {…}}，task 与普通新建参数相同，不含旧任务 ID。异步返回 previewId、state；不会注册任务或写入用户文件。 |
-| GET /api/tasks/rebuild/status?previewId=… | 返回同一草稿状态；ready 时包含 complete、expiresAt、entries、issues 及 evidenceStatus。entries 提供 relPath、status、reason、hasLocal 和 allowedDecisions。 |
-| POST /api/tasks/rebuild/confirm | 请求 previewId、decisions 对象，支持以 * 设定批量默认选择，单项覆盖默认。仅确认仍有效且完整的计划，并重新核验目录归属、云清单及本地状态；完成后通过 status 查询 completed 状态时返回 taskId 和 retainedCount。 |
-| POST /api/tasks/rebuild/cancel | 请求 previewId。取消预览或执行；若执行已经写入部分已核验文件，不承诺回滚磁盘全部内容，重试时重新扫描。 |
+| `POST /api/tasks/rebuild/preview` | 提交 `{"task": {…}}`，不传旧任务 ID。返回异步 `previewId` 和状态。扫描不会在备份目录写文件或登记任务。 |
+| `GET /api/tasks/rebuild/status?previewId=…` | 读取进度。只有 `state=ready`、`complete=true` 且无 `issues` 才能确认。`entries` 含 `relPath`、`private`、`decisionKey`、`status`、`allowedDecisions`；展示相对路径，提交操作用服务端返回的键，避免普通和私密目录同名。 |
+| `POST /api/tasks/rebuild/confirm` | 提交 `previewId`、`decisions`。三种可能的选择为 `keep_cloud`、`keep_local`、`keep_both`，以各条目实际允许的选择为准。`*` 是批量默认，其余键覆盖单项；无冲突传空对象。需继续查询，只有 `completed` 且含 `taskId` 才表示成功。 |
+| `POST /api/tasks/rebuild/cancel` | 提交 `previewId`；查询到终态才算取消完成。若已经写入文件，不能假定磁盘内容全部回滚。 |
 
-计划明确区分 identical、local_only、cloud_only、different、type_conflict、unknown。仅 different 支持 keep_cloud（保护旧件后采用云端）、keep_local（保留本地冲突、不得假记已同步）、keep_both（保留旧件、采用稳定副本）。类型冲突或未知内容不自动替换。已匹配或经过下载核验的实际路径才进入可信新账本；大文件流式验证，事务提交摘要与预约，不能凭本地文件名/大小推测验证成功。样板预先初始化 SQLite；已有账本的预览仅查询逻辑行，不写任务配置或目标目录。首次打开账本可能迁移 schema 或修复中断运行，正式接入不可把该维护过程冒充预览的纯只读工作。旧证据由服务器以账号、类型、范围、布局、原根、稳定项目 ID、相对路径及云端/落盘摘要等绑定，客户端不提交可信旧行。结构化缺云摘要的项目保留未知。
-
-离线样板任务不能开启或运行生产同步。正式阶段还须完成各类型的真实清单提供者、私密及多根策略，以及后续常规同步对冲突决定和副本映射的持久语义。本轮不修改发行版本或访问真实账号/NAS。
-
-    python -B scripts/demo_micloud_rebuild.py
+预览可能报告 `identical`、`local_only`、`cloud_only`、`different`、`type_conflict` 或 `unknown`。服务端在执行前重新校验，客户端不能用旧预览的选择处理新清单。重建提交成功后按原配置启用或停用任务，不因移动端断线、弹窗关闭或请求超时自行推断结果。
