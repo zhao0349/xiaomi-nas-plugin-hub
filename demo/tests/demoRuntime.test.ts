@@ -676,6 +676,23 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   const slNext = await router.handleFetch('/demo/songloft/api/player/next', { method: 'POST', bodyText: '{}' });
   assert.equal(slNext.status, 200);
   assert.equal(((await slNext.json()) as { ok?: boolean }).ok, true);
+  const login = async (action: string, accountId?: string) => {
+    const result = await router.handleFetch('/demo/songloft/api/auth/' + action, {
+      method: 'POST', bodyText: JSON.stringify({ accountId }),
+    });
+    return await result.json() as { accountId: string; state: string; ok: boolean };
+  };
+  const first = await login('qrcode');
+  const second = await login('qrcode');
+  assert.equal((await login('poll', first.accountId)).state, 'waiting');
+  assert.equal((await login('cancel', first.accountId)).ok, true);
+  assert.equal((await login('poll', first.accountId)).state, 'error');
+  for (const expected of ['waiting', 'scanned', 'success']) {
+    assert.equal((await login('poll', second.accountId)).state, expected);
+  }
+  const accountResult = await router.handleFetch('/demo/songloft/api/accounts');
+  const bound = (await accountResult.json() as { accounts: { id: string }[] }).accounts.map(a => a.id);
+  assert.ok(!bound.includes(first.accountId) && bound.includes(second.accountId));
 
   // 3. Docker: protected container guard & volume creation
   const dkOverview = (await (await router.handleFetch('/demo/dockerctl/api/overview')).json()) as { ok: boolean; containers: Array<{ name: string }> };
