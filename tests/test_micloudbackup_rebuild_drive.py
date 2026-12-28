@@ -1,0 +1,230 @@
+"""Drive production manifest/download contracts; only synthetic cloud responses."""
+import hashlib
+import importlib.util
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
+
+from hub.security import DataPoolSandbox
+
+if __package__:
+    from . import test_micloudbackup_rebuild_provider as fixture
+else:
+    import test_micloudbackup_rebuild_provider as fixture
+
+backend = fixture.proto.fixture.BACKEND_DIR
+spec = importlib.util.spec_from_file_location("mcb_rebuild_drive", backend / "rebuild_drive.py")
+source = importlib.util.module_from_spec(spec)
+with patch.object(sys, "path", [str(backend), *sys.path]), patch.dict(
+    sys.modules, {"rebuild_provider": fixture.provider, "rebuild": fixture.rebuild}
+):
+    spec.loader.exec_module(source)
+
+
+def folder(id_, name, parent="0", **kw):
+    return dict(id=id_, type="folder", name=name, parentId=parent, **kw)
+
+
+def file(id_, name, parent="0", **kw):
+    return dict(id=id_, type="file", name=name, parentId=parent, size=0, **kw)
+
+
+class DriveRebuildTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.pool = Path(tmp.name) / "pool0"
+        self.backup = self.pool / "u100/data/rebuild"
+        self.backup.mkdir(parents=True)
+        self.task = {"id": "new", "accountId": "account", "taskType": "drive",
+                     "targetDir": "/nas/pool0/u100/data/rebuild", "driveScope": "all"}
+        self.service = Mock()
+        self.service.sandbox = DataPoolSandbox(self.pool, "u100", require_mount=False)
+        self.client = self.service._get_client.return_value
+        self.pages = {}
+        self.tokens = []
+
+        def get_json(path):
+            self.assertEqual(urlsplit(path).path, "/drive/v2/user/records/sync")
+            token, = parse_qs(urlsplit(path).query, keep_blank_values=True)["syncToken"]
+            self.tokens.append(token)
+            return 200, {"code": 0, "data": self.pages[token]}
+        self.client.get_json.side_effect = get_json
+        self.cancel = threading.Event()
+
+    def scan(self, **kw):
+        return source.build_source(self.service, self.task, evidence=kw.get("evidence", ()),
+                                   drive_segments=kw.get("segments", ()), cancel=self.cancel)
+
+    def inventory(self, *rows):
+        self.pages = {"": {"list": list(rows), "hasMore": False, "syncToken": "next"}}
+
+    def test_paged_scoped_full_tree_sibling_ids_and_stable_ownership(self):
+        self.task.update(driveScope="selected", selectedDriveFolderIds=["b"], includeDriveRootFiles=True)
+        self.pages = {
+            "": {"list": [folder("a", "A"), folder("b", "a"), file("top", "top.txt")],
+                 "hasMore": True, "syncToken": "p2"},
+            "p2": {"list": [file("1", "same", "a"), file("2", "same", "b"),
+                            folder("empty", "empty", "b"), folder("hidden", "x", "b", privacyStatus="PRIVATE"),
+                            file("secret", "content", "hidden")], "hasMore": False, "syncToken": "end"}
+        }
+        with patch.object(source, "download_drive_file", side_effect=AssertionError("preview fetched content")):
+            snap = self.scan().snapshot
+            self.assertTrue(snap.complete)
+            by_id = {r.item_id: r for r in snap.entries}
+            self.assertEqual(set(by_id), {"top", "2", "b", "empty"})
+            self.assertNotEqual(by_id["b"].rel_path.casefold(), "a")
+            self.assertEqual(by_id["2"].rel_path, by_id["b"].rel_path + "/same")
+            self.assertEqual(by_id["empty"].kind, "directory")
+            self.assertEqual(snap.item_metadata["2"]["parentId"], "b")
+            self.assertEqual(snap.item_metadata["2"]["albumId"], "b")
+            self.pages[""]["list"].remove(folder("a", "A"))
+            self.pages["p2"]["list"].remove(file("1", "same", "a"))
+            self.task["includeDriveRootFiles"] = False
+            now = self.scan(segments=snap.drive_segments).snapshot
+            self.assertTrue(now.complete)
+            self.assertEqual({r.item_id: r.rel_path for r in now.entries},
+                             {k: v.rel_path for k, v in by_id.items() if k != "top"})
+        self.assertEqual(self.tokens, ["", "p2", "", "p2"])
+        self.service._micloud_key_map.assert_not_called()
+
+    def test_legacy_file_owner_precedes_new_colliding_folder(self):
+        self.inventory(file("old", "Movies"), folder("new", "movies"))
+        snap = self.scan(evidence=[fixture.rebuild.LedgerEvidence("old", "", "", 0, "Movies")]).snapshot
+        by_id = {r.item_id: r.rel_path for r in snap.entries}
+        self.assertEqual(by_id["old"], "Movies")
+        self.assertNotEqual(by_id["new"].casefold(), "movies")
+
+    def test_incomplete_trees_do_not_authorize_rebuild(self):
+        for nodes in [[file("f", "lost", "unknown")], [folder("d", "cycle", "d")],
+                      [{"id": "f", "type": "alien"}]]:
+            with self.subTest(nodes=nodes):
+                self.inventory(*nodes)
+                self.assertFalse(self.scan().snapshot.complete)
+        self.pages = {"": {"list": []}}
+        self.assertFalse(self.scan().snapshot.complete)
+        self.pages = {"": {"list": [], "hasMore": True, "syncToken": "test"},
+                      "test": {"list": [], "hasMore": True, "syncToken": "test"}}
+        self.assertFalse(self.scan().snapshot.complete)
+
+    def test_missing_size_is_never_an_empty_cloud_digest(self):
+        self.inventory({"id": "unknown", "name": "photo.jpg", "type": "file"}, file("zero", "empty"))
+        by_id = {r.item_id: r for r in self.scan().snapshot.entries}
+        self.assertIsNone(by_id["unknown"].size)
+        self.assertFalse(by_id["unknown"].sha1)
+        self.assertEqual((by_id["zero"].size, by_id["zero"].sha1), (0, hashlib.sha1(b"").hexdigest()))
+
+    def test_fetch_uses_real_zero_byte_downloader_on_private_pool_and_cleans(self):
+        self.inventory(file("z", "empty.bin"))
+        drive = self.scan()
+        entry, = drive.snapshot.entries
+        with drive.fetch(entry, metadata=drive.snapshot.item_metadata["z"], cancel=self.cancel) as fp:
+            scratch = Path(fp.name)
+            self.assertTrue(scratch.is_relative_to(self.pool / ".xiaomi-plugin-hub-staging"))
+            self.assertFalse(scratch.is_relative_to(self.backup))
+            self.assertEqual(fp.read(4096), b"")
+        self.assertFalse(scratch.parent.exists())
+        self.assertEqual(list(self.backup.iterdir()), [])
+
+    def test_production_routes_keep_both_survives_normal_drive_sync(self):
+        # No injected rebuild provider: use the default HTTP task path, SQLite and
+        # a genuine zero-byte cloud download. Only the listing endpoint is fake.
+        self.inventory(folder("d", "归档"), file("z", "document.txt", "d"))
+        mod = fixture.proto.fixture
+        with patch.object(sys, "path", [str(backend), *sys.path]), mod._isolated_micloud_fixture(
+                lambda *_: self.client) as (svc, _, data, account):
+            task = dict(self.task, accountId=account, name="重建云盘", enabled=True, schedule="manual")
+            task.pop("id")
+            user_dir = data / "rebuild/归档"
+            user_dir.mkdir(parents=True)
+            original = user_dir / "document.txt"
+            original.write_bytes(b"preserve this local file")
+            post = lambda route, body: mod.mcb_app._dispatch_post(svc, "/api/tasks/" + route, body)
+
+            def wait(preview_id, state):
+                svc.rebuild.thread.join(timeout=10)
+                res = mod.mcb_app._dispatch_get(svc, "/api/tasks/rebuild/status", {"previewId": preview_id})
+                self.assertEqual(res["state"], state, res)
+                return res
+
+            pid = post("rebuild/preview", {"task": task})["previewId"]
+            result = wait(pid, "ready")
+            self.assertTrue(result["complete"], result)
+            self.assertFalse(svc._tasks)
+            post("rebuild/confirm", {"previewId": pid, "decisions": {"*": "keep_both"}})
+            tid = wait(pid, "completed")["taskId"]
+            book = svc._get_ledger(account)
+            rel = book.get_synced_item(tid, "z")["relPath"]
+            self.assertNotEqual(rel, "归档/document.txt")
+            copy_path = data / "rebuild" / rel
+            self.assertEqual(copy_path.read_bytes(), b"")
+            post("run", {"taskId": tid})
+            self.assertTrue(svc.run_next_job_sync())
+            run = svc.list_runs(task_id=tid, limit=1)[0]
+            self.assertEqual(run["status"], "succeeded", run)
+            self.assertEqual(run["downloadedCount"], 0, run)
+            self.assertEqual(book.get_synced_item(tid, "z")["relPath"], rel)
+            self.assertEqual({p.name for p in user_dir.iterdir()}, {original.name, copy_path.name})
+            self.assertEqual(original.read_bytes(), b"preserve this local file")
+
+    def test_moved_cloud_item_updates_copy_in_its_original_parent_after_restart(self):
+        # After a keep-both decision, moving the cloud item does not move the
+        # user's local copy. The same basename in the new parent is unrelated.
+        v1 = b"cloud v1"
+        node = dict(file("f", "report.txt", "a"), size=len(v1), sha1=hashlib.sha1(v1).hexdigest())
+        parents = [folder("a", "Old"), folder("b", "New")]
+        self.inventory(*parents, node)
+        mod = fixture.proto.fixture
+
+        def transfer(_client, *, dest_dir, final_filename, expected_sha1, **_):
+            self.assertEqual(expected_sha1, node["sha1"])
+            (dest_dir / final_filename).write_bytes(v1)
+
+        with patch.object(sys, "path", [str(backend), *sys.path]), mod._isolated_micloud_fixture(
+                lambda *_: self.client, retry_backoff_sec=0) as (svc, _, data, account):
+            original = data / "rebuild/Old/report.txt"
+            original.parent.mkdir(parents=True)
+            original.write_bytes(b"user original")
+            task = dict(self.task, accountId=account, name="folder move", schedule="manual",
+                        enabled=True, driveSyncMode="strict")
+            task.pop("id")
+            post = lambda route, body: mod.mcb_app._dispatch_post(svc, "/api/tasks/" + route, body)
+            with patch("rebuild_drive.download_drive_file", side_effect=transfer):
+                pid = post("rebuild/preview", {"task": task})["previewId"]
+                svc.rebuild.thread.join(timeout=10)
+                post("rebuild/confirm", {"previewId": pid, "decisions": {"*": "keep_both"}})
+                svc.rebuild.thread.join(timeout=10)
+            completed = mod.mcb_app._dispatch_get(svc, "/api/tasks/rebuild/status", {"previewId": pid})
+            self.assertEqual(completed["state"], "completed", completed)
+            tid = completed["taskId"]
+            rel = svc._get_ledger(account).get_synced_item(tid, "f")["relPath"]
+            copy_path = data / "rebuild" / rel
+            self.assertEqual(copy_path.read_bytes(), v1)
+            post("run", {"taskId": tid})
+            self.assertTrue(svc.run_next_job_sync())
+            self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "succeeded")
+            svc._save_secrets_locked()
+            self.assertTrue(svc.close())
+            reopened = mod.service.MiCloudBackupService(svc.state_dir, svc.sandbox,
+                client_factory=lambda *_: self.client, start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0)
+            try:
+                changes = [file("f", "report.txt", "b"), file("other", copy_path.name, "b")]
+                self.pages["next"] = {"list": changes, "hasMore": False, "syncToken": "v2"}
+                reopened.enqueue_task(tid)
+                self.assertTrue(reopened.run_next_job_sync())
+                run = reopened.list_runs(task_id=tid, limit=1)[0]
+                self.assertEqual(self.tokens[-1], "next")  # persisted cursor; delta has no folder nodes
+                self.assertEqual(run["status"], "succeeded", run)
+                book = reopened._get_ledger(account)
+                self.assertEqual(book.get_synced_item(tid, "f")["relPath"], rel)
+                self.assertEqual(book.get_synced_item(tid, "other")["relPath"], "New/" + copy_path.name)
+                self.assertEqual(copy_path.read_bytes(), b"")
+                self.assertEqual((data / "rebuild/New" / copy_path.name).read_bytes(), b"")
+                self.assertEqual(original.read_bytes(), b"user original")
+            finally:
+                reopened.close()

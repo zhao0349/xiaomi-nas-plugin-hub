@@ -12,6 +12,7 @@ import {
   validateCreateSubfolderInput,
 } from '../../lib/pluginWorkbenches';
 import { mcbGet, mcbPost, MiCloudApiError } from './client';
+import { RebuildModal } from './RebuildModal';
 import {
   computeDirectoryConflicts,
   computeIntraTaskPrivateConflict,
@@ -131,9 +132,11 @@ export interface TaskModalProps {
   accounts: MiCloudAccountSummary[];
   defaultDataRoot: string;
   existingTasks?: MiCloudTaskSummary[];
+  inPlaceRebuildAvailable?: boolean;
   onSwitchToEditTask?: (task: MiCloudTaskSummary) => void;
   onClose: () => void;
   onSaved: (cursorReset?: boolean) => void;
+  onRebuilt?: (retainedCount?: number) => void;
 }
 
 // The backend appends the chosen directory path to this error. Only its
@@ -177,9 +180,11 @@ export function TaskModal({
   accounts,
   defaultDataRoot,
   existingTasks,
+  inPlaceRebuildAvailable = false,
   onSwitchToEditTask,
   onClose,
   onSaved,
+  onRebuilt,
 }: TaskModalProps) {
   const formId = useId();
   const fieldId = (key: string) => formId + '-' + key;
@@ -255,6 +260,7 @@ export function TaskModal({
   const [browseError, setBrowseError] = useState<string | null>(null);
 
   const [saving, setSaving] = useState(false);
+  const [rebuildDraft, setRebuildDraft] = useState<Readonly<Record<string, unknown>> | null>(null);
   const [error, setError] = useState('');
   const [errorSeq, setErrorSeq] = useState(0);
   const [errorDirTarget, setErrorDirTarget] = useState<'main' | 'private' | null>(null);
@@ -319,6 +325,7 @@ export function TaskModal({
       driveReqSeqRef.current += 1;
       noteReqSeqRef.current += 1;
       setBrowseTarget(null);
+      setRebuildDraft(null);
       setPrivateConfirmOpen(false);
       clearSaveError();
       return;
@@ -875,8 +882,26 @@ export function TaskModal({
     }
   };
 
-  const handleSave = async () => {
-    clearSaveError();
+  const canOfferRebuild = inPlaceRebuildAvailable && !editingTask;
+  const handleSave = async (rebuild = false) => {
+    if (!rebuild) clearSaveError();
+    if (rebuild && !canOfferRebuild) {
+      showValidationError('当前任务不支持原位重建，请选择空目录');
+      return;
+    }
+    if (!name.trim() || !accountId || !targetDir.trim()) {
+      showValidationError('请填写任务名称、所属账号和目标目录');
+      return;
+    }
+    const submit = async (payload: Record<string, unknown>) => {
+      if (rebuild) {
+        // Keep one immutable server preview draft, never re-save a non-empty
+        // directory with a client-side override to the normal task endpoint.
+        setRebuildDraft(JSON.parse(JSON.stringify(payload)) as Record<string, unknown>);
+      } else {
+        await submitPayload(payload);
+      }
+    };
     if (blockingDirectoryConflicts.length > 0) {
       showValidationError('所有备份任务均须使用互不重叠的独立目录，请先调整目标目录后再保存');
       return;
@@ -886,7 +911,7 @@ export function TaskModal({
         showValidationError('请至少选择一个录音分类');
         return;
       }
-      await submitPayload({
+      await submit({
         id: editingTask?.id || undefined,
         name: name.trim(),
         accountId,
@@ -908,7 +933,7 @@ export function TaskModal({
         showValidationError('选择「指定顶层文件夹」时，请至少勾选一个文件夹或包含根目录散落文件');
         return;
       }
-      await submitPayload({
+      await submit({
         id: editingTask?.id || undefined,
         name: name.trim(),
         accountId,
@@ -931,7 +956,7 @@ export function TaskModal({
         showValidationError(privateFolderValidationError);
         return;
       }
-      await submitPayload({
+      await submit({
         id: editingTask?.id || undefined,
         name: name.trim(),
         accountId,
@@ -953,7 +978,7 @@ export function TaskModal({
       return;
     }
     if (isContact) {
-      await submitPayload({
+      await submit({
         id: editingTask?.id || undefined,
         name: name.trim(),
         accountId,
@@ -968,7 +993,7 @@ export function TaskModal({
       return;
     }
     if (isSms) {
-      await submitPayload({
+      await submit({
         id: editingTask?.id || undefined,
         name: name.trim(),
         accountId,
@@ -986,7 +1011,7 @@ export function TaskModal({
       return;
     }
     if (isCalllog) {
-      await submitPayload({
+      await submit({
         id: editingTask?.id || undefined,
         name: name.trim(),
         accountId,
@@ -1004,7 +1029,7 @@ export function TaskModal({
       showValidationError(privateFolderValidationError);
       return;
     }
-    await submitPayload({
+    await submit({
       id: editingTask?.id || undefined,
       name: name.trim(),
       accountId,
@@ -1040,7 +1065,7 @@ export function TaskModal({
         isOpen={isOpen}
         modalId="mcb-task-modal"
         size="wide"
-        coveredByNestedModal={Boolean(browseTarget || privateConfirmOpen)}
+        coveredByNestedModal={Boolean(browseTarget || privateConfirmOpen || rebuildDraft)}
         title={
           editingTask
             ? `编辑${taskTypeLabel(taskType)}任务：${editingTask.name}`
@@ -1070,6 +1095,12 @@ export function TaskModal({
                     >
                       {errorDirTarget === 'private' ? '重新选择私密父目录' : '重新选择目录'}
                     </button>
+                    {canOfferRebuild && (
+                      <button type="button" className="hg-btn hg-btn-sm" disabled={saving || blockingDirectoryConflicts.length > 0}
+                        onClick={() => void handleSave(true)} id="mcb-task-rebuild-btn" data-testid="mcb-task-rebuild-btn">
+                        核对现有文件并重建
+                      </button>
+                    )}
                   </div>
                 ) : null}
               </div>
@@ -2093,6 +2124,18 @@ export function TaskModal({
             : '私密相册中的媒体文件解密后将以明文形式备份到您指定的 NAS 目录。请确认该目录访问权限符合您的预期；如勾选「存为隐藏目录」，仅在 SMB 等客户端默认隐藏点文件，并非加密存储。'}
         </p>
       </HyperGlassModal>
+
+      {isOpen && rebuildDraft && (
+        <RebuildModal draft={rebuildDraft} privateDir={anyPrivateEnabled ? effectivePrivatePreview : undefined}
+          accountLabel={accountOptions.find(option => option.value === rebuildDraft.accountId)?.label || '所选小米账号'}
+          onClose={() => setRebuildDraft(null)}
+          onCompleted={(retainedCount) => {
+            setRebuildDraft(null);
+            if (onRebuilt) onRebuilt(retainedCount);
+            else onSaved(false);
+          }}
+        />
+      )}
 
       {browseTarget ? (
         <FolderBrowserModal

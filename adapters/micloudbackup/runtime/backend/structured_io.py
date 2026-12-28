@@ -108,7 +108,7 @@ def parse_optional_strict_bool(val: Any, *, field_name: str = "分页标志") ->
     raise MiCloudError("PAGINATION_INCOMPLETE", f"云端响应的{field_name}字段类型无效，已中止覆盖", 502)
 
 
-def read_stream_bytes_checked(
+def iter_stream_chunks_checked(
     resp: Any,
     *,
     max_bytes: int,
@@ -117,7 +117,7 @@ def read_stream_bytes_checked(
     too_large_msg: str = "响应内容超过允许的大小上限",
     incomplete_code: str = "STREAM_INCOMPLETE",
     incomplete_msg: str = "响应传输被截断或不完整，已拒绝覆盖本地备份",
-) -> bytes:
+) -> Iterator[bytes]:
     """Read a complete, non-range HTTP stream and verify its length where known."""
     if int(getattr(resp, "status", 200)) == 206:
         raise MiCloudError(incomplete_code, f"{incomplete_msg}（HTTP 206）", 502)
@@ -149,7 +149,6 @@ def read_stream_bytes_checked(
                 if expected_len > max_bytes:
                     raise MiCloudError(too_large_code, too_large_msg, 502)
 
-    chunks: list[bytes] = []
     total = 0
     try:
         while True:
@@ -161,20 +160,23 @@ def read_stream_bytes_checked(
             total += len(chunk)
             if total > max_bytes:
                 raise MiCloudError(too_large_code, too_large_msg, 502)
-            chunks.append(chunk)
+            yield chunk
     except TaskCancelledError:
         raise
     except (http.client.IncompleteRead, OSError) as exc:
         raise MiCloudError(incomplete_code, incomplete_msg, 502) from exc
 
-    raw = b"".join(chunks)
-    if expected_len is not None and len(raw) != expected_len:
+    if expected_len is not None and total != expected_len:
         raise MiCloudError(
             incomplete_code,
-            f"{incomplete_msg}（期望 {expected_len} 字节，实际接收 {len(raw)} 字节）",
+            f"{incomplete_msg}（期望 {expected_len} 字节，实际接收 {total} 字节）",
             502,
         )
-    return raw
+
+
+def read_stream_bytes_checked(resp: Any, **limits: Any) -> bytes:
+    """Buffer small structured responses; binary downloads consume the checked iterator directly."""
+    return b"".join(iter_stream_chunks_checked(resp, **limits))
 
 
 def validate_existing_archive_payload(

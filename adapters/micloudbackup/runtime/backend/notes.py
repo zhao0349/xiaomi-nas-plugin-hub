@@ -16,7 +16,9 @@ import hashlib
 import html
 import json
 import mimetypes
+import os
 import re
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -29,12 +31,15 @@ from e2ee import E2eeError, decrypt_e2ee_text, decrypt_e2ee_text_with_key, unwra
 from gallery import (
     ItemDeletedOnCloudError,
     TaskCancelledError,
+    _apply_owner_mode,
+    _publish_verified_file,
     download_and_decrypt_kss_file,
 )
 from hub.security import DataPoolSandbox
 from paths import sanitize_id_segment
 from structured_io import (
-    atomic_write_bytes_file,
+    iter_stream_chunks_checked,
+    open_regular_read,
     format_local_ts,
     parse_optional_strict_bool,
     read_stream_bytes_checked,
@@ -721,6 +726,22 @@ def note_xml_to_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def render_note_markdown_with_source(
+    note: dict[str, Any], folder: str, links: dict[str, str], original_links: dict[str, str], *, is_private: bool,
+) -> tuple[bytes, str | None]:
+    """Render actual links; the source digest still describes the canonical cloud export."""
+    data = note_xml_to_markdown(note, folder, links, is_private=is_private).encode("utf-8")
+    if not original_links:
+        return data, None
+    # The attachment appendix follows descriptor order. A retained first
+    # attachment must not be reinserted at the end when hashing the source.
+    candidates = {**links, **original_links}
+    ordered = {a["fileId"]: candidates[a["fileId"]] for a in extract_note_attachments(note)
+               if a["fileId"] in candidates}
+    canonical = note_xml_to_markdown(note, folder, ordered, is_private=is_private)
+    return data, hashlib.sha1(canonical.encode("utf-8")).hexdigest()
+
+
 def render_todos_markdown(todos: list[dict[str, Any]]) -> str:
     """Render decrypted Xiaomi Cloud Todos grouped into pending and completed."""
     pending = [
@@ -861,8 +882,7 @@ def download_note_attachment(
             raise ItemDeletedOnCloudError("云端笔记附件已删除（HTTP 404）")
         if status < 200 or status >= 300:
             raise MiCloudError("NOTE_ATTACHMENT_HTTP", f"下载笔记附件失败（HTTP {status}）", 502)
-        raw = read_stream_bytes_checked(
-            resp,
+        limits = dict(
             max_bytes=128 * 1024 * 1024,
             cancel_event=cancel_event,
             too_large_code="NOTE_ATTACHMENT_TOO_LARGE",
@@ -870,6 +890,12 @@ def download_note_attachment(
             incomplete_code="NOTE_ATTACHMENT_INCOMPLETE",
             incomplete_msg="笔记附件下载被截断或不完整，已拒绝保存",
         )
+        if repair_mode not in ("redownload", "overwrite", "copy"):
+            return stage_verified_attachment(
+                sandbox, dest_logical_dir, final_filename, iter_stream_chunks_checked(resp, **limits),
+                digest=digest, ensure_dest_dir=ensure_dest_dir, cancel_event=cancel_event,
+            )
+        raw = read_stream_bytes_checked(resp, **limits)
     finally:
         resp.close()
 
@@ -879,47 +905,57 @@ def download_note_attachment(
     if ensure_dest_dir is not None:
         ensure_dest_dir()
     target_logical = f"{dest_logical_dir.rstrip('/')}/{final_filename}"
-    if repair_mode in ("redownload", "overwrite", "copy"):
-        return write_structured_for_repair(
-            sandbox,
-            target_logical,
-            raw,
-            item_id=clean_id,
-            repair_mode=repair_mode,
-            cancel_event=cancel_event,
-            path_allowed=path_allowed,
-        )
-    raw_sha1 = hashlib.sha1(raw).hexdigest()
-    _, target_host = sandbox.normalize_logical_and_host_path(target_logical)
-    if target_host.exists() and not target_host.is_symlink() and target_host.is_file():
-        try:
-            if hashlib.sha1(target_host.read_bytes()).hexdigest() == raw_sha1:
-                return {
-                    "status": "skipped_duplicate",
-                    "path": target_host,
-                    "bytes": 0,
-                    "networkBytes": len(raw),
-                    "fileSize": len(raw),
-                    "sha1": raw_sha1,
-                    "diskSha1": raw_sha1,
-                    "fileName": target_host.name,
-                }
-        except OSError:
-            pass
-    written_path, size, sha = atomic_write_bytes_file(
+    return write_structured_for_repair(
         sandbox,
         target_logical,
         raw,
+        item_id=clean_id,
+        repair_mode=repair_mode,
         cancel_event=cancel_event,
-        overwrite=False,
+        path_allowed=path_allowed,
     )
-    return {
-        "status": "downloaded",
-        "path": written_path,
-        "bytes": size,
-        "networkBytes": size,
-        "fileSize": size,
-        "sha1": sha,
-        "diskSha1": sha,
-        "fileName": written_path.name,
-    }
+
+
+def stage_verified_attachment(sandbox, dest_dir, filename, chunks, *, digest, ensure_dest_dir, cancel_event):
+    """Verify into private external-pool staging before consuming any first-use directory check."""
+    staging = sandbox.ensure_pool_staging_dir("micloudbackup/note-attachments")
+    fd, name = tempfile.mkstemp(dir=staging, prefix="download-")
+    tmp = Path(name)
+    try:
+        sha = hashlib.sha1()
+        size = 0
+        with os.fdopen(fd, "wb") as out:
+            for block in chunks:
+                if size % (4 * 1024 * 1024) == 0:
+                    sandbox.assert_pool_space_available(len(block))
+                if out.write(block) != len(block):
+                    raise MiCloudError("STRUCTURED_WRITE_INCOMPLETE", "附件暂存文件写入不完整", 500)
+                size += len(block)
+                sha.update(block)
+        actual = sha.hexdigest()
+        if digest and actual != str(digest).strip().lower():
+            raise MiCloudError("NOTE_ATTACHMENT_SHA1_MISMATCH", "笔记附件 SHA-1 校验失败", 502)
+        if cancel_event is not None and cancel_event.is_set():
+            raise TaskCancelledError("任务已停止")
+        if ensure_dest_dir is not None:
+            ensure_dest_dir()
+        sandbox.ensure_host_dir(dest_dir, validate_new_segments=False)
+        _, target = sandbox.normalize_logical_and_host_path(f"{dest_dir.rstrip('/')}/{filename}")
+        matched = False
+        with open_regular_read(target, unsafe_error=MiCloudError("STRUCTURED_TARGET_UNSAFE", "附件目标不是普通文件", 409)) as opened:
+            if opened is not None and opened[1].st_size == size:
+                prior = hashlib.sha1()
+                for block in iter(lambda: opened[0].read(65536), b""):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise TaskCancelledError("任务已停止")
+                    prior.update(block)
+                matched = prior.hexdigest() == actual
+        if not matched:
+            owners = sandbox.data_owner_ids()
+            _apply_owner_mode(tmp, owners, is_dir=False)
+            _publish_verified_file(tmp, target, owners, cancel_event, overwrite=False)
+        return {"status": "skipped_duplicate" if matched else "downloaded", "path": target,
+                "bytes": 0 if matched else size, "networkBytes": size, "fileSize": size,
+                "sha1": actual, "diskSha1": actual, "fileName": target.name}
+    finally:
+        tmp.unlink(missing_ok=True)

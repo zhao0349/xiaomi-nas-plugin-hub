@@ -249,6 +249,7 @@ def list_recordings_ex(
     cancel_event: threading.Event | None = None,
     limit: int = 500,
     max_pages: int = 200,
+    strict_complete: bool = False,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Fetch and normalize active cloud recordings via offset paging with deduplication.
 
@@ -272,6 +273,10 @@ def list_recordings_ex(
         if st != 200 or code not in (0, None):
             raise MiCloudError("RECORDER_LIST_FAILED", f"获取云录音列表失败（HTTP {st}, code={code}）", 502)
         raw_list = data.get("list")
+        if strict_complete and (not isinstance(raw_list, list) or
+                any(not isinstance(r, dict) or type(r.get("id")) not in (str, int)
+                    or not str(r["id"]).strip() for r in raw_list)):
+            raise MiCloudError("REBUILD_INCOMPLETE", "录音列表不完整，未执行重建", 409)
         batch = raw_list if isinstance(raw_list, list) else []
         if not batch:
             break
@@ -280,6 +285,8 @@ def list_recordings_ex(
                 continue
             parsed = parse_recorder_item(raw_item)
             item_id = parsed["id"]
+            if strict_complete and item_id in seen_ids:
+                raise MiCloudError("REBUILD_INCOMPLETE", "录音分页过程中条目重复，请重新扫描", 409)
             if item_id and item_id not in seen_ids:
                 seen_ids.add(item_id)
                 results.append(parsed)
@@ -367,6 +374,8 @@ def download_and_decrypt_recording(
     resume_enabled: bool = True,
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
+    path_allowed: Callable[[Path], bool] | None = None,
+    before_commit_hook: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
     """Stream-download, decrypt (RC4 / E2EE `micloud` AES-256-CTR), verify, and commit one recording."""
     item_id = str(item.get("id") or "").strip()
@@ -417,6 +426,8 @@ def download_and_decrypt_recording(
         on_bytes=on_bytes,
         known_disk_sha1s=known_disk_sha1s,
         resume_enabled=resume_enabled,
+        path_allowed=path_allowed,
+        before_commit_hook=before_commit_hook,
         force_target_path=force_target_path,
         repair_mode=repair_mode,
         post_merge_hook=_post_merge if audio_tag_backfill_mp3 else None,

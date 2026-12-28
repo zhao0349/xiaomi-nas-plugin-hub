@@ -1422,3 +1422,8 @@
     gap: 9px;
   }
 }
+
+.mcb-rebuild-paths {
+  overflow-wrap: anywhere;
+  margin: 6px 0;
+}

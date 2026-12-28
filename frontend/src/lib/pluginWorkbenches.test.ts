@@ -3343,3 +3343,42 @@ test('Songloft abandoned creation cancels its own late QR session, never the nex
   await next.cancel();
   assert.deepEqual(ids, ['old'], 'a terminal successful session must not be cancelled');
 });
+
+test('in-place rebuild requires a complete fresh report and explicit allowed choices by conflict group', async () => {
+  const { groupRebuildEntries, buildRebuildDecisions } = await import('../workbenches/micloudbackup/rebuildState');
+  const entries = [
+    { relPath: 'same.jpg', status: 'identical' as const },
+    { relPath: 'one.jpg', status: 'different' as const, allowedDecisions: ['keep_cloud', 'keep_local', 'keep_both'] as ('keep_cloud'|'keep_local'|'keep_both')[] },
+    { relPath: 'two.jpg', status: 'different' as const, allowedDecisions: ['keep_cloud', 'keep_local', 'keep_both'] as ('keep_cloud'|'keep_local'|'keep_both')[] },
+    { relPath: 'private.json', status: 'unknown' as const, allowedDecisions: ['keep_local'] as ('keep_local')[] },
+  ];
+  const snapshot = { previewId: 'offline', state: 'ready' as const, complete: true, entries, issues: [] };
+  const grouped = groupRebuildEntries(entries);
+  const different = grouped.find(g => g.status === 'different')!;
+  const unknown = grouped.find(g => g.status === 'unknown')!;
+  assert.equal(different.entries.length, 2);
+  assert.equal(buildRebuildDecisions(snapshot, {}), null);
+  assert.equal(buildRebuildDecisions(snapshot, { [different.id]: 'keep_both', [unknown.id]: 'keep_cloud' }), null);
+  const choices = { [different.id]: 'keep_both' as const, [unknown.id]: 'keep_local' as const };
+  assert.deepEqual({ ...buildRebuildDecisions(snapshot, choices) }, { '*': 'keep_both', 'private.json': 'keep_local' });
+  assert.equal(buildRebuildDecisions({ ...snapshot, state: 'expired' }, choices), null);
+  assert.equal(buildRebuildDecisions({ ...snapshot, complete: false }, choices), null);
+  assert.equal(buildRebuildDecisions({ ...snapshot, issues: [{ relPath: '', reason: 'unreadable' }] }, choices), null);
+  assert.equal(buildRebuildDecisions({ ...snapshot, entries: [...entries, { relPath: 'missing.json', status: 'unknown' }] }, choices), null);
+});
+
+test('rebuild choices distinguish private roots, per-path overrides, and a literal wildcard filename', async () => {
+  const { buildRebuildDecisions, groupRebuildEntries } = await import('../workbenches/micloudbackup/rebuildState');
+  const all = ['keep_cloud', 'keep_local', 'keep_both'] as ('keep_cloud'|'keep_local'|'keep_both')[];
+  const entries = ['memo', '/private/memo', '*', '__proto__'].map(decisionKey => ({
+    relPath: decisionKey.split('/').at(-1)!, decisionKey, private: decisionKey.includes('/'),
+    status: 'different' as const, allowedDecisions: all,
+  }));
+  const report = { previewId: 'p', state: 'ready' as const, complete: true, entries, issues: [] };
+  const batch = { [groupRebuildEntries(entries)[0].id]: 'keep_cloud' as const };
+  const result = buildRebuildDecisions(report, batch, new Map([['*', 'keep_local'], ['/private/memo', 'keep_both']]))!;
+  assert.equal(result['*'], 'keep_local');
+  assert.equal(result['/private/memo'], 'keep_both');
+  assert.equal(result['memo'], 'keep_cloud');
+  assert.equal(result['__proto__'], 'keep_cloud');
+});
