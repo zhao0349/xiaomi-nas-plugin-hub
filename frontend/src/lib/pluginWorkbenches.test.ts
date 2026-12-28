@@ -3296,6 +3296,41 @@ test('MiCloud resend uses only a bounded, positive server hint', () => {
   }
 });
 
+test('Songloft cancellation invalidates an old poll immediately and waits for remote settlement once', async () => {
+  const { BindingAttempt } = await import('../workbenches/songloft/bindingAttempt');
+  for (const reachesServer of [true, false]) {
+    let acknowledge!: () => void;
+    let calls = 0;
+    const flow = new BindingAttempt(id => {
+      calls++; assert.equal(id, 'old');
+      return new Promise<void>((resolve, reject) => { acknowledge = reachesServer ? resolve : reject; });
+    });
+    assert.ok(flow.attach('old'));
+    const pending = flow.cancel();
+    assert.equal(flow.signal.aborted, true);
+    assert.equal(flow.cancel(), pending, 'unmount or a late poll cannot submit another cancellation');
+    assert.equal(calls, 1);
+    acknowledge();
+    assert.equal(await pending, reachesServer);
+  }
+});
+
+test('Songloft abandoned creation cancels its own late QR session, never the next attempt', async () => {
+  const { BindingAttempt } = await import('../workbenches/songloft/bindingAttempt');
+  const ids: string[] = [];
+  const send = async (id: string) => { ids.push(id); };
+  const abandoned = new BindingAttempt(send);
+  await abandoned.cancel();
+  const next = new BindingAttempt(send);
+  assert.equal(next.attach('new'), true);
+  assert.equal(abandoned.attach('old'), false);
+  assert.deepEqual(ids, ['old']);
+  assert.equal(next.signal.aborted, false);
+  next.finish();
+  await next.cancel();
+  assert.deepEqual(ids, ['old'], 'a terminal successful session must not be cancelled');
+});
+
 test('in-place rebuild requires a complete fresh report and explicit allowed choices by conflict group', async () => {
   const { groupRebuildEntries, buildRebuildDecisions } = await import('../workbenches/micloudbackup/rebuildState');
   const entries = [

@@ -1,0 +1,38 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="frame-src 'none'; connect-src 'none'; img-src 'none'">
+<link rel="stylesheet" href="../hub/web/styles.css">
+<link rel="stylesheet" href="../hub/web/webapp-shell.css">
+<main id="webappShellRoot"></main>
+<script>
+  // Only the status API and clipboard are synthetic; the shell renders and handles clicks.
+  window.__MICRO_APP_PUBLIC_PATH__ = 'https://nas.example.test/';
+  window.fetch = async () => ({ ok: true, json: async () => ({ ok: true, reachable: true,
+    app: { name: 'Sample', openMode: 'proxy_direct', target: { scheme: 'https', port: 9443, entryPath: '/ui/' } } }) });
+  let clipboard;
+  Object.defineProperty(navigator, 'clipboard', { get: () => clipboard });
+  window.addEventListener('load', async () => {
+    const expected = 'https://nas.example.test:9443/ui/';
+    const button = [...document.querySelectorAll('button')].find(b => b.textContent === '复制局域网地址');
+    const frame = document.querySelector('iframe');
+    const visibleBox = () => [...document.querySelectorAll('input')].find(i => i.getClientRects().length);
+    const check = (ok, message) => { if (!ok) throw Error(message); };
+    try {
+      check(button && frame && !visibleBox(), 'Unexpected initial desktop toolbar');
+      for (const api of [undefined, { writeText: async () => { throw Error('denied'); } }]) {
+        clipboard = api; button.focus(); button.click(); await Promise.resolve();
+        const box = visibleBox();
+        check(box?.readOnly && box.getAttribute('aria-label') && box.value === expected, 'No selectable LAN address');
+        check(document.activeElement === box && box.selectionStart === 0 &&
+          box.selectionEnd === expected.length, 'Address not focused and selected');
+        let copied;
+        clipboard = { writeText: async text => { copied = text; } };
+        button.focus(); button.click(); await Promise.resolve();
+        check(copied === expected && !visibleBox() && document.querySelector('iframe') === frame,
+          'Successful copy must preserve the frame and restore the toolbar');
+      }
+      document.documentElement.dataset.copyResult = 'passed';
+    } catch (error) { document.documentElement.dataset.copyResult = error.message; }
+  });
+</script>
+<script src="../hub/web/webapp-shell.js"></script>
