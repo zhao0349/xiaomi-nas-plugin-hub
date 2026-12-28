@@ -1,0 +1,250 @@
+// Offline protocol fixtures for the JS patch. The release ZIP and a live
+// Xiaomi account are not dependencies of the repository's offline CI.
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const { join } = require("node:path");
+const { test } = require("node:test");
+const vm = require("node:vm");
+
+const source = readFileSync(join(__dirname, "../adapters/songloft/patches/miot-qr-login.js"), "utf8");
+const account = "https://account.xiaomi.com";
+const service = "https://api2.mina.mi.com/sts";
+const grant = { code: 0, userId: 123, passToken: "fixture" };
+const reply = (body, status = 200, headers) =>
+  new Response(typeof body === "string" ? body : "&&&START&&&" + JSON.stringify(body), { status, headers });
+
+function fixture(...steps) {
+  const calls = [], cookies = new Map();
+  const jar = {
+    addFromHeaders() {}, clear: () => cookies.clear(), purgeExpired() {},
+    add: ([item]) => cookies.set(item.name, item), getValue: name => cookies.get(name)?.value,
+    getCookieHeader: () => "",
+  };
+  const ctx = {
+    URL, URLSearchParams, btoa, setTimeout, clearTimeout,
+    // Only supply the SDK interfaces used by the patch. Cookie fixtures are
+    // all for the same scope, and signing is verified at the request boundary.
+    hubParseSetCookie([raw], url) {
+      const [name, value] = raw.split(";")[0].split("=");
+      return [{ name, value, domain: new URL(url).hostname, path: "/" }];
+    },
+    hubExtractNumber: () => "123", hubClientSign: () => "fixture-sign",
+    hubAppendQuery: (url, params) => url + "?" + new URLSearchParams(params),
+    hubResolveUrl: (url, next) => new URL(next, url).href,
+    async fetch(url, { headers }) {
+      calls.push({ url, headers });
+      const step = steps.shift();
+      if (step instanceof Error) throw step;
+      return step;
+    },
+  };
+  vm.runInNewContext(source, ctx);
+  const qr = {
+    pollUrl: account + "/poll", cookieJar: jar, state: "waiting", expiresAt: Date.now() + 300000,
+    updateState(state) { this.state = state; },
+    isTerminalState: state => ["confirmed", "expired", "failed"].includes(state),
+    poll() { return ctx.hubPollQR(this); },
+    sid: "micoapi",
+    exchangeToken(pass, id, cUserId) {
+      const mina = {
+        cookieJar: jar, tokenInfo: { services: {} },
+        refreshByPassToken(p, uid, sid) { return ctx.hubExchangeServiceToken(this, p, uid, sid, 12, 10); },
+      };
+      class Client {
+        constructor(info) { this.info = info; }
+        buildApiCookies() { return "serviceToken=" + this.info.services.micoapi.service_token; }
+      }
+      return ctx.hubExchangeQr(this, mina, Client, new URL(service).origin, pass, id, cUserId);
+    },
+  };
+  const saved = [];
+  const auth = { qrLogins: new Map([["flow", qr]]), startTokenRefresh() {},
+    async setupMinaClient(...args) { saved.push(args); } };
+  // Mirror hubStartQr's first background poll. Drain synthetic fetch promises
+  // before simulating the next workbench request.
+  const poll = async () => {
+    if (!qr.progress) {
+      qr.progress = { state: "waiting", message: "" };
+      void ctx.hubAdvanceQr(qr);
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    return ctx.hubPollQrLogin(auth, "flow");
+  };
+  return { ctx, calls, qr, auth, saved, cookies, poll };
+}
+
+test("normal waits and scans never count as consecutive expiry errors", async () => {
+  const f = fixture(reply({ code: 70016 }), reply({ code: "70002" }), new Error("deadline exceeded"),
+    reply(grant, 503), reply({ code: 0, userId: 123 }), reply({ code: 70016 }));
+  for (const expected of ["waiting", "scanned", "scanned", "scanned", "scanned"]) {
+    assert.equal((await f.poll()).state, expected);
+  }
+  f.qr.expiresAt = Date.now() - 1;
+  assert.equal((await f.poll()).state, "scanned");
+  assert.equal((await f.poll()).message, "QR_TIMEOUT");
+  assert.equal(f.calls.length, 6);
+  for (const code of [70008, 70024, 70031]) {
+    const expired = fixture(reply({ ...grant, code }));
+    assert.equal((await expired.poll()).state, "expired");
+    assert.equal(expired.auth.qrLogins.size, 0);
+  }
+});
+
+test("refusals and additional verification cannot authorize even with credentials in the body", async () => {
+  for (const [response, reason] of [
+    [reply(grant, 401), "QR_HTTP_401"], [reply(grant, 403), "QR_HTTP_403"], [reply(grant, 429), "QR_LIMIT"],
+    [reply({ ...grant, notificationUrl: account }), "QR_CHALLENGE"], [reply({ ...grant, code: 991 }), "QR_REJECTED"],
+    [reply({ ...grant, code: 350008 }), "QR_FROZEN"], [reply({ ...grant, code: 20024 }), "QR_LIMIT"],
+    [reply({ ...grant, code: 21317 }), "QR_SESSION"], [reply({ ...grant, code: 10003 }), "QR_UNAVAILABLE"],
+    [reply({ ...grant, code: false }), "QR_INVALID"], [reply("<html>"), "QR_INVALID"], [reply([]), "QR_INVALID"],
+    [reply({ ...grant, passToken: "EXPIRED" }), "QR_INVALID"], [new Error("private error"), "QR_NETWORK"],
+  ]) {
+    const f = fixture(response);
+    assert.equal((await f.poll()).message, reason);
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.saved.length, 0);
+    assert.equal(f.auth.qrLogins.size, 0);
+  }
+});
+
+test("only a fresh signed speaker grant can be saved, never a refused or incomplete redirect", async () => {
+  const exchange = { code: 0, location: service, ssecurity: "fixture", nonce: "123" };
+  const ticket = { "Set-Cookie": "serviceToken=fresh; Path=/" };
+  for (const [first, last] of [
+    [reply(exchange, 403), undefined],
+    [reply({ ...exchange, notificationUrl: account }), undefined],
+    [reply({ ...exchange, userId: 456 }), undefined],
+    [reply(exchange), reply({}, 401, ticket)],
+    [reply(exchange), reply({}, 302, { ...ticket, Location: "https://other.invalid/sts" })],
+    [reply(exchange), reply({}, 200, { "Set-Cookie": "serviceToken=stale; Max-Age=0" })],
+  ]) {
+    const f = fixture(reply(grant), first, last);
+    assert.equal((await f.poll()).state, "scanned");
+    assert.equal((await f.poll()).state, "failed");
+    assert.equal(f.calls.length, last ? 3 : 2);
+    assert.equal(f.saved.length, 0);
+  }
+  const ok = fixture(reply({ code: 0, userId: "123", location: account + "/unsigned" }, 200,
+    { "Set-Cookie": "passToken=fixture; Path=/" }), reply(exchange, 200, { "Set-Cookie": "passToken=rotated" }),
+    reply({}, 302, { Location: "/next" }), reply({}, 200, ticket), reply({ code: 0, data: [] }));
+  assert.equal((await ok.poll()).state, "scanned");
+  assert.equal((await ok.poll()).state, "confirmed");
+  assert.match(ok.calls[1].url, /sid=micoapi/);
+  assert.match(ok.calls[2].url, /clientSign=fixture-sign/);
+  assert.ok(!ok.calls[2].headers.Cookie);
+  assert.match(ok.calls[4].url, /\/admin\/v2\/device_list/);
+  assert.equal(ok.calls[4].headers.Cookie, "serviceToken=fresh");
+  assert.equal(ok.saved[0][1].services.micoapi.service_token, "fresh");
+  assert.equal(ok.saved[0][2], "rotated");
+  assert.equal(ok.auth.qrLogins.size, 0);
+  for (const probe of [reply({ code: 0 }, 403), reply({ code: 1 }), reply({})]) {
+    const f = fixture(reply(grant), reply(exchange), reply({}, 200, ticket), probe);
+    await f.poll();
+    assert.equal((await f.poll()).state, "failed");
+    assert.equal(f.saved.length, 0);
+  }
+});
+
+test("a failed storage write preserves the bound speaker and does not report success", async () => {
+  const f = fixture(reply(grant));
+  const original = [{ id: "123", devices: ["speaker"], pass_token: "previous" }];
+  const config = {
+    async getAccounts() { return original; },
+    async saveAccounts() { throw new Error("private error"); },
+  };
+  f.auth.setupMinaClient = (...args) => f.ctx.hubSaveQrAccount(config, ...args);
+  f.qr.exchangeToken = async () => ({ state: "success", tokenInfo: { services: {} }, passToken: "new" });
+  await f.poll();
+  assert.equal((await f.poll()).message, "QR_SAVE");
+  assert.equal(original[0].pass_token, "previous");
+  let stored;
+  config.saveAccounts = async accounts => { stored = accounts; };
+  await f.ctx.hubSaveQrAccount(config, "123", { services: {} }, "new");
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].pass_token, "new");
+  assert.deepEqual(stored[0].devices, ["speaker"]);
+});
+
+test("no double poll or late account write after cancellation", async () => {
+  for (const exchanging of [false, true]) {
+    let finish;
+    const delayed = new Promise(resolve => { finish = resolve; });
+    const f = fixture(exchanging ? reply(grant) : delayed);
+    if (exchanging) {
+      f.qr.exchangeToken = () => delayed;
+      await f.poll();
+    }
+    await f.poll();
+    await f.poll();
+    assert.equal(f.calls.length, 1);
+    f.ctx.hubCancelQr(f.auth, "flow");
+    finish(exchanging ? { state: "success", tokenInfo: {} } : reply(grant));
+    assert.equal((await f.poll()).message, "QR_GONE");
+    assert.equal(f.saved.length, 0);
+  }
+});
+
+test("server time guides cookie lifetime, and explicit clears win in wire order", () => {
+  const f = fixture();
+  const headers = new Headers({ Date: "Tue, 01 Jan 2019 00:00:00 GMT" });
+  headers.append("Set-Cookie", "ick=live; Expires=Tue, 01 Jan 2019 01:00:00");
+  headers.append("Set-Cookie", "a=live; Max-Age=300; Expires=Thu, 01 Jan 1970 00:00:00 GMT");
+  headers.append("Set-Cookie", "b=old; Max-Age=0; Expires=Thu, 01 Jan 2099 00:00:00 GMT");
+  headers.append("Set-Cookie", "c=old");
+  headers.append("Set-Cookie", "c=EXPIRED");
+  f.ctx.hubLoginCookies(f.qr.cookieJar, account, headers);
+  assert.ok(Math.abs(f.cookies.get("ick").expires - Date.now() - 3600000) < 1000);
+  assert.equal(f.cookies.get("a").value, "live");
+  assert.equal(f.cookies.get("b").value, "");
+  assert.equal(f.cookies.get("c").value, "");
+  const slow = new Headers({ Date: "Thu, 01 Jan 2099 02:00:00 GMT" });
+  slow.append("Set-Cookie", "ick=old; Expires=Thu, 01 Jan 2099 01:00:00 GMT");
+  slow.append("Set-Cookie", "a=old; Max-Age=0; Max-Age=300");
+  f.ctx.hubLoginCookies(f.qr.cookieJar, account, slow);
+  assert.equal(f.cookies.get("ick").value, "");
+  assert.equal(f.cookies.get("a").value, "");
+  headers.append("Date", "Tue, 01 Jan 2019 00:00:00 GMT");
+  f.ctx.hubLoginCookies(f.qr.cookieJar, account, headers);
+  assert.equal(f.cookies.get("ick").value, "");
+});
+
+test("invalid initialization never creates an invisible waiting session", async () => {
+  const params = { code: 70016, _sign: "fixture", qs: "fixture", callback: account };
+  const challenge = { code: 0, lp: account + "/poll", loginUrl: account + "/fixture" };
+  for (const steps of [
+    [reply(params, 401)], [reply(params), reply(challenge, 403)],
+    [reply(params), reply({ ...challenge, timeout: true })], [reply(params), reply({ ...challenge, timeout: 0 })],
+    [reply(params), reply({ ...challenge, lp: "https://account.xiaomi.com@other.invalid/" })],
+    [reply(params), reply({ ...challenge, loginUrl: "", qr: account + "/image" }), reply("<html>")],
+  ]) {
+    const { ctx, auth, qr } = fixture(...steps);
+    auth.qrLogins.clear();
+    qr.getQRCode = () => ctx.hubGetQRCode(qr);
+    await assert.rejects(ctx.hubStartQr(auth, "flow", qr));
+    assert.equal(auth.qrLogins.size, 0);
+  }
+});
+
+test("a trusted login link survives an unusable image and starts exactly one bounded poll", async () => {
+  const f = fixture(
+    reply({ code: 70016, _sign: "fixture", qs: "fixture", callback: account, serviceParam: "a+/=" }),
+    reply({ code: 0, lp: "/poll", loginUrl: account + "/fixture", qr: account + "/image", timeout: "600" }),
+    reply("<html>"), reply({ code: 70002 }),
+  );
+  const { ctx, auth, qr } = f;
+  auth.qrLogins.clear();
+  qr.getQRCode = () => ctx.hubGetQRCode(qr);
+  const result = await ctx.hubStartQr(auth, "flow", qr);
+  try {
+    assert.equal(result.loginUrl, account + "/fixture");
+    assert.equal(result.qrcodeUrl, "");
+    assert.equal(new URL(f.calls[0].url).searchParams.get("sid"), "mijia");
+    assert.equal(new URL(f.calls[1].url).searchParams.get("serviceParam"), "a+/=");
+    assert.equal(f.calls[3].url, account + "/poll");
+    assert.equal(f.calls[3].headers["X-Fetch-Timeout-Ms"], "25000");
+    assert.equal(f.calls.length, 4);
+    assert.ok(qr.expiresAt - Date.now() <= 300000);
+  } finally {
+    ctx.hubCancelQr(auth, "flow");
+  }
+});

@@ -67,18 +67,19 @@
       "patch": "adapters/songloft/patches/lan-media-only.patch",
       "additionalPatches": [
         "adapters/songloft/patches/speaker-seek.patch",
-        "adapters/songloft/patches/library-scan.patch"
+        "adapters/songloft/patches/library-scan.patch",
+        "adapters/songloft/patches/miot-login.patch"
       ],
-      "sha256": "e05bb92e6563802dd5738b1064228b232aa68d5d74e3e782822dce79759cb6a2",
+      "sha256": "13dce06f6c4b132b0ca69a9d1a1fcae0d55263d2d0c86b0eae3222e9453e37f9",
       "license": "Apache-2.0",
       "notices": "adapters/songloft/licenses"
     },
     "songloftMiot": {
       "version": "v2026.12.21.0",
-      "hubVersion": "2026.12.21.0-hub.1",
-      "hubSha256": "0e1740a4981a5c409624c2254ab5d5687c5c5dcb6106b9e9cdb464884abc8640",
+      "hubVersion": "2026.12.21.0-hub.2",
+      "hubSha256": "6b3c1b3322f9b7acf1b3cf5e681e3684c471336783d7f85297b9d5b953e4a85a",
       "patch": "adapters/songloft/patches/miot-short-track.js",
-      "additionalPatches": ["adapters/songloft/patches/miot-observed-position.js", "adapters/songloft/patches/miot-l06a-offset.js", "adapters/songloft/patches/miot-paused-seek.js", "adapters/songloft/patches/miot-renderer-handoff.js"],
+      "additionalPatches": ["adapters/songloft/patches/miot-observed-position.js", "adapters/songloft/patches/miot-l06a-offset.js", "adapters/songloft/patches/miot-paused-seek.js", "adapters/songloft/patches/miot-renderer-handoff.js", "adapters/songloft/patches/miot-qr-login.js"],
       "source": "https://github.com/songloft-org/songloft-plugin-miot/tree/745b4899ef24cc017f6335ce993a18be42578936",
       "distribution": "https://github.com/songloft-org/songloft-plugin-miot/releases/download/v2026.12.21.0/miot.jsplugin.zip",
       "sha256": "1e6bf91b961ef8dbf1ec7ab5418363a23cdb209661500565e9aeb40709a40c4e",

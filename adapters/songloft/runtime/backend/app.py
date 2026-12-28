@@ -84,6 +84,8 @@ def create_application(api):
                 result = api.get(path, query)
             elif method == "POST":
                 result = api.post(path, read_body(environ))
+                if path == "/api/auth/poll" and result.get("state") == "error":
+                    _songloft_log(logging.WARNING, "songloft_qr_failed", error_code=result["errorCode"])
             else:
                 raise ApiError("此接口仅支持 GET 或 POST", 405)
             status = 200

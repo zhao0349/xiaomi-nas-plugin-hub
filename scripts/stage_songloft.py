@@ -73,6 +73,48 @@ def _build_engine(spec: dict, dest: Path, work: Path):
                     "-o", str(dest.resolve()), "."], cwd=src, env=env, check=True)
 
 
+def _adapt_miot_login(script: str) -> str:
+    # Anchors in the SHA-256 pinned bundle. Keep the SDK cookie parser, Xiaomi
+    # signing functions and Mina client setup, including its renewal callback.
+    methods = (
+        ("async getQRCode(){", "async startPolling(){",
+         "async getQRCode(){return hubGetQRCode(this)}async poll(){return hubPollQR(this)}"),
+        ("async exchangeToken(e,t,i){", "updateState(e,t){",
+         "async exchangeToken(e,t,i){return hubExchangeQr(this,new ke,gi,$i,e,t,i)}"),
+        ("async exchangeServiceToken(e,t,i){", "async verifyTicket(e){",
+         "async exchangeServiceToken(e,t,i){return hubExchangeServiceToken(this,e,t,i,Oi,As)}"),
+        ("async validateToken(){", "buildApiCookies(){",
+         "async validateToken(){try{await hubVerifySpeaker(this,$i);return true}catch{return false}}"),
+        ("async startQRCodeLogin(e){", "async getAuthStatus(e){",
+         "async startQRCodeLogin(e){return hubStartQr(this,e,new Sa)}"
+         "async pollQRCode(e){return hubPollQrLogin(this,e)}"),
+    )
+    for start, end, replacement in methods:
+        if script.count(start) != 1 or script.count(end) != 1:
+            raise ValueError("Pinned MIoT authentication source does not match: " + start)
+        begin = script.index(start)
+        script = script[:begin] + replacement + script[script.index(end, begin):]
+    hooks = (
+        (".validateToken()?(await this.setupMinaClient(e,s.tokenInfo),await this.saveTokenInfo(e,s.tokenInfo),!0",
+         ".validateToken()?(await this.setupMinaClient(e,s.tokenInfo),await this.saveTokenInfo(e,s.tokenInfo),"
+         "s.passToken!==t&&await this.configManager.updateAccount(e,{pass_token:s.passToken}),!0"),
+        ("async setupMinaClient(e,t){", "async setupMinaClient(e,t,qrPass){"),
+        ("this.accountManager.setMinaClient(e,i),await this.accountManager.setAccountLoggedIn(e,t)",
+         "qrPass&&await hubSaveQrAccount(this.configManager,e,t,qrPass),"
+         "this.accountManager.setMinaClient(e,i),!qrPass&&await this.accountManager.setAccountLoggedIn(e,t)"),
+        ('a.post("/auth/qrcode/poll",',
+         'a.post("/auth/qrcode/cancel",async i=>{hubCancelQr(e,qt(i).account_id);return m({success:true})}),'
+         'a.post("/auth/qrcode/poll",'),
+        ("for(let[e,t]of this.qrLogins)t.stopPolling();",
+         "for(let e of this.qrLogins.keys())hubCancelQr(this,e);"),
+    )
+    for anchor, replacement in hooks:
+        if script.count(anchor) != 1:
+            raise ValueError("Pinned MIoT authentication source does not match: " + anchor)
+        script = script.replace(anchor, replacement)
+    return script
+
+
 def _adapt_miot(spec: dict, original: Path, dest: Path):
     _verify(original, spec["sha256"])
     with zipfile.ZipFile(original) as source:
@@ -89,7 +131,10 @@ def _adapt_miot(spec: dict, original: Path, dest: Path):
         raise ValueError("Pinned MIoT observeTailLoop source does not match")
     branch = ("if(hubNativeTailWrapped(this.hubStream,i,e,s)||"
               "hubShortTrackWrapped(i,e,(n.duration-this.streamSeekOffsetSec)/this.playbackSpeed,s))return true;")
-    script = prefix + "\n" + patch + "\n" + script[len(prefix):].replace(
+    script = _adapt_miot_login(script)
+    login_sdk = ("const hubParseSetCookie=Bt,hubExtractNumber=tu,hubClientSign=au,"
+                 "hubAppendQuery=iu,hubResolveUrl=Md;")
+    script = prefix + "\n" + login_sdk + "\n" + patch + "\n" + script[len(prefix):].replace(
         anchor, anchor.replace(";if(s<=0", ";" + branch + "if(s<=0"))
     # Upstream handlers/playlist.ts. Route only a new playback context through
     # one fresh physical query, leaving normal five-second cache sharing intact.

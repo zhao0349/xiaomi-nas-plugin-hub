@@ -1,0 +1,103 @@
+--- a/internal/jsruntime/runtime.go
++++ b/internal/jsruntime/runtime.go
+@@ -1640,6 +1640,11 @@
+ 
+ 	// __go_console(level, msg) — console 日志
+ 	if err := vm.RegisterFunc("__go_console", func(level, msg string) {
++		// MIoT account events include user IDs and raw upstream errors. The
++		// adapter reports controlled login failure reasons separately.
++		if strings.HasPrefix(msg, "[auth]") || strings.HasPrefix(msg, "[miot-auth]") {
++			return
++		}
+ 		switch strings.ToUpper(level) {
+ 		case "ERROR":
+ 			slog.Error("[JS]"+msg, "envID", env.envID)
+@@ -1678,7 +1683,7 @@
+ 			case env.asyncResults <- result:
+ 			default:
+ 				slog.Warn("asyncResults channel full, drop fetch result",
+-					"envID", env.envID, "id", id, "url", url)
++					"envID", env.envID, "id", id)
+ 			}
+ 			// 非阻塞唤醒事件循环；容量 1，多次 send 自然合并。
+ 			select {
+@@ -2126,8 +2131,21 @@
+ 	return out
+ }
+ 
++// The QR, long-poll and signed STS addresses can themselves be credentials.
++// Never write those addresses, request headers or response bodies to disk.
++func hubPrivateFetch(raw string) bool {
++	u, err := url.Parse(raw)
++	if err != nil {
++		return true
++	}
++	host := "." + strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
++	return strings.HasSuffix(host, ".xiaomi.com") || strings.HasSuffix(host, ".mi.com")
++}
++
+ func startHTTPRequest(parent context.Context, network *PluginNetwork, url, method, headersJSON, bodyHex string, allowInsecure bool) (*http.Response, context.CancelFunc, error) {
+-	slog.Debug("doHTTPRequest", "url", url, "method", method, "headers", logging.Redact(headersJSON))
++	if slog.Default().Enabled(parent, slog.LevelDebug) && !hubPrivateFetch(url) {
++		slog.Debug("doHTTPRequest", "url", url, "method", method, "headers", logging.Redact(headersJSON))
++	}
+ 
+ 	// 解析并设置请求头
+ 	var headers map[string]string
+@@ -2207,7 +2225,7 @@
+ 
+ 	// 诊断日志：记录实际发送的请求头（内部控制头已剥离，默认头已补充）
+ 	// header map 构造仅在 Debug 级别时进行，避免热路径无谓分配。
+-	if slog.Default().Enabled(ctx, slog.LevelDebug) {
++	if slog.Default().Enabled(ctx, slog.LevelDebug) && !hubPrivateFetch(url) {
+ 		actualHeaders := make(map[string]string, len(req.Header))
+ 		for k, vals := range req.Header {
+ 			if len(vals) > 0 {
+@@ -2272,9 +2290,15 @@
+ 	}
+ 
+ 	// 诊断日志：记录响应状态和头信息
+-	slog.Debug("doHTTPRequest response", "url", url, "status", resp.StatusCode, "headers", redactHeadersForLog(respHeaders), "bodyLen", len(bodyBytes))
+-	if resp.StatusCode == 401 || resp.StatusCode >= 400 {
+-		slog.Warn("doHTTPRequest error response", "url", url, "status", resp.StatusCode, "body", string(bodyBytes))
++	if hubPrivateFetch(url) {
++		if resp.StatusCode >= 400 {
++			slog.Warn("MIoT HTTP request failed", "status", resp.StatusCode)
++		}
++	} else {
++		slog.Debug("doHTTPRequest response", "url", url, "status", resp.StatusCode, "headers", redactHeadersForLog(respHeaders), "bodyLen", len(bodyBytes))
++		if resp.StatusCode >= 400 {
++			slog.Warn("doHTTPRequest error response", "url", url, "status", resp.StatusCode, "body", string(bodyBytes))
++		}
+ 	}
+ 
+ 	result := map[string]any{
+--- a/internal/jsplugin/api_bridge.go
++++ b/internal/jsplugin/api_bridge.go
+@@ -976,6 +976,26 @@
+ 		if err := os.MkdirAll(storageDir, 0755); err != nil {
+ 			return "", fmt.Errorf("handleStorage: create dir: %w", err)
+ 		}
++		// One MIoT file holds every speaker account and its renewal credential.
++		// A short write during rebind must not truncate the previous accounts.
++		if h.service.plugin.EntryPath == "miot" && req.Key == "accounts" {
++			file, err := os.CreateTemp(storageDir, ".accounts-")
++			if err != nil {
++				return "", err
++			}
++			defer os.Remove(file.Name())
++			_, err = file.Write(req.Value)
++			if err == nil {
++				err = file.Sync()
++			}
++			if closeErr := file.Close(); err == nil {
++				err = closeErr
++			}
++			if err != nil {
++				return "", err
++			}
++			return "", os.Rename(file.Name(), filepath.Join(storageDir, req.Key))
++		}
+ 		if err := os.WriteFile(filepath.Join(storageDir, req.Key), req.Value, 0644); err != nil {
+ 			return "", fmt.Errorf("handleStorage: write file: %w", err)
+ 		}
