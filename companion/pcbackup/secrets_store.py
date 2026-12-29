@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import json
+import logging
 import os
 from ctypes import wintypes
 from pathlib import Path
@@ -109,7 +110,8 @@ def dpapi_unprotect_bytes(ciphertext: bytes) -> bytes:
 class SecretsStore:
     """Stores ONLY the scoped PC Backup companion device token (never Hub passwords)."""
 
-    def __init__(self, secrets_file: Path) -> None:
+    def __init__(self, secrets_file: Path, *, logger: logging.Logger | None = None) -> None:
+        self.logger = logger or logging.getLogger(__name__)
         self.secrets_file = Path(secrets_file)
         self.pending = self.secrets_file.with_suffix(".pending.dpapi")
 
@@ -192,9 +194,15 @@ class SecretsStore:
         return tok if isinstance(tok, str) and len(tok) >= 16 else None
 
     def clear_token(self) -> None:
-        for path in (self.pending, self.secrets_file):
+        for slot, path in (("pending", self.pending), ("current", self.secrets_file)):
             try:
-                if not path.is_symlink():
-                    path.unlink(missing_ok=True)
-            except OSError:
-                pass
+                st = path.lstat()
+                if is_reparse_or_symlink(path, st):
+                    self.logger.warning("Skipped linked companion credential (%s slot)", slot)
+                    continue
+                path.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                # Config is already unpaired. Report the residue without paths or token data.
+                self.logger.warning("Unable to clear companion credential (%s slot, %s)", slot, type(exc).__name__)

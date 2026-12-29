@@ -71,7 +71,7 @@ class CompanionController:
         self.paths: CompanionPaths = resolve_companion_paths(data_dir)
         self.logger = setup_companion_logger(self.paths.log_file)
         self.config_store = CompanionConfigStore(self.paths.config_file)
-        self.secrets_store = SecretsStore(self.paths.secrets_file)
+        self.secrets_store = SecretsStore(self.paths.secrets_file, logger=self.logger)
         self.cache_db = CacheDB(self.paths.cache_db, logger=self.logger)
         self.base_path_prefix = base_path_prefix
         if chunk_size_bytes is None:

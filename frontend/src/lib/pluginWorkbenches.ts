@@ -739,6 +739,7 @@ export interface DockerPendingContainerUpgradeItem {
   wasRunning: boolean;
   stage: string;
   updatedAtMs: number;
+  inspectUnknown?: boolean;
   backupExists: boolean;
   newContainerExists: boolean;
   newContainerRunning: boolean;
@@ -1256,6 +1257,7 @@ export function normalizeDockerPendingContainerUpgrades(
       wasRunning: Boolean(row.wasRunning),
       stage: String(row.stage ?? 'unknown'),
       updatedAtMs: Number.isFinite(updatedAtMs) ? updatedAtMs : 0,
+      inspectUnknown: Boolean(row.inspectUnknown),
       backupExists: Boolean(row.backupExists),
       newContainerExists: Boolean(row.newContainerExists),
       newContainerRunning: Boolean(row.newContainerRunning),

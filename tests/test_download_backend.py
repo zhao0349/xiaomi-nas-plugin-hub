@@ -665,6 +665,129 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertNotIn("late", drv.completion_by_gid)
             self.assertFalse(payload.exists())
 
+    def test_returning_pool_does_not_unlink_before_followup_stops(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool, offline = root / "pool", root / "offline"
+            save = pool / "u10001/data/files"
+            save.mkdir(parents=True)
+            class Driver(StubDownloadDriver):
+                late = False
+                def find_related_task_ids(self, gid, **kwargs):
+                    return [gid] if gid else (["late"] if self.late else [])
+
+                def apply_action(self, gid, action):
+                    if (gid, action) == ("gid-1", "delete"):
+                        pool.rename(offline)
+                    if (gid, action) == ("late", "delete"):
+                        self.late = False
+
+            drv = Driver()
+            backend = DownloadBackend(provider_id="motrix", state_dir=root / "state", pool_mount=pool, driver=drv)
+            self.addCleanup(backend.close)
+            task = backend.create_task(source_uri="magnet:?xt=urn:btih:" + "1"*40 + "&dn=show",
+                                       save_path="/nas/pool0/u10001/data/files")
+            payload = save / "show.bin"
+            payload.write_bytes(b"half")
+            doc = {"status": "paused", "files": [{"path": str(payload), "size": 8, "completedBytes": 4}]}
+            drv.completion_by_gid["gid-1"] = doc
+            self.assertTrue(backend.mutate_task(task_id=task["id"], action="delete",
+                                                delete_with_files=True)["deferredFileCleanup"])
+            offline.rename(pool)
+            drv.late = True
+            drv.completion_by_gid["late"] = {**doc, "status": "downloading"}
+            backend.get_status()
+            self.assertEqual(payload.read_bytes(), b"half")
+            drv.completion_by_gid["late"]["status"] = "paused"
+            backend.get_status()
+            self.assertFalse(payload.exists())
+
+    def test_motrix_watcher_owns_current_cancel_not_stale_same_hash(self) -> None:
+        ih = "1" * 40
+        other = "2" * 40
+        class Driver(StubDownloadDriver):
+            def find_related_task_ids(self, gid, *, info_hash="", **_kw):
+                if info_hash == other:
+                    raise SecurityBoundaryError("ENGINE_UNAVAILABLE", "temporarily offline", 503)
+                return [gid] if gid else ["late"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = Path(tmp) / "pool"
+            save = pool / "u10001/data/files"
+            save.mkdir(parents=True)
+            drv = Driver()
+            backend = DownloadBackend(provider_id="motrix", state_dir=Path(tmp) / "state", pool_mount=pool, driver=drv)
+            self.addCleanup(backend.close)
+            task = backend.create_task(source_uri=f"magnet:?xt=urn:btih:{ih}&dn=show",
+                                       save_path="/nas/pool0/u10001/data/files")
+            # A preceding lookup can fail before reconcile reaches a stale watcher.
+            old_path = "/nas/pool0/u10001/data/old"
+            watch = dl_mod.MOTRIX_BTIH_WATCH_PREFIX
+            backend._state["cancelledPending"] = [
+                {"id":"mx-other", "pendingGid":watch+other, "deleteWithFiles":False},
+                {"id":"mx-prior", "pendingGid":watch+ih, "deleteWithFiles":False, "savePath":old_path},
+            ]
+            old = save.parent / "old" / "show.bin"
+            old.parent.mkdir()
+            old.write_bytes(b"old")
+            payload = save / "show.bin"
+            payload.write_bytes(b"half")
+            drv.completion_by_gid["gid-1"] = {"status":"paused", "files":[
+                {"path":str(payload), "size":8, "completedBytes":4}]}
+            with mock.patch.object(dl_mod, "MAX_CANCELLED_PENDING_ENTRIES", 1):
+                with self.assertRaises(SecurityBoundaryError) as err:
+                    backend.mutate_task(task_id=task["id"], action="delete", delete_with_files=True)
+                self.assertEqual(err.exception.code, "CANCEL_QUEUE_FULL")
+                self.assertNotIn(("gid-1", "delete"), drv.actions)
+            reply = backend.mutate_task(task_id=task["id"], action="delete", delete_with_files=True)
+            self.assertTrue(reply["deferredFileCleanup"])
+            saved = json.loads(backend.state_file.read_text())["cancelledPending"]
+            (entry,) = [row for row in saved if row["pendingGid"] == watch+ih]
+            self.assertEqual((entry["id"], entry["savePath"], entry["watchCleanupPending"]),
+                             (task["id"], task["savePath"], True))
+            self.assertEqual(old.read_bytes(), b"old")
+            self.assertEqual(payload.read_bytes(), b"half")
+
+    def test_deferred_pause_timeout_releases_only_hub_artifacts(self) -> None:
+        for watch in (True, False):
+            with self.subTest(watch=watch), tempfile.TemporaryDirectory() as tmp:
+                pool = Path(tmp) / "pool"
+                save = pool / "u10001/data/files"
+                save.mkdir(parents=True)
+                clock = [100]
+                drv = StubDownloadDriver()
+                drv.find_related_task_ids = lambda *_a, **_kw: ["busy"]
+                def act(gid, action):
+                    drv.actions.append((gid, action))
+                    if action == "delete" and watch:
+                        raise OSError("simulated missing engine response")
+
+                drv.apply_action = act
+                backend = DownloadBackend(provider_id="motrix" if watch else "qbittorrent",
+                    state_dir=Path(tmp) / "state", pool_mount=pool, driver=drv, wall_clock=lambda: clock[0])
+                self.addCleanup(backend.close)
+                payload = save / "show"
+                payload.write_bytes(b"still writing")
+                drv.completion_by_gid["busy"] = {"status":"downloading", "files":[
+                    {"path":str(payload),"size":20,"completedBytes":5}]}
+                entry = {"id":"mx-deferred","savePath":"/nas/pool0/u10001/data/files","deleteWithFiles":True,
+                         "pendingGid":dl_mod.PENDING_TAG_PREFIX + "tag","resolvedGid":"busy","cancelledAt":90}
+                if watch:
+                    entry.update(pendingGid=dl_mod.MOTRIX_BTIH_WATCH_PREFIX + "1"*40, expiresAt=120)
+                backend._state["cancelledPending"] = [entry]
+                backend._save_task_cleanup_manifest_locked(entry["id"], drv.completion_by_gid["busy"])
+                backend.get_status()
+                self.assertTrue(backend._state["cancelledPending"])
+                clock[0] = 200
+                with mock.patch.object(dl_mod, "_dl_log") as log:
+                    backend.get_status()
+                self.assertIn(mock.call(backend.provider_id, dl_mod.logging.WARNING, "cancel_scope_expired_files_kept",
+                                        persist=True, task_id=entry["id"], unconfirmed=int(watch)), log.call_args_list)
+                self.assertFalse(json.loads(backend.state_file.read_text())["cancelledPending"])
+                self.assertFalse(backend._task_cleanup_manifest_file(entry["id"]).exists())
+                self.assertEqual(drv.actions.count(("busy", "delete")), 1)
+                self.assertEqual(payload.read_bytes(), b"still writing")
+
     def test_deferred_cleanup_rechecks_saved_identity_after_restart(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1040,6 +1163,8 @@ class DownloadBackendTest(unittest.TestCase):
                 result = _fake_container_command(argv, containers)
                 if argv[1] == "run" and fault[0] == "exited":
                     containers[cname]["State"] = {"Running": False, "Status": "exited"}
+                if argv[1] == "run" and fault[0] == "stdout_notice":
+                    return result[0], "notice from wrapper\n" + result[1], result[2]
                 return result if result is not None else (0, "ok", "")
             backend = DownloadBackend(provider_id="motrix", state_dir=root / "state", pool_mount=pool,
                                       driver=StubDownloadDriver(), engine_config_dir=root / "config",
@@ -1051,7 +1176,7 @@ class DownloadBackendTest(unittest.TestCase):
                     backend.deploy_managed_engine()
                 self.assertFalse(containers)
                 self.assertFalse(backend.managed_engine_meta_file.exists())
-                fault[0] = ""
+                fault[0] = "stdout_notice"
                 self.assertTrue(backend.deploy_managed_engine()["ok"])
                 old_id = containers[cname]["Id"]
                 old_meta = backend.managed_engine_meta_file.read_bytes()

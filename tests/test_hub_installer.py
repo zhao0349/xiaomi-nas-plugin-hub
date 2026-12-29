@@ -45,6 +45,7 @@ from hub.signing import (
     extract_verified_bundle,
 )
 from scripts.build_catalog import ALL_PLUGIN_IDS, build_catalog, build_plugin_bundle, main as build_catalog_cli
+from scripts import verify_release
 from scripts.verify_release import VerificationError, verify_release_catalog
 from tests._helpers import (
     full_catalog_fixture,
@@ -284,7 +285,9 @@ class HubInstallerTest(unittest.TestCase):
                 fake_repo = work / "fake-repo"
                 fake_repo.mkdir()
                 (fake_repo / "guide.txt").write_text("public", encoding="utf-8")
-                verified = verify_release_catalog(catalog, repo_root=fake_repo)
+                with patch.object(verify_release, "_smoke_verify_vendored_runtime", wraps=verify_release._smoke_verify_vendored_runtime) as smoke:
+                    verified = verify_release_catalog(catalog, repo_root=fake_repo)
+                self.assertEqual(smoke.call_args.args[2], fake_repo)
                 self.assertEqual(verified["verifiedPackages"], ["demoapp"])
                 self.assertEqual(verified["sourceFilesScanned"], 1)
 
@@ -766,6 +769,12 @@ class HubInstallerTest(unittest.TestCase):
                 self.assertEqual((dst / "data").read_bytes(), b"old")
                 self.assertFalse((dst / "truncated").exists())
                 self.assertEqual(list(root.glob(".hub-copy-*")), [])
+            if os.name == "posix":
+                src_link = root / "src-link"
+                src_link.symlink_to(src, target_is_directory=True)
+                with patch.object(Path, "symlink_to", side_effect=OSError("links unsupported")), self.assertRaises(OSError):
+                    installer_mod._replace_tree_or_file(src_link, dst)
+                self.assertEqual((dst / "data").read_bytes(), b"old")
             if hasattr(os, "mkfifo"):
                 os.mkfifo(src / "pipe")
                 with patch.object(os, "geteuid", return_value=0), self.assertRaisesRegex(HubError, "special file"):
@@ -820,6 +829,63 @@ class HubInstallerTest(unittest.TestCase):
             retained = list((inst.hub_root / "backups").glob("*/service"))
             self.assertTrue(retained)
             self.assertEqual(retained[-1].read_bytes(), old_bytes)
+
+    def test_partial_rollback_restores_registry_and_restarts_only_usable_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            v1, key, _ = build_sample_catalog(work / "v1")
+            v2, _, _ = build_sample_catalog(work / "v2", version="0.2.0", signing_key=work / "v1/keys/test-signing.pem")
+            for fail_key in ("icon", "current"):
+                with self.subTest(fail_key=fail_key):
+                    nas = work / fail_key
+                    old = HubInstaller(v1, key, "u10001", root=nas, execute_system=False)
+                    old.install("demoapp")
+                    original = old.registry.load()["demoapp"]
+                    inst = HubInstaller(v2, key, "u10001", root=nas, execute_system=True)
+                    replace = installer_mod._replace_tree_or_file
+                    def fail_restore(src, dst, **kwargs):
+                        if src.name == fail_key and src.parent.parent == inst.hub_root / "backups":
+                            raise OSError("fixture restore error")
+                        return replace(src, dst, **kwargs)
+                    with (patch.object(inst, "_run_cmd") as cmd,
+                          patch.object(inst, "_unit_query", return_value=False),
+                          patch.object(inst, "_wait_health"),
+                          patch.object(inst, "_write_retained_record", side_effect=OSError("fixture install error")),
+                          patch.object(installer_mod, "_replace_tree_or_file", side_effect=fail_restore)):
+                        with self.assertRaises(HubError) as failed:
+                            inst.install("demoapp")
+                    self.assertEqual(failed.exception.code, "ROLLBACK_INCOMPLETE")
+                    self.assertIn("fixture install error", str(failed.exception))
+                    self.assertIn("fixture restore error", str(failed.exception))
+                    self.assertEqual(inst.registry.load()["demoapp"], original)
+                    self.assertEqual(json.loads((inst.state_dir / "demoapp.json").read_bytes())["manifest"]["version"], "0.1.0")
+                    current = nas / "data/plugin/demoapp/current"
+                    self.assertTrue((current / "server.py").is_file())
+                    self.assertIn("0.2.0" if fail_key == "current" else "0.1.0", (current / "server.py").read_text())
+                    self.assertEqual(sum(c.args[0] == ["systemctl", "restart", "xiaomi-demoapp.service"]
+                                         for c in cmd.call_args_list), 1 if fail_key == "current" else 2)
+                    saved = list((inst.hub_root / "backups").glob("*/state"))
+                    self.assertEqual(len(saved), 1)
+                    self.assertIn(str(saved[0].parent), str(failed.exception))
+
+    def test_cleanup_error_does_not_undo_committed_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            v1, key, _ = build_sample_catalog(work / "v1")
+            v2, _, _ = build_sample_catalog(work / "v2", version="0.2.0", signing_key=work / "v1/keys/test-signing.pem")
+            nas = work / "nas"
+            HubInstaller(v1, key, "u10001", root=nas, execute_system=False).install("demoapp")
+            inst = HubInstaller(v2, key, "u10001", root=nas, execute_system=False)
+            iterdir = Path.iterdir
+            def fail_prune(path):
+                if path == inst.hub_root / "releases":
+                    raise OSError("cannot list superseded Hub releases")
+                return iterdir(path)
+            with patch.object(Path, "iterdir", fail_prune):
+                self.assertTrue(inst.install("demoapp")["ok"])
+            self.assertIn("0.2.0", (nas / "data/plugin/demoapp/current/server.py").read_text())
+            self.assertEqual(inst.registry.load()["demoapp"]["info"]["version"], "0.2.0")
+            self.assertEqual(json.loads((inst.state_dir / "demoapp.json").read_bytes())["manifest"]["version"], "0.2.0")
 
     def test_manifest_validation_atomic_link_swap_and_fresh_rollback_disables_restore(self) -> None:
         with self.assertRaises(SignatureError):

@@ -532,11 +532,8 @@ def _copy_tree_or_file(src: Path, dst: Path, *, snapshot: bool) -> None:
         _copy_owned_snapshot(src, dst)
         return
     if src.is_symlink():
-        try:
-            dst.symlink_to(os.readlink(src))
-            return
-        except OSError:
-            pass
+        dst.symlink_to(os.readlink(src), target_is_directory=src.is_dir())
+        return
     if src.is_dir():
         shutil.copytree(
             src,
@@ -2339,56 +2336,6 @@ class HubInstaller:
                     icon_bytes=icon_bytes,
                 )
                 self.sync_native_projections()
-                # Prune superseded release directories now that the new release is active and recorded.
-                releases_root = release_root / "releases"
-                if releases_root.is_dir():
-                    keep_releases: set[Path] = {release_dir}
-                    try:
-                        keep_releases.add(release_dir.resolve())
-                    except OSError:
-                        pass
-                    if current_link.exists() or current_link.is_symlink():
-                        try:
-                            keep_releases.add(current_link.resolve())
-                        except OSError:
-                            pass
-                    for child in list(releases_root.iterdir()):
-                        if child in keep_releases:
-                            continue
-                        try:
-                            if child.resolve() in keep_releases:
-                                continue
-                        except OSError:
-                            pass
-                        try:
-                            _remove_path(child)
-                        except OSError:
-                            pass
-                if created_hub_release is not None:
-                    hub_releases_root = self.hub_root / "releases"
-                    if hub_releases_root.is_dir():
-                        keep_hub_releases: set[Path] = {created_hub_release}
-                        for candidate_keep in (
-                            created_hub_release,
-                            hub_current,
-                            HUB_PACKAGE_DIR.parent,
-                        ):
-                            try:
-                                keep_hub_releases.add(candidate_keep.resolve())
-                            except OSError:
-                                pass
-                        for child in list(hub_releases_root.iterdir()):
-                            if child in keep_hub_releases:
-                                continue
-                            try:
-                                if child.resolve() in keep_hub_releases:
-                                    continue
-                            except OSError:
-                                pass
-                            try:
-                                _remove_path(child)
-                            except OSError:
-                                pass
             except Exception as exc:
                 # Keep the backup until every rollback step has completed.
                 # If restoring itself fails (for example ENOSPC), an operator
@@ -2412,11 +2359,11 @@ class HubInstaller:
                     try:
                         self._stop_and_confirm_service_stopped(manifest["service"])
                     except Exception as stop_exc:
-                        preserve_backup_on_abort = True
                         raise HubError(
                             f"Installation failed ({exc}), and rollback was aborted because "
                             f"{manifest['service']} could not be confirmed stopped ({stop_exc}); "
-                            f"current program and user data were preserved to prevent concurrent writers"
+                            f"current program and user data were preserved to prevent concurrent writers; "
+                            f"backup retained at {backup_dir}", code="ROLLBACK_INCOMPLETE", status_code=500,
                         ) from exc
                 if (self.execute_system and new_service_started and previous_state is None
                         and signer_fingerprint and not had_existing["service"]):
@@ -2427,41 +2374,82 @@ class HubInstaller:
                         record_initial_install_failure(self.logger, package_id, manifest["service"], service_started_at)
                     except Exception:
                         pass  # Diagnostics must never obstruct rollback.
+                failed: dict[str, str] = {}
+
+                def recover(label: str, action: Callable, *args, **kwargs) -> bool:
+                    try:
+                        action(*args, **kwargs)
+                    except Exception as error:
+                        failed[label] = str(error)
+                        return False
+                    return True
+
                 if self.execute_system:
                     if service_enabled_here and (not had_existing["service"] or not was_service_enabled):
-                        self._run_cmd_best_effort(["systemctl", "disable", manifest["service"]])
+                        recover("disable plugin", self._run_cmd, ["systemctl", "disable", manifest["service"]])
                     if hub_restore_enabled_here and (not had_existing["hub_restore_unit"] or not was_hub_restore_enabled):
-                        self._run_cmd_best_effort(["systemctl", "disable", HUB_RESTORE_UNIT_NAME])
+                        recover("disable restore unit", self._run_cmd, ["systemctl", "disable", HUB_RESTORE_UNIT_NAME])
                 for key, path in tracked.items():
                     if had_existing[key]:
-                        _replace_tree_or_file(backup_dir / key, path, snapshot=True)
+                        recover(key, _replace_tree_or_file, backup_dir / key, path, snapshot=True)
                     else:
-                        _remove_path(path)
+                        recover(key, _remove_path, path)
+                data_restored = True
                 for host_p, bak_p in reversed(clean_backups):
-                    _replace_tree_or_file(bak_p, host_p, snapshot=True)
-                _remove_path(release_dir)
-                if created_hub_release is not None:
-                    _remove_path(created_hub_release)
+                    if not recover(str(host_p), _replace_tree_or_file, bak_p, host_p, snapshot=True):
+                        data_restored = False
+                # A failed pointer/state restore may still reference the candidate.
+                if not {"current", "state"}.intersection(failed):
+                    recover("plugin release", _remove_path, release_dir)
+                if created_hub_release is not None and "hub_current" not in failed:
+                    recover("hub release", _remove_path, created_hub_release)
                 for gw_path in reversed(created_gateway_paths):
-                    _remove_path(gw_path)
+                    recover(str(gw_path), _remove_path, gw_path)
                 if registry_change is not None:
                     previous, published = registry_change
-                    self.registry.restore_plugin_entry(package_id, previous, expected=published)
-                try:
-                    self.sync_native_projections()
-                except Exception:
-                    pass
+                    recover("registry", self.registry.restore_plugin_entry, package_id, previous, expected=published)
+                if "state" not in failed:
+                    recover("native projections", self.sync_native_projections)
                 if self.execute_system:
-                    self._run_cmd_best_effort(["systemctl", "daemon-reload"])
-                    self._run_cmd_best_effort(["nginx", "-t"])
-                    if had_existing["service"]:
-                        self._run_cmd_best_effort(["systemctl", "restart", manifest["service"]])
-                    self._run_cmd_best_effort(["systemctl", "reload", "nginx"])
+                    unit_reloaded = recover("daemon-reload", self._run_cmd, ["systemctl", "daemon-reload"])
+                    if (had_existing["service"] and data_restored and unit_reloaded
+                            and not {"current", "state", "service"}.intersection(failed)):
+                        recover("restart plugin", self._run_cmd, ["systemctl", "restart", manifest["service"]])
+                    if "nginx" not in failed and recover("nginx validation", self._run_cmd, ["nginx", "-t"]):
+                        recover("reload nginx", self._run_cmd, ["systemctl", "reload", "nginx"])
+                if failed:
+                    detail = "; ".join(f"{step}: {reason}" for step, reason in failed.items())
+                    raise HubError(
+                        f"Installation failed ({exc}); rollback incomplete ({detail}); backup retained at {backup_dir}",
+                        code="ROLLBACK_INCOMPLETE", status_code=500,
+                    ) from exc
                 preserve_backup_on_abort = False
                 if isinstance(exc, HubError):
                     raise
                 raise HubError(f"Installation failed and was rolled back: {exc}") from exc
 
+            # Publication is committed. Once an old release has been pruned it cannot
+            # be rolled back to; housekeeping failures must not undo a healthy install.
+            releases_to_prune = [(release_root / "releases", (release_dir, current_link))]
+            if created_hub_release is not None:
+                releases_to_prune.append((
+                    self.hub_root / "releases", (created_hub_release, hub_current, HUB_PACKAGE_DIR.parent),
+                ))
+            for directory, active_paths in releases_to_prune:
+                cleanup_error = None
+                try:
+                    keep = {path.resolve() for path in active_paths}
+                    for child in directory.iterdir():
+                        try:
+                            if child.resolve() not in keep:
+                                _remove_path(child)
+                        except (OSError, RuntimeError) as error:
+                            cleanup_error = error
+                except (OSError, RuntimeError) as error:
+                    cleanup_error = error
+                if cleanup_error is not None:
+                    log_utils.log_event(self.logger, logging.WARNING, "superseded_release_cleanup_failed",
+                                        plugin=package_id, error=str(cleanup_error))
             log_utils.log_event(
                 self.logger,
                 logging.INFO,

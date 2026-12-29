@@ -218,6 +218,44 @@ class ConfigWriteConcurrencyTest(unittest.TestCase):
                 with self.assertRaises(LocalPathSecurityError), store.edit():
                     pass
 
+    def test_changed_lock_identity_does_not_commit_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CompanionConfigStore(Path(tmp) / "config.json")
+            with store.edit() as cfg:
+                cfg.deviceName = "unchanged"
+            another = Path(tmp) / "another.lock"
+            another.touch()
+            with mock.patch("companion.pcbackup.config.os.fstat", return_value=another.stat()):
+                with self.assertRaises(LocalPathSecurityError), store.edit() as cfg:
+                    cfg.deviceName = "updated"
+            self.assertEqual(CompanionConfigStore(store.config_file).config.deviceName, "unchanged")
+
+    def test_unpair_reports_uncleared_slots_without_disclosing_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = CompanionController(data_dir=tmp)
+            try:
+                slots = ctrl.secrets_store
+                slots.pending.write_text("pending fixture", encoding="utf-8")
+                slots.secrets_file.write_text("current fixture", encoding="utf-8")
+                real_unlink = Path.unlink
+                def deny_current(path, *args, **kwargs):
+                    if path == slots.secrets_file:
+                        raise PermissionError("private-path-test-marker")
+                    return real_unlink(path, *args, **kwargs)
+                with mock.patch("companion.pcbackup.secrets_store.is_reparse_or_symlink",
+                                side_effect=lambda path, *args: path == slots.pending), \
+                        mock.patch.object(Path, "unlink", deny_current):
+                    ctrl.unpair()
+                self.assertTrue(slots.pending.exists())
+                self.assertTrue(slots.secrets_file.exists())
+                self.assertFalse(ctrl.config_store.config.deviceId)
+                log = ctrl.paths.log_file.read_text(encoding="utf-8")
+                self.assertIn("pending", log)
+                self.assertIn("PermissionError", log)
+                self.assertNotIn("private-path-test-marker", log)
+            finally:
+                ctrl.close()
+
     def test_sqlite_write_contention_preserves_hashes_and_history(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "cache.sqlite3"
@@ -228,9 +266,12 @@ class ConfigWriteConcurrencyTest(unittest.TestCase):
                 db.upsert_hashes([row])
                 db.record_run(run_id="original", job_id="job", started_at=1, finished_at=2, phase="done", summary={})
                 db._conn.execute("PRAGMA busy_timeout=1")
+                old_conn = db._conn
                 lock.execute("BEGIN IMMEDIATE")
                 with self.assertRaises(sqlite3.OperationalError):
                     db.upsert_hashes([row])
+                self.assertIs(db._conn, old_conn)
+                self.assertFalse(old_conn.in_transaction)
                 lock.rollback()
                 self.assertEqual(db.get_cached_hash(source_id="source", rel_path="item", size=1,
                                                    mtime_ns=1, identity="identity"), "fixture-hash")

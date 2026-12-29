@@ -2815,6 +2815,50 @@ class DockerCtlBackendTest(unittest.TestCase):
             finally:
                 dk._pull_semaphore.release()
 
+    def test_pending_upgrade_inspect_failure_is_read_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            one, two = "dk-upg-111111111111", "dk-upg-222222222222"
+            a, b, c = (digit * 64 for digit in "123")
+            eng = self._build_fake_engine({
+                a: {"Id": a, "Name": "/one", "State": {"Running": False}},
+                c: {"Id": c, "Name": "/two", "State": {"Running": True}},
+            }, {})
+            dk = DockerCtlBackend(state_dir=root / "state", compose_dir=root / "compose",
+                                  pool_mount=root, owner_id="u10001", engine_client=eng,
+                                  cmd_runner=lambda _args, _timeout: (0, "", ""))
+            for tx_id, name, orig_id, new_id in [(one, "one", a, ""), (two, "two", b, c)]:
+                dk._save_container_upgrade_tx({"transactionId": tx_id, "containerName": name,
+                                                "originalContainerId": orig_id, "newContainerId": new_id})
+            inspect = eng.inspect_container
+            def temporary_error(ref):
+                if ref == b:
+                    raise DockerEngineApiError(500, "temporarily unavailable", "/containers/inspect")
+                return inspect(ref)
+            with mock.patch.object(eng, "inspect_container", side_effect=temporary_error):
+                rows = dk.get_overview()["pendingContainerUpgrades"]
+                self.assertEqual([(r["transactionId"], r["canRollback"], r["canFinalize"]) for r in rows],
+                                 [(one, True, False), (two, False, False)])
+                self.assertTrue(rows[1]["inspectUnknown"])
+
+                # A separate inspection fails after rollback; the committed action is still a success.
+                with mock.patch.object(dk, "list_containers",
+                                       side_effect=SecurityBoundaryError("DAEMON_TIMEOUT", "", 504)):
+                    result = dk.recover_container_upgrade(transaction_id=one, action="rollback")
+                self.assertTrue(result["ok"])
+                self.assertNotIn("containers", result)  # unavailable is not an empty inventory
+                self.assertEqual(result["pendingContainerUpgrades"], rows[1:])
+                self.assertFalse(dk._container_upgrade_tx_path(one).exists())
+                with self.assertRaises(SecurityBoundaryError):
+                    dk.recover_container_upgrade(transaction_id=two, action="finalize")
+                self.assertTrue(dk._container_upgrade_tx_path(two).is_file())
+                self.assertIn(c, eng.containers)
+            # A subsequent refresh gets a genuine 404 for the backup, not unknown.
+            row, = dk.list_pending_container_upgrades()
+            self.assertFalse(row["inspectUnknown"])
+            self.assertFalse(row["backupExists"])
+            self.assertTrue(row["canFinalize"])
+
     def test_backend_notification_reporter_lifecycle_confirm_remove_and_restart(self) -> None:
         center = NotificationCenter()
         srv = InternalNotificationServer(("127.0.0.1", 0), center)

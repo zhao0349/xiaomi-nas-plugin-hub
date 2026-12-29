@@ -44,7 +44,7 @@ class ReleaseDiagnosticsTests(unittest.TestCase):
                 external_signing_key(alias, output)
 
     def test_packaged_runtime_files_are_not_public_members(self):
-        for name in ("qbittorrent-webui-credentials.json", "webdav-frpc.token", "songloft.db", ".env.local"):
+        for name in ("qbittorrent-webui-credentials.json", "webdav-frpc.token", "songloft.db", ".env.local", "secrets.pending.DPAPI"):
             with self.subTest(name=name), self.assertRaises(VerificationError):
                 verify_public_member("runtime/" + name, b"synthetic data")
         verify_public_member("runtime/.env.example", b"PLACEHOLDER=1")

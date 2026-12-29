@@ -5978,10 +5978,16 @@ class DockerCtlBackend:
             backup_name = str(tx.get("backupContainerName") or "").strip()
             new_id = str(tx.get("newContainerId") or "").strip()
 
-            backup_info = self._try_inspect_container(engine, orig_id)
+            inspect_unknown = False
+            try:
+                backup_info = self._try_inspect_container(engine, orig_id)
+                new_info = self._try_inspect_container(engine, new_id)
+            except SecurityBoundaryError:
+                # A read-only snapshot must not abort the overview or authorize recovery.
+                backup_info = new_info = None
+                inspect_unknown = True
             if backup_info is not None and str(backup_info.get("Id") or "").strip() != orig_id:
                 backup_info = None
-            new_info = self._try_inspect_container(engine, new_id) if new_id else None
             if new_info is not None and str(new_info.get("Id") or "").strip() != new_id:
                 new_info = None
             backup_exists = backup_info is not None
@@ -5999,6 +6005,7 @@ class DockerCtlBackend:
                     "wasRunning": bool(tx.get("wasRunning")),
                     "stage": str(tx.get("stage") or "unknown"),
                     "updatedAtMs": int(tx.get("updatedAtMs") or 0),
+                    "inspectUnknown": inspect_unknown,
                     "backupExists": backup_exists,
                     "newContainerExists": new_exists,
                     "newContainerRunning": new_running,
@@ -6609,14 +6616,15 @@ class DockerCtlBackend:
         self._delete_container_upgrade_tx(tx_path.stem)
         container_name = str(tx.get("containerName") or "").strip()
         _dk_log(logging.INFO, "container_upgrade_recovered_" + action, container=container_name, persist=True)
-        return {
-            "ok": True,
-            "transactionId": tx_path.stem,
-            "action": action,
-            "containerName": container_name,
-            "pendingContainerUpgrades": self.list_pending_container_upgrades(),
-            "containers": self.list_containers(),
-        }
+        result = {"ok": True, "transactionId": tx_path.stem, "action": action, "containerName": container_name}
+        # Recovery is committed. A failed snapshot is neither a failed action nor an empty list.
+        for field, refresh in (("pendingContainerUpgrades", self.list_pending_container_upgrades),
+                               ("containers", self.list_containers)):
+            try:
+                result[field] = refresh()
+            except (SecurityBoundaryError, OSError):
+                _dk_log(logging.WARNING, "container_upgrade_recovery_refresh_failed", field=field)
+        return result
 
     def _apply_upgrade_recovery(self, engine: DockerEngineClient, tx: dict[str, Any], action: str) -> None:
         container_name = str(tx.get("containerName") or "").strip()

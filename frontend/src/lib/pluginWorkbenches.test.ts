@@ -1929,6 +1929,8 @@ test('Docker container upgrade eligibility, pending recovery overview normalizat
         canFinalize: true,
         lastError: '',
       },
+      { transactionId: 'dk-upg-000000000002', containerName: 'unverified', inspectUnknown: true,
+        canRollback: false, canFinalize: false },
     ],
   });
   assert.ok(overview !== null);
@@ -1938,7 +1940,8 @@ test('Docker container upgrade eligibility, pending recovery overview normalizat
   assert.equal(overview.containers[2].composeProject, 'media');
   assert.equal(overview.containers[2].upgradeSupported, false);
   assert.equal(overview.containers[3].upgradeSupported, true);
-  assert.equal(overview.pendingContainerUpgrades.length, 1);
+  assert.equal(overview.pendingContainerUpgrades.length, 2);
+  assert.equal(overview.pendingContainerUpgrades[0].inspectUnknown, false);
   assert.equal(overview.pendingContainerUpgrades[0].canRollback, true);
 
   assert.equal(
@@ -1964,6 +1967,12 @@ test('Docker container upgrade eligibility, pending recovery overview normalizat
     }),
   );
   assert.ok(html.includes('data-testid="docker-pending-upgrades-banner"'));
+  assert.ok(html.includes('暂时无法确认容器状态，请刷新后重试。'));
+  assert.doesNotMatch(html, /缺失|不存在/);
+  for (const action of ['rollback', 'finalize']) {
+    assert.match(html, new RegExp('<button[^>]*disabled=""[^>]*data-testid="docker-recover-' +
+      action + '-dk-upg-000000000002"'));
+  }
   assert.ok(html.includes('data-testid="docker-recover-rollback-dk-upg-aabbcc112233"'));
   assert.ok(html.includes('data-testid="docker-recover-finalize-dk-upg-aabbcc112233"'));
   assert.ok(html.includes('data-testid="docker-upgrade-btn-portainer"'));

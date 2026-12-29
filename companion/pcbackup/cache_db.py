@@ -46,14 +46,23 @@ class CacheDB:
         self.corrupt_recoveries += 1
 
     def _retry_corruption(self, exc: sqlite3.DatabaseError, attempt: int) -> bool:
-        # Closing also rolls back an interrupted batch. connect's built-in
-        # busy timeout already retries lock contention; busy/IO are not corruption.
-        self._close_locked()
+        # connect's busy timeout already retries contention; retain the
+        # initialized connection and discard any interrupted batch.
         code = getattr(exc, "sqlite_errorcode", None)
         if code is not None:
             damaged = (code & 0xff) in (11, 26)  # SQLITE_CORRUPT / SQLITE_NOTADB
+            busy = (code & 0xff) in (5, 6)  # SQLITE_BUSY / SQLITE_LOCKED
         else:  # Python 3.10 has no sqlite_errorcode.
-            damaged = str(exc).lower() in ("database disk image is malformed", "file is not a database")
+            message = str(exc).lower()
+            damaged = message in ("database disk image is malformed", "file is not a database")
+            busy = message.partition(":")[0] in ("database is locked", "database table is locked", "database schema is locked")
+        if busy and self._conn is not None:
+            try:
+                self._conn.rollback()
+            except sqlite3.DatabaseError:
+                self._close_locked()
+            return False
+        self._close_locked()
         if not attempt and (damaged or isinstance(exc, _QuickCheckFailed)):
             self._quarantine_corrupt_files()
             return True
@@ -108,15 +117,22 @@ class CacheDB:
     def _open_or_recover(self) -> None:
         with self._lock:
             for attempt in range(2):
-                conn: sqlite3.Connection | None = None
                 try:
-                    conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-                    self._conn = conn
-                    self._init_schema_locked(conn)
+                    self._ensure_open_locked()
                     return
                 except sqlite3.DatabaseError as exc:
                     if not self._retry_corruption(exc, attempt):
                         raise
+
+    def _ensure_open_locked(self) -> None:
+        if self._conn is None:
+            conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            try:
+                self._init_schema_locked(conn)
+            except BaseException:
+                conn.close()
+                raise
+            self._conn = conn
 
     def _close_locked(self) -> None:
         if self._conn is not None:
@@ -136,9 +152,7 @@ class CacheDB:
         with self._lock:
             for attempt in range(2):
                 try:
-                    if self._conn is None:
-                        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-                        self._init_schema_locked(self._conn)
+                    self._ensure_open_locked()
                     row = self._conn.execute(
                         "SELECT size, mtime_ns, sha256, identity FROM file_hashes WHERE source_id = ? AND rel_path = ?",
                         (source_id, rel_path),
@@ -158,9 +172,7 @@ class CacheDB:
         with self._lock:
             for attempt in range(2):
                 try:
-                    if self._conn is None:
-                        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-                        self._init_schema_locked(self._conn)
+                    self._ensure_open_locked()
                     self._conn.executemany(
                         """
                         INSERT INTO file_hashes (source_id, rel_path, size, mtime_ns, sha256, updated_at, identity)
@@ -193,9 +205,7 @@ class CacheDB:
         with self._lock:
             for attempt in range(2):
                 try:
-                    if self._conn is None:
-                        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-                        self._init_schema_locked(self._conn)
+                    self._ensure_open_locked()
                     self._conn.execute(
                         """
                         INSERT OR REPLACE INTO run_history (
@@ -228,9 +238,7 @@ class CacheDB:
         with self._lock:
             for attempt in range(2):
                 try:
-                    if self._conn is None:
-                        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-                        self._init_schema_locked(self._conn)
+                    self._ensure_open_locked()
                     if job_id:
                         rows = self._conn.execute(
                             "SELECT run_id, job_id, started_at, finished_at, phase, backed_up, unchanged, filtered, skipped, failed, summary_json "

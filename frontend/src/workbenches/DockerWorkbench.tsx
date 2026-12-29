@@ -2384,6 +2384,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         setPendingContainerUpgrades(
           normalizeDockerPendingContainerUpgrades(res.data.pendingContainerUpgrades),
         );
+      } else {
+        setPendingContainerUpgrades(previous => previous.filter(item => item.transactionId !== tx.transactionId));
       }
       await fetchLiveOverview({ clearNoticeOnSuccess: false });
       setStatusNotice(
@@ -3249,9 +3251,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   镜像变更：{tx.originalImage || '--'} → {tx.targetImage || '--'}
                 </div>
                 <div>
-                  备份旧容器 {tx.backupContainerName || '--'}：
-                  {tx.backupExists ? '存在' : '缺失'} · 新容器：
-                  {tx.newContainerExists ? (tx.newContainerRunning ? '运行中' : '已创建未运行') : '不存在'}
+                  {tx.inspectUnknown ? '暂时无法确认容器状态，请刷新后重试。' : <>
+                    备份旧容器 {tx.backupContainerName || '--'}：
+                    {tx.backupExists ? '存在' : '缺失'} · 新容器：
+                    {tx.newContainerExists ? (tx.newContainerRunning ? '运行中' : '已创建未运行') : '不存在'}
+                  </>}
                 </div>
                 {tx.lastError ? <div>上次记录：{tx.lastError}</div> : null}
               </div>

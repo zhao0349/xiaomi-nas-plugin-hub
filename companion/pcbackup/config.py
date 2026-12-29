@@ -169,6 +169,14 @@ def _config_file_lock(config_file: Path) -> Iterator[None]:
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(lock_file, flags, 0o600)
     try:
+        # Windows has no O_NOFOLLOW. Lock the checked regular file, not a
+        # different object opened during replacement (including first use).
+        opened = os.fstat(fd)
+        named = lock_file.lstat()
+        if (not stat.S_ISREG(opened.st_mode) or is_reparse_or_symlink(lock_file, named)
+                or not os.path.samestat(opened, named)
+                or (lock_stat is not None and not os.path.samestat(opened, lock_stat))):
+            raise LocalPathSecurityError("PATH_RACE_DETECTED", "配置锁在打开时已变更")
         if os.name == "nt":
             import msvcrt
             # The lock covers one byte at offset zero, even for an empty file.

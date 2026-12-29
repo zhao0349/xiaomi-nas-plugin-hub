@@ -314,8 +314,11 @@ def verify_catalog_integrity(catalog_dir: Path) -> dict[str, Any]:
 
 
 def _private_path(parts) -> bool:
-    return any(part in FORBIDDEN_NAMES or (part.startswith(".env.") and part not in
-               {".env.example", ".env.sample", ".env.template"}) for part in parts)
+    return any(
+        part in FORBIDDEN_NAMES or part.lower().endswith(".dpapi")
+        or (part.startswith(".env.") and part not in {".env.example", ".env.sample", ".env.template"})
+        for part in parts
+    )
 
 
 def _scan_source(repo_root: Path, catalog_dir: Path | None = None) -> tuple[int, list[tuple[str, str]]]:
@@ -489,7 +492,7 @@ def verify_release_catalog(
                         raise VerificationError("Missing NVR SQLite bridge runtime")
                 elif not allow_missing_mibee_nvr:
                     raise VerificationError("Missing pinned MiBee NVR binary in release bundle")
-            _smoke_verify_vendored_runtime(stage, pkg["bundle"], REPO_ROOT)
+            _smoke_verify_vendored_runtime(stage, pkg["bundle"], source_root)
 
     _raise_scan_issues(issues)
 

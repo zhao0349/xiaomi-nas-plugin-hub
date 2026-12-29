@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -108,6 +109,21 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "NAS inode change-time semantics")
     def test_same_size_edit_with_restored_mtime_is_detected(self):
+        def edit_and_restore_mtime(path, before):
+            path.write_bytes(b"modified")
+            # The stat guard can only observe an edit once ctime has changed.
+            # Retry the timestamp restoration on a coarse clock, not the guard.
+            deadline = time.monotonic() + 3
+            while True:
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                after = path.stat()
+                self.assertEqual((after.st_size, after.st_mtime_ns), (before.st_size, before.st_mtime_ns))
+                if after.st_ctime_ns != before.st_ctime_ns:
+                    return
+                if time.monotonic() >= deadline:
+                    self.skipTest("filesystem did not expose a distinct inode change time")
+                time.sleep(0.01)
+
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             original = root / "data.txt"
@@ -115,8 +131,7 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
             identity = original.stat()
             self.assertEqual(cloud._compute_file_sha1_and_pre128k_upper(original, expected=identity)[0],
                              hashlib.sha1(b"original").hexdigest().upper())
-            original.write_bytes(b"modified")
-            os.utime(original, ns=(identity.st_atime_ns, identity.st_mtime_ns))
+            edit_and_restore_mtime(original, identity)
             with self.assertRaises(cloud.CloudProviderError) as ctx:
                 with cloud._BoundedFileSliceReader(original, 0, 8, expected=identity) as reader:
                     reader.read()
@@ -128,8 +143,7 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
             partial.write_bytes(b"original")
             with cloud._open_regular_file_rb(partial) as fh:
                 verified = cloud._verify_part(fh, 8, hashlib.sha1(b"original").hexdigest(), lambda: True)
-                partial.write_bytes(b"modified")
-                os.utime(partial, ns=(verified.st_atime_ns, verified.st_mtime_ns))
+                edit_and_restore_mtime(partial, verified)
                 with self.assertRaises(cloud.CloudProviderError) as ctx:
                     cloud._publish_download(fh, partial, dest, verified, None)
                 self.assertEqual(ctx.exception.reason, "local_file_changed")

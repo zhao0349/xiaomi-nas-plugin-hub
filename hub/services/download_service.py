@@ -1281,6 +1281,7 @@ class MotrixServerRpcDriver:
 PENDING_TAG_PREFIX = "pending-tag:"
 MOTRIX_BTIH_WATCH_PREFIX = f"{PENDING_TAG_PREFIX}motrix-btih:"
 MOTRIX_FOLLOWUP_WATCH_TTL_SEC = 30
+CANCEL_PAUSE_RETRY_SEC = 30
 
 
 class QbittorrentWebApiDriver:
@@ -2924,9 +2925,49 @@ class DownloadBackend:
         resolver = getattr(self.driver, "resolve_pending_gid", None)
         remaining: list[dict[str, Any]] = []
         dirty = False
+        # A pool can return just as a BT successor appears. While the watch owns
+        # this cancellation, a separate disk retry must not unlink a live payload.
+        watches = {entry.get("id"): entry for entry in pending_list if entry.get("deleteWithFiles")
+                   and str(entry.get("pendingGid") or "").startswith(MOTRIX_BTIH_WATCH_PREFIX)}
+        file_retries = self._state.get("pendingFileCleanup") or []
+        for retry in file_retries:
+            watch = watches.get(retry.get("id"))
+            if watch is not None:
+                watch["watchCleanupPending"] = True
+                dirty = True
+        if dirty:
+            self._state["pendingFileCleanup"] = [retry for retry in file_retries if retry.get("id") not in watches]
         active_gids = {str(t.get("engineGid") or "") for t in self._state["tasks"]}
         has_unresolved_active_pending = any(g.startswith(PENDING_TAG_PREFIX) for g in active_gids)
         allow_network_poll = poll_unresolved or len(pending_list) <= 4
+        expired_artifacts = cleanup_ids if cleanup_ids is not None else set()
+
+        def retry_pause_or_keep_files(record: dict[str, Any], engine_ids: list[str]) -> None:
+            nonlocal dirty
+            now = int(self.wall_clock())
+            # Ordinary pending tags have no expiry while waiting for their GID.
+            # Start their stop-confirmation budget only after a real refusal.
+            if "expiresAt" not in record:
+                record["expiresAt"] = now + CANCEL_PAUSE_RETRY_SEC
+                dirty = True
+            if now < _safe_int(record["expiresAt"], 0):
+                remaining.append(record)
+            else:
+                dirty = True
+                expired_artifacts.add(str(record.get("id") or ""))
+                # Both drivers remove the engine record with file deletion disabled.
+                # Only use IDs the caller already checked against active Hub tasks.
+                unconfirmed = 0
+                for engine_id in engine_ids:
+                    try:
+                        self.driver.apply_action(engine_id, "delete")
+                    except Exception as exc:
+                        unconfirmed += 1
+                        _dl_log(self.provider_id, logging.WARNING, "cancel_engine_record_unconfirmed",
+                                persist=True, task_id=record.get("id"), exc_type=type(exc).__name__)
+                _dl_log(self.provider_id, logging.WARNING, "cancel_scope_expired_files_kept",
+                        persist=True, task_id=record.get("id"), unconfirmed=unconfirmed)
+
         for idx, item in enumerate(pending_list):
             pending_gid = str(item.get("pendingGid") or "")
             item_id = str(item.get("id") or "")
@@ -2998,7 +3039,7 @@ class DownloadBackend:
                                     engine_unreachable = True
                                     break
                         if retry_pause:
-                            remaining.append(item)
+                            retry_pause_or_keep_files(item, stray_ids)
                             continue
                         if engine_unreachable:
                             break
@@ -3108,7 +3149,7 @@ class DownloadBackend:
                             pre_delete_manifest = self._merge_cleanup_manifests(pre_delete_manifest, queried)
                 except Exception as exc:
                     if isinstance(exc, SecurityBoundaryError) and exc.code == "DELETE_SCOPE_CHANGED":
-                        remaining.append(item)
+                        retry_pause_or_keep_files(item, [resolved_gid])
                         continue
                     if _is_engine_unreachable_exc(exc):
                         if item.get("resolvedGid") != resolved_gid:
@@ -3179,6 +3220,8 @@ class DownloadBackend:
             dirty = True
         if dirty:
             self._state["cancelledPending"] = remaining
+            if cleanup_ids is None:
+                self._purge_task_artifacts_locked(expired_artifacts)
         return dirty
 
     def _reconcile_live_tasks_locked(self, *, poll_cancelled: bool = True) -> None:
@@ -4902,6 +4945,16 @@ class DownloadBackend:
             else:
                 target_engine_ids = [gid] if gid else []
 
+            watch_gid = (f"{MOTRIX_BTIH_WATCH_PREFIX}{task_btih}"
+                         if self.provider_id == "motrix" and callable(find_related) and task_btih
+                         and not task.get("serverConfirmedCompleted") else "")
+            if watch_gid:
+                # Already under the task lock. Replacing a superseded watch of the
+                # same hash consumes no extra slot, but never inherits its files.
+                other_watches = [c for c in self._state["cancelledPending"] if c.get("pendingGid") != watch_gid]
+                if len(other_watches) >= MAX_CANCELLED_PENDING_ENTRIES:
+                    raise SecurityBoundaryError("CANCEL_QUEUE_FULL", "待确认撤销的种子任务队列已满，请稍后重试", 409)
+
             pre_delete_manifest: dict[str, Any] = {}
             if delete_with_files and not task.get("serverConfirmedCompleted"):
                 for target_gid in target_engine_ids:
@@ -4927,13 +4980,6 @@ class DownloadBackend:
                     int(HTTPStatus.CONFLICT),
                 )
 
-            should_watch_motrix_followup = (
-                self.provider_id == "motrix" and callable(find_related) and bool(task_btih)
-                and not task.get("serverConfirmedCompleted")
-            )
-            if should_watch_motrix_followup and len(self._state["cancelledPending"]) >= MAX_CANCELLED_PENDING_ENTRIES:
-                raise SecurityBoundaryError("CANCEL_QUEUE_FULL", "待确认撤销的种子任务队列已满，请稍后重试", 409)
-
             removed_engine_ids: set[str] = set()
             for target_gid in target_engine_ids:
                 self.driver.apply_action(target_gid, "delete")
@@ -4945,11 +4991,11 @@ class DownloadBackend:
                     extra_strays = [sid for sid in find_related("", info_hash=task_btih, exclude_task_ids=other_active_gids)
                                     if sid and sid not in removed_engine_ids and sid not in other_active_gids]
                 except Exception:
-                    if not should_watch_motrix_followup:
+                    if not watch_gid:
                         raise
                     extra_strays = []
                     defer_to_watch = True
-                if extra_strays and should_watch_motrix_followup:
+                if extra_strays and watch_gid:
                     # The primary record is gone. A newly materialized BT task cannot
                     # turn that irreversible action into a 409. The durable watcher
                     # must freeze its manifest before applying either file list.
@@ -4969,32 +5015,26 @@ class DownloadBackend:
                     else:
                         self._enqueue_pending_file_cleanup_locked(task, pre_delete_manifest)
                 self._state["tasks"] = other_active_tasks
-                self._reconcile_cancelled_pending_locked(poll_unresolved=False, cleanup_ids=del_cleanup_ids)
-                if should_watch_motrix_followup:
-                    watch_gid = f"{MOTRIX_BTIH_WATCH_PREFIX}{task_btih}"
-                    cancelled_list = list(self._state.get("cancelledPending") or [])
-                    if (
-                        not any(str(c.get("pendingGid") or "") == watch_gid for c in cancelled_list)
-                        and len(cancelled_list) < MAX_CANCELLED_PENDING_ENTRIES
-                    ):
-                        now_watch = int(self.wall_clock())
-                        cancelled_list.append(
-                            {
-                                "id": task_id,
-                                "pendingGid": watch_gid,
-                                "savePath": task["savePath"],
-                                "name": task["name"],
-                                "createdAtNs": int(task.get("createdAtNs") or 0),
-                                "preexistingTarget": task.get("preexistingTarget"),
-                                "serverConfirmedCompleted": False,
-                                "percent": int(task.get("percent") or 0),
-                                "deleteWithFiles": bool(delete_with_files),
-                                "watchCleanupPending": defer_to_watch and delete_with_files,
-                                "cancelledAt": now_watch,
-                                "expiresAt": now_watch + MOTRIX_FOLLOWUP_WATCH_TTL_SEC,
-                            }
-                        )
-                        self._state["cancelledPending"] = cancelled_list
+                if watch_gid:
+                    del_cleanup_ids.update(str(c.get("id") or "") for c in self._state["cancelledPending"]
+                                           if c.get("pendingGid") == watch_gid)
+                    now_watch = int(self.wall_clock())
+                    self._state["cancelledPending"] = [*other_watches, {
+                        "id": task_id,
+                        "pendingGid": watch_gid,
+                        "savePath": task["savePath"],
+                        "name": task["name"],
+                        "createdAtNs": int(task.get("createdAtNs") or 0),
+                        "preexistingTarget": task.get("preexistingTarget"),
+                        "serverConfirmedCompleted": False,
+                        "percent": int(task.get("percent") or 0),
+                        "deleteWithFiles": bool(delete_with_files),
+                        "watchCleanupPending": defer_to_watch and delete_with_files,
+                        "cancelledAt": now_watch,
+                        "expiresAt": now_watch + MOTRIX_FOLLOWUP_WATCH_TTL_SEC,
+                    }]
+                else:
+                    self._reconcile_cancelled_pending_locked(poll_unresolved=False, cleanup_ids=del_cleanup_ids)
                 self._persist_locked()
             except Exception:
                 self._state = del_prev
@@ -5002,7 +5042,7 @@ class DownloadBackend:
                     self._delete_task_cleanup_manifest_locked(task_id)
                 raise
 
-            if should_watch_motrix_followup:
+            if watch_gid:
                 self._wake_reconciler.set()
 
             _dl_log(
@@ -6069,7 +6109,9 @@ class DownloadBackend:
                     self._set_engine_config_owner(cfg_dir, owner_ids)
                 if old_id:
                     docker("rename", old_id, backup_name)
-                candidate_id = docker(*run_argv[1:], timeout=60)
+                run_output = docker(*run_argv[1:], timeout=60)
+                candidate_id = next((line for line in reversed(run_output.splitlines())
+                                     if re.fullmatch(r"[0-9a-f]{12,64}", line)), "")
                 confirm_candidate()
                 self._update_engine_operation_progress(
                     op_id, stage="核验运行状态", progress_mode="indeterminate",
