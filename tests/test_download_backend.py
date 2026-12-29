@@ -969,19 +969,43 @@ class DownloadBackendTest(unittest.TestCase):
             pool_mount = root / "nas" / "pool0"
             (pool_mount / "u10001" / "data" / "MediaLibrary").mkdir(parents=True)
             p_drv, now_c = PendDrv(), [1_800_000_000.0]
-            b_reap = DownloadBackend(provider_id="qbittorrent", state_dir=root / "reap-st", pool_mount=pool_mount, driver=p_drv, wall_clock=lambda: now_c[0], start_reconciler=True, reconcile_poll_sec=0.03)
-            try:
-                t_r = b_reap.create_task(source_uri="https://93.184.216.34/overnight.torrent", save_path="/nas/pool0/u10001/data/MediaLibrary")
-                pg = p_drv.p_gids[0]
-                b_reap.mutate_task(task_id=t_r["id"], action="delete")
-                now_c[0] += 90_000.0
-                p_drv.resolved[pg] = "ffff" * 10
+            def open_backend():
+                return DownloadBackend(provider_id="qbittorrent", state_dir=root / "reap-st", pool_mount=pool_mount,
+                                       driver=p_drv, wall_clock=lambda: now_c[0], start_reconciler=True,
+                                       reconcile_poll_sec=0.03)
+
+            def wait_deleted(gid):
                 deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline and ("ffff" * 10, "delete") not in p_drv.actions:
+                while time.monotonic() < deadline and (gid, "delete") not in p_drv.actions:
                     time.sleep(0.02)
-                self.assertIn(("ffff" * 10, "delete"), p_drv.actions)
-            finally:
+                self.assertIn((gid, "delete"), p_drv.actions)
+
+            target = "/nas/pool0/u10001/data/MediaLibrary"
+            b_reap = open_backend()
+            self.addCleanup(b_reap.close)
+            first = b_reap.create_task(source_uri="https://93.184.216.34/partial.torrent", save_path=target)
+            b_reap.mutate_task(task_id=first["id"], action="delete", delete_with_files=True)
+            marker = b_reap.cleanup_manifests_dir / f"{first['id']}.json"
+            unlink = Path.unlink
+
+            def deny_marker(path, *args, **kwargs):
+                if path == marker:
+                    raise PermissionError(errno.EACCES, "read-only artifact")
+                return unlink(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "unlink", deny_marker):
+                p_drv.resolved[p_drv.p_gids[0]] = "eeee" * 10
+                wait_deleted("eeee" * 10)
+                second = b_reap.create_task(source_uri="https://93.184.216.34/overnight.torrent", save_path=target)
+                b_reap.mutate_task(task_id=second["id"], action="delete")
+                now_c[0] += 90_000.0
+                p_drv.resolved[p_drv.p_gids[-1]] = "ffff" * 10
+                wait_deleted("ffff" * 10)
                 b_reap.close()
+                open_backend().close()
+                self.assertTrue(marker.is_file())
+            open_backend().close()
+            self.assertFalse(marker.exists())
 
     def test_offline_pool_deferred_cleanup_manifest_and_truncation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1937,6 +1961,10 @@ class DownloadBackendTest(unittest.TestCase):
                         for h in (form.get("hashes") or [""])[0].split("|"):
                             if h in qb_state["torrents"] and qb_state.get("honor_stop", True):
                                 qb_state["torrents"][h]["state"] = "stoppedDL"
+                                if "at_stop" in qb_state:
+                                    qb_state["files"][h] = qb_state.pop("at_stop")
+                                if qb_state.pop("complete_at_stop", False):
+                                    qb_state["torrents"][h].update(state="stoppedUP", progress=1, amount_left=0)
                                 if qb_state.get("disconnect_after_stop"):
                                     qb_state["unreachable_hash"] = h
                         return self._send(200, b"Ok.", "text/plain")
@@ -1947,6 +1975,10 @@ class DownloadBackendTest(unittest.TestCase):
                             if h:
                                 qb_state["deleted_hashes"].append(h)
                                 qb_state["torrents"].pop(h.lower(), None)
+                                if qb_state.pop("lose_delete_ack", False):
+                                    qb_state["unreachable_hash"] = h
+                                    self.close_connection = True
+                                    return
                         return self._send(200, b"Ok.", "text/plain")
                     self._send(404, b"")
 
@@ -2057,6 +2089,42 @@ class DownloadBackendTest(unittest.TestCase):
                 qb.mutate_task(task_id=sibling["id"], action="delete")
                 qb_state["pending"].discard(multi_btih)
 
+            # The engine removed the record before the network dropped. Retrying
+            # (including startup) must use the stopped selection, not the first read.
+            for restart, whole_done in ((False, False), (True, False), (True, True)):
+                with self.subTest(lost_delete_ack=True, restart=restart, complete=whole_done):
+                    qb_state["ready"].discard(async_btih)
+                    task = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{async_btih}",
+                                          save_path="/nas/pool0/u10001/data/MediaLibrary")
+                    qb.mutate_task(task_id=task["id"], action="delete", delete_with_files=True)
+                    names = [f"{task['id']}-{suffix}" for suffix in ("done", "unknown", "absent", "off", "partial")]
+                    for name in names:
+                        for leaf in (name, name + ".!qB"):
+                            (media_dir / leaf).write_bytes(b"unchanged!")
+                    rows = [{"name": n, "size": 10, "progress": .5} for n in names]
+                    qb_state["files"][async_btih] = rows
+                    qb_state["at_stop"] = ([{**row, "progress": 1} for row in rows] if whole_done else
+                        [{**rows[0], "progress": 1}, {"name": names[1], "size": 10},
+                         {**rows[3], "priority": 0}, rows[4]])
+                    qb_state.update(lose_delete_ack=True, complete_at_stop=whole_done)
+                    qb_state["ready"].add(async_btih)
+                    qb.get_status()
+                    self.assertNotIn(async_btih, qb_state["torrents"])
+                    self.assertTrue(qb._state["cancelledPending"])
+                    if restart:
+                        qb.close()
+                    del qb_state["unreachable_hash"]
+                    if restart:
+                        qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st",
+                                             pool_mount=pool_mount, driver=qb_drv)
+                        self.addCleanup(qb.close)
+                    else:
+                        qb.get_status()
+                    self.assertFalse(qb._state["cancelledPending"])
+                    for n in names:
+                        for leaf in (n, n + ".!qB"):
+                            self.assertEqual((media_dir / leaf).exists(), whole_done or n != names[-1], leaf)
+
             with self.subTest("unresolved_url_preserves_known_task_scope_and_completion_confirmation"):
                 target = "/nas/pool0/u10001/data/MediaLibrary"
                 known = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{multi_btih}", save_path=target)
@@ -2078,8 +2146,13 @@ class DownloadBackendTest(unittest.TestCase):
                 self.assertIn(known["id"], [t["id"] for t in qb.get_status()["tasks"]])
                 qb_state["torrents"][multi_btih].update(state="downloading", amount_left=5, progress=.5)
                 qb_state["files"][multi_btih][0]["progress"] = .5
+                for name in ("keep-off", "remove-on"):
+                    qb_state["files"][multi_btih].append({"name": name, "size": 10, "progress": .5})
+                    for leaf in (name, name + ".!qB"):
+                        (media_dir / leaf).write_bytes(b"first")
                 qb.mutate_task(task_id=known["id"], action="delete", delete_with_files=True)
                 self.assertEqual(qb_state["torrents"][multi_btih]["state"], "downloading")
+                qb_state["files"][multi_btih][1]["priority"] = 0
                 for path in (payload, sidecar):
                     old = path.stat()
                     temp = media_dir / "replacement"
@@ -2090,6 +2163,9 @@ class DownloadBackendTest(unittest.TestCase):
                 qb.get_status()
                 self.assertIn(multi_btih, qb_state["deleted_hashes"])
                 self.assertEqual((payload.read_bytes(), sidecar.read_bytes()), (b"later", b"later"))
+                for name in ("keep-off", "remove-on"):
+                    for leaf in (name, name + ".!qB"):
+                        self.assertEqual((media_dir / leaf).exists(), name == "keep-off")
                 qb.mutate_task(task_id=alias["id"], action="delete")
 
             with self.subTest("unwritable_capture_slot_downgrades_to_record_only"):

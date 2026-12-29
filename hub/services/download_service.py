@@ -2381,14 +2381,19 @@ class DownloadBackend:
                     return {}, False
         return {}, False
 
-    def _delete_task_snapshot_locked(self, task_id: str) -> None:
-        if SAFE_TASK_ID_RE.fullmatch(task_id):
-            self._task_snapshot_file(task_id).unlink(missing_ok=True)
-            self._task_verified_file(task_id).unlink(missing_ok=True)
-            self._task_cleanup_manifest_file(task_id).unlink(missing_ok=True)
+    def _unlink_unused_artifact(self, path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            # No task refers to this artifact; startup will retry collection.
+            _dl_log(self.provider_id, logging.WARNING, "task_artifact_cleanup_deferred",
+                    artifact=path.parent.name, errno=exc.errno)
 
     def _delete_task_artifacts_locked(self, task_id: str) -> None:
-        self._delete_task_snapshot_locked(task_id)
+        if SAFE_TASK_ID_RE.fullmatch(task_id):
+            for path in (self._task_snapshot_file(task_id), self._task_verified_file(task_id),
+                         self._task_cleanup_manifest_file(task_id)):
+                self._unlink_unused_artifact(path)
 
     def _purge_task_artifacts_locked(self, task_ids: set[str]) -> None:
         if not task_ids:
@@ -2520,6 +2525,30 @@ class DownloadBackend:
             merged_out["infoHash"] = info_hash
         return merged_out
 
+    @staticmethod
+    def _narrow_cancel_scope(first: dict[str, Any], stopped: dict[str, Any]) -> dict[str, Any]:
+        """Repeated reads of one GID can revoke cleanup rights, never grant more."""
+        if stopped.get("engineMissing"):
+            # A lost delete response is recoverable only from a *stopped* snapshot.
+            return first if first.get("stopConfirmed") is True else {"files": [], "cleanupStats": {}}
+        latest = {}
+        for row in stopped.get("files") or []:
+            if not isinstance(row, dict):
+                continue
+            path = str(row.get("path") or row.get("relPath") or "")
+            if path not in latest or _cleanup_incomplete(row) is not True:
+                latest[path] = row
+        files = []
+        for row in first.get("files") or []:
+            if not isinstance(row, dict):
+                continue
+            current = latest.get(str(row.get("path") or row.get("relPath") or ""))
+            if _cleanup_incomplete(row) is True:
+                row = current if current is not None else {**row, "cleanupIncomplete": False}
+            files.append(row)
+        return {**first, "files": files, "stopConfirmed": True,
+                "engineCompleted": bool(first.get("engineCompleted") or stopped.get("engineCompleted"))}
+
     def _task_cleanup_manifest_file(self, task_id: str) -> Path:
         if not SAFE_TASK_ID_RE.fullmatch(task_id):
             raise SecurityBoundaryError("INVALID_TASK_ID", "下载任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
@@ -2529,9 +2558,9 @@ class DownloadBackend:
         self,
         task_id: str,
         manifest: dict[str, Any],
-    ) -> None:
+    ) -> dict[str, Any]:
         if not SAFE_TASK_ID_RE.fullmatch(task_id) or not isinstance(manifest, dict) or not manifest:
-            return
+            return {}
         files = list(manifest.get("files") or [])
         base_doc: dict[str, Any] = {
             "engineCompleted": bool(manifest.get("engineCompleted")),
@@ -2540,6 +2569,8 @@ class DownloadBackend:
             "files": files,
             "cleanupStats": manifest.get("cleanupStats"),
         }
+        if manifest.get("stopConfirmed") is True:
+            base_doc["stopConfirmed"] = True
         raw_dp = manifest.get("diskPath")
         if isinstance(raw_dp, str) and raw_dp.strip():
             base_doc["diskPath"] = raw_dp
@@ -2569,6 +2600,7 @@ class DownloadBackend:
             base_doc["files"] = files[:lo]
             encoded = (json.dumps(base_doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         atomic_write_private_bytes(self._task_cleanup_manifest_file(task_id), encoded, mode=0o600)
+        return base_doc  # Only the scope that actually fit on disk can survive a retry.
 
     def _load_task_cleanup_manifest_locked(self, entry: dict[str, Any]) -> dict[str, Any]:
         task_id = str(entry.get("id") or "")
@@ -2658,17 +2690,17 @@ class DownloadBackend:
                 if snap_file.stem not in retained_snap_ids and (
                     snap_file.is_symlink() or snap_file.is_file()
                 ):
-                    snap_file.unlink(missing_ok=True)
+                    self._unlink_unused_artifact(snap_file)
             for ver_file in self.verified_dir.glob("*.json"):
                 if ver_file.stem not in retained_snap_ids and (
                     ver_file.is_symlink() or ver_file.is_file()
                 ):
-                    ver_file.unlink(missing_ok=True)
+                    self._unlink_unused_artifact(ver_file)
             for cm_file in self.cleanup_manifests_dir.glob("*.json"):
                 if cm_file.stem not in retained_cleanup_ids and (
                     cm_file.is_symlink() or cm_file.is_file()
                 ):
-                    cm_file.unlink(missing_ok=True)
+                    self._unlink_unused_artifact(cm_file)
             return {
                 "downloadLimitMib": max(5, min(500, _safe_int(loaded.get("downloadLimitMib"), default_dl))),
                 "uploadLimitMib": max(1, min(200, _safe_int(loaded.get("uploadLimitMib"), default_ul))),
@@ -3156,8 +3188,8 @@ class DownloadBackend:
                         # Consume once and save the first read-only file scope before
                         # any stop. A later stop or retry can only narrow this scope.
                         self._task_cleanup_manifest_file(item_id).unlink()
-                        pre_delete_manifest = self._capture_cancel_manifest(item, observed)
-                        self._save_task_cleanup_manifest_locked(item_id, pre_delete_manifest)
+                        pre_delete_manifest = self._save_task_cleanup_manifest_locked(
+                            item_id, self._capture_cancel_manifest(item, observed))
                     except (OSError, SecurityBoundaryError) as exc:
                         # Persist the reduced consent before trying any engine action.
                         item["deleteWithFiles"] = False
@@ -3186,9 +3218,19 @@ class DownloadBackend:
                             break
                     continue
                 if item.get("deleteWithFiles"):
-                    pre_delete_manifest = self._merge_cleanup_manifests(
-                        pre_delete_manifest, {**stopped, "cleanupStats": pre_delete_manifest.get("cleanupStats")}
-                    )
+                    final_scope = self._narrow_cancel_scope(pre_delete_manifest, stopped)
+                    if final_scope != pre_delete_manifest:
+                        try:
+                            final_scope = self._save_task_cleanup_manifest_locked(item_id, final_scope)
+                        except (OSError, SecurityBoundaryError) as exc:
+                            # Commit record-only consent before we can remove the engine record.
+                            item["deleteWithFiles"] = False
+                            _dl_log(self.provider_id, logging.WARNING, "cancel_scope_not_saved_files_kept",
+                                    persist=True, task_id=item_id, exc_type=type(exc).__name__)
+                            remaining.append(item)
+                            dirty = True
+                            continue
+                    pre_delete_manifest = final_scope
             if pending_hashes:
                 remaining.append(item)
                 continue
@@ -3985,6 +4027,7 @@ class DownloadBackend:
         if (
             not confirmed_done
             and not engine_done
+            and not pre_delete_manifest.get("stopConfirmed")
             and not manifest_files_raw
             and not verified_files_raw
             and not manifest_disk_paths
@@ -4884,11 +4927,14 @@ class DownloadBackend:
                             if wrote_cleanup_manifest:
                                 if expected_completed is False and stopped.get("engineCompleted"):
                                     raise SecurityBoundaryError("DELETE_SCOPE_CHANGED", "下载引擎已完成，请重新确认", 409)
-                                manifest = self._merge_cleanup_manifests(
-                                    manifest, {**stopped, "cleanupStats": manifest.get("cleanupStats")}
-                                )
+                                manifest = self._narrow_cancel_scope(manifest, stopped)
                         if wrote_cleanup_manifest:
-                            self._save_task_cleanup_manifest_locked(task_id, manifest)
+                            try:
+                                self._save_task_cleanup_manifest_locked(task_id, manifest)
+                            except (OSError, SecurityBoundaryError) as exc:
+                                cancel_entry["deleteWithFiles"] = False
+                                _dl_log(self.provider_id, logging.WARNING, "cancel_scope_not_saved_files_kept",
+                                        persist=True, task_id=task_id, exc_type=type(exc).__name__)
                 del_prev = copy.deepcopy(self._state)
                 try:
                     self._state["cancelledPending"] = [*cancelled_list, cancel_entry]
@@ -4897,7 +4943,7 @@ class DownloadBackend:
                 except Exception:
                     self._state = del_prev
                     if wrote_cleanup_manifest:
-                        self._delete_task_cleanup_manifest_locked(task_id)
+                        self._unlink_unused_artifact(self._task_cleanup_manifest_file(task_id))
                     raise
                 self._wake_reconciler.set()
                 if not delete_with_files:
