@@ -3131,25 +3131,49 @@ class DownloadBackend:
             if cached_resolved != resolved_gid:
                 item = {**item, "resolvedGid": resolved_gid}
                 dirty = True
-            # A remote torrent URL may still resolve to this exact GID. Even
-            # pausing it would interrupt its other owner.
-            if None in pending_hashes or resolved_gid.lower() in pending_hashes:
-                remaining.append(item)
-                continue
             pre_delete_manifest = {}
-            capture_pending = False
+            observed = None
             if item.get("deleteWithFiles"):
                 try:
                     pre_delete_manifest = self._load_task_cleanup_manifest_locked(item)
-                    capture_pending = pre_delete_manifest.get("capturePending") is True
                 except OSError as exc:
                     _dl_log(self.provider_id, logging.WARNING, "cancel_scope_unreadable_files_kept",
                             persist=True, task_id=item_id, exc_type=type(exc).__name__)
                     remaining.append(item)
                     continue
+                if pre_delete_manifest.get("capturePending") is True:
+                    try:
+                        observed = self.driver.query_task_completion(resolved_gid)
+                    except KeyError:
+                        observed = {"engineMissing": True}
+                    except Exception as exc:
+                        remaining.append(item)
+                        if _is_engine_unreachable_exc(exc):
+                            remaining.extend(pending_list[idx + 1 :])
+                            break
+                        continue
+                    try:
+                        # Consume once and save the first read-only file scope before
+                        # any stop. A later stop or retry can only narrow this scope.
+                        self._task_cleanup_manifest_file(item_id).unlink()
+                        pre_delete_manifest = self._capture_cancel_manifest(item, observed)
+                        self._save_task_cleanup_manifest_locked(item_id, pre_delete_manifest)
+                    except (OSError, SecurityBoundaryError) as exc:
+                        # Persist the reduced consent before trying any engine action.
+                        item["deleteWithFiles"] = False
+                        _dl_log(self.provider_id, logging.WARNING, "cancel_scope_not_saved_files_kept",
+                                persist=True, task_id=item_id, exc_type=type(exc).__name__)
+                        remaining.append(item)
+                        dirty = True
+                        continue
+            # A remote torrent URL may still resolve to this exact GID. Even
+            # pausing it would interrupt its other owner; reading above is safe.
+            if None in pending_hashes or resolved_gid.lower() in pending_hashes:
+                remaining.append(item)
+                continue
             if not item.get("serverConfirmedCompleted") and (item.get("deleteWithFiles") or pending_hashes):
                 try:
-                    stopped = self._stopped_cancel_state(resolved_gid)
+                    stopped = self._stopped_cancel_state(resolved_gid, observed)
                 except KeyError:
                     stopped = {"engineMissing": True}
                 except Exception as exc:
@@ -3162,28 +3186,9 @@ class DownloadBackend:
                             break
                     continue
                 if item.get("deleteWithFiles"):
-                    if capture_pending:
-                        # Transient stop failures need to retry; spend the permission
-                        # immediately before the first actual capture, not before stopping.
-                        try:
-                            self._task_cleanup_manifest_file(item_id).unlink()
-                        except OSError as exc:
-                            _dl_log(self.provider_id, logging.WARNING, "cancel_scope_unreadable_files_kept",
-                                    persist=True, task_id=item_id, exc_type=type(exc).__name__)
-                            remaining.append(item)
-                            continue
-                        pre_delete_manifest = self._capture_cancel_manifest(item, stopped)
-                        try:
-                            self._save_task_cleanup_manifest_locked(item_id, pre_delete_manifest)
-                        except (OSError, SecurityBoundaryError) as exc:
-                            item["deleteWithFiles"] = False
-                            _dl_log(self.provider_id, logging.WARNING, "cancel_scope_not_saved_files_kept",
-                                    persist=True, task_id=item_id, exc_type=type(exc).__name__)
-                            dirty = True
-                    else:
-                        pre_delete_manifest = self._merge_cleanup_manifests(
-                            pre_delete_manifest, {**stopped, "cleanupStats": pre_delete_manifest.get("cleanupStats")}
-                        )
+                    pre_delete_manifest = self._merge_cleanup_manifests(
+                        pre_delete_manifest, {**stopped, "cleanupStats": pre_delete_manifest.get("cleanupStats")}
+                    )
             if pending_hashes:
                 remaining.append(item)
                 continue
@@ -4050,8 +4055,9 @@ class DownloadBackend:
         """Capture scope while the engine still has a record, never on deferred unlink."""
         return self._capture_cancel_manifest(task, self._stopped_cancel_state(gid))
 
-    def _stopped_cancel_state(self, gid: str) -> dict[str, Any]:
-        doc = self.driver.query_task_completion(gid)
+    def _stopped_cancel_state(self, gid: str, doc: dict[str, Any] | None = None) -> dict[str, Any]:
+        if doc is None:
+            doc = self.driver.query_task_completion(gid)
         idle = {"paused", "stopped", "pauseddl", "stoppeddl", "pausedup", "stoppedup",
                 "error", "missingfiles", "completed", "failed"}
         def needs_stop(state: dict[str, Any]) -> bool:
@@ -4065,9 +4071,9 @@ class DownloadBackend:
             except Exception as exc:
                 if _is_engine_unreachable_exc(exc):
                     raise
-                raise SecurityBoundaryError("DELETE_SCOPE_CHANGED", "无法确认引擎已停写，请刷新后重试或仅删除记录", 409) from exc
+                raise SecurityBoundaryError("DELETE_SCOPE_CHANGED", "无法确认引擎已停写，请等待引擎停止后重试", 409) from exc
             if needs_stop(doc):
-                raise SecurityBoundaryError("DELETE_SCOPE_CHANGED", "引擎尚未确认停写，请刷新后重试或仅删除记录", 409)
+                raise SecurityBoundaryError("DELETE_SCOPE_CHANGED", "引擎尚未确认停写，请等待引擎停止后重试", 409)
         return doc
 
     def _capture_cancel_manifest(self, task: dict[str, Any], doc: dict[str, Any]) -> dict[str, Any]:
@@ -4856,25 +4862,33 @@ class DownloadBackend:
                     "deleteWithFiles": bool(delete_with_files),
                     "cancelledAt": int(self.wall_clock()),
                 }
-                stopped = None
-                if not gid.startswith(PENDING_TAG_PREFIX):
-                    cancel_entry["resolvedGid"] = gid
-                    if (None not in pending_hashes and gid.lower() not in pending_hashes
-                            and not task.get("serverConfirmedCompleted")):
-                        try:
-                            stopped = self._stopped_cancel_state(gid)
-                        except KeyError:
-                            stopped = {"engineMissing": True}
                 wrote_cleanup_manifest = delete_with_files and not task.get("serverConfirmedCompleted")
-                if wrote_cleanup_manifest:
-                    if stopped is None:
-                        # The GID is not uniquely owned yet. Reserve one capture in
-                        # the same manifest slot; absence never grants permission.
+                if gid.startswith(PENDING_TAG_PREFIX):
+                    if wrote_cleanup_manifest:
+                        # Only an unresolved GID needs permission for a first capture.
                         atomic_write_private_bytes(self._task_cleanup_manifest_file(task_id), b'{"capturePending":true}\n')
-                    else:
-                        if expected_completed is False and stopped.get("engineCompleted"):
-                            raise SecurityBoundaryError("DELETE_SCOPE_CHANGED", "下载引擎已完成，请重新确认", 409)
-                        self._save_task_cleanup_manifest_locked(task_id, self._capture_cancel_manifest(task, stopped))
+                else:
+                    cancel_entry["resolvedGid"] = gid
+                    can_stop = None not in pending_hashes and gid.lower() not in pending_hashes
+                    if not task.get("serverConfirmedCompleted") and (wrote_cleanup_manifest or can_stop):
+                        try:
+                            observed = self.driver.query_task_completion(gid)
+                        except KeyError:
+                            observed = {"engineMissing": True}
+                        if wrote_cleanup_manifest:
+                            if expected_completed is False and observed.get("engineCompleted"):
+                                raise SecurityBoundaryError("DELETE_SCOPE_CHANGED", "下载引擎已完成，请重新确认", 409)
+                            manifest = self._capture_cancel_manifest(task, observed)
+                        if can_stop:
+                            stopped = self._stopped_cancel_state(gid, observed)
+                            if wrote_cleanup_manifest:
+                                if expected_completed is False and stopped.get("engineCompleted"):
+                                    raise SecurityBoundaryError("DELETE_SCOPE_CHANGED", "下载引擎已完成，请重新确认", 409)
+                                manifest = self._merge_cleanup_manifests(
+                                    manifest, {**stopped, "cleanupStats": manifest.get("cleanupStats")}
+                                )
+                        if wrote_cleanup_manifest:
+                            self._save_task_cleanup_manifest_locked(task_id, manifest)
                 del_prev = copy.deepcopy(self._state)
                 try:
                     self._state["cancelledPending"] = [*cancelled_list, cancel_entry]

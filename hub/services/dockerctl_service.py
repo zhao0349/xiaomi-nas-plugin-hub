@@ -99,11 +99,14 @@ def _dk_log(level: int, event: str, *, persist: bool = False, **fields: Any) -> 
 
 def _upgrade_state_name(state: Any) -> str:
     if isinstance(state, dict):
+        status = state.get("Status")
+        # Docker marks a container dead before its removal finishes.
+        if status == "removing":
+            return status
         for flag in ("Dead", "Restarting", "Paused"):
             if state.get(flag):
                 return flag.lower()
-        status = state.get("Status")
-        if status in ("paused", "restarting", "dead", "removing"):
+        if status in ("paused", "restarting", "dead"):
             return status
         if status in ("running", "created", "exited") and state.get("Running") is (status == "running"):
             return status

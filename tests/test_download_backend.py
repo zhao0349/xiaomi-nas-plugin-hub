@@ -1937,6 +1937,8 @@ class DownloadBackendTest(unittest.TestCase):
                         for h in (form.get("hashes") or [""])[0].split("|"):
                             if h in qb_state["torrents"] and qb_state.get("honor_stop", True):
                                 qb_state["torrents"][h]["state"] = "stoppedDL"
+                                if qb_state.get("disconnect_after_stop"):
+                                    qb_state["unreachable_hash"] = h
                         return self._send(200, b"Ok.", "text/plain")
                     if raw_p == "/api/v2/torrents/delete":
                         if qb_state.get("refuse_delete"):
@@ -1998,11 +2000,13 @@ class DownloadBackendTest(unittest.TestCase):
                 sibling = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{multi_btih}",
                                          save_path="/nas/pool0/u10001/data/Sibling")
                 qb.mutate_task(task_id=first["id"], action="delete", delete_with_files=True)
-                names = ("changed", "unchanged", "later-sidecar")
+                names = ("changed", "unchanged", "later-sidecar", "stop-changed")
                 for name in names:
                     (media_dir / name).write_bytes(b"first")
                 sidecar = media_dir / "changed.!qB"
                 sidecar.write_bytes(b"first")
+                stop_sidecar = media_dir / "stop-changed.!qB"
+                stop_sidecar.write_bytes(b"first")
                 qb_state["files"][async_btih] = [{"name": n, "size": 10, "progress": 0.5} for n in names]
                 qb_state["ready"].add(async_btih)
                 # Resolving the hash doesn't imply an engine is still reachable,
@@ -2015,12 +2019,20 @@ class DownloadBackendTest(unittest.TestCase):
                 self.assertEqual(qb_state["torrents"][async_btih]["state"], "metaDL")
                 self.assertFalse(qb_state["deleted_hashes"])
                 qb_state["honor_stop"] = True
+                qb_state["disconnect_after_stop"] = True
                 qb.close()
                 qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
                 self.addCleanup(qb.close)
                 self.assertEqual(qb_state["torrents"][async_btih]["state"], "stoppedDL")
                 self.assertEqual(qb_state["torrents"][multi_btih]["state"], "metaDL")
                 self.assertFalse(qb_state["deleted_hashes"])
+                del qb_state["disconnect_after_stop"], qb_state["unreachable_hash"]
+                for path in (media_dir / "stop-changed", stop_sidecar):
+                    old = path.stat()
+                    temp = media_dir / "replacement"
+                    temp.write_bytes(b"later")
+                    os.utime(temp, ns=(old.st_atime_ns, old.st_mtime_ns))
+                    temp.replace(path)
                 qb_state["refuse_delete"] = True
                 qb_state["ready"].add(multi_btih)
                 qb.get_status()
@@ -2038,10 +2050,71 @@ class DownloadBackendTest(unittest.TestCase):
                 self.assertEqual(qb_state["deleted_hashes"], [async_btih])
                 self.assertEqual([(media_dir / "changed").read_bytes(), sidecar.read_bytes(),
                                   (media_dir / "later-sidecar.!qB").read_bytes()], [b"later", b"later", b"new"])
+                self.assertEqual((media_dir / "stop-changed").read_bytes(), b"later")
+                self.assertEqual(stop_sidecar.read_bytes(), b"later")
                 self.assertFalse((media_dir / "unchanged").exists())
                 self.assertFalse((media_dir / "later-sidecar").exists())
                 qb.mutate_task(task_id=sibling["id"], action="delete")
                 qb_state["pending"].discard(multi_btih)
+
+            with self.subTest("unresolved_url_preserves_known_task_scope_and_completion_confirmation"):
+                target = "/nas/pool0/u10001/data/MediaLibrary"
+                known = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{multi_btih}", save_path=target)
+                payload = media_dir / "shared-part"
+                sidecar = media_dir / "shared-part.!qB"
+                payload.write_bytes(b"first"); sidecar.write_bytes(b"first")
+                qb_state["torrents"][multi_btih] = {"hash": multi_btih, "state": "uploading",
+                                                     "size": 10, "amount_left": 0, "progress": 1,
+                                                     "save_path": str(media_dir)}
+                qb_state["files"][multi_btih] = [{"name": payload.name, "size": 10, "progress": 1}]
+                qb_state["ready"].discard(async_btih)
+                qb_state["deleted_hashes"].clear()
+                alias = qb.create_task(source_uri=f"https://93.184.216.34/{async_btih}.torrent",
+                                       save_path="/nas/pool0/u10001/data/Sibling")
+                with self.assertRaises(SecurityBoundaryError) as conflict:
+                    qb.mutate_task(task_id=known["id"], action="delete", delete_with_files=True,
+                                   expected_completed=False)
+                self.assertEqual(conflict.exception.code, "DELETE_SCOPE_CHANGED")
+                self.assertIn(known["id"], [t["id"] for t in qb.get_status()["tasks"]])
+                qb_state["torrents"][multi_btih].update(state="downloading", amount_left=5, progress=.5)
+                qb_state["files"][multi_btih][0]["progress"] = .5
+                qb.mutate_task(task_id=known["id"], action="delete", delete_with_files=True)
+                self.assertEqual(qb_state["torrents"][multi_btih]["state"], "downloading")
+                for path in (payload, sidecar):
+                    old = path.stat()
+                    temp = media_dir / "replacement"
+                    temp.write_bytes(b"later")
+                    os.utime(temp, ns=(old.st_atime_ns, old.st_mtime_ns))
+                    temp.replace(path)
+                qb_state["ready"].add(async_btih)
+                qb.get_status()
+                self.assertIn(multi_btih, qb_state["deleted_hashes"])
+                self.assertEqual((payload.read_bytes(), sidecar.read_bytes()), (b"later", b"later"))
+                qb.mutate_task(task_id=alias["id"], action="delete")
+
+            with self.subTest("unwritable_capture_slot_downgrades_to_record_only"):
+                qb_state["ready"].discard(async_btih)
+                t = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{async_btih}",
+                                   save_path="/nas/pool0/u10001/data/MediaLibrary")
+                qb.mutate_task(task_id=t["id"], action="delete", delete_with_files=True)
+                part = media_dir / "denied-part"
+                part.write_bytes(b"first")
+                qb_state["files"][async_btih] = [{"name": part.name, "size": 10, "progress": .5}]
+                qb_state["ready"].add(async_btih)
+                permit = qb._task_cleanup_manifest_file(t["id"])
+                real_unlink = Path.unlink
+                def deny_unlink(path, *args, **kwargs):
+                    if path == permit:
+                        raise OSError(errno.EACCES, "manifest directory temporarily unwritable")
+                    return real_unlink(path, *args, **kwargs)
+                with mock.patch.object(Path, "unlink", deny_unlink):
+                    qb.get_status()
+                self.assertEqual(qb_state["torrents"][async_btih]["state"], "metaDL")
+                qb.close()
+                qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
+                self.addCleanup(qb.close)
+                self.assertNotIn(async_btih, qb_state["torrents"])
+                self.assertEqual(part.read_bytes(), b"first")
 
             with self.subTest("unresolved_torrent_url_can_share_the_cancelled_gid"):
                 target = "/nas/pool0/u10001/data/MediaLibrary"

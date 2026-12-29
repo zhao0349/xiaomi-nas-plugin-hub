@@ -2838,8 +2838,19 @@ class DockerCtlBackendTest(unittest.TestCase):
                 dk.recover_container_upgrade(transaction_id=tx_id2, action="finalize", confirmed_state="paused")
             row, = dk.list_pending_container_upgrades()
             self.assertEqual((row["newContainerState"], row["canFinalize"]), ("restarting", True))
+            # Docker 20.10 may already mark a container dead while removing it.
+            # A stale confirmation for "dead" cannot authorize loss of the backup.
+            new_state.update(Running=False, Status="removing", Restarting=False, Dead=True)
+            row, = dk.list_pending_container_upgrades()
+            self.assertEqual((row["newContainerState"], row["canFinalize"]), ("removing", False))
+            with self.assertRaises(SecurityBoundaryError) as removing:
+                dk.recover_container_upgrade(transaction_id=tx_id2, action="finalize", confirmed_state="dead")
+            self.assertEqual((removing.exception.code, removing.exception.status), ("RECOVERY_STATE_CHANGED", 409))
+            self.assertEqual(set(eng2.containers), {orig_id, new_id})
+            self.assertTrue((tx_dir / f"{tx_id2}.json").is_file())
+            new_state.update(Running=True, Status="restarting", Restarting=True, Dead=False)
             rec_fin = dk.recover_container_upgrade(transaction_id=tx_id2, action="finalize",
-                                                   confirmed_state=row["newContainerState"])
+                                                   confirmed_state="restarting")
             self.assertEqual((rec_fin["action"], rec_fin["pendingContainerUpgrades"]), ("finalize", []))
             self.assertNotIn(orig_id, eng2.containers)
             self.assertEqual(eng2.containers[new_id]["Name"], "/jellyfin")
