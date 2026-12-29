@@ -8,6 +8,7 @@ import tarfile
 import http.server
 import socket
 import threading
+import time
 import urllib.request
 from unittest.mock import AsyncMock
 import io
@@ -88,34 +89,44 @@ class HubRuntimeRecoveryTests(unittest.TestCase):
             self.assertTrue(output.endswith(b"yes"))
         asyncio.run(scenario())
 
-    def _auto(self, root, hub_updater=None):
+    def _auto(self, root, hub_updater=None, **clocks):
         installer = SimpleNamespace(hub_root=root, root=root, installed=lambda: {})
         return AutoUpdater(installer=installer, hub_updater=hub_updater or Mock(),
             distribution=Mock(), operation_coordinator=HubOperationCoordinator(), online_catalog=False,
             load_sampler=Mock(sample=Mock(return_value=None)), monotonic_clock=lambda: 100.0,
-            plugin_health_prober=Mock())
+            plugin_health_prober=Mock(), **clocks)
 
     def test_pending_async_update_reconciles_without_restart(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            hub_update = HubUpdater(SimpleNamespace(hub_root=root))
-            au = self._auto(root, hub_update)
-            pending = {"fromVersion": HUB_VERSION, "toVersion": "99.0.0", "startedAt": 1}
-            au._state["pendingAutoHub"] = pending
-            atomic_write_private_json(hub_update._state_file, {"status": "installing"})
-            # The systemctl probe fails once, recovers, then confirms that the worker stopped.
-            with patch.object(hub_update, "_update_unit_active", side_effect=[OSError("unavailable"), True, False]) as probe:
-                for _ in range(2):
+        # During the quiet window, the status page also probes the update unit.
+        # Model worker state per tick, not per read, in both time windows.
+        for hour in (2, 12):
+            with self.subTest(hour=hour), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                hub_update = HubUpdater(SimpleNamespace(hub_root=root, root=root, execute_system=False))
+                au = self._auto(root, hub_update, wall_clock=lambda: hour * 3600, local_time_fn=time.gmtime)
+                pending = {"fromVersion": HUB_VERSION, "toVersion": "99.0.0", "startedAt": 1}
+                au._state["pendingAutoHub"] = pending
+                atomic_write_private_json(hub_update._state_file, {"status": "installing"})
+                with patch.object(hub_update, "_update_unit_active") as probe:
+                    # The systemctl probe fails, recovers, then confirms that the worker stopped.
+                    for error in (OSError("unavailable"), None):
+                        probe.side_effect = error
+                        probe.return_value = True
+                        before = probe.call_count
+                        au.run_once()
+                        self.assertEqual(probe.call_count - before, 1)
+                        self.assertFalse(au.status()["history"])
+                        self.assertEqual(au._state["pendingAutoHub"], pending)
+                        self.assertFalse(au._state["failures"])
+                    probe.side_effect = None
+                    probe.return_value = False
+                    before = probe.call_count
                     au.run_once()
-                    self.assertEqual(au._state["pendingAutoHub"], pending)
-                    self.assertFalse(au._state["failures"])
-                    self.assertFalse(au.status()["history"])
-                au.run_once()
-                au.run_once()
-            self.assertEqual(probe.call_count, 3)
-            self.assertIsNone(au._state["pendingAutoHub"])
-            self.assertEqual(au._state["failures"]["hub"]["count"], 1)
-            self.assertEqual([h["status"] for h in au.status()["history"]], ["failed"])
+                    au.run_once()
+                    self.assertEqual(probe.call_count - before, 1)
+                self.assertIsNone(au._state["pendingAutoHub"])
+                self.assertEqual(au._state["failures"]["hub"]["count"], 1)
+                self.assertEqual([h["status"] for h in au.status()["history"]], ["failed"])
 
     def test_pending_async_failure_reconciles_after_manual_check(self):
         with tempfile.TemporaryDirectory() as tmp:
