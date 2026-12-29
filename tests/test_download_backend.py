@@ -217,7 +217,7 @@ class DownloadBackendTest(unittest.TestCase):
                     self.assertEqual((status, stale["errorCode"]), (409, "DELETE_SCOPE_CHANGED"))
                     # Deferred cancellation handles the same late engine result without a modal.
                     with backend._lock:
-                        self.assertTrue(backend._cleanup_task_files_locked(task_before, backend.driver.query_task_completion(gid)))
+                        backend._cleanup_task_files_locked(task_before, backend.driver.query_task_completion(gid))
                     self.assertEqual(payload_file.read_bytes(), b"iso-bytes-12")
                     st_v, v_doc = _http_req(f"{base}/api/tasks/action", post_h, {"taskId": tid, "action": "verify_complete"})
                     self.assertEqual((st_v, v_doc["task"]["serverConfirmedCompleted"], v_doc["task"]["status"], v_doc["task"]["category"]), (200, True, "completed", "completed"))
@@ -552,8 +552,9 @@ class DownloadBackendTest(unittest.TestCase):
                 tf.unlink(); tf.write_bytes(b"LATER8BY")
                 os.utime(tf, ns=(time.time_ns() + 10_000_000, time.time_ns() + 10_000_000))
                 b.mutate_task(task_id=t2["id"], action="verify_complete")
-                b.mutate_task(task_id=t2["id"], action="delete", delete_with_files=True)
+                reply = b.mutate_task(task_id=t2["id"], action="delete", delete_with_files=True)
                 self.assertEqual(tf.read_bytes(), b"LATER8BY")
+                self.assertEqual(reply.get("unverifiedFilesKept"), 1)
 
             with self.subTest("delete_preserves_later_sidecars_and_active_sibling_files"):
                 later_a = media_host / "file-a.bin.aria2"; later_a.write_bytes(b"keep-aria2")
@@ -607,17 +608,37 @@ class DownloadBackendTest(unittest.TestCase):
 
             doc.update(engineCompleted=False, status="downloading")
             doc["files"][0]["completedBytes"] = 5
+            sidecar = save / "test.bin.aria2"
+            sidecar.write_bytes(b"old")
             def change_on_remove(_gid, action):
                 if action == "pause":
                     doc["status"] = "paused"
                 elif action == "delete":
                     # A finishing write after the last engine query changes the fingerprint.
                     payload.write_bytes(b"first-last")
+                    old = sidecar.stat()
+                    replacement = save / "replacement"
+                    replacement.write_bytes(b"new")
+                    replacement.replace(sidecar)
+                    os.utime(sidecar, ns=(old.st_atime_ns, old.st_mtime_ns))
             with mock.patch.object(driver, "apply_action", side_effect=change_on_remove):
-                delete()
+                reply = delete()
             self.assertEqual(payload.read_bytes(), b"first-last")
+            self.assertEqual(sidecar.read_bytes(), b"new")
+            self.assertEqual(reply.get("unverifiedFilesKept"), 2)
             self.assertEqual(lone.read_bytes(), b"unrelated")
             self.assertEqual(raw.read_bytes(), b"other")
+            # Even unchanged partial bytes are not ours to delete when the
+            # initial directory snapshot did not fit. Do not report full cleanup.
+            with mock.patch.object(dl_mod, "MAX_TASK_SNAPSHOT_BYTES", 64):
+                second = backend.create_task(source_uri="https://93.184.216.34/other.bin", save_path=task["savePath"])
+            part = save / "other.bin"
+            part.write_bytes(b"first")
+            driver.completion_by_gid["gid-2"] = {"status": "paused",
+                "files": [{"path": str(part), "size": 10, "completedBytes": 5}]}
+            reply = backend.mutate_task(task_id=second["id"], action="delete", delete_with_files=True)
+            self.assertEqual(part.read_bytes(), b"first")
+            self.assertEqual(reply.get("unverifiedFilesKept"), 1)
 
     def test_motrix_handoff_after_primary_removal_keeps_watch_until_paused(self) -> None:
         class FollowingDriver(StubDownloadDriver):
@@ -706,9 +727,12 @@ class DownloadBackendTest(unittest.TestCase):
         ih = "1" * 40
         other = "2" * 40
         class Driver(StubDownloadDriver):
+            available = False
             def find_related_task_ids(self, gid, *, info_hash="", **_kw):
-                if info_hash == other:
+                if info_hash == other and not self.available:
                     raise SecurityBoundaryError("ENGINE_UNAVAILABLE", "temporarily offline", 503)
+                if info_hash and info_hash != ih:
+                    return []
                 return [gid] if gid else ["late"]
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -739,7 +763,14 @@ class DownloadBackendTest(unittest.TestCase):
                     backend.mutate_task(task_id=task["id"], action="delete", delete_with_files=True)
                 self.assertEqual(err.exception.code, "CANCEL_QUEUE_FULL")
                 self.assertNotIn(("gid-1", "delete"), drv.actions)
-            reply = backend.mutate_task(task_id=task["id"], action="delete", delete_with_files=True)
+            # Over four watches: the fast pass skips remote polls. On capacity
+            # pressure, reclaim expired watches before refusing the live task.
+            backend._state["cancelledPending"].extend(
+                {"id": f"mx-old-{n}", "pendingGid": watch + str(n)*40, "expiresAt": 0} for n in (3, 4, 5)
+            )
+            drv.available = True
+            with mock.patch.object(dl_mod, "MAX_CANCELLED_PENDING_ENTRIES", 4):
+                reply = backend.mutate_task(task_id=task["id"], action="delete", delete_with_files=True)
             self.assertTrue(reply["deferredFileCleanup"])
             saved = json.loads(backend.state_file.read_text())["cancelledPending"]
             (entry,) = [row for row in saved if row["pendingGid"] == watch+ih]
@@ -803,7 +834,9 @@ class DownloadBackendTest(unittest.TestCase):
                                        save_path="/nas/pool0/u10001/data/files")
             gid = backend._state["tasks"][0]["engineGid"]
             keep, remove = save / "changed", save / "unchanged"
-            for target in (keep, remove):
+            sidecar = save / "changed.!qB"
+            late = save / "unchanged.!qB"
+            for target in (keep, remove, sidecar):
                 target.write_bytes(b"old")
             driver.completion_by_gid[gid] = {
                 "status": "paused", "engineCompleted": False,
@@ -817,16 +850,20 @@ class DownloadBackendTest(unittest.TestCase):
                                             expected_completed=False)
             self.assertTrue(reply["deferredFileCleanup"])
             backend.close()
-            elsewhere = offline / keep.relative_to(pool)
-            before = elsewhere.stat()
-            elsewhere.with_suffix(".new").write_bytes(b"new")
-            elsewhere.with_suffix(".new").replace(elsewhere)
-            os.utime(elsewhere, ns=(before.st_atime_ns, before.st_mtime_ns))
+            for original in (keep, sidecar):
+                elsewhere = offline / original.relative_to(pool)
+                before = elsewhere.stat()
+                elsewhere.with_suffix(".new").write_bytes(b"new")
+                elsewhere.with_suffix(".new").replace(elsewhere)
+                os.utime(elsewhere, ns=(before.st_atime_ns, before.st_mtime_ns))
+            (offline / late.relative_to(pool)).write_bytes(b"new")
             offline.rename(pool)
             after_restart = DownloadBackend(**kwargs)
             self.addCleanup(after_restart.close)
             self.assertEqual(keep.read_bytes(), b"new")
             self.assertFalse(remove.exists())
+            self.assertEqual(sidecar.read_bytes(), b"new")
+            self.assertEqual(late.read_bytes(), b"new")
             self.assertFalse(after_restart._state["pendingFileCleanup"])
 
     def test_duplicate_magnet_and_torrent_409_rejected(self) -> None:
@@ -1080,7 +1117,7 @@ class DownloadBackendTest(unittest.TestCase):
                     creds_file.write_bytes(b"{")
                     with mock.patch.object(dl_mod, "resolve_data_owner_ids", return_value=(10003, 10001)):
                         for was_running in (True, False):
-                            containers[cname]["State"]["Running"] = was_running
+                            containers[cname]["State"] = {"Running": was_running, "Status": "running" if was_running else "exited"}
                             cmd_log.clear()
                             with self.assertRaises(SecurityBoundaryError) as failed:
                                 qb.deploy_managed_engine()
@@ -1089,7 +1126,7 @@ class DownloadBackendTest(unittest.TestCase):
                             self.assertEqual(changes, ["stop", "start"] if was_running else [])
                             self.assertEqual(containers[cname]["State"]["Running"], was_running)
                         creds_file.write_bytes(original_creds)
-                        containers[cname]["State"]["Running"] = True
+                        containers[cname]["State"] = {"Running": True, "Status": "running"}
                         cmd_log.clear()
                         self.assertTrue(qb.deploy_managed_engine()["ok"])
                         changes = [c[1] for c in cmd_log if c[1] in ("stop", "rm", "run", "start")]
@@ -1097,16 +1134,22 @@ class DownloadBackendTest(unittest.TestCase):
                         # If the replacement run fails, keep the working engine and
                         # its current state rather than requiring a fresh reinstall.
                         original_runner = qb.cmd_runner
+                        old_id = containers[cname]["Id"]
                         def run_failure(argv, timeout):
-                            if argv[1] == "run":
+                            if argv[1] == "run" and not paused:
                                 return 1, "", "synthetic start failure"
-                            return original_runner(argv, timeout)
-                        with mock.patch.object(qb, "cmd_runner", side_effect=run_failure):
-                            with self.assertRaises(SecurityBoundaryError) as failed:
-                                qb.deploy_managed_engine()
+                            result = original_runner(argv, timeout)
+                            if argv[1] == "run":
+                                containers[cname]["State"] = {"Running": True, "Status": "paused", "Paused": True}
+                            return result
+                        for paused in (False, True):
+                            with mock.patch.object(qb, "cmd_runner", side_effect=run_failure):
+                                with self.assertRaises(SecurityBoundaryError) as failed:
+                                    qb.deploy_managed_engine()
                             self.assertEqual(failed.exception.code, "ENGINE_DEPLOY_FAILED")
-                        self.assertTrue(containers[cname]["State"]["Running"])
-                        self.assertFalse(any("-previous-" in n for n in containers))
+                            self.assertEqual(containers[cname]["Id"], old_id)
+                            self.assertTrue(containers[cname]["State"]["Running"])
+                            self.assertFalse(any("-previous-" in n for n in containers))
 
                 with self.subTest("unknown_owner_fail_closed_and_unmanaged_container_protected"):
                     for b_inst in (qb, mx):
@@ -1163,6 +1206,9 @@ class DownloadBackendTest(unittest.TestCase):
                 result = _fake_container_command(argv, containers)
                 if argv[1] == "run" and fault[0] == "exited":
                     containers[cname]["State"] = {"Running": False, "Status": "exited"}
+                if (argv[1] == "run" and fault[0] in ("restarting", "bad_rollback")
+                        or argv[1] == "start" and fault[0] == "bad_rollback"):
+                    containers[cname]["State"] = {"Running": True, "Status": "restarting", "Restarting": True, "ExitCode": 1}
                 if argv[1] == "run" and fault[0] == "stdout_notice":
                     return result[0], "notice from wrapper\n" + result[1], result[2]
                 return result if result is not None else (0, "ok", "")
@@ -1180,17 +1226,26 @@ class DownloadBackendTest(unittest.TestCase):
                 self.assertTrue(backend.deploy_managed_engine()["ok"])
                 old_id = containers[cname]["Id"]
                 old_meta = backend.managed_engine_meta_file.read_bytes()
+                fault[0] = "restarting"
+                with self.assertRaises(SecurityBoundaryError) as failed:
+                    backend.deploy_managed_engine()
+                self.assertEqual(failed.exception.code, "ENGINE_DEPLOY_FAILED")
+                self.assertEqual(containers[cname]["Id"], old_id)
+                self.assertEqual(backend.managed_engine_meta_file.read_bytes(), old_meta)
+                fault[0] = ""
                 get_status = backend.get_managed_engine_status
-                def late_exit():
-                    containers[cname]["State"] = {"Running": False, "Status": "exited"}
-                    return get_status()
+                def late_pause():
+                    # A later inspect can read "running" again; the state returned
+                    # as the deployment result must itself be fit to commit.
+                    with mock.patch.dict(containers[cname]["State"], {"Paused": True}):
+                        return get_status()
                 def fail_write(path, value):
                     if path == backend.managed_engine_meta_file:
                         path.write_bytes(b'{"partiallyCommitted": true}')
                         raise OSError("simulated metadata commit failure")
                     return write(path, value)
                 write = dl_mod._atomic_write_json_0600_fsync
-                for trigger, error in ((mock.patch.object(backend, "get_managed_engine_status", side_effect=late_exit), SecurityBoundaryError),
+                for trigger, error in ((mock.patch.object(backend, "get_managed_engine_status", side_effect=late_pause), SecurityBoundaryError),
                                        (mock.patch.object(dl_mod, "_atomic_write_json_0600_fsync", side_effect=fail_write), OSError)):
                     with trigger, self.assertRaises(error):
                         backend.deploy_managed_engine()
@@ -1198,6 +1253,16 @@ class DownloadBackendTest(unittest.TestCase):
                     self.assertTrue(containers[cname]["State"]["Running"])
                     self.assertEqual(containers[cname]["Id"], old_id)
                     self.assertEqual(backend.managed_engine_meta_file.read_bytes(), old_meta)
+                with mock.patch.dict(containers[cname], State={"Running": True, "Status": "paused", "Paused": True}):
+                    with self.assertRaises(SecurityBoundaryError) as paused:
+                        backend.deploy_managed_engine()
+                    self.assertEqual(paused.exception.code, "ENGINE_STATE_CONFLICT")
+                    self.assertEqual((containers[cname]["Id"], containers[cname]["State"]["Status"]), (old_id, "paused"))
+                fault[0] = "bad_rollback"
+                with self.assertRaises(SecurityBoundaryError) as recovery:
+                    backend.deploy_managed_engine()
+                self.assertEqual(recovery.exception.code, "ENGINE_RECOVERY_REQUIRED")
+                self.assertEqual(containers[cname]["Id"], old_id)
                 fault[0] = "swap_name"
                 with self.assertRaises(SecurityBoundaryError) as conflict:
                     backend.deploy_managed_engine()
@@ -1870,7 +1935,7 @@ class DownloadBackendTest(unittest.TestCase):
                         )
                     if raw_p == "/api/v2/torrents/stop":
                         for h in (form.get("hashes") or [""])[0].split("|"):
-                            if h in qb_state["torrents"]:
+                            if h in qb_state["torrents"] and qb_state.get("honor_stop", True):
                                 qb_state["torrents"][h]["state"] = "stoppedDL"
                         return self._send(200, b"Ok.", "text/plain")
                     if raw_p == "/api/v2/torrents/delete":
@@ -1896,9 +1961,24 @@ class DownloadBackendTest(unittest.TestCase):
                     save_path="/nas/pool0/u10001/data/MediaLibrary",
                 )
                 self.assertTrue(qb._state["tasks"][0]["engineGid"].startswith("pending-tag:xmhub-"))
+                # A known hash is still fetching metadata, and the pending sibling
+                # could resolve to it. Stop A before hiding it; do not delete the shared hash yet.
+                meta = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{multi_btih}&dn=Meta",
+                                      save_path="/nas/pool0/u10001/data/MediaLibrary")
+                qb_state["torrents"][multi_btih] = {"hash": multi_btih, "state": "metaDL",
+                                                    "save_path": str(media_dir)}
+                qb_state["honor_stop"] = False
+                with self.assertRaises(SecurityBoundaryError) as conflict:
+                    qb.mutate_task(task_id=meta["id"], action="delete", delete_with_files=True)
+                self.assertEqual(conflict.exception.code, "DELETE_SCOPE_CHANGED")
+                self.assertIn(meta["id"], [t["id"] for t in qb.get_status()["tasks"]])
+                qb_state["honor_stop"] = True
+                deferred = qb.mutate_task(task_id=meta["id"], action="delete", delete_with_files=True)
+                self.assertTrue(deferred["deferredEngineCancel"])
+                self.assertEqual(qb_state["torrents"][multi_btih]["state"], "stoppedDL")
+                self.assertNotIn(multi_btih, qb_state["deleted_hashes"])
                 del_async = qb.mutate_task(task_id=t_async["id"], action="delete", delete_with_files=True)
                 self.assertTrue(del_async.get("deferredEngineCancel"))
-                self.assertEqual(len(qb._state.get("cancelledPending") or []), 1)
 
                 qb_state["async_ready"] = True
                 qb.get_status()

@@ -2604,12 +2604,36 @@ class DockerCtlBackendTest(unittest.TestCase):
             self.assertEqual(ctx_loop.exception.code, "CONTAINER_UPGRADE_ROLLED_BACK")
             self.assertEqual(eng_loop.containers[cid_loop]["Name"], "/web")
 
+            # Recreating a paused original as a running container would resume it
+            # without the owner's consent. Leave the old instance untouched.
+            bk, eng, old = make_backend_and_engine([])
+            eng.containers[old]["State"] = {"Running": True, "Status": "paused", "Paused": True}
+            with self.assertRaises(SecurityBoundaryError):
+                bk.upgrade_container(container_id="web", target_image="nginx:1.27")
+            self.assertEqual(list(eng.containers), [old])
+            self.assertEqual((eng.containers[old]["Name"], eng.containers[old]["State"]["Status"]),
+                             ("/web", "paused"))
+
             # 2d. Stopped container recreated in stopped state without start_container
             bk_stop, eng_stop, cid_stop = make_backend_and_engine([], running=False)
             res_stop = bk_stop.upgrade_container(container_id="web", target_image="nginx:1.27")
             self.assertEqual(res_stop["healthVerificationMode"], "stopped_recreated")
             self.assertFalse(any(call[0] == "start_container" for call in eng_stop.calls))
             self.assertNotIn(cid_stop, eng_stop.containers)
+            # A concurrent start after create must not commit a stopped→running upgrade.
+            bk, eng, old = make_backend_and_engine([], running=False)
+            create = eng.create_container
+            def create_then_start(name, body):
+                cid = create(name, body)
+                eng.start_container(cid)
+                return cid
+            with mock.patch.object(eng, "create_container", side_effect=create_then_start):
+                with self.assertRaises(SecurityBoundaryError) as changed:
+                    bk.upgrade_container(container_id="web", target_image="nginx:1.27")
+            self.assertEqual(changed.exception.code, "CONTAINER_UPGRADE_ROLLED_BACK")
+            self.assertEqual(list(eng.containers), [old])
+            self.assertEqual((eng.containers[old]["Name"], eng.containers[old]["State"]["Running"]),
+                             ("/web", False))
             # Docker applied "stop" but the success response was lost: retain the
             # transaction instead of claiming the old running state is intact.
             bk_lost, eng_lost, cid_lost = make_backend_and_engine([], running=True)
@@ -2815,13 +2839,37 @@ class DockerCtlBackendTest(unittest.TestCase):
             finally:
                 dk._pull_semaphore.release()
 
+    def test_rollback_keeps_transaction_until_old_container_is_running_normally(self) -> None:
+        for status, flag in (("restarting", "Restarting"), ("paused", "Paused"), ("running", "Dead")):
+            with self.subTest(status=status, flag=flag), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                old, tx_id = "1" * 64, "dk-upg-111111111111"
+                eng = self._build_fake_engine({
+                    old: {"Id": old, "Name": "/web-backup",
+                          "State": {"Running": True, "Status": status, flag: True}},
+                }, {})
+                dk = DockerCtlBackend(state_dir=root / "state", compose_dir=root / "compose",
+                                      pool_mount=root, owner_id="u10001", engine_client=eng,
+                                      cmd_runner=lambda _args, _timeout: (0, "", ""))
+                dk._save_container_upgrade_tx({"transactionId": tx_id, "containerName": "web",
+                    "backupContainerName": "web-backup", "originalContainerId": old, "wasRunning": True})
+                with self.assertRaises(SecurityBoundaryError) as failed:
+                    dk.recover_container_upgrade(transaction_id=tx_id, action="rollback")
+                self.assertEqual(failed.exception.code, "RECOVER_ROLLBACK_FAILED")
+                self.assertTrue(dk._container_upgrade_tx_path(tx_id).is_file())
+                self.assertEqual(eng.containers[old]["Name"], "/web")
+
+                eng.containers[old]["State"] = {"Running": True, "Status": "running"}
+                self.assertTrue(dk.recover_container_upgrade(transaction_id=tx_id, action="rollback")["ok"])
+                self.assertFalse(dk._container_upgrade_tx_path(tx_id).exists())
+
     def test_pending_upgrade_inspect_failure_is_read_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             one, two = "dk-upg-111111111111", "dk-upg-222222222222"
             a, b, c = (digit * 64 for digit in "123")
             eng = self._build_fake_engine({
-                a: {"Id": a, "Name": "/one", "State": {"Running": False}},
+                a: {"Id": a, "Name": "/one", "State": {"Running": False, "Status": "exited"}},
                 c: {"Id": c, "Name": "/two", "State": {"Running": True}},
             }, {})
             dk = DockerCtlBackend(state_dir=root / "state", compose_dir=root / "compose",

@@ -417,18 +417,30 @@ class HubUpdater:
             ["/usr/bin/systemctl", "show", UPDATE_UNIT, "--property=ActiveState"],
             capture_output=True, text=True, timeout=5, check=True,
         )
-        return result.stdout.strip().removeprefix("ActiveState=") in {"activating", "active", "reloading", "deactivating"}
+        state = result.stdout.strip()
+        if state in {"ActiveState=inactive", "ActiveState=failed"}:
+            return False
+        if state in {"ActiveState=activating", "ActiveState=active", "ActiveState=reloading",
+                     "ActiveState=deactivating", "ActiveState=maintenance", "ActiveState=refreshing"}:
+            return True
+        raise HubUpdateError("UPDATE_SERVICE_UNAVAILABLE", "系统更新服务返回了未知状态。", 503)
+
+    def _checked_unit_active(self) -> bool:
+        try:
+            return self._update_unit_active()
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise HubUpdateError("UPDATE_SERVICE_UNAVAILABLE", "未能查询系统更新服务状态。", 503) from exc
 
     def _start_update_service(self) -> None:
         if self.installer.root != Path("/") or not self.installer.execute_system:
             raise HubUpdateError("UPDATE_SERVICE_UNAVAILABLE", "当前环境未启用 NAS 系统更新服务。", 503)
         subprocess.run(
-            ["/usr/bin/systemctl", "restart", UPDATE_UNIT], capture_output=True, timeout=15, check=True,
+            ["/usr/bin/systemctl", "start", UPDATE_UNIT], capture_output=True, timeout=15, check=True,
         )
 
     def _read_status(self) -> dict:
         try:
-            state = read_private_json(self._state_file, default={"status": "idle"})
+            state = read_private_json(self._state_file, default={})
         except SecurityBoundaryError as exc:
             if exc.code != "CORRUPTED_STATE_JSON":
                 raise
@@ -436,11 +448,8 @@ class HubUpdater:
         if not isinstance(state, dict) or state.get("status") not in (
             "idle", "no_release", "available", "up_to_date", "installing", "succeeded", "failed",
         ):
-            try:
-                if self._update_unit_active():
-                    return {"status": "installing", "message": "更新服务正在执行，暂时无法读取进度。"}
-            except (OSError, subprocess.SubprocessError) as exc:
-                raise HubUpdateError("UPDATE_SERVICE_UNAVAILABLE", "未能查询系统更新服务状态。", 503) from exc
+            if self._checked_unit_active():
+                return {"status": "installing", "message": "更新服务正在执行，暂时无法读取进度。"}
             if state == {}:  # Historical empty placeholder, not a malformed progress record.
                 return {"status": "idle"}
             return {"status": "failed", "message": "上次 Hub 更新状态损坏，请重新检查更新。"}
@@ -451,11 +460,7 @@ class HubUpdater:
         if not isinstance(state, dict) or not isinstance(state.get("status"), str):
             state = {"status": "idle"}
         if state.get("status") == "installing":
-            try:
-                active = self._update_unit_active()
-            except (OSError, subprocess.SubprocessError) as exc:
-                raise HubUpdateError("UPDATE_SERVICE_UNAVAILABLE", "未能查询系统更新服务状态。", 503) from exc
-            if not active:
+            if not self._checked_unit_active():
                 # The worker may have published its result just before systemd exited.
                 state = self._read_status()
                 if state.get("status") == "installing":
@@ -685,6 +690,9 @@ class HubUpdater:
             state = self.status()
             if state["status"] == "installing":
                 return state
+            if self._checked_unit_active():
+                # A release check also writes status.json; leave the worker's result intact.
+                return self._public_status({"status": "installing", "message": "系统更新服务正在执行。"})
             checked_at = int(self._wall_clock())
             try:
                 release = _stable_release(_trust_anchor(self.installer.root), root=self.installer.root)
@@ -717,123 +725,63 @@ class HubUpdater:
             return self._public_status(state)
 
     def install(self, version: str) -> dict:
-        with self._lock:
-            state = self._saved_status()
-            if version and version == state.get("latestVersion") and state["status"] in {"installing", "succeeded"}:
-                return self._public_status(state)
-            if state["status"] != "available" or state.get("latestVersion") != version:
-                raise HubUpdateError("UPDATE_CHECK_REQUIRED", "请先检查可安装的 Hub 版本。", 409)
-            pending = {
-                "status": "installing",
-                "latestVersion": version,
-                "manifestSha256": state["manifestSha256"],
-                "trigger": "manual",
-            }
-            atomic_write_private_json(self._state_file, pending)
-            try:
-                self._start_update_service()
-            except (OSError, subprocess.SubprocessError, HubUpdateError) as exc:
-                log_utils.log_event(
-                    getattr(self.installer, "logger", None),
-                    logging.ERROR,
-                    "hub_update_service_start_failed",
-                    version=version,
-                    trigger="manual",
-                    exc_type=type(exc).__name__,
-                    persist=True,
-                )
-                message = "无法启动 NAS 系统更新服务，请查看服务状态后重试。"
-                atomic_write_private_json(self._state_file, {"status": "failed", "message": message})
-                raise HubUpdateError("UPDATE_SERVICE_UNAVAILABLE", message, 503) from exc
-            log_utils.log_event(
-                getattr(self.installer, "logger", None),
-                logging.INFO,
-                "hub_update_dispatched",
-                version=version,
-                trigger="manual",
-                persist=True,
-            )
-            return self._public_status(pending)
+        return self._dispatch(version, None, "manual")
 
     def install_from_auto(self, version: str, manifest_sha256: str) -> dict:
-        """Start an unattended Hub upgrade against a verified manifest digest."""
-        with self._lock:
-            state = self._saved_status()
-            if state["status"] == "installing":
-                raise HubUpdateError("UPDATE_IN_PROGRESS", "Hub 更新正在进行中。", 409)
-            if parse_version(version) <= parse_version(HUB_VERSION):
-                raise HubUpdateError("UPDATE_NOT_AVAILABLE", "当前 Hub 已是最新版本。", 409)
-            pending = {
-                "status": "installing",
-                "latestVersion": version,
-                "manifestSha256": manifest_sha256,
-                "trigger": "auto",
-            }
-            atomic_write_private_json(self._state_file, pending)
-            try:
-                self._start_update_service()
-            except (OSError, subprocess.SubprocessError, HubUpdateError) as exc:
-                log_utils.log_event(
-                    getattr(self.installer, "logger", None),
-                    logging.ERROR,
-                    "hub_update_service_start_failed",
-                    version=version,
-                    trigger="auto",
-                    exc_type=type(exc).__name__,
-                    persist=True,
-                )
-                message = "无法启动 NAS 系统更新服务，请查看服务状态后重试。"
-                atomic_write_private_json(self._state_file, {"status": "failed", "message": message})
-                raise HubUpdateError("UPDATE_SERVICE_UNAVAILABLE", message, 503) from exc
-            log_utils.log_event(
-                getattr(self.installer, "logger", None),
-                logging.INFO,
-                "hub_update_dispatched",
-                version=version,
-                trigger="auto",
-                persist=True,
-            )
-            return self._public_status(pending)
+        return self._dispatch(version, manifest_sha256, "auto")
 
     def install_for_batch(self, version: str, manifest_sha256: str) -> dict:
-        """Start a manual Hub upgrade as the first step of a persisted batch update."""
+        return self._dispatch(version, manifest_sha256, "batch")
+
+    def _dispatch(self, version: str, digest: str | None, trigger: str) -> dict:
         with self._lock:
             state = self._saved_status()
+            if (trigger == "manual" and version and version == state.get("latestVersion")
+                    and state["status"] in {"installing", "succeeded"}):
+                return self._public_status(state)
             if state["status"] == "installing":
                 raise HubUpdateError("UPDATE_IN_PROGRESS", "Hub 更新正在进行中。", 409)
-            if parse_version(version) <= parse_version(HUB_VERSION):
+            if trigger == "manual":
+                if state["status"] != "available" or state.get("latestVersion") != version:
+                    raise HubUpdateError("UPDATE_CHECK_REQUIRED", "请先检查可安装的 Hub 版本。", 409)
+                digest = state["manifestSha256"]
+            elif parse_version(version) <= parse_version(HUB_VERSION):
                 raise HubUpdateError("UPDATE_NOT_AVAILABLE", "当前 Hub 已是最新版本。", 409)
-            pending = {
-                "status": "installing",
-                "latestVersion": version,
-                "manifestSha256": manifest_sha256,
-                "trigger": "batch",
-                "checkedAt": int(self._wall_clock()),
-            }
+
+            # Even a valid progress file can be stale. Never replace a running worker's input.
+            if self._checked_unit_active():
+                raise HubUpdateError("UPDATE_IN_PROGRESS", "Hub 更新正在进行中。", 409)
+            pending = {"status": "installing", "latestVersion": version, "manifestSha256": digest,
+                       "trigger": trigger}
+            if trigger == "batch":
+                pending["checkedAt"] = int(self._wall_clock())
             atomic_write_private_json(self._state_file, pending)
             try:
                 self._start_update_service()
             except (OSError, subprocess.SubprocessError, HubUpdateError) as exc:
-                log_utils.log_event(
-                    getattr(self.installer, "logger", None),
-                    logging.ERROR,
-                    "hub_update_service_start_failed",
-                    version=version,
-                    trigger="batch",
-                    exc_type=type(exc).__name__,
-                    persist=True,
-                )
+                try:
+                    active = self._checked_unit_active()
+                except HubUpdateError:
+                    active = None
+                # Read *after* the probe: the worker writes its terminal result before exiting.
+                progress = self._read_status()
+                if progress["status"] in {"succeeded", "failed"}:
+                    return self._public_status(progress)
+                if active is not False:
+                    log_utils.log_event(getattr(self.installer, "logger", None), logging.WARNING,
+                                        "hub_update_start_unconfirmed", version=version, trigger=trigger,
+                                        exc_type=type(exc).__name__, persist=True)
+                    result = progress if progress["status"] == "installing" else pending
+                    return self._public_status({**result, "message": result.get("message") or
+                                                "启动回执未收到，等待确认更新进度。"})
+                log_utils.log_event(getattr(self.installer, "logger", None), logging.ERROR,
+                                    "hub_update_service_start_failed", version=version, trigger=trigger,
+                                    exc_type=type(exc).__name__, persist=True)
                 message = "无法启动 NAS 系统更新服务，请查看服务状态后重试。"
-                atomic_write_private_json(self._state_file, {"status": "failed", "message": message})
+                atomic_write_private_json(self._state_file, {**pending, "status": "failed", "message": message})
                 raise HubUpdateError("UPDATE_SERVICE_UNAVAILABLE", message, 503) from exc
-            log_utils.log_event(
-                getattr(self.installer, "logger", None),
-                logging.INFO,
-                "hub_update_dispatched",
-                version=version,
-                trigger="batch",
-                persist=True,
-            )
+            log_utils.log_event(getattr(self.installer, "logger", None), logging.INFO, "hub_update_dispatched",
+                                version=version, trigger=trigger, persist=True)
             return self._public_status(pending)
 
 

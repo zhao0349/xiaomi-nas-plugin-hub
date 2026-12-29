@@ -885,7 +885,7 @@ class HubServerTest(unittest.TestCase):
                     with (
                         patch("hub.updater._stable_release", return_value=({"version": "99.0.0"}, "fixture", "d" * 64)),
                         patch.object(lan_srv.hub_updater, "_start_update_service") as start,
-                        patch.object(lan_srv.hub_updater, "_update_unit_active", return_value=True),
+                        patch.object(lan_srv.hub_updater, "_update_unit_active", side_effect=lambda: start.called),
                     ):
                         check_st, check_doc, _ = json_request(open_fn, f"{lbase}/api/updates/check", {"target": "hub"}, headers=hdrs)
                         self.assertEqual((check_st, check_doc["checkOutcome"]["kind"]), (200, "update_available"))

@@ -7,6 +7,7 @@ import gzip
 import tarfile
 import http.server
 import socket
+import subprocess
 import threading
 import time
 import urllib.request
@@ -243,6 +244,122 @@ class HubRuntimeRecoveryTests(unittest.TestCase):
             state.write_text("{}", encoding="utf-8")
             with patch.object(manager, "_update_unit_active", return_value=False):
                 self.assertEqual(manager._saved_status()["status"], "idle")
+
+    def test_lost_update_start_receipt_does_not_start_worker_twice(self):
+        version, digest = "99.0.0", "a" * 64
+        for first in ("manual", "auto", "batch"):
+            with self.subTest(first=first), tempfile.TemporaryDirectory() as tmp:
+                hu = HubUpdater(SimpleNamespace(root=Path("/"), hub_root=Path(tmp), execute_system=True))
+                atomic_write_private_json(hu._state_file, {"status": "available", "latestVersion": version,
+                                                           "manifestSha256": digest})
+                starts = []
+
+                def systemctl(argv, **kwargs):
+                    if argv[1] == "show":
+                        state = "active" if starts else "inactive"
+                        return subprocess.CompletedProcess(argv, 0, stdout=f"ActiveState={state}\n")
+                    starts.append(argv[1])
+                    raise subprocess.TimeoutExpired(argv, 15)  # Started; only the receipt was lost.
+
+                with patch("hub.updater.subprocess.run", side_effect=systemctl):
+                    dispatch = {"manual": lambda: hu.install(version),
+                                "auto": lambda: hu.install_from_auto(version, digest),
+                                "batch": lambda: hu.install_for_batch(version, digest)}
+                    self.assertEqual(dispatch[first]()["status"], "installing")
+                    self.assertEqual(hu.install(version)["status"], "installing")
+                    for progress in ("missing", "failed"):
+                        if progress == "missing":
+                            hu._state_file.unlink()
+                        else:
+                            atomic_write_private_json(hu._state_file, {"status": "failed", "message": "old"})
+                        for retry in ("auto", "batch"):
+                            with self.assertRaises(HubUpdateError) as error:
+                                dispatch[retry]()
+                            self.assertEqual(error.exception.code, "UPDATE_IN_PROGRESS")
+                    self.assertEqual(starts, ["start"])
+
+    def test_ambiguous_update_start_preserves_worker_result(self):
+        for outcome in ("succeeded", "failed"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
+                hu = HubUpdater(SimpleNamespace(root=Path("/"), hub_root=Path(tmp), execute_system=True))
+                version = "99.0.0"
+                result = {"status": outcome, "latestVersion": version, "message": "worker result"}
+
+                started = False
+
+                def systemctl(argv, **kwargs):
+                    nonlocal started
+                    if argv[1] == "show":
+                        if started:  # Worker finishes while the caller is checking the lost receipt.
+                            atomic_write_private_json(hu._state_file, result)
+                        return subprocess.CompletedProcess(argv, 0, stdout="ActiveState=inactive\n")
+                    started = True
+                    raise subprocess.TimeoutExpired(argv, 15)
+
+                with patch("hub.updater.subprocess.run", side_effect=systemctl):
+                    reply = hu.install_for_batch(version, "a" * 64)
+                self.assertEqual((reply["status"], reply["message"]), (outcome, "worker result"))
+                self.assertEqual(json.loads(hu._state_file.read_text()), result)
+
+    def test_lost_update_receipt_records_failure_only_when_confirmed_inactive(self):
+        for reachable in (True, False):
+            with self.subTest(reachable=reachable), tempfile.TemporaryDirectory() as tmp:
+                hu = HubUpdater(SimpleNamespace(root=Path("/"), hub_root=Path(tmp), execute_system=True))
+                version = "99.0.0"
+                atomic_write_private_json(hu._state_file, {"status": "available", "latestVersion": version,
+                                                           "manifestSha256": "a" * 64})
+                dispatched = False
+
+                def systemctl(argv, **kwargs):
+                    nonlocal dispatched
+                    if argv[1] == "show":
+                        if dispatched and not reachable:
+                            raise OSError("cannot query unit")
+                        return subprocess.CompletedProcess(argv, 0, stdout="ActiveState=inactive\n")
+                    dispatched = True
+                    raise subprocess.TimeoutExpired(argv, 15)
+
+                with patch("hub.updater.subprocess.run", side_effect=systemctl):
+                    if reachable:
+                        with self.assertRaises(HubUpdateError) as error:
+                            hu.install(version)
+                        self.assertEqual(error.exception.status, 503)
+                    else:
+                        self.assertEqual(hu.install(version)["status"], "installing")
+                self.assertEqual(json.loads(hu._state_file.read_text())["status"], "failed" if reachable else "installing")
+
+    def test_manual_check_does_not_overwrite_finishing_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hu = HubUpdater(SimpleNamespace(root=Path("/"), hub_root=Path(tmp), execute_system=True))
+            atomic_write_private_json(hu._state_file, {"status": "failed", "message": "lost receipt"})
+            finished = {"status": "succeeded", "latestVersion": "99.0.0"}
+
+            def unit_finishing(argv, **kwargs):
+                atomic_write_private_json(hu._state_file, finished)
+                return subprocess.CompletedProcess(argv, 0, stdout="ActiveState=active\n")
+
+            with (patch("hub.updater.subprocess.run", side_effect=unit_finishing),
+                  patch("hub.updater._trust_anchor"), patch("hub.updater._stable_release", return_value=None)):
+                self.assertEqual(hu.check()["status"], "installing")
+            self.assertEqual(json.loads(hu._state_file.read_text()), finished)
+
+    def test_unknown_update_unit_before_dispatch_leaves_progress_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hu = HubUpdater(SimpleNamespace(root=Path("/"), hub_root=Path(tmp), execute_system=True))
+            state = {"status": "available", "latestVersion": "99.0.0", "manifestSha256": "a" * 64}
+            atomic_write_private_json(hu._state_file, state)
+            for response in ("", "ActiveState=unexpected", OSError("unreachable")):
+                def systemctl(argv, **kwargs):
+                    self.assertEqual(argv[1], "show")  # No dispatch on an inconclusive probe.
+                    if isinstance(response, OSError):
+                        raise response
+                    return subprocess.CompletedProcess(argv, 0, stdout=response)
+
+                with self.subTest(response=response), patch("hub.updater.subprocess.run", side_effect=systemctl):
+                    with self.assertRaises(HubUpdateError) as error:
+                        hu.install("99.0.0")
+                    self.assertEqual(error.exception.status, 503)
+                    self.assertEqual(json.loads(hu._state_file.read_text()), state)
 
     @unittest.skipUnless(os.name == "posix", "POSIX data owner contract")
     def test_mounted_pool_never_creates_missing_firmware_data_root(self):

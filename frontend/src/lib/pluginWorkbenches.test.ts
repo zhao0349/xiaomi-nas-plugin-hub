@@ -937,6 +937,13 @@ test('download delete modal model and notice formatting', () => {
   );
   assert.equal(
     formatDownloadDeleteNotice(
+      { name: 'movie.mkv', status: 'transferring', serverConfirmedCompleted: false },
+      { deleteWithFiles: true, unverifiedFilesKept: 2 },
+    ),
+    '已移除「movie.mkv」。有 2 个文件无法确认仍是原文件，已保留。',
+  );
+  assert.equal(
+    formatDownloadDeleteNotice(
       { name: 'movie.mkv', status: 'paused', serverConfirmedCompleted: false },
       { deleteWithFiles: false },
     ),

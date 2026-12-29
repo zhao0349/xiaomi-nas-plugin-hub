@@ -14,7 +14,7 @@
 | GET `/api/directories` | 可选查询 `parent`，默认机主数据根 | `directories: string[]`。可访问时包括当前父目录及其可选的直接子目录，目录项是完整逻辑路径。 |
 | POST `/api/directories/mkdir` | `{parentPath?, name}`，省略父目录使用机主数据根；`name` 为单级目录名 | `path, directories`，分别为创建的目录和刷新的父目录列表。 |
 | POST `/api/tasks` | `{sourceUri, savePath}`。插件支持的链接类型见各自文档 | `task`，其中 `id` 是后续动作使用的工作台任务 ID。 |
-| POST `/api/tasks/action` | `{taskId, action, deleteWithFiles?}`。动作支持 `pause, resume, verify_complete, delete`。删文件标志为布尔值，默认 `false` | 前三种返回 `task`。删除返回 `deletedTaskId`，还可能附带 `deferredEngineCancel: true` 或 `deferredFileCleanup: true`。 |
+| POST `/api/tasks/action` | `{taskId, action, deleteWithFiles?, expectedCompleted?}`。动作支持 `pause, resume, verify_complete, delete`。删文件标志为布尔值，默认 `false` | 前三种返回 `task`。删除返回 `deletedTaskId`；取消或清理延后时附带 `deferredEngineCancel` 或 `deferredFileCleanup`。立即清理时若有文件无法核验而被保留，`unverifiedFilesKept` 给出数量。 |
 | POST `/api/tasks/orphans/clear` | `{deleteTempFiles?}`。布尔值，默认 `false` | 返回 `clearedCount, cleanedFilesCount, tempCleanupSkipped, orphanTasks`。清除引擎中未登记的历史残留任务，并在传入 `deleteTempFiles: true` 且环境安全时一并清理未完成临时分片，同时保留已完成与原有文件。 |
 | POST `/api/limits` | `{downloadLimitMib?, uploadLimitMib?}`。整数 MiB/s，下载 5–500、上传 1–200。省略的方向沿用现值 | `speedLimits: {downloadLimitMib, uploadLimitMib}`。服务先将全局限速提交给引擎。 |
 

@@ -1498,6 +1498,10 @@ test('download mock validates deleteWithFiles boolean and returns deletedTaskId'
     assert.equal(clrOrphanBody.clearedCount, 0);
     assert.deepEqual(clrOrphanBody.orphanTasks, []);
   }
+  const changed = await router.handleFetch('/demo/qbittorrent/api/tasks/action', {
+    method: 'POST', bodyText: JSON.stringify({ taskId: 'qb-task-3', action: 'delete', deleteWithFiles: true }),
+  });
+  assert.deepEqual(await changed.json(), { ok: true, deletedTaskId: 'qb-task-3', unverifiedFilesKept: 1 });
 });
 
 test('Demo directory creation mocks enforce cross-platform folder validation and case conflict guards', async () => {

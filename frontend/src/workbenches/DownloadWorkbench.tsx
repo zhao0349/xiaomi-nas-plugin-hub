@@ -80,6 +80,7 @@ interface LiveDownloadActionPayload {
   deletedTaskId?: string;
   deferredEngineCancel?: boolean;
   deferredFileCleanup?: boolean;
+  unverifiedFilesKept?: number;
   task?: DownloadTaskItem;
   speedLimits?: {
     downloadLimitMib?: number;
@@ -927,6 +928,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         deleteWithFiles,
         deferredEngineCancel: Boolean(res.data.deferredEngineCancel),
         deferredFileCleanup: Boolean(res.data.deferredFileCleanup),
+        unverifiedFilesKept: res.data.unverifiedFilesKept,
       }),
     );
   };

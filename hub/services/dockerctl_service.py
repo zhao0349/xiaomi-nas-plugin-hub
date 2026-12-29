@@ -97,6 +97,13 @@ def _dk_log(level: int, event: str, *, persist: bool = False, **fields: Any) -> 
         _dk_log_utils.log_event(_dk_log_utils.get_service_logger("dockerctl"), level, event, persist=persist, **fields)
 
 
+def _matches_upgrade_state(state: Any, *, running: bool) -> bool:
+    # Docker reports Running=true even while a process is paused or restarting.
+    return (isinstance(state, dict) and state.get("Running") is running
+            and state.get("Status") in (("running",) if running else ("created", "exited"))
+            and not any(state.get(flag) for flag in ("Paused", "Restarting", "Dead")))
+
+
 VALID_RESTART_POLICIES = ("no", "always", "unless-stopped", "on-failure")
 VALID_IMAGE_SORTS = ("pulled_desc", "pulled_asc", "created_desc")
 CONTAINER_ID_OR_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -6218,7 +6225,11 @@ class DockerCtlBackend:
                         old_img_inspect = None
 
                 create_body, extra_networks = build_recreate_spec(old_inspect, old_img_inspect, resolved_image)
-                was_running = bool((old_inspect.get("State") or {}).get("Running"))
+                old_state = old_inspect.get("State")
+                was_running = _matches_upgrade_state(old_state, running=True)
+                if not was_running and not _matches_upgrade_state(old_state, running=False):
+                    raise SecurityBoundaryError("CONTAINER_STATE_CONFLICT",
+                        "原容器不处于正常运行或停止状态，未执行重建；请确认容器状态后重试", int(HTTPStatus.CONFLICT))
                 backup_name = f"{container_name}{BACKUP_NAME_MARKER}{(old_cid[:6] or tx_id[-6:])}"
                 tx_record = {
                     "transactionId": tx_id,
@@ -6306,17 +6317,14 @@ class DockerCtlBackend:
                         while True:
                             cur_inspect = engine.inspect_container(new_cid)
                             cur_state = cur_inspect.get("State") or {}
-                            is_running = bool(cur_state.get("Running"))
-                            is_restarting = bool(cur_state.get("Restarting"))
-                            is_dead = bool(cur_state.get("Dead"))
                             is_oom = bool(cur_state.get("OOMKilled"))
                             restart_count = int(cur_inspect.get("RestartCount") or cur_state.get("RestartCount") or 0)
                             exit_code = int(cur_state.get("ExitCode") or 0)
-                            if is_dead or is_oom or not is_running or is_restarting or restart_count > 0:
+                            if is_oom or restart_count > 0 or not _matches_upgrade_state(cur_state, running=True):
                                 detail = (
                                     "新容器触发 OOM 内存溢出被终止"
                                     if is_oom
-                                    else f"新容器异常退出或重启（status={cur_state.get('Status')}, exitCode={exit_code}, restartCount={restart_count}）"
+                                    else f"新容器不再正常运行（status={cur_state.get('Status')}, exitCode={exit_code}, restartCount={restart_count}）"
                                 )
                                 raise SecurityBoundaryError(
                                     "NEW_CONTAINER_UNHEALTHY",
@@ -6377,6 +6385,9 @@ class DockerCtlBackend:
                                 "已按 15 秒稳定运行核验通过（非应用层健康检查），旧备份容器已清理（旧镜像已保留）。"
                             )
                     else:
+                        if not _matches_upgrade_state(engine.inspect_container(new_cid).get("State"), running=False):
+                            raise SecurityBoundaryError("NEW_CONTAINER_STATE_CHANGED",
+                                "重建后的容器未保持停止状态", int(HTTPStatus.CONFLICT))
                         health_mode = "stopped_recreated"
                         health_summary = (
                             f"容器 {container_name} 升级前处于停止状态，已按新镜像原地重建并保持停止，"
@@ -6396,7 +6407,7 @@ class DockerCtlBackend:
                             confirmed_unchanged = current is not None and (
                                 str(current.get("Id") or "").strip() == old_cid
                                 and str(current.get("Name") or "").lstrip("/") == container_name
-                                and bool((current.get("State") or {}).get("Running")) == was_running
+                                and _matches_upgrade_state(current.get("State"), running=was_running)
                             )
                             if mutation_attempted and not confirmed_unchanged:
                                 # A timed-out response is not a failed operation.
@@ -6685,7 +6696,7 @@ class DockerCtlBackend:
             restored = self._try_inspect_container(engine, orig_id)
             if (not restored or restored.get("Id") != orig_id or
                     str(restored.get("Name") or "").lstrip("/") != container_name or
-                    (restored.get("State") or {}).get("Running") is not was_running):
+                    not _matches_upgrade_state(restored.get("State"), running=was_running)):
                 raise SecurityBoundaryError("RECOVER_ROLLBACK_FAILED",
                     "未能确认原容器的名称与运行状态，升级事务已保留", int(HTTPStatus.CONFLICT))
         else:
