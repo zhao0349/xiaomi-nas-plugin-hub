@@ -139,10 +139,16 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         press('Escape')
         wait("!q('.hg-folder-tree-list')")
         check_focus('#open-folder')
+
+        # Closing and moving to another control can happen before the next frame.
+        # A delayed focus retry must not undo the second action.
+        js("q('#open-folder').click()")
+        wait("!!q('[data-testid=folder-browser-close]')")
+        js("(q('[data-testid=folder-browser-close]').click(), q('#open-stack').focus())")
         js('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+        check_focus('#open-stack')
 
         # The stack host has its own trap, but uses the same relative focus rule.
-        focus('#open-stack')
         js("q('#open-stack').click()")
         check_focus('.hg-modal-close-btn')
         js('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')

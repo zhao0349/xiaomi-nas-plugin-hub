@@ -26,6 +26,19 @@ export function isTransientModalLayerTop(layerId: string): boolean {
   return isTopTransientModalLayer(activeTransientModalStack, layerId);
 }
 
+// A user can focus the next control before the closing modal's animation frame.
+// Only retry restoration if removing the modal actually left focus nowhere.
+function focusIfLost(target: HTMLElement | null) {
+  if (!target?.isConnected || typeof target.focus !== 'function') return;
+  const root = target.getRootNode() as Document | ShadowRoot;
+  const doc = target.ownerDocument;
+  const active = root.activeElement ?? doc.activeElement;
+  if (!active || active === doc.body || active === doc.documentElement ||
+      (root instanceof ShadowRoot && active === root.host)) {
+    target.focus({ preventScroll: true });
+  }
+}
+
 export interface UseModalKeyboardFocusOptions {
   layerId: string;
   isOpen: boolean;
@@ -76,11 +89,7 @@ export function useModalKeyboardFocus({
       return;
     }
     targetEl.focus({ preventScroll: true });
-    window.requestAnimationFrame(() => {
-      if (targetEl.isConnected) {
-        targetEl.focus({ preventScroll: true });
-      }
-    });
+    window.requestAnimationFrame(() => focusIfLost(targetEl));
   }, [dialogRef, triggerElementId, triggerRef]);
 
   useEffect(() => {
@@ -178,24 +187,7 @@ export function useModalKeyboardFocus({
             ? (capturedRoot?.getElementById?.(triggerElementId) ??
               document.getElementById(triggerElementId))
             : null;
-          const fallbackTarget = targetById ?? triggerRef?.current ?? capturedPrevActive;
-          if (!fallbackTarget || !fallbackTarget.isConnected || typeof fallbackTarget.focus !== 'function') {
-            return;
-          }
-          const targetRoot = (fallbackTarget.getRootNode?.() ?? capturedRoot) as
-            | (Document | ShadowRoot)
-            | null;
-          const activeEl =
-            ((targetRoot && 'activeElement' in targetRoot ? targetRoot.activeElement : null) ??
-              document.activeElement) as Element | null;
-          const focusLost =
-            !activeEl ||
-            activeEl === document.body ||
-            activeEl === document.documentElement ||
-            (targetRoot instanceof ShadowRoot && activeEl === targetRoot.host);
-          if (focusLost) {
-            fallbackTarget.focus({ preventScroll: true });
-          }
+          focusIfLost(targetById ?? triggerRef?.current ?? capturedPrevActive);
         });
       }
     };
