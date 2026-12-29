@@ -145,7 +145,16 @@ MANAGED_ENGINE_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
+def _cleanup_manifest_rows(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    # Unselected qBit entries identify real payloads, not completed bytes or permission to delete.
+    rows = doc.get("files") or []
+    excluded = doc.get("unselectedPaths") or []
+    return [*rows, *({"path": path, "selected": False} for path in excluded)] if excluded else rows
+
+
 def _cleanup_incomplete(entry: dict[str, Any]) -> bool | None:
+    if entry.get("selected") is False:
+        return False
     size = _safe_int(entry.get("size"), -1)
     done = _safe_int(entry.get("completedBytes"), -1)
     progress = _safe_finite_float(entry.get("progress"), -1)
@@ -1674,15 +1683,16 @@ class QbittorrentWebApiDriver:
         )
         f_items = self._parse_json_response(raw_files, "[]")
         files_out: list[dict[str, Any]] = []
+        unselected_paths: list[str] = []
         if isinstance(f_items, list):
             for f_entry in f_items:
                 if isinstance(f_entry, dict) and f_entry.get("name"):
-                    raw_prio = f_entry.get("priority")
-                    if raw_prio is not None and not isinstance(raw_prio, bool):
-                        if _safe_int(raw_prio, -1) == 0:
-                            continue
                     rel_name = str(f_entry["name"]).lstrip("/")
                     full_p = str(Path(save_root) / rel_name) if save_root else rel_name
+                    raw_prio = f_entry.get("priority")
+                    if not isinstance(raw_prio, bool) and _safe_int(raw_prio, -1) == 0:
+                        unselected_paths.append(full_p)
+                        continue
                     f_sz = _safe_int(f_entry.get("size"), -1)
                     f_prog = _safe_finite_float(f_entry.get("progress"), -1.0)
                     files_out.append(
@@ -1722,6 +1732,8 @@ class QbittorrentWebApiDriver:
             "uploadSpeed": max(0, _safe_int(t_info.get("upspeed"), 0)),
             "files": files_out,
         }
+        if unselected_paths:
+            qb_result["unselectedPaths"] = unselected_paths
         if re.fullmatch(r"[0-9a-fA-F]{40}", engine_gid):
             qb_result["infoHash"] = engine_gid.lower()
         return qb_result
@@ -2420,7 +2432,8 @@ class DownloadBackend:
         self,
         task_id: str,
         verified_file_stats: dict[str, list[int]],
-    ) -> None:
+        excluded: list[str],
+    ) -> bool:
         doc = {"stats": verified_file_stats}
         encoded = (json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         if len(encoded) > MAX_VERIFIED_MANIFEST_BYTES:
@@ -2429,9 +2442,18 @@ class DownloadBackend:
                 "单任务完成校验清单超出有界存储上限",
                 int(HTTPStatus.CONFLICT),
             )
+        # Optional protection evidence must never evict verified stats or block completion.
+        exclusions_fit = True
+        if excluded:
+            extended = (json.dumps({**doc, "unselectedPaths": excluded}, ensure_ascii=False,
+                                   separators=(",", ":")) + "\n").encode("utf-8")
+            exclusions_fit = len(extended) <= MAX_VERIFIED_MANIFEST_BYTES
+            if exclusions_fit:
+                encoded = extended
         atomic_write_private_bytes(self._task_verified_file(task_id), encoded, mode=0o600)
+        return exclusions_fit
 
-    def _load_task_verified_stats_locked(self, task: dict[str, Any]) -> dict[str, list[int]]:
+    def _load_task_verified_manifest_locked(self, task: dict[str, Any]) -> tuple[dict[str, list[int]], list[str]]:
         task_id = str(task.get("id") or "")
         if SAFE_TASK_ID_RE.fullmatch(task_id):
             v_path = self._task_verified_file(task_id)
@@ -2439,11 +2461,11 @@ class DownloadBackend:
                 try:
                     loaded = read_private_json(v_path, default=None, max_bytes=MAX_VERIFIED_MANIFEST_BYTES)
                     if isinstance(loaded, dict) and isinstance(loaded.get("stats"), dict):
-                        return loaded["stats"]
+                        return loaded["stats"], loaded.get("unselectedPaths") or []
                 except SecurityBoundaryError:
-                    return {}
+                    return {}, []
         inline_stats = task.get("verifiedFileStats")
-        return inline_stats if isinstance(inline_stats, dict) else {}
+        return (inline_stats if isinstance(inline_stats, dict) else {}), []
 
     def _delete_task_verified_stats_locked(self, task_id: str) -> None:
         if SAFE_TASK_ID_RE.fullmatch(task_id):
@@ -2532,7 +2554,7 @@ class DownloadBackend:
             # A lost delete response is recoverable only from a *stopped* snapshot.
             return first if first.get("stopConfirmed") is True else {"files": [], "cleanupStats": {}}
         latest = {}
-        for row in stopped.get("files") or []:
+        for row in _cleanup_manifest_rows(stopped):
             if not isinstance(row, dict):
                 continue
             path = str(row.get("path") or row.get("relPath") or "")
@@ -2846,7 +2868,13 @@ class DownloadBackend:
                 int(lst_item.st_ino),
             ]
 
-        self._save_task_verified_stats_locked(str(task["id"]), verified_file_stats)
+        excluded = []
+        for path in engine_state.get("unselectedPaths") or []:
+            full = save_root / path
+            if full.is_relative_to(save_root) and ".." not in full.parts:
+                excluded.append(full.relative_to(save_root).as_posix())
+        if not self._save_task_verified_stats_locked(str(task["id"]), verified_file_stats, excluded):
+            task["needsLiveExclusions"] = True
         task.pop("verifiedFiles", None)
         task.pop("verifiedFileStats", None)
         task["sizeText"] = _format_bytes_compact(verified_total)
@@ -4127,6 +4155,9 @@ class DownloadBackend:
 
     def _capture_cancel_manifest(self, task: dict[str, Any], doc: dict[str, Any]) -> dict[str, Any]:
         doc = dict(doc)
+        if "unselectedPaths" in doc:
+            doc["files"] = _cleanup_manifest_rows(doc)
+            del doc["unselectedPaths"]
         if doc.get("engineMissing"):
             return {**doc, "cleanupStats": {}}
         try:
@@ -4204,16 +4235,17 @@ class DownloadBackend:
             exclude_task_id=cur_task_id,
         )
 
-        verified_stats_raw = self._load_task_verified_stats_locked(task)
+        verified_stats_raw, _ = self._load_task_verified_manifest_locked(task)
         verified_files = list(verified_stats_raw) or list(task.get("verifiedFiles") or [])
         delete_plan, protected_payloads = self._cleanup_file_plan(task, pre_delete_manifest, save_root, verified_files)
+        explicit_payloads = set(protected_payloads) | {p for p, _, sidecar in delete_plan if not sidecar}
         captured = pre_delete_manifest.get("cleanupStats") or {}
         seen_resolved: set[Path] = set()
         touched_dirs: set[Path] = set()
         had_unlink_error = False
         unverified_files = 0
         for candidate_file, wrote_hint, _is_sidecar in delete_plan:
-            if _is_sidecar and not wrote_hint:
+            if _is_sidecar and (not wrote_hint or candidate_file in explicit_payloads):
                 continue
             try:
                 cand_parent = candidate_file.parent
@@ -4274,7 +4306,8 @@ class DownloadBackend:
                         except OSError:
                             unverified_files += 1
                             continue
-                        if (sidecar in protected_payloads or not snapshot_complete or rel_target_posix in preexisting_map
+                        if (sidecar in explicit_payloads or _norm_host_leaf(sidecar) in sibling_protected_paths
+                                or not snapshot_complete or rel_target_posix in preexisting_map
                                 or lst.st_size != 0 or not stat.S_ISREG(control.st_mode)
                                 or captured.get(sidecar.relative_to(save_root).as_posix()) != _cleanup_identity(control)):
                             unverified_files += 1
@@ -4354,9 +4387,8 @@ class DownloadBackend:
             if not _host_dirs_overlap(save_root, other_save_root):
                 continue
             if bool(other.get("serverConfirmedCompleted")):
-                other_verified = list(self._load_task_verified_stats_locked(other).keys()) or list(
-                    other.get("verifiedFiles") or []
-                )
+                verified_stats, excluded = self._load_task_verified_manifest_locked(other)
+                other_verified = [*(verified_stats or other.get("verifiedFiles") or []), *excluded]
                 if other_verified:
                     for rel_ov in other_verified:
                         rel_op = Path(str(rel_ov))
@@ -4373,7 +4405,8 @@ class DownloadBackend:
                             sibling_protected_paths.add(_norm_host_leaf(other_save_root / other_name))
                         except Exception:
                             pass
-                continue
+                if not other.get("needsLiveExclusions"):
+                    continue
             raw_other_name = other.get("name")
             other_name = str(raw_other_name) if raw_other_name is not None else ""
             if other_name and other_name.strip() and "\x00" not in other_name and other_name not in (".", ".."):
@@ -4398,10 +4431,11 @@ class DownloadBackend:
             except Exception:
                 has_overlapping_unknown_sibling = True
                 continue
-            if not isinstance(other_manifest, dict) or not other_manifest.get("files"):
+            other_rows = _cleanup_manifest_rows(other_manifest) if isinstance(other_manifest, dict) else []
+            if not other_rows:
                 has_overlapping_unknown_sibling = True
                 continue
-            for of_entry in other_manifest.get("files") or []:
+            for of_entry in other_rows:
                 if not isinstance(of_entry, dict):
                     continue
                 for key_name in ("path", "relPath"):

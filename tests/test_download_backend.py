@@ -569,6 +569,37 @@ class DownloadBackendTest(unittest.TestCase):
                 b.mutate_task(task_id=t_sib1["id"], action="delete", delete_with_files=True)
                 self.assertTrue(later_a.is_file() and sub_f.is_file() and sub_ctrl.is_file())
 
+    def test_completed_selective_sibling_protects_files_offline_without_blocking_unrelated_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pool = Path(td) / "pool"
+            save = pool / "u10001/data/downloads"
+            save.mkdir(parents=True)
+            driver = StubDownloadDriver()
+            backend = DownloadBackend(provider_id="qbittorrent", state_dir=Path(td) / "state",
+                                      pool_mount=pool, driver=driver)
+            self.addCleanup(backend.close)
+            def add(name):
+                return backend.create_task(source_uri=f"https://93.184.216.34/{name}.torrent",
+                                           save_path="/nas/pool0/u10001/data/downloads")["id"]
+
+            sibling, target = add("sibling"), add("target")
+            selected, unused, placeholder, partial = [save / n for n in ("done", "empty.!qB", "empty", "partial")]
+            selected.write_bytes(b"ok")
+            unused.write_bytes(b"sibling")
+            placeholder.touch()
+            partial.write_bytes(b"partial")
+            driver.completion_by_gid["gid-1"] = {"engineCompleted": True, "totalBytes": 2,
+                "files": [{"path": str(selected), "size": 2}], "unselectedPaths": [str(unused)]}
+            backend.mutate_task(task_id=sibling, action="verify_complete")
+            del driver.completion_by_gid["gid-1"], driver.tasks_by_gid["gid-1"]
+            driver.completion_by_gid["gid-2"] = {"status": "stoppedDL", "files": [
+                {"path": str(placeholder), "size": 10, "progress": 0},
+                {"path": str(partial), "size": 10, "progress": .7}]}
+            reply = backend.mutate_task(task_id=target, action="delete", delete_with_files=True)
+            self.assertFalse(reply.get("deferredFileCleanup"))
+            self.assertFalse(partial.exists())
+            self.assertEqual((unused.read_bytes(), placeholder.read_bytes()), (b"sibling", b""))
+
     def test_cancel_checks_after_pausing_and_never_widens_file_consent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pool = Path(tmp) / "pool"
@@ -2168,10 +2199,12 @@ class DownloadBackendTest(unittest.TestCase):
                     if restart:
                         (media_dir / names[-1]).write_bytes(b"")
                         rows[-1]["progress"] = 0  # no independent evidence the task wrote this placeholder
-                    qb_state["files"][async_btih] = [*rows, {**collision, "priority": 0}]
+                    excluded = {"name": names[-2] + ".!qB", "size": 10, "progress": 1, "priority": 0}
+                    qb_state["files"][async_btih] = [*rows, {**collision, "priority": 0}, excluded]
                     qb_state["at_stop"] = ([{**row, "progress": 1} for row in rows] if whole_done else
                         [{**rows[0], "progress": 1}, {"name": names[1], "size": 10},
                          {**rows[3], "priority": 0}, *rows[4:], collision if restart else {**collision, "progress": 1}])
+                    qb_state["at_stop"].append(excluded)
                     qb_state.update(lose_delete_ack=True, complete_at_stop=whole_done)
                     qb_state["ready"].add(async_btih)
                     qb.get_status()
@@ -2189,9 +2222,31 @@ class DownloadBackendTest(unittest.TestCase):
                     self.assertFalse(qb._state["cancelledPending"])
                     for n in names:
                         for leaf in (n, n + ".!qB"):
-                            keep = (whole_done or n in names[:4] or leaf == collision["name"]
+                            keep = (whole_done or n in names[:4] or leaf in (collision["name"], excluded["name"])
                                     or (restart and leaf == names[-1]))
                             self.assertEqual((media_dir / leaf).exists(), keep, leaf)
+
+            # A genuine sidecar can attest to a new empty placeholder; a torrent
+            # payload with that name cannot, whether selected or not, in either order.
+            for priority, reverse in ((0, False), (1, False), (1, True)):
+                with self.subTest(explicit_sidecar_priority=priority, reversed_rows=reverse):
+                    task = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{multi_btih}",
+                                          save_path="/nas/pool0/u10001/data/MediaLibrary")
+                    base = media_dir / task["id"]
+                    named = base.with_suffix(".!qB")
+                    base.write_bytes(b"")
+                    named.write_bytes(b"explicit")
+                    rows = [{"name": base.name, "size": 10, "progress": 0},
+                            {"name": named.name, "size": 16, "progress": .5 if priority else 1, "priority": priority}]
+                    qb_state["files"][multi_btih] = rows[::-1] if reverse else rows
+                    qb_state["torrents"][multi_btih] = {"state": "stoppedDL", "save_path": str(media_dir)}
+                    self.assertEqual(qb_drv.query_task_completion(multi_btih)["totalBytes"], 26 if priority else 10)
+                    reply = qb.mutate_task(task_id=task["id"], action="delete", delete_with_files=True)
+                    self.assertEqual(reply.get("unverifiedFilesKept"), 1)
+                    self.assertEqual(base.read_bytes(), b"")
+                    self.assertEqual(named.exists(), not priority)
+                    if not priority:
+                        self.assertEqual(named.read_bytes(), b"explicit")
 
             with self.subTest("unresolved_url_preserves_known_task_scope_and_completion_confirmation"):
                 target = "/nas/pool0/u10001/data/MediaLibrary"
