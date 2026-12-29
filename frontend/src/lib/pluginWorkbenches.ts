@@ -742,7 +742,7 @@ export interface DockerPendingContainerUpgradeItem {
   inspectUnknown?: boolean;
   backupExists: boolean;
   newContainerExists: boolean;
-  newContainerRunning: boolean;
+  newContainerState: string;
   canRollback: boolean;
   canFinalize: boolean;
   lastError: string;
@@ -1260,7 +1260,7 @@ export function normalizeDockerPendingContainerUpgrades(
       inspectUnknown: Boolean(row.inspectUnknown),
       backupExists: Boolean(row.backupExists),
       newContainerExists: Boolean(row.newContainerExists),
-      newContainerRunning: Boolean(row.newContainerRunning),
+      newContainerState: String(row.newContainerState || 'unknown'),
       canRollback: Boolean(row.canRollback),
       canFinalize: Boolean(row.canFinalize),
       lastError: String(row.lastError ?? ''),
@@ -3261,7 +3261,7 @@ export function formatDownloadDeleteNotice(
     return `已从下载队列移除「${task.name}」，后台将在引擎与数据池就绪后自动清理对应文件。`;
   }
   if (options.unverifiedFilesKept && options.unverifiedFilesKept > 0) {
-    return `已移除「${task.name}」。有 ${options.unverifiedFilesKept} 个文件无法确认仍是原文件，已保留。`;
+    return `已移除「${task.name}」。有 ${options.unverifiedFilesKept} 个文件无法核实，已保留。`;
   }
   return isCompleted
     ? `已移除「${task.name}」并删除已下载文件。`

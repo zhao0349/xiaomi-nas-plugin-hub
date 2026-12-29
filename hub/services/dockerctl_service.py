@@ -97,11 +97,21 @@ def _dk_log(level: int, event: str, *, persist: bool = False, **fields: Any) -> 
         _dk_log_utils.log_event(_dk_log_utils.get_service_logger("dockerctl"), level, event, persist=persist, **fields)
 
 
+def _upgrade_state_name(state: Any) -> str:
+    if isinstance(state, dict):
+        for flag in ("Dead", "Restarting", "Paused"):
+            if state.get(flag):
+                return flag.lower()
+        status = state.get("Status")
+        if status in ("paused", "restarting", "dead", "removing"):
+            return status
+        if status in ("running", "created", "exited") and state.get("Running") is (status == "running"):
+            return status
+    return "unknown"
+
+
 def _matches_upgrade_state(state: Any, *, running: bool) -> bool:
-    # Docker reports Running=true even while a process is paused or restarting.
-    return (isinstance(state, dict) and state.get("Running") is running
-            and state.get("Status") in (("running",) if running else ("created", "exited"))
-            and not any(state.get(flag) for flag in ("Paused", "Restarting", "Dead")))
+    return _upgrade_state_name(state) in (("running",) if running else ("created", "exited"))
 
 
 VALID_RESTART_POLICIES = ("no", "always", "unless-stopped", "on-failure")
@@ -5999,7 +6009,7 @@ class DockerCtlBackend:
                 new_info = None
             backup_exists = backup_info is not None
             new_exists = new_info is not None
-            new_running = bool(((new_info or {}).get("State") or {}).get("Running"))
+            new_state = _upgrade_state_name((new_info or {}).get("State"))
             pending.append(
                 {
                     "transactionId": tx_id,
@@ -6015,9 +6025,10 @@ class DockerCtlBackend:
                     "inspectUnknown": inspect_unknown,
                     "backupExists": backup_exists,
                     "newContainerExists": new_exists,
-                    "newContainerRunning": new_running,
+                    "newContainerRunning": new_state == "running",
+                    "newContainerState": new_state,
                     "canRollback": backup_exists,
-                    "canFinalize": new_exists,
+                    "canFinalize": new_exists and (not backup_exists or new_state not in ("unknown", "removing")),
                     "lastError": str(tx.get("lastError") or ""),
                 }
             )
@@ -6583,6 +6594,7 @@ class DockerCtlBackend:
         *,
         transaction_id: str,
         action: str,
+        confirmed_state: str = "",
     ) -> dict[str, Any]:
         cleaned_action = (action or "").strip().lower()
         if cleaned_action not in ("rollback", "finalize"):
@@ -6599,12 +6611,12 @@ class DockerCtlBackend:
                 raise SecurityBoundaryError("UPGRADE_OPERATION_ACTIVE", "该升级事务正在恢复中", int(HTTPStatus.CONFLICT))
             self._recovering_upgrade_ids.add(tx_path.stem)
         try:
-            return self._recover_container_upgrade(tx_path, cleaned_action)
+            return self._recover_container_upgrade(tx_path, cleaned_action, confirmed_state)
         finally:
             with self._ops_lock:
                 self._recovering_upgrade_ids.discard(tx_path.stem)
 
-    def _recover_container_upgrade(self, tx_path: Path, action: str) -> dict[str, Any]:
+    def _recover_container_upgrade(self, tx_path: Path, action: str, confirmed_state: str) -> dict[str, Any]:
         tx = read_private_json(tx_path, default=None) if tx_path.is_file() and not tx_path.is_symlink() else None
         if not isinstance(tx, dict) or tx.get("transactionId") != tx_path.stem:
             raise SecurityBoundaryError(
@@ -6623,7 +6635,7 @@ class DockerCtlBackend:
                         int(HTTPStatus.CONFLICT),
                     )
 
-        self._apply_upgrade_recovery(self._get_engine_client(), tx, action)
+        self._apply_upgrade_recovery(self._get_engine_client(), tx, action, confirmed_state)
         self._delete_container_upgrade_tx(tx_path.stem)
         container_name = str(tx.get("containerName") or "").strip()
         _dk_log(logging.INFO, "container_upgrade_recovered_" + action, container=container_name, persist=True)
@@ -6637,7 +6649,8 @@ class DockerCtlBackend:
                 _dk_log(logging.WARNING, "container_upgrade_recovery_refresh_failed", field=field)
         return result
 
-    def _apply_upgrade_recovery(self, engine: DockerEngineClient, tx: dict[str, Any], action: str) -> None:
+    def _apply_upgrade_recovery(self, engine: DockerEngineClient, tx: dict[str, Any], action: str,
+                                confirmed_state: str = "") -> None:
         container_name = str(tx.get("containerName") or "").strip()
         orig_id = str(tx.get("originalContainerId") or "").strip()
         backup_name = str(tx.get("backupContainerName") or "").strip()
@@ -6707,6 +6720,13 @@ class DockerCtlBackend:
                     int(HTTPStatus.CONFLICT),
                 )
             if backup_info is not None:
+                state = occupant.get("State")
+                status = _upgrade_state_name(state)
+                if not _matches_upgrade_state(state, running=was_running) and (
+                    status in ("unknown", "removing") or confirmed_state != status
+                ):
+                    raise SecurityBoundaryError("RECOVERY_STATE_CHANGED",
+                        "新容器与升级前状态不符，已保留旧备份；请刷新并核对新容器状态", int(HTTPStatus.CONFLICT))
                 try:
                     engine.remove_container(orig_id, force=True)
                 except DockerEngineApiError as exc:
@@ -6972,10 +6992,11 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
         if sub_path == "/api/containers/upgrade/recover":
             if not self._require_auth(mutate=True):
                 return
-            body = self._read_json_object(max_bytes=4096, allowed_keys={"transactionId", "action"})
+            body = self._read_json_object(max_bytes=4096, allowed_keys={"transactionId", "action", "confirmedState"})
             res = self.dk_server.backend.recover_container_upgrade(
                 transaction_id=self._req_str(body, "transactionId", default=""),
                 action=self._req_str(body, "action", default=""),
+                confirmed_state=self._req_str(body, "confirmedState", default=""),
             )
             self._send_json(HTTPStatus.OK, res)
             return

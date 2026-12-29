@@ -74,6 +74,16 @@ import {
   type DockerUnconfirmedComposeDeploymentItem,
 } from '../lib/pluginWorkbenches';
 
+const RECOVERY_STATE_LABELS: Record<string, string> = {
+  running: '运行中', created: '已创建未启动', exited: '已停止', paused: '已暂停',
+  restarting: '正在重启', dead: '已失效', removing: '正在移除',
+};
+
+function unexpectedRecoveryState(tx: DockerPendingContainerUpgradeItem): boolean {
+  return tx.backupExists && !(tx.wasRunning ? tx.newContainerState === 'running'
+    : ['created', 'exited'].includes(tx.newContainerState));
+}
+
 interface HostPrivChallengeModalState {
   open: boolean;
   loading: boolean;
@@ -2375,6 +2385,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       }>(ctx, '/api/containers/upgrade/recover', {
         transactionId: tx.transactionId,
         action,
+        ...(action === 'finalize' && unexpectedRecoveryState(tx) ? { confirmedState: tx.newContainerState } : {}),
       });
       if (!res.ok || !res.data) {
         setStatusNotice(res.error || `${label}失败`);
@@ -3254,7 +3265,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   {tx.inspectUnknown ? '暂时无法确认容器状态，请刷新后重试。' : <>
                     备份旧容器 {tx.backupContainerName || '--'}：
                     {tx.backupExists ? '存在' : '缺失'} · 新容器：
-                    {tx.newContainerExists ? (tx.newContainerRunning ? '运行中' : '已创建未运行') : '不存在'}
+                    {tx.newContainerExists ? RECOVERY_STATE_LABELS[tx.newContainerState] || '状态不明' : '不存在'}
                   </>}
                 </div>
                 {tx.lastError ? <div>上次记录：{tx.lastError}</div> : null}
@@ -3276,7 +3287,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   onClick={() => void handleRecoverPendingUpgrade(tx, 'finalize')}
                   data-testid={`docker-recover-finalize-${tx.transactionId}`}
                 >
-                  <span>确认保留新容器并清理备份</span>
+                  <span>{tx.canFinalize && unexpectedRecoveryState(tx)
+                    ? `仍保留${RECOVERY_STATE_LABELS[tx.newContainerState]}的新容器，删除旧备份`
+                    : '确认保留新容器并清理备份'}</span>
                 </button>
               </div>
             </div>

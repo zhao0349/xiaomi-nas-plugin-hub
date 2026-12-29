@@ -2224,12 +2224,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     status_data["sourcesRefreshing"] = source["sourcesRefreshing"]
                 if source_error:
                     status_data["sourceError"] = source_error
-                if uc is not None and self.hub_server.online_catalog:
-                    hub_perm_ignored = bool(ignore_rules and ignore_rules.get("hub", {}).get("mode") == "all")
-                    self.hub_server.hub_updater.cached_release_status(
-                        start_background_refresh=True,
-                        skip_refresh=hub_perm_ignored,
-                    )
                 self._send_json(
                     HTTPStatus.OK,
                     {

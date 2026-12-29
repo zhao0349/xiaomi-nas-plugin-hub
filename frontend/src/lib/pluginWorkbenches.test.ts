@@ -940,7 +940,7 @@ test('download delete modal model and notice formatting', () => {
       { name: 'movie.mkv', status: 'transferring', serverConfirmedCompleted: false },
       { deleteWithFiles: true, unverifiedFilesKept: 2 },
     ),
-    '已移除「movie.mkv」。有 2 个文件无法确认仍是原文件，已保留。',
+    '已移除「movie.mkv」。有 2 个文件无法核实，已保留。',
   );
   assert.equal(
     formatDownloadDeleteNotice(
@@ -1931,7 +1931,7 @@ test('Docker container upgrade eligibility, pending recovery overview normalizat
         updatedAtMs: 1762600000000,
         backupExists: true,
         newContainerExists: true,
-        newContainerRunning: true,
+        newContainerState: 'paused',
         canRollback: true,
         canFinalize: true,
         lastError: '',
@@ -1980,6 +1980,7 @@ test('Docker container upgrade eligibility, pending recovery overview normalizat
     assert.match(html, new RegExp('<button[^>]*disabled=""[^>]*data-testid="docker-recover-' +
       action + '-dk-upg-000000000002"'));
   }
+  assert.ok(html.includes('仍保留已暂停的新容器，删除旧备份'));
   assert.ok(html.includes('data-testid="docker-recover-rollback-dk-upg-aabbcc112233"'));
   assert.ok(html.includes('data-testid="docker-recover-finalize-dk-upg-aabbcc112233"'));
   assert.ok(html.includes('data-testid="docker-upgrade-btn-portainer"'));

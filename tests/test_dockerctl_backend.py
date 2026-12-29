@@ -2824,7 +2824,22 @@ class DockerCtlBackendTest(unittest.TestCase):
                 self.assertEqual(timeout.exception.code, "DAEMON_TIMEOUT")
                 self.assertTrue((tx_dir / f"{tx_id2}.json").is_file())
                 self.assertEqual(set(eng2.containers), {orig_id, new_id})
-            rec_fin = dk.recover_container_upgrade(transaction_id=tx_id2, action="finalize")
+            # The displayed running state may already be stale when the owner clicks.
+            new_state = eng2.containers[new_id]["State"]
+            new_state.update(Running=True, Status="paused", Paused=True)
+            with self.assertRaises(SecurityBoundaryError) as changed:
+                dk.recover_container_upgrade(transaction_id=tx_id2, action="finalize")
+            self.assertEqual(changed.exception.status, 409)
+            self.assertEqual(set(eng2.containers), {orig_id, new_id})
+            row, = dk.get_overview()["pendingContainerUpgrades"]
+            self.assertEqual((row["newContainerState"], row["newContainerRunning"]), ("paused", False))
+            new_state.update(Status="restarting", Paused=False, Restarting=True)
+            with self.assertRaises(SecurityBoundaryError):
+                dk.recover_container_upgrade(transaction_id=tx_id2, action="finalize", confirmed_state="paused")
+            row, = dk.list_pending_container_upgrades()
+            self.assertEqual((row["newContainerState"], row["canFinalize"]), ("restarting", True))
+            rec_fin = dk.recover_container_upgrade(transaction_id=tx_id2, action="finalize",
+                                                   confirmed_state=row["newContainerState"])
             self.assertEqual((rec_fin["action"], rec_fin["pendingContainerUpgrades"]), ("finalize", []))
             self.assertNotIn(orig_id, eng2.containers)
             self.assertEqual(eng2.containers[new_id]["Name"], "/jellyfin")

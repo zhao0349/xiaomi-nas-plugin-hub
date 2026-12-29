@@ -1853,8 +1853,8 @@ class DownloadBackendTest(unittest.TestCase):
             async_btih = "dd44" * 10
             multi_btih = "ee55" * 10
             qb_state: dict[str, Any] = {
-                "async_ready": False,
-                "async_tag": "",
+                "pending": {async_btih},
+                "ready": set(),
                 "torrents": {},
                 "files": {},
                 "deleted_hashes": [],
@@ -1878,15 +1878,12 @@ class DownloadBackendTest(unittest.TestCase):
                         tag_q = (qs.get("tag") or [""])[0]
                         h_q = (qs.get("hashes") or [""])[0]
                         if tag_q:
-                            rows = (
-                                [qb_state["torrents"][async_btih]]
-                                if (qb_state["async_ready"] and tag_q == qb_state["async_tag"] and async_btih in qb_state["torrents"])
-                                else []
-                            )
+                            rows = [r for h, r in qb_state["torrents"].items()
+                                    if h in qb_state["ready"] and tag_q == r.get("tags")]
                             return self._send(200, json.dumps(rows).encode("utf-8"))
                         if h_q:
                             h_norm = h_q.lower()
-                            if h_norm == async_btih and not qb_state["async_ready"]:
+                            if h_norm in qb_state["pending"] - qb_state["ready"]:
                                 return self._send(200, b"[]")
                             row = qb_state["torrents"].get(h_norm)
                             return self._send(200, json.dumps([row] if row else []).encode("utf-8"))
@@ -1903,10 +1900,10 @@ class DownloadBackendTest(unittest.TestCase):
                     if raw_p == "/api/v2/torrents/add":
                         urls = (form.get("urls") or [""])[0]
                         tag = (form.get("tags") or [""])[0]
-                        if async_btih in urls.lower():
-                            qb_state["async_tag"] = tag
-                            qb_state["torrents"][async_btih] = {
-                                "hash": async_btih,
+                        pending = next((h for h in qb_state["pending"] if h in urls.lower()), None)
+                        if pending:
+                            qb_state["torrents"][pending] = {
+                                "hash": pending,
                                 "name": "AsyncMagnet",
                                 "tags": tag,
                                 "progress": 0.0,
@@ -1939,6 +1936,8 @@ class DownloadBackendTest(unittest.TestCase):
                                 qb_state["torrents"][h]["state"] = "stoppedDL"
                         return self._send(200, b"Ok.", "text/plain")
                     if raw_p == "/api/v2/torrents/delete":
+                        if qb_state.get("refuse_delete"):
+                            return self._send(503, b"busy")
                         for h in (form.get("hashes") or [""])[0].split("|"):
                             if h:
                                 qb_state["deleted_hashes"].append(h)
@@ -1973,18 +1972,76 @@ class DownloadBackendTest(unittest.TestCase):
                 self.assertEqual(conflict.exception.code, "DELETE_SCOPE_CHANGED")
                 self.assertIn(meta["id"], [t["id"] for t in qb.get_status()["tasks"]])
                 qb_state["honor_stop"] = True
-                deferred = qb.mutate_task(task_id=meta["id"], action="delete", delete_with_files=True)
+                deferred = qb.mutate_task(task_id=meta["id"], action="delete", delete_with_files=False)
                 self.assertTrue(deferred["deferredEngineCancel"])
                 self.assertEqual(qb_state["torrents"][multi_btih]["state"], "stoppedDL")
                 self.assertNotIn(multi_btih, qb_state["deleted_hashes"])
                 del_async = qb.mutate_task(task_id=t_async["id"], action="delete", delete_with_files=True)
                 self.assertTrue(del_async.get("deferredEngineCancel"))
 
-                qb_state["async_ready"] = True
+                qb_state["ready"].add(async_btih)
                 qb.get_status()
                 self.assertIn(async_btih, qb_state["deleted_hashes"])
                 self.assertNotIn(async_btih, qb_state["torrents"])
                 self.assertEqual(qb._state.get("cancelledPending") or [], [])
+
+            with self.subTest("late_hash_stops_before_sibling_and_retry_uses_first_file_identities"):
+                qb_state["pending"].add(multi_btih)
+                qb_state["ready"].clear()
+                qb_state["deleted_hashes"].clear()
+                target = "/nas/pool0/u10001/data/MediaLibrary"
+                first = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{async_btih}", save_path=target)
+                (media_dir.parent / "Sibling").mkdir()
+                sibling = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{multi_btih}",
+                                         save_path="/nas/pool0/u10001/data/Sibling")
+                qb.mutate_task(task_id=first["id"], action="delete", delete_with_files=True)
+                names = ("changed", "unchanged", "later-sidecar")
+                for name in names:
+                    (media_dir / name).write_bytes(b"first")
+                sidecar = media_dir / "changed.!qB"
+                sidecar.write_bytes(b"first")
+                qb_state["files"][async_btih] = [{"name": n, "size": 10, "progress": 0.5} for n in names]
+                qb_state["ready"].add(async_btih)
+                qb.get_status()
+                self.assertEqual(qb_state["torrents"][async_btih]["state"], "stoppedDL")
+                self.assertEqual(qb_state["torrents"][multi_btih]["state"], "metaDL")
+                self.assertFalse(qb_state["deleted_hashes"])
+                qb_state["refuse_delete"] = True
+                qb_state["ready"].add(multi_btih)
+                qb.get_status()
+                for path in (media_dir / "changed", sidecar):
+                    old = path.stat()
+                    temp = media_dir / "replacement"
+                    temp.write_bytes(b"later")
+                    os.utime(temp, ns=(old.st_atime_ns, old.st_mtime_ns))
+                    temp.replace(path)
+                (media_dir / "later-sidecar.!qB").write_bytes(b"new")
+                qb_state["refuse_delete"] = False
+                qb.close()
+                qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
+                self.addCleanup(qb.close)
+                self.assertEqual(qb_state["deleted_hashes"], [async_btih])
+                self.assertEqual([(media_dir / "changed").read_bytes(), sidecar.read_bytes(),
+                                  (media_dir / "later-sidecar.!qB").read_bytes()], [b"later", b"later", b"new"])
+                self.assertFalse((media_dir / "unchanged").exists())
+                self.assertFalse((media_dir / "later-sidecar").exists())
+                qb.mutate_task(task_id=sibling["id"], action="delete")
+                qb_state["pending"].discard(multi_btih)
+
+            with self.subTest("unresolved_torrent_url_can_share_the_cancelled_gid"):
+                target = "/nas/pool0/u10001/data/MediaLibrary"
+                known = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{multi_btih}", save_path=target)
+                qb_state["torrents"][multi_btih] = {"hash": multi_btih, "state": "downloading"}
+                qb_state["ready"].discard(async_btih)
+                qb_state["deleted_hashes"].clear()
+                alias = qb.create_task(source_uri=f"https://93.184.216.34/{async_btih}.torrent", save_path=target)
+                qb.mutate_task(task_id=known["id"], action="delete", delete_with_files=True)
+                qb_state["torrents"][async_btih]["hash"] = multi_btih
+                qb_state["ready"].add(async_btih)
+                qb.get_status()
+                self.assertEqual(qb_state["torrents"][multi_btih]["state"], "downloading")
+                self.assertFalse(qb_state["deleted_hashes"])
+                qb.mutate_task(task_id=alias["id"], action="delete")
 
             with self.subTest("multifile_incomplete_cleanup_removes_zero_percent_sidecars_and_parts"):
                 t_multi = qb.create_task(
@@ -2018,10 +2075,14 @@ class DownloadBackendTest(unittest.TestCase):
                 qb_state["files"][multi_btih] = [
                     {"name": "ShowPack/done", "size": 8, "progress": 1},
                     {"name": "ShowPack/unknown", "size": 8},
+                    {"name": "ShowPack/unknown", "size": 8},
+                    {"name": "missing", "size": 8},
+                    {"name": "keep.mkv", "size": 13},
                     {"name": "ShowPack/ep1.mkv", "size": 1000, "progress": 0.2, "priority": 1},
                     {"name": "ShowPack/ep2.mkv", "size": 1000, "progress": 0.0, "priority": 1},
                 ]
-                qb.mutate_task(task_id=t_multi["id"], action="delete", delete_with_files=True)
+                reply = qb.mutate_task(task_id=t_multi["id"], action="delete", delete_with_files=True)
+                self.assertEqual(reply.get("unverifiedFilesKept"), 1)
                 self.assertFalse(ep1.exists())
                 self.assertFalse(ep1_qb.exists())
                 self.assertFalse(ep2.exists())
