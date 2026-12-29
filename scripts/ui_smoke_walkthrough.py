@@ -1448,6 +1448,25 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             esc()
             nvr_folder_closed = wait_u("Boolean(!document.querySelector('[data-testid=\"folder-browser-dialog\"]'))", 5.0)
 
+            # A trailing space is part of the selected library name on the NAS.
+            # Keep its trimmed sibling valid so an accidental redirect would also succeed.
+            (nvr_sandbox.data_root / "Recordings").mkdir()
+            library = nvr_sandbox.data_root / ("Recordings " if sys.platform != "win32" else "Recordings")
+            library.mkdir(exist_ok=True)
+            recording_dir = f"{nvr_sandbox.default_logical_root}/{library.name}"
+            cdp.eval_js("document.getElementById('nvr-browse-storage-dir-btn').click()")
+            folder = f"""document.querySelector('[data-testid="folder-item-{recording_dir}"]:not(:disabled)')"""
+            wait_u(f"Boolean({folder})")
+            cdp.eval_js(f"{folder}.click()")
+            wait_u(f"document.querySelector('.hg-folder-crumb.is-current')?.title === {json.dumps(recording_dir)}"
+                   " && Boolean(document.querySelector('[data-testid=folder-browser-confirm]:not(:disabled)'))")
+            cdp.eval_js("document.querySelector('[data-testid=folder-browser-confirm]').click()")
+            wait_u(f"document.querySelector('[data-testid=nvr-storage-dir-input]')?.value === {json.dumps(recording_dir)}")
+            cdp.eval_js("document.querySelector('[data-testid=nvr-save-storage-btn]').click()")
+            wait_u("Boolean(document.querySelector('[data-testid=nvr-save-storage-btn]:not(:disabled)'))")
+            if nvr_engine.recording_root() != library:
+                raise AssertionError("NVR saved a different library than the selected folder")
+
             set_env(390, 844, 3.0, True, "light")
             nav(app_url("nvr"), "[data-testid='nvr-workbench']"); set_theme("light")
             cdp.eval_js("document.querySelector('[data-testid=\"nvr-tab-playback\"]')?.click()")

@@ -26,6 +26,11 @@ export interface NvrStorageEngineViewProps {
   onEngineUpdated: (engine: NvrEngineState) => void;
 }
 
+function invalidStorageInteger(text: string, min: number, max: number): boolean {
+  const value = Number(text);
+  return !Number.isInteger(value) || value < min || value > max;
+}
+
 export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   state,
   runtimeCtx,
@@ -62,12 +67,9 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   const usedPercent =
     poolTotal > 0 ? Math.max(0, Math.min(100, Math.round((poolUsed / poolTotal) * 100))) : 0;
 
-  const ret = Number(retentionDays);
-  const thr = Number(diskThreshold);
-  const seconds = Number(segmentSeconds);
-  const retentionInvalid = !Number.isInteger(ret) || ret < 1 || ret > 3650;
-  const thresholdInvalid = !Number.isInteger(thr) || thr < 50 || thr > 99;
-  const segmentInvalid = !Number.isInteger(seconds) || seconds < 30 || seconds > 600;
+  const retentionInvalid = invalidStorageInteger(retentionDays, 1, 3650);
+  const thresholdInvalid = invalidStorageInteger(diskThreshold, 50, 99);
+  const segmentInvalid = invalidStorageInteger(segmentSeconds, 30, 600);
   const retentionError = '保留天数需为 1 至 3650 之间的整数';
   const thresholdError = '磁盘清理阈值需为 50 至 99 之间的整数';
   const segmentError = '原片目标时长须为 30 到 600 之间的整数秒';
@@ -76,8 +78,11 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   const handleSaveStorage = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
-    const dir = selectedRecordingDir.trim();
-    if (!dir) {
+    const dir = selectedRecordingDir;
+    const ret = Number(retentionDays);
+    const thr = Number(diskThreshold);
+    const seconds = Number(segmentSeconds);
+    if (!dir.trim()) {
       setFormError('请先选择专用录像目录');
       return;
     }
