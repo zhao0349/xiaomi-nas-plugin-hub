@@ -2623,6 +2623,22 @@ class DockerCtlBackendTest(unittest.TestCase):
             self.assertEqual(lost.exception.code, "CONTAINER_UPGRADE_RECOVERY_REQUIRED")
             self.assertEqual(bk_lost._load_all_container_upgrade_txs()[0]["originalContainerId"], cid_lost)
 
+            # A rename can take effect before the response is lost. A partial
+            # transaction flag cannot prove the old name is still in place.
+            bk, eng, old = make_backend_and_engine([], running=True)
+            rename = eng.rename_container
+            def rename_then_timeout(cid, name):
+                rename(cid, name)
+                if name != "web":
+                    raise SecurityBoundaryError("DAEMON_TIMEOUT", "synthetic timeout", 504)
+            with mock.patch.object(eng, "rename_container", side_effect=rename_then_timeout):
+                with self.assertRaises(SecurityBoundaryError) as rolled_back:
+                    bk.upgrade_container(container_id="web", target_image="nginx:1.27")
+            self.assertEqual(rolled_back.exception.code, "CONTAINER_UPGRADE_ROLLED_BACK")
+            self.assertEqual((eng.containers[old]["Name"], eng.containers[old]["State"]["Running"]),
+                             ("/web", True))
+            self.assertEqual(bk.list_pending_container_upgrades(), [])
+
     def test_container_upgrade_interrupted_recovery_and_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2726,7 +2742,25 @@ class DockerCtlBackendTest(unittest.TestCase):
             self.assertIn(foreign_id, eng1.containers)
             self.assertTrue((tx_dir / f"{tx_id}.json").exists())
             eng1.containers[new_id] = dict(eng1.containers.pop(foreign_id), Id=new_id)
-            rec_rb = dk.recover_container_upgrade(transaction_id=tx_id, action="rollback")
+            # Hold rollback inside the fake engine: a simultaneous finalize
+            # must not delete the backup the first request is about to restore.
+            entered, resume = threading.Event(), threading.Event()
+            stop = eng1.stop_container
+            def paused_stop(cid, timeout_sec):
+                entered.set()
+                self.assertTrue(resume.wait(5))
+                return stop(cid, timeout_sec)
+            with mock.patch.object(eng1, "stop_container", side_effect=paused_stop), ThreadPoolExecutor(1) as pool:
+                first = pool.submit(dk.recover_container_upgrade, transaction_id=tx_id, action="rollback")
+                try:
+                    self.assertTrue(entered.wait(5))
+                    with self.assertRaises(SecurityBoundaryError) as busy:
+                        dk.recover_container_upgrade(transaction_id=tx_id, action="finalize")
+                    self.assertEqual(busy.exception.status, 409)
+                    self.assertIn(orig_id, eng1.containers)
+                finally:
+                    resume.set()
+                rec_rb = first.result(timeout=5)
             self.assertEqual((rec_rb["action"], rec_rb["pendingContainerUpgrades"]), ("rollback", []))
             self.assertNotIn(new_id, eng1.containers)
             self.assertEqual(eng1.containers[orig_id]["Name"], "/jellyfin")
@@ -2753,6 +2787,19 @@ class DockerCtlBackendTest(unittest.TestCase):
             )
             eng2 = make_recover_engine()
             dk._engine_client = eng2
+            # Only a 404 proves that a container is absent. A failed query is
+            # retryable and cannot consume the transaction or remove a container.
+            inspect = eng2.inspect_container
+            def inspect_timeout(ref):
+                if ref == orig_id:
+                    raise SecurityBoundaryError("DAEMON_TIMEOUT", "synthetic timeout", 504)
+                return inspect(ref)
+            with mock.patch.object(eng2, "inspect_container", side_effect=inspect_timeout):
+                with self.assertRaises(SecurityBoundaryError) as timeout:
+                    dk.recover_container_upgrade(transaction_id=tx_id2, action="finalize")
+                self.assertEqual(timeout.exception.code, "DAEMON_TIMEOUT")
+                self.assertTrue((tx_dir / f"{tx_id2}.json").is_file())
+                self.assertEqual(set(eng2.containers), {orig_id, new_id})
             rec_fin = dk.recover_container_upgrade(transaction_id=tx_id2, action="finalize")
             self.assertEqual((rec_fin["action"], rec_fin["pendingContainerUpgrades"]), ("finalize", []))
             self.assertNotIn(orig_id, eng2.containers)

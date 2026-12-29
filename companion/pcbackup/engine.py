@@ -72,7 +72,7 @@ class CompanionController:
         self.logger = setup_companion_logger(self.paths.log_file)
         self.config_store = CompanionConfigStore(self.paths.config_file)
         self.secrets_store = SecretsStore(self.paths.secrets_file)
-        self.cache_db = CacheDB(self.paths.cache_db)
+        self.cache_db = CacheDB(self.paths.cache_db, logger=self.logger)
         self.base_path_prefix = base_path_prefix
         if chunk_size_bytes is None:
             env_chunk = os.environ.get("PCBACKUP_COMPANION_CHUNK_BYTES", "").strip()
@@ -105,7 +105,7 @@ class CompanionController:
     def _init_connection_state(self) -> None:
         cfg = self.config_store.config
         if cfg.deviceId and cfg.nasUrl and cfg.certSha256:
-            tok = self.secrets_store.load_token(expected_device_id=cfg.deviceId)
+            tok = self.secrets_store.load_token(expected_device_id=cfg.deviceId, revision=cfg.credentialRevision)
             if tok:
                 self._connection_state = "ready"
                 self._tls_status = f"已固定指纹 {cfg.certSha256[:12]}..."
@@ -133,7 +133,7 @@ class CompanionController:
             raise NasApiError(status=401, error_code="NOT_PAIRED", message="尚未配对小米 NAS")
         tok: str | None = None
         if require_token:
-            tok = self.secrets_store.load_token(expected_device_id=cfg.deviceId)
+            tok = self.secrets_store.load_token(expected_device_id=cfg.deviceId, revision=cfg.credentialRevision)
             if not tok:
                 raise NasApiError(status=401, error_code="MISSING_COMPANION_TOKEN", message="本机凭据缺失，请重新配对")
         return PinnedNasClient(
@@ -218,10 +218,17 @@ class CompanionController:
         device_id = str(res["deviceId"])
         device_token = str(res["deviceToken"])
         with self._lock:
-            with self.config_store.edit() as cfg:
-                # Other companion processes share both files. Commit the local
-                # credential and its matching configuration under the same lock.
-                self.secrets_store.save_token(device_id=device_id, device_token=device_token)
+            def promote() -> None:
+                try:
+                    self.secrets_store.promote_pending()
+                except OSError as exc:
+                    # Config already selects the staged token; it remains usable after restart.
+                    self.logger.warning("Paired credential remains staged (%s)", type(exc).__name__)
+
+            with self.config_store.edit(after_commit=promote) as cfg:
+                self.secrets_store.protect_current(cfg.deviceId, cfg.credentialRevision)
+                cfg.credentialRevision = secrets.token_hex(16)
+                self.secrets_store.save_token(device_id=device_id, device_token=device_token, revision=cfg.credentialRevision)
                 cfg.nasUrl = parsed["nasUrl"]
                 cfg.certSha256 = parsed["certSha256"]
                 cfg.deviceId = device_id
@@ -244,8 +251,8 @@ class CompanionController:
 
     def _unpair(self) -> dict[str, Any]:
         with self._lock:
-            with self.config_store.edit() as cfg:
-                self.secrets_store.clear_token()
+            with self.config_store.edit(after_commit=self.secrets_store.clear_token) as cfg:
+                cfg.credentialRevision = ""
                 cfg.nasUrl = ""
                 cfg.certSha256 = ""
                 cfg.deviceId = ""

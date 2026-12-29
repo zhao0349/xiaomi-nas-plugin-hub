@@ -433,7 +433,9 @@ class HubUpdater:
             if exc.code != "CORRUPTED_STATE_JSON":
                 raise
             state = None
-        if not isinstance(state, dict) or not isinstance(state.get("status"), str):
+        if not isinstance(state, dict) or state.get("status") not in (
+            "idle", "no_release", "available", "up_to_date", "installing", "succeeded", "failed",
+        ):
             try:
                 if self._update_unit_active():
                     return {"status": "installing", "message": "更新服务正在执行，暂时无法读取进度。"}

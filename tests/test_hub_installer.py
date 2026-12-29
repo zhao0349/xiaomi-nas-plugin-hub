@@ -204,7 +204,7 @@ class HubInstallerTest(unittest.TestCase):
                     with self.assertRaises(RegistryError):
                         RegistryCoordinator(work / "real.list", work / "sym.lock").load()
                     with self.assertRaises(RegistryError):
-                        RegistryCoordinator(work / "sym.list", work / "real.lock").restore_plugin_entry("demoapp", None)
+                        RegistryCoordinator(work / "sym.list", work / "real.lock").restore_plugin_entry("demoapp", None, expected=None)
 
             with self.subTest("concurrent_writer_preserved_on_failed_install_and_upgrade"):
                 cat_dir, pub_key, _ = build_sample_catalog(work, version="0.1.0")
@@ -212,7 +212,7 @@ class HubInstallerTest(unittest.TestCase):
 
                 def _concurrent_nginx_fail(cmd: list[str]) -> None:
                     if cmd == ["nginx", "-t"]:
-                        inst.registry.upsert_plugin({"id": "otherapp", "name": "并发插件", "version": "1.0", "pluginId": 13001, "port": 19301, "registry": {}}, "u10001")
+                        inst.registry.publish_plugin({"id": "otherapp", "name": "并发插件", "version": "1.0", "pluginId": 13001, "port": 19301, "registry": {}}, "u10001", remove=False, expected=None)
                         raise HubError("nginx -t failed")
 
                 with patch.object(inst, "_run_cmd", side_effect=_concurrent_nginx_fail):
@@ -230,6 +230,40 @@ class HubInstallerTest(unittest.TestCase):
                     with self.assertRaises(HubError):
                         inst_v2.install("demoapp")
                 self.assertEqual(json.loads(reg_path.read_text(encoding="utf-8"))["demoapp"]["info"]["version"], "0.1.0")
+
+    def test_failed_publication_preserves_same_key_firmware_changes(self) -> None:
+        for community, insertion in ((True, "before"), (False, "after"), (True, "after")):
+            with self.subTest(community=community, insertion=insertion), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                cat, key, _ = build_sample_catalog(work)
+                inst = HubInstaller(cat, key, "u10001", root=work / "nas", execute_system=False)
+                inst.install("demoapp")
+                reg = inst.registry.registry_path
+                if community:
+                    (inst.hub_root / "native-access.json").write_text("{}")
+                foreign = {"info": {"id": 12, "system": "YES"}, "name": "firmware"}
+                def firmware_write():
+                    records = inst.registry.load()
+                    records["demoapp"] = foreign
+                    reg.write_text(json.dumps(records))
+                def fail_record(*args, **kwargs):
+                    if insertion == "after":
+                        firmware_write()
+                    raise OSError("retained record write failed")
+                publish = inst.registry.publish_plugin
+                def publish_with_race(*args, **kwargs):
+                    if insertion == "before":
+                        firmware_write()
+                    return publish(*args, **kwargs)
+                with (patch.object(inst.registry, "publish_plugin", side_effect=publish_with_race),
+                      patch.object(inst, "_write_retained_record", side_effect=fail_record)):
+                    with self.assertRaisesRegex(HubError, "retained record write failed"):
+                        inst.install("demoapp")
+                self.assertEqual(inst.registry.load()["demoapp"], foreign)
+                for record in ({"system": True, "info": {"id": 12}}, {"info": {"id": 12, "system": "YES"}}):
+                    reg.write_text(json.dumps({"demoapp": record}))
+                    self.assertFalse(inst.registry.remove_plugin("demoapp", expected_id=12))
+                    self.assertEqual(inst.registry.load()["demoapp"], record)
 
     def test_release_gate_ui_closures_tamper_and_secret_scan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -697,8 +731,8 @@ class HubInstallerTest(unittest.TestCase):
                   patch.object(os, "geteuid", return_value=0) as euid):
                 installer_mod._replace_tree_or_file(src, dst, snapshot=True)
                 self.assertCountEqual(
-                    [(call.args, call.kwargs) for call in chown.call_args_list],
-                    [((p, uid, gid), {"follow_symlinks": False}) for p in (dst, dst / "config", dst / "link")],
+                    [(call.args[0].name, *call.args[1:], call.kwargs) for call in chown.call_args_list],
+                    [(name, uid, gid, {"follow_symlinks": False}) for name in ("new", "config", "link")],
                 )
                 self.assertEqual((dst / "config").stat().st_mode & 0o7777, 0o2600)
                 self.assertEqual(os.readlink(dst / "link"), "../missing")
@@ -707,6 +741,36 @@ class HubInstallerTest(unittest.TestCase):
                 euid.return_value = 1000
                 installer_mod._replace_tree_or_file(src, dst, snapshot=True)
                 chown.assert_not_called()
+
+    def test_snapshot_replace_retains_existing_target_on_copy_or_rename_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, dst = root / "source", root / "live"
+            for path in (src, dst):
+                path.mkdir()
+            (src / "data").write_bytes(b"new")
+            (dst / "data").write_bytes(b"old")
+            def partial_copy(_src, new, **kwargs):
+                new.mkdir()
+                (new / "truncated").write_bytes(b"x")
+                raise OSError(errno.ENOSPC, "full")
+            replace = os.replace
+            def fail_rename(source, target):
+                if target == dst and Path(source).name == "new":
+                    raise OSError(errno.EIO, "rename failed")
+                return replace(source, target)
+            for failure in (patch.object(installer_mod, "_copy_tree_or_file", side_effect=partial_copy),
+                            patch.object(os, "replace", side_effect=fail_rename)):
+                with failure, self.assertRaises(OSError):
+                    installer_mod._replace_tree_or_file(src, dst, snapshot=True)
+                self.assertEqual((dst / "data").read_bytes(), b"old")
+                self.assertFalse((dst / "truncated").exists())
+                self.assertEqual(list(root.glob(".hub-copy-*")), [])
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(src / "pipe")
+                with patch.object(os, "geteuid", return_value=0), self.assertRaisesRegex(HubError, "special file"):
+                    installer_mod._replace_tree_or_file(src, dst, snapshot=True)
+                self.assertEqual((dst / "data").read_bytes(), b"old")
 
     @unittest.skipUnless(os.name == "posix" and os.geteuid() == 0, "requires POSIX root")
     def test_root_clean_rollback_restores_foreign_owner(self) -> None:

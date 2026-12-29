@@ -658,6 +658,17 @@ def _run_sys(cmd: list[str], *, check_label: str) -> None:
         raise DeployError("SYSTEM_COMMAND_FAILED", f"{check_label} failed: {detail}")
 
 
+def _hub_was_active(systemctl: str) -> bool:
+    try:
+        rc = subprocess.run([systemctl, "is-active", "--quiet", "xiaomi-plugin-hub.service"],
+                            check=False, capture_output=True).returncode
+    except OSError as exc:
+        raise DeployError("SYSTEM_COMMAND_FAILED", f"Cannot query Hub service: {exc}") from exc
+    if rc not in (0, 3, 4):  # active / inactive / unknown unit
+        raise DeployError("SYSTEM_COMMAND_FAILED", f"Cannot query Hub service (exit {rc})")
+    return rc == 0
+
+
 def _probe_hub_health(resolved_root: Path, *, timeout_sec: float = 5.0) -> None:
     sock_path = _safe_target(resolved_root, native_entry.SOCKET)
     deadline = time.monotonic() + timeout_sec
@@ -918,6 +929,8 @@ def _execute_hub_deploy(
         succeeded = False
         rollback_errors: list[str] = []
         started_system_changes = False
+        touched_hub = False
+        was_active = False
         systemctl_bin = _systemctl_bin()
 
         try:
@@ -988,6 +1001,8 @@ def _execute_hub_deploy(
                 "hub_icon": _safe_target(resolved_root, "/data/plugin/www/icon/pluginhub.icon"),
             }
             existed_before = {k: p.exists() or p.is_symlink() for k, p in tracked_targets.items()}
+            if effective_execute_system and existed_before["hub_service"]:
+                was_active = _hub_was_active(systemctl_bin)
             for k, target in tracked_targets.items():
                 if existed_before[k]:
                     _replace_tree_or_file(target, backup_dir / k, snapshot=True)
@@ -1003,7 +1018,7 @@ def _execute_hub_deploy(
             _atomic_write_file_bytes(tracked_targets["anchor"], locked_anchor_res["pemBytes"], mode=0o644)
             if initial_password is not None:
                 if effective_execute_system and existed_before["hub_service"]:
-                    started_system_changes = True
+                    started_system_changes = touched_hub = True
                     _run_sys(
                         [systemctl_bin, "stop", "xiaomi-plugin-hub.service"],
                         check_label="stop hub before setting LAN password",
@@ -1027,6 +1042,7 @@ def _execute_hub_deploy(
                 _run_sys([_nginx_bin(), "-t"], check_label="nginx -t")
                 _run_sys([systemctl_bin, "enable", "xiaomi-plugin-hub-restore.service"], check_label="enable restore service")
                 _run_sys([systemctl_bin, "enable", "xiaomi-plugin-hub.service"], check_label="enable hub service")
+                touched_hub = True
                 _run_sys([systemctl_bin, "restart", "xiaomi-plugin-hub.service"], check_label="restart hub service")
                 _run_sys([systemctl_bin, "reload", "nginx"], check_label="reload nginx")
                 _probe_hub_health(resolved_root)
@@ -1043,15 +1059,16 @@ def _execute_hub_deploy(
                         return False
                     return True
 
-                if started_system_changes:
+                if touched_hub or (started_system_changes and not existed_before["hub_service"]):
                     action_args = ["stop"] if existed_before["hub_service"] else ["disable", "--now"]
                     if not recover_command([systemctl_bin, *action_args, "xiaomi-plugin-hub.service"]):
                         raise DeployError(
                             "ROLLBACK_INCOMPLETE", "Unable to stop Hub before restoring its runtime; backup retained",
                             details={"backupPath": str(backup_dir), "rollbackErrors": rollback_errors},
                         ) from exc
-                    if not existed_before["restore_service"]:
-                        recover_command([systemctl_bin, "disable", "xiaomi-plugin-hub-restore.service"])
+                if started_system_changes and not existed_before["restore_service"]:
+                    recover_command([systemctl_bin, "disable", "xiaomi-plugin-hub-restore.service"])
+                hub_restored = True
                 for k, target in tracked_targets.items():
                     try:
                         if existed_before[k]:
@@ -1059,12 +1076,14 @@ def _execute_hub_deploy(
                         else:
                             _remove_path(target)
                     except Exception as restore_error:
+                        if k not in {"nginx", "hub_icon", "restore_service", "restore_cron", "boot_script", "pool_hotplug"}:
+                            hub_restored = False
                         rollback_errors.append(f"{k}: {restore_error}")
                 if started_system_changes:
-                    recover_command([systemctl_bin, "daemon-reload"])
+                    unit_reloaded = recover_command([systemctl_bin, "daemon-reload"])
                     if recover_command([_nginx_bin(), "-t"]):
                         recover_command([systemctl_bin, "reload", "nginx"])
-                    if existed_before.get("hub_service") and not rollback_errors:
+                    if touched_hub and was_active and hub_restored and unit_reloaded:
                         recover_command([systemctl_bin, "restart", "xiaomi-plugin-hub.service"])
                 if rollback_errors:
                     log_utils.log_event(

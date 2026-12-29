@@ -329,8 +329,8 @@ def _open_regular_file_rb(file_path: Path) -> BinaryIO:
         raise
 
 
-def _file_identity(st: os.stat_result) -> tuple[int, int, int, int]:
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+def _file_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
 def _require_same_file(st: os.stat_result, expected: os.stat_result) -> None:
@@ -362,39 +362,47 @@ def _verify_part(
 
 def _publish_download(
     part: BinaryIO, part_path: Path, dest_file: Path, verified: os.stat_result,
-    owner_ids: tuple[int, int] | None,
+    owner_ids: tuple[int, int] | None, *, provider_id: str = "",
 ) -> None:
     fd = part.fileno()
     _require_same_file(os.fstat(fd), verified)
     _require_same_file(os.lstat(part_path), verified)
     if dest_file.is_symlink():
         raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
+    # Verify and publish while the part is still private; only the complete file
+    # acquires the owner's public download mode. Own chmod/chown no longer alter
+    # ctime before the last integrity check.
+    os.fsync(fd)
+    _require_same_file(os.lstat(part_path), verified)
+    os.replace(part_path, dest_file)
     try:
         if owner_ids is not None:
             os.fchown(fd, *owner_ids)
         if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o644)
         else:
-            os.chmod(part_path, 0o644)
-        # Publish already verified bytes before marking the file complete in the ledger.
-        os.fsync(fd)
-        _require_same_file(os.lstat(part_path), verified)
-        os.replace(part_path, dest_file)
-    except (OSError, CloudProviderError):
-        # Keep a failed production publication private so it can be resumed.
-        if owner_ids is not None:
-            try:
-                os.fchmod(fd, 0o600)
-            finally:
-                os.fchown(fd, verified.st_uid, verified.st_gid)
-        raise
+            os.chmod(dest_file, 0o644)
+    except OSError as exc:
+        # The complete bytes are in place, but the final access mode is not
+        # established. Do not report completion; retain the transfer ledger so
+        # the ordinary retry path revalidates and publishes with correct access.
+        raise SecurityBoundaryError(
+            "DOWNLOAD_PUBLISHED_PERMISSIONS_FAILED",
+            "完整下载文件已发布，但权限设置失败，请检查数据池权限后重试",
+            int(HTTPStatus.CONFLICT),
+        ) from exc
     if os.name == "posix":
-        # Persist the rename once per completed file, not once per network chunk.
-        dfd = os.open(dest_file.parent, os.O_RDONLY | os.O_DIRECTORY)
+        # The rename has already committed. A filesystem that cannot sync
+        # directories must not make the caller treat it as an uncommitted part.
         try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+            dfd = os.open(dest_file.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError as exc:
+            _cs_log(provider_id, logging.WARNING, "download_directory_sync_failed",
+                    exc_type=type(exc).__name__, errno=exc.errno)
 
 class TransferIoGuard:
     """Coordinates local partial-artifact file descriptors and upload-session writes with session epochs.
@@ -458,6 +466,8 @@ class TransferIoGuard:
             st_fd = os.fstat(fd)
             if not stat.S_ISREG(st_fd.st_mode):
                 raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件必须为常规文件")
+            if hasattr(os, "fchmod") and stat.S_IMODE(st_fd.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
             pfh = os.fdopen(fd, "r+b")
         except Exception:
             os.close(fd)
@@ -3673,8 +3683,16 @@ class AliyunDriveOpenTransferAdapter:
                     ali_up_ledger.flush_header_if_changed()
                 raise
             comp_fid = str(comp_res.get("file_id") or "").strip()
-            if not comp_fid:
-                raise CloudProviderError("provider_error", "阿里云盘合并完成回执缺少 file_id")
+            if comp_fid != file_id:
+                raise CloudProviderError("provider_error", "阿里云盘合并完成回执 file_id 不一致")
+            if comp_res.get("size") is not None and _parse_provider_int(
+                comp_res["size"], field_name="size"
+            ) != file_size:
+                raise CloudProviderError("provider_error", "阿里云盘合并完成回执大小不一致")
+            comp_hash = str(comp_res.get("content_hash") or "").strip().upper()
+            if comp_hash and (str(comp_res.get("content_hash_name") or "sha1").strip().lower() != "sha1"
+                              or comp_hash != file_sha1):
+                raise CloudProviderError("provider_error", "阿里云盘合并完成回执 SHA-1 不一致")
             guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
             active_partials.discard(rel_posix)
             if not ali_up_ledger.record_completed(
@@ -6677,6 +6695,8 @@ class CloudSyncBackend:
                                 st_fd = os.fstat(fd)
                                 if not stat.S_ISREG(st_fd.st_mode):
                                     raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件必须为常规文件")
+                                if hasattr(os, "fchmod") and stat.S_IMODE(st_fd.st_mode) != 0o600:
+                                    os.fchmod(fd, 0o600)
                                 pfh = os.fdopen(fd, "r+b")
                             except Exception:
                                 os.close(fd)
@@ -6715,7 +6735,8 @@ class CloudSyncBackend:
                             with backend_ref._lock:
                                 if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
                                     return False
-                                _publish_download(part, part_path, dest_file, verified, download_owner)
+                                _publish_download(part, part_path, dest_file, verified, download_owner,
+                                                  provider_id=backend_ref.provider_id)
                                 _unrecord_partial_locked(part_path)
                                 return True
                     finally:

@@ -338,6 +338,7 @@ class HubDeployTest(unittest.TestCase):
                   patch.object(deploy_mod, "_verify_anchor_permissions"),
                   patch.object(deploy_mod, "find_systemctl", return_value="test-systemctl"),
                   patch.object(deploy_mod, "find_nginx", return_value="test-nginx"),
+                  patch.object(deploy_mod, "_hub_was_active", return_value=True),
                   patch.object(deploy_mod, "_run_sys", side_effect=lambda argv, **_: calls.append(argv)),
                   patch.object(deploy_mod, "_probe_hub_health", side_effect=fail_health)):
                 with self.assertRaises(deploy_mod.DeployError):
@@ -348,6 +349,37 @@ class HubDeployTest(unittest.TestCase):
                 ["test-nginx", "-t"], ["test-systemctl", "reload", "nginx"],
                 ["test-systemctl", "restart", "xiaomi-plugin-hub.service"],
             ])
+
+    def test_persistent_nginx_failure_does_not_take_down_previous_hub(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deploy_mod.deploy_install(user_id="u10001", catalog_dir=self._cat_v1, root=root,
+                                      public_key_sha256=self._fp_v1,
+                                      initial_password_reader=lambda: "Initial test password")
+            for after_switch, active in ((False, True), (True, True), (True, False)):
+                with self.subTest(after_switch=after_switch, active=active):
+                    calls = []
+                    def run(argv, *, check_label):
+                        calls.append(argv)
+                        if argv == ["nginx-test", "-t"] and (not after_switch or check_label.startswith("rollback")):
+                            raise deploy_mod.DeployError("SYSTEM_COMMAND_FAILED", "invalid unrelated nginx config")
+                    with (patch.object(deploy_mod, "_validate_root", return_value=(root.resolve(), False)),
+                          patch.object(deploy_mod, "_run_preflight_or_raise", return_value={"summary": {}}),
+                          patch.object(deploy_mod, "_verify_anchor_permissions"),
+                          patch.object(deploy_mod, "find_systemctl", return_value="test-ctl"),
+                          patch.object(deploy_mod, "find_nginx", return_value="nginx-test"),
+                          patch.object(deploy_mod, "_hub_was_active", return_value=active),
+                          patch.object(deploy_mod, "_run_sys", side_effect=run),
+                          patch.object(deploy_mod, "_probe_hub_health", side_effect=deploy_mod.DeployError("HEALTH_FAILED", "fixture"))):
+                        with self.assertRaises(deploy_mod.DeployError) as caught:
+                            deploy_mod.deploy_upgrade(user_id="u10001", catalog_dir=self._cat_v11, root=root)
+                    self.assertEqual(caught.exception.code, "ROLLBACK_INCOMPLETE")
+                    self.assertTrue(Path(caught.exception.details["backupPath"]).is_dir())
+                    self.assertEqual(calls.count(["nginx-test", "-t"]), 2)
+                    self.assertEqual(calls.count(["test-ctl", "reload", "nginx"]), int(after_switch))
+                    self.assertEqual(calls.count(["test-ctl", "stop", "xiaomi-plugin-hub.service"]), int(after_switch))
+                    self.assertEqual(calls.count(["test-ctl", "restart", "xiaomi-plugin-hub.service"]),
+                                     int(after_switch) + int(after_switch and active))
 
     def test_upgrade_anchor_reuse_explicit_rotation_and_atomic_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

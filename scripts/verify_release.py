@@ -374,12 +374,13 @@ def verify_release_catalog(
             target = catalog_dir / rel_name
             issues.extend(_scan_bytes(f"catalog/{rel_name}", target.read_bytes()))
 
+    source_root = repo_root if repo_root is not None else REPO_ROOT
     for pkg in packages:
         pkg_id = pkg["id"]
         # Only the known, hash-pinned vendored binary gets its narrowly scoped exception.
         pinned = {}
         if pkg_id == "webdav":
-            spec = json.loads((REPO_ROOT / "adapters/webdav/spec.json").read_bytes())
+            spec = json.loads((source_root / "adapters/webdav/spec.json").read_bytes())
             pinned = {"runtime/" + spec[k]["path"]: spec[k]["sha256"] for k in ("rcloneBinary", "frpcBinary")}
         bundle_file = catalog_dir / pkg["bundle"]
 
@@ -454,7 +455,7 @@ def verify_release_catalog(
                 for name in ("sdk_http.py", "backend/app.py", "backend/engine.py", "backend/songloft_api.py"):
                     if not (stage / "runtime" / name).is_file():
                         raise VerificationError(f"Songloft runtime missing {name}")
-                assets = json.loads((REPO_ROOT / "upstreams.lock.json").read_bytes())["releaseAssets"]
+                assets = json.loads((source_root / "upstreams.lock.json").read_bytes())["releaseAssets"]
                 for name, digest in (("bin/songloft", assets["songloft"]["sha256"]),
                                      ("miot.jsplugin.zip", assets["songloftMiot"]["hubSha256"])):
                     file = stage / "runtime" / name
@@ -463,7 +464,7 @@ def verify_release_catalog(
                     if not file.is_file() or sha256_digest(file) != digest:
                         raise VerificationError(f"Missing or incorrect pinned Songloft component {name}")
             if pkg_id == "nvr":
-                spec = json.loads((REPO_ROOT / "adapters/nvr/spec.json").read_text(encoding="utf-8"))["mibeeNvrBinary"]
+                spec = json.loads((source_root / "adapters/nvr/spec.json").read_text(encoding="utf-8"))["mibeeNvrBinary"]
                 binary = stage / "runtime" / spec["path"]
                 if binary.is_file():
                     if sha256_digest(binary) != spec["sha256"]:

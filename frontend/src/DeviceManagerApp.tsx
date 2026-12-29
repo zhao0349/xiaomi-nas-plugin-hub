@@ -153,40 +153,46 @@ interface UpsObservation {
 
 const UPS_SAMPLE_TTL_MS = 3500;
 
-type UpsExpiry = { boot: string; tick: number };
+type UpsSource = 'live' | 'watch' | 'monitor';
+type TimedUps = { ups: UpsSnapshot; sampledAtMs?: number | null; boot: string; tick?: number | null; until: number; bootOrder: number };
+type UpsReadings = Partial<Record<UpsSource, TimedUps>>;
 
-function upsSampleKey(ups: UpsSnapshot | undefined, wallMs: number | null | undefined): UpsExpiry | null {
-  if (ups?.sampleBootMs != null) return { boot: ups.timer?.bootId ?? 'boottime', tick: ups.sampleBootMs };
-  return wallMs == null ? null : { boot: 'legacy', tick: wallMs };
+export function receiveUps(readings: UpsReadings, source: UpsSource, ups: UpsSnapshot | undefined,
+  sampledAtMs: number | null | undefined, now: number): UpsReadings {
+  if (!ups) return { ...readings, [source]: undefined };
+  const boot = ups.sampleBootMs == null ? 'legacy' : ups.timer?.bootId ?? 'boottime';
+  const tick = ups.sampleBootMs ?? sampledAtMs;
+  const prev = readings[source];
+  const sameBoot = prev?.boot === boot;
+  if (sameBoot && tick != null && prev.tick != null && (tick < prev.tick ||
+    (tick === prev.tick && (ups.requestRevision ?? 0) < (prev.ups.requestRevision ?? 0)))) return readings;
+  let until = now + UPS_SAMPLE_TTL_MS - Math.max(0, ups.sampleAgeMs ?? 0);
+  // Delivery on another channel or an updated shutdown result isn't a new hardware sample.
+  let newestOrder = 0;
+  for (const other of Object.values(readings)) {
+    newestOrder = Math.max(newestOrder, other?.bootOrder ?? 0);
+    if (other?.boot === boot && tick != null && other.tick === tick) until = Math.min(until, other.until);
+  }
+  const bootOrder = sameBoot && prev.until > now ? prev.bootOrder : newestOrder + 1;
+  return { ...readings, [source]: { ups, sampledAtMs, boot, tick, until, bootOrder } };
 }
 
-function isExpired(key: UpsExpiry | null, expiry: UpsExpiry | null) {
-  return key != null && expiry?.boot === key.boot && key.tick <= expiry.tick;
-}
-
-function preferUpsObservation(next: UpsObservation, other: UpsSnapshot | undefined, otherAt = other?.sampledAtMs, differentBoot = true) {
-  const a = upsSampleKey(next.ups, next.sampledAtMs);
-  const b = upsSampleKey(other, otherAt);
-  if (!a || !b) return Boolean(a);
-  if (a.boot !== b.boot) return differentBoot;
-  if (a.tick !== b.tick) return a.tick > b.tick;
-  return (next.ups.requestRevision ?? 0) >= (other?.requestRevision ?? 0);
-}
-
-export function selectUpsReading(
-  live: LiveSnapshotPayload | null, observation: UpsObservation | null, liveFailed: boolean, expiry: UpsExpiry | null,
-) {
-  const liveAt = live?.ups?.sampledAtMs;
-  // For different boots, prefer fresh live data; a stale/inaccessible live endpoint
-  // must not suppress a new observation on the independent channel.
-  const liveExpired = isExpired(upsSampleKey(live?.ups, liveAt), expiry) || (live?.ups?.sampleAgeMs ?? 0) >= UPS_SAMPLE_TTL_MS;
-  const fromWatch = observation && preferUpsObservation(observation, live?.ups, liveAt, liveFailed || liveExpired);
-  const ups = fromWatch ? observation.ups : live?.ups;
-  const sampledAtMs = fromWatch ? observation.sampledAtMs : liveAt;
-  const sampleAgeMs = ups?.sampleAgeMs ?? 0;
-  const stale = Boolean(liveFailed && !fromWatch) || sampleAgeMs >= UPS_SAMPLE_TTL_MS ||
-    isExpired(upsSampleKey(ups, sampledAtMs), expiry);
-  return { ups, sampledAtMs, sampleAgeMs, stale };
+export function selectUpsReading({ live, watch, monitor }: UpsReadings, liveFailed: boolean, now: number) {
+  const newer = (a: TimedUps, b: TimedUps) =>
+    a.tick === b.tick ? (a.ups.requestRevision ?? 0) >= (b.ups.requestRevision ?? 0) : (a.tick ?? -1) > (b.tick ?? -1);
+  // Boot IDs have no ordering. Between observers, keep the established fresh boot;
+  // a delayed reply from a different boot may only take over after expiration.
+  let obs = watch ?? monitor;
+  if (watch && monitor) {
+    const useMonitor = watch.boot === monitor.boot ? newer(monitor, watch)
+      : (monitor.until > now && (watch.until <= now || monitor.bootOrder < watch.bootOrder));
+    if (useMonitor) obs = monitor;
+  }
+  const fromObserver = !!obs && (!live || (obs.boot === live.boot ? newer(obs, live)
+    : obs.until > now && (liveFailed || live.until <= now)));
+  const sample = fromObserver ? obs : live;
+  const stale = (!fromObserver && liveFailed) || (sample != null && sample.until <= now);
+  return { ups: sample?.ups, sampledAtMs: sample?.sampledAtMs, stale, expiresAt: stale ? undefined : sample?.until };
 }
 
 export interface DeviceManagerMountContext {
@@ -919,17 +925,28 @@ export const DeviceManagerWorkbench: React.FC<{
     [context?.csrf, context?.shadowHost],
   );
 
-  const [live, setLive] = useState<LiveSnapshotPayload | null>(
-    () => context?.initialLive ?? null,
-  );
+  const [{ live, readings }, setSnapshots] = useState(() => {
+    const live = context?.initialLive ?? null;
+    return { live, readings: receiveUps({}, 'live', live?.ups, live?.ups?.sampledAtMs, performance.now()) };
+  });
   const [details, setDetails] = useState<DetailsSnapshotPayload | null>(
     () => context?.initialDetails ?? null,
   );
-  const [observedUps, setObservedUps] = useState<UpsObservation | null>(null);
-  const [expiredUpsSample, setExpiredUpsSample] = useState<UpsExpiry | null>(null);
-  const acceptUpsReading = useCallback((next: UpsObservation | null) => {
-    setObservedUps((prev) => !next || !prev || preferUpsObservation(next, prev.ups, prev.sampledAtMs) ? next : prev);
+  const setLive = useCallback((update: (prev: LiveSnapshotPayload | null) => LiveSnapshotPayload | null) => {
+    const now = performance.now();
+    setSnapshots(prev => {
+      const live = update(prev.live);
+      return { live, readings: receiveUps(prev.readings, 'live', live?.ups, live?.ups?.sampledAtMs, now) };
+    });
   }, []);
+  const acceptObservation = useCallback((source: 'watch' | 'monitor', next: UpsObservation | null) => {
+    const now = performance.now();
+    setSnapshots(prev => ({ ...prev, readings: next
+      ? receiveUps(prev.readings, source, next.ups, next.sampledAtMs, now)
+      : { live: prev.readings.live } })); // policy changes invalidate both observation channels
+  }, []);
+  const onWatch = useCallback((next: UpsObservation | null) => acceptObservation('watch', next), [acceptObservation]);
+  const onMonitor = useCallback((next: UpsObservation) => acceptObservation('monitor', next), [acceptObservation]);
   const [activeMetric, setActiveMetric] = useState<HistoryMetricKey>('cpuPercent');
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [upsMutating, setUpsMutating] = useState<boolean>(false);
@@ -979,8 +996,8 @@ export const DeviceManagerWorkbench: React.FC<{
       sessionToken,
       csrfToken,
       assetBase: context?.assetBase,
-      onLiveUpdate: (updater) => setLive(updater),
-      onUpsObservation: acceptUpsReading,
+      onLiveUpdate: setLive,
+      onUpsObservation: onWatch,
       onDetailsUpdate: (nextDetails) => setDetails(nextDetails),
       onToast: showToast,
       onPageHiddenChange: setPageHidden,
@@ -996,7 +1013,7 @@ export const DeviceManagerWorkbench: React.FC<{
         controllerRef.current = null;
       }
     };
-  }, [basePath, context?.assetBase, csrfToken, sessionToken, showToast, acceptUpsReading]);
+  }, [basePath, context?.assetBase, csrfToken, sessionToken, showToast, onWatch, setLive]);
 
   const handleManualRefresh = useCallback(async () => {
     if (!controllerRef.current) {
@@ -1020,20 +1037,16 @@ export const DeviceManagerWorkbench: React.FC<{
     [upsMutating],
   );
 
-  const { ups: upsSample, sampledAtMs: upsSampleAt, sampleAgeMs, stale: upsStale } =
-    selectUpsReading(live, observedUps, Boolean(liveError), expiredUpsSample);
+  const [, refreshUpsClock] = useState(0);
+  const { ups: upsSample, sampledAtMs: upsSampleAt, stale: upsStale, expiresAt } =
+    selectUpsReading(readings, Boolean(liveError), performance.now());
   const upsTime = upsSampleAt != null ? formatWallClockTime(upsSampleAt, true) : undefined;
-  const expiryKey = upsSampleKey(upsSample, upsSampleAt);
-  const boot = expiryKey?.boot, tick = expiryKey?.tick;
   useEffect(() => {
-    if (boot == null || tick == null) return;
-    // Repeated delivery of this exact sample cannot restart its freshness window.
-    const timeout = window.setTimeout(
-      () => setExpiredUpsSample(previous => previous?.boot === boot && previous.tick > tick ? previous : { boot, tick }),
-      Math.max(0, UPS_SAMPLE_TTL_MS - sampleAgeMs),
-    );
+    if (expiresAt == null) return;
+    const timeout = window.setTimeout(() => refreshUpsClock(n => n + 1),
+      Math.max(0, Math.ceil(expiresAt - performance.now())));
     return () => window.clearTimeout(timeout);
-  }, [boot, tick]);
+  }, [expiresAt]);
   const upsModel = deriveUpsPanelModel(upsSample, upsStale, upsTime);
 
   const driveModels = useMemo(
@@ -1487,7 +1500,7 @@ export const DeviceManagerWorkbench: React.FC<{
         {(hostChannel === 'desktop_micro_app' || hostChannel === 'lan_browser') && (
           <UpsMonitorConnection
             desktop={hostChannel === 'desktop_micro_app'} apiRoot={buildApiUrl(basePath, 'api/ups', context?.assetBase)}
-            sessionToken={sessionToken} csrfToken={csrfToken} hidden={pageHidden} onReading={acceptUpsReading}
+            sessionToken={sessionToken} csrfToken={csrfToken} hidden={pageHidden} onReading={onMonitor}
           />
         )}
 

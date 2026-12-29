@@ -14,7 +14,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
 
 from . import PROTOCOL_VERSION
@@ -135,6 +135,7 @@ class CompanionConfig:
     nasUrl: str = ""
     certSha256: str = ""
     deviceId: str = ""
+    credentialRevision: str = ""
     deviceName: str = ""
     ownerId: str = ""
     protocolVersion: int = PROTOCOL_VERSION
@@ -159,7 +160,11 @@ def _config_file_lock(config_file: Path) -> Iterator[None]:
     # Use a stable sibling, not the JSON inode that atomic writes replace.
     lock_file = config_file.with_name(config_file.name + ".lock")
     ensure_private_dir(lock_file.parent)
-    if lock_file.is_symlink():
+    try:
+        lock_stat = lock_file.lstat()
+    except FileNotFoundError:
+        lock_stat = None
+    if lock_stat is not None and (not stat.S_ISREG(lock_stat.st_mode) or is_reparse_or_symlink(lock_file, lock_stat)):
         raise LocalPathSecurityError("SYMLINK_DENIED", f"Refusing symlink configuration lock: {lock_file}")
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(lock_file, flags, 0o600)
@@ -236,6 +241,7 @@ class CompanionConfigStore:
         cfg.nasUrl = str(raw.get("nasUrl") or "")
         cfg.certSha256 = str(raw.get("certSha256") or "").strip().lower()
         cfg.deviceId = str(raw.get("deviceId") or "")
+        cfg.credentialRevision = str(raw.get("credentialRevision") or "")
         cfg.deviceName = str(raw.get("deviceName") or cfg.deviceName)[:80] or cfg.deviceName
         cfg.ownerId = str(raw.get("ownerId") or "")
         cfg.globalLocalPaused = bool(raw.get("globalLocalPaused", False))
@@ -279,7 +285,7 @@ class CompanionConfigStore:
         return cfg
 
     @contextlib.contextmanager
-    def edit(self) -> Iterator[CompanionConfig]:
+    def edit(self, *, after_commit: Callable[[], None] | None = None) -> Iterator[CompanionConfig]:
         """Serialize a read-modify-write across GUI, daemon and CLI instances."""
         with self._lock, _config_file_lock(self.config_file):
             cfg = self._load(for_edit=True)
@@ -291,6 +297,8 @@ class CompanionConfigStore:
                 atomic_write_bytes(self.config_file, encoded, mode=0o600)
             self._config = cfg
             self._revision = self._file_revision()
+            if after_commit is not None:
+                after_commit()  # Still under the interprocess lock.
 
     def authorize_directory(self, raw_path: str | Path, *, label: str | None = None) -> AuthorizedSource:
         canonical = canonicalize_directory(raw_path)

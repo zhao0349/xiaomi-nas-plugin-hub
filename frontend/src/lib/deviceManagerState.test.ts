@@ -30,7 +30,7 @@ import {
   DeviceManagerApp,
   resolveDeviceManagerBasePath,
   resolveMetaToken,
-  selectUpsReading,
+  selectUpsReading, receiveUps,
   type LiveSnapshotPayload,
 } from '../DeviceManagerApp.tsx';
 
@@ -641,31 +641,53 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
     ec.stop();
   });
 
-  it('observes UPS changes on the authenticated page while the regular live request fails', async () => {
-    const lastUps = { available: true, state: 'UPS', health: 'HEALTH', policyEnabled: true, shutdownAfterSec: 300,
-      sampledAtMs: 12000, sampleAgeMs: 3500 };
-    const live = { ok: true, sampledAtMs: 19000, ups: lastUps };
-    assert.equal(selectUpsReading(live, null, false, null).stale, true);
-    const restored = { sampledAtMs: 18000, ups: { ...lastUps, state: 'ADAPTER', sampledAtMs: 18000, sampleAgeMs: 0 } };
-    assert.deepEqual(selectUpsReading(live, restored, true, { boot: 'legacy', tick: 12000 }), {
-      ups: restored.ups, sampledAtMs: 18000, sampleAgeMs: 0, stale: false,
+  it('uses each UPS sample deadline, without reviving one on another boot or channel', () => {
+    const sample = (bootId: string, tick: number, requestRevision = 0, sampleAgeMs = 0) => ({
+      available: true, state: 'UPS', health: 'HEALTH', policyEnabled: true, shutdownAfterSec: 300,
+      sampleAgeMs, sampleBootMs: tick, requestRevision,
+      timer: { bootId, active: true, elapsedSec: 30, remainingSec: 270, startedAt: 100 },
     });
-    assert.equal(selectUpsReading(live, restored, false, { boot: 'legacy', tick: 18000 }).stale, true);
-    const pending = { ...lastUps, requestRevision: 1, sampleAgeMs: 0 };
-    const accepted = { ...pending, requestRevision: 2 };
-    const oldWatch = { sampledAtMs: 12000, ups: pending };
-    const newWatch = { sampledAtMs: 12000, ups: accepted };
-    assert.equal(selectUpsReading({ ups: accepted }, oldWatch, false, null).ups, accepted);
-    assert.equal(selectUpsReading({ ups: pending }, newWatch, false, null).ups, accepted);
-    assert.equal(selectUpsReading({ ups: pending }, newWatch, false, { boot: 'legacy', tick: 12000 }).stale, true);
-    const old = { ...lastUps, sampledAtMs: 90000, sampleBootMs: 1000 };
-    const fresh = { ...lastUps, sampledAtMs: 100, sampleBootMs: 1100, sampleAgeMs: 0 };
-    const oldExpiry = { boot: 'boottime', tick: 1000 };
-    const rolledBack = selectUpsReading({ ups: old }, { sampledAtMs: 100, ups: fresh }, false, oldExpiry);
-    assert.equal(rolledBack.ups, fresh);
-    assert.equal(rolledBack.stale, false);
-    const rebooted = { ...fresh, sampleBootMs: 5, timer: { active: false, elapsedSec: 0, remainingSec: null, startedAt: null, bootId: 'new' } };
-    assert.equal(selectUpsReading({ ups: rebooted }, { sampledAtMs: 90000, ups: old }, false, oldExpiry).ups, rebooted);
+    const old = sample('old', 10000), ac = { ...sample('new', 5), state: 'ADAPTER' };
+    let readings = receiveUps({}, 'watch', old, 5000, 0);
+    readings = receiveUps(readings, 'live', ac, 100, 400);
+    assert.equal(selectUpsReading(readings, false, 1000).ups, ac, 'fresh live from another boot wins');
+    assert.equal(selectUpsReading(readings, false, 3899).stale, false);
+    for (const now of [3900, 7400, 10900]) {
+      assert.equal(selectUpsReading(readings, false, now).stale, true);
+      assert.equal(selectUpsReading(readings, false, now).ups, ac, 'do not resurrect the earlier countdown');
+    }
+    const revised = sample('new', 5, 1);
+    readings = receiveUps(readings, 'monitor', revised, 12000, 11000);
+    assert.equal(selectUpsReading(readings, true, 11000).stale, true, 'a duplicate via monitor does not renew TTL');
+    const fresh = sample('new', 6, 0, 1000);
+    readings = receiveUps(readings, 'monitor', fresh, 50, 12000);
+    assert.equal(selectUpsReading(readings, true, 12001).ups, fresh, 'boot time survives wall clock rollback');
+    assert.equal(selectUpsReading(readings, true, 14499).stale, false);
+    assert.equal(selectUpsReading(readings, true, 14500).stale, true);
+  });
+
+  it('keeps either established observer boot over a delayed reply while the live poll is down', () => {
+    const a = { available: true, state: 'ADAPTER', health: 'HEALTH', policyEnabled: true, shutdownAfterSec: 300,
+      sampleBootMs: 5, timer: { bootId:'A', active:false, elapsedSec:0, remainingSec:null, startedAt:null } };
+    const b = { ...a, state:'UPS', sampleBootMs: 200000, timer:{ ...a.timer, bootId:'B' } };
+    for (const [first, second] of [['watch', 'monitor'], ['monitor', 'watch']] as const) {
+      let r = receiveUps({}, first, a, 100, 0);
+      assert.equal(selectUpsReading(receiveUps(r, second, b, 12000, 0), true, 1).ups, a, 'same clock tick');
+      r = receiveUps(r, second, b, 12000, 1000);
+      assert.equal(selectUpsReading(r, true, 1001).ups, a);
+      assert.equal(selectUpsReading(r, true, 3500).ups, b, 'other observer can take over only when current expires');
+      assert.equal(selectUpsReading(r, true, 4500).stale, true);
+    }
+    let r = receiveUps({}, 'live', a, 123, 0);
+    const updated = { ...a, requestRevision:1 };
+    r = receiveUps(r, 'watch', updated, 124, 200);
+    assert.equal(selectUpsReading(r, false, 200).ups, updated);
+    r = receiveUps(r, 'watch', a, 125, 300);
+    assert.equal(selectUpsReading(r, false, 300).ups, updated);
+    assert.equal(selectUpsReading(r, false, 3500).stale, true);
+  });
+
+  it('observes UPS changes on the authenticated page while the regular live request fails', async () => {
     assert.equal(monitorSampleUrl('https://nas.example:18443'), 'https://nas.example:18443/api/ups-monitor/sample');
     for (const origin of ['http://nas.example', 'https://owner:pw@nas.example', 'https://nas.example/login?x=1']) {
       assert.throws(() => monitorSampleUrl(origin));

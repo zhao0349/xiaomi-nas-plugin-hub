@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -12,11 +13,16 @@ from typing import Any
 from .paths import ensure_private_dir
 
 
+class _QuickCheckFailed(sqlite3.DatabaseError):
+    pass
+
+
 class CacheDB:
     """Thread-safe local SQLite metadata/SHA-256 cache (performance layer, safe to rebuild)."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, logger: logging.Logger | None = None) -> None:
         self.db_path = Path(db_path)
+        self.logger = logger or logging.getLogger(__name__)
         ensure_private_dir(self.db_path.parent)
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
@@ -39,12 +45,26 @@ class CacheDB:
                         pass
         self.corrupt_recoveries += 1
 
+    def _retry_corruption(self, exc: sqlite3.DatabaseError, attempt: int) -> bool:
+        # Closing also rolls back an interrupted batch. connect's built-in
+        # busy timeout already retries lock contention; busy/IO are not corruption.
+        self._close_locked()
+        code = getattr(exc, "sqlite_errorcode", None)
+        if code is not None:
+            damaged = (code & 0xff) in (11, 26)  # SQLITE_CORRUPT / SQLITE_NOTADB
+        else:  # Python 3.10 has no sqlite_errorcode.
+            damaged = str(exc).lower() in ("database disk image is malformed", "file is not a database")
+        if not attempt and (damaged or isinstance(exc, _QuickCheckFailed)):
+            self._quarantine_corrupt_files()
+            return True
+        return False
+
     def _init_schema_locked(self, conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         check_row = conn.execute("PRAGMA quick_check(1);").fetchone()
         if not check_row or str(check_row[0]).lower() != "ok":
-            raise sqlite3.DatabaseError(f"SQLite quick_check failed: {check_row}")
+            raise _QuickCheckFailed(f"SQLite quick_check failed: {check_row}")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS file_hashes (
@@ -94,11 +114,8 @@ class CacheDB:
                     self._conn = conn
                     self._init_schema_locked(conn)
                     return
-                except sqlite3.DatabaseError:
-                    self._close_locked()
-                    if attempt == 0:
-                        self._quarantine_corrupt_files()
-                    else:
+                except sqlite3.DatabaseError as exc:
+                    if not self._retry_corruption(exc, attempt):
                         raise
 
     def _close_locked(self) -> None:
@@ -130,10 +147,8 @@ class CacheDB:
                             and row[3] == identity):
                         return str(row[2])
                     return None
-                except sqlite3.DatabaseError:
-                    if attempt == 0:
-                        self._quarantine_corrupt_files()
-                    else:
+                except sqlite3.DatabaseError as exc:
+                    if not self._retry_corruption(exc, attempt):
                         return None
         return None
 
@@ -161,10 +176,8 @@ class CacheDB:
                     )
                     self._conn.commit()
                     return
-                except sqlite3.DatabaseError:
-                    if attempt == 0:
-                        self._quarantine_corrupt_files()
-                    else:
+                except sqlite3.DatabaseError as exc:
+                    if not self._retry_corruption(exc, attempt):
                         raise
 
     def record_run(
@@ -206,10 +219,9 @@ class CacheDB:
                     )
                     self._conn.commit()
                     return
-                except sqlite3.DatabaseError:
-                    if attempt == 0:
-                        self._quarantine_corrupt_files()
-                    else:
+                except sqlite3.DatabaseError as exc:
+                    if not self._retry_corruption(exc, attempt):
+                        self.logger.warning("Unable to record backup history: %s", exc)
                         return
 
     def list_runs(self, *, job_id: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
@@ -253,9 +265,8 @@ class CacheDB:
                             }
                         )
                     return out
-                except sqlite3.DatabaseError:
-                    if attempt == 0:
-                        self._quarantine_corrupt_files()
-                    else:
+                except sqlite3.DatabaseError as exc:
+                    if not self._retry_corruption(exc, attempt):
+                        self.logger.warning("Unable to read backup history: %s", exc)
                         return []
         return []

@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections import namedtuple
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -75,6 +76,42 @@ def _http_req(url: str, hdrs: dict[str, str], payload: dict[str, Any] | None = N
             exc.close()
 
 
+def _fake_container_command(argv, containers):
+    """Model name reuse and immutable Docker IDs; never invoke a real Docker daemon."""
+    op = argv[1]
+    if op not in ("inspect", "run", "stop", "start", "rename", "rm"):
+        return None
+    for name, obj in containers.items():
+        if "Id" not in obj:
+            obj["Id"] = uuid.uuid4().hex
+        obj["Name"] = "/" + name
+    if op == "run":
+        name = argv[argv.index("--name") + 1]
+        if name in containers:
+            return 1, "", "name already in use"
+        labels = dict(argv[i+1].split("=", 1) for i, arg in enumerate(argv) if arg == "--label")
+        mounts = dict(argv[i+1].split(":", 1) for i, arg in enumerate(argv) if arg == "--tmpfs")
+        cid = uuid.uuid4().hex
+        containers[name] = {"Id": cid, "Name": "/" + name, "State": {"Running": True, "Status": "running"},
+                            "Config": {"Labels": labels, "Image": argv[-1]}, "HostConfig": {"Tmpfs": mounts}}
+        return 0, cid + "\n", ""
+    ref = argv[-1] if op == "rm" else argv[2]
+    name = next((n for n, obj in containers.items() if ref in (n, obj["Id"])), None)
+    if name is None:
+        return 1, "", "No such object"
+    if op == "inspect":
+        return 0, json.dumps([containers[name]]), ""
+    if op in ("stop", "start"):
+        containers[name]["State"] = {"Running": op == "start", "Status": "running" if op == "start" else "exited"}
+    elif op == "rm":
+        del containers[name]
+    elif op == "rename":
+        if argv[3] in containers:
+            return 1, "", "name already in use"
+        containers[argv[3]] = containers.pop(name)
+    return 0, "", ""
+
+
 class StubDownloadDriver:
     def __init__(self) -> None:
         self.added: list[tuple[str, Path, str]] = []
@@ -91,6 +128,8 @@ class StubDownloadDriver:
 
     def apply_action(self, engine_gid: str, action: str) -> None:
         self.actions.append((engine_gid, action))
+        if action == "pause" and engine_gid in self.completion_by_gid:
+            self.completion_by_gid[engine_gid]["status"] = "paused"
 
     def apply_speed_limits(self, download_mib: int, upload_mib: int) -> None:
         self.limits.append((download_mib, upload_mib))
@@ -325,6 +364,8 @@ class DownloadBackendTest(unittest.TestCase):
                             fname = sp.get("filename") or sp.get("displayName") or "dl.bin"
                             motrix_tasks[tid] = {"id": tid, "engineTaskId": f"gid-{tid}", "name": fname, "finalName": fname, "saveDir": sp["saveDir"], "status": "downloading", "transitionPhase": "idle", "totalBytes": 14, "downloadedBytes": 0}
                             return self._send(200, json.dumps({"outcome": "created", "gid": f"gid-{tid}", "taskId": tid}).encode("utf-8"))
+                        if ch == "command:pauseTask" and args[0] in motrix_tasks:
+                            motrix_tasks[args[0]]["status"] = "paused"
                         if ch == "command:removeTask":
                             motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
                         if ch == "command:updateSettings":
@@ -527,6 +568,144 @@ class DownloadBackendTest(unittest.TestCase):
                 b.mutate_task(task_id=t_sib1["id"], action="delete", delete_with_files=True)
                 self.assertTrue(later_a.is_file() and sub_f.is_file() and sub_ctrl.is_file())
 
+    def test_cancel_checks_after_pausing_and_never_widens_file_consent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = Path(tmp) / "pool"
+            save = pool / "u10001/data/files"
+            save.mkdir(parents=True)
+            driver = StubDownloadDriver()
+            backend = DownloadBackend(provider_id="motrix", state_dir=Path(tmp) / "state",
+                                      pool_mount=pool, driver=driver)
+            self.addCleanup(backend.close)
+            task = backend.create_task(source_uri="https://93.184.216.34/test.bin",
+                                       save_path="/nas/pool0/u10001/data/files")
+            gid = backend._state["tasks"][0]["engineGid"]
+            payload = save / "test.bin"
+            payload.write_bytes(b"first")
+            lone = save / "report.aria2"
+            lone.write_bytes(b"unrelated")
+            raw = save / "report.aria2 "
+            raw.write_bytes(b"other")
+            doc = {"engineCompleted": False, "status": "downloading", "diskPath": str(raw),
+                   "files": [{"path": str(payload), "size": 10, "completedBytes": 5}]}
+            driver.completion_by_gid[gid] = doc
+            def finish_on_pause(_gid, action):
+                self.assertEqual(action, "pause")
+                doc.update(engineCompleted=True, status="completed")
+                doc["files"][0]["completedBytes"] = 10
+
+            def delete():
+                return backend.mutate_task(task_id=task["id"], action="delete",
+                                           delete_with_files=True, expected_completed=False)
+
+            with mock.patch.object(driver, "apply_action", side_effect=finish_on_pause):
+                with self.assertRaises(SecurityBoundaryError) as conflict:
+                    delete()
+            self.assertEqual(conflict.exception.code, "DELETE_SCOPE_CHANGED")
+            self.assertTrue(any(t["id"] == task["id"] for t in backend._state["tasks"]))
+            self.assertTrue(payload.exists())
+
+            doc.update(engineCompleted=False, status="downloading")
+            doc["files"][0]["completedBytes"] = 5
+            def change_on_remove(_gid, action):
+                if action == "pause":
+                    doc["status"] = "paused"
+                elif action == "delete":
+                    # A finishing write after the last engine query changes the fingerprint.
+                    payload.write_bytes(b"first-last")
+            with mock.patch.object(driver, "apply_action", side_effect=change_on_remove):
+                delete()
+            self.assertEqual(payload.read_bytes(), b"first-last")
+            self.assertEqual(lone.read_bytes(), b"unrelated")
+            self.assertEqual(raw.read_bytes(), b"other")
+
+    def test_motrix_handoff_after_primary_removal_keeps_watch_until_paused(self) -> None:
+        class FollowingDriver(StubDownloadDriver):
+            finished_primary = False
+            def find_related_task_ids(self, gid, **_kwargs):
+                if self.finished_primary:
+                    return ["late"] if "late" in self.completion_by_gid else []
+                return [gid] if gid else []
+
+            def apply_action(self, gid, action):
+                self.actions.append((gid, action))
+                if action == "delete":
+                    self.completion_by_gid.pop(gid, None)
+                    if gid == "gid-1":
+                        self.finished_primary = True
+                # A pause response is not proof of quiescence. Simulate a pending pause.
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = Path(tmp) / "pool"
+            save = pool / "u10001/data/files"
+            save.mkdir(parents=True)
+            drv = FollowingDriver()
+            backend = DownloadBackend(provider_id="motrix", state_dir=Path(tmp) / "state", pool_mount=pool, driver=drv)
+            self.addCleanup(backend.close)
+            task = backend.create_task(source_uri="magnet:?xt=urn:btih:" + "1" * 40 + "&dn=show",
+                                       save_path="/nas/pool0/u10001/data/files")
+            payload = save / "show.bin"
+            payload.write_bytes(b"half")
+            drv.completion_by_gid.update({
+                "gid-1": {"status": "paused", "engineCompleted": False,
+                          "files": [{"path": str(payload), "size": 8, "completedBytes": 4}]},
+                "late": {"status": "downloading", "engineCompleted": False,
+                         "files": [{"path": str(payload), "size": 8, "completedBytes": 4}]},
+            })
+            reply = backend.mutate_task(task_id=task["id"], action="delete", delete_with_files=True, expected_completed=False)
+            self.assertTrue(reply.get("deferredEngineCancel"))
+            self.assertFalse(backend._state["tasks"])
+            self.assertFalse(backend._state["pendingFileCleanup"])
+            self.assertTrue(backend._state["cancelledPending"])
+            backend.get_status()
+            self.assertIn("late", drv.completion_by_gid)
+            self.assertTrue(payload.exists())
+            drv.completion_by_gid["late"]["status"] = "paused"
+            backend.get_status()
+            self.assertNotIn("late", drv.completion_by_gid)
+            self.assertFalse(payload.exists())
+
+    def test_deferred_cleanup_rechecks_saved_identity_after_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool"
+            offline = root / "offline"
+            save = pool / "u10001/data/files"
+            save.mkdir(parents=True)
+            driver = StubDownloadDriver()
+            kwargs = {"provider_id": "qbittorrent", "state_dir": root / "state", "pool_mount": pool, "driver": driver}
+            backend = DownloadBackend(**kwargs)
+            self.addCleanup(backend.close)
+            task = backend.create_task(source_uri="https://93.184.216.34/show",
+                                       save_path="/nas/pool0/u10001/data/files")
+            gid = backend._state["tasks"][0]["engineGid"]
+            keep, remove = save / "changed", save / "unchanged"
+            for target in (keep, remove):
+                target.write_bytes(b"old")
+            driver.completion_by_gid[gid] = {
+                "status": "paused", "engineCompleted": False,
+                "files": [{"path": str(target), "size": 10, "completedBytes": 3} for target in (keep, remove)],
+            }
+            def unplug(_gid, action):
+                self.assertEqual(action, "delete")
+                pool.rename(offline)
+            with mock.patch.object(driver, "apply_action", side_effect=unplug):
+                reply = backend.mutate_task(task_id=task["id"], action="delete", delete_with_files=True,
+                                            expected_completed=False)
+            self.assertTrue(reply["deferredFileCleanup"])
+            backend.close()
+            elsewhere = offline / keep.relative_to(pool)
+            before = elsewhere.stat()
+            elsewhere.with_suffix(".new").write_bytes(b"new")
+            elsewhere.with_suffix(".new").replace(elsewhere)
+            os.utime(elsewhere, ns=(before.st_atime_ns, before.st_mtime_ns))
+            offline.rename(pool)
+            after_restart = DownloadBackend(**kwargs)
+            self.addCleanup(after_restart.close)
+            self.assertEqual(keep.read_bytes(), b"new")
+            self.assertFalse(remove.exists())
+            self.assertFalse(after_restart._state["pendingFileCleanup"])
+
     def test_duplicate_magnet_and_torrent_409_rejected(self) -> None:
         class SameHashDrv(StubDownloadDriver):
             def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
@@ -655,6 +834,7 @@ class DownloadBackendTest(unittest.TestCase):
             b_off = DownloadBackend(provider_id="motrix", state_dir=off_st, pool_mount=pool_mount, owner_id="u10001", driver=drv)
             t_off = b_off.create_task(source_uri="https://93.184.216.34/big-pack", save_path="/nas/pool0/u10001/data/OffPack")
             files_off = [{"path": str(off_dir / "shards" / f"part-{i:04d}.bin"), "size": 1, "completedBytes": 1} for i in range(265)]
+            files_off[0].update(size=32, completedBytes=1)
             for idx in range(265):
                 (off_dir / "shards" / f"part-{idx:04d}.bin").write_bytes(b"m")
             gid_o = next(t["engineGid"] for t in b_off._state["tasks"] if t["id"] == t_off["id"])
@@ -663,10 +843,13 @@ class DownloadBackendTest(unittest.TestCase):
             pool_mount.rename(pool_away)
             self.assertTrue(b_off.mutate_task(task_id=t_off["id"], action="delete", delete_with_files=True).get("deferredFileCleanup"))
             self.assertTrue((off_st / "cleanup_manifests" / f"{t_off['id']}.json").is_file())
+            # No identity could be captured offline, even for an incomplete file.
+            (pool_away / "u10001/data/OffPack/shards/part-0000.bin").write_bytes(b"replacement")
             pool_away.rename(pool_mount)
             b_rem = DownloadBackend(provider_id="motrix", state_dir=off_st, pool_mount=pool_mount, owner_id="u10001", driver=drv)
             self.assertEqual(b_rem._state["pendingFileCleanup"], [])
-            self.assertFalse((off_dir / "shards" / "part-0001.bin").exists())
+            self.assertEqual((off_dir / "shards" / "part-0001.bin").read_bytes(), b"m")
+            self.assertEqual((off_dir / "shards" / "part-0000.bin").read_bytes(), b"replacement")
 
             with mock.patch.object(dl_mod, "MAX_CLEANUP_MANIFEST_BYTES", 512):
                 b_rem._save_task_cleanup_manifest_locked("qb-task-trunc01", {"engineCompleted": False, "downloadedBytes": 10, "files": [{"path": f"i-{i:03d}.bin", "size": 10, "completedBytes": 5} for i in range(40)]})
@@ -704,23 +887,9 @@ class DownloadBackendTest(unittest.TestCase):
                 if argv[0] == "/data/docker/docker":
                     sub = argv[1]
                     if sub == "version": return 0, "20.10.17\n", ""
-                    if sub == "inspect":
-                        c = containers.get(argv[2])
-                        return (0, json.dumps([c]), "") if c else (1, "", "No such object")
-                    if sub == "run":
-                        cname = argv[argv.index("--name") + 1]
-                        labels = {argv[i + 1].split("=", 1)[0]: argv[i + 1].split("=", 1)[1] for i, t in enumerate(argv) if t == "--label" and "=" in argv[i + 1]}
-                        tmpfs_map = {
-                            argv[i + 1].split(":", 1)[0]: (argv[i + 1].split(":", 1)[1] if ":" in argv[i + 1] else "")
-                            for i, t in enumerate(argv)
-                            if t == "--tmpfs" and i + 1 < len(argv)
-                        }
-                        containers[cname] = {"State": {"Running": True, "Status": "running"}, "Config": {"Image": argv[-1], "Labels": labels}, "HostConfig": {"Tmpfs": tmpfs_map}}
-                        return 0, "cid\n", ""
-                    if sub in ("stop", "start"):
-                        containers[argv[2]]["State"] = {"Running": sub == "start", "Status": "running" if sub == "start" else "exited"}
-                    if sub == "rename": containers[argv[3]] = containers.pop(argv[2])
-                    if sub == "rm": containers.pop(argv[-1], None)
+                    reply = _fake_container_command(argv, containers)
+                    if reply is not None:
+                        return reply
                     if sub == "network": return 0, "172.17.0.0/16\n", ""
                 if argv[0] == "/usr/sbin/ip": return 0, "3: docker0 inet 172.17.0.1/16 scope global docker0\n", ""
                 if argv[0] == "/usr/sbin/iptables":
@@ -854,6 +1023,64 @@ class DownloadBackendTest(unittest.TestCase):
             finally:
                 qb.close(); mx.close()
 
+    def test_managed_engine_identity_and_transaction_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(dl_mod, "resolve_data_owner_ids", return_value=(10001, 10001)):
+            root = Path(tmp)
+            pool = root / "pool"
+            (pool / "u10001/data").mkdir(parents=True)
+            containers = {}
+            fault = [""]
+            cname = "xiaomi-hub-motrix"
+            def runner(argv, _timeout):
+                if argv[0] != "/data/docker/docker":
+                    return 1, "", "not present"
+                if argv[1] == "pull" and fault[0] == "swap_name":
+                    containers["moved-by-owner"] = containers.pop(cname)
+                    containers[cname] = {"State": {"Running": True}, "Config": {"Labels": {}}}
+                result = _fake_container_command(argv, containers)
+                if argv[1] == "run" and fault[0] == "exited":
+                    containers[cname]["State"] = {"Running": False, "Status": "exited"}
+                return result if result is not None else (0, "ok", "")
+            backend = DownloadBackend(provider_id="motrix", state_dir=root / "state", pool_mount=pool,
+                                      driver=StubDownloadDriver(), engine_config_dir=root / "config",
+                                      data_partition_probe_path=root, cmd_runner=runner)
+            self.addCleanup(backend.close)
+            with mock.patch.object(backend, "_probe_data_partition_space", return_value={"available":True, "sufficient":True}):
+                fault[0] = "exited"
+                with self.assertRaises(SecurityBoundaryError):
+                    backend.deploy_managed_engine()
+                self.assertFalse(containers)
+                self.assertFalse(backend.managed_engine_meta_file.exists())
+                fault[0] = ""
+                self.assertTrue(backend.deploy_managed_engine()["ok"])
+                old_id = containers[cname]["Id"]
+                old_meta = backend.managed_engine_meta_file.read_bytes()
+                get_status = backend.get_managed_engine_status
+                def late_exit():
+                    containers[cname]["State"] = {"Running": False, "Status": "exited"}
+                    return get_status()
+                def fail_write(path, value):
+                    if path == backend.managed_engine_meta_file:
+                        path.write_bytes(b'{"partiallyCommitted": true}')
+                        raise OSError("simulated metadata commit failure")
+                    return write(path, value)
+                write = dl_mod._atomic_write_json_0600_fsync
+                for trigger, error in ((mock.patch.object(backend, "get_managed_engine_status", side_effect=late_exit), SecurityBoundaryError),
+                                       (mock.patch.object(dl_mod, "_atomic_write_json_0600_fsync", side_effect=fail_write), OSError)):
+                    with trigger, self.assertRaises(error):
+                        backend.deploy_managed_engine()
+                    self.assertEqual(set(containers), {cname})
+                    self.assertTrue(containers[cname]["State"]["Running"])
+                    self.assertEqual(containers[cname]["Id"], old_id)
+                    self.assertEqual(backend.managed_engine_meta_file.read_bytes(), old_meta)
+                fault[0] = "swap_name"
+                with self.assertRaises(SecurityBoundaryError) as conflict:
+                    backend.deploy_managed_engine()
+                self.assertEqual(conflict.exception.code, "UNMANAGED_CONTAINER_CONFLICT")
+                self.assertTrue(containers[cname]["State"]["Running"])
+                self.assertEqual(containers[cname]["Config"]["Labels"], {})
+                self.assertEqual(containers["moved-by-owner"]["Id"], old_id)
+
     def test_managed_engine_progress_conflict_active_op_and_restart_recovery(self) -> None:
         DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
         with tempfile.TemporaryDirectory() as tmp:
@@ -873,17 +1100,13 @@ class DownloadBackendTest(unittest.TestCase):
                     sub = argv[1]
                     if sub == "version":
                         return 0, "20.10.17\n", ""
-                    if sub == "inspect":
-                        c = containers.get(argv[2])
-                        return (0, json.dumps([c]), "") if c else (1, "", "No such object")
+                    reply = _fake_container_command(argv, containers)
+                    if reply is not None:
+                        return reply
                     if sub == "pull":
                         pull_entered.set()
                         pull_release.wait(timeout=5.0)
                         return 0, "l1: Downloading 5MB/10MB\nl1: Pull complete\n", ""
-                    if sub == "run":
-                        cname = argv[argv.index("--name") + 1]
-                        containers[cname] = {"State": {"Running": True, "Status": "running"}, "Config": {"Image": argv[-1], "Labels": {"com.xiaomi-nas-plugin-hub.managed": "true", "com.xiaomi-nas-plugin-hub.provider": "qbittorrent"}}}
-                        return 0, "cid\n", ""
                 return 0, "", ""
 
             qb_st = root / "qb-st"
@@ -1016,19 +1239,9 @@ class DownloadBackendTest(unittest.TestCase):
                     sub = argv[1]
                     if sub == "version":
                         return 0, "20.10.17\n", ""
-                    if sub == "inspect":
-                        c = containers.get(argv[2])
-                        return (0, json.dumps([c]), "") if c else (1, "", "No such object")
-                    if sub == "run":
-                        cname = argv[argv.index("--name") + 1]
-                        labels = {argv[i + 1].split("=", 1)[0]: argv[i + 1].split("=", 1)[1] for i, t in enumerate(argv) if t == "--label" and "=" in argv[i + 1]}
-                        tmpfs_map = {argv[i + 1].split(":", 1)[0]: argv[i + 1].split(":", 1)[1] for i, t in enumerate(argv) if t == "--tmpfs" and ":" in argv[i + 1]}
-                        containers[cname] = {"State": {"Running": True, "Status": "running"}, "Config": {"Image": argv[-1], "Labels": labels}, "HostConfig": {"Tmpfs": tmpfs_map}}
-                        return 0, "cid\n", ""
-                    if sub in ("stop", "start"):
-                        containers[argv[2]]["State"] = {"Running": sub == "start", "Status": "running" if sub == "start" else "exited"}
-                    if sub == "rm":
-                        containers.pop(argv[-1], None)
+                    reply = _fake_container_command(argv, containers)
+                    if reply is not None:
+                        return reply
                 return 0, "", ""
 
             qb_cfg, mx_cfg = root / "qb-cfg", root / "mx-cfg"
@@ -1147,6 +1360,8 @@ class DownloadBackendTest(unittest.TestCase):
                                 "downloadSpeed": 0,
                             }
                             return self._send(200, json.dumps({"outcome": "created", "gid": tid, "taskId": tid}).encode("utf-8"))
+                        if ch == "command:pauseTask" and args[0] in motrix_tasks:
+                            motrix_tasks[args[0]]["status"] = "paused"
                         if ch == "command:removeTask":
                             motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
                         return self._send(200, b'{"ok":true}')
@@ -1209,7 +1424,11 @@ class DownloadBackendTest(unittest.TestCase):
                     "downloadedBytes": 512,
                     "downloadSpeed": 128,
                 }
+                (pack_dir / "done").write_bytes(b"complete")
+                (pack_dir / "unknown").write_bytes(b"unknown")
                 motrix_files["mtx-bt-1"] = [
+                    {"path": "MoviePack/done", "size": 8, "completedBytes": 8},
+                    {"path": "MoviePack/unknown", "size": 8},
                     {"index": 0, "path": "MoviePack/part.mkv", "size": 2048, "selected": True, "completedBytes": 512}
                 ]
 
@@ -1221,7 +1440,8 @@ class DownloadBackendTest(unittest.TestCase):
                 self.assertEqual(removed_ids, {"mtx-1", "mtx-bt-1"})
                 self.assertFalse(part_file.exists())
                 self.assertFalse(part_aria2.exists())
-                self.assertFalse(pack_dir.exists())
+                self.assertEqual((pack_dir / "done").read_bytes(), b"complete")
+                self.assertEqual((pack_dir / "unknown").read_bytes(), b"unknown")
                 self.assertFalse(torrent_meta.exists())
                 self.assertEqual(unrelated.read_bytes(), b"personal file")
                 self.assertTrue((bt_dir / "meta.dat").exists())
@@ -1372,6 +1592,8 @@ class DownloadBackendTest(unittest.TestCase):
                                 {"index": 0, "path": dedup_name, "size": 4096, "selected": True, "completedBytes": 0}
                             ]
                             return self._send(200, json.dumps({"outcome": "created", "gid": tid, "taskId": tid}).encode("utf-8"))
+                        if ch == "command:pauseTask" and args[0] in motrix_tasks:
+                            motrix_tasks[args[0]]["status"] = "paused"
                         if ch == "command:removeTask":
                             motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
                         return self._send(200, b'{"ok":true}')
@@ -1521,6 +1743,11 @@ class DownloadBackendTest(unittest.TestCase):
                                 "added_torrent_ids": [multi_btih],
                             }).encode("utf-8"),
                         )
+                    if raw_p == "/api/v2/torrents/stop":
+                        for h in (form.get("hashes") or [""])[0].split("|"):
+                            if h in qb_state["torrents"]:
+                                qb_state["torrents"][h]["state"] = "stoppedDL"
+                        return self._send(200, b"Ok.", "text/plain")
                     if raw_p == "/api/v2/torrents/delete":
                         for h in (form.get("hashes") or [""])[0].split("|"):
                             if h:
@@ -1581,7 +1808,11 @@ class DownloadBackendTest(unittest.TestCase):
                     "save_path": str(media_dir),
                     "state": "downloading",
                 }
+                (show_dir / "done").write_bytes(b"complete")
+                (show_dir / "unknown").write_bytes(b"unknown")
                 qb_state["files"][multi_btih] = [
+                    {"name": "ShowPack/done", "size": 8, "progress": 1},
+                    {"name": "ShowPack/unknown", "size": 8},
                     {"name": "ShowPack/ep1.mkv", "size": 1000, "progress": 0.2, "priority": 1},
                     {"name": "ShowPack/ep2.mkv", "size": 1000, "progress": 0.0, "priority": 1},
                 ]
@@ -1591,7 +1822,8 @@ class DownloadBackendTest(unittest.TestCase):
                 self.assertFalse(ep2.exists())
                 self.assertFalse(ep2_qb.exists())
                 self.assertFalse(parts_file.exists())
-                self.assertFalse(show_dir.exists())
+                self.assertEqual((show_dir / "done").read_bytes(), b"complete")
+                self.assertEqual((show_dir / "unknown").read_bytes(), b"unknown")
                 self.assertEqual(keep_existing.read_bytes(), b"keep-existing")
 
     def test_motrix_orphan_detection_and_one_click_clear(self) -> None:
@@ -1655,6 +1887,8 @@ class DownloadBackendTest(unittest.TestCase):
                                 "downloadSpeed": 64,
                             }
                             return self._send(200, json.dumps({"outcome": "created", "gid": tid, "taskId": tid}).encode("utf-8"))
+                        if ch == "command:pauseTask" and args[0] in motrix_tasks:
+                            motrix_tasks[args[0]]["status"] = "paused"
                         if ch == "command:removeTask":
                             motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
                         return self._send(200, b'{"ok":true}')

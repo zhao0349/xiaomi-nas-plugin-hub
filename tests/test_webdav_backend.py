@@ -155,6 +155,38 @@ class WebdavBackendTest(unittest.TestCase):
             self.assertEqual(status["port"],previous["port"])
             self.assertIn("恢复原共享",status["error"])
 
+    def test_share_rollback_keeps_old_config_when_old_directory_or_tls_is_unavailable(self):
+        from hub.services.webdav_share import WebdavShare
+        for failed_stage in ("directory", "tls"):
+            with self.subTest(failed_stage=failed_stage), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                sandbox = DataPoolSandbox(work / "pool", "u10001")
+                sandbox.data_root.mkdir(parents=True)
+                share = WebdavShare(work, sandbox, "/unused")
+                share._config.update(enabled=True, directory="/data/share", username="fixture", password="fixture")
+                previous = share._config.copy()
+                real_atomic_write_json(share.path, previous)
+                share._proc = mock.Mock()
+                share._proc.poll.return_value = None
+                def directory(cfg):
+                    if failed_stage == "directory" and cfg["port"] == previous["port"]:
+                        raise OSError(errno.ENOENT, "synthetic old directory unavailable")
+                    return sandbox.data_root
+                def tls(cfg):
+                    if failed_stage == "tls" and cfg["port"] == previous["port"]:
+                        raise OSError(errno.EIO, "synthetic old TLS unavailable")
+                    return "cert", "key"
+                with mock.patch.object(share, "_directory", side_effect=directory), \
+                     mock.patch.object(share, "_prepare_tls", side_effect=tls), \
+                     mock.patch.object(share, "_launch", side_effect=OSError("synthetic new listener failure")):
+                    status = share.configure({"port": 6000})
+                self.assertFalse(status["running"])
+                self.assertTrue(status["enabled"])
+                self.assertEqual(share._config, previous)
+                self.assertEqual(json.loads(share.path.read_text()), previous)
+                self.assertEqual(WebdavShare(work, sandbox, "/unused")._config, previous)
+                self.assertIn("待启动", status["error"])
+
     def test_cloud_token_refresh_and_single_file_download(self) -> None:
         token = '{"access_token":"first-token","refresh_token":"refresh"}'
         credential = f"[personal]\ntype = onedrive\ndrive_id = my-drive\ndrive_type = personal\ntoken = {token}\n"

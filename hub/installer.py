@@ -42,7 +42,7 @@ from .native_entry import (
     socket_bridge_enabled,
 )
 from .version import HUB_VERSION
-from .registry import RegistryCoordinator, RegistryError, atomic_write_json
+from .registry import RegistryCoordinator, RegistryError, atomic_write_json, is_official_system_app
 from .security import SecurityBoundaryError, read_regular_file_bytes
 from .signing import (
     SignatureError,
@@ -91,15 +91,6 @@ def _is_official_app_installed(record: dict[str, Any]) -> bool:
     return True
 
 
-def _is_official_system_app(record: dict[str, Any], info: dict[str, Any]) -> bool:
-    raw = info["system"] if "system" in info else record.get("system")
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, int):
-        return raw == 1
-    if isinstance(raw, str):
-        return raw.strip().lower() in {"true", "1", "yes", "on"}
-    return False
 HUB_BOOT_CRON_FILENAME = "xiaomi-plugin-hub-restore"
 HUB_BOOT_CRON_TARGET = f"/etc/cron.d/{HUB_BOOT_CRON_FILENAME}"
 HUB_BOOT_SCRIPT_TARGET = "/data/plugin/plugin-hub/boot-restore.sh"
@@ -524,9 +515,11 @@ def _copy_owned_snapshot(src: Path, dst: Path) -> None:
             _copy_owned_snapshot(child, dst / child.name)
     elif stat.S_ISLNK(source.st_mode):
         dst.symlink_to(os.readlink(src))
-    else:
+    elif stat.S_ISREG(source.st_mode):
         dst.touch(mode=0o600, exist_ok=False)
         shutil.copyfile(src, dst, follow_symlinks=False)
+    else:
+        raise HubError(f"Unsupported special file in rollback snapshot: {src}")
     target = dst.lstat()
     if (source.st_uid, source.st_gid) != (target.st_uid, target.st_gid):
         os.chown(dst, source.st_uid, source.st_gid, follow_symlinks=False)
@@ -534,9 +527,7 @@ def _copy_owned_snapshot(src: Path, dst: Path) -> None:
     shutil.copystat(src, dst, follow_symlinks=False)
 
 
-def _replace_tree_or_file(src: Path, dst: Path, *, snapshot: bool = False) -> None:
-    _mkdir_traversable(dst.parent, 0o755)
-    _remove_path(dst)
+def _copy_tree_or_file(src: Path, dst: Path, *, snapshot: bool) -> None:
     if snapshot and os.name == "posix" and os.geteuid() == 0:
         _copy_owned_snapshot(src, dst)
         return
@@ -562,6 +553,34 @@ def _replace_tree_or_file(src: Path, dst: Path, *, snapshot: bool = False) -> No
                 pass
     else:
         shutil.copy2(src, dst, follow_symlinks=False)
+
+
+def _replace_tree_or_file(src: Path, dst: Path, *, snapshot: bool = False) -> None:
+    _mkdir_traversable(dst.parent, 0o755)
+    # Finish the copy on the destination filesystem before touching the live path.
+    stage = Path(tempfile.mkdtemp(prefix=".hub-copy-", dir=dst.parent))
+    new, old = stage / "new", stage / "previous"
+    retain_old = False
+    try:
+        _copy_tree_or_file(src, new, snapshot=snapshot)
+        if (dst.exists() or dst.is_symlink()) and (
+            (new.is_dir() and not new.is_symlink()) or (dst.is_dir() and not dst.is_symlink())
+        ):
+            os.replace(dst, old)  # A non-empty directory cannot be replaced in one rename.
+            retain_old = True
+        try:
+            os.replace(new, dst)
+        except OSError:
+            if retain_old:
+                try:
+                    os.replace(old, dst)
+                except OSError as exc:
+                    raise HubError(f"Could not restore {dst}; previous copy retained at {old}") from exc
+                retain_old = False
+            raise
+        retain_old = False
+    finally:
+        _remove_path(new if retain_old else stage)
 
 
 def _remove_path(target: Path) -> None:
@@ -700,11 +719,6 @@ class HubInstaller:
         native_access = self._host("/data/plugin/plugin-hub/native-access.json")
         return not native_access.is_symlink() and native_access.is_file()
 
-    def _publish_plugin(self, manifest: dict[str, Any]) -> None:
-        if self.community_only:
-            self.registry.remove_plugin(manifest["id"], expected_id=manifest["pluginId"])
-        else:
-            self.registry.upsert_plugin(manifest, self.user_id)
 
     def _host(self, abs_posix: str) -> Path:
         if not abs_posix.startswith("/"):
@@ -2144,12 +2158,6 @@ class HubInstaller:
             except RegistryError as exc:
                 raise HubError(str(exc)) from exc
 
-            previous_registry_entry = (
-                json.loads(json.dumps(current_reg[manifest["id"]], ensure_ascii=False))
-                if manifest["id"] in current_reg
-                else None
-            )
-
             self._ensure_clean_targets_not_in_use(manifest["id"], clean_mode)
 
             release_root = self._host(manifest["paths"]["releaseRoot"])
@@ -2205,7 +2213,7 @@ class HubInstaller:
             created_gateway_paths: list[Path] = []
             created_hub_release: Path | None = None
             new_service_started = False
-            registry_modified = False
+            registry_change = None
             was_hub_restore_enabled = (
                 self._unit_query("is-enabled", HUB_RESTORE_UNIT_NAME)
                 if had_existing["hub_restore_unit"]
@@ -2295,8 +2303,9 @@ class HubInstaller:
                         )
 
                 failure_stage = "publish_installation"
-                self._publish_plugin(manifest)
-                registry_modified = True
+                registry_change = self.registry.publish_plugin(
+                    manifest, self.user_id, remove=self.community_only, expected=current_reg.get(package_id),
+                )
                 state_payload = {
                     "managed": True,
                     "signatureStatus": signature_status,
@@ -2424,19 +2433,20 @@ class HubInstaller:
                     if hub_restore_enabled_here and (not had_existing["hub_restore_unit"] or not was_hub_restore_enabled):
                         self._run_cmd_best_effort(["systemctl", "disable", HUB_RESTORE_UNIT_NAME])
                 for key, path in tracked.items():
-                    _remove_path(path)
                     if had_existing[key]:
                         _replace_tree_or_file(backup_dir / key, path, snapshot=True)
+                    else:
+                        _remove_path(path)
                 for host_p, bak_p in reversed(clean_backups):
-                    _remove_path(host_p)
                     _replace_tree_or_file(bak_p, host_p, snapshot=True)
                 _remove_path(release_dir)
                 if created_hub_release is not None:
                     _remove_path(created_hub_release)
                 for gw_path in reversed(created_gateway_paths):
                     _remove_path(gw_path)
-                if registry_modified:
-                    self.registry.restore_plugin_entry(manifest["id"], previous_registry_entry)
+                if registry_change is not None:
+                    previous, published = registry_change
+                    self.registry.restore_plugin_entry(package_id, previous, expected=published)
                 try:
                     self.sync_native_projections()
                 except Exception:
@@ -3972,7 +3982,7 @@ class HubInstaller:
                     "installed": True,
                     "version": ver_str,
                     "pluginId": info.get("id"),
-                    "system": _is_official_system_app(record, info),
+                    "system": is_official_system_app(record, info),
                 }
             )
 

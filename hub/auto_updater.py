@@ -6,6 +6,7 @@ import copy
 import http.client
 import json
 import logging
+import math
 import random
 import re
 import socket
@@ -66,6 +67,13 @@ PERMANENT_UPDATE_ERRORS = frozenset(
         "UPDATE_TRUST_ANCHOR_INVALID",
     }
 )
+
+
+def _finite_number(value: Any) -> bool:
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:  # Oversized JSON integer cannot be used as a timestamp/load.
+        return False
 
 
 def _default_config() -> dict[str, Any]:
@@ -305,19 +313,11 @@ class IdleProfile:
         else:
             normalized: list[dict[str, Any]] = []
             for item in raw_buckets:
-                if isinstance(item, dict):
-                    try:
-                        normalized.append(
-                            {
-                                "samples": max(0, int(item.get("samples") or 0)),
-                                "activityScore": max(0.0, float(item.get("activityScore") or 0.0)),
-                                "loadEwma": max(0.0, float(item.get("loadEwma") or 0.0)),
-                            }
-                        )
-                        continue
-                    except (ValueError, TypeError, OverflowError):
-                        pass
-                normalized.append({"samples": 0, "activityScore": 0.0, "loadEwma": 0.0})
+                if (isinstance(item, dict) and type(item.get("samples")) is int and item["samples"] >= 0
+                        and all(_finite_number(item.get(k)) and item[k] >= 0 for k in ("activityScore", "loadEwma"))):
+                    normalized.append({k: item[k] for k in ("samples", "activityScore", "loadEwma")})
+                else:
+                    normalized.append({"samples": 0, "activityScore": 0.0, "loadEwma": 0.0})
             state["hourlyBuckets"] = normalized
 
     def record_sample(
@@ -520,15 +520,25 @@ class AutoUpdater:
         merged = {**default, **raw}
         for key in ("lastCheckAt", "nextCheckAt", "pendingCheckDiscoveredAt", "pendingExecutionNotBefore",
                     "totalSampleHours", "baselineCpuPct", "baselineDiskKBps", "baselineNetKBps"):
-            if merged[key] is not None and not isinstance(merged[key], (int, float)):
+            if not _finite_number(merged[key]):
                 merged[key] = default[key]
-        if not isinstance(merged.get("failures"), dict):
-            merged["failures"] = {}
+        failures = merged["failures"]
+        valid_failures = {k: rec for k, rec in failures.items()
+                          if isinstance(rec, dict) and isinstance(rec.get("version"), str) and rec["version"]
+                          and type(rec.get("count")) is int and rec["count"] >= 1
+                          and type(rec.get("paused")) is bool
+                          and (rec["paused"] or _finite_number(rec.get("backoffUntil")))} if isinstance(failures, dict) else {}
+        if not isinstance(failures, dict) or len(valid_failures) != len(failures):
+            # A damaged failure/pause record must not silently re-enable retries.
+            log_utils.log_event(self._logger, logging.WARNING, "auto_update_failure_state_invalid")
+            self._config = _default_config()
+            self._persist_config_locked()
+        merged["failures"] = valid_failures
         if not isinstance(merged.get("dedupEvents"), dict):
             merged["dedupEvents"] = {}
         if not isinstance(merged.get("history"), list):
             merged["history"] = []
-        merged["history"] = merged["history"][:MAX_HISTORY_ENTRIES]
+        merged["history"] = [entry for entry in merged["history"] if isinstance(entry, dict)][:MAX_HISTORY_ENTRIES]
         return merged
 
     def _persist_config_locked(self) -> None:

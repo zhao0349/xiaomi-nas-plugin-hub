@@ -3442,6 +3442,7 @@ class DockerCtlBackend:
         self._stack_locks: dict[str, threading.RLock] = {}
         self._stack_meta_locks: dict[str, threading.RLock] = {}
         self._ops_lock = threading.Lock()
+        self._recovering_upgrade_ids: set[str] = set()
         self.operations_state_file = self.state_dir / "operations-state.json"
         self._operations: dict[str, dict[str, Any]] = {}
         self._op_order: list[str] = []
@@ -5952,8 +5953,10 @@ class DockerCtlBackend:
             return None
         try:
             return engine.inspect_container(cleaned)
-        except (DockerEngineApiError, SecurityBoundaryError):
-            return None
+        except DockerEngineApiError as exc:
+            if exc.status == int(HTTPStatus.NOT_FOUND):
+                return None
+            raise classify_engine_api_error(exc, "CONTAINER_INSPECT_FAILED") from exc
 
     def list_pending_container_upgrades(self) -> list[dict[str, Any]]:
         records = self._load_all_container_upgrade_txs()
@@ -6142,25 +6145,6 @@ class DockerCtlBackend:
         engine = self._get_engine_client()
         tx_id = f"dk-upg-{secrets.token_hex(6)}"
         tx_record: dict[str, Any] | None = None
-
-        def _rollback_tx(tx: dict[str, Any]) -> None:
-            new_cid = str(tx.get("newContainerId") or "").strip()
-            if new_cid:
-                try:
-                    engine.stop_container(new_cid, timeout_sec=5)
-                except (DockerEngineApiError, SecurityBoundaryError):
-                    pass
-                try:
-                    engine.remove_container(new_cid, force=True)
-                except DockerEngineApiError as exc:
-                    if exc.status != int(HTTPStatus.NOT_FOUND):
-                        raise
-            if tx.get("renamedOld"):
-                engine.rename_container(old_cid, container_name)
-            if tx.get("wasRunning") and (tx.get("stoppedOld") or tx.get("renamedOld")):
-                cur_old = self._try_inspect_container(engine, old_cid)
-                if cur_old is None or not ((cur_old.get("State") or {}).get("Running")):
-                    engine.start_container(old_cid)
 
         try:
             if op_id is None:
@@ -6398,7 +6382,10 @@ class DockerCtlBackend:
                     )
                     if not mutated:
                         if tx_record is not None:
-                            current = self._try_inspect_container(engine, old_cid) if mutation_attempted else None
+                            try:
+                                current = self._try_inspect_container(engine, old_cid) if mutation_attempted else None
+                            except SecurityBoundaryError:
+                                current = None  # Unknown postcondition; retain the transaction below.
                             confirmed_unchanged = current is not None and (
                                 str(current.get("Id") or "").strip() == old_cid
                                 and str(current.get("Name") or "").lstrip("/") == container_name
@@ -6430,7 +6417,7 @@ class DockerCtlBackend:
                     tx_record["lastError"] = reason_text
                     self._save_container_upgrade_tx(tx_record)
                     try:
-                        _rollback_tx(tx_record)
+                        self._apply_upgrade_recovery(engine, tx_record, "rollback")
                     except Exception as rb_exc:
                         rb_text = (
                             rb_exc.message
@@ -6587,8 +6574,21 @@ class DockerCtlBackend:
                 int(HTTPStatus.BAD_REQUEST),
             )
         tx_path = self._container_upgrade_tx_path(transaction_id)
+        # Reserve the transaction before reading it. Never hold _ops_lock over
+        # Docker calls; independent transactions and status queries stay live.
+        with self._ops_lock:
+            if tx_path.stem in self._recovering_upgrade_ids:
+                raise SecurityBoundaryError("UPGRADE_OPERATION_ACTIVE", "该升级事务正在恢复中", int(HTTPStatus.CONFLICT))
+            self._recovering_upgrade_ids.add(tx_path.stem)
+        try:
+            return self._recover_container_upgrade(tx_path, cleaned_action)
+        finally:
+            with self._ops_lock:
+                self._recovering_upgrade_ids.discard(tx_path.stem)
+
+    def _recover_container_upgrade(self, tx_path: Path, action: str) -> dict[str, Any]:
         tx = read_private_json(tx_path, default=None) if tx_path.is_file() and not tx_path.is_symlink() else None
-        if not isinstance(tx, dict):
+        if not isinstance(tx, dict) or tx.get("transactionId") != tx_path.stem:
             raise SecurityBoundaryError(
                 "UPGRADE_TRANSACTION_NOT_FOUND",
                 "未找到对应的待恢复升级事务记录",
@@ -6605,8 +6605,20 @@ class DockerCtlBackend:
                         int(HTTPStatus.CONFLICT),
                     )
 
-        engine = self._get_engine_client()
-        tx_id = str(tx.get("transactionId") or transaction_id)
+        self._apply_upgrade_recovery(self._get_engine_client(), tx, action)
+        self._delete_container_upgrade_tx(tx_path.stem)
+        container_name = str(tx.get("containerName") or "").strip()
+        _dk_log(logging.INFO, "container_upgrade_recovered_" + action, container=container_name, persist=True)
+        return {
+            "ok": True,
+            "transactionId": tx_path.stem,
+            "action": action,
+            "containerName": container_name,
+            "pendingContainerUpgrades": self.list_pending_container_upgrades(),
+            "containers": self.list_containers(),
+        }
+
+    def _apply_upgrade_recovery(self, engine: DockerEngineClient, tx: dict[str, Any], action: str) -> None:
         container_name = str(tx.get("containerName") or "").strip()
         orig_id = str(tx.get("originalContainerId") or "").strip()
         backup_name = str(tx.get("backupContainerName") or "").strip()
@@ -6615,75 +6627,72 @@ class DockerCtlBackend:
 
         backup_info = self._try_inspect_container(engine, orig_id)
         new_info = self._try_inspect_container(engine, new_id) if new_id else None
-        if backup_info is not None and str(backup_info.get("Id") or "").strip() != orig_id:
-            backup_info = None
-        if new_info is not None and str(new_info.get("Id") or "").strip() != new_id:
-            new_info = None
+        backup_changed = backup_info is not None and (
+            backup_info.get("Id") != orig_id or
+            str(backup_info.get("Name") or "").lstrip("/") not in {container_name, backup_name}
+        )
+        replacement_changed = new_info is not None and (
+            new_info.get("Id") != new_id or
+            str(new_info.get("Name") or "").lstrip("/") != container_name or new_id == orig_id
+        )
+        if backup_changed or replacement_changed:
+            raise SecurityBoundaryError("RECOVERY_CONTAINER_CONFLICT",
+                "容器身份或名称已变更，升级事务已保留", int(HTTPStatus.CONFLICT))
         # A name may now belong to an independent container. A missing or
         # uncommitted ID does not authorize removing that container.
-        if container_name:
-            occupant = self._try_inspect_container(engine, container_name)
-            if occupant is not None and str(occupant.get("Id") or "").strip() not in {orig_id, new_id}:
-                raise SecurityBoundaryError("RECOVERY_CONTAINER_CONFLICT",
-                    "恢复目标名称已被其他容器占用，请先手动处理，升级事务已保留", int(HTTPStatus.CONFLICT))
+        occupant = self._try_inspect_container(engine, container_name)
+        if occupant is not None and occupant.get("Id") not in {orig_id, new_id}:
+            raise SecurityBoundaryError("RECOVERY_CONTAINER_CONFLICT",
+                "恢复目标名称已被其他容器占用，请先手动处理，升级事务已保留", int(HTTPStatus.CONFLICT))
 
-        if cleaned_action == "rollback":
+        if action == "rollback":
             if backup_info is None:
                 raise SecurityBoundaryError(
                     "BACKUP_CONTAINER_MISSING",
                     "未检测到原备份容器，无法自动回滚；若新容器正常，请选择「确认保留新容器并清理备份」",
                     int(HTTPStatus.CONFLICT),
                 )
-            for rem_target in {str((new_info or {}).get("Id") or "").strip()}:
-                if rem_target and rem_target != str(backup_info.get("Id") or "").strip():
-                    try:
-                        engine.stop_container(rem_target, timeout_sec=5)
-                    except (DockerEngineApiError, SecurityBoundaryError):
-                        pass
-                    try:
-                        engine.remove_container(rem_target, force=True)
-                    except DockerEngineApiError as exc:
-                        if exc.status != int(HTTPStatus.NOT_FOUND):
-                            raise classify_engine_api_error(exc, "RECOVER_ROLLBACK_FAILED") from exc
-            backup_cid = str(backup_info.get("Id") or orig_id or backup_name)
-            cur_backup_name = str(backup_info.get("Name") or "").strip().lstrip("/")
-            if cur_backup_name != container_name and container_name:
+            if new_info is not None:
                 try:
-                    engine.rename_container(backup_cid, container_name)
-                except DockerEngineApiError as exc:
-                    raise classify_engine_api_error(exc, "RECOVER_ROLLBACK_FAILED") from exc
-            if was_running and not bool((backup_info.get("State") or {}).get("Running")):
+                    engine.stop_container(new_id, timeout_sec=5)
+                except (DockerEngineApiError, SecurityBoundaryError):
+                    pass  # force-remove the verified replacement, never the occupant by name
                 try:
-                    engine.start_container(backup_cid)
+                    engine.remove_container(new_id, force=True)
                 except DockerEngineApiError as exc:
-                    raise classify_engine_api_error(exc, "RECOVER_ROLLBACK_FAILED") from exc
-            self._delete_container_upgrade_tx(tx_id)
-            _dk_log(logging.INFO, "container_upgrade_recovered_rollback", container=container_name, persist=True)
+                    if exc.status != int(HTTPStatus.NOT_FOUND):
+                        raise classify_engine_api_error(exc, "RECOVER_ROLLBACK_FAILED") from exc
+            # Inspect actual state, not the last acknowledged mutation: Docker
+            # can rename the old container and then lose its response.
+            try:
+                if str(backup_info["Name"]).lstrip("/") != container_name:
+                    engine.rename_container(orig_id, container_name)
+                if bool((backup_info.get("State") or {}).get("Running")) != was_running:
+                    if was_running:
+                        engine.start_container(orig_id)
+                    else:
+                        engine.stop_container(orig_id, timeout_sec=5)
+            except DockerEngineApiError as exc:
+                raise classify_engine_api_error(exc, "RECOVER_ROLLBACK_FAILED") from exc
+            restored = self._try_inspect_container(engine, orig_id)
+            if (not restored or restored.get("Id") != orig_id or
+                    str(restored.get("Name") or "").lstrip("/") != container_name or
+                    (restored.get("State") or {}).get("Running") is not was_running):
+                raise SecurityBoundaryError("RECOVER_ROLLBACK_FAILED",
+                    "未能确认原容器的名称与运行状态，升级事务已保留", int(HTTPStatus.CONFLICT))
         else:
-            if new_info is None:
+            if new_info is None or not occupant or occupant.get("Id") != new_id:
                 raise SecurityBoundaryError(
                     "NEW_CONTAINER_MISSING",
                     "未检测到重建后的新容器，请选择「回滚到旧容器」以恢复原服务",
                     int(HTTPStatus.CONFLICT),
                 )
             if backup_info is not None:
-                backup_cid = str(backup_info.get("Id") or orig_id or backup_name)
                 try:
-                    engine.remove_container(backup_cid, force=True)
+                    engine.remove_container(orig_id, force=True)
                 except DockerEngineApiError as exc:
                     if exc.status != int(HTTPStatus.NOT_FOUND):
                         raise classify_engine_api_error(exc, "RECOVER_FINALIZE_FAILED") from exc
-            self._delete_container_upgrade_tx(tx_id)
-            _dk_log(logging.INFO, "container_upgrade_recovered_finalize", container=container_name, persist=True)
-
-        return {
-            "ok": True,
-            "transactionId": tx_id,
-            "action": cleaned_action,
-            "containerName": container_name,
-            "pendingContainerUpgrades": self.list_pending_container_upgrades(),
-            "containers": self.list_containers(),
-        }
 
 
 class DockerCtlHTTPServer(ZeroTrustPluginHTTPServer):

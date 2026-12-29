@@ -159,6 +159,37 @@ class HubRuntimeRecoveryTests(unittest.TestCase):
             config.write_text("{", encoding="utf-8")
             self.assertFalse(self._auto(root).get_config()["autoUpdateHub"])
 
+    def test_damaged_auto_fields_do_not_break_startup_or_enable_unattended_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "update" / au_mod.CONFIG_FILENAME
+            state = root / "update" / au_mod.STATE_FILENAME
+            atomic_write_private_json(config, {"autoUpdateHub": True})
+            data = {"history": [None, {"status": "skipped", "targetName": "fixture"}],
+                    "totalSampleHours": float("inf"), "lastCheckAt": True, "nextCheckAt": float("nan")}
+            data["hourlyBuckets"] = [
+                {"samples": True, "activityScore": 1, "loadEwma": 1},
+                {"samples": 1, "activityScore": float("inf"), "loadEwma": float("nan")},
+                *[{"samples": 1, "activityScore": 0.5, "loadEwma": 1} for _ in range(22)],
+            ]
+            atomic_write_private_json(state, data)
+            updater = self._auto(root)
+            buckets = updater._state["hourlyBuckets"]
+            self.assertEqual(buckets[:2], au_mod._default_buckets()[:2])
+            self.assertEqual(buckets[2], data["hourlyBuckets"][2])
+            status = updater.status()
+            self.assertTrue(status["config"]["autoUpdateHub"])
+            self.assertEqual(status["idleProfile"]["sampleHours"], 0)
+            self.assertIsNone(status["lastCheckAt"])
+            self.assertIsNone(status["nextCheckAt"])
+            self.assertEqual(status["summary"]["lastOutcome"]["status"], "skipped")
+            atomic_write_private_json(state, {**data,
+                "pendingAutoHub": {"fromVersion": HUB_VERSION, "toVersion": "99.0.0"},
+                "failures": {"hub": {"version": "99.0.0", "count": "unknown", "paused": False}}})
+            status = self._auto(root, Mock(status=Mock(return_value={"status":"idle"}))).status()
+            self.assertFalse(status["config"]["autoUpdateHub"])
+            self.assertFalse(json.loads(config.read_text())["autoUpdateHub"])
+
     def test_corrupt_operation_history_does_not_block_new_operations(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp) / "operations-state.json"
@@ -187,6 +218,20 @@ class HubRuntimeRecoveryTests(unittest.TestCase):
             with patch.object(manager, "_update_unit_active", return_value=False):
                 self.assertEqual(manager._saved_status()["status"], "failed")
             self.assertEqual(state.read_text(), "{")
+            for status in ("", "unknown", [], False):
+                with self.subTest(status=status):
+                    raw = json.dumps({"status": status})
+                    state.write_text(raw, encoding="utf-8")
+                    with patch.object(manager, "_update_unit_active", return_value=True), \
+                            patch.object(manager, "_start_update_service") as start:
+                        with self.assertRaises(HubUpdateError) as ctx:
+                            manager.install_from_auto("99.0.0", "a"*64)
+                        self.assertEqual(ctx.exception.code, "UPDATE_IN_PROGRESS")
+                        start.assert_not_called()
+                    self.assertEqual(state.read_text(), raw)
+            state.write_text("{}", encoding="utf-8")
+            with patch.object(manager, "_update_unit_active", return_value=False):
+                self.assertEqual(manager._saved_status()["status"], "idle")
 
     @unittest.skipUnless(os.name == "posix", "POSIX data owner contract")
     def test_mounted_pool_never_creates_missing_firmware_data_root(self):

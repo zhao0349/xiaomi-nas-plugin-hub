@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 import io
+import json
 from pathlib import Path
 import tempfile
 import traceback
@@ -65,6 +66,25 @@ class ReleaseDiagnosticsTests(unittest.TestCase):
                         zf.writestr("runtime/bin/" + tool, b"fixture-version")
                     with self.assertRaisesRegex(VerificationError, "Vendored binary digest mismatch"):
                         verify_release_catalog(catalog, repo_root=None, allow_missing_rclone=True)
+
+    def test_alternate_checkout_uses_its_webdav_pins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog = root / "catalog"
+            catalog.mkdir()
+            spec = root / "adapters/webdav/spec.json"
+            spec.parent.mkdir(parents=True)
+            spec.write_text(json.dumps({
+                "rcloneBinary": {"path":"bin/fixture-rclone","sha256":"0" * 64},
+                "frpcBinary": {"path":"bin/fixture-frpc","sha256":"1" * 64},
+            }))
+            with zipfile.ZipFile(catalog / "webdav.zip", "w"):
+                pass
+            meta = {"catalog_dir":catalog, "expected_fp":"fixture","recorded_sums":{},
+                    "packages":[{"id":"webdav","bundle":"webdav.zip"}]}
+            with patch("scripts.verify_release.verify_catalog_integrity", return_value=meta):
+                with self.assertRaisesRegex(VerificationError, "fixture-frpc"):
+                    verify_release_catalog(catalog, repo_root=root)
 
     def test_signed_bundle_pin_describes_inner_bytes_and_binds_the_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:

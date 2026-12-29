@@ -321,13 +321,24 @@ class WebdavShare:
                 if was_listening and c != previous:
                     failed_message = self._error
                     try:
-                        self._apply(previous)
-                        if self._proc is not None and self._proc.poll() is None:
-                            self._error = "新配置启动失败，已恢复原共享：" + failed_message
-                        else:
+                        # Restore the saved intent before checking a directory or TLS
+                        # pair that may have become temporarily unavailable.
+                        atomic_write_private_json(self.path, previous)
+                    except (SecurityBoundaryError, OSError, ValueError) as rollback_exc:
+                        self._error = failed_message + "；恢复原共享配置失败，请重新配置。"
+                        _log(logging.WARNING, "webdav_share_rollback_save_failed",
+                             exc_type=type(rollback_exc).__name__)
+                    else:
+                        self._config = previous
+                        try:
+                            self._apply(previous.copy())
+                        except (SecurityBoundaryError, OSError, ValueError, subprocess.SubprocessError):
                             self._error = "新配置启动失败，原共享已恢复为待启动：" + failed_message
-                    except (SecurityBoundaryError, OSError, ValueError, subprocess.SubprocessError):
-                        self._error = failed_message + "；原共享恢复失败，请重新配置。"
+                        else:
+                            if self._proc is not None and self._proc.poll() is None:
+                                self._error = "新配置启动失败，已恢复原共享：" + failed_message
+                            else:
+                                self._error = "新配置启动失败，原共享已恢复为待启动：" + failed_message
         elif was_running:
             _log(logging.INFO, "webdav_share_stopped", persist=True)
         return self.status()
