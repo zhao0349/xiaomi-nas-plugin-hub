@@ -2539,13 +2539,19 @@ class DownloadBackend:
             if path not in latest or _cleanup_incomplete(row) is not True:
                 latest[path] = row
         files = []
+        first_paths = set()
         for row in first.get("files") or []:
             if not isinstance(row, dict):
                 continue
-            current = latest.get(str(row.get("path") or row.get("relPath") or ""))
+            path = str(row.get("path") or row.get("relPath") or "")
+            first_paths.add(path)
+            current = latest.get(path)
             if _cleanup_incomplete(row) is True:
                 row = current if current is not None else {**row, "cleanupIncomplete": False}
             files.append(row)
+        # A newly selected payload may have the name (and fingerprint) of an inferred sidecar.
+        files.extend({**row, "cleanupIncomplete": False}
+                     for path, row in latest.items() if path not in first_paths)
         return {**first, "files": files, "stopConfirmed": True,
                 "engineCompleted": bool(first.get("engineCompleted") or stopped.get("engineCompleted"))}
 
@@ -4268,7 +4274,7 @@ class DownloadBackend:
                         except OSError:
                             unverified_files += 1
                             continue
-                        if (not snapshot_complete or rel_target_posix in preexisting_map
+                        if (sidecar in protected_payloads or not snapshot_complete or rel_target_posix in preexisting_map
                                 or lst.st_size != 0 or not stat.S_ISREG(control.st_mode)
                                 or captured.get(sidecar.relative_to(save_root).as_posix()) != _cleanup_identity(control)):
                             unverified_files += 1
@@ -4711,6 +4717,9 @@ class DownloadBackend:
         if action not in ("pause", "resume", "delete", "verify_complete"):
             raise SecurityBoundaryError("INVALID_ACTION", "不支持的下载任务操作", int(HTTPStatus.BAD_REQUEST))
 
+        # Multiple local records may refer to one active engine task. Removing
+        # only a record must not report that its shared files were cleaned up.
+        skipped_cleanup = {"fileCleanupSkipped": True} if delete_with_files else {}
         with self._lock:
             had_task_before = any(t["id"] == task_id for t in self._state["tasks"])
             pre_state = copy.deepcopy(self._state)
@@ -4730,7 +4739,7 @@ class DownloadBackend:
             task = next((t for t in self._state["tasks"] if t["id"] == task_id), None)
             if task is None:
                 if had_task_before and action == "delete":
-                    return {"ok": True, "deletedTaskId": task_id}
+                    return {"ok": True, "deletedTaskId": task_id, **skipped_cleanup}
                 if had_task_before:
                     raise SecurityBoundaryError(
                         "DUPLICATE_DOWNLOAD_TASK",
@@ -4768,7 +4777,7 @@ class DownloadBackend:
                                 raise
                             self._delete_task_artifacts_locked(task_id)
                             if action == "delete":
-                                return {"ok": True, "deletedTaskId": task_id}
+                                return {"ok": True, "deletedTaskId": task_id, **skipped_cleanup}
                             raise SecurityBoundaryError(
                                 "DUPLICATE_DOWNLOAD_TASK",
                                 "该下载任务已与队列中既有种子合并",
@@ -4887,7 +4896,7 @@ class DownloadBackend:
                     self._state = dup_del_prev
                     raise
                 self._delete_task_artifacts_locked(task_id)
-                return {"ok": True, "deletedTaskId": task_id}
+                return {"ok": True, "deletedTaskId": task_id, **skipped_cleanup}
 
             pending_hashes = self._pending_source_hashes(other_active_tasks)
             if gid.startswith(PENDING_TAG_PREFIX) or pending_hashes:
@@ -4948,7 +4957,8 @@ class DownloadBackend:
                 self._wake_reconciler.set()
                 if not delete_with_files:
                     self._delete_task_artifacts_locked(task_id)
-                return {"ok": True, "deletedTaskId": task_id, "deferredEngineCancel": True}
+                return {"ok": True, "deletedTaskId": task_id, "deferredEngineCancel": True,
+                        **({} if cancel_entry["deleteWithFiles"] else skipped_cleanup)}
 
             task_btih = _extract_btih_hex(str(task.get("sourceUri") or ""))
             other_active_gids = {

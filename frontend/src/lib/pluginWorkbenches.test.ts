@@ -965,17 +965,24 @@ test('download delete modal model and notice formatting', () => {
   );
   assert.equal(
     formatDownloadDeleteNotice(
-      { name: 'pending.torrent', status: 'queued', serverConfirmedCompleted: false },
-      { deleteWithFiles: true, deferredEngineCancel: true },
+      { name: 'partial.bin', status: 'transferring', serverConfirmedCompleted: false },
+      { deleteWithFiles: true, deferredEngineCancel: true, fileCleanupSkipped: true },
     ),
-    '已从下载队列移除「pending.torrent」，后台将在引擎与数据池就绪后自动清理对应文件。',
+    '已从任务列表移除「partial.bin」。本次未清理文件。',
   );
   assert.equal(
     formatDownloadDeleteNotice(
-      { name: 'offline.iso', status: 'transferring', serverConfirmedCompleted: false },
+      { name: 'pending.torrent', status: 'queued', serverConfirmedCompleted: false },
+      { deleteWithFiles: true, deferredEngineCancel: true },
+    ),
+    '已从任务列表移除「pending.torrent」。后台将尝试清理可确认属于该任务的临时文件。',
+  );
+  assert.equal(
+    formatDownloadDeleteNotice(
+      { name: 'offline.iso', status: 'completed', serverConfirmedCompleted: true },
       { deleteWithFiles: true, deferredFileCleanup: true },
     ),
-    '已从下载队列移除「offline.iso」，后台将在引擎与数据池就绪后自动清理对应文件。',
+    '已从任务列表移除「offline.iso」。后台将尝试清理可确认属于该任务的已下载文件。',
   );
 });
 

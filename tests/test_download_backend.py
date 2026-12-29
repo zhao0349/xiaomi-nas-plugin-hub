@@ -2011,16 +2011,77 @@ class DownloadBackendTest(unittest.TestCase):
                 qb_state["honor_stop"] = True
                 deferred = qb.mutate_task(task_id=meta["id"], action="delete", delete_with_files=False)
                 self.assertTrue(deferred["deferredEngineCancel"])
+                self.assertNotIn("fileCleanupSkipped", deferred)
                 self.assertEqual(qb_state["torrents"][multi_btih]["state"], "stoppedDL")
                 self.assertNotIn(multi_btih, qb_state["deleted_hashes"])
                 del_async = qb.mutate_task(task_id=t_async["id"], action="delete", delete_with_files=True)
                 self.assertTrue(del_async.get("deferredEngineCancel"))
+                self.assertNotIn("fileCleanupSkipped", del_async)
 
                 qb_state["ready"].add(async_btih)
                 qb.get_status()
                 self.assertIn(async_btih, qb_state["deleted_hashes"])
                 self.assertNotIn(async_btih, qb_state["torrents"])
                 self.assertEqual(qb._state.get("cancelledPending") or [], [])
+
+            # Same delete request, with only the cleanup manifest write failing.
+            # The API distinguishes a known downgrade from a still-pending cleanup.
+            ui = root / "delete-ui"
+            ui.mkdir()
+            (ui / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">')
+            api = DownloadHTTPServer(("127.0.0.1", 0), backend=qb, ui_dir=ui, user_id="u10001", trusted_proxy=True)
+            start_test_server(api)
+            self.addCleanup(api.server_close)
+            self.addCleanup(api.shutdown)
+            base, _, headers = _bootstrap_http_tokens(api.server_address[1], "qbittorrent")
+            target = "/nas/pool0/u10001/data/MediaLibrary"
+            for fault in (errno.ENOSPC, errno.EACCES, None):
+                with self.subTest(cleanup_manifest_write=fault):
+                    qb_state["ready"].discard(async_btih)
+                    pending = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{async_btih}", save_path="/nas/pool0/u10001/data/Elsewhere")
+                    known = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{multi_btih}", save_path=target)
+                    part = media_dir / f"partial-{fault}.bin"
+                    part.write_bytes(b"half")
+                    qb_state["torrents"][multi_btih] = {"hash": multi_btih, "state": "downloading",
+                        "save_path": str(media_dir), "progress": .5, "size": 8, "amount_left": 4}
+                    qb_state["files"][multi_btih] = [{"name": part.name, "size": 8, "progress": .5}]
+                    def write(path, *args, **kwargs):
+                        if fault and path == qb._task_cleanup_manifest_file(known["id"]):
+                            raise OSError(fault, "synthetic manifest write failure")
+                        return atomic_write_private_bytes(path, *args, **kwargs)
+                    with mock.patch.object(dl_mod, "atomic_write_private_bytes", write):
+                        status, result = _http_req(f"{base}/api/tasks/action", headers, {
+                            "taskId": known["id"], "action": "delete", "deleteWithFiles": True, "expectedCompleted": False})
+                    qb_state["ready"].add(async_btih)
+                    qb.get_status()
+                    qb.mutate_task(task_id=pending["id"], action="delete")
+                    self.assertEqual(status, 200)
+                    self.assertTrue(result["deferredEngineCancel"])
+                    self.assertNotIn(multi_btih, qb_state["torrents"])
+                    self.assertEqual(part.read_bytes() if part.exists() else None, b"half" if fault else None)
+                    if fault:
+                        self.assertIs(result.get("fileCleanupSkipped"), True)
+                    else:
+                        self.assertNotIn("fileCleanupSkipped", result)
+
+            # Deleting a second local record for the same torrent keeps the owner's files, too.
+            qb_state["ready"].discard(async_btih)
+            owner = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{multi_btih}", save_path=target)
+            shared = media_dir / "shared-by-alias.bin"
+            shared.write_bytes(b"half")
+            qb_state["torrents"][multi_btih] = {"hash": multi_btih, "state": "downloading",
+                "save_path": str(media_dir), "progress": .5, "size": 8, "amount_left": 4}
+            qb_state["files"][multi_btih] = [{"name": shared.name, "size": 8, "progress": .5}]
+            duplicate = qb.create_task(source_uri=f"https://93.184.216.34/{async_btih}.torrent", save_path=target)
+            qb_state["torrents"][async_btih]["hash"] = multi_btih
+            qb_state["ready"].add(async_btih)
+            _, result = _http_req(f"{base}/api/tasks/action", headers, {
+                "taskId": duplicate["id"], "action": "delete", "deleteWithFiles": True})
+            self.assertIs(result.get("fileCleanupSkipped"), True)
+            self.assertIn(owner["id"], [row["id"] for row in qb.get_status()["tasks"]])
+            self.assertEqual(shared.read_bytes(), b"half")
+            self.assertIn(multi_btih, qb_state["torrents"])
+            qb.mutate_task(task_id=owner["id"], action="delete")
 
             with self.subTest("late_hash_stops_before_sibling_and_retry_uses_first_file_identities"):
                 qb_state["pending"].add(multi_btih)
@@ -2097,15 +2158,20 @@ class DownloadBackendTest(unittest.TestCase):
                     task = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{async_btih}",
                                           save_path="/nas/pool0/u10001/data/MediaLibrary")
                     qb.mutate_task(task_id=task["id"], action="delete", delete_with_files=True)
-                    names = [f"{task['id']}-{suffix}" for suffix in ("done", "unknown", "absent", "off", "partial")]
+                    names = [f"{task['id']}-{suffix}" for suffix in ("done", "unknown", "absent", "off", "partial", "collision")]
                     for name in names:
                         for leaf in (name, name + ".!qB"):
                             (media_dir / leaf).write_bytes(b"unchanged!")
                     rows = [{"name": n, "size": 10, "progress": .5} for n in names]
-                    qb_state["files"][async_btih] = rows
+                    # A torrent payload can have the exact name of another file's inferred sidecar.
+                    collision = {"name": names[-1] + ".!qB", "size": 10}
+                    if restart:
+                        (media_dir / names[-1]).write_bytes(b"")
+                        rows[-1]["progress"] = 0  # no independent evidence the task wrote this placeholder
+                    qb_state["files"][async_btih] = [*rows, {**collision, "priority": 0}]
                     qb_state["at_stop"] = ([{**row, "progress": 1} for row in rows] if whole_done else
                         [{**rows[0], "progress": 1}, {"name": names[1], "size": 10},
-                         {**rows[3], "priority": 0}, rows[4]])
+                         {**rows[3], "priority": 0}, *rows[4:], collision if restart else {**collision, "progress": 1}])
                     qb_state.update(lose_delete_ack=True, complete_at_stop=whole_done)
                     qb_state["ready"].add(async_btih)
                     qb.get_status()
@@ -2123,7 +2189,9 @@ class DownloadBackendTest(unittest.TestCase):
                     self.assertFalse(qb._state["cancelledPending"])
                     for n in names:
                         for leaf in (n, n + ".!qB"):
-                            self.assertEqual((media_dir / leaf).exists(), whole_done or n != names[-1], leaf)
+                            keep = (whole_done or n in names[:4] or leaf == collision["name"]
+                                    or (restart and leaf == names[-1]))
+                            self.assertEqual((media_dir / leaf).exists(), keep, leaf)
 
             with self.subTest("unresolved_url_preserves_known_task_scope_and_completion_confirmation"):
                 target = "/nas/pool0/u10001/data/MediaLibrary"

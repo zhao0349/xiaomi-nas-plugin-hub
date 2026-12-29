@@ -3248,6 +3248,7 @@ export function formatDownloadDeleteNotice(
     deleteWithFiles: boolean;
     deferredEngineCancel?: boolean;
     deferredFileCleanup?: boolean;
+    fileCleanupSkipped?: boolean;
     unverifiedFilesKept?: number;
   },
 ): string {
@@ -3257,8 +3258,12 @@ export function formatDownloadDeleteNotice(
       ? `已从任务列表移除「${task.name}」（保留已下载文件）。`
       : `已从下载队列移除「${task.name}」（保留未完成的临时文件）。`;
   }
+  if (options.fileCleanupSkipped) {
+    return `已从任务列表移除「${task.name}」。本次未清理文件。`;
+  }
   if (options.deferredFileCleanup || options.deferredEngineCancel) {
-    return `已从下载队列移除「${task.name}」，后台将在引擎与数据池就绪后自动清理对应文件。`;
+    const files = isCompleted ? '已下载文件' : '临时文件';
+    return `已从任务列表移除「${task.name}」。后台将尝试清理可确认属于该任务的${files}。`;
   }
   if (options.unverifiedFilesKept && options.unverifiedFilesKept > 0) {
     return `已移除「${task.name}」。有 ${options.unverifiedFilesKept} 个文件无法核实，已保留。`;
