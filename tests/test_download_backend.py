@@ -1883,6 +1883,9 @@ class DownloadBackendTest(unittest.TestCase):
                             return self._send(200, json.dumps(rows).encode("utf-8"))
                         if h_q:
                             h_norm = h_q.lower()
+                            if qb_state.get("unreachable_hash") == h_norm:
+                                self.close_connection = True
+                                return
                             if h_norm in qb_state["pending"] - qb_state["ready"]:
                                 return self._send(200, b"[]")
                             row = qb_state["torrents"].get(h_norm)
@@ -2002,7 +2005,19 @@ class DownloadBackendTest(unittest.TestCase):
                 sidecar.write_bytes(b"first")
                 qb_state["files"][async_btih] = [{"name": n, "size": 10, "progress": 0.5} for n in names]
                 qb_state["ready"].add(async_btih)
+                # Resolving the hash doesn't imply an engine is still reachable,
+                # nor does a successful stop response imply the engine has stopped.
+                qb_state["unreachable_hash"] = async_btih
                 qb.get_status()
+                del qb_state["unreachable_hash"]
+                qb_state["honor_stop"] = False
+                qb.get_status()
+                self.assertEqual(qb_state["torrents"][async_btih]["state"], "metaDL")
+                self.assertFalse(qb_state["deleted_hashes"])
+                qb_state["honor_stop"] = True
+                qb.close()
+                qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
+                self.addCleanup(qb.close)
                 self.assertEqual(qb_state["torrents"][async_btih]["state"], "stoppedDL")
                 self.assertEqual(qb_state["torrents"][multi_btih]["state"], "metaDL")
                 self.assertFalse(qb_state["deleted_hashes"])

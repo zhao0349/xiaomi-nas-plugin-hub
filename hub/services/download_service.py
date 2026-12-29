@@ -3142,10 +3142,6 @@ class DownloadBackend:
                 try:
                     pre_delete_manifest = self._load_task_cleanup_manifest_locked(item)
                     capture_pending = pre_delete_manifest.get("capturePending") is True
-                    if capture_pending:
-                        # Spend the one-shot permission before stopping the engine. If the
-                        # disk fills before either write commits, restart cannot recapture.
-                        self._task_cleanup_manifest_file(item_id).unlink()
                 except OSError as exc:
                     _dl_log(self.provider_id, logging.WARNING, "cancel_scope_unreadable_files_kept",
                             persist=True, task_id=item_id, exc_type=type(exc).__name__)
@@ -3167,6 +3163,15 @@ class DownloadBackend:
                     continue
                 if item.get("deleteWithFiles"):
                     if capture_pending:
+                        # Transient stop failures need to retry; spend the permission
+                        # immediately before the first actual capture, not before stopping.
+                        try:
+                            self._task_cleanup_manifest_file(item_id).unlink()
+                        except OSError as exc:
+                            _dl_log(self.provider_id, logging.WARNING, "cancel_scope_unreadable_files_kept",
+                                    persist=True, task_id=item_id, exc_type=type(exc).__name__)
+                            remaining.append(item)
+                            continue
                         pre_delete_manifest = self._capture_cancel_manifest(item, stopped)
                         try:
                             self._save_task_cleanup_manifest_locked(item_id, pre_delete_manifest)
