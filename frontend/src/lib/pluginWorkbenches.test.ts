@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { activeQrImage, LoginRequestGate, passwordAttemptRecovery, pollQrLoginStatus, pollTwofaPushStatus, preserveTwofaCodeAfterSelect, startLoginStatusPolling, twofaChannelShortLabel, twofaResendDeadline } from '../workbenches/micloudbackup/AccountModals.tsx';
+import { AccountLoginModal, activeQrImage, LoginRequestGate, passwordAttemptRecovery, pollQrLoginStatus, pollTwofaPushStatus, preserveTwofaCodeAfterSelect, startLoginStatusPolling, twofaChannelShortLabel, twofaResendDeadline } from '../workbenches/micloudbackup/AccountModals.tsx';
 import { MiCloudApiError } from '../workbenches/micloudbackup/client.ts';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
@@ -13,6 +13,7 @@ import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox.tsx';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput.tsx';
 import { HyperGlassRadio } from '../components/HyperGlassRadio.tsx';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea.tsx';
+import { acceptLoginEnter, XiaomiAccountLoginModal, XiaomiLoginCaptchaField, XiaomiLoginQrPanel } from '../components/XiaomiAccountLoginModal.tsx';
 import { MobilePickerSheet } from '../components/MobilePickerSheet.tsx';
 import { TimePicker } from '../components/TimePicker.tsx';
 import {
@@ -3174,6 +3175,62 @@ test('MiCloudBackup directory conflict checks cover cross-type, nesting, case-in
   assert.ok(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes/todos'));
   assert.ok(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes/_history'));
   assert.equal(computeIntraTaskPrivateConflict('note', '/nas/pool0/u10001/data/Notes', '/nas/pool0/u10001/data/Notes/.私密'), null);
+});
+
+test('Xiaomi login presentation preserves the real MiCloud modal and supports caller-owned panels', () => {
+  const noop = () => {};
+  const mc = renderToStaticMarkup(React.createElement(AccountLoginModal, {
+    isOpen: true, reloginAccount: null, onClose: noop, onSuccess: noop,
+  }));
+  assert.match(mc, /data-testid="mcb-login-dialog"/);
+  assert.match(mc, /role="tablist" aria-label="登录方式"/);
+  assert.match(mc, /扫码登录/);
+  assert.match(mc, /账号密码/);
+  assert.match(mc, /导入登录凭据/);
+  assert.match(mc, /data-testid="mcb-qr-refresh-btn"/);
+  assert.match(mc, /暂未获取到二维码/);
+
+  const common = renderToStaticMarkup(React.createElement(XiaomiAccountLoginModal, {
+    isOpen: true, modalId: 'example-login', title: '示例授权',
+    error: '操作暂时失败', errorSequence: 1, errorTestId: 'example-error',
+    onClose: noop, cancelDisabled: true,
+    tabs: [{ id: 'qr', label: '扫码' }], tab: 'qr', onTabChange: noop,
+    actions: React.createElement('button', { type: 'button' }, '重试'),
+    children: React.createElement(XiaomiLoginQrPanel, {
+      image: 'data:image/png;base64,AA==', placeholder: '加载中',
+      statusMessage: '等待授权', children: React.createElement('p', null, '示例操作'),
+    }),
+  }));
+  assert.match(common, /role="alert"[^>]*data-testid="example-error"/);
+  assert.match(common, /操作暂时失败/);
+  assert.match(common, /disabled="">取消<\/button>/);
+  assert.match(common, /alt="小米账号登录二维码"/);
+  assert.match(common, /role="status">等待授权/);
+  assert.match(common, /示例操作/);
+  assert.doesNotMatch(common, /role="tablist"|加载中|账号密码|导入登录凭据/);
+});
+
+test('Xiaomi login CAPTCHA fallback is accessible and Enter respects IME and repetition', () => {
+  const noop = () => {};
+  const captcha = renderToStaticMarkup(React.createElement(XiaomiLoginCaptchaField, {
+    image: '', code: '', busy: false, refreshing: false,
+    onRefresh: noop, onCodeChange: noop, onKeyDown: noop,
+  }));
+  assert.match(captcha, /aria-label="点击重试获取图形验证码"[^>]*>/);
+  assert.match(captcha, /aria-label="图形验证码"[^>]*disabled=""/);
+  const key = (extra: Record<string, unknown> = {}) => {
+    let prevented = false;
+    const accepted = acceptLoginEnter({
+      key: 'Enter', defaultPrevented: false,
+      nativeEvent: { isComposing: false, keyCode: 13 },
+      preventDefault: () => { prevented = true; }, ...extra,
+    } as React.KeyboardEvent<HTMLInputElement>);
+    return { accepted, prevented };
+  };
+  assert.deepEqual(key(), { accepted: true, prevented: true });
+  assert.deepEqual(key({ repeat: true }), { accepted: false, prevented: true });
+  assert.deepEqual(key({ nativeEvent: { isComposing: true, keyCode: 13 } }), { accepted: false, prevented: false });
+  assert.deepEqual(key({ nativeEvent: { isComposing: false, keyCode: 229 } }), { accepted: false, prevented: false });
 });
 
 test('MiCloud login requests reject duplicates and ignore responses from a cancelled opening', () => {

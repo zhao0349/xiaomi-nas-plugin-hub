@@ -18,8 +18,8 @@ from typing import Any, Callable, Iterator
 from hub.security import DataPoolSandbox
 
 from auth import MiCloudClient, MiCloudError
-from crypto_openssl import Aes256CtrStream, Rc4Stream
-from e2ee import E2eeError, calc_block_iv, unwrap_record_key
+from hub.services.xiaomi_crypto import Aes256CtrStream, Rc4Stream
+from hub.services.xiaomi_e2ee import E2eeError, calc_block_iv, unwrap_record_key
 from exif import ensure_jpeg_datetime_original
 from paths import sanitize_id_segment
 from xmp import write_xmp_sidecar, xmp_sidecar_path_for

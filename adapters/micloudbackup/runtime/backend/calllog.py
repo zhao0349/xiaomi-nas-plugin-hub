@@ -14,7 +14,7 @@ import urllib.parse
 from typing import Any
 
 from auth import MiCloudClient, MiCloudError
-from e2ee import decrypt_e2ee_text
+from hub.services.xiaomi_e2ee import decrypt_e2ee_text
 from gallery import TaskCancelledError
 from structured_io import (
     build_utf8_bom_csv,

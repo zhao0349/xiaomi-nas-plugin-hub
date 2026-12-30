@@ -28,13 +28,17 @@ from unittest import mock
 
 import importlib.util
 
+from hub.services import xiaomi_auth
+from hub.services import xiaomi_crypto as crypto_openssl
+from hub.services import xiaomi_e2ee as e2ee
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BACKEND_DIR = REPO_ROOT / "adapters" / "micloudbackup" / "runtime" / "backend"
 
 
 def _load_mcb_modules() -> tuple[Any, ...]:
     """Load micloudbackup flat modules without colliding with sibling plugin `app` modules in sys.modules."""
-    names = ("crypto_openssl", "e2ee", "auth", "exif", "paths", "xmp", "audio_meta", "ledger", "gallery", "recorder", "mipush", "service", "app")
+    names = ("auth", "exif", "paths", "xmp", "audio_meta", "ledger", "gallery", "recorder", "mipush", "service", "app")
     saved_path = list(sys.path)
     saved_mods = {name: sys.modules.get(name) for name in names}
     try:
@@ -60,7 +64,7 @@ def _load_mcb_modules() -> tuple[Any, ...]:
                 sys.modules[name] = prev
 
 
-crypto_openssl, e2ee, auth, exif, paths, xmp, audio_meta, ledger, gallery, recorder, mipush, service, mcb_app = _load_mcb_modules()
+auth, exif, paths, xmp, audio_meta, ledger, gallery, recorder, mipush, service, mcb_app = _load_mcb_modules()
 from hub.security import DataPoolSandbox, SecurityBoundaryError  # noqa: E402
 
 
@@ -348,8 +352,8 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
             try:
                 with mock.patch.dict(os.environ, {"TZ": "UTC-8"}):
                     time.tzset()
-                    self.assertEqual(auth._http_date_timestamp("Wed, 01 Jan 2025 00:01:00"), server_ts + 60)
-                    self.assertEqual(auth._response_date_timestamp({"Date": "Wed, 01 Jan 2025 00:00:00"}), server_ts)
+                    self.assertEqual(xiaomi_auth.http_date_timestamp("Wed, 01 Jan 2025 00:01:00"), server_ts + 60)
+                    self.assertEqual(xiaomi_auth.response_date_timestamp({"Date": "Wed, 01 Jan 2025 00:00:00"}), server_ts)
                     self.assertEqual(auth.parse_set_cookie_pairs(headers), valid)
             finally:
                 time.tzset()
@@ -1011,8 +1015,18 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 svc.close()
 
     def test_app_module_bootstrap_under_runtime_env(self) -> None:
+        from hub.signing import extract_verified_bundle
+        from scripts.build_catalog import build_catalog
+        from scripts.verify_release import verify_release_catalog
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            catalog = root / "catalog"
+            built = build_catalog(catalog, root / "fixture-signing.pem", create_key=True, plugin_ids=["micloudbackup"])
+            self.assertEqual(verify_release_catalog(catalog, repo_root=REPO_ROOT)["verifiedPackages"], ["micloudbackup"])
+            unpacked = root / "unpacked"
+            extract_verified_bundle(catalog / built["catalog"]["packages"][0]["bundle"], unpacked)
+            runtime = unpacked / "runtime"
             pool_mount = root / "pool0"
             (pool_mount / "u10001" / "data").mkdir(parents=True)
             state_dir = root / "state"
@@ -1024,12 +1038,21 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 "XMHUB_POOL_MOUNT": str(pool_mount),
                 "XMHUB_REQUIRE_POOL_MOUNT": "0",
                 "XMHUB_LOG_DIR": str(root / "logs"),
+                "XMHUB_LOG_SETTINGS_FILE": "",
+                "XMHUB_NOTIFICATION_SOCKET": str(root / "notifications.sock"),
             }
             script = (
-                "import importlib, sys, time; "
-                f"sys.path.insert(0, {str(BACKEND_DIR)!r}); "
-                f"sys.path.insert(0, {str(REPO_ROOT)!r}); "
+                "import importlib, json, pathlib, sys, time; "
+                "runtime = pathlib.Path(sys.argv[1]); "
+                "sys.path[:0] = [str(runtime / 'backend'), str(runtime)]; "
                 "mod = importlib.import_module('app'); "
+                "sdk = importlib.import_module('sdk_http'); "
+                "app = sdk.plugin_application('micloudbackup', 'u10001', 'fixture', runtime / 'ui', mod.application); "
+                "status = []; "
+                "payload = b''.join(app({'PATH_INFO': '/plugin/u10001/micloudbackup/api/state', "
+                "'REQUEST_METHOD': 'GET', 'QUERY_STRING': '', 'HTTP_X_XIAOMI_AUTHENTICATED_USER': 'u10001', "
+                "'HTTP_X_XIAOMI_PROXY_TOKEN': 'fixture'}, lambda s, h: status.append(s))); "
+                "assert status == ['200 OK'] and json.loads(payload)['ok']; "
                 "assert callable(mod.application); "
                 "assert callable(mod.defer_update); "
                 "assert mod.defer_update() == (False, ''); "
@@ -1046,7 +1069,8 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 "print('BOOTSTRAP_OK')"
             )
             res = subprocess.run(
-                [sys.executable, "-X", "utf8", "-c", script],
+                [sys.executable, "-I", "-X", "utf8", "-c", script, str(runtime)],
+                cwd=unpacked,
                 env=env,
                 capture_output=True,
                 text=True,

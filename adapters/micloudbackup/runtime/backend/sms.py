@@ -19,7 +19,7 @@ import urllib.parse
 from typing import Any, Callable, Iterator
 
 from auth import MiCloudClient, MiCloudError
-from e2ee import decrypt_e2ee_text
+from hub.services.xiaomi_e2ee import decrypt_e2ee_text
 from gallery import TaskCancelledError
 from paths import drive_smb_name_key
 from structured_io import (

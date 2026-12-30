@@ -1,6 +1,6 @@
 """Xiaomi Cloud Keybag / E2EE ("高级数据保护") protocol implementation.
 
-Uses stdlib-only OpenSSL helpers from `crypto_openssl.py`.
+Uses stdlib-only OpenSSL helpers from `xiaomi_crypto.py`.
 No raw encryption keys, captcha codes, or encryptTokens are ever logged.
 """
 
@@ -16,7 +16,7 @@ import struct
 import zlib
 from typing import Any
 
-from crypto_openssl import (
+from .xiaomi_crypto import (
     CryptoError,
     aes_256_gcm_decrypt,
     aes_256_gcm_encrypt,
