@@ -697,6 +697,45 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   const bound = (await accountResult.json() as { accounts: { id: string }[] }).accounts.map(a => a.id);
   assert.ok(!bound.includes(first.accountId) && bound.includes(second.accountId));
 
+  // Songloft password + 2FA push/verify + cancel + import mocks
+  const pwStart = await (await router.handleFetch('/demo/songloft/api/auth/password/start', {
+    method: 'POST', bodyText: JSON.stringify({ account: 'demo-user', password: 'fixture-password' }),
+  })).json() as { ok: boolean; status: string; flowId: string; availableChannels?: { channel: string }[] };
+  assert.equal(pwStart.ok, true);
+  assert.equal(pwStart.status, 'twofa_required');
+  assert.ok(pwStart.availableChannels?.some((c) => c.channel === 'device_push'));
+  const pwSelect = await (await router.handleFetch('/demo/songloft/api/auth/password/twofa-select', {
+    method: 'POST', bodyText: JSON.stringify({ flowId: pwStart.flowId, channel: 'device_push' }),
+  })).json() as { ok: boolean; challengeSent: boolean };
+  assert.equal(pwSelect.ok, true);
+  assert.equal(pwSelect.challengeSent, true);
+  const pwStatus1 = await (await router.handleFetch(`/demo/songloft/api/auth/password/twofa-status?flowId=${pwStart.flowId}`)).json() as { status: string };
+  assert.equal(pwStatus1.status, 'waiting');
+  const pwStatus2 = await (await router.handleFetch(`/demo/songloft/api/auth/password/twofa-status?flowId=${pwStart.flowId}`)).json() as { status: string; account?: { id: string } };
+  assert.equal(pwStatus2.status, 'completed');
+  assert.ok(pwStatus2.account?.id);
+
+  const pwCancelStart = await (await router.handleFetch('/demo/songloft/api/auth/password/start', {
+    method: 'POST', bodyText: JSON.stringify({ account: 'captcha-user', password: 'fixture-password' }),
+  })).json() as { status: string; flowId: string };
+  assert.equal(pwCancelStart.status, 'captcha_required');
+  const pwCancel = await (await router.handleFetch('/demo/songloft/api/auth/password/cancel', {
+    method: 'POST', bodyText: JSON.stringify({ flowId: pwCancelStart.flowId }),
+  })).json() as { ok: boolean; cancelled: boolean };
+  assert.equal(pwCancel.cancelled, true);
+
+  const badImport = await router.handleFetch('/demo/songloft/api/auth/import', {
+    method: 'POST', bodyText: JSON.stringify({ userId: '10099' }),
+  });
+  assert.equal(badImport.status, 400);
+  const okImport = await (await router.handleFetch('/demo/songloft/api/auth/import', {
+    method: 'POST', bodyText: JSON.stringify({ curlText: "curl 'https://i.mi.com' -H 'Cookie: userId=10099; passToken=demo-pt'" }),
+  })).json() as { ok: boolean; account: { id: string } };
+  assert.equal(okImport.ok, true);
+  assert.equal(okImport.account.id, '10099');
+  const boundAfterImport = ((await (await router.handleFetch('/demo/songloft/api/accounts')).json()) as { accounts: { id: string }[] }).accounts.map((a) => a.id);
+  assert.ok(boundAfterImport.includes('10099'));
+
   // 3. Docker: protected container guard & volume creation
   const dkOverview = (await (await router.handleFetch('/demo/dockerctl/api/overview')).json()) as { ok: boolean; containers: Array<{ name: string }> };
   assert.equal(dkOverview.ok, true);

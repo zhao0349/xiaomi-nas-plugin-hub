@@ -88,6 +88,7 @@ import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBacku
 import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
 import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
 import { SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
+import { SongloftApiError } from '../workbenches/songloft/client.ts';
 import {
   buildEndpointUrl,
   resolveWorkbenchRuntimeContext,
@@ -3429,6 +3430,10 @@ test('Songloft QR authorization stays in account settings until opened and offer
   assert.match(imageOnly, /alt="小米账号授权二维码"/);
   assert.match(imageOnly, /role="status">正在重试…/);
   assert.doesNotMatch(imageOnly, /sl-open-auth-link|sl-copy-auth-link/);
+  const apiErr = new SongloftApiError('会话已过期', 'LOGIN_FLOW_NOT_FOUND', 404);
+  assert.equal(apiErr.code, 'LOGIN_FLOW_NOT_FOUND');
+  assert.equal(apiErr.status, 404);
+  assert.equal(apiErr.name, 'SongloftApiError');
 });
 
 test('Songloft cancellation invalidates an old poll immediately and waits for remote settlement once', async () => {

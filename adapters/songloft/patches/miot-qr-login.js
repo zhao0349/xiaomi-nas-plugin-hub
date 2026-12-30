@@ -299,16 +299,16 @@ async function hubRefreshRejected(service, id) {
   const current = service.accountManager.getMinaClient(id);
   const account = await config.getAccount(id);
   if (epoch !== hubEpoch(config, id) || current !== service.accountManager.getMinaClient(id)) return false;
-  if (account?.login_method !== "qrcode") return service.refreshToken(id);
+  if (!["qrcode", "token"].includes(account?.login_method)) return service.refreshToken(id);
   if (!account.pass_token || !account.user_id) return false;
   return service.refreshServiceTokenByPassToken(id, account.pass_token, account.user_id);
 }
 
 // A cached token can be rejected before its advertised expiry. Only an
-// explicit 401 on the startup path permits a single standard QR renewal.
+// explicit 401 on the startup path permits a single standard passToken renewal.
 async function hubColdRejected(service, id, userId, usedToken, epoch) {
   const config = service.configManager, a = await config.getAccount(id);
-  if (!a || hubEpoch(config, id) !== epoch || a.login_method !== "qrcode" ||
+  if (!a || hubEpoch(config, id) !== epoch || !["qrcode", "token"].includes(a.login_method) ||
       a.user_id !== userId || a.services?.micoapi?.service_token !== usedToken || !a.pass_token) return false;
   return service.refreshServiceTokenByPassToken(id, a.pass_token, userId);
 }
@@ -460,9 +460,37 @@ async function hubStartQr(service, id, qr) {
   }
 }
 
+async function hubSetToken(service, auth, Client, base, passToken, userId, cUserId, deviceId) {
+  const uid = (typeof userId === "string" || Number.isSafeInteger(userId)) ? String(userId).trim() : "";
+  const pt = hubLoginValue(passToken);
+  const cuid = hubLoginValue(cUserId);
+  const dev = hubLoginValue(deviceId);
+  if (!/^\d+$/.test(uid) || !pt) return { state: "failed", message: "QR_INVALID" };
+  let result;
+  try {
+    if (dev) auth.tokenInfo.device_id = auth.deviceId = dev;
+    if (cuid) auth.cookieJar.addFromHeaders(["cUserId=" + cuid + "; Path=/"], HUB_ACCOUNT);
+    result = await auth.refreshByPassToken(pt, uid, "micoapi");
+    if (result.state !== "success" || !result.tokenInfo) {
+      return { state: "failed", message: result.error || "QR_EXCHANGE" };
+    }
+    await hubVerifySpeaker(new Client(result.tokenInfo), base, 10000);
+  } catch (error) {
+    return { state: "failed", message: error instanceof HubLoginError ? error.message : "QR_NETWORK" };
+  }
+  try {
+    const saved = await service.setupMinaClient(uid, result.tokenInfo, result.passToken || pt, undefined, "token");
+    if (saved === false) return { state: "failed", message: "QR_SAVE" };
+    service.startTokenRefresh(uid);
+    return { state: "success", account_id: uid, message: "" };
+  } catch {
+    return { state: "failed", message: "QR_SAVE" };
+  }
+}
+
 // Publish the client only after saving the service and renewal credentials
 // together. Avoid mutating the SDK's cached accounts on a failed storage write.
-function hubSaveQrAccount(config, id, tokenInfo, passToken, expected, publish) {
+function hubSaveQrAccount(config, id, tokenInfo, passToken, expected, publish, method) {
   return hubAccountWrite(config, async accounts => {
     const index = accounts.findIndex(a => a.id === id);
     if (expected && (hubEpoch(config, id) !== expected.epoch || accounts[index]?.user_id !== tokenInfo.user_id ||
@@ -478,7 +506,7 @@ function hubSaveQrAccount(config, id, tokenInfo, passToken, expected, publish) {
     accounts[index < 0 ? accounts.length : index] = { ...account, updated_at: now,
       auth_type: "token", user_id: tokenInfo.user_id || id, services,
       ...(passToken ? { pass_token: passToken } : {}),
-      ...(passToken && !expected ? { login_method: "qrcode" } : {}) };
+      ...(passToken && !expected ? { login_method: method || "qrcode" } : {}) };
     await config.saveAccounts(accounts);
     hubBump(config, id);
     if (publish) publish({ ...tokenInfo, services });

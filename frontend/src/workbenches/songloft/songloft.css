@@ -26,6 +26,12 @@ html, .hg-app-shell[data-host-channel="desktop_micro_app"] > .hg-desktop-scrollp
 .sl-login-links { justify-content: center; gap: 8px; }
 .sl-login-link-field { width: 100%; }
 .sl-login-link-field .hg-input { width: 100%; min-width: 0; }
+.sl-login-stack { display: grid; gap: 12px; }
+.sl-login-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-start; }
+.sl-login-twofa-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.sl-login-grow { flex: 1 1 160px; min-width: 0; }
+.sl-login-code-input { font-variant-numeric: tabular-nums; letter-spacing: 0.08em; }
+.sl-login-stack .hg-input { width: 100%; min-width: 0; }
 
 .sl-player { --sl-accent: var(--accent-primary, #1664ff); background: var(--surface-glass-2); gap: 20px; }
 .sl-output { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }
