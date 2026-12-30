@@ -483,8 +483,13 @@ def fetch_contact_phone_map(
     client: MiCloudClient,
     *,
     cancel_event: threading.Event | None = None,
+    strict: bool = False,
 ) -> dict[str, str]:
     """Fail-open helper returning `{normalized_phone: name}` for SMS/CallLog exports."""
+    if strict:
+        contacts, _ = fetch_contacts_initdata(client, cancel_event=cancel_event)
+        return build_phone_name_map(contacts)
+
     try:
         contacts, _ = fetch_contacts_initdata(client, cancel_event=cancel_event, max_pages=30)
         if contacts:
@@ -522,6 +527,8 @@ def download_contact_avatar(
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
     path_allowed: Callable[[Path], bool] | None = None,
+    before_commit_hook: Callable[[Path], None] | None = None,
+    managed_disk_sha1: str | None = None,
 ) -> dict[str, Any]:
     """Download one contact avatar via `GET /file/full?type=ico&fileid=...`."""
     clean_id = str(file_id or "").strip()
@@ -562,6 +569,11 @@ def download_contact_avatar(
     filename = force_target_path.name if force_target_path is not None else f"{stem}{ext}"
     target_logical = f"{dest_logical_dir.rstrip('/')}/{filename}"
     if repair_mode in ("redownload", "overwrite", "copy"):
+        if (repair_mode == "overwrite" and before_commit_hook and force_target_path is not None
+                and managed_disk_sha1 == hashlib.sha1(raw).hexdigest()):
+            # Unchanged cloud bytes do not justify rewriting (or adopting) an edited local avatar.
+            before_commit_hook(force_target_path)
+            repair_mode = "redownload"
         return write_structured_for_repair(
             sandbox,
             target_logical,
@@ -569,6 +581,7 @@ def download_contact_avatar(
             item_id=file_id,
             repair_mode=repair_mode,
             cancel_event=cancel_event,
+            before_commit_hook=before_commit_hook,
             path_allowed=path_allowed,
         )
     raw_sha1 = hashlib.sha1(raw).hexdigest()
@@ -649,7 +662,7 @@ def _is_valid_snapshot_pair(vcf_path: Path, json_path: Path) -> bool:
 
 
 def inspect_contact_snapshots(
-    snapshots_dir: Path,
+    snapshots_dir: Path, *, exclude: Callable[[Path], bool] | None = None,
 ) -> tuple[
     list[tuple[tuple[str, int], Path, Path]],
     list[tuple[tuple[str, int], dict[str, Path]]],
@@ -679,6 +692,8 @@ def inspect_contact_snapshots(
     incomplete: list[tuple[tuple[str, int], dict[str, Path]]] = []
     for key in sorted(groups.keys()):
         pair = groups[key]
+        if exclude and any(exclude(p) for p in pair.values()):
+            continue  # Never read or prune retained foreign files, even with snapshot-shaped names.
         vcf_p = pair.get("vcf")
         json_p = pair.get("json")
         if vcf_p is not None and json_p is not None and _is_valid_snapshot_pair(vcf_p, json_p):
@@ -688,12 +703,12 @@ def inspect_contact_snapshots(
     return complete, incomplete
 
 
-def prune_contact_snapshots(snapshots_dir: Path, retention: int) -> int:
+def prune_contact_snapshots(snapshots_dir: Path, retention: int, *, preserve: Callable[[Path], bool] | None = None) -> int:
     """Keep at most `retention` complete valid snapshot pairs (`0` means unlimited)."""
     keep = int(retention or 0)
     if keep <= 0:
         return 0
-    complete, incomplete = inspect_contact_snapshots(snapshots_dir)
+    complete, incomplete = inspect_contact_snapshots(snapshots_dir, exclude=preserve)
     if len(complete) <= keep:
         return 0
     to_remove_complete = complete[: len(complete) - keep]

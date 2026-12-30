@@ -175,6 +175,8 @@ def sanitize_media_filename(name: str, item_id: str, mime_type: str = "") -> str
     if not cleaned or cleaned in (".", ".."):
         ext = _MIME_EXT_MAP.get(str(mime_type or "").lower()) or mimetypes.guess_extension(mime_type or "") or ".bin"
         return f"media_{safe_iid}{ext}"
+    if _is_windows_reserved_name(cleaned):
+        cleaned = _drive_device_name(cleaned, safe_iid[-4:])
     if len(cleaned) > 180 or len(cleaned.encode("utf-8")) > 220:
         dot = cleaned.rfind(".")
         if 0 < dot and len(cleaned) - dot <= 12:

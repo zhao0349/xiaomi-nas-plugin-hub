@@ -112,6 +112,10 @@ def _write_bytes_nofollow(path: Path, data: bytes) -> None:
         path.write_bytes(data)
 
 
+def render_recorder_sidecar(item: dict[str, Any]) -> bytes:
+    return (json.dumps(build_recorder_sidecar_dict(item), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
 def write_recorder_sidecar(
     audio_path: Path,
     item: dict[str, Any],
@@ -125,7 +129,7 @@ def write_recorder_sidecar(
     if sidecar_path.is_symlink() or (sidecar_path.exists() and not sidecar_path.is_file()):
         raise OSError(f"Refusing to write recorder sidecar to non-regular or symlink path: {sidecar_path.name}")
 
-    payload = (json.dumps(build_recorder_sidecar_dict(item), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    payload = render_recorder_sidecar(item)
     apply_fn = apply_mode_fn or _default_apply_mode
 
     created_staging = False

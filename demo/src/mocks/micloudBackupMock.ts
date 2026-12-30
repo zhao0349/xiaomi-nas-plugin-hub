@@ -1,4 +1,25 @@
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
+import { groupRebuildEntries, isRebuildConflict, type RebuildDecision, type RebuildEntry, type RebuildSnapshot } from '../../../frontend/src/workbenches/micloudbackup/rebuildState';
+import { parseTaskLimit } from '../../../frontend/src/workbenches/micloudbackup/types';
+
+interface DemoRebuild {
+  task: Record<string, unknown>;
+  snapshot: RebuildSnapshot;
+  polls: number;
+  finishing?: boolean;
+}
+const REBUILD_ENTRY_FIXTURE: readonly RebuildEntry[] = [
+  { relPath: '演示目录/已对应.txt', status: 'identical', hasLocal: true },
+  { relPath: '演示目录/云端新增.txt', status: 'cloud_only', hasLocal: false },
+  { relPath: '演示目录/本地独有.txt', status: 'local_only', hasLocal: true },
+  { relPath: '演示目录/版本不同.txt', status: 'different', hasLocal: true,
+    allowedDecisions: ['keep_cloud', 'keep_local', 'keep_both'], reason: '本地与云端摘要不同（合成样本）' },
+  { relPath: '演示目录/无云端摘要.json', status: 'unknown', hasLocal: true,
+    allowedDecisions: ['keep_local'], reason: '云端没有可验证的摘要，不能判为内容相同' },
+  { relPath: '演示目录/同名项目', status: 'type_conflict', hasLocal: true,
+    allowedDecisions: ['keep_local'], reason: '本地目录与云端文件同名' },
+];
+
 
 interface MockAccount {
   accountId: string;
@@ -296,11 +317,12 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
   private verifyReports = new Map<string, Record<string, unknown>>();
   private dirs = new Set<string>();
   private nonEmptyDirs = new Set<string>();
+  private rebuild: DemoRebuild | null = null;
   private qrFlows = new Map<string, { polls: number; createdAt: number; reloginId?: string }>();
   private passwordFlows = new Map<string, DemoPasswordFlow>();
   private seq = 4;
 
-  constructor() {
+  constructor(private readonly rebuildEntries: readonly RebuildEntry[] = REBUILD_ENTRY_FIXTURE) {
     this.reset();
   }
 
@@ -326,18 +348,21 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     this.runHistoryLimit = 30;
     this.qrFlows.clear();
     this.passwordFlows.clear();
+    this.rebuild = null;
     this.dirs = new Set<string>([
       `${DEMO_DATA_ROOT}/小米云相册`,
       `${DEMO_DATA_ROOT}/小米云相册/备用`,
       `${DEMO_DATA_ROOT}/小米云录音`,
       `${DEMO_DATA_ROOT}/小米云盘`,
       `${DEMO_DATA_ROOT}/我的照片`,
+      `${DEMO_DATA_ROOT}/原位重建演示目录`,
     ]);
     this.nonEmptyDirs = new Set<string>([
       normalizeDemoPathKey(`${DEMO_DATA_ROOT}/小米云相册`),
       normalizeDemoPathKey(`${DEMO_DATA_ROOT}/小米云录音`),
       normalizeDemoPathKey(`${DEMO_DATA_ROOT}/小米云盘`),
       normalizeDemoPathKey(`${DEMO_DATA_ROOT}/我的照片`),
+      normalizeDemoPathKey(`${DEMO_DATA_ROOT}/原位重建演示目录`),
     ]);
     this.accounts = [
       {
@@ -565,8 +590,117 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
   }
 
   async handle(req: DemoRequestContext): Promise<Response> {
+    return this.handleRequest(req, 'normal');
+  }
+
+  private async rebuildRoute(req: DemoRequestContext): Promise<Response> {
+    const action = req.path.slice('/api/tasks/rebuild/'.length);
+    const body = req.bodyJson<Record<string, unknown>>();
+    const snapshotResponse = (sample: DemoRebuild) => jsonResponse({ ok: true, ...sample.snapshot });
+    const taskRequest = (task: Record<string, unknown>): DemoRequestContext => ({
+      ...req, path: '/api/tasks/save', method: 'POST', bodyJson: <T>() => task as T,
+    });
+    const validate = async (task: Record<string, unknown>) => {
+      const account = this.accounts.find(a => a.accountId === task.accountId && a.status === 'ok');
+      if (!account || task.id || !['gallery','recorder','drive','note','contact','sms','calllog'].includes(String(task.taskType))) {
+        return errorResponse('重建需要已连接的账号和有效的新任务配置', 409, { errorCode: 'REBUILD_UNSUPPORTED' });
+      }
+      return this.handleRequest(taskRequest(task), 'preview');
+    };
+    if (action === 'preview' && req.method === 'POST') {
+      if (!body.task || typeof body.task !== 'object' || Array.isArray(body.task)) {
+        return errorResponse('缺少新建任务配置', 400);
+      }
+      const task = JSON.parse(JSON.stringify(body.task)) as Record<string, unknown>;
+      const checked = await validate(task);
+      if (!checked.ok) return checked;
+      if (this.rebuild && ['scanning', 'applying'].includes(this.rebuild.snapshot.state)) {
+        return errorResponse('已有原位重建正在进行，请稍后重试', 409, { errorCode: 'REBUILD_BUSY' });
+      }
+      const previewId = `rebuild_demo_${this.seq++}`;
+      const sample: DemoRebuild = { task, polls: 0, snapshot: { previewId, state: 'scanning',
+        progress: { scanned: 0, total: this.rebuildEntries.length } } };
+      this.rebuild = sample;
+      return snapshotResponse(sample);
+    }
+    const previewId = String(req.method === 'GET' ? req.searchParams.get('previewId') ?? '' : body.previewId ?? '');
+    const sample = this.rebuild;
+    if (!sample || sample.snapshot.previewId !== previewId) {
+      return errorResponse('预览已过期，请重新扫描', 409, { errorCode: 'REBUILD_PREVIEW_EXPIRED' });
+    }
+    if (sample.snapshot.state === 'ready' && (sample.snapshot.expiresAt ?? 0) <= Math.floor(Date.now() / 1000)) {
+      sample.snapshot = { previewId, state: 'expired' };
+    }
+    if (action === 'status' && req.method === 'GET') {
+      if (sample.snapshot.state === 'scanning' && ++sample.polls >= 2) {
+        sample.snapshot = { ...sample.snapshot, state: 'ready', complete: true, expiresAt: Math.floor(Date.now() / 1000) + 900,
+          evidenceStatus: 'none', entries: [...this.rebuildEntries], issues: [],
+          progress: { scanned: this.rebuildEntries.length, total: this.rebuildEntries.length } };
+      } else if (sample.snapshot.state === 'scanning') {
+        sample.snapshot.progress = { scanned: 3, total: this.rebuildEntries.length };
+      } else if (sample.snapshot.state === 'applying' && !sample.finishing && ++sample.polls >= 2) {
+        sample.finishing = true;
+        const checked = await validate(sample.task);
+        if (!checked.ok) {
+          sample.snapshot = { ...sample.snapshot, state: 'expired', error: '任务归属或目标目录已变化，请重新扫描' };
+        } else {
+          // The preview endpoint authorizes this simulated commit only; tasks/save
+          // always enforces independent, empty roots for ordinary new tasks.
+          const saved = await this.handleRequest(taskRequest(sample.task), 'confirm');
+          if (!saved.ok) {
+            sample.snapshot = { ...sample.snapshot, state: 'failed', error: '未能创建重建任务' };
+          } else {
+            const { task } = (await saved.json()) as { task: MockTask };
+            const retainedCount = this.rebuildEntries.filter(entry => entry.status === 'local_only' || isRebuildConflict(entry.status)).length;
+            sample.snapshot = { ...sample.snapshot, state: 'completed', taskId: task.id, retainedCount,
+              progress: { scanned: this.rebuildEntries.length, total: this.rebuildEntries.length } };
+          }
+        }
+      } else if (sample.snapshot.state === 'applying') {
+        sample.snapshot.progress = { scanned: 3, total: this.rebuildEntries.length };
+      }
+      return snapshotResponse(sample);
+    }
+    if (action === 'cancel' && req.method === 'POST' && !sample.finishing && ['scanning','ready','applying'].includes(sample.snapshot.state)) {
+      sample.snapshot = { ...sample.snapshot, state: 'cancelled' };
+      return snapshotResponse(sample);
+    }
+    if (action === 'confirm' && req.method === 'POST') {
+      if (new TextEncoder().encode(req.bodyText).byteLength > 65_536) {
+        return errorResponse('请求正文过大（上限 64 KiB）', 413, { errorCode: 'BODY_TOO_LARGE' });
+      }
+      if (sample.snapshot.state !== 'ready' || sample.snapshot.complete !== true) {
+        return errorResponse('当前预览无法确认，请重新扫描', 409, { errorCode: 'REBUILD_CHANGED' });
+      }
+      const raw = body.decisions;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return errorResponse('必须提供冲突处理方式', 400);
+      const choices = raw as Record<string, RebuildDecision>;
+      const defaults = body.groupDefaults as Record<string, RebuildDecision> | undefined;
+      const groups = groupRebuildEntries(this.rebuildEntries).filter(g => isRebuildConflict(g.status));
+      if ((defaults !== undefined && (!defaults || typeof defaults !== 'object' || Array.isArray(defaults))) ||
+          Object.entries(defaults ?? {}).some(([id, v]) => !groups.some(g => g.id === id && g.choices.includes(v))) ||
+          Object.keys(choices).some(key => !(defaults === undefined && key === '*') && !groups.some(g => g.entries.some(e => e.relPath === key))) ||
+          Object.values(choices).some(value => !['keep_cloud','keep_local','keep_both'].includes(value)) ||
+          groups.some(g => g.entries.some(e => !g.choices.includes(choices[e.relPath] ?? (defaults ? defaults[g.id] : choices['*']))))) {
+        return errorResponse('冲突处理方式不完整或与扫描结果不匹配', 400, { errorCode: 'REBUILD_INVALID_DECISIONS' });
+      }
+      const checked = await validate(sample.task);
+      if (!checked.ok) {
+        sample.snapshot = { ...sample.snapshot, state: 'expired' };
+        return errorResponse('目录或账号状态已变化，请重新扫描', 409, { errorCode: 'REBUILD_CHANGED' });
+      }
+      if (this.rebuild !== sample || sample.snapshot.state !== 'ready') return errorResponse('预览已被确认或取消', 409, { errorCode: 'REBUILD_CHANGED' });
+      sample.polls = 0;
+      sample.snapshot = { previewId, state: 'applying', progress: { scanned: 0, total: this.rebuildEntries.length } };
+      return snapshotResponse(sample);
+    }
+    return errorResponse('当前状态不允许该重建操作', 409, { errorCode: 'REBUILD_CHANGED' });
+  }
+
+  private async handleRequest(req: DemoRequestContext, mode: 'normal' | 'preview' | 'confirm'): Promise<Response> {
     const p = req.path;
     const m = req.method;
+    if (p.startsWith('/api/tasks/rebuild/')) return this.rebuildRoute(req);
 
     if (m === 'GET' && p === '/api/state') {
       const active = this.tasks.find((t) => t.runtimeState === 'running');
@@ -574,6 +708,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       return jsonResponse({
         ok: true,
         defaultDataRoot: DEMO_DATA_ROOT,
+        inPlaceRebuildAvailable: true,
         runHistoryLimit: this.runHistoryLimit,
         queue: { activeTaskId: active?.id ?? null, queuedTaskIds: [] },
         accounts,
@@ -1040,7 +1175,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       }
       const accountId = String(body.accountId || '');
       const acct = this.accounts.find((a) => a.accountId === accountId);
-      const id = (typeof body.id === 'string' ? body.id.trim() : '') || this.allocateTaskId();
+      const id = (typeof body.id === 'string' ? body.id.trim() : '') || (mode === 'preview' ? 'rebuild-preview-only' : this.allocateTaskId());
       const idx = this.tasks.findIndex((t) => t.id === id);
       const prevTask = idx >= 0 ? this.tasks[idx] : null;
       if (prevTask && prevTask.taskType !== taskType) {
@@ -1096,10 +1231,14 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const driveSyncMode = ['smart', 'append_only', 'strict'].includes(String(body.driveSyncMode))
         ? String(body.driveSyncMode) as MockTask['driveSyncMode']
         : 'smart';
-      const rawRet = body.contactSnapshotRetention;
-      const retention = rawRet === undefined || rawRet === null || rawRet === '' ? 0 : Number(rawRet);
-      if (isContact && (typeof rawRet === 'boolean' || !Number.isInteger(retention) || retention < 0 || retention > 365)) {
-        return errorResponse('历史快照保留数量范围为 0 至 365', 400, { errorCode: 'TASK_INVALID_RETENTION' });
+      const parseLimit = (value: unknown, max: number) => parseTaskLimit(value === '' ? 0 : value ?? 0, max);
+      const retention = isContact ? parseLimit(body.contactSnapshotRetention, 365) : 0;
+      if (retention === null) {
+        return errorResponse('历史快照保留数量须为 0 至 365 的整数', 400, { errorCode: 'TASK_INVALID_RETENTION' });
+      }
+      const speed = parseLimit(body.speedLimitKBps, 1048576);
+      if (speed === null) {
+        return errorResponse('下载限速须为 0 至 1048576 的整数（KB/s）', 400, { errorCode: 'TASK_INVALID_SPEED' });
       }
 
       const wasPrivate = Boolean(isGallery ? prevTask?.includePrivateAlbum : isNote && prevTask?.includePrivateNotes);
@@ -1175,17 +1314,23 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           { errorCode: 'TASK_DIR_CONFLICT' },
         );
       }
-      if (targetChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(targetDir))) {
+      if (mode === 'normal' && targetChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(targetDir))) {
         return errorResponse('目标目录非空，新建任务或更改目录时须选择空目录或尚未创建的目录', 409, {
           errorCode: 'TASK_DIR_NOT_EMPTY',
         });
       }
-      if (includePrivate && privChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(privateEffectivePath))) {
+      if (mode === 'normal' && includePrivate && privChanged && this.nonEmptyDirs.has(normalizeDemoPathKey(privateEffectivePath))) {
         return errorResponse(`私密${isNote ? '笔记' : '相册'}目录非空，须选择空目录或尚未创建的目录`, 409, {
           errorCode: 'TASK_DIR_NOT_EMPTY',
         });
       }
 
+      if (mode === 'preview') {
+        if (![targetDir, privateEffectivePath].some(path => path && this.nonEmptyDirs.has(normalizeDemoPathKey(path)))) {
+          return errorResponse('目录为空，请直接创建普通任务', 409, { errorCode: 'REBUILD_UNSUPPORTED' });
+        }
+        return jsonResponse({ ok: true });
+      }
       const prevFilter = prevTask?.mediaFilter || 'all';
       const cursorReset = Boolean(isGallery && prevTask && prevFilter !== 'all' && prevFilter !== mediaFilter);
       const task: MockTask = {
@@ -1205,7 +1350,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         includeTodo,
         noteArchiveHistory: isNote && Boolean(body.noteArchiveHistory ?? true),
         includePrivateNotes: isNote && includePrivate,
-        contactSnapshotRetention: isContact ? retention : 0,
+        contactSnapshotRetention: retention,
         smsIncludeLocked,
         smsExportMarkdown: isSms && Boolean(body.smsExportMarkdown ?? true),
         smsExportCsv: isSms && Boolean(body.smsExportCsv ?? true),
@@ -1224,7 +1369,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         audioTagBackfillMp3: isRecorder && Boolean(body.audioTagBackfillMp3),
         schedule: (body.schedule as MockTask['schedule']) || 'manual',
         dailyTime: String(body.dailyTime || (isRecorder ? '04:00' : isDrive ? '05:00' : '03:00')),
-        speedLimitKBps: isGallery || isRecorder || isDrive || isNote ? Number(body.speedLimitKBps || 0) : 0,
+        speedLimitKBps: isGallery || isRecorder || isDrive || isNote ? speed : 0,
         exifBackfillJpeg: isGallery && Boolean(body.exifBackfillJpeg),
         realtimeEnabled: !isRecorder && !isCalllog && Boolean(body.realtimeEnabled),
         enabled: Boolean(body.enabled ?? true),
