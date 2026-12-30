@@ -356,13 +356,13 @@ class TaskRebuildProvider:
         stats["failed"] += 1
         return True
 
-    def _defer(self, book, plan, root, entry, *, linked=False):
+    def _defer(self, book, plan, root, entry, *, linked=False, refresh_pending=False):
         c = entry.cloud
         m = plan.context.snapshot.item_metadata.get(c.item_id, {})
         logical = plan.key(root.logical_root, entry.rel_path)
         code = ("REBUILD_TYPE_CONFLICT" if entry.status == "type_conflict" else
                 "REBUILD_UNKNOWN_DIGEST" if entry.status == "unknown" else "REBUILD_CONFLICT")
-        if entry.status == "different" or (linked and entry.status in ("identical", "cloud_only")):
+        if entry.status == "different" or ((linked or refresh_pending) and entry.status in ("identical", "cloud_only")):
             actions = ["keep_local", "keep_cloud", "keep_both"] if entry.local or linked else ["keep_local", "keep_cloud"]
         elif entry.local is not None or entry.status == "type_conflict":
             actions = ["keep_local"]
@@ -377,7 +377,8 @@ class TaskRebuildProvider:
         book.record_rebuild_conflict(plan.context.task_id, c.item_id,
                                      m.get("albumId") or "local", m.get("isShared", False),
                                      entry.rel_path.rsplit("/", 1)[-1], logical, code, reason,
-                                     json.dumps(payload, ensure_ascii=False), m.get("sourceSha1") or c.sha1 or "")
+                                     json.dumps(payload, ensure_ascii=False), m.get("sourceSha1") or c.sha1 or "",
+                                     refresh_pending=refresh_pending)
 
     def _local_only_report(self, book, plan, *, cancel, check_ownership):
         paths = []
@@ -564,6 +565,7 @@ class TaskRebuildProvider:
             snap = plan.context.snapshot
             by_id = {e.cloud.item_id: (root, e) for root in plan.roots for e in root.entries if e.cloud and e.cloud.item_id}
             segments = set(snap.drive_segments)
+            revision_changed = False
             for iid, action in requested.items():
                 if action == "keep_local":
                     continue
@@ -582,10 +584,19 @@ class TaskRebuildProvider:
                             in ("keep_both", "keep_local") for dep in deps)
                 )
                 if (previous["relPath"] != plan.key(root.logical_root, e.rel_path)
-                        or previous["kind"] != e.cloud.kind or (not same_bytes and not linked_render)
+                        or previous["kind"] != e.cloud.kind
                         or previous["albumId"] != m.get("albumId", "local")
                         or previous["isShared"] != m.get("isShared", False)):
                     raise RebuildError("云端冲突文件已变化，请重新核对", code="REBUILD_CHANGED")
+                if not same_bytes and not linked_render:
+                    # The existing decision was for an older version of the
+                    # same item. Refresh the displayed evidence, but require
+                    # confirmation again before touching any files.
+                    if previous.get("anchor") != m.get("anchor") or previous.get("dependsOn", []) != deps:
+                        raise RebuildError("云端关联文件已变化，请重新核对", code="REBUILD_CHANGED")
+                    self._defer(book, plan, root, e, linked=bool(previous.get("linked")), refresh_pending=True)
+                    revision_changed = True
+                    continue
                 if linked_render:
                     # The staged stream contains the current attachment links,
                     # but the ledger's cloud digest must still refer to the
@@ -596,6 +607,8 @@ class TaskRebuildProvider:
                     raise RebuildError("本地冲突文件已变化，请重新核对", code="REBUILD_CHANGED")
                 if any(dep in pending and dep not in requested for dep in m.get("dependsOn", ())):
                     raise RebuildError("请先处理关联的附件冲突", code="REBUILD_CHANGED")
+            if revision_changed:
+                raise RebuildError("云端冲突版本已更新，请刷新失败列表后重新选择", code="REBUILD_CHANGED")
             omit = {iid for iid, action in requested.items() if action == "keep_local"}
             for iid in omit:
                 self._cancelled(cancel)

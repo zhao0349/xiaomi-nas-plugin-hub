@@ -1444,6 +1444,23 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         rebuildPending: prevTask?.rebuildPending ?? false,
         progress: prevTask?.progress ?? null,
       };
+      if (prevTask?.rebuildPending) {
+        // Pending rebuilds bind evidence to the selected roots, scope and layout;
+        // ordinary settings (e.g. name and schedule) remain editable.
+        const layoutKeys: Record<MockTask['taskType'], (keyof MockTask)[]> = {
+          gallery: ['selectedAlbumIds', 'selectedSharedAlbumIds', 'dirPreset', 'mediaFilter', 'xmpSidecar', 'exifBackfillJpeg'],
+          recorder: ['selectedCategories', 'dirPreset', 'metadataSidecar', 'audioTagBackfillMp3'],
+          drive: ['driveScope', 'selectedDriveFolderIds', 'includeDriveRootFiles', 'driveSyncMode'],
+          note: ['includeTodo', 'noteArchiveHistory'],
+          contact: ['contactSnapshotRetention'],
+          sms: ['smsIncludeLocked', 'smsExportMarkdown', 'smsExportCsv', 'smsLookupContacts'],
+          calllog: ['calllogExportCsv', 'calllogLookupContacts'],
+        };
+        if (targetChanged || privChanged || layoutKeys[taskType].some(key =>
+          JSON.stringify(prevTask[key]) !== JSON.stringify(task[key]))) {
+          return errorResponse('请先完成原位重建，再修改备份目录或范围', 409, { errorCode: 'REBUILD_PENDING' });
+        }
+      }
       if (idx >= 0) this.tasks[idx] = { ...this.tasks[idx], ...task };
       else this.tasks.push(task);
       return jsonResponse({ ok: true, task: decorateDemoTask(task, this.tasks), privateEffectivePath, cursorReset });

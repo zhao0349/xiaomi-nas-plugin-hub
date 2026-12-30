@@ -118,9 +118,9 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         wait(f'!!{select(selector)} && r.activeElement === {select(selector)}')
 
     def press(key, shift=False):
-        code = {'Tab': 9, 'ArrowRight': 39, 'ArrowDown': 40, 'Escape': 27, 'Enter': 13, 'End': 35}[key]
+        code = {'Tab': 9, 'ArrowRight': 39, 'ArrowDown': 40, 'Escape': 27, 'Enter': 13, 'End': 35, ' ': 32}[key]
         for kind in ('keyDown', 'keyUp'):
-            event = {'type': kind, 'key': key, 'code': key, 'windowsVirtualKeyCode': code,
+            event = {'type': kind, 'key': key, 'code': 'Space' if key == ' ' else key, 'windowsVirtualKeyCode': code,
                      'modifiers': 8 if shift else 0}
             if key == 'Enter' and kind == 'keyDown':
                 event['text'] = '\r'
@@ -304,7 +304,7 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         press('Escape')
 
         # Delayed service responses exercise the actual controls while they are busy.
-        js("""(window.fetch=async (path,init)=>{
+        js("""(window.rebuildStarts=0, window.fetch=async (path,init)=>{
           const respond=data=>Response.json({ok:true,...data});
           if (path.includes('recording-mode') || path.endsWith('runs/settings'))
             return new Promise(done=>{window.answer=data=>done(respond(data));});
@@ -314,8 +314,10 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
             await new Promise(done=>setTimeout(done,20));
             return respond({ok:false,errorCode:'TASK_DIR_NOT_EMPTY',error:'目录非空'});
           }
-          if(path.includes('tasks/rebuild/')) return respond({previewId:'fixture',complete:true,entries:[],
-            state:path.endsWith('/preview')?'scanning':path.endsWith('/cancel')?'cancelled':'ready'});
+          if(path.endsWith('tasks/rebuild/start')) {
+            window.rebuildStarts++;
+            return new Promise(done=>{window.answer=data=>done(respond(data));});
+          }
           return respond({albums:[]});
         }, true)""")
         for control, move_away in (('[data-testid=nvr-mode-demo-option-continuous]', True),
@@ -366,15 +368,32 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         launch = '[data-testid=mcb-task-rebuild-btn]'
         focus(launch)
         press('Enter')
-        scan = '[data-testid=mcb-rebuild-scan]'
-        wait(f'!!{select(scan)}')
+        dialog = '[data-testid=mcb-rebuild-dialog]'
+        confirm = '[data-testid=mcb-rebuild-confirm]'
+        checkbox = '[data-testid=mcb-rebuild-explicit-confirm]'
+        wait(f'!!{select(dialog)} && {select(confirm)}.disabled')
         js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
-        focus(scan)
-        press('Enter')
-        wait('r.activeElement?.textContent.includes("本次目录扫描已完成") && r.activeElement?.getAttribute("role")==="status"')
-        focus('[data-testid=mcb-rebuild-cancel]')
-        press('Enter')
-        wait('r.activeElement?.textContent.includes("本次操作已取消") && r.activeElement?.getAttribute("role")==="status"')
+        focus(checkbox)
+        press(' ')
+        wait(f'{select(checkbox)}.checked && !{select(confirm)}.disabled')
         press('Escape')
         check_focus(launch)
+        wait(f'!{select(dialog)} && window.rebuildStarts === 0')
+
+        # Leaving configuration must discard the confirmation; only an explicit
+        # new confirmation may create a task. While awaiting the receipt, the
+        # dialog cannot be dismissed or submitted a second time.
+        press('Enter')
+        wait(f'!!{select(dialog)} && !{select(checkbox)}.checked && {select(confirm)}.disabled')
+        js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+        focus(checkbox)
+        press(' ')
+        wait(f'{select(checkbox)}.checked && !{select(confirm)}.disabled')
+        focus(confirm)
+        press('Enter')
+        wait(f'window.rebuildStarts === 1 && {select(confirm)}.disabled && {select(checkbox)}.disabled')
+        press('Escape')
+        wait(f'!!{select(dialog)} && window.rebuildStarts === 1')
+        js('window.answer({taskId:"fixture",queued:true})')
+        wait(f'!{select(dialog)} && !q("[data-testid=mcb-task-dialog]") && window.rebuildStarts === 1')
     print('Picker keyboard and wheel regressions passed (document + ShadowRoot).')

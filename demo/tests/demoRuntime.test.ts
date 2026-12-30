@@ -3293,6 +3293,17 @@ test('MiCloudBackup cancelled rebuild remains a reserved task and ordinary Run c
   assert.equal(stopped.runtimeState, 'idle');
   assert.equal(stopped.rebuildPending, true);
   assert.equal((await post('tasks/rebuild/start', task)).status, 409);
+  for (const change of [
+    { targetDir: '/nas/pool0/u10001/data/其他空目录' },
+    { driveSyncMode: 'append_only' },
+  ]) {
+    const rejected = await post('tasks/save', { ...task, ...change, id: taskId });
+    assert.equal(rejected.status, 409);
+    assert.equal((await rejected.json()).errorCode, 'REBUILD_PENDING');
+  }
+  const renamed = await post('tasks/save', { ...task, id: taskId, name: '重命名任务' });
+  assert.equal(renamed.status, 200);
+  assert.equal((await renamed.json()).task.rebuildPending, true);
   assert.equal((await (await post('tasks/run', { taskId })).json()).mode, 'rebuild_sync');
   for (let i = 0; i < 3; i++) await router.handleFetch(base + 'tasks');
   const complete = (await (await router.handleFetch(base + 'tasks')).json()).tasks.find((item: { id: string }) => item.id === taskId);

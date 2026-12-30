@@ -224,6 +224,16 @@ class RetiredRebuildEvidenceTest(unittest.TestCase):
             self.assertEqual((row["errorCode"], json.loads(row["itemJson"])),
                              ("REBUILD_CONFLICT", {"source": "fixture"}))
             self.assertCountEqual(row["allowedDecisions"], ["keep_cloud", "keep_local", "keep_both"])
+            # A newer cloud version may require confirmation, but the original
+            # protection cannot silently move to a different path.
+            self.assertFalse(reopened.record_rebuild_conflict("new", "pending", "album", False,
+                "moved.jpg", "moved.jpg", "REBUILD_CONFLICT", "fixture", "{}", sha(b"newer"), refresh_pending=True))
+            self.assertTrue(reopened.record_rebuild_conflict("new", "pending", "album", False,
+                "photo.jpg", "photo.jpg", "REBUILD_CONFLICT", "new version", '{"source":"newer"}',
+                sha(b"newer"), refresh_pending=True))
+            self.assertTrue(reopened.is_rebuild_path_retained("new", "PHOTO.JPG"))
+            self.assertEqual(reopened.get_rebuild_decision("new", "pending")["cloudSha1"], sha(b"newer"))
+            self.assertEqual(json.loads(reopened.list_rebuild_conflicts("new")[0]["itemJson"]), {"source": "newer"})
             # Explicitly unavailable decisions must not invent a keep-local option.
             reopened.record_rebuild_conflict("new", "unavailable", "album", False, "missing.jpg", "missing.jpg",
                 "REBUILD_UNKNOWN_DIGEST", "fixture", '{"allowedActions":[]}')

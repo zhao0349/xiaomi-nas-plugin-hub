@@ -3046,6 +3046,7 @@ class MiCloudBackupService:
     def stop_task(self, task_id: str) -> dict[str, Any]:
         stopped = False
         removed_modes: list[str] = []
+        stopping_rebuild = False
         with self._lock:
             with self._queue_cond:
                 self._pending_realtime_tasks.discard(task_id)
@@ -3059,8 +3060,9 @@ class MiCloudBackupService:
                 self._queue = kept
                 if self._active_job is not None and self._active_job["taskId"] == task_id:
                     self._active_job["cancel"].set()
+                    stopping_rebuild = self._active_job["mode"] == "rebuild_sync"
                     stopped = True
-            if "rebuild_sync" in removed_modes:
+            if stopping_rebuild or "rebuild_sync" in removed_modes:
                 task = self._tasks.get(task_id)
                 if task and task.get("rebuildPending"):
                     task["lastRunStatus"] = "cancelled"
@@ -7914,9 +7916,14 @@ class MiCloudBackupService:
                 if task_id in self._tasks:
                     current_task = self._tasks[task_id]
                     current_task["lastRunAt"] = _now_ts()
-                    current_task["lastRunStatus"] = ("interrupted" if mode == "rebuild_sync"
-                        and status == "cancelled" and self._stop_event.is_set() else status)
-                    current_task["lastRunMessage"] = message
+                    # An explicit stop is durable as soon as the request returns;
+                    # a later service shutdown must not turn it into an auto-resume.
+                    explicitly_stopped = (mode == "rebuild_sync" and not rebuild_completed
+                                          and current_task.get("lastRunStatus") == "cancelled")
+                    if not explicitly_stopped:
+                        current_task["lastRunStatus"] = ("interrupted" if mode == "rebuild_sync"
+                            and status == "cancelled" and self._stop_event.is_set() else status)
+                        current_task["lastRunMessage"] = message
                     if mode == "rebuild_sync" and rebuild_completed:
                         current_task.pop("rebuildPending", None)
                     self._save_config_locked()

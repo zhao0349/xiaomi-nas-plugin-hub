@@ -76,6 +76,34 @@ class RebuildTaskTests(RebuildWsgiMixin, unittest.TestCase):
         self.assertEqual(list(root.glob("_history/rebuild-local-only-*.txt")), [])
         self.assertEqual(self.cloud.downloads, 0)
 
+    def test_explicit_stop_remains_paused_when_service_shuts_down_before_worker_returns(self):
+        task, root = self.fixture()
+        (root / "memo.m4a").write_bytes(self.cloud.contents)
+        tid = self.request("tasks/rebuild/start", task)["taskId"]
+        self.cloud.resume_listing.clear()
+        worker = threading.Thread(target=self.svc.run_next_job_sync)
+        worker.start()
+        try:
+            self.assertTrue(self.cloud.listing.wait(3))
+            self.assertTrue(self.request("tasks/stop", {"taskId": tid})["stopped"])
+            # The provider has not returned yet when normal service shutdown begins.
+            self.svc.begin_shutdown()
+        finally:
+            self.cloud.resume_listing.set()
+            worker.join(10)
+        self.assertFalse(worker.is_alive())
+        self.svc._save_secrets_locked()
+        self.assertTrue(self.svc.close())
+        restarted = service.MiCloudBackupService(self.svc.state_dir, self.svc.sandbox,
+            client_factory=lambda *_: self.cloud, start_scheduler=False, start_realtime=False)
+        self.addCleanup(restarted.close)
+        self.svc, self.app = restarted, mcb_app.create_application(restarted)
+        self.assertTrue(self.task_view(tid)["rebuildPending"])
+        self.assertFalse(self.svc.run_next_job_sync())
+        self.assertTrue(self.request("tasks/run", {"taskId": tid})["queued"])
+        self.wait_run(tid, "succeeded")
+        self.assertEqual(self.cloud.downloads, 0)
+
     def test_batch_conflict_strategy_and_item_overrides_survive_ordinary_sync(self):
         task, root = self.fixture()
         self.cloud.items.update(r2="second.m4a", r3="third.m4a")

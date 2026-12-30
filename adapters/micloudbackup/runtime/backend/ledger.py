@@ -1269,7 +1269,7 @@ class AccountLedger:
 
     def record_rebuild_conflict(self, task_id: str, item_id: str, album_id: str, is_shared: bool,
                                 file_name: str, rel_path: str, error_code: str, error_message: str,
-                                item_json: str, cloud_sha1: str = "") -> bool:
+                                item_json: str, cloud_sha1: str = "", *, refresh_pending: bool = False) -> bool:
         """Keep the disputed path and failure payload together until an explicit decision."""
         if (not task_id or not item_id or not album_id or error_code not in REBUILD_CONFLICT_CODES
                 or (cloud_sha1 and not _SHA1_RE.fullmatch(cloud_sha1))):
@@ -1278,8 +1278,22 @@ class AccountLedger:
         if not isinstance(json.loads(item_json), dict):
             raise ValueError("rebuild conflict payload must be an object")
         with self._lock, self._conn:
-            existing = self._conn.execute("SELECT action FROM rebuild_choices WHERE task_id=? AND item_id=?",
+            existing = self._conn.execute("SELECT action,original FROM rebuild_choices WHERE task_id=? AND item_id=?",
                                           (task_id, item_id)).fetchone()
+            if refresh_pending:
+                # A stale decision may be refreshed for a new confirmation, but
+                # never move the reserved original or undo a committed choice.
+                if not existing or existing["action"] != "pending_conflict" or existing["original"] != rel_path:
+                    return False
+                updated = self._conn.execute("""UPDATE failed_items SET file_name=?,error_code=?,error_message=?,
+                    attempts=0,item_json=?,updated_at=? WHERE task_id=? AND item_id=? AND album_id=? AND is_shared=?""",
+                    (file_name, error_code, error_message[:300], item_json, int(time.time()),
+                     task_id, item_id, album_id, int(is_shared)))
+                if not updated.rowcount:
+                    return False
+                self._conn.execute("UPDATE rebuild_choices SET cloud_sha1=? WHERE task_id=? AND item_id=?",
+                                   (cloud_sha1.lower(), task_id, item_id))
+                return True
             if existing:
                 # A restart must not undo a completed resolution or move a pending original.
                 return existing["action"] == "pending_conflict"

@@ -131,6 +131,33 @@ class RebuildProviderTest(unittest.TestCase):
         self.assertEqual((self.backup / "file").read_bytes(), b"original")
         self.assertTrue(self.book.is_rebuild_conflict_pending("new", "item"))
 
+    def test_same_path_cloud_revision_refreshes_pending_conflicts_before_new_confirmation(self):
+        original = b"local file"
+        paths = {"one": "one.txt", "two": "two.txt"}
+        for path in paths.values():
+            (self.backup / path).write_bytes(original)
+        bodies = {iid: b"old cloud " + iid.encode() for iid in paths}
+        def rows():
+            return [self.row(path, bodies[iid], id=iid) for iid, path in paths.items()]
+        instance = self.make_provider(rows(), bodies)
+        self.assertEqual(self.run_provider(instance)[0], "partial")
+        bodies.update({iid: b"new cloud version " + iid.encode() for iid in paths})
+        self.snapshots.append(provider.snapshot_from_allocated_rows(rows(), complete=True))
+        decisions = {"one": "keep_cloud", "two": "keep_both"}
+        with self.assertRaises(rebuild.RebuildError) as caught:
+            self.resolve(instance, decisions)
+        self.assertEqual(caught.exception.code, "REBUILD_CHANGED")
+        self.assertEqual(self.reads, [])
+        self.assertTrue(all((self.backup / p).read_bytes() == original for p in paths.values()))
+        self.assertEqual(self.resolve(instance, decisions)[0], "succeeded")
+        self.assertEqual((self.backup / paths["one"]).read_bytes(), bodies["one"])
+        self.assertEqual((self.backup / paths["two"]).read_bytes(), original)
+        self.assertIn(original, [p.read_bytes() for p in (self.backup / "_history").iterdir()])
+        actual = self.book.get_synced_item("new", "two")["relPath"]
+        self.assertNotEqual(actual, paths["two"])
+        self.assertEqual((self.backup / actual).read_bytes(), bodies["two"])
+        self.assertEqual(self.book.list_rebuild_conflicts("new"), [])
+
     def test_keep_local_finishes_without_claiming_synced(self):
         (self.backup / "local").write_bytes(b"original")
         instance = self.make_provider([self.row("local", b"cloud")], {"item": b"cloud"})
