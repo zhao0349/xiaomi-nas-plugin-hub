@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import email.utils
 import hashlib
 import ipaddress
 import json
@@ -20,50 +19,22 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import timezone
 from typing import Any, Callable, Iterator
+
+from hub.services.xiaomi_auth import (
+    XiaomiAuthError,
+    http_date_timestamp as _http_date_timestamp,
+    is_retryable_login_http,
+    login_mi_code as _login_mi_code,
+    login_stage_fields,
+    mask_user_id,
+    response_date_timestamp as _response_date_timestamp,
+)
 
 try:
     from hub import log_utils as _auth_log_utils
 except ImportError:  # pragma: no cover - isolated auth harness
     _auth_log_utils = None  # type: ignore[assignment]
-
-
-_LOGIN_LOG_MODES = frozenset({"qr", "password", "import", "unknown"})
-_LOGIN_LOG_STAGES = frozenset({
-    "init", "qr_url", "qr_image", "poll", "terminal", "submit", "captcha_image",
-    "captcha_refresh", "identity_list", "identity_preflight", "identity_send",
-    "identity_verify", "identity_push_poll", "finish",
-    "api_start", "api_status", "api_cancel", "api_verify", "api_refresh",
-    "api_twofa_select", "api_twofa_status", "api_import",
-    "finalize_begin", "cloud_renew", "cloud_check", "finalize_done",
-    "renew_pc", "renew_api_entry", "renew_api",
-})
-_LOGIN_LOG_OUTCOMES = frozenset({
-    "started", "ok", "waiting", "challenge", "failed", "expired", "cancelled", "timeout",
-})
-_LOGIN_LOG_FLAGS = frozenset({
-    "params_present", "qr_present", "poll_present", "image_present",
-    "identity_present", "pass_credential_present", "cloud_credential_present",
-    "location_present", "challenge_present", "state_header_present",
-    "supplied_flow", "reused_flow", "captcha_present", "relogin_requested",
-    "renew_required",
-})
-_LOGIN_LOG_ERRORS = frozenset({
-    "NETWORK_ERROR", "QR_INIT_FAILED", "QR_FLOW_NOT_FOUND", "QR_EXPIRED",
-    "QR_POLL_FAILED", "QR_IMAGE_FAILED", "QR_LOGIN_FAILED",
-    "UNTRUSTED_ENDPOINT", "UNTRUSTED_REDIRECT", "LOGIN_INVALID_INPUT",
-    "LOGIN_INIT_FAILED", "LOGIN_FAILED", "LOGIN_INCOMPLETE",
-    "LOGIN_FLOW_NOT_FOUND", "LOGIN_FLOW_BUSY", "LOGIN_FLOW_EXPIRED",
-    "LOGIN_TOO_MANY_FLOWS", "LOGIN_CAPTCHA_FETCH_FAILED", "LOGIN_RESPONSE_INVALID",
-    "LOGIN_INVALID_CODE", "LOGIN_2FA_WRONG", "LOGIN_2FA_UNSUPPORTED",
-    "LOGIN_2FA_SEND_FAILED", "LOGIN_CAPTCHA_FAILED", "CAPTCHA_REFRESH_FAILED",
-    "CREDENTIALS_INVALID", "CREDENTIALS_PARSE_FAILED", "AUTH_MISSING_USER",
-    "AUTH_RENEW_FAILED", "AUTH_CHECK_FAILED", "AUTH_EXPIRED",
-    "ACCOUNT_NOT_FOUND", "ACCOUNT_ALREADY_EXISTS", "RELOGIN_USER_MISMATCH", "FORBIDDEN",
-    "UNSUPPORTED_MEDIA_TYPE", "INVALID_BODY_LENGTH", "BODY_TOO_LARGE",
-    "INVALID_JSON", "INTERNAL_ERROR", "OTHER_ERROR", "INVALID_RESPONSE",
-})
 
 
 _IDENTITY_FLAG_SMS = 4
@@ -103,14 +74,6 @@ _IDENTITY_MAX_FLAG = 1 << 44
 _TWOFA_PUSH_TTL_SEC = 300.0
 _TWOFA_PUSH_SWITCH_WAIT_SEC = 20.0
 _TWOFA_COMPLETED_TTL_SEC = 120.0
-
-def _login_mi_code(value: Any) -> int | None:
-    if type(value) is int:
-        return value if -999999999 <= value <= 999999999 else None
-    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,9}", value):
-        return int(value)
-    return None
-
 
 def _identity_factor_id(value: Any) -> int | None:
     """Accept official Xiaomi identity bitmask width up to 1<<44."""
@@ -316,14 +279,6 @@ def _format_qr_poll_error(code: int) -> str:
     return f"扫码登录未完成（code={code}）"
 
 
-def _login_clock_delta(headers: Any) -> int | None:
-    """Return bounded server-minus-local seconds, never the original Date value."""
-    server_ts = _response_date_timestamp(headers)
-    if server_ts is None:
-        return None
-    return int(max(-31557600, min(31557600, server_ts - time.time())))
-
-
 def log_login_stage(
     logger: logging.Logger | None,
     *,
@@ -337,20 +292,14 @@ def log_login_stage(
     **facts: Any,
 ) -> None:
     """Log only enumerated login stages and non-identifying diagnostic facts."""
-    if logger is None or _auth_log_utils is None or not isinstance(stage, str) or stage not in _LOGIN_LOG_STAGES:
+    if logger is None or _auth_log_utils is None:
         return
-    fields: dict[str, Any] = {
-        "mode": mode if isinstance(mode, str) and mode in _LOGIN_LOG_MODES else "unknown",
-        "stage": stage,
-        "outcome": outcome if isinstance(outcome, str) and outcome in _LOGIN_LOG_OUTCOMES else None,
-        "http_status": http if type(http) is int and 100 <= http <= 599 else None,
-        "mi_code": _login_mi_code(mi_code),
-        "err_code": (
-            err_code if isinstance(err_code, str) and err_code in _LOGIN_LOG_ERRORS else "OTHER_ERROR"
-        ) if err_code is not None else None,
-        "server_clock_delta_sec": _login_clock_delta(headers),
-    }
-    fields.update({name: value for name, value in facts.items() if name in _LOGIN_LOG_FLAGS and type(value) is bool})
+    fields = login_stage_fields(
+        mode=mode, stage=stage, http=http, mi_code=mi_code, err_code=err_code,
+        outcome=outcome, headers=headers, **facts,
+    )
+    if fields is None:
+        return
     if stage == "identity_list":
         fields["identity_flag"] = _logged_identity_factor_id(facts.get("identity_flag"))
         options = facts.get("identity_options")
@@ -411,22 +360,12 @@ PASSWORD_FLOW_TTL_SEC = 600.0
 RENEW_COOLDOWN_SEC = 60.0
 
 
-class MiCloudError(RuntimeError):
-    """Structured domain error returned to the WSGI handler."""
-
-    def __init__(self, code: str, message: str, status: int = 400) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.status = status
+class MiCloudError(XiaomiAuthError):
+    """MiCloudBackup's structured error returned to its WSGI handler."""
 
 
 class _TicketSendRefused(MiCloudError):
     """A known sending restriction, not evidence of a consumed prior ticket."""
-
-
-def is_retryable_login_http(status: int | None) -> bool:
-    return status in (408, 429) or (status is not None and 500 <= status < 600)
 
 
 def renewal_succeeded(result: dict[str, Any]) -> bool:
@@ -614,37 +553,6 @@ def _raw_set_cookie_headers(headers: Any) -> list[str]:
             return out
         return []
     return [str(x) for x in values]
-
-
-def _http_date_timestamp(raw_value: Any) -> float | None:
-    """Parse an HTTP/cookie date, treating timezone-less legacy formats as UTC."""
-    if not isinstance(raw_value, str) or not raw_value.strip():
-        return None
-    try:
-        dt = email.utils.parsedate_to_datetime(raw_value)
-        if dt is None:
-            return None
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
-    except (TypeError, ValueError, OverflowError, OSError):
-        return None
-
-
-def _response_date_timestamp(headers: Any) -> float | None:
-    if headers is None:
-        return None
-    if hasattr(headers, "get_all"):
-        values = headers.get_all("Date") or []
-    elif isinstance(headers, dict):
-        values = [v for k, v in headers.items() if str(k).lower() == "date"]
-    else:
-        values = []
-    # Duplicate Date headers are ambiguous. Fall back to local time instead of
-    # choosing one and possibly accepting a server-expired cookie.
-    if len(values) != 1 or not isinstance(values[0], str) or len(values[0]) > 100:
-        return None
-    return _http_date_timestamp(values[0])
 
 
 def _cookie_reference_timestamp(headers: Any) -> float:
@@ -1198,15 +1106,6 @@ def parse_curl_or_manual_credentials(payload: dict[str, Any]) -> dict[str, Any]:
         "cloudCookies": cloud_cookies,
         "loginMethod": "import",
     }
-
-
-def mask_user_id(user_id: str | int | None) -> str:
-    raw = str(user_id or "")
-    if not raw:
-        return ""
-    if len(raw) <= 4:
-        return "*" * len(raw)
-    return f"***{raw[-4:]}"
 
 
 class MiCloudClient:

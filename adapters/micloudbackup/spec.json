@@ -14,7 +14,10 @@
     "runtime/backend": "backend",
     "ui": "ui"
   },
-  "vendorModules": ["hub/log_utils.py", "hub/security.py", "hub/notification_reporter.py"],
+  "vendorModules": [
+    "hub/log_utils.py", "hub/security.py", "hub/notification_reporter.py",
+    "hub/services/xiaomi_auth.py", "hub/services/xiaomi_crypto.py", "hub/services/xiaomi_e2ee.py"
+  ],
   "ui": "ui",
   "serviceTemplate": "xmhub-micloudbackup.service",
   "service": "xmhub-micloudbackup.service",

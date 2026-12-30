@@ -93,11 +93,13 @@ def _smoke_verify_vendored_runtime(
     stage: Path,
     bundle_name: str,
     repo_root: Path | None,
+    *,
+    entry: str = "server.py",
 ) -> None:
     runtime_dir = stage / "runtime"
     vendor_dir = runtime_dir / "_vendor"
-    server_py = runtime_dir / "server.py"
-    if not (vendor_dir.is_dir() and server_py.is_file()):
+    entry_py = runtime_dir / entry
+    if not (vendor_dir.is_dir() and entry_py.is_file()):
         return
     repo_norm = str(repo_root.resolve()) if repo_root is not None else ""
     smoke_script = (
@@ -105,11 +107,12 @@ def _smoke_verify_vendored_runtime(
         "rt = os.path.realpath(sys.argv[1]); "
         "rr = os.path.realpath(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else ''; "
         "cwd = os.path.realpath(os.getcwd()); "
-        "sys.path[:] = [rt] + ["
+        "entry = os.path.join(rt, sys.argv[3]); "
+        "sys.path[:] = [os.path.dirname(entry)] + ["
         "p for p in sys.path "
         "if p and os.path.realpath(p) != cwd and (not rr or not os.path.realpath(p).startswith(rr))"
         "]; "
-        "spec = importlib.util.spec_from_file_location('vendored_server_smoke', os.path.join(rt, 'server.py')); "
+        "spec = importlib.util.spec_from_file_location('vendored_server_smoke', entry); "
         "mod = importlib.util.module_from_spec(spec); "
         "assert spec and spec.loader; "
         "spec.loader.exec_module(mod); "
@@ -121,10 +124,11 @@ def _smoke_verify_vendored_runtime(
         "]; "
         "assert not bad_mod, f'modules imported from repo instead of _vendor: {bad_mod}'"
     )
-    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    # Import SDK backends without enabling their NAS-specific startup.
+    clean_env = {k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "XMHUB_PLUGIN_ID"}}
     clean_env["PYTHONNOUSERSITE"] = "1"
     proc = subprocess.run(
-        [sys.executable, "-I", "-c", smoke_script, str(runtime_dir), repo_norm],
+        [sys.executable, "-I", "-c", smoke_script, str(runtime_dir), repo_norm, entry],
         cwd=str(stage),
         env=clean_env,
         capture_output=True,
@@ -444,8 +448,9 @@ def verify_release_catalog(
                     "sdk_http.py",
                     "backend/app.py",
                     "backend/auth.py",
-                    "backend/crypto_openssl.py",
-                    "backend/e2ee.py",
+                    "_vendor/hub/services/xiaomi_auth.py",
+                    "_vendor/hub/services/xiaomi_crypto.py",
+                    "_vendor/hub/services/xiaomi_e2ee.py",
                     "backend/exif.py",
                     "backend/gallery.py",
                     "backend/ledger.py",
@@ -492,7 +497,10 @@ def verify_release_catalog(
                         raise VerificationError("Missing NVR SQLite bridge runtime")
                 elif not allow_missing_mibee_nvr:
                     raise VerificationError("Missing pinned MiBee NVR binary in release bundle")
-            _smoke_verify_vendored_runtime(stage, pkg["bundle"], source_root)
+            _smoke_verify_vendored_runtime(
+                stage, pkg["bundle"], source_root,
+                entry="backend/app.py" if pkg_id == "micloudbackup" else "server.py",
+            )
 
     _raise_scan_issues(issues)
 

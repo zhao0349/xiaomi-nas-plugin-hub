@@ -1,3 +1,5 @@
+@import "../../components/XiaomiAccountLoginModal.css";
+
 .mcb-workbench {
   display: flex;
   flex-direction: column;
@@ -361,64 +363,6 @@
   max-width: 420px;
 }
 
-.mcb-qr-wrap {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 12px;
-  padding: 12px 0;
-}
-
-.mcb-qr-img {
-  width: 210px;
-  height: 210px;
-  border-radius: 14px;
-  background: #fff;
-  padding: 8px;
-  box-shadow: 0 4px 18px rgba(15, 23, 42, 0.1);
-}
-
-.mcb-captcha-row {
-  display: grid;
-  grid-template-columns: min(42%, 144px) minmax(0, 1fr);
-  gap: 8px;
-  min-width: 0;
-}
-
-.mcb-captcha-row > .hg-btn,
-.mcb-captcha-row > .hg-input {
-  box-sizing: border-box;
-  height: 44px;
-  min-width: 0;
-}
-
-.mcb-captcha-row > .mcb-captcha-refresh {
-  padding: 0;
-  overflow: hidden;
-}
-
-.mcb-captcha-img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  background: #fff;
-}
-
-.mcb-form-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  min-width: 0;
-}
-
-.mcb-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-
 .mcb-field-row {
   display: flex;
   flex-wrap: wrap;
@@ -427,22 +371,10 @@
   min-width: 0;
 }
 
-.mcb-field-label {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-primary, #0f172a);
-}
-
 .mcb-field .hg-time-picker > label {
   font-size: 12px;
   font-weight: 600;
   color: var(--text-primary, #0f172a);
-}
-
-.mcb-field-hint {
-  font-size: 12px;
-  color: var(--text-muted, #64748b);
-  margin: 0;
 }
 
 .mcb-field-error {
@@ -1101,67 +1033,12 @@
   }
 }
 
-.mcb-modal-footer-stack {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-}
-
-.mcb-modal-footer-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  width: 100%;
-  min-width: 0;
-}
-
 .mcb-modal-footer-actions-split {
   justify-content: space-between;
 }
 
-.mcb-footer-alert {
-  margin: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.mcb-footer-alert-text {
-  margin: 0;
-  overflow-wrap: anywhere;
-  max-height: 22vh;
-  max-height: 22dvh;
-  overflow-y: auto;
-}
-
-@keyframes mcb-danger-banner-arrive {
-  0% {
-    border-color: rgba(220, 38, 38, 0.32);
-    box-shadow: none;
-  }
-  30% {
-    border-color: rgba(220, 38, 38, 0.72);
-    box-shadow: 0 0 0 4px rgba(220, 38, 38, 0.16);
-  }
-  100% {
-    border-color: rgba(220, 38, 38, 0.32);
-    box-shadow: none;
-  }
-}
-
-.mcb-footer-alert.is-attention-highlight {
-  animation: mcb-danger-banner-arrive 0.9s ease-out 1;
-}
 
 @media (prefers-reduced-motion: reduce) {
-  .mcb-footer-alert.is-attention-highlight {
-    animation: none;
-  }
-
   .mcb-toolbar-btn-icon.is-spinning {
     animation: none;
   }
