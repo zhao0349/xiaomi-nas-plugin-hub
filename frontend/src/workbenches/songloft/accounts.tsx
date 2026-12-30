@@ -36,6 +36,10 @@ export function getSongloftLoginTabs(channel: FrontendHostChannel): Array<{ id: 
   return base;
 }
 
+export function getRedirectStatusMessage(qrBusy: boolean, progress: string): string {
+  return qrBusy ? '正在获取授权链接…' : progress;
+}
+
 export function openXiaomiAuthPopup(
   url: string,
   win?: {
@@ -274,6 +278,7 @@ export function SongloftAccounts({
   const qrRequestSeqRef = useRef(0);
   const noticeEpochRef = useRef(0);
   const needsRefreshOnCloseRef = useRef(false);
+  const mountedRef = useRef(true);
   const [qrBusy, setQrBusy] = useState(false);
   const [qrError, setQrError] = useState('');
   const [cancelling, setCancelling] = useState(false);
@@ -403,13 +408,17 @@ export function SongloftAccounts({
     cancelPasswordFlowRemote();
   }, [modalOpen, stopPushPolling, cancelPasswordFlowRemote]);
 
-  useEffect(() => () => {
-    const attempt = attemptRef.current;
-    attemptRef.current = null;
-    if (attempt) void attempt.cancel().then(onRefresh);
-    credentialRequests.current.cancel();
-    stopPushPolling();
-    cancelPasswordFlowRemote();
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      const attempt = attemptRef.current;
+      attemptRef.current = null;
+      if (attempt) void attempt.cancel().then(onRefresh);
+      credentialRequests.current.cancel();
+      stopPushPolling();
+      cancelPasswordFlowRemote();
+    };
   }, []);
 
   const stopWaiting = async (attempt: BindingAttempt, problem?: string) => {
@@ -644,14 +653,16 @@ export function SongloftAccounts({
     if (!request) return;
     setCredError('');
     setCredBusy(true);
+    let settledWhileActive = false;
     try {
       const resp = await post<PasswordStartResp>('auth/password/start', {
         account: accountInput.trim(),
         password: passwordInput,
         captchaCode: captchaCode.trim(),
         flowId: pwFlowId || undefined,
-      }, request.signal);
+      });
       if (!credentialRequests.current.isCurrent(request)) return;
+      settledWhileActive = true;
       if (resp.status === 'completed' && resp.account) {
         completeBinding();
       } else if (resp.status === 'captcha_required' && resp.flowId) {
@@ -667,11 +678,12 @@ export function SongloftAccounts({
         showCredError('登录验证响应不完整，请重新点击「登录」。');
       }
     } catch (e) {
-      if (credentialRequests.current.isCurrent(request)) {
-        handlePasswordError(e, '登录失败，请检查账号和密码', pwFlowId ? 'captcha' : undefined);
-      }
+      if (!credentialRequests.current.isCurrent(request)) return;
+      settledWhileActive = true;
+      handlePasswordError(e, '登录失败，请检查账号和密码', pwFlowId ? 'captcha' : undefined);
     } finally {
       if (credentialRequests.current.finish(request)) setCredBusy(false);
+      else if (!settledWhileActive && mountedRef.current) onRefresh();
     }
   };
 
@@ -768,12 +780,14 @@ export function SongloftAccounts({
     if (!request) return;
     setCredError('');
     setCredBusy(true);
+    let settledWhileActive = false;
     try {
       const resp = await post<PasswordStartResp>('auth/password/verify', {
         flowId: pwFlowId,
         code: twofaCode.trim(),
-      }, request.signal);
+      });
       if (!credentialRequests.current.isCurrent(request)) return;
+      settledWhileActive = true;
       if (resp.status === 'twofa_required' && resp.flowId === pwFlowId) {
         applyTwofaResp(resp);
       } else if (resp.status === 'completed' && resp.account) {
@@ -784,11 +798,12 @@ export function SongloftAccounts({
         showCredError('验证响应不完整，请查看账号列表后重新登录。');
       }
     } catch (e) {
-      if (credentialRequests.current.isCurrent(request)) {
-        handlePasswordError(e, '二次验证失败，请重试', 'twofa');
-      }
+      if (!credentialRequests.current.isCurrent(request)) return;
+      settledWhileActive = true;
+      handlePasswordError(e, '二次验证失败，请重试', 'twofa');
     } finally {
       if (credentialRequests.current.finish(request)) setCredBusy(false);
+      else if (!settledWhileActive && mountedRef.current) onRefresh();
     }
   };
 
@@ -797,25 +812,27 @@ export function SongloftAccounts({
     if (!request) return;
     setCredError('');
     setCredBusy(true);
+    let settledWhileActive = false;
     try {
       await post<{ account: { id: string; name: string; loggedIn: boolean } }>('auth/import', {
         curlText: curlText.trim() || undefined,
         userId: manualUid.trim() || undefined,
         passToken: manualPassToken.trim() || undefined,
         deviceId: manualDeviceId.trim() || undefined,
-      }, request.signal);
-      if (credentialRequests.current.isCurrent(request)) {
-        completeBinding();
-      }
+      });
+      if (!credentialRequests.current.isCurrent(request)) return;
+      settledWhileActive = true;
+      completeBinding();
     } catch (e) {
-      if (credentialRequests.current.isCurrent(request)) {
-        if (!(e instanceof SongloftApiError && e.status > 0 && e.code !== null)) {
-          needsRefreshOnCloseRef.current = true;
-        }
-        showCredError(e instanceof Error ? e.message : '导入凭据验证失败');
+      if (!credentialRequests.current.isCurrent(request)) return;
+      settledWhileActive = true;
+      if (!(e instanceof SongloftApiError && e.status > 0 && e.code !== null)) {
+        needsRefreshOnCloseRef.current = true;
       }
+      showCredError(e instanceof Error ? e.message : '导入凭据验证失败');
     } finally {
       if (credentialRequests.current.finish(request)) setCredBusy(false);
+      else if (!settledWhileActive && mountedRef.current) onRefresh();
     }
   };
 
@@ -933,7 +950,10 @@ export function SongloftAccounts({
           <p className="xiaomi-login-hint">
             如果当前浏览器尚未登录小米官网，可在弹出窗口内先登录小米账号，再继续完成授权。
           </p>
-          <p className="xiaomi-login-hint" role="status">{progress || '正在获取授权链接…'}</p>
+          {(() => {
+            const redirectStatus = getRedirectStatusMessage(qrBusy, progress);
+            return redirectStatus ? <p className="xiaomi-login-hint" role="status">{redirectStatus}</p> : null;
+          })()}
           <div className="sl-login-links">
             <button
               type="button"

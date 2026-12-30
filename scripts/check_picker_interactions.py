@@ -338,6 +338,9 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
             return Response.json({ok:false,error:'网关超时'}, {status:502});
           }
           if(path.endsWith('/auth/import')) {
+            if (window.delayImport) {
+              return new Promise(done=>{window.finishInFlightImport=()=>{window.slAccounts=[{id:'inflight',name:'InFlight Bound',loggedIn:true}]; done(respond({account:window.slAccounts[0]}));}});
+            }
             window.slAccounts = [{id:'123456',name:'12****56',loggedIn:true}];
             return respond({account:window.slAccounts[0]});
           }
@@ -380,7 +383,7 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         wait("window.cancelledQr==='sample' && !q('[data-testid=sl-login-dialog]')")
 
         # Ambiguous password/2FA error refreshes the account list when closing the modal.
-        js("window.delayQr=false; window.slAccounts=[]; window.slAccountsFetches=0")
+        js("Object.assign(window, {delayQr:false, slAccounts:[], slAccountsFetches:0})")
         js("q('#sl-bind-account-btn').click()")
         wait("!!q('[data-testid=sl-login-dialog]')")
         js("[...q('[data-testid=sl-login-dialog]').querySelectorAll('[role=tab]')][1].click()")
@@ -395,12 +398,12 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         js("""(()=>{const el=q('[data-testid=sl-2fa-input]'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,'123456'); el.dispatchEvent(new Event('input',{bubbles:true}));})()""")
         js("q('[data-testid=sl-2fa-submit-btn]').click()")
         wait("q('[data-testid=sl-login-error]')?.textContent.includes('登录结果未知')")
-        js("window.slAccounts=[{id:'p2-acct',name:'P2 Bound',loggedIn:true}]; window.slAccountsFetches=0")
+        js("Object.assign(window, {slAccounts:[{id:'p2-acct',name:'P2 Bound',loggedIn:true}], slAccountsFetches:0})")
         press('Escape')
         wait("!q('[data-testid=sl-login-dialog]') && window.slAccountsFetches>=1 && q('.sl-form').textContent.includes('P2 Bound')")
 
         # A delayed cancellation notice from a left tab must not overwrite the new success notice.
-        js("window.slAccounts=[]; window.slPollFail=true; window.delayCancel=true; window.releaseLateCancel=null")
+        js("Object.assign(window, {slAccounts:[], slPollFail:true, delayCancel:true, releaseLateCancel:null})")
         js("q('#sl-bind-account-btn').click()")
         wait("typeof window.releaseLateCancel==='function'")
         js("[...q('[data-testid=sl-login-dialog]').querySelectorAll('[role=tab]')][2].click()")
@@ -415,7 +418,27 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         js("window.releaseLateCancel()")
         js("new Promise(resolve=>setTimeout(resolve,80))")
         wait("q('.sl-form [role=status]')?.textContent.includes('小米账号已绑定') && q('.sl-form').textContent.includes('12****56')")
-        js("window.slPollFail=false; window.delayCancel=false")
+        js("Object.assign(window, {slPollFail:false, delayCancel:false})")
+
+        # Closing while an import submit is in flight still refreshes the account list on settlement.
+        js("Object.assign(window, {slAccounts:[], slAccountsFetches:0, delayImport:true, finishInFlightImport:null})")
+        js("q('#sl-bind-account-btn').click()")
+        wait("!!q('[data-testid=sl-login-dialog]')")
+        js("[...q('[data-testid=sl-login-dialog]').querySelectorAll('[role=tab]')][2].click()")
+        wait("!!q('[data-testid=sl-import-uid-input]')")
+        js("""(()=>{
+          const set=(sel,v)=>{const el=q(sel); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,v); el.dispatchEvent(new Event('input',{bubbles:true}));};
+          set('[data-testid=sl-import-uid-input]','654321');
+          set('[data-testid=sl-import-passtoken-input]','tok-inflight');
+        })()""")
+        js("q('[data-testid=sl-import-submit-btn]').click()")
+        wait("typeof window.finishInFlightImport==='function'")
+        press('Escape')
+        wait("!q('[data-testid=sl-login-dialog]')")
+        js("Object.assign(window, {slAccountsFetches:0})")
+        js("window.finishInFlightImport()")
+        wait("window.slAccountsFetches>=1 && q('.sl-form').textContent.includes('InFlight Bound')")
+        js("Object.assign(window, {delayImport:false, finishInFlightImport:null})")
 
         for control, move_away in (('[data-testid=nvr-mode-demo-option-continuous]', True),
                                    ('.nvr-motion-sensitivity [role=radio][aria-checked=true]', False)):
