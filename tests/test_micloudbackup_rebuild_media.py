@@ -281,6 +281,82 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                 run("verify", mode="deep")
                 self.assertEqual(book.get_verify_report(tid,include_items=True)["items"], [])
 
+    def test_gallery_scope_conflict_isolated_to_item_and_cursor_progress(self):
+        class ChangedGallery(_MediaClient):
+            moved = False
+            returned = False
+
+            def get_json(self, url, **kwargs):
+                path, _, query = url.partition("?")
+                if not self.moved or path != "/gallery/allitems":
+                    return super().get_json(url, **kwargs)
+                q = urllib.parse.parse_qs(query)
+                primary = dict(id="a", fileName="photo.jpg", size=len(self.jpeg), sha1=digest(self.jpeg),
+                               mimeType="image/jpeg", dateTaken=1700000000000, geoInfo={"address":self.place})
+                if self.returned:
+                    items = [primary] if q["groupId"] == ["1"] else []
+                else:
+                    items = ([primary, dict(primary, id="fresh", fileName="fresh.jpg")]
+                             if q["groupId"] == ["1000"] else [{"id":"a", "status":"deleted"}])
+                return 200, {"code":0, "data":{"content":items, "lastPage":True, "syncTag":"next"}}
+
+        for mode in ("primary_copy", "companion_copy", "version_change"):
+            with self.subTest(mode=mode):
+                client = ChangedGallery()
+                with fixture._isolated_micloud_fixture(lambda *_: client) as (svc, _, data, aid):
+                    self.svc, self.app = svc, fixture.mcb_app.create_application(svc)
+                    target = "/nas/pool0/u100/data/archive"
+                    root = data/"archive"
+                    private = root/".vault/photo.jpg"
+                    private.parent.mkdir(parents=True)
+                    private.write_bytes(JPEG)
+                    original = root/"相机/photo.jpg"
+                    original.parent.mkdir(parents=True)
+                    original.write_bytes(b"local photo" if mode == "primary_copy" else JPEG)
+                    sidecar = original.with_name("photo.jpg.xmp")
+                    if mode != "version_change":
+                        sidecar.write_bytes(b"local metadata")
+                    task = dict(name="相册冲突", taskType="gallery", accountId=aid, schedule="manual",
+                                targetDir=target, selectedAlbumIds=["1"], dirPreset="album_flat",
+                                includePrivateAlbum=True, privateAlbumConfirmed=True, privateFolderName="vault",
+                                xmpSidecar=mode != "version_change")
+                    pid = self.request("tasks/rebuild/preview", {"task":task})["previewId"]
+                    self.wait(pid, "ready")
+                    self.request("tasks/rebuild/confirm", {"previewId":pid, "decisions":{"*":"keep_both"}})
+                    tid = self.wait(pid, "completed")["taskId"]
+                    book = svc._get_ledger(aid)
+                    old_files = {p:p.read_bytes() for p in original.parent.iterdir() if p.is_file()}
+                    client.downloads.clear()
+                    client.moved = True
+                    if mode == "version_change":
+                        client.jpeg += b"new cloud version"
+
+                    self.request("tasks/run", {"taskId":tid})
+                    self.assertTrue(svc.run_next_job_sync())
+                    run = svc.list_runs(task_id=tid, limit=1)[0]
+                    self.assertEqual(run["status"], "partial", run)
+                    self.assertEqual(run["failedCount"], 1, run)
+                    self.assertEqual(run["downloadedCount"], 1, run)
+                    failures = book.list_failed_items(tid)
+                    self.assertEqual([(f["itemId"], f["errorCode"], f["attempts"]) for f in failures],
+                                     [("a", "REBUILD_PRIVATE_SCOPE_CHANGED", 1)])
+                    self.assertEqual(book.get_cursor(tid, "1000"), "next")
+                    self.assertEqual(client.downloads, ["mock://fresh"])
+                    self.assertIsNotNone(book.get_synced_item(tid, "fresh"))
+                    self.assertEqual({p:p.read_bytes() for p in old_files}, old_files)
+
+                    # Once the same version returns to its known scope, the
+                    # conflict is resolved without re-downloading the file.
+                    client.returned = True
+                    client.jpeg = JPEG
+                    client.downloads.clear()
+                    self.request("tasks/run", {"taskId":tid})
+                    self.assertTrue(svc.run_next_job_sync())
+                    self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "succeeded")
+                    self.assertEqual(book.list_failed_items(tid), [])
+                    self.assertEqual(client.downloads, [])
+                    self.assertEqual({p:p.read_bytes() for p in old_files}, old_files)
+
     def test_companion_repair_honours_independently_retained_or_forgotten_primary(self):
         client = _MediaClient()
         for retained in (True, False):
