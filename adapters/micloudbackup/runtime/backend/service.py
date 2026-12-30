@@ -3094,11 +3094,12 @@ class MiCloudBackupService:
             stats["skipped"] += 1
         return True
 
-    def _apply_sidecar_choice(self, task, ledger, item_id, album_id, choice, payload, stats, cancel, *, primary=None, event=None, shared=False):
+    def _apply_sidecar_choice(self, task, ledger, item_id, album_id, choice, payload, cancel, *, primary=None, event=None, shared=False) -> bool:
         """Sidecars aren't media ledger rows; their own keep-local/copy choices still survive."""
         digest = hashlib.sha1(payload).hexdigest()
-        if self._skip_retained(ledger, task["id"], item_id, album_id, choice, digest, stats):
-            return
+        retained = {"failed": 0, "skipped": 0}
+        if self._skip_retained(ledger, task["id"], item_id, album_id, choice, digest, retained):
+            return not retained["failed"]
         rel = choice["actualPath"]
         logical = rel if rel.startswith("/") else f"{task['targetDir'].rstrip('/')}/{rel}"
         _, host = self.sandbox.normalize_logical_and_host_path(logical)
@@ -3113,20 +3114,21 @@ class MiCloudBackupService:
                 if choice["cloudSha1"] != digest:
                     ledger.update_generated_copy_digest(task["id"], item_id, digest)
                 ledger.remove_failed_item(task["id"], item_id)
-                return
+                return True
             if exists and actual != choice["cloudSha1"]:
                 raise MiCloudError("REBUILD_COPY_CHANGED", "伴随文件的本地副本已被修改，未覆盖。", 409)
             atomic_write_bytes_file(self.sandbox, logical, payload, cancel_event=cancel, overwrite=exists,
                 before_commit_hook=lambda path: self._check_rebuild_copy(path, choice["cloudSha1"], cancel))
             ledger.update_generated_copy_digest(task["id"], item_id, digest)
             ledger.remove_failed_item(task["id"], item_id)
+            return True
         except TaskCancelledError:
             raise
         except (OSError, MiCloudError) as exc:
             ledger.record_failed_item(task_id=task["id"], item_id=item_id, album_id=album_id, is_shared=shared,
                 file_name=rel.rsplit("/", 1)[-1], error_code="REBUILD_COPY_CHANGED",
                 error_message=str(exc), attempts=1, item_json=json.dumps(event or {}, ensure_ascii=False))
-            stats["failed"] += 1
+            return False
 
     @staticmethod
     def _check_rebuild_copy(host, disk_sha1, cancel_event):
@@ -3228,6 +3230,7 @@ class MiCloudBackupService:
         choice = ledger.get_rebuild_decision(task_id, item_id)
         private = album_id == PRIVATE_ALBUM_ID
         scope_conflict = ""
+        scope_hint = "若照片已移回原相册，请运行一次常规备份，而非仅重试失败项。"
         if choice and choice["action"] == "keep_both" and choice["actualPath"].startswith("/") != private:
             scope_conflict = "照片的私密状态已变化，未写入原位重建副本。请重新预览。"
         elif sidecar_choice and sidecar_choice["action"] != "keep_local" and sidecar_choice["actualPath"].startswith("/") != private:
@@ -3237,7 +3240,7 @@ class MiCloudBackupService:
             # with the current scope. This conflict belongs to one item.
             ledger.record_failed_item(task_id=task_id, item_id=item_id, album_id=album_id, is_shared=is_shared,
                 file_name=sanitize_media_filename(str(item.get("fileName") or ""), item_id, str(item.get("mimeType") or "")),
-                error_code="REBUILD_PRIVATE_SCOPE_CHANGED", error_message=scope_conflict,
+                error_code="REBUILD_PRIVATE_SCOPE_CHANGED", error_message=scope_conflict + scope_hint,
                 attempts=1, item_json=json.dumps(item, ensure_ascii=False))
             stats["failed"] += 1
             _emit_item_progress()
@@ -3245,25 +3248,29 @@ class MiCloudBackupService:
 
         def publish_companion(primary=None):
             if not sidecar_choice:
-                return
-            self._apply_sidecar_choice(task, ledger, "sidecar:" + item_id, album_id, sidecar_choice,
-                render_xmp_sidecar(item, album_name=album_names.get(album_id, "")), stats, cancel_event,
+                return True
+            return self._apply_sidecar_choice(task, ledger, "sidecar:" + item_id, album_id, sidecar_choice,
+                render_xmp_sidecar(item, album_name=album_names.get(album_id, "")), cancel_event,
                 primary=primary, event=item, shared=is_shared)
-        if self._skip_retained(ledger, task_id, item_id, album_id, choice, item.get("sha1"), stats):
+        retained = {"failed": 0, "skipped": 0}
+        if self._skip_retained(ledger, task_id, item_id, album_id, choice, item.get("sha1"), retained):
+            companion_ok = True
             if choice and valid_sha1(item.get("sha1")) and item["sha1"].lower() == choice["cloudSha1"]:
-                publish_companion()
+                companion_ok = publish_companion()
+            stats["failed" if retained["failed"] or not companion_ok else "skipped"] += 1
             _emit_item_progress()
             return
         row = ledger.get_synced_item(task_id, item_id)
         if row and (not ledger.get_rebuild_committed(task_id) or not valid_sha1(item.get("sha1"))
                     or row["sha1"] == str(item["sha1"]).lower()):
+            companion_ok = True
             if valid_sha1(item.get("sha1")) and row["sha1"] == str(item["sha1"]).lower():
-                publish_companion(row)
+                companion_ok = publish_companion(row)
                 if (row["relPath"].startswith("/") == private
                         and ledger.has_failed_item(task_id, item_id, "REBUILD_PRIVATE_SCOPE_CHANGED")):
                     # The same recorded version has returned to its verified scope.
                     ledger.remove_failed_item(task_id, item_id)
-            stats["skipped"] += 1
+            stats["skipped" if companion_ok else "failed"] += 1
             _emit_item_progress()
             return
 
@@ -3382,12 +3389,12 @@ class MiCloudBackupService:
                     mime_type=item_mime_type,
                     date_taken_ms=date_taken_ms,
                 )
-                publish_companion()
-                if res["status"] == "downloaded":
-                    stats["downloaded"] += 1
+                companion_ok = publish_companion()
+                downloaded = res["status"] == "downloaded"
+                if downloaded:
                     stats["bytes"] += int(res["bytes"])
-                else:
-                    stats["skipped"] += 1
+                # A media item has one outcome even when its primary bytes were saved.
+                stats["failed" if not companion_ok else "downloaded" if downloaded else "skipped"] += 1
                 _emit_item_progress(bytes_val=stats["bytes"])
                 return
             except ItemDeletedOnCloudError:
@@ -3428,7 +3435,7 @@ class MiCloudBackupService:
             is_shared=is_shared,
             file_name=file_name,
             error_code=getattr(last_exc, "code", "DOWNLOAD_FAILED"),
-            error_message=str(last_exc or "下载失败"),
+            error_message=str(last_exc or "下载失败") + (scope_hint if getattr(last_exc, "code", "") == "REBUILD_PRIVATE_SCOPE_CHANGED" else ""),
             attempts=attempt,
             item_json=json.dumps(item, ensure_ascii=False),
         )
@@ -3485,21 +3492,25 @@ class MiCloudBackupService:
 
         def publish_companion(primary=None):
             if not sidecar_choice:
-                return
-            self._apply_sidecar_choice(task, ledger, "sidecar:" + item_id, str(item.get("category") or "recorder"), sidecar_choice,
-                render_recorder_sidecar(item), stats, cancel_event, primary=primary, event=item)
+                return True
+            return self._apply_sidecar_choice(task, ledger, "sidecar:" + item_id, str(item.get("category") or "recorder"), sidecar_choice,
+                render_recorder_sidecar(item), cancel_event, primary=primary, event=item)
         choice = ledger.get_rebuild_decision(task_id, item_id)
-        if self._skip_retained(ledger, task_id, item_id, str(item.get("category") or "recorder"), choice, item.get("sha1"), stats):
+        retained = {"failed": 0, "skipped": 0}
+        if self._skip_retained(ledger, task_id, item_id, str(item.get("category") or "recorder"), choice, item.get("sha1"), retained):
+            companion_ok = True
             if choice and valid_sha1(item.get("sha1")) and item["sha1"].lower() == choice["cloudSha1"]:
-                publish_companion()
+                companion_ok = publish_companion()
+            stats["failed" if retained["failed"] or not companion_ok else "skipped"] += 1
             _emit_rec_progress()
             return
         row = ledger.get_synced_item(task_id, item_id)
         if row and (not ledger.get_rebuild_committed(task_id) or not valid_sha1(item.get("sha1"))
                     or row["sha1"] == str(item["sha1"]).lower()):
+            companion_ok = True
             if valid_sha1(item.get("sha1")) and row["sha1"] == str(item["sha1"]).lower():
-                publish_companion(row)
-            stats["skipped"] += 1
+                companion_ok = publish_companion(row)
+            stats["skipped" if companion_ok else "failed"] += 1
             _emit_rec_progress()
             return
 
@@ -3603,12 +3614,12 @@ class MiCloudBackupService:
                     mime_type=str(item.get("mimeType") or ""),
                     date_taken_ms=recorded_at_ms,
                 )
-                publish_companion()
-                if res["status"] == "downloaded":
-                    stats["downloaded"] += 1
+                companion_ok = publish_companion()
+                downloaded = res["status"] == "downloaded"
+                if downloaded:
                     stats["bytes"] += int(res["bytes"])
-                else:
-                    stats["skipped"] += 1
+                # A media item has one outcome even when its primary bytes were saved.
+                stats["failed" if not companion_ok else "downloaded" if downloaded else "skipped"] += 1
                 _emit_rec_progress(bytes_val=stats["bytes"])
                 return
             except ItemDeletedOnCloudError:

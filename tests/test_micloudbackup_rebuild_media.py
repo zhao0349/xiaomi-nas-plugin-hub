@@ -244,6 +244,24 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                     self.assertTrue(svc.run_next_job_sync())
                     return svc.list_runs(task_id=tid, limit=1)[0]["status"]
 
+                def counts():
+                    last = svc.list_runs(task_id=tid, limit=1)[0]
+                    return tuple(last[k] for k in ("downloadedCount", "skippedCount", "failedCount"))
+
+                # A failed companion makes the existing media item failed once,
+                # not both skipped and failed.
+                if kind == "gallery":
+                    client.new_version = digest(old)
+                side.write_bytes(b"edited companion")
+                self.assertEqual(run("run"), "failed")
+                self.assertEqual(counts(), (0, 0, 1))
+                self.assertEqual(side.read_bytes(), b"edited companion")
+                self.assertEqual(book.list_failed_items(tid)[0]["itemId"], sid)
+                side.write_bytes(initial_side)
+                self.assertEqual(run("run"), "succeeded")
+                self.assertEqual(counts(), (0, 1, 0))
+                self.assertEqual(book.list_failed_items(tid), [])
+
                 new = old + b"changed media"
                 if kind == "gallery":
                     client.jpeg, client.photo_sha, client.new_version, client.place = new, digest(new), digest(new), "new place"
@@ -257,9 +275,20 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                 self.assertEqual(side.read_bytes(), initial_side)
                 self.assertEqual(book.list_failed_items(tid)[0]["errorCode"], "REBUILD_COPY_CHANGED")
                 primary.write_bytes(old)
-                self.assertEqual(run("retry-failed"), "succeeded")
+                side.write_bytes(b"edited companion")
+                # The primary really downloads, but the same item still has
+                # only one terminal outcome if its companion cannot update.
+                self.assertEqual(run("retry-failed"), "failed")
+                self.assertEqual(counts(), (0, 0, 1))
+                self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["bytesTransferred"], len(new))
                 self.assertEqual(primary.read_bytes(), new)
                 self.assertEqual(book.get_synced_item(tid, iid)["sha1"], digest(new))
+                self.assertEqual(side.read_bytes(), b"edited companion")
+                self.assertEqual(book.list_failed_items(tid)[0]["itemId"], sid)
+                side.write_bytes(initial_side)
+                self.assertEqual(run("run"), "succeeded")
+                self.assertEqual(counts(), (0, 1, 0))
+                self.assertEqual(book.list_failed_items(tid), [])
                 new_side = side.read_bytes()
                 self.assertIn(b"new place" if kind == "gallery" else digest(new).encode(), new_side)
                 self.assertEqual(original_side.read_bytes(), b"my metadata")
@@ -378,6 +407,15 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                     self.assertTrue(svc.run_next_job_sync())
                 if not retained:
                     run("repair", actions=[{"itemId":"a","action":"forget"}])
+                else:
+                    # A primary intentionally retained by the user is also
+                    # just one failed item when its managed companion fails.
+                    client.new_version = digest(JPEG)
+                    side.write_bytes(b"edited companion")
+                    run("run")
+                    last = svc.list_runs(task_id=tid, limit=1)[0]
+                    self.assertEqual(tuple(last[k] for k in ("downloadedCount", "skippedCount", "failedCount")), (0, 0, 1))
+                    side.write_bytes(expected)
                 side.unlink()
                 run("verify", mode="deep")
                 issue, = svc._get_ledger(aid).get_verify_report(tid, include_items=True)["items"]
