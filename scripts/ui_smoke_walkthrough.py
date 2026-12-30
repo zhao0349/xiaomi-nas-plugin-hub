@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -821,7 +821,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                         event.update(text="\r", unmodifiedText="\r")
                     cdp.call("Input.dispatchKeyEvent", event)
 
-            def check_menu_keys(trigger_id: str) -> None:
+            def check_menu_keys(trigger_id: str, change_view: Callable[[], None] | None = None) -> None:
                 if trigger_id in checked_menu_keys:
                     return
                 trigger = f"document.getElementById({json.dumps(trigger_id)})"
@@ -833,14 +833,20 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                         const items = [...(menu?.querySelectorAll('button[role^=menuitem]:not([disabled])') || [])];
                         const item = items[{edge}], rect = item?.getBoundingClientRect();
                         const hit = rect && document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+                        const bounds = menu?.getBoundingClientRect();
                         return !!item && items.every(el => el.tabIndex === -1)
-                            && document.activeElement === item && item.contains(hit);
+                            && document.activeElement === item && item.contains(hit)
+                            && rect.top >= Math.max(0, bounds.top) - 1
+                            && rect.bottom <= Math.min(innerHeight, bounds.bottom) + 1;
                     }})()"""
 
                 press("Enter", 13)
                 wait_u(focused_edge("0"), 4.0)
                 press("End", 35)
                 wait_u(focused_edge("items.length - 1"), 4.0)
+                if change_view:
+                    change_view()  # keep the open menu and its focused item
+                    wait_u(focused_edge("items.length - 1"), 4.0)
                 press("ArrowDown", 40)
                 wait_u(focused_edge("0"), 4.0)
                 press("ArrowUp", 38)
@@ -956,8 +962,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.querySelector('.hg-search-input')?.focus()"); cdp.call("Input.insertText", {"text": "Docker"}); time.sleep(0.18)
             snap("01_pc_app_hub_light", "pc_xiaomi_app", full=True)
             cdp.eval_js("document.querySelector('.hg-search-clear')?.click()"); set_theme("dark")
-            set_env(844, 390, 1.25, False, "dark")  # landscape: last action needs internal scrolling
-            check_menu_keys("hubMoreMenuBtn")
+            check_menu_keys("hubMoreMenuBtn", lambda: set_env(844, 390, 1.25, False, "dark"))
             set_env(1280, 800, 1.25, False, "dark")
             cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()"); time.sleep(0.15)
             hub_menu_theme_ok = bool(cdp.eval_js("(()=>{const m=document.querySelector('[data-testid=\"hg-hub-more-menu\"]');if(!m)return false;const btns=[...m.querySelectorAll('.hg-theme-switch button')];const th=m.querySelector('.hg-theme-switch .hg-sliding-thumb');return btns.length===3 && btns.every((b)=>Boolean(b.querySelector('svg')) && (b.textContent||'').trim()==='') && Boolean(th && th.getBoundingClientRect().width>=20);})()"))
@@ -1088,11 +1093,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 return Math.abs(r.left) <= 2 && Math.abs(r.top) <= 2 && Math.abs(r.height - window.innerHeight) <= 2;
             })()""", 5.0)
             desktop_micro_app_scroll_ok = bool(desktop_micro_app_scroll_ok and desktop_blur_contained_ok)
-            cdp.eval_js("""(() => {
-                const button = document.getElementById('hg-card-menu-trigger-dockerctl');
-                const sc = button.closest('.hg-desktop-scrollport');
-                if (sc) sc.scrollTop += button.getBoundingClientRect().top - 128;
-            })()""")
+            def position_card(top: int) -> None:
+                cdp.eval_js(f"""(() => {{
+                    const button = document.getElementById('hg-card-menu-trigger-dockerctl');
+                    const sc = button.closest('.hg-desktop-scrollport');
+                    sc.scrollTop += button.getBoundingClientRect().top - {top};
+                }})()""")
+            position_card(580)
+            check_menu_keys("hg-card-menu-trigger-dockerctl", lambda: position_card(128))
             choose_menu_item("hg-card-menu-trigger-dockerctl", "hg-uninstall-trigger-dockerctl")
             wait_u("Boolean(document.querySelector('[role=dialog]'))")
             snap("02_pc_app_uninstall_modal_dark", "pc_xiaomi_app"); esc()

@@ -1154,7 +1154,7 @@ export function MiCloudBackupWorkbench() {
                 variant="dual-line"
                 className="mcb-filter-picker mcb-runs-limit-picker"
                 testId="mcb-runs-limit-picker"
-                disabled={runLimitSaving}
+                busy={runLimitSaving}
                 ariaLabel={`运行记录保留条数：保留最近 ${runHistoryLimit} 条`}
                 options={runHistoryLimitOptions}
                 value={String(runHistoryLimit)}

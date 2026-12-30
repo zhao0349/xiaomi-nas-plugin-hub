@@ -4,24 +4,35 @@ import { tabbableControls } from './modalStack';
 
 const ITEM_SELECTOR = 'button[role="menuitem"], button[role="menuitemradio"], button[role="menuitemcheckbox"]';
 
+function ancestorsOf(wrap: HTMLElement) {
+  const result: HTMLElement[] = [];
+  for (let node: Element | null = wrap; node;) {
+    node = node.assignedSlot ?? node.parentElement ?? (node.getRootNode() as ShadowRoot).host;
+    if (node instanceof HTMLElement) result.push(node);
+  }
+  return result;
+}
+
 // Keep the CSS placement when it fits, then flip or scroll only the popover.
-function fitMenu(menu: HTMLElement, wrap: HTMLElement) {
-  const view = wrap.ownerDocument.defaultView;
-  if (!view) return;
+function fitMenu(menu: HTMLElement, wrap: HTMLElement, ancestors: HTMLElement[], view: Window) {
   const rect = wrap.getBoundingClientRect();
-  let top = 0, bottom = view.innerHeight;
-  for (let parent = wrap.parentElement; parent; parent = parent.parentElement) {
-    if (/^(auto|scroll|hidden|clip)$/.test(view.getComputedStyle(parent).overflowY)) {
+  const viewport = view.visualViewport;
+  let top = viewport?.offsetTop ?? 0, bottom = top + (viewport?.height ?? view.innerHeight);
+  for (const parent of ancestors) {
+    if (parent.offsetHeight && view.getComputedStyle(parent).overflowY !== 'visible') {
       const bounds = parent.getBoundingClientRect();
-      top = Math.max(top, bounds.top);
-      bottom = Math.min(bottom, bounds.bottom);
+      const scale = bounds.height / parent.offsetHeight;
+      const innerTop = bounds.top + parent.clientTop * scale;
+      top = Math.max(top, innerTop);
+      bottom = Math.min(bottom, innerTop + parent.clientHeight * scale);
     }
   }
   if (!wrap.closest('.hg-topbar, [role="dialog"]')) {
     const bar = (wrap.getRootNode() as Document | ShadowRoot).querySelector('.hg-topbar');
     if (bar) top = Math.max(top, bar.getBoundingClientRect().bottom);
   }
-  const above = rect.top - top - 8, below = bottom - rect.bottom - 8;
+  const scale = rect.height / wrap.offsetHeight || 1;
+  const above = (rect.top - top) / scale - 8, below = (bottom - rect.bottom) / scale - 8;
   const fullHeight = menu.scrollHeight + menu.offsetHeight - menu.clientHeight;
   const preferUp = menu.classList.contains('hg-card-menu-popover');
   const up = (preferUp ? above : below) >= fullHeight ? preferUp : above > below;
@@ -34,10 +45,15 @@ function focusItem(item: HTMLButtonElement | undefined) {
   if (!item) return;
   item.focus({ preventScroll: true });
   const menu = item.closest<HTMLElement>('[role="menu"]');
-  if (!menu) return;
+  if (menu) revealItem(menu, item);
+}
+
+function revealItem(menu: HTMLElement, item: Element) {
   const box = menu.getBoundingClientRect(), row = item.getBoundingClientRect();
-  if (row.top < box.top) menu.scrollTop -= box.top - row.top;
-  else if (row.bottom > box.bottom) menu.scrollTop += row.bottom - box.bottom;
+  const scale = box.height / menu.offsetHeight || 1;
+  const top = box.top + menu.clientTop * scale, bottom = top + menu.clientHeight * scale;
+  if (row.top < top) menu.scrollTop -= (top - row.top) / scale;
+  else if (row.bottom > bottom) menu.scrollTop += (row.bottom - bottom) / scale;
 }
 
 /** Non-modal, button-triggered action menus. Pointer opening and outside dismissal
@@ -60,14 +76,33 @@ export function useMenuKeyboard(
   useLayoutEffect(() => {
     const element = wrap.current;
     const menu = element?.querySelector<HTMLElement>('[role="menu"]');
-    if (!open || !element || !menu) return;
-    fitMenu(menu, element);
+    const view = menu?.ownerDocument.defaultView;
+    if (!open || !element || !menu || !view) return;
+    const ancestors = ancestorsOf(element);
+    fitMenu(menu, element, ancestors, view);
     focusEdge(initialEdge.current);
     initialEdge.current = 'first';
-    const resize = () => fitMenu(menu, element);
-    const view = menu.ownerDocument.defaultView;
-    view?.addEventListener('resize', resize);
-    return () => view?.removeEventListener('resize', resize);
+    let frame = 0;
+    const schedule = () => {
+      if (frame) return;
+      frame = view.requestAnimationFrame(() => {
+        frame = 0;
+        fitMenu(menu, element, ancestors, view);
+        const active = (menu.getRootNode() as Document | ShadowRoot).activeElement;
+        if (active && menu.contains(active)) revealItem(menu, active);
+      });
+    };
+    const scrollTargets: EventTarget[] = [...ancestors, view];
+    if (view.visualViewport) scrollTargets.push(view.visualViewport);
+    for (const target of scrollTargets) target.addEventListener('scroll', schedule, { passive: true });
+    view.addEventListener('resize', schedule);
+    view.visualViewport?.addEventListener('resize', schedule);
+    return () => {
+      view.cancelAnimationFrame(frame);
+      for (const target of scrollTargets) target.removeEventListener('scroll', schedule);
+      view.removeEventListener('resize', schedule);
+      view.visualViewport?.removeEventListener('resize', schedule);
+    };
   }, [open, wrap]);
 
   useEffect(() => {

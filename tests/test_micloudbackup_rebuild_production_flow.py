@@ -103,6 +103,29 @@ class ProductionRebuildFlow(RebuildWsgiMixin, unittest.TestCase):
         self.assertEqual((self.root / "user.txt").read_bytes(), b"not from Xiaomi")
         self.assertEqual((self.root / "memo.m4a").read_bytes(), self.cloud.contents)
 
+    def test_save_and_rebuild_never_turn_invalid_limits_into_valid_settings(self):
+        for task_type, key, bad_values, error in (
+            ("contact", "contactSnapshotRetention", (1.5, -1, 366), "TASK_INVALID_RETENTION"),
+            ("recorder", "speedLimitKBps", (0.5, 100.75, True, 1048577), "TASK_INVALID_SPEED"),
+        ):
+            for value in bad_values:
+                task = {**self.task, "taskType": task_type, key: value}
+                for route, body in (("tasks/save", task), ("tasks/rebuild/preview", {"task": task})):
+                    with self.subTest(route=route, option=key, value=value):
+                        self.assertEqual(self.request(route, body, status=400)["errorCode"], error)
+        self.assertFalse(self.request("tasks")["tasks"])
+        # 512 is the UI steppers' increment, not a protocol granularity.
+        self.task["speedLimitKBps"] = 513
+        preview = self.preview()
+        self.wait(preview, "ready")
+        self.request("tasks/rebuild/confirm", {"previewId": preview, "decisions": {}})
+        self.wait(preview, "completed")
+        saved, = self.request("tasks")["tasks"]
+        self.assertEqual(saved["speedLimitKBps"], 513)
+        self.request("tasks/save", {**self.task, "id": saved["id"], "speedLimitKBps": 0})
+        updated, = self.request("tasks")["tasks"]
+        self.assertEqual(updated["speedLimitKBps"], 0)
+
     def test_cloud_failure_does_not_create_task_or_modify_backup(self):
         self.cloud.fail_list = True
         self.wait(self.preview(), "failed")

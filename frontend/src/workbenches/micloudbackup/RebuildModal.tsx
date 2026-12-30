@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { focusIfLost } from '../../components/useModalKeyboardFocus';
 import { ProgressBar } from '../../components/ProgressBar';
 import { mcbGet, mcbPost, MiCloudApiError } from './client';
 import {
@@ -82,12 +83,22 @@ export function RebuildModal({ draft, privateDir, accountLabel, onClose, onCompl
   const completedId = useRef('');
   const requestRef = useRef<AbortController | null>(null);
   const pending = useRef(false);
+  const actionHadFocus = useRef(false);
+  const resultBox = useRef<HTMLDivElement>(null);
+  const errorBox = useRef<HTMLDivElement>(null);
 
   const phase = snapshot?.state;
   const previewId = snapshot?.previewId;
   const groups = useMemo(() => groupRebuildEntries(snapshot?.entries ?? []), [snapshot?.entries]);
   const copied = useMemo(() => copiedPrimaries(groups, selections, overrides), [groups, selections, overrides]);
   const decisions = useMemo(() => buildRebuildDecisions(snapshot, selections, overrides), [snapshot, selections, overrides]);
+
+  useLayoutEffect(() => {
+    if (!busy && actionHadFocus.current && (phase || error)) {
+      actionHadFocus.current = false;
+      focusIfLost(errorBox.current ?? resultBox.current);
+    }
+  }, [busy, phase, error]);
 
   useEffect(() => () => requestRef.current?.abort(), []);
   useEffect(() => {
@@ -129,9 +140,10 @@ export function RebuildModal({ draft, privateDir, accountLabel, onClose, onCompl
   }, [snapshot, onCompleted]);
 
   const tooLarge = '单项选择超过 64 KiB。请用批量选择覆盖多数文件，减少单项例外后再确认；本次操作未执行。';
-  const post = async (action: 'preview' | 'confirm' | 'cancel') => {
+  const post = async (action: 'preview' | 'confirm' | 'cancel', trigger: HTMLButtonElement) => {
     if (pending.current || (action !== 'preview' && !previewId)) return;
     if (action === 'confirm' && (!decisions || !confirmed || phase !== 'ready' || uncertain)) return;
+    actionHadFocus.current = trigger.matches(':focus');
     const body = action === 'preview' ? { task: draft } : action === 'confirm' ? { previewId, ...decisions } : { previewId };
     if (action === 'confirm' && !rebuildConfirmFits(body)) {
       setError(tooLarge);
@@ -204,15 +216,15 @@ export function RebuildModal({ draft, privateDir, accountLabel, onClose, onCompl
         <div className="mcb-modal-footer-actions">
           {canClose ? <button type="button" className="hg-btn" onClick={onRequestClose}>返回配置</button> : null}
           {canLeaveUnconfirmed ? <button type="button" className="hg-btn" onClick={onClose}>离开预览（不等于取消）</button> : null}
-          {cancellable ? <button type="button" className="hg-btn" disabled={busy || cancelRequested} onClick={() => void post('cancel')} data-testid="mcb-rebuild-cancel">{cancelRequested ? '已请求取消，等待结束…' : '取消重建'}</button> : null}
+          {cancellable ? <button type="button" className="hg-btn" disabled={busy || cancelRequested} onClick={event => void post('cancel', event.currentTarget)} data-testid="mcb-rebuild-cancel">{cancelRequested ? '已请求取消，等待结束…' : '取消重建'}</button> : null}
           {canScan || (!phase && busy) ? (
-            <button type="button" className="hg-btn hg-btn-primary" disabled={busy} onClick={() => void post('preview')} data-testid="mcb-rebuild-scan">
+            <button type="button" className="hg-btn hg-btn-primary" disabled={busy} onClick={event => void post('preview', event.currentTarget)} data-testid="mcb-rebuild-scan">
               {busy ? '正在发起…' : phase ? '重新扫描' : '开始完整扫描'}
             </button>
           ) : null}
           {phase === 'ready' ? (
             <button type="button" className="hg-btn hg-btn-primary" disabled={busy || uncertain || !decisions || !confirmed}
-              onClick={() => void post('confirm')} data-testid="mcb-rebuild-confirm">确认并执行</button>
+              onClick={event => void post('confirm', event.currentTarget)} data-testid="mcb-rebuild-confirm">确认并执行</button>
           ) : null}
         </div>
       )}
@@ -225,36 +237,35 @@ export function RebuildModal({ draft, privateDir, accountLabel, onClose, onCompl
           <p>扫描会对照所选的云端内容，核对目录、文件摘要和可用的旧备份记录。仅凭同名或相同大小不会跳过下载。仅本地存在的文件不会被删除。</p>
           {!phase ? <p>扫描不会改写目标目录，也不会创建新任务。</p> : null}
         </div>
-        {error ? <div className="hg-modal-danger-box" role="alert">{error}
+        {error ? <div ref={errorBox} tabIndex={-1} className="hg-modal-danger-box" role="alert">{error}
           {canLeaveUnconfirmed ? <p>离开界面不代表执行已停止。若已提交操作，请返回任务列表核对结果，不要重复提交。</p> : null}
         </div> : null}
-        {active ? (
-          <div role="status" aria-live="polite" className="hg-modal-info-box">
-            <strong>{phase === 'scanning' ? '正在完整扫描本地和云端…' : '正在执行已确认的重建…'}</strong>
-            <p>{knownTotal ? `已处理 ${progress?.scanned} / ${progress?.total} 项` : '尚未取得可计算的总量，请耐心等待。'}</p>
-            {knownTotal ? <ProgressBar ariaLabel="原位重建进度" spec={{ kind: 'task', percent: Math.max(0, Math.min(100, (progress?.scanned ?? 0) / (progress?.total ?? 1) * 100)), phase: 'running' }} /> : (
-              <div className="hg-op-indeterminate-track" role="progressbar" aria-label="原位重建进行中"><div className="hg-op-indeterminate-bar" /></div>
-            )}
-            {phase === 'applying' ? <p>取消或失败可能保留已安全落盘的文件，重新执行前需要再次扫描，不能假定任务已创建。</p> : null}
-          </div>
-        ) : null}
-        {phase === 'cancelled' || phase === 'failed' || phase === 'expired' ? (
-          <div className="hg-modal-warn-box" role="status">
-            {phase === 'cancelled' ? '本次操作已取消。已完成的本地写入可能保留，请重新扫描。'
-              : phase === 'expired' ? '预览已失效，必须重新扫描和确认。'
-                : snapshot?.errorCode === 'REBUILD_CONFIG_ROLLBACK_FAILED' ? '请先核对任务配置，不要重新扫描。' : '未能完成重建，请检查提示后重新扫描。'}
-          </div>
-        ) : null}
-        {phase === 'completed' && !snapshot?.taskId ? (
-          <div className="hg-modal-danger-box" role="alert">服务端未返回已创建任务的标识，不能认定重建成功，请返回任务列表核对。</div>
-        ) : null}
-        {phase === 'ready' ? (
-          <>
-            <div className="hg-modal-info-box" role="status">
+        {phase && phase !== 'completed' ? (
+          <div ref={resultBox} tabIndex={-1} role="status"
+            className={active || phase === 'ready' ? 'hg-modal-info-box' : 'hg-modal-warn-box'}>
+            {active ? <>
+              <strong>{phase === 'scanning' ? '正在完整扫描本地和云端…' : '正在执行已确认的重建…'}</strong>
+              <p>{knownTotal ? `已处理 ${progress?.scanned} / ${progress?.total} 项` : '尚未取得可计算的总量，请耐心等待。'}</p>
+              {knownTotal ? <ProgressBar ariaLabel="原位重建进度" spec={{ kind: 'task', percent: Math.max(0, Math.min(100, (progress?.scanned ?? 0) / (progress?.total ?? 1) * 100)), phase: 'running' }} /> : (
+                <div className="hg-op-indeterminate-track" role="progressbar" aria-label="原位重建进行中"><div className="hg-op-indeterminate-bar" /></div>
+              )}
+              {phase === 'applying' ? <p>取消或失败可能保留已安全落盘的文件，重新执行前需要再次扫描，不能假定任务已创建。</p> : null}
+            </> : phase === 'ready' ? <>
               <strong>{snapshot?.complete === true ? '本次目录扫描已完成' : '扫描不完整，禁止提交'}</strong>
               <p>{snapshot?.evidenceStatus === 'same_task_archive' ? '存在服务端认定的可信旧记录；仍逐项校验磁盘摘要。' : '只有本次实际核验成功的文件才能复用；没有依据的文件不会标记为已备份。'}</p>
               <p>仅本地存在的文件不会被自动删除。没有相符摘要或文件目录冲突时，可能需要手动整理后重新扫描。</p>
-            </div>
+            </> : (
+              phase === 'cancelled' ? '本次操作已取消。已完成的本地写入可能保留，请重新扫描。'
+              : phase === 'expired' ? '预览已失效，必须重新扫描和确认。'
+                : snapshot?.errorCode === 'REBUILD_CONFIG_ROLLBACK_FAILED' ? '请先核对任务配置，不要重新扫描。' : '未能完成重建，请检查提示后重新扫描。'
+            )}
+          </div>
+        ) : null}
+        {phase === 'completed' && !snapshot?.taskId ? (
+          <div ref={errorBox} tabIndex={-1} className="hg-modal-danger-box" role="alert">服务端未返回已创建任务的标识，不能认定重建成功，请返回任务列表核对。</div>
+        ) : null}
+        {phase === 'ready' ? (
+          <>
             {(snapshot?.issues?.length ?? 0) > 0 ? (
               <div className="hg-modal-danger-box" role="alert">
                 扫描存在 {snapshot?.issues?.length} 项问题，不能执行。请处理后取消本预览并重新扫描。

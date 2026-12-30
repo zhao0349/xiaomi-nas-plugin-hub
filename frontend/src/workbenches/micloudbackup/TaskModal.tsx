@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { FolderBrowserModal } from '../../components/FolderBrowserModal';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { focusIfLost } from '../../components/useModalKeyboardFocus';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
 import { SegmentedControl } from '../../components/SegmentedControl';
 import { TimePicker } from '../../components/TimePicker';
@@ -23,6 +24,7 @@ import {
 import {
   driveSyncModeDesc,
   driveSyncModeLabel,
+  parseTaskLimit,
   taskTypeLabel,
   type MiCloudAccountSummary,
   type MiCloudAlbumItem,
@@ -266,16 +268,25 @@ export function TaskModal({
   const [errorDirTarget, setErrorDirTarget] = useState<'main' | 'private' | null>(null);
   const [errorField, setErrorField] = useState<TaskErrorField | null>(null);
 
+  const saveErrorBox = useRef<HTMLDivElement>(null);
+  const saveHadFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (error && !saving && saveHadFocus.current) {
+      saveHadFocus.current = false;
+      focusIfLost(saveErrorBox.current);
+    }
+  }, [error, errorSeq, saving]);
+
   const clearSaveError = useCallback(() => {
     setError('');
     setErrorDirTarget(null);
     setErrorField(null);
   }, []);
 
-  const showValidationError = useCallback((msg: string) => {
+  const showValidationError = useCallback((msg: string, field: TaskErrorField | null = null) => {
     setError(msg);
     setErrorDirTarget(null);
-    setErrorField(null);
+    setErrorField(field);
     setErrorSeq((s) => s + 1);
   }, []);
 
@@ -893,6 +904,16 @@ export function TaskModal({
       showValidationError('请填写任务名称、所属账号和目标目录');
       return;
     }
+    const retention = parseTaskLimit(contactSnapshotRetention, 365);
+    if (isContact && retention === null) {
+      showValidationError('历史快照保留数量须为 0 至 365 的整数（0 为无限保留）', 'retention');
+      return;
+    }
+    const speed = parseTaskLimit(speedLimitKBps, 1048576);
+    if (!isContact && !isSms && !isCalllog && speed === null) {
+      showValidationError('下载限速须为 0 至 1048576 的整数（KB/s，0 为不限速）', 'speed');
+      return;
+    }
     const submit = async (payload: Record<string, unknown>) => {
       if (rebuild) {
         // Keep one immutable server preview draft, never re-save a non-empty
@@ -923,7 +944,7 @@ export function TaskModal({
         audioTagBackfillMp3,
         schedule,
         dailyTime,
-        speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
+        speedLimitKBps: speed,
         enabled,
       });
       return;
@@ -945,7 +966,7 @@ export function TaskModal({
         driveSyncMode,
         schedule,
         dailyTime,
-        speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
+        speedLimitKBps: speed,
         realtimeEnabled,
         enabled,
       });
@@ -971,7 +992,7 @@ export function TaskModal({
         privateHideDot,
         schedule,
         dailyTime,
-        speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
+        speedLimitKBps: speed,
         realtimeEnabled,
         enabled,
       });
@@ -984,7 +1005,7 @@ export function TaskModal({
         accountId,
         taskType: 'contact',
         targetDir: targetDir.trim(),
-        contactSnapshotRetention: Math.max(0, Math.min(365, Math.floor(Number(contactSnapshotRetention) || 0))),
+        contactSnapshotRetention: retention,
         schedule,
         dailyTime,
         realtimeEnabled,
@@ -1047,7 +1068,7 @@ export function TaskModal({
       xmpSidecar,
       schedule,
       dailyTime,
-      speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
+      speedLimitKBps: speed,
       exifBackfillJpeg,
       realtimeEnabled,
       enabled,
@@ -1079,6 +1100,8 @@ export function TaskModal({
             {error ? (
               <div
                 key={errorSeq}
+                ref={saveErrorBox}
+                tabIndex={-1}
                 id={saveErrorId}
                 role="alert"
                 className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
@@ -1112,7 +1135,10 @@ export function TaskModal({
               <button
                 type="button"
                 className="hg-btn hg-btn-primary"
-                onClick={() => void handleSave()}
+                onClick={event => {
+                  saveHadFocus.current = event.currentTarget.matches(':focus');
+                  void handleSave();
+                }}
                 disabled={
                   saving ||
                   !name.trim() ||

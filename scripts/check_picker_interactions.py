@@ -15,6 +15,8 @@ import { FolderBrowserModal } from './frontend/src/components/FolderBrowserModal
 import { UpdateCenterDialog } from './frontend/src/components/UpdateCenterDialog';
 import { ModalStackHost } from './frontend/src/components/ModalStack';
 import { AdaptivePicker } from './frontend/src/components/AdaptivePicker';
+import { MiCloudBackupWorkbench } from './frontend/src/workbenches/MiCloudBackupWorkbench';
+import { setInlineWorkbenchRuntimeContext } from './frontend/src/lib/workbenchClient';
 import { DiagnosticsModal } from './frontend/src/components/DiagnosticsModal';
 import { newDiagnosticsQuery } from './frontend/src/lib/diagnosticsClient';
 import css from './frontend/src/index.css';
@@ -50,7 +52,10 @@ function App() {
     <button id="open-stack" onClick={()=>setModal('stack')}>Stack</button>
     <button id="updateCenterBtn" onClick={()=>setModal('updates')}>Updates</button>
     {modal==='updates' && <UpdateFixture onClose={()=>setModal('')}/>}
-    <NvrRecordingModePicker camera={{id:'demo',recordingMode:'motion',motionSensitivity:'medium'}}
+    <button id="open-backup" onClick={()=>{setInlineWorkbenchRuntimeContext('micloudbackup',
+      {basePath:'/fixture',marketPath:'/'});setModal('backup')}}>Backup</button>
+    {modal==='backup' && <MiCloudBackupWorkbench/>}
+    <NvrRecordingModePicker ctx={{basePath:'/fixture'}} camera={{id:'demo',recordingMode:'motion',motionSensitivity:'medium'}}
       disabled={false} onUpdated={()=>{}}/>
     <Wheel allDisabled={false}/><Wheel allDisabled={true}/>
     <DesktopCases/>
@@ -107,10 +112,10 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
 
     def focus(selector):
         js(f'{select(selector)}.focus()')
-        wait(f'r.activeElement === {select(selector)}')
+        wait(f'!!{select(selector)} && r.activeElement === {select(selector)}')
 
     def check_focus(selector):
-        wait(f'r.activeElement === {select(selector)}')
+        wait(f'!!{select(selector)} && r.activeElement === {select(selector)}')
 
     def press(key, shift=False):
         code = {'Tab': 9, 'ArrowRight': 39, 'ArrowDown': 40, 'Escape': 27, 'Enter': 13, 'End': 35}[key]
@@ -297,4 +302,79 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         press('Enter')
         wait("r.activeElement?.getAttribute('role') === 'listbox'")
         press('Escape')
+
+        # Delayed service responses exercise the actual controls while they are busy.
+        js("""(window.fetch=async (path,init)=>{
+          const respond=data=>Response.json({ok:true,...data});
+          if (path.includes('recording-mode') || path.endsWith('runs/settings'))
+            return new Promise(done=>{window.answer=data=>done(respond(data));});
+          if(path.endsWith('/state')) return respond({accounts:[{accountId:'a',nickname:'Test'}],tasks:[],recentRuns:[],
+            queue:{activeTaskId:null,queuedTaskIds:[]}, runHistoryLimit:30, inPlaceRebuildAvailable:true});
+          if(path.endsWith('tasks/save')) {
+            await new Promise(done=>setTimeout(done,20));
+            return respond({ok:false,errorCode:'TASK_DIR_NOT_EMPTY',error:'目录非空'});
+          }
+          if(path.includes('tasks/rebuild/')) return respond({previewId:'fixture',complete:true,entries:[],
+            state:path.endsWith('/preview')?'scanning':path.endsWith('/cancel')?'cancelled':'ready'});
+          return respond({albums:[]});
+        }, true)""")
+        for control, move_away in (('[data-testid=nvr-mode-demo-option-continuous]', True),
+                                   ('.nvr-motion-sensitivity [role=radio][aria-checked=true]', False)):
+            focus(trigger)
+            press('Enter')
+            wait(f'!!{select(control)}')
+            focus(control)
+            press('Enter' if move_away else 'ArrowRight')
+            check_focus(trigger)
+            wait(f'{select(trigger)}.getAttribute("aria-busy")==="true"')
+            if move_away:
+                focus('#open-backup')
+            js('window.answer({camera:{id:"demo",recordingMode:"continuous"}})' if move_away else
+               'window.answer({ok:false,error:"Busy fixture"})')
+            wait(f'!{select(trigger)}.hasAttribute("aria-busy")')
+            check_focus('#open-backup' if move_away else trigger)
+            if not move_away:
+                wait('!!q(".nvr-mode-error button")')
+                press('Tab')
+                check_focus('.nvr-mode-error button')
+
+        js('q("#open-backup").click()')
+        add = '[data-testid=mcb-add-task-btn]'
+        wait(f'{select(add)}?.getAttribute("aria-label")==="新建备份任务"')
+        js('q("[aria-label=小米云备份视图]").querySelectorAll("button")[2].click()')
+        limit = '[data-testid=mcb-runs-limit-picker-trigger]'
+        wait(f'!!{select(limit)}')
+        focus(limit)
+        press('Enter')
+        press('End')
+        press('Enter')
+        wait(f'{select(limit)}.getAttribute("aria-busy")==="true"')
+        check_focus(limit)
+        js('window.answer({runHistoryLimit:100,recentRuns:[],deletedCount:0})')
+        wait(f'{select(limit)}.textContent.includes("100")')
+        check_focus(limit)
+        js('q("[aria-label=小米云备份视图]").querySelector("button").click()')
+        js(f'{select(add)}.click()')
+        save = '[data-testid=mcb-task-save-btn]'
+        wait(f'!!{select(save)} && !{select(save)}.disabled')
+        js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+        focus(save)
+        press('Enter')
+        check_focus('[data-testid=mcb-task-save-error]')
+        press('Tab')
+        check_focus('[data-testid=mcb-task-error-browse-btn]')
+        launch = '[data-testid=mcb-task-rebuild-btn]'
+        focus(launch)
+        press('Enter')
+        scan = '[data-testid=mcb-rebuild-scan]'
+        wait(f'!!{select(scan)}')
+        js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+        focus(scan)
+        press('Enter')
+        wait('r.activeElement?.textContent.includes("本次目录扫描已完成") && r.activeElement?.getAttribute("role")==="status"')
+        focus('[data-testid=mcb-rebuild-cancel]')
+        press('Enter')
+        wait('r.activeElement?.textContent.includes("本次操作已取消") && r.activeElement?.getAttribute("role")==="status"')
+        press('Escape')
+        check_focus(launch)
     print('Picker keyboard and wheel regressions passed (document + ShadowRoot).')

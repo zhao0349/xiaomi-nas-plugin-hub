@@ -85,7 +85,7 @@ export function NvrRecordingModePicker({ camera, ctx, disabled, onUpdated }: {
   }
   return <div ref={position.anchor} className="nvr-mode-picker">
     <AdaptivePicker<NvrRecordingMode> label="录像模式" sheetTitle="选择录像模式" variant="dual-line"
-      options={options} value={mode} disabled={busy || disabled} testId={'nvr-mode-' + camera.id}
+      options={options} value={mode} disabled={disabled} busy={busy} testId={'nvr-mode-' + camera.id}
       triggerLabel={mode === 'motion' ? '画面变动录像 · ' + sensitivityLabel + '灵敏度' : undefined}
       onOpen={(event, mobile) => {
         setDraft(sensitivity);

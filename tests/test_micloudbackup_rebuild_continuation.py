@@ -159,16 +159,18 @@ class ContinuedRebuildTest(unittest.TestCase):
             book.commit_rebuild("t", synced_items=[], decisions=[decision("a","相册/x.jpg")], scope=f.ledger.rebuild_scope(task))
             dst = data / "backup" / "相册" / "x.jpg"; dst.parent.mkdir(parents=True); dst.write_bytes(b"owner original")
             with mock.patch.object(f.service,"download_and_decrypt_item",side_effect=AssertionError("must not download")):
-                for raw,failed in [(b"version one",0),(b"version two",1)]:
+                for cloud_sha, failed in ((None,0), (digest(b"version one"),0), (digest(b"version two"),1),
+                                          (None,1), ("unknown",1), (digest(b"version two"),1), (digest(b"version one"),0)):
                     result = stats()
                     svc._process_single_item(task=task, client=None, ledger=book, gallery_keys={}, album_names={},
-                        item={"id":"a","fileName":"x.jpg","sha1":digest(raw)}, album_id="album", is_shared=False,
+                        item={"id":"a","fileName":"x.jpg","sha1":cloud_sha}, album_id="album", is_shared=False,
                         cancel_event=threading.Event(), stats=result)
                     self.assertEqual(result["failed"], failed)
                     self.assertEqual(result["skipped"], 1-failed)
                     self.assertFalse(book.is_item_synced("t","a"))
                     self.assertEqual(dst.read_bytes(),b"owner original")
-                self.assertEqual(book.list_failed_items("t")[0]["errorCode"],"REBUILD_LOCAL_RETAINED")
+                    self.assertEqual([r["errorCode"] for r in book.list_failed_items("t")],
+                                     ["REBUILD_LOCAL_RETAINED"] if failed else [])
 
     def test_normal_recording_replaces_only_verified_rebuild_copy_on_cloud_update(self):
         with f._isolated_micloud_fixture(lambda *_: self.fail("unauthorized cloud access")) as (svc, _, data, aid):
@@ -239,7 +241,7 @@ class ContinuedRebuildTest(unittest.TestCase):
             side = decision("sidecar:a", "photo.jpg.xmp", "keep_both", actual, old)
             book.commit_rebuild("t",scope=f.ledger.rebuild_scope(task),synced_items=[verified("a","photo.jpg")],
                                 decisions=[dict(side,generated=True)])
-            root=data/"backup";root.mkdir();(root/"photo.jpg.xmp").write_bytes(b"retained");(root/actual).write_bytes(old)
+            root=data/"backup";root.mkdir();(root/"photo.jpg").write_bytes(b"version one");(root/"photo.jpg.xmp").write_bytes(b"retained");(root/actual).write_bytes(old)
             with mock.patch.object(f.service,"download_and_decrypt_item",side_effect=AssertionError("must not download")):
                 svc._process_single_item(task=task,client=None,ledger=book,gallery_keys={},album_names={"album":"album"},
                     item=item,album_id="album",is_shared=False,cancel_event=threading.Event(),stats=stats())
