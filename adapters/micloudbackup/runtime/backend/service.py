@@ -630,8 +630,9 @@ class MiCloudBackupService:
         safe = re.sub(r"[^A-Za-z0-9:._-]", "_", str(task_id or "").strip())
         if mode in ("verify", "repair"):
             return f"micloudbackup:verify:{safe}"[:96]
-        task_key = f"micloudbackup:task:{safe}"[:96]
-        return task_key + ":local-only" if mode == "local_only" else task_key
+        if mode == "local_only":
+            return f"micloudbackup:task:{safe[:66]}:local-only"
+        return f"micloudbackup:task:{safe}"[:96]
 
     @staticmethod
     def _notif_title(task_name: str, mode: str, task_type: str = "gallery") -> str:
@@ -2559,6 +2560,7 @@ class MiCloudBackupService:
                     or str(meta.get("status") or "ok") == "auth_expired"
                     or not bool(task.get("enabled", True))
                     or not bool(task.get("realtimeEnabled", False))
+                    or bool(task.get("rebuildPending", False))
                 ):
                     self._blocked_realtime_tasks.discard(tid)
                 bcode, _ = self._compute_task_block_locked(tid)
@@ -8118,6 +8120,7 @@ class MiCloudBackupService:
                 and str(t.get("taskType") or "gallery") in target_types
                 and bool(t.get("enabled", True))
                 and bool(t.get("realtimeEnabled", False))
+                and not bool(t.get("rebuildPending", False))
                 and not (
                     only_todo_wm
                     and str(t.get("taskType") or "") == "note"
@@ -8142,6 +8145,7 @@ class MiCloudBackupService:
                     or str(meta.get("status") or "ok") == "auth_expired"
                     or not bool(task.get("enabled", True))
                     or not bool(task.get("realtimeEnabled", False))
+                    or bool(task.get("rebuildPending", False))
                 ):
                     return
                 res = self.enqueue_task(tid, mode="sync", trigger_type="realtime")

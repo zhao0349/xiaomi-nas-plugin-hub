@@ -1171,10 +1171,69 @@ class AccountLedger:
 
     def _retain_rebuild_source_locked(self, task_id: str, scope: RebuildLedgerScope, keep_existing: bool) -> None:
         key = scope.source_key
-        # An unfinished replacement must not overwrite the previous snapshot
-        # with only those items and directory reservations reached so far.
-        if keep_existing and self._conn.execute("SELECT 1 FROM rebuild_sources WHERE source_key = ?", (key,)).fetchone():
-            return
+        if keep_existing:
+            has_items = self._conn.execute(
+                "SELECT 1 FROM synced_items WHERE task_id = ? AND cloud_deleted = 0 LIMIT 1",
+                (task_id,),
+            ).fetchone() is not None
+            new_segments = self._drive_path_segments_locked(task_id) if scope.task_type == "drive" else []
+            if not has_items and not new_segments:
+                return
+            existing = self._conn.execute(
+                "SELECT binding FROM rebuild_sources WHERE source_key = ?",
+                (key,),
+            ).fetchone()
+            if existing is not None:
+                if existing["binding"] != scope.binding:
+                    return
+                if has_items:
+                    self._conn.execute(
+                        """INSERT INTO rebuild_source_items
+                            SELECT ?, item_id, album_id, is_shared, file_name, rel_path, size_bytes,
+                                   sha1, disk_sha1, media_type, mime_type, date_taken_ms
+                            FROM synced_items WHERE task_id = ? AND cloud_deleted = 0
+                            ON CONFLICT(source_key, item_id) DO UPDATE SET
+                                album_id = excluded.album_id,
+                                is_shared = excluded.is_shared,
+                                file_name = excluded.file_name,
+                                rel_path = excluded.rel_path,
+                                size_bytes = excluded.size_bytes,
+                                sha1 = excluded.sha1,
+                                disk_sha1 = excluded.disk_sha1,
+                                media_type = excluded.media_type,
+                                mime_type = excluded.mime_type,
+                                date_taken_ms = excluded.date_taken_ms
+                            WHERE excluded.disk_sha1 != '' OR rebuild_source_items.disk_sha1 = ''""",
+                        (key, task_id),
+                    )
+                if new_segments:
+                    existing_rows = self._conn.execute(
+                        "SELECT parent_id, node_id, base_key, segment FROM rebuild_source_drive_segments WHERE source_key = ?",
+                        (key,),
+                    ).fetchall()
+                    existing_identities: set[tuple[str, str, str]] = set()
+                    occupied_slots: dict[tuple[str, str], str] = {}
+                    for row in existing_rows:
+                        parent_id, node_id, base_key, segment = tuple(row)
+                        existing_identities.add((parent_id, node_id, base_key))
+                        occupied_slots[(parent_id, drive_smb_name_key(segment))] = node_id
+                    to_insert: list[tuple[str, str, str, str, str]] = []
+                    for parent_id, node_id, base_key, segment in new_segments:
+                        identity = (parent_id, node_id, base_key)
+                        slot = (parent_id, drive_smb_name_key(segment))
+                        if identity in existing_identities:
+                            continue
+                        if slot in occupied_slots and occupied_slots[slot] != node_id:
+                            continue
+                        existing_identities.add(identity)
+                        occupied_slots[slot] = node_id
+                        to_insert.append((key, parent_id, node_id, base_key, segment))
+                    if to_insert:
+                        self._conn.executemany(
+                            "INSERT INTO rebuild_source_drive_segments VALUES (?, ?, ?, ?, ?)",
+                            to_insert,
+                        )
+                return
         self._discard_rebuild_source_locked(key)
         self._conn.execute("INSERT INTO rebuild_sources VALUES (?, ?)", (key, scope.binding))
         # Do not archive locally generated payloads, failed request contents,

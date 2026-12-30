@@ -107,13 +107,26 @@ export function MiCloudBackupWorkbench() {
 
   const { renderRebuildReport, reportModal } = useRebuildReport(tab === 'runs');
   const [compactRuns, setCompactRuns] = useState(() =>
-    typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches);
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(max-width: 768px)').matches);
   useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mq = window.matchMedia('(max-width: 768px)');
     const update = () => setCompactRuns(mq.matches);
     update();
-    mq.addEventListener('change', update);
-    return () => mq.removeEventListener('change', update);
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', update);
+      return () => {
+        if (typeof mq.removeEventListener === 'function') mq.removeEventListener('change', update);
+      };
+    }
+    if (typeof mq.addListener === 'function') {
+      mq.addListener(update);
+      return () => {
+        if (typeof mq.removeListener === 'function') mq.removeListener(update);
+      };
+    }
+    return undefined;
   }, []);
 
   const toggleRunExpanded = useCallback((runId: string) => {

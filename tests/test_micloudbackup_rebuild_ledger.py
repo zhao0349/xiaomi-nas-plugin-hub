@@ -76,23 +76,73 @@ class RetiredRebuildEvidenceTest(unittest.TestCase):
             with self.assertRaises(service.MiCloudError) as rejected:
                 svc.save_task(payload)
             self.assertEqual(rejected.exception.code, "TASK_DIR_NOT_EMPTY")
-            # Cancelled replacement cannot retire its empty/partial rows over the original proof.
+            # Cancelled replacement merges any verified progress without discarding prior proof.
             replacement = svc.start_rebuild(payload)["taskId"]
             record(book, replacement, "partial", "partial.jpg")
             svc.stop_task(replacement)
             svc.delete_task(replacement)
-            self.assertEqual(book.get_rebuild_evidence(scope), evidence)
+            merged_evidence = book.get_rebuild_evidence(scope)
+            self.assertEqual([row["itemId"] for row in merged_evidence], ["partial", "photo"])
+            self.assertEqual(next(row for row in merged_evidence if row["itemId"] == "photo"), evidence[0])
             self.assertFalse(book.is_item_synced(replacement, "partial"))
             # The evidence is persistent, not an in-memory task tombstone.
             reopened = ledger.AccountLedger(book.db_path)
             try:
-                self.assertEqual(reopened.get_rebuild_evidence(scope), evidence)
+                self.assertEqual(reopened.get_rebuild_evidence(scope), merged_evidence)
                 self.assertEqual(reopened.journal_mode(), "delete")
             finally:
                 reopened.close()
             db = book.db_path
             svc.delete_account(aid)
             self.assertFalse(db.exists())
+
+    def test_empty_keep_existing_does_not_create_tombstone_and_different_binding_is_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = ledger.AccountLedger(Path(tmp) / "fixture.sqlite3")
+            self.addCleanup(book.close)
+            scope = ledger.rebuild_scope(gallery_task())
+            book.delete_task_records("empty_pending", retain_rebuild_scope=scope, keep_existing_source=True)
+            row = book._conn.execute(
+                "SELECT 1 FROM rebuild_sources WHERE source_key = ?", (scope.source_key,)
+            ).fetchone()
+            self.assertIsNone(row)
+
+            # Existing snapshot with a different binding must not be overwritten.
+            record(book, "orig", "kept", "kept.jpg")
+            book.delete_task_records("orig", retain_rebuild_scope=scope)
+            other_scope = ledger.rebuild_scope(gallery_task(dirPreset="ym_flat"))
+            self.assertEqual(other_scope.source_key, scope.source_key)
+            self.assertNotEqual(other_scope.binding, scope.binding)
+            record(book, "cand", "new_item", "new.jpg")
+            book.delete_task_records("cand", retain_rebuild_scope=other_scope, keep_existing_source=True)
+            self.assertEqual([r["itemId"] for r in book.get_rebuild_evidence(scope)], ["kept"])
+            self.assertEqual(book.get_rebuild_evidence(other_scope), [])
+
+    def test_drive_keep_existing_merges_segments_without_slot_collision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = ledger.AccountLedger(Path(tmp) / "fixture.sqlite3")
+            self.addCleanup(book.close)
+            task = {
+                "accountId": "a1",
+                "taskType": "drive",
+                "targetDir": ROOT,
+                "dirPreset": "flat",
+                "driveFolderId": "0",
+                "driveFolderPath": "",
+            }
+            scope = ledger.rebuild_scope(task)
+            book.reserve_drive_path_segments("t1", [("0", "n1", "docs", "Docs")])
+            book.delete_task_records("t1", retain_rebuild_scope=scope)
+
+            book.reserve_drive_path_segments("t2", [
+                ("0", "n2", "docs", "docs"),     # collides with n1's slot (case-insensitive)
+                ("0", "n3", "notes", "Notes"),   # new non-conflicting segment
+            ])
+            book.delete_task_records("t2", retain_rebuild_scope=scope, keep_existing_source=True)
+            self.assertEqual(
+                book.get_rebuild_drive_segments(scope),
+                [("0", "n1", "docs", "Docs"), ("0", "n3", "notes", "Notes")],
+            )
 
     def test_delete_config_failure_rolls_back_evidence_and_old_ledger(self):
         with fixture._isolated_micloud_fixture(lambda *_: None) as (svc, _, data, aid):

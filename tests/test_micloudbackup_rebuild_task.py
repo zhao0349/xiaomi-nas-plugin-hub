@@ -185,3 +185,40 @@ class RebuildTaskTests(RebuildWsgiMixin, unittest.TestCase):
         rebound = self.request("tasks/save", {**replacement, "targetDir": task["targetDir"] + "-new"})["task"]
         self.assertEqual(rebound["accountId"], "replacement")
         self.assertFalse(rebound["rebuildPending"])
+
+    def test_realtime_trigger_skips_rebuild_pending_task_while_running_sibling_task(self):
+        _, root = self.fixture()
+        (root / "memo.m4a").write_bytes(self.cloud.contents)
+        gallery = {
+            "name": "相册重建",
+            "accountId": self.aid,
+            "taskType": "gallery",
+            "targetDir": "/nas/pool0/u100/data/archive",
+            "schedule": "manual",
+            "dirPreset": "ym_flat",
+            "selectedAlbumIds": ["album"],
+            "realtimeEnabled": True,
+        }
+        pending_id = self.request("tasks/rebuild/start", gallery)["taskId"]
+        self.assertTrue(self.request("tasks/stop", {"taskId": pending_id})["stopped"])
+        sibling_dir = root.parent / "sibling"
+        sibling_dir.mkdir()
+        sibling_id = self.request("tasks/save", {
+            **gallery,
+            "name": "常规相册",
+            "targetDir": "/nas/pool0/u100/data/sibling",
+        })["task"]["id"]
+        self.assertTrue(self.svc._tasks[pending_id]["realtimeEnabled"])
+        self.assertTrue(self.svc._tasks[sibling_id]["realtimeEnabled"])
+        with mock.patch.object(self.svc, "_record_auto_trigger_block") as blocked:
+            self.svc._handle_realtime_trigger(self.aid, frozenset({"micloud.gallery.sync"}))
+            self.svc._enqueue_realtime_task(pending_id)
+            blocked.assert_not_called()
+        with self.svc._queue_cond:
+            queued_ids = [j["taskId"] for j in self.svc._queue]
+        self.assertIn(sibling_id, queued_ids)
+        self.assertNotIn(pending_id, queued_ids)
+
+        notif = self.svc._notif_id("x" * 120, "local_only")
+        self.assertLessEqual(len(notif), 96)
+        self.assertTrue(notif.endswith(":local-only"))
