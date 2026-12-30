@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -268,10 +269,14 @@ def git(
     auth_ctx = contextlib.nullcontext()
     remote_url = cnb_remote or cnb_git_remote()
     parsed_remote = urlsplit(remote_url)
-    needs_cnb_auth = push or (
-        transport and parsed_remote.scheme in {"http", "https"} and (parsed_remote.hostname or "").endswith("cnb.cool") and bool(token)
+    trusted_cnb = (
+        parsed_remote.scheme == "https" and parsed_remote.hostname == "cnb.cool"
+        and parsed_remote.port in (None, 443) and parsed_remote.username is None
+        and parsed_remote.password is None and not parsed_remote.query and not parsed_remote.fragment
     )
-    if needs_cnb_auth and parsed_remote.scheme in {"http", "https"}:
+    if push and parsed_remote.scheme in {"http", "https"} and not trusted_cnb:
+        raise MirrorError("Authenticated CNB pushes require the official HTTPS Git remote")
+    if transport and trusted_cnb and (push or token):
         if not token:
             raise MirrorError("Pushing to CNB requires CNB_TOKEN")
         for key in list(env):
@@ -747,7 +752,7 @@ def cnb_assets_by_name(release: dict | None) -> dict[str, dict]:
     return assets
 
 
-def compute_receipt(source_assets: dict[str, dict], remote_assets: dict[str, dict]) -> str | None:
+def compute_receipt(source_assets: dict[str, dict], remote_assets: dict[str, dict], bundle_pins: dict[str, str] | None = None) -> str | None:
     parts: list[str] = []
     for name in sorted(source_assets):
         src = source_assets[name]
@@ -762,7 +767,8 @@ def compute_receipt(source_assets: dict[str, dict], remote_assets: dict[str, dic
         if dst.get("hash_algo") == "sha256" and dst.get("hash_value"):
             if str(dst["hash_value"]).lower() != expected_hex:
                 return None
-        parts.append(f"{name}:{dst.get('id', '')}:{src['size']}:{expected_hex}")
+        inner = (bundle_pins or {}).get(name)
+        parts.append(f"{name}:{dst.get('id', '')}:{src['size']}:{expected_hex}" + (f":bundle:{inner}" if inner else ""))
     digest = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:24]
     return f"<!-- cnb-mirror-verified:v1 {digest} -->"
 
@@ -807,6 +813,21 @@ def _compose_release_body(source_release: dict, receipt: str | None) -> str:
     return base_body
 
 
+def verify_package_digest(path: Path, expected: str) -> None:
+    with zipfile.ZipFile(path) as envelope:
+        if sorted(envelope.namelist()) != ["package.sig", "package.zip"]:
+            raise MirrorError(f"Unexpected package envelope: {path.name}")
+        member = envelope.getinfo("package.zip")
+        if member.file_size > MAX_PACKAGE_BYTES:
+            raise MirrorError(f"Package bundle exceeds the size limit: {path.name}")
+        with envelope.open(member) as body:
+            h = hashlib.sha256()
+            for part in iter(lambda: body.read(CHUNK), b""):
+                h.update(part)
+    if h.hexdigest() != expected:
+        raise MirrorError(f"Signed catalog bundle digest mismatch: {path.name}")
+
+
 def sync_releases(
     releases: list[dict],
     *,
@@ -815,10 +836,11 @@ def sync_releases(
     token: str,
     mirrors: list[str] | tuple[str, ...] = (),
     force: bool = False,
-) -> dict[str, dict[str, int]]:
+    catalog_pins: dict[tuple[str, str], str] | None = None,
+) -> dict[str, dict[str, tuple[int, str]]]:
     existing = cnb_list_releases(api_base, slug, token)
     latest_hub_tag = _latest_stable_hub_tag(releases)
-    verified_sizes: dict[str, dict[str, int]] = {}
+    verified_assets: dict[str, dict[str, tuple[int, str]]] = {}
 
     for rel in releases:
         tag = rel["tag_name"]
@@ -840,31 +862,38 @@ def sync_releases(
             cnb_rel = cnb_release_by_tag(api_base, slug, tag, token) or cnb_rel
 
         remote_assets = cnb_assets_by_name(cnb_rel)
-        current_receipt = compute_receipt(src_assets, remote_assets)
+        pins = {name: digest for (rel_tag, name), digest in (catalog_pins or {}).items() if rel_tag == tag}
+        current_receipt = compute_receipt(src_assets, remote_assets, pins)
         current_body = cnb_rel.get("body") or ""
         missing_or_stale = [
             name for name, src in src_assets.items()
             if force or not _asset_already_verified(src, remote_assets.get(name), body=current_body, receipt=current_receipt)
         ]
 
-        if missing_or_stale:
+        # One-time read on upgrading an old receipt, then reuse the verified binding.
+        check_bundles = set(pins) & src_assets.keys() if not (current_receipt and current_body.rstrip().endswith(current_receipt)) else set()
+        to_read = set(missing_or_stale) | check_bundles
+        if to_read:
             with tempfile.TemporaryDirectory(prefix="xmhub-cnb-assets-") as tmp:
                 tmp_dir = Path(tmp)
-                for name in missing_or_stale:
+                for name in sorted(to_read):
                     src = src_assets[name]
                     source_url = src.get("browser_download_url") or f"{GITHUB}/releases/download/{tag}/{name}"
                     local_file = tmp_dir / name
                     print(f"[CNB sync] Fetching {tag}/{name} ({src['size']} bytes)...", flush=True)
                     download_source_asset(source_url, src, local_file, mirrors=mirrors)
-                    print(f"[CNB sync] Uploading {tag}/{name} to CNB release {cnb_rel['id']}...", flush=True)
-                    upload_cnb_asset(api_base, slug, str(cnb_rel["id"]), local_file, name, src["size"], token)
+                    if name in pins:
+                        verify_package_digest(local_file, pins[name])
+                    if name in missing_or_stale:
+                        print(f"[CNB sync] Uploading {tag}/{name} to CNB release {cnb_rel['id']}...", flush=True)
+                        upload_cnb_asset(api_base, slug, str(cnb_rel["id"]), local_file, name, src["size"], token)
                     local_file.unlink(missing_ok=True)
             cnb_rel = cnb_release_by_tag(api_base, slug, tag, token)
             if cnb_rel is None:
                 raise MirrorError(f"CNB release disappeared after upload: {tag}")
             remote_assets = cnb_assets_by_name(cnb_rel)
 
-        final_receipt = compute_receipt(src_assets, remote_assets)
+        final_receipt = compute_receipt(src_assets, remote_assets, pins)
         if src_assets and final_receipt is None:
             raise MirrorError(f"CNB release {tag} failed post-upload attachment verification")
 
@@ -888,9 +917,9 @@ def sync_releases(
                 token=token,
             )
 
-        verified_sizes[tag] = {name: asset["size"] for name, asset in src_assets.items()}
+        verified_assets[tag] = {name: (asset["size"], asset["digest"][7:]) for name, asset in src_assets.items()}
 
-    return verified_sizes
+    return verified_assets
 
 
 def entries(repo: Path, commit: str):
@@ -964,7 +993,7 @@ def verify_and_inspect_catalog(
     directory: Path,
     public_key: Path,
     *,
-    verified_inventory: dict[str, dict[str, int]] | None = None,
+    verified_inventory: dict[str, dict[str, tuple[int, str]]] | None = None,
 ) -> tuple[str, set[str], list[str] | None]:
     for name, meta in entries(repo, source_commit):
         if (
@@ -1007,7 +1036,7 @@ def verify_and_inspect_catalog(
         if tag:
             tags.add(tag)
         if verified_inventory is not None and tag and asset:
-            if verified_inventory.get(tag, {}).get(asset) != size:
+            if verified_inventory.get(tag, {}).get(asset, (None, None))[0] != size:
                 raise MirrorError(f"CNB does not have verified attachment {tag}/{asset}")
     if (directory / "icons").is_dir() and set((directory / "icons").glob("*")) != icons:
         raise MirrorError("Catalog contains undeclared icons")
@@ -1177,6 +1206,9 @@ def run_sync(
                 token=resolved_token,
                 mirrors=effective_mirrors,
                 force=force,
+                catalog_pins={(pkg["releaseTag"], pkg["assetName"]): pkg["sha256"]
+                              for pkg in json.loads((tmp_path / "verify-catalog/catalog.json").read_bytes())["packages"]
+                              if pkg.get("releaseTag") and pkg.get("assetName")},
             )
 
             # Re-verify catalog & stable against the CNB verified inventory before advancing branches.
@@ -1185,7 +1217,7 @@ def run_sync(
             )
             if stable_manifest is not None:
                 stag = stable_manifest["releaseTag"]
-                if verified_inventory.get(stag, {}).get(stable_manifest["assetName"]) != stable_manifest["assetSize"]:
+                if verified_inventory.get(stag, {}).get(stable_manifest["assetName"]) != (stable_manifest["assetSize"], stable_manifest["sha256"]):
                     raise MirrorError(f"CNB does not have verified Hub archive {stag}/{stable_manifest['assetName']}")
                 sig_name = f"{stable_manifest['assetName']}.sig"
                 if sig_name not in verified_inventory.get(stag, {}):

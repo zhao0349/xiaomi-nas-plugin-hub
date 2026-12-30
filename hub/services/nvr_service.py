@@ -169,7 +169,29 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
                 or epoch != self.server.revocations.epoch or self.server.revocations.is_digest_revoked(parent, epoch)):
             raise _forbidden()
 
+        next_check = 0.0
+        authorized = True
+        def stream_allowed():
+            nonlocal next_check, authorized
+            now = time.monotonic()
+            if not authorized or now < next_check:
+                return authorized
+            next_check = now + 2.0
+            try:
+                authorized = (pin == self.server.installation(entry)
+                              and epoch == self.server.revocations.epoch
+                              and not self.server.revocations.is_digest_revoked(parent, epoch))
+            except (SecurityBoundaryError, OSError):
+                authorized = False
+            return authorized
+        return stream_allowed
+
+    def end_headers(self):
+        self._media_response_started = True
+        super().end_headers()
+
     def _media_request(self):
+        self._media_response_started = False
         try:
             url = urlsplit(self.path)
             path = url.path
@@ -186,9 +208,11 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
                 raise _forbidden()
             else:
                 return False
-            self._authorize_media(entry)
+            self._media_stream_allowed = self._authorize_media(entry)
             self.server.record_user_activity()
             with self.server._active_media_lock:
+                if self.server._active_media_streams >= max(1, self.server.max_concurrent_requests - 2):
+                    raise SecurityBoundaryError("NVR_MEDIA_BUSY", "同时播放的连接过多，请关闭不需要的播放器后重试", 503)
                 self.server._active_media_streams += 1
             try:
                 self.server.media.serve(self, subpath, parse_qs(url.query, keep_blank_values=True))
@@ -196,14 +220,19 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
                 with self.server._active_media_lock:
                     self.server._active_media_streams = max(0, self.server._active_media_streams - 1)
         except SecurityBoundaryError as exc:
-            if self.command == "HEAD":
+            if self._media_response_started:
+                self.close_connection = True
+            elif self.command == "HEAD":
                 self.send_error(exc.status)
             else:
                 self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except (ValueError, OSError):
-            self.send_error(400, "Invalid media request")
+            if self._media_response_started:
+                self.close_connection = True
+            else:
+                self.send_error(400, "Invalid media request")
         return True
 
     def do_GET(self):

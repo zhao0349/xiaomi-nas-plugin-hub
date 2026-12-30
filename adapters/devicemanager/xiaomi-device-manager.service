@@ -1,6 +1,6 @@
 [Unit]
 Description=Xiaomi NAS Unified Device Manager (Plugin Hub)
-After=network.target
+After=network.target xiaomi-plugin-hub-restore.service
 
 [Service]
 Type=simple
@@ -20,7 +20,7 @@ Environment=STATE_DIR=/data/plugin/xiaomi-device-manager/state
 Environment=POOL_MOUNT=/nas/pool0
 Environment=DOCKER_BIN=/data/docker/docker
 Environment=SMARTCTL_BIN=/usr/sbin/smartctl
-ExecStart=/usr/bin/python3 /data/plugin/xiaomi-device-manager/current/server.py --unix-socket /run/xiaomi-device-manager/http.sock --socket-group www-data
+ExecStart=/usr/bin/python3 /data/plugin/xiaomi-device-manager/current/server.py --unix-socket /run/xiaomi-device-manager/http.sock --socket-group www-data --native-access-file /data/plugin/xiaomi-device-manager/native-access.json --proxy-token-file /data/plugin/xiaomi-device-manager/gateway-proxy-token
 Restart=on-failure
 RestartSec=3
 

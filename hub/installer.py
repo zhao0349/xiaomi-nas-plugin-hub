@@ -42,7 +42,7 @@ from .native_entry import (
     socket_bridge_enabled,
 )
 from .version import HUB_VERSION
-from .registry import RegistryCoordinator, RegistryError, atomic_write_json
+from .registry import RegistryCoordinator, RegistryError, atomic_write_json, is_official_system_app
 from .security import SecurityBoundaryError, read_regular_file_bytes
 from .signing import (
     SignatureError,
@@ -91,15 +91,6 @@ def _is_official_app_installed(record: dict[str, Any]) -> bool:
     return True
 
 
-def _is_official_system_app(record: dict[str, Any], info: dict[str, Any]) -> bool:
-    raw = info["system"] if "system" in info else record.get("system")
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, int):
-        return raw == 1
-    if isinstance(raw, str):
-        return raw.strip().lower() in {"true", "1", "yes", "on"}
-    return False
 HUB_BOOT_CRON_FILENAME = "xiaomi-plugin-hub-restore"
 HUB_BOOT_CRON_TARGET = f"/etc/cron.d/{HUB_BOOT_CRON_FILENAME}"
 HUB_BOOT_SCRIPT_TARGET = "/data/plugin/plugin-hub/boot-restore.sh"
@@ -140,7 +131,7 @@ DEFAULT_HUB_BOOT_CRON_TEMPLATE = """SHELL=/bin/sh
 HOME=/
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 @reboot root /data/plugin/plugin-hub/boot-restore.sh
-*/2 * * * * root /usr/bin/systemctl is-active --quiet xiaomi-plugin-hub-restore.service || /data/plugin/plugin-hub/boot-restore.sh --probe
+*/2 * * * * root test -f /run/xiaomi-plugin-hub-pool-restored && /usr/bin/systemctl is-active --quiet xiaomi-plugin-hub-restore.service || /data/plugin/plugin-hub/boot-restore.sh --probe
 """
 DEFAULT_HUB_POOL_HOTPLUG_TEMPLATE = """#!/bin/sh
 set -u
@@ -220,7 +211,7 @@ is_pool_mounted() {
     mountpoint -q /nas/pool0 2>/dev/null
     return $?
   fi
-  [ -d /nas/pool0 ]
+  awk '$5 == "/nas/pool0" {mounted=1} END {exit !mounted}' /proc/self/mountinfo 2>/dev/null
 }
 
 acquire_lock_once() {
@@ -265,8 +256,9 @@ trap cleanup_lock EXIT INT TERM HUP
 printf '%s\n' "$$" > "$PID_FILE" 2>/dev/null || true
 
 if [ "$MODE" = "probe" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null; then
-  log_msg "restore service already active; skipping probe"
-  exit 0
+  if [ -f "$POOL_RESTORED_MARKER" ] || ! is_pool_mounted; then
+    exit 0
+  fi
 fi
 
 if [ "$MODE" = "pool-mounted" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null && [ -f "$POOL_RESTORED_MARKER" ]; then
@@ -351,7 +343,7 @@ if ! "$SYSTEMCTL" daemon-reload 2>/dev/null; then
 fi
 
 restore_action=start
-if [ "$MODE" = "pool-mounted" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null && [ ! -f "$POOL_RESTORED_MARKER" ]; then
+if [ "$pool_ready" -eq 1 ] && [ ! -f "$POOL_RESTORED_MARKER" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null; then
   restore_action=restart
 fi
 
@@ -360,7 +352,7 @@ if ! "$SYSTEMCTL" "$restore_action" xiaomi-plugin-hub-restore.service 2>/dev/nul
   exit 1
 fi
 
-if [ "$pool_ready" -eq 1 ] || is_pool_mounted; then
+if [ "$pool_ready" -eq 1 ]; then
   printf '%s\n' "$$" > "$POOL_RESTORED_MARKER" 2>/dev/null || true
 fi
 
@@ -514,22 +506,43 @@ def _atomic_write_file_bytes(path: Path, payload: bytes, *, mode: int = 0o644) -
                 pass
 
 
-def _replace_tree_or_file(src: Path, dst: Path) -> None:
-    _mkdir_traversable(dst.parent, 0o755)
-    _remove_path(dst)
+def _copy_owned_snapshot(src: Path, dst: Path) -> None:
+    """Copy rollback data on a root-run POSIX installer, including link ownership."""
+    source = src.lstat()
+    if stat.S_ISDIR(source.st_mode):
+        dst.mkdir(mode=0o700)
+        for child in src.iterdir():
+            _copy_owned_snapshot(child, dst / child.name)
+    elif stat.S_ISLNK(source.st_mode):
+        dst.symlink_to(os.readlink(src))
+    elif stat.S_ISREG(source.st_mode):
+        dst.touch(mode=0o600, exist_ok=False)
+        shutil.copyfile(src, dst, follow_symlinks=False)
+    else:
+        raise HubError(f"Unsupported special file in rollback snapshot: {src}")
+    target = dst.lstat()
+    if (source.st_uid, source.st_gid) != (target.st_uid, target.st_gid):
+        os.chown(dst, source.st_uid, source.st_gid, follow_symlinks=False)
+    # chown can clear set-ID bits and capabilities; restore mode and xattrs last.
+    shutil.copystat(src, dst, follow_symlinks=False)
+
+
+def _copy_tree_or_file(src: Path, dst: Path, *, snapshot: bool) -> None:
+    if snapshot and os.name == "posix" and os.geteuid() == 0:
+        _copy_owned_snapshot(src, dst)
+        return
     if src.is_symlink():
-        try:
-            dst.symlink_to(os.readlink(src))
-            return
-        except OSError:
-            pass
+        dst.symlink_to(os.readlink(src), target_is_directory=src.is_dir())
+        return
     if src.is_dir():
         shutil.copytree(
             src,
             dst,
             symlinks=True,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+            ignore=None if snapshot else shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
         )
+        if snapshot:
+            return  # copytree preserves directory modes and timestamps.
         for sub_dir in (dst, *(p for p in dst.rglob("*") if p.is_dir() and not p.is_symlink())):
             try:
                 os.chmod(sub_dir, 0o755)
@@ -537,6 +550,34 @@ def _replace_tree_or_file(src: Path, dst: Path) -> None:
                 pass
     else:
         shutil.copy2(src, dst, follow_symlinks=False)
+
+
+def _replace_tree_or_file(src: Path, dst: Path, *, snapshot: bool = False) -> None:
+    _mkdir_traversable(dst.parent, 0o755)
+    # Finish the copy on the destination filesystem before touching the live path.
+    stage = Path(tempfile.mkdtemp(prefix=".hub-copy-", dir=dst.parent))
+    new, old = stage / "new", stage / "previous"
+    retain_old = False
+    try:
+        _copy_tree_or_file(src, new, snapshot=snapshot)
+        if (dst.exists() or dst.is_symlink()) and (
+            (new.is_dir() and not new.is_symlink()) or (dst.is_dir() and not dst.is_symlink())
+        ):
+            os.replace(dst, old)  # A non-empty directory cannot be replaced in one rename.
+            retain_old = True
+        try:
+            os.replace(new, dst)
+        except OSError:
+            if retain_old:
+                try:
+                    os.replace(old, dst)
+                except OSError as exc:
+                    raise HubError(f"Could not restore {dst}; previous copy retained at {old}") from exc
+                retain_old = False
+            raise
+        retain_old = False
+    finally:
+        _remove_path(new if retain_old else stage)
 
 
 def _remove_path(target: Path) -> None:
@@ -675,16 +716,22 @@ class HubInstaller:
         native_access = self._host("/data/plugin/plugin-hub/native-access.json")
         return not native_access.is_symlink() and native_access.is_file()
 
-    def _publish_plugin(self, manifest: dict[str, Any]) -> None:
-        if self.community_only:
-            self.registry.restore_plugin_entry(manifest['id'], None)
-        else:
-            self.registry.upsert_plugin(manifest, self.user_id)
 
     def _host(self, abs_posix: str) -> Path:
         if not abs_posix.startswith("/"):
             raise HubError(f"Expected absolute POSIX path: {abs_posix}")
         return self.root / abs_posix.lstrip("/")
+
+    def _verify_managed_parent(self, target: Path) -> None:
+        try:
+            parts = target.parent.relative_to(self.root).parts
+        except ValueError as exc:
+            raise HubError("Managed target parent escaped install root") from exc
+        current = self.root
+        for part in parts:
+            current = current / part
+            if current.is_symlink():
+                raise HubError(f"Refusing symlink in managed target parent: {current}")
 
     def _resolve_clean_targets(self, plugin_id: str, clean_mode: str) -> list[str]:
         if not isinstance(clean_mode, str) or clean_mode not in VALID_CLEAN_MODES:
@@ -1011,7 +1058,7 @@ class HubInstaller:
             return _fail_or_allow("未找到可用的 Docker 可执行程序")
         try:
             inspect_res = subprocess.run(
-                [docker_exe, "inspect", cname],
+                [docker_exe, "inspect", "--type", "container", cname],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -1056,6 +1103,38 @@ class HubInstaller:
                 True,
                 f"检测到容器（{joined}）仍在挂载 {mount_posix}，请先在插件内卸载相关容器后再执行配置清理",
             )
+        if not has_artifacts:
+            return False, ""
+        # Docker's volume filter matches a mount source exactly; a container
+        # may mount an actual subdirectory of the engine configuration.
+        # Enumerate real container mounts before deleting existing config.
+        try:
+            names = subprocess.run([docker_exe, "ps", "-aq"], capture_output=True, text=True,
+                                   timeout=10, check=False)
+            if names.returncode != 0:
+                return _fail_or_allow("Docker 容器列表查询失败")
+            container_ids = names.stdout.split()
+            if not container_ids:
+                return False, ""
+            details = subprocess.run([docker_exe, "inspect", "--type", "container", *container_ids],
+                                     capture_output=True, text=True, timeout=10, check=False)
+            if details.returncode != 0:
+                return _fail_or_allow("Docker 挂载明细查询失败")
+            containers = json.loads(details.stdout)
+            if not isinstance(containers, list):
+                return _fail_or_allow("Docker 挂载明细格式无效")
+            config_dir = PurePosixPath(mount_posix)
+            for container in containers:
+                if not isinstance(container, dict) or not isinstance(container.get("Mounts"), list):
+                    return _fail_or_allow("Docker 挂载明细格式无效")
+                for mount in container["Mounts"]:
+                    if not isinstance(mount, dict):
+                        return _fail_or_allow("Docker 挂载明细格式无效")
+                    source = mount.get("Source")
+                    if isinstance(source, str) and source.startswith("/") and PurePosixPath(source).is_relative_to(config_dir):
+                        return True, f"检测到容器仍在挂载 {mount_posix} 的配置子目录，请先卸载相关容器"
+        except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+            return _fail_or_allow("Docker 挂载明细查询失败", cause=exc)
         return False, ""
 
     def _ensure_clean_targets_not_in_use(self, plugin_id: str, clean_mode: str) -> None:
@@ -1130,9 +1209,12 @@ class HubInstaller:
     def _wait_health(self, url: str, timeout: float = 20.0) -> None:
         deadline = time.monotonic() + timeout
         last_err: Exception | None = None
+        # This health endpoint is on the local NAS; never route it via an
+        # inherited HTTP proxy or accept a proxy's unrelated success response.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         while time.monotonic() < deadline:
             try:
-                with urllib.request.urlopen(url, timeout=2) as resp:
+                with opener.open(url, timeout=2) as resp:
                     if resp.status < 400:
                         return
                     last_err = HubError(f"HTTP {resp.status}")
@@ -1617,7 +1699,10 @@ class HubInstaller:
             if not isinstance(existing_rec, dict) or _is_official_app_installed(existing_rec):
                 conflict(plugin_id, "已有应用")
 
-        from .web_apps import WEB_APP_ID_MAX, WEB_APP_ID_MIN, load_web_apps_document
+        from .web_apps import HUB_RESERVED_PORTS, WEB_APP_ID_MAX, WEB_APP_ID_MIN, load_web_apps_document
+
+        if manifest["port"] in HUB_RESERVED_PORTS:
+            conflict(str(manifest["port"]), "Hub")
 
         try:
             web_apps_doc = load_web_apps_document(self.hub_root)
@@ -1872,6 +1957,13 @@ class HubInstaller:
             baseline = None
         else:
             retained = self._read_retained_record(package_id)
+            retained_path = self.retained_dir / f"{package_id}.json"
+            if (retained is None and (retained_path.exists() or retained_path.is_symlink())
+                    and self._has_watermark_scoped_content(package_id)):
+                raise HubError(
+                    "插件留存数据的版本记录损坏，无法安全判断兼容性。请修复记录或先确认清理对应配置和数据。",
+                    code="PLUGIN_DATA_INCOMPATIBLE", status_code=409,
+                )
             if previous_state is None and retained is not None and not self._has_watermark_scoped_content(package_id):
                 self._prune_or_update_retained_after_clean(package_id)
                 retained = None
@@ -2017,7 +2109,7 @@ class HubInstaller:
             try:
                 extract_verified_bundle(bundle_path, staging_dir)
                 raw_manifest = json.loads((staging_dir / "manifest.json").read_text(encoding="utf-8"))
-                manifest = validate_manifest(raw_manifest)
+                manifest = validate_manifest(raw_manifest, for_install=True)
             except (OSError, json.JSONDecodeError, SignatureError) as exc:
                 raise HubError(f"Invalid bundle manifest or payload: {exc}") from exc
 
@@ -2063,12 +2155,6 @@ class HubInstaller:
             except RegistryError as exc:
                 raise HubError(str(exc)) from exc
 
-            previous_registry_entry = (
-                json.loads(json.dumps(current_reg[manifest["id"]], ensure_ascii=False))
-                if manifest["id"] in current_reg
-                else None
-            )
-
             self._ensure_clean_targets_not_in_use(manifest["id"], clean_mode)
 
             release_root = self._host(manifest["paths"]["releaseRoot"])
@@ -2112,7 +2198,7 @@ class HubInstaller:
             for key, path in tracked.items():
                 had_existing[key] = path.exists() or path.is_symlink()
                 if had_existing[key]:
-                    _replace_tree_or_file(path, backup_dir / key)
+                    _replace_tree_or_file(path, backup_dir / key, snapshot=True)
 
             clean_targets = [
                 (posix_p, self._verify_safe_clean_target(posix_p))
@@ -2124,7 +2210,7 @@ class HubInstaller:
             created_gateway_paths: list[Path] = []
             created_hub_release: Path | None = None
             new_service_started = False
-            registry_modified = False
+            registry_change = None
             was_hub_restore_enabled = (
                 self._unit_query("is-enabled", HUB_RESTORE_UNIT_NAME)
                 if had_existing["hub_restore_unit"]
@@ -2150,7 +2236,7 @@ class HubInstaller:
                             raise HubError(f"Refusing symlink in clean target path: {posix_p}")
                         if host_p.exists():
                             bak_p = backup_dir / "clean_targets" / str(idx)
-                            _replace_tree_or_file(host_p, bak_p)
+                            _replace_tree_or_file(host_p, bak_p, snapshot=True)
                             clean_backups.append((host_p, bak_p))
                             _remove_path(host_p)
                             cleaned_posix.append(posix_p)
@@ -2214,8 +2300,9 @@ class HubInstaller:
                         )
 
                 failure_stage = "publish_installation"
-                self._publish_plugin(manifest)
-                registry_modified = True
+                registry_change = self.registry.publish_plugin(
+                    manifest, self.user_id, remove=self.community_only, expected=current_reg.get(package_id),
+                )
                 state_payload = {
                     "managed": True,
                     "signatureStatus": signature_status,
@@ -2249,57 +2336,11 @@ class HubInstaller:
                     icon_bytes=icon_bytes,
                 )
                 self.sync_native_projections()
-                # Prune superseded release directories now that the new release is active and recorded.
-                releases_root = release_root / "releases"
-                if releases_root.is_dir():
-                    keep_releases: set[Path] = {release_dir}
-                    try:
-                        keep_releases.add(release_dir.resolve())
-                    except OSError:
-                        pass
-                    if current_link.exists() or current_link.is_symlink():
-                        try:
-                            keep_releases.add(current_link.resolve())
-                        except OSError:
-                            pass
-                    for child in list(releases_root.iterdir()):
-                        if child in keep_releases:
-                            continue
-                        try:
-                            if child.resolve() in keep_releases:
-                                continue
-                        except OSError:
-                            pass
-                        try:
-                            _remove_path(child)
-                        except OSError:
-                            pass
-                if created_hub_release is not None:
-                    hub_releases_root = self.hub_root / "releases"
-                    if hub_releases_root.is_dir():
-                        keep_hub_releases: set[Path] = {created_hub_release}
-                        for candidate_keep in (
-                            created_hub_release,
-                            hub_current,
-                            HUB_PACKAGE_DIR.parent,
-                        ):
-                            try:
-                                keep_hub_releases.add(candidate_keep.resolve())
-                            except OSError:
-                                pass
-                        for child in list(hub_releases_root.iterdir()):
-                            if child in keep_hub_releases:
-                                continue
-                            try:
-                                if child.resolve() in keep_hub_releases:
-                                    continue
-                            except OSError:
-                                pass
-                            try:
-                                _remove_path(child)
-                            except OSError:
-                                pass
             except Exception as exc:
+                # Keep the backup until every rollback step has completed.
+                # If restoring itself fails (for example ENOSPC), an operator
+                # must still be able to recover the original files.
+                preserve_backup_on_abort = True
                 log_utils.log_event(
                     self.logger,
                     logging.ERROR,
@@ -2318,11 +2359,11 @@ class HubInstaller:
                     try:
                         self._stop_and_confirm_service_stopped(manifest["service"])
                     except Exception as stop_exc:
-                        preserve_backup_on_abort = True
                         raise HubError(
                             f"Installation failed ({exc}), and rollback was aborted because "
                             f"{manifest['service']} could not be confirmed stopped ({stop_exc}); "
-                            f"current program and user data were preserved to prevent concurrent writers"
+                            f"current program and user data were preserved to prevent concurrent writers; "
+                            f"backup retained at {backup_dir}", code="ROLLBACK_INCOMPLETE", status_code=500,
                         ) from exc
                 if (self.execute_system and new_service_started and previous_state is None
                         and signer_fingerprint and not had_existing["service"]):
@@ -2333,39 +2374,82 @@ class HubInstaller:
                         record_initial_install_failure(self.logger, package_id, manifest["service"], service_started_at)
                     except Exception:
                         pass  # Diagnostics must never obstruct rollback.
+                failed: dict[str, str] = {}
+
+                def recover(label: str, action: Callable, *args, **kwargs) -> bool:
+                    try:
+                        action(*args, **kwargs)
+                    except Exception as error:
+                        failed[label] = str(error)
+                        return False
+                    return True
+
                 if self.execute_system:
                     if service_enabled_here and (not had_existing["service"] or not was_service_enabled):
-                        self._run_cmd_best_effort(["systemctl", "disable", manifest["service"]])
+                        recover("disable plugin", self._run_cmd, ["systemctl", "disable", manifest["service"]])
                     if hub_restore_enabled_here and (not had_existing["hub_restore_unit"] or not was_hub_restore_enabled):
-                        self._run_cmd_best_effort(["systemctl", "disable", HUB_RESTORE_UNIT_NAME])
+                        recover("disable restore unit", self._run_cmd, ["systemctl", "disable", HUB_RESTORE_UNIT_NAME])
                 for key, path in tracked.items():
-                    _remove_path(path)
                     if had_existing[key]:
-                        _replace_tree_or_file(backup_dir / key, path)
+                        recover(key, _replace_tree_or_file, backup_dir / key, path, snapshot=True)
+                    else:
+                        recover(key, _remove_path, path)
+                data_restored = True
                 for host_p, bak_p in reversed(clean_backups):
-                    _remove_path(host_p)
-                    _replace_tree_or_file(bak_p, host_p)
-                _remove_path(release_dir)
-                if created_hub_release is not None:
-                    _remove_path(created_hub_release)
+                    if not recover(str(host_p), _replace_tree_or_file, bak_p, host_p, snapshot=True):
+                        data_restored = False
+                # A failed pointer/state restore may still reference the candidate.
+                if not {"current", "state"}.intersection(failed):
+                    recover("plugin release", _remove_path, release_dir)
+                if created_hub_release is not None and "hub_current" not in failed:
+                    recover("hub release", _remove_path, created_hub_release)
                 for gw_path in reversed(created_gateway_paths):
-                    _remove_path(gw_path)
-                if registry_modified:
-                    self.registry.restore_plugin_entry(manifest["id"], previous_registry_entry)
-                try:
-                    self.sync_native_projections()
-                except Exception:
-                    pass
+                    recover(str(gw_path), _remove_path, gw_path)
+                if registry_change is not None:
+                    previous, published = registry_change
+                    recover("registry", self.registry.restore_plugin_entry, package_id, previous, expected=published)
+                if "state" not in failed:
+                    recover("native projections", self.sync_native_projections)
                 if self.execute_system:
-                    self._run_cmd_best_effort(["systemctl", "daemon-reload"])
-                    self._run_cmd_best_effort(["nginx", "-t"])
-                    if had_existing["service"]:
-                        self._run_cmd_best_effort(["systemctl", "restart", manifest["service"]])
-                    self._run_cmd_best_effort(["systemctl", "reload", "nginx"])
+                    unit_reloaded = recover("daemon-reload", self._run_cmd, ["systemctl", "daemon-reload"])
+                    if (had_existing["service"] and data_restored and unit_reloaded
+                            and not {"current", "state", "service"}.intersection(failed)):
+                        recover("restart plugin", self._run_cmd, ["systemctl", "restart", manifest["service"]])
+                    if "nginx" not in failed and recover("nginx validation", self._run_cmd, ["nginx", "-t"]):
+                        recover("reload nginx", self._run_cmd, ["systemctl", "reload", "nginx"])
+                if failed:
+                    detail = "; ".join(f"{step}: {reason}" for step, reason in failed.items())
+                    raise HubError(
+                        f"Installation failed ({exc}); rollback incomplete ({detail}); backup retained at {backup_dir}",
+                        code="ROLLBACK_INCOMPLETE", status_code=500,
+                    ) from exc
+                preserve_backup_on_abort = False
                 if isinstance(exc, HubError):
                     raise
                 raise HubError(f"Installation failed and was rolled back: {exc}") from exc
 
+            # Publication is committed. Once an old release has been pruned it cannot
+            # be rolled back to; housekeeping failures must not undo a healthy install.
+            releases_to_prune = [(release_root / "releases", (release_dir, current_link))]
+            if created_hub_release is not None:
+                releases_to_prune.append((
+                    self.hub_root / "releases", (created_hub_release, hub_current, HUB_PACKAGE_DIR.parent),
+                ))
+            for directory, active_paths in releases_to_prune:
+                cleanup_error = None
+                try:
+                    keep = {path.resolve() for path in active_paths}
+                    for child in directory.iterdir():
+                        try:
+                            if child.resolve() not in keep:
+                                _remove_path(child)
+                        except (OSError, RuntimeError) as error:
+                            cleanup_error = error
+                except (OSError, RuntimeError) as error:
+                    cleanup_error = error
+                if cleanup_error is not None:
+                    log_utils.log_event(self.logger, logging.WARNING, "superseded_release_cleanup_failed",
+                                        plugin=package_id, error=str(cleanup_error))
             log_utils.log_event(
                 self.logger,
                 logging.INFO,
@@ -2430,6 +2514,22 @@ class HubInstaller:
         except ValueError as exc:
             raise HubError("Managed release path is outside plugin releaseRoot") from exc
 
+        ui_key = manifest["paths"]["uiKey"]
+        cleanup_paths = [
+            self._host(f"/etc/nginx/conf.d/luci/{manifest['nginx']}"),
+            self._host(f"/etc/systemd/system/{manifest['service']}"),
+            self._host(f"/data/plugin/www/{self.user_id}/{ui_key}"),
+            self._host(f"/home/{self.user_id}/plugin/{ui_key}/src/ui"),
+            self._host(f"/data/plugin/www/icon/{manifest['paths']['iconName']}"),
+            self.ui_cache_dir / manifest["id"],
+            self.hub_root / "installed-icons" / f"{package_id}.png",
+            release_root / "current",
+            release_root / "native-access.json",
+            release_root / "gateway-proxy-token",
+        ]
+        for path in [*cleanup_paths, raw_releases_root, state_file]:
+            self._verify_managed_parent(path)
+
         clean_targets = [
             (posix_p, self._verify_safe_clean_target(posix_p))
             for posix_p in self._resolve_clean_targets(manifest["id"], clean_mode)
@@ -2462,21 +2562,19 @@ class HubInstaller:
                 except OSError:
                     pass
 
-        self._run_cmd(["systemctl", "disable", "--now", manifest["service"]])
+        already_absent = False
+        service_path = self._host(f"/etc/systemd/system/{manifest['service']}")
+        if self.execute_system and not service_path.exists() and not service_path.is_symlink():
+            probe = subprocess.run(
+                ["systemctl", "show", manifest["service"], "--property=LoadState", "--property=ActiveState"],
+                capture_output=True, text=True, check=False, timeout=5,
+            )
+            properties = set(probe.stdout.splitlines())
+            already_absent = (probe.returncode == 0 and "LoadState=not-found" in properties
+                              and "ActiveState=inactive" in properties)
+        if not already_absent:
+            self._run_cmd(["systemctl", "disable", "--now", manifest["service"]])
 
-        ui_key = manifest["paths"]["uiKey"]
-        cleanup_paths = [
-            self._host(f"/etc/nginx/conf.d/luci/{manifest['nginx']}"),
-            self._host(f"/etc/systemd/system/{manifest['service']}"),
-            self._host(f"/data/plugin/www/{self.user_id}/{ui_key}"),
-            self._host(f"/home/{self.user_id}/plugin/{ui_key}/src/ui"),
-            self._host(f"/data/plugin/www/icon/{manifest['paths']['iconName']}"),
-            self.ui_cache_dir / manifest["id"],
-            self.hub_root / "installed-icons" / f"{package_id}.png",
-            release_root / "current",
-            release_root / "native-access.json",
-            release_root / "gateway-proxy-token",
-        ]
         for path in cleanup_paths:
             _remove_path(path)
         if raw_releases_root.is_symlink():
@@ -2488,6 +2586,7 @@ class HubInstaller:
         deployed_catalog = self.hub_root / "catalog"
         legacy_bundles = deployed_catalog / "bundles"
         if legacy_bundles.is_dir() and not legacy_bundles.is_symlink() and not deployed_catalog.is_symlink():
+            self._verify_managed_parent(legacy_bundles)
             prefix = f"{package_id}-"
             for suffix in (".bundle.zip", ".bundle.zip.sig", ".mihub"):
                 for path in legacy_bundles.glob(f"{prefix}*{suffix}"):
@@ -2503,10 +2602,7 @@ class HubInstaller:
                 _remove_path(host_p)
                 cleaned_posix.append(posix_p)
 
-        if self.community_only:
-            self.registry.restore_plugin_entry(manifest['id'], None)
-        else:
-            self.registry.remove_plugin(manifest["id"])
+        self.registry.remove_plugin(manifest["id"], expected_id=manifest["pluginId"])
         _remove_path(state_file)
         if package_id == "nvr":
             state_file.with_suffix(".media-epoch").unlink(missing_ok=True)
@@ -2531,7 +2627,7 @@ class HubInstaller:
         self._run_cmd(["systemctl", "daemon-reload"])
         self._run_cmd(["nginx", "-t"])
         self._run_cmd(["systemctl", "reload", "nginx"])
-        if clean_mode == "all":
+        if clean_mode == "all" and package_id in log_utils.PLUGIN_LOG_SERVICE_IDS:
             log_utils.cleanup_service_logs(self.hub_root / "logs", [package_id], stop_at=self.root)
         self._emit_plugin_lifecycle(package_id, "uninstalled")
         log_utils.log_event(
@@ -2582,7 +2678,7 @@ class HubInstaller:
                 _remove_path(host_p)
                 cleaned_posix.append(posix_p)
         self._prune_or_update_retained_after_clean(package_id)
-        if clean_mode == "all":
+        if clean_mode == "all" and package_id in log_utils.PLUGIN_LOG_SERVICE_IDS:
             log_utils.cleanup_service_logs(self.hub_root / "logs", [package_id], stop_at=self.root)
         self._emit_plugin_lifecycle(package_id, "uninstalled")
         log_utils.log_event(
@@ -2640,6 +2736,9 @@ class HubInstaller:
                 ui_cache = self.ui_cache_dir / plugin_id
                 ui_target = self._host(f"/home/{self.user_id}/plugin/{ui_key}/src/ui")
                 www_link = self._host(f"/data/plugin/www/{self.user_id}/{ui_key}")
+                release_root = self._host(manifest["paths"]["releaseRoot"])
+                for path in (ui_cache, ui_target, www_link, release_root / "gateway-proxy-token", state_file):
+                    self._verify_managed_parent(path)
 
                 if ui_cache.is_dir() and not (ui_target / "index.html").is_file():
                     _replace_tree_or_file(ui_cache, ui_target)
@@ -2650,7 +2749,7 @@ class HubInstaller:
                     self._ensure_plugin_icon_present(manifest)
 
                 # Never upsert managed plugins back into <uid>.list on reboot (even after Hub withdraw removes native-access.json).
-                self.registry.restore_plugin_entry(manifest["id"], None)
+                self.registry.remove_plugin(manifest["id"], expected_id=manifest["pluginId"])
                 state_dirty = False
                 release_root = self._host(manifest["paths"]["releaseRoot"])
                 is_bridge = socket_bridge_enabled(manifest)
@@ -2670,7 +2769,7 @@ class HubInstaller:
                 if self.execute_system:
                     if needs_restart:
                         restart_proc = subprocess.run(
-                            ["systemctl", "restart", manifest["service"]],
+                            ["systemctl", "--no-block", "restart", manifest["service"]],
                             capture_output=True,
                             text=True,
                             check=False,
@@ -2804,25 +2903,25 @@ class HubInstaller:
         )
         return res
 
-    def _replay_persisted_bridge_nat(self) -> None:
+    def _replay_persisted_bridge_nat(self) -> bool:
         """Idempotently replay persisted opt-in docker0 POSTROUTING MASQUERADE rule on reboot."""
         nat_state_path = self._host(BRIDGE_NAT_STATE_TARGET)
         try:
             st = os.lstat(nat_state_path)
         except FileNotFoundError:
-            return
+            return True
         except OSError as exc:
             log_utils.log_event(self.logger, logging.WARNING, "bridge_nat_replay_skipped", reason="stat_unreadable", exc_type=type(exc).__name__)
-            return
+            return False
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             log_utils.log_event(self.logger, logging.WARNING, "bridge_nat_replay_skipped", reason="non_regular_or_symlink")
-            return
+            return False
         if os.name != "nt" and self.root == Path("/") and st.st_uid != 0:
             log_utils.log_event(self.logger, logging.WARNING, "bridge_nat_replay_skipped", reason="non_root_owner")
-            return
+            return False
         if st.st_size > 16384:
             log_utils.log_event(self.logger, logging.WARNING, "bridge_nat_replay_skipped", reason="exceeds_size_limit")
-            return
+            return False
         try:
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
             if hasattr(os, "O_BINARY"):
@@ -2833,28 +2932,30 @@ class HubInstaller:
             finally:
                 os.close(fd)
             if len(raw_bytes) > 16384:
-                return
+                return False
             doc = json.loads(raw_bytes.decode("utf-8"))
         except Exception as exc:
             log_utils.log_event(self.logger, logging.WARNING, "bridge_nat_replay_skipped", reason="parse_failed", exc_type=type(exc).__name__)
-            return
+            return False
         if not isinstance(doc, dict) or doc.get("enabled") is not True:
-            return
+            return True
         cidr = validate_rfc1918_ipv4_cidr(doc.get("docker0Cidr") or doc.get("subnet"))
         if not cidr:
             log_utils.log_event(self.logger, logging.WARNING, "bridge_nat_replay_skipped", reason="invalid_rfc1918_cidr")
-            return
+            return False
         check_cmd = [IPTABLES_BIN, "-t", "nat", "-C", "POSTROUTING", "-s", cidr, "!", "-o", "docker0", "-j", "MASQUERADE"]
         add_cmd = [IPTABLES_BIN, "-t", "nat", "-A", "POSTROUTING", "-s", cidr, "!", "-o", "docker0", "-j", "MASQUERADE"]
         try:
             chk = subprocess.run(check_cmd, capture_output=True, text=True, check=False)
             if chk.returncode == 0:
-                return
+                return True
             add_proc = subprocess.run(add_cmd, capture_output=True, text=True, check=False)
             if add_proc.returncode != 0:
                 log_utils.log_event(self.logger, logging.WARNING, "bridge_nat_replay_failed", rc=add_proc.returncode)
+            return add_proc.returncode == 0
         except OSError as exc:
             log_utils.log_event(self.logger, logging.WARNING, "bridge_nat_replay_failed", exc_type=type(exc).__name__)
+            return False
 
     def _ensure_plugin_icon_present(self, manifest: dict[str, Any]) -> None:
         paths_obj = manifest.get("paths") if isinstance(manifest.get("paths"), dict) else {}
@@ -2863,6 +2964,7 @@ class HubInstaller:
         if not icon_name or not plugin_id:
             return
         icon_target = self._host(f"/data/plugin/www/icon/{icon_name}")
+        self._verify_managed_parent(icon_target)
         if icon_target.is_symlink() or icon_target.exists():
             return
         fallback_icon = (self.hub_root / "installed-icons" if manifest.get("entry") else self.catalog_dir / "icons") / f"{plugin_id}.png"
@@ -3868,7 +3970,7 @@ class HubInstaller:
                     "installed": True,
                     "version": ver_str,
                     "pluginId": info.get("id"),
-                    "system": _is_official_system_app(record, info),
+                    "system": is_official_system_app(record, info),
                 }
             )
 

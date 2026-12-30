@@ -257,7 +257,8 @@ def compare_semver(ver_a: str, ver_b: str) -> int:
     return 0
 
 
-def validate_manifest(data: Any) -> dict[str, Any]:
+def validate_manifest(data: Any, *, for_install: bool = False) -> dict[str, Any]:
+    """Keep legacy state readable, but never admit a new package with an unordered version."""
     if not isinstance(data, dict):
         raise SignatureError("manifest.json must be a JSON object")
     keys = set(data.keys())
@@ -275,6 +276,11 @@ def validate_manifest(data: Any) -> dict[str, Any]:
         raise SignatureError("Invalid manifest name")
     if not isinstance(data["version"], str) or not SEMVER_RE.fullmatch(data["version"]):
         raise SignatureError("Invalid manifest version")
+    if for_install:
+        try:
+            _parse_semver_key(data["version"])
+        except ValueError as exc:
+            raise SignatureError("Invalid manifest version") from exc
     if isinstance(data["pluginId"], bool) or not isinstance(data["pluginId"], int) or data["pluginId"] < 1:
         raise SignatureError("Invalid numeric pluginId")
     if isinstance(data["port"], bool) or not isinstance(data["port"], int) or not (1024 <= data["port"] <= 65535):
@@ -312,6 +318,11 @@ def validate_manifest(data: Any) -> dict[str, Any]:
             raise SignatureError("Invalid extension source URL") from exc
         if source.scheme != "https" or not source.hostname or source.username is not None or source.password is not None:
             raise SignatureError("Extension source must be an HTTPS URL")
+        if for_install:
+            try:
+                _parse_semver_key(extension["minHubVersion"])
+            except ValueError as exc:
+                raise SignatureError("Invalid extension minHubVersion") from exc
         if not SEMVER_RE.fullmatch(extension["minHubVersion"]) or extension["architecture"] not in ("any", "linux-arm64"):
             raise SignatureError("Invalid extension compatibility fields")
 

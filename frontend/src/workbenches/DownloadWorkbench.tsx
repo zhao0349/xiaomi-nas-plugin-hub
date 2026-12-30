@@ -80,6 +80,8 @@ interface LiveDownloadActionPayload {
   deletedTaskId?: string;
   deferredEngineCancel?: boolean;
   deferredFileCleanup?: boolean;
+  fileCleanupSkipped?: boolean;
+  unverifiedFilesKept?: number;
   task?: DownloadTaskItem;
   speedLimits?: {
     downloadLimitMib?: number;
@@ -906,9 +908,16 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       taskId: target.id,
       action: 'delete',
       deleteWithFiles,
+      expectedCompleted: resolveDownloadDeleteModalModel(target).isCompleted,
     });
     setMutationBusy(false);
     if (!res.ok || !res.data || res.data.ok !== true) {
+      if (res.errorCode === 'DELETE_SCOPE_CHANGED') {
+        setDeleteModalTask(null);
+        setNotice(res.error ?? '下载状态已变化，请重新打开删除确认。');
+        await fetchLiveStatus();
+        return;
+      }
       setDeleteTaskError(res.error ?? '删除下载任务失败。');
       return;
     }
@@ -920,6 +929,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         deleteWithFiles,
         deferredEngineCancel: Boolean(res.data.deferredEngineCancel),
         deferredFileCleanup: Boolean(res.data.deferredFileCleanup),
+        fileCleanupSkipped: res.data.fileCleanupSkipped,
+        unverifiedFilesKept: res.data.unverifiedFilesKept,
       }),
     );
   };

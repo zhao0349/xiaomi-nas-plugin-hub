@@ -895,10 +895,10 @@ class HubDiagnosticsTest(unittest.TestCase):
             for full, limit_name in ((False, "MAX_LOG_FETCH_ENTRIES_PER_UNIT"), (True, "MAX_FULL_LOG_FETCH_ENTRIES_PER_UNIT")):
                 for count in (2, 3):
                     rows = [_jlog("first"), _jlog("Cookie: private-sentinel"), _jlog("last")][-count:]
-                    def fake_journal(cmd, **_kwargs):
+                    def fake_journal(cmd, _end):
                         self.assertEqual(cmd[cmd.index("-n") + 1], "3")
-                        return SimpleNamespace(returncode=0, stdout="\n".join(rows))
-                    with patch.object(diag_mod, limit_name, 2), patch.object(diag_mod.subprocess, "run", fake_journal):
+                        yield "\n".join(reversed(rows) if "--reverse" in cmd else rows).encode()
+                    with patch.object(diag_mod, limit_name, 2), patch.object(diag_mod, "_journal_output_chunks", fake_journal):
                         report = diag_mod._finish_diagnostics(
                             {"sectionStatus": {}}, root, "2026-01-01T00:00:00Z",
                             ["xmhub-quicknote.service"], include_logs=True, window_minutes=60,
@@ -921,14 +921,34 @@ class HubDiagnosticsTest(unittest.TestCase):
             self.assertFalse(report["truncated"])
             self.assertEqual([e["message"] for e in report["logs"]["entries"]], ["first", "second message"])
 
+    def test_default_log_byte_budget_keeps_latest_complete_rows_in_time_order(self) -> None:
+        rows = [(_jlog(msg) + "\n").encode() for msg in ("oldest", "最近一次正常记录", "故障")]
+
+        def fake_journal(cmd, _end):
+            for row in reversed(rows) if "--reverse" in cmd else rows:
+                yield row[:7]
+                yield row[7:]
+
+        total = sum(map(len, rows))
+        for limit, expected, reason in (
+            (total, rows, ""),
+            (total - 1, rows[1:], "byte_limit"),
+            (len(rows[-1]) - 1, [], "byte_limit"),
+        ):
+            with self.subTest(limit=limit), patch.object(diag_mod, "_journal_output_chunks", fake_journal), \
+                    patch.object(diag_mod, "MAX_DIAGNOSTICS_BYTES", limit):
+                proc = diag_mod._default_log_runner("xiaomi-plugin-hub.service", 60, 1.0)
+                self.assertEqual(proc.stdout.encode(), b"".join(expected))
+                self.assertEqual(proc.stderr, reason)
+
     def test_default_log_runner_flags_and_boot_restore_window(self) -> None:
         recorded_cmds: list[list[str]] = []
 
-        def _fake_subproc_run(cmd, **_kwargs):
+        def _fake_chunks(cmd, _end):
             recorded_cmds.append(list(cmd))
-            return SimpleNamespace(returncode=0, stdout="", stderr="")
+            yield b""
 
-        with patch.object(diag_mod.subprocess, "run", side_effect=_fake_subproc_run):
+        with patch.object(diag_mod, "_journal_output_chunks", side_effect=_fake_chunks):
             diag_mod._default_log_runner("xiaomi-plugin-hub.service", 120, 2.0)
             diag_mod._default_log_runner("xiaomi-plugin-hub-restore.service", 120, 2.0)
             diag_mod._default_log_runner(diag_mod.BOOT_RESTORE_SYSLOG_TARGET, 120, 2.0)

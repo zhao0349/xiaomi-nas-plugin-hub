@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from collections import namedtuple
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -75,6 +76,42 @@ def _http_req(url: str, hdrs: dict[str, str], payload: dict[str, Any] | None = N
             exc.close()
 
 
+def _fake_container_command(argv, containers):
+    """Model name reuse and immutable Docker IDs; never invoke a real Docker daemon."""
+    op = argv[1]
+    if op not in ("inspect", "run", "stop", "start", "rename", "rm"):
+        return None
+    for name, obj in containers.items():
+        if "Id" not in obj:
+            obj["Id"] = uuid.uuid4().hex
+        obj["Name"] = "/" + name
+    if op == "run":
+        name = argv[argv.index("--name") + 1]
+        if name in containers:
+            return 1, "", "name already in use"
+        labels = dict(argv[i+1].split("=", 1) for i, arg in enumerate(argv) if arg == "--label")
+        mounts = dict(argv[i+1].split(":", 1) for i, arg in enumerate(argv) if arg == "--tmpfs")
+        cid = uuid.uuid4().hex
+        containers[name] = {"Id": cid, "Name": "/" + name, "State": {"Running": True, "Status": "running"},
+                            "Config": {"Labels": labels, "Image": argv[-1]}, "HostConfig": {"Tmpfs": mounts}}
+        return 0, cid + "\n", ""
+    ref = argv[-1] if op == "rm" else argv[2]
+    name = next((n for n, obj in containers.items() if ref in (n, obj["Id"])), None)
+    if name is None:
+        return 1, "", "No such object"
+    if op == "inspect":
+        return 0, json.dumps([containers[name]]), ""
+    if op in ("stop", "start"):
+        containers[name]["State"] = {"Running": op == "start", "Status": "running" if op == "start" else "exited"}
+    elif op == "rm":
+        del containers[name]
+    elif op == "rename":
+        if argv[3] in containers:
+            return 1, "", "name already in use"
+        containers[argv[3]] = containers.pop(name)
+    return 0, "", ""
+
+
 class StubDownloadDriver:
     def __init__(self) -> None:
         self.added: list[tuple[str, Path, str]] = []
@@ -91,6 +128,8 @@ class StubDownloadDriver:
 
     def apply_action(self, engine_gid: str, action: str) -> None:
         self.actions.append((engine_gid, action))
+        if action == "pause" and engine_gid in self.completion_by_gid:
+            self.completion_by_gid[engine_gid]["status"] = "paused"
 
     def apply_speed_limits(self, download_mib: int, upload_mib: int) -> None:
         self.limits.append((download_mib, upload_mib))
@@ -169,6 +208,17 @@ class DownloadBackendTest(unittest.TestCase):
                                          ["ENGINE_MANIFEST_INVALID", "PAYLOAD_NOT_ON_DISK"])
                         self.assertTrue(all(c.kwargs.get("task_id") == tid for c in log.call_args_list))
                     payload_file.write_bytes(b"iso-bytes-12"); neighbor_file.write_bytes(b"precious-movie")
+                    # The engine finished before the service's next verification poll.
+                    task_before = next(t for t in backend._state["tasks"] if t["id"] == tid)
+                    self.assertFalse(task_before["serverConfirmedCompleted"])
+                    status, stale = _http_req(f"{base}/api/tasks/action", post_h, {
+                        "taskId": tid, "action": "delete", "deleteWithFiles": True, "expectedCompleted": False,
+                    })
+                    self.assertEqual((status, stale["errorCode"]), (409, "DELETE_SCOPE_CHANGED"))
+                    # Deferred cancellation handles the same late engine result without a modal.
+                    with backend._lock:
+                        backend._cleanup_task_files_locked(task_before, backend.driver.query_task_completion(gid))
+                    self.assertEqual(payload_file.read_bytes(), b"iso-bytes-12")
                     st_v, v_doc = _http_req(f"{base}/api/tasks/action", post_h, {"taskId": tid, "action": "verify_complete"})
                     self.assertEqual((st_v, v_doc["task"]["serverConfirmedCompleted"], v_doc["task"]["status"], v_doc["task"]["category"]), (200, True, "completed", "completed"))
                     self.assertEqual((v_doc["task"]["sourceUri"], v_doc["task"]["downloadedBytes"], v_doc["task"]["totalBytes"], v_doc["task"]["downloadedSizeText"]), (source_uri, 12, 12, "12 B"))
@@ -176,7 +226,13 @@ class DownloadBackendTest(unittest.TestCase):
                     self.assertEqual(len(_http_req(f"{base}/api/tasks?filter=completed", get_h)[1]["tasks"]), 1)
                     self.assertEqual(len(_http_req(f"{base}/api/tasks?filter=stopped", get_h)[1]["tasks"]), 0)
 
-                    self.assertTrue(_http_req(f"{base}/api/tasks/action", post_h, {"taskId": tid, "action": "delete", "deleteWithFiles": True})[1]["ok"])
+                    # Both stale and legacy temporary-file confirmations must preserve completed output.
+                    delete_req = {"taskId": tid, "action": "delete", "deleteWithFiles": True}
+                    for scope in ({}, {"expectedCompleted": False}):
+                        status, error = _http_req(f"{base}/api/tasks/action", post_h, {**delete_req, **scope})
+                        self.assertEqual((status, error["errorCode"]), (409, "DELETE_SCOPE_CHANGED"))
+                        self.assertEqual(payload_file.read_bytes(), b"iso-bytes-12")
+                    self.assertTrue(_http_req(f"{base}/api/tasks/action", post_h, {**delete_req, "expectedCompleted": True})[1]["ok"])
                     self.assertFalse(payload_file.exists())
                     self.assertTrue(neighbor_file.is_file())
                 finally:
@@ -308,6 +364,8 @@ class DownloadBackendTest(unittest.TestCase):
                             fname = sp.get("filename") or sp.get("displayName") or "dl.bin"
                             motrix_tasks[tid] = {"id": tid, "engineTaskId": f"gid-{tid}", "name": fname, "finalName": fname, "saveDir": sp["saveDir"], "status": "downloading", "transitionPhase": "idle", "totalBytes": 14, "downloadedBytes": 0}
                             return self._send(200, json.dumps({"outcome": "created", "gid": f"gid-{tid}", "taskId": tid}).encode("utf-8"))
+                        if ch == "command:pauseTask" and args[0] in motrix_tasks:
+                            motrix_tasks[args[0]]["status"] = "paused"
                         if ch == "command:removeTask":
                             motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
                         if ch == "command:updateSettings":
@@ -494,8 +552,9 @@ class DownloadBackendTest(unittest.TestCase):
                 tf.unlink(); tf.write_bytes(b"LATER8BY")
                 os.utime(tf, ns=(time.time_ns() + 10_000_000, time.time_ns() + 10_000_000))
                 b.mutate_task(task_id=t2["id"], action="verify_complete")
-                b.mutate_task(task_id=t2["id"], action="delete", delete_with_files=True)
+                reply = b.mutate_task(task_id=t2["id"], action="delete", delete_with_files=True)
                 self.assertEqual(tf.read_bytes(), b"LATER8BY")
+                self.assertEqual(reply.get("unverifiedFilesKept"), 1)
 
             with self.subTest("delete_preserves_later_sidecars_and_active_sibling_files"):
                 later_a = media_host / "file-a.bin.aria2"; later_a.write_bytes(b"keep-aria2")
@@ -509,6 +568,334 @@ class DownloadBackendTest(unittest.TestCase):
                 drv.completion_by_gid[g4] = {"engineCompleted": False, "totalBytes": 200, "downloadedBytes": 4, "files": [{"path": "file.bin", "size": 200, "completedBytes": 4}]}
                 b.mutate_task(task_id=t_sib1["id"], action="delete", delete_with_files=True)
                 self.assertTrue(later_a.is_file() and sub_f.is_file() and sub_ctrl.is_file())
+
+    def test_completed_selective_sibling_protects_files_offline_without_blocking_unrelated_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pool = Path(td) / "pool"
+            save = pool / "u10001/data/downloads"
+            save.mkdir(parents=True)
+            driver = StubDownloadDriver()
+            backend = DownloadBackend(provider_id="qbittorrent", state_dir=Path(td) / "state",
+                                      pool_mount=pool, driver=driver)
+            self.addCleanup(backend.close)
+            def add(name):
+                return backend.create_task(source_uri=f"https://93.184.216.34/{name}.torrent",
+                                           save_path="/nas/pool0/u10001/data/downloads")["id"]
+
+            sibling, target = add("sibling"), add("target")
+            selected, unused, placeholder, partial = [save / n for n in ("done", "empty.!qB", "empty", "partial")]
+            selected.write_bytes(b"ok")
+            unused.write_bytes(b"sibling")
+            placeholder.touch()
+            partial.write_bytes(b"partial")
+            driver.completion_by_gid["gid-1"] = {"engineCompleted": True, "totalBytes": 2,
+                "files": [{"path": str(selected), "size": 2}], "unselectedPaths": [str(unused)]}
+            backend.mutate_task(task_id=sibling, action="verify_complete")
+            del driver.completion_by_gid["gid-1"], driver.tasks_by_gid["gid-1"]
+            driver.completion_by_gid["gid-2"] = {"status": "stoppedDL", "files": [
+                {"path": str(placeholder), "size": 10, "progress": 0},
+                {"path": str(partial), "size": 10, "progress": .7}]}
+            reply = backend.mutate_task(task_id=target, action="delete", delete_with_files=True)
+            self.assertFalse(reply.get("deferredFileCleanup"))
+            self.assertFalse(partial.exists())
+            self.assertEqual((unused.read_bytes(), placeholder.read_bytes()), (b"sibling", b""))
+
+    def test_cancel_checks_after_pausing_and_never_widens_file_consent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = Path(tmp) / "pool"
+            save = pool / "u10001/data/files"
+            save.mkdir(parents=True)
+            driver = StubDownloadDriver()
+            backend = DownloadBackend(provider_id="motrix", state_dir=Path(tmp) / "state",
+                                      pool_mount=pool, driver=driver)
+            self.addCleanup(backend.close)
+            task = backend.create_task(source_uri="https://93.184.216.34/test.bin",
+                                       save_path="/nas/pool0/u10001/data/files")
+            gid = backend._state["tasks"][0]["engineGid"]
+            payload = save / "test.bin"
+            payload.write_bytes(b"first")
+            lone = save / "report.aria2"
+            lone.write_bytes(b"unrelated")
+            raw = save / "report.aria2 "
+            raw.write_bytes(b"other")
+            doc = {"engineCompleted": False, "status": "downloading", "diskPath": str(raw),
+                   "files": [{"path": str(payload), "size": 10, "completedBytes": 5}]}
+            driver.completion_by_gid[gid] = doc
+            def finish_on_pause(_gid, action):
+                self.assertEqual(action, "pause")
+                doc.update(engineCompleted=True, status="completed")
+                doc["files"][0]["completedBytes"] = 10
+
+            def delete():
+                return backend.mutate_task(task_id=task["id"], action="delete",
+                                           delete_with_files=True, expected_completed=False)
+
+            with mock.patch.object(driver, "apply_action", side_effect=finish_on_pause):
+                with self.assertRaises(SecurityBoundaryError) as conflict:
+                    delete()
+            self.assertEqual(conflict.exception.code, "DELETE_SCOPE_CHANGED")
+            self.assertTrue(any(t["id"] == task["id"] for t in backend._state["tasks"]))
+            self.assertTrue(payload.exists())
+
+            doc.update(engineCompleted=False, status="downloading")
+            doc["files"][0]["completedBytes"] = 5
+            sidecar = save / "test.bin.aria2"
+            sidecar.write_bytes(b"old")
+            def change_on_remove(_gid, action):
+                if action == "pause":
+                    doc["status"] = "paused"
+                elif action == "delete":
+                    # A finishing write after the last engine query changes the fingerprint.
+                    payload.write_bytes(b"first-last")
+                    old = sidecar.stat()
+                    replacement = save / "replacement"
+                    replacement.write_bytes(b"new")
+                    replacement.replace(sidecar)
+                    os.utime(sidecar, ns=(old.st_atime_ns, old.st_mtime_ns))
+            with mock.patch.object(driver, "apply_action", side_effect=change_on_remove):
+                reply = delete()
+            self.assertEqual(payload.read_bytes(), b"first-last")
+            self.assertEqual(sidecar.read_bytes(), b"new")
+            self.assertEqual(reply.get("unverifiedFilesKept"), 2)
+            self.assertEqual(lone.read_bytes(), b"unrelated")
+            self.assertEqual(raw.read_bytes(), b"other")
+            # Even unchanged partial bytes are not ours to delete when the
+            # initial directory snapshot did not fit. Do not report full cleanup.
+            with mock.patch.object(dl_mod, "MAX_TASK_SNAPSHOT_BYTES", 64):
+                second = backend.create_task(source_uri="https://93.184.216.34/other.bin", save_path=task["savePath"])
+            part = save / "other.bin"
+            part.write_bytes(b"first")
+            driver.completion_by_gid["gid-2"] = {"status": "paused",
+                "files": [{"path": str(part), "size": 10, "completedBytes": 5}]}
+            reply = backend.mutate_task(task_id=second["id"], action="delete", delete_with_files=True)
+            self.assertEqual(part.read_bytes(), b"first")
+            self.assertEqual(reply.get("unverifiedFilesKept"), 1)
+
+    def test_motrix_handoff_after_primary_removal_keeps_watch_until_paused(self) -> None:
+        class FollowingDriver(StubDownloadDriver):
+            finished_primary = False
+            def find_related_task_ids(self, gid, **_kwargs):
+                if self.finished_primary:
+                    return ["late"] if "late" in self.completion_by_gid else []
+                return [gid] if gid else []
+
+            def apply_action(self, gid, action):
+                self.actions.append((gid, action))
+                if action == "delete":
+                    self.completion_by_gid.pop(gid, None)
+                    if gid == "gid-1":
+                        self.finished_primary = True
+                # A pause response is not proof of quiescence. Simulate a pending pause.
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = Path(tmp) / "pool"
+            save = pool / "u10001/data/files"
+            save.mkdir(parents=True)
+            drv = FollowingDriver()
+            backend = DownloadBackend(provider_id="motrix", state_dir=Path(tmp) / "state", pool_mount=pool, driver=drv)
+            self.addCleanup(backend.close)
+            task = backend.create_task(source_uri="magnet:?xt=urn:btih:" + "1" * 40 + "&dn=show",
+                                       save_path="/nas/pool0/u10001/data/files")
+            payload = save / "show.bin"
+            payload.write_bytes(b"half")
+            drv.completion_by_gid.update({
+                "gid-1": {"status": "paused", "engineCompleted": False,
+                          "files": [{"path": str(payload), "size": 8, "completedBytes": 4}]},
+                "late": {"status": "downloading", "engineCompleted": False,
+                         "files": [{"path": str(payload), "size": 8, "completedBytes": 4}]},
+            })
+            reply = backend.mutate_task(task_id=task["id"], action="delete", delete_with_files=True, expected_completed=False)
+            self.assertTrue(reply.get("deferredEngineCancel"))
+            self.assertFalse(backend._state["tasks"])
+            self.assertFalse(backend._state["pendingFileCleanup"])
+            self.assertTrue(backend._state["cancelledPending"])
+            backend.get_status()
+            self.assertIn("late", drv.completion_by_gid)
+            self.assertTrue(payload.exists())
+            drv.completion_by_gid["late"]["status"] = "paused"
+            backend.get_status()
+            self.assertNotIn("late", drv.completion_by_gid)
+            self.assertFalse(payload.exists())
+
+    def test_returning_pool_does_not_unlink_before_followup_stops(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool, offline = root / "pool", root / "offline"
+            save = pool / "u10001/data/files"
+            save.mkdir(parents=True)
+            class Driver(StubDownloadDriver):
+                late = False
+                def find_related_task_ids(self, gid, **kwargs):
+                    return [gid] if gid else (["late"] if self.late else [])
+
+                def apply_action(self, gid, action):
+                    if (gid, action) == ("gid-1", "delete"):
+                        pool.rename(offline)
+                    if (gid, action) == ("late", "delete"):
+                        self.late = False
+
+            drv = Driver()
+            backend = DownloadBackend(provider_id="motrix", state_dir=root / "state", pool_mount=pool, driver=drv)
+            self.addCleanup(backend.close)
+            task = backend.create_task(source_uri="magnet:?xt=urn:btih:" + "1"*40 + "&dn=show",
+                                       save_path="/nas/pool0/u10001/data/files")
+            payload = save / "show.bin"
+            payload.write_bytes(b"half")
+            doc = {"status": "paused", "files": [{"path": str(payload), "size": 8, "completedBytes": 4}]}
+            drv.completion_by_gid["gid-1"] = doc
+            self.assertTrue(backend.mutate_task(task_id=task["id"], action="delete",
+                                                delete_with_files=True)["deferredFileCleanup"])
+            offline.rename(pool)
+            drv.late = True
+            drv.completion_by_gid["late"] = {**doc, "status": "downloading"}
+            backend.get_status()
+            self.assertEqual(payload.read_bytes(), b"half")
+            drv.completion_by_gid["late"]["status"] = "paused"
+            backend.get_status()
+            self.assertFalse(payload.exists())
+
+    def test_motrix_watcher_owns_current_cancel_not_stale_same_hash(self) -> None:
+        ih = "1" * 40
+        other = "2" * 40
+        class Driver(StubDownloadDriver):
+            available = False
+            def find_related_task_ids(self, gid, *, info_hash="", **_kw):
+                if info_hash == other and not self.available:
+                    raise SecurityBoundaryError("ENGINE_UNAVAILABLE", "temporarily offline", 503)
+                if info_hash and info_hash != ih:
+                    return []
+                return [gid] if gid else ["late"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pool = Path(tmp) / "pool"
+            save = pool / "u10001/data/files"
+            save.mkdir(parents=True)
+            drv = Driver()
+            backend = DownloadBackend(provider_id="motrix", state_dir=Path(tmp) / "state", pool_mount=pool, driver=drv)
+            self.addCleanup(backend.close)
+            task = backend.create_task(source_uri=f"magnet:?xt=urn:btih:{ih}&dn=show",
+                                       save_path="/nas/pool0/u10001/data/files")
+            # A preceding lookup can fail before reconcile reaches a stale watcher.
+            old_path = "/nas/pool0/u10001/data/old"
+            watch = dl_mod.MOTRIX_BTIH_WATCH_PREFIX
+            backend._state["cancelledPending"] = [
+                {"id":"mx-other", "pendingGid":watch+other, "deleteWithFiles":False},
+                {"id":"mx-prior", "pendingGid":watch+ih, "deleteWithFiles":False, "savePath":old_path},
+            ]
+            old = save.parent / "old" / "show.bin"
+            old.parent.mkdir()
+            old.write_bytes(b"old")
+            payload = save / "show.bin"
+            payload.write_bytes(b"half")
+            drv.completion_by_gid["gid-1"] = {"status":"paused", "files":[
+                {"path":str(payload), "size":8, "completedBytes":4}]}
+            with mock.patch.object(dl_mod, "MAX_CANCELLED_PENDING_ENTRIES", 1):
+                with self.assertRaises(SecurityBoundaryError) as err:
+                    backend.mutate_task(task_id=task["id"], action="delete", delete_with_files=True)
+                self.assertEqual(err.exception.code, "CANCEL_QUEUE_FULL")
+                self.assertNotIn(("gid-1", "delete"), drv.actions)
+            # Over four watches: the fast pass skips remote polls. On capacity
+            # pressure, reclaim expired watches before refusing the live task.
+            backend._state["cancelledPending"].extend(
+                {"id": f"mx-old-{n}", "pendingGid": watch + str(n)*40, "expiresAt": 0} for n in (3, 4, 5)
+            )
+            drv.available = True
+            with mock.patch.object(dl_mod, "MAX_CANCELLED_PENDING_ENTRIES", 4):
+                reply = backend.mutate_task(task_id=task["id"], action="delete", delete_with_files=True)
+            self.assertTrue(reply["deferredFileCleanup"])
+            saved = json.loads(backend.state_file.read_text())["cancelledPending"]
+            (entry,) = [row for row in saved if row["pendingGid"] == watch+ih]
+            self.assertEqual((entry["id"], entry["savePath"], entry["watchCleanupPending"]),
+                             (task["id"], task["savePath"], True))
+            self.assertEqual(old.read_bytes(), b"old")
+            self.assertEqual(payload.read_bytes(), b"half")
+
+    def test_deferred_pause_timeout_releases_only_hub_artifacts(self) -> None:
+        for watch in (True, False):
+            with self.subTest(watch=watch), tempfile.TemporaryDirectory() as tmp:
+                pool = Path(tmp) / "pool"
+                save = pool / "u10001/data/files"
+                save.mkdir(parents=True)
+                clock = [100]
+                drv = StubDownloadDriver()
+                drv.find_related_task_ids = lambda *_a, **_kw: ["busy"]
+                def act(gid, action):
+                    drv.actions.append((gid, action))
+                    if action == "delete" and watch:
+                        raise OSError("simulated missing engine response")
+
+                drv.apply_action = act
+                backend = DownloadBackend(provider_id="motrix" if watch else "qbittorrent",
+                    state_dir=Path(tmp) / "state", pool_mount=pool, driver=drv, wall_clock=lambda: clock[0])
+                self.addCleanup(backend.close)
+                payload = save / "show"
+                payload.write_bytes(b"still writing")
+                drv.completion_by_gid["busy"] = {"status":"downloading", "files":[
+                    {"path":str(payload),"size":20,"completedBytes":5}]}
+                entry = {"id":"mx-deferred","savePath":"/nas/pool0/u10001/data/files","deleteWithFiles":True,
+                         "pendingGid":dl_mod.PENDING_TAG_PREFIX + "tag","resolvedGid":"busy","cancelledAt":90}
+                if watch:
+                    entry.update(pendingGid=dl_mod.MOTRIX_BTIH_WATCH_PREFIX + "1"*40, expiresAt=120)
+                backend._state["cancelledPending"] = [entry]
+                backend._save_task_cleanup_manifest_locked(entry["id"], drv.completion_by_gid["busy"])
+                backend.get_status()
+                self.assertTrue(backend._state["cancelledPending"])
+                clock[0] = 200
+                with mock.patch.object(dl_mod, "_dl_log") as log:
+                    backend.get_status()
+                self.assertIn(mock.call(backend.provider_id, dl_mod.logging.WARNING, "cancel_scope_expired_files_kept",
+                                        persist=True, task_id=entry["id"], unconfirmed=int(watch)), log.call_args_list)
+                self.assertFalse(json.loads(backend.state_file.read_text())["cancelledPending"])
+                self.assertFalse(backend._task_cleanup_manifest_file(entry["id"]).exists())
+                self.assertEqual(drv.actions.count(("busy", "delete")), 1)
+                self.assertEqual(payload.read_bytes(), b"still writing")
+
+    def test_deferred_cleanup_rechecks_saved_identity_after_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool"
+            offline = root / "offline"
+            save = pool / "u10001/data/files"
+            save.mkdir(parents=True)
+            driver = StubDownloadDriver()
+            kwargs = {"provider_id": "qbittorrent", "state_dir": root / "state", "pool_mount": pool, "driver": driver}
+            backend = DownloadBackend(**kwargs)
+            self.addCleanup(backend.close)
+            task = backend.create_task(source_uri="https://93.184.216.34/show",
+                                       save_path="/nas/pool0/u10001/data/files")
+            gid = backend._state["tasks"][0]["engineGid"]
+            keep, remove = save / "changed", save / "unchanged"
+            sidecar = save / "changed.!qB"
+            late = save / "unchanged.!qB"
+            for target in (keep, remove, sidecar):
+                target.write_bytes(b"old")
+            driver.completion_by_gid[gid] = {
+                "status": "paused", "engineCompleted": False,
+                "files": [{"path": str(target), "size": 10, "completedBytes": 3} for target in (keep, remove)],
+            }
+            def unplug(_gid, action):
+                self.assertEqual(action, "delete")
+                pool.rename(offline)
+            with mock.patch.object(driver, "apply_action", side_effect=unplug):
+                reply = backend.mutate_task(task_id=task["id"], action="delete", delete_with_files=True,
+                                            expected_completed=False)
+            self.assertTrue(reply["deferredFileCleanup"])
+            backend.close()
+            for original in (keep, sidecar):
+                elsewhere = offline / original.relative_to(pool)
+                before = elsewhere.stat()
+                elsewhere.with_suffix(".new").write_bytes(b"new")
+                elsewhere.with_suffix(".new").replace(elsewhere)
+                os.utime(elsewhere, ns=(before.st_atime_ns, before.st_mtime_ns))
+            (offline / late.relative_to(pool)).write_bytes(b"new")
+            offline.rename(pool)
+            after_restart = DownloadBackend(**kwargs)
+            self.addCleanup(after_restart.close)
+            self.assertEqual(keep.read_bytes(), b"new")
+            self.assertFalse(remove.exists())
+            self.assertEqual(sidecar.read_bytes(), b"new")
+            self.assertEqual(late.read_bytes(), b"new")
+            self.assertFalse(after_restart._state["pendingFileCleanup"])
 
     def test_duplicate_magnet_and_torrent_409_rejected(self) -> None:
         class SameHashDrv(StubDownloadDriver):
@@ -613,19 +1000,43 @@ class DownloadBackendTest(unittest.TestCase):
             pool_mount = root / "nas" / "pool0"
             (pool_mount / "u10001" / "data" / "MediaLibrary").mkdir(parents=True)
             p_drv, now_c = PendDrv(), [1_800_000_000.0]
-            b_reap = DownloadBackend(provider_id="qbittorrent", state_dir=root / "reap-st", pool_mount=pool_mount, driver=p_drv, wall_clock=lambda: now_c[0], start_reconciler=True, reconcile_poll_sec=0.03)
-            try:
-                t_r = b_reap.create_task(source_uri="https://93.184.216.34/overnight.torrent", save_path="/nas/pool0/u10001/data/MediaLibrary")
-                pg = p_drv.p_gids[0]
-                b_reap.mutate_task(task_id=t_r["id"], action="delete")
-                now_c[0] += 90_000.0
-                p_drv.resolved[pg] = "ffff" * 10
+            def open_backend():
+                return DownloadBackend(provider_id="qbittorrent", state_dir=root / "reap-st", pool_mount=pool_mount,
+                                       driver=p_drv, wall_clock=lambda: now_c[0], start_reconciler=True,
+                                       reconcile_poll_sec=0.03)
+
+            def wait_deleted(gid):
                 deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline and ("ffff" * 10, "delete") not in p_drv.actions:
+                while time.monotonic() < deadline and (gid, "delete") not in p_drv.actions:
                     time.sleep(0.02)
-                self.assertIn(("ffff" * 10, "delete"), p_drv.actions)
-            finally:
+                self.assertIn((gid, "delete"), p_drv.actions)
+
+            target = "/nas/pool0/u10001/data/MediaLibrary"
+            b_reap = open_backend()
+            self.addCleanup(b_reap.close)
+            first = b_reap.create_task(source_uri="https://93.184.216.34/partial.torrent", save_path=target)
+            b_reap.mutate_task(task_id=first["id"], action="delete", delete_with_files=True)
+            marker = b_reap.cleanup_manifests_dir / f"{first['id']}.json"
+            unlink = Path.unlink
+
+            def deny_marker(path, *args, **kwargs):
+                if path == marker:
+                    raise PermissionError(errno.EACCES, "read-only artifact")
+                return unlink(path, *args, **kwargs)
+
+            with mock.patch.object(Path, "unlink", deny_marker):
+                p_drv.resolved[p_drv.p_gids[0]] = "eeee" * 10
+                wait_deleted("eeee" * 10)
+                second = b_reap.create_task(source_uri="https://93.184.216.34/overnight.torrent", save_path=target)
+                b_reap.mutate_task(task_id=second["id"], action="delete")
+                now_c[0] += 90_000.0
+                p_drv.resolved[p_drv.p_gids[-1]] = "ffff" * 10
+                wait_deleted("ffff" * 10)
                 b_reap.close()
+                open_backend().close()
+                self.assertTrue(marker.is_file())
+            open_backend().close()
+            self.assertFalse(marker.exists())
 
     def test_offline_pool_deferred_cleanup_manifest_and_truncation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -638,6 +1049,7 @@ class DownloadBackendTest(unittest.TestCase):
             b_off = DownloadBackend(provider_id="motrix", state_dir=off_st, pool_mount=pool_mount, owner_id="u10001", driver=drv)
             t_off = b_off.create_task(source_uri="https://93.184.216.34/big-pack", save_path="/nas/pool0/u10001/data/OffPack")
             files_off = [{"path": str(off_dir / "shards" / f"part-{i:04d}.bin"), "size": 1, "completedBytes": 1} for i in range(265)]
+            files_off[0].update(size=32, completedBytes=1)
             for idx in range(265):
                 (off_dir / "shards" / f"part-{idx:04d}.bin").write_bytes(b"m")
             gid_o = next(t["engineGid"] for t in b_off._state["tasks"] if t["id"] == t_off["id"])
@@ -646,10 +1058,13 @@ class DownloadBackendTest(unittest.TestCase):
             pool_mount.rename(pool_away)
             self.assertTrue(b_off.mutate_task(task_id=t_off["id"], action="delete", delete_with_files=True).get("deferredFileCleanup"))
             self.assertTrue((off_st / "cleanup_manifests" / f"{t_off['id']}.json").is_file())
+            # No identity could be captured offline, even for an incomplete file.
+            (pool_away / "u10001/data/OffPack/shards/part-0000.bin").write_bytes(b"replacement")
             pool_away.rename(pool_mount)
             b_rem = DownloadBackend(provider_id="motrix", state_dir=off_st, pool_mount=pool_mount, owner_id="u10001", driver=drv)
             self.assertEqual(b_rem._state["pendingFileCleanup"], [])
-            self.assertFalse((off_dir / "shards" / "part-0001.bin").exists())
+            self.assertEqual((off_dir / "shards" / "part-0001.bin").read_bytes(), b"m")
+            self.assertEqual((off_dir / "shards" / "part-0000.bin").read_bytes(), b"replacement")
 
             with mock.patch.object(dl_mod, "MAX_CLEANUP_MANIFEST_BYTES", 512):
                 b_rem._save_task_cleanup_manifest_locked("qb-task-trunc01", {"engineCompleted": False, "downloadedBytes": 10, "files": [{"path": f"i-{i:03d}.bin", "size": 10, "completedBytes": 5} for i in range(40)]})
@@ -687,22 +1102,9 @@ class DownloadBackendTest(unittest.TestCase):
                 if argv[0] == "/data/docker/docker":
                     sub = argv[1]
                     if sub == "version": return 0, "20.10.17\n", ""
-                    if sub == "inspect":
-                        c = containers.get(argv[2])
-                        return (0, json.dumps([c]), "") if c else (1, "", "No such object")
-                    if sub == "run":
-                        cname = argv[argv.index("--name") + 1]
-                        labels = {argv[i + 1].split("=", 1)[0]: argv[i + 1].split("=", 1)[1] for i, t in enumerate(argv) if t == "--label" and "=" in argv[i + 1]}
-                        tmpfs_map = {
-                            argv[i + 1].split(":", 1)[0]: (argv[i + 1].split(":", 1)[1] if ":" in argv[i + 1] else "")
-                            for i, t in enumerate(argv)
-                            if t == "--tmpfs" and i + 1 < len(argv)
-                        }
-                        containers[cname] = {"State": {"Running": True, "Status": "running"}, "Config": {"Image": argv[-1], "Labels": labels}, "HostConfig": {"Tmpfs": tmpfs_map}}
-                        return 0, "cid\n", ""
-                    if sub in ("stop", "start"):
-                        containers[argv[2]]["State"] = {"Running": sub == "start", "Status": "running" if sub == "start" else "exited"}
-                    if sub == "rm": containers.pop(argv[-1], None)
+                    reply = _fake_container_command(argv, containers)
+                    if reply is not None:
+                        return reply
                     if sub == "network": return 0, "172.17.0.0/16\n", ""
                 if argv[0] == "/usr/sbin/ip": return 0, "3: docker0 inet 172.17.0.1/16 scope global docker0\n", ""
                 if argv[0] == "/usr/sbin/iptables":
@@ -770,7 +1172,7 @@ class DownloadBackendTest(unittest.TestCase):
                     creds_file.write_bytes(b"{")
                     with mock.patch.object(dl_mod, "resolve_data_owner_ids", return_value=(10003, 10001)):
                         for was_running in (True, False):
-                            containers[cname]["State"]["Running"] = was_running
+                            containers[cname]["State"] = {"Running": was_running, "Status": "running" if was_running else "exited"}
                             cmd_log.clear()
                             with self.assertRaises(SecurityBoundaryError) as failed:
                                 qb.deploy_managed_engine()
@@ -779,11 +1181,30 @@ class DownloadBackendTest(unittest.TestCase):
                             self.assertEqual(changes, ["stop", "start"] if was_running else [])
                             self.assertEqual(containers[cname]["State"]["Running"], was_running)
                         creds_file.write_bytes(original_creds)
-                        containers[cname]["State"]["Running"] = True
+                        containers[cname]["State"] = {"Running": True, "Status": "running"}
                         cmd_log.clear()
                         self.assertTrue(qb.deploy_managed_engine()["ok"])
                         changes = [c[1] for c in cmd_log if c[1] in ("stop", "rm", "run", "start")]
-                        self.assertEqual(changes, ["stop", "rm", "run"])
+                        self.assertEqual(changes, ["stop", "run", "rm"])
+                        # If the replacement run fails, keep the working engine and
+                        # its current state rather than requiring a fresh reinstall.
+                        original_runner = qb.cmd_runner
+                        old_id = containers[cname]["Id"]
+                        def run_failure(argv, timeout):
+                            if argv[1] == "run" and not paused:
+                                return 1, "", "synthetic start failure"
+                            result = original_runner(argv, timeout)
+                            if argv[1] == "run":
+                                containers[cname]["State"] = {"Running": True, "Status": "paused", "Paused": True}
+                            return result
+                        for paused in (False, True):
+                            with mock.patch.object(qb, "cmd_runner", side_effect=run_failure):
+                                with self.assertRaises(SecurityBoundaryError) as failed:
+                                    qb.deploy_managed_engine()
+                            self.assertEqual(failed.exception.code, "ENGINE_DEPLOY_FAILED")
+                            self.assertEqual(containers[cname]["Id"], old_id)
+                            self.assertTrue(containers[cname]["State"]["Running"])
+                            self.assertFalse(any("-previous-" in n for n in containers))
 
                 with self.subTest("unknown_owner_fail_closed_and_unmanaged_container_protected"):
                     for b_inst in (qb, mx):
@@ -823,6 +1244,88 @@ class DownloadBackendTest(unittest.TestCase):
             finally:
                 qb.close(); mx.close()
 
+    def test_managed_engine_identity_and_transaction_commit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(dl_mod, "resolve_data_owner_ids", return_value=(10001, 10001)):
+            root = Path(tmp)
+            pool = root / "pool"
+            (pool / "u10001/data").mkdir(parents=True)
+            containers = {}
+            fault = [""]
+            cname = "xiaomi-hub-motrix"
+            def runner(argv, _timeout):
+                if argv[0] != "/data/docker/docker":
+                    return 1, "", "not present"
+                if argv[1] == "pull" and fault[0] == "swap_name":
+                    containers["moved-by-owner"] = containers.pop(cname)
+                    containers[cname] = {"State": {"Running": True}, "Config": {"Labels": {}}}
+                result = _fake_container_command(argv, containers)
+                if argv[1] == "run" and fault[0] == "exited":
+                    containers[cname]["State"] = {"Running": False, "Status": "exited"}
+                if (argv[1] == "run" and fault[0] in ("restarting", "bad_rollback")
+                        or argv[1] == "start" and fault[0] == "bad_rollback"):
+                    containers[cname]["State"] = {"Running": True, "Status": "restarting", "Restarting": True, "ExitCode": 1}
+                if argv[1] == "run" and fault[0] == "stdout_notice":
+                    return result[0], "notice from wrapper\n" + result[1], result[2]
+                return result if result is not None else (0, "ok", "")
+            backend = DownloadBackend(provider_id="motrix", state_dir=root / "state", pool_mount=pool,
+                                      driver=StubDownloadDriver(), engine_config_dir=root / "config",
+                                      data_partition_probe_path=root, cmd_runner=runner)
+            self.addCleanup(backend.close)
+            with mock.patch.object(backend, "_probe_data_partition_space", return_value={"available":True, "sufficient":True}):
+                fault[0] = "exited"
+                with self.assertRaises(SecurityBoundaryError):
+                    backend.deploy_managed_engine()
+                self.assertFalse(containers)
+                self.assertFalse(backend.managed_engine_meta_file.exists())
+                fault[0] = "stdout_notice"
+                self.assertTrue(backend.deploy_managed_engine()["ok"])
+                old_id = containers[cname]["Id"]
+                old_meta = backend.managed_engine_meta_file.read_bytes()
+                fault[0] = "restarting"
+                with self.assertRaises(SecurityBoundaryError) as failed:
+                    backend.deploy_managed_engine()
+                self.assertEqual(failed.exception.code, "ENGINE_DEPLOY_FAILED")
+                self.assertEqual(containers[cname]["Id"], old_id)
+                self.assertEqual(backend.managed_engine_meta_file.read_bytes(), old_meta)
+                fault[0] = ""
+                get_status = backend.get_managed_engine_status
+                def late_pause():
+                    # A later inspect can read "running" again; the state returned
+                    # as the deployment result must itself be fit to commit.
+                    with mock.patch.dict(containers[cname]["State"], {"Paused": True}):
+                        return get_status()
+                def fail_write(path, value):
+                    if path == backend.managed_engine_meta_file:
+                        path.write_bytes(b'{"partiallyCommitted": true}')
+                        raise OSError("simulated metadata commit failure")
+                    return write(path, value)
+                write = dl_mod._atomic_write_json_0600_fsync
+                for trigger, error in ((mock.patch.object(backend, "get_managed_engine_status", side_effect=late_pause), SecurityBoundaryError),
+                                       (mock.patch.object(dl_mod, "_atomic_write_json_0600_fsync", side_effect=fail_write), OSError)):
+                    with trigger, self.assertRaises(error):
+                        backend.deploy_managed_engine()
+                    self.assertEqual(set(containers), {cname})
+                    self.assertTrue(containers[cname]["State"]["Running"])
+                    self.assertEqual(containers[cname]["Id"], old_id)
+                    self.assertEqual(backend.managed_engine_meta_file.read_bytes(), old_meta)
+                with mock.patch.dict(containers[cname], State={"Running": True, "Status": "paused", "Paused": True}):
+                    with self.assertRaises(SecurityBoundaryError) as paused:
+                        backend.deploy_managed_engine()
+                    self.assertEqual(paused.exception.code, "ENGINE_STATE_CONFLICT")
+                    self.assertEqual((containers[cname]["Id"], containers[cname]["State"]["Status"]), (old_id, "paused"))
+                fault[0] = "bad_rollback"
+                with self.assertRaises(SecurityBoundaryError) as recovery:
+                    backend.deploy_managed_engine()
+                self.assertEqual(recovery.exception.code, "ENGINE_RECOVERY_REQUIRED")
+                self.assertEqual(containers[cname]["Id"], old_id)
+                fault[0] = "swap_name"
+                with self.assertRaises(SecurityBoundaryError) as conflict:
+                    backend.deploy_managed_engine()
+                self.assertEqual(conflict.exception.code, "UNMANAGED_CONTAINER_CONFLICT")
+                self.assertTrue(containers[cname]["State"]["Running"])
+                self.assertEqual(containers[cname]["Config"]["Labels"], {})
+                self.assertEqual(containers["moved-by-owner"]["Id"], old_id)
+
     def test_managed_engine_progress_conflict_active_op_and_restart_recovery(self) -> None:
         DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
         with tempfile.TemporaryDirectory() as tmp:
@@ -842,17 +1345,13 @@ class DownloadBackendTest(unittest.TestCase):
                     sub = argv[1]
                     if sub == "version":
                         return 0, "20.10.17\n", ""
-                    if sub == "inspect":
-                        c = containers.get(argv[2])
-                        return (0, json.dumps([c]), "") if c else (1, "", "No such object")
+                    reply = _fake_container_command(argv, containers)
+                    if reply is not None:
+                        return reply
                     if sub == "pull":
                         pull_entered.set()
                         pull_release.wait(timeout=5.0)
                         return 0, "l1: Downloading 5MB/10MB\nl1: Pull complete\n", ""
-                    if sub == "run":
-                        cname = argv[argv.index("--name") + 1]
-                        containers[cname] = {"State": {"Running": True, "Status": "running"}, "Config": {"Image": argv[-1], "Labels": {"com.xiaomi-nas-plugin-hub.managed": "true", "com.xiaomi-nas-plugin-hub.provider": "qbittorrent"}}}
-                        return 0, "cid\n", ""
                 return 0, "", ""
 
             qb_st = root / "qb-st"
@@ -985,19 +1484,9 @@ class DownloadBackendTest(unittest.TestCase):
                     sub = argv[1]
                     if sub == "version":
                         return 0, "20.10.17\n", ""
-                    if sub == "inspect":
-                        c = containers.get(argv[2])
-                        return (0, json.dumps([c]), "") if c else (1, "", "No such object")
-                    if sub == "run":
-                        cname = argv[argv.index("--name") + 1]
-                        labels = {argv[i + 1].split("=", 1)[0]: argv[i + 1].split("=", 1)[1] for i, t in enumerate(argv) if t == "--label" and "=" in argv[i + 1]}
-                        tmpfs_map = {argv[i + 1].split(":", 1)[0]: argv[i + 1].split(":", 1)[1] for i, t in enumerate(argv) if t == "--tmpfs" and ":" in argv[i + 1]}
-                        containers[cname] = {"State": {"Running": True, "Status": "running"}, "Config": {"Image": argv[-1], "Labels": labels}, "HostConfig": {"Tmpfs": tmpfs_map}}
-                        return 0, "cid\n", ""
-                    if sub in ("stop", "start"):
-                        containers[argv[2]]["State"] = {"Running": sub == "start", "Status": "running" if sub == "start" else "exited"}
-                    if sub == "rm":
-                        containers.pop(argv[-1], None)
+                    reply = _fake_container_command(argv, containers)
+                    if reply is not None:
+                        return reply
                 return 0, "", ""
 
             qb_cfg, mx_cfg = root / "qb-cfg", root / "mx-cfg"
@@ -1116,6 +1605,8 @@ class DownloadBackendTest(unittest.TestCase):
                                 "downloadSpeed": 0,
                             }
                             return self._send(200, json.dumps({"outcome": "created", "gid": tid, "taskId": tid}).encode("utf-8"))
+                        if ch == "command:pauseTask" and args[0] in motrix_tasks:
+                            motrix_tasks[args[0]]["status"] = "paused"
                         if ch == "command:removeTask":
                             motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
                         return self._send(200, b'{"ok":true}')
@@ -1155,6 +1646,8 @@ class DownloadBackendTest(unittest.TestCase):
                 bt_dir = media_dir / btih1
                 bt_dir.mkdir()
                 (bt_dir / "meta.dat").write_bytes(b"tmp")
+                unrelated = bt_dir / "personal.txt"
+                unrelated.write_bytes(b"personal file")
                 torrent_meta = media_dir / f"{btih1}.torrent"
                 torrent_meta.write_bytes(b"d8:announce0:e")
                 pack_dir = media_dir / "MoviePack"
@@ -1176,7 +1669,11 @@ class DownloadBackendTest(unittest.TestCase):
                     "downloadedBytes": 512,
                     "downloadSpeed": 128,
                 }
+                (pack_dir / "done").write_bytes(b"complete")
+                (pack_dir / "unknown").write_bytes(b"unknown")
                 motrix_files["mtx-bt-1"] = [
+                    {"path": "MoviePack/done", "size": 8, "completedBytes": 8},
+                    {"path": "MoviePack/unknown", "size": 8},
                     {"index": 0, "path": "MoviePack/part.mkv", "size": 2048, "selected": True, "completedBytes": 512}
                 ]
 
@@ -1188,9 +1685,11 @@ class DownloadBackendTest(unittest.TestCase):
                 self.assertEqual(removed_ids, {"mtx-1", "mtx-bt-1"})
                 self.assertFalse(part_file.exists())
                 self.assertFalse(part_aria2.exists())
-                self.assertFalse(pack_dir.exists())
+                self.assertEqual((pack_dir / "done").read_bytes(), b"complete")
+                self.assertEqual((pack_dir / "unknown").read_bytes(), b"unknown")
                 self.assertFalse(torrent_meta.exists())
-                self.assertFalse(bt_dir.exists())
+                self.assertEqual(unrelated.read_bytes(), b"personal file")
+                self.assertTrue((bt_dir / "meta.dat").exists())
                 self.assertEqual(existing.read_bytes(), b"keep-me")
 
             with self.subTest("status_rebinds_followed_bt_task_and_routes_actions"):
@@ -1338,6 +1837,8 @@ class DownloadBackendTest(unittest.TestCase):
                                 {"index": 0, "path": dedup_name, "size": 4096, "selected": True, "completedBytes": 0}
                             ]
                             return self._send(200, json.dumps({"outcome": "created", "gid": tid, "taskId": tid}).encode("utf-8"))
+                        if ch == "command:pauseTask" and args[0] in motrix_tasks:
+                            motrix_tasks[args[0]]["status"] = "paused"
                         if ch == "command:removeTask":
                             motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
                         return self._send(200, b'{"ok":true}')
@@ -1407,8 +1908,8 @@ class DownloadBackendTest(unittest.TestCase):
             async_btih = "dd44" * 10
             multi_btih = "ee55" * 10
             qb_state: dict[str, Any] = {
-                "async_ready": False,
-                "async_tag": "",
+                "pending": {async_btih},
+                "ready": set(),
                 "torrents": {},
                 "files": {},
                 "deleted_hashes": [],
@@ -1432,15 +1933,15 @@ class DownloadBackendTest(unittest.TestCase):
                         tag_q = (qs.get("tag") or [""])[0]
                         h_q = (qs.get("hashes") or [""])[0]
                         if tag_q:
-                            rows = (
-                                [qb_state["torrents"][async_btih]]
-                                if (qb_state["async_ready"] and tag_q == qb_state["async_tag"] and async_btih in qb_state["torrents"])
-                                else []
-                            )
+                            rows = [r for h, r in qb_state["torrents"].items()
+                                    if h in qb_state["ready"] and tag_q == r.get("tags")]
                             return self._send(200, json.dumps(rows).encode("utf-8"))
                         if h_q:
                             h_norm = h_q.lower()
-                            if h_norm == async_btih and not qb_state["async_ready"]:
+                            if qb_state.get("unreachable_hash") == h_norm:
+                                self.close_connection = True
+                                return
+                            if h_norm in qb_state["pending"] - qb_state["ready"]:
                                 return self._send(200, b"[]")
                             row = qb_state["torrents"].get(h_norm)
                             return self._send(200, json.dumps([row] if row else []).encode("utf-8"))
@@ -1457,10 +1958,10 @@ class DownloadBackendTest(unittest.TestCase):
                     if raw_p == "/api/v2/torrents/add":
                         urls = (form.get("urls") or [""])[0]
                         tag = (form.get("tags") or [""])[0]
-                        if async_btih in urls.lower():
-                            qb_state["async_tag"] = tag
-                            qb_state["torrents"][async_btih] = {
-                                "hash": async_btih,
+                        pending = next((h for h in qb_state["pending"] if h in urls.lower()), None)
+                        if pending:
+                            qb_state["torrents"][pending] = {
+                                "hash": pending,
                                 "name": "AsyncMagnet",
                                 "tags": tag,
                                 "progress": 0.0,
@@ -1487,11 +1988,28 @@ class DownloadBackendTest(unittest.TestCase):
                                 "added_torrent_ids": [multi_btih],
                             }).encode("utf-8"),
                         )
+                    if raw_p == "/api/v2/torrents/stop":
+                        for h in (form.get("hashes") or [""])[0].split("|"):
+                            if h in qb_state["torrents"] and qb_state.get("honor_stop", True):
+                                qb_state["torrents"][h]["state"] = "stoppedDL"
+                                if "at_stop" in qb_state:
+                                    qb_state["files"][h] = qb_state.pop("at_stop")
+                                if qb_state.pop("complete_at_stop", False):
+                                    qb_state["torrents"][h].update(state="stoppedUP", progress=1, amount_left=0)
+                                if qb_state.get("disconnect_after_stop"):
+                                    qb_state["unreachable_hash"] = h
+                        return self._send(200, b"Ok.", "text/plain")
                     if raw_p == "/api/v2/torrents/delete":
+                        if qb_state.get("refuse_delete"):
+                            return self._send(503, b"busy")
                         for h in (form.get("hashes") or [""])[0].split("|"):
                             if h:
                                 qb_state["deleted_hashes"].append(h)
                                 qb_state["torrents"].pop(h.lower(), None)
+                                if qb_state.pop("lose_delete_ack", False):
+                                    qb_state["unreachable_hash"] = h
+                                    self.close_connection = True
+                                    return
                         return self._send(200, b"Ok.", "text/plain")
                     self._send(404, b"")
 
@@ -1510,15 +2028,307 @@ class DownloadBackendTest(unittest.TestCase):
                     save_path="/nas/pool0/u10001/data/MediaLibrary",
                 )
                 self.assertTrue(qb._state["tasks"][0]["engineGid"].startswith("pending-tag:xmhub-"))
+                # A known hash is still fetching metadata, and the pending sibling
+                # could resolve to it. Stop A before hiding it; do not delete the shared hash yet.
+                meta = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{multi_btih}&dn=Meta",
+                                      save_path="/nas/pool0/u10001/data/MediaLibrary")
+                qb_state["torrents"][multi_btih] = {"hash": multi_btih, "state": "metaDL",
+                                                    "save_path": str(media_dir)}
+                qb_state["honor_stop"] = False
+                with self.assertRaises(SecurityBoundaryError) as conflict:
+                    qb.mutate_task(task_id=meta["id"], action="delete", delete_with_files=True)
+                self.assertEqual(conflict.exception.code, "DELETE_SCOPE_CHANGED")
+                self.assertIn(meta["id"], [t["id"] for t in qb.get_status()["tasks"]])
+                qb_state["honor_stop"] = True
+                deferred = qb.mutate_task(task_id=meta["id"], action="delete", delete_with_files=False)
+                self.assertTrue(deferred["deferredEngineCancel"])
+                self.assertNotIn("fileCleanupSkipped", deferred)
+                self.assertEqual(qb_state["torrents"][multi_btih]["state"], "stoppedDL")
+                self.assertNotIn(multi_btih, qb_state["deleted_hashes"])
                 del_async = qb.mutate_task(task_id=t_async["id"], action="delete", delete_with_files=True)
                 self.assertTrue(del_async.get("deferredEngineCancel"))
-                self.assertEqual(len(qb._state.get("cancelledPending") or []), 1)
+                self.assertNotIn("fileCleanupSkipped", del_async)
 
-                qb_state["async_ready"] = True
+                qb_state["ready"].add(async_btih)
                 qb.get_status()
                 self.assertIn(async_btih, qb_state["deleted_hashes"])
                 self.assertNotIn(async_btih, qb_state["torrents"])
                 self.assertEqual(qb._state.get("cancelledPending") or [], [])
+
+            # Same delete request, with only the cleanup manifest write failing.
+            # The API distinguishes a known downgrade from a still-pending cleanup.
+            ui = root / "delete-ui"
+            ui.mkdir()
+            (ui / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">')
+            api = DownloadHTTPServer(("127.0.0.1", 0), backend=qb, ui_dir=ui, user_id="u10001", trusted_proxy=True)
+            start_test_server(api)
+            self.addCleanup(api.server_close)
+            self.addCleanup(api.shutdown)
+            base, _, headers = _bootstrap_http_tokens(api.server_address[1], "qbittorrent")
+            target = "/nas/pool0/u10001/data/MediaLibrary"
+            for fault in (errno.ENOSPC, errno.EACCES, None):
+                with self.subTest(cleanup_manifest_write=fault):
+                    qb_state["ready"].discard(async_btih)
+                    pending = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{async_btih}", save_path="/nas/pool0/u10001/data/Elsewhere")
+                    known = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{multi_btih}", save_path=target)
+                    part = media_dir / f"partial-{fault}.bin"
+                    part.write_bytes(b"half")
+                    qb_state["torrents"][multi_btih] = {"hash": multi_btih, "state": "downloading",
+                        "save_path": str(media_dir), "progress": .5, "size": 8, "amount_left": 4}
+                    qb_state["files"][multi_btih] = [{"name": part.name, "size": 8, "progress": .5}]
+                    def write(path, *args, **kwargs):
+                        if fault and path == qb._task_cleanup_manifest_file(known["id"]):
+                            raise OSError(fault, "synthetic manifest write failure")
+                        return atomic_write_private_bytes(path, *args, **kwargs)
+                    with mock.patch.object(dl_mod, "atomic_write_private_bytes", write):
+                        status, result = _http_req(f"{base}/api/tasks/action", headers, {
+                            "taskId": known["id"], "action": "delete", "deleteWithFiles": True, "expectedCompleted": False})
+                    qb_state["ready"].add(async_btih)
+                    qb.get_status()
+                    qb.mutate_task(task_id=pending["id"], action="delete")
+                    self.assertEqual(status, 200)
+                    self.assertTrue(result["deferredEngineCancel"])
+                    self.assertNotIn(multi_btih, qb_state["torrents"])
+                    self.assertEqual(part.read_bytes() if part.exists() else None, b"half" if fault else None)
+                    if fault:
+                        self.assertIs(result.get("fileCleanupSkipped"), True)
+                    else:
+                        self.assertNotIn("fileCleanupSkipped", result)
+
+            # Deleting a second local record for the same torrent keeps the owner's files, too.
+            qb_state["ready"].discard(async_btih)
+            owner = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{multi_btih}", save_path=target)
+            shared = media_dir / "shared-by-alias.bin"
+            shared.write_bytes(b"half")
+            qb_state["torrents"][multi_btih] = {"hash": multi_btih, "state": "downloading",
+                "save_path": str(media_dir), "progress": .5, "size": 8, "amount_left": 4}
+            qb_state["files"][multi_btih] = [{"name": shared.name, "size": 8, "progress": .5}]
+            duplicate = qb.create_task(source_uri=f"https://93.184.216.34/{async_btih}.torrent", save_path=target)
+            qb_state["torrents"][async_btih]["hash"] = multi_btih
+            qb_state["ready"].add(async_btih)
+            _, result = _http_req(f"{base}/api/tasks/action", headers, {
+                "taskId": duplicate["id"], "action": "delete", "deleteWithFiles": True})
+            self.assertIs(result.get("fileCleanupSkipped"), True)
+            self.assertIn(owner["id"], [row["id"] for row in qb.get_status()["tasks"]])
+            self.assertEqual(shared.read_bytes(), b"half")
+            self.assertIn(multi_btih, qb_state["torrents"])
+            qb.mutate_task(task_id=owner["id"], action="delete")
+
+            with self.subTest("late_hash_stops_before_sibling_and_retry_uses_first_file_identities"):
+                qb_state["pending"].add(multi_btih)
+                qb_state["ready"].clear()
+                qb_state["deleted_hashes"].clear()
+                target = "/nas/pool0/u10001/data/MediaLibrary"
+                first = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{async_btih}", save_path=target)
+                (media_dir.parent / "Sibling").mkdir()
+                sibling = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{multi_btih}",
+                                         save_path="/nas/pool0/u10001/data/Sibling")
+                qb.mutate_task(task_id=first["id"], action="delete", delete_with_files=True)
+                names = ("changed", "unchanged", "later-sidecar", "stop-changed")
+                for name in names:
+                    (media_dir / name).write_bytes(b"first")
+                sidecar = media_dir / "changed.!qB"
+                sidecar.write_bytes(b"first")
+                stop_sidecar = media_dir / "stop-changed.!qB"
+                stop_sidecar.write_bytes(b"first")
+                qb_state["files"][async_btih] = [{"name": n, "size": 10, "progress": 0.5} for n in names]
+                qb_state["ready"].add(async_btih)
+                # Resolving the hash doesn't imply an engine is still reachable,
+                # nor does a successful stop response imply the engine has stopped.
+                qb_state["unreachable_hash"] = async_btih
+                qb.get_status()
+                del qb_state["unreachable_hash"]
+                qb_state["honor_stop"] = False
+                qb.get_status()
+                self.assertEqual(qb_state["torrents"][async_btih]["state"], "metaDL")
+                self.assertFalse(qb_state["deleted_hashes"])
+                qb_state["honor_stop"] = True
+                qb_state["disconnect_after_stop"] = True
+                qb.close()
+                qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
+                self.addCleanup(qb.close)
+                self.assertEqual(qb_state["torrents"][async_btih]["state"], "stoppedDL")
+                self.assertEqual(qb_state["torrents"][multi_btih]["state"], "metaDL")
+                self.assertFalse(qb_state["deleted_hashes"])
+                del qb_state["disconnect_after_stop"], qb_state["unreachable_hash"]
+                for path in (media_dir / "stop-changed", stop_sidecar):
+                    old = path.stat()
+                    temp = media_dir / "replacement"
+                    temp.write_bytes(b"later")
+                    os.utime(temp, ns=(old.st_atime_ns, old.st_mtime_ns))
+                    temp.replace(path)
+                qb_state["refuse_delete"] = True
+                qb_state["ready"].add(multi_btih)
+                qb.get_status()
+                for path in (media_dir / "changed", sidecar):
+                    old = path.stat()
+                    temp = media_dir / "replacement"
+                    temp.write_bytes(b"later")
+                    os.utime(temp, ns=(old.st_atime_ns, old.st_mtime_ns))
+                    temp.replace(path)
+                (media_dir / "later-sidecar.!qB").write_bytes(b"new")
+                qb_state["refuse_delete"] = False
+                qb.close()
+                qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
+                self.addCleanup(qb.close)
+                self.assertEqual(qb_state["deleted_hashes"], [async_btih])
+                self.assertEqual([(media_dir / "changed").read_bytes(), sidecar.read_bytes(),
+                                  (media_dir / "later-sidecar.!qB").read_bytes()], [b"later", b"later", b"new"])
+                self.assertEqual((media_dir / "stop-changed").read_bytes(), b"later")
+                self.assertEqual(stop_sidecar.read_bytes(), b"later")
+                self.assertFalse((media_dir / "unchanged").exists())
+                self.assertFalse((media_dir / "later-sidecar").exists())
+                qb.mutate_task(task_id=sibling["id"], action="delete")
+                qb_state["pending"].discard(multi_btih)
+
+            # The engine removed the record before the network dropped. Retrying
+            # (including startup) must use the stopped selection, not the first read.
+            for restart, whole_done in ((False, False), (True, False), (True, True)):
+                with self.subTest(lost_delete_ack=True, restart=restart, complete=whole_done):
+                    qb_state["ready"].discard(async_btih)
+                    task = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{async_btih}",
+                                          save_path="/nas/pool0/u10001/data/MediaLibrary")
+                    qb.mutate_task(task_id=task["id"], action="delete", delete_with_files=True)
+                    names = [f"{task['id']}-{suffix}" for suffix in ("done", "unknown", "absent", "off", "partial", "collision")]
+                    for name in names:
+                        for leaf in (name, name + ".!qB"):
+                            (media_dir / leaf).write_bytes(b"unchanged!")
+                    rows = [{"name": n, "size": 10, "progress": .5} for n in names]
+                    # A torrent payload can have the exact name of another file's inferred sidecar.
+                    collision = {"name": names[-1] + ".!qB", "size": 10}
+                    if restart:
+                        (media_dir / names[-1]).write_bytes(b"")
+                        rows[-1]["progress"] = 0  # no independent evidence the task wrote this placeholder
+                    excluded = {"name": names[-2] + ".!qB", "size": 10, "progress": 1, "priority": 0}
+                    qb_state["files"][async_btih] = [*rows, {**collision, "priority": 0}, excluded]
+                    qb_state["at_stop"] = ([{**row, "progress": 1} for row in rows] if whole_done else
+                        [{**rows[0], "progress": 1}, {"name": names[1], "size": 10},
+                         {**rows[3], "priority": 0}, *rows[4:], collision if restart else {**collision, "progress": 1}])
+                    qb_state["at_stop"].append(excluded)
+                    qb_state.update(lose_delete_ack=True, complete_at_stop=whole_done)
+                    qb_state["ready"].add(async_btih)
+                    qb.get_status()
+                    self.assertNotIn(async_btih, qb_state["torrents"])
+                    self.assertTrue(qb._state["cancelledPending"])
+                    if restart:
+                        qb.close()
+                    del qb_state["unreachable_hash"]
+                    if restart:
+                        qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st",
+                                             pool_mount=pool_mount, driver=qb_drv)
+                        self.addCleanup(qb.close)
+                    else:
+                        qb.get_status()
+                    self.assertFalse(qb._state["cancelledPending"])
+                    for n in names:
+                        for leaf in (n, n + ".!qB"):
+                            keep = (whole_done or n in names[:4] or leaf in (collision["name"], excluded["name"])
+                                    or (restart and leaf == names[-1]))
+                            self.assertEqual((media_dir / leaf).exists(), keep, leaf)
+
+            # A genuine sidecar can attest to a new empty placeholder; a torrent
+            # payload with that name cannot, whether selected or not, in either order.
+            for priority, reverse in ((0, False), (1, False), (1, True)):
+                with self.subTest(explicit_sidecar_priority=priority, reversed_rows=reverse):
+                    task = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{multi_btih}",
+                                          save_path="/nas/pool0/u10001/data/MediaLibrary")
+                    base = media_dir / task["id"]
+                    named = base.with_suffix(".!qB")
+                    base.write_bytes(b"")
+                    named.write_bytes(b"explicit")
+                    rows = [{"name": base.name, "size": 10, "progress": 0},
+                            {"name": named.name, "size": 16, "progress": .5 if priority else 1, "priority": priority}]
+                    qb_state["files"][multi_btih] = rows[::-1] if reverse else rows
+                    qb_state["torrents"][multi_btih] = {"state": "stoppedDL", "save_path": str(media_dir)}
+                    self.assertEqual(qb_drv.query_task_completion(multi_btih)["totalBytes"], 26 if priority else 10)
+                    reply = qb.mutate_task(task_id=task["id"], action="delete", delete_with_files=True)
+                    self.assertEqual(reply.get("unverifiedFilesKept"), 1)
+                    self.assertEqual(base.read_bytes(), b"")
+                    self.assertEqual(named.exists(), not priority)
+                    if not priority:
+                        self.assertEqual(named.read_bytes(), b"explicit")
+
+            with self.subTest("unresolved_url_preserves_known_task_scope_and_completion_confirmation"):
+                target = "/nas/pool0/u10001/data/MediaLibrary"
+                known = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{multi_btih}", save_path=target)
+                payload = media_dir / "shared-part"
+                sidecar = media_dir / "shared-part.!qB"
+                payload.write_bytes(b"first"); sidecar.write_bytes(b"first")
+                qb_state["torrents"][multi_btih] = {"hash": multi_btih, "state": "uploading",
+                                                     "size": 10, "amount_left": 0, "progress": 1,
+                                                     "save_path": str(media_dir)}
+                qb_state["files"][multi_btih] = [{"name": payload.name, "size": 10, "progress": 1}]
+                qb_state["ready"].discard(async_btih)
+                qb_state["deleted_hashes"].clear()
+                alias = qb.create_task(source_uri=f"https://93.184.216.34/{async_btih}.torrent",
+                                       save_path="/nas/pool0/u10001/data/Sibling")
+                with self.assertRaises(SecurityBoundaryError) as conflict:
+                    qb.mutate_task(task_id=known["id"], action="delete", delete_with_files=True,
+                                   expected_completed=False)
+                self.assertEqual(conflict.exception.code, "DELETE_SCOPE_CHANGED")
+                self.assertIn(known["id"], [t["id"] for t in qb.get_status()["tasks"]])
+                qb_state["torrents"][multi_btih].update(state="downloading", amount_left=5, progress=.5)
+                qb_state["files"][multi_btih][0]["progress"] = .5
+                for name in ("keep-off", "remove-on"):
+                    qb_state["files"][multi_btih].append({"name": name, "size": 10, "progress": .5})
+                    for leaf in (name, name + ".!qB"):
+                        (media_dir / leaf).write_bytes(b"first")
+                qb.mutate_task(task_id=known["id"], action="delete", delete_with_files=True)
+                self.assertEqual(qb_state["torrents"][multi_btih]["state"], "downloading")
+                qb_state["files"][multi_btih][1]["priority"] = 0
+                for path in (payload, sidecar):
+                    old = path.stat()
+                    temp = media_dir / "replacement"
+                    temp.write_bytes(b"later")
+                    os.utime(temp, ns=(old.st_atime_ns, old.st_mtime_ns))
+                    temp.replace(path)
+                qb_state["ready"].add(async_btih)
+                qb.get_status()
+                self.assertIn(multi_btih, qb_state["deleted_hashes"])
+                self.assertEqual((payload.read_bytes(), sidecar.read_bytes()), (b"later", b"later"))
+                for name in ("keep-off", "remove-on"):
+                    for leaf in (name, name + ".!qB"):
+                        self.assertEqual((media_dir / leaf).exists(), name == "keep-off")
+                qb.mutate_task(task_id=alias["id"], action="delete")
+
+            with self.subTest("unwritable_capture_slot_downgrades_to_record_only"):
+                qb_state["ready"].discard(async_btih)
+                t = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{async_btih}",
+                                   save_path="/nas/pool0/u10001/data/MediaLibrary")
+                qb.mutate_task(task_id=t["id"], action="delete", delete_with_files=True)
+                part = media_dir / "denied-part"
+                part.write_bytes(b"first")
+                qb_state["files"][async_btih] = [{"name": part.name, "size": 10, "progress": .5}]
+                qb_state["ready"].add(async_btih)
+                permit = qb._task_cleanup_manifest_file(t["id"])
+                real_unlink = Path.unlink
+                def deny_unlink(path, *args, **kwargs):
+                    if path == permit:
+                        raise OSError(errno.EACCES, "manifest directory temporarily unwritable")
+                    return real_unlink(path, *args, **kwargs)
+                with mock.patch.object(Path, "unlink", deny_unlink):
+                    qb.get_status()
+                self.assertEqual(qb_state["torrents"][async_btih]["state"], "metaDL")
+                qb.close()
+                qb = DownloadBackend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
+                self.addCleanup(qb.close)
+                self.assertNotIn(async_btih, qb_state["torrents"])
+                self.assertEqual(part.read_bytes(), b"first")
+
+            with self.subTest("unresolved_torrent_url_can_share_the_cancelled_gid"):
+                target = "/nas/pool0/u10001/data/MediaLibrary"
+                known = qb.create_task(source_uri=f"magnet:?xt=urn:btih:{multi_btih}", save_path=target)
+                qb_state["torrents"][multi_btih] = {"hash": multi_btih, "state": "downloading"}
+                qb_state["ready"].discard(async_btih)
+                qb_state["deleted_hashes"].clear()
+                alias = qb.create_task(source_uri=f"https://93.184.216.34/{async_btih}.torrent", save_path=target)
+                qb.mutate_task(task_id=known["id"], action="delete", delete_with_files=True)
+                qb_state["torrents"][async_btih]["hash"] = multi_btih
+                qb_state["ready"].add(async_btih)
+                qb.get_status()
+                self.assertEqual(qb_state["torrents"][multi_btih]["state"], "downloading")
+                self.assertFalse(qb_state["deleted_hashes"])
+                qb.mutate_task(task_id=alias["id"], action="delete")
 
             with self.subTest("multifile_incomplete_cleanup_removes_zero_percent_sidecars_and_parts"):
                 t_multi = qb.create_task(
@@ -1547,17 +2357,26 @@ class DownloadBackendTest(unittest.TestCase):
                     "save_path": str(media_dir),
                     "state": "downloading",
                 }
+                (show_dir / "done").write_bytes(b"complete")
+                (show_dir / "unknown").write_bytes(b"unknown")
                 qb_state["files"][multi_btih] = [
+                    {"name": "ShowPack/done", "size": 8, "progress": 1},
+                    {"name": "ShowPack/unknown", "size": 8},
+                    {"name": "ShowPack/unknown", "size": 8},
+                    {"name": "missing", "size": 8},
+                    {"name": "keep.mkv", "size": 13},
                     {"name": "ShowPack/ep1.mkv", "size": 1000, "progress": 0.2, "priority": 1},
                     {"name": "ShowPack/ep2.mkv", "size": 1000, "progress": 0.0, "priority": 1},
                 ]
-                qb.mutate_task(task_id=t_multi["id"], action="delete", delete_with_files=True)
+                reply = qb.mutate_task(task_id=t_multi["id"], action="delete", delete_with_files=True)
+                self.assertEqual(reply.get("unverifiedFilesKept"), 1)
                 self.assertFalse(ep1.exists())
                 self.assertFalse(ep1_qb.exists())
                 self.assertFalse(ep2.exists())
                 self.assertFalse(ep2_qb.exists())
                 self.assertFalse(parts_file.exists())
-                self.assertFalse(show_dir.exists())
+                self.assertEqual((show_dir / "done").read_bytes(), b"complete")
+                self.assertEqual((show_dir / "unknown").read_bytes(), b"unknown")
                 self.assertEqual(keep_existing.read_bytes(), b"keep-existing")
 
     def test_motrix_orphan_detection_and_one_click_clear(self) -> None:
@@ -1621,6 +2440,8 @@ class DownloadBackendTest(unittest.TestCase):
                                 "downloadSpeed": 64,
                             }
                             return self._send(200, json.dumps({"outcome": "created", "gid": tid, "taskId": tid}).encode("utf-8"))
+                        if ch == "command:pauseTask" and args[0] in motrix_tasks:
+                            motrix_tasks[args[0]]["status"] = "paused"
                         if ch == "command:removeTask":
                             motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
                         return self._send(200, b'{"ok":true}')
@@ -1775,7 +2596,7 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertTrue(clr_body["ok"])
             self.assertEqual(clr_body["clearedCount"], 3)
             self.assertEqual(clr_body["orphanTasks"], [])
-            self.assertGreaterEqual(clr_body["cleanedFilesCount"], 5)
+            self.assertEqual(clr_body["cleanedFilesCount"], 4)
             self.assertFalse(clr_body["tempCleanupSkipped"])
 
             # Tracked task remains active on both Motrix and disk
@@ -1787,9 +2608,9 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertEqual(active_ep_aria2.read_bytes(), b"active-ctrl")
 
             # Orphan temps cleaned while preexisting/completed files stay intact
-            self.assertFalse(orphan_part.exists())
+            self.assertEqual(orphan_part.read_bytes(), b"orphan-partial")
             self.assertFalse(orphan_part_aria2.exists())
-            self.assertFalse(orphan_dir.exists())
+            self.assertTrue(orphan_dir.exists())
             self.assertFalse(orphan_torrent.exists())
             self.assertFalse(orphan_iso_motrix.exists())
             self.assertFalse(orphan_iso_motrix_aria2.exists())

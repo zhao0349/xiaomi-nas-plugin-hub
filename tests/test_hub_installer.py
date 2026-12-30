@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import http.cookiejar
 import io
 import json
@@ -18,6 +19,7 @@ import unittest
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -43,6 +45,7 @@ from hub.signing import (
     extract_verified_bundle,
 )
 from scripts.build_catalog import ALL_PLUGIN_IDS, build_catalog, build_plugin_bundle, main as build_catalog_cli
+from scripts import verify_release
 from scripts.verify_release import VerificationError, verify_release_catalog
 from tests._helpers import (
     full_catalog_fixture,
@@ -74,6 +77,38 @@ class HubInstallerTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._full_catalog_dir, cls._full_pub_key, cls._signing_key = full_catalog_fixture()
+
+    def test_loopback_health_ignores_inherited_http_proxy(self) -> None:
+        hits: list[tuple[str, str]] = []
+
+        def handler(name):
+            class Stub(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    hits.append((name, self.path))
+                    self.send_response(200)
+                    self.end_headers()
+
+                def log_message(self, fmt, *args):
+                    pass
+
+            return Stub
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                HTTPServer(("127.0.0.1", 0), handler("target")) as target, \
+                HTTPServer(("127.0.0.1", 0), handler("proxy")) as proxy:
+            start_test_server(target)
+            start_test_server(proxy)
+            try:
+                inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001",
+                                    root=Path(tmp), execute_system=False)
+                proxy_url = f"http://127.0.0.1:{proxy.server_port}"
+                with patch.dict(os.environ, {"http_proxy": proxy_url, "no_proxy": ""}, clear=True), \
+                        patch.object(urllib.request, "_opener", None):
+                    inst._wait_health(f"http://127.0.0.1:{target.server_port}/healthz")
+                self.assertEqual(hits, [("target", "/healthz")])
+            finally:
+                target.shutdown()
+                proxy.shutdown()
 
     def test_catalog_signature_tamper_and_bundle_zip_slip_guards(self) -> None:
         with self.subTest("zip_slip_path_validation"):
@@ -145,6 +180,10 @@ class HubInstallerTest(unittest.TestCase):
             )
             coord = RegistryCoordinator(reg_path, nas_root / "run/lock/test.lock")
             data = coord.load()
+            with patch("hub.registry.atomic_write_json") as write_registry:
+                self.assertFalse(coord.remove_plugin("missing"))
+                self.assertFalse(coord.remove_plugin("baidupan", expected_id=19000))
+                write_registry.assert_not_called()
 
             with self.subTest("conflicts_and_symlink_guards"):
                 for bad_manifest in (
@@ -166,7 +205,7 @@ class HubInstallerTest(unittest.TestCase):
                     with self.assertRaises(RegistryError):
                         RegistryCoordinator(work / "real.list", work / "sym.lock").load()
                     with self.assertRaises(RegistryError):
-                        RegistryCoordinator(work / "sym.list", work / "real.lock").restore_plugin_entry("demoapp", None)
+                        RegistryCoordinator(work / "sym.list", work / "real.lock").restore_plugin_entry("demoapp", None, expected=None)
 
             with self.subTest("concurrent_writer_preserved_on_failed_install_and_upgrade"):
                 cat_dir, pub_key, _ = build_sample_catalog(work, version="0.1.0")
@@ -174,7 +213,7 @@ class HubInstallerTest(unittest.TestCase):
 
                 def _concurrent_nginx_fail(cmd: list[str]) -> None:
                     if cmd == ["nginx", "-t"]:
-                        inst.registry.upsert_plugin({"id": "otherapp", "name": "并发插件", "version": "1.0", "pluginId": 13001, "port": 19301, "registry": {}}, "u10001")
+                        inst.registry.publish_plugin({"id": "otherapp", "name": "并发插件", "version": "1.0", "pluginId": 13001, "port": 19301, "registry": {}}, "u10001", remove=False, expected=None)
                         raise HubError("nginx -t failed")
 
                 with patch.object(inst, "_run_cmd", side_effect=_concurrent_nginx_fail):
@@ -193,12 +232,46 @@ class HubInstallerTest(unittest.TestCase):
                         inst_v2.install("demoapp")
                 self.assertEqual(json.loads(reg_path.read_text(encoding="utf-8"))["demoapp"]["info"]["version"], "0.1.0")
 
+    def test_failed_publication_preserves_same_key_firmware_changes(self) -> None:
+        for community, insertion in ((True, "before"), (False, "after"), (True, "after")):
+            with self.subTest(community=community, insertion=insertion), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                cat, key, _ = build_sample_catalog(work)
+                inst = HubInstaller(cat, key, "u10001", root=work / "nas", execute_system=False)
+                inst.install("demoapp")
+                reg = inst.registry.registry_path
+                if community:
+                    (inst.hub_root / "native-access.json").write_text("{}")
+                foreign = {"info": {"id": 12, "system": "YES"}, "name": "firmware"}
+                def firmware_write():
+                    records = inst.registry.load()
+                    records["demoapp"] = foreign
+                    reg.write_text(json.dumps(records))
+                def fail_record(*args, **kwargs):
+                    if insertion == "after":
+                        firmware_write()
+                    raise OSError("retained record write failed")
+                publish = inst.registry.publish_plugin
+                def publish_with_race(*args, **kwargs):
+                    if insertion == "before":
+                        firmware_write()
+                    return publish(*args, **kwargs)
+                with (patch.object(inst.registry, "publish_plugin", side_effect=publish_with_race),
+                      patch.object(inst, "_write_retained_record", side_effect=fail_record)):
+                    with self.assertRaisesRegex(HubError, "retained record write failed"):
+                        inst.install("demoapp")
+                self.assertEqual(inst.registry.load()["demoapp"], foreign)
+                for record in ({"system": True, "info": {"id": 12}}, {"info": {"id": 12, "system": "YES"}}):
+                    reg.write_text(json.dumps({"demoapp": record}))
+                    self.assertFalse(inst.registry.remove_plugin("demoapp", expected_id=12))
+                    self.assertEqual(inst.registry.load()["demoapp"], record)
+
     def test_release_gate_ui_closures_tamper_and_secret_scan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             with self.subTest("ui_closures_and_release_gate"):
                 with self.assertRaisesRegex(VerificationError, "Missing pinned MiBee"):
-                    verify_release_catalog(self._full_catalog_dir, repo_root=None)
+                    verify_release_catalog(self._full_catalog_dir, repo_root=None, allow_missing_rclone=True)
                 by_id = {p["id"]: p for p in json.loads((self._full_catalog_dir / "catalog.json").read_text(encoding="utf-8"))["packages"]}
                 self.assertCountEqual(by_id, ALL_PLUGIN_IDS)
                 for pid in STANDALONE_WORKBENCH_PLUGIN_IDS:
@@ -212,7 +285,9 @@ class HubInstallerTest(unittest.TestCase):
                 fake_repo = work / "fake-repo"
                 fake_repo.mkdir()
                 (fake_repo / "guide.txt").write_text("public", encoding="utf-8")
-                verified = verify_release_catalog(catalog, repo_root=fake_repo)
+                with patch.object(verify_release, "_smoke_verify_vendored_runtime", wraps=verify_release._smoke_verify_vendored_runtime) as smoke:
+                    verified = verify_release_catalog(catalog, repo_root=fake_repo)
+                self.assertEqual(smoke.call_args.args[2], fake_repo)
                 self.assertEqual(verified["verifiedPackages"], ["demoapp"])
                 self.assertEqual(verified["sourceFilesScanned"], 1)
 
@@ -589,6 +664,229 @@ class HubInstallerTest(unittest.TestCase):
                         inst.install(pid)
                 self.assertTrue(unit_path.is_file())
 
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink fixture")
+    def test_uninstall_and_restore_reject_altered_managed_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            nas_root=Path(tmp)/"nas"
+            inst=HubInstaller(self._full_catalog_dir,self._full_pub_key,user_id="u10001",root=nas_root,execute_system=False)
+            inst.install("dockerctl")
+            state=json.loads((inst.state_dir/"dockerctl.json").read_text())
+            ui_key=state["manifest"]["paths"]["uiKey"]
+            src=nas_root/"home/u10001/plugin"/ui_key/"src"
+            real=src.with_name("src-original")
+            src.rename(real)
+            fixture=nas_root/"fixture"
+            (fixture/"ui").mkdir(parents=True)
+            sentinel=fixture/"ui"/"keep.txt"
+            sentinel.write_text("keep")
+            src.symlink_to(fixture,target_is_directory=True)
+            with self.assertRaisesRegex(HubError,"symlink in managed target parent"):
+                inst.uninstall("dockerctl")
+            self.assertTrue(sentinel.is_file())
+            report=inst.restore_managed()
+            self.assertFalse(report["ok"])
+            self.assertTrue(sentinel.is_file())
+
+    def test_corrupt_retained_version_with_data_refuses_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            nas_root=Path(tmp)/"nas"
+            inst=HubInstaller(self._full_catalog_dir,self._full_pub_key,user_id="u10001",root=nas_root,execute_system=False)
+            inst.install("dockerctl")
+            config=nas_root/"data/backup/plugins/dockerctl/state/config.json"
+            config.parent.mkdir(parents=True,exist_ok=True)
+            config.write_text("{}")
+            inst.uninstall("dockerctl",clean_mode="none")
+            (inst.retained_dir/"dockerctl.json").write_text("{")
+            with self.assertRaises(HubError) as err:
+                inst.install("dockerctl")
+            self.assertEqual(err.exception.code,"PLUGIN_DATA_INCOMPATIBLE")
+            self.assertTrue(config.is_file())
+
+    def test_half_uninstall_missing_inactive_unit_can_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            nas_root=Path(tmp)/"nas"
+            inst=HubInstaller(self._full_catalog_dir,self._full_pub_key,user_id="u10001",root=nas_root,execute_system=False)
+            inst.install("dockerctl")
+            unit=nas_root/"etc/systemd/system/xiaomi-dockerctl.service"
+            unit.unlink()
+            inst.execute_system=True
+            with patch("hub.installer.subprocess.run",return_value=subprocess.CompletedProcess(["systemctl"],0,"LoadState=not-found\nActiveState=inactive\n","")),patch.object(inst,"_run_cmd") as cmd:
+                self.assertTrue(inst.uninstall("dockerctl")["ok"])
+                self.assertNotIn(["systemctl","disable","--now","xiaomi-dockerctl.service"],[c.args[0] for c in cmd.call_args_list])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX snapshot ownership")
+    def test_snapshot_copy_preserves_foreign_ownership_only_for_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src, dst = Path(tmp) / "state", Path(tmp) / "copy"
+            src.mkdir(mode=0o700)
+            (src / "config").write_bytes(b"private")
+            (src / "config").chmod(0o2600)
+            (src / "link").symlink_to("../missing")
+            uid, gid = os.geteuid() + 1, os.getegid() + 1
+            lstat = Path.lstat
+            def foreign_source(path):
+                st = lstat(path)
+                if path == src or src in path.parents:
+                    return os.stat_result((*st[:4], uid, gid, *st[6:]))
+                return st
+            with (patch.object(Path, "lstat", foreign_source),
+                  patch.object(os, "chown") as chown,
+                  patch.object(os, "geteuid", return_value=0) as euid):
+                installer_mod._replace_tree_or_file(src, dst, snapshot=True)
+                self.assertCountEqual(
+                    [(call.args[0].name, *call.args[1:], call.kwargs) for call in chown.call_args_list],
+                    [(name, uid, gid, {"follow_symlinks": False}) for name in ("new", "config", "link")],
+                )
+                self.assertEqual((dst / "config").stat().st_mode & 0o7777, 0o2600)
+                self.assertEqual(os.readlink(dst / "link"), "../missing")
+                chown.reset_mock()
+                installer_mod._replace_tree_or_file(src, dst)
+                euid.return_value = 1000
+                installer_mod._replace_tree_or_file(src, dst, snapshot=True)
+                chown.assert_not_called()
+
+    def test_snapshot_replace_retains_existing_target_on_copy_or_rename_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, dst = root / "source", root / "live"
+            for path in (src, dst):
+                path.mkdir()
+            (src / "data").write_bytes(b"new")
+            (dst / "data").write_bytes(b"old")
+            def partial_copy(_src, new, **kwargs):
+                new.mkdir()
+                (new / "truncated").write_bytes(b"x")
+                raise OSError(errno.ENOSPC, "full")
+            replace = os.replace
+            def fail_rename(source, target):
+                if target == dst and Path(source).name == "new":
+                    raise OSError(errno.EIO, "rename failed")
+                return replace(source, target)
+            for failure in (patch.object(installer_mod, "_copy_tree_or_file", side_effect=partial_copy),
+                            patch.object(os, "replace", side_effect=fail_rename)):
+                with failure, self.assertRaises(OSError):
+                    installer_mod._replace_tree_or_file(src, dst, snapshot=True)
+                self.assertEqual((dst / "data").read_bytes(), b"old")
+                self.assertFalse((dst / "truncated").exists())
+                self.assertEqual(list(root.glob(".hub-copy-*")), [])
+            if os.name == "posix":
+                src_link = root / "src-link"
+                src_link.symlink_to(src, target_is_directory=True)
+                with patch.object(Path, "symlink_to", side_effect=OSError("links unsupported")), self.assertRaises(OSError):
+                    installer_mod._replace_tree_or_file(src_link, dst)
+                self.assertEqual((dst / "data").read_bytes(), b"old")
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(src / "pipe")
+                with patch.object(os, "geteuid", return_value=0), self.assertRaisesRegex(HubError, "special file"):
+                    installer_mod._replace_tree_or_file(src, dst, snapshot=True)
+                self.assertEqual((dst / "data").read_bytes(), b"old")
+
+    @unittest.skipUnless(os.name == "posix" and os.geteuid() == 0, "requires POSIX root")
+    def test_root_clean_rollback_restores_foreign_owner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "nas"
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=root, execute_system=False)
+            inst.install("dockerctl")
+            self._seed_docker_clean_fixtures(root)
+            state = root / "data/backup/plugins/dockerctl/state"
+            config = state / "ui.json"
+            state.chmod(0o700)
+            config.chmod(0o600)
+            try:
+                for p in (state, config):
+                    os.chown(p, 65534, 65534)
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.EPERM):
+                    raise
+                self.skipTest("fixture needs a mapped non-root owner and CAP_CHOWN")
+            def fail_after_cleanup(cmd):
+                if cmd == ["nginx", "-t"]:
+                    self.assertFalse(state.exists())
+                    raise HubError("fixture rollback")
+            with patch.object(inst, "_run_cmd", side_effect=fail_after_cleanup):
+                with self.assertRaisesRegex(HubError, "fixture rollback"):
+                    inst.install("dockerctl", clean_mode="config")
+            for p, mode in ((state, 0o700), (config, 0o600)):
+                st = p.stat()
+                self.assertEqual((st.st_uid, st.st_gid, st.st_mode & 0o777), (65534, 65534, mode))
+            self.assertEqual(config.read_text(encoding="utf-8"), '{"theme":"dark"}')
+
+    def test_rollback_copy_failure_preserves_original_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            nas_root = Path(tmp) / "nas"
+            inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, user_id="u10001", root=nas_root, execute_system=False)
+            inst.install("dockerctl")
+            old_unit = nas_root / "etc/systemd/system/xiaomi-dockerctl.service"
+            old_bytes = old_unit.read_bytes()
+            orig_replace = installer_mod._replace_tree_or_file
+            def fail_restore(src, dst, **kwargs):
+                if dst == old_unit and "backups" in src.parts:
+                    raise OSError("ENOSPC while restoring")
+                return orig_replace(src, dst, **kwargs)
+            with patch.object(inst, "_run_cmd", side_effect=lambda cmd: (_ for _ in ()).throw(HubError("nginx fail")) if cmd == ["nginx", "-t"] else None), patch("hub.installer._replace_tree_or_file", side_effect=fail_restore):
+                with self.assertRaises((HubError, OSError)):
+                    inst.install("dockerctl")
+            retained = list((inst.hub_root / "backups").glob("*/service"))
+            self.assertTrue(retained)
+            self.assertEqual(retained[-1].read_bytes(), old_bytes)
+
+    def test_partial_rollback_restores_registry_and_restarts_only_usable_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            v1, key, _ = build_sample_catalog(work / "v1")
+            v2, _, _ = build_sample_catalog(work / "v2", version="0.2.0", signing_key=work / "v1/keys/test-signing.pem")
+            for fail_key in ("icon", "current"):
+                with self.subTest(fail_key=fail_key):
+                    nas = work / fail_key
+                    old = HubInstaller(v1, key, "u10001", root=nas, execute_system=False)
+                    old.install("demoapp")
+                    original = old.registry.load()["demoapp"]
+                    inst = HubInstaller(v2, key, "u10001", root=nas, execute_system=True)
+                    replace = installer_mod._replace_tree_or_file
+                    def fail_restore(src, dst, **kwargs):
+                        if src.name == fail_key and src.parent.parent == inst.hub_root / "backups":
+                            raise OSError("fixture restore error")
+                        return replace(src, dst, **kwargs)
+                    with (patch.object(inst, "_run_cmd") as cmd,
+                          patch.object(inst, "_unit_query", return_value=False),
+                          patch.object(inst, "_wait_health"),
+                          patch.object(inst, "_write_retained_record", side_effect=OSError("fixture install error")),
+                          patch.object(installer_mod, "_replace_tree_or_file", side_effect=fail_restore)):
+                        with self.assertRaises(HubError) as failed:
+                            inst.install("demoapp")
+                    self.assertEqual(failed.exception.code, "ROLLBACK_INCOMPLETE")
+                    self.assertIn("fixture install error", str(failed.exception))
+                    self.assertIn("fixture restore error", str(failed.exception))
+                    self.assertEqual(inst.registry.load()["demoapp"], original)
+                    self.assertEqual(json.loads((inst.state_dir / "demoapp.json").read_bytes())["manifest"]["version"], "0.1.0")
+                    current = nas / "data/plugin/demoapp/current"
+                    self.assertTrue((current / "server.py").is_file())
+                    self.assertIn("0.2.0" if fail_key == "current" else "0.1.0", (current / "server.py").read_text())
+                    self.assertEqual(sum(c.args[0] == ["systemctl", "restart", "xiaomi-demoapp.service"]
+                                         for c in cmd.call_args_list), 1 if fail_key == "current" else 2)
+                    saved = list((inst.hub_root / "backups").glob("*/state"))
+                    self.assertEqual(len(saved), 1)
+                    self.assertIn(str(saved[0].parent), str(failed.exception))
+
+    def test_cleanup_error_does_not_undo_committed_install(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            v1, key, _ = build_sample_catalog(work / "v1")
+            v2, _, _ = build_sample_catalog(work / "v2", version="0.2.0", signing_key=work / "v1/keys/test-signing.pem")
+            nas = work / "nas"
+            HubInstaller(v1, key, "u10001", root=nas, execute_system=False).install("demoapp")
+            inst = HubInstaller(v2, key, "u10001", root=nas, execute_system=False)
+            iterdir = Path.iterdir
+            def fail_prune(path):
+                if path == inst.hub_root / "releases":
+                    raise OSError("cannot list superseded Hub releases")
+                return iterdir(path)
+            with patch.object(Path, "iterdir", fail_prune):
+                self.assertTrue(inst.install("demoapp")["ok"])
+            self.assertIn("0.2.0", (nas / "data/plugin/demoapp/current/server.py").read_text())
+            self.assertEqual(inst.registry.load()["demoapp"]["info"]["version"], "0.2.0")
+            self.assertEqual(json.loads((inst.state_dir / "demoapp.json").read_bytes())["manifest"]["version"], "0.2.0")
+
     def test_manifest_validation_atomic_link_swap_and_fresh_rollback_disables_restore(self) -> None:
         with self.assertRaises(SignatureError):
             validate_manifest({
@@ -627,6 +925,16 @@ class HubInstallerTest(unittest.TestCase):
                         inst_rb.install("devicemanager")
                 self.assertIn(["systemctl", "disable", "xiaomi-plugin-hub-restore.service"], cmds)
 
+    def test_install_rejects_hub_listener_port_without_optional_extension(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog, key, _ = build_sample_catalog(root / "sample", port=18443)
+            inst = HubInstaller(catalog, key, "u10001", root=root / "nas", execute_system=False)
+            with self.assertRaises(HubError) as caught:
+                inst.install("demoapp")
+            self.assertEqual(caught.exception.code, "PLUGIN_RESOURCE_CONFLICT")
+            self.assertNotIn("demoapp", inst.installed())
+
     def test_signed_artifact_downgrade_requires_uninstall_and_removes_old_packages(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -661,6 +969,9 @@ class HubInstallerTest(unittest.TestCase):
             package = unordered.catalog_status()["packages"][0]
             self.assertEqual((package["version"], package["status"]), ("0.3.0-rc..1", "installed"))
             self.assertTrue(package["entryUrl"])
+            with self.assertRaisesRegex(HubError, "Invalid manifest version"):
+                unordered.install("demoapp")
+            self.assertEqual(inst.installed()["demoapp"], "0.2.0")
             legacy_catalog = inst.hub_root / "catalog"
             shutil.copytree(old_catalog, legacy_catalog)
             inst.uninstall("demoapp")
@@ -975,6 +1286,10 @@ class HubInstallerTest(unittest.TestCase):
             inst.install("dockerctl")
             self._seed_docker_clean_fixtures(nas_root)
             with self.subTest("clean_install_rollback_restores_backed_up_config"):
+                private = nas_root / "data/backup/plugins/dockerctl/state"
+                private.chmod(0o700)
+                config = private / "ui.json"
+                config.chmod(0o600)
                 inst_sys = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001", root=nas_root, execute_system=True)
                 cmds: list[list[str]] = []
                 def _fail_re(cmd: list[str]) -> None:
@@ -989,7 +1304,10 @@ class HubInstallerTest(unittest.TestCase):
                     with self.assertRaisesRegex(HubError, "restart fail"):
                         inst_sys.install("dockerctl", clean_mode="config")
                 self.assertLess(cmds.index(["systemctl", "stop", "xiaomi-dockerctl.service"]), cmds.index(["systemctl", "restart", "xiaomi-dockerctl.service"]))
-                self.assertEqual((nas_root / "data/backup/plugins/dockerctl/state/ui.json").read_text(encoding="utf-8"), '{"theme":"dark"}')
+                self.assertEqual((private / "ui.json").read_text(encoding="utf-8"), '{"theme":"dark"}')
+                if os.name == "posix":
+                    self.assertEqual(private.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual(config.stat().st_mode & 0o777, 0o600)
 
             with self.subTest("invalid_clean_mode_paths_and_symlink_guards"):
                 with self.assertRaisesRegex(HubError, "Invalid cleanMode"):
@@ -1126,6 +1444,19 @@ class HubInstallerTest(unittest.TestCase):
                     with self.assertRaises(HubError) as ctx_ps:
                         inst_sys._ensure_clean_targets_not_in_use("motrix", "config")
                     self.assertEqual(ctx_ps.exception.code, "ENGINE_CONTAINER_EXISTS")
+
+                def _descendant_mount(cmd: list[str], **_kw: object):
+                    if cmd[1] == "inspect" and cmd[-1] == "xiaomi-hub-motrix":
+                        return subprocess.CompletedProcess(cmd, 1, "", "Error: No such object")
+                    if cmd[1] == "ps" and "--filter" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    if cmd[1] == "ps":
+                        return subprocess.CompletedProcess(cmd, 0, "abc123\n", "")
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps([{"Mounts":[{"Source":"/data/plugin/motrix/engine-config/subdir"}]}]), "")
+                with patch("hub.installer.subprocess.run", side_effect=_descendant_mount):
+                    with self.assertRaises(HubError) as ctx_desc:
+                        inst_sys._ensure_clean_targets_not_in_use("motrix", "config")
+                    self.assertEqual(ctx_desc.exception.code, "ENGINE_CONTAINER_EXISTS")
 
                 # 3) Docker daemon unavailable with existing engine-config -> fail-closed ENGINE_CONTAINER_CHECK_FAILED
                 with patch("hub.installer.subprocess.run", return_value=subprocess.CompletedProcess(["docker"], 1, "", "Cannot connect to the Docker daemon")):
@@ -1731,6 +2062,9 @@ class HubInstallerLoggingCleanupTest(unittest.TestCase):
             self.assertTrue(clean_res["ok"])
             self.assertFalse((logs_dir / "dockerctl.log").exists())
             self.assertFalse((logs_dir / "dockerctl.log.1").exists())
+            self.assertTrue((logs_dir / "hub.log").is_file())
+            # A residual plugin cleanup must not remove the Hub log.
+            inst.clean_uninstalled_data("hub", clean_mode="all")
             self.assertTrue((logs_dir / "hub.log").is_file())
 
     def test_run_cmd_resolves_nginx_and_wraps_oserror(self) -> None:

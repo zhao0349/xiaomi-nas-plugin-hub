@@ -775,6 +775,9 @@ class ManagedNvrEngine:
         with self.lock:
             if action not in ("start", "stop", "restart"):
                 raise _invalid("无效引擎操作")
+            cfg = dict(self.config, desiredRunning=action != "stop")
+            # Preserve the existing process if writing the new intent fails.
+            self._persist(cfg, restart=False)
             self.retry_delay = 2
             if action in ("stop", "restart"):
                 self._stop()
@@ -786,8 +789,6 @@ class ManagedNvrEngine:
                 except SecurityBoundaryError as exc:
                     self.last_error = exc.message
                     raise
-            cfg = dict(self.config, desiredRunning=action != "stop")
-            self._persist(cfg, restart=False)
         return {"engine": self.state()["engine"]}
 
     def _inputs(self, payload, previous, *, probe=False):

@@ -305,8 +305,7 @@ class HubReleasePolicyTests(unittest.TestCase):
             # Case 1: autoUpdate: false blocks trigger="auto" fail-closed, while manual check/install still works.
             advertise(auto_update=False, suppress_update=False)
             with patch.object(updater, "_open_url", side_effect=open_fixture), \
-                    patch.object(manager, "_start_update_service"), \
-                    patch.object(manager, "_update_unit_active", return_value=True):
+                    patch.object(manager, "_start_update_service"):
                 inspected = manager.inspect_release()
                 self.assertIsNotNone(inspected)
                 self.assertTrue(inspected["hasUpdate"])
@@ -326,8 +325,7 @@ class HubReleasePolicyTests(unittest.TestCase):
 
             # Case 2: suppressUpdate: true hides release from check() and blocks run_update even if staged earlier.
             with patch.object(updater, "_open_url", side_effect=open_fixture), \
-                    patch.object(manager, "_start_update_service"), \
-                    patch.object(manager, "_update_unit_active", return_value=True):
+                    patch.object(manager, "_start_update_service"):
                 # Stage install before suppression takes effect.
                 manager.install(next_ver)
                 advertise(auto_update=True, suppress_update=True)

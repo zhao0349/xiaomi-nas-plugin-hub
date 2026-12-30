@@ -1,7 +1,7 @@
 """Offline library and renderer controls. All song information comes from Songloft on loopback."""
 import socket
 import threading
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 from dlna import Controller, DlnaError
@@ -26,13 +26,16 @@ class LocalMusic:
         with self.players_lock:
             return self.start_locks.setdefault(mac, threading.Lock())
 
-    def release_to_cloud(self, mac):
-        if not mac:
-            return
+    @contextmanager
+    def hold_local_players(self, mac):
+        # Never wait for a queue while holding the registry lock. Once held, the
+        # monitor cannot issue another transport command until this handoff ends.
         with self.players_lock:
-            players = [player for player in self.players.values() if player.device.renderer_mac() == mac]
-        for player in players:
-            player.close()
+            players = [p for p in self.players.values() if mac and p.device.renderer_mac() == mac]
+        with ExitStack() as locks:
+            for player in players:
+                locks.enter_context(player.lock)
+            yield players
 
     def active_for_mac(self, mac):
         if not mac:
@@ -98,13 +101,16 @@ class LocalMusic:
 
     def _player(self, device_id):
         device = self.controller.get(device_id)
+        # IDs bind both UDN and peer; a discovery label change must not reset
+        # the queue when another renderer with the same UDN comes or goes.
         with self.players_lock:
-            player = self.players.get(device_id)
-            if player is None or player.device != device:
-                if player is not None:
-                    player.close()
-                self.players[device_id] = LocalPlayer(device, self._media_url)
-            return self.players[device_id]
+            player = self.players.get(device.id)
+            if player is None:
+                player = self.players[device.id] = LocalPlayer(device, self._media_url)
+        if player.device != device:
+            with player.lock:
+                player.device = device
+        return player
 
     def get(self, path, params):
         if path == "devices":

@@ -163,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
                 if out.suffix.lower() != ".zip" or out.is_symlink() or out.parent.is_symlink():
                     raise ValueError("Choose a regular .zip output path")
                 with diagnostics_v2.capture_diagnostics(root=args.root, user_id=args.user_id,
-                            execute_system=not args.no_system, **options) as (report, spool, work):
+                            execute_system=not args.no_system and args.root == Path("/"), **options) as (report, spool, work):
                     fd, temporary = tempfile.mkstemp(prefix=".diagnostics-", dir=out.parent)
                     try:
                         with os.fdopen(fd, "wb") as dest, diagnostics_v2.build_zip(report, spool, work) as source:
@@ -182,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
                 catalog_dir=args.catalog_dir,
                 public_key=args.public_key,
                 user_id=args.user_id,
-                execute_system=not args.no_system,
+                execute_system=not args.no_system and args.root == Path("/"),
                 plugin_id=args.plugin_id,
                 include_logs=bool(args.include_logs),
                 window_minutes=args.window_minutes,
@@ -233,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
             public_key=args.public_key or args.root / "data/plugin/plugin-hub/trusted-repository-public.pem",
             user_id=args.user_id,
             root=args.root,
-            execute_system=not args.no_system,
+            execute_system=not args.no_system and args.root == Path("/"),
             logger=cli_logger,
         )
         if args.command == "install":
@@ -246,7 +246,8 @@ def main(argv: list[str] | None = None) -> int:
             with _deploy_lock(installer.root):
                 result = installer.clean_uninstalled_data(args.package_id, clean_mode=clean_mode)
         elif args.command == "restore":
-            result = installer.restore_managed()
+            with _deploy_lock(installer.root):
+                result = installer.restore_managed()
         elif args.command in ("status", "info"):
             catalog = None
             if args.catalog_dir is None:
@@ -261,10 +262,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.projection_action == "list":
                 result = {"ok": True, "projections": installer.list_native_projections()}
             else:
-                result = installer.set_native_projection(
-                    args.package_id,
-                    enabled=(args.projection_action == "enable"),
-                )
+                with _deploy_lock(installer.root):
+                    result = installer.set_native_projection(
+                        args.package_id,
+                        enabled=(args.projection_action == "enable"),
+                    )
         elif args.command == "web-app":
             from .web_apps import WebAppStore
 
@@ -283,13 +285,16 @@ def main(argv: list[str] | None = None) -> int:
                     "apps": [store.serialize_public_app(c, installer.uid_num) for c in store.list_apps()],
                 }
             elif args.web_app_action == "pin":
-                card = store.set_pinned(args.key, True)
+                with _deploy_lock(installer.root):
+                    card = store.set_pinned(args.key, True)
                 result = {"ok": True, "app": store.serialize_public_app(card, installer.uid_num)}
             elif args.web_app_action == "unpin":
-                card = store.set_pinned(args.key, False)
+                with _deploy_lock(installer.root):
+                    card = store.set_pinned(args.key, False)
                 result = {"ok": True, "app": store.serialize_public_app(card, installer.uid_num)}
             else:
-                result = {"ok": True, **store.delete_app(args.key)}
+                with _deploy_lock(installer.root):
+                    result = {"ok": True, **store.delete_app(args.key)}
         else:
             result = {"ok": True, "inventory": installer.inventory()}
     except (DeployError, HubError, RegistryError, SignatureError, SecurityBoundaryError, OSError, ValueError) as exc:
@@ -305,7 +310,7 @@ def main(argv: list[str] | None = None) -> int:
                 persist=True,
             )
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
-        return 1
+        return exc.exit_code if isinstance(exc, DeployError) else 1
 
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result.get("ok", True) else 1

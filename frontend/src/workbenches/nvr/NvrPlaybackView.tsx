@@ -4,7 +4,7 @@ import { useToast } from '../../components/NotificationCenterProvider';
 import { exclusiveEndMs, locatePlayback, recentPlaybackBounds } from '../../lib/nvrContinuousPlayback';
 import { dispatchNvrSnapshotDownload } from '../../lib/nvrDownloadBridge';
 import {
-  recordingLocalTimeToIso,
+  recordingDayStartMs,
   type NvrCameraItem, type NvrCapabilities, type NvrDaysPayload, type NvrEngineStatus, type NvrTimelineGap,
 } from '../../lib/nvrState';
 import { workbenchApiGet, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
@@ -36,12 +36,6 @@ const DAY = 86_400_000;
 function shiftDate(date: string, days: number) {
   return new Date(Date.parse(date + 'T00:00:00Z') + days * DAY).toISOString().slice(0, 10);
 }
-function dayStart(date: string, zone: string | null | undefined, offset: number) {
-  const n = Math.abs(offset);
-  const fixed = `${offset < 0 ? '-' : '+'}${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`;
-  return Date.parse(recordingLocalTimeToIso(date, '00:00:00', zone, fixed) || '');
-}
-
 function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession, deviceTimeZone, onOpenRecordings }:
   NvrPlaybackViewProps & { cameraId: string }) {
   const [bounds, setBounds] = useState<Bounds | null>(null);
@@ -74,15 +68,15 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
       const info = result.data;
       const tz = info.deviceTimeZone || deviceTimeZone;
       const off = info.deviceUtcOffsetMinutes ?? 0;
-      const firstOfToday = dayStart(info.deviceToday, tz, off);
-      const recent = await recentPlaybackBounds(info.firstStart, info.lastEnd, dayStart(shiftDate(info.deviceToday, -29), tz, off),
+      const firstOfToday = recordingDayStartMs(info.deviceToday, tz, off);
+      const recent = await recentPlaybackBounds(info.firstStart, info.lastEnd, recordingDayStartMs(shiftDate(info.deviceToday, -29), tz, off),
         ms => locatePlayback(runtimeCtx, cameraId, ms, request.signal));
       if (request.signal.aborted) return;
       if (recent.firstStart && recent.lastEnd && !hasSelection.current) {
         // Open the latest populated day with its first recording selected and paused.
         const lastMs = exclusiveEndMs(recent.lastEnd) - 1;
         const first = Math.max(Date.parse(recent.firstStart), lastMs >= firstOfToday
-          ? firstOfToday : dayStart(deviceDate(lastMs, tz, off), tz, off));
+          ? firstOfToday : recordingDayStartMs(deviceDate(lastMs, tz, off), tz, off));
         const segment = await locatePlayback(runtimeCtx, cameraId, first, request.signal);
         if (request.signal.aborted) return;
         if (segment) {
@@ -289,7 +283,7 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
       {bounds && <NvrTimelineBar timeMs={queue.timeMs} selectedDate={selectedDate} deviceToday={today}
         deviceTimeZone={zone} deviceUtcOffsetMinutes={offset} recordedDays={days} bounds={bounds}
         cacheKey={`${cameraId}/${revision}`} loadCoverage={loadCoverage}
-        onLatest={() => void seekLatest()} onSeek={ms => seek(ms)} onSelectDate={date => seek(dayStart(date, zone, offset), dayStart(shiftDate(date, 1), zone, offset))} />}
+        onLatest={() => void seekLatest()} onSeek={ms => seek(ms)} onSelectDate={date => seek(recordingDayStartMs(date, zone, offset), recordingDayStartMs(shiftDate(date, 1), zone, offset))} />}
     </div>
   );
 }

@@ -65,6 +65,7 @@ class FrontendBuildGateTest(unittest.TestCase):
 
         tracked_bundles = [
             REPO_ROOT / "hub" / "web" / "index.html",
+            REPO_ROOT / "hub" / "web" / "webapp-shell.html",
             REPO_ROOT / "adapters" / "devicemanager" / "ui" / "index.html",
             REPO_ROOT / "hub" / "web" / "assets" / "hub-store.js",
             REPO_ROOT / "hub" / "web" / "styles.css",

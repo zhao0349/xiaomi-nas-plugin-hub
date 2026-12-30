@@ -60,7 +60,7 @@ is_pool_mounted() {
     mountpoint -q /nas/pool0 2>/dev/null
     return $?
   fi
-  [ -d /nas/pool0 ]
+  awk '$5 == "/nas/pool0" {mounted=1} END {exit !mounted}' /proc/self/mountinfo 2>/dev/null
 }
 
 acquire_lock_once() {
@@ -105,8 +105,9 @@ trap cleanup_lock EXIT INT TERM HUP
 printf '%s\n' "$$" > "$PID_FILE" 2>/dev/null || true
 
 if [ "$MODE" = "probe" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null; then
-  log_msg "restore service already active; skipping probe"
-  exit 0
+  if [ -f "$POOL_RESTORED_MARKER" ] || ! is_pool_mounted; then
+    exit 0
+  fi
 fi
 
 if [ "$MODE" = "pool-mounted" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null && [ -f "$POOL_RESTORED_MARKER" ]; then
@@ -191,7 +192,7 @@ if ! "$SYSTEMCTL" daemon-reload 2>/dev/null; then
 fi
 
 restore_action=start
-if [ "$MODE" = "pool-mounted" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null && [ ! -f "$POOL_RESTORED_MARKER" ]; then
+if [ "$pool_ready" -eq 1 ] && [ ! -f "$POOL_RESTORED_MARKER" ] && "$SYSTEMCTL" is-active --quiet xiaomi-plugin-hub-restore.service 2>/dev/null; then
   restore_action=restart
 fi
 
@@ -200,7 +201,7 @@ if ! "$SYSTEMCTL" "$restore_action" xiaomi-plugin-hub-restore.service 2>/dev/nul
   exit 1
 fi
 
-if [ "$pool_ready" -eq 1 ] || is_pool_mounted; then
+if [ "$pool_ready" -eq 1 ]; then
   printf '%s\n' "$$" > "$POOL_RESTORED_MARKER" 2>/dev/null || true
 fi
 

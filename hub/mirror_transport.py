@@ -12,6 +12,7 @@ import os
 import queue
 import re
 import socket
+import string
 import threading
 import time
 import urllib.error
@@ -19,7 +20,7 @@ import urllib.request
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Callable, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 from .manifest import (
     DEFAULT_GITHUB_MIRROR_PREFIXES,
@@ -270,6 +271,30 @@ class ReleaseRedirectHandler(urllib.request.HTTPRedirectHandler):
         self.max_redirections = max_redirections
         self._check_public_ip = check_public_ip
 
+    def http_error_302(self, req, fp, code, msg, headers):
+        # Redirect bodies are not used by release downloads. urllib's default
+        # reads the entire old body before opening the next URL.
+        location = headers.get("Location") or headers.get("URI")
+        if not location:
+            return None
+        newurl = urljoin(req.full_url, quote(location, safe=string.punctuation, encoding="iso-8859-1"))
+        try:
+            new = self.redirect_request(req, fp, code, msg, headers, newurl)
+            if new is None:
+                return None
+            visited = getattr(req, "redirect_dict", {})
+            if sum(visited.values()) >= self.max_redirections or visited.get(newurl, 0) >= self.max_repeats:
+                raise self._error_factory("发行附件跳转次数过多。")
+            visited[newurl] = visited.get(newurl, 0) + 1
+            new.redirect_dict = visited
+        except Exception:
+            fp.close()
+            raise
+        fp.close()
+        return self.parent.open(new, timeout=req.timeout)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         target = urlsplit(newurl)
         target_host = (target.hostname or "").lower().rstrip(".")
@@ -442,13 +467,6 @@ def race_verified_metadata(
     """Fetch and verify metadata concurrently, favoring fresher data then fastest arrival."""
     if not candidates:
         return None, None, {}
-    if len(candidates) == 1:
-        source_id, target = candidates[0]
-        try:
-            return source_id, fetcher(source_id, target), {}
-        except Exception as exc:
-            return None, None, {source_id: exc}
-
     results: queue.Queue[tuple[str, str, Any]] = queue.Queue()
     for source_id, target in candidates:
         def worker(sid: str = source_id, tgt: Any = target) -> None:
@@ -598,6 +616,8 @@ def _start_pump(
                 if not chunk:
                     if not validated:
                         _validate_prefix(bytes(prefix_buf), expected_size=expected_size, magic_prefix=magic_prefix, eof=True)
+                    if total_read != expected_size:
+                        raise ValueError(f"安装包长度不符（期望 {expected_size} 字节，实际 {total_read} 字节）")
                     enqueue(("eof", None))
                     return
                 total_read += len(chunk)
@@ -677,6 +697,9 @@ def _stream_pump_to_file(
 
             if initial_eof:
                 eof_reached = True
+            # Probe bytes arrived before this speed window began.
+            window_start_t = monotonic()
+            window_start_bytes = downloaded
 
             while not eof_reached:
                 _check_cancelled(cancel_event, (pump,))
@@ -780,6 +803,11 @@ def download_with_auto_source(
     """Download an expected-size verified file by racing mirrors and falling back automatically."""
     if not candidates:
         raise ValueError("No download candidates configured")
+    # A URL represents one transfer; aliases must not orphan another pump.
+    unique_candidates: dict[str, tuple[str, str]] = {}
+    for label, url in candidates:
+        unique_candidates.setdefault(url, (label, url))
+    candidates = list(unique_candidates.values())
     _check_cancelled(cancel_event)
 
     if len(candidates) == 1:
@@ -927,13 +955,18 @@ def download_with_auto_source(
 
     previous_label: str | None = None
     for idx, (label, url) in enumerate(attempt_list):
-        _check_cancelled(cancel_event)
         has_fallback = idx < len(attempt_list) - 1
-        if on_stage is not None:
-            if previous_label is None:
-                on_stage("downloading", f"正在从 {label} 下载…")
-            else:
-                on_stage("fallback", f"{previous_label} 下载失败，已切换至 {label} 重试")
+        try:
+            _check_cancelled(cancel_event)
+            if on_stage is not None:
+                if previous_label is None:
+                    on_stage("downloading", f"正在从 {label} 下载…")
+                else:
+                    on_stage("fallback", f"{previous_label} 下载失败，已切换至 {label} 重试")
+        except BaseException:
+            if used_probe_winner and idx == 0:
+                pumps_by_url[url].abort()
+            raise
 
         if used_probe_winner and idx == 0:
             pump = pumps_by_url[url]

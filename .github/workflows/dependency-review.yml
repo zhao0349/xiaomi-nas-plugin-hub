@@ -22,7 +22,7 @@ jobs:
       pull-requests: write
     steps:
       - name: Run dependency review
-        uses: actions/dependency-review-action@v5
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5
         with:
           fail-on-severity: moderate
           fail-on-scopes: runtime, development, unknown

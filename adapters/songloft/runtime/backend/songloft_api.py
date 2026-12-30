@@ -241,8 +241,8 @@ class Songloft:
             try:
                 progress = self.call("/scan/progress", timeout=0.8)
             except ApiError:
-                progress = {}
-            if self.library.pending_scan or progress.get("status") in {
+                return True, "暂时无法确认音乐库扫描已结束"
+            if self.library.pending_scan or not progress.get("status") or progress.get("status") in {
                 "scanning", "importing", "splitting_cue", "creating_playlists", "cancelling",
             }:
                 return True, "正在扫描音乐库"
@@ -463,15 +463,17 @@ class Songloft:
                         other = self.local.active_for_mac(mac)
                         if other:
                             other_mode_conflict(other)
-                    result = self.miot(path[len("/api"):], command)
-                    if path.endswith("/seek") and result.get("seekPending") is True:
+                    with self.local.hold_local_players(mac) as players:
+                        result = self.miot(path[len("/api"):], command)
+                        if path.endswith("/seek") and result.get("seekPending") is True:
+                            self._set_cloud_playing(command["account_id"], command["device_id"], True)
+                            return {"seekPending": True, "position": result["position"]}
+                        if path.endswith("/toggle") and (result.get("data") or {}).get("state") == "paused":
+                            self._set_cloud_playing(command["account_id"], command["device_id"], False)
+                            return {}
                         self._set_cloud_playing(command["account_id"], command["device_id"], True)
-                        return {"seekPending": True, "position": result["position"]}
-                    if path.endswith("/toggle") and (result.get("data") or {}).get("state") == "paused":
-                        self._set_cloud_playing(command["account_id"], command["device_id"], False)
-                        return {}
-                    self._set_cloud_playing(command["account_id"], command["device_id"], True)
-                    self.local.release_to_cloud(mac)
+                        for player in players:
+                            player.close()
                 return {}
             result = self.miot(path[len("/api"):], command)
             if path.endswith("/toggle") and (result.get("data") or {}).get("state") == "paused":

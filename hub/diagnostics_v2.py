@@ -5,7 +5,6 @@ import base64
 import heapq
 import json
 import os
-import selectors
 import stat
 import subprocess
 import tempfile
@@ -206,25 +205,7 @@ def _journal_chunks(target: str, window: int, captured: int, deadline: float, *,
     if max_entries is not None:
         args.extend(["-n", str(max_entries)])
     end = min(deadline, time.monotonic() + JOURNAL_TIMEOUT)
-    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
-        assert proc.stdout is not None
-        try:
-            with selectors.DefaultSelector() as selector:
-                selector.register(proc.stdout, selectors.EVENT_READ)
-                while True:
-                    remain = end - time.monotonic()
-                    if remain <= 0 or not selector.select(remain):
-                        raise TimeoutError("journal timeout")
-                    data = os.read(proc.stdout.fileno(), CHUNK_BYTES)
-                    if not data:
-                        break
-                    yield data
-            if proc.wait(timeout=max(0.01, end - time.monotonic())):
-                raise OSError("journalctl failed")
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait()
+    yield from legacy._journal_output_chunks(args, end)
 
 
 def record_initial_install_failure(logger, plugin_id: str, unit: str, started_at: int) -> None:

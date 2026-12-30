@@ -68,6 +68,11 @@ def build_release(output: Path, source: Path, version: str, commit: str, key: Pa
         raise ValueError(f"SDK version in {VERSION_PATH} ({source_version}) differs from requested version ({version})")
     archive, signature = (output / name for name in release_names(version))
     build(archive, source=source, commit=commit)
+    from scripts.verify_release import verify_public_member
+    with zipfile.ZipFile(archive) as zf:
+        for item in zf.infolist():
+            if not item.is_dir():
+                verify_public_member(item.filename, zf.read(item))
     sign_detached(archive, key, signature)
 
 

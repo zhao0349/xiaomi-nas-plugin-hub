@@ -333,6 +333,17 @@ class MirrorTransportTest(unittest.TestCase):
             gate_dl.set()
             self.assertFalse(dest.exists())
 
+    def test_single_metadata_source_honors_overall_wait(self):
+        done = threading.Event()
+        try:
+            selected, _, _ = mt.race_verified_metadata(
+                [("one", "unused")], lambda *_: done.wait(1),
+                freshness_key=lambda _: 0, overall_timeout=0.02,
+            )
+            self.assertIsNone(selected)
+        finally:
+            done.set()
+
     def test_race_verified_metadata_prefers_fresher_or_faster_within_grace(self):
         # 1. Fresher version beats faster stale mirror within grace window.
         gate = threading.Event()

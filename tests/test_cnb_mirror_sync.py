@@ -9,10 +9,13 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import zipfile
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
 
 from hub.manifest import catalog_document
 from hub.signing import ensure_signing_key, public_key_der_sha256, sign_detached
@@ -175,7 +178,45 @@ class _FakeCNBServer:
         self.httpd.server_close()
 
 
+def _loopback_opener(redirect_handler):
+    opener = build_opener(ProxyHandler({}), redirect_handler)
+    original_open = opener.open
+
+    def open_loopback_only(fullurl, *args, **kwargs):
+        parsed = urlsplit(fullurl.full_url if isinstance(fullurl, Request) else fullurl)
+        if parsed.scheme != "http" or parsed.hostname != "127.0.0.1":
+            raise AssertionError("CNB test fixture attempted non-loopback HTTP")
+        return original_open(fullurl, *args, **kwargs)
+
+    # Redirect requests enter the same opener, so the check applies on every hop.
+    opener.open = open_loopback_only
+    return opener
+
+
 class CnbMirrorSyncTest(unittest.TestCase):
+    def setUp(self):
+        # Keep the local bare repositories local even with a developer's url rewriting
+        # settings. No remote Git protocol is needed by any test in this class.
+        patches = (
+            mock.patch.dict(os.environ, {
+                "GIT_ALLOW_PROTOCOL": "file",
+                "GIT_CONFIG_GLOBAL": os.devnull,
+                "GIT_CONFIG_NOSYSTEM": "1",
+            }),
+            mock.patch.object(sync, "API_OPENER", _loopback_opener(sync.NoRedirect())),
+            mock.patch.object(sync, "PUBLIC_OPENER", _loopback_opener(sync.PublicRedirect())),
+        )
+        for fixture_patch in patches:
+            fixture_patch.start()
+            self.addCleanup(fixture_patch.stop)
+
+    def test_offline_transport_rejects_non_fixture_hosts(self):
+        # The call must fail before doing any DNS lookup or opening a socket.
+        for opener in (sync.API_OPENER, sync.PUBLIC_OPENER):
+            with self.assertRaisesRegex(AssertionError, "non-loopback HTTP"):
+                opener.open("https://example.invalid/test")
+        self.assertEqual(os.environ["GIT_ALLOW_PROTOCOL"], "file")
+
     def test_configured_github_mirrors_rejects_invalid_and_allows_up_to_three(self):
         self.assertEqual(
             sync.configured_github_mirrors(["https://ghfast.top/", "https://gh-proxy.org"]),
@@ -283,7 +324,9 @@ class CnbMirrorSyncTest(unittest.TestCase):
             sign_detached(stable_json, priv, stable_sig)
 
             plugin_mihub = work / "devicemanager-1.0.0.mihub"
-            plugin_mihub.write_bytes(b"PK\x03\x04" + b"M" * 200)
+            with zipfile.ZipFile(plugin_mihub, "w") as envelope:
+                envelope.writestr("package.zip", b"bundle")
+                envelope.writestr("package.sig", b"test signature")
             icon_bytes = b"\x89PNG\r\n\x1a\n" + b"I" * 32
             cat_doc = catalog_document(
                 [
@@ -442,10 +485,17 @@ class CnbMirrorSyncTest(unittest.TestCase):
                 return sync.fetch_branch(repo_dir, str(gh_bare), branch)
 
             def fake_download(source_url: str, asset: dict, dest: Path, *, mirrors=()):
-                dest.write_bytes(asset_blobs[asset["name"]])
+                body = asset_blobs[asset["name"]]
+                self.assertEqual(asset["size"], len(body))
+                self.assertEqual(asset["digest"], "sha256:" + hashlib.sha256(body).hexdigest())
+                dest.write_bytes(body)
 
             def fake_head(r: Path, rem: str, b: str, **_kw):
-                target = str(gh_bare) if rem.startswith(sync.GITHUB) else rem
+                if rem == f"{sync.GITHUB}.git":
+                    target = str(gh_bare)
+                else:
+                    self.assertEqual(rem, str(cnb_bare))
+                    target = rem
                 out = subprocess.run(
                     ["git", "-C", str(r), "ls-remote", "--refs", target, f"refs/heads/{b}"],
                     capture_output=True,
