@@ -87,6 +87,8 @@ import { isPrivateDirectoryNotEmptyMessage } from '../workbenches/micloudbackup/
 import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBackupWorkbench.tsx';
 import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
 import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
+import { getRedirectStatusMessage, getSongloftLoginTabs, openXiaomiAuthPopup, SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
+import { SongloftApiError } from '../workbenches/songloft/client.ts';
 import {
   buildEndpointUrl,
   resolveWorkbenchRuntimeContext,
@@ -3400,6 +3402,67 @@ test('only a changed recorded custom Compose digest reopens a confirmed challeng
   assert.equal(needsNewComposeDigestConfirmation(challenge, 'a'.repeat(64)), true);
   assert.equal(needsNewComposeDigestConfirmation(challenge, 'b'.repeat(64)), false);
   assert.equal(needsNewComposeDigestConfirmation({ ...challenge, actionKind: 'compose_up' }, 'a'.repeat(64)), false);
+});
+
+test('Songloft QR authorization stays in account settings until opened and offers only supported host actions', () => {
+  const noop = () => {};
+  const settings = renderToStaticMarkup(React.createElement(SongloftAccounts, { revision: 0, onRefresh: noop }));
+  assert.match(settings, /data-testid="sl-bind-account-btn"[^>]*>绑定小米账号/);
+  assert.doesNotMatch(settings, /sl-login-dialog|sl-open-auth-link|sl-copy-auth-link/);
+  const login = { accountId: 'sample', loginUrl: 'https://example.invalid/authorization', qrUrl: '' };
+  for (const channel of ['lan_browser', 'desktop_micro_app', 'mobile_app_webview'] as const) {
+    const html = renderToStaticMarkup(React.createElement(SongloftLoginCode, { login, onInvalid: noop, channel }));
+    assert.match(html, /role="img"[^>]*shape-rendering="crispEdges"/);
+    assert.match(html, /role="status">等待授权中…/);
+    assert.match(html, /data-testid="sl-copy-auth-link"[^>]*>复制授权链接/);
+    if (channel === 'lan_browser') {
+      assert.doesNotMatch(html, /sl-open-auth-link|target="_blank"/);
+      assert.doesNotMatch(html, /系统浏览器/);
+    } else {
+      assert.doesNotMatch(html, /sl-open-auth-link|target="_blank"/);
+      assert.match(html, /系统浏览器/);
+    }
+  }
+  const imageOnly = renderToStaticMarkup(React.createElement(SongloftLoginCode, {
+    login: { ...login, loginUrl: '', qrUrl: 'data:image/png;base64,AA==' }, onInvalid: noop,
+    channel: 'lan_browser', statusMessage: '正在重试…',
+  }));
+  assert.match(imageOnly, /alt="小米账号授权二维码"/);
+  assert.match(imageOnly, /role="status">正在重试…/);
+  assert.doesNotMatch(imageOnly, /sl-open-auth-link|sl-copy-auth-link/);
+
+  assert.deepEqual(
+    getSongloftLoginTabs('lan_browser').map(t => t.label),
+    ['扫码登录', '账号密码', '导入登录凭据', '跳转登录'],
+  );
+  for (const ch of ['desktop_micro_app', 'mobile_app_webview'] as const) {
+    assert.deepEqual(
+      getSongloftLoginTabs(ch).map(t => t.label),
+      ['扫码登录', '账号密码', '导入登录凭据'],
+    );
+  }
+  assert.equal(getRedirectStatusMessage(true, ''), '正在获取授权链接…');
+  assert.equal(getRedirectStatusMessage(false, ''), '');
+  assert.equal(getRedirectStatusMessage(false, '等待授权中…'), '等待授权中…');
+  const opened: Array<{ url: string; target: string; features: string }> = [];
+  const fakeWin = {
+    screenX: 100, screenY: 50, outerWidth: 1200, outerHeight: 800,
+    open: (url: string, target: string, features: string) => {
+      opened.push({ url, target, features });
+      return null;
+    },
+  };
+  assert.equal(openXiaomiAuthPopup('https://account.xiaomi.com/pass/serviceLogin?sid=mijia', fakeWin), true);
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].target, '_blank');
+  assert.match(opened[0].features, /popup=yes,width=480,height=680,left=460,top=110,.*noopener,noreferrer/);
+  assert.equal(openXiaomiAuthPopup('https://evil.example/pass/serviceLogin', fakeWin), false);
+  assert.equal(opened.length, 1);
+
+  const apiErr = new SongloftApiError('会话已过期', 'LOGIN_FLOW_NOT_FOUND', 404);
+  assert.equal(apiErr.code, 'LOGIN_FLOW_NOT_FOUND');
+  assert.equal(apiErr.status, 404);
+  assert.equal(apiErr.name, 'SongloftApiError');
 });
 
 test('Songloft cancellation invalidates an old poll immediately and waits for remote settlement once', async () => {

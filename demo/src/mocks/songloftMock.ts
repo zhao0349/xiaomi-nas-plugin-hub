@@ -13,6 +13,8 @@ import {
 } from './types';
 
 const SONGLOFT_POOL_ROOT = '/nas/pool0/u10001/data';
+// A deliberately non-scannable, illustrative PNG. Demo QR codes never direct a phone to a real login.
+const DEMO_QR_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAACgAQAAAACjtFqAAAAAzUlEQVR42u1VwQ3CMBCz2/7JgwnYA9FNYBb2QKwSiTkQKxTxLubRUkJaQQVRCVLycqwod4ktH4X+ypDID8kCIAA039rCOPuE2gY7GKDQmea+bWDUwrGI2UuQIAkS8g4G0J2PLV+f7Mwx+duZculbsl7O96XjJanCqj5edqcGOl4yuJr+nZntF1I5UJ12gKy0rXxS6wU3vsHyA2Dj+Lrkuh+SJMmnXI5/bgYr5MxNjMlkJ5f/YG7WNBNrNFNYjby5OUojvU8beudSgkVG3gBuHz7mXOlWKQAAAABJRU5ErkJggg==';
 const INITIAL_SONGLOFT_DIRS: readonly string[] = [
   SONGLOFT_POOL_ROOT,
   `${SONGLOFT_POOL_ROOT}/Music`,
@@ -88,6 +90,8 @@ export class SongloftMock implements DemoEndpointHandler {
   private accounts: Array<{ id: string; name: string; loggedIn: boolean }> = [];
   private qrSequence = 0;
   private qrFlows = new Map<string, number>();
+  private pwSequence = 0;
+  private pwFlows = new Map<string, { account: string; stage: 'captcha' | 'twofa'; pushPolls: number }>();
   private cloudPlayback!: PlaybackState;
   private localPlayback!: PlaybackState;
 
@@ -111,6 +115,7 @@ export class SongloftMock implements DemoEndpointHandler {
     this.nextPlaylistId = 10;
     this.accounts = [{ id: 'mi-10001', name: '机主小米账号 (188****8820)', loggedIn: true }];
     this.qrFlows.clear();
+    this.pwFlows.clear();
     this.cloudPlayback = {
       state: 'playing',
       position: 54,
@@ -293,7 +298,7 @@ export class SongloftMock implements DemoEndpointHandler {
       return okJson({
         accountId: acctId,
         loginUrl: `https://account.xiaomi.com/pass/serviceLogin?demo=${acctId}`,
-        qrUrl: '',
+        qrUrl: DEMO_QR_PNG,
       });
     }
     if (p === '/api/auth/cancel' && req.method === 'POST') {
@@ -305,17 +310,140 @@ export class SongloftMock implements DemoEndpointHandler {
       const polls = this.qrFlows.get(id);
       if (polls === undefined) return okJson({ state: 'error', message: '本次扫码会话已结束，请重新绑定。' });
       this.qrFlows.set(id, polls + 1);
-      if (polls === 0) {
-        return okJson({ state: 'waiting', message: '等待扫码（演示模式将于下一轮自动确认）…' });
-      }
-      if (polls === 1) {
-        return okJson({ state: 'scanned', message: '已扫码，正在完成演示授权…' });
+      if (polls < 2) {
+        return okJson({ state: 'waiting', message: '等待授权中…' });
       }
       this.qrFlows.delete(id);
       if (!this.accounts.some((a) => a.id === id)) {
         this.accounts.push({ id, name: '书房小米账号 (Demo)', loggedIn: true });
       }
       return okJson({ state: 'success', message: '小米账号已绑定。' });
+    }
+    if (p === '/api/auth/password/start' && req.method === 'POST') {
+      const body = req.bodyJson<{ account?: string; password?: string; captchaCode?: string; flowId?: string }>();
+      const account = String(body.account || '').trim();
+      const password = String(body.password || '');
+      if (!account || !password) {
+        return errorResponse('请填写小米账号和密码', 400, { errorCode: 'LOGIN_INVALID_INPUT' });
+      }
+      if (!body.flowId && account.toLowerCase().includes('captcha')) {
+        const flowId = `sl-pw-demo-${++this.pwSequence}`;
+        this.pwFlows.set(flowId, { account, stage: 'captcha', pushPolls: 0 });
+        return okJson({ status: 'captcha_required', flowId, captchaDataUrl: DEMO_QR_PNG });
+      }
+      if (body.flowId) {
+        const flow = this.pwFlows.get(body.flowId);
+        if (!flow) return errorResponse('登录会话不存在或已过期', 404, { errorCode: 'LOGIN_FLOW_NOT_FOUND' });
+        if (!String(body.captchaCode || '').trim()) {
+          return errorResponse('请输入图形验证码', 400, { errorCode: 'LOGIN_INVALID_CODE' });
+        }
+        flow.stage = 'twofa';
+        return okJson({
+          status: 'twofa_required',
+          flowId: body.flowId,
+          channel: 'device_push',
+          devices: ['Xiaomi 14 Pro (Demo)'],
+          challengeSent: false,
+          availableChannels: [
+            { channel: 'device_push', label: '小米设备推送', devices: ['Xiaomi 14 Pro (Demo)'] },
+            { channel: 'phone', label: '手机短信', maskedTarget: '188****8820' },
+            { channel: 'email', label: '邮箱', maskedTarget: 'd***@example.com' },
+          ],
+        });
+      }
+      const flowId = `sl-pw-demo-${++this.pwSequence}`;
+      this.pwFlows.set(flowId, { account, stage: 'twofa', pushPolls: 0 });
+      return okJson({
+        status: 'twofa_required',
+        flowId,
+        channel: 'device_push',
+        devices: ['Xiaomi 14 Pro (Demo)'],
+        challengeSent: false,
+        availableChannels: [
+          { channel: 'device_push', label: '小米设备推送', devices: ['Xiaomi 14 Pro (Demo)'] },
+          { channel: 'phone', label: '手机短信', maskedTarget: '188****8820' },
+          { channel: 'email', label: '邮箱', maskedTarget: 'd***@example.com' },
+        ],
+      });
+    }
+    if (p === '/api/auth/password/captcha-refresh' && req.method === 'POST') {
+      const flowId = String(req.bodyJson<{ flowId?: string }>().flowId || '');
+      if (!this.pwFlows.has(flowId)) {
+        return errorResponse('登录会话不存在或已过期', 404, { errorCode: 'LOGIN_FLOW_NOT_FOUND' });
+      }
+      return okJson({ flowId, captchaDataUrl: DEMO_QR_PNG });
+    }
+    if (p === '/api/auth/password/twofa-select' && req.method === 'POST') {
+      const body = req.bodyJson<{ flowId?: string; channel?: string }>();
+      const flowId = String(body.flowId || '');
+      const flow = this.pwFlows.get(flowId);
+      if (!flow) return errorResponse('登录会话不存在或已过期', 404, { errorCode: 'LOGIN_FLOW_NOT_FOUND' });
+      const channel = body.channel || 'device_push';
+      flow.pushPolls = 0;
+      return okJson({
+        status: 'twofa_required',
+        flowId,
+        channel,
+        maskedTarget: channel === 'phone' ? '188****8820' : channel === 'email' ? 'd***@example.com' : '',
+        devices: channel === 'device_push' ? ['Xiaomi 14 Pro (Demo)'] : [],
+        challengeSent: true,
+        resendCooldownSec: 30,
+        availableChannels: [
+          { channel: 'device_push', label: '小米设备推送', devices: ['Xiaomi 14 Pro (Demo)'] },
+          { channel: 'phone', label: '手机短信', maskedTarget: '188****8820' },
+          { channel: 'email', label: '邮箱', maskedTarget: 'd***@example.com' },
+        ],
+      });
+    }
+    if (p === '/api/auth/password/twofa-status' && req.method === 'GET') {
+      const flowId = req.searchParams.get('flowId') || '';
+      const flow = this.pwFlows.get(flowId);
+      if (!flow) return errorResponse('验证会话不存在或已过期', 404, { errorCode: 'LOGIN_FLOW_NOT_FOUND' });
+      flow.pushPolls += 1;
+      if (flow.pushPolls < 2) {
+        return okJson({ flowId, channel: 'device_push', status: 'waiting', error: null, account: null });
+      }
+      this.pwFlows.delete(flowId);
+      const acct = { id: `mi-pw-${this.pwSequence}`, name: '密码验证账号 (Demo)', loggedIn: true };
+      if (!this.accounts.some((a) => a.id === acct.id)) this.accounts.push(acct);
+      return okJson({ flowId, channel: 'device_push', status: 'completed', error: null, account: acct });
+    }
+    if (p === '/api/auth/password/verify' && req.method === 'POST') {
+      const body = req.bodyJson<{ flowId?: string; code?: string }>();
+      const flowId = String(body.flowId || '');
+      const flow = this.pwFlows.get(flowId);
+      if (!flow) return errorResponse('验证会话不存在或已过期', 404, { errorCode: 'LOGIN_FLOW_NOT_FOUND' });
+      const code = String(body.code || '').trim();
+      if (!/^\d{6}$/.test(code)) {
+        return errorResponse('请输入 6 位数字验证码', 400, { errorCode: 'LOGIN_2FA_WRONG' });
+      }
+      this.pwFlows.delete(flowId);
+      const acct = { id: `mi-pw-${this.pwSequence}`, name: '密码验证账号 (Demo)', loggedIn: true };
+      if (!this.accounts.some((a) => a.id === acct.id)) this.accounts.push(acct);
+      return okJson({ status: 'completed', account: acct });
+    }
+    if (p === '/api/auth/password/cancel' && req.method === 'POST') {
+      const flowId = String(req.bodyJson<{ flowId?: string }>().flowId || '');
+      this.pwFlows.delete(flowId);
+      return okJson({ cancelled: true });
+    }
+    if (p === '/api/auth/import' && req.method === 'POST') {
+      const body = req.bodyJson<{ curlText?: string; userId?: string; passToken?: string }>();
+      const curl = String(body.curlText || '');
+      const hasCurl = /userId=/.test(curl) && /passToken=/.test(curl);
+      const userId = String(body.userId || '').trim();
+      const passToken = String(body.passToken || '').trim();
+      const hasManual = /^\d+$/.test(userId) && Boolean(passToken);
+      if (!hasCurl && !hasManual) {
+        return errorResponse('请提供包含 userId 和 passToken 的 cURL 或手动填写这两项凭据', 400, {
+          errorCode: 'IMPORT_INVALID',
+        });
+      }
+      const id = hasManual ? userId : (curl.match(/userId=(\d+)/)?.[1] || '10099');
+      const masked = id.length > 4 ? `${id.slice(0, 2)}****${id.slice(-2)}` : id;
+      const acct = { id, name: masked, loggedIn: true };
+      if (!this.accounts.some((a) => a.id === id)) this.accounts.push(acct);
+      return okJson({ account: acct });
     }
     if (p === '/api/devices' && req.method === 'GET') {
       return okJson({

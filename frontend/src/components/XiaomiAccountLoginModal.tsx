@@ -68,16 +68,21 @@ export function XiaomiAccountLoginModal({
 
 interface XiaomiLoginQrPanelProps {
   image: string;
+  imageAlt?: string;
+  onImageError?: () => void;
+  fallback?: ReactNode;
   placeholder: string;
   statusMessage: string;
   children?: ReactNode;
 }
 
-export function XiaomiLoginQrPanel({ image, placeholder, statusMessage, children }: XiaomiLoginQrPanelProps) {
+export function XiaomiLoginQrPanel({
+  image, imageAlt = '小米账号登录二维码', onImageError, fallback, placeholder, statusMessage, children,
+}: XiaomiLoginQrPanelProps) {
   return (
     <div className="xiaomi-login-qr">
-      {image ? <img className="xiaomi-login-qr-img" src={image} alt="小米账号登录二维码" /> : (
-        <p className="xiaomi-login-hint">{placeholder}</p>
+      {image ? <img className="xiaomi-login-qr-img" src={image} alt={imageAlt} onError={onImageError} /> : (
+        fallback ?? <p className="xiaomi-login-hint">{placeholder}</p>
       )}
       <p className="xiaomi-login-hint" role="status">{statusMessage}</p>
       {children}

@@ -310,7 +310,9 @@ class LocalQueueTest(unittest.TestCase):
             # login payloads (same diagnostic reason), then recovery succeeds.
             def response(status, value=None):
                 return Mock(status=status, read=Mock(return_value=json.dumps(value).encode()))
-            active = {"plugins": [{"entry_path": "miot", "version": songloft_engine.MIOT_VERSION,
+            lock = json.loads((REPO_ROOT / "upstreams.lock.json").read_text(encoding="utf-8"))
+            packaged_version = lock["releaseAssets"]["songloftMiot"]["hubVersion"]
+            active = {"plugins": [{"entry_path": "miot", "version": packaged_version,
                                    "status": "active"}]}
             healthy = [response(200, {}), response(200, {"access_token": "synthetic-secret-token"}),
                        response(200, active), response(200, {})]

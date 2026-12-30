@@ -52,7 +52,7 @@ Hub 和插件工作台的前端资源目录含 `react.LICENSE.txt`，列出实�
 
 ## 小爱点歌台的 Songloft 和 MIoT
 
-插件使用基于 Songloft v2.13.16 的 Linux ARM64 精简引擎和基于 MIoT v2026.12.21.0 的小米云播放器。Hub 对 MIoT 的适配包括小米账号扫码登录与音箱授权校验、短曲换歌、L06A 的整曲定位及音箱进度回读。两者均附带 Apache-2.0 许可证，发布包保留 Songloft 的版权声明、MIoT 组件及其依赖的许可。音频处理使用固件提供的 FFmpeg 和 ffprobe。
+插件使用基于 Songloft v2.13.16 的 Linux ARM64 精简引擎和基于 MIoT v2026.12.21.0 的小米云播放器。点歌台的小米账号登录复用 Hub 公共认证后端 `hub/services/xiaomi_auth.py`（`sid="mijia"`），支持扫码授权、账号密码（含图形验证码与四种二次验证）以及 cURL / `passToken` 手动导入，并将取得的 `passToken` 交给 MIoT 加固后的 `/auth/token`（`setToken`）接口完成 `micoapi` 令牌兑换、音箱接口校验、原子写入以及 `login_method: "token"` 的 HTTP 401 自动续期。扫码授权链接用于在浏览器打开小米官方登录页；取消扫码或切换页签后，迟到的查询结果不再更新已取消的流程。Hub 对 MIoT 的其他适配还包括短曲换歌、L06A 的整曲定位及音箱进度回读。两者均附带 Apache-2.0 许可证，发布包保留 Songloft 的版权声明、MIoT 组件及其依赖的许可。音频处理使用固件提供的 FFmpeg 和 ffprobe。
 
 Hub 的补丁将局域网访问限制为带 Songloft 凭据的本地歌曲播放请求，曲库和音箱管理接口只接受本机连接。构建脚本固定 Go 工具链、Songloft 源码和标签解析子模块的版本，并校验引擎与 MIoT 成品的 SHA-256。发行包在 `runtime/licenses/rebuild/` 内附带补丁、来源清单和构建脚本。[构建说明](../adapters/songloft/licenses/BUILD.md) · [Songloft 许可](https://github.com/songloft-org/songloft/blob/v2.13.16/LICENSE) · [MIoT 许可与使用说明](https://github.com/songloft-org/songloft-plugin-miot/blob/v2026.12.21.0/README.en.md)
 

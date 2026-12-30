@@ -1,8 +1,10 @@
+@import "../../components/XiaomiAccountLoginModal.css";
+
 /* Both the standalone document and the desktop workbench scroll inside this plugin. */
 html, .hg-app-shell[data-host-channel="desktop_micro_app"] > .hg-desktop-scrollport { scrollbar-gutter: stable; }
 .sl-workbench { display: grid; grid-template-columns: minmax(0, 1fr); width: 100%; min-width: 0; gap: 16px; }
 .sl-loading { min-height: 180px; align-content: center; }
-.sl-toolbar, .sl-heading, .sl-row, .sl-login { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.sl-toolbar, .sl-heading, .sl-row, .sl-login-links { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .sl-toolbar, .sl-heading { justify-content: space-between; }
 .sl-card { --picker-trigger-surface: var(--surface-recessed); min-width: 0; display: grid; gap: 16px; padding: clamp(17px, 4vw, 28px); border-radius: 22px; background: var(--surface-glass-2); border: 1px solid var(--border-hairline); box-shadow: var(--shadow-card); }
 .sl-card h2, .sl-card h3, .sl-card p { margin: 0; }
@@ -21,9 +23,17 @@ html, .hg-app-shell[data-host-channel="desktop_micro_app"] > .hg-desktop-scrollp
 .sl-song small { color: var(--text-secondary); }
 .sl-tracks .hg-btn { flex-shrink: 0; }
 .sl-pages { justify-content: center; font-size: 14px; }
-.sl-login > div { flex: 1 1 145px; }
-.sl-login .hg-btn { margin-top: 8px; }
-.sl-qr { width: min(190px, 100%); height: auto; background: white; border-radius: 4px; }
+.sl-login-links { justify-content: center; gap: 8px; }
+.sl-login-link-field { width: 100%; }
+.sl-login-link-field .hg-input { width: 100%; min-width: 0; }
+.sl-login-stack { display: grid; gap: 12px; }
+.sl-redirect-panel { justify-items: stretch; }
+.sl-redirect-panel .hg-modal-info-box { margin: 0; }
+.sl-login-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-start; }
+.sl-login-twofa-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.sl-login-grow { flex: 1 1 160px; min-width: 0; }
+.sl-login-code-input { font-variant-numeric: tabular-nums; letter-spacing: 0.08em; }
+.sl-login-stack .hg-input { width: 100%; min-width: 0; }
 
 .sl-player { --sl-accent: var(--accent-primary, #1664ff); background: var(--surface-glass-2); gap: 20px; }
 .sl-output { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; }
