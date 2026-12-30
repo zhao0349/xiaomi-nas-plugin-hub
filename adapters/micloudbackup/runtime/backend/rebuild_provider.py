@@ -131,6 +131,20 @@ class TaskPlan:
         return path if root == self.logical_root else root + "/" + path
 
 
+def _file_progress(update, phase, total, stats=None):
+    """Report completed items before starting the named file, across both roots."""
+    processed = 0
+    def report(path="", *, advance=True):
+        nonlocal processed
+        if update:
+            update(phase=phase, processed=processed, totalItems=total,
+                   percent=processed * 100 // total if total else None,
+                   currentFile=path.rsplit("/", 1)[-1], **(stats or {}))
+        if path and advance:
+            processed += 1
+    return report
+
+
 def _close(source):
     # Cleanup cannot invalidate an already committed task. Log the type, not
     # staging paths or untrusted cloud names.
@@ -140,6 +154,54 @@ def _close(source):
             close()
         except OSError as exc:
             logging.getLogger("micloudbackup").warning("rebuild_staging_cleanup_failed: %s", type(exc).__name__)
+
+
+class RebuildUserError(RebuildError):
+    """A fixed, user-facing message that contains no file paths or provider details."""
+
+
+def prepare_conflict_actions(pending, selected):
+    """Apply the same persisted family rules before enqueue and again before writing."""
+    requested = dict(selected)
+    # A media file and its generated companion are one output family. An
+    # explicit decision on either must be consistent with the other's
+    # pending decision; otherwise a copied companion would detach from media.
+    for iid, row in pending.items():
+        anchor = row.get("anchorItemId")
+        if not anchor or anchor not in pending:
+            continue
+        action = requested.get(iid) or requested.get(anchor)
+        if not action:
+            continue
+        if ((iid in requested and requested[iid] != action) or
+                (anchor in requested and requested[anchor] != action) or
+                action not in row["allowedDecisions"] or action not in pending[anchor]["allowedDecisions"]):
+            raise RebuildUserError("主文件和伴随文件的冲突处理方式须一致", code="REBUILD_CHANGED")
+        requested[iid] = requested[anchor] = action
+    # Linked outputs that are not themselves conflicting must still be
+    # materialized. Missing Markdown is rendered at its original path;
+    # an existing verified Markdown is copied when its attachment links
+    # change. A companion of a copied primary follows the actual copy.
+    for iid, action in tuple(requested.items()):
+        info = json.loads(pending[iid]["itemJson"])
+        if not info.get("linked"):
+            continue
+        anchor = info.get("anchor")
+        if anchor and requested.get(anchor) == "keep_both":
+            requested[iid] = "keep_both"
+        elif info.get("status") == "cloud_only":
+            requested[iid] = "keep_cloud"
+        elif info.get("status") == "identical":
+            if info.get("dependsOn") and any(requested.get(dep) in ("keep_both", "keep_local")
+                                            for dep in info["dependsOn"]):
+                requested[iid] = "keep_both"
+            elif action == "keep_local" or anchor:
+                requested[iid] = "keep_cloud"
+    for iid, action in requested.items():
+        if action != "keep_local" and any(dep in pending and dep not in requested
+                                          for dep in pending[iid].get("dependsOnItemIds", ())):
+            raise RebuildUserError("请先处理关联的附件冲突", code="REBUILD_CHANGED")
+    return requested
 
 
 class TaskRebuildProvider:
@@ -216,13 +278,16 @@ class TaskRebuildProvider:
                         raise RebuildError("drive manifest lacks an allocated reservation")
             prefix = scope.target_dir + "/"
             nested = scope.private_dir.removeprefix(prefix) if scope.private_dir.startswith(prefix) else ""
+            total = sum(e.kind == "file" and (only_ids is None or e.item_id in only_ids) for e in snapshot.entries)
+            checking = _file_progress(progress, "rebuilding", total)
+            checking()
             plans = tuple(plan_rebuild(self._sandbox, root, entries, manifest_complete=snapshot.complete,
                                        evidence=evidence[root], check_ownership=own, cancel_event=cancel,
                                        excluded_subtree=nested if root == scope.target_dir else "",
                                        only_ids=only_ids, known_local=getattr(source, "known_local", None),
-                                       progress=(lambda n, total: progress(phase="scanning", processed=n,
-                                                 totalItems=total, percent=None)) if progress else None)
+                                       progress=checking)
                           for root, entries in per_root.items())
+            checking()
             return book, source, TaskPlan(plans, _ProviderContext(scope, str(task["id"]), snapshot))
         except BaseException:
             _close(source)
@@ -312,11 +377,6 @@ class TaskRebuildProvider:
                 else:
                     stats["downloaded"] += 1
                     stats["bytes"] += v.size
-        def report(n, total):
-            total_count = sum(1 for rp in plan.roots for e in rp.entries if e.cloud and e.cloud.kind == "file")
-            done = stats["downloaded"] + stats["skipped"] + stats["failed"]
-            progress(phase="downloading", processed=min(done, total_count),
-                     totalItems=total_count, percent=int(min(done, total_count) * 100 / total_count) if total_count else None, **stats)
         current_paths = {}
         for row in book.iter_synced_items(tid):
             if row["itemId"] in omit_ids or book.is_rebuild_conflict_pending(tid, row["itemId"]):
@@ -336,7 +396,7 @@ class TaskRebuildProvider:
             bind_paths=bind_paths if hasattr(source, "bind_paths") else None,
             dependencies={iid: m["dependsOn"] for iid, m in root_info.items() if m.get("dependsOn")},
             companions={iid: (m["anchor"], m["suffix"]) for iid, m in root_info.items() if m.get("anchor")},
-            defer_paths=defer, selected_ids=selected_ids, on_progress=report,
+            defer_paths=defer, selected_ids=selected_ids, on_progress=progress,
             on_failure=(lambda entry, exc: self._ordinary_failure(book, source, plan, entry, stats, exc))
                        if on_verified is None else None,
         )
@@ -388,7 +448,7 @@ class TaskRebuildProvider:
             local, _, issues = _scan(self._sandbox, root.logical_root, root.host_root,
                                       cancel_event=cancel, excluded_subtree=root.excluded_subtree, skip_history=True)
             if issues:
-                raise RebuildError("本地文件清单未能完整读取", code="REBUILD_INCOMPLETE")
+                raise RebuildUserError("本地文件清单未能完整读取", code="REBUILD_INCOMPLETE")
             cloud = {e.rel_path for e in root.entries if e.cloud}
             for rel, item in local.items():
                 if item.kind != "file" or rel in cloud or drive_smb_name_key(rel.split("/")[0]) == "_history":
@@ -430,10 +490,11 @@ class TaskRebuildProvider:
         book, source, plan = self._read(task, cancel, check_ownership, book=ledger, progress=progress)
         try:
             if not plan.complete:
-                raise RebuildError("云端或本地清单不完整，未执行重建", code="REBUILD_INCOMPLETE")
+                raise RebuildUserError("云端或本地清单不完整，未执行重建", code="REBUILD_INCOMPLETE")
             snap = plan.context.snapshot
             segments = set(snap.drive_segments)
             tid = plan.context.task_id
+            syncing = _file_progress(progress, "downloading", sum(e.kind == "file" for e in snap.entries), stats)
             for root in plan.roots:
                 conflicts = {e.rel_path for e in root.entries if e.status in ("different", "unknown", "type_conflict")}
                 unverified_missing = set()
@@ -461,8 +522,9 @@ class TaskRebuildProvider:
                         stats["conflicts"] = stats.get("conflicts", 0) + 1
                         stats["failed"] += 1
                 self._execute_root(source, task, plan, root, book=book, cancel=cancel, check_ownership=check_ownership,
-                                   progress=progress, stats=stats, defer=defer | ordinary_defer, segments=segments)
-            progress(phase="local_only", processed=0, totalItems=None, percent=None, **stats)
+                                   progress=syncing, stats=stats, defer=defer | ordinary_defer, segments=segments)
+            syncing()
+            progress(phase="local_only", processed=0, totalItems=None, percent=None, currentFile="", **stats)
             report = self._local_only_report(book, plan, cancel=cancel, check_ownership=check_ownership)
             self._cancelled(cancel)
             for root in plan.roots:
@@ -471,7 +533,10 @@ class TaskRebuildProvider:
                                          drive_cursor=snap.drive_cursor, drive_nodes=snap.drive_nodes if snap.drive_cursor is not None else None,
                                          scope=plan.context.scope)
             status = ("partial" if stats["downloaded"] or stats["skipped"] or stats.get("conflicts", 0) else "failed") if stats["failed"] else "succeeded"
-            return status, "重建同步完成", True, report
+            conflicts = stats.get("conflicts", 0)
+            message = (f"重建同步完成：新增 {stats['downloaded']}，已复用 {stats.get('reused', 0)}，"
+                       f"待处理冲突 {conflicts}，其他失败 {stats['failed'] - conflicts}")
+            return status, message, True, report
         finally:
             _close(source)
 
@@ -482,45 +547,11 @@ class TaskRebuildProvider:
         for row in actions:
             iid, action = row.get("itemId"), row.get("action")
             if iid in requested or iid not in pending or action not in pending[iid]["allowedDecisions"]:
-                raise RebuildError("冲突或处理方式已变化，请刷新列表", code="REBUILD_CHANGED")
+                raise RebuildUserError("冲突或处理方式已变化，请刷新列表", code="REBUILD_CHANGED")
             requested[iid] = action
         if not requested:
             return "succeeded", "没有需要处理的冲突"
-        # A media file and its generated companion are one output family. An
-        # explicit decision on either must be consistent with the other's
-        # pending decision; otherwise a copied companion would detach from media.
-        for iid, row in pending.items():
-            info = json.loads(row["itemJson"])
-            anchor = info.get("anchor")
-            if not anchor or anchor not in pending:
-                continue
-            action = requested.get(iid) or requested.get(anchor)
-            if not action:
-                continue
-            if ((iid in requested and requested[iid] != action) or
-                    (anchor in requested and requested[anchor] != action) or
-                    action not in row["allowedDecisions"] or action not in pending[anchor]["allowedDecisions"]):
-                raise RebuildError("主文件和伴随文件的冲突处理方式须一致", code="REBUILD_CHANGED")
-            requested[iid] = requested[anchor] = action
-        # Linked outputs that are not themselves conflicting must still be
-        # materialized. Missing Markdown is rendered at its original path;
-        # an existing verified Markdown is copied when its attachment links
-        # change. A companion of a copied primary follows the actual copy.
-        for iid, action in tuple(requested.items()):
-            info = json.loads(pending[iid]["itemJson"])
-            if not info.get("linked"):
-                continue
-            anchor = info.get("anchor")
-            if anchor and requested.get(anchor) == "keep_both":
-                requested[iid] = "keep_both"
-            elif info.get("status") == "cloud_only":
-                requested[iid] = "keep_cloud"
-            elif info.get("status") == "identical":
-                if info.get("dependsOn") and any(requested.get(dep) in ("keep_both", "keep_local")
-                                                for dep in info["dependsOn"]):
-                    requested[iid] = "keep_both"
-                elif action == "keep_local" or anchor:
-                    requested[iid] = "keep_cloud"
+        requested = prepare_conflict_actions(pending, requested)
         # Related decisions must become durable together: a stopped run
         # between a copied primary and its companion must not strand the latter
         # at the old name. Independent conflict families still commit as soon
@@ -546,6 +577,7 @@ class TaskRebuildProvider:
                 for member in group:
                     del buffered[member]
 
+        resolving = _file_progress(progress, "resolve_conflicts", len(requested), stats)
         # Local-only decisions have no need for a cloud re-list or another SHA-1.
         if all(a == "keep_local" for a in requested.values()):
             scope = rebuild_scope(task)
@@ -554,14 +586,16 @@ class TaskRebuildProvider:
                 check_ownership(scope.target_dir)
                 if scope.private_dir:
                     check_ownership(scope.private_dir)
+                resolving(pending[iid]["fileName"])
                 remember_resolution(iid, "keep_local")
                 stats["skipped"] += 1
-            return "succeeded", "冲突处理完成"
+            resolving()
+            return "succeeded", f"冲突处理完成：已处理 {len(committed)} 项"
         book, source, plan = self._read(task, cancel, check_ownership, book=ledger, progress=progress,
                                         only_ids=set(requested))
         try:
             if not plan.complete:
-                raise RebuildError("云端或本地清单不完整，未处理冲突", code="REBUILD_INCOMPLETE")
+                raise RebuildUserError("云端或本地清单不完整，未处理冲突", code="REBUILD_INCOMPLETE")
             snap = plan.context.snapshot
             by_id = {e.cloud.item_id: (root, e) for root in plan.roots for e in root.entries if e.cloud and e.cloud.item_id}
             segments = set(snap.drive_segments)
@@ -570,7 +604,7 @@ class TaskRebuildProvider:
                 if action == "keep_local":
                     continue
                 if iid not in by_id:
-                    raise RebuildError("云端文件已不存在，请更改冲突处理方式", code="REBUILD_CHANGED")
+                    raise RebuildUserError("云端文件已不存在，请更改冲突处理方式", code="REBUILD_CHANGED")
                 root, e = by_id[iid]
                 previous = json.loads(pending[iid]["itemJson"])
                 m = snap.item_metadata.get(iid, {})
@@ -587,13 +621,13 @@ class TaskRebuildProvider:
                         or previous["kind"] != e.cloud.kind
                         or previous["albumId"] != m.get("albumId", "local")
                         or previous["isShared"] != m.get("isShared", False)):
-                    raise RebuildError("云端冲突文件已变化，请重新核对", code="REBUILD_CHANGED")
+                    raise RebuildUserError("云端冲突文件已变化，请重新核对", code="REBUILD_CHANGED")
                 if not same_bytes and not linked_render:
                     # The existing decision was for an older version of the
                     # same item. Refresh the displayed evidence, but require
                     # confirmation again before touching any files.
                     if previous.get("anchor") != m.get("anchor") or previous.get("dependsOn", []) != deps:
-                        raise RebuildError("云端关联文件已变化，请重新核对", code="REBUILD_CHANGED")
+                        raise RebuildUserError("云端关联文件已变化，请重新核对", code="REBUILD_CHANGED")
                     self._defer(book, plan, root, e, linked=bool(previous.get("linked")), refresh_pending=True)
                     revision_changed = True
                     continue
@@ -604,15 +638,16 @@ class TaskRebuildProvider:
                     m["sourceSha1"] = previous["sourceSha1"]
                 linked_copy = m.get("anchor") and requested.get(m["anchor"]) == "keep_both"
                 if e.status in ("unknown", "type_conflict") or (action == "keep_both" and e.local is None and not linked_copy):
-                    raise RebuildError("本地冲突文件已变化，请重新核对", code="REBUILD_CHANGED")
+                    raise RebuildUserError("本地冲突文件已变化，请重新核对", code="REBUILD_CHANGED")
                 if any(dep in pending and dep not in requested for dep in m.get("dependsOn", ())):
-                    raise RebuildError("请先处理关联的附件冲突", code="REBUILD_CHANGED")
+                    raise RebuildUserError("请先处理关联的附件冲突", code="REBUILD_CHANGED")
             if revision_changed:
-                raise RebuildError("云端冲突版本已更新，请刷新失败列表后重新选择", code="REBUILD_CHANGED")
+                raise RebuildUserError("云端冲突版本已更新，请刷新失败列表后重新选择", code="REBUILD_CHANGED")
             omit = {iid for iid, action in requested.items() if action == "keep_local"}
             for iid in omit:
                 self._cancelled(cancel)
                 check_ownership(by_id[iid][0].logical_root if iid in by_id else plan.logical_root)
+                resolving(pending[iid]["fileName"])
                 remember_resolution(iid, "keep_local")
                 stats["skipped"] += 1
             for root in plan.roots:
@@ -634,11 +669,12 @@ class TaskRebuildProvider:
                                         cloud_sha1=(snap.item_metadata[v.item_id].get("sourceSha1") or v.cloud_sha1),
                                         disk_sha1=v.disk_sha1, synced_row=row)
                 self._execute_root(source, task, plan, active_root, book=book, cancel=cancel,
-                                   check_ownership=check_ownership, progress=progress, stats=stats,
+                                   check_ownership=check_ownership, progress=resolving, stats=stats,
                                    decisions=decisions, selected_ids=writes, segments=segments, on_verified=record,
                                    omit_ids=omit)
             if committed != set(requested):
-                raise RebuildError("关联冲突处理未完成，请重试", code="REBUILD_INCOMPLETE")
-            return "succeeded", "冲突处理完成"
+                raise RebuildUserError("关联冲突处理未完成，请重试", code="REBUILD_INCOMPLETE")
+            resolving()
+            return "succeeded", f"冲突处理完成：已处理 {len(committed)} 项"
         finally:
             _close(source)

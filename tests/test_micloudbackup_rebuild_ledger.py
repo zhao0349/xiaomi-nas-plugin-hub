@@ -199,17 +199,17 @@ class RetiredRebuildEvidenceTest(unittest.TestCase):
             book = ledger.AccountLedger(path)
             self.addCleanup(book.close)
             book.mark_rebuild_started("new")
-            book.record_failed_item(task_id="new", item_id="ordinary", album_id="album", is_shared=False,
-                file_name="ordinary.jpg", error_code="HTTP_ERROR", error_message="fixture", attempts=1, item_json="{}")
             book.record_rebuild_conflict("new", "pending", "album", False, "photo.jpg", "photo.jpg",
                 "REBUILD_CONFLICT", "fixture disagreement", '{"source":"fixture"}', sha(b"cloud"))
+            book.record_failed_item(task_id="new", item_id="ordinary", album_id="album", is_shared=False,
+                file_name="ordinary.jpg", error_code="HTTP_ERROR", error_message="fixture", attempts=1, item_json="{}")
             book.record_failed_item(task_id="new", item_id="pending", album_id="album", is_shared=False,
                 file_name="photo.jpg", error_code="NETWORK_ERROR", error_message="fixture", attempts=1, item_json="{}")
             book.remove_failed_item("new", "pending")
-            # Stable paging exposes choices beyond the first response without losing the ordinary row.
+            # Even a newer ordinary failure must not displace a pending choice from page one.
             self.assertEqual(book.count_rebuild_conflicts("new"), 1)
-            all_rows = book.list_failed_items("new")
-            self.assertEqual(book.list_failed_items("new", limit=1) + book.list_failed_items("new", limit=1, offset=1), all_rows)
+            self.assertEqual([r["itemId"] for offset in (0, 1) for r in
+                              book.list_failed_items("new", limit=1, offset=offset)], ["pending", "ordinary"])
             self.assertEqual(book.list_failed_items("new", limit=1, offset=2), [])
             self.assertEqual(book.list_failed_item_ids("new", include_conflicts=False), {"ordinary"})
             self.assertEqual([r["itemId"] for r in book.list_failed_items("new", include_conflicts=False)], ["ordinary"])

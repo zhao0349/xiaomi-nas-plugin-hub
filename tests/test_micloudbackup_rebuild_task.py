@@ -147,6 +147,22 @@ class RebuildTaskTests(RebuildWsgiMixin, unittest.TestCase):
         self.assertEqual(originals(), [local, local, self.cloud.contents])
         self.assertEqual(copy.read_bytes(), self.cloud.contents)
 
+    def test_changed_version_explains_why_an_accepted_decision_needs_confirmation_again(self):
+        task, root = self.fixture()
+        local = root / "memo.m4a"
+        local.write_bytes(b"original recording")
+        tid = self.rebuild(task)
+        decision = {"taskId": tid, "defaultAction": "keep_cloud"}
+        self.request("tasks/resolve-conflicts", decision)
+        self.cloud.contents += b"new cloud revision"
+        run = self.wait_run(tid, "failed")
+        self.assertIn("刷新失败列表后重新选择", run["message"])
+        self.assertEqual(local.read_bytes(), b"original recording")
+        self.assertEqual(self.cloud.downloads, 0)
+        self.request("tasks/resolve-conflicts", decision)
+        self.wait_run(tid, "succeeded")
+        self.assertEqual(local.read_bytes(), self.cloud.contents)
+
     def test_detached_task_retains_ownership_after_restart(self):
         task, root = self.fixture()
         original = root / "memo.m4a"

@@ -186,8 +186,14 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
         att.write_bytes(b"local image")
         if per_item:
             tid, _ = self.start_rebuild(opts, "partial")
-            self.assertEqual({row["itemId"] for row in self.conflicts(tid)},
-                             {"note_att:p:attachment", "note_md:p"})
+            pending = {row["itemId"]: row for row in self.conflicts(tid)}
+            self.assertEqual(set(pending), {"note_att:p:attachment", "note_md:p"})
+            self.assertIn("note_att:p:attachment", pending["note_md:p"]["dependsOnItemIds"])
+            refused = self.request("tasks/resolve-conflicts", {"taskId": tid, "actions": [
+                {"itemId": "note_md:p", "action": "keep_cloud"},
+            ]}, status=400)
+            self.assertIn("附件", refused["error"])
+            self.assertFalse(self.svc.run_next_job_sync())
             self.request("tasks/resolve-conflicts", {"taskId": tid, "actions": [
                 {"itemId": "note_att:p:attachment", "action": action},
             ]})

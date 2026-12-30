@@ -39,7 +39,7 @@ except ImportError:  # pragma: no cover - isolated tests
     _HubNotificationReporter = None  # type: ignore[assignment]
 
 from rebuild import RebuildError, valid_sha1
-from rebuild_provider import TaskRebuildProvider
+from rebuild_provider import RebuildUserError, TaskRebuildProvider, prepare_conflict_actions
 from rebuild_media import build_source as media_rebuild_source, repair_sidecar_payload
 from rebuild_drive import build_source as drive_rebuild_source
 from rebuild_structured import build_source as structured_rebuild_source
@@ -2869,13 +2869,17 @@ class MiCloudBackupService:
             if task.get("rebuildPending"):
                 raise MiCloudError("REBUILD_PENDING", "请先完成原位重建", 409)
             ledger = self._get_ledger(str(task["accountId"]))
-            pending = {row["itemId"]: row for row in ledger.list_rebuild_conflicts(task_id, include_payload=False)}
+            pending = {row["itemId"]: row for row in ledger.list_rebuild_conflicts(task_id)}
             if not selected.keys() <= pending.keys():
                 raise MiCloudError("REBUILD_INVALID_ACTIONS", "冲突项已变化，请刷新后重试", 400)
             if default_action is not None:
                 selected = {iid: selected.get(iid, default_action) for iid in pending}
             if not selected or any(value not in pending[iid].get("allowedDecisions", ["keep_local"]) for iid, value in selected.items()):
                 raise MiCloudError("REBUILD_INVALID_ACTIONS", "请为冲突项选择适用的处理方式", 400)
+            try:
+                prepare_conflict_actions(pending, selected)
+            except RebuildUserError as exc:
+                raise MiCloudError("REBUILD_INVALID_ACTIONS", str(exc), 400) from exc
             return self.enqueue_task(task_id, mode="resolve_conflicts", trigger_type="resolve_conflicts",
                 extra={"actions": [{"itemId": iid, "action": action} for iid, action in selected.items()]})
 
@@ -3201,9 +3205,11 @@ class MiCloudBackupService:
             detail = f"正在补拉 {cur_file or '文件'}{count_part}"
         elif phase == "scanning":
             detail = f"{scan_label}{count_part}"
+        elif phase in ("rebuilding", "resolve_conflicts", "local_only"):
+            detail = f"{stage_map[phase]}{('：' + cur_file) if cur_file else ''}{count_part}"
         else:
             detail = (
-                f"{cur_file or '准备中'}{count_part} · "
+                f"{cur_file or stage_map.get(phase, '准备中')}{count_part} · "
                 f"新增 {snap.get('downloaded', 0)} / 跳过 {snap.get('skipped', 0)} / 失败 {snap.get('failed', 0)}"
             )
         raw_pct = snap.get("percent")
@@ -7878,7 +7884,14 @@ class MiCloudBackupService:
                 message = f"任务已停止：已完成 {stats['downloaded']}，跳过 {stats['skipped']}"
         except RebuildError as exc:
             status = "cancelled" if exc.code == "REBUILD_CANCELLED" else "failed"
-            message = "原位重建已停止，重新运行任务可以继续。" if status == "cancelled" else "原位重建未完成，请检查目录与云端数据后重试。"
+            if isinstance(exc, RebuildUserError):
+                message = str(exc)
+            elif mode == "resolve_conflicts":
+                message = ("冲突处理已停止，请在失败列表中重新选择。"
+                           if status == "cancelled" else "冲突处理未完成，请刷新失败列表并重试。")
+            else:
+                message = ("原位重建已停止，重新运行任务可以继续。"
+                           if status == "cancelled" else "原位重建未完成，请检查目录与云端数据后重试。")
             self._log(logging.WARNING, "rebuild_not_completed", error_code=exc.code)
         except E2eeError as exc:
             status = "e2ee_required" if exc.code == "E2EE_UNLOCK_REQUIRED" else "failed"

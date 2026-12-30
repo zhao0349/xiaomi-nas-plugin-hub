@@ -16,6 +16,7 @@ import { UpdateCenterDialog } from './frontend/src/components/UpdateCenterDialog
 import { ModalStackHost } from './frontend/src/components/ModalStack';
 import { AdaptivePicker } from './frontend/src/components/AdaptivePicker';
 import { MiCloudBackupWorkbench } from './frontend/src/workbenches/MiCloudBackupWorkbench';
+import { SongloftAccounts } from './frontend/src/workbenches/songloft/accounts';
 import { setInlineWorkbenchRuntimeContext } from './frontend/src/lib/workbenchClient';
 import { DiagnosticsModal } from './frontend/src/components/DiagnosticsModal';
 import { newDiagnosticsQuery } from './frontend/src/lib/diagnosticsClient';
@@ -55,6 +56,9 @@ function App() {
     <button id="open-backup" onClick={()=>{setInlineWorkbenchRuntimeContext('micloudbackup',
       {basePath:'/fixture',marketPath:'/'});setModal('backup')}}>Backup</button>
     {modal==='backup' && <MiCloudBackupWorkbench/>}
+    <button id="open-songloft" onClick={()=>{setInlineWorkbenchRuntimeContext('songloft',
+      {basePath:'/fixture',marketPath:'/'});setModal('songloft')}}>Songloft</button>
+    {modal==='songloft' && <SongloftAccounts revision={0} onRefresh={()=>{}}/>}
     <NvrRecordingModePicker ctx={{basePath:'/fixture'}} camera={{id:'demo',recordingMode:'motion',motionSensitivity:'medium'}}
       disabled={false} onUpdated={()=>{}}/>
     <Wheel allDisabled={false}/><Wheel allDisabled={true}/>
@@ -308,7 +312,14 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
           const respond=data=>Response.json({ok:true,...data});
           if (path.includes('recording-mode') || path.endsWith('runs/settings'))
             return new Promise(done=>{window.answer=data=>done(respond(data));});
-          if(path.endsWith('/state')) return respond({accounts:[{accountId:'a',nickname:'Test'}],tasks:[],recentRuns:[],
+          if(path.endsWith('/accounts')) return respond({accounts:[]});
+          if(path.endsWith('/auth/qrcode')) return respond({accountId:'sample',loginUrl:'https://account.xiaomi.com/'});
+          if(path.includes('/tasks/rebuild-report?taskId=t&runId=report')) return new Response('/demo/files/仅本地.txt', {
+            headers:{'Content-Type':'text/plain; charset=utf-8'}});
+          if(path.endsWith('/state')) return respond({accounts:[{accountId:'a',nickname:'Test'}],tasks:[],recentRuns:[
+            {runId:'report', taskId:'t', accountId:'a', taskName:'Test', status:'succeeded', triggerType:'rebuild',
+             message:'', localOnlyReportPath:'/demo/_history/report.txt', startedAt:1, finishedAt:2,
+             downloadedCount:0, skippedCount:0, failedCount:0, bytesTransferred:0}],
             queue:{activeTaskId:null,queuedTaskIds:[]}, runHistoryLimit:30, inPlaceRebuildAvailable:true});
           if(path.endsWith('tasks/save')) {
             await new Promise(done=>setTimeout(done,20));
@@ -320,6 +331,17 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
           }
           return respond({albums:[]});
         }, true)""")
+        # Pointer/assistive activation need not focus the launcher before opening.
+        focus('#open-songloft')
+        press('Enter')
+        wait("!!q('#sl-bind-account-btn')")
+        js("q('#sl-bind-account-btn').click()")
+        check_focus('[data-testid=sl-login-dialog] .hg-modal-close-btn')
+        wait("!!q('[data-testid=sl-copy-auth-link]') && !q('[data-testid=sl-login-dialog] [role=tablist]')")
+        press('Escape')
+        wait("!q('[data-testid=sl-login-dialog]')")
+        check_focus('#sl-bind-account-btn')
+
         for control, move_away in (('[data-testid=nvr-mode-demo-option-continuous]', True),
                                    ('.nvr-motion-sensitivity [role=radio][aria-checked=true]', False)):
             focus(trigger)
@@ -346,6 +368,19 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         js('q("[aria-label=小米云备份视图]").querySelectorAll("button")[2].click()')
         limit = '[data-testid=mcb-runs-limit-picker-trigger]'
         wait(f'!!{select(limit)}')
+        # file: fixtures model the desktop app, where an anchor click is not a download receipt.
+        report = '[data-testid=mcb-rebuild-report-report]'
+        wait(f'{select(report)}?.textContent === "查看清单"')
+        js("""(Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+          writeText:async text=>{window.reportCopied=text;throw new Error('clipboard unavailable');}}}),true)""")
+        js(f'{select(report)}.click()')
+        area = 'textarea[aria-label="仅本地存在文件路径"]'
+        wait(f'{select(area)}?.value === "/demo/files/仅本地.txt"')
+        js("Array.from(r.querySelectorAll('button')).find(b=>b.textContent==='复制清单').click()")
+        wait(f'window.reportCopied === {select(area)}.value && r.activeElement === {select(area)} && '
+             f'{select(area)}.selectionEnd - {select(area)}.selectionStart === {select(area)}.value.length')
+        press('Escape')
+        check_focus(report)
         focus(limit)
         press('Enter')
         press('End')

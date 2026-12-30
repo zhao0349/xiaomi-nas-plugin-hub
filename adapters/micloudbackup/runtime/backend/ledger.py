@@ -25,13 +25,17 @@ _REBUILD_CONFLICT_ACTIONS = ("keep_cloud", "keep_local", "keep_both")
 _REBUILD_REPORT_NAME = re.compile(r"rebuild-local-only-[0-9]{8}-[0-9]{6}\.txt\Z")
 
 
-def _conflict_actions(error_code: str, item_json: str) -> list[str]:
-    default = _REBUILD_CONFLICT_ACTIONS if error_code == "REBUILD_CONFLICT" else ("keep_local",)
+def _conflict_payload(item_json: str) -> dict:
     try:
         payload = json.loads(item_json)
     except (TypeError, ValueError):
-        return list(default)
-    explicit = payload.get("allowedActions") if isinstance(payload, dict) else None
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _conflict_actions(error_code: str, payload: dict) -> list[str]:
+    default = _REBUILD_CONFLICT_ACTIONS if error_code == "REBUILD_CONFLICT" else ("keep_local",)
+    explicit = payload.get("allowedActions")
     if not isinstance(explicit, list) or any(a not in _REBUILD_CONFLICT_ACTIONS for a in explicit):
         return list(default)
     return [a for a in _REBUILD_CONFLICT_ACTIONS if a in explicit]
@@ -691,7 +695,7 @@ class AccountLedger:
         params = [task_id]
         if pending is not None:
             sql += " AND c.item_id IS NOT NULL" if pending else " AND c.item_id IS NULL"
-        sql += " ORDER BY f.updated_at DESC, f.item_id"
+        sql += " ORDER BY (c.item_id IS NULL), f.updated_at DESC, f.item_id"
         if limit is not None:
             sql += " LIMIT ? OFFSET ?"
             params.extend((limit, offset))
@@ -713,7 +717,12 @@ class AccountLedger:
             }
             if is_conflict:
                 entry["relPath"] = str(r["conflict_path"])
-                entry["allowedDecisions"] = _conflict_actions(r["error_code"], r["item_json"])
+                payload = _conflict_payload(r["item_json"])
+                entry["allowedDecisions"] = _conflict_actions(r["error_code"], payload)
+                if payload.get("anchor"):
+                    entry["anchorItemId"] = payload["anchor"]
+                if payload.get("dependsOn"):
+                    entry["dependsOnItemIds"] = payload["dependsOn"]
             if include_payload:
                 entry["itemJson"] = str(r["item_json"])
             out.append(entry)
@@ -1356,7 +1365,7 @@ class AccountLedger:
             FROM rebuild_choices c JOIN failed_items f ON c.task_id=f.task_id AND c.item_id=f.item_id
             WHERE c.task_id=? AND c.item_id=? AND c.action='pending_conflict'
             """, (task_id, item_id)).fetchone()
-        if conflict is None or action not in _conflict_actions(conflict["error_code"], conflict["item_json"]):
+        if conflict is None or action not in _conflict_actions(conflict["error_code"], _conflict_payload(conflict["item_json"])):
             raise ValueError("rebuild conflict or permitted decision no longer exists")
         original = str(conflict["original"])
         digest = (cloud_sha1 or conflict["cloud_sha1"]).lower()

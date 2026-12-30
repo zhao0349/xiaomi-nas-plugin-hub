@@ -131,7 +131,12 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             self.assertCountEqual(self.request("tasks/rebuild-report", raw=True, taskId=tid, runId=run["runId"]).decode().splitlines(),
                 [payload["targetDir"] + "/public-only.txt", payload["targetDir"] + "/.vault/private-only.txt"])
             self.assertFalse(client.downloads)
-            self.assertIn("a", {item["itemId"] for item in self.conflicts(tid)})
+            pending = {row["itemId"]: row for row in self.conflicts(tid)}
+            self.assertEqual(pending["sidecar:a"]["anchorItemId"], "a")
+            refused = self.request("tasks/resolve-conflicts", {"taskId": tid, "defaultAction": "keep_both",
+                "actions": [{"itemId": "sidecar:a", "action": "keep_local"}]}, status=400)
+            self.assertIn("主文件和伴随文件", refused["error"])
+            self.assertFalse(svc.run_next_job_sync())
             self.assertEqual(original.read_bytes(), b"local photo")
             self.assertEqual(side.read_bytes(), b"local metadata")
             self.resolve(tid, "keep_both")

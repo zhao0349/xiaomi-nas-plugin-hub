@@ -3208,7 +3208,7 @@ test('Xiaomi login presentation preserves the real MiCloud modal and supports ca
   assert.match(common, /alt="小米账号登录二维码"/);
   assert.match(common, /role="status">等待授权/);
   assert.match(common, /示例操作/);
-  assert.doesNotMatch(common, /加载中|账号密码|导入 cURL/);
+  assert.doesNotMatch(common, /role="tablist"|加载中|账号密码|导入 cURL/);
 });
 
 test('Xiaomi login CAPTCHA fallback is accessible and Enter respects IME and repetition', () => {

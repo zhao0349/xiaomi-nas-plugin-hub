@@ -7,7 +7,8 @@ import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { AccountLoginModal, E2eeUnlockModal } from './micloudbackup/AccountModals';
 import { BatchManageTasksModal } from './micloudbackup/BatchManageTasksModal';
-import { mcbGet, mcbPost, mcbDownloadRebuildReport } from './micloudbackup/client';
+import { mcbGet, mcbPost } from './micloudbackup/client';
+import { RebuildReportAction } from './micloudbackup/RebuildReportAction';
 import { FailedItemsModal } from './micloudbackup/FailedItemsModal';
 import { computeTaskOverlaps, formatOverlapLabelPreview } from './micloudbackup/overlap';
 import { TaskModal } from './micloudbackup/TaskModal';
@@ -105,18 +106,7 @@ export function MiCloudBackupWorkbench() {
   const [expandedRunIds, setExpandedRunIds] = useState<Record<string, boolean>>({});
 
   const renderRebuildReport = (run: MiCloudRunRecord) => run.localOnlyReportPath ? (
-    <div className="mcb-rebuild-report">
-      <span>仅本地存在文件清单：{run.localOnlyReportPath}</span>
-      <button type="button" className="hg-btn hg-btn-sm" data-testid={`mcb-rebuild-report-${run.runId}`}
-        onClick={async () => {
-          try {
-            await mcbDownloadRebuildReport(run.taskId, run.runId, run.localOnlyReportPath!);
-            toast('已请求下载清单，请在下载列表确认。');
-          } catch (e) {
-            toast(e instanceof Error ? e.message : '下载清单失败');
-          }
-        }}>下载清单</button>
-    </div>
+    <RebuildReportAction taskId={run.taskId} runId={run.runId} reportPath={run.localOnlyReportPath} />
   ) : null;
 
   const toggleRunExpanded = useCallback((runId: string) => {
@@ -627,9 +617,9 @@ export function MiCloudBackupWorkbench() {
                   : prog?.phase === 'verifying' ? '正在校验本地文件'
                     : prog?.phase === 'repairing' ? '正在补拉异常文件'
                       : prog?.phase === 'local_only' ? '正在生成本地文件清单'
-                        : prog?.mode === 'resolve_conflicts' ? '正在处理重建冲突'
-                          : prog?.phase === 'rebuilding' || prog?.mode === 'rebuild_sync' ? '正在核对并同步现有文件'
-                            : '正在处理';
+                        : prog?.phase === 'rebuilding' ? '正在核对本地文件'
+                          : prog?.phase === 'resolve_conflicts' ? '正在处理重建冲突'
+                            : prog?.phase === 'downloading' ? '正在同步文件' : '正在处理';
 
                 const cardOverlaps = computeTaskOverlaps(
                   {
@@ -954,9 +944,9 @@ export function MiCloudBackupWorkbench() {
                           {typeof prog.totalItems === 'number' && prog.totalItems > 0
                             ? `（${prog.processed ?? prog.downloaded + prog.skipped + prog.failed}/${prog.totalItems}）`
                             : typeof prog.processed === 'number' && prog.processed > 0 ? `（已处理 ${prog.processed} 项）` : ''}
-                          {prog.phase === 'verifying' ? '' : ` · 新增 ${prog.downloaded} / 跳过 ${prog.skipped} / 失败 ${prog.failed}`}
-                          {typeof prog.reused === 'number' ? ` / 已复用 ${prog.reused}` : ''}
-                          {typeof prog.conflicts === 'number' ? ` / 冲突 ${prog.conflicts}` : ''}
+                          {prog.phase !== 'verifying' && <> · 新增 {prog.downloaded} / 跳过 {prog.skipped}
+                            {prog.reused ? `（含已复用 ${prog.reused}）` : ''} / 失败 {prog.failed}
+                            {prog.conflicts ? `（含待处理冲突 ${prog.conflicts}）` : ''}</>}
                           {prog.bytes > 0 ? ` · 已传输 ${formatBytes(prog.bytes)}` : ''}
                         </span>
                       </div>

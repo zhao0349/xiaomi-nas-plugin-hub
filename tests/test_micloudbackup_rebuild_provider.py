@@ -88,14 +88,14 @@ class RebuildProviderTest(unittest.TestCase):
                                    prepare=(lambda entry, path, **kw: prepare(task, entry, path, **kw)) if prepare else None)
         return provider.TaskRebuildProvider(self.sandbox, get_ledger=get_ledger, source_factory=source)
 
-    def run_provider(self, instance):
+    def run_provider(self, instance, progress=lambda **kw: None):
         return instance.run(self.task, ledger=self.book, cancel=self.cancel, check_ownership=self.own,
-                            progress=lambda **kw: None, stats=dict(downloaded=0, skipped=0, failed=0, bytes=0),
+                            progress=progress, stats=dict(downloaded=0, skipped=0, failed=0, bytes=0),
                             run_id="run-fixture")
 
-    def resolve(self, instance, actions):
+    def resolve(self, instance, actions, progress=lambda **kw: None):
         return instance.resolve_conflicts(self.task, ledger=self.book, cancel=self.cancel,
-                                          check_ownership=self.own, progress=lambda **kw: None,
+                                          check_ownership=self.own, progress=progress,
                                           stats=dict(downloaded=0, skipped=0, failed=0, bytes=0),
                                           actions=[dict(itemId=iid, action=choice) for iid, choice in actions.items()])
 
@@ -196,18 +196,43 @@ class RebuildProviderTest(unittest.TestCase):
                      self.backup / "local.txt", self.backup / "私密/local.txt"):
             file.write_bytes(b"old")
         rows = [self.row("same.jpg", b"new-main"),
-                self.row("same.jpg", b"new-private", id="p", albumId="1000", private=True)]
+                self.row("same.jpg", b"new-private", id="p", albumId="1000", private=True),
+                self.row("other.txt", b"unchanged", id="other")]
         inst = self.make_provider(rows, {"item": b"new-main", "p": b"new-private"})
-        result = self.run_provider(inst)
+        (self.backup / "other.txt").write_bytes(b"unchanged")
+        events = []
+        def capture(**event):
+            events.append(event)
+        result = self.run_provider(inst, capture)
+        checking = [e for e in events if e["phase"] == "rebuilding"]
+        self.assertEqual([e["processed"] for e in checking if e["currentFile"]], [0, 1, 2])
+        self.assertEqual((checking[-1]["processed"], checking[-1]["totalItems"], checking[-1]["percent"]), (3, 3, 100))
         self.assertEqual(result[0], "partial")
         report = self.backup / result[3].removeprefix(self.logical + "/")
         self.assertCountEqual(report.read_text().splitlines(), [self.logical + "/local.txt", private + "/local.txt"])
         self.assertEqual((self.backup / "same.jpg").read_bytes(), b"old")
         self.assertEqual((self.backup / "私密/same.jpg").read_bytes(), b"old")
-        self.resolve(inst, {"item": "keep_cloud", "p": "keep_local"})
+        events.clear()
+        inspect = rebuild._inspect
+        archive_checks = []
+        def observe_inspection(path, rel, **kwargs):
+            if path == self.backup / "same.jpg":
+                archive_checks.append(events[-1])
+            return inspect(path, rel, **kwargs)
+        with mock.patch.object(rebuild, "_inspect", side_effect=observe_inspection):
+            self.resolve(inst, {"item": "keep_cloud", "p": "keep_local"}, capture)
+        self.assertTrue(archive_checks)
+        self.assertEqual([e["phase"] for e in archive_checks], ["resolve_conflicts"])
+        self.assertEqual((archive_checks[0]["currentFile"], archive_checks[0]["processed"], archive_checks[0]["percent"]),
+                         ("same.jpg", 1, 50))
+        resolving = [e for e in events if e["phase"] == "resolve_conflicts"]
+        self.assertTrue(all(e["totalItems"] == 2 for e in resolving))
+        self.assertEqual([(e["processed"], e["percent"]) for e in resolving if e["currentFile"] == "same.jpg"],
+                         [(0, 0), (1, 50), (1, 50)])
+        self.assertEqual(resolving[-1]["percent"], 100)
         self.assertEqual((self.backup / "same.jpg").read_bytes(), b"new-main")
         self.assertEqual((self.backup / "私密/same.jpg").read_bytes(), b"old")
-        self.assertEqual(self.book.count_synced("new"), 1)
+        self.assertEqual(self.book.count_synced("new"), 2)
         self.assertIn(b"old", [p.read_bytes() for p in (self.backup / "_history").iterdir() if p != report])
 
     def test_fresh_gallery_cursor_commits_only_after_complete_enumeration(self):
@@ -238,7 +263,7 @@ class RebuildProviderTest(unittest.TestCase):
                                        self.row("c", b"unknown", id="c", sha1=None)],
                                       {"a": b"wrong", "b": b"valid"})
         result = self.run_provider(instance)
-        self.assertEqual(result[:3], ("partial", "重建同步完成", True))
+        self.assertEqual(result[:3], ("partial", "重建同步完成：新增 1，已复用 0，待处理冲突 0，其他失败 2", True))
         self.assertEqual((self.backup / "b").read_bytes(), b"valid")
         self.assertFalse((self.backup / "a").exists())
         self.assertFalse((self.backup / "c").exists())

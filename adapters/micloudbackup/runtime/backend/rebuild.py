@@ -370,16 +370,12 @@ def plan_rebuild(
     blockers = {
         rel for rel in local.keys() & cloud.keys() if local[rel].kind != cloud[rel].kind
     }
-    total = len(cloud)
-    processed = 0
     for rel in sorted(local.keys() | cloud.keys()):
         c, l = cloud.get(rel), local.get(rel)
         if cancel_event is not None and cancel_event.is_set():
             raise RebuildError("rebuild cancelled", code="REBUILD_CANCELLED")
-        if c is not None:
-            processed += 1
-            if progress:
-                progress(processed, total)
+        if progress and c and c.kind == "file" and (only_ids is None or c.item_id in only_ids):
+            progress(rel)
         key = _key(rel)
         if any(key[:n] in uncertain for n in range(1, len(key) + 1)):
             status, reason = "unknown", "physical path could not be verified"
@@ -562,6 +558,8 @@ def apply_validated_root(
     inspected = []
     for entry, action in actions:
         if action == "keep_cloud" and entry.local and not entry.local.sha1:
+            if on_progress:
+                on_progress(entry.rel_path, advance=False)
             hashed, _ = _inspect(_checked_path(sandbox, plan.host_root, plan.logical_root, entry.rel_path),
                                  entry.rel_path, cancel_event=cancel_event)
             if hashed.stamp != entry.local.stamp:
@@ -583,6 +581,8 @@ def apply_validated_root(
     def inspect_candidate(rel):
         entry = local.get(rel)
         if entry is not None and entry.kind == "file" and not entry.sha1:
+            if on_progress:
+                on_progress(rel, advance=False)
             hashed, _ = _inspect(_checked_path(sandbox, plan.host_root, plan.logical_root, rel),
                                  rel, cancel_event=cancel_event)
             if hashed.stamp != entry.stamp:
@@ -760,10 +760,10 @@ def apply_validated_root(
     # published only after their referenced items.
     actions.sort(key=lambda pair: bool(pair[0].cloud and (dependencies or {}).get(pair[0].cloud.item_id)))
     failed_ids = set()
-    for processed, (entry, action) in enumerate(actions, 1):
-        if on_progress:
-            on_progress(processed, len(actions))
+    for entry, action in actions:
         rel, c, l = entry.rel_path, entry.cloud, entry.local
+        if on_progress and c and c.kind == "file" and (selected_ids is None or c.item_id in selected_ids):
+            on_progress(rel)
         if c and c.item_id in companions and companions[c.item_id][0] in failed_ids:
             continue  # Normal retry for a missing primary also restores its sidecar.
         if rel in companion_copies:

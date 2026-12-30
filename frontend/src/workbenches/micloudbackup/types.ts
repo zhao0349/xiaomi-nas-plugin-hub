@@ -229,6 +229,8 @@ export interface MiCloudFailedItem {
   isRebuildConflict?: boolean;
   relPath?: string;
   allowedDecisions?: MiCloudRebuildDecision[];
+  anchorItemId?: string;
+  dependsOnItemIds?: string[];
   attempts: number;
   updatedAt: number;
 }

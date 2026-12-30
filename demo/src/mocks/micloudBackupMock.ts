@@ -632,8 +632,11 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const downloaded = job.mode === 'rebuild_sync' ? checked.filter(sample => sample.status === 'cloud_only').length : 0;
       const conflicts = job.mode === 'rebuild_sync' ? processed - reused - downloaded : 0;
       const localOnlyPhase = job.mode === 'rebuild_sync' && job.polls === 2;
-      task.progress = { mode: job.mode, phase: localOnlyPhase ? 'local_only' : 'rebuilding',
-        currentFile: localOnlyPhase || job.mode === 'resolve_conflicts' ? '' : cloudEntries[processed - 1]?.relPath ?? '',
+      const current = job.mode === 'resolve_conflicts'
+        ? this.failedByTask.get(task.id)?.filter(item => job.actions?.has(String(item.itemId)))[processed - 1]?.fileName
+        : cloudEntries[processed - 1]?.relPath;
+      task.progress = { mode: job.mode, phase: localOnlyPhase ? 'local_only' : job.mode === 'resolve_conflicts' ? 'resolve_conflicts' : 'rebuilding',
+        currentFile: !localOnlyPhase && typeof current === 'string' ? current.split('/').at(-1) ?? '' : '',
         ...(localOnlyPhase ? {} : { processed, totalItems }),
         downloaded, skipped: reused, failed: conflicts, bytes: 0, reused, conflicts,
         percent: localOnlyPhase ? null : totalItems ? Math.round(processed / totalItems * 100) : 100 };
@@ -668,7 +671,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         reportPath = `${task.targetDir}/_history/rebuild-local-only-${stamp}.txt`;
         this.rebuildReports.set(runId, localOnly.join('\n') + '\n');
         this.onNotify?.({ id: `micloudbackup:rebuild:${runId}`, ownerPluginId: 'micloudbackup', ownerLabel: '小米云备份',
-          title: '原位重建完成', status: 'succeeded', stage: '已完成', progressMode: 'determinate', percent: 100,
+          title: '原位重建文件清单', status: 'succeeded', stage: '发现仅本地文件', progressMode: 'determinate', percent: 100,
           detail: `任务‘${task.name}’重建时发现一些存在于本地，但不包含在云端的文件，可前往‘${reportPath}’查看文件清单。` });
       }
       task.rebuildPending = false;
@@ -687,12 +690,15 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     task.runtimeState = 'idle';
     task.progress = null;
     task.lastRunAt = now;
-    task.lastRunStatus = failures.length ? 'partial' : 'succeeded';
-    task.lastRunMessage = `${job.mode === 'rebuild_sync' ? '重建同步' : '冲突处理'}完成：新增 ${downloaded}，跳过 ${skipped}，失败 ${failures.length}`;
+    const runConflicts = job.mode === 'rebuild_sync' ? failures.filter(item => item.isRebuildConflict).length : 0;
+    task.lastRunStatus = runConflicts ? 'partial' : 'succeeded';
+    task.lastRunMessage = job.mode === 'rebuild_sync'
+      ? `重建同步完成：新增 ${downloaded}，已复用 ${skipped}，待处理冲突 ${runConflicts}，其他失败 0`
+      : `冲突处理完成：已处理 ${downloaded + skipped} 项`;
     this.runs.unshift({ runId, taskId: task.id, accountId: task.accountId, taskName: task.name,
       triggerType: job.mode === 'rebuild_sync' ? 'rebuild' : 'resolve_conflicts', status: task.lastRunStatus,
       startedAt: now - 5, finishedAt: now, downloadedCount: downloaded, skippedCount: skipped,
-      failedCount: failures.length, bytesTransferred: 0, message: task.lastRunMessage, localOnlyReportPath: reportPath });
+      failedCount: runConflicts, bytesTransferred: 0, message: task.lastRunMessage, localOnlyReportPath: reportPath });
     this.runs.length = Math.min(this.runs.length, this.runHistoryLimit);
     this.rebuildJobs.delete(taskId);
   }
@@ -1827,7 +1833,8 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       if (!this.tasks.some(t => t.id === taskId)) return errorResponse('任务不存在', 404, { errorCode: 'TASK_NOT_FOUND' });
       const failures = this.failedByTask.get(taskId) || [];
       const conflictCount = failures.filter(item => item.isRebuildConflict).length;
-      const items = [...failures].sort((a, b) => Number(b.updatedAt) - Number(a.updatedAt)
+      const items = [...failures].sort((a, b) => Number(!!b.isRebuildConflict) - Number(!!a.isRebuildConflict)
+        || Number(b.updatedAt) - Number(a.updatedAt)
         || (String(a.itemId) < String(b.itemId) ? -1 : String(a.itemId) > String(b.itemId) ? 1 : 0))
         .slice(offset, offset + 200).map(item => ({ isRebuildConflict: false, ...item }));
       const next = offset + items.length;

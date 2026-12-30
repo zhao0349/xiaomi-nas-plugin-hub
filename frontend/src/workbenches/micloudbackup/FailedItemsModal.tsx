@@ -187,6 +187,13 @@ export function FailedItemsModal({ task, onClose, onSubmitted }: {
               {conflicts.map(item => (
                 <div key={item.itemId} className="mcb-failed-row" data-testid="mcb-rebuild-conflict-row">
                   <FailedRow item={item} />
+                  {item.anchorItemId && <span className="mcb-field-hint">
+                    关联主文件：{knownConflicts.get(item.anchorItemId)?.relPath || item.anchorItemId}。若主文件也有冲突，两项须采用相同方式。
+                  </span>}
+                  {!!item.dependsOnItemIds?.length && <span className="mcb-field-hint">
+                    选择「覆盖为云端版本」或「保留两者」时，请先处理仍有冲突的关联附件，或在本次一并选择。关联附件：
+                    {item.dependsOnItemIds.map(id => knownConflicts.get(id)?.relPath || id).join('、')}。
+                  </span>}
                   <AdaptivePicker variant="dual-line" sheetTitle="单项冲突处理方式"
                     ariaLabel={`${item.relPath || item.fileName} 的处理方式`} testId={`mcb-rebuild-choice-${item.itemId}`}
                     value={overrides.get(item.itemId) ?? ''} disabled={conflictDisabled}

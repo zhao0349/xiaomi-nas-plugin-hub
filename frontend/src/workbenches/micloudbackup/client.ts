@@ -4,7 +4,6 @@ import {
   workbenchApiGet,
   workbenchApiPost,
 } from '../../lib/workbenchClient';
-import { triggerBrowserBlobDownload } from '../../lib/nasDownload';
 
 export class MiCloudApiError extends Error {
   readonly code: string | null;
@@ -50,17 +49,14 @@ export async function mcbPost<T>(path: string, body: unknown = {}, signal?: Abor
   return result.data;
 }
 
-export async function mcbDownloadRebuildReport(taskId: string, runId: string, reportPath: string): Promise<void> {
+export async function mcbFetchRebuildReport(taskId: string, runId: string, signal: AbortSignal): Promise<Response> {
   const ctx = getContext();
   const url = buildEndpointUrl(ctx.basePath,
     `/api/tasks/rebuild-report?taskId=${encodeURIComponent(taskId)}&runId=${encodeURIComponent(runId)}`,
     ctx.assetBase);
-  const response = await fetch(url, { credentials: 'include' });
+  const response = await fetch(url, { credentials: 'include', signal });
   if (!response.ok || !/^text\/plain(?:;|$)/i.test(response.headers.get('Content-Type') || '')) {
-    throw new MiCloudApiError('无法下载本地文件清单，请确认运行记录和清单仍然存在。', null, response.status);
+    throw new MiCloudApiError('无法读取本地文件清单，请确认运行记录和清单仍然存在。', null, response.status);
   }
-  const filename = reportPath.split('/').pop() || 'rebuild-local-only.txt';
-  if (!triggerBrowserBlobDownload(await response.blob(), filename)) {
-    throw new MiCloudApiError('当前客户端未能触发下载，请按显示的路径查看清单。');
-  }
+  return response;
 }
