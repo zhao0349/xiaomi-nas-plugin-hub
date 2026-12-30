@@ -821,6 +821,7 @@ def download_note_attachment(
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
     path_allowed: Callable[[Path], bool] | None = None,
+    before_commit_hook: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
     """Download a note attachment via KSS v2 first, falling back to legacy `/file/full` stream."""
     clean_id = str(file_id or "").strip()
@@ -851,6 +852,7 @@ def download_note_attachment(
             resume_enabled=True,
             force_target_path=force_target_path,
             repair_mode=repair_mode,
+            before_commit_hook=before_commit_hook,
             path_allowed=path_allowed,
         )
     except (TaskCancelledError, ItemDeletedOnCloudError, E2eeError):
@@ -859,7 +861,7 @@ def download_note_attachment(
         if exc.code in (
             "AUTH_EXPIRED", "REPAIR_TARGET_EXISTS", "REPAIR_TARGET_UNSAFE", "STAGING_DIR_UNSAFE",
             "SHARED_LEGACY_PATH_CONFLICT", "TARGET_NAME_CONFLICT", "TASK_DIR_NOT_EMPTY",
-            "TASK_DIR_UNSAFE", "TASK_DIR_CONFLICT",
+            "TASK_DIR_UNSAFE", "TASK_DIR_CONFLICT", "REBUILD_COPY_CHANGED",
         ):
             raise
 
@@ -893,7 +895,7 @@ def download_note_attachment(
         if repair_mode not in ("redownload", "overwrite", "copy"):
             return stage_verified_attachment(
                 sandbox, dest_logical_dir, final_filename, iter_stream_chunks_checked(resp, **limits),
-                digest=digest, ensure_dest_dir=ensure_dest_dir, cancel_event=cancel_event,
+                digest=digest, ensure_dest_dir=ensure_dest_dir, cancel_event=cancel_event, path_allowed=path_allowed,
             )
         raw = read_stream_bytes_checked(resp, **limits)
     finally:
@@ -912,11 +914,12 @@ def download_note_attachment(
         item_id=clean_id,
         repair_mode=repair_mode,
         cancel_event=cancel_event,
+        before_commit_hook=before_commit_hook,
         path_allowed=path_allowed,
     )
 
 
-def stage_verified_attachment(sandbox, dest_dir, filename, chunks, *, digest, ensure_dest_dir, cancel_event):
+def stage_verified_attachment(sandbox, dest_dir, filename, chunks, *, digest, ensure_dest_dir, cancel_event, path_allowed=None):
     """Verify into private external-pool staging before consuming any first-use directory check."""
     staging = sandbox.ensure_pool_staging_dir("micloudbackup/note-attachments")
     fd, name = tempfile.mkstemp(dir=staging, prefix="download-")
@@ -937,10 +940,12 @@ def stage_verified_attachment(sandbox, dest_dir, filename, chunks, *, digest, en
             raise MiCloudError("NOTE_ATTACHMENT_SHA1_MISMATCH", "笔记附件 SHA-1 校验失败", 502)
         if cancel_event is not None and cancel_event.is_set():
             raise TaskCancelledError("任务已停止")
+        _, target = sandbox.normalize_logical_and_host_path(f"{dest_dir.rstrip('/')}/{filename}")
+        if path_allowed is not None and not path_allowed(target):
+            raise MiCloudError("TARGET_NAME_CONFLICT", "目标附件路径已被保留，未写入或认领。", 409)
         if ensure_dest_dir is not None:
             ensure_dest_dir()
         sandbox.ensure_host_dir(dest_dir, validate_new_segments=False)
-        _, target = sandbox.normalize_logical_and_host_path(f"{dest_dir.rstrip('/')}/{filename}")
         matched = False
         with open_regular_read(target, unsafe_error=MiCloudError("STRUCTURED_TARGET_UNSAFE", "附件目标不是普通文件", 409)) as opened:
             if opened is not None and opened[1].st_size == size:

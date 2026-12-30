@@ -118,6 +118,7 @@ class RebuildWorkflow:
         if rec["state"] == "ready":
             plan = rec["plan"]
             entries, issues = [], []
+            links = plan.linked_copies() if hasattr(plan, "linked_copies") else {}
             for rp in getattr(plan, "roots", (plan,)):
                 private = rp.logical_root != plan.logical_root
                 for e in rp.entries:
@@ -125,7 +126,8 @@ class RebuildWorkflow:
                     if (getattr(plan, "context", None) and e.cloud and
                             plan.context.snapshot.item_metadata.get(e.cloud.item_id, {}).get("generated")):
                         reason = "根据本次云端数据生成的文件内容比较，并非云端文件 SHA-1。" + reason
-                    entries.append({"decisionKey": rp.logical_root + "/" + e.rel_path if private else e.rel_path,
+                    key = rp.logical_root + "/" + e.rel_path if private else e.rel_path
+                    entries.append({"decisionKey": key, **({"copyWith": links[key]} if key in links else {}),
                                     "private": private, "relPath": e.rel_path, "status": e.status,
                                     "reason": reason, "hasLocal": e.local is not None,
                                     "allowedDecisions": self._allowed(e)})
@@ -178,10 +180,13 @@ class RebuildWorkflow:
         with self.service._lock:
             # Never report cancellation as proof that previously written data was rolled back.
             was_scanning = rec["state"] == "scanning"
-            rec["state"] = "cancelled" if rec["cancel"].is_set() else "failed"
-            code = "REBUILD_CANCELLED" if rec["cancel"].is_set() else getattr(exc, "code", "")
+            code = getattr(exc, "code", "")
+            if rec["cancel"].is_set() and code != "REBUILD_CONFIG_ROLLBACK_FAILED":
+                code = "REBUILD_CANCELLED"
+            rec["state"] = "cancelled" if code == "REBUILD_CANCELLED" else "failed"
             messages = {
                 "REBUILD_CANCELLED": "原位重建已取消。",
+                "REBUILD_CONFIG_ROLLBACK_FAILED": "重建未提交，磁盘上的任务配置可能残留。请勿重复创建；先检查配置目录是否可写，重启插件并核对任务列表。",
                 "REBUILD_CHANGED": "账号、云端清单、旧账本或目标目录已变化，请重新扫描。",
                 "TASK_DIR_CONFLICT": "目标目录已被其他任务占用，请解除冲突后重新扫描。",
                 "REBUILD_INCOMPLETE": "云端清单或本地目录无法完整读取，请检查后重新扫描。",
@@ -197,7 +202,38 @@ class RebuildWorkflow:
             self.service._queue_cond.notify_all()
         self.service._log(logging.WARNING, "rebuild_not_completed", exc_type=type(exc).__name__)
 
-    def confirm(self, preview_id: str, decisions: Any) -> dict[str, Any]:
+    def _resolve_decisions(self, plan: Any, decisions: Any, groups: Any) -> dict[str, str]:
+        invalid = self.error_type("REBUILD_INVALID_DECISIONS", "请明确选择各冲突允许的处理方式", 400)
+        if not isinstance(decisions, dict) or not isinstance(groups, (dict, type(None))):
+            raise invalid
+        conflicts = {}
+        allowed_groups = {}
+        for root in getattr(plan, "roots", (plan,)):
+            for entry in root.entries:
+                if entry.status not in CONFLICTS:
+                    continue
+                key = entry.rel_path if root.logical_root == plan.logical_root else root.logical_root + "/" + entry.rel_path
+                allowed = self._allowed(entry)
+                group = entry.status + ":" + ",".join(allowed)
+                conflicts[key] = group
+                allowed_groups[group] = allowed
+        if (any(key not in allowed_groups or choice not in allowed_groups[key] for key, choice in (groups or {}).items())
+                or set(decisions) - set(conflicts) - ({"*"} if groups is None else set())
+                or any(choice not in DECISIONS for choice in decisions.values())):
+            raise invalid
+        choices = {key: decisions.get(key, decisions.get("*") if groups is None else groups.get(group))
+                   for key, group in conflicts.items()}
+        links = plan.linked_copies() if hasattr(plan, "linked_copies") else {}
+        for key, primary in links.items():
+            if key in conflicts and choices.get(primary) == "keep_both":
+                if key in decisions and decisions[key] != "keep_both":
+                    raise self.error_type("REBUILD_INVALID_DECISIONS", "附属文件须随主文件保留副本，请检查单项选择", 400)
+                choices[key] = "keep_both"
+        if any(choice not in allowed_groups[conflicts[key]] for key, choice in choices.items()):
+            raise invalid
+        return choices
+
+    def confirm(self, preview_id: str, decisions: Any, group_defaults: Any = None) -> dict[str, Any]:
         svc = self.service
         with svc._lock:
             rec = self._get(preview_id)
@@ -206,20 +242,13 @@ class RebuildWorkflow:
             plan = rec["plan"]
             if not plan.complete:
                 raise self.error_type("REBUILD_INCOMPLETE", "存在未完成或无法核实的扫描", 409)
-            if not isinstance(decisions, dict) or any(not isinstance(v, str) or v not in DECISIONS for v in decisions.values()):
-                raise self.error_type("REBUILD_INVALID_DECISIONS", "请明确选择冲突处理方式", 400)
-            conflicts = {(e.rel_path if rp.logical_root == plan.logical_root else rp.logical_root + "/" + e.rel_path):
-                         self._allowed(e) for rp in getattr(plan, "roots", (plan,)) for e in rp.entries if e.status in CONFLICTS}
-            if set(decisions) - (set(conflicts) | {"*"}) or any(
-                    decisions.get(path, decisions.get("*")) not in allowed for path, allowed in conflicts.items()):
-                raise self.error_type("REBUILD_INVALID_DECISIONS", "请明确选择各冲突的处理方式", 400)
+            resolved = self._resolve_decisions(plan, decisions, group_defaults)
             self._check(rec, plan.logical_root)
             with svc._queue_cond:
                 if svc._active_job is not None or svc._queue:
                     raise self.error_type("REBUILD_BUSY", "请等待现有备份任务结束再确认", 409)
             rec.update(state="applying", reservedKeys=rec["rootKeys"])
             task = rec["task"]
-            decision_copy = dict(decisions)
 
             def apply() -> None:
                 config_saved = False
@@ -238,7 +267,7 @@ class RebuildWorkflow:
 
                 try:
                     self._check(rec, plan.logical_root)
-                    result = self.provider.apply(copy.deepcopy(task), plan, decision_copy, cancel=rec["cancel"],
+                    result = self.provider.apply(copy.deepcopy(task), plan, resolved, cancel=rec["cancel"],
                                                  check_ownership=lambda root: self._check(rec, root),
                                                  publish_config=publish_config, commit_lock=svc._lock)
                     with svc._lock:
@@ -255,6 +284,7 @@ class RebuildWorkflow:
                             try:
                                 svc._save_config_locked()
                             except Exception as rollback_exc:
+                                exc = self.error_type("REBUILD_CONFIG_ROLLBACK_FAILED", "配置回滚失败", 500)
                                 svc._log(logging.ERROR, "rebuild_config_rollback_failed",
                                          exc_type=type(rollback_exc).__name__, persist=True)
                     self._failed(rec, exc)

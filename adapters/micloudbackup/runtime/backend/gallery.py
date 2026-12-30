@@ -288,10 +288,12 @@ def iter_all_items_batches(
     cancel_event: threading.Event | None = None,
     strict_complete: bool = False,
     on_complete=None,
+    fold_history: bool = False,
 ) -> Iterator[tuple[list[dict[str, Any]], str, bool]]:
     """Yield (items, next_sync_tag, is_last_page) from /gallery/allitems for one album."""
     cur_tag = str(sync_tag or "0")
     seen_tags: set[str] = set()
+    latest = {} if fold_history else None  # A zero-cursor rebuild replay must not publish superseded entries.
     for _ in range(10000):
         if cancel_event is not None and cancel_event.is_set():
             raise TaskCancelledError("任务已停止")
@@ -312,21 +314,33 @@ def iter_all_items_batches(
         if st != 200 or payload.get("code") != 0:
             raise MiCloudError("GALLERY_LIST_FAILED", f"拉取云相册列表失败（HTTP {st}, code={payload.get('code')}）", 502)
         data = payload.get("data") or {}
-        if strict_complete:
+        if strict_complete or fold_history:
             _checked_gallery_page(data, "content", "lastPage")
         content = data.get("content") or []
         last_page = bool(data.get("lastPage", True))
         next_tag = str(data.get("syncTag") or cur_tag)
-        yield list(content), next_tag, last_page
+        if latest is None:
+            yield list(content), next_tag, last_page
+        else:
+            for item in content:
+                iid = str(item.get("id") or "").strip()
+                if iid:
+                    latest[iid] = item
         if last_page:
             token = data.get("syncTag")
-            if on_complete is not None and type(token) in (str, int) and str(token).strip() not in ("", "0"):
-                on_complete(str(token))
+            checkpoint = str(token) if type(token) in (str, int) and str(token).strip() not in ("", "0") else None
+            if latest is not None:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TaskCancelledError("任务已停止")
+                # An intermediate pagination token is not an incremental checkpoint.
+                yield list(latest.values()), checkpoint or str(sync_tag or "0"), True
+            if on_complete is not None and checkpoint is not None:
+                on_complete(checkpoint)
             return
         if next_tag == cur_tag or next_tag in seen_tags:
             break
         cur_tag = next_tag
-    if strict_complete:
+    if strict_complete or fold_history:
         raise MiCloudError("REBUILD_INCOMPLETE", "云相册分页未完整结束，未执行重建", 409)
 
 

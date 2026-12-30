@@ -6,6 +6,7 @@ export type RebuildEntryStatus = 'identical' | 'local_only' | 'cloud_only' | 'di
 export interface RebuildEntry {
   relPath: string;
   decisionKey?: string;
+  copyWith?: string;
   private?: boolean;
   status: RebuildEntryStatus;
   reason?: string;
@@ -25,6 +26,7 @@ export interface RebuildSnapshot {
   taskId?: string;
   retainedCount?: number;
   error?: string;
+  errorCode?: string;
 }
 
 export const REBUILD_DECISION_LABELS: Record<RebuildDecision, string> = {
@@ -67,30 +69,48 @@ export function isRebuildConflict(status: RebuildEntryStatus): boolean {
   return status !== 'identical' && status !== 'local_only' && status !== 'cloud_only';
 }
 
-/** Only explicit choices (group or per-path override) can reach confirmation. */
-export function buildRebuildDecisions(
-  snapshot: RebuildSnapshot | null, selections: Readonly<Record<string, RebuildDecision | ''>>,
-  overrides: ReadonlyMap<string, RebuildDecision> = new Map(),
-): Record<string, RebuildDecision> | null {
+type Selections = Readonly<Record<string, RebuildDecision | ''>>;
+type Overrides = ReadonlyMap<string, RebuildDecision>;
+
+/** Sidecars follow the primary only when it will be copied. */
+export function copiedPrimaries(groups: RebuildGroup[], selections: Selections, overrides: Overrides): Set<string> {
+  const copied = new Set<string>();
+  for (const group of groups) for (const entry of group.entries) {
+    const key = entry.decisionKey ?? entry.relPath;
+    if ((overrides.get(key) ?? selections[group.id]) === 'keep_both') copied.add(key);
+  }
+  return copied;
+}
+
+/** Send group choices once, however many paths they cover. Keys in decisions
+ * are literal path overrides, including a file whose name is '*'. */
+export function buildRebuildDecisions(snapshot: RebuildSnapshot | null, selections: Selections, overrides: Overrides = new Map()) {
   if (snapshot?.state !== 'ready' || snapshot.complete !== true || !snapshot.entries || !snapshot.issues || snapshot.issues.length) return null;
-  const choices = new Map<string, RebuildDecision>();
-  const counts = new Map<RebuildDecision, number>();
-  for (const group of groupRebuildEntries(snapshot.entries).filter(g => isRebuildConflict(g.status))) {
+  const groups = groupRebuildEntries(snapshot.entries);
+  const copied = copiedPrimaries(groups, selections, overrides);
+  const groupDefaults: Record<string, RebuildDecision> = Object.create(null);
+  const decisions: Record<string, RebuildDecision> = Object.create(null);
+  const seen = new Set<string>();
+  for (const group of groups.filter(g => isRebuildConflict(g.status))) {
+    const fallback = selections[group.id];
+    if (fallback) {
+      if (!group.choices.includes(fallback)) return null;
+      groupDefaults[group.id] = fallback;
+    }
     for (const entry of group.entries) {
       const key = entry.decisionKey ?? entry.relPath;
-      const value = overrides.get(key) || selections[group.id];
-      if (!value || !group.choices.includes(value) || choices.has(key)) return null;
-      choices.set(key, value);
-      counts.set(value, (counts.get(value) ?? 0) + 1);
+      const linked = entry.copyWith !== undefined && copied.has(entry.copyWith);
+      const choice = linked ? 'keep_both' : overrides.get(key) ?? fallback;
+      if (!choice || !group.choices.includes(choice) || seen.has(key)) return null;
+      seen.add(key);
+      if (!linked && choice !== fallback) decisions[key] = choice;
     }
   }
-  if (!choices.size) return {};
-  // A normal local filename may itself be '*'. Make its choice the default.
-  const common = choices.get('*') ?? [...counts].sort((a, b) => b[1] - a[1])[0][0];
-  const encoded = Object.create(null) as Record<string, RebuildDecision>;
-  encoded['*'] = common;
-  for (const [key, value] of choices) if (value !== common) encoded[key] = value;
-  return encoded;
+  return { groupDefaults, decisions };
+}
+
+export function rebuildConfirmFits(body: unknown): boolean {
+  return new TextEncoder().encode(JSON.stringify(body)).byteLength <= 65_536;
 }
 
 export function rebuildIsActive(state?: RebuildPhase): boolean {

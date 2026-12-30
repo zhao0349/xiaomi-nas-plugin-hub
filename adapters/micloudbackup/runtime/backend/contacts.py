@@ -527,6 +527,7 @@ def download_contact_avatar(
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
     path_allowed: Callable[[Path], bool] | None = None,
+    before_commit_hook: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
     """Download one contact avatar via `GET /file/full?type=ico&fileid=...`."""
     clean_id = str(file_id or "").strip()
@@ -574,6 +575,7 @@ def download_contact_avatar(
             item_id=file_id,
             repair_mode=repair_mode,
             cancel_event=cancel_event,
+            before_commit_hook=before_commit_hook,
             path_allowed=path_allowed,
         )
     raw_sha1 = hashlib.sha1(raw).hexdigest()

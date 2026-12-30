@@ -169,7 +169,7 @@ def _dispatch_post(svc: MiCloudBackupService, path: str, body: dict[str, Any]) -
             raise MiCloudError("INVALID_REQUEST", "请提供新任务配置", 400)
         return svc.rebuild.preview(task)
     if path == "/api/tasks/rebuild/confirm":
-        return svc.rebuild.confirm(str(body.get("previewId") or ""), body.get("decisions"))
+        return svc.rebuild.confirm(str(body.get("previewId") or ""), body.get("decisions"), body.get("groupDefaults"))
     if path == "/api/tasks/rebuild/cancel":
         return svc.rebuild.cancel(str(body.get("previewId") or ""))
     if path == "/api/tasks/delete":

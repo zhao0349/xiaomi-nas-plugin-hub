@@ -12,7 +12,7 @@ from ledger import RebuildLedgerScope, rebuild_scope
 from paths import drive_smb_name_key
 from rebuild import (
     CloudEntry, LedgerEvidence, RebuildError, RebuildPlan, RebuildResult,
-    apply_validated_root, plan_rebuild, recheck_verified_outputs,
+    apply_validated_root, plan_rebuild, recheck_verified_outputs, valid_sha1,
 )
 
 
@@ -53,12 +53,14 @@ def snapshot_from_allocated_rows(rows: Iterable[Mapping[str, Any]], *, complete:
         # metadata revision as proof of equality with cloud file bytes.
         entries.append(CloudEntry(item_id, path, kind,
                                   raw_size if type(raw_size) is int else None,
-                                  raw_sha if isinstance(raw_sha, str) else None))
+                                  raw_sha.lower() if valid_sha1(raw_sha) else None))
         if item_id and item_id not in metadata:
             metadata[item_id] = {k: deepcopy(row[k]) for k in
                                  ("albumId", "isShared", "mediaType", "mimeType", "dateTakenMs", "parentId",
                                   "private", "ledger", "generated", "revision", "anchor", "suffix", "sourceSha1", "dependsOn")
                                  if k in row}
+            if isinstance(raw_sha, str) and raw_sha and not valid_sha1(raw_sha):
+                metadata[item_id]["unverifiedDigest"] = raw_sha  # A change invalidates the preview, not proof of bytes.
     return ManifestSnapshot(tuple(entries), complete is True, metadata, tuple(drive_segments), tuple(sorted(gallery_cursors)))
 
 
@@ -104,6 +106,17 @@ class TaskPlan:
     @property
     def entries(self):
         return tuple(e for p in self.roots for e in p.entries)
+
+    def linked_copies(self):
+        """Decision keys of sidecars and the media files whose copies they follow."""
+        links = {}
+        for root in self.roots:
+            paths = {e.item_id: self.key(root.logical_root, e.rel_path) for e in root.manifest}
+            for iid, path in paths.items():
+                anchor = self.context.snapshot.item_metadata.get(iid, {}).get("anchor")
+                if anchor in paths:
+                    links[path] = paths[anchor]
+        return links
 
     def key(self, root, path):
         return path if root == self.logical_root else root + "/" + path
@@ -209,7 +222,7 @@ class TaskRebuildProvider:
 
                 scoped = {e.rel_path: decisions[logical(e.rel_path)] for e in rp.entries if logical(e.rel_path) in decisions}
                 if "*" in decisions:
-                    scoped["*"] = decisions["*"]
+                    scoped.setdefault("*", decisions["*"])
 
                 def fetch(entry):
                     return source.fetch(entry, metadata=snap.item_metadata[entry.item_id], cancel=cancel)

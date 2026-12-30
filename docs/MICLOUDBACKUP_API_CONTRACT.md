@@ -134,7 +134,7 @@
 | --- | --- |
 | `POST /api/tasks/rebuild/preview` | 提交 `{"task": {…}}`，不传旧任务 ID。返回异步 `previewId` 和状态。扫描不会在备份目录写文件或登记任务。 |
 | `GET /api/tasks/rebuild/status?previewId=…` | 读取进度。只有 `state=ready`、`complete=true` 且无 `issues` 才能确认。`entries` 含 `relPath`、`private`、`decisionKey`、`status`、`allowedDecisions`；展示相对路径，提交操作用服务端返回的键，避免普通和私密目录同名。 |
-| `POST /api/tasks/rebuild/confirm` | 提交 `previewId`、`decisions`。三种可能的选择为 `keep_cloud`、`keep_local`、`keep_both`，以各条目实际允许的选择为准。`*` 是批量默认，其余键覆盖单项；无冲突传空对象。需继续查询，只有 `completed` 且含 `taskId` 才表示成功。 |
+| `POST /api/tasks/rebuild/confirm` | 提交 `previewId`、`decisions`。三种可能的选择为 `keep_cloud`、`keep_local`、`keep_both`，以各条目实际允许的选择为准。`groupDefaults` 按组传一次选择，组键为 `status:允许的动作,动作`（顺序为云端、本地、两者，略去不支持项）；`decisions` 仅传按 `decisionKey` 覆盖的例外。省略 `groupDefaults` 时仍接受 `*` 全局默认。确认正文上限 64 KiB；无冲突可传空对象。需继续查询，只有 `completed` 且含 `taskId` 才表示成功。 |
 | `POST /api/tasks/rebuild/cancel` | 提交 `previewId`；查询到终态才算取消完成。若已经写入文件，不能假定磁盘内容全部回滚。 |
 
 预览可能报告 `identical`、`local_only`、`cloud_only`、`different`、`type_conflict` 或 `unknown`。服务端在执行前重新校验，客户端不能用旧预览的选择处理新清单。重建提交成功后按原配置启用或停用任务，不因移动端断线、弹窗关闭或请求超时自行推断结果。
