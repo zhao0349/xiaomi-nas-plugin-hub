@@ -16,7 +16,7 @@ import { UpdateCenterDialog } from './frontend/src/components/UpdateCenterDialog
 import { ModalStackHost } from './frontend/src/components/ModalStack';
 import { AdaptivePicker } from './frontend/src/components/AdaptivePicker';
 import { MiCloudBackupWorkbench } from './frontend/src/workbenches/MiCloudBackupWorkbench';
-import { SongloftAccounts } from './frontend/src/workbenches/songloft/accounts';
+import { SongloftWorkbench } from './frontend/src/workbenches/SongloftWorkbench';
 import { setInlineWorkbenchRuntimeContext } from './frontend/src/lib/workbenchClient';
 import { DiagnosticsModal } from './frontend/src/components/DiagnosticsModal';
 import { newDiagnosticsQuery } from './frontend/src/lib/diagnosticsClient';
@@ -48,7 +48,6 @@ function DesktopCases() {
 }
 function App() {
   const [modal, setModal] = useState('');
-  const [slRev, setSlRev] = useState(0);
   return <>
     <button id="open-folder" onClick={()=>setModal('folder')}>Folder</button>
     <button id="open-stack" onClick={()=>setModal('stack')}>Stack</button>
@@ -59,7 +58,7 @@ function App() {
     {modal==='backup' && <MiCloudBackupWorkbench/>}
     <button id="open-songloft" onClick={()=>{setInlineWorkbenchRuntimeContext('songloft',
       {basePath:'/fixture',marketPath:'/'});setModal('songloft')}}>Songloft</button>
-    {modal==='songloft' && <SongloftAccounts revision={slRev} onRefresh={()=>setSlRev(v=>v+1)}/>}
+    {modal==='songloft' && <SongloftWorkbench/>}
     <NvrRecordingModePicker ctx={{basePath:'/fixture'}} camera={{id:'demo',recordingMode:'motion',motionSensitivity:'medium'}}
       disabled={false} onUpdated={()=>{}}/>
     <Wheel allDisabled={false}/><Wheel allDisabled={true}/>
@@ -313,6 +312,10 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
           const respond=data=>Response.json({ok:true,...data});
           if (path.includes('recording-mode') || path.endsWith('runs/settings'))
             return new Promise(done=>{window.answer=data=>done(respond(data));});
+          if(path.endsWith('/local/state')) return respond({running:true,libraryPath:''});
+          if(path.endsWith('/library/sources')) return respond({sources:[],includeVideo:false});
+          if(path.endsWith('/library/scan/progress')) return respond({status:'idle'});
+          if(path.endsWith('/cloud/settings')) return respond({serverUrl:'',suggestedUrls:[]});
           if(path.endsWith('/accounts')) {
             window.slAccountsFetches = (window.slAccountsFetches || 0) + 1;
             return respond({accounts:window.slAccounts || []});
@@ -357,6 +360,9 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         # Pointer/assistive activation need not focus the launcher before opening.
         focus('#open-songloft')
         press('Enter')
+        cloud_toggle = 'button[aria-controls=sl-cloud-options]'
+        wait(f'{select(cloud_toggle)}?.getAttribute("aria-expanded") === "false"')
+        js(f'{select(cloud_toggle)}.click()')
         wait("!!q('#sl-bind-account-btn')")
         js("q('#sl-bind-account-btn').click()")
         check_focus('[data-testid=sl-login-dialog] .hg-modal-close-btn')
@@ -376,7 +382,7 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         wait("window.cancelledQr==='sample' && !q('[data-testid=sl-login-dialog]')")
 
         # Ambiguous password/2FA error refreshes the account list when closing the modal.
-        js("Object.assign(window, {delayQr:false, slAccounts:[], slAccountsFetches:0})")
+        js("void Object.assign(window, {delayQr:false, slAccounts:[], slAccountsFetches:0})")
         js("q('#sl-bind-account-btn').click()")
         wait("!!q('[data-testid=sl-login-dialog]')")
         js("[...q('[data-testid=sl-login-dialog]').querySelectorAll('[role=tab]')][1].click()")
@@ -391,12 +397,12 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         js("""(()=>{const el=q('[data-testid=sl-2fa-input]'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,'123456'); el.dispatchEvent(new Event('input',{bubbles:true}));})()""")
         js("q('[data-testid=sl-2fa-submit-btn]').click()")
         wait("q('[data-testid=sl-login-error]')?.textContent.includes('登录结果未知')")
-        js("Object.assign(window, {slAccounts:[{id:'p2-acct',name:'P2 Bound',loggedIn:true}], slAccountsFetches:0})")
+        js("void Object.assign(window, {slAccounts:[{id:'p2-acct',name:'P2 Bound',loggedIn:true}], slAccountsFetches:0})")
         press('Escape')
         wait("!q('[data-testid=sl-login-dialog]') && window.slAccountsFetches>=1 && q('.sl-form').textContent.includes('P2 Bound')")
 
         # A delayed cancellation notice from a left tab must not overwrite the new success notice.
-        js("Object.assign(window, {slAccounts:[], slPollFail:true, delayCancel:true, releaseLateCancel:null})")
+        js("void Object.assign(window, {slAccounts:[], slPollFail:true, delayCancel:true, releaseLateCancel:null})")
         js("q('#sl-bind-account-btn').click()")
         wait("typeof window.releaseLateCancel==='function'")
         js("[...q('[data-testid=sl-login-dialog]').querySelectorAll('[role=tab]')][2].click()")
@@ -411,27 +417,34 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         js("window.releaseLateCancel()")
         js("new Promise(resolve=>setTimeout(resolve,80))")
         wait("q('.sl-form [role=status]')?.textContent.includes('小米账号已绑定') && q('.sl-form').textContent.includes('12****56')")
-        js("Object.assign(window, {slPollFail:false, delayCancel:false})")
+        js("void Object.assign(window, {slPollFail:false, delayCancel:false})")
 
-        # Closing while an import submit is in flight still refreshes the account list on settlement.
-        js("Object.assign(window, {slAccounts:[], slAccountsFetches:0, delayImport:true, finishInFlightImport:null})")
-        js("q('#sl-bind-account-btn').click()")
-        wait("!!q('[data-testid=sl-login-dialog]')")
-        js("[...q('[data-testid=sl-login-dialog]').querySelectorAll('[role=tab]')][2].click()")
-        wait("!!q('[data-testid=sl-import-uid-input]')")
-        js("""(()=>{
-          const set=(sel,v)=>{const el=q(sel); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,v); el.dispatchEvent(new Event('input',{bubbles:true}));};
-          set('[data-testid=sl-import-uid-input]','654321');
-          set('[data-testid=sl-import-passtoken-input]','tok-inflight');
-        })()""")
-        js("q('[data-testid=sl-import-submit-btn]').click()")
-        wait("typeof window.finishInFlightImport==='function'")
-        press('Escape')
-        wait("!q('[data-testid=sl-login-dialog]')")
-        js("Object.assign(window, {slAccountsFetches:0})")
-        js("window.finishInFlightImport()")
-        wait("window.slAccountsFetches>=1 && q('.sl-form').textContent.includes('InFlight Bound')")
-        js("Object.assign(window, {delayImport:false, finishInFlightImport:null})")
+        # Closing a pending import must refresh both the original form and a reopened settings panel.
+        for reopen_settings in (False, True):
+            js("void Object.assign(window, {slAccounts:[], slAccountsFetches:0, delayImport:true, finishInFlightImport:null})")
+            js("q('#sl-bind-account-btn').click()")
+            wait("!!q('[data-testid=sl-login-dialog]')")
+            js("[...q('[data-testid=sl-login-dialog]').querySelectorAll('[role=tab]')][2].click()")
+            wait("!!q('[data-testid=sl-import-uid-input]')")
+            js("""(()=>{
+              const set=(sel,v)=>{const el=q(sel); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,v); el.dispatchEvent(new Event('input',{bubbles:true}));};
+              set('[data-testid=sl-import-uid-input]','654321');
+              set('[data-testid=sl-import-passtoken-input]','tok-inflight');
+            })()""")
+            js("q('[data-testid=sl-import-submit-btn]').click()")
+            wait("typeof window.finishInFlightImport==='function'")
+            press('Escape')
+            wait("!q('[data-testid=sl-login-dialog]')")
+            if reopen_settings:
+                js(f'{select(cloud_toggle)}.click()')
+                wait("q('#sl-cloud-options').hidden && !q('#sl-bind-account-btn')")
+                js(f'{select(cloud_toggle)}.click()')
+                # The new form must finish reading the old list before the submit settles.
+                wait("q('#sl-cloud-options:not([hidden])')?.innerText.includes('绑定音箱所属的小米账号')")
+            js("void Object.assign(window, {slAccountsFetches:0})")
+            js("window.finishInFlightImport()")
+            wait("window.slAccountsFetches>=1 && q('#sl-cloud-options:not([hidden])')?.innerText.includes('InFlight Bound')")
+        js("void Object.assign(window, {delayImport:false, finishInFlightImport:null})")
 
         for control, move_away in (('[data-testid=nvr-mode-demo-option-continuous]', True),
                                    ('.nvr-motion-sensitivity [role=radio][aria-checked=true]', False)):
