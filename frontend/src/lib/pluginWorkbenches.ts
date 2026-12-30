@@ -42,6 +42,7 @@ export interface AdaptivePickerOption<T extends string = string> {
   label: string;
   description?: string;
   badge?: string;
+  disabled?: boolean;
 }
 
 export interface WheelViewportSlot<T extends string = string> {
@@ -84,6 +85,16 @@ export function stepWheelIndex(optionsCount: number, currentIndex: number, delta
     return 0;
   }
   return Math.max(0, Math.min(optionsCount - 1, currentIndex + delta));
+}
+
+/** Find a selectable row starting at an inclusive index in the requested direction. */
+export function findEnabledPickerIndex(
+  options: readonly { disabled?: boolean }[], start: number, direction: 1 | -1,
+): number {
+  for (let i = start; i >= 0 && i < options.length; i += direction) {
+    if (!options[i].disabled) return i;
+  }
+  return -1;
 }
 
 export function prefersReducedMotion(): boolean {

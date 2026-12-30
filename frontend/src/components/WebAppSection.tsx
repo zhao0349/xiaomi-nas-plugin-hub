@@ -1,3 +1,4 @@
+import { useMenuKeyboard } from '../lib/useMenuKeyboard';
 import React, { useEffect, useRef, useState } from 'react';
 import type { FrontendHostChannel } from '../lib/navigation';
 import {
@@ -50,6 +51,7 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
   const [menuOpen, setMenuOpen] = useState(false);
   const [imgFailed, setImgFailed] = useState(false);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
+  const menuKeys = useMenuKeyboard(menuOpen, setMenuOpen, menuWrapRef);
   const menuTriggerId = `hg-webapp-menu-trigger-${card.key}`;
   const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
   const lanDirectUrl = buildLanDirectUrl(card, currentHost);
@@ -62,34 +64,6 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
     setImgFailed(false);
   }, [card.iconUrl, card.iconVersion]);
 
-  useEffect(() => {
-    if (!menuOpen) {
-      return undefined;
-    }
-    const ownerDoc = menuWrapRef.current?.ownerDocument ?? document;
-    const handlePointerDown = (event: PointerEvent) => {
-      const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
-      if (
-        menuWrapRef.current &&
-        !path.includes(menuWrapRef.current) &&
-        !menuWrapRef.current.contains(event.target as Node)
-      ) {
-        setMenuOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setMenuOpen(false);
-        (ownerDoc.getElementById(menuTriggerId) as HTMLElement | null)?.focus?.();
-      }
-    };
-    ownerDoc.addEventListener('pointerdown', handlePointerDown, true);
-    ownerDoc.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      ownerDoc.removeEventListener('pointerdown', handlePointerDown, true);
-      ownerDoc.removeEventListener('keydown', handleKeyDown, true);
-    };
-  }, [menuOpen, menuTriggerId]);
 
   useEffect(() => {
     if (busy && menuOpen) {
@@ -219,7 +193,7 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
             </button>
           )}
 
-          <div className="hg-card-menu-wrap" ref={menuWrapRef}>
+          <div className="hg-card-menu-wrap" ref={menuWrapRef} onBlur={menuKeys.onBlur}>
             <button
               id={menuTriggerId}
               type="button"
@@ -228,7 +202,9 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
               aria-haspopup="menu"
               aria-expanded={menuOpen}
               aria-label={`${card.name} 更多操作`}
-              onClick={() => setMenuOpen((prev) => !prev)}
+              onClick={menuKeys.toggle}
+              onKeyDown={menuKeys.onTriggerKeyDown}
+              aria-controls={menuOpen ? menuTriggerId + "-menu" : undefined}
             >
               {busy ? (
                 <HyperGlassIcon name="spinner" size={16} className="hg-spin" />
@@ -241,15 +217,18 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
               <div
                 className="hg-card-menu-popover"
                 role="menu"
+                id={menuTriggerId + "-menu"}
+                onKeyDown={menuKeys.onMenuKeyDown}
                 aria-label={`${card.name} 操作菜单`}
               >
                 <button
                   type="button"
                   role="menuitem"
+                  tabIndex={-1}
                   className="hg-card-menu-item"
                   disabled={busy}
                   onClick={() => {
-                    setMenuOpen(false);
+                    menuKeys.close();
                     void onTogglePin(card);
                   }}
                 >
@@ -259,10 +238,11 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
                 <button
                   type="button"
                   role="menuitem"
+                  tabIndex={-1}
                   className="hg-card-menu-item"
                   disabled={busy}
                   onClick={() => {
-                    setMenuOpen(false);
+                    menuKeys.close();
                     onEdit(card, menuTriggerId);
                   }}
                 >
@@ -273,10 +253,11 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
                 <button
                   type="button"
                   role="menuitem"
+                  tabIndex={-1}
                   className="hg-card-menu-item hg-card-menu-item-danger"
                   disabled={busy}
                   onClick={() => {
-                    setMenuOpen(false);
+                    menuKeys.close();
                     onRequestDelete(card, menuTriggerId);
                   }}
                 >

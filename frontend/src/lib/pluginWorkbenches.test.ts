@@ -112,6 +112,7 @@ import {
   computeDesktopPopoverLayout,
   computeWebdavRouteSummary,
   computeWheelViewport,
+  findEnabledPickerIndex,
   confirmMobilePickerDraft,
   connectCloudSyncAccount,
   createInitialCloudSyncState,
@@ -182,6 +183,18 @@ import {
   type WebdavConnection,
   WEBDAV_SCHEDULE_OPTIONS,
 } from './pluginWorkbenches.ts';
+
+test('picker keyboard lookup skips disabled rows and reports no selectable row', () => {
+  const options = [{ disabled: true }, {}, { disabled: true }, {}, { disabled: true }];
+  assert.equal(findEnabledPickerIndex(options, 0, 1), 1); // Home
+  assert.equal(findEnabledPickerIndex(options, options.length - 1, -1), 3); // End
+  assert.equal(findEnabledPickerIndex(options, 2, 1), 3);
+  assert.equal(findEnabledPickerIndex(options, 2, -1), 1);
+  assert.equal(findEnabledPickerIndex(options, 4, 1), -1);
+  assert.equal(findEnabledPickerIndex(options, 0, -1), -1);
+  assert.equal(findEnabledPickerIndex([{ disabled: true }], 0, 1), -1);
+  assert.equal(findEnabledPickerIndex([], 0, 1), -1);
+});
 
 test('AdaptivePicker wheel viewport, mobile draft, and confirming ProgressBar presentation', () => {
   const firstSlots = computeWheelViewport(WEBDAV_SCHEDULE_OPTIONS, 0);

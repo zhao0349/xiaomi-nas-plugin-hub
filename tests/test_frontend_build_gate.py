@@ -300,6 +300,7 @@ class FrontendBuildGateTest(unittest.TestCase):
             (wheel_screen, {"wheelLensAlignment": {"rowCount": 5, "lensHeight": 40.0, "itemHeight": 40.0, "lensInsideViewport": True, "deltaY": 6.5}}, "wheel deltaY"),
             ("05_pc_app_inline_dockerctl_light", {"brandLogo": {"isImg": True, "hasSpanLogo": True, "loaded": True}}, "invalid brandLogo image state"),
             ("08a_desktop_chromium_lan_reset_light", {"lanAuthCard": {"width": 250.0}}, "invalid lanAuthCard"),
+            ("09_desktop_chromium_docker_light", {"restartPickerContrast": {"raised": True, "boundary": 2.5}}, "recessed restart picker must have raised fill and 3:1 boundary"),
         )
         for screen, probes, expected_error in cases:
             with self.subTest(screen=screen, error=expected_error):

@@ -17,13 +17,14 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.chromium_cdp import CDPClient, find_chromium_binary
+from scripts.check_picker_interactions import check_picker_interactions
 
 from hub.installer import HubInstaller
 from hub.manifest import CATEGORY_LABELS
@@ -322,6 +323,16 @@ AUDIT_PROBE_JS = r"""
       const ratio = Number(contrastRatio(fg, bg).toFixed(2)), minRatio = fs >= 18 ? 3.0 : 4.5;
       if (ratio < minRatio) contrastWarnings.push({ selector: sel, ratio, minRatio });
     }
+    // The container row has a recessed background; its enabled selector must be distinguishable.
+    const rp = root.querySelector('.hg-docker-container-row .hg-picker-trigger:not(:disabled)');
+    if (rp && isVisible(rp)) {
+      const style = getComputedStyle(rp), parentBg = effectiveBg(rp.parentElement), fill = effectiveBg(rp);
+      const border = blend(parseRgba(style.borderTopColor), fill);
+      innerChecks.restartPickerContrast = {
+        raised: lum(fill) > lum(parentBg),
+        boundary: Number(Math.min(contrastRatio(border, fill), contrastRatio(border, parentBg)).toFixed(2))
+      };
+    }
     const si = root.querySelector('.hg-search-input'), sc = root.querySelector('.hg-search-clear');
     if (si && sc && isBoxRendered(si) && isBoxRendered(sc)) {
       const ir = si.getBoundingClientRect(), cr = sc.getBoundingClientRect();
@@ -505,6 +516,12 @@ def validate_expected_inner_checks(captures: list[dict[str, Any]]) -> list[str]:
         if qi.get("qrFrameBg") != "rgb(255, 255, 255)":
             failures.append(f"12_desktop_chromium_cloudsync_qr_dark: expected qrFrameBg rgb(255, 255, 255), got {qi.get('qrFrameBg')!r}")
 
+    for screen in ("05_pc_app_inline_dockerctl_light", "09_desktop_chromium_docker_light"):
+        if (ai := get_inner(screen)) is not None:
+            pc = ai.get("restartPickerContrast")
+            if not isinstance(pc, dict) or not pc.get("raised") or float(pc.get("boundary", 0)) < 3.0:
+                failures.append(f"{screen}: recessed restart picker must have raised fill and 3:1 boundary ({pc})")
+
     if (wi := get_inner("13_mobile_chromium_wheel_picker_light")) is not None:
         w = wi.get("wheelLensAlignment")
         if not isinstance(w, dict):
@@ -530,6 +547,40 @@ def validate_expected_inner_checks(captures: list[dict[str, Any]]) -> list[str]:
         if not isinstance(cw_val, (int, float)) or abs(float(cw_val) - 440.0) > 1.0:
             failures.append(f"{auth_screen}: invalid lanAuthCard ({card})")
     return failures
+
+
+def verify_update_check_focus(cdp: CDPClient, wait_u, press) -> None:
+    """Hold only the check response, so focus during and after a real keyboard action is observable."""
+    trigger = "document.getElementById('hg-uc-menu-btn-hub')"
+    section = "document.querySelector('[data-testid=hg-uc-uptodate-section] button')"
+    cdp.eval_js("document.getElementById('updateCenterBtn').click()")
+    wait_u(f"Boolean({trigger} || {section})")
+    if not cdp.eval_js(f"Boolean({trigger})"):
+        cdp.eval_js(f"{section}.click()")
+    wait_u(f"Boolean({trigger})")
+    cdp.eval_js("""(() => {
+        const original = window.fetch;
+        window.fetch = (url, init) => {
+            if (!String(url).endsWith('/api/updates/check')) return original(url, init);
+            // Return the local fixture's existing snapshot, without checking external sources.
+            window.fetch = original;
+            return new Promise(resolve => {
+                window.releaseSingleCheck = () => resolve(original(String(url).slice(0, -6), {
+                    credentials: 'same-origin', headers: init.headers,
+                }));
+            });
+        };
+    })()""")
+    cdp.eval_js(f"{trigger}.focus()")
+    press("Enter", 13)
+    wait_u("document.activeElement?.getAttribute('role') === 'menuitem' && document.activeElement.textContent.includes('检查更新')")
+    press("Enter", 13)
+    wait_u(f"{trigger}?.getAttribute('aria-disabled') === 'true' && document.activeElement === {trigger}")
+    press("Enter", 13)
+    wait_u(f"{trigger}?.getAttribute('aria-expanded') === 'false'")
+    cdp.eval_js("window.releaseSingleCheck(); delete window.releaseSingleCheck")
+    wait_u(f"{trigger}?.getAttribute('aria-disabled') !== 'true' && document.activeElement === {trigger}")
+    cdp.eval_js("document.querySelector('button[aria-label=关闭更新中心]').click()")
 
 
 def run_walkthrough(output_dir: Path) -> dict[str, Any]:
@@ -724,6 +775,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         try:
             cdp = CDPClient(ws_url)
             cdp.call("Page.enable"); cdp.call("Runtime.enable"); cdp.call("DOM.enable")
+            check_picker_interactions(cdp, REPO_ROOT, root / "picker-interactions")
             gw_p, lan_p, cur_w = gw_srv.server_port, hub_lan.server_port, 1280
 
             def set_env(w: int, h: int, dpr: float, mob: bool, theme: str) -> None:
@@ -758,7 +810,53 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 cdp.call("Page.navigate", {"url": url})
                 wait_u(f"location.href === {json.dumps(url)} && document.readyState === 'complete' && Boolean(document.querySelector({json.dumps(sel)}))")
 
+            checked_menu_keys: set[str] = set()
+
+            def press(key: str, virtual: int) -> None:
+                for event_type in ("keyDown", "keyUp"):
+                    event: dict[str, Any] = {"type": event_type, "key": key, "code": key, "windowsVirtualKeyCode": virtual}
+                    # With no text, CDP keyDown does not synthesize Enter's
+                    # native button activation (Chromium's keypress event).
+                    if key == "Enter" and event_type == "keyDown":
+                        event.update(text="\r", unmodifiedText="\r")
+                    cdp.call("Input.dispatchKeyEvent", event)
+
+            def check_menu_keys(trigger_id: str, change_view: Callable[[], None] | None = None) -> None:
+                if trigger_id in checked_menu_keys:
+                    return
+                trigger = f"document.getElementById({json.dumps(trigger_id)})"
+                cdp.eval_js(f"{trigger}.focus()")
+
+                def focused_edge(edge: str) -> str:
+                    return f"""(() => {{
+                        const menu = {trigger}?.parentElement?.querySelector('[role="menu"]');
+                        const items = [...(menu?.querySelectorAll('button[role^=menuitem]:not([disabled])') || [])];
+                        const item = items[{edge}], rect = item?.getBoundingClientRect();
+                        const hit = rect && document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+                        const bounds = menu?.getBoundingClientRect();
+                        return !!item && items.every(el => el.tabIndex === -1)
+                            && document.activeElement === item && item.contains(hit)
+                            && rect.top >= Math.max(0, bounds.top) - 1
+                            && rect.bottom <= Math.min(innerHeight, bounds.bottom) + 1;
+                    }})()"""
+
+                press("Enter", 13)
+                wait_u(focused_edge("0"), 4.0)
+                press("End", 35)
+                wait_u(focused_edge("items.length - 1"), 4.0)
+                if change_view:
+                    change_view()  # keep the open menu and its focused item
+                    wait_u(focused_edge("items.length - 1"), 4.0)
+                press("ArrowDown", 40)
+                wait_u(focused_edge("0"), 4.0)
+                press("ArrowUp", 38)
+                wait_u(focused_edge("items.length - 1"), 4.0)
+                press("Escape", 27)
+                wait_u(f"{trigger}.getAttribute('aria-expanded') === 'false' && document.activeElement === {trigger}", 4.0)
+                checked_menu_keys.add(trigger_id)
+
             def choose_menu_item(trigger_id: str, item_id: str) -> None:
+                check_menu_keys(trigger_id)
                 cdp.eval_js(f"document.getElementById({json.dumps(trigger_id)}).click()")
                 item = f"document.getElementById({json.dumps(item_id)})"
                 wait_u(f"Boolean({item}?.getClientRects().length)")
@@ -864,6 +962,8 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.querySelector('.hg-search-input')?.focus()"); cdp.call("Input.insertText", {"text": "Docker"}); time.sleep(0.18)
             snap("01_pc_app_hub_light", "pc_xiaomi_app", full=True)
             cdp.eval_js("document.querySelector('.hg-search-clear')?.click()"); set_theme("dark")
+            check_menu_keys("hubMoreMenuBtn", lambda: set_env(844, 390, 1.25, False, "dark"))
+            set_env(1280, 800, 1.25, False, "dark")
             cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()"); time.sleep(0.15)
             hub_menu_theme_ok = bool(cdp.eval_js("(()=>{const m=document.querySelector('[data-testid=\"hg-hub-more-menu\"]');if(!m)return false;const btns=[...m.querySelectorAll('.hg-theme-switch button')];const th=m.querySelector('.hg-theme-switch .hg-sliding-thumb');return btns.length===3 && btns.every((b)=>Boolean(b.querySelector('svg')) && (b.textContent||'').trim()==='') && Boolean(th && th.getBoundingClientRect().width>=20);})()"))
             cdp.eval_js("document.getElementById('diagnosticsBtn')?.click()")
@@ -993,6 +1093,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 return Math.abs(r.left) <= 2 && Math.abs(r.top) <= 2 && Math.abs(r.height - window.innerHeight) <= 2;
             })()""", 5.0)
             desktop_micro_app_scroll_ok = bool(desktop_micro_app_scroll_ok and desktop_blur_contained_ok)
+            def position_card(top: int) -> None:
+                cdp.eval_js(f"""(() => {{
+                    const button = document.getElementById('hg-card-menu-trigger-dockerctl');
+                    const sc = button.closest('.hg-desktop-scrollport');
+                    sc.scrollTop += button.getBoundingClientRect().top - {top};
+                }})()""")
+            position_card(580)
+            check_menu_keys("hg-card-menu-trigger-dockerctl", lambda: position_card(128))
             choose_menu_item("hg-card-menu-trigger-dockerctl", "hg-uninstall-trigger-dockerctl")
             wait_u("Boolean(document.querySelector('[role=dialog]'))")
             snap("02_pc_app_uninstall_modal_dark", "pc_xiaomi_app"); esc()
@@ -1089,6 +1197,8 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             modal_blur_and_jitter_ok = bool(cdp.eval_js(f"(()=>{{const bd=document.querySelector('.hg-modal-backdrop');const tb=document.querySelector('.hg-topbar-inner');if(!bd||!tb)return false;const cs=getComputedStyle(bd);const bf=(cs.backdropFilter||cs.webkitBackdropFilter||'');const leftAfter=tb.getBoundingClientRect().left;return bf.includes('blur(') && Math.abs(leftAfter-({topbar_left_before!r}))<=0.5;}})()"))
             esc()
             wait_u("Boolean(!document.querySelector('[data-testid=\"hg-diagnostics-modal\"]'))", 5.0)
+
+            verify_update_check_focus(cdp, wait_u, press)
 
             # Verify simplified plugin info modal and storage breakdown
             choose_menu_item("hg-card-menu-trigger-dockerctl", "hg-plugin-info-trigger-dockerctl")
@@ -1196,6 +1306,17 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             time.sleep(0.35)
             cdp.eval_js("document.getElementById('webdav-select-nas-dir-btn')?.click()")
             wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-breadcrumbs\"]') && document.querySelector('[data-testid=\"folder-browser-refresh-btn\"]:not(:disabled)'))", 6.0)
+            field = "document.querySelector('input[aria-label=新建子目录名称]')"
+            cdp.eval_js(f"{field}.focus()")
+            cdp.call("Input.insertText", {"text": "A/B"})
+            wait_u(f"""(() => {{
+                const el = {field}, error = document.getElementById(el.getAttribute('aria-describedby'));
+                return el.getAttribute('aria-invalid') === 'true' && error?.getAttribute('role') === 'alert'
+                    && error.textContent.trim().length > 0;
+            }})()""")
+            cdp.eval_js(f"{field}.select()")
+            cdp.call("Input.insertText", {"text": "valid"})
+            wait_u(f"{field}.getAttribute('aria-invalid') === 'false' && !{field}.hasAttribute('aria-describedby')")
             # If opened in a child folder, navigate up to root first; wait until directory fetch settles before inspecting/clicking
             if cdp.eval_js("Boolean(document.querySelector('[data-testid=\"folder-browser-up-btn\"]:not(:disabled)'))"):
                 cdp.eval_js("document.querySelector('[data-testid=\"folder-browser-up-btn\"]')?.click()")
@@ -1343,6 +1464,25 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             nvr_folder_open = wait_u("Boolean(document.querySelector('[data-testid=\"folder-browser-dialog\"]'))", 5.0)
             esc()
             nvr_folder_closed = wait_u("Boolean(!document.querySelector('[data-testid=\"folder-browser-dialog\"]'))", 5.0)
+
+            # A trailing space is part of the selected library name on the NAS.
+            # Keep its trimmed sibling valid so an accidental redirect would also succeed.
+            (nvr_sandbox.data_root / "Recordings").mkdir()
+            library = nvr_sandbox.data_root / ("Recordings " if sys.platform != "win32" else "Recordings")
+            library.mkdir(exist_ok=True)
+            recording_dir = f"{nvr_sandbox.default_logical_root}/{library.name}"
+            cdp.eval_js("document.getElementById('nvr-browse-storage-dir-btn').click()")
+            folder = f"""document.querySelector('[data-testid="folder-item-{recording_dir}"]:not(:disabled)')"""
+            wait_u(f"Boolean({folder})")
+            cdp.eval_js(f"{folder}.click()")
+            wait_u(f"document.querySelector('.hg-folder-crumb.is-current')?.title === {json.dumps(recording_dir)}"
+                   " && Boolean(document.querySelector('[data-testid=folder-browser-confirm]:not(:disabled)'))")
+            cdp.eval_js("document.querySelector('[data-testid=folder-browser-confirm]').click()")
+            wait_u(f"document.querySelector('[data-testid=nvr-storage-dir-input]')?.value === {json.dumps(recording_dir)}")
+            cdp.eval_js("document.querySelector('[data-testid=nvr-save-storage-btn]').click()")
+            wait_u("Boolean(document.querySelector('[data-testid=nvr-save-storage-btn]:not(:disabled)'))")
+            if nvr_engine.recording_root() != library:
+                raise AssertionError("NVR saved a different library than the selected folder")
 
             set_env(390, 844, 3.0, True, "light")
             nav(app_url("nvr"), "[data-testid='nvr-workbench']"); set_theme("light")

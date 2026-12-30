@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { FolderBrowserModal } from '../../components/FolderBrowserModal';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { focusIfLost } from '../../components/useModalKeyboardFocus';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
 import { SegmentedControl } from '../../components/SegmentedControl';
 import { TimePicker } from '../../components/TimePicker';
@@ -18,6 +19,7 @@ import {
   computeIntraTaskPrivateConflict,
   computeTaskOverlaps,
   formatOverlapLabelPreview,
+  pathsOverlap,
 } from './overlap';
 import {
   driveSyncModeDesc,
@@ -145,6 +147,35 @@ export function isPrivateDirectoryNotEmptyMessage(message: string): boolean {
   return /^私密(?:相册|笔记)?目录非空/.test(message);
 }
 
+type TaskErrorField = 'name' | 'account' | 'main' | 'private' | 'retention' | 'speed' | 'preset' | 'media' | 'schedule';
+
+const SAVE_ERROR_FIELDS: Readonly<Record<string, TaskErrorField>> = {
+  TASK_INVALID_NAME: 'name',
+  ACCOUNT_NOT_FOUND: 'account',
+  TASK_INVALID_TARGET: 'main',
+  TASK_INVALID_RETENTION: 'retention',
+  TASK_INVALID_SPEED: 'speed',
+  TASK_INVALID_PRESET: 'preset',
+  TASK_INVALID_MEDIA_FILTER: 'media',
+  TASK_INVALID_SCHEDULE: 'schedule',
+};
+
+function navigateRadioCards(event: KeyboardEvent<HTMLDivElement>) {
+  if (event.altKey || event.ctrlKey || event.metaKey) return;
+  const cards = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="radio"]:not(:disabled)'));
+  const current = cards.indexOf(event.target as HTMLButtonElement);
+  if (current < 0) return;
+  const next = event.key === 'Home' ? 0
+    : event.key === 'End' ? cards.length - 1
+    : event.key === 'ArrowRight' || event.key === 'ArrowDown' ? (current + 1) % cards.length
+    : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? (current - 1 + cards.length) % cards.length
+    : -1;
+  if (next < 0) return;
+  event.preventDefault();
+  cards[next].focus();
+  cards[next].click();
+}
+
 export function TaskModal({
   isOpen,
   editingTask,
@@ -157,6 +188,11 @@ export function TaskModal({
   onSaved,
   onRebuilt,
 }: TaskModalProps) {
+  const formId = useId();
+  const fieldId = (key: string) => formId + '-' + key;
+  const saveErrorId = fieldId('save-error');
+  const privateErrorId = fieldId('private-error');
+  const conflictErrorId = fieldId('directory-conflict');
   const [taskType, setTaskType] = useState<MiCloudTaskType>('gallery');
   const [name, setName] = useState('');
   const [accountId, setAccountId] = useState('');
@@ -230,15 +266,27 @@ export function TaskModal({
   const [error, setError] = useState('');
   const [errorSeq, setErrorSeq] = useState(0);
   const [errorDirTarget, setErrorDirTarget] = useState<'main' | 'private' | null>(null);
+  const [errorField, setErrorField] = useState<TaskErrorField | null>(null);
+
+  const saveErrorBox = useRef<HTMLDivElement>(null);
+  const saveHadFocus = useRef(false);
+  useLayoutEffect(() => {
+    if (error && !saving && saveHadFocus.current) {
+      saveHadFocus.current = false;
+      focusIfLost(saveErrorBox.current);
+    }
+  }, [error, errorSeq, saving]);
 
   const clearSaveError = useCallback(() => {
     setError('');
     setErrorDirTarget(null);
+    setErrorField(null);
   }, []);
 
-  const showValidationError = useCallback((msg: string) => {
+  const showValidationError = useCallback((msg: string, field: TaskErrorField | null = null) => {
     setError(msg);
     setErrorDirTarget(null);
+    setErrorField(field);
     setErrorSeq((s) => s + 1);
   }, []);
 
@@ -253,6 +301,10 @@ export function TaskModal({
         isPrivateDirectoryNotEmptyMessage(msg);
       setError(msg);
       setErrorDirTarget(isNotEmpty ? (isPrivateNotEmpty ? 'private' : 'main') : null);
+      // Match explicit backend field codes; generic/network errors remain a global alert.
+      const code = e instanceof MiCloudApiError ? e.code ?? '' : '';
+      setErrorField(isNotEmpty ? (isPrivateNotEmpty ? 'private' : 'main')
+        : code === 'TASK_DIR_CONFLICT' && !privActive ? 'main' : SAVE_ERROR_FIELDS[code] ?? null);
       setErrorSeq((s) => s + 1);
     },
     [taskType, includePrivateNotes, includePrivate],
@@ -603,35 +655,35 @@ export function TaskModal({
   const isStructured = isNote || isContact || isSms || isCalllog;
   const anyPrivateEnabled = isNote ? includePrivateNotes : (!isRecorder && !isDrive && !isStructured && includePrivate);
 
-  const privateFolderValidationError = useMemo(() => {
-    if (!anyPrivateEnabled) return '';
-    if (!privateFolderName) return isNote ? '请输入私密笔记子文件夹名称' : '请输入私密相册子文件夹名称';
+  const privateValidation = useMemo(() => {
+    if (!anyPrivateEnabled) return { message: '', rootConflict: false };
+    if (!privateFolderName) return { message: isNote ? '请输入私密笔记子文件夹名称' : '请输入私密相册子文件夹名称', rootConflict: false };
     if (privateFolderName.includes('.')) {
-      return '子文件夹名称禁止包含点号（.）；如需隐藏目录，请勾选「存为隐藏目录」由系统自动添加前缀';
+      return { message: '子文件夹名称禁止包含点号（.）；如需隐藏目录，请勾选「存为隐藏目录」由系统自动添加前缀', rootConflict: false };
     }
     const stage1 = validateCreateSubfolderInput(
       privateParentPath || targetDir || defaultDataRoot,
       privateFolderName,
     );
     if (!stage1.valid && stage1.error) {
-      return stage1.error;
+      return { message: stage1.error, rootConflict: false };
     }
     const eff = privateHideDot ? `.${privateFolderName}` : privateFolderName;
     if (
       Array.from(eff).length > MAX_SUBFOLDER_NAME_CHARS ||
       new TextEncoder().encode(eff).length > MAX_SUBFOLDER_NAME_UTF8_BYTES
     ) {
-      return '生效目录名称过长（最多 120 个字符且 UTF-8 不超过 255 字节）';
+      return { message: '生效目录名称过长（最多 120 个字符且 UTF-8 不超过 255 字节）', rootConflict: false };
     }
     const effLow = eff.toLowerCase();
     if (effLow.startsWith('.xmhub-') || effLow.startsWith('.xiaomi-')) {
-      return '禁止使用受保护的插件内部隐藏目录前缀';
+      return { message: '禁止使用受保护的插件内部隐藏目录前缀', rootConflict: false };
     }
     const parent = (privateParentPath || targetDir || defaultDataRoot).replace(/\/+$/, '');
     const intraErr = computeIntraTaskPrivateConflict(taskType, targetDir, `${parent}/${eff}`);
-    if (intraErr) return intraErr;
-    return '';
+    return { message: intraErr || '', rootConflict: Boolean(intraErr) };
   }, [anyPrivateEnabled, isNote, taskType, privateFolderName, privateHideDot, privateParentPath, targetDir, defaultDataRoot]);
+  const privateFolderValidationError = privateValidation.message;
 
   const effectivePrivatePreview = useMemo(() => {
     const parent = (privateParentPath || targetDir || defaultDataRoot).replace(/\/+$/, '');
@@ -805,6 +857,30 @@ export function TaskModal({
     [directoryConflicts],
   );
 
+  const conflictsAt = (path: string) => blockingDirectoryConflicts.some(({ task }) =>
+    pathsOverlap(path, task.targetDir) ||
+    Boolean((task.includePrivateAlbum || task.includePrivateNotes) && pathsOverlap(path, task.privateEffectivePath || '')),
+  );
+  const mainConflict = conflictsAt(targetDir);
+  const privateConflict = anyPrivateEnabled && conflictsAt(effectivePrivatePreview);
+  function fieldErrors(field: TaskErrorField, ...localIds: Array<string | false>) {
+    const ids = localIds.filter((id): id is string => Boolean(id));
+    if (error && errorField === field) ids.push(saveErrorId);
+    return {
+      'aria-invalid': ids.length ? true : undefined,
+      'aria-describedby': ids.length ? ids.join(' ') : undefined,
+    } as const;
+  }
+  const mainErrorProps = fieldErrors('main', mainConflict && conflictErrorId, privateValidation.rootConflict && privateErrorId);
+  const privateParentErrorProps = fieldErrors('private', privateConflict && conflictErrorId, privateValidation.rootConflict && privateErrorId);
+  const privateFolderErrorProps = fieldErrors('private', privateConflict && conflictErrorId, Boolean(privateFolderValidationError) && privateErrorId);
+  const numberFieldDescriptions = (field: 'retention' | 'speed') => [
+    fieldId(field) + '-unit', fieldErrors(field)['aria-describedby'],
+  ].filter(Boolean).join(' ');
+  const clearFieldSaveError = (field: TaskErrorField) => {
+    if (errorField === field) clearSaveError();
+  };
+
   const submitPayload = async (payload: Record<string, unknown>) => {
     setSaving(true);
     try {
@@ -830,12 +906,12 @@ export function TaskModal({
     }
     const retention = parseTaskLimit(contactSnapshotRetention, 365);
     if (isContact && retention === null) {
-      showValidationError('历史快照保留数量须为 0 至 365 的整数（0 为无限保留）');
+      showValidationError('历史快照保留数量须为 0 至 365 的整数（0 为无限保留）', 'retention');
       return;
     }
     const speed = parseTaskLimit(speedLimitKBps, 1048576);
     if (!isContact && !isSms && !isCalllog && speed === null) {
-      showValidationError('下载限速须为 0 至 1048576 的整数（KB/s，0 为不限速）');
+      showValidationError('下载限速须为 0 至 1048576 的整数（KB/s，0 为不限速）', 'speed');
       return;
     }
     const submit = async (payload: Record<string, unknown>) => {
@@ -1024,6 +1100,9 @@ export function TaskModal({
             {error ? (
               <div
                 key={errorSeq}
+                ref={saveErrorBox}
+                tabIndex={-1}
+                id={saveErrorId}
                 role="alert"
                 className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
                 data-testid="mcb-task-save-error"
@@ -1056,7 +1135,10 @@ export function TaskModal({
               <button
                 type="button"
                 className="hg-btn hg-btn-primary"
-                onClick={() => void handleSave()}
+                onClick={event => {
+                  saveHadFocus.current = event.currentTarget.matches(':focus');
+                  void handleSave();
+                }}
                 disabled={
                   saving ||
                   !name.trim() ||
@@ -1106,7 +1188,7 @@ export function TaskModal({
           ) : (
             <div className="mcb-field" data-testid="mcb-task-type-selector">
               <span className="mcb-field-label">备份数据类型</span>
-              <div className="mcb-type-cards" role="radiogroup" aria-label="选择备份数据类型">
+              <div className="mcb-type-cards" role="radiogroup" aria-label="选择备份数据类型" onKeyDown={navigateRadioCards}>
                 {TASK_TYPE_CARD_OPTIONS.map((opt) => {
                   const active = taskType === opt.id;
                   return (
@@ -1115,6 +1197,7 @@ export function TaskModal({
                       type="button"
                       role="radio"
                       aria-checked={active}
+                      tabIndex={active ? 0 : -1}
                       className={`mcb-type-card${active ? ' is-active' : ''}`}
                       onClick={() => handleTaskTypeChange(opt.id)}
                       data-testid={`mcb-task-type-${opt.id}`}
@@ -1135,7 +1218,9 @@ export function TaskModal({
                 type="text"
                 className="hg-input"
                 value={name}
+                {...fieldErrors('name')}
                 onChange={(e) => {
+                  clearFieldSaveError('name');
                   nameTouchedRef.current = true;
                   setName(e.target.value);
                 }}
@@ -1144,13 +1229,16 @@ export function TaskModal({
               />
             </label>
             <div className="mcb-field mcb-grow">
-              <span className="mcb-field-label">所属小米账号</span>
+              <label className="mcb-field-label" htmlFor={fieldId('account')}>所属小米账号</label>
               <AdaptivePicker
+                id={fieldId('account')}
+                {...fieldErrors('account')}
                 sheetTitle="选择小米账号"
                 variant="wheel"
                 options={accountOptions}
                 value={accountId}
                 onChange={(next) => {
+                  clearFieldSaveError('account');
                   setAccountId(next);
                   setSelectedAlbums([]);
                   setSelectedShared([]);
@@ -1181,11 +1269,13 @@ export function TaskModal({
           </div>
 
           <div className="mcb-field">
-            <span className="mcb-field-label">NAS 备份目标目录</span>
+            <label className="mcb-field-label" htmlFor={fieldId('target-dir')}>NAS 备份目标目录</label>
             <div className="mcb-field-row">
               <input
                 type="text"
                 className="hg-input mcb-grow"
+                id={fieldId('target-dir')}
+                {...mainErrorProps}
                 value={targetDir}
                 onChange={(e) => {
                   const nextVal = e.target.value;
@@ -1288,6 +1378,7 @@ export function TaskModal({
                         className="hg-input mcb-grow"
                         value={driveFolderSearch}
                         onChange={(e) => setDriveFolderSearch(e.target.value)}
+                        aria-label="筛选顶层文件夹"
                         placeholder="筛选顶层文件夹…"
                       />
                       <div className="mcb-field-row">
@@ -1355,7 +1446,7 @@ export function TaskModal({
 
               <div className="mcb-field" data-testid="mcb-drive-mode-box">
                 <span className="mcb-field-label">同步模式（三种模式均绝不因云端删除而删除 NAS 本地文件）</span>
-                <div className="mcb-mode-cards" role="radiogroup" aria-label="选择云盘同步模式">
+                <div className="mcb-mode-cards" role="radiogroup" aria-label="选择云盘同步模式" onKeyDown={navigateRadioCards}>
                   {DRIVE_SYNC_MODE_OPTIONS.map((opt) => {
                     const active = driveSyncMode === opt.value;
                     return (
@@ -1364,6 +1455,7 @@ export function TaskModal({
                         type="button"
                         role="radio"
                         aria-checked={active}
+                        tabIndex={active ? 0 : -1}
                         className={`mcb-mode-card${active ? ' is-active' : ''}`}
                         onClick={() => setDriveSyncMode(opt.value)}
                         data-testid={`mcb-drive-mode-${opt.value}`}
@@ -1443,11 +1535,13 @@ export function TaskModal({
                 {includePrivateNotes ? (
                   <div className="mcb-form-stack">
                     <div className="mcb-field">
-                      <span className="mcb-field-label">私密笔记父目录</span>
+                      <label className="mcb-field-label" htmlFor={fieldId('private-parent')}>私密笔记父目录</label>
                       <div className="mcb-field-row">
                         <input
                           type="text"
                           className="hg-input mcb-grow"
+                          id={fieldId('private-parent')}
+                          {...privateParentErrorProps}
                           value={privateParentPath}
                           onChange={(e) => {
                             privateParentTouchedRef.current = true;
@@ -1467,12 +1561,13 @@ export function TaskModal({
                       </div>
                     </div>
                     <div className="mcb-field">
-                      <label className="mcb-field-label" htmlFor="mcb-private-folder-input">
+                      <label className="mcb-field-label" htmlFor={fieldId('private-folder')}>
                         子文件夹名称（禁止输入点号 `.`）
                       </label>
                       <div className="mcb-field-row">
                         <input
-                          id="mcb-private-folder-input"
+                          id={fieldId('private-folder')}
+                          {...privateFolderErrorProps}
                           type="text"
                           className="hg-input mcb-grow"
                           value={privateFolderName}
@@ -1496,7 +1591,7 @@ export function TaskModal({
                       </div>
                     </div>
                     {privateFolderValidationError ? (
-                      <p className="mcb-field-error" role="alert" data-testid="mcb-private-folder-error">
+                      <p className="mcb-field-error" id={privateErrorId} role="alert" data-testid="mcb-private-folder-error">
                         {privateFolderValidationError}
                       </p>
                     ) : effectivePrivatePreview ? (
@@ -1517,10 +1612,13 @@ export function TaskModal({
                 每次同步输出可直接恢复至小米云/手机/Outlook 的标准 vCard 3.0（contacts_latest.vcf）、完整结构化 JSON（contacts_latest.json）与联系人头像（avatars/）；仅在内容变更时于 snapshots/ 保存时间戳快照。
               </p>
               <div className="mcb-field">
-                <span className="mcb-field-label">历史快照保留上限（0 为无限保留）</span>
+                <label className="mcb-field-label" htmlFor={fieldId('retention')}>历史快照保留上限（0 为无限保留）</label>
                 <HyperGlassNumberInput
+                  id={fieldId('retention')}
+                  {...fieldErrors('retention')}
+                  aria-describedby={numberFieldDescriptions('retention')}
                   value={contactSnapshotRetention}
-                  onChange={setContactSnapshotRetention}
+                  onChange={(v) => { clearFieldSaveError('retention'); setContactSnapshotRetention(v); }}
                   min={0}
                   max={365}
                   step={1}
@@ -1622,6 +1720,7 @@ export function TaskModal({
                 className="hg-input mcb-grow"
                 value={albumSearch}
                 onChange={(e) => setAlbumSearch(e.target.value)}
+                aria-label="筛选相册名称"
                 placeholder="筛选相册名称…"
               />
               <HyperGlassCheckbox
@@ -1684,11 +1783,13 @@ export function TaskModal({
             {includePrivate ? (
               <div className="mcb-form-stack">
                 <div className="mcb-field">
-                  <span className="mcb-field-label">私密相册父目录</span>
+                  <label className="mcb-field-label" htmlFor={fieldId('private-parent')}>私密相册父目录</label>
                   <div className="mcb-field-row">
                     <input
                       type="text"
                       className="hg-input mcb-grow"
+                      id={fieldId('private-parent')}
+                      {...privateParentErrorProps}
                       value={privateParentPath}
                       onChange={(e) => {
                         privateParentTouchedRef.current = true;
@@ -1708,12 +1809,13 @@ export function TaskModal({
                   </div>
                 </div>
                 <div className="mcb-field">
-                  <label className="mcb-field-label" htmlFor="mcb-private-folder-input">
+                  <label className="mcb-field-label" htmlFor={fieldId('private-folder')}>
                     子文件夹名称（禁止输入点号 `.`）
                   </label>
                   <div className="mcb-field-row">
                     <input
-                      id="mcb-private-folder-input"
+                      id={fieldId('private-folder')}
+                      {...privateFolderErrorProps}
                       type="text"
                       className="hg-input mcb-grow"
                       value={privateFolderName}
@@ -1737,7 +1839,7 @@ export function TaskModal({
                   </div>
                 </div>
                 {privateFolderValidationError ? (
-                  <p className="mcb-field-error" role="alert" data-testid="mcb-private-folder-error">
+                  <p className="mcb-field-error" id={privateErrorId} role="alert" data-testid="mcb-private-folder-error">
                     {privateFolderValidationError}
                   </p>
                 ) : effectivePrivatePreview ? (
@@ -1755,7 +1857,7 @@ export function TaskModal({
 
           {blockingDirectoryConflicts.length > 0 ? (
             <div className="hg-modal-danger-box mcb-form-stack" role="alert" data-testid="mcb-task-dir-conflict-block">
-              <p style={{ margin: 0 }}>
+              <p id={conflictErrorId} style={{ margin: 0 }}>
                 <strong>禁止保存（目录冲突）：</strong>
                 {blockingDirectoryConflicts.map((c) => `「${c.task.name}」（${c.detail}）`).join('；')}
                 。所有备份任务均须使用互不嵌套的独立目录；若只是想在同一目录下追加相册或调整同步范围，请直接编辑原任务，若需不同策略请另选空目录（不会自动移动或删除历史文件）。
@@ -1821,36 +1923,42 @@ export function TaskModal({
           <div className="mcb-field-row">
             {!isDrive && !isStructured ? (
               <div className="mcb-field mcb-grow">
-                <span className="mcb-field-label">目录组织方式</span>
+                <label className="mcb-field-label" htmlFor={fieldId('preset')}>目录组织方式</label>
                 <AdaptivePicker
-                  sheetTitle="目录组织方式"
+                  id={fieldId('preset')}
+                {...fieldErrors('preset')}
+                sheetTitle="目录组织方式"
                   variant="wheel"
                   options={isRecorder ? RECORDER_DIR_PRESET_OPTIONS : DIR_PRESET_OPTIONS}
                   value={dirPreset}
-                  onChange={(v) => setDirPreset(v)}
+                  onChange={(v) => { clearFieldSaveError('preset'); setDirPreset(v); }}
                 />
               </div>
             ) : null}
             {!isRecorder && !isDrive && !isStructured ? (
               <div className="mcb-field mcb-grow">
-                <span className="mcb-field-label">媒体类型筛选</span>
+                <label className="mcb-field-label" htmlFor={fieldId('media')}>媒体类型筛选</label>
                 <AdaptivePicker
-                  sheetTitle="媒体类型筛选"
+                  id={fieldId('media')}
+                {...fieldErrors('media')}
+                sheetTitle="媒体类型筛选"
                   variant="wheel"
                   options={MEDIA_FILTER_OPTIONS}
                   value={mediaFilter}
-                  onChange={(v) => setMediaFilter(v)}
+                  onChange={(v) => { clearFieldSaveError('media'); setMediaFilter(v); }}
                 />
               </div>
             ) : null}
             <div className="mcb-field mcb-grow">
-              <span className="mcb-field-label">定时同步策略</span>
+              <label className="mcb-field-label" htmlFor={fieldId('schedule')}>定时同步策略</label>
               <AdaptivePicker
-                sheetTitle="定时同步策略"
+                id={fieldId('schedule')}
+              {...fieldErrors('schedule')}
+              sheetTitle="定时同步策略"
                 variant="wheel"
                 options={SCHEDULE_OPTIONS}
                 value={schedule}
-                onChange={(v) => setSchedule(v)}
+                onChange={(v) => { clearFieldSaveError('schedule'); setSchedule(v); }}
               />
             </div>
             {schedule === 'daily' ? (
@@ -1871,13 +1979,16 @@ export function TaskModal({
 
           <div className="mcb-field">
             {!isContact && !isSms && !isCalllog ? (
-              <span className="mcb-field-label">下载限速（0 为不限速）</span>
+              <label className="mcb-field-label" htmlFor={fieldId('speed')}>下载限速（0 为不限速）</label>
             ) : null}
             <div className="mcb-field-row">
               {!isContact && !isSms && !isCalllog ? (
                 <HyperGlassNumberInput
+                  id={fieldId('speed')}
+                  {...fieldErrors('speed')}
+                  aria-describedby={numberFieldDescriptions('speed')}
                   value={speedLimitKBps}
-                  onChange={setSpeedLimitKBps}
+                  onChange={(v) => { clearFieldSaveError('speed'); setSpeedLimitKBps(v); }}
                   min={0}
                   max={1048576}
                   step={512}

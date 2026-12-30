@@ -223,7 +223,7 @@
   position: relative;
 }
 
-.hg-uc-row.is-menu-open {
+.hg-uc-row:has([role="menu"]) {
   z-index: 20;
 }
 

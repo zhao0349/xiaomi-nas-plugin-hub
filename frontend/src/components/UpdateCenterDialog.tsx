@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { focusIfLost } from './useModalKeyboardFocus';
+import { useMenuKeyboard } from '../lib/useMenuKeyboard';
 import marketIcon from '../../../assets/icons/hub-store.svg?inline';
 import {
   autoUpdateHistoryStatusMeta,
@@ -55,6 +57,21 @@ const BATCH_STATUS_LABELS: Record<BatchItemStatus, string> = {
   interrupted: '已中断',
 };
 
+function UpdateRowMenu({ focusedRow, children }: {
+  focusedRow: React.RefObject<HTMLDivElement | null>;
+  children: (menu: ReturnType<typeof useMenuKeyboard>, open: boolean) => ReactNode;
+}) {
+  const [open, setOpen] = useState(false);
+  const wrap = useRef<HTMLDivElement | null>(null);
+  const menu = useMenuKeyboard(open, setOpen, wrap);
+  return <div className="hg-card-menu-wrap" ref={wrap}
+    onFocus={event => { focusedRow.current = event.currentTarget; }}
+    onBlur={event => {
+      if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) focusedRow.current = null;
+      menu.onBlur(event);
+    }}>{children(menu, open)}</div>;
+}
+
 export function UpdateCenterDialog({
   snapshot,
   checkingAll,
@@ -80,8 +97,21 @@ export function UpdateCenterDialog({
   const [confirmHubBatch, setConfirmHubBatch] = useState<string[] | null>(null);
   const [ignoredOpen, setIgnoredOpen] = useState(true);
   const [upToDateOpen, setUpToDateOpen] = useState(false);
-  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
-  const menuWrapRef = useRef<HTMLDivElement | null>(null);
+
+  const focusedRow = useRef<HTMLDivElement | null>(null);
+  const checkAllButton = useRef<HTMLButtonElement | null>(null);
+
+  useLayoutEffect(() => {
+    const previous = focusedRow.current;
+    const fallback = checkAllButton.current;
+    if (!previous || previous.isConnected || !fallback) return;
+    focusedRow.current = null;
+    // A result can move the row into a collapsed section. Don't take focus
+    // back if the user moved elsewhere or a nested confirmation is open.
+    if (coveredByNestedModal) return;
+    const dialog = fallback.closest<HTMLElement>('[role="dialog"]');
+    focusIfLost(fallback.disabled ? dialog : fallback);
+  });
 
   const { pendingUpdates, ignoredItems, upToDateItems } = useMemo(
     () => partitionUpdateItems(snapshot),
@@ -125,33 +155,6 @@ export function UpdateCenterDialog({
     });
   }, [eligibleKeysSig, pendingUpdates, snapshot]);
 
-  useEffect(() => {
-    if (!openMenuKey) {
-      return;
-    }
-    const ownerDoc = menuWrapRef.current?.ownerDocument ?? document;
-    const handlePointerDown = (event: PointerEvent) => {
-      const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
-      if (
-        menuWrapRef.current &&
-        !path.includes(menuWrapRef.current) &&
-        !menuWrapRef.current.contains(event.target as Node)
-      ) {
-        setOpenMenuKey(null);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setOpenMenuKey(null);
-      }
-    };
-    ownerDoc.addEventListener('pointerdown', handlePointerDown, true);
-    ownerDoc.addEventListener('keydown', handleKeyDown, true);
-    return () => {
-      ownerDoc.removeEventListener('pointerdown', handlePointerDown, true);
-      ownerDoc.removeEventListener('keydown', handleKeyDown, true);
-    };
-  }, [openMenuKey]);
 
   const batch = snapshot?.batch ?? null;
   const activeBatch = isBatchActive(batch);
@@ -227,13 +230,8 @@ export function UpdateCenterDialog({
 
   const renderRowMenu = (entry: UnifiedUpdateEntry, section: 'pending' | 'ignored' | 'uptodate') => {
     const key = entry.item.targetKey;
-    const isOpen = openMenuKey === key;
-    const rowBusy =
-      checkingTargetKey === key ||
-      ignoringTargetKey === key ||
-      activeBatch ||
-      batchBusy ||
-      reconnectingHub;
+    const rowLocked = activeBatch || batchBusy || reconnectingHub;
+    const rowBusy = checkingTargetKey === key || ignoringTargetKey === key || rowLocked;
     const menuBtnId = `hg-uc-menu-btn-${key}`;
     const targetVer =
       entry.kind === 'hub'
@@ -241,7 +239,8 @@ export function UpdateCenterDialog({
         : entry.item.latestVersion;
 
     return (
-      <div className="hg-card-menu-wrap" ref={isOpen ? menuWrapRef : undefined}>
+      <UpdateRowMenu focusedRow={focusedRow}>
+        {(menu, isOpen) => <>
         <button
           id={menuBtnId}
           type="button"
@@ -250,8 +249,11 @@ export function UpdateCenterDialog({
           aria-expanded={isOpen}
           aria-label={`${entry.item.name} 更多操作`}
           data-testid={`hg-uc-menu-btn-${key}`}
-          disabled={rowBusy}
-          onClick={() => setOpenMenuKey((prev) => (prev === key ? null : key))}
+          disabled={rowLocked}
+          aria-disabled={rowBusy || undefined}
+          onClick={() => { if (!rowBusy) menu.toggle(); }}
+          onKeyDown={event => { if (!rowBusy) menu.onTriggerKeyDown(event); }}
+          aria-controls={isOpen ? menuBtnId + '-menu' : undefined}
         >
           {checkingTargetKey === key || ignoringTargetKey === key ? (
             <HyperGlassIcon name="spinner" size={14} className="hg-spin" />
@@ -261,15 +263,15 @@ export function UpdateCenterDialog({
         </button>
 
         {isOpen && (
-          <div className="hg-card-menu-popover" role="menu" aria-label={`${entry.item.name} 操作`}>
+          <div className="hg-card-menu-popover" role="menu" id={menuBtnId + '-menu'} onKeyDown={menu.onMenuKeyDown} aria-label={`${entry.item.name} 操作`}>
             {entry.item.canCheck && (
               <button
                 type="button"
-                role="menuitem"
+                role="menuitem" tabIndex={-1}
                 className="hg-card-menu-item"
                 disabled={rowBusy}
                 onClick={() => {
-                  setOpenMenuKey(null);
+                  menu.close();
                   void onCheckSingle(entry, menuBtnId);
                 }}
               >
@@ -280,11 +282,11 @@ export function UpdateCenterDialog({
             {section === 'ignored' ? (
               <button
                 type="button"
-                role="menuitem"
+                role="menuitem" tabIndex={-1}
                 className="hg-card-menu-item"
                 disabled={rowBusy}
                 onClick={() => {
-                  setOpenMenuKey(null);
+                  menu.close();
                   void onSetIgnore(key, 'none');
                 }}
               >
@@ -296,11 +298,11 @@ export function UpdateCenterDialog({
                 {section === 'pending' && targetVer && (
                   <button
                     type="button"
-                    role="menuitem"
+                    role="menuitem" tabIndex={-1}
                     className="hg-card-menu-item"
                     disabled={rowBusy}
                     onClick={() => {
-                      setOpenMenuKey(null);
+                      menu.close();
                       void onSetIgnore(key, 'version', targetVer);
                     }}
                   >
@@ -310,11 +312,11 @@ export function UpdateCenterDialog({
                 )}
                 <button
                   type="button"
-                  role="menuitem"
+                  role="menuitem" tabIndex={-1}
                   className="hg-card-menu-item"
                   disabled={rowBusy}
                   onClick={() => {
-                    setOpenMenuKey(null);
+                    menu.close();
                     void onSetIgnore(key, 'all');
                   }}
                 >
@@ -325,7 +327,8 @@ export function UpdateCenterDialog({
             )}
           </div>
         )}
-      </div>
+        </>}
+      </UpdateRowMenu>
     );
   };
 
@@ -368,6 +371,7 @@ export function UpdateCenterDialog({
           <button
             type="button"
             className="hg-btn hg-btn-glass"
+            ref={checkAllButton}
             data-testid="hg-uc-check-all-btn"
             disabled={checkDisabled}
             onClick={() => void onCheckAll()}
@@ -572,12 +576,11 @@ export function UpdateCenterDialog({
                     entry.kind === 'hub' ? entry.item.currentVersion : entry.item.installedVersion;
                   const toVer = entry.item.latestVersion || fromVer;
                   const canSelect = entry.item.eligible && !activeBatch && !batchBusy && !reconnectingHub;
-                  const isOpen = openMenuKey === key;
 
                   return (
                     <div
                       key={key}
-                      className={`hg-uc-row${!entry.item.eligible ? ' is-disabled' : ''}${isOpen ? ' is-menu-open' : ''}`}
+                      className={`hg-uc-row${!entry.item.eligible ? ' is-disabled' : ''}`}
                       data-testid={`hg-uc-row-${key}`}
                     >
                       <div className="hg-uc-check-wrap">
@@ -716,9 +719,8 @@ export function UpdateCenterDialog({
                     const key = entry.item.targetKey;
                     const curVer =
                       entry.kind === 'hub' ? entry.item.currentVersion : entry.item.installedVersion;
-                    const isOpen = openMenuKey === key;
                     return (
-                      <div key={key} className={`hg-uc-row${isOpen ? ' is-menu-open' : ''}`}>
+                      <div key={key} className="hg-uc-row">
                         {renderEntryIcon(entry)}
                         <div className="hg-uc-row-main">
                           <div className="hg-uc-row-title-line">

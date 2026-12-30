@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { prefersReducedMotion, stepWheelIndex } from '../lib/pluginWorkbenches';
+import { findEnabledPickerIndex, prefersReducedMotion, stepWheelIndex } from '../lib/pluginWorkbenches';
 
 export const WHEEL_ROW_HEIGHT = 40;
 
@@ -157,16 +157,23 @@ export function WheelColumn<T extends string = string>({
       return;
     }
     const handleScrollEnd = () => {
-      if (programmaticTargetRef.current === null) {
-        return;
-      }
+      const wasProgrammatic = programmaticTargetRef.current !== null;
       clearProgrammaticTarget();
       if (disabled || optionsRef.current.length === 0) {
         return;
       }
       const settledIdx = resolveWheelIndexFromScrollTop(el.scrollTop, optionsRef.current.length);
       const settledOpt = optionsRef.current[settledIdx];
-      if (settledOpt && !settledOpt.disabled && settledIdx !== activeIndexRef.current) {
+      if (settledOpt?.disabled) {
+        // Let the gesture pass disabled rows; only recenter after it actually
+        // stops. Scrolling back to the last accepted row isn't a new choice.
+        const accepted = activeIndexRef.current;
+        if (optionsRef.current[accepted] && !optionsRef.current[accepted].disabled) {
+          el.scrollTop = accepted * WHEEL_ROW_HEIGHT;
+        }
+        return;
+      }
+      if (wasProgrammatic && settledOpt && settledIdx !== activeIndexRef.current) {
         activeIndexRef.current = settledIdx;
         lastScrolledIndexRef.current = settledIdx;
         setActiveIndex(settledIdx);
@@ -250,40 +257,40 @@ export function WheelColumn<T extends string = string>({
     if (disabled || options.length === 0) {
       return;
     }
+    let nextIndex = -1;
     switch (event.key) {
       case 'ArrowDown':
-        event.preventDefault();
-        commitIndex(stepWheelIndex(options.length, activeIndexRef.current, 1), true);
+      case 'ArrowUp': {
+        const direction = event.key === 'ArrowDown' ? 1 : -1;
+        nextIndex = findEnabledPickerIndex(options, activeIndexRef.current + direction, direction);
         break;
-      case 'ArrowUp':
-        event.preventDefault();
-        commitIndex(stepWheelIndex(options.length, activeIndexRef.current, -1), true);
-        break;
+      }
       case 'PageDown':
-        event.preventDefault();
-        commitIndex(stepWheelIndex(options.length, activeIndexRef.current, 5), true);
+      case 'PageUp': {
+        const direction = event.key === 'PageDown' ? 1 : -1;
+        const target = stepWheelIndex(options.length, activeIndexRef.current, 5 * direction);
+        nextIndex = findEnabledPickerIndex(options, target, direction);
+        if (nextIndex < 0) nextIndex = findEnabledPickerIndex(options, target, direction === 1 ? -1 : 1);
         break;
-      case 'PageUp':
-        event.preventDefault();
-        commitIndex(stepWheelIndex(options.length, activeIndexRef.current, -5), true);
-        break;
+      }
       case 'Home':
-        event.preventDefault();
-        commitIndex(0, true);
+        nextIndex = findEnabledPickerIndex(options, 0, 1);
         break;
       case 'End':
-        event.preventDefault();
-        commitIndex(options.length - 1, true);
+        nextIndex = findEnabledPickerIndex(options, options.length - 1, -1);
         break;
       case 'Enter':
-        if (onConfirmKey) {
+        if (onConfirmKey && !options[activeIndexRef.current]?.disabled) {
           event.preventDefault();
           onConfirmKey();
         }
-        break;
+        return;
       default:
-        break;
+        return;
     }
+    event.preventDefault();
+    // Keyboard choices take effect immediately, even when reversing direction before the next frame.
+    if (nextIndex >= 0) commitIndex(nextIndex, false);
   };
 
   const activeOptionId = options[activeIndex] ? `${listboxId}-opt-${activeIndex}` : undefined;

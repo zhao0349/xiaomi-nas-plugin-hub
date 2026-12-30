@@ -39,9 +39,9 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
       return;
     }
     let nextIndex = -1;
-    if (event.key === 'ArrowRight') {
+    if (event.key === 'ArrowRight' || (role === 'radiogroup' && event.key === 'ArrowDown')) {
       nextIndex = (index + 1) % options.length;
-    } else if (event.key === 'ArrowLeft') {
+    } else if (event.key === 'ArrowLeft' || (role === 'radiogroup' && event.key === 'ArrowUp')) {
       nextIndex = (index - 1 + options.length) % options.length;
     } else if (event.key === 'Home') {
       nextIndex = 0;
@@ -50,6 +50,7 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
     }
     if (nextIndex >= 0) {
       event.preventDefault();
+      event.stopPropagation();
       const targetOpt = options[nextIndex];
       onChange(targetOpt.id);
       buttonRefs.current[nextIndex]?.focus();

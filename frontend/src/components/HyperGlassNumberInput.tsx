@@ -13,7 +13,7 @@ export interface HyperGlassNumberInputProps extends NativeNumberProps {
   min?: number;
   max?: number;
   step?: number;
-  /** Unit suffix shown inside the field, e.g. `秒` or `MiB/s`. */
+  /** Unit suffix; when the input has an id, `${id}-unit` can be referenced in `aria-describedby`. */
   unit?: string;
   /** Integrated `- / +` buttons; turn off only where width is tight (e.g. page jump). */
   stepper?: boolean;
@@ -89,6 +89,7 @@ export const HyperGlassNumberInput = React.forwardRef<HTMLInputElement, HyperGla
         {unit ? (
           <span
             className="hg-number-unit"
+            id={rest.id ? `${rest.id}-unit` : undefined}
             aria-hidden="true"
             onMouseDown={(event) => {
               if (!disabled) event.preventDefault();

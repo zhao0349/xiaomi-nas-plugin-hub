@@ -228,7 +228,7 @@ const THEME_OPTIONS: ReadonlyArray<{
   { id: 'dark', label: '深色', icon: 'theme-moon' },
 ];
 
-export const ThemeSwitch: React.FC<{ className?: string }> = ({ className }) => {
+export const ThemeSwitch: React.FC<{ className?: string; menu?: boolean }> = ({ className, menu = false }) => {
   const { mode, setMode } = useTheme();
   const activeIndex = THEME_OPTIONS.findIndex((opt) => opt.id === mode);
   const { containerRef, thumbRef, setItemRef, thumbReady } = useSlidingThumb({
@@ -259,7 +259,10 @@ export const ThemeSwitch: React.FC<{ className?: string }> = ({ className }) => 
             key={opt.id}
             ref={setItemRef(idx)}
             type="button"
-            aria-pressed={active}
+            role={menu ? 'menuitemradio' : undefined}
+            tabIndex={menu ? -1 : undefined}
+            aria-pressed={menu ? undefined : active}
+            aria-checked={menu ? active : undefined}
             aria-label={`切换至${opt.label}主题`}
             title={opt.label}
             className={`hg-theme-btn${active ? ' is-active' : ''}`}
