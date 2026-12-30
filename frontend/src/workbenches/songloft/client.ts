@@ -2,6 +2,17 @@ import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { buildEndpointUrl, resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../../lib/workbenchClient';
 import type { OtherPlayback } from './TransportControls';
 
+export class SongloftApiError extends Error {
+  readonly code: string | null;
+  readonly status: number;
+  constructor(message: string, code: string | null, status: number) {
+    super(message);
+    this.name = 'SongloftApiError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
 export class TakeoverRequiredError extends Error {
   readonly otherPlayback: OtherPlayback;
   constructor(message: string, otherPlayback: OtherPlayback) {
@@ -48,14 +59,16 @@ export async function post<T = unknown>(path: string, body: unknown = {}, signal
     if (result.status === 409 && result.errorCode === 'OTHER_MODE_PLAYING' && other) {
       throw new TakeoverRequiredError(result.error || '另一播放方式正在播放，确认后将切换并接管播放。', other);
     }
-    throw new Error(result.error || '请求失败，请重试。');
+    throw new SongloftApiError(result.error || '请求失败，请重试。', result.errorCode ?? null, result.status);
   }
   return result.data;
 }
 
 export async function read<T>(path: string, signal: AbortSignal): Promise<T> {
   const result = await workbenchApiGet<T>(context(), '/api/' + path, { credentials: 'include', signal });
-  if (!result.ok || !result.data) throw new Error(result.error || '读取失败，请重试。');
+  if (!result.ok || !result.data) {
+    throw new SongloftApiError(result.error || '读取失败，请重试。', result.errorCode ?? null, result.status);
+  }
   return result.data;
 }
 

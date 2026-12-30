@@ -345,7 +345,7 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         wait("!!q('#sl-bind-account-btn')")
         js("q('#sl-bind-account-btn').click()")
         check_focus('[data-testid=sl-login-dialog] .hg-modal-close-btn')
-        wait("!!q('[data-testid=sl-copy-auth-link]') && !q('[data-testid=sl-login-dialog] [role=tablist]')")
+        wait("!!q('[data-testid=sl-copy-auth-link]') && q('[data-testid=sl-login-dialog] [role=tablist]')?.querySelectorAll('[role=tab]').length === 3")
         wait("q('[data-testid=sl-login-error]')?.textContent.includes('二维码已过期')")
         press('Escape')
         wait("!q('[data-testid=sl-login-dialog]')")

@@ -165,28 +165,126 @@ test("a failed storage write preserves the bound speaker and does not report suc
   assert.deepEqual(stored[0].devices, ["speaker"]);
 });
 
-test("a rejected QR credential renews before local expiry and cannot overwrite a newer binding", async () => {
-  const { ctx, auth, saved } = fixture();
-  const client = { buildApiCookies: () => "fixture" };
-  const account = { login_method: "qrcode", user_id: "123", pass_token: "previous" };
-  auth.configManager = { async getAccount() { return account; } };
-  auth.accountManager = { getMinaClient: () => client };
-  auth.refreshToken = () => assert.fail("scheduled refresh ignores an early 401");
-  auth.refreshServiceTokenByPassToken = async (id, pass, uid) => {
-    assert.deepEqual([id, pass, uid], ["123", "previous", "123"]);
-    return false;
+test("a rejected QR or token credential renews before local expiry and cannot overwrite a newer binding", async () => {
+  for (const method of ["qrcode", "token"]) {
+    const { ctx, auth, saved } = fixture();
+    const client = { buildApiCookies: () => "fixture" };
+    const account = { login_method: method, user_id: "123", pass_token: "previous" };
+    auth.configManager = { async getAccount() { return account; } };
+    auth.accountManager = { getMinaClient: () => client };
+    auth.refreshToken = () => assert.fail("scheduled refresh ignores an early 401");
+    auth.refreshServiceTokenByPassToken = async (id, pass, uid) => {
+      assert.deepEqual([id, pass, uid], ["123", "previous", "123"]);
+      return false;
+    };
+    assert.equal(ctx.hubMarkRejected(client, client, "fixture"), true);
+    assert.equal(await ctx.hubRefreshRejected(auth, "123"), false);
+    assert.equal(client.hubRejected, true);
+    assert.equal(account.pass_token, "previous");
+    assert.equal(await ctx.hubColdRejected(auth, "123", "123", undefined, 0), false);
+    const result = { tokenInfo: { user_id: "123", services: {} }, passToken: "rotated" };
+    assert.equal(await ctx.hubCommitRenewal(auth, "123", "previous", result, 0), true);
+    assert.deepEqual(saved[0].slice(0, 3), ["123", result.tokenInfo, "rotated"]);
+    assert.equal(saved[0][3].epoch, 0);
+    account.pass_token = "rebound";
+    assert.equal(await ctx.hubCommitRenewal(auth, "123", "previous", result, 0), false);
+    assert.equal(saved.length, 1);
+  }
+});
+
+test("hubSetToken validates input, exchanges micoapi, verifies speaker, and saves with method=token", async () => {
+  const origin = new URL(service).origin;
+  const makeHarness = (exchangeResult, verifyResponse, saveImpl) => {
+    const { ctx, auth, saved } = fixture(...(verifyResponse ? [verifyResponse] : []));
+    const addedHeaders = [];
+    const started = [];
+    const mina = {
+      deviceId: "default-dev",
+      tokenInfo: { device_id: "default-dev", services: {} },
+      cookieJar: {
+        addFromHeaders(headers, url) { addedHeaders.push({ headers, url }); },
+      },
+      async refreshByPassToken(pt, uid, sid) {
+        return typeof exchangeResult === "function" ? exchangeResult(pt, uid, sid) : exchangeResult;
+      },
+    };
+    class Client {
+      constructor(info) { this.info = info; this.userAgent = "ua"; }
+      buildApiCookies() { return "serviceToken=" + this.info.services.micoapi.service_token; }
+    }
+    auth.startTokenRefresh = uid => started.push(uid);
+    if (saveImpl) auth.setupMinaClient = saveImpl;
+    return { ctx, auth, saved, mina, Client, addedHeaders, started };
   };
-  assert.equal(ctx.hubMarkRejected(client, client, "fixture"), true);
-  assert.equal(await ctx.hubRefreshRejected(auth, "123"), false);
-  assert.equal(client.hubRejected, true);
-  assert.equal(account.pass_token, "previous");
-  const result = { tokenInfo: { user_id: "123", services: {} }, passToken: "rotated" };
-  assert.equal(await ctx.hubCommitRenewal(auth, "123", "previous", result, 0), true);
-  assert.deepEqual(saved[0].slice(0, 3), ["123", result.tokenInfo, "rotated"]);
-  assert.equal(saved[0][3].epoch, 0);
-  account.pass_token = "rebound";
-  assert.equal(await ctx.hubCommitRenewal(auth, "123", "previous", result, 0), false);
-  assert.equal(saved.length, 1);
+
+  // Invalid inputs never exchange or save.
+  for (const [pt, uid] of [["", "123"], ["EXPIRED", "123"], ["a;b", "123"], ["valid", "abc"], ["valid", ""]]) {
+    const h = makeHarness(() => assert.fail("should not exchange"));
+    const res = await h.ctx.hubSetToken(h.auth, h.mina, h.Client, origin, pt, uid, "c-id", "dev-1");
+    assert.deepEqual({ ...res }, { state: "failed", message: "QR_INVALID" });
+    assert.equal(h.saved.length, 0);
+    assert.equal(h.started.length, 0);
+  }
+
+  // Exchange refusal does not save.
+  const refused = makeHarness({ state: "failed", error: "QR_HTTP_403" });
+  assert.deepEqual(
+    { ...(await refused.ctx.hubSetToken(refused.auth, refused.mina, refused.Client, origin, "pt", "123", "", "")) },
+    { state: "failed", message: "QR_HTTP_403" },
+  );
+  assert.equal(refused.saved.length, 0);
+
+  // Speaker verify refusal does not save.
+  const badVerify = makeHarness(
+    { state: "success", passToken: "rot", tokenInfo: { user_id: "123", services: { micoapi: { service_token: "st" } } } },
+    reply({ code: 0 }, 403),
+  );
+  assert.deepEqual(
+    { ...(await badVerify.ctx.hubSetToken(badVerify.auth, badVerify.mina, badVerify.Client, origin, "pt", "123", "", "")) },
+    { state: "failed", message: "QR_HTTP_403" },
+  );
+  assert.equal(badVerify.saved.length, 0);
+
+  // Storage failure preserves accounts.json and reports QR_SAVE.
+  const original = [{ id: "123", devices: ["speaker"], pass_token: "previous" }];
+  const failConfig = {
+    async getAccounts() { return original; },
+    async saveAccounts() { throw new Error("disk full"); },
+  };
+  const saveFail = makeHarness(
+    { state: "success", passToken: "rot", tokenInfo: { user_id: "123", services: { micoapi: { service_token: "st" } } } },
+    reply({ code: 0, data: [] }),
+    (id, info, pass, expected, method) => saveFail.ctx.hubSaveQrAccount(failConfig, id, info, pass, expected, undefined, method),
+  );
+  assert.deepEqual(
+    { ...(await saveFail.ctx.hubSetToken(saveFail.auth, saveFail.mina, saveFail.Client, origin, "pt", "123", "cuid", "dev-9")) },
+    { state: "failed", message: "QR_SAVE" },
+  );
+  assert.equal(original[0].pass_token, "previous");
+  assert.equal(saveFail.started.length, 0);
+
+  // Happy path exchanges, verifies, saves with login_method="token", and starts refresh.
+  let stored = [];
+  const okConfig = {
+    async getAccounts() { return stored; },
+    async saveAccounts(rows) { stored = rows; },
+  };
+  const ok = makeHarness(
+    (pt, uid, sid) => {
+      assert.deepEqual([pt, uid, sid], ["pt-ok", "123456", "micoapi"]);
+      return { state: "success", passToken: "rot-ok", tokenInfo: { user_id: "123456", services: { micoapi: { service_token: "st-ok" } } } };
+    },
+    reply({ code: 0, data: [] }),
+    (id, info, pass, expected, method) => ok.ctx.hubSaveQrAccount(okConfig, id, info, pass, expected, undefined, method),
+  );
+  const okRes = await ok.ctx.hubSetToken(ok.auth, ok.mina, ok.Client, origin, "pt-ok", "123456", "cuid-ok", "dev-ok");
+  assert.deepEqual({ ...okRes }, { state: "success", account_id: "123456", message: "" });
+  assert.equal(ok.mina.deviceId, "dev-ok");
+  assert.equal(ok.addedHeaders[0].headers[0], "cUserId=cuid-ok; Path=/");
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].login_method, "token");
+  assert.equal(stored[0].pass_token, "rot-ok");
+  assert.deepEqual(ok.started, ["123456"]);
 });
 
 test("no double poll or late account write after cancellation", async () => {
