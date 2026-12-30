@@ -3225,17 +3225,30 @@ class MiCloudBackupService:
             return
         sidecar_choice = ledger.get_rebuild_decision(task_id, "sidecar:" + item_id) if task.get("xmpSidecar") else None
 
+        choice = ledger.get_rebuild_decision(task_id, item_id)
+        private = album_id == PRIVATE_ALBUM_ID
+        scope_conflict = ""
+        if choice and choice["action"] == "keep_both" and choice["actualPath"].startswith("/") != private:
+            scope_conflict = "照片的私密状态已变化，未写入原位重建副本。请重新预览。"
+        elif sidecar_choice and sidecar_choice["action"] != "keep_local" and sidecar_choice["actualPath"].startswith("/") != private:
+            scope_conflict = "照片的私密状态已变化，未写入原位重建伴随文件。请重新预览。"
+        if scope_conflict:
+            # Do not write either part when a pinned path no longer agrees
+            # with the current scope. This conflict belongs to one item.
+            ledger.record_failed_item(task_id=task_id, item_id=item_id, album_id=album_id, is_shared=is_shared,
+                file_name=sanitize_media_filename(str(item.get("fileName") or ""), item_id, str(item.get("mimeType") or "")),
+                error_code="REBUILD_PRIVATE_SCOPE_CHANGED", error_message=scope_conflict,
+                attempts=1, item_json=json.dumps(item, ensure_ascii=False))
+            stats["failed"] += 1
+            _emit_item_progress()
+            return
+
         def publish_companion(primary=None):
             if not sidecar_choice:
                 return
-            if sidecar_choice["action"] != "keep_local" and sidecar_choice["actualPath"].startswith("/") != (album_id == PRIVATE_ALBUM_ID):
-                raise MiCloudError("REBUILD_PRIVATE_SCOPE_CHANGED", "照片的私密状态已变化，未写入原位重建伴随文件。", 409)
             self._apply_sidecar_choice(task, ledger, "sidecar:" + item_id, album_id, sidecar_choice,
                 render_xmp_sidecar(item, album_name=album_names.get(album_id, "")), stats, cancel_event,
                 primary=primary, event=item, shared=is_shared)
-        choice = ledger.get_rebuild_decision(task_id, item_id)
-        if choice and choice["action"] == "keep_both" and choice["actualPath"].startswith("/") != (album_id == PRIVATE_ALBUM_ID):
-            raise MiCloudError("REBUILD_PRIVATE_SCOPE_CHANGED", "照片的私密状态已变化，未写入原位重建副本。请重新预览。", 409)
         if self._skip_retained(ledger, task_id, item_id, album_id, choice, item.get("sha1"), stats):
             if choice and valid_sha1(item.get("sha1")) and item["sha1"].lower() == choice["cloudSha1"]:
                 publish_companion()
@@ -3246,6 +3259,10 @@ class MiCloudBackupService:
                     or row["sha1"] == str(item["sha1"]).lower()):
             if valid_sha1(item.get("sha1")) and row["sha1"] == str(item["sha1"]).lower():
                 publish_companion(row)
+                if (row["relPath"].startswith("/") == private
+                        and ledger.has_failed_item(task_id, item_id, "REBUILD_PRIVATE_SCOPE_CHANGED")):
+                    # The same recorded version has returned to its verified scope.
+                    ledger.remove_failed_item(task_id, item_id)
             stats["skipped"] += 1
             _emit_item_progress()
             return
@@ -3392,7 +3409,7 @@ class MiCloudBackupService:
                 if exc.code == "AUTH_EXPIRED":
                     raise
                 last_exc = exc
-                if exc.code in ("STAGING_DIR_UNSAFE", "REBUILD_COPY_CHANGED"):
+                if exc.code in ("STAGING_DIR_UNSAFE", "REBUILD_COPY_CHANGED", "REBUILD_PRIVATE_SCOPE_CHANGED"):
                     break
             except SecurityBoundaryError:
                 raise
@@ -3612,7 +3629,7 @@ class MiCloudBackupService:
                 if exc.code == "AUTH_EXPIRED":
                     raise
                 last_exc = exc
-                if exc.code in ("STAGING_DIR_UNSAFE", "REBUILD_COPY_CHANGED"):
+                if exc.code in ("STAGING_DIR_UNSAFE", "REBUILD_COPY_CHANGED", "REBUILD_PRIVATE_SCOPE_CHANGED"):
                     break
             except SecurityBoundaryError:
                 raise
@@ -7237,10 +7254,11 @@ class MiCloudBackupService:
                         for row in failed_rows:
                             if cancel_event.is_set():
                                 raise TaskCancelledError("任务已停止")
-                            if row.get("errorCode") in ("REBUILD_LOCAL_RETAINED", "REBUILD_COPY_CHANGED"):
-                                stats["failed"] += 1  # Do not turn a retained conflict into a successful empty retry.
-                                continue
                             item = node_map.get(str(row["itemId"]))
+                            if row.get("errorCode") == "REBUILD_LOCAL_RETAINED" or (
+                                    row.get("errorCode") == "REBUILD_COPY_CHANGED" and item is None):
+                                stats["failed"] += 1  # Keep unresolved conflicts; retry known copies via normal checks.
+                                continue
                             if item is None:
                                 stats["skipped"] += 1
                                 continue

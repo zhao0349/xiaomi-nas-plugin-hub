@@ -108,6 +108,42 @@ class ContinuedRebuildTest(unittest.TestCase):
                 self.assertEqual(book.get_synced_item("t", "f")["relPath"], rel)
                 self.assertEqual(book.list_failed_items("t"), [])
 
+    def test_drive_failed_copy_can_retry_after_user_restores_verified_bytes(self):
+        client = mock.Mock()
+        node = dict(id="f", type="file", name="original", parentId="0", size=0, sha1=digest(b""))
+        client.get_json.return_value = (200, {"code":0, "data":{"list":[node], "hasMore":False, "syncToken":"next"}})
+        with f._isolated_micloud_fixture(lambda *_: client) as (svc, _, data, aid):
+            tid = svc.save_task(dict(accountId=aid, name="drive", taskType="drive", targetDir=ROOT,
+                driveScope="all", driveSyncMode="strict", schedule="manual"))["task"]["id"]
+            task, book = svc._tasks[tid], svc._get_ledger(aid)
+            svc._prepare_pending_root_for_write(task, ROOT)
+            root = data/"backup"
+            root.mkdir(exist_ok=True)
+            original, copy = root/"original", root/"copy"
+            original.write_bytes(b"retain me")
+            copy.write_bytes(b"edited locally")
+            book.commit_rebuild(tid, scope=f.ledger.rebuild_scope(task), synced_items=[verified("f", "copy")],
+                decisions=[decision("f", "original", "keep_both", "copy")])
+
+            def run(mode, status):
+                svc.enqueue_task(tid, mode=mode)
+                self.assertTrue(svc.run_next_job_sync())
+                completed = svc.list_runs(task_id=tid, limit=1)[0]
+                self.assertEqual(completed["status"], status, completed)
+                self.assertEqual(original.read_bytes(), b"retain me")
+
+            run("sync", "failed")
+            self.assertEqual(book.list_failed_items(tid)[0]["errorCode"], "REBUILD_COPY_CHANGED")
+            run("retry_failed", "failed")
+            self.assertEqual(copy.read_bytes(), b"edited locally")
+            self.assertTrue(book.list_failed_items(tid))
+
+            copy.write_bytes(b"version one")
+            run("retry_failed", "succeeded")
+            self.assertEqual(copy.read_bytes(), b"")
+            self.assertEqual(book.get_synced_item(tid, "f")["relPath"], "copy")
+            self.assertEqual(book.list_failed_items(tid), [])
+
     def test_sparse_drive_delta_rechecks_full_inventory_without_publishing_a_fake_empty_file(self):
         client, calls, pages = mock.Mock(), [], {}
         def listing(url):
