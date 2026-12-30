@@ -29,7 +29,7 @@
    - `TimePicker`：专用于 24 小时时间输入，默认精确到分，传入 `showSeconds` 后精确到秒，传入 `allowEndOfDay` 后支持结束时间 `24:00`（选到 24 时自动锁定分钟为 `00`）。桌面端保留分段键盘输入和时钟按钮，点击时钟按钮打开带下方「取消 / 确定」按钮的毛玻璃分列滚轮浮层；手机端则呈现整块可点按钮，点击后直接弹出统一底部多列滚轮，滑动并点击「确定」后写入新值。
    - `FolderBrowserModal`：嵌套在父表单之上的单层分级目录浏览器，支持单层退出不丢失父表单已填内容。
 4. **跨端智能下载**：
-   - `nasDownload.ts`：统一识别 `lan_browser`、`mobile_app_webview`（Android `normal_download`）与 `desktop_micro_app`（Windows `get_pool_info` + `microApp.dispatch`）三类下载通道；局域网浏览器优先触发同源流式直链或本地 `Blob` 下载，小米客户端则仅在校验原生桥接就绪后按需调用服务端暂存接口并拉起客户端原生下载队列，同时严格阻止回退到失效的直链导航（由 Hub 诊断导出与 NVR 录像/抓拍共用）。
+   - `nasDownload.ts`：统一识别 `lan_browser`、`mobile_app_webview`（Android `normal_download`）与 `desktop_micro_app`（Windows `get_pool_info` + `microApp.dispatch`）三类下载通道；局域网浏览器下载诊断 ZIP 时，由已登录的面板取得文件后交给浏览器保存，避免系统下载器需另行验证自签证书；NVR 录像仍走流式直链，抓拍可使用本地 `Blob`，小米客户端则仅在校验原生桥接就绪后按需调用服务端暂存接口并拉起客户端原生下载队列，同时严格阻止回退到失效的直链导航（由 Hub 诊断导出与 NVR 录像/抓拍共用）。
 
 ## 2. 关键工程纪律与构建门禁
 

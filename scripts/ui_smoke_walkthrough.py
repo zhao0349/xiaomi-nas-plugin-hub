@@ -15,6 +15,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -26,12 +27,13 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.chromium_cdp import CDPClient, find_chromium_binary
 from scripts.check_picker_interactions import check_picker_interactions
 
+from hub.diagnostics import build_diagnostics_filename
 from hub.installer import HubInstaller
 from hub.manifest import CATEGORY_LABELS
 from hub.notification_reporter import HubNotificationReporter
 from hub.registry import atomic_write_json
 from hub.security import DataPoolSandbox
-from hub.server import HubWebServer
+from hub.server import COOKIE_NAME, HubWebServer
 from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
 from hub.services.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
@@ -547,6 +549,33 @@ def validate_expected_inner_checks(captures: list[dict[str, Any]]) -> list[str]:
         if not isinstance(cw_val, (int, float)) or abs(float(cw_val) - 440.0) > 1.0:
             failures.append(f"{auth_screen}: invalid lanAuthCard ({card})")
     return failures
+
+
+def verify_lan_diagnostics_zip(cdp: CDPClient, origin: str, directory: Path, wait_u) -> None:
+    # The signed-in page can authenticate with its session header even when a
+    # separate download request cannot use its cookie. Validate the saved ZIP.
+    cookie = next(c for c in cdp.call("Network.getCookies", {"urls": [origin]})["cookies"]
+                  if c["name"] == COOKIE_NAME)
+    directory.mkdir()
+    cdp.call("Browser.setDownloadBehavior", {"behavior": "allow", "downloadPath": str(directory)})
+    try:
+        cdp.call("Network.deleteCookies", {"name": COOKIE_NAME, "url": origin})
+        wait_u("Boolean(document.querySelector('[data-testid=hg-diagnostics-download-btn]:not(:disabled)'))")
+        cdp.eval_js("document.querySelector('[data-testid=hg-diagnostics-download-btn]').click()")
+        deadline = time.monotonic() + 10
+        while not (archive := next(directory.glob("*.zip"), None)) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if archive is None:
+            raise AssertionError("LAN diagnostics did not save a ZIP")
+        with zipfile.ZipFile(archive) as zf:
+            report = json.loads(zf.read("diagnostics.json"))
+            assert report["scope"]["kind"] == "overview"
+            assert archive.stem == Path(build_diagnostics_filename(report["generatedAt"])).stem
+            assert zf.read("diagnostics.txt").decode("utf-8").strip()
+    finally:
+        cdp.call("Network.setCookie", {"url": origin, **{k: cookie[k] for k in
+            ("name", "value", "path", "secure", "httpOnly", "sameSite", "expires")}})
+        cdp.call("Browser.setDownloadBehavior", {"behavior": "default"})
 
 
 def verify_update_check_focus(cdp: CDPClient, wait_u, press) -> None:
@@ -1186,6 +1215,9 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.querySelector('.hg-lan-auth-card form button[type=\"submit\"]')?.click()")
             wait_u("Boolean(document.getElementById('pluginGrid'))", 10.0)
             wait_for_market_icons()
+            choose_menu_item("hubMoreMenuBtn", "diagnosticsBtn")
+            verify_lan_diagnostics_zip(cdp, f"http://127.0.0.1:{lan_p}/", root / "diag-downloads", wait_u)
+            esc()
             choose_menu_item("hubMoreMenuBtn", "changeLanPasswordBtn")
             wait_u("Boolean(document.getElementById('new-lan-password'))", 5.0)
             snap("08a_desktop_chromium_lan_reset_light", "desktop_chromium")
