@@ -28,6 +28,7 @@ from unittest import mock
 
 import importlib.util
 
+from hub.services import xiaomi_auth
 from hub.services import xiaomi_crypto as crypto_openssl
 from hub.services import xiaomi_e2ee as e2ee
 
@@ -351,8 +352,8 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
             try:
                 with mock.patch.dict(os.environ, {"TZ": "UTC-8"}):
                     time.tzset()
-                    self.assertEqual(auth._http_date_timestamp("Wed, 01 Jan 2025 00:01:00"), server_ts + 60)
-                    self.assertEqual(auth._response_date_timestamp({"Date": "Wed, 01 Jan 2025 00:00:00"}), server_ts)
+                    self.assertEqual(xiaomi_auth.http_date_timestamp("Wed, 01 Jan 2025 00:01:00"), server_ts + 60)
+                    self.assertEqual(xiaomi_auth.response_date_timestamp({"Date": "Wed, 01 Jan 2025 00:00:00"}), server_ts)
                     self.assertEqual(auth.parse_set_cookie_pairs(headers), valid)
             finally:
                 time.tzset()

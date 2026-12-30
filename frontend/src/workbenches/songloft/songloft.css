@@ -27,6 +27,8 @@ html, .hg-app-shell[data-host-channel="desktop_micro_app"] > .hg-desktop-scrollp
 .sl-login-link-field { width: 100%; }
 .sl-login-link-field .hg-input { width: 100%; min-width: 0; }
 .sl-login-stack { display: grid; gap: 12px; }
+.sl-redirect-panel { justify-items: stretch; }
+.sl-redirect-panel .hg-modal-info-box { margin: 0; }
 .sl-login-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-start; }
 .sl-login-twofa-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .sl-login-grow { flex: 1 1 160px; min-width: 0; }

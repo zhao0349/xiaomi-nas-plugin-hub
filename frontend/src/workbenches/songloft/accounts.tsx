@@ -10,13 +10,59 @@ import {
 } from '../../components/XiaomiAccountLoginModal';
 import { detectFrontendHostChannel, type FrontendHostChannel } from '../../lib/navigation';
 import { encodeQrMatrix } from '../../lib/qrSvg';
-import { post, read, SongloftApiError, useAction, useRead } from './client';
+import { post, read, SongloftApiError, useRead } from './client';
 import { BindingAttempt } from './bindingAttempt';
 
 interface Login { accountId: string; loginUrl: string; qrUrl: string }
 
-type LoginTab = 'qr' | 'password' | 'import';
+type LoginTab = 'qr' | 'password' | 'import' | 'redirect';
 type TwofaChannel = 'device_push' | 'device_code' | 'phone' | 'email';
+
+const XIAOMI_AUTH_URL_RE = /^https:\/\/(?:[a-z0-9-]+\.)*account\.xiaomi\.com(?::443)?(?:[/?#][^\s\\]*)?$/i;
+
+function isQrBackedTab(tab: LoginTab): boolean {
+  return tab === 'qr' || tab === 'redirect';
+}
+
+export function getSongloftLoginTabs(channel: FrontendHostChannel): Array<{ id: LoginTab; label: string }> {
+  const base: Array<{ id: LoginTab; label: string }> = [
+    { id: 'qr', label: '扫码登录' },
+    { id: 'password', label: '账号密码' },
+    { id: 'import', label: '导入登录凭据' },
+  ];
+  if (channel === 'lan_browser') {
+    base.push({ id: 'redirect', label: '跳转登录' });
+  }
+  return base;
+}
+
+export function openXiaomiAuthPopup(
+  url: string,
+  win?: {
+    screenX?: number;
+    screenY?: number;
+    outerWidth?: number;
+    outerHeight?: number;
+    open?: (url: string, target: string, features: string) => unknown;
+  },
+): boolean {
+  if (!XIAOMI_AUTH_URL_RE.test(url)) return false;
+  const targetWin = win ?? (typeof window !== 'undefined' ? window : undefined);
+  if (!targetWin || typeof targetWin.open !== 'function') return false;
+  const width = 480;
+  const height = 680;
+  const screenX = Number.isFinite(targetWin.screenX) ? Number(targetWin.screenX) : 0;
+  const screenY = Number.isFinite(targetWin.screenY) ? Number(targetWin.screenY) : 0;
+  const outerWidth = Number.isFinite(targetWin.outerWidth) && Number(targetWin.outerWidth) > 0
+    ? Number(targetWin.outerWidth) : width;
+  const outerHeight = Number.isFinite(targetWin.outerHeight) && Number(targetWin.outerHeight) > 0
+    ? Number(targetWin.outerHeight) : height;
+  const left = Math.max(0, Math.round(screenX + (outerWidth - width) / 2));
+  const top = Math.max(0, Math.round(screenY + (outerHeight - height) / 2));
+  const features = `popup=yes,width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=yes,noopener,noreferrer`;
+  targetWin.open(url, '_blank', features);
+  return true;
+}
 
 interface TwofaChannelOption {
   channel: TwofaChannel;
@@ -202,9 +248,6 @@ export function SongloftLoginCode({
     {link && <>
       {channel !== 'lan_browser' && <p className="xiaomi-login-hint">也可以复制授权链接，在系统浏览器中打开。</p>}
       <div className="sl-login-links">
-        {channel === 'lan_browser' && (
-          <a className="hg-btn" href={link} target="_blank" rel="noopener noreferrer" data-testid="sl-open-auth-link">打开小米授权页</a>
-        )}
         <button type="button" className="hg-btn" onClick={() => void copy()} data-testid="sl-copy-auth-link">复制授权链接</button>
       </div>
       {copyState === 'copied' && <p className="xiaomi-login-hint" role="status">授权链接已复制。</p>}
@@ -219,17 +262,24 @@ export function SongloftLoginCode({
   </XiaomiLoginQrPanel>;
 }
 
-export function SongloftAccounts({ revision, onRefresh }: { revision: number; onRefresh: () => void }) {
+export function SongloftAccounts({
+  revision, onRefresh, hostChannel,
+}: { revision: number; onRefresh: () => void; hostChannel?: FrontendHostChannel }) {
   const { data, error: readError } = useRead<{ accounts: { id: string; name: string; loggedIn: boolean }[] }>('accounts', revision);
+  const channel = useMemo(() => hostChannel ?? detectFrontendHostChannel(), [hostChannel]);
   const [modalOpen, setModalOpen] = useState(false);
   const [tab, setTab] = useState<LoginTab>('qr');
   const [login, setLogin] = useState<Login | null>(null);
   const attemptRef = useRef<BindingAttempt | null>(null);
+  const qrRequestSeqRef = useRef(0);
+  const noticeEpochRef = useRef(0);
+  const needsRefreshOnCloseRef = useRef(false);
+  const [qrBusy, setQrBusy] = useState(false);
+  const [qrError, setQrError] = useState('');
   const [cancelling, setCancelling] = useState(false);
   const [progress, setProgress] = useState('');
   const [pollError, setPollError] = useState('');
   const [errorSequence, setErrorSequence] = useState(0);
-  const { error, busy, run } = useAction();
 
   // Password / captcha / 2FA state
   const [credBusy, setCredBusy] = useState(false);
@@ -313,9 +363,14 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
   }, [clearPasswordChallenge]);
 
   const completeBinding = useCallback(() => {
+    noticeEpochRef.current += 1;
+    needsRefreshOnCloseRef.current = false;
     stopPushPolling();
     pwFlowRef.current = '';
     setModalOpen(false);
+    setQrBusy(false);
+    setQrError('');
+    setCancelling(false);
     setCredBusy(false);
     setCredError('');
     setPollError('');
@@ -359,12 +414,15 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
 
   const stopWaiting = async (attempt: BindingAttempt, problem?: string) => {
     if (attemptRef.current !== attempt || attempt.signal.aborted) return;
+    const epoch = noticeEpochRef.current;
     setCancelling(true); setLogin(null); setProgress('正在结束扫码并核对绑定状态…');
     const acknowledged = await attempt.cancel();
-    if (attemptRef.current !== attempt) return;
-    attemptRef.current = null;
-    setCancelling(false);
+    if (attemptRef.current === attempt) {
+      attemptRef.current = null;
+      setCancelling(false);
+    }
     onRefresh();
+    if (noticeEpochRef.current !== epoch) return;
     if (problem) {
       setPollError(problem);
       setErrorSequence(seq => seq + 1);
@@ -390,11 +448,10 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
         attempt.finish();
         attemptRef.current = null;
         setLogin(null);
-        onRefresh();
         if (result.state === 'success') {
-          setModalOpen(false);
-          setProgress('小米账号已绑定。');
+          completeBinding();
         } else {
+          onRefresh();
           setProgress('');
           setPollError(result.message || '扫码未完成，请重新绑定。');
           setErrorSequence(seq => seq + 1);
@@ -409,20 +466,22 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
   }, [login]);
 
   function startQrAttempt() {
-    if (attemptRef.current || busy || cancelling) return;
+    if (attemptRef.current || qrBusy || cancelling) return;
+    const seq = ++qrRequestSeqRef.current;
+    setQrBusy(true);
+    setQrError('');
     setProgress('正在获取二维码…');
     setPollError('');
-    setErrorSequence(seq => seq + 1);
-    void run(async () => {
-      const attempt = new BindingAttempt(accountId => post('auth/cancel', { accountId }));
-      attemptRef.current = attempt;
+    setErrorSequence(s => s + 1);
+    const attempt = new BindingAttempt(accountId => post('auth/cancel', { accountId }));
+    attemptRef.current = attempt;
+    void (async () => {
       try {
         const code = await post<Login>('auth/qrcode');
         if (!code.accountId) throw new Error('扫码会话创建失败，请重试。');
-        if (!attempt.attach(code.accountId) || attemptRef.current !== attempt) return;
+        if (!attempt.attach(code.accountId) || attemptRef.current !== attempt || qrRequestSeqRef.current !== seq) return;
         const qrUrl = /^data:image\/(?:png|jpeg|gif);base64,./.test(code.qrUrl) ? code.qrUrl : '';
-        const loginUrl = /^https:\/\/(?:[a-z0-9-]+\.)*account\.xiaomi\.com(?::443)?(?:[/?#][^\s\\]*)?$/i.test(code.loginUrl)
-          ? code.loginUrl : '';
+        const loginUrl = XIAOMI_AUTH_URL_RE.test(code.loginUrl) ? code.loginUrl : '';
         if (!qrUrl && !loginUrl) {
           await stopWaiting(attempt, '无法获取有效的二维码，请重试。');
           return;
@@ -430,18 +489,25 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
         setLogin({ accountId: code.accountId, qrUrl, loginUrl });
         setProgress('等待授权中…');
       } catch (e) {
-        if (attemptRef.current !== attempt || attempt.signal.aborted) return;
+        if (attemptRef.current !== attempt || attempt.signal.aborted || qrRequestSeqRef.current !== seq) return;
         attempt.finish();
         attemptRef.current = null;
         setProgress('');
-        throw e;
+        setQrError(e instanceof Error ? e.message : '请求失败，请重试。');
+        setErrorSequence(s => s + 1);
+      } finally {
+        if (qrRequestSeqRef.current === seq) setQrBusy(false);
       }
-    });
+    })();
   }
 
   function startLogin() {
-    if (attemptRef.current || busy || cancelling) return;
+    if (attemptRef.current || qrBusy || cancelling) return;
+    noticeEpochRef.current += 1;
+    needsRefreshOnCloseRef.current = false;
     resetCredentialForms();
+    setQrError('');
+    setPollError('');
     setTab('qr');
     setModalOpen(true);
     startQrAttempt();
@@ -450,28 +516,43 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
   const handleTabChange = (next: string) => {
     const nextTab = next as LoginTab;
     if (nextTab === tab) return;
+    const leavingQr = isQrBackedTab(tab) && !isQrBackedTab(nextTab);
+    const enteringQr = isQrBackedTab(nextTab);
     credentialRequests.current.cancel();
     setCredBusy(false);
     setCredError('');
     setPollError('');
+    setQrError('');
     if (tab === 'password') clearPasswordChallenge(true);
-    if (tab === 'qr' && nextTab !== 'qr') {
+    if (leavingQr) {
+      noticeEpochRef.current += 1;
+      qrRequestSeqRef.current += 1;
+      setQrBusy(false);
+      setCancelling(false);
+      setLogin(null);
+      setProgress('');
       const attempt = attemptRef.current;
-      if (attempt) void stopWaiting(attempt);
-      else setLogin(null);
+      attemptRef.current = null;
+      if (attempt) void attempt.cancel().then(() => onRefresh());
     }
     setTab(nextTab);
-    if (nextTab === 'qr' && modalOpen && !attemptRef.current && !busy && !cancelling) {
+    if (enteringQr && modalOpen && !attemptRef.current && !qrBusy && !cancelling) {
       startQrAttempt();
     }
   };
 
   const closeModal = () => {
+    const shouldRefresh = needsRefreshOnCloseRef.current || (twofaChannel === 'device_push' && twofaSent);
+    needsRefreshOnCloseRef.current = false;
+    qrRequestSeqRef.current += 1;
+    setQrBusy(false);
+    setQrError('');
     setModalOpen(false);
     setPollError('');
     resetCredentialForms();
     const attempt = attemptRef.current;
     if (attempt) void stopWaiting(attempt);
+    else if (shouldRefresh) onRefresh();
   };
 
   const showChallenge = useCallback((resp: PasswordStartResp, preserveCode = false) => {
@@ -544,10 +625,14 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
         setCaptchaCode('');
       }
       if (recovery === 'refresh') {
+        needsRefreshOnCloseRef.current = true;
         message += '（验证码状态未知，请先刷新验证码再继续；也可关闭窗口查看账号是否已绑定。）';
       } else if (recovery === 'check-account') {
+        needsRefreshOnCloseRef.current = true;
         message += '（登录结果未知，请先关闭窗口查看账号列表，确认未绑定后再登录。）';
       }
+    } else if (!(err instanceof SongloftApiError && err.status > 0 && err.code !== null)) {
+      needsRefreshOnCloseRef.current = true;
     }
     showCredError(message);
     return false;
@@ -577,6 +662,7 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
       } else if (resp.status === 'twofa_required' && resp.flowId) {
         applyTwofaResp(resp);
       } else {
+        needsRefreshOnCloseRef.current = true;
         clearPasswordChallenge();
         showCredError('登录验证响应不完整，请重新点击「登录」。');
       }
@@ -693,6 +779,7 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
       } else if (resp.status === 'completed' && resp.account) {
         completeBinding();
       } else {
+        needsRefreshOnCloseRef.current = true;
         clearPasswordChallenge();
         showCredError('验证响应不完整，请查看账号列表后重新登录。');
       }
@@ -722,6 +809,9 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
       }
     } catch (e) {
       if (credentialRequests.current.isCurrent(request)) {
+        if (!(e instanceof SongloftApiError && e.status > 0 && e.code !== null)) {
+          needsRefreshOnCloseRef.current = true;
+        }
         showCredError(e instanceof Error ? e.message : '导入凭据验证失败');
       }
     } finally {
@@ -742,17 +832,24 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
     }
   };
 
-  const modalError = tab === 'qr' ? (error || pollError) : credError;
+  const modalError = isQrBackedTab(tab) ? (qrError || pollError) : credError;
   const triggerLabel = cancelling
     ? '正在核对…'
-    : (busy && modalOpen && tab === 'qr')
+    : (qrBusy && modalOpen && isQrBackedTab(tab))
       ? '正在获取二维码…'
       : accounts.length ? '绑定其他账号' : '绑定小米账号';
 
+  const tabs = useMemo(() => getSongloftLoginTabs(channel), [channel]);
+
   const actions = tab === 'qr' ? (
     !login ? (
-      <button type="button" className="hg-btn hg-btn-primary" disabled={busy || cancelling}
+      <button type="button" className="hg-btn hg-btn-primary" disabled={qrBusy || cancelling}
         data-testid="sl-qr-retry-btn" onClick={startQrAttempt}>重新获取二维码</button>
+    ) : null
+  ) : tab === 'redirect' ? (
+    !login ? (
+      <button type="button" className="hg-btn hg-btn-primary" disabled={qrBusy || cancelling}
+        data-testid="sl-qr-retry-btn" onClick={startQrAttempt}>重新获取授权链接</button>
     ) : null
   ) : tab === 'password' ? (
     twofaChannel && !twofaSent ? (
@@ -799,7 +896,7 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
     {!modalOpen && progress && <p role="status">{progress}</p>}
     {readError && <p role="alert" className="hg-modal-danger-box">{readError}</p>}
     <div className="sl-row">
-      <button className="hg-btn" type="button" aria-disabled={busy || cancelling || modalOpen}
+      <button className="hg-btn" type="button" aria-disabled={qrBusy || cancelling || modalOpen}
         id="sl-bind-account-btn" data-testid="sl-bind-account-btn" onClick={() => { if (!modalOpen) startLogin(); }}>
         {triggerLabel}
       </button>
@@ -816,20 +913,50 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
       errorSequence={errorSequence}
       onClose={closeModal}
       cancelDisabled={false}
-      tabs={[
-        { id: 'qr', label: '扫码登录' },
-        { id: 'password', label: '账号密码' },
-        { id: 'import', label: '导入 cURL / passToken' },
-      ]}
+      tabs={tabs}
       tab={tab}
       onTabChange={handleTabChange}
       actions={actions}
     >
       {tab === 'qr' ? (
-        login ? <SongloftLoginCode key={login.accountId} login={login} statusMessage={progress} onInvalid={() => {
+        login ? <SongloftLoginCode key={login.accountId} login={login} statusMessage={progress} channel={channel} onInvalid={() => {
           const attempt = attemptRef.current;
           if (attempt) void stopWaiting(attempt, '二维码图片无法显示，请重新获取。');
         }} /> : <XiaomiLoginQrPanel image="" placeholder="暂未获取到二维码" statusMessage={progress} />
+      ) : null}
+
+      {tab === 'redirect' && channel === 'lan_browser' ? (
+        <div className="sl-login-stack sl-redirect-panel" data-testid="sl-redirect-panel">
+          <p className="hg-modal-info-box">
+            点击下方按钮后，将弹出独立的小米账号官方授权窗口；请在窗口中登录并确认授权，完成后本页面会自动完成绑定。
+          </p>
+          <p className="xiaomi-login-hint">
+            如果当前浏览器尚未登录小米官网，可在弹出窗口内先登录小米账号，再继续完成授权。
+          </p>
+          <p className="xiaomi-login-hint" role="status">{progress || '正在获取授权链接…'}</p>
+          <div className="sl-login-links">
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              disabled={!login?.loginUrl || qrBusy || cancelling}
+              data-testid="sl-open-auth-link"
+              onClick={() => { if (login?.loginUrl) openXiaomiAuthPopup(login.loginUrl); }}
+            >
+              打开小米授权窗口
+            </button>
+            {login?.loginUrl ? (
+              <a
+                className="hg-btn"
+                href={login.loginUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                data-testid="sl-open-auth-tab"
+              >
+                在新标签页打开
+              </a>
+            ) : null}
+          </div>
+        </div>
       ) : null}
 
       {tab === 'password' ? (

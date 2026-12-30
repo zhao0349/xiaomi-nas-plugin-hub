@@ -48,6 +48,7 @@ function DesktopCases() {
 }
 function App() {
   const [modal, setModal] = useState('');
+  const [slRev, setSlRev] = useState(0);
   return <>
     <button id="open-folder" onClick={()=>setModal('folder')}>Folder</button>
     <button id="open-stack" onClick={()=>setModal('stack')}>Stack</button>
@@ -58,7 +59,7 @@ function App() {
     {modal==='backup' && <MiCloudBackupWorkbench/>}
     <button id="open-songloft" onClick={()=>{setInlineWorkbenchRuntimeContext('songloft',
       {basePath:'/fixture',marketPath:'/'});setModal('songloft')}}>Songloft</button>
-    {modal==='songloft' && <SongloftAccounts revision={0} onRefresh={()=>{}}/>}
+    {modal==='songloft' && <SongloftAccounts revision={slRev} onRefresh={()=>setSlRev(v=>v+1)}/>}
     <NvrRecordingModePicker ctx={{basePath:'/fixture'}} camera={{id:'demo',recordingMode:'motion',motionSensitivity:'medium'}}
       disabled={false} onUpdated={()=>{}}/>
     <Wheel allDisabled={false}/><Wheel allDisabled={true}/>
@@ -312,15 +313,33 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
           const respond=data=>Response.json({ok:true,...data});
           if (path.includes('recording-mode') || path.endsWith('runs/settings'))
             return new Promise(done=>{window.answer=data=>done(respond(data));});
-          if(path.endsWith('/accounts')) return respond({accounts:[]});
+          if(path.endsWith('/accounts')) {
+            window.slAccountsFetches = (window.slAccountsFetches || 0) + 1;
+            return respond({accounts:window.slAccounts || []});
+          }
           if(path.endsWith('/auth/qrcode')) {
             const qr=respond({accountId:'sample',loginUrl:'https://account.xiaomi.com/'});
             return window.delayQr ? new Promise(done=>{window.finishQr=()=>done(qr)}) : qr;
           }
-          if(path.endsWith('/auth/poll')) return respond({state:'expired',message:'二维码已过期'});
+          if(path.endsWith('/auth/poll')) {
+            if (window.slPollFail) return Response.json({ok:false,error:'轮询失败'}, {status:500});
+            return respond({state:'expired',message:'二维码已过期'});
+          }
           if(path.endsWith('/auth/cancel')) {
             window.cancelledQr=JSON.parse(init.body).accountId;
+            if (window.delayCancel) return new Promise(done=>{window.releaseLateCancel=()=>done(respond({}))});
             return respond({});
+          }
+          if(path.endsWith('/auth/password/start')) {
+            return respond({status:'twofa_required',flowId:'pw-1',channel:'phone',maskedTarget:'188****0001',challengeSent:true,
+              availableChannels:[{channel:'phone',label:'手机短信',maskedTarget:'188****0001'}]});
+          }
+          if(path.endsWith('/auth/password/verify')) {
+            return Response.json({ok:false,error:'网关超时'}, {status:502});
+          }
+          if(path.endsWith('/auth/import')) {
+            window.slAccounts = [{id:'123456',name:'12****56',loggedIn:true}];
+            return respond({account:window.slAccounts[0]});
           }
           if(path.includes('/tasks/rebuild-report?taskId=t&runId=report')) return new Response(window.reportBody || '/demo/files/仅本地.txt', {
             headers:{'Content-Type':'text/plain; charset=utf-8'}});
@@ -359,6 +378,44 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         wait("q('.sl-form [role=status]')?.textContent.includes('已取消获取二维码')")
         js("window.finishQr()")
         wait("window.cancelledQr==='sample' && !q('[data-testid=sl-login-dialog]')")
+
+        # Ambiguous password/2FA error refreshes the account list when closing the modal.
+        js("window.delayQr=false; window.slAccounts=[]; window.slAccountsFetches=0")
+        js("q('#sl-bind-account-btn').click()")
+        wait("!!q('[data-testid=sl-login-dialog]')")
+        js("[...q('[data-testid=sl-login-dialog]').querySelectorAll('[role=tab]')][1].click()")
+        wait("!!q('[data-testid=sl-pw-account-input]')")
+        js("""(()=>{
+          const set=(sel,v)=>{const el=q(sel); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,v); el.dispatchEvent(new Event('input',{bubbles:true}));};
+          set('[data-testid=sl-pw-account-input]','13800138000');
+          set('[data-testid=sl-pw-password-input]','secret');
+        })()""")
+        js("q('[data-testid=sl-pw-submit-btn]').click()")
+        wait("!!q('[data-testid=sl-2fa-input]')")
+        js("""(()=>{const el=q('[data-testid=sl-2fa-input]'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,'123456'); el.dispatchEvent(new Event('input',{bubbles:true}));})()""")
+        js("q('[data-testid=sl-2fa-submit-btn]').click()")
+        wait("q('[data-testid=sl-login-error]')?.textContent.includes('登录结果未知')")
+        js("window.slAccounts=[{id:'p2-acct',name:'P2 Bound',loggedIn:true}]; window.slAccountsFetches=0")
+        press('Escape')
+        wait("!q('[data-testid=sl-login-dialog]') && window.slAccountsFetches>=1 && q('.sl-form').textContent.includes('P2 Bound')")
+
+        # A delayed cancellation notice from a left tab must not overwrite the new success notice.
+        js("window.slAccounts=[]; window.slPollFail=true; window.delayCancel=true; window.releaseLateCancel=null")
+        js("q('#sl-bind-account-btn').click()")
+        wait("typeof window.releaseLateCancel==='function'")
+        js("[...q('[data-testid=sl-login-dialog]').querySelectorAll('[role=tab]')][2].click()")
+        wait("!!q('[data-testid=sl-import-uid-input]')")
+        js("""(()=>{
+          const set=(sel,v)=>{const el=q(sel); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,v); el.dispatchEvent(new Event('input',{bubbles:true}));};
+          set('[data-testid=sl-import-uid-input]','123456');
+          set('[data-testid=sl-import-passtoken-input]','tok-demo');
+        })()""")
+        js("q('[data-testid=sl-import-submit-btn]').click()")
+        wait("!q('[data-testid=sl-login-dialog]') && q('.sl-form [role=status]')?.textContent.includes('小米账号已绑定')")
+        js("window.releaseLateCancel()")
+        js("new Promise(resolve=>setTimeout(resolve,80))")
+        wait("q('.sl-form [role=status]')?.textContent.includes('小米账号已绑定') && q('.sl-form').textContent.includes('12****56')")
+        js("window.slPollFail=false; window.delayCancel=false")
 
         for control, move_away in (('[data-testid=nvr-mode-demo-option-continuous]', True),
                                    ('.nvr-motion-sensitivity [role=radio][aria-checked=true]', False)):
