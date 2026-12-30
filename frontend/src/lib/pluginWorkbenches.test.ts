@@ -87,7 +87,7 @@ import { isPrivateDirectoryNotEmptyMessage } from '../workbenches/micloudbackup/
 import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBackupWorkbench.tsx';
 import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
 import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
-import { getSongloftLoginTabs, openXiaomiAuthPopup, SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
+import { getRedirectStatusMessage, getSongloftLoginTabs, openXiaomiAuthPopup, SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
 import { SongloftApiError } from '../workbenches/songloft/client.ts';
 import {
   buildEndpointUrl,
@@ -3441,6 +3441,9 @@ test('Songloft QR authorization stays in account settings until opened and offer
       ['扫码登录', '账号密码', '导入登录凭据'],
     );
   }
+  assert.equal(getRedirectStatusMessage(true, ''), '正在获取授权链接…');
+  assert.equal(getRedirectStatusMessage(false, ''), '');
+  assert.equal(getRedirectStatusMessage(false, '等待授权中…'), '等待授权中…');
   const opened: Array<{ url: string; target: string; features: string }> = [];
   const fakeWin = {
     screenX: 100, screenY: 50, outerWidth: 1200, outerHeight: 800,
