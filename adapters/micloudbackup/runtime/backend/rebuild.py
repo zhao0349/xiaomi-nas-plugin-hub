@@ -682,8 +682,9 @@ def apply_validated_root(
 
     companions = companions or {}
     children = {}
-    for item in plan.entries:
-        if item.cloud and item.cloud.item_id in companions:
+    for item, action in actions:
+        # A companion already kept locally is outside the current copy decision.
+        if action not in ("defer", "keep_local") and item.cloud and item.cloud.item_id in companions:
             parent_id, ext = companions[item.cloud.item_id]
             if not ext.startswith(".") or "/" in ext:
                 raise RebuildError("invalid companion suffix")
@@ -718,6 +719,8 @@ def apply_validated_root(
             if action == "keep_both":
                 for child, ext in children.get(c.item_id, ()):
                     dest = candidate + ext
+                    if allow_copy_destination is not None and not allow_copy_destination(child.cloud, dest):
+                        break
                     _checked_path(sandbox, plan.host_root, plan.logical_root, dest)
                     k = _key(dest)
                     old = inspect_candidate(dest)

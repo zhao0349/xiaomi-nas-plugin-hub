@@ -320,6 +320,38 @@ class RebuildProviderTest(unittest.TestCase):
         self.assertEqual((self.backup / (actual+".xmp")).read_bytes(), b"metadata")
         self.assertFalse(self.book.list_rebuild_conflicts("new"))
 
+    def test_paired_copy_avoids_retained_names_even_after_local_files_move_away(self):
+        # Only the companion's new path is protected. Both decisions must still be executable together.
+        body, meta = b"cloud", b"metadata"
+        def media(name):
+            return [self.row(name, body, id="photo"),
+                    self.row(name + ".xmp", meta, id="sidecar:photo", generated=True,
+                             ledger=False, anchor="photo", suffix=".xmp")]
+        (self.backup / "old.jpg").write_bytes(b"local")
+        suffix = ".rebuild-" + digest(("photo:" + digest(body)).encode())[:12]
+        reserved = ["new.jpg.xmp", f"new{suffix}.jpg", f"new{suffix}-1.jpg.xmp"]
+        for name in reserved:
+            (self.backup / name).write_bytes(b"local")
+        inst = self.make_provider(media("old.jpg"), {"photo": body, "sidecar:photo": meta})
+        self.assertEqual(self.run_provider(inst)[0], "partial")
+        for name in reserved:
+            (self.backup / name).rename(self.backup / ("moved-" + name))
+        self.snapshots.append(provider.snapshot_from_allocated_rows(media("new.jpg"), complete=True))
+        with self.assertRaises(provider.RebuildUserError):
+            self.resolve(inst, {"photo": "keep_cloud"})
+        pending = self.book.list_rebuild_conflicts("new")
+        self.assertEqual({r["itemId"] for r in pending}, {"photo", "sidecar:photo"})
+        for row in pending:
+            self.assertCountEqual(row["allowedDecisions"], ["keep_local", "keep_both"])
+        self.assertEqual(self.resolve(inst, {"sidecar:photo": "keep_both"})[0], "succeeded")
+        copy = self.book.get_synced_item("new", "photo")["relPath"]
+        self.assertEqual((self.backup / copy).read_bytes(), body)
+        self.assertEqual((self.backup / (copy + ".xmp")).read_bytes(), meta)
+        self.assertEqual(self.book.get_rebuild_decision("new", "sidecar:photo")["actualPath"], copy + ".xmp")
+        for name in reserved:
+            self.assertFalse((self.backup / name).exists())
+            self.assertTrue(self.book.is_rebuild_path_retained("new", name))
+
     def test_drive_keep_both_keeps_allocated_path_and_actual_copy_reservation(self):
         with mock.patch.object(sys, "path", [str(proto.fixture.BACKEND_DIR), *sys.path]):
             from drive import allocate_drive_path_segments, resolve_drive_tree_rel_path

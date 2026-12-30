@@ -163,6 +163,7 @@ class RebuildUserError(RebuildError):
 def prepare_conflict_actions(pending, selected):
     """Apply the same persisted family rules before enqueue and again before writing."""
     requested = dict(selected)
+    paired = set()
     # A media file and its generated companion are one output family. An
     # explicit decision on either must be consistent with the other's
     # pending decision; otherwise a copied companion would detach from media.
@@ -178,13 +179,14 @@ def prepare_conflict_actions(pending, selected):
                 action not in row["allowedDecisions"] or action not in pending[anchor]["allowedDecisions"]):
             raise RebuildUserError("主文件和伴随文件的冲突处理方式须一致", code="REBUILD_CHANGED")
         requested[iid] = requested[anchor] = action
+        paired.update((iid, anchor))
     # Keep-local protects even a missing or previously identical output.
-    # With no original to retain, keep-both writes the cloud output in place,
-    # unless a companion belongs next to its primary's new copy.
+    # A missing original can still have a local owner. Only use the original
+    # name when it is writable and the output isn't part of a paired copy.
     for iid, action in tuple(requested.items()):
-        if action == "keep_both":
+        if action == "keep_both" and iid not in paired and "keep_cloud" in pending[iid]["allowedDecisions"]:
             info = json.loads(pending[iid]["itemJson"])
-            if info.get("status") == "cloud_only" and requested.get(info.get("anchor")) != "keep_both":
+            if info.get("status") == "cloud_only":
                 requested[iid] = "keep_cloud"
     for iid, action in requested.items():
         if action != "keep_local" and any(dep in pending and dep not in requested
@@ -295,11 +297,12 @@ class TaskRebuildProvider:
                     mediaType=m.get("mediaType", ""), mimeType=m.get("mimeType", ""), dateTakenMs=m.get("dateTakenMs", 0))
 
     @staticmethod
-    def _record_row(book, tid, row):
+    def _record_row(book, tid, row, *, pending_sidecar=""):
         book.record_synced_item(task_id=tid, item_id=row["itemId"], album_id=row["albumId"],
                                 is_shared=row["isShared"], file_name=row["fileName"], rel_path=row["relPath"],
                                 size_bytes=row["sizeBytes"], sha1=row["sha1"], disk_sha1=row["diskSha1"],
-                                media_type=row["mediaType"], mime_type=row["mimeType"], date_taken_ms=row["dateTakenMs"])
+                                media_type=row["mediaType"], mime_type=row["mimeType"], date_taken_ms=row["dateTakenMs"],
+                                pending_sidecar=pending_sidecar)
 
     @staticmethod
     def _group_paths(root, snap, conflicts):
@@ -322,7 +325,8 @@ class TaskRebuildProvider:
         return {paths[iid].rel_path for iid in ids if iid in paths}
 
     def _execute_root(self, source, task, plan, root, *, book, cancel, check_ownership, progress,
-                      stats, decisions=None, selected_ids=None, defer=(), segments=None, on_verified=None, omit_ids=()):
+                      stats, decisions=None, selected_ids=None, defer=(), segments=None, on_verified=None, omit_ids=(),
+                      retry_sidecar=""):
         snap = plan.context.snapshot
         scope = plan.context.scope
         tid = plan.context.task_id
@@ -333,6 +337,8 @@ class TaskRebuildProvider:
         def prepare(entry, path):
             source.prepare(entry, path, metadata=snap.item_metadata[entry.item_id], cancel=cancel)
         def can_copy(entry, path):
+            if book.is_rebuild_path_retained_by_other(tid, plan.key(root.logical_root, path), item_id=entry.item_id):
+                return False
             if scope.task_type != "drive":
                 return True
             return slots.get((snap.item_metadata[entry.item_id]["parentId"], drive_smb_name_key(path.rsplit("/", 1)[-1])),
@@ -357,9 +363,20 @@ class TaskRebuildProvider:
                 if on_verified is not None:
                     on_verified(v, row, logical)
                 elif row is not None:
-                    self._record_row(book, tid, row)
+                    self._record_row(book, tid, row, pending_sidecar=retry_sidecar)
                 else:
-                    book.record_rebuild_sidecar(tid, v.item_id, logical, v.disk_sha1)
+                    book.record_rebuild_sidecar(tid, v.item_id, logical, v.disk_sha1, finish_retry=bool(retry_sidecar))
+                if retry_sidecar:
+                    # One retry item has one outcome. Publish the primary now, but count success
+                    # only after the generated companion has been verified and recorded too.
+                    if row is not None:
+                        if e.status != "identical":
+                            stats["bytes"] += v.size
+                    elif entries[m["anchor"]].status == "identical":
+                        stats["skipped"] += 1
+                    else:
+                        stats["downloaded"] += 1
+                    continue
                 if e.status == "identical" and e.rel_path == v.rel_path:
                     stats["reused"] = stats.get("reused", 0) + 1
                     stats["skipped"] += 1
@@ -393,6 +410,10 @@ class TaskRebuildProvider:
     def _ordinary_failure(self, book, source, plan, entry, stats, exc=None):
         c = entry.cloud
         m = plan.context.snapshot.item_metadata.get(c.item_id, {})
+        if m.get("anchor") and book.has_failed_item(plan.context.task_id, m["anchor"], "REBUILD_SIDECAR_PENDING"):
+            # The primary's retry row already survives a failed sidecar publication.
+            stats["failed"] += 1
+            return True
         payload_getter = getattr(source, "failure_payload", None)
         payload = payload_getter(c, m) if callable(payload_getter) else None
         if payload is None:
@@ -405,6 +426,13 @@ class TaskRebuildProvider:
         stats["failed"] += 1
         return True
 
+    @staticmethod
+    def _requires_conflict(book, plan, root, entry):
+        return (entry.status in ("different", "type_conflict")
+                or (entry.status == "unknown" and entry.local is not None)
+                or book.is_rebuild_path_retained_by_other(
+                    plan.context.task_id, plan.key(root.logical_root, entry.rel_path), item_id=entry.cloud.item_id))
+
     def _conflict_spec(self, book, plan, root, entry, *, linked=False, refresh_pending=False):
         c = entry.cloud
         m = plan.context.snapshot.item_metadata.get(c.item_id, {})
@@ -412,13 +440,23 @@ class TaskRebuildProvider:
         tid = plan.context.task_id
         code = ("REBUILD_TYPE_CONFLICT" if entry.status == "type_conflict" else
                 "REBUILD_UNKNOWN_DIGEST" if entry.status == "unknown" else "REBUILD_CONFLICT")
-        if entry.status == "different" or ((linked or refresh_pending) and entry.status in ("identical", "cloud_only")):
-            actions = ["keep_local", "keep_cloud", "keep_both"] if entry.local or linked else ["keep_local", "keep_cloud"]
+        path_retained = book.is_rebuild_path_retained_by_other(tid, logical, item_id=c.item_id)
+        # A paired decision must be executable for both paths, even on separate list pages.
+        anchor = m.get("anchor")
+        peer_id = anchor or f"sidecar:{c.item_id}"
+        companion = m if anchor else plan.context.snapshot.item_metadata.get(peer_id, {})
+        if not path_retained and (suffix := companion.get("suffix")):
+            peer_path = logical.removesuffix(suffix) if anchor else logical + suffix
+            path_retained = book.is_rebuild_path_retained_by_other(tid, peer_path, item_id=peer_id)
+        if entry.status == "different" or (entry.status in ("identical", "cloud_only")
+                                           and (linked or refresh_pending or path_retained)):
+            actions = ["keep_local", "keep_cloud"]
+            if entry.local or linked or path_retained:
+                actions.append("keep_both")
         elif entry.local is not None or entry.status == "type_conflict":
             actions = ["keep_local"]
         else:
             actions = []
-        path_retained = book.is_rebuild_path_retained_by_other(tid, logical, item_id=c.item_id)
         parent_retained = (
             "/" in logical
             and book.is_rebuild_path_retained_by_other(tid, logical.rpartition("/")[0], item_id=c.item_id)
@@ -456,14 +494,7 @@ class TaskRebuildProvider:
         snap = plan.context.snapshot
         tid = plan.context.task_id
         present = [mid for mid in sorted(member_ids) if mid in pending and mid in by_id]
-        has_family_conflict = any(
-            by_id[mid][1].status in ("different", "type_conflict")
-            or (by_id[mid][1].status == "unknown" and by_id[mid][1].local is not None)
-            or book.is_rebuild_path_retained_by_other(
-                tid, plan.key(by_id[mid][0].logical_root, by_id[mid][1].rel_path), item_id=mid,
-            )
-            for mid in present
-        )
+        has_family_conflict = any(self._requires_conflict(book, plan, *by_id[mid]) for mid in present)
         payload_getter = getattr(source, "failure_payload", None)
         for mid in present:
             root, e = by_id[mid]
@@ -725,7 +756,10 @@ class TaskRebuildProvider:
                     # original canonical export rather than its local copy name.
                     m["sourceSha1"] = previous["sourceSha1"]
                 linked_copy = m.get("anchor") and requested.get(m["anchor"]) == "keep_both"
-                if e.status in ("unknown", "type_conflict") or (action == "keep_both" and e.local is None and not linked_copy):
+                if e.status in ("unknown", "type_conflict") or (
+                    action == "keep_both" and e.local is None and not linked_copy
+                    and previous.get("status") != "cloud_only" and "keep_cloud" in pending[iid]["allowedDecisions"]
+                ):
                     raise RebuildUserError("本地冲突文件已变化，请重新核对", code="REBUILD_CHANGED")
                 if (action == "keep_cloud" and book.is_rebuild_path_retained_by_other(tid, current_logical, item_id=iid)) or (
                     action == "keep_both" and "/" in current_logical
@@ -759,8 +793,8 @@ class TaskRebuildProvider:
                 # A matching canonical export is not a substitute for an explicitly
                 # requested copy, or for Markdown rendered with the final attachment paths.
                 entries = tuple(replace(e, status="different") if e.cloud and e.cloud.item_id in writes
-                                and e.status == "identical" and (requested[e.cloud.item_id] == "keep_both"
-                                                               or e.cloud.item_id in relink)
+                                and ((e.status in ("identical", "cloud_only") and requested[e.cloud.item_id] == "keep_both")
+                                     or (e.status == "identical" and e.cloud.item_id in relink))
                                 else e for e in root.entries)
                 active_root = replace(root, entries=entries)
                 decisions = {e.rel_path: requested[e.cloud.item_id] for e in entries if e.cloud
@@ -782,7 +816,7 @@ class TaskRebuildProvider:
             _close(source)
 
     def reclassify_incomplete_items(self, task, *, ledger, item_ids, cancel, check_ownership, progress, stats):
-        """Re-check items that previously lacked cloud digests once metadata may have recovered."""
+        """Recheck recovered metadata and finish companion writes without downloading verified media again."""
         targets = {str(iid) for iid in item_ids if str(iid)}
         if not targets:
             return set()
@@ -813,11 +847,11 @@ class TaskRebuildProvider:
                 comp_pair = by_id.get(comp_id)
                 comp_e = comp_pair[1] if comp_pair and comp_pair[0] == root else None
                 comp_choice = book.get_rebuild_decision(tid, comp_id) if comp_e else None
-                primary_conflicts = e.status in ("different", "type_conflict", "unknown")
+                primary_conflicts = self._requires_conflict(book, plan, root, e)
                 comp_conflicts = bool(
                     comp_e and (
                         (comp_choice and comp_choice["action"] == "pending_conflict")
-                        or (not comp_choice and comp_e.status in ("different", "type_conflict", "unknown"))
+                        or (not comp_choice and self._requires_conflict(book, plan, root, comp_e))
                     )
                 )
                 if primary_conflicts or comp_conflicts:
@@ -849,16 +883,17 @@ class TaskRebuildProvider:
                     handled.add(iid)
                     continue
                 sel = {iid}
-                defer_set = set()
-                if comp_e:
-                    if comp_choice and comp_choice["action"] == "keep_local":
-                        defer_set.add(comp_e.rel_path)
-                    else:
-                        sel.add(comp_id)
+                side_path = ""
+                if comp_e and not (comp_choice and comp_choice["action"] == "keep_local"):
+                    sel.add(comp_id)
+                    side_path = comp_e.rel_path
+                def report(path, *, advance=True):
+                    retrying(path, advance=advance and (not side_path or path == side_path))
                 self._execute_root(
                     source, task, plan, root, book=book, cancel=cancel,
-                    check_ownership=check_ownership, progress=retrying, stats=stats,
-                    selected_ids=sel, defer=defer_set, segments=segments,
+                    check_ownership=check_ownership, progress=report, stats=stats,
+                    selected_ids=sel, segments=segments,
+                    retry_sidecar=side_path.rsplit("/", 1)[-1],
                 )
                 if plan.context.scope.task_type == "drive":
                     node_segs = [s for s in segments if s[1] == iid]

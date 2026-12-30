@@ -1,11 +1,13 @@
 """Media provider regressions using synthetic cloud pages and a temporary owner pool."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import threading
 import unittest
 import urllib.parse
+from itertools import product
 from unittest import mock
 
 from tests import test_micloudbackup_backend as fixture
@@ -613,6 +615,112 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             self.request("tasks/run", {"taskId": tid})
             self.assertTrue(svc.run_next_job_sync())
             self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["downloadedCount"], 0)
+
+    def test_recovered_media_retries_only_unfinished_companion_after_publish_failure(self):
+        for kind, resume in (("gallery", "retry-failed"), ("gallery", "run"), ("recorder", "retry-failed")):
+            client = _MediaClient()
+            client.photo_sha, client.omit_recording_sha = "missing", True
+            with self.subTest(kind=kind, resume=resume), fixture._isolated_micloud_fixture(lambda *_: client) as (svc, _, data, aid):
+                self.svc, self.app = svc, fixture.mcb_app.create_application(svc)
+                if kind == "gallery":
+                    iid, rel, suffix, raw = "a", "相机/photo.jpg", ".xmp", JPEG
+                    options = dict(selectedAlbumIds=["1"], dirPreset="album_flat", xmpSidecar=True, exifBackfillJpeg=True)
+                else:
+                    iid, rel, suffix, raw = "r1", "clip.mp3", ".json", MP3
+                    options = dict(selectedCategories=["recorder"], dirPreset="flat", metadataSidecar=True, audioTagBackfillMp3=False)
+                task = dict(name="重试伴随文件", taskType=kind, accountId=aid, schedule="manual",
+                            targetDir="/nas/pool0/u100/data/archive", **options)
+                tid, _ = self.start_rebuild(task, "failed")
+                book = svc._get_ledger(aid)
+                primary, side = data / "archive" / rel, data / "archive" / (rel + suffix)
+                client.photo_sha, client.omit_recording_sha = digest(JPEG), False
+
+                def publish(staged, target, *args, **kwargs):
+                    if target == side:
+                        raise OSError(errno.ENOSPC, "no space for companion")
+                    return fixture.gallery._publish_verified_file(staged, target, *args, **kwargs)
+
+                with mock.patch("rebuild._publish_verified_file", side_effect=publish):
+                    self.request("tasks/retry-failed", {"taskId": tid})
+                    run = self.wait_run(tid, "failed", "partial")
+                self.assertFalse(side.exists())
+                row = book.get_synced_item(tid, iid)
+                self.assertEqual((row["relPath"], row["sha1"], row["diskSha1"]), (rel, digest(raw), digest(primary.read_bytes())))
+                self.assertIsNone(book.get_rebuild_decision(tid, "sidecar:" + iid))
+                failed = self.request("tasks/failed", taskId=tid)
+                self.assertEqual((failed["ordinaryCount"], failed["conflictCount"], run["failedCount"]), (1, 0, 1))
+                self.assertEqual((run["downloadedCount"], run["skippedCount"]), (0, 0))
+                self.assertEqual(failed["items"][0]["fileName"], side.name)
+                self.assertIn("伴随文件", failed["items"][0]["errorMessage"])
+                stamp = primary.stat().st_mtime_ns, primary.stat().st_ino
+
+                self.request("tasks/" + resume, {"taskId": tid})
+                recovered = self.wait_run(tid, "succeeded")
+                self.assertEqual((recovered["failedCount"], recovered["downloadedCount"], recovered["skippedCount"]), (0, 0, 1))
+                self.assertEqual(book.list_failed_items(tid), [])
+                self.assertEqual(client.downloads, ["mock://" + iid])
+                self.assertEqual((primary.stat().st_mtime_ns, primary.stat().st_ino), stamp)
+                self.assertIn(b"xmpmeta" if kind == "gallery" else digest(raw).encode(), side.read_bytes())
+                side_row, = book.iter_rebuild_sidecars(tid)
+                self.assertEqual((side_row["relPath"], side_row["diskSha1"]), (rel + suffix, digest(side.read_bytes())))
+
+    def test_reclassified_recording_respects_local_only_owner_even_if_identical_or_missing(self):
+        versions = {"same": MP3, "different": b"local version", "moved": None}
+        for source, version, action in product(("recovered", "renamed", "kept_sidecar"), versions, ("keep_local", "keep_both")):
+            contents = versions[version]
+            client = _MediaClient(recording_name="old.mp3")
+            client.omit_recording_sha = source != "renamed"
+            with self.subTest(source=source, version=version, action=action), \
+                    fixture._isolated_micloud_fixture(lambda *_: client) as (svc, _, data, aid):
+                self.svc, self.app = svc, fixture.mcb_app.create_application(svc)
+                root = data / "archive"
+                root.mkdir()
+                target = root / "reserved.mp3"
+                target.write_bytes(contents or b"moved away later")
+                if source == "renamed":
+                    (root / "old.mp3").write_bytes(b"old local")
+                if source == "kept_sidecar":
+                    (root / "old.mp3.json").write_bytes(b"local sidecar")
+                task = dict(name="录音", taskType="recorder", accountId=aid, schedule="manual",
+                            targetDir="/nas/pool0/u100/data/archive", dirPreset="flat", selectedCategories=["recorder"],
+                            metadataSidecar=source == "kept_sidecar", audioTagBackfillMp3=False)
+                tid, _ = self.start_rebuild(task, "failed" if source == "recovered" else "partial")
+                book = svc._get_ledger(aid)
+                if source == "kept_sidecar":
+                    self.resolve(tid, "keep_local")
+                if contents is None:
+                    target.rename(root / "moved.mp3")
+                client.recording_name, client.omit_recording_sha = target.name, False
+                if source != "renamed":
+                    self.request("tasks/retry-failed", {"taskId": tid})
+                else:
+                    self.request("tasks/resolve-conflicts", {"taskId": tid, "defaultAction": "keep_cloud"})
+                self.wait_run(tid, "failed", "partial")
+                conflict, = self.conflicts(tid)
+                self.assertEqual(conflict["relPath"], target.name)
+                self.assertCountEqual(conflict["allowedDecisions"], ["keep_local", "keep_both"])
+                self.assertIsNone(book.get_synced_item(tid, "r1"))
+                self.assertFalse(client.downloads)
+                self.request("tasks/resolve-conflicts", {"taskId": tid, "defaultAction": "keep_cloud"}, status=400)
+                self.resolve(tid, action)
+                self.request("tasks/run", {"taskId": tid})
+                self.wait_run(tid, "succeeded")
+                self.assertEqual(len(client.downloads), int(action == "keep_both"))
+                self.assertEqual(book.list_failed_items(tid), [])
+                self.assertTrue(book.is_rebuild_path_retained_by_other(tid, target.name, item_id="r1"))
+                self.assertEqual(target.read_bytes() if target.exists() else None, contents)
+                if source == "kept_sidecar":
+                    self.assertEqual(list(root.glob("*.json")), [root / "old.mp3.json"])
+                    self.assertEqual((root / "old.mp3.json").read_bytes(), b"local sidecar")
+                    self.assertTrue(book.is_rebuild_path_retained(tid, "old.mp3.json"))
+                row = book.get_synced_item(tid, "r1")
+                if action == "keep_both":
+                    self.assertNotEqual(row["relPath"], target.name)
+                    self.assertEqual((root / row["relPath"]).read_bytes(), MP3)
+                    self.assertEqual(book.get_rebuild_decision(tid, "r1")["actualPath"], row["relPath"])
+                else:
+                    self.assertIsNone(row)
+                    self.assertEqual(book.get_rebuild_decision(tid, "r1")["action"], "keep_local")
 
     def test_duplicate_recording_disambiguation_keeps_local_until_real_rename(self):
         class _TwoRecClient(_MediaClient):

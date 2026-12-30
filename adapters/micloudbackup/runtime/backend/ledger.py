@@ -425,6 +425,7 @@ class AccountLedger:
         media_type: str = "",
         mime_type: str = "",
         date_taken_ms: int,
+        pending_sidecar: str = "",
     ) -> None:
         with self._lock, self._conn:
             if self._is_rebuild_conflict_pending_locked(task_id, item_id):
@@ -433,6 +434,13 @@ class AccountLedger:
                 is_shared=is_shared, file_name=file_name, rel_path=rel_path, size_bytes=size_bytes,
                 sha1=sha1, disk_sha1=disk_sha1, media_type=media_type, mime_type=mime_type,
                 date_taken_ms=date_taken_ms)
+            if pending_sidecar:
+                # A retried primary is durable evidence even if its companion fails or the worker stops.
+                self._conn.execute("""UPDATE failed_items SET file_name=?, error_code='REBUILD_SIDECAR_PENDING',
+                    error_message=?, attempts=attempts+1, updated_at=? WHERE task_id=? AND item_id=?""",
+                    (pending_sidecar, "主文件已保存，伴随文件尚未完成，请重试", int(time.time()), task_id, item_id))
+            else:
+                self._conn.execute("DELETE FROM failed_items WHERE task_id=? AND item_id=?", (task_id, item_id))
 
     def _record_synced_item_locked(
         self,
@@ -492,10 +500,6 @@ class AccountLedger:
                 "UPDATE rebuild_choices SET cloud_sha1=? WHERE task_id=? AND item_id=? AND action='keep_both' AND actual=?",
                 (effective_disk_sha1, task_id, item_id, rel_path),
             )
-        self._conn.execute(
-            "DELETE FROM failed_items WHERE task_id = ? AND item_id = ?",
-            (task_id, str(item_id)),
-        )
 
     def _synced_row_to_dict(self, r: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -1495,17 +1499,23 @@ class AccountLedger:
             self._conn.execute("INSERT OR IGNORE INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)",
                                (task_id, item_id, "keep_local", rel_path, key, "", "", ""))
 
-    def record_rebuild_sidecar(self, task_id: str, item_id: str, rel_path: str, disk_sha1: str) -> None:
+    def record_rebuild_sidecar(self, task_id: str, item_id: str, rel_path: str, disk_sha1: str,
+                               *, finish_retry: bool = False) -> None:
         """Remember a verified generated companion without inventing a primary synced row."""
         if not task_id or not item_id.startswith("sidecar:") or not _SHA1_RE.fullmatch(disk_sha1):
             raise ValueError("invalid generated sidecar evidence")
         _relative_parts(rel_path.removeprefix("/"))
         with self._lock, self._conn:
-            self._conn.execute("""INSERT INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)
+            written = self._conn.execute("""INSERT INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)
                 ON CONFLICT(task_id,item_id) DO UPDATE SET cloud_sha1=excluded.cloud_sha1
                 WHERE rebuild_choices.action='track_sidecar' AND rebuild_choices.actual=excluded.actual""",
                 (task_id, item_id, "track_sidecar", rel_path, "", rel_path,
                  self._choice_path_key(rel_path), disk_sha1.lower()))
+            if finish_retry:
+                if not written.rowcount:
+                    raise ValueError("companion decision changed during retry")
+                self._conn.execute("""DELETE FROM failed_items WHERE task_id=? AND item_id=?
+                    AND error_code='REBUILD_SIDECAR_PENDING'""", (task_id, item_id.removeprefix("sidecar:")))
 
     def resolve_rebuild_conflict(self, task_id: str, item_id: str, action: str, *, actual_path: str = "",
                                  cloud_sha1: str = "", disk_sha1: str = "",

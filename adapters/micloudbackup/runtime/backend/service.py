@@ -3312,6 +3312,7 @@ class MiCloudBackupService:
     ) -> set[str]:
         task_id = str(task["id"])
         incomplete_ids = ledger.list_failed_item_ids(task_id, error_code="REBUILD_SOURCE_METADATA_INCOMPLETE")
+        incomplete_ids.update(ledger.list_failed_item_ids(task_id, error_code="REBUILD_SIDECAR_PENDING"))
         if not incomplete_ids:
             return set()
         return self.rebuild_provider.reclassify_incomplete_items(
