@@ -353,6 +353,48 @@ class RebuildProviderTest(unittest.TestCase):
         self.assertIn(("0", "item", "\x00actual:" + drive_smb_name_key(actual), actual), reservations_after)
         self.assertEqual(self.book.get_synced_item("new", "item")["relPath"], actual)
 
+    def test_pending_conflict_reclassifies_after_cloud_rename_without_touching_old_file(self):
+        # Case A: rename to a clean path converts the conflict into an ordinary retry item.
+        (self.backup / "old.mp3").write_bytes(b"local original")
+        body = b"cloud bytes"
+        instance = self.make_provider([self.row("old.mp3", body, id="item")], {"item": body})
+        self.assertEqual(self.run_provider(instance)[0], "partial")
+        self.snapshots.append(provider.snapshot_from_allocated_rows([self.row("new.mp3", body, id="item")], complete=True))
+        with self.assertRaises(rebuild.RebuildError) as caught:
+            self.resolve(instance, {"item": "keep_cloud"})
+        self.assertEqual(caught.exception.code, "REBUILD_CHANGED")
+        self.assertEqual(self.reads, [])
+        self.assertEqual((self.backup / "old.mp3").read_bytes(), b"local original")
+        self.assertTrue(self.book.is_rebuild_path_retained("new", "old.mp3"))
+        self.assertEqual(self.book.list_rebuild_conflicts("new"), [])
+        self.assertFalse((self.backup / "new.mp3").exists())
+
+        # Case B: rename to another locally conflicting path updates the pending conflict
+        # without applying the old decision.
+        (self.backup / "new.mp3").write_bytes(b"new local")
+        self.snapshots.append(provider.snapshot_from_allocated_rows(
+            [self.row("new.mp3", body, id="item")], complete=True,
+        ))
+        self.assertEqual(self.run_provider(instance)[0], "partial")
+        self.assertEqual(self.book.list_rebuild_conflicts("new")[0]["fileName"], "new.mp3")
+        (self.backup / "conflict.mp3").write_bytes(b"other local")
+        self.snapshots.append(provider.snapshot_from_allocated_rows(
+            [self.row("conflict.mp3", body, id="item")], complete=True,
+        ))
+        with self.assertRaises(rebuild.RebuildError) as caught:
+            self.resolve(instance, {"item": "keep_cloud"})
+        self.assertEqual(caught.exception.code, "REBUILD_CHANGED")
+        self.assertEqual(self.reads, [])
+        self.assertEqual((self.backup / "old.mp3").read_bytes(), b"local original")
+        self.assertEqual((self.backup / "conflict.mp3").read_bytes(), b"other local")
+        pending = self.book.list_rebuild_conflicts("new")
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["fileName"], "conflict.mp3")
+        self.assertTrue(self.book.is_rebuild_path_retained("new", "new.mp3"))
+        self.assertEqual(self.resolve(instance, {"item": "keep_cloud"})[0], "succeeded")
+        self.assertEqual((self.backup / "conflict.mp3").read_bytes(), body)
+        self.assertEqual((self.backup / "old.mp3").read_bytes(), b"local original")
+
 
 if __name__ == "__main__":
     unittest.main()

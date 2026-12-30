@@ -3236,6 +3236,70 @@ class MiCloudBackupService:
             percent=pct,
         )
 
+    def _make_rebuild_ownership_checker(self, task: dict[str, Any], cancel_event: threading.Event):
+        task_id = str(task["id"])
+        account_id = str(task["accountId"])
+        task_type = str(task.get("taskType") or "gallery")
+        roots = {root: self._resolve_path_keys(root) for root in _task_root_paths(task)}
+        with self._lock:
+            account_gen = self._session_gens.get(account_id, 0)
+
+        def check_ownership(root: str) -> None:
+            with self._lock:
+                if cancel_event.is_set() or self._stop_event.is_set():
+                    raise TaskCancelledError("原位重建已停止")
+                current = self._tasks.get(task_id)
+                if (current is None or rebuild_scope(current) != rebuild_scope(task)
+                        or self._session_gens.get(account_id, 0) != account_gen
+                        or root not in roots or self._resolve_path_keys(root) != roots[root]):
+                    raise MiCloudError("REBUILD_CHANGED", "账号、任务或目标目录已变化，请重新运行", 409)
+                self._assert_no_cross_type_dir_conflict_locked(
+                    task_id=task_id, task_type=task_type, target_dir=task["targetDir"],
+                    private_eff=task.get("privateEffectivePath") or "",
+                )
+
+        return check_ownership
+
+    @staticmethod
+    def _release_if_renamed_keep_local(
+        ledger: AccountLedger,
+        task: dict[str, Any],
+        item_id: str,
+        choice: dict[str, str] | None,
+        target_key: str,
+        *,
+        allow_dir_change: bool = True,
+    ) -> dict[str, str] | None:
+        if (choice and choice["action"] == "keep_local"
+                and choice["relPath"].startswith("/") == target_key.startswith("/")
+                and not ledger.choice_path_matches(choice["relPath"], target_key)):
+            old_rel = choice["relPath"]
+            same_name = old_rel.rsplit("/", 1)[-1].casefold() == target_key.rsplit("/", 1)[-1].casefold()
+            if same_name and not allow_dir_change:
+                return choice
+            old_logical = old_rel if old_rel.startswith("/") else f"{str(task['targetDir']).rstrip('/')}/{old_rel}"
+            old_local_id = "local:" + hashlib.sha256(old_logical.encode()).hexdigest()
+            ledger.release_renamed_keep_local(str(task["id"]), item_id, old_local_id=old_local_id)
+            return None
+        return choice
+
+    def _reclassify_incomplete_rebuild_items(
+        self,
+        task: dict[str, Any],
+        ledger: AccountLedger,
+        cancel_event: threading.Event,
+        stats: dict[str, int],
+    ) -> set[str]:
+        task_id = str(task["id"])
+        incomplete_ids = ledger.list_failed_item_ids(task_id, error_code="REBUILD_SOURCE_METADATA_INCOMPLETE")
+        if not incomplete_ids:
+            return set()
+        return self.rebuild_provider.reclassify_incomplete_items(
+            task, ledger=ledger, item_ids=incomplete_ids, cancel=cancel_event,
+            check_ownership=self._make_rebuild_ownership_checker(task, cancel_event),
+            progress=self._update_progress, stats=stats,
+        )
+
     @staticmethod
     def _skip_retained(ledger, task_id, item_id, album_id, choice, digest, stats, *, path=""):
         """A user's local original is not a verified cloud download. Never adopt it by name."""
@@ -3416,6 +3480,34 @@ class MiCloudBackupService:
             _emit_item_progress()
             return
 
+        file_name = sanitize_media_filename(
+            str(item.get("fileName") or ""),
+            item_id,
+            str(item.get("mimeType") or ""),
+        )
+        date_taken_ms = _safe_date_taken_ms(item.get("dateTaken"))
+        if private:
+            priv_parent_logical, _ = self.sandbox.normalize_logical_and_host_path(str(task["privateParentPath"]))
+            _, target_logical, target_host = validate_private_album_target(
+                self.sandbox,
+                priv_parent_logical,
+                str(task["privateFolderName"]),
+                bool(task.get("privateHideDot", True)),
+            )
+            target_key = f"{target_logical}/{file_name}"
+        else:
+            root_logical, _ = self.sandbox.normalize_logical_and_host_path(str(task["targetDir"]))
+            alb_dir = sanitize_album_dir_name(album_names.get(album_id, f"相册_{album_id[-6:]}"), album_id)
+            rel_parts = compute_target_rel_path(str(task.get("dirPreset") or "album_flat"), alb_dir, file_name, date_taken_ms)
+            target_key = "/".join(rel_parts)
+        known_album_dir = private or album_id in album_names
+        choice = self._release_if_renamed_keep_local(
+            ledger, task, item_id, choice, target_key, allow_dir_change=known_album_dir,
+        )
+        sidecar_choice = self._release_if_renamed_keep_local(
+            ledger, task, "sidecar:" + item_id, sidecar_choice, target_key + ".xmp", allow_dir_change=known_album_dir,
+        )
+
         def publish_companion(primary=None):
             if not sidecar_choice:
                 return True
@@ -3423,7 +3515,10 @@ class MiCloudBackupService:
                 render_xmp_sidecar(item, album_name=album_names.get(album_id, "")), cancel_event,
                 primary=primary, event=item, shared=is_shared)
         retained = {"failed": 0, "skipped": 0}
-        if self._skip_retained(ledger, task_id, item_id, album_id, choice, item.get("sha1"), retained):
+        if self._skip_retained(
+            ledger, task_id, item_id, album_id, choice, item.get("sha1"), retained,
+            path=choice["actualPath"] if choice and choice["actualPath"] else target_key,
+        ):
             companion_ok = True
             if (choice and choice["action"] == "keep_local" and valid_sha1(item.get("sha1"))
                     and item["sha1"].lower() == choice["cloudSha1"]):
@@ -3445,12 +3540,6 @@ class MiCloudBackupService:
             _emit_item_progress()
             return
 
-        file_name = sanitize_media_filename(
-            str(item.get("fileName") or ""),
-            item_id,
-            str(item.get("mimeType") or ""),
-        )
-        date_taken_ms = _safe_date_taken_ms(item.get("dateTaken"))
         raw_size = item.get("size")
         item_total_bytes = (
             int(raw_size)
@@ -3459,16 +3548,9 @@ class MiCloudBackupService:
         )
         _emit_item_progress(phase="downloading", current_file=file_name)
 
-        if album_id == PRIVATE_ALBUM_ID:
-            priv_parent_logical, _ = self.sandbox.normalize_logical_and_host_path(str(task["privateParentPath"]))
-            _, target_logical, target_host = validate_private_album_target(
-                self.sandbox,
-                priv_parent_logical,
-                str(task["privateFolderName"]),
-                bool(task.get("privateHideDot", True)),
-            )
+        if private:
             dest_dir = target_host
-            rel_path_display = f"{target_logical}/{file_name}"
+            rel_path_display = target_key
             self._prepare_pending_root_for_write(task, target_logical, consume=False)
 
             def _ensure_dir() -> Path:
@@ -3477,13 +3559,10 @@ class MiCloudBackupService:
                 _, resolved = self.sandbox.ensure_host_dir(target_logical, validate_new_segments=False)
                 return resolved
         else:
-            root_logical, _ = self.sandbox.normalize_logical_and_host_path(str(task["targetDir"]))
-            alb_dir = sanitize_album_dir_name(album_names.get(album_id, f"相册_{album_id[-6:]}"), album_id)
-            rel_parts = compute_target_rel_path(str(task.get("dirPreset") or "album_flat"), alb_dir, file_name, date_taken_ms)
             dir_parts = rel_parts[:-1]
             dest_logical = f"{root_logical.rstrip('/')}/{'/'.join(dir_parts)}" if dir_parts else root_logical
             _, dest_dir = self.sandbox.normalize_logical_and_host_path(dest_logical)
-            rel_path_display = "/".join(rel_parts)
+            rel_path_display = target_key
             self._prepare_pending_root_for_write(task, dest_logical, consume=False)
 
             def _ensure_dir() -> Path:
@@ -3660,15 +3739,39 @@ class MiCloudBackupService:
         if not item_id:
             return
         sidecar_choice = ledger.get_rebuild_decision(task_id, "sidecar:" + item_id) if task.get("metadataSidecar") else None
+        category = str(item.get("category") or "recorder")
+        if category not in VALID_RECORDER_CATEGORIES:
+            category = "recorder"
+        file_name = sanitize_media_filename(
+            str(item.get("fileName") or ""),
+            item_id,
+            str(item.get("mimeType") or ""),
+        )
+        recorded_at_ms = _safe_date_taken_ms(item.get("recordedAtMs"))
+        rel_parts = compute_recorder_rel_path(
+            str(task.get("dirPreset") or "category_ym"),
+            category,
+            file_name,
+            recorded_at_ms,
+        )
+        rel_path_display = "/".join(rel_parts)
+        choice = self._release_if_renamed_keep_local(
+            ledger, task, item_id, ledger.get_rebuild_decision(task_id, item_id), rel_path_display,
+        )
+        sidecar_choice = self._release_if_renamed_keep_local(
+            ledger, task, "sidecar:" + item_id, sidecar_choice, rel_path_display + ".json",
+        )
 
         def publish_companion(primary=None):
             if not sidecar_choice:
                 return True
             return self._apply_sidecar_choice(task, ledger, "sidecar:" + item_id, str(item.get("category") or "recorder"), sidecar_choice,
                 render_recorder_sidecar(item), cancel_event, primary=primary, event=item)
-        choice = ledger.get_rebuild_decision(task_id, item_id)
         retained = {"failed": 0, "skipped": 0}
-        if self._skip_retained(ledger, task_id, item_id, str(item.get("category") or "recorder"), choice, item.get("sha1"), retained):
+        if self._skip_retained(
+            ledger, task_id, item_id, str(item.get("category") or "recorder"), choice, item.get("sha1"), retained,
+            path=choice["actualPath"] if choice and choice["actualPath"] else rel_path_display,
+        ):
             companion_ok = True
             if (choice and choice["action"] == "keep_local" and valid_sha1(item.get("sha1"))
                     and item["sha1"].lower() == choice["cloudSha1"]):
@@ -3686,15 +3789,6 @@ class MiCloudBackupService:
             _emit_rec_progress()
             return
 
-        category = str(item.get("category") or "recorder")
-        if category not in VALID_RECORDER_CATEGORIES:
-            category = "recorder"
-        file_name = sanitize_media_filename(
-            str(item.get("fileName") or ""),
-            item_id,
-            str(item.get("mimeType") or ""),
-        )
-        recorded_at_ms = _safe_date_taken_ms(item.get("recordedAtMs"))
         raw_size = item.get("size")
         item_total_bytes = (
             int(raw_size)
@@ -3704,16 +3798,9 @@ class MiCloudBackupService:
         _emit_rec_progress(phase="downloading", current_file=file_name)
 
         root_logical, _ = self.sandbox.normalize_logical_and_host_path(str(task["targetDir"]))
-        rel_parts = compute_recorder_rel_path(
-            str(task.get("dirPreset") or "category_ym"),
-            category,
-            file_name,
-            recorded_at_ms,
-        )
         dir_parts = rel_parts[:-1]
         dest_logical = f"{root_logical.rstrip('/')}/{'/'.join(dir_parts)}" if dir_parts else root_logical
         _, dest_dir = self.sandbox.normalize_logical_and_host_path(dest_logical)
-        rel_path_display = "/".join(rel_parts)
         self._prepare_pending_root_for_write(task, dest_logical, consume=False)
 
         def _ensure_dir() -> Path:
@@ -3865,8 +3952,14 @@ class MiCloudBackupService:
         size = max(0, int(item.get("size") or 0))
         if size == 0 and not sha1:
             sha1 = EMPTY_SHA1
-        choice = ledger.get_rebuild_decision(task_id, file_id)
-        if self._skip_retained(ledger, task_id, file_id, top_folder_id or DRIVE_ROOT_FOLDER_ID, choice, sha1, stats):
+        target_key = "/".join(rel_segs)
+        choice = self._release_if_renamed_keep_local(
+            ledger, task, file_id, ledger.get_rebuild_decision(task_id, file_id), target_key,
+        )
+        if self._skip_retained(
+            ledger, task_id, file_id, top_folder_id or DRIVE_ROOT_FOLDER_ID, choice, sha1, stats,
+            path=choice["actualPath"] if choice and choice["actualPath"] else target_key,
+        ):
             return
         if choice:
             rel_segs = tuple(choice["actualPath"].split("/"))
@@ -7285,23 +7378,7 @@ class MiCloudBackupService:
             if mode in ("rebuild_sync", "resolve_conflicts"):
                 # The worker owns a snapshot of the persisted task. Revalidate
                 # its roots before each provider write.
-                roots = {root: self._resolve_path_keys(root) for root in _task_root_paths(task)}
-                with self._lock:
-                    account_gen = self._session_gens.get(account_id, 0)
-
-                def check_ownership(root):
-                    with self._lock:
-                        if cancel_event.is_set() or self._stop_event.is_set():
-                            raise TaskCancelledError("原位重建已停止")
-                        current = self._tasks.get(task_id)
-                        if (current is None or rebuild_scope(current) != rebuild_scope(task)
-                                or self._session_gens.get(account_id, 0) != account_gen
-                                or root not in roots or self._resolve_path_keys(root) != roots[root]):
-                            raise MiCloudError("REBUILD_CHANGED", "账号、任务或目标目录已变化，请重新运行", 409)
-                        self._assert_no_cross_type_dir_conflict_locked(
-                            task_id=task_id, task_type=task_type, target_dir=task["targetDir"],
-                            private_eff=task.get("privateEffectivePath") or "",
-                        )
+                check_ownership = self._make_rebuild_ownership_checker(task, cancel_event)
 
                 if mode == "rebuild_sync":
                     status, message, completed, report_path = self.rebuild_provider.run(
@@ -7364,13 +7441,17 @@ class MiCloudBackupService:
                             stats=stats,
                         )
                     elif mode == "retry_failed":
-                        failed_rows = ledger.list_failed_items(task_id, include_payload=True, limit=500, include_conflicts=False)
-                        total_items = len(failed_rows)
+                        handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
+                        failed_rows = [
+                            r for r in ledger.list_failed_items(task_id, include_payload=True, limit=500, include_conflicts=False)
+                            if str(r["itemId"]) not in handled_incomplete
+                        ]
+                        total_items = len(failed_rows) + len(handled_incomplete)
                         self._update_progress(
                             phase="downloading" if total_items > 0 else "preparing",
-                            processed=0,
+                            processed=len(handled_incomplete),
                             totalItems=total_items,
-                            percent=0.0 if total_items > 0 else 100.0,
+                            percent=0.0 if failed_rows else 100.0,
                         )
                         for row in failed_rows:
                             if cancel_event.is_set():
@@ -7427,9 +7508,12 @@ class MiCloudBackupService:
                             totalItems=total_items,
                             percent=_compute_progress_percent(0, total_items, allow_complete=(total_items == 0)),
                         )
+                        handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
                         for item in eligible:
                             if cancel_event.is_set():
                                 raise TaskCancelledError("任务已停止")
+                            if str(item.get("id") or "").strip() in handled_incomplete:
+                                continue
                             self._process_single_recording(
                                 task=task,
                                 client=client,
@@ -7464,18 +7548,22 @@ class MiCloudBackupService:
                             stats=stats,
                         )
                     elif mode == "retry_failed":
-                        failed_rows = ledger.list_failed_items(task_id, include_payload=True, limit=500, include_conflicts=False)
+                        handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
+                        failed_rows = [
+                            r for r in ledger.list_failed_items(task_id, include_payload=True, limit=500, include_conflicts=False)
+                            if str(r["itemId"]) not in handled_incomplete
+                        ]
                         all_nodes = ledger.list_drive_nodes(task_id)
                         folder_map = {str(n["id"]): n for n in all_nodes if n.get("type") == "folder"}
                         node_map = {str(n["id"]): n for n in all_nodes}
                         segment_map = _drive_segment_map(ledger, task_id, all_nodes, old_rows) if all_nodes else {}
                         path_claims = _DrivePathClaims(ledger, task_id, old_rows)
-                        total_items = len(failed_rows)
+                        total_items = len(failed_rows) + len(handled_incomplete)
                         self._update_progress(
                             phase="downloading" if total_items > 0 else "preparing",
-                            processed=0,
+                            processed=len(handled_incomplete),
                             totalItems=total_items,
-                            percent=0.0 if total_items > 0 else 100.0,
+                            percent=0.0 if failed_rows else 100.0,
                         )
                         for row in failed_rows:
                             if cancel_event.is_set():
@@ -7597,9 +7685,12 @@ class MiCloudBackupService:
                             totalItems=total_items,
                             percent=_compute_progress_percent(0, total_items, allow_complete=(total_items == 0)),
                         )
+                        handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
                         for node, rel_segs, top_fid in eligible_files:
                             if cancel_event.is_set():
                                 raise TaskCancelledError("任务已停止")
+                            if str(node.get("id") or "") in handled_incomplete:
+                                continue
                             self._process_single_drive_file(
                                 task=task,
                                 client=client,
@@ -7704,13 +7795,17 @@ class MiCloudBackupService:
                             stats=stats,
                         )
                     elif mode == "retry_failed":
-                        failed_rows = ledger.list_failed_items(task_id, include_payload=True, limit=500, include_conflicts=False)
-                        total_items = len(failed_rows)
+                        handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
+                        failed_rows = [
+                            r for r in ledger.list_failed_items(task_id, include_payload=True, limit=500, include_conflicts=False)
+                            if str(r["itemId"]) not in handled_incomplete
+                        ]
+                        total_items = len(failed_rows) + len(handled_incomplete)
                         self._update_progress(
                             phase="downloading" if total_items > 0 else "preparing",
-                            processed=0,
+                            processed=len(handled_incomplete),
                             totalItems=total_items,
-                            percent=0.0 if total_items > 0 else 100.0,
+                            percent=0.0 if failed_rows else 100.0,
                         )
                         for row in failed_rows:
                             if cancel_event.is_set():
@@ -7774,6 +7869,7 @@ class MiCloudBackupService:
                                 else None
                             ),
                         )
+                        handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
                         for t_idx, alb_id in enumerate(personal_targets):
                             is_last_target = (t_idx == len(personal_targets) - 1) and not shared_targets
                             sync_tag = ledger.get_cursor(task_id, alb_id)
@@ -7821,6 +7917,8 @@ class MiCloudBackupService:
                                 for item in eligible:
                                     if cancel_event.is_set():
                                         raise TaskCancelledError("任务已停止")
+                                    if str(item.get("id") or item.get("sharedGalleryId") or "").strip() in handled_incomplete:
+                                        continue
                                     self._process_single_item(
                                         task=task,
                                         client=client,
@@ -7856,6 +7954,8 @@ class MiCloudBackupService:
                                 for item in eligible:
                                     if cancel_event.is_set():
                                         raise TaskCancelledError("任务已停止")
+                                    if str(item.get("id") or item.get("sharedGalleryId") or "").strip() in handled_incomplete:
+                                        continue
                                     self._process_single_item(
                                         task=task,
                                         client=client,

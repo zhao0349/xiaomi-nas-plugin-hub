@@ -1388,6 +1388,100 @@ class AccountLedger:
                 error_message=error_message, attempts=0, item_json=item_json)
             return True
 
+    def choice_path_matches(self, left: str, right: str) -> bool:
+        return self._choice_path_key(left) == self._choice_path_key(right)
+
+    def _preserve_old_local_path_locked(self, task_id: str, old_local_id: str, old_original: str) -> None:
+        old_key = self._choice_path_key(old_original)
+        if self._conn.execute(
+            "SELECT 1 FROM rebuild_choices WHERE task_id=? AND (path_key=? OR actual_key=?)",
+            (task_id, old_key, old_key),
+        ).fetchone():
+            return
+        self._conn.execute(
+            "INSERT OR IGNORE INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)",
+            (task_id, old_local_id, "keep_local", old_original, old_key, "", "", ""),
+        )
+
+    def reclassify_rebuild_conflict(
+        self,
+        task_id: str,
+        item_id: str,
+        *,
+        old_local_id: str,
+        album_id: str,
+        is_shared: bool,
+        file_name: str,
+        new_rel_path: str | None,
+        error_code: str = "",
+        error_message: str = "",
+        item_json: str = "{}",
+        cloud_sha1: str = "",
+        ordinary_error_code: str = "REBUILD_PATH_CHANGED",
+        ordinary_error_message: str = "云端文件已重命名，原路径本地文件已保留，请重试或运行普通同步",
+        ordinary_payload_json: str | None = None,
+    ) -> bool:
+        """Retire a renamed pending conflict while preserving protection on the old local path."""
+        if not task_id or not item_id or not old_local_id.startswith("local:"):
+            raise ValueError("invalid conflict reclassification")
+        if new_rel_path is not None:
+            if (not album_id or error_code not in REBUILD_CONFLICT_CODES
+                    or (cloud_sha1 and not _SHA1_RE.fullmatch(cloud_sha1))):
+                raise ValueError("invalid rebuild conflict")
+            _relative_parts(new_rel_path.removeprefix("/"))
+            if not isinstance(json.loads(item_json), dict):
+                raise ValueError("rebuild conflict payload must be an object")
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT action,original FROM rebuild_choices WHERE task_id=? AND item_id=?",
+                (task_id, item_id),
+            ).fetchone()
+            if not existing or existing["action"] != "pending_conflict":
+                return False
+            old_original = str(existing["original"])
+            self._conn.execute("DELETE FROM rebuild_choices WHERE task_id=? AND item_id=?", (task_id, item_id))
+            self._conn.execute("DELETE FROM failed_items WHERE task_id=? AND item_id=?", (task_id, item_id))
+            self._preserve_old_local_path_locked(task_id, old_local_id, old_original)
+            if new_rel_path is not None:
+                self._conn.execute(
+                    "INSERT INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)",
+                    (task_id, item_id, "pending_conflict", new_rel_path,
+                     self._choice_path_key(new_rel_path), "", "", cloud_sha1.lower()),
+                )
+                self._conn.execute("DELETE FROM synced_items WHERE task_id=? AND item_id=?", (task_id, item_id))
+                self._record_failed_item_locked(
+                    task_id=task_id, item_id=item_id, album_id=album_id,
+                    is_shared=is_shared, file_name=file_name, error_code=error_code,
+                    error_message=error_message, attempts=0, item_json=item_json,
+                )
+            elif ordinary_payload_json is not None:
+                self._record_failed_item_locked(
+                    task_id=task_id, item_id=item_id, album_id=album_id,
+                    is_shared=is_shared, file_name=file_name, error_code=ordinary_error_code,
+                    error_message=ordinary_error_message, attempts=0, item_json=ordinary_payload_json,
+                )
+            return True
+
+    def release_renamed_keep_local(self, task_id: str, item_id: str, *, old_local_id: str) -> bool:
+        """Keep the old path protected while allowing a renamed cloud item to sync at its new name."""
+        if not task_id or not item_id or not old_local_id.startswith("local:"):
+            raise ValueError("invalid keep-local release")
+        with self._lock, self._conn:
+            existing = self._conn.execute(
+                "SELECT action,original FROM rebuild_choices WHERE task_id=? AND item_id=?",
+                (task_id, item_id),
+            ).fetchone()
+            if not existing or existing["action"] != "keep_local":
+                return False
+            old_original = str(existing["original"])
+            self._conn.execute("DELETE FROM rebuild_choices WHERE task_id=? AND item_id=?", (task_id, item_id))
+            self._conn.execute(
+                "DELETE FROM failed_items WHERE task_id=? AND item_id=? AND error_code='REBUILD_LOCAL_RETAINED'",
+                (task_id, item_id),
+            )
+            self._preserve_old_local_path_locked(task_id, old_local_id, old_original)
+            return True
+
     def record_rebuild_local_only(self, task_id: str, item_id: str, album_id: str, rel_path: str) -> None:
         """A local-only file remains outside the managed inventory, even on later syncs."""
         if not task_id or not item_id.startswith("local:") or not album_id:

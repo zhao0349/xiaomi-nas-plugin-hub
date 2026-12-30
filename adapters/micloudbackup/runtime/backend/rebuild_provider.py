@@ -405,7 +405,7 @@ class TaskRebuildProvider:
         stats["failed"] += 1
         return True
 
-    def _defer(self, book, plan, root, entry, *, linked=False, refresh_pending=False):
+    def _conflict_spec(self, plan, root, entry, *, linked=False, refresh_pending=False):
         c = entry.cloud
         m = plan.context.snapshot.item_metadata.get(c.item_id, {})
         logical = plan.key(root.logical_root, entry.rel_path)
@@ -423,11 +423,71 @@ class TaskRebuildProvider:
                        linked=linked, status=entry.status, anchor=m.get("anchor"), dependsOn=list(m.get("dependsOn") or ()),
                        albumId=m.get("albumId") or "local", isShared=m.get("isShared", False),
                        revision=m.get("revision"), sourceSha1=m.get("sourceSha1") or c.sha1)
+        return logical, code, reason, json.dumps(payload, ensure_ascii=False), (m.get("sourceSha1") or c.sha1 or "")
+
+    def _defer(self, book, plan, root, entry, *, linked=False, refresh_pending=False):
+        c = entry.cloud
+        m = plan.context.snapshot.item_metadata.get(c.item_id, {})
+        logical, code, reason, item_json, cloud_sha1 = self._conflict_spec(
+            plan, root, entry, linked=linked, refresh_pending=refresh_pending,
+        )
         book.record_rebuild_conflict(plan.context.task_id, c.item_id,
                                      m.get("albumId") or "local", m.get("isShared", False),
                                      entry.rel_path.rsplit("/", 1)[-1], logical, code, reason,
-                                     json.dumps(payload, ensure_ascii=False), m.get("sourceSha1") or c.sha1 or "",
-                                     refresh_pending=refresh_pending)
+                                     item_json, cloud_sha1, refresh_pending=refresh_pending)
+
+    @staticmethod
+    def _old_local_id(plan, old_rel):
+        logical = old_rel if old_rel.startswith("/") else f"{plan.logical_root}/{old_rel}"
+        return "local:" + hashlib.sha256(logical.encode()).hexdigest()
+
+    def _reclassify_moved_family(self, book, source, plan, by_id, pending, member_ids):
+        snap = plan.context.snapshot
+        tid = plan.context.task_id
+        present = [mid for mid in sorted(member_ids) if mid in pending and mid in by_id]
+        has_family_conflict = any(
+            by_id[mid][1].status in ("different", "type_conflict")
+            or (by_id[mid][1].status == "unknown" and by_id[mid][1].local is not None)
+            for mid in present
+        )
+        payload_getter = getattr(source, "failure_payload", None)
+        for mid in present:
+            root, e = by_id[mid]
+            m = snap.item_metadata.get(mid, {})
+            previous = json.loads(pending[mid]["itemJson"])
+            old_local_id = self._old_local_id(plan, previous["relPath"])
+            album_id = m.get("albumId") or "local"
+            is_shared = bool(m.get("isShared", False))
+            file_name = e.rel_path.rsplit("/", 1)[-1]
+            if e.status == "unknown" and e.local is None:
+                payload = payload_getter(e.cloud, m) if callable(payload_getter) else None
+                book.reclassify_rebuild_conflict(
+                    tid, mid, old_local_id=old_local_id, album_id=album_id, is_shared=is_shared,
+                    file_name=file_name, new_rel_path=None,
+                    ordinary_error_code="REBUILD_SOURCE_METADATA_INCOMPLETE",
+                    ordinary_error_message="云端缺少文件大小或摘要，未下载",
+                    ordinary_payload_json=json.dumps(payload, ensure_ascii=False) if payload is not None else None,
+                )
+            elif has_family_conflict:
+                logical, code, reason, item_json, cloud_sha1 = self._conflict_spec(
+                    plan, root, e, linked=e.status in ("identical", "cloud_only"),
+                )
+                book.reclassify_rebuild_conflict(
+                    tid, mid, old_local_id=old_local_id, album_id=album_id, is_shared=is_shared,
+                    file_name=file_name, new_rel_path=logical, error_code=code, error_message=reason,
+                    item_json=item_json, cloud_sha1=cloud_sha1,
+                )
+            else:
+                if plan.context.scope.task_type == "drive":
+                    node_segs = [s for s in snap.drive_segments if s[1] == mid]
+                    if node_segs:
+                        book.reserve_drive_path_segments(tid, node_segs)
+                payload = payload_getter(e.cloud, m) if callable(payload_getter) else None
+                book.reclassify_rebuild_conflict(
+                    tid, mid, old_local_id=old_local_id, album_id=album_id, is_shared=is_shared,
+                    file_name=file_name, new_rel_path=None,
+                    ordinary_payload_json=json.dumps(payload, ensure_ascii=False) if payload is not None else None,
+                )
 
     def _local_only_report(self, book, plan, *, cancel, check_ownership):
         paths = []
@@ -497,14 +557,13 @@ class TaskRebuildProvider:
                             unverified_missing.add(e.rel_path)
                 conflicts -= unverified_missing
                 for e in root.entries:
-                    if not e.cloud or not e.cloud.item_id:
+                    if not e.cloud or not e.cloud.item_id or e.rel_path in unverified_missing:
                         continue
                     choice = book.get_rebuild_decision(tid, e.cloud.item_id)
                     if choice and choice["action"] in ("pending_conflict", "keep_local", "keep_both"):
                         conflicts.add(e.rel_path)
-                defer = self._group_paths(root, snap, conflicts)
-                defer.update(conflicts)
                 ordinary_defer = self._group_paths(root, snap, unverified_missing) | unverified_missing
+                defer = (self._group_paths(root, snap, conflicts) | conflicts) - unverified_missing
                 for e in root.entries:
                     if e.rel_path not in defer or not e.cloud or not e.cloud.item_id:
                         continue
@@ -545,6 +604,13 @@ class TaskRebuildProvider:
         if not requested:
             return "succeeded", "没有需要处理的冲突"
         requested = prepare_conflict_actions(pending, requested)
+        for iid, action in requested.items():
+            info = json.loads(pending[iid]["itemJson"])
+            anchor = info.get("anchor")
+            if anchor and action != "keep_local" and ledger.has_failed_item(
+                tid, anchor, "REBUILD_SOURCE_METADATA_INCOMPLETE"
+            ):
+                raise RebuildUserError("主文件尚缺少云端摘要，请先重试失败项后再处理伴随文件冲突", code="REBUILD_CHANGED")
         # Related decisions must become durable together: a stopped run
         # between a copied primary and its companion must not strand the latter
         # at the old name. Independent conflict families still commit as soon
@@ -594,6 +660,8 @@ class TaskRebuildProvider:
             segments = set(snap.drive_segments)
             relink = set()
             revision_changed = False
+            path_changed = False
+            moved_groups = set()
             for iid, action in requested.items():
                 if action == "keep_local":
                     continue
@@ -615,11 +683,19 @@ class TaskRebuildProvider:
                     and valid_sha1(previous.get("sourceSha1"))
                     and prior_links
                 )
-                if (previous["relPath"] != plan.key(root.logical_root, e.rel_path)
-                        or previous["kind"] != e.cloud.kind
+                if (previous["kind"] != e.cloud.kind
                         or previous["albumId"] != m.get("albumId", "local")
                         or previous["isShared"] != m.get("isShared", False)):
                     raise RebuildUserError("云端冲突文件已变化，请重新核对", code="REBUILD_CHANGED")
+                current_logical = plan.key(root.logical_root, e.rel_path)
+                if previous["relPath"] != current_logical:
+                    if (previous["relPath"].startswith("/") != current_logical.startswith("/")
+                            or previous.get("anchor") != m.get("anchor")
+                            or previous.get("dependsOn", []) != deps):
+                        raise RebuildUserError("云端冲突文件已变化，请重新核对", code="REBUILD_CHANGED")
+                    moved_groups.add(frozenset(groups[iid]))
+                    path_changed = True
+                    continue
                 if not same_bytes and not linked_render:
                     # The existing decision was for an older version of the
                     # same item. Refresh the displayed evidence, but require
@@ -639,6 +715,13 @@ class TaskRebuildProvider:
                     raise RebuildUserError("本地冲突文件已变化，请重新核对", code="REBUILD_CHANGED")
                 if any(dep in pending and dep not in requested for dep in m.get("dependsOn", ())):
                     raise RebuildUserError("请先处理关联的附件冲突", code="REBUILD_CHANGED")
+            if path_changed:
+                handled_moved = set()
+                for group in sorted(moved_groups, key=lambda g: tuple(sorted(g))):
+                    if not (group & handled_moved):
+                        self._reclassify_moved_family(book, source, plan, by_id, pending, group)
+                        handled_moved.update(group)
+                raise RebuildUserError("云端冲突路径已变化，已更新为最新路径，请刷新失败列表后重新核对", code="REBUILD_CHANGED")
             if revision_changed:
                 raise RebuildUserError("云端冲突版本已更新，请刷新失败列表后重新选择", code="REBUILD_CHANGED")
             omit = {iid for iid, action in requested.items() if action == "keep_local"}
@@ -675,5 +758,93 @@ class TaskRebuildProvider:
                 raise RebuildUserError("关联冲突处理未完成，请重试", code="REBUILD_INCOMPLETE")
             resolving()
             return "succeeded", f"冲突处理完成：已处理 {len(committed)} 项"
+        finally:
+            _close(source)
+
+    def reclassify_incomplete_items(self, task, *, ledger, item_ids, cancel, check_ownership, progress, stats):
+        """Re-check items that previously lacked cloud digests once metadata may have recovered."""
+        targets = {str(iid) for iid in item_ids if str(iid)}
+        if not targets:
+            return set()
+        tid = str(task["id"])
+        only_ids = targets | {f"sidecar:{iid}" for iid in targets}
+        book, source, plan = self._read(task, cancel, check_ownership, book=ledger, progress=progress, only_ids=only_ids)
+        try:
+            if not plan.complete:
+                raise RebuildUserError("云端或本地清单不完整，未完成重试核对", code="REBUILD_INCOMPLETE")
+            snap = plan.context.snapshot
+            by_id = {e.cloud.item_id: (root, e) for root in plan.roots for e in root.entries if e.cloud and e.cloud.item_id}
+            segments = set(snap.drive_segments)
+            handled = set()
+            for iid in sorted(targets):
+                self._cancelled(cancel)
+                if iid not in by_id:
+                    book.remove_failed_item(tid, iid)
+                    stats["skipped"] += 1
+                    handled.add(iid)
+                    continue
+                root, e = by_id[iid]
+                if e.status == "unknown" and e.local is None:
+                    stats["failed"] += 1
+                    handled.add(iid)
+                    continue
+                book.remove_failed_item(tid, iid)
+                comp_id = f"sidecar:{iid}"
+                comp_pair = by_id.get(comp_id)
+                comp_e = comp_pair[1] if comp_pair and comp_pair[0] == root else None
+                comp_choice = book.get_rebuild_decision(tid, comp_id) if comp_e else None
+                primary_conflicts = e.status in ("different", "type_conflict", "unknown")
+                comp_conflicts = bool(
+                    comp_e and (
+                        (comp_choice and comp_choice["action"] == "pending_conflict")
+                        or (not comp_choice and comp_e.status in ("different", "type_conflict", "unknown"))
+                    )
+                )
+                if primary_conflicts or comp_conflicts:
+                    self._defer(book, plan, root, e, linked=not primary_conflicts)
+                    if comp_e and (not comp_choice or comp_choice["action"] == "pending_conflict"):
+                        comp_logical = plan.key(root.logical_root, comp_e.rel_path)
+                        if comp_choice and comp_choice["relPath"] != comp_logical:
+                            m = snap.item_metadata.get(comp_id, {})
+                            _, code, reason, item_json, cloud_sha1 = self._conflict_spec(
+                                plan, root, comp_e, linked=comp_e.status in ("identical", "cloud_only"),
+                            )
+                            book.reclassify_rebuild_conflict(
+                                tid, comp_id,
+                                old_local_id=self._old_local_id(plan, comp_choice["relPath"]),
+                                album_id=m.get("albumId") or "local",
+                                is_shared=bool(m.get("isShared", False)),
+                                file_name=comp_e.rel_path.rsplit("/", 1)[-1],
+                                new_rel_path=comp_logical,
+                                error_code=code, error_message=reason,
+                                item_json=item_json, cloud_sha1=cloud_sha1,
+                            )
+                        else:
+                            self._defer(
+                                book, plan, root, comp_e,
+                                linked=comp_e.status in ("identical", "cloud_only"),
+                                refresh_pending=bool(comp_choice),
+                            )
+                    stats["failed"] += 1
+                    handled.add(iid)
+                    continue
+                sel = {iid}
+                defer_set = set()
+                if comp_e:
+                    if comp_choice and comp_choice["action"] == "keep_local":
+                        defer_set.add(comp_e.rel_path)
+                    else:
+                        sel.add(comp_id)
+                self._execute_root(
+                    source, task, plan, root, book=book, cancel=cancel,
+                    check_ownership=check_ownership, progress=progress, stats=stats,
+                    selected_ids=sel, defer=defer_set, segments=segments,
+                )
+                if plan.context.scope.task_type == "drive":
+                    node_segs = [s for s in segments if s[1] == iid]
+                    if node_segs:
+                        book.reserve_drive_path_segments(tid, node_segs)
+                handled.add(iid)
+            return handled
         finally:
             _close(source)

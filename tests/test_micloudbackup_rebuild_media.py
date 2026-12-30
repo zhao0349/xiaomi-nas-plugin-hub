@@ -26,6 +26,8 @@ class _MediaClient:
         self.jpeg, self.audio = JPEG, MP3
         self.place = "old place"
         self.photo_sha = digest(JPEG)
+        self.recording_sha: str | None = None
+        self.omit_recording_sha = False
         self.fail_page = False
         self.new_version = None
         self.final_tag = "p2"
@@ -55,8 +57,11 @@ class _MediaClient:
                 payload = {"content": [dict(item, id="a", sha1=self.new_version)] if self.new_version else [],
                            "lastPage": True, "syncTag": "p3"}
         elif path == "/sfs/ns/recorder/dir/0/list":
-            payload = {"list": [{"id": "r1", "name": self.recording_name + "_10_0_1700000000000_1700000000001",
-                                 "size": len(self.audio), "sha1": digest(self.audio)}]}
+            rec = {"id": "r1", "name": self.recording_name + "_10_0_1700000000000_1700000000001",
+                   "size": len(self.audio)}
+            if not self.omit_recording_sha:
+                rec["sha1"] = self.recording_sha if self.recording_sha is not None else digest(self.audio)
+            payload = {"list": [rec]}
         elif "storage" in path:
             iid = q.get("id", ["r1"])[0]
             content = self.audio if iid == "r1" else self.jpeg
@@ -499,3 +504,76 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                 self.assertEqual(book.get_synced_item("t", iid)["sha1"], previous)
                 self.assertEqual(copy.read_bytes(), b"edited during transfer")
                 self.assertEqual(original.read_bytes(), b"owner original")
+
+    def test_keep_local_then_cloud_rename_syncs_new_name_and_keeps_old_file(self):
+        client = _MediaClient(recording_name="old.mp3")
+        with fixture._isolated_micloud_fixture(lambda *_: client) as (svc, _, data, aid):
+            self.svc, self.app = svc, fixture.mcb_app.create_application(svc)
+            root = data / "archive"
+            root.mkdir()
+            (root / "old.mp3").write_bytes(b"local keep")
+            payload = dict(name="录音", taskType="recorder", accountId=aid, selectedCategories=["recorder"],
+                           targetDir="/nas/pool0/u100/data/archive", dirPreset="flat", schedule="manual",
+                           audioTagBackfillMp3=False, metadataSidecar=False)
+            tid = self.rebuild(payload, "keep_local")
+            client.recording_name = "renamed.mp3"
+            self.request("tasks/run", {"taskId": tid})
+            self.assertTrue(svc.run_next_job_sync())
+            run = svc.list_runs(task_id=tid, limit=1)[0]
+            self.assertEqual(run["status"], "succeeded", run)
+            self.assertEqual(run["downloadedCount"], 1, run)
+            self.assertEqual((root / "old.mp3").read_bytes(), b"local keep")
+            self.assertEqual((root / "renamed.mp3").read_bytes(), MP3)
+            self.assertTrue(svc._get_ledger(aid).is_rebuild_path_retained(tid, "old.mp3"))
+
+    def test_missing_digest_recording_and_conflicting_sidecar_recover_without_deadlock(self):
+        client = _MediaClient(recording_name="clip.mp3")
+        client.omit_recording_sha = True
+        with fixture._isolated_micloud_fixture(lambda *_: client) as (svc, _, data, aid):
+            self.svc, self.app = svc, fixture.mcb_app.create_application(svc)
+            root = data / "archive"
+            root.mkdir()
+            side = root / "clip.mp3.json"
+            side.write_bytes(b"existing sidecar")
+            payload = dict(name="录音", taskType="recorder", accountId=aid, selectedCategories=["recorder"],
+                           targetDir="/nas/pool0/u100/data/archive", dirPreset="flat", schedule="manual",
+                           audioTagBackfillMp3=False, metadataSidecar=True)
+            tid, _ = self.start_rebuild(payload, "partial")
+            failed_view = self.request("tasks/failed", taskId=tid)
+            self.assertEqual(failed_view["conflictCount"], 1)
+            self.assertEqual(failed_view["ordinaryCount"], 1)
+            by_id = {row["itemId"]: row for row in failed_view["items"]}
+            self.assertEqual(set(by_id), {"r1", "sidecar:r1"})
+            self.assertEqual(by_id["r1"]["errorCode"], "REBUILD_SOURCE_METADATA_INCOMPLETE")
+            self.assertTrue(by_id["sidecar:r1"]["allowedDecisions"])
+            self.assertEqual(side.read_bytes(), b"existing sidecar")
+            self.assertFalse((root / "clip.mp3").exists())
+
+            # Companion cannot be overwritten while primary still lacks a cloud digest.
+            self.request("tasks/resolve-conflicts", {
+                "taskId": tid, "actions": [{"itemId": "sidecar:r1", "action": "keep_cloud"}],
+            })
+            self.assertTrue(svc.run_next_job_sync())
+            self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "failed")
+            self.assertEqual(side.read_bytes(), b"existing sidecar")
+
+            # Restore cloud digest, then retry_failed reclassifies the pair cleanly.
+            client.omit_recording_sha = False
+            self.request("tasks/retry-failed", {"taskId": tid})
+            self.assertTrue(svc.run_next_job_sync())
+            failed_after = self.request("tasks/failed", taskId=tid)
+            self.assertEqual(failed_after["conflictCount"], 2)
+            self.assertEqual(failed_after["ordinaryCount"], 0)
+            self.assertEqual(side.read_bytes(), b"existing sidecar")
+            for row in failed_after["items"]:
+                self.assertIn("keep_both", row["allowedDecisions"])
+                self.assertIn("keep_local", row["allowedDecisions"])
+
+            self.resolve(tid, "keep_both")
+            self.assertEqual(side.read_bytes(), b"existing sidecar")
+            book = svc._get_ledger(aid)
+            self.assertTrue((root / book.get_synced_item(tid, "r1")["relPath"]).exists())
+            self.request("tasks/run", {"taskId": tid})
+            self.assertTrue(svc.run_next_job_sync())
+            self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "succeeded")
+            self.assertEqual(side.read_bytes(), b"existing sidecar")
