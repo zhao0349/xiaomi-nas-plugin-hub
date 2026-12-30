@@ -1,0 +1,237 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { AdaptivePicker } from '../../components/AdaptivePicker';
+import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { mcbGet, mcbPost } from './client';
+import { formatTimestamp, type MiCloudFailedItem, type MiCloudTaskSummary, type MiCloudRebuildDecision } from './types';
+
+const CHOICES: { value: MiCloudRebuildDecision; label: string }[] = [
+  { value: 'keep_cloud', label: '覆盖为云端版本' },
+  { value: 'keep_local', label: '保留本地版本' },
+  { value: 'keep_both', label: '保留两者' },
+];
+
+export function isRebuildConflict(item: MiCloudFailedItem) {
+  return item.isRebuildConflict === true ||
+    ['REBUILD_CONFLICT', 'REBUILD_TYPE_CONFLICT', 'REBUILD_UNKNOWN_DIGEST'].includes(item.errorCode);
+}
+
+function allowedChoices(item: MiCloudFailedItem): MiCloudRebuildDecision[] {
+  return item.allowedDecisions ?? ['keep_local'];
+}
+
+export function buildConflictRequest(
+  taskId: string, items: readonly MiCloudFailedItem[], conflictCount: number,
+  defaultAction: MiCloudRebuildDecision | '', overrides: ReadonlyMap<string, MiCloudRebuildDecision>,
+) {
+  if (!taskId || conflictCount <= 0) return null;
+  const actions: { itemId: string; action: MiCloudRebuildDecision }[] = [];
+  for (const item of items) {
+    if (!isRebuildConflict(item)) continue;
+    const override = overrides.get(item.itemId);
+    const action = override || defaultAction;
+    if (!action) continue;
+    if (!allowedChoices(item).includes(action)) return null;
+    if (override) actions.push({ itemId: item.itemId, action: override });
+  }
+  if (!defaultAction && !actions.length) return null;
+  return { taskId, ...(defaultAction ? { defaultAction } : {}), actions };
+}
+
+interface FailedResponse {
+  items: MiCloudFailedItem[];
+  conflictCount?: number;
+  ordinaryCount?: number;
+  offset?: number;
+  nextOffset?: number | null;
+}
+
+function FailedRow({ item }: { item: MiCloudFailedItem }) {
+  return <>
+    <strong>{item.fileName}</strong>
+    {item.relPath && item.relPath !== item.fileName ? <span>{item.relPath}</span> : null}
+    <span>错误：{item.errorCode} · {item.errorMessage}</span>
+    <span className="mcb-card-sub">已重试 {item.attempts} 次 · 更新于 {formatTimestamp(item.updatedAt)}</span>
+  </>;
+}
+
+export function FailedItemsModal({ task, onClose, onSubmitted }: {
+  task: MiCloudTaskSummary;
+  onClose: () => void;
+  onSubmitted: (message: string) => void;
+}) {
+  const [offset, setOffset] = useState(0);
+  const [knownConflicts, setKnownConflicts] = useState<Map<string, MiCloudFailedItem>>(() => new Map());
+  const [loading, setLoading] = useState(true);
+  const [snapshot, setSnapshot] = useState<FailedResponse | null>(null);
+  const [error, setError] = useState('');
+  const [errorSeq, setErrorSeq] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const request = useRef(false);
+  const [defaultAction, setDefaultAction] = useState<MiCloudRebuildDecision | ''>('');
+  const [overrides, setOverrides] = useState<Map<string, MiCloudRebuildDecision>>(() => new Map());
+
+  function showError(message: string) {
+    setError(message);
+    setErrorSeq(seq => seq + 1);
+  }
+
+  useEffect(() => {
+    setOffset(0);
+    setDefaultAction('');
+    setOverrides(new Map());
+    setKnownConflicts(new Map());
+  }, [task.id, task.runtimeState]);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    setLoading(true);
+    setSnapshot(null);
+    setError('');
+    void mcbGet<FailedResponse>(`tasks/failed?taskId=${encodeURIComponent(task.id)}&offset=${offset}`, ctrl.signal)
+      .then(response => {
+        if (ctrl.signal.aborted) return;
+        setSnapshot(response);
+        setKnownConflicts(previous => {
+          const next = new Map(previous);
+          for (const item of response.items) {
+            if (isRebuildConflict(item)) next.set(item.itemId, item);
+          }
+          return next;
+        });
+      })
+      .catch(e => { if (!ctrl.signal.aborted) showError(e instanceof Error ? e.message : '读取失败项列表出错'); })
+      .finally(() => { if (!ctrl.signal.aborted) setLoading(false); });
+    return () => ctrl.abort();
+  }, [task.id, task.runtimeState, offset]);
+
+  const items = snapshot?.items ?? [];
+  const conflicts = items.filter(isRebuildConflict);
+  const ordinary = items.filter(item => !isRebuildConflict(item));
+  const conflictCount = snapshot?.conflictCount ?? conflicts.length;
+  const ordinaryCount = snapshot?.ordinaryCount ?? ordinary.length;
+  const requestBody = useMemo(() => buildConflictRequest(task.id, [...knownConflicts.values()], conflictCount, defaultAction, overrides),
+    [task.id, knownConflicts, conflictCount, defaultAction, overrides]);
+  const tooLarge = !!requestBody && new TextEncoder().encode(JSON.stringify(requestBody)).length > 65536;
+  const disabled = busy || loading || task.runtimeState !== 'idle';
+  const conflictDisabled = disabled || task.rebuildPending === true;
+
+  async function submit(path: string, body: unknown, message: string) {
+    if (request.current || disabled || (path === 'tasks/resolve-conflicts' && conflictDisabled)) return;
+    request.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      const result = await mcbPost<{ queued?: boolean; alreadyRunning?: boolean; alreadyQueued?: boolean }>(path, body);
+      if (path !== 'tasks/clear-failed' && result.queued !== true) {
+        showError(result.alreadyRunning || result.alreadyQueued
+          ? '任务已在执行或排队，本次处理未入队，请等待任务结束后重新确认。'
+          : '服务端未确认本次处理已入队，请核对任务状态后重试。');
+        return;
+      }
+      onSubmitted(message);
+    } catch (e) {
+      showError(e instanceof Error ? e.message : '提交失败项处理请求失败');
+    } finally {
+      request.current = false;
+      setBusy(false);
+    }
+  }
+
+  return (
+    <HyperGlassModal
+      isOpen modalId="mcb-failed-modal" closeDisabled={busy}
+      title={`失败文件列表：${task.name}`} onClose={onClose}
+      triggerElementId={`mcb-failed-btn-${task.id}`}
+      footer={(
+        <div className="mcb-modal-footer-stack">
+          {error && <div key={errorSeq} role="alert" className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
+            data-testid="mcb-failed-modal-error"><p className="mcb-footer-alert-text">{error}</p></div>}
+          <div className="mcb-modal-footer-actions">
+            {ordinaryCount > 0 && <>
+              <button type="button" className="hg-btn" disabled={disabled}
+                onClick={() => void submit('tasks/clear-failed', { taskId: task.id }, '已清空普通失败项列表')}>
+                {conflictCount ? '清空普通失败项' : '清空列表'}
+              </button>
+              <button type="button" className="hg-btn hg-btn-primary" disabled={disabled || task.rebuildPending}
+                onClick={() => void submit('tasks/retry-failed', { taskId: task.id }, '已将普通失败项加入重试队列')}
+                data-testid="mcb-retry-failed-btn">
+                {conflictCount ? '重试全部普通失败项' : '重试全部失败项'}
+              </button>
+            </>}
+            {conflictCount > 0 && (
+              <button type="button" className="hg-btn hg-btn-primary" disabled={conflictDisabled || !requestBody || tooLarge}
+                onClick={() => requestBody && void submit('tasks/resolve-conflicts', requestBody, '已将冲突处理加入后台队列')}
+                data-testid="mcb-resolve-conflicts-btn">应用冲突处理</button>
+            )}
+          </div>
+        </div>
+      )}
+    >
+      {loading ? <p>正在加载失败文件…</p> : !snapshot ? null : (
+        <div className="mcb-form-stack">
+          {task.runtimeState !== 'idle' && <p className="mcb-field-hint">任务正在执行或排队，完成后可处理失败项。</p>}
+          {task.rebuildPending && <p className="mcb-field-hint">请先继续并完成初次重建，再处理冲突或重试普通失败项。</p>}
+          {conflictCount > 0 && <section className="mcb-form-stack">
+            <strong>重建冲突项（{conflictCount}）</strong>
+            <p className="mcb-field-hint">覆盖为云端版本前会备份旧文件；保留本地不会改写原文件；保留两者会另存云端副本。</p>
+            <AdaptivePicker variant="dual-line" sheetTitle="批量处理全部重建冲突项" ariaLabel="批量处理全部重建冲突项"
+              testId="mcb-rebuild-bulk-choice" value={defaultAction} disabled={conflictDisabled}
+              options={[{ value: '' as const, label: '不批量处理，仅处理单项选择' }, ...CHOICES]} onChange={setDefaultAction} />
+            <p className="mcb-field-hint">
+              批量选择将应用于全部重建冲突项（包括未在列表中展示的项目），单项选择可覆盖批量方式。
+            </p>
+            {conflicts.length < conflictCount && (
+              <p className="mcb-field-hint">当前页显示 {conflicts.length} / {conflictCount} 项，可翻页设置更多单项例外。</p>
+            )}
+            <div className="mcb-failed-list">
+              {conflicts.map(item => (
+                <div key={item.itemId} className="mcb-failed-row" data-testid="mcb-rebuild-conflict-row">
+                  <FailedRow item={item} />
+                  <AdaptivePicker variant="dual-line" sheetTitle="单项冲突处理方式"
+                    ariaLabel={`${item.relPath || item.fileName} 的处理方式`} testId={`mcb-rebuild-choice-${item.itemId}`}
+                    value={overrides.get(item.itemId) ?? ''} disabled={conflictDisabled}
+                    options={[{ value: '' as const, label: defaultAction ? '使用批量选择' : '暂不处理' },
+                      ...CHOICES.filter(choice => allowedChoices(item).includes(choice.value))]}
+                    onChange={value => setOverrides(previous => {
+                      const next = new Map(previous);
+                      if (value) next.set(item.itemId, value);
+                      else next.delete(item.itemId);
+                      return next;
+                    })} />
+                  {defaultAction && !allowedChoices(item).includes(overrides.get(item.itemId) || defaultAction)
+                    ? <p className="mcb-field-error">此项不支持当前批量选择，请指定单项处理方式。</p> : null}
+                </div>
+              ))}
+            </div>
+            {overrides.size > 0 && <p className="mcb-field-hint">已选择 {overrides.size} 个单项处理方式（含其他页）。</p>}
+            {defaultAction && !requestBody && <p role="alert" className="mcb-field-error">
+              已查看的冲突中存在不支持当前批量选择的项目，请在各页设置对应的单项处理方式。
+            </p>}
+            {tooLarge && <p role="alert"  className="mcb-field-error">单次选择过多，请使用批量处理或分次处理。</p>}
+          </section>}
+          {ordinaryCount > 0 && (
+            <section className="mcb-form-stack">
+              <strong>普通同步失败项（{ordinaryCount}）</strong>
+              {ordinary.length < ordinaryCount && <p className="mcb-field-hint">当前页显示 {ordinary.length} / {ordinaryCount} 项。</p>}
+              <div className="mcb-failed-list">
+                {ordinary.map(item => <div key={item.itemId} className="mcb-failed-row"><FailedRow item={item} /></div>)}
+              </div>
+            </section>
+          )}
+          {(offset > 0 || snapshot.nextOffset != null) && (
+            <div className="mcb-field-row">
+              <span className="mcb-field-hint" role="status">
+                当前页：{items.length ? `${offset + 1}–${offset + items.length}` : '无记录'} / {conflictCount + ordinaryCount}
+              </span>
+              <button type="button" className="hg-btn hg-btn-sm" disabled={busy || offset === 0}
+                onClick={() => setOffset(Math.max(0, offset - 200))} data-testid="mcb-failed-prev">上一页</button>
+              <button type="button" className="hg-btn hg-btn-sm" disabled={busy || snapshot.nextOffset == null}
+                onClick={() => { if (snapshot.nextOffset != null) setOffset(snapshot.nextOffset); }} data-testid="mcb-failed-next">下一页</button>
+            </div>
+          )}
+          {conflictCount === 0 && ordinaryCount === 0 && <p className="mcb-field-hint">当前没有失败文件。</p>}
+        </div>
+      )}
+    </HyperGlassModal>
+  );
+}

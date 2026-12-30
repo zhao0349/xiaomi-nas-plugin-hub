@@ -3466,71 +3466,35 @@ test('Songloft abandoned creation cancels its own late QR session, never the nex
   assert.deepEqual(ids, ['old'], 'a terminal successful session must not be cancelled');
 });
 
-test('in-place rebuild requires a complete fresh report and explicit allowed choices by conflict group', async () => {
-  const { groupRebuildEntries, buildRebuildDecisions } = await import('../workbenches/micloudbackup/rebuildState');
-  const entries = [
-    { relPath: 'same.jpg', status: 'identical' as const },
-    { relPath: 'one.jpg', status: 'different' as const, allowedDecisions: ['keep_cloud', 'keep_local', 'keep_both'] as ('keep_cloud'|'keep_local'|'keep_both')[] },
-    { relPath: 'two.jpg', status: 'different' as const, allowedDecisions: ['keep_cloud', 'keep_local', 'keep_both'] as ('keep_cloud'|'keep_local'|'keep_both')[] },
-    { relPath: 'private.json', status: 'unknown' as const, allowedDecisions: ['keep_local'] as ('keep_local')[] },
-  ];
-  const snapshot = { previewId: 'offline', state: 'ready' as const, complete: true, entries, issues: [] };
-  const grouped = groupRebuildEntries(entries);
-  const different = grouped.find(g => g.status === 'different')!;
-  const unknown = grouped.find(g => g.status === 'unknown')!;
-  assert.equal(different.entries.length, 2);
-  assert.equal(buildRebuildDecisions(snapshot, {}), null);
-  assert.equal(buildRebuildDecisions(snapshot, { [different.id]: 'keep_both', [unknown.id]: 'keep_cloud' }), null);
-  const choices = { [different.id]: 'keep_both' as const, [unknown.id]: 'keep_local' as const };
-  const batch = buildRebuildDecisions(snapshot, choices)!;
-  assert.deepEqual({ ...batch.groupDefaults }, choices);
-  assert.equal(Object.keys(batch.decisions).length, 0);
-  assert.equal(buildRebuildDecisions({ ...snapshot, state: 'expired' }, choices), null);
-  assert.equal(buildRebuildDecisions({ ...snapshot, complete: false }, choices), null);
-  assert.equal(buildRebuildDecisions({ ...snapshot, issues: [{ relPath: '', reason: 'unreadable' }] }, choices), null);
-  assert.equal(buildRebuildDecisions({ ...snapshot, entries: [...entries, { relPath: 'missing.json', status: 'unknown' }] }, choices), null);
-});
-
-test('rebuild choices distinguish private roots, per-path overrides, and a literal wildcard filename', async () => {
-  const { buildRebuildDecisions, groupRebuildEntries } = await import('../workbenches/micloudbackup/rebuildState');
-  const all = ['keep_cloud', 'keep_local', 'keep_both'] as ('keep_cloud'|'keep_local'|'keep_both')[];
-  const entries = ['memo', '/private/memo', '*', '__proto__'].map(decisionKey => ({
-    relPath: decisionKey.split('/').at(-1)!, decisionKey, private: decisionKey.includes('/'),
-    status: 'different' as const, allowedDecisions: all,
+test('rebuild opens as a task-creation confirmation instead of pre-scanning directories', async () => {
+  const { RebuildModal } = await import('../workbenches/micloudbackup/RebuildModal');
+  const html = renderToStaticMarkup(React.createElement(RebuildModal, {
+    draft: { targetDir: '/nas/pool0/u12345/data/Photos' },
+    accountLabel: '合成账号', onClose: () => {}, onSubmitted: () => {},
   }));
-  const report = { previewId: 'p', state: 'ready' as const, complete: true, entries, issues: [] };
-  const batch = { [groupRebuildEntries(entries)[0].id]: 'keep_cloud' as const };
-  const result = buildRebuildDecisions(report, batch, new Map([['*', 'keep_local'], ['/private/memo', 'keep_both'], ['__proto__', 'keep_both']]))!;
-  assert.deepEqual(Object.entries(result.decisions).sort(), [['*', 'keep_local'], ['/private/memo', 'keep_both'], ['__proto__', 'keep_both']]);
-  assert.deepEqual({ ...result.groupDefaults }, batch);
+  assert.match(html, /data-testid="mcb-rebuild-dialog"/);
+  assert.match(html, /后台核对并继续同步/);
+  assert.match(html, /一致文件核验后直接入库/);
+  assert.match(html, /重名但内容不一致的文件原样保留/);
+  assert.match(html, /type="checkbox"[^>]*data-testid="mcb-rebuild-explicit-confirm"/);
+  assert.match(html, /disabled="" data-testid="mcb-rebuild-confirm"/);
+  assert.doesNotMatch(html, /mcb-rebuild-scan|完整扫描|尚未取得可计算的总量/);
 });
 
-test('large mixed rebuilds fit in one confirmation unless the actual UTF-8 exceptions exceed the HTTP limit', async () => {
-  const { buildRebuildDecisions, groupRebuildEntries, rebuildConfirmFits } = await import('../workbenches/micloudbackup/rebuildState');
-  const entries = Array.from({length: 2400}, (_,i) => i % 2
-    ? {relPath: '照片/'.repeat(8) + i, status: 'different' as const, allowedDecisions: ['keep_local', 'keep_cloud', 'keep_both'] as const}
-    : {relPath: '录音/'.repeat(8) + i, status: 'unknown' as const, allowedDecisions: ['keep_local'] as const})
-    .map(e => ({...e, allowedDecisions: [...e.allowedDecisions]}));
-  const report = {previewId:'offline', state:'ready' as const, complete:true, issues:[], entries};
-  const groups = groupRebuildEntries(entries);
-  const defaults = Object.fromEntries(groups.map(g => [g.id, g.status === 'unknown' ? 'keep_local' as const : 'keep_cloud' as const]));
-  const batch = buildRebuildDecisions(report, defaults)!;
-  assert.ok(rebuildConfirmFits({previewId:report.previewId, ...batch}));
-  assert.equal(Object.keys(batch.decisions).length, 0);
-  const exceptions = new Map(entries.filter(e => e.status === 'different').map(e => [e.relPath, 'keep_both' as const]));
-  const custom = buildRebuildDecisions(report, defaults, exceptions)!;
-  assert.ok(!rebuildConfirmFits({previewId:report.previewId, ...custom}));
-});
-
-test('a companion follows its primary while both are kept, without silently submitting an old per-path choice', async () => {
-  const { buildRebuildDecisions, groupRebuildEntries } = await import('../workbenches/micloudbackup/rebuildState');
-  const all = ['keep_cloud','keep_local','keep_both'] as const;
-  const entries = ['song','song.json'].map((relPath,i) => ({relPath, status:'different' as const,
-    allowedDecisions:[...all], copyWith:i ? 'song' : undefined}));
-  const report = {previewId:'offline', state:'ready' as const, complete:true, issues:[], entries};
-  const defaults = {[groupRebuildEntries(entries)[0].id]:'keep_cloud' as const};
-  const overrides = new Map([['song','keep_both' as const], ['song.json','keep_local' as const]]);
-  assert.deepEqual(Object.entries(buildRebuildDecisions(report,defaults,overrides)!.decisions), [['song','keep_both']]);
-  overrides.delete('song');
-  assert.deepEqual(Object.entries(buildRebuildDecisions(report,defaults,overrides)!.decisions), [['song.json','keep_local']]);
+test('rebuild conflict choices submit only chosen items or a compact all-pending default with visible overrides', async () => {
+  const { buildConflictRequest } = await import('../workbenches/micloudbackup/FailedItemsModal');
+  const base = { albumId:'synthetic', isShared:false, fileName:'name', errorMessage:'合成数据', attempts:1, updatedAt:0 };
+  const items = [
+    { ...base, itemId:'media', errorCode:'REBUILD_CONFLICT', allowedDecisions:['keep_cloud','keep_local','keep_both'] as const },
+    { ...base, itemId:'folder', errorCode:'REBUILD_TYPE_CONFLICT', allowedDecisions:['keep_local'] as const },
+    { ...base, itemId:'ordinary', errorCode:'NETWORK_ERROR', allowedDecisions:[] as const },
+  ].map(item => ({ ...item, allowedDecisions:[...item.allowedDecisions] }));
+  assert.equal(buildConflictRequest('task', items, 2100, '', new Map()), null);
+  assert.deepEqual(buildConflictRequest('task', items, 2100, '', new Map([['media','keep_both'], ['ordinary','keep_cloud']])),
+    {taskId:'task',actions:[{itemId:'media',action:'keep_both'}]});
+  assert.equal(buildConflictRequest('task', items, 2100, 'keep_cloud', new Map()), null);
+  assert.deepEqual(buildConflictRequest('task', items, 2100, 'keep_cloud', new Map([['folder','keep_local']])),
+    {taskId:'task',defaultAction:'keep_cloud',actions:[{itemId:'folder',action:'keep_local'}]});
+  assert.deepEqual(buildConflictRequest('task', items, 2100, 'keep_local', new Map()),
+    {taskId:'task',defaultAction:'keep_local',actions:[]});
 });

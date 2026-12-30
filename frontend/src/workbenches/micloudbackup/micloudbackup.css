@@ -1304,3 +1304,13 @@
   overflow-wrap: anywhere;
   margin: 6px 0;
 }
+
+.mcb-rebuild-report {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 6px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

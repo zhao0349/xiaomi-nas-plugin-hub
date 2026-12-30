@@ -148,7 +148,7 @@ class RetiredRebuildEvidenceTest(unittest.TestCase):
             book.delete_task_records("fresh", retain_rebuild_scope=scope)
             self.assertEqual([r["diskSha1"] for r in book.get_rebuild_evidence(scope)], [sha(b"modified disk")])
 
-    def test_verified_rows_and_drive_reservations_commit_or_rollback_together(self):
+    def test_background_receipt_and_manifest_preserve_partial_rows_on_rollback(self):
         with tempfile.TemporaryDirectory() as tmp:
             book = ledger.AccountLedger(Path(tmp) / "fixture.sqlite3")
             self.addCleanup(book.close)
@@ -158,46 +158,174 @@ class RetiredRebuildEvidenceTest(unittest.TestCase):
             old_segments = [("root", "folder", "folder", "folder"), ("folder", "file", "file.bin", "file.bin")]
             book.reserve_drive_path_segments("old", old_segments)
             book.delete_task_records("old", retain_rebuild_scope=scope)
-            self.assertEqual(book.get_rebuild_drive_segments(scope), sorted(old_segments))
             evidence = book.get_rebuild_evidence(scope)
-            verified = dict(evidence[0], relPath="folder/file_copy.bin", fileName="file_copy.bin")
-            new_segments = [old_segments[0], ("folder", "file", "file.bin", "file_copy.bin")]
-            with self.assertRaisesRegex(ValueError, "conflicting rebuilt Drive"):
-                book.commit_rebuild("new", synced_items=[verified], scope=scope,
-                                    drive_segments=[*new_segments, ("folder", "different", "file_copy.bin", "FILE_COPY.BIN")])
-            self.assertEqual(book.count_synced("new"), 0)
-            self.assertEqual(book.list_drive_path_segments("new"), [])
-            self.assertEqual(book.get_rebuild_evidence(scope), evidence)
 
             def fail():
                 raise OSError("configuration write failed")
 
             with self.assertRaises(OSError):
-                book.commit_rebuild("new", synced_items=[verified], scope=scope,
-                                    drive_segments=new_segments, before_commit=fail)
-            self.assertEqual(book.count_synced("new"), 0)
+                book.mark_rebuild_started("new", before_commit=fail)
+            self.assertFalse(book.get_rebuild_committed("new"))
+            book.mark_rebuild_started("new")
+            self.assertTrue(book.get_rebuild_committed("new"))
+            record(book, "new", "file", "folder/file_copy.bin", album="folder", cloud=b"actual", disk=b"actual")
+            new_segments = [old_segments[0], ("folder", "file", "file.bin", "file_copy.bin")]
+            nodes = [{"id": "folder", "type": "folder", "name": "folder"},
+                     {"id": "file", "parentId": "folder", "type": "file", "name": "file.bin"}]
+            with self.assertRaisesRegex(ValueError, "conflicting Drive"):
+                book.commit_rebuild_manifest("new", scope=scope, drive_nodes=nodes, drive_cursor=("drive", "fresh"),
+                    drive_segments=[*new_segments, ("folder", "different", "file_copy.bin", "FILE_COPY.BIN")])
+            self.assertTrue(book.is_item_synced("new", "file"))
+            self.assertEqual(book.get_cursor("new", "drive"), "0")
+            self.assertEqual(book.list_drive_nodes("new"), [])
             self.assertEqual(book.list_drive_path_segments("new"), [])
+            self.assertEqual(book.get_rebuild_evidence(scope), evidence)
             self.assertEqual(book.get_rebuild_drive_segments(scope), sorted(old_segments))
-            book.commit_rebuild("new", synced_items=[verified], scope=scope, drive_segments=new_segments)
+
+            with self.assertRaisesRegex(ValueError, "complete node snapshot"):
+                book.commit_rebuild_manifest("new", scope=scope, drive_cursor=("drive", "fresh"))
+            book.commit_rebuild_manifest("new", scope=scope, drive_segments=new_segments,
+                drive_nodes=nodes, drive_cursor=("drive", "fresh"))
             self.assertEqual(book.get_synced_item("new", "file")["relPath"], "folder/file_copy.bin")
             self.assertEqual(book.list_drive_path_segments("new"), sorted(new_segments))
-            self.assertEqual(book.get_cursor("new", "drive"), "0")
+            self.assertEqual(book.get_cursor("new", "drive"), "fresh")
+            self.assertEqual({r["id"] for r in book.list_drive_nodes("new")}, {"folder", "file"})
             self.assertEqual(book.get_rebuild_evidence(scope), [])
             self.assertEqual(book.get_rebuild_drive_segments(scope), [])
 
-    def test_duplicate_or_unverified_rows_fail_without_partial_batch(self):
+    def test_pending_conflicts_survive_restart_and_ordinary_failure_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fixture.sqlite3"
+            book = ledger.AccountLedger(path)
+            self.addCleanup(book.close)
+            book.mark_rebuild_started("new")
+            book.record_failed_item(task_id="new", item_id="ordinary", album_id="album", is_shared=False,
+                file_name="ordinary.jpg", error_code="HTTP_ERROR", error_message="fixture", attempts=1, item_json="{}")
+            book.record_rebuild_conflict("new", "pending", "album", False, "photo.jpg", "photo.jpg",
+                "REBUILD_CONFLICT", "fixture disagreement", '{"source":"fixture"}', sha(b"cloud"))
+            book.record_failed_item(task_id="new", item_id="pending", album_id="album", is_shared=False,
+                file_name="photo.jpg", error_code="NETWORK_ERROR", error_message="fixture", attempts=1, item_json="{}")
+            book.remove_failed_item("new", "pending")
+            # Stable paging exposes choices beyond the first response without losing the ordinary row.
+            self.assertEqual(book.count_rebuild_conflicts("new"), 1)
+            all_rows = book.list_failed_items("new")
+            self.assertEqual(book.list_failed_items("new", limit=1) + book.list_failed_items("new", limit=1, offset=1), all_rows)
+            self.assertEqual(book.list_failed_items("new", limit=1, offset=2), [])
+            self.assertEqual(book.list_failed_item_ids("new", include_conflicts=False), {"ordinary"})
+            self.assertEqual([r["itemId"] for r in book.list_failed_items("new", include_conflicts=False)], ["ordinary"])
+            self.assertEqual(book.clear_failed_items("new"), 1)
+            with self.assertRaisesRegex(ValueError, "unresolved rebuild conflict"):
+                record(book, "new", "pending", "alternate.jpg")
+            reopened = ledger.AccountLedger(path)
+            self.addCleanup(reopened.close)
+            self.assertTrue(reopened.is_rebuild_conflict_pending("new", "pending"))
+            self.assertTrue(reopened.is_rebuild_path_retained("new", "PHOTO.JPG", item_id="pending"))
+            row, = reopened.list_rebuild_conflicts("new")
+            self.assertEqual((row["errorCode"], json.loads(row["itemJson"])),
+                             ("REBUILD_CONFLICT", {"source": "fixture"}))
+            self.assertCountEqual(row["allowedDecisions"], ["keep_cloud", "keep_local", "keep_both"])
+            # Explicitly unavailable decisions must not invent a keep-local option.
+            reopened.record_rebuild_conflict("new", "unavailable", "album", False, "missing.jpg", "missing.jpg",
+                "REBUILD_UNKNOWN_DIGEST", "fixture", '{"allowedActions":[]}')
+            unavailable = next(r for r in reopened.list_rebuild_conflicts("new") if r["itemId"] == "unavailable")
+            self.assertEqual(unavailable["allowedDecisions"], [])
+            with self.assertRaisesRegex(ValueError, "permitted decision"):
+                reopened.resolve_rebuild_conflict("new", "unavailable", "keep_local")
+
+    def test_conflict_resolution_atomically_claims_only_verified_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             book = ledger.AccountLedger(Path(tmp) / "fixture.sqlite3")
             self.addCleanup(book.close)
-            scope = ledger.rebuild_scope(gallery_task())
-            row = {"itemId": "a", "albumId": "album", "fileName": "a.jpg", "relPath": "a.jpg",
-                   "sizeBytes": 3, "sha1": sha(b"abc"), "diskSha1": sha(b"abc")}
-            for invalid in (dict(row, itemId="b", fileName="A.JPG", relPath="A.JPG"),
-                            dict(row, itemId="b", fileName="b.jpg", relPath="b.jpg", sha1=""),
-                            dict(row, itemId="b", relPath="../b.jpg", fileName="b.jpg")):
-                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
-                    book.commit_rebuild("new", synced_items=iter((row, invalid)), scope=scope)
-                self.assertEqual(book.count_synced("new"), 0)
+            for item in ("local", "cloud", "copy", "type"):
+                kind = "REBUILD_TYPE_CONFLICT" if item == "type" else "REBUILD_CONFLICT"
+                book.record_rebuild_conflict("t", item, "album", False, item + ".jpg", item + ".jpg", kind,
+                                             "fixture", "{}", sha(b"cloud"))
+            row = dict(itemId="copy", albumId="album", fileName="copy-cloud.jpg", relPath="copy-cloud.jpg",
+                       sizeBytes=5, sha1=sha(b"cloud"), diskSha1=sha(b"cloud"))
+            with self.assertRaises(ValueError):
+                book.resolve_rebuild_conflict("t", "copy", "keep_both", synced_row=dict(row, diskSha1=""))
+            with self.assertRaisesRegex(ValueError, "belongs to another choice"):
+                book.resolve_rebuild_conflict("t", "copy", "keep_both",
+                    synced_row=dict(row, fileName="CLOUD.JPG", relPath="CLOUD.JPG"))
+            self.assertTrue(book.is_rebuild_conflict_pending("t", "copy"))
+            self.assertFalse(book.is_item_synced("t", "copy"))
+            self.assertEqual(book.count_failed("t"), 4)
+            # If a related companion's verified output fails, the whole group
+            # remains pending rather than publishing a disconnected primary row.
+            book.record_rebuild_conflict("t", "sidecar:copy", "album", False, "copy.jpg.xmp", "copy.jpg.xmp",
+                                         "REBUILD_CONFLICT", "fixture", "{}")
+            with self.assertRaisesRegex(ValueError, "verified companion digest"):
+                book.resolve_rebuild_conflicts("t", [dict(item_id="copy", action="keep_both", synced_row=row),
+                    dict(item_id="sidecar:copy", action="keep_both", actual_path="copy-cloud.jpg.xmp", disk_sha1="")])
+            self.assertFalse(book.is_item_synced("t", "copy"))
+            self.assertTrue(book.is_rebuild_conflict_pending("t", "copy"))
+            self.assertTrue(book.is_rebuild_conflict_pending("t", "sidecar:copy"))
+            with self.assertRaisesRegex(ValueError, "permitted decision"):
+                book.resolve_rebuild_conflict("t", "type", "keep_cloud")
+            book.resolve_rebuild_conflict("t", "type", "keep_local")
+            book.resolve_rebuild_conflict("t", "local", "keep_local")
+            book.resolve_rebuild_conflict("t", "cloud", "keep_cloud",
+                synced_row=dict(row, itemId="cloud", relPath="cloud.jpg", fileName="cloud.jpg"))
+            book.resolve_rebuild_conflicts("t", [dict(item_id="copy", action="keep_both", synced_row=row),
+                dict(item_id="sidecar:copy", action="keep_both", actual_path="copy-cloud.jpg.xmp", disk_sha1=sha(b"generated"))])
+            self.assertEqual(book.count_failed("t"), 0)
+            self.assertEqual(book.get_rebuild_decision("t", "sidecar:copy")["actualPath"], "copy-cloud.jpg.xmp")
+            self.assertFalse(book.is_item_synced("t", "local"))
+            self.assertTrue(book.is_rebuild_path_retained("t", "local.jpg"))
+            self.assertIsNone(book.get_rebuild_decision("t", "cloud"))
+            self.assertEqual(book.get_synced_item("t", "cloud")["relPath"], "cloud.jpg")
+            self.assertEqual(book.get_synced_item("t", "copy")["relPath"], "copy-cloud.jpg")
+            self.assertEqual(book.get_rebuild_decision("t", "copy")["actualPath"], "copy-cloud.jpg")
+            self.assertTrue(book.is_rebuild_path_retained("t", "copy.jpg"))
+            self.assertTrue(book.is_rebuild_path_retained("t", "copy-cloud.jpg", item_id="another"))
+            self.assertFalse(book.is_rebuild_path_retained("t", "copy-cloud.jpg", item_id="copy"))
+            # A resumed first pass must not replace a completed decision.
+            self.assertFalse(book.record_rebuild_conflict("t", "copy", "album", False, "copy.jpg", "copy.jpg",
+                "REBUILD_CONFLICT", "fixture", "{}", sha(b"other")))
+            self.assertEqual(book.get_rebuild_decision("t", "copy")["action"], "keep_both")
+
+    def test_local_only_and_companion_choices_protect_future_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            book = ledger.AccountLedger(Path(tmp) / "fixture.sqlite3")
+            self.addCleanup(book.close)
+            book.record_rebuild_local_only("t", "local:fixture", "local", "foreign.jpg")
+            self.assertTrue(book.is_rebuild_path_retained("t", "foreign.jpg"))
+            book.record_rebuild_sidecar("t", "sidecar:one", "one.xmp", sha(b"generated"))
+            self.assertTrue(book.is_rebuild_path_retained("t", "one.xmp", item_id="another"))
+            self.assertFalse(book.is_rebuild_path_retained("t", "one.xmp", item_id="sidecar:one"))
+            book.record_rebuild_conflict("t", "sidecar:two", "album", False, "two.xmp", "two.xmp",
+                                         "REBUILD_CONFLICT", "fixture", "{}", sha(b"generated"))
+            book.resolve_rebuild_conflict("t", "sidecar:two", "keep_both", actual_path="two-cloud.xmp",
+                                          disk_sha1=sha(b"generated"))
+            self.assertTrue(book.is_rebuild_path_retained("t", "two.xmp"))
+            self.assertEqual(book.get_rebuild_decision("t", "sidecar:two")["actualPath"], "two-cloud.xmp")
+            self.assertFalse(book.is_item_synced("t", "sidecar:two"))
+
+    def test_report_path_migrates_and_belongs_to_the_recorded_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy.sqlite3"
+            with sqlite3.connect(path) as conn:
+                conn.execute("""CREATE TABLE sync_runs (run_id TEXT PRIMARY KEY, task_id TEXT NOT NULL,
+                    account_id TEXT NOT NULL, task_name TEXT NOT NULL, trigger_type TEXT NOT NULL,
+                    status TEXT NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER,
+                    downloaded_count INTEGER NOT NULL DEFAULT 0, skipped_count INTEGER NOT NULL DEFAULT 0,
+                    failed_count INTEGER NOT NULL DEFAULT 0, bytes_transferred INTEGER NOT NULL DEFAULT 0,
+                    message TEXT NOT NULL DEFAULT '')""")
+                conn.execute("INSERT INTO sync_runs (run_id,task_id,account_id,task_name,trigger_type,status,started_at)"
+                             " VALUES ('old','task','fixture','task','manual','succeeded',1)")
+            book = ledger.AccountLedger(path)
+            self.addCleanup(book.close)
+            self.assertIsNone(book.list_runs()[0]["localOnlyReportPath"])
+            book.record_run_start(run_id="new", task_id="task", account_id="fixture", task_name="fixture",
+                                  trigger_type="rebuild_sync")
+            path_value = ROOT + "/_history/rebuild-local-only-20261230-120000.txt"
+            for invalid in (ROOT + "/unrelated.txt", ROOT + "/_history/other.txt", "relative/_history/rebuild-local-only-20261230-120000.txt"):
+                with self.assertRaises(ValueError):
+                    book.set_run_local_only_report("new", invalid)
+            book.set_run_local_only_report("new", path_value)
+            self.assertEqual(book.get_run_local_only_report("new", "task"), path_value)
+            self.assertIsNone(book.get_run_local_only_report("new", "other"))
+            self.assertEqual(book.list_runs()[0]["localOnlyReportPath"], path_value)
 
 
 if __name__ == "__main__":

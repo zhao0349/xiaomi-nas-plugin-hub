@@ -20,6 +20,21 @@ from paths import drive_smb_name_key
 
 MAX_RUNS_RETAINED = 200
 _SHA1_RE = re.compile(r"[0-9a-fA-F]{40}\Z")
+REBUILD_CONFLICT_CODES = frozenset({"REBUILD_CONFLICT", "REBUILD_TYPE_CONFLICT", "REBUILD_UNKNOWN_DIGEST"})
+_REBUILD_CONFLICT_ACTIONS = ("keep_cloud", "keep_local", "keep_both")
+_REBUILD_REPORT_NAME = re.compile(r"rebuild-local-only-[0-9]{8}-[0-9]{6}\.txt\Z")
+
+
+def _conflict_actions(error_code: str, item_json: str) -> list[str]:
+    default = _REBUILD_CONFLICT_ACTIONS if error_code == "REBUILD_CONFLICT" else ("keep_local",)
+    try:
+        payload = json.loads(item_json)
+    except (TypeError, ValueError):
+        return list(default)
+    explicit = payload.get("allowedActions") if isinstance(payload, dict) else None
+    if not isinstance(explicit, list) or any(a not in _REBUILD_CONFLICT_ACTIONS for a in explicit):
+        return list(default)
+    return [a for a in _REBUILD_CONFLICT_ACTIONS if a in explicit]
 
 
 @dataclass(frozen=True)
@@ -230,7 +245,8 @@ class AccountLedger:
                     skipped_count INTEGER NOT NULL DEFAULT 0,
                     failed_count INTEGER NOT NULL DEFAULT 0,
                     bytes_transferred INTEGER NOT NULL DEFAULT 0,
-                    message TEXT NOT NULL DEFAULT ''
+                    message TEXT NOT NULL DEFAULT '',
+                    local_only_report TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS drive_path_segments (
                     task_id TEXT NOT NULL,
@@ -314,6 +330,9 @@ class AccountLedger:
             vcols = {str(r[1]) for r in cur.execute("PRAGMA table_info(verify_reports)").fetchall()}
             if "pruned_deleted_count" not in vcols:
                 cur.execute("ALTER TABLE verify_reports ADD COLUMN pruned_deleted_count INTEGER NOT NULL DEFAULT 0")
+            rcols = {str(r[1]) for r in cur.execute("PRAGMA table_info(sync_runs)").fetchall()}
+            if "local_only_report" not in rcols:
+                cur.execute("ALTER TABLE sync_runs ADD COLUMN local_only_report TEXT NOT NULL DEFAULT ''")
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_synced_items_item_id ON synced_items(item_id)"
             )
@@ -338,16 +357,18 @@ class AccountLedger:
             return str(row["sync_tag"]) if row else "0"
 
     def set_cursor(self, task_id: str, album_id: str, sync_tag: str) -> None:
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO task_cursors (task_id, album_id, sync_tag, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(task_id, album_id) DO UPDATE SET sync_tag = excluded.sync_tag, updated_at = excluded.updated_at
-                """,
-                (task_id, str(album_id), str(sync_tag), int(time.time())),
-            )
-            self._conn.commit()
+        with self._lock, self._conn:
+            self._set_cursor_locked(task_id, album_id, sync_tag)
+
+    def _set_cursor_locked(self, task_id: str, album_id: str, sync_tag: str) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO task_cursors (task_id, album_id, sync_tag, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(task_id, album_id) DO UPDATE SET sync_tag = excluded.sync_tag, updated_at = excluded.updated_at
+            """,
+            (task_id, str(album_id), str(sync_tag), int(time.time())),
+        )
 
     def reset_task_cursors(self, task_id: str) -> None:
         with self._lock:
@@ -401,54 +422,76 @@ class AccountLedger:
         mime_type: str = "",
         date_taken_ms: int,
     ) -> None:
+        with self._lock, self._conn:
+            if self._is_rebuild_conflict_pending_locked(task_id, item_id):
+                raise ValueError("unresolved rebuild conflict cannot be recorded as synced")
+            self._record_synced_item_locked(task_id=task_id, item_id=item_id, album_id=album_id,
+                is_shared=is_shared, file_name=file_name, rel_path=rel_path, size_bytes=size_bytes,
+                sha1=sha1, disk_sha1=disk_sha1, media_type=media_type, mime_type=mime_type,
+                date_taken_ms=date_taken_ms)
+
+    def _record_synced_item_locked(
+        self,
+        *,
+        task_id: str,
+        item_id: str,
+        album_id: str,
+        is_shared: bool,
+        file_name: str,
+        rel_path: str,
+        size_bytes: int,
+        sha1: str,
+        disk_sha1: str = "",
+        media_type: str = "",
+        mime_type: str = "",
+        date_taken_ms: int,
+    ) -> None:
         effective_disk_sha1 = (disk_sha1 or sha1).lower()
-        with self._lock:
+        self._conn.execute(
+            """
+            INSERT INTO synced_items (
+                task_id, item_id, album_id, is_shared, file_name, rel_path,
+                size_bytes, sha1, disk_sha1, media_type, mime_type, date_taken_ms, cloud_deleted, synced_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            ON CONFLICT(task_id, item_id) DO UPDATE SET
+                album_id = excluded.album_id,
+                file_name = excluded.file_name,
+                rel_path = excluded.rel_path,
+                size_bytes = excluded.size_bytes,
+                sha1 = excluded.sha1,
+                disk_sha1 = excluded.disk_sha1,
+                media_type = CASE WHEN excluded.media_type != '' THEN excluded.media_type ELSE synced_items.media_type END,
+                mime_type = CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE synced_items.mime_type END,
+                cloud_deleted = 0,
+                synced_at = excluded.synced_at
+            """,
+            (
+                task_id,
+                str(item_id),
+                str(album_id),
+                1 if is_shared else 0,
+                file_name,
+                rel_path,
+                int(size_bytes),
+                sha1.lower(),
+                effective_disk_sha1,
+                str(media_type or "").lower(),
+                str(mime_type or "").lower(),
+                int(date_taken_ms or 0),
+                int(time.time()),
+            ),
+        )
+        if item_id in ("sms:json", "calllog:json"):
+            # Their source and published bytes coincide. Keep the last verified copy digest
+            # alongside the durable choice so forgetting its ordinary row never trusts a rollback.
             self._conn.execute(
-                """
-                INSERT INTO synced_items (
-                    task_id, item_id, album_id, is_shared, file_name, rel_path,
-                    size_bytes, sha1, disk_sha1, media_type, mime_type, date_taken_ms, cloud_deleted, synced_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-                ON CONFLICT(task_id, item_id) DO UPDATE SET
-                    album_id = excluded.album_id,
-                    file_name = excluded.file_name,
-                    rel_path = excluded.rel_path,
-                    size_bytes = excluded.size_bytes,
-                    sha1 = excluded.sha1,
-                    disk_sha1 = excluded.disk_sha1,
-                    media_type = CASE WHEN excluded.media_type != '' THEN excluded.media_type ELSE synced_items.media_type END,
-                    mime_type = CASE WHEN excluded.mime_type != '' THEN excluded.mime_type ELSE synced_items.mime_type END,
-                    cloud_deleted = 0,
-                    synced_at = excluded.synced_at
-                """,
-                (
-                    task_id,
-                    str(item_id),
-                    str(album_id),
-                    1 if is_shared else 0,
-                    file_name,
-                    rel_path,
-                    int(size_bytes),
-                    sha1.lower(),
-                    effective_disk_sha1,
-                    str(media_type or "").lower(),
-                    str(mime_type or "").lower(),
-                    int(date_taken_ms or 0),
-                    int(time.time()),
-                ),
+                "UPDATE rebuild_choices SET cloud_sha1=? WHERE task_id=? AND item_id=? AND action='keep_both' AND actual=?",
+                (effective_disk_sha1, task_id, item_id, rel_path),
             )
-            if item_id in ("sms:json", "calllog:json"):
-                # Their source and published bytes coincide. Keep the last verified copy digest
-                # alongside the durable choice so forgetting its ordinary row never trusts a rollback.
-                self._conn.execute(
-                    "UPDATE rebuild_choices SET cloud_sha1=? WHERE task_id=? AND item_id=? AND action='keep_both' AND actual=?",
-                    (effective_disk_sha1, task_id, item_id, rel_path),
-                )
-            self._conn.execute(
-                "DELETE FROM failed_items WHERE task_id = ? AND item_id = ?",
-                (task_id, str(item_id)),
-            )
-            self._conn.commit()
+        self._conn.execute(
+            "DELETE FROM failed_items WHERE task_id = ? AND item_id = ?",
+            (task_id, str(item_id)),
+        )
 
     def _synced_row_to_dict(self, r: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -565,34 +608,52 @@ class AccountLedger:
         attempts: int,
         item_json: str,
     ) -> None:
-        with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO failed_items (
-                    task_id, item_id, album_id, is_shared, file_name,
-                    error_code, error_message, attempts, item_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(task_id, item_id) DO UPDATE SET
-                    error_code = excluded.error_code,
-                    error_message = excluded.error_message,
-                    attempts = excluded.attempts,
-                    item_json = excluded.item_json,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    task_id,
-                    str(item_id),
-                    str(album_id),
-                    1 if is_shared else 0,
-                    file_name,
-                    error_code,
-                    error_message[:300],
-                    int(attempts),
-                    item_json,
-                    int(time.time()),
-                ),
-            )
-            self._conn.commit()
+        with self._lock, self._conn:
+            if self._is_rebuild_conflict_pending_locked(task_id, item_id):
+                return
+            self._record_failed_item_locked(task_id=task_id, item_id=item_id, album_id=album_id,
+                is_shared=is_shared, file_name=file_name, error_code=error_code,
+                error_message=error_message, attempts=attempts, item_json=item_json)
+
+    def _record_failed_item_locked(
+        self,
+        *,
+        task_id: str,
+        item_id: str,
+        album_id: str,
+        is_shared: bool,
+        file_name: str,
+        error_code: str,
+        error_message: str,
+        attempts: int,
+        item_json: str,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO failed_items (
+                task_id, item_id, album_id, is_shared, file_name,
+                error_code, error_message, attempts, item_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(task_id, item_id) DO UPDATE SET
+                error_code = excluded.error_code,
+                error_message = excluded.error_message,
+                attempts = excluded.attempts,
+                item_json = excluded.item_json,
+                updated_at = excluded.updated_at
+            """,
+            (
+                task_id,
+                str(item_id),
+                str(album_id),
+                1 if is_shared else 0,
+                file_name,
+                error_code,
+                error_message[:300],
+                int(attempts),
+                item_json,
+                int(time.time()),
+            ),
+        )
 
     def count_failed(self, task_id: str) -> int:
         with self._lock:
@@ -602,21 +663,43 @@ class AccountLedger:
             ).fetchone()
             return int(row["cnt"]) if row else 0
 
-    def list_failed_items(self, task_id: str, *, include_payload: bool = False, limit: int = 200) -> list[dict[str, Any]]:
+    def list_failed_items(self, task_id: str, *, include_payload: bool = False, limit: int = 200,
+                          include_conflicts: bool = True, offset: int = 0) -> list[dict[str, Any]]:
+        return self._failed_items(task_id, include_payload=include_payload,
+                                  limit=max(1, min(int(limit), 500)),
+                                  pending=None if include_conflicts else False, offset=max(0, int(offset)))
+
+    def count_rebuild_conflicts(self, task_id: str) -> int:
         with self._lock:
-            rows = self._conn.execute(
-                """
-                SELECT item_id, album_id, is_shared, file_name, error_code, error_message,
-                       attempts, item_json, updated_at
-                FROM failed_items
-                WHERE task_id = ?
-                ORDER BY updated_at DESC
-                LIMIT ?
-                """,
-                (task_id, max(1, min(int(limit), 500))),
-            ).fetchall()
+            row = self._conn.execute("""SELECT COUNT(*) FROM failed_items f JOIN rebuild_choices c
+                ON f.task_id=c.task_id AND f.item_id=c.item_id AND c.action='pending_conflict'
+                WHERE f.task_id=?""", (task_id,)).fetchone()
+            return int(row[0])
+
+    def list_rebuild_conflicts(self, task_id: str, *, include_payload: bool = True) -> list[dict[str, Any]]:
+        # A bulk decision covers all pending rows, not just the first UI page.
+        return self._failed_items(task_id, include_payload=include_payload, limit=None, pending=True)
+
+    def _failed_items(self, task_id: str, *, include_payload: bool, limit: int | None,
+                      pending: bool | None, offset: int = 0) -> list[dict[str, Any]]:
+        sql = """
+            SELECT f.*, c.original AS conflict_path
+            FROM failed_items f LEFT JOIN rebuild_choices c
+                ON f.task_id = c.task_id AND f.item_id = c.item_id AND c.action = 'pending_conflict'
+            WHERE f.task_id = ?
+        """
+        params = [task_id]
+        if pending is not None:
+            sql += " AND c.item_id IS NOT NULL" if pending else " AND c.item_id IS NULL"
+        sql += " ORDER BY f.updated_at DESC, f.item_id"
+        if limit is not None:
+            sql += " LIMIT ? OFFSET ?"
+            params.extend((limit, offset))
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
+            is_conflict = r["conflict_path"] is not None
             entry: dict[str, Any] = {
                 "itemId": str(r["item_id"]),
                 "albumId": str(r["album_id"]),
@@ -626,17 +709,27 @@ class AccountLedger:
                 "errorMessage": str(r["error_message"]),
                 "attempts": int(r["attempts"]),
                 "updatedAt": int(r["updated_at"]),
+                "isRebuildConflict": is_conflict,
             }
+            if is_conflict:
+                entry["relPath"] = str(r["conflict_path"])
+                entry["allowedDecisions"] = _conflict_actions(r["error_code"], r["item_json"])
             if include_payload:
                 entry["itemJson"] = str(r["item_json"])
             out.append(entry)
         return out
 
-    def list_failed_item_ids(self, task_id: str, *, error_code: str | None = None) -> set[str]:
-        sql = "SELECT item_id FROM failed_items WHERE task_id = ?"
+    def list_failed_item_ids(self, task_id: str, *, error_code: str | None = None,
+                             include_conflicts: bool = True) -> set[str]:
+        sql = "SELECT f.item_id FROM failed_items f WHERE f.task_id = ?"
+        params = [task_id]
+        if error_code is not None:
+            sql += " AND f.error_code = ?"
+            params.append(error_code)
+        if not include_conflicts:
+            sql += " AND NOT EXISTS (SELECT 1 FROM rebuild_choices c WHERE c.task_id=f.task_id AND c.item_id=f.item_id AND c.action='pending_conflict')"
         with self._lock:
-            rows = self._conn.execute(sql if error_code is None else sql + " AND error_code = ?",
-                                      (task_id,) if error_code is None else (task_id, error_code)).fetchall()
+            rows = self._conn.execute(sql, params).fetchall()
         return {str(r["item_id"]) for r in rows if r["item_id"]}
 
     def has_failed_item(self, task_id: str, item_id: str, error_code: str) -> bool:
@@ -648,6 +741,8 @@ class AccountLedger:
 
     def remove_failed_item(self, task_id: str, item_id: str) -> None:
         with self._lock:
+            if self._is_rebuild_conflict_pending_locked(task_id, item_id):
+                return
             self._conn.execute(
                 "DELETE FROM failed_items WHERE task_id = ? AND item_id = ?",
                 (task_id, str(item_id)),
@@ -656,7 +751,9 @@ class AccountLedger:
 
     def clear_failed_items(self, task_id: str) -> int:
         with self._lock:
-            cur = self._conn.execute("DELETE FROM failed_items WHERE task_id = ?", (task_id,))
+            cur = self._conn.execute("""DELETE FROM failed_items WHERE task_id = ? AND NOT EXISTS (
+                SELECT 1 FROM rebuild_choices c WHERE c.task_id=failed_items.task_id
+                    AND c.item_id=failed_items.item_id AND c.action='pending_conflict')""", (task_id,))
             self._conn.commit()
             return int(cur.rowcount or 0)
 
@@ -828,32 +925,34 @@ class AccountLedger:
 
     def replace_drive_nodes(self, task_id: str, nodes: Iterable[dict[str, Any]]) -> int:
         rows_to_write = self._prepare_drive_node_rows(task_id, nodes)
-        with self._lock:
-            self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
-            if rows_to_write:
-                self._conn.executemany(
-                    """
-                    INSERT INTO drive_nodes (
-                        task_id, node_id, parent_id, node_type, name, status, privacy_status,
-                        size_bytes, sha1, create_time_ms, modify_time_ms, revision, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(task_id, node_id) DO UPDATE SET
-                        parent_id = excluded.parent_id,
-                        node_type = excluded.node_type,
-                        name = excluded.name,
-                        status = excluded.status,
-                        privacy_status = excluded.privacy_status,
-                        size_bytes = excluded.size_bytes,
-                        sha1 = excluded.sha1,
-                        create_time_ms = excluded.create_time_ms,
-                        modify_time_ms = excluded.modify_time_ms,
-                        revision = excluded.revision,
-                        updated_at = excluded.updated_at
-                    """,
-                    rows_to_write,
-                )
-            self._conn.commit()
+        with self._lock, self._conn:
+            self._replace_drive_nodes_locked(task_id, rows_to_write)
         return len(rows_to_write)
+
+    def _replace_drive_nodes_locked(self, task_id: str, rows_to_write: list[tuple[Any, ...]]) -> None:
+        self._conn.execute("DELETE FROM drive_nodes WHERE task_id = ?", (task_id,))
+        if rows_to_write:
+            self._conn.executemany(
+                """
+                INSERT INTO drive_nodes (
+                    task_id, node_id, parent_id, node_type, name, status, privacy_status,
+                    size_bytes, sha1, create_time_ms, modify_time_ms, revision, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id, node_id) DO UPDATE SET
+                    parent_id = excluded.parent_id,
+                    node_type = excluded.node_type,
+                    name = excluded.name,
+                    status = excluded.status,
+                    privacy_status = excluded.privacy_status,
+                    size_bytes = excluded.size_bytes,
+                    sha1 = excluded.sha1,
+                    create_time_ms = excluded.create_time_ms,
+                    modify_time_ms = excluded.modify_time_ms,
+                    revision = excluded.revision,
+                    updated_at = excluded.updated_at
+                """,
+                rows_to_write,
+            )
 
     def list_drive_nodes(self, task_id: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -896,25 +995,28 @@ class AccountLedger:
 
     def reserve_drive_path_segments(self, task_id: str, rows: Iterable[tuple[str, str, str, str]]) -> None:
         with self._lock, self._conn:
-            existing = self._drive_path_segments_locked(task_id)
-            occupied = {(parent, drive_smb_name_key(segment)): nid for parent, nid, _, segment in existing}
-            valid_keys = {(parent, nid, base) for parent, nid, base, _ in existing}
-            for parent, nid, base, segment in rows:
-                slot = (parent, drive_smb_name_key(segment))
-                if slot in occupied and occupied[slot] != nid:
-                    raise ValueError("conflicting Drive sibling name reservation")
-                key = (parent, nid, base)
-                if key in valid_keys:
-                    continue
-                # Only invalid/missing keys can be replaced. A conflicting
-                # row's removal and fresh assignment share one transaction.
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO drive_path_segments "
-                    "(task_id, parent_id, node_id, base_key, segment) VALUES (?, ?, ?, ?, ?)",
-                    (task_id, parent, nid, base, segment),
-                )
-                valid_keys.add(key)
-                occupied[slot] = nid
+            self._reserve_drive_path_segments_locked(task_id, rows)
+
+    def _reserve_drive_path_segments_locked(self, task_id: str, rows: Iterable[tuple[str, str, str, str]]) -> None:
+        existing = self._drive_path_segments_locked(task_id)
+        occupied = {(parent, drive_smb_name_key(segment)): nid for parent, nid, _, segment in existing}
+        valid_keys = {(parent, nid, base) for parent, nid, base, _ in existing}
+        for parent, nid, base, segment in rows:
+            slot = (parent, drive_smb_name_key(segment))
+            if slot in occupied and occupied[slot] != nid:
+                raise ValueError("conflicting Drive sibling name reservation")
+            key = (parent, nid, base)
+            if key in valid_keys:
+                continue
+            # Only invalid/missing keys can be replaced. A conflicting
+            # row's removal and fresh assignment share one transaction.
+            self._conn.execute(
+                "INSERT OR REPLACE INTO drive_path_segments "
+                "(task_id, parent_id, node_id, base_key, segment) VALUES (?, ?, ?, ?, ?)",
+                (task_id, parent, nid, base, segment),
+            )
+            valid_keys.add(key)
+            occupied[slot] = nid
 
     def reset_task_target_state(
         self, task_id: str, *, before_commit: Callable[[], None] | None = None,
@@ -1115,6 +1217,185 @@ class AccountLedger:
     def _choice_path_key(path: str) -> str:
         return "/".join(drive_smb_name_key(part) for part in path.split("/"))
 
+    def _is_rebuild_conflict_pending_locked(self, task_id: str, item_id: str) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM rebuild_choices WHERE task_id=? AND item_id=? AND action='pending_conflict'",
+            (task_id, item_id),
+        ).fetchone() is not None
+
+    def is_rebuild_conflict_pending(self, task_id: str, item_id: str) -> bool:
+        with self._lock:
+            return self._is_rebuild_conflict_pending_locked(task_id, item_id)
+
+    def mark_rebuild_started(self, task_id: str, *, before_commit: Callable[[], None] | None = None) -> None:
+        """Record the creation of a real background task, not a completed scan."""
+        if not task_id:
+            raise ValueError("new rebuild task ID is required")
+        with self._lock, self._conn:
+            self._conn.execute("INSERT INTO rebuild_receipts VALUES (?)", (task_id,))
+            if before_commit is not None:
+                before_commit()
+
+    def commit_rebuild_manifest(self, task_id: str, *,
+                                drive_segments: Iterable[tuple[str, str, str, str]] = (),
+                                gallery_cursors: Iterable[tuple[str, str]] = (),
+                                drive_cursor: tuple[str, str] | None = None,
+                                drive_nodes: Iterable[dict[str, Any]] | None = None,
+                                scope: RebuildLedgerScope | None = None) -> None:
+        """Publish a completed cloud enumeration without erasing partial rows or choices."""
+        segments = list(drive_segments)
+        cursors = list(gallery_cursors)
+        if ((segments or drive_cursor is not None or drive_nodes is not None) and scope and scope.task_type != "drive"):
+            raise ValueError("Drive manifest belongs to a Drive task")
+        if cursors and scope and scope.task_type != "gallery":
+            raise ValueError("gallery cursors belong to a gallery task")
+        if drive_cursor is not None and drive_nodes is None:
+            raise ValueError("Drive cursor requires a complete node snapshot")
+        if any(not node or len(_relative_parts(segment)) != 1 for _, node, _, segment in segments):
+            raise ValueError("invalid Drive reservation")
+        if drive_cursor is not None:
+            cursors.append(drive_cursor)
+        if any(not key or not tag for key, tag in cursors):
+            raise ValueError("invalid rebuild cursor")
+        rows = self._prepare_drive_node_rows(task_id, drive_nodes) if drive_nodes is not None else None
+        with self._lock, self._conn:
+            self._reserve_drive_path_segments_locked(task_id, segments)
+            if rows is not None:
+                self._replace_drive_nodes_locked(task_id, rows)
+            for key, tag in cursors:
+                self._set_cursor_locked(task_id, key, tag)
+            if scope is not None and self._source_matches_locked(scope):
+                self._discard_rebuild_source_locked(scope.source_key)
+
+    def record_rebuild_conflict(self, task_id: str, item_id: str, album_id: str, is_shared: bool,
+                                file_name: str, rel_path: str, error_code: str, error_message: str,
+                                item_json: str, cloud_sha1: str = "") -> bool:
+        """Keep the disputed path and failure payload together until an explicit decision."""
+        if (not task_id or not item_id or not album_id or error_code not in REBUILD_CONFLICT_CODES
+                or (cloud_sha1 and not _SHA1_RE.fullmatch(cloud_sha1))):
+            raise ValueError("invalid rebuild conflict")
+        _relative_parts(rel_path.removeprefix("/"))
+        if not isinstance(json.loads(item_json), dict):
+            raise ValueError("rebuild conflict payload must be an object")
+        with self._lock, self._conn:
+            existing = self._conn.execute("SELECT action FROM rebuild_choices WHERE task_id=? AND item_id=?",
+                                          (task_id, item_id)).fetchone()
+            if existing:
+                # A restart must not undo a completed resolution or move a pending original.
+                return existing["action"] == "pending_conflict"
+            self._conn.execute("INSERT INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)",
+                               (task_id, item_id, "pending_conflict", rel_path, self._choice_path_key(rel_path),
+                                "", "", cloud_sha1.lower()))
+            self._conn.execute("DELETE FROM synced_items WHERE task_id=? AND item_id=?", (task_id, item_id))
+            self._conn.execute("DELETE FROM failed_items WHERE task_id=? AND item_id=?", (task_id, item_id))
+            self._record_failed_item_locked(task_id=task_id, item_id=item_id, album_id=album_id,
+                is_shared=is_shared, file_name=file_name, error_code=error_code,
+                error_message=error_message, attempts=0, item_json=item_json)
+            return True
+
+    def record_rebuild_local_only(self, task_id: str, item_id: str, album_id: str, rel_path: str) -> None:
+        """A local-only file remains outside the managed inventory, even on later syncs."""
+        if not task_id or not item_id.startswith("local:") or not album_id:
+            raise ValueError("invalid local-only rebuild choice")
+        _relative_parts(rel_path.removeprefix("/"))
+        key = self._choice_path_key(rel_path)
+        with self._lock, self._conn:
+            if self._conn.execute("SELECT 1 FROM rebuild_choices WHERE task_id=? AND (path_key=? OR actual_key=?)",
+                                  (task_id, key, key)).fetchone():
+                return
+            self._conn.execute("INSERT OR IGNORE INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)",
+                               (task_id, item_id, "keep_local", rel_path, key, "", "", ""))
+
+    def record_rebuild_sidecar(self, task_id: str, item_id: str, rel_path: str, disk_sha1: str) -> None:
+        """Remember a verified generated companion without inventing a primary synced row."""
+        if not task_id or not item_id.startswith("sidecar:") or not _SHA1_RE.fullmatch(disk_sha1):
+            raise ValueError("invalid generated sidecar evidence")
+        _relative_parts(rel_path.removeprefix("/"))
+        with self._lock, self._conn:
+            self._conn.execute("""INSERT INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)
+                ON CONFLICT(task_id,item_id) DO UPDATE SET cloud_sha1=excluded.cloud_sha1
+                WHERE rebuild_choices.action='track_sidecar' AND rebuild_choices.actual=excluded.actual""",
+                (task_id, item_id, "track_sidecar", rel_path, "", rel_path,
+                 self._choice_path_key(rel_path), disk_sha1.lower()))
+
+    def resolve_rebuild_conflict(self, task_id: str, item_id: str, action: str, *, actual_path: str = "",
+                                 cloud_sha1: str = "", disk_sha1: str = "",
+                                 synced_row: dict[str, Any] | None = None) -> None:
+        """Finalize one already safely processed choice and its verified output atomically."""
+        with self._lock, self._conn:
+            self._resolve_rebuild_conflict_locked(task_id, item_id, action, actual_path=actual_path,
+                cloud_sha1=cloud_sha1, disk_sha1=disk_sha1, synced_row=synced_row)
+
+    def resolve_rebuild_conflicts(self, task_id: str, resolutions: Iterable[dict[str, Any]]) -> None:
+        """Related outputs become resolved together, even if one final row is rejected."""
+        with self._lock, self._conn:
+            for resolution in resolutions:
+                self._resolve_rebuild_conflict_locked(task_id, **resolution)
+
+    def _resolve_rebuild_conflict_locked(self, task_id: str, item_id: str, action: str, *, actual_path: str = "",
+                                 cloud_sha1: str = "", disk_sha1: str = "",
+                                 synced_row: dict[str, Any] | None = None) -> None:
+        if cloud_sha1 and not _SHA1_RE.fullmatch(cloud_sha1):
+            raise ValueError("invalid resolved conflict digest")
+        conflict = self._conn.execute("""
+            SELECT c.original,c.cloud_sha1,f.album_id,f.error_code,f.item_json
+            FROM rebuild_choices c JOIN failed_items f ON c.task_id=f.task_id AND c.item_id=f.item_id
+            WHERE c.task_id=? AND c.item_id=? AND c.action='pending_conflict'
+            """, (task_id, item_id)).fetchone()
+        if conflict is None or action not in _conflict_actions(conflict["error_code"], conflict["item_json"]):
+            raise ValueError("rebuild conflict or permitted decision no longer exists")
+        original = str(conflict["original"])
+        digest = (cloud_sha1 or conflict["cloud_sha1"]).lower()
+        if action == "keep_local":
+            if synced_row is not None or actual_path:
+                raise ValueError("keep-local choice cannot publish an output")
+            self._conn.execute("DELETE FROM synced_items WHERE task_id=? AND item_id=?", (task_id, item_id))
+        else:
+            if synced_row is not None and not actual_path:
+                actual_path = str(synced_row.get("relPath") or "")
+            _relative_parts(actual_path.removeprefix("/"))
+            path_key = self._choice_path_key(actual_path)
+            original_key = self._choice_path_key(original)
+            if (action == "keep_cloud" and actual_path != original
+                    or action == "keep_both" and (path_key == original_key or actual_path.rpartition("/")[0] != original.rpartition("/")[0])):
+                raise ValueError("resolved output path does not match conflict decision")
+            # Retained originals and other verified copies cannot be claimed as new output.
+            prefixes = [path_key[:i] for i, c in enumerate(path_key) if c == "/" and i] + [path_key]
+            slots = ",".join("?" for _ in prefixes)
+            if self._conn.execute(f"""SELECT 1 FROM rebuild_choices WHERE task_id=? AND item_id!=?
+                   AND (path_key IN ({slots}) OR actual_key IN ({slots}))""",
+                   (task_id, item_id, *prefixes, *prefixes)).fetchone():
+                raise ValueError("resolved output path belongs to another choice")
+            if item_id.startswith("sidecar:"):
+                if synced_row is not None or not _SHA1_RE.fullmatch(disk_sha1):
+                    raise ValueError("generated conflict requires verified companion digest")
+                digest = disk_sha1.lower()
+            else:
+                row = synced_row or {}
+                row_sha = row.get("sha1") or ""
+                row_disk_sha = row.get("diskSha1") or ""
+                if (str(row.get("itemId")) != item_id or str(row.get("albumId")) != conflict["album_id"]
+                        or row.get("relPath") != actual_path or row.get("fileName") != actual_path.rsplit("/", 1)[-1]
+                        or type(row.get("sizeBytes")) is not int or row["sizeBytes"] < 0 or row.get("cloudDeleted")
+                        or not isinstance(row_sha, str) or not _SHA1_RE.fullmatch(row_sha)
+                        or not isinstance(row_disk_sha, str) or not _SHA1_RE.fullmatch(row_disk_sha)):
+                    raise ValueError("resolved conflict requires a verified output row")
+                digest = row_sha.lower()
+                self._record_synced_item_locked(task_id=task_id, item_id=item_id, album_id=row["albumId"],
+                    is_shared=row.get("isShared", False), file_name=row["fileName"], rel_path=actual_path,
+                    size_bytes=row["sizeBytes"], sha1=row_sha, disk_sha1=row_disk_sha,
+                    media_type=row.get("mediaType", ""), mime_type=row.get("mimeType", ""),
+                    date_taken_ms=row.get("dateTakenMs", 0))
+        if action == "keep_cloud" and not item_id.startswith("sidecar:"):
+            self._conn.execute("DELETE FROM rebuild_choices WHERE task_id=? AND item_id=?", (task_id, item_id))
+        else:
+            stored_action = "track_sidecar" if action == "keep_cloud" else action
+            self._conn.execute("""UPDATE rebuild_choices SET action=?,path_key=?,actual=?,actual_key=?,cloud_sha1=?
+                WHERE task_id=? AND item_id=?""",
+                (stored_action, "" if stored_action == "track_sidecar" else self._choice_path_key(original),
+                 actual_path, self._choice_path_key(actual_path), digest, task_id, item_id))
+        self._conn.execute("DELETE FROM failed_items WHERE task_id=? AND item_id=?", (task_id, item_id))
+
     def get_rebuild_committed(self, task_id: str) -> bool:
         with self._lock:
             return self._conn.execute("SELECT 1 FROM rebuild_receipts WHERE task_id=?", (task_id,)).fetchone() is not None
@@ -1166,129 +1447,6 @@ class AccountLedger:
                 f"SELECT 1 FROM rebuild_choices WHERE task_id=? AND actual_key IN ({placeholders}) AND item_id!=? LIMIT 1",
                 (task_id, *prefixes, item_id),
             ).fetchone() is not None
-
-    def commit_rebuild(
-        self, task_id: str, *, synced_items: Iterable[dict[str, Any]],
-        drive_segments: Iterable[tuple[str, str, str, str]] = (), decisions: Iterable[dict[str, Any]] = (),
-        before_commit: Callable[[], None] | None = None, scope: RebuildLedgerScope | None = None,
-        gallery_cursors: Iterable[tuple[str, str]] = (),
-    ) -> None:
-        """Commit one new task's verified rows and Drive assignments together.
-
-        No old cursors, failures, or speculative conflict choices are copied.
-        The caller must pass only final verified outputs (including copy paths),
-        and retain the directory reservation until completion. SQLite rolls back
-        the entire batch if any write or the config publication callback fails.
-        """
-        if not task_id:
-            raise ValueError("new rebuild task ID is required")
-        now = int(time.time())
-        seen_items: set[str] = set()
-        seen_paths: set[tuple[str, ...]] = set()
-
-        def row_values(row: dict[str, Any]) -> tuple:
-            item_id, album_id, path = str(row.get("itemId") or ""), str(row.get("albumId") or ""), str(row.get("relPath") or "")
-            cloud_sha1, disk_sha1 = row.get("sha1"), row.get("diskSha1")
-            size = row.get("sizeBytes")
-            private_root = scope.private_dir if scope is not None else ""
-            root = private_root if path.startswith("/") else scope.target_dir if scope is not None else ""
-            rel = _rebuild_row_rel(scope, album_id, path, root) if scope is not None else path
-            if rel is None:
-                raise ValueError("verified rebuild row is outside task root")
-            _relative_parts(rel)
-            physical_rel = root.rstrip("/") + "/" + rel
-            path_key = tuple(drive_smb_name_key(part) for part in physical_rel.split("/"))
-            file_name = str(row.get("fileName") or rel.rsplit("/", 1)[-1])
-            if (not item_id or not album_id or item_id in seen_items or path_key in seen_paths
-                    or file_name != rel.rsplit("/", 1)[-1]
-                    or type(size) is not int or size < 0
-                    or not isinstance(cloud_sha1, str) or not _SHA1_RE.fullmatch(cloud_sha1)
-                    or not isinstance(disk_sha1, str) or not _SHA1_RE.fullmatch(disk_sha1)
-                    or row.get("cloudDeleted")):
-                raise ValueError("invalid or duplicate verified rebuild row")
-            seen_items.add(item_id)
-            seen_paths.add(path_key)
-            return (task_id, item_id, album_id, int(bool(row.get("isShared", False))), file_name, path,
-                    size, cloud_sha1.lower(), disk_sha1.lower(), str(row.get("mediaType") or "").lower(),
-                    str(row.get("mimeType") or "").lower(), int(row.get("dateTakenMs") or 0), now)
-
-        with self._lock, self._conn:
-            for table in ("synced_items", "drive_path_segments", "task_cursors", "drive_nodes",
-                          "failed_items", "verify_probe_cursors", "verify_reports", "sms_thread_cache", "sync_runs"):
-                if self._conn.execute(f"SELECT 1 FROM {table} WHERE task_id = ? LIMIT 1", (task_id,)).fetchone():
-                    raise ValueError("rebuild task ledger must be new")
-            self._conn.executemany(
-                """INSERT INTO synced_items (
-                    task_id,item_id,album_id,is_shared,file_name,rel_path,size_bytes,sha1,
-                    disk_sha1,media_type,mime_type,date_taken_ms,cloud_deleted,synced_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
-                (row_values(row) for row in synced_items),
-            )
-            for album, tag in gallery_cursors:
-                if not scope or scope.task_type != "gallery" or not album or not tag:
-                    raise ValueError("invalid live gallery checkpoint")
-                self._conn.execute("INSERT INTO task_cursors VALUES (?, ?, ?, ?)", (task_id, album, tag, now))
-            self._conn.execute("INSERT INTO rebuild_receipts VALUES (?)", (task_id,))
-            originals = set()
-            for choice in decisions:
-                iid, album, path = (str(choice.get(k) or "") for k in ("itemId", "albumId", "relPath"))
-                action = choice.get("action")
-                actual, digest = str(choice.get("actualPath") or ""), str(choice.get("cloudSha1") or "").lower()
-                root = scope.private_dir if scope and path.startswith("/") else scope.target_dir if scope else ""
-                rel = _rebuild_row_rel(scope, album, path, root) if scope else path
-                tracked = action == "track_sidecar" and choice.get("generated") is True and iid.startswith("sidecar:")
-                if not iid or not album or not rel or (not tracked and action not in ("keep_local", "keep_both")) or (digest and not _SHA1_RE.fullmatch(digest)):
-                    raise ValueError("invalid path or evidence in rebuild decision")
-                _relative_parts(rel)
-                phys = tuple(drive_smb_name_key(p) for p in (root.rstrip("/") + "/" + rel).split("/"))
-                if tracked:
-                    if actual != path or not digest or phys in seen_paths or iid in seen_items:
-                        raise ValueError("invalid generated sidecar evidence")
-                    seen_paths.add(phys)
-                    # No retained original. Only reserve the actual path against other writers.
-                    self._conn.execute("INSERT INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)",
-                        (task_id, iid, action, path, "", actual, self._choice_path_key(actual), digest))
-                    continue
-                if phys in originals:
-                    raise ValueError("duplicate retained path")
-                originals.add(phys)
-                if action == "keep_both":
-                    stored = self._conn.execute("SELECT rel_path FROM synced_items WHERE task_id=? AND item_id=?", (task_id,iid)).fetchone()
-                    generated = choice.get("generated") is True and iid.startswith("sidecar:") and stored is None
-                    actual_rel = (_rebuild_row_rel(scope, album, actual, root) if scope else actual)
-                    if (not actual_rel or not actual or (not generated and (not stored or stored[0] != actual))):
-                        raise ValueError("invalid rebuild copy path")
-                    _relative_parts(actual_rel)
-                    if actual_rel.rpartition("/")[0] != rel.rpartition("/")[0]:
-                        raise ValueError("rebuild copy must have same parent as original")
-                    actual_key = tuple(drive_smb_name_key(p) for p in (root.rstrip("/") + "/" + actual_rel).split("/"))
-                    if generated and (actual_key in seen_paths or actual_key == phys):
-                        raise ValueError("generated copy path already claimed")
-                    if generated:
-                        seen_paths.add(actual_key)
-                    if actual_key == phys:
-                        raise ValueError("keep_both needs a verified copy row")
-                elif actual or iid in seen_items:
-                    raise ValueError("keep_local is not a verified output")
-                self._conn.execute("INSERT INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)",
-                                   (task_id, iid, action, path, self._choice_path_key(path), actual, self._choice_path_key(actual), digest))
-            for paths, other in ((seen_paths, originals), (originals, seen_paths)):
-                if any(path[:n] in other for path in paths for n in range(1, len(path) + 1)):
-                    raise ValueError("retained original overlaps a managed output")
-            occupied: dict[tuple[str, str], str] = {}
-            for parent, node, base, segment in drive_segments:
-                if not node or len(_relative_parts(segment)) != 1 or (scope is not None and scope.task_type != "drive"):
-                    raise ValueError("invalid rebuilt Drive reservation")
-                key = (parent, drive_smb_name_key(segment))
-                if key in occupied and occupied[key] != node:
-                    raise ValueError("conflicting rebuilt Drive reservation")
-                occupied[key] = node
-                self._conn.execute("INSERT INTO drive_path_segments VALUES (?, ?, ?, ?, ?)",
-                                   (task_id, parent, node, base, segment))
-            if scope is not None and self._source_matches_locked(scope):
-                self._discard_rebuild_source_locked(scope.source_key)
-            if before_commit is not None:
-                before_commit()
 
     def delete_task_records(
         self, task_id: str, *, retain_rebuild_scope: RebuildLedgerScope | None = None,
@@ -1374,6 +1532,23 @@ class AccountLedger:
             )
             self._conn.commit()
 
+    def set_run_local_only_report(self, run_id: str, path: str) -> None:
+        if not path.startswith("/"):
+            raise ValueError("report path must be absolute")
+        parts = _relative_parts(path[1:])
+        if len(parts) < 3 or parts[-2] != "_history" or not _REBUILD_REPORT_NAME.fullmatch(parts[-1]):
+            raise ValueError("invalid local-only report path")
+        with self._lock, self._conn:
+            cur = self._conn.execute("UPDATE sync_runs SET local_only_report=? WHERE run_id=?", (path, run_id))
+            if cur.rowcount != 1:
+                raise ValueError("rebuild run does not exist")
+
+    def get_run_local_only_report(self, run_id: str, task_id: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute("SELECT local_only_report FROM sync_runs WHERE run_id=? AND task_id=?",
+                                     (run_id, task_id)).fetchone()
+        return str(row["local_only_report"]) if row and row["local_only_report"] else None
+
     def list_run_headers(self) -> list[tuple[int, int, str, str]]:
         with self._lock:
             rows = self._conn.execute(
@@ -1435,6 +1610,7 @@ class AccountLedger:
                 "failedCount": int(r["failed_count"]),
                 "bytesTransferred": int(r["bytes_transferred"]),
                 "message": str(r["message"]),
+                "localOnlyReportPath": str(r["local_only_report"]) if r["local_only_report"] else None,
             }
             for r in rows
         ]

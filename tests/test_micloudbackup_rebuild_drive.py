@@ -1,6 +1,5 @@
 """Drive production manifest/download contracts; only synthetic cloud responses."""
 import hashlib
-import importlib.util
 from pathlib import Path
 import sys
 import tempfile
@@ -11,18 +10,12 @@ from urllib.parse import parse_qs, urlsplit
 
 from hub.security import DataPoolSandbox
 
-if __package__:
-    from . import test_micloudbackup_rebuild_provider as fixture
-else:
-    import test_micloudbackup_rebuild_provider as fixture
+from tests import test_micloudbackup_backend as fixture
 
-backend = fixture.proto.fixture.BACKEND_DIR
-spec = importlib.util.spec_from_file_location("mcb_rebuild_drive", backend / "rebuild_drive.py")
-source = importlib.util.module_from_spec(spec)
-with patch.object(sys, "path", [str(backend), *sys.path]), patch.dict(
-    sys.modules, {"rebuild_provider": fixture.provider, "rebuild": fixture.rebuild}
-):
-    spec.loader.exec_module(source)
+backend = fixture.BACKEND_DIR
+with patch.object(sys, "path", [str(backend), *sys.path]):
+    import rebuild as planner
+    import rebuild_drive as source
 
 
 def folder(id_, name, parent="0", **kw):
@@ -61,7 +54,10 @@ class DriveRebuildTest(unittest.TestCase):
                                    drive_segments=kw.get("segments", ()), cancel=self.cancel)
 
     def inventory(self, *rows):
-        self.pages = {"": {"list": list(rows), "hasMore": False, "syncToken": "next"}}
+        self.pages = {
+            "": {"list": list(rows), "hasMore": False, "syncToken": "next"},
+            "next": {"list": [], "hasMore": False, "syncToken": "next"},
+        }
 
     def test_paged_scoped_full_tree_sibling_ids_and_stable_ownership(self):
         self.task.update(driveScope="selected", selectedDriveFolderIds=["b"], includeDriveRootFiles=True)
@@ -94,7 +90,7 @@ class DriveRebuildTest(unittest.TestCase):
 
     def test_legacy_file_owner_precedes_new_colliding_folder(self):
         self.inventory(file("old", "Movies"), folder("new", "movies"))
-        snap = self.scan(evidence=[fixture.rebuild.LedgerEvidence("old", "", "", 0, "Movies")]).snapshot
+        snap = self.scan(evidence=[planner.LedgerEvidence("old", "", "", 0, "Movies")]).snapshot
         by_id = {r.item_id: r.rel_path for r in snap.entries}
         self.assertEqual(by_id["old"], "Movies")
         self.assertNotEqual(by_id["new"].casefold(), "movies")
@@ -134,7 +130,7 @@ class DriveRebuildTest(unittest.TestCase):
         # No injected rebuild provider: use the default HTTP task path, SQLite and
         # a genuine zero-byte cloud download. Only the listing endpoint is fake.
         self.inventory(folder("d", "归档"), file("z", "document.txt", "d"))
-        mod = fixture.proto.fixture
+        mod = fixture
         with patch.object(sys, "path", [str(backend), *sys.path]), mod._isolated_micloud_fixture(
                 lambda *_: self.client) as (svc, _, data, account):
             task = dict(self.task, accountId=account, name="重建云盘", enabled=True, schedule="manual")
@@ -145,18 +141,15 @@ class DriveRebuildTest(unittest.TestCase):
             original.write_bytes(b"preserve this local file")
             post = lambda route, body: mod.mcb_app._dispatch_post(svc, "/api/tasks/" + route, body)
 
-            def wait(preview_id, state):
-                svc.rebuild.thread.join(timeout=10)
-                res = mod.mcb_app._dispatch_get(svc, "/api/tasks/rebuild/status", {"previewId": preview_id})
-                self.assertEqual(res["state"], state, res)
-                return res
-
-            pid = post("rebuild/preview", {"task": task})["previewId"]
-            result = wait(pid, "ready")
-            self.assertTrue(result["complete"], result)
-            self.assertFalse(svc._tasks)
-            post("rebuild/confirm", {"previewId": pid, "decisions": {"*": "keep_both"}})
-            tid = wait(pid, "completed")["taskId"]
+            started = post("rebuild/start", task)
+            tid = started["taskId"]
+            self.assertTrue(started["queued"])
+            self.assertTrue(svc.run_next_job_sync())
+            self.assertEqual(original.read_bytes(), b"preserve this local file")
+            failed = svc.list_failed_items(tid)["items"]
+            self.assertIn("z", {item["itemId"] for item in failed if item.get("isRebuildConflict")})
+            post("resolve-conflicts", {"taskId": tid, "actions": [{"itemId": "z", "action": "keep_both"}]})
+            self.assertTrue(svc.run_next_job_sync())
             book = svc._get_ledger(account)
             rel = book.get_synced_item(tid, "z")["relPath"]
             self.assertNotEqual(rel, "归档/document.txt")
@@ -178,7 +171,7 @@ class DriveRebuildTest(unittest.TestCase):
         node = dict(file("f", "report.txt", "a"), size=len(v1), sha1=hashlib.sha1(v1).hexdigest())
         parents = [folder("a", "Old"), folder("b", "New")]
         self.inventory(*parents, node)
-        mod = fixture.proto.fixture
+        mod = fixture
 
         def transfer(_client, *, dest_dir, final_filename, expected_sha1, **_):
             self.assertEqual(expected_sha1, node["sha1"])
@@ -194,13 +187,10 @@ class DriveRebuildTest(unittest.TestCase):
             task.pop("id")
             post = lambda route, body: mod.mcb_app._dispatch_post(svc, "/api/tasks/" + route, body)
             with patch("rebuild_drive.download_drive_file", side_effect=transfer):
-                pid = post("rebuild/preview", {"task": task})["previewId"]
-                svc.rebuild.thread.join(timeout=10)
-                post("rebuild/confirm", {"previewId": pid, "decisions": {"*": "keep_both"}})
-                svc.rebuild.thread.join(timeout=10)
-            completed = mod.mcb_app._dispatch_get(svc, "/api/tasks/rebuild/status", {"previewId": pid})
-            self.assertEqual(completed["state"], "completed", completed)
-            tid = completed["taskId"]
+                tid = post("rebuild/start", task)["taskId"]
+                self.assertTrue(svc.run_next_job_sync())
+                post("resolve-conflicts", {"taskId": tid, "actions": [{"itemId": "f", "action": "keep_both"}]})
+                self.assertTrue(svc.run_next_job_sync())
             rel = svc._get_ledger(account).get_synced_item(tid, "f")["relPath"]
             copy_path = data / "rebuild" / rel
             self.assertEqual(copy_path.read_bytes(), v1)

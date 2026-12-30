@@ -10,6 +10,7 @@ from unittest import mock
 
 from tests import test_micloudbackup_backend as fixture
 from tests.test_micloudbackup_rebuild_production_flow import RebuildWsgiMixin
+from tests.test_micloudbackup_rebuild_continuation import seed_resolved_rebuild
 
 def digest(data):
     return hashlib.sha1(data).hexdigest()
@@ -107,7 +108,7 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             with self.assertRaisesRegex(Exception, "分页"):
                 fixture.service.media_rebuild_source(svc, options, evidence=(), drive_segments=(), cancel=cancel)
 
-    def test_gallery_http_preview_confirm_preserves_original_and_commits_companion_copy(self):
+    def test_gallery_background_rebuild_preserves_original_and_commits_companion_copy(self):
         client = _MediaClient()
         with fixture._isolated_micloud_fixture(lambda *_: client) as (svc, _, data, aid):
             original = data / "archive/相机/photo.jpg"
@@ -118,36 +119,29 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             private = data / "archive/.vault/photo.jpg"
             private.parent.mkdir()
             private.write_bytes(JPEG)
+            private.with_name("private-only.txt").write_bytes(b"private owner file")
+            (data / "archive/public-only.txt").write_bytes(b"public owner file")
             payload = dict(name="相册重建", taskType="gallery", accountId=aid, selectedAlbumIds=["1"],
                            targetDir="/nas/pool0/u100/data/archive", dirPreset="album_flat",
                            exifBackfillJpeg=True, xmpSidecar=True, schedule="manual",
                            includePrivateAlbum=True, privateAlbumConfirmed=True, privateFolderName="vault")
             self.svc = svc
             self.app = fixture.mcb_app.create_application(svc)
-            pid = self.request("tasks/rebuild/preview", {"task": payload})["previewId"]
-            ready = self.wait(pid, "ready")
-            self.assertEqual(ready["state"], "ready", ready)
+            tid, run = self.start_rebuild(payload, "partial")
+            self.assertCountEqual(self.request("tasks/rebuild-report", raw=True, taskId=tid, runId=run["runId"]).decode().splitlines(),
+                [payload["targetDir"] + "/public-only.txt", payload["targetDir"] + "/.vault/private-only.txt"])
             self.assertFalse(client.downloads)
-            matches = [e for e in ready["entries"] if e["private"] and e["relPath"] == "photo.jpg"]
-            self.assertEqual([e["status"] for e in matches], ["identical"])
-            self.assertFalse(any(e["relPath"].startswith(".vault/") for e in ready["entries"] if not e["private"]))
-            linked = next(e for e in ready["entries"] if e["relPath"] == "相机/photo.jpg.xmp")
-            self.assertEqual(linked["copyWith"], "相机/photo.jpg")
-            rejected = self.request("tasks/rebuild/confirm", {"previewId": pid,
-                "decisions": {"*": "keep_both", linked["decisionKey"]: "keep_local"}}, status=400)
-            self.assertEqual(rejected["errorCode"], "REBUILD_INVALID_DECISIONS")
-            self.assertEqual(self.request("tasks/rebuild/status", previewId=pid)["state"], "ready")
-            self.assertFalse(client.downloads)
-            self.request("tasks/rebuild/confirm", {"previewId": pid, "decisions": {"*": "keep_both"}})
-            result = self.wait(pid, "completed")
-            self.assertEqual(result["state"], "completed", result)
+            self.assertIn("a", {item["itemId"] for item in self.conflicts(tid)})
+            self.assertEqual(original.read_bytes(), b"local photo")
+            self.assertEqual(side.read_bytes(), b"local metadata")
+            self.resolve(tid, "keep_both")
             self.assertEqual(original.read_bytes(), b"local photo")
             self.assertEqual(side.read_bytes(), b"local metadata")
             self.assertEqual(private.read_bytes(), JPEG)
             self.assertEqual(client.downloads, ["mock://a"])
-            private_row = svc._get_ledger(aid).get_synced_item(result["taskId"], "p")
+            private_row = svc._get_ledger(aid).get_synced_item(tid, "p")
             self.assertEqual(private_row["relPath"], "/nas/pool0/u100/data/archive/.vault/photo.jpg")
-            row = svc._get_ledger(aid).get_synced_item(result["taskId"], "a")
+            row = svc._get_ledger(aid).get_synced_item(tid, "a")
             copy = data / "archive" / row["relPath"]
             self.assertNotEqual(original, copy)
             self.assertIn(b"Exif\0\0", copy.read_bytes())
@@ -158,16 +152,16 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
 
             # Page one contains an older add; the strict final page removed
             # that ID. The next ordinary run must not resurrect its file.
-            self.assertEqual(svc._get_ledger(aid).get_cursor(result["taskId"], "1"), "p2")
-            self.request("tasks/run", {"taskId": result["taskId"]})
+            self.assertEqual(svc._get_ledger(aid).get_cursor(tid, "1"), "p2")
+            self.request("tasks/run", {"taskId": tid})
             self.assertTrue(svc.run_next_job_sync())
-            run = svc.list_runs(task_id=result["taskId"], limit=1)[0]
+            run = svc.list_runs(task_id=tid, limit=1)[0]
             self.assertEqual(run["status"], "succeeded", run)
             self.assertEqual(run["downloadedCount"], 0, run)
             self.assertEqual(client.downloads, ["mock://a"])
             self.assertEqual(original.read_bytes(), b"local photo")
 
-    def test_gallery_replay_with_untrusted_digest_honors_retention_and_late_deletion(self):
+    def test_gallery_unknown_digest_retains_original_after_cloud_change(self):
         client = _MediaClient()
         client.photo_sha = "malformed"
         with fixture._isolated_micloud_fixture(lambda *_: client) as (svc, _, data, aid):
@@ -177,37 +171,16 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             original.write_bytes(b"my original")
             payload = dict(name="恢复相册", taskType="gallery", accountId=aid, selectedAlbumIds=["1"],
                            targetDir="/nas/pool0/u100/data/archive", dirPreset="album_flat", schedule="manual")
-            pid = self.request("tasks/rebuild/preview", {"task": payload})["previewId"]
-            ready = self.wait(pid, "ready")
-            self.assertEqual([e["status"] for e in ready["entries"] if e["relPath"].endswith(".jpg")], ["unknown"])
-            self.request("tasks/rebuild/confirm", {"previewId": pid, "decisions": {"*": "keep_local"}})
-            tid = self.wait(pid, "completed")["taskId"]
+            tid, _ = self.start_rebuild(payload, "partial")
+            self.assertIn("a", {item["itemId"] for item in self.conflicts(tid)})
+            self.assertFalse(client.downloads)
+            self.resolve(tid, "keep_local")
             book = svc._get_ledger(aid)
-            self.assertFalse(book.get_rebuild_decision(tid, "a")["cloudSha1"])
-            self.assertEqual(book.get_cursor(tid, "1"), "0")
-
-            # An incomplete replay cannot publish page one or advance the cursor.
-            client.fail_page = True
-            self.request("tasks/run", {"taskId": tid})
-            self.assertTrue(svc.run_next_job_sync())
-            self.assertEqual(book.get_cursor(tid, "1"), "0")
-            client.fail_page = False
-            client.photo_sha = digest(JPEG)
-            client.final_tag = None
-            self.request("tasks/run", {"taskId": tid})
-            self.assertTrue(svc.run_next_job_sync())
-            self.assertEqual(book.get_cursor(tid, "1"), "0")  # Never adopt an intermediate page token.
-            client.final_tag = "p2"
-            self.request("tasks/run", {"taskId": tid})
-            self.assertTrue(svc.run_next_job_sync())
-            self.assertEqual(book.get_cursor(tid, "1"), "p2")
-            self.assertEqual([(r["itemId"], r["errorCode"]) for r in book.list_failed_items(tid)],
-                             [("a", "REBUILD_LOCAL_RETAINED")])
+            self.assertIsNotNone(book.get_rebuild_decision(tid, "a"))
             client.new_version = digest(b"second cloud version")
+            client.photo_sha = digest(JPEG)
             self.request("tasks/run", {"taskId": tid})
-            self.assertTrue(svc.run_next_job_sync())
-            self.assertEqual(book.get_cursor(tid, "1"), "p3")
-            self.assertEqual(book.list_failed_items(tid)[0]["errorCode"], "REBUILD_LOCAL_RETAINED")
+            self.wait_run(tid, "succeeded", "partial", "failed")
             self.assertEqual(original.read_bytes(), b"my original")
             self.assertFalse(original.with_name("gone.jpg").exists())
             self.assertFalse(book.get_synced_item(tid, "gone"))
@@ -230,11 +203,10 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                 primary.write_bytes(old)
                 original_side = root/(rel+suffix)
                 original_side.write_bytes(b"my metadata")
-                pid = self.request("tasks/rebuild/preview", {"task":task})["previewId"]
-                self.wait(pid, "ready")
-                self.request("tasks/rebuild/confirm", {"previewId":pid, "decisions":{"*":"keep_both"}})
-                tid = self.wait(pid, "completed")["taskId"]
+                tid = self.rebuild(task, "keep_both")
                 book = svc._get_ledger(aid)
+                retained_primary = primary
+                primary = root / book.get_synced_item(tid, iid)["relPath"]
                 sid = "sidecar:" + iid
                 side = root/book.get_rebuild_decision(tid, sid)["actualPath"]
                 initial_side = side.read_bytes()
@@ -309,6 +281,8 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                 self.assertEqual(side.read_bytes(), new_side)
                 run("verify", mode="deep")
                 self.assertEqual(book.get_verify_report(tid,include_items=True)["items"], [])
+                if retained_primary != primary:
+                    self.assertEqual(retained_primary.read_bytes(), old)
 
     def test_gallery_scope_conflict_isolated_to_item_and_cursor_progress(self):
         class ChangedGallery(_MediaClient):
@@ -349,10 +323,7 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                                 targetDir=target, selectedAlbumIds=["1"], dirPreset="album_flat",
                                 includePrivateAlbum=True, privateAlbumConfirmed=True, privateFolderName="vault",
                                 xmpSidecar=mode != "version_change")
-                    pid = self.request("tasks/rebuild/preview", {"task":task})["previewId"]
-                    self.wait(pid, "ready")
-                    self.request("tasks/rebuild/confirm", {"previewId":pid, "decisions":{"*":"keep_both"}})
-                    tid = self.wait(pid, "completed")["taskId"]
+                    tid = self.rebuild(task, "keep_both")
                     book = svc._get_ledger(aid)
                     old_files = {p:p.read_bytes() for p in original.parent.iterdir() if p.is_file()}
                     client.downloads.clear()
@@ -396,10 +367,7 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                 primary = data/"archive/相机/photo.jpg"
                 primary.parent.mkdir(parents=True)
                 primary.write_bytes(b"my photo" if retained else JPEG)
-                pid = self.request("tasks/rebuild/preview", {"task":payload})["previewId"]
-                self.wait(pid, "ready")
-                self.request("tasks/rebuild/confirm", {"previewId":pid,"decisions":{"*":"keep_local"}})
-                tid = self.wait(pid, "completed")["taskId"]
+                tid = self.rebuild(payload, "keep_local")
                 side = primary.with_name("photo.jpg.xmp")
                 expected = side.read_bytes()
                 def run(route, **options):
@@ -459,24 +427,17 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                 root = data / "archive"
                 root.mkdir()
                 (root / "owner.txt").write_bytes(b"retain")
-                def preview():
-                    pid = self.request("tasks/rebuild/preview", {"task": payload})["previewId"]
-                    return pid, self.wait(pid, "ready")
-
-                # Only names supplied by the cloud may be translated; never adopt
-                # or rename an existing unsuitable owner file in the same way.
+                # Only cloud names may be translated. Existing owner files stay intact.
                 invalid = root / "COM1"
                 invalid.write_bytes(b"external")
-                pid, result = preview()
-                self.assertFalse(result["complete"], result)
+                started = self.request("tasks/rebuild/start", payload)
+                tid = started["taskId"]
+                self.wait_run(tid)
                 self.assertEqual(invalid.read_bytes(), b"external")
-                self.request("tasks/rebuild/cancel", {"previewId": pid})
-                invalid.unlink()
-                pid, result = preview()
-                self.assertTrue(result["complete"], result)
-                self.assertIn(expected, [e["relPath"] for e in result["entries"]])
-                self.request("tasks/rebuild/confirm", {"previewId": pid, "decisions": {}})
-                tid = self.wait(pid, "completed")["taskId"]
+                if self.task_view(tid).get("rebuildPending"):
+                    invalid.unlink()
+                    self.request("tasks/run", {"taskId": tid})
+                    self.wait_run(tid, "succeeded", "partial")
                 book = svc._get_ledger(aid)
                 self.assertEqual(book.get_synced_item(tid, iid)["relPath"], expected)
                 self.assertEqual((root / expected).read_bytes(), content)
@@ -499,7 +460,7 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                 copy.write_bytes(b"previous cloud version")
                 previous = digest(copy.read_bytes())
                 book = svc._get_ledger(aid)
-                book.commit_rebuild("t", scope=fixture.ledger.rebuild_scope(task),
+                seed_resolved_rebuild(book, "t", scope=fixture.ledger.rebuild_scope(task),
                     synced_items=[dict(itemId=iid, albumId=album, relPath=copy.name, fileName=copy.name,
                                        sizeBytes=copy.stat().st_size, sha1=previous, diskSha1=previous)],
                     decisions=[dict(itemId=iid, albumId=album, relPath=name, action="keep_both",

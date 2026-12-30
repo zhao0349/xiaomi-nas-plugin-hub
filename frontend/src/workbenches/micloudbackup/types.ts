@@ -50,6 +50,9 @@ export interface MiCloudTaskProgress {
   processed?: number;
   totalItems?: number | null;
   percent?: number | null;
+  mode?: string;
+  reused?: number;
+  conflicts?: number;
 }
 
 export type MiCloudTaskType =
@@ -192,6 +195,7 @@ export interface MiCloudTaskSummary {
   lastRunMessage: string;
   blockedCode?: string;
   blockedReason?: string;
+  rebuildPending?: boolean;
   runtimeState: 'idle' | 'queued' | 'running';
   progress: MiCloudTaskProgress | null;
 }
@@ -210,7 +214,10 @@ export interface MiCloudRunRecord {
   failedCount: number;
   bytesTransferred: number;
   message: string;
+  localOnlyReportPath?: string | null;
 }
+
+export type MiCloudRebuildDecision = 'keep_cloud' | 'keep_local' | 'keep_both';
 
 export interface MiCloudFailedItem {
   itemId: string;
@@ -219,6 +226,9 @@ export interface MiCloudFailedItem {
   fileName: string;
   errorCode: string;
   errorMessage: string;
+  isRebuildConflict?: boolean;
+  relPath?: string;
+  allowedDecisions?: MiCloudRebuildDecision[];
   attempts: number;
   updatedAt: number;
 }
@@ -441,6 +451,11 @@ export function triggerLabel(triggerType: string): string {
       return '实时';
     case 'retry':
       return '重试';
+    case 'rebuild':
+    case 'rebuild_sync':
+      return '重建';
+    case 'resolve_conflicts':
+      return '处理冲突';
     case 'verify':
       return '校验';
     case 'repair':

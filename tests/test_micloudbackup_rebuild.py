@@ -102,12 +102,10 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
             check_ownership=self.check_owner, evidence=evidence,
         )
 
-    def apply(self, plan, *, decisions=None, confirmed=True, current_manifest=None, manifest_complete=True):
-        return rebuild.apply_rebuild(
-            self.sandbox, plan, confirmed=confirmed, decisions=decisions or {},
-            current_manifest=plan.manifest if current_manifest is None else current_manifest,
-            manifest_complete=manifest_complete,
-            fetch=self.fetch, check_ownership=self.check_owner, record_verified=self.remember,
+    def apply(self, plan, *, decisions=None):
+        return rebuild.apply_validated_root(
+            self.sandbox, plan, decisions=decisions or {}, fetch=self.fetch,
+            check_ownership=self.check_owner, record_verified=self.remember,
         )
 
     @staticmethod
@@ -119,7 +117,7 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         return {p.relative_to(self.backup).as_posix(): p.read_bytes()
                 for p in self.backup.rglob("*") if p.is_file() and not p.is_symlink()}
 
-    def test_identical_tree_is_readonly_until_confirmation_and_never_downloaded(self) -> None:
+    def test_identical_tree_is_readonly_until_background_execution_and_never_downloaded(self) -> None:
         local = self.local("album/photo.jpg", b"fixture photo")
         empty = self.local("album/empty.txt", b"")
         before = self.files()
@@ -133,18 +131,15 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         self.assertEqual(self.by_path(plan)["album/empty.txt"], "identical")
         self.assertEqual(self.files(), before)
         self.assertEqual(self.book.count_synced("new"), 0)
-        with self.assertRaises(rebuild.RebuildError):
-            self.apply(plan, confirmed=False)
         self.assertEqual(self.files(), before)
         self.assertEqual(self.fetches, [])
         self.assertEqual(self.batches, [])
 
         with mock.patch("os.open", wraps=os.open) as opened:
             result = self.apply(plan)
-        # Confirmation re-scan, entry check, final verification: no duplicate full-file read.
         reads = [call.args[0] for call in opened.call_args_list]
         for path in (local, empty):
-            self.assertLessEqual(reads.count(str(path)), 3)
+            self.assertEqual(reads.count(str(path)), 0)  # One read during planning, none during publish.
         self.assertEqual({item.item_id for item in result.verified}, {"photo", "empty"})
         self.assertEqual(self.fetches, [])
         self.assertEqual(self.files(), before)
@@ -152,6 +147,22 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         self.assertEqual(self.book.count_synced("new"), 2)
         self.assertEqual(self.book.get_synced_item("new", "photo")["diskSha1"], sha1(b"fixture photo"))
         self.assertGreaterEqual(len(self.ownership_checks), 2)
+
+    def test_background_scan_reads_only_plausible_matching_files(self):
+        match = self.local("match", b"same")
+        mismatch = self.local("mismatch", b"different length")
+        local_only = self.local("local-only", b"do not read")
+        unknown = self.local("unknown", b"no digest")
+        manifest = [self.cloud("a", "match", b"same"), self.cloud("b", "mismatch", b"x"),
+                    rebuild.CloudEntry("c", "unknown", size=9)]
+        with mock.patch.object(rebuild, "_inspect", wraps=rebuild._inspect) as inspect:
+            plan = self.plan(manifest)
+            self.apply(plan, decisions={"*": "keep_local"})
+        self.assertEqual([call.args[0] for call in inspect.call_args_list], [match])
+        for path, content in ((mismatch,b"different length"), (local_only,b"do not read"), (unknown,b"no digest")):
+            self.assertEqual(path.read_bytes(), content)
+        self.assertEqual(self.fetches, [])
+        self.assertEqual(self.book.count_synced("new"), 1)
 
     def test_only_known_local_download_artifacts_are_skipped_without_cleanup(self) -> None:
         self.local("album/a", b"same")
@@ -356,10 +367,9 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         plan = self.plan([self.cloud("new", "new.txt", b"cloud")])
         owner = mock.Mock(side_effect=rebuild.RebuildError("fixture ownership revoked"))
         with self.assertRaises(rebuild.RebuildError):
-            rebuild.apply_rebuild(
-                self.sandbox, plan, confirmed=True, decisions={},
-                current_manifest=plan.manifest, manifest_complete=True,
-                fetch=self.fetch, check_ownership=owner, record_verified=self.remember,
+            rebuild.apply_validated_root(
+                self.sandbox, plan, decisions={},
+                                fetch=self.fetch, check_ownership=owner, record_verified=self.remember,
             )
         owner.assert_called()
         self.assertEqual(self.files(), {})
@@ -408,9 +418,8 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
 
         self_test = self
         plan = self.plan([entry])
-        result = rebuild.apply_rebuild(
-            self.sandbox, plan, confirmed=True, current_manifest=plan.manifest,
-            manifest_complete=True, decisions={"*": "keep_cloud"}, fetch=fetch,
+        result = rebuild.apply_validated_root(
+            self.sandbox, plan,             decisions={"*": "keep_cloud"}, fetch=fetch,
             check_ownership=self.check_owner, record_verified=self.remember,
         )
         self.assertEqual(closed, [True])
@@ -443,9 +452,8 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
 
                 plan = self.plan([entry])
                 with self.assertRaises(rebuild.RebuildError):
-                    rebuild.apply_rebuild(
-                        self.sandbox, plan, confirmed=True, current_manifest=plan.manifest,
-                        manifest_complete=True, decisions={"*": "keep_cloud"}, fetch=source,
+                    rebuild.apply_validated_root(
+                        self.sandbox, plan,                         decisions={"*": "keep_cloud"}, fetch=source,
                         check_ownership=self.check_owner, record_verified=self.remember, cancel_event=stopped,
                     )
                 self.assertEqual(target.read_bytes(), b"original")
@@ -460,9 +468,8 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
             self.assertEqual(staged.read_bytes(), b"source jpeg")
             with staged.open("ab") as out:
                 out.write(b" metadata")
-        result = rebuild.apply_rebuild(
-            self.sandbox, plan, confirmed=True, current_manifest=plan.manifest,
-            manifest_complete=True, decisions={}, fetch=self.fetch,
+        result = rebuild.apply_validated_root(
+            self.sandbox, plan,             decisions={}, fetch=self.fetch,
             check_ownership=self.check_owner, record_verified=self.remember,
             prepare_download=add_metadata,
         )
@@ -609,46 +616,10 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         changed = self.files()
         with self.assertRaises(rebuild.RebuildError):
             self.apply(plan, decisions={"*": "keep_cloud"})
-        self.assertEqual(self.files(), changed)
-        self.assertEqual(self.fetches, [])
-        self.assertEqual(self.batches, [])
+        self.assertEqual(target.read_bytes(), changed["present.txt"])
+        self.assertNotIn("present", self.fetches)
+        self.assertIsNone(self.book.get_synced_item("new", "present"))
 
-    def test_confirmation_requires_current_complete_cloud_manifest_even_without_downloads(self) -> None:
-        self.local("a.txt", b"same a")
-        self.local("b.txt", b"same b")
-        manifest = [
-            self.cloud("a", "a.txt", b"same a"),
-            self.cloud("b", "b.txt", b"same b"),
-        ]
-        plan = self.plan(manifest)
-        self.assertEqual(self.by_path(plan), {"a.txt": "identical", "b.txt": "identical"})
-        before = self.files()
-        changed = rebuild.CloudEntry("a", "a.txt", size=6, sha1=sha1(b"newer!"))
-        changed_size = rebuild.CloudEntry("a", "a.txt", size=99, sha1=manifest[0].sha1)
-        changed_identity = rebuild.CloudEntry("replacement", "a.txt", size=manifest[0].size, sha1=manifest[0].sha1)
-        changed_path = rebuild.CloudEntry("a", "renamed.txt", size=manifest[0].size, sha1=manifest[0].sha1)
-        addition = rebuild.CloudEntry("new", "new.txt", size=3, sha1=sha1(b"new"))
-        for current, complete in (
-            ([changed, manifest[1]], True),
-            ([changed_size, manifest[1]], True),
-            ([changed_identity, manifest[1]], True),
-            ([changed_path, manifest[1]], True),
-            ([*manifest, addition], True),
-            (manifest[:1], True),
-            (manifest, False),
-        ):
-            with self.subTest(current=current, complete=complete):
-                with self.assertRaises(rebuild.RebuildError):
-                    self.apply(plan, current_manifest=current, manifest_complete=complete)
-                self.assertEqual(self.files(), before)
-                self.assertEqual(self.fetches, [])
-                self.assertEqual(self.batches, [])
-
-        # Provider enumeration order alone is not a substantive manifest change.
-        result = self.apply(plan, current_manifest=tuple(reversed(manifest)))
-        self.assertEqual({item.item_id for item in result.verified}, {"a", "b"})
-        self.assertEqual(self.files(), before)
-        self.assertEqual(self.fetches, [])
 
     def test_changed_cloud_response_is_not_published_or_verified(self) -> None:
         self.local("present.txt", b"local original")
@@ -663,48 +634,23 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         self.assertEqual(self.batches, [])
         self.assertEqual(self.book.count_synced("new"), 0)
 
-    def test_keep_both_retry_after_fetch_or_ledger_failure_does_not_pile_up_copies(self) -> None:
+    def test_keep_both_retry_reuses_copy_and_keeps_partial_verified_rows(self):
         original = {"a.txt": b"local a", "b.txt": b"local b"}
         for path, content in original.items():
             self.local(path, content)
-        manifest = [
-            self.cloud("a", "a.txt", b"cloud a"),
-            self.cloud("b", "b.txt", b"cloud b"),
-        ]
-        plan = self.plan(manifest)
+        manifest = [self.cloud("a", "a.txt", b"cloud a"), self.cloud("b", "b.txt", b"cloud b")]
         self.payloads["b"] = b"wrong b"
         with self.assertRaises(rebuild.RebuildError):
-            self.apply(plan, decisions={"*": "keep_both"})
-        self.assertEqual(self.book.count_synced("new"), 0)
-        self.assertEqual(self.batches, [])
+            self.apply(self.plan(manifest), decisions={"*": "keep_both"})
+        self.assertEqual(self.book.count_synced("new"), 1)
+        row = self.book.get_synced_item("new", "a")
+        self.assertEqual((self.backup / row["relPath"]).read_bytes(), b"cloud a")
         self.assertCountEqual(self.files().values(), [*original.values(), b"cloud a"])
-
-        # A second confirmation can add the missing copy, but the verified
-        # batch cannot be claimed when its persistence callback fails.
         self.payloads["b"] = b"cloud b"
-        plan = self.plan(manifest)
-        fail_ledger = mock.Mock(side_effect=OSError(errno.EIO, "fixture ledger write error"))
-        with self.assertRaises((rebuild.RebuildError, OSError)):
-            rebuild.apply_rebuild(
-                self.sandbox, plan, confirmed=True, decisions={"*": "keep_both"},
-                current_manifest=plan.manifest, manifest_complete=True,
-                fetch=self.fetch, check_ownership=self.check_owner, record_verified=fail_ledger,
-            )
-        fail_ledger.assert_called_once()
-        self.assertEqual(self.book.count_synced("new"), 0)
-        copies = self.files()
-        self.assertCountEqual(copies.values(), [*original.values(), b"cloud a", b"cloud b"])
-
-        # Use the public planner again, not a mutated old plan. Confirmed
-        # retries must reuse exact existing copies and certify the actual disk
-        # paths, rather than append new suffix files on each failed run.
         result = self.apply(self.plan(manifest), decisions={"*": "keep_both"})
-        self.assertEqual(self.files(), copies)
-        self.assertCountEqual(result.retained, original)
-        self.assertEqual({item.item_id for item in result.verified}, {"a", "b"})
+        self.assertCountEqual(self.files().values(), [*original.values(), b"cloud a", b"cloud b"])
         self.assertEqual(self.book.count_synced("new"), 2)
-        for item in result.verified:
-            self.assertEqual((self.backup / item.rel_path).read_bytes(), self.payloads[item.item_id])
+        self.assertEqual(next(v.rel_path for v in result.verified if v.item_id == "a"), row["relPath"])
 
     def test_transformed_keep_both_retry_rechecks_existing_copy_without_suffix_growth(self):
         self.local("photo.jpg", b"local original")
@@ -714,9 +660,8 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
                 file.write(b" metadata")
         def apply(record):
             plan = self.plan([entry])
-            return rebuild.apply_rebuild(
-                self.sandbox, plan, confirmed=True, current_manifest=plan.manifest,
-                manifest_complete=True, decisions={"*": "keep_both"}, fetch=self.fetch,
+            return rebuild.apply_validated_root(
+                self.sandbox, plan,                 decisions={"*": "keep_both"}, fetch=self.fetch,
                 check_ownership=self.check_owner, record_verified=record, prepare_download=prepare,
             )
         for _ in range(2):
@@ -758,12 +703,13 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"local original")
         self.assertEqual(self.fetches, ["early", "present"])
         self.assertEqual((self.backup / "early.txt").read_bytes(), b"earlier successful write")
-        self.assertEqual(self.batches, [])
-        self.assertEqual(self.book.count_synced("new"), 0)
+        self.assertEqual(self.book.count_synced("new"), 1)
+        self.assertIsNotNone(self.book.get_synced_item("new", "early"))
+        self.assertIsNone(self.book.get_synced_item("new", "present"))
 
     def test_unreadable_or_nonregular_entries_make_scan_incomplete(self) -> None:
         target = self.local("unreadable.txt", b"fixture")
-        manifest = [self.cloud("new", "new.txt", b"cloud")]
+        manifest = [self.cloud("new", "unreadable.txt", b"fixture")]
         real_open = os.open
 
         def fail_regular_read(path, flags, *args, **kwargs):

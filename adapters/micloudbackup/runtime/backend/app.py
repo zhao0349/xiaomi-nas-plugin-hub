@@ -12,6 +12,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
+from wsgiref.util import FileWrapper
 
 _mcb_resolved = Path(__file__).resolve()
 _mcb_candidates = [_mcb_resolved.parents[1] / "_vendor"]
@@ -79,8 +80,6 @@ def _dispatch_get(svc: MiCloudBackupService, path: str, query: dict[str, str]) -
         return svc.get_state()
     if path == "/api/tasks":
         return svc.get_tasks_state()
-    if path == "/api/tasks/rebuild/status":
-        return svc.rebuild.status(query.get("previewId", "").strip())
     if path == "/api/accounts":
         return svc.get_accounts_state()
     if path == "/api/accounts/login-qr/status":
@@ -110,7 +109,11 @@ def _dispatch_get(svc: MiCloudBackupService, path: str, query: dict[str, str]) -
     if path == "/api/storage/dirs":
         return svc.list_storage_dirs(query.get("parent", ""))
     if path == "/api/tasks/failed":
-        return svc.list_failed_items(query.get("taskId", "").strip())
+        try:
+            offset = int(query.get("offset", "0").strip())
+        except ValueError as exc:
+            raise MiCloudError("INVALID_REQUEST", "失败项页码参数无效", 400) from exc
+        return svc.list_failed_items(query.get("taskId", "").strip(), offset=offset)
     if path == "/api/tasks/verify-report":
         return svc.get_verify_report(query.get("taskId", "").strip())
     if path == "/api/runs":
@@ -163,15 +166,10 @@ def _dispatch_post(svc: MiCloudBackupService, path: str, body: dict[str, Any]) -
         return svc.create_storage_dir(str(body.get("parent") or ""), str(body.get("name") or ""))
     if path == "/api/tasks/save":
         return svc.save_task(body)
-    if path == "/api/tasks/rebuild/preview":
-        task = body.get("task")
-        if not isinstance(task, dict):
-            raise MiCloudError("INVALID_REQUEST", "请提供新任务配置", 400)
-        return svc.rebuild.preview(task)
-    if path == "/api/tasks/rebuild/confirm":
-        return svc.rebuild.confirm(str(body.get("previewId") or ""), body.get("decisions"), body.get("groupDefaults"))
-    if path == "/api/tasks/rebuild/cancel":
-        return svc.rebuild.cancel(str(body.get("previewId") or ""))
+    if path == "/api/tasks/rebuild/start":
+        return svc.start_rebuild(body)
+    if path == "/api/tasks/resolve-conflicts":
+        return svc.enqueue_resolve_conflicts(str(body.get("taskId") or "").strip(), body.get("actions"), body.get("defaultAction"))
     if path == "/api/tasks/delete":
         return svc.delete_task(str(body.get("taskId") or "").strip())
     if path == "/api/tasks/run":
@@ -224,6 +222,18 @@ def create_application(svc: MiCloudBackupService):
             method = str(environ.get("REQUEST_METHOD") or "GET").upper()
             if method == "GET":
                 query = {k: v[0] for k, v in parse_qs(str(environ.get("QUERY_STRING") or "")).items()}
+                if path == "/api/tasks/rebuild-report":
+                    stream, size, name = svc.open_rebuild_report(query.get("taskId", "").strip(), query.get("runId", "").strip())
+                    try:
+                        start_response("200 OK", [
+                            ("Content-Type", "text/plain; charset=utf-8"), ("Content-Length", str(size)),
+                            ("Content-Disposition", f'attachment; filename="{name}"'),
+                            ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
+                        ])
+                    except BaseException:
+                        stream.close()
+                        raise
+                    return FileWrapper(stream, 65536)
                 result = _dispatch_get(svc, path, query)
             elif method == "POST":
                 result = _dispatch_post(svc, path, _read_json_body(environ))

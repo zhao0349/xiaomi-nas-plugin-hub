@@ -69,7 +69,7 @@ export class DemoBackendRouter {
       motrix: new DownloadMock('motrix', onNotify),
       '115sync': new CloudSyncMock('115sync'),
       aliyundrivesync: new CloudSyncMock('aliyundrivesync'),
-      micloudbackup: new MiCloudBackupMock(),
+      micloudbackup: new MiCloudBackupMock(onNotify),
     };
   }
 

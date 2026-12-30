@@ -250,6 +250,7 @@ def list_recordings_ex(
     limit: int = 500,
     max_pages: int = 200,
     strict_complete: bool = False,
+    on_page=None,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Fetch and normalize active cloud recordings via offset paging with deduplication.
 
@@ -290,6 +291,8 @@ def list_recordings_ex(
             if item_id and item_id not in seen_ids:
                 seen_ids.add(item_id)
                 results.append(parsed)
+        if on_page:
+            on_page(page_idx + 1, len(results))
         if len(batch) < page_limit:
             break
         if page_idx == pages - 1:

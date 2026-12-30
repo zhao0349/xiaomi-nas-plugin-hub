@@ -116,13 +116,13 @@
 | `POST /api/tasks/delete` | 请求 `{"taskId": "..."}`。若任务正在运行则先停止，再删除任务配置与账本记录（不删除已备份媒体文件）。 |
 | `POST /api/tasks/run` | 请求 `{"taskId": "..."}`。将任务加入全局串行队列（同一时刻仅运行 1 个任务，单文件下载并发 2 个 4 MiB 分块）。 |
 | `POST /api/tasks/stop` | 请求 `{"taskId": "..."}`。取消排队中或通知停止运行中的任务。 |
-| `GET /api/tasks/failed?taskId=...` | 返回该任务当前的失败文件列表（文件名、相册名、错误码/原因、重试次数、时间）。 |
-| `POST /api/tasks/retry-failed` | 请求 `{"taskId": "..."}`。将失败列表中的文件重新入队重试（云端已删除 `50050` 自动标记跳过）。 |
-| `POST /api/tasks/clear-failed` | 请求 `{"taskId": "..."}`。清空失败项列表并同步清理这些失败项残留的暂存分块，不影响已同步账本与游标。 |
+| `GET /api/tasks/failed?taskId=...&offset=...` | 返回该任务当前的失败文件列表（文件名、相册名、错误码/原因、重试次数、时间、`isRebuildConflict` 及可能的 `allowedDecisions`），另有总数 `conflictCount`、`ordinaryCount`，每页最多 200 条；`offset` 默认为 0，`nextOffset` 为下一页偏移量（末页为空）。 |
+| `POST /api/tasks/retry-failed` | 请求 `{"taskId": "..."}`。将普通失败列表中的文件重新入队重试（云端已删除 `50050` 自动标记跳过）；不重试未决定处理方式的重建冲突。 |
+| `POST /api/tasks/clear-failed` | 请求 `{"taskId": "..."}`。清空普通失败项并同步清理对应暂存分块，不影响已同步账本、游标或未解决的重建冲突。 |
 | `POST /api/tasks/verify` | 请求 `{"taskId": "...", "mode": "quick" 或 "deep"}`。将本地完整性校验任务加入全局串行队列（`quick` 检查存在性与文件大小，`deep` 逐文件重算 SHA-1 比对账本 `disk_sha1`）。对于已确认云端与本地均已删除的文件（包括增量同步已标记 `cloud_deleted` 的条目，或校验时在线探测返回 `50050` 的本地缺失条目，单次校验在线探测上限 50 项，按持久化游标轮转；网络或认证异常时不判定为删除，下次校验从未完成的探测项继续），自动清理其账本记录且不计入缺失异常。 |
 | `GET /api/tasks/verify-report?taskId=...` | 返回最近一次校验摘要与异常明细列表 `report`（含 `status`、`expectedSize`、`actualSize`、`suspectedCorrupted`、`defaultAction`、`cloudDeleted` 及自动清理计数 `prunedDeletedCount`；当云端 >= 64 KiB 且本地为 0 B 或小于云端 50% 时标为疑似损坏并预选 `overwrite`）。 |
 | `POST /api/tasks/repair` | 请求 `{"taskId": "...", "actions": [{"itemId": "...", "action": "redownload" / "overwrite" / "copy" / "forget"}]}`。按用户显式确认逐项执行补拉、覆盖重下、保留原文件另存副本或仅移除失效账本记录（`forget`，不触碰本地文件且支持离线执行）；执行中若遇到云端已删除（`50050`），本地文件不存在时自动清理账本与报告记录，本地仍有文件时则保留文件并标记 `cloudDeleted: true` 供用户决定是否移除记录。 |
-| `GET /api/runs?taskId=...&limit=...` | 查询运行记录（状态、触发方式 `manual` / `schedule` / `realtime` / `retry` / `verify` / `repair`、开始/结束时间、下载/跳过/失败数、传输字节数、摘要信息）及当前保留上限 `runHistoryLimit`。 |
+| `GET /api/runs?taskId=...&limit=...` | 查询运行记录（状态、触发方式 `manual` / `schedule` / `realtime` / `retry` / `verify` / `repair` / `rebuild` / `resolve_conflicts`、开始/结束时间、下载/跳过/失败数、传输字节数、摘要信息、可选的 `localOnlyReportPath`）及当前保留上限 `runHistoryLimit`。 |
 | `POST /api/runs/settings` | 请求 `{"limit": 30 或 50 或 100}`。更新运行记录保留上限并立即裁剪超出条数的旧记录（调大上限时不回补已删除记录），返回 `runHistoryLimit`、`deletedCount` 与裁剪后的 `recentRuns`。 |
 | `GET /healthz` | 由 `sdk_http.py` 统一响应，任务运行期间返回 `deferUpdate: true` 以推迟自动更新。 |
 
@@ -132,9 +132,10 @@
 
 | API | 请求与结果 |
 | --- | --- |
-| `POST /api/tasks/rebuild/preview` | 提交 `{"task": {…}}`，不传旧任务 ID。返回异步 `previewId` 和状态。扫描不会在备份目录写文件或登记任务。 |
-| `GET /api/tasks/rebuild/status?previewId=…` | 读取进度。只有 `state=ready`、`complete=true` 且无 `issues` 才能确认。`entries` 含 `relPath`、`private`、`decisionKey`、`status`、`allowedDecisions`；展示相对路径，提交操作用服务端返回的键，避免普通和私密目录同名。 |
-| `POST /api/tasks/rebuild/confirm` | 提交 `previewId`、`decisions`。三种可能的选择为 `keep_cloud`、`keep_local`、`keep_both`，以各条目实际允许的选择为准。`groupDefaults` 按组传一次选择，组键为 `status:允许的动作,动作`（顺序为云端、本地、两者，略去不支持项）；`decisions` 仅传按 `decisionKey` 覆盖的例外。省略 `groupDefaults` 时仍接受 `*` 全局默认。确认正文上限 64 KiB；无冲突可传空对象。需继续查询，只有 `completed` 且含 `taskId` 才表示成功。 |
-| `POST /api/tasks/rebuild/cancel` | 提交 `previewId`；查询到终态才算取消完成。若已经写入文件，不能假定磁盘内容全部回滚。 |
+| `POST /api/tasks/rebuild/start` | 直接提交普通新任务配置，不传旧任务 ID 或外层 `task` 对象。服务端完成目录与任务配置校验后即创建任务，返回 `task`、`taskId`、`queued`、`mode: "rebuild_sync"`；此返回不表示文件核验已经完成。 |
+| `GET /api/tasks` | 按既有队列与每任务 `runtimeState`、`progress` 展示状态。重建过程中 `rebuildPending` 表示全量核验尚未完成；进度可含 `reused`、`conflicts`，阶段含 `rebuilding`、`local_only`。 |
+| `POST /api/tasks/resolve-conflicts` | 提交 `taskId`、可选 `defaultAction`（适用于该任务所有未解决冲突）及 `actions`（数组元素为 `itemId`、`action`，作为默认选择的例外，或在没有默认选择时仅处理指定项目）。选择为 `keep_cloud`、`keep_local`、`keep_both`，须符合服务端返回的 `allowedDecisions`；成功入队返回 `mode: "resolve_conflicts"`。 |
+| `GET /api/tasks/rebuild-report?taskId=…&runId=…` | 按任务和运行记录下载该次重建的仅本地文件清单（UTF-8 文本附件）；只读取记录关联的清单，不接受任意客户端路径。 |
+| `POST /api/tasks/stop` | 仍按普通任务停止方式提交 `taskId`。接受请求不等于已完成取消或磁盘回滚。 |
 
-预览可能报告 `identical`、`local_only`、`cloud_only`、`different`、`type_conflict` 或 `unknown`。服务端在执行前重新校验，客户端不能用旧预览的选择处理新清单。重建提交成功后按原配置启用或停用任务，不因移动端断线、弹窗关闭或请求超时自行推断结果。
+后台冲突以失败项返回 `REBUILD_CONFLICT`、`REBUILD_TYPE_CONFLICT` 或 `REBUILD_UNKNOWN_DIGEST`；未解决项不允许后续正常同步静默覆盖本地原件。服务端完成完整枚举后才结束首次重建状态；用户可以通过任务列表观察结果，并再次运行尚未完整核验的任务。

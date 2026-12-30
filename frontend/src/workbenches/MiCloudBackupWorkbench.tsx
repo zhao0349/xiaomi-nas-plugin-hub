@@ -7,7 +7,8 @@ import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { AccountLoginModal, E2eeUnlockModal } from './micloudbackup/AccountModals';
 import { BatchManageTasksModal } from './micloudbackup/BatchManageTasksModal';
-import { mcbGet, mcbPost } from './micloudbackup/client';
+import { mcbGet, mcbPost, mcbDownloadRebuildReport } from './micloudbackup/client';
+import { FailedItemsModal } from './micloudbackup/FailedItemsModal';
 import { computeTaskOverlaps, formatOverlapLabelPreview } from './micloudbackup/overlap';
 import { TaskModal } from './micloudbackup/TaskModal';
 import { computeLatestVerifyRunMarker, VerifyModal } from './micloudbackup/VerifyModal';
@@ -35,7 +36,6 @@ import {
   taskTypeLabel,
   triggerLabel,
   type MiCloudAccountSummary,
-  type MiCloudFailedItem,
   type MiCloudRunHistoryLimit,
   type MiCloudRunRecord,
   type MiCloudRunStatusFilter,
@@ -104,6 +104,21 @@ export function MiCloudBackupWorkbench() {
   const [runLimitSaving, setRunLimitSaving] = useState(false);
   const [expandedRunIds, setExpandedRunIds] = useState<Record<string, boolean>>({});
 
+  const renderRebuildReport = (run: MiCloudRunRecord) => run.localOnlyReportPath ? (
+    <div className="mcb-rebuild-report">
+      <span>仅本地存在文件清单：{run.localOnlyReportPath}</span>
+      <button type="button" className="hg-btn hg-btn-sm" data-testid={`mcb-rebuild-report-${run.runId}`}
+        onClick={async () => {
+          try {
+            await mcbDownloadRebuildReport(run.taskId, run.runId, run.localOnlyReportPath!);
+            toast('已请求下载清单，请在下载列表确认。');
+          } catch (e) {
+            toast(e instanceof Error ? e.message : '下载清单失败');
+          }
+        }}>下载清单</button>
+    </div>
+  ) : null;
+
   const toggleRunExpanded = useCallback((runId: string) => {
     setExpandedRunIds((prev) => ({ ...prev, [runId]: !prev[runId] }));
   }, []);
@@ -120,9 +135,7 @@ export function MiCloudBackupWorkbench() {
   const [tabRefreshing, setTabRefreshing] = useState(false);
 
   // Failed items & verify modals
-  const [failedTask, setFailedTask] = useState<MiCloudTaskSummary | null>(null);
-  const [failedItems, setFailedItems] = useState<MiCloudFailedItem[]>([]);
-  const [failedLoading, setFailedLoading] = useState(false);
+  const [failedTaskId, setFailedTaskId] = useState<string | null>(null);
   const [verifyTaskId, setVerifyTaskId] = useState<string | null>(null);
   const [modalBusy, setModalBusy] = useState(false);
   const [modalError, setModalError] = useState('');
@@ -136,7 +149,6 @@ export function MiCloudBackupWorkbench() {
   // Full and partial reads publish to the same state; a later request owns it.
   const abortRef = useRef<AbortController | null>(null);
   const tabRefreshAbortRef = useRef<AbortController | null>(null);
-  const failedAbortRef = useRef<AbortController | null>(null);
 
   const beginRefresh = useCallback(() => {
     abortRef.current?.abort();
@@ -256,7 +268,6 @@ export function MiCloudBackupWorkbench() {
 
   useLayoutEffect(() => () => {
     abortRef.current?.abort();
-    failedAbortRef.current?.abort();
   }, []);
 
   useEffect(() => {
@@ -279,6 +290,7 @@ export function MiCloudBackupWorkbench() {
     () => new Map(accounts.map((a) => [a.accountId, a])),
     [accounts],
   );
+  const failedTask = tasks.find(task => task.id === failedTaskId);
   const verifyTask = useMemo(
     () => (verifyTaskId ? tasks.find((t) => t.id === verifyTaskId) ?? null : null),
     [verifyTaskId, tasks],
@@ -424,30 +436,6 @@ export function MiCloudBackupWorkbench() {
         }
       />
     ) : null;
-
-  const closeFailedModal = () => {
-    failedAbortRef.current?.abort();
-    setModalError('');
-    setFailedTask(null);
-  };
-
-  const openFailedModal = async (task: MiCloudTaskSummary) => {
-    failedAbortRef.current?.abort();
-    const ctrl = new AbortController();
-    failedAbortRef.current = ctrl;
-    setModalError('');
-    setFailedTask(task);
-    setFailedItems([]);
-    setFailedLoading(true);
-    try {
-      const resp = await mcbGet<{ items: MiCloudFailedItem[] }>(`tasks/failed?taskId=${encodeURIComponent(task.id)}`, ctrl.signal);
-      if (!ctrl.signal.aborted) setFailedItems(resp.items || []);
-    } catch (e) {
-      if (!ctrl.signal.aborted) showModalError(e instanceof Error ? e.message : '读取失败项列表出错');
-    } finally {
-      if (!ctrl.signal.aborted) setFailedLoading(false);
-    }
-  };
 
   const handleRefreshAccount = async (acct: MiCloudAccountSummary) => {
     try {
@@ -629,6 +617,20 @@ export function MiCloudBackupWorkbench() {
                   task.runtimeState !== 'idle' ? task.runtimeState : task.lastRunStatus,
                 );
                 const prog = task.progress;
+                const phaseLabel = prog?.phase === 'scanning'
+                  ? isRecorder ? '正在扫描云端录音'
+                    : isDrive ? '正在扫描云盘目录树'
+                      : isNote ? '正在扫描云笔记与待办'
+                        : isContact ? '正在拉取云端通讯录'
+                          : isSms ? '正在扫描云端短信'
+                            : isCalllog ? '正在拉取云端通话记录' : '正在扫描云端相册'
+                  : prog?.phase === 'verifying' ? '正在校验本地文件'
+                    : prog?.phase === 'repairing' ? '正在补拉异常文件'
+                      : prog?.phase === 'local_only' ? '正在生成本地文件清单'
+                        : prog?.mode === 'resolve_conflicts' ? '正在处理重建冲突'
+                          : prog?.phase === 'rebuilding' || prog?.mode === 'rebuild_sync' ? '正在核对并同步现有文件'
+                            : '正在处理';
+
                 const cardOverlaps = computeTaskOverlaps(
                   {
                     id: task.id,
@@ -746,6 +748,9 @@ export function MiCloudBackupWorkbench() {
                                 {legacyRebuild ? '旧版重建记录' : task.blockedCode === 'TASK_DIR_CONFLICT' ? '目录冲突' : '已阻塞'}
                               </span>
                             ) : null}
+                            {task.rebuildPending && <span className="mcb-badge mcb-badge-warning">
+                              {task.runtimeState === 'idle' ? '待继续重建' : '原位重建'}
+                            </span>}
                             <span className={`mcb-badge mcb-badge-${stMeta.tone}`}>{stMeta.label}</span>
                           </div>
                         </div>
@@ -757,10 +762,10 @@ export function MiCloudBackupWorkbench() {
                             type="button"
                             className="hg-btn hg-btn-sm hg-btn-primary"
                             disabled={legacyRebuild}
-                            onClick={() => void handleTaskAction('tasks/run', task, `已将任务「${task.name}」加入备份队列`)}
+                            onClick={() => void handleTaskAction('tasks/run', task, `已将任务「${task.name}」加入${task.rebuildPending ? '重建' : '备份'}队列`)}
                             data-testid={`mcb-run-task-${task.id}`}
                           >
-                            立即备份
+                            {task.rebuildPending ? '继续重建' : '立即备份'}
                           </button>
                         ) : (
                           <button
@@ -774,7 +779,7 @@ export function MiCloudBackupWorkbench() {
                         <button
                           type="button"
                           className="hg-btn hg-btn-sm"
-                          disabled={legacyRebuild}
+                          disabled={legacyRebuild || task.rebuildPending}
                           onClick={() => setVerifyTaskId(task.id)}
                           data-testid={`mcb-verify-btn-${task.id}`}
                         >
@@ -784,7 +789,8 @@ export function MiCloudBackupWorkbench() {
                           <button
                             type="button"
                             className="hg-btn hg-btn-sm"
-                            onClick={() => void openFailedModal(task)}
+                            onClick={() => setFailedTaskId(task.id)}
+                            id={`mcb-failed-btn-${task.id}`}
                             data-testid={`mcb-failed-btn-${task.id}`}
                           >
                             失败项 ({task.failedCount})
@@ -938,57 +944,19 @@ export function MiCloudBackupWorkbench() {
                             className="hg-op-indeterminate-track"
                             role="progressbar"
                             aria-label={`${task.name} 备份进度`}
-                            aria-valuetext={
-                              prog.phase === 'scanning'
-                                ? isRecorder
-                                  ? '正在扫描云端录音'
-                                  : isDrive
-                                    ? '正在扫描云盘目录树'
-                                    : isNote
-                                      ? '正在扫描云笔记与待办'
-                                      : isContact
-                                        ? '正在拉取云端通讯录'
-                                        : isSms
-                                          ? '正在扫描云端短信'
-                                          : isCalllog
-                                            ? '正在拉取云端通话记录'
-                                            : '正在扫描云端相册'
-                                : prog.phase === 'verifying'
-                                  ? '正在校验本地文件'
-                                  : prog.phase === 'repairing'
-                                    ? '正在补拉异常文件'
-                                    : '执行中'
-                            }
+                            aria-valuetext={phaseLabel}
                           >
                             <div className="hg-op-indeterminate-bar" />
                           </div>
                         )}
                         <span className="mcb-card-sub">
-                          {prog.phase === 'scanning'
-                            ? isRecorder
-                              ? '正在扫描云端录音…'
-                              : isDrive
-                                ? '正在扫描云盘目录树…'
-                                : isNote
-                                  ? '正在扫描云笔记与待办…'
-                                  : isContact
-                                    ? '正在拉取云端通讯录…'
-                                    : isSms
-                                      ? '正在扫描云端短信…'
-                                      : isCalllog
-                                        ? '正在拉取云端通话记录…'
-                                        : '正在扫描云端相册…'
-                            : prog.phase === 'verifying'
-                              ? `正在校验：${prog.currentFile || '扫描中…'}`
-                              : prog.phase === 'repairing'
-                                ? `正在补拉：${prog.currentFile || '准备中…'}`
-                                : `正在处理：${prog.currentFile || '准备中…'}`}
+                          {phaseLabel}{prog.currentFile ? `：${prog.currentFile}` : '…'}
                           {typeof prog.totalItems === 'number' && prog.totalItems > 0
                             ? `（${prog.processed ?? prog.downloaded + prog.skipped + prog.failed}/${prog.totalItems}）`
-                            : ''}
-                          {prog.phase === 'verifying'
-                            ? ''
-                            : ` · 新增 ${prog.downloaded} / 跳过 ${prog.skipped} / 失败 ${prog.failed}`}
+                            : typeof prog.processed === 'number' && prog.processed > 0 ? `（已处理 ${prog.processed} 项）` : ''}
+                          {prog.phase === 'verifying' ? '' : ` · 新增 ${prog.downloaded} / 跳过 ${prog.skipped} / 失败 ${prog.failed}`}
+                          {typeof prog.reused === 'number' ? ` / 已复用 ${prog.reused}` : ''}
+                          {typeof prog.conflicts === 'number' ? ` / 冲突 ${prog.conflicts}` : ''}
                           {prog.bytes > 0 ? ` · 已传输 ${formatBytes(prog.bytes)}` : ''}
                         </span>
                       </div>
@@ -1214,7 +1182,7 @@ export function MiCloudBackupWorkbench() {
                               )}
                             </td>
                             <td className="mcb-runs-col-bytes hg-tabular-nums">{formatBytes(run.bytesTransferred)}</td>
-                            <td className="mcb-runs-col-msg">{run.message}</td>
+                            <td className="mcb-runs-col-msg">{run.message}{renderRebuildReport(run)}</td>
                           </tr>
                         );
                       })}
@@ -1298,6 +1266,7 @@ export function MiCloudBackupWorkbench() {
                             <p className={`mcb-run-item-msg${msgToneClass}`}>{trimmedMsg}</p>
                           )
                         ) : null}
+                        {renderRebuildReport(run)}
                       </article>
                     );
                   })}
@@ -1336,9 +1305,9 @@ export function MiCloudBackupWorkbench() {
         defaultDataRoot={state?.defaultDataRoot || '/nas/pool0/u10001/data'}
         existingTasks={tasks}
         inPlaceRebuildAvailable={state?.inPlaceRebuildAvailable === true}
-        onRebuilt={(retainedCount) => {
+        onRebuildSubmitted={(created) => {
           setTaskModalOpen(false);
-          toast(`已完成原位重建并创建任务${typeof retainedCount === 'number' ? `，有 ${retainedCount} 项本地内容未纳入核验` : ''}。后续备份按所选任务配置执行`);
+          toast(created ? '任务已创建并排队，将在后台重建并同步' : '未确认任务创建结果，请在任务列表核对后再重试');
           void refreshState(true);
         }}
         onSwitchToEditTask={(existing) => {
@@ -1363,90 +1332,13 @@ export function MiCloudBackupWorkbench() {
         }}
       />
 
-      <HyperGlassModal
-        isOpen={Boolean(failedTask)}
-        modalId="mcb-failed-modal"
-        closeDisabled={modalBusy}
-        title={`失败文件列表：${failedTask?.name || ''}`}
-        onClose={closeFailedModal}
-        footer={
-          <div className="mcb-modal-footer-stack">
-            {modalError ? (
-              <div
-                key={modalErrorSeq}
-                role="alert"
-                className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
-                data-testid="mcb-failed-modal-error"
-              >
-                <p className="mcb-footer-alert-text">{modalError}</p>
-              </div>
-            ) : null}
-            <div className="mcb-modal-footer-actions">
-              <button
-                type="button"
-                className="hg-btn"
-                disabled={modalBusy}
-                onClick={async () => {
-                  if (!failedTask || modalBusy) return;
-                  setModalBusy(true);
-                  setModalError('');
-                  try {
-                    await mcbPost('tasks/clear-failed', { taskId: failedTask.id });
-                    closeFailedModal();
-                    toast('已清空失败项列表');
-                    void refreshState(true);
-                  } catch (e) {
-                    showModalError(e instanceof Error ? e.message : '清空失败列表失败');
-                  } finally {
-                    setModalBusy(false);
-                  }
-                }}
-              >
-                清空列表
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-primary"
-                disabled={modalBusy}
-                onClick={async () => {
-                  if (!failedTask || modalBusy) return;
-                  setModalBusy(true);
-                  setModalError('');
-                  try {
-                    await mcbPost('tasks/retry-failed', { taskId: failedTask.id });
-                    closeFailedModal();
-                    toast('已将失败文件加入重试队列');
-                    void refreshState(true);
-                  } catch (e) {
-                    showModalError(e instanceof Error ? e.message : '重试失败项失败');
-                  } finally {
-                    setModalBusy(false);
-                  }
-                }}
-                data-testid="mcb-retry-failed-btn"
-              >
-                重试全部失败项
-              </button>
-            </div>
-          </div>
-        }
-      >
-        {failedLoading ? (
-          <p>正在加载失败文件…</p>
-        ) : failedItems.length === 0 ? (
-          <p className="mcb-field-hint">当前没有失败文件。</p>
-        ) : (
-          <div className="mcb-failed-list">
-            {failedItems.map((item) => (
-              <div key={item.itemId} className="mcb-failed-row">
-                <strong>{item.fileName}</strong>
-                <span>错误：{item.errorCode} · {item.errorMessage}</span>
-                <span className="mcb-card-sub">已重试 {item.attempts} 次 · 更新于 {formatTimestamp(item.updatedAt)}</span>
-              </div>
-            ))}
-          </div>
-        )}
-      </HyperGlassModal>
+      {failedTask && <FailedItemsModal key={failedTask.id} task={failedTask}
+        onClose={() => setFailedTaskId(null)}
+        onSubmitted={(message) => {
+          setFailedTaskId(null);
+          toast(message);
+          void refreshState(true);
+        }} />}
 
       <HyperGlassModal
         isOpen={Boolean(confirmDeleteAccount)}
