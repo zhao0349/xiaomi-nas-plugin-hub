@@ -1,5 +1,6 @@
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
 import { groupRebuildEntries, isRebuildConflict, type RebuildDecision, type RebuildEntry, type RebuildSnapshot } from '../../../frontend/src/workbenches/micloudbackup/rebuildState';
+import { parseTaskLimit } from '../../../frontend/src/workbenches/micloudbackup/types';
 
 interface DemoRebuild {
   task: Record<string, unknown>;
@@ -1230,10 +1231,14 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const driveSyncMode = ['smart', 'append_only', 'strict'].includes(String(body.driveSyncMode))
         ? String(body.driveSyncMode) as MockTask['driveSyncMode']
         : 'smart';
-      const rawRet = body.contactSnapshotRetention;
-      const retention = rawRet === undefined || rawRet === null || rawRet === '' ? 0 : Number(rawRet);
-      if (isContact && (typeof rawRet === 'boolean' || !Number.isInteger(retention) || retention < 0 || retention > 365)) {
-        return errorResponse('历史快照保留数量范围为 0 至 365', 400, { errorCode: 'TASK_INVALID_RETENTION' });
+      const parseLimit = (value: unknown, max: number) => parseTaskLimit(value === '' ? 0 : value ?? 0, max);
+      const retention = isContact ? parseLimit(body.contactSnapshotRetention, 365) : 0;
+      if (retention === null) {
+        return errorResponse('历史快照保留数量须为 0 至 365 的整数', 400, { errorCode: 'TASK_INVALID_RETENTION' });
+      }
+      const speed = parseLimit(body.speedLimitKBps, 1048576);
+      if (speed === null) {
+        return errorResponse('下载限速须为 0 至 1048576 的整数（KB/s）', 400, { errorCode: 'TASK_INVALID_SPEED' });
       }
 
       const wasPrivate = Boolean(isGallery ? prevTask?.includePrivateAlbum : isNote && prevTask?.includePrivateNotes);
@@ -1345,7 +1350,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         includeTodo,
         noteArchiveHistory: isNote && Boolean(body.noteArchiveHistory ?? true),
         includePrivateNotes: isNote && includePrivate,
-        contactSnapshotRetention: isContact ? retention : 0,
+        contactSnapshotRetention: retention,
         smsIncludeLocked,
         smsExportMarkdown: isSms && Boolean(body.smsExportMarkdown ?? true),
         smsExportCsv: isSms && Boolean(body.smsExportCsv ?? true),
@@ -1364,7 +1369,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         audioTagBackfillMp3: isRecorder && Boolean(body.audioTagBackfillMp3),
         schedule: (body.schedule as MockTask['schedule']) || 'manual',
         dailyTime: String(body.dailyTime || (isRecorder ? '04:00' : isDrive ? '05:00' : '03:00')),
-        speedLimitKBps: isGallery || isRecorder || isDrive || isNote ? Number(body.speedLimitKBps || 0) : 0,
+        speedLimitKBps: isGallery || isRecorder || isDrive || isNote ? speed : 0,
         exifBackfillJpeg: isGallery && Boolean(body.exifBackfillJpeg),
         realtimeEnabled: !isRecorder && !isCalllog && Boolean(body.realtimeEnabled),
         enabled: Boolean(body.enabled ?? true),

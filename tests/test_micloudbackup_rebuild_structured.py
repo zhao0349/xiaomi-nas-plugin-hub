@@ -234,13 +234,15 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             self.assertIn((a["itemId"], "REBUILD_COPY_CHANGED"),
                           [(f["itemId"], f["errorCode"]) for f in book.list_failed_items(tid)])
             self.assertEqual(copy.read_bytes(), edited)
+            self.assertIn(f"](attachments/{copy_name})", cloud_md.read_text(encoding="utf-8"))
+            self.assertIn("note_md:p", book.list_failed_item_ids(tid))
             self.assertEqual(book.get_synced_item(tid, a["itemId"])["diskSha1"], a["diskSha1"])
             self.request("tasks/verify", {"taskId": tid, "mode": "deep"})
             self.assertTrue(self.svc.run_next_job_sync())
             self.request("tasks/repair", {"taskId": tid, "actions": [{"itemId": a["itemId"], "action": "overwrite"}]})
             self.assertTrue(self.svc.run_next_job_sync())
-            self.assertEqual(copy.read_bytes(), self.client.image)
-            self.assertEqual(att.read_bytes(), b"local image")
+            verify()  # No intervening ordinary sync: repairing the attachment restores the whole note.
+            self.assertNotIn("note_md:p", book.list_failed_item_ids(tid))
 
     def test_legacy_attachment_cannot_claim_or_materialize_a_reserved_name(self):
         from notes import MiCloudError, download_note_attachment
@@ -288,6 +290,86 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
         self.assertEqual(copy.read_bytes(), b"edited during download")
         self.assertEqual(original.read_bytes(), b"original avatar")
         self.assertEqual(book.get_synced_item(tid, row["itemId"])["diskSha1"], row["diskSha1"])
+
+    def test_adopted_avatar_preserves_local_edit_even_without_a_retention_decision(self):
+        self.client.include_avatar = True
+        src = self.source("contact")
+        try:
+            rel, image = self.content(src)["contact_avatar:avatar"]
+        finally:
+            src.close()
+        avatar = self.archive / rel
+        avatar.parent.mkdir()
+        avatar.write_bytes(image)
+        task = dict(name="联系人", taskType="contact", accountId=self.aid, targetDir=self.task["targetDir"], schedule="manual")
+        pid = self.request("tasks/rebuild/preview", {"task": task})["previewId"]
+        self.wait(pid, "ready")
+        self.request("tasks/rebuild/confirm", {"previewId": pid, "decisions": {}})
+        tid = self.wait(pid, "completed")["taskId"]
+        self.assertEqual(self._job("run", tid)["downloadedCount"], 0)
+        avatar.write_bytes(image[:-1] + b"!")
+        self.assertEqual(self._job("run", tid)["status"], "partial")
+        self.assertEqual(avatar.read_bytes(), image[:-1] + b"!")
+        book = self.svc._get_ledger(self.aid)
+        self.assertEqual([(f["itemId"], f["errorCode"]) for f in book.list_failed_items(tid)],
+                         [("contact_avatar:avatar", "REBUILD_COPY_CHANGED")])
+
+    def test_pinned_note_paths_survive_moves_and_one_moved_attachment_does_not_abort_other_notes(self):
+        fetch = self.client.get_json
+        moved = False
+        def cloud(path, **kw):
+            endpoint = urlsplit(path).path.rstrip("/")
+            ids = ["blocked", "pinned", "later"]
+            if endpoint == "/note/full/page":
+                return 200, {"code": 0, "data": {"lastPage": True,
+                    "folders": [{"id": "8", "subject": "Old"}, {"id": "9", "subject": "New"}],
+                    "entries": [{"id": n, "folderId": "9" if moved else "8"} for n in ids]}}
+            if endpoint.startswith("/note/note/"):
+                nid = endpoint.split("/")[-1]
+                e = {"id": nid, "subject": nid, "content": "new text" if moved else "old text",
+                     "folderId": "9" if moved else "8"}
+                if nid == "blocked" or (nid == "pinned" and moved):
+                    e["setting"] = {"data": [{"fileId": nid, "mimeType": "image/png",
+                                              "digest": hashlib.sha1(self.client.image).hexdigest()}]}
+                return 200, {"code": 0, "data": {"entry": e}}
+            return fetch(path, **kw)
+        self.client.get_json = cloud
+        source = self.source("note")
+        try:
+            outputs = self.content(source)
+        finally:
+            source.close()
+        for iid in ["note_att:blocked:blocked", "note_md:pinned"]:
+            local = self.archive / outputs[iid][0]
+            local.parent.mkdir(parents=True, exist_ok=True)
+            local.write_bytes(b"local original")
+        task = dict(name="notes", taskType="note", accountId=self.aid, targetDir=self.task["targetDir"],
+                    schedule="manual", includeTodo=False)
+        pid = self.request("tasks/rebuild/preview", {"task": task})["previewId"]
+        self.wait(pid, "ready")
+        self.request("tasks/rebuild/confirm", {"previewId": pid, "decisions": {"*": "keep_both"}})
+        tid = self.wait(pid, "completed")["taskId"]
+        book = self.svc._get_ledger(self.aid)
+        def stored(iid):
+            return self.archive / book.get_synced_item(tid, iid)["relPath"]
+        moved = True
+        self.assertEqual(self._job("run", tid)["status"], "partial")
+        self.assertIn(("note_att:blocked:blocked", "REBUILD_COPY_MOVED"),
+                      [(f["itemId"], f["errorCode"]) for f in book.list_failed_items(tid)])
+        self.assertIn("new text", stored("note_md:later").read_text())
+        md = stored("note_md:pinned")
+        att = stored("note_att:pinned:pinned")
+        self.assertEqual((md.parent.name, att.parent.parent.name), ("Old", "New"))
+        for stage in ("sync", "repair"):
+            with self.subTest(stage=stage):
+                if stage == "repair":
+                    md.unlink()
+                    self._job("verify", tid, mode="deep")
+                    self.assertEqual(self._job("repair", tid,
+                        actions=[{"itemId": "note_md:pinned", "action": "redownload"}])["status"], "succeeded")
+                self.assertIn("](../New/attachments/pinned.png)", md.read_text())
+                self.assertEqual((md.parent / "../New/attachments/pinned.png").read_bytes(), self.client.image)
+                self.assertEqual((self.archive / outputs["note_md:pinned"][0]).read_bytes(), b"local original")
 
     def test_shared_attachment_has_distinct_note_owners_after_confirmation_and_normal_sync(self):
         get_json = self.client.get_json
@@ -402,6 +484,81 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
         self.request("tasks/" + route, {"taskId": tid, **params})
         self.assertTrue(self.svc.run_next_job_sync())
         return self.svc.list_runs(task_id=tid, limit=1)[0]
+
+    def test_identical_note_json_local_edit_survives_normal_sync(self):
+        src = self.source("note", noteArchiveHistory=False)
+        try:
+            rel, original = self.content(src)["note_json:n"]
+        finally:
+            src.close()
+        path = self.archive / rel
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(original)
+        task = {k:v for k,v in self.task.items() if k != "id"}
+        task.update(name="notes", taskType="note", schedule="manual", noteArchiveHistory=False)
+        pid = self.request("tasks/rebuild/preview", {"task": task})["previewId"]
+        self.assertEqual(next(e["status"] for e in self.wait(pid, "ready")["entries"] if e["relPath"] == rel), "identical")
+        self.request("tasks/rebuild/confirm", {"previewId": pid, "decisions": {}})
+        tid = self.wait(pid, "completed")["taskId"]
+        edited = json.dumps(dict(json.loads(original), subject="本地标注"), ensure_ascii=False).encode()
+        path.write_bytes(edited)
+        self.assertEqual(self._job("run", tid)["status"], "partial")
+        self.assertEqual(path.read_bytes(), edited)
+        book = self.svc._get_ledger(self.aid)
+        self.assertIn(("note_json:n", "REBUILD_COPY_CHANGED"), [(e["itemId"], e["errorCode"]) for e in book.list_failed_items(tid)])
+
+    def test_rollback_of_verified_master_never_shrinks_history_or_supplies_csv_repair(self):
+        for kind, key in (("sms", "messages"), ("calllog", "records")):
+            with self.subTest(kind=kind):
+                rows = [{"id": str(i), "number": "1000" + str(i), "address": "1000" + str(i),
+                         "body": "消息" + str(i), "type":"incoming"} for i in range(3)]
+                if kind == "sms":
+                    self.client.threads["t1"] = rows
+                else:
+                    self.client.calls = rows
+                src = self.source(kind)
+                try:
+                    name, three = self.content(src)[kind + ":json"]
+                finally:
+                    src.close()
+                target, tid = self._rebuild_archive(kind, {name: three}, "keep_cloud", smsExportMarkdown=False)
+                master = target / name
+                csv = target / f"{kind}_archive.csv"
+                json_id, csv_id = kind + ":json", kind + ":csv"
+                old_csv = csv.read_bytes()
+                rows.pop()
+                restored = json.loads(three)
+                restored[key] = [r for r in restored[key] if r["id"] != "2"]
+                restored["count"] = len(restored[key])
+                master.write_text(json.dumps(restored))
+                self.assertEqual(self._job("run", tid)["status"], "failed")
+                self.assertEqual(csv.read_bytes(), old_csv)
+                csv.unlink()
+                self._job("verify", tid, mode="deep")
+                csv_action = {"itemId": csv_id, "action":"redownload"}
+                master_action = {"itemId": json_id, "action":"overwrite"}
+                self.assertEqual(self._job("repair", tid, actions=[csv_action])["status"], "failed")
+                self.assertFalse(csv.exists())
+                # A copy of cloud data is not a commit of the master.
+                self.assertEqual(self._job("repair", tid, actions=[dict(master_action, action="copy"), csv_action])["status"], "partial")
+                self.assertFalse(csv.exists())
+                self.assertEqual(self._job("repair", tid, actions=[csv_action, master_action])["status"], "succeeded")
+                self.assertEqual({r["id"] for r in json.loads(master.read_bytes())[key]}, {"0","1"})
+                text = csv.read_text(encoding="utf-8-sig")
+                self.assertEqual({n for n in ("10000","10001","10002") if n in text}, {"10000","10001"})
+                self.assertEqual(self._job("verify", tid, mode="deep")["status"], "succeeded")
+                # Restoring only the master must not silently bless an older, physically intact CSV.
+                rows.append({"id":"3","number":"10003","address":"10003","type":"incoming","body":"新消息"})
+                master.write_text(json.dumps({key:[], "count":0}))
+                self.assertEqual(self._job("repair", tid, actions=[master_action])["status"], "succeeded")
+                self.assertNotIn("10003", csv.read_text(encoding="utf-8-sig"))
+                self._job("verify", tid, mode="deep")
+                report = self.svc.get_verify_report(tid)["report"]
+                self.assertEqual([r["itemId"] for r in report["items"]], [csv_id])
+                self.assertIn("主归档", report["items"][0]["error"])
+                self.assertEqual(self._job("run", tid)["status"], "succeeded")
+                self.assertIn("10003", csv.read_text(encoding="utf-8-sig"))
+                self.assertEqual(self._job("verify", tid, mode="deep")["status"], "succeeded")
 
     def test_retained_master_prevents_cloud_deletion_from_erasing_derived_history(self):
         for kind, key in (("sms", "messages"), ("calllog", "records")):

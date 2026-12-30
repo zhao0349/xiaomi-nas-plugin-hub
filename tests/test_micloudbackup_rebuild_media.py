@@ -22,6 +22,8 @@ MP3 = b"\xff\xfb\x90\x64" + b"recording" * 10000
 class _MediaClient:
     def __init__(self, *, photo_name="photo.jpg", recording_name="clip.mp3"):
         self.photo_name, self.recording_name = photo_name, recording_name
+        self.jpeg, self.audio = JPEG, MP3
+        self.place = "old place"
         self.photo_sha = digest(JPEG)
         self.fail_page = False
         self.new_version = None
@@ -36,7 +38,7 @@ class _MediaClient:
             payload = {"albums": [{"albumId": a, "name": a} for a in album_ids], "isLastPage": True}
         elif path == "/gallery/allitems" or path.endswith("/images"):
             aid = q.get("groupId", ["s1"])[0]
-            item = dict(fileName=self.photo_name, size=len(JPEG), sha1=digest(JPEG),
+            item = dict(fileName=self.photo_name, size=len(self.jpeg), sha1=digest(self.jpeg), geoInfo={"address":self.place},
                         mimeType="image/jpeg", dateTaken=1700000000000)
             if aid == "s1":
                 payload = {"content": [dict(item, sharedGalleryId="s")], "lastPage": True}
@@ -53,10 +55,10 @@ class _MediaClient:
                            "lastPage": True, "syncTag": "p3"}
         elif path == "/sfs/ns/recorder/dir/0/list":
             payload = {"list": [{"id": "r1", "name": self.recording_name + "_10_0_1700000000000_1700000000001",
-                                 "size": len(MP3), "sha1": digest(MP3)}]}
+                                 "size": len(self.audio), "sha1": digest(self.audio)}]}
         elif "storage" in path:
             iid = q.get("id", ["r1"])[0]
-            content = MP3 if iid == "r1" else JPEG
+            content = self.audio if iid == "r1" else self.jpeg
             payload = {"kss": {"blocks": [{"size": len(content), "sha1": digest(content), "urls": ["mock://" + iid]}]}}
         else:
             raise AssertionError(path)
@@ -72,7 +74,7 @@ class _MediaClient:
                 if not 0 < n <= 1024 * 1024:
                     raise AssertionError("unbounded media download")
                 return super().read(n)
-        return Chunked(MP3 if url == "mock://r1" else JPEG)
+        return Chunked(self.audio if url == "mock://r1" else self.jpeg)
 
 
 class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
@@ -210,6 +212,107 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             self.assertFalse(original.with_name("gone.jpg").exists())
             self.assertFalse(book.get_synced_item(tid, "gone"))
             self.assertEqual(client.downloads, [])
+
+    def test_rebuild_media_and_companion_stay_paired_through_updates_and_repair(self):
+        for kind, iid, rel, old, suffix in (("gallery", "a", "相机/photo.jpg", JPEG, ".xmp"),
+                                            ("recorder", "r1", "clip.mp3", MP3, ".json")):
+            with self.subTest(kind=kind), fixture._isolated_micloud_fixture(lambda *_: client) as (svc, _, data, aid):
+                client = _MediaClient()
+                self.svc, self.app = svc, fixture.mcb_app.create_application(svc)
+                options = (dict(selectedAlbumIds=["1"], dirPreset="album_flat", xmpSidecar=True)
+                           if kind == "gallery" else dict(selectedCategories=["recorder"], dirPreset="flat",
+                                                          metadataSidecar=True, audioTagBackfillMp3=False))
+                task = dict(name="媒体配对", taskType=kind, accountId=aid, schedule="manual",
+                            targetDir="/nas/pool0/u100/data/archive", **options)
+                root = data/"archive"
+                primary = root/rel
+                primary.parent.mkdir(parents=True)
+                primary.write_bytes(old)
+                original_side = root/(rel+suffix)
+                original_side.write_bytes(b"my metadata")
+                pid = self.request("tasks/rebuild/preview", {"task":task})["previewId"]
+                self.wait(pid, "ready")
+                self.request("tasks/rebuild/confirm", {"previewId":pid, "decisions":{"*":"keep_both"}})
+                tid = self.wait(pid, "completed")["taskId"]
+                book = svc._get_ledger(aid)
+                sid = "sidecar:" + iid
+                side = root/book.get_rebuild_decision(tid, sid)["actualPath"]
+                initial_side = side.read_bytes()
+
+                def run(route, **opts):
+                    self.request("tasks/"+route, dict(taskId=tid, **opts))
+                    self.assertTrue(svc.run_next_job_sync())
+                    return svc.list_runs(task_id=tid, limit=1)[0]["status"]
+
+                new = old + b"changed media"
+                if kind == "gallery":
+                    client.jpeg, client.photo_sha, client.new_version, client.place = new, digest(new), digest(new), "new place"
+                else:
+                    client.audio = new
+
+                # Changing the cloud version cannot publish new metadata over a locally edited primary.
+                primary.write_bytes(b"my edit")
+                self.assertIn(run("run"), ("partial", "failed"))
+                self.assertEqual(primary.read_bytes(), b"my edit")
+                self.assertEqual(side.read_bytes(), initial_side)
+                self.assertEqual(book.list_failed_items(tid)[0]["errorCode"], "REBUILD_COPY_CHANGED")
+                primary.write_bytes(old)
+                self.assertEqual(run("retry-failed"), "succeeded")
+                self.assertEqual(primary.read_bytes(), new)
+                self.assertEqual(book.get_synced_item(tid, iid)["sha1"], digest(new))
+                new_side = side.read_bytes()
+                self.assertIn(b"new place" if kind == "gallery" else digest(new).encode(), new_side)
+                self.assertEqual(original_side.read_bytes(), b"my metadata")
+
+                # A primary-only repair fills missing managed companions, not the retained original.
+                primary.unlink()
+                side.unlink()
+                run("verify", mode="deep")
+                self.assertEqual({i["itemId"] for i in book.get_verify_report(tid,include_items=True)["items"]}, {iid,sid})
+                self.assertEqual(run("repair", actions=[{"itemId":iid,"action":"redownload"}]), "succeeded")
+                self.assertEqual(primary.read_bytes(), new)
+                self.assertEqual(side.read_bytes(), new_side)
+                side.write_bytes(b"an edited companion")
+                run("verify", mode="deep")
+                self.assertEqual([i["itemId"] for i in book.get_verify_report(tid,include_items=True)["items"]], [sid])
+                self.assertEqual(run("repair", actions=[{"itemId":sid,"action":"overwrite"}]), "succeeded")
+                self.assertEqual(original_side.read_bytes(), b"my metadata")
+                self.assertEqual(side.read_bytes(), new_side)
+                run("verify", mode="deep")
+                self.assertEqual(book.get_verify_report(tid,include_items=True)["items"], [])
+
+    def test_companion_repair_honours_independently_retained_or_forgotten_primary(self):
+        client = _MediaClient()
+        for retained in (True, False):
+            with self.subTest(retained=retained), fixture._isolated_micloud_fixture(lambda *_: client) as (svc, _, data, aid):
+                self.svc, self.app = svc, fixture.mcb_app.create_application(svc)
+                payload = dict(name="照片", accountId=aid, selectedAlbumIds=["1"], dirPreset="album_flat",
+                               taskType="gallery", targetDir="/nas/pool0/u100/data/archive", schedule="manual", xmpSidecar=True)
+                primary = data/"archive/相机/photo.jpg"
+                primary.parent.mkdir(parents=True)
+                primary.write_bytes(b"my photo" if retained else JPEG)
+                pid = self.request("tasks/rebuild/preview", {"task":payload})["previewId"]
+                self.wait(pid, "ready")
+                self.request("tasks/rebuild/confirm", {"previewId":pid,"decisions":{"*":"keep_local"}})
+                tid = self.wait(pid, "completed")["taskId"]
+                side = primary.with_name("photo.jpg.xmp")
+                expected = side.read_bytes()
+                def run(route, **options):
+                    self.request("tasks/"+route, dict(taskId=tid, **options))
+                    self.assertTrue(svc.run_next_job_sync())
+                if not retained:
+                    run("repair", actions=[{"itemId":"a","action":"forget"}])
+                side.unlink()
+                run("verify", mode="deep")
+                issue, = svc._get_ledger(aid).get_verify_report(tid, include_items=True)["items"]
+                self.assertEqual((issue["itemId"],issue["defaultAction"]), ("sidecar:a","redownload" if retained else "skip"))
+                if retained:
+                    run("repair", actions=[{"itemId":"sidecar:a","action":"redownload"}])
+                    self.assertEqual(side.read_bytes(), expected)
+                    self.assertEqual(primary.read_bytes(), b"my photo")
+                else:
+                    self.assertTrue(issue["error"])
+                    self.assertFalse(side.exists())
 
     def test_recorder_sidecar_and_tag_share_normal_writer_bytes(self):
         client = _MediaClient()

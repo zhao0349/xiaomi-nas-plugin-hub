@@ -632,13 +632,19 @@ class AccountLedger:
             out.append(entry)
         return out
 
-    def list_failed_item_ids(self, task_id: str) -> set[str]:
+    def list_failed_item_ids(self, task_id: str, *, error_code: str | None = None) -> set[str]:
+        sql = "SELECT item_id FROM failed_items WHERE task_id = ?"
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT item_id FROM failed_items WHERE task_id = ?",
-                (task_id,),
-            ).fetchall()
+            rows = self._conn.execute(sql if error_code is None else sql + " AND error_code = ?",
+                                      (task_id,) if error_code is None else (task_id, error_code)).fetchall()
         return {str(r["item_id"]) for r in rows if r["item_id"]}
+
+    def has_failed_item(self, task_id: str, item_id: str, error_code: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM failed_items WHERE task_id=? AND item_id=? AND error_code=?",
+                (task_id, item_id, error_code),
+            ).fetchone() is not None
 
     def remove_failed_item(self, task_id: str, item_id: str) -> None:
         with self._lock:
@@ -1116,9 +1122,22 @@ class AccountLedger:
     def update_generated_copy_digest(self, task_id: str, item_id: str, digest: str) -> None:
         with self._lock, self._conn:
             self._conn.execute(
-                "UPDATE rebuild_choices SET cloud_sha1=? WHERE task_id=? AND item_id=? AND action='keep_both'",
+                "UPDATE rebuild_choices SET cloud_sha1=? WHERE task_id=? AND item_id=? AND action IN ('keep_both','track_sidecar')",
                 (digest, task_id, item_id),
             )
+
+    def iter_rebuild_sidecars(self, task_id: str) -> list[dict]:
+        """Verification targets, not media inventory. Ignore originals retained by their owner."""
+        with self._lock:
+            rows = self._conn.execute("""
+                SELECT c.item_id AS itemId,c.actual AS relPath,c.cloud_sha1 AS diskSha1,
+                       p.album_id AS albumId,p.is_shared AS isShared,
+                       (p.item_id IS NULL AND IFNULL(k.cloud_sha1,'')='') AS unboundSidecar
+                FROM rebuild_choices c LEFT JOIN synced_items p ON p.task_id=c.task_id AND p.item_id=substr(c.item_id,9)
+                LEFT JOIN rebuild_choices k ON k.task_id=c.task_id AND k.item_id=substr(c.item_id,9) AND k.action='keep_local'
+                WHERE c.task_id=? AND substr(c.item_id,1,8)='sidecar:' AND c.action IN ('keep_both','track_sidecar')
+            """, (task_id,)).fetchall()
+            return [dict(row, fileName=row["relPath"].rsplit("/", 1)[-1], generatedSidecar=True) for row in rows]
 
     def has_private_rebuild_choices(self, task_id: str) -> bool:
         with self._lock:
@@ -1217,10 +1236,19 @@ class AccountLedger:
                 actual, digest = str(choice.get("actualPath") or ""), str(choice.get("cloudSha1") or "").lower()
                 root = scope.private_dir if scope and path.startswith("/") else scope.target_dir if scope else ""
                 rel = _rebuild_row_rel(scope, album, path, root) if scope else path
-                if not iid or not album or not rel or action not in ("keep_local", "keep_both") or (digest and not _SHA1_RE.fullmatch(digest)):
+                tracked = action == "track_sidecar" and choice.get("generated") is True and iid.startswith("sidecar:")
+                if not iid or not album or not rel or (not tracked and action not in ("keep_local", "keep_both")) or (digest and not _SHA1_RE.fullmatch(digest)):
                     raise ValueError("invalid path or evidence in rebuild decision")
                 _relative_parts(rel)
                 phys = tuple(drive_smb_name_key(p) for p in (root.rstrip("/") + "/" + rel).split("/"))
+                if tracked:
+                    if actual != path or not digest or phys in seen_paths or iid in seen_items:
+                        raise ValueError("invalid generated sidecar evidence")
+                    seen_paths.add(phys)
+                    # No retained original. Only reserve the actual path against other writers.
+                    self._conn.execute("INSERT INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)",
+                        (task_id, iid, action, path, "", actual, self._choice_path_key(actual), digest))
+                    continue
                 if phys in originals:
                     raise ValueError("duplicate retained path")
                 originals.add(phys)

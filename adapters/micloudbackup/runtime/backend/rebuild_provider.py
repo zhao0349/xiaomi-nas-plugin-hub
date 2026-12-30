@@ -279,7 +279,10 @@ class TaskRebuildProvider:
                     v = by_id.get(c.item_id) if c else None
                     if v and v.rel_path != e.rel_path:
                         action = "keep_both"
-                    if action not in ("keep_local", "keep_both"):
+                    elif v and m.get("generated") and not m.get("ledger", True):
+                        # Same-path companions also need a verified digest; they are not media rows.
+                        action = "track_sidecar"
+                    if action not in ("keep_local", "keep_both", "track_sidecar"):
                         continue
                     path = logical(e.rel_path)
                     album = m.get("albumId") or (("1000" if scope.task_type == "gallery" else "2") if private else "local")
@@ -289,7 +292,7 @@ class TaskRebuildProvider:
                     policies.append(dict(itemId=iid, albumId=album, relPath=path, action=action,
                                          cloudSha1=m.get("sourceSha1") or (c.sha1 if c else "") or "",
                                          generated=bool(m.get("generated") and not m.get("ledger", True)),
-                                         actualPath=logical(v.rel_path) if v and action == "keep_both" else ""))
+                                         actualPath=logical(v.rel_path) if v and action in ("keep_both", "track_sidecar") else ""))
             for root, outputs in checked:
                 self._cancelled(cancel)
                 recheck_verified_outputs(self._sandbox, root, outputs)

@@ -528,6 +528,7 @@ def download_contact_avatar(
     repair_mode: str | None = None,
     path_allowed: Callable[[Path], bool] | None = None,
     before_commit_hook: Callable[[Path], None] | None = None,
+    managed_disk_sha1: str | None = None,
 ) -> dict[str, Any]:
     """Download one contact avatar via `GET /file/full?type=ico&fileid=...`."""
     clean_id = str(file_id or "").strip()
@@ -568,6 +569,11 @@ def download_contact_avatar(
     filename = force_target_path.name if force_target_path is not None else f"{stem}{ext}"
     target_logical = f"{dest_logical_dir.rstrip('/')}/{filename}"
     if repair_mode in ("redownload", "overwrite", "copy"):
+        if (repair_mode == "overwrite" and before_commit_hook and force_target_path is not None
+                and managed_disk_sha1 == hashlib.sha1(raw).hexdigest()):
+            # Unchanged cloud bytes do not justify rewriting (or adopting) an edited local avatar.
+            before_commit_hook(force_target_path)
+            repair_mode = "redownload"
         return write_structured_for_repair(
             sandbox,
             target_logical,

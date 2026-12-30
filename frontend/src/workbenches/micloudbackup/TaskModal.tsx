@@ -22,6 +22,7 @@ import {
 import {
   driveSyncModeDesc,
   driveSyncModeLabel,
+  parseTaskLimit,
   taskTypeLabel,
   type MiCloudAccountSummary,
   type MiCloudAlbumItem,
@@ -827,6 +828,16 @@ export function TaskModal({
       showValidationError('请填写任务名称、所属账号和目标目录');
       return;
     }
+    const retention = parseTaskLimit(contactSnapshotRetention, 365);
+    if (isContact && retention === null) {
+      showValidationError('历史快照保留数量须为 0 至 365 的整数（0 为无限保留）');
+      return;
+    }
+    const speed = parseTaskLimit(speedLimitKBps, 1048576);
+    if (!isContact && !isSms && !isCalllog && speed === null) {
+      showValidationError('下载限速须为 0 至 1048576 的整数（KB/s，0 为不限速）');
+      return;
+    }
     const submit = async (payload: Record<string, unknown>) => {
       if (rebuild) {
         // Keep one immutable server preview draft, never re-save a non-empty
@@ -857,7 +868,7 @@ export function TaskModal({
         audioTagBackfillMp3,
         schedule,
         dailyTime,
-        speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
+        speedLimitKBps: speed,
         enabled,
       });
       return;
@@ -879,7 +890,7 @@ export function TaskModal({
         driveSyncMode,
         schedule,
         dailyTime,
-        speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
+        speedLimitKBps: speed,
         realtimeEnabled,
         enabled,
       });
@@ -905,7 +916,7 @@ export function TaskModal({
         privateHideDot,
         schedule,
         dailyTime,
-        speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
+        speedLimitKBps: speed,
         realtimeEnabled,
         enabled,
       });
@@ -918,7 +929,7 @@ export function TaskModal({
         accountId,
         taskType: 'contact',
         targetDir: targetDir.trim(),
-        contactSnapshotRetention: Math.max(0, Math.min(365, Math.floor(Number(contactSnapshotRetention) || 0))),
+        contactSnapshotRetention: retention,
         schedule,
         dailyTime,
         realtimeEnabled,
@@ -981,7 +992,7 @@ export function TaskModal({
       xmpSidecar,
       schedule,
       dailyTime,
-      speedLimitKBps: Math.max(0, Number(speedLimitKBps) || 0),
+      speedLimitKBps: speed,
       exifBackfillJpeg,
       realtimeEnabled,
       enabled,

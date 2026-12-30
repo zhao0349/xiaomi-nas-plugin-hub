@@ -18,6 +18,7 @@ from rebuild import RebuildError
 from rebuild_provider import snapshot_from_allocated_rows
 from recorder import download_and_decrypt_recording, list_recordings_ex
 from xmp import render_xmp_sidecar
+from auth import MiCloudError
 
 
 def _gallery_items(client, task, cancel, cursors):
@@ -206,3 +207,42 @@ class _MediaSource:
 
 def build_source(service, task, *, drive_segments, evidence, cancel):
     return _MediaSource(service, task, evidence, cancel)
+
+def repair_sidecar_payload(client, task, primary, expected, recorder_items, album_names, cache, requested_ids, cancel):
+    """Repair only the recorded sidecar bytes for the confirmed cloud version."""
+    iid = primary["itemId"]
+    if task["taskType"] == "recorder":
+        candidates = [(recorder_items.get(iid), "")]
+    else:
+        if primary.get("albumId"):
+            albums = [(primary["albumId"], bool(primary["isShared"]))]
+        elif primary["relPath"].startswith("/"):
+            # A deliberately retained primary has no synced row. Restrict lookup to its selected privacy scope.
+            albums = [(PRIVATE_ALBUM_ID, False)] if task.get("includePrivateAlbum") else []
+        else:
+            albums = [(a, False) for a in task.get("selectedAlbumIds", ()) if a != PRIVATE_ALBUM_ID]
+            albums.extend((a, True) for a in task.get("selectedSharedAlbumIds", ()))
+        candidates = []
+        for aid, shared in albums:
+            key = aid, shared
+            if key not in cache:
+                batches = (iter_shared_album_items(client, aid, strict_complete=True, cancel_event=cancel) if shared else
+                           (rows for rows, _, _ in iter_all_items_batches(client, album_id=aid, strict_complete=True,
+                                                                          cancel_event=cancel)))
+                found = {}
+                for batch in batches:
+                    for row in batch:
+                        rid = str(row.get("id") or row.get("sharedGalleryId") or "")
+                        if rid in requested_ids:
+                            if shared or row.get("status") in (None, "custom"):
+                                found[rid] = row
+                            else:
+                                found.pop(rid, None)
+                cache[key] = found
+            candidates.append((cache[key].get(iid), album_names.get(aid, "")))
+    for item, name in candidates:
+        if item and primary.get("sha1") and str(item.get("sha1") or "").lower() == primary["sha1"]:
+            data = render_recorder_sidecar(item) if task["taskType"] == "recorder" else render_xmp_sidecar(item, album_name=name)
+            if hashlib.sha1(data).hexdigest() == expected:
+                return data
+    raise MiCloudError("REBUILD_METADATA_CHANGED", "云端未返回与已核验版本一致的伴随文件，请重新同步。", 409)

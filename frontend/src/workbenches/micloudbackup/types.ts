@@ -294,6 +294,13 @@ export function scheduleLabel(schedule: MiCloudSchedule, dailyTime?: string): st
   }
 }
 
+/** Preserve exact integer settings: zero means unlimited for both limits. */
+export function parseTaskLimit(raw: unknown, maximum: number): number | null {
+  if (typeof raw !== 'number' && !(typeof raw === 'string' && /^[+-]?\d+$/.test(raw.trim()))) return null;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 0 && value <= maximum ? value : null;
+}
+
 export function taskTypeLabel(taskType?: MiCloudTaskType | string): string {
   switch (taskType) {
     case 'recorder':
