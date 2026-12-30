@@ -395,6 +395,61 @@ class RebuildProviderTest(unittest.TestCase):
         self.assertEqual((self.backup / "conflict.mp3").read_bytes(), body)
         self.assertEqual((self.backup / "old.mp3").read_bytes(), b"local original")
 
+    def test_renamed_conflict_onto_local_only_path_disallows_keep_cloud(self):
+        for action in ("keep_both", "keep_local"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                saved = (self.backup, self.book, self.snapshots, self.sandbox, self.task, self.logical)
+                try:
+                    pool = Path(tmp) / "pool0"
+                    self.backup = pool / "u100/data/rebuild"
+                    self.backup.mkdir(parents=True)
+                    self.sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+                    self.book = ledger.AccountLedger(Path(tmp) / "ledger.sqlite3")
+                    self.addCleanup(self.book.close)
+                    self.book.mark_rebuild_started("new")
+                    self.snapshots = []
+                    self.reads.clear()
+                    body = b"cloud bytes"
+                    (self.backup / "old.mp3").write_bytes(b"old local")
+                    (self.backup / "local_only.mp3").write_bytes(b"unmanaged owner file")
+                    inst = self.make_provider([self.row("old.mp3", body, id="item")], {"item": body})
+                    self.assertEqual(self.run_provider(inst)[0], "partial")
+                    self.assertTrue(self.book.is_rebuild_path_retained("new", "local_only.mp3"))
+
+                    self.snapshots.append(provider.snapshot_from_allocated_rows(
+                        [self.row("local_only.mp3", body, id="item")], complete=True,
+                    ))
+                    with self.assertRaises(rebuild.RebuildError) as caught:
+                        self.resolve(inst, {"item": "keep_cloud"})
+                    self.assertEqual(caught.exception.code, "REBUILD_CHANGED")
+                    pending, = self.book.list_rebuild_conflicts("new")
+                    self.assertEqual(pending["fileName"], "local_only.mp3")
+                    self.assertNotIn("keep_cloud", pending["allowedDecisions"])
+                    self.assertCountEqual(pending["allowedDecisions"], ["keep_local", "keep_both"])
+                    self.assertEqual((self.backup / "local_only.mp3").read_bytes(), b"unmanaged owner file")
+
+                    # Even a forged/stale keep_cloud request must fail before writing disk or _history.
+                    with self.assertRaises(rebuild.RebuildError) as caught:
+                        self.resolve(inst, {"item": "keep_cloud"})
+                    self.assertEqual(caught.exception.code, "REBUILD_CHANGED")
+                    self.assertEqual((self.backup / "local_only.mp3").read_bytes(), b"unmanaged owner file")
+                    hist_dir = self.backup / "_history"
+                    hist_before = {p.name for p in hist_dir.iterdir()} if hist_dir.exists() else set()
+
+                    self.assertEqual(self.resolve(inst, {"item": action})[0], "succeeded")
+                    self.assertEqual(self.book.list_rebuild_conflicts("new"), [])
+                    self.assertEqual((self.backup / "local_only.mp3").read_bytes(), b"unmanaged owner file")
+                    hist_after = {p.name for p in hist_dir.iterdir()} if hist_dir.exists() else set()
+                    self.assertEqual(hist_after, hist_before)
+                    if action == "keep_both":
+                        actual = self.book.get_synced_item("new", "item")["relPath"]
+                        self.assertNotEqual(actual, "local_only.mp3")
+                        self.assertEqual((self.backup / actual).read_bytes(), body)
+                    else:
+                        self.assertIsNone(self.book.get_synced_item("new", "item"))
+                finally:
+                    self.backup, self.book, self.snapshots, self.sandbox, self.task, self.logical = saved
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3269,13 +3269,33 @@ class MiCloudBackupService:
         target_key: str,
         *,
         allow_dir_change: bool = True,
+        primary_id: str = "",
+        sidecar_suffix: str = "",
     ) -> dict[str, str] | None:
         if (choice and choice["action"] == "keep_local"
                 and choice["relPath"].startswith("/") == target_key.startswith("/")
                 and not ledger.choice_path_matches(choice["relPath"], target_key)):
             old_rel = choice["relPath"]
-            same_name = old_rel.rsplit("/", 1)[-1].casefold() == target_key.rsplit("/", 1)[-1].casefold()
-            if same_name and not allow_dir_change:
+            old_parent, _, old_name = old_rel.rpartition("/")
+            target_parent, _, target_name = target_key.rpartition("/")
+            same_parent = (
+                old_parent.startswith("/") == target_parent.startswith("/")
+                and (
+                    (not old_parent and not target_parent)
+                    or (bool(old_parent and target_parent) and ledger.choice_path_matches(old_parent, target_parent))
+                )
+            )
+            old_base = old_name
+            target_base = target_name
+            if sidecar_suffix:
+                sfx = sidecar_suffix.casefold()
+                if old_base.casefold().endswith(sfx) and target_base.casefold().endswith(sfx):
+                    old_base = old_base[: -len(sidecar_suffix)]
+                    target_base = target_base[: -len(sidecar_suffix)]
+            if (same_parent or not allow_dir_change) and (
+                old_base.casefold() == target_base.casefold()
+                or is_drive_disambiguated_name(old_base, target_base, primary_id or item_id)
+            ):
                 return choice
             old_logical = old_rel if old_rel.startswith("/") else f"{str(task['targetDir']).rstrip('/')}/{old_rel}"
             old_local_id = "local:" + hashlib.sha256(old_logical.encode()).hexdigest()
@@ -3502,10 +3522,11 @@ class MiCloudBackupService:
             target_key = "/".join(rel_parts)
         known_album_dir = private or album_id in album_names
         choice = self._release_if_renamed_keep_local(
-            ledger, task, item_id, choice, target_key, allow_dir_change=known_album_dir,
+            ledger, task, item_id, choice, target_key, allow_dir_change=known_album_dir, primary_id=item_id,
         )
         sidecar_choice = self._release_if_renamed_keep_local(
-            ledger, task, "sidecar:" + item_id, sidecar_choice, target_key + ".xmp", allow_dir_change=known_album_dir,
+            ledger, task, "sidecar:" + item_id, sidecar_choice, target_key + ".xmp",
+            allow_dir_change=known_album_dir, primary_id=item_id, sidecar_suffix=".xmp",
         )
 
         def publish_companion(primary=None):
@@ -3757,9 +3778,11 @@ class MiCloudBackupService:
         rel_path_display = "/".join(rel_parts)
         choice = self._release_if_renamed_keep_local(
             ledger, task, item_id, ledger.get_rebuild_decision(task_id, item_id), rel_path_display,
+            primary_id=item_id,
         )
         sidecar_choice = self._release_if_renamed_keep_local(
             ledger, task, "sidecar:" + item_id, sidecar_choice, rel_path_display + ".json",
+            primary_id=item_id, sidecar_suffix=".json",
         )
 
         def publish_companion(primary=None):

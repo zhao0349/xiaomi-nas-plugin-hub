@@ -577,3 +577,101 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             self.assertTrue(svc.run_next_job_sync())
             self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "succeeded")
             self.assertEqual(side.read_bytes(), b"existing sidecar")
+
+    def test_missing_digest_gallery_retry_downloads_without_dropping_on_error(self):
+        client = _MediaClient(photo_name="photo.jpg")
+        client.photo_sha = "missing"
+        with fixture._isolated_micloud_fixture(lambda *_: client) as (svc, _, data, aid):
+            self.svc, self.app = svc, fixture.mcb_app.create_application(svc)
+            payload = dict(name="相册", taskType="gallery", accountId=aid, selectedAlbumIds=["1"],
+                           targetDir="/nas/pool0/u100/data/archive", dirPreset="album_flat", schedule="manual",
+                           exifBackfillJpeg=False, xmpSidecar=False)
+            tid, _ = self.start_rebuild(payload, "failed")
+            book = svc._get_ledger(aid)
+            failed = self.request("tasks/failed", taskId=tid)
+            self.assertEqual((failed["conflictCount"], failed["ordinaryCount"]), (0, 1))
+            self.assertEqual(failed["items"][0]["errorCode"], "REBUILD_SOURCE_METADATA_INCOMPLETE")
+
+            # Restore digest, simulate unexpected execution error -> failed item must remain retryable.
+            client.photo_sha = digest(JPEG)
+            with mock.patch.object(client, "open_download_stream", side_effect=OSError("boom")):
+                self.request("tasks/retry-failed", {"taskId": tid})
+                self.assertTrue(svc.run_next_job_sync())
+            self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "failed")
+            self.assertTrue(book.list_failed_items(tid))
+            self.assertFalse((data / "archive/相机/photo.jpg").exists())
+
+            # Retry again cleanly -> downloads exact bytes, clears failure, next sync is a no-op.
+            self.request("tasks/retry-failed", {"taskId": tid})
+            self.assertTrue(svc.run_next_job_sync())
+            run = svc.list_runs(task_id=tid, limit=1)[0]
+            self.assertEqual(run["status"], "succeeded", run)
+            self.assertEqual(run["downloadedCount"], 1, run)
+            self.assertEqual((data / "archive/相机/photo.jpg").read_bytes(), JPEG)
+            self.assertEqual(book.list_failed_items(tid), [])
+            self.assertIsNotNone(book.get_synced_item(tid, "a"))
+            self.request("tasks/run", {"taskId": tid})
+            self.assertTrue(svc.run_next_job_sync())
+            self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["downloadedCount"], 0)
+
+    def test_duplicate_recording_disambiguation_keeps_local_until_real_rename(self):
+        class _TwoRecClient(_MediaClient):
+            def __init__(self):
+                super().__init__(recording_name="clip.mp3")
+                self.second_name = "clip.mp3"
+                self.audio2 = b"\xff\xfb\x90\x64" + b"second-rec" * 5000
+
+            def get_json(self, url, **kwargs):
+                path, _, query = url.partition("?")
+                q = urllib.parse.parse_qs(query)
+                if path == "/sfs/ns/recorder/dir/0/list":
+                    return 200, {"code": 0, "data": {"list": [
+                        {"id": "r1", "name": "clip.mp3_10_0_1700000000000_1700000000001",
+                         "size": len(self.audio), "sha1": digest(self.audio)},
+                        {"id": "r2", "name": self.second_name + "_10_0_1700000000000_1700000000001",
+                         "size": len(self.audio2), "sha1": digest(self.audio2)},
+                    ]}}
+                if "storage" in path and (q.get("id", [""])[0] == "r2" or "/r2/" in path or path.endswith("/r2")):
+                    return 200, {"code": 0, "data": {"kss": {"blocks": [
+                        {"size": len(self.audio2), "sha1": digest(self.audio2), "urls": ["mock://r2"]},
+                    ]}}}
+                return super().get_json(url, **kwargs)
+
+            def open_download_stream(self, url, **kwargs):
+                if url == "mock://r2":
+                    self.downloads.append(url)
+                    return io.BytesIO(self.audio2)
+                return super().open_download_stream(url, **kwargs)
+
+        client = _TwoRecClient()
+        with fixture._isolated_micloud_fixture(lambda *_: client) as (svc, _, data, aid):
+            self.svc, self.app = svc, fixture.mcb_app.create_application(svc)
+            root = data / "archive"
+            root.mkdir()
+            (root / "clip_r2.mp3").write_bytes(b"local disambiguated")
+            payload = dict(name="录音", taskType="recorder", accountId=aid, selectedCategories=["recorder"],
+                           targetDir="/nas/pool0/u100/data/archive", dirPreset="flat", schedule="manual",
+                           audioTagBackfillMp3=False, metadataSidecar=False)
+            tid = self.rebuild(payload, "keep_local")
+            book = svc._get_ledger(aid)
+            self.assertEqual(book.get_rebuild_decision(tid, "r2")["action"], "keep_local")
+            client.downloads.clear()
+
+            # Unchanged cloud name with disambiguated local path must NOT be treated as a rename.
+            self.request("tasks/run", {"taskId": tid})
+            self.assertTrue(svc.run_next_job_sync())
+            self.assertEqual(svc.list_runs(task_id=tid, limit=1)[0]["status"], "succeeded")
+            self.assertEqual(client.downloads, [])
+            self.assertEqual(book.get_rebuild_decision(tid, "r2")["action"], "keep_local")
+            self.assertEqual((root / "clip_r2.mp3").read_bytes(), b"local disambiguated")
+            self.assertEqual(sorted(p.name for p in root.glob("*.mp3")), ["clip.mp3", "clip_r2.mp3"])
+
+            # A genuine cloud rename DOES sync the new file while preserving clip_r2.mp3.
+            client.second_name = "clip_new.mp3"
+            self.request("tasks/run", {"taskId": tid})
+            self.assertTrue(svc.run_next_job_sync())
+            run = svc.list_runs(task_id=tid, limit=1)[0]
+            self.assertEqual(run["status"], "succeeded", (run, book.list_failed_items(tid)))
+            self.assertEqual((root / "clip_r2.mp3").read_bytes(), b"local disambiguated")
+            self.assertEqual((root / "clip_new.mp3").read_bytes(), client.audio2)
+            self.assertTrue(book.is_rebuild_path_retained(tid, "clip_r2.mp3"))

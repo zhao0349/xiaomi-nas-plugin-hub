@@ -1637,6 +1637,18 @@ class AccountLedger:
                 (task_id, *prefixes, item_id),
             ).fetchone() is not None
 
+    def is_rebuild_path_retained_by_other(self, task_id: str, path: str, *, item_id: str) -> bool:
+        """True when a different rebuild choice owns `path` or any of its ancestor directories."""
+        key = self._choice_path_key(path)
+        prefixes = [key[:i] for i, c in enumerate(key) if c == "/" and i] + [key]
+        placeholders = ",".join("?" for _ in prefixes)
+        with self._lock:
+            return self._conn.execute(
+                f"SELECT 1 FROM rebuild_choices WHERE task_id=? AND item_id!=? "
+                f"AND (path_key IN ({placeholders}) OR actual_key IN ({placeholders})) LIMIT 1",
+                (task_id, item_id, *prefixes, *prefixes),
+            ).fetchone() is not None
+
     def delete_task_records(
         self, task_id: str, *, retain_rebuild_scope: RebuildLedgerScope | None = None, keep_existing_source: bool = False,
         before_commit: Callable[[], None] | None = None,

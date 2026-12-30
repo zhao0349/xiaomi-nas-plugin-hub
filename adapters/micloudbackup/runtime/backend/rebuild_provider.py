@@ -405,10 +405,11 @@ class TaskRebuildProvider:
         stats["failed"] += 1
         return True
 
-    def _conflict_spec(self, plan, root, entry, *, linked=False, refresh_pending=False):
+    def _conflict_spec(self, book, plan, root, entry, *, linked=False, refresh_pending=False):
         c = entry.cloud
         m = plan.context.snapshot.item_metadata.get(c.item_id, {})
         logical = plan.key(root.logical_root, entry.rel_path)
+        tid = plan.context.task_id
         code = ("REBUILD_TYPE_CONFLICT" if entry.status == "type_conflict" else
                 "REBUILD_UNKNOWN_DIGEST" if entry.status == "unknown" else "REBUILD_CONFLICT")
         if entry.status == "different" or ((linked or refresh_pending) and entry.status in ("identical", "cloud_only")):
@@ -417,7 +418,17 @@ class TaskRebuildProvider:
             actions = ["keep_local"]
         else:
             actions = []
-        reason = ("关联的文件尚有冲突" if linked else "现有文件与云端内容不一致，未覆盖")
+        path_retained = book.is_rebuild_path_retained_by_other(tid, logical, item_id=c.item_id)
+        parent_retained = (
+            "/" in logical
+            and book.is_rebuild_path_retained_by_other(tid, logical.rpartition("/")[0], item_id=c.item_id)
+        )
+        if parent_retained:
+            actions = [a for a in actions if a == "keep_local"]
+        elif path_retained:
+            actions = [a for a in actions if a != "keep_cloud"]
+        reason = ("目标路径已有仅本地保护记录，不能直接覆盖" if path_retained or parent_retained else
+                  "关联的文件尚有冲突" if linked else "现有文件与云端内容不一致，未覆盖")
         payload = dict(itemId=c.item_id, relPath=logical, kind=c.kind, size=c.size,
                        cloudSha1=c.sha1, private=root.logical_root != plan.logical_root, allowedActions=actions,
                        linked=linked, status=entry.status, anchor=m.get("anchor"), dependsOn=list(m.get("dependsOn") or ()),
@@ -429,7 +440,7 @@ class TaskRebuildProvider:
         c = entry.cloud
         m = plan.context.snapshot.item_metadata.get(c.item_id, {})
         logical, code, reason, item_json, cloud_sha1 = self._conflict_spec(
-            plan, root, entry, linked=linked, refresh_pending=refresh_pending,
+            book, plan, root, entry, linked=linked, refresh_pending=refresh_pending,
         )
         book.record_rebuild_conflict(plan.context.task_id, c.item_id,
                                      m.get("albumId") or "local", m.get("isShared", False),
@@ -448,6 +459,9 @@ class TaskRebuildProvider:
         has_family_conflict = any(
             by_id[mid][1].status in ("different", "type_conflict")
             or (by_id[mid][1].status == "unknown" and by_id[mid][1].local is not None)
+            or book.is_rebuild_path_retained_by_other(
+                tid, plan.key(by_id[mid][0].logical_root, by_id[mid][1].rel_path), item_id=mid,
+            )
             for mid in present
         )
         payload_getter = getattr(source, "failure_payload", None)
@@ -470,7 +484,7 @@ class TaskRebuildProvider:
                 )
             elif has_family_conflict:
                 logical, code, reason, item_json, cloud_sha1 = self._conflict_spec(
-                    plan, root, e, linked=e.status in ("identical", "cloud_only"),
+                    book, plan, root, e, linked=e.status in ("identical", "cloud_only"),
                 )
                 book.reclassify_rebuild_conflict(
                     tid, mid, old_local_id=old_local_id, album_id=album_id, is_shared=is_shared,
@@ -713,6 +727,12 @@ class TaskRebuildProvider:
                 linked_copy = m.get("anchor") and requested.get(m["anchor"]) == "keep_both"
                 if e.status in ("unknown", "type_conflict") or (action == "keep_both" and e.local is None and not linked_copy):
                     raise RebuildUserError("本地冲突文件已变化，请重新核对", code="REBUILD_CHANGED")
+                if (action == "keep_cloud" and book.is_rebuild_path_retained_by_other(tid, current_logical, item_id=iid)) or (
+                    action == "keep_both" and "/" in current_logical
+                    and book.is_rebuild_path_retained_by_other(tid, current_logical.rpartition("/")[0], item_id=iid)
+                ):
+                    self._defer(book, plan, root, e, linked=bool(previous.get("linked")), refresh_pending=True)
+                    raise RebuildUserError("目标路径已有仅本地保护记录，不能覆盖为云端版本，请刷新失败列表后选择其他方式", code="REBUILD_CHANGED")
                 if any(dep in pending and dep not in requested for dep in m.get("dependsOn", ())):
                     raise RebuildUserError("请先处理关联的附件冲突", code="REBUILD_CHANGED")
             if path_changed:
@@ -775,6 +795,7 @@ class TaskRebuildProvider:
             snap = plan.context.snapshot
             by_id = {e.cloud.item_id: (root, e) for root in plan.roots for e in root.entries if e.cloud and e.cloud.item_id}
             segments = set(snap.drive_segments)
+            retrying = _file_progress(progress, "downloading", len(targets), stats)
             handled = set()
             for iid in sorted(targets):
                 self._cancelled(cancel)
@@ -788,7 +809,6 @@ class TaskRebuildProvider:
                     stats["failed"] += 1
                     handled.add(iid)
                     continue
-                book.remove_failed_item(tid, iid)
                 comp_id = f"sidecar:{iid}"
                 comp_pair = by_id.get(comp_id)
                 comp_e = comp_pair[1] if comp_pair and comp_pair[0] == root else None
@@ -807,7 +827,7 @@ class TaskRebuildProvider:
                         if comp_choice and comp_choice["relPath"] != comp_logical:
                             m = snap.item_metadata.get(comp_id, {})
                             _, code, reason, item_json, cloud_sha1 = self._conflict_spec(
-                                plan, root, comp_e, linked=comp_e.status in ("identical", "cloud_only"),
+                                book, plan, root, comp_e, linked=comp_e.status in ("identical", "cloud_only"),
                             )
                             book.reclassify_rebuild_conflict(
                                 tid, comp_id,
@@ -837,7 +857,7 @@ class TaskRebuildProvider:
                         sel.add(comp_id)
                 self._execute_root(
                     source, task, plan, root, book=book, cancel=cancel,
-                    check_ownership=check_ownership, progress=progress, stats=stats,
+                    check_ownership=check_ownership, progress=retrying, stats=stats,
                     selected_ids=sel, defer=defer_set, segments=segments,
                 )
                 if plan.context.scope.task_type == "drive":
@@ -845,6 +865,7 @@ class TaskRebuildProvider:
                     if node_segs:
                         book.reserve_drive_path_segments(tid, node_segs)
                 handled.add(iid)
+            retrying()
             return handled
         finally:
             _close(source)
