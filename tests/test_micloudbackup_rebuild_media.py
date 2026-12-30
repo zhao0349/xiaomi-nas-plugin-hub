@@ -175,18 +175,21 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             original.parent.mkdir(parents=True)
             original.write_bytes(b"my original")
             payload = dict(name="恢复相册", taskType="gallery", accountId=aid, selectedAlbumIds=["1"],
-                           targetDir="/nas/pool0/u100/data/archive", dirPreset="album_flat", schedule="manual")
+                           targetDir="/nas/pool0/u100/data/archive", dirPreset="album_flat", schedule="manual", xmpSidecar=True)
             tid, _ = self.start_rebuild(payload, "partial")
-            self.assertIn("a", {item["itemId"] for item in self.conflicts(tid)})
+            self.assertEqual({"a", "sidecar:a"}, {item["itemId"] for item in self.conflicts(tid)})
             self.assertFalse(client.downloads)
             self.resolve(tid, "keep_local")
             book = svc._get_ledger(aid)
-            self.assertIsNotNone(book.get_rebuild_decision(tid, "a"))
+            for item in ("a", "sidecar:a"):
+                self.assertEqual(book.get_rebuild_decision(tid, item)["action"], "keep_local")
+            self.assertFalse(original.with_suffix(".jpg.xmp").exists())
             client.new_version = digest(b"second cloud version")
             client.photo_sha = digest(JPEG)
             self.request("tasks/run", {"taskId": tid})
             self.wait_run(tid, "succeeded", "partial", "failed")
             self.assertEqual(original.read_bytes(), b"my original")
+            self.assertFalse(original.with_suffix(".jpg.xmp").exists())
             self.assertFalse(original.with_name("gone.jpg").exists())
             self.assertFalse(book.get_synced_item(tid, "gone"))
             self.assertEqual(client.downloads, [])
@@ -371,7 +374,7 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                                taskType="gallery", targetDir="/nas/pool0/u100/data/archive", schedule="manual", xmpSidecar=True)
                 primary = data/"archive/相机/photo.jpg"
                 primary.parent.mkdir(parents=True)
-                primary.write_bytes(b"my photo" if retained else JPEG)
+                primary.write_bytes(JPEG)
                 tid = self.rebuild(payload, "keep_local")
                 side = primary.with_name("photo.jpg.xmp")
                 expected = side.read_bytes()
@@ -381,6 +384,14 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                 if not retained:
                     run("repair", actions=[{"itemId":"a","action":"forget"}])
                 else:
+                    # Represent an existing ledger with a managed companion and
+                    # independently retained primary, as created by older versions.
+                    book = svc._get_ledger(aid)
+                    row = book.get_synced_item(tid, "a")
+                    book.record_rebuild_conflict(tid, "a", row["albumId"], False, primary.name,
+                                                 row["relPath"], "REBUILD_CONFLICT", "", "{}", row["sha1"])
+                    book.resolve_rebuild_conflict(tid, "a", "keep_local")
+                    primary.write_bytes(b"my photo")
                     # A primary intentionally retained by the user is also
                     # just one failed item when its managed companion fails.
                     client.new_version = digest(JPEG)

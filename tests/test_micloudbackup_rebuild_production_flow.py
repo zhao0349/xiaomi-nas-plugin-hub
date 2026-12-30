@@ -133,6 +133,11 @@ class ProductionRebuildFlow(RebuildWsgiMixin, unittest.TestCase):
         self.assertEqual(self.request("tasks/save", {**self.task, "allowRebuild": True}, status=409)["errorCode"],
                          "TASK_DIR_NOT_EMPTY")
         self.assertTrue(self.request("tasks")["inPlaceRebuildAvailable"])
+        notices = {}
+        notifier = mock.Mock()
+        notifier.upsert.side_effect = lambda key, **fields: notices.update({key: fields})
+        notifier.remove.side_effect = lambda key: notices.pop(key, None)
+        self.svc._notifier = notifier
         # Queue activation must be immediate and must not do any cloud or file scan.
         self.cloud.resume_listing.clear()
         started = self.request("tasks/rebuild/start", self.task)
@@ -170,6 +175,11 @@ class ProductionRebuildFlow(RebuildWsgiMixin, unittest.TestCase):
         self.assertGreater(self.cloud.list_calls, before)
         self.assertEqual((self.root / "user.txt").read_bytes(), b"not from Xiaomi")
         self.assertEqual((self.root / "memo.m4a").read_bytes(), self.cloud.contents)
+
+        self.assertTrue(any(report in n.get("detail", "") for n in notices.values()))
+        self.request("tasks/delete", {"taskId": tid})
+        self.assertFalse(notices)
+        self.assertEqual((self.root / "user.txt").read_bytes(), b"not from Xiaomi")
 
     def test_save_and_rebuild_never_turn_invalid_limits_into_valid_settings(self):
         for task_type, key, bad_values, error in (

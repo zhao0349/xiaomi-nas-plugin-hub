@@ -3258,8 +3258,9 @@ test('MiCloudBackup rebuild immediately creates a queued task, reports progress,
   assert.match(report.headers.get('Content-Disposition') ?? '', /^attachment;/);
   assert.equal(await report.text(), task.targetDir + '/演示目录/本地独有.txt\n');
   assert.equal((await router.handleFetch(base + 'tasks/rebuild-report?taskId=task_demo_1&runId=' + run.runId)).status, 404);
-  const notifications = await (await router.handleFetch('/api/notifications')).json();
-  assert.ok(notifications.notifications.some((item: { detail?: string }) => item.detail?.includes(run.localOnlyReportPath)));
+  const hasReportNotice = async () => (await (await router.handleFetch('/api/notifications')).json())
+    .notifications.some((item: { detail?: string }) => item.detail?.includes(run.localOnlyReportPath));
+  assert.ok(await hasReportNotice());
 
   // Choosing cloud for an item with no reliable digest must not remove it;
   // default + per-item override supports mixed decisions.
@@ -3278,6 +3279,47 @@ test('MiCloudBackup rebuild immediately creates a queued task, reports progress,
   assert.equal((await failed(taskId)).items.length, 0);
   assert.equal((await post('tasks/run', { taskId })).status, 200);
   assert.equal((await failed(taskId)).items.length, 0);
+  await post('tasks/delete', { taskId });
+  assert.equal(await hasReportNotice(), false);
+  assert.equal((await router.handleFetch(reportUrl)).status, 404);
+  const recent = (await (await router.handleFetch(base + 'state')).json()).recentRuns;
+  assert.ok(recent.length > 0);
+  assert.ok(recent.every((item: { taskId: string }) => item.taskId !== taskId));
+});
+
+test('MiCloudBackup deleting an account clears rebuild and verification records even when retaining tasks', async () => {
+  for (const deleteTasks of [true, false]) {
+    const router = new DemoBackendRouter();
+    const base = '/demo/micloudbackup/api/';
+    const post = (path: string, body: unknown) => router.handleFetch(base + path, { method: 'POST', bodyText: JSON.stringify(body) });
+    const { taskId } = await (await post('tasks/rebuild/start', {
+      accountId: 'mi_demo_main', name: '重建', taskType: 'drive', driveScope: 'all',
+      targetDir: '/nas/pool0/u10001/data/原位重建演示目录',
+    })).json();
+    for (let i = 0; i < 3; i++) await router.handleFetch(base + 'tasks');
+    const state = async () => (await (await router.handleFetch(base + 'state')).json());
+    const run = (await state()).recentRuns.find((item: { taskId: string }) => item.taskId === taskId);
+    const reportUrl = base + 'tasks/rebuild-report?taskId=' + taskId + '&runId=' + run.runId;
+    assert.equal((await router.handleFetch(reportUrl)).status, 200);
+    assert.equal((await post('tasks/verify', { taskId })).status, 200);
+    const verifyUrl = base + 'tasks/verify-report?taskId=' + taskId;
+    assert.ok((await (await router.handleFetch(verifyUrl)).json()).report);
+    assert.equal((await post('accounts/delete', { accountId: 'mi_demo_main', deleteTasks })).status, 200);
+    const after = await state();
+    assert.equal(after.recentRuns.length, 0);
+    assert.equal((await router.handleFetch(reportUrl)).status, 404);
+    assert.equal((await (await router.handleFetch(verifyUrl)).json()).report, null);
+    const task = after.tasks.find((item: { id: string }) => item.id === taskId);
+    if (deleteTasks) {
+      assert.equal(task, undefined);
+    } else {
+      assert.equal(task.enabled, false);
+      assert.equal(task.syncedCount, 0);
+      assert.equal(task.failedCount, 0);
+      assert.equal(task.lastVerifySummary, null);
+      assert.deepEqual((await (await router.handleFetch(base + 'tasks/failed?taskId=' + taskId)).json()).items, []);
+    }
+  }
 });
 
 test('MiCloudBackup cancelled rebuild remains a reserved task and ordinary Run can resume it', async () => {

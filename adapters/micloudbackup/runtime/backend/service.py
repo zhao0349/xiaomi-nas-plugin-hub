@@ -630,7 +630,8 @@ class MiCloudBackupService:
         safe = re.sub(r"[^A-Za-z0-9:._-]", "_", str(task_id or "").strip())
         if mode in ("verify", "repair"):
             return f"micloudbackup:verify:{safe}"[:96]
-        return f"micloudbackup:task:{safe}"[:96]
+        task_key = f"micloudbackup:task:{safe}"[:96]
+        return task_key + ":local-only" if mode == "local_only" else task_key
 
     @staticmethod
     def _notif_title(task_name: str, mode: str, task_type: str = "gallery") -> str:
@@ -757,6 +758,11 @@ class MiCloudBackupService:
             self._notifier.remove(self._notif_id(task_id, mode))
         except Exception:
             pass
+
+    def _remove_task_notifications(self, task_id: str) -> None:
+        # Sync, rebuild and conflict resolution share the same task notification.
+        for mode in ("sync", "verify", "local_only"):
+            self._notify_remove(task_id, mode)
 
     def _save_config_locked(self) -> None:
         atomic_write_private_json(
@@ -1451,6 +1457,7 @@ class MiCloudBackupService:
                                 self._tasks[tid]["enabled"] = False
                                 self._tasks[tid]["updatedAt"] = now_ts
                                 self._tasks[tid].pop("rebuildCommittedTask", None)
+                                self._tasks[tid].pop("rebuildPending", None)
                     self._accounts_meta.pop(account_id, None)
                 self._sessions.pop(account_id, None)
                 self._e2ee_keys.pop(account_id, None)
@@ -1473,6 +1480,8 @@ class MiCloudBackupService:
                 self._save_secrets_locked()
         finally:
             self._retire_client(retired_client)
+        for tid in current_task_ids:
+            self._remove_task_notifications(tid)
         self._reconcile_realtime()
         return {"deleted": True, "deletedTaskIds": current_task_ids if delete_tasks else []}
 
@@ -2767,8 +2776,10 @@ class MiCloudBackupService:
                             # Malformed pre-existing task configuration is not
                             # trustworthy rebuild evidence.
                             pass
-                    ledger.delete_task_records(task_id, retain_rebuild_scope=scope,
-                                               before_commit=publish_deletion)
+                    ledger.delete_task_records(
+                        task_id, retain_rebuild_scope=scope, keep_existing_source=bool(task.get("rebuildPending")),
+                        before_commit=publish_deletion,
+                    )
                 else:
                     publish_deletion()
             except Exception as exc:
@@ -2793,8 +2804,7 @@ class MiCloudBackupService:
             shared_private=shared_private,
             task=task,
         )
-        self._notify_remove(task_id, "sync")
-        self._notify_remove(task_id, "verify")
+        self._remove_task_notifications(task_id)
         self._clear_resolved_block_alerts()
         self._reconcile_realtime()
         return {"deleted": True}
@@ -7943,7 +7953,7 @@ class MiCloudBackupService:
         if mode == "rebuild_sync" and rebuild_completed and local_only_path and self._notifier is not None:
             try:
                 self._notifier.upsert(
-                    f"{self._notif_id(task_id, mode)}:local-only", title="原位重建文件清单",
+                    self._notif_id(task_id, "local_only"), title="原位重建文件清单",
                     status="succeeded", stage="发现仅本地文件", progress_mode="determinate", percent=100.0,
                     detail=f"任务‘{task_name}’重建时发现一些存在于本地，但不包含在云端的文件，可前往‘{local_only_path}’查看文件清单。",
                 )

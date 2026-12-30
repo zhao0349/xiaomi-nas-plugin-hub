@@ -167,7 +167,8 @@ class RebuildTaskTests(RebuildWsgiMixin, unittest.TestCase):
         task, root = self.fixture()
         original = root / "memo.m4a"
         original.write_bytes(self.cloud.contents)
-        tid = self.rebuild(task)
+        tid = self.request("tasks/rebuild/start", task)["taskId"]
+        self.request("tasks/stop", {"taskId": tid})
         self.svc._accounts_meta["replacement"] = {"userId": "200", "nickname": "other", "status": "ok"}
         self.svc.delete_account(self.aid, delete_tasks=False)
         self.assertTrue(self.svc.close())
@@ -179,3 +180,8 @@ class RebuildTaskTests(RebuildWsgiMixin, unittest.TestCase):
         self.assertEqual(self.request("tasks/save", {**task, "accountId": "replacement", "targetDir": task["targetDir"] + "/child"},
                                       status=409)["errorCode"], "TASK_DIR_CONFLICT")
         self.assertEqual(original.read_bytes(), self.cloud.contents)
+        replacement = {**task, "id": tid, "accountId": "replacement"}
+        self.assertEqual(self.request("tasks/save", replacement, status=409)["errorCode"], "TASK_DIR_NOT_EMPTY")
+        rebound = self.request("tasks/save", {**replacement, "targetDir": task["targetDir"] + "-new"})["task"]
+        self.assertEqual(rebound["accountId"], "replacement")
+        self.assertFalse(rebound["rebuildPending"])

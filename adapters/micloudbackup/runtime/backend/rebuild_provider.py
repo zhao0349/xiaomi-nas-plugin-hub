@@ -178,24 +178,13 @@ def prepare_conflict_actions(pending, selected):
                 action not in row["allowedDecisions"] or action not in pending[anchor]["allowedDecisions"]):
             raise RebuildUserError("主文件和伴随文件的冲突处理方式须一致", code="REBUILD_CHANGED")
         requested[iid] = requested[anchor] = action
-    # Linked outputs that are not themselves conflicting must still be
-    # materialized. Missing Markdown is rendered at its original path;
-    # an existing verified Markdown is copied when its attachment links
-    # change. A companion of a copied primary follows the actual copy.
+    # Keep-local protects even a missing or previously identical output.
+    # With no original to retain, keep-both writes the cloud output in place,
+    # unless a companion belongs next to its primary's new copy.
     for iid, action in tuple(requested.items()):
-        info = json.loads(pending[iid]["itemJson"])
-        if not info.get("linked"):
-            continue
-        anchor = info.get("anchor")
-        if anchor and requested.get(anchor) == "keep_both":
-            requested[iid] = "keep_both"
-        elif info.get("status") == "cloud_only":
-            requested[iid] = "keep_cloud"
-        elif info.get("status") == "identical":
-            if info.get("dependsOn") and any(requested.get(dep) in ("keep_both", "keep_local")
-                                            for dep in info["dependsOn"]):
-                requested[iid] = "keep_both"
-            elif action == "keep_local" or anchor:
+        if action == "keep_both":
+            info = json.loads(pending[iid]["itemJson"])
+            if info.get("status") == "cloud_only" and requested.get(info.get("anchor")) != "keep_both":
                 requested[iid] = "keep_cloud"
     for iid, action in requested.items():
         if action != "keep_local" and any(dep in pending and dep not in requested
@@ -442,6 +431,7 @@ class TaskRebuildProvider:
 
     def _local_only_report(self, book, plan, *, cancel, check_ownership):
         paths = []
+        managed = book.rebuild_managed_paths(plan.context.task_id)
         for root in plan.roots:
             self._cancelled(cancel)
             check_ownership(root.logical_root)
@@ -453,9 +443,12 @@ class TaskRebuildProvider:
             for rel, item in local.items():
                 if item.kind != "file" or rel in cloud or drive_smb_name_key(rel.split("/")[0]) == "_history":
                     continue
+                key = plan.key(root.logical_root, rel)
+                if key in managed:
+                    continue
                 logical = root.logical_root + "/" + rel
                 iid = "local:" + hashlib.sha256(logical.encode()).hexdigest()
-                book.record_rebuild_local_only(plan.context.task_id, iid, "local", plan.key(root.logical_root, rel))
+                book.record_rebuild_local_only(plan.context.task_id, iid, "local", key)
                 paths.append(logical)
         if not paths:
             return ""
@@ -599,6 +592,7 @@ class TaskRebuildProvider:
             snap = plan.context.snapshot
             by_id = {e.cloud.item_id: (root, e) for root in plan.roots for e in root.entries if e.cloud and e.cloud.item_id}
             segments = set(snap.drive_segments)
+            relink = set()
             revision_changed = False
             for iid, action in requested.items():
                 if action == "keep_local":
@@ -610,12 +604,16 @@ class TaskRebuildProvider:
                 m = snap.item_metadata.get(iid, {})
                 same_bytes = previous["size"] == e.cloud.size and previous["cloudSha1"] == e.cloud.sha1
                 deps = list(m.get("dependsOn") or ())
+                # An attachment can have been resolved in this batch or in a previous one.
+                prior_links = any((book.get_rebuild_decision(tid, dep) or {}).get("action")
+                                  in ("keep_both", "keep_local") for dep in deps)
+                if prior_links or any(requested.get(dep) in ("keep_both", "keep_local") for dep in deps):
+                    relink.add(iid)
                 linked_render = (
                     iid.startswith("note_md:") and deps and previous.get("dependsOn") == deps
                     and valid_sha1(previous.get("revision")) and previous["revision"] == m.get("revision")
                     and valid_sha1(previous.get("sourceSha1"))
-                    and any((book.get_rebuild_decision(tid, dep) or {}).get("action")
-                            in ("keep_both", "keep_local") for dep in deps)
+                    and prior_links
                 )
                 if (previous["relPath"] != plan.key(root.logical_root, e.rel_path)
                         or previous["kind"] != e.cloud.kind
@@ -655,10 +653,11 @@ class TaskRebuildProvider:
                 writes = {iid for iid in selected if requested[iid] != "keep_local"}
                 if not writes:
                     continue
-                # A matched original needs no overwrite. An explicit keep-both
-                # still creates a separate copy if the original now matches.
+                # A matching canonical export is not a substitute for an explicitly
+                # requested copy, or for Markdown rendered with the final attachment paths.
                 entries = tuple(replace(e, status="different") if e.cloud and e.cloud.item_id in writes
-                                and requested[e.cloud.item_id] == "keep_both" and e.status == "identical"
+                                and e.status == "identical" and (requested[e.cloud.item_id] == "keep_both"
+                                                               or e.cloud.item_id in relink)
                                 else e for e in root.entries)
                 active_root = replace(root, entries=entries)
                 decisions = {e.rel_path: requested[e.cloud.item_id] for e in entries if e.cloud

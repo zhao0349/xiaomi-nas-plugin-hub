@@ -76,6 +76,13 @@ class RetiredRebuildEvidenceTest(unittest.TestCase):
             with self.assertRaises(service.MiCloudError) as rejected:
                 svc.save_task(payload)
             self.assertEqual(rejected.exception.code, "TASK_DIR_NOT_EMPTY")
+            # Cancelled replacement cannot retire its empty/partial rows over the original proof.
+            replacement = svc.start_rebuild(payload)["taskId"]
+            record(book, replacement, "partial", "partial.jpg")
+            svc.stop_task(replacement)
+            svc.delete_task(replacement)
+            self.assertEqual(book.get_rebuild_evidence(scope), evidence)
+            self.assertFalse(book.is_item_synced(replacement, "partial"))
             # The evidence is persistent, not an in-memory task tombstone.
             reopened = ledger.AccountLedger(book.db_path)
             try:
@@ -159,6 +166,10 @@ class RetiredRebuildEvidenceTest(unittest.TestCase):
             book.reserve_drive_path_segments("old", old_segments)
             book.delete_task_records("old", retain_rebuild_scope=scope)
             evidence = book.get_rebuild_evidence(scope)
+            book.reserve_drive_path_segments("abandoned", old_segments[:1])
+            book.delete_task_records("abandoned", retain_rebuild_scope=scope, keep_existing_source=True)
+            self.assertEqual(book.get_rebuild_drive_segments(scope), sorted(old_segments))
+            self.assertEqual(book.get_rebuild_evidence(scope), evidence)
 
             def fail():
                 raise OSError("configuration write failed")

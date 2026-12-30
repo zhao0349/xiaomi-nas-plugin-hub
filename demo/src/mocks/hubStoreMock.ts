@@ -822,6 +822,10 @@ export class HubStoreMock implements DemoEndpointHandler {
     this.upsertDemoNotification(payload, Date.now());
   }
 
+  removePluginNotification(id: string, owner: string): boolean {
+    return this.notifications.get(id)?.ownerPluginId === owner && this.notifications.delete(id);
+  }
+
   setAuthConfigCorrupted(corrupted: boolean): void {
     this.authConfigCorrupted = Boolean(corrupted);
   }
@@ -1713,10 +1717,7 @@ export class HubStoreMock implements DemoEndpointHandler {
       if (!NOTIF_OWNER_REGEX.test(ownerFilter)) {
         return errorResponse('ownerPluginId 格式无效', 400);
       }
-      const existing = this.notifications.get(id);
-      const removed = Boolean(
-        existing && existing.ownerPluginId === ownerFilter && this.notifications.delete(id),
-      );
+      const removed = this.removePluginNotification(id, ownerFilter);
       return jsonResponse({
         ok: true,
         removed,

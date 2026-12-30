@@ -105,7 +105,7 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
       setPollError(problem);
       setErrorSequence(seq => seq + 1);
     }
-    setProgress(acknowledged
+    setProgress(acknowledged === null ? '已取消获取二维码。' : acknowledged
       ? '已停止等待扫码。如果手机已确认授权，请以重新读取的绑定列表为准。'
       : '未收到取消确认，账号是否已绑定请以重新读取的列表为准。');
   };
@@ -179,6 +179,7 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
 
   const closeModal = () => {
     setModalOpen(false);
+    setPollError('');
     const attempt = attemptRef.current;
     if (attempt) void stopWaiting(attempt);
   };
@@ -189,9 +190,7 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
       : accounts.length ? `已绑定 · ${accounts.map(account => account.name).join('、')}`
       : data ? '使用音箱所属的小米账号扫码，完成后即可在小米云播放页选择音箱。' : '正在读取绑定状态…'}</p>
     {!modalOpen && progress && <p role="status">{progress}</p>}
-    {(readError || (!modalOpen && (error || pollError))) && (
-      <p role="alert" className="hg-modal-danger-box">{readError || error || pollError}</p>
-    )}
+    {readError && <p role="alert" className="hg-modal-danger-box">{readError}</p>}
     <div className="sl-row">
       <button className="hg-btn" type="button" aria-disabled={busy || cancelling || modalOpen}
         id="sl-bind-account-btn" data-testid="sl-bind-account-btn" onClick={() => { if (!modalOpen) startLogin(); }}>

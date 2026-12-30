@@ -118,6 +118,35 @@ class RebuildProviderTest(unittest.TestCase):
         self.assertEqual(self.book.get_synced_item("new", "item")["diskSha1"], digest(local_bytes))
         self.assertEqual(self.book.get_rebuild_evidence(scope), [])
 
+    def test_resume_report_does_not_claim_managed_files_removed_from_cloud(self):
+        private = self.logical + "/私密"
+        self.task.update(includePrivateAlbum=True, privateEffectivePath=private)
+        (self.backup / "私密").mkdir()
+        rows = [self.row("photo.jpg", b"main"), self.row("photo.jpg.xmp", b"xmp", id="sidecar:item",
+                        generated=True, ledger=False, anchor="item", suffix=".xmp"),
+                self.row("private.jpg", b"private", id="p", albumId="1000", private=True)]
+        instance = self.make_provider(rows, {"item": b"main", "sidecar:item": b"xmp", "p": b"private"})
+
+        def stop_before_report(**event):
+            if event["phase"] == "local_only":
+                self.cancel.set()
+        with self.assertRaises(rebuild.RebuildError) as caught:
+            self.run_provider(instance, stop_before_report)
+        self.assertEqual(caught.exception.code, "REBUILD_CANCELLED")
+        self.assertEqual(self.book.count_synced("new"), 2)
+
+        self.cancel.clear()
+        self.snapshots.append(provider.snapshot_from_allocated_rows([], complete=True))
+        # Same filename as the managed photo, but this private-root file is genuinely local-only.
+        (self.backup / "私密/photo.jpg").write_bytes(b"foreign")
+        status, _, _, report = self.run_provider(instance)
+        self.assertEqual(status, "succeeded")
+        self.assertEqual((self.backup / report.removeprefix(self.logical + "/")).read_text().splitlines(),
+                         [private + "/photo.jpg"])
+        self.assertFalse(self.book.is_rebuild_path_retained("new", "photo.jpg", item_id="item"))
+        self.assertFalse(self.book.is_rebuild_path_retained("new", private + "/private.jpg", item_id="p"))
+        self.assertTrue(self.book.is_rebuild_path_retained("new", private + "/photo.jpg"))
+
     def test_pending_conflict_rejects_cloud_metadata_drift(self):
         (self.backup / "file").write_bytes(b"original")
         instance = self.make_provider([self.row("file", b"payload")], {"item": b"payload"})

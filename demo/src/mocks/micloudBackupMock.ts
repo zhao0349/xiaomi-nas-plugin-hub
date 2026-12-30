@@ -335,6 +335,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
   constructor(
     private readonly onNotify?: (payload: Record<string, unknown>) => void,
     private readonly rebuildEntries: readonly RebuildEntry[] = REBUILD_ENTRY_FIXTURE,
+    private readonly onRemoveNotice?: (id: string) => void,
   ) {
     this.reset();
   }
@@ -353,6 +354,18 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       candidate = `run_demo_${this.seq++}`;
     }
     return candidate;
+  }
+
+  private clearTaskRecords(taskId: string): void {
+    this.failedByTask.delete(taskId);
+    this.verifyReports.delete(taskId);
+    this.rebuildJobs.delete(taskId);
+    this.runs = this.runs.filter(run => run.taskId !== taskId);
+    const retainedRuns = new Set(this.runs.map(run => run.runId));
+    for (const runId of this.rebuildReports.keys()) {
+      if (!retainedRuns.has(runId)) this.rebuildReports.delete(runId);
+    }
+    this.onRemoveNotice?.(`micloudbackup:task:${taskId}:local-only`);
   }
 
   reset(): void {
@@ -670,7 +683,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         const stamp = new Date(now * 1000).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
         reportPath = `${task.targetDir}/_history/rebuild-local-only-${stamp}.txt`;
         this.rebuildReports.set(runId, localOnly.join('\n') + '\n');
-        this.onNotify?.({ id: `micloudbackup:rebuild:${runId}`, ownerPluginId: 'micloudbackup', ownerLabel: '小米云备份',
+        this.onNotify?.({ id: `micloudbackup:task:${task.id}:local-only`, ownerPluginId: 'micloudbackup', ownerLabel: '小米云备份',
           title: '原位重建文件清单', status: 'succeeded', stage: '发现仅本地文件', progressMode: 'determinate', percent: 100,
           detail: `任务‘${task.name}’重建时发现一些存在于本地，但不包含在云端的文件，可前往‘${reportPath}’查看文件清单。` });
       }
@@ -1198,10 +1211,14 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     if (m === 'POST' && p === '/api/accounts/delete') {
       const body = req.bodyJson<{ accountId?: string; deleteTasks?: boolean }>();
       this.accounts = this.accounts.filter((a) => a.accountId !== body.accountId);
+      for (const task of this.tasks.filter(t => t.accountId === body.accountId)) {
+        this.clearTaskRecords(task.id);
+      }
       if (body.deleteTasks !== false) {
         this.tasks = this.tasks.filter((t) => t.accountId !== body.accountId);
       } else {
-        this.tasks = this.tasks.map((t) => (t.accountId === body.accountId ? { ...t, enabled: false } : t));
+        this.tasks = this.tasks.map((t) => (t.accountId === body.accountId ? { ...t, enabled: false, rebuildPending: false, runtimeState: 'idle', progress: null,
+          syncedCount: 0, failedCount: 0, lastVerifySummary: null } : t));
       }
       return jsonResponse({ ok: true, deleted: true, deletedTaskIds: [] });
     }
@@ -1476,9 +1493,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const body = req.bodyJson<{ taskId?: string }>();
       this.tasks = this.tasks.filter((t) => t.id !== body.taskId);
       if (body.taskId) {
-        this.failedByTask.delete(body.taskId);
-        this.verifyReports.delete(body.taskId);
-        this.rebuildJobs.delete(body.taskId);
+        this.clearTaskRecords(body.taskId);
       }
       return jsonResponse({ ok: true, deleted: true });
     }

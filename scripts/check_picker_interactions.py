@@ -313,8 +313,16 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
           if (path.includes('recording-mode') || path.endsWith('runs/settings'))
             return new Promise(done=>{window.answer=data=>done(respond(data));});
           if(path.endsWith('/accounts')) return respond({accounts:[]});
-          if(path.endsWith('/auth/qrcode')) return respond({accountId:'sample',loginUrl:'https://account.xiaomi.com/'});
-          if(path.includes('/tasks/rebuild-report?taskId=t&runId=report')) return new Response('/demo/files/仅本地.txt', {
+          if(path.endsWith('/auth/qrcode')) {
+            const qr=respond({accountId:'sample',loginUrl:'https://account.xiaomi.com/'});
+            return window.delayQr ? new Promise(done=>{window.finishQr=()=>done(qr)}) : qr;
+          }
+          if(path.endsWith('/auth/poll')) return respond({state:'expired',message:'二维码已过期'});
+          if(path.endsWith('/auth/cancel')) {
+            window.cancelledQr=JSON.parse(init.body).accountId;
+            return respond({});
+          }
+          if(path.includes('/tasks/rebuild-report?taskId=t&runId=report')) return new Response(window.reportBody || '/demo/files/仅本地.txt', {
             headers:{'Content-Type':'text/plain; charset=utf-8'}});
           if(path.endsWith('/state')) return respond({accounts:[{accountId:'a',nickname:'Test'}],tasks:[],recentRuns:[
             {runId:'report', taskId:'t', accountId:'a', taskName:'Test', status:'succeeded', triggerType:'rebuild',
@@ -338,9 +346,19 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         js("q('#sl-bind-account-btn').click()")
         check_focus('[data-testid=sl-login-dialog] .hg-modal-close-btn')
         wait("!!q('[data-testid=sl-copy-auth-link]') && !q('[data-testid=sl-login-dialog] [role=tablist]')")
+        wait("q('[data-testid=sl-login-error]')?.textContent.includes('二维码已过期')")
         press('Escape')
         wait("!q('[data-testid=sl-login-dialog]')")
         check_focus('#sl-bind-account-btn')
+        wait("!q('.sl-form [role=alert]')")
+
+        js("window.delayQr=true")  # Cancel before the QR request returns.
+        js("q('#sl-bind-account-btn').click()")
+        wait("typeof window.finishQr==='function'")
+        press('Escape')
+        wait("q('.sl-form [role=status]')?.textContent.includes('已取消获取二维码')")
+        js("window.finishQr()")
+        wait("window.cancelledQr==='sample' && !q('[data-testid=sl-login-dialog]')")
 
         for control, move_away in (('[data-testid=nvr-mode-demo-option-continuous]', True),
                                    ('.nvr-motion-sensitivity [role=radio][aria-checked=true]', False)):
@@ -379,6 +397,19 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         js("Array.from(r.querySelectorAll('button')).find(b=>b.textContent==='复制清单').click()")
         wait(f'window.reportCopied === {select(area)}.value && r.activeElement === {select(area)} && '
              f'{select(area)}.selectionEnd - {select(area)}.selectionStart === {select(area)}.value.length')
+        # Crossing the table/list breakpoint must not dismiss the preview or restore focus to a hidden duplicate.
+        cdp.call('Emulation.setDeviceMetricsOverride', {'width':600, 'height':840, 'deviceScaleFactor':1, 'mobile':False})
+        wait(f'!!q(".mcb-runs-list-view") && r.querySelectorAll({json.dumps(report)}).length === 1 && !!{select(area)}')
+        press('Escape')
+        check_focus(report)
+        cdp.call('Emulation.setDeviceMetricsOverride', {'width':1000, 'height':840, 'deviceScaleFactor':1, 'mobile':False})
+        wait(f'!!q(".mcb-runs-table-view") && r.querySelectorAll({json.dumps(report)}).length === 1')
+        js("window.reportBody=('/demo/仅本地.txt\\n').repeat(20000)")
+        js(f'{select(report)}.click()')
+        wait(f'{select(area)}?.value.endsWith("\\n") && window.reportBody.startsWith({select(area)}.value) && '
+             f'{select(area)}.value.length < window.reportBody.length && !!q("[role=dialog]")')
+        js("Array.from(r.querySelectorAll('button')).find(b=>b.textContent==='复制已显示路径').click()")
+        wait(f'window.reportCopied === {select(area)}.value && !!{select(area)}.value.length')
         press('Escape')
         check_focus(report)
         focus(limit)

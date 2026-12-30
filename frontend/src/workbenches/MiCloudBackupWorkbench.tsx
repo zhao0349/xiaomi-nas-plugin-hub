@@ -8,7 +8,7 @@ import { SegmentedControl } from '../components/SegmentedControl';
 import { AccountLoginModal, E2eeUnlockModal } from './micloudbackup/AccountModals';
 import { BatchManageTasksModal } from './micloudbackup/BatchManageTasksModal';
 import { mcbGet, mcbPost } from './micloudbackup/client';
-import { RebuildReportAction } from './micloudbackup/RebuildReportAction';
+import { useRebuildReport } from './micloudbackup/RebuildReportAction';
 import { FailedItemsModal } from './micloudbackup/FailedItemsModal';
 import { computeTaskOverlaps, formatOverlapLabelPreview } from './micloudbackup/overlap';
 import { TaskModal } from './micloudbackup/TaskModal';
@@ -105,9 +105,16 @@ export function MiCloudBackupWorkbench() {
   const [runLimitSaving, setRunLimitSaving] = useState(false);
   const [expandedRunIds, setExpandedRunIds] = useState<Record<string, boolean>>({});
 
-  const renderRebuildReport = (run: MiCloudRunRecord) => run.localOnlyReportPath ? (
-    <RebuildReportAction taskId={run.taskId} runId={run.runId} reportPath={run.localOnlyReportPath} />
-  ) : null;
+  const { renderRebuildReport, reportModal } = useRebuildReport(tab === 'runs');
+  const [compactRuns, setCompactRuns] = useState(() =>
+    typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches);
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 768px)');
+    const update = () => setCompactRuns(mq.matches);
+    update();
+    mq.addEventListener('change', update);
+    return () => mq.removeEventListener('change', update);
+  }, []);
 
   const toggleRunExpanded = useCallback((runId: string) => {
     setExpandedRunIds((prev) => ({ ...prev, [runId]: !prev[runId] }));
@@ -1137,8 +1144,7 @@ export function MiCloudBackupWorkbench() {
                     : '可切换上方状态或账号筛选条件查看全部运行记录。'}
                 </p>
               </div>
-            ) : (
-              <>
+            ) : !compactRuns ? (
                 <div className="mcb-table-wrap mcb-runs-table-view">
                   <table className="mcb-table mcb-runs-table">
                     <thead>
@@ -1179,7 +1185,7 @@ export function MiCloudBackupWorkbench() {
                     </tbody>
                   </table>
                 </div>
-
+            ) : (
                 <div className="mcb-runs-list-view" data-testid="mcb-runs-list-view">
                   {filteredRuns.map((run) => {
                     const meta = runStatusMeta(run.status);
@@ -1261,9 +1267,9 @@ export function MiCloudBackupWorkbench() {
                     );
                   })}
                 </div>
-              </>
             )}
           </div>
+          {reportModal}
         </section>
       ) : null}
 

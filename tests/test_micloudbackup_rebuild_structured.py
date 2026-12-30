@@ -162,17 +162,27 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
         self._private_attachment_decision("keep_local")
 
     def test_private_attachment_and_linked_markdown_can_be_resolved_per_item(self):
-        self._private_attachment_decision("keep_both", per_item=True)
+        for attachment in ("keep_local", "keep_both"):
+            for markdown in ("keep_local", "keep_cloud", "keep_both"):
+                with self.subTest(attachment=attachment, markdown=markdown):
+                    self._private_attachment_decision(attachment, markdown, per_item=True)
 
-    def _private_attachment_decision(self, action, *, per_item=False):
+    def test_retaining_markdown_does_not_require_resolving_attachment(self):
+        self._private_attachment_decision("keep_both", "keep_local", per_item=True, note_first=True)
+
+    def _private_attachment_decision(self, action, md_action="keep_both", *, per_item=False, note_first=False):
         self.client.include_other_attachment = True
-        private = self.data / "private"
+        suffix = (action + md_action) if per_item else ""
+        private = self.data / ("private" + suffix)
         private.mkdir()
-        opts = {"name": "笔记", "accountId": self.aid, "targetDir": self.task["targetDir"], "taskType": "note",
+        target = self.task["targetDir"] + suffix
+        (self.data / ("archive" + suffix)).mkdir(exist_ok=True)
+        opts = {"name": "笔记", "accountId": self.aid, "targetDir": target, "taskType": "note",
                 "includeTodo": False, "includePrivateNotes": True, "privateNotesConfirmed": True,
-                "privateParentPath": "/nas/pool0/u100/data", "privateFolderName": "private",
+                "privateParentPath": "/nas/pool0/u100/data", "privateFolderName": private.name,
                 "privateHideDot": False, "schedule": "manual"}
-        source = self.source("note", includePrivateNotes=True, privateEffectivePath="/nas/pool0/u100/data/private")
+        source = self.source("note", targetDir=target, includePrivateNotes=True,
+                             privateEffectivePath="/nas/pool0/u100/data/" + private.name)
         try:
             artifacts = self.content(source)
             md_rel, original_md = artifacts["note_md:p"]
@@ -194,22 +204,19 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             ]}, status=400)
             self.assertIn("附件", refused["error"])
             self.assertFalse(self.svc.run_next_job_sync())
-            self.request("tasks/resolve-conflicts", {"taskId": tid, "actions": [
-                {"itemId": "note_att:p:attachment", "action": action},
-            ]})
-            self.wait_run(tid, "succeeded")
-            remaining = self.conflicts(tid)
-            # A linked output may be resolved alongside the attachment or remain
-            # as an explicitly resolvable independent decision.
-            self.assertTrue({row["itemId"] for row in remaining} <= {"note_md:p"})
-            if remaining:
+            selections = [("note_att:p:attachment", action), ("note_md:p", md_action)]
+            if note_first:
+                selections.reverse()
+            for item, choice in selections:
+                self.assertIn(item, {row["itemId"] for row in self.conflicts(tid)})
                 self.request("tasks/resolve-conflicts", {"taskId": tid, "actions": [
-                    {"itemId": "note_md:p", "action": action},
+                    {"itemId": item, "action": choice},
                 ]})
                 self.wait_run(tid, "succeeded")
             self.assertFalse(self.conflicts(tid))
         else:
-            tid = self.rebuild(opts, action)
+            tid, _ = self.start_rebuild(opts, "partial")
+            self.resolve(tid, action, overrides={"note_md:p": md_action})
         book = self.svc._get_ledger(self.aid)
         m = book.get_synced_item(tid, "note_md:p")
         a = book.get_synced_item(tid, "note_att:p:attachment")
@@ -218,14 +225,21 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             self.assertNotEqual(copy_name, att.name)
         else:
             self.assertIsNone(a)
-        cloud_md = private / m["fileName"]
-        self.assertNotEqual(cloud_md, md)
+        cloud_md = private / m["fileName"] if m else None
         def verify():
             if action == "keep_both":
                 self.assertEqual((private / "attachments" / copy_name).read_bytes(), self.client.image)
-            self.assertEqual(md.read_bytes(), original_md)
+            if md_action != "keep_cloud":
+                self.assertEqual(md.read_bytes(), original_md)
             self.assertEqual(att.read_bytes(), b"local image")
             current = book.get_synced_item(tid, "note_md:p")
+            if md_action != "keep_cloud":
+                self.assertEqual(book.get_rebuild_decision(tid, "note_md:p")["action"], md_action)
+            if md_action == "keep_local":
+                self.assertIsNone(current)
+                self.assertEqual(list(private.glob("*.md")), [md])
+                return
+            self.assertEqual(cloud_md == md, md_action == "keep_cloud")
             self.assertEqual(current["sha1"], hashlib.sha1(original_md).hexdigest())
             self.assertEqual(current["diskSha1"], hashlib.sha1(cloud_md.read_bytes()).hexdigest())
             content = cloud_md.read_text(encoding="utf-8")
@@ -240,6 +254,8 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
         run = self.svc.list_runs(task_id=tid, limit=1)[0]
         self.assertEqual(run["status"], "succeeded", run)
         verify()
+        if per_item:
+            return
         cloud_md.unlink()
         self.request("tasks/verify", {"taskId": tid, "mode": "deep"})
         self.assertTrue(self.svc.run_next_job_sync())

@@ -736,7 +736,7 @@ def apply_validated_root(
                     # before its ledger transaction failed. Do not trust the
                     # name or allocate another suffix on every retry; re-create
                     # the checked representation and compare its actual bytes.
-                    if (changed_links.intersection((dependencies or {}).get(c.item_id, ()))
+                    if ((dependencies or {}).get(c.item_id)
                             or not _matches(c, existing, evidence_index)):
                         recheck_copies.add(rel)
                 elif (existing.size, existing.sha1) != (size, content_sha):

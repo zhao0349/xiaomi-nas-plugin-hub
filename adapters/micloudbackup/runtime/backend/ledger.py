@@ -591,6 +591,15 @@ class AccountLedger:
             ).fetchall()
         return [self._synced_row_to_dict(r) for r in rows]
 
+    def rebuild_managed_paths(self, task_id: str) -> set[str]:
+        """Published files, including companions tracked outside the media inventory."""
+        with self._lock:
+            return {row[0] for row in self._conn.execute("""
+                SELECT rel_path FROM synced_items WHERE task_id=?
+                UNION ALL
+                SELECT actual FROM rebuild_choices WHERE task_id=? AND action IN ('keep_both','track_sidecar')
+                """, (task_id, task_id))}
+
     def get_synced_item(self, task_id: str, item_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
@@ -1160,8 +1169,12 @@ class AccountLedger:
         row = self._conn.execute("SELECT binding FROM rebuild_sources WHERE source_key = ?", (scope.source_key,)).fetchone()
         return row is not None and row["binding"] == scope.binding
 
-    def _retain_rebuild_source_locked(self, task_id: str, scope: RebuildLedgerScope) -> None:
+    def _retain_rebuild_source_locked(self, task_id: str, scope: RebuildLedgerScope, keep_existing: bool) -> None:
         key = scope.source_key
+        # An unfinished replacement must not overwrite the previous snapshot
+        # with only those items and directory reservations reached so far.
+        if keep_existing and self._conn.execute("SELECT 1 FROM rebuild_sources WHERE source_key = ?", (key,)).fetchone():
+            return
         self._discard_rebuild_source_locked(key)
         self._conn.execute("INSERT INTO rebuild_sources VALUES (?, ?)", (key, scope.binding))
         # Do not archive locally generated payloads, failed request contents,
@@ -1472,12 +1485,12 @@ class AccountLedger:
             ).fetchone() is not None
 
     def delete_task_records(
-        self, task_id: str, *, retain_rebuild_scope: RebuildLedgerScope | None = None,
+        self, task_id: str, *, retain_rebuild_scope: RebuildLedgerScope | None = None, keep_existing_source: bool = False,
         before_commit: Callable[[], None] | None = None,
     ) -> None:
         with self._lock, self._conn:
             if retain_rebuild_scope is not None:
-                self._retain_rebuild_source_locked(task_id, retain_rebuild_scope)
+                self._retain_rebuild_source_locked(task_id, retain_rebuild_scope, keep_existing_source)
             for table in ("task_cursors", "verify_probe_cursors", "synced_items", "failed_items", "sync_runs",
                           "verify_reports", "drive_nodes", "drive_path_segments", "sms_thread_cache", "rebuild_choices", "rebuild_receipts"):
                 self._conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))

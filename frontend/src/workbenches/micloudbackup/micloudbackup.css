@@ -59,8 +59,23 @@
   overflow-y: auto;
 }
 
+@keyframes mcb-danger-banner-arrive {
+  0% {
+    border-color: rgba(220, 38, 38, 0.32);
+    box-shadow: none;
+  }
+  30% {
+    border-color: rgba(220, 38, 38, 0.72);
+    box-shadow: 0 0 0 4px rgba(220, 38, 38, 0.16);
+  }
+  100% {
+    border-color: rgba(220, 38, 38, 0.32);
+    box-shadow: none;
+  }
+}
+
 .mcb-footer-alert.is-attention-highlight {
-  animation: xiaomi-login-danger-banner-arrive 0.9s ease-out 1;
+  animation: mcb-danger-banner-arrive 0.9s ease-out 1;
 }
 
 @media (prefers-reduced-motion: reduce) {
