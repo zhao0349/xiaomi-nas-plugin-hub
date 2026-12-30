@@ -866,7 +866,16 @@ export async function dispatchNasDownload(
     };
   }
 
-  const browserFile = options.prepareBrowserFile ? await options.prepareBrowserFile() : { blob, filename };
+  let browserFile = { blob, filename };
+  if (options.prepareBrowserFile) {
+    try {
+      const prepared = await options.prepareBrowserFile();
+      browserFile = { blob: prepared.blob, filename: prepared.filename || filename };
+    } catch (err) {
+      const message = err instanceof Error && err.message ? err.message : '准备浏览器下载文件失败';
+      return { ok: false, state: 'failed', platform, dispatchedVia: 'none', message, error: message, fallbackBrowserUrl: null };
+    }
+  }
   if (browserFile.blob && triggerBrowserBlobDownload(browserFile.blob, browserFile.filename, rootWin?.document)) {
     return {
       ok: true,

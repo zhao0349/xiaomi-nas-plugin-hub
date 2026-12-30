@@ -573,8 +573,8 @@ def verify_lan_diagnostics_zip(cdp: CDPClient, origin: str, directory: Path, wai
             assert archive.stem == Path(build_diagnostics_filename(report["generatedAt"])).stem
             assert zf.read("diagnostics.txt").decode("utf-8").strip()
     finally:
-        cdp.call("Network.setCookie", {"url": origin, **{k: cookie[k] for k in
-            ("name", "value", "path", "secure", "httpOnly", "sameSite", "expires")}})
+        cdp.call("Network.setCookie", {"url": origin, "name": cookie["name"], "value": cookie["value"],
+            **{k: cookie[k] for k in ("path", "secure", "httpOnly", "sameSite", "expires") if k in cookie}})
         cdp.call("Browser.setDownloadBehavior", {"behavior": "default"})
 
 
