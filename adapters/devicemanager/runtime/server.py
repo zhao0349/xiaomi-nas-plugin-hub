@@ -26,6 +26,7 @@ import mimetypes
 import os
 import platform
 import re
+import ipaddress
 import secrets
 import shutil
 import signal
@@ -91,6 +92,8 @@ DEFAULT_UNIX_SOCKET = "/run/xiaomi-device-manager/http.sock"
 DEFAULT_SOCKET_GROUP = "www-data"
 UPS_SHUTDOWN_AFTER_SEC = 300
 UPS_RETRY_THROTTLE_SEC = 30
+UPS_MAX_SAMPLE_GAP_SEC = 30
+UPS_SAMPLE_CHECKPOINT_SEC = 10
 COMMAND_TIMEOUT_RC = 124
 UPS_SUPPLY_MODES = ("ADAPTER", "UPS", "DISABLE")
 UPS_TICKET_TTL_SECONDS = 15 * 60
@@ -537,7 +540,7 @@ def parse_net_dev_counters(text: str | None, allowed_interfaces: list[str]) -> t
     allowed = set(allowed_interfaces)
     rx_total = 0
     tx_total = 0
-    matched = False
+    matched = set()
     for line in text.splitlines():
         if ":" not in line:
             continue
@@ -549,12 +552,15 @@ def parse_net_dev_counters(text: str | None, allowed_interfaces: list[str]) -> t
         if len(cols) < 9:
             continue
         try:
-            rx_total += int(cols[0])
-            tx_total += int(cols[8])
-            matched = True
+            rx, tx = int(cols[0]), int(cols[8])
+            if rx < 0 or tx < 0 or iface in matched:
+                return None
+            rx_total += rx
+            tx_total += tx
+            matched.add(iface)
         except ValueError:
             continue
-    return (rx_total, tx_total) if matched else None
+    return (rx_total, tx_total) if matched == allowed else None
 
 
 def list_physical_disks(sys_root: Path) -> list[str]:
@@ -579,7 +585,7 @@ def parse_diskstats_counters(text: str | None, allowed_disks: list[str]) -> tupl
     allowed = set(allowed_disks)
     read_bytes = 0
     write_bytes = 0
-    matched = False
+    matched = set()
     for line in text.splitlines():
         cols = line.split()
         if len(cols) < 10:
@@ -588,12 +594,15 @@ def parse_diskstats_counters(text: str | None, allowed_disks: list[str]) -> tupl
         if dev_name not in allowed or not PHYSICAL_DISK_RE.fullmatch(dev_name):
             continue
         try:
-            read_bytes += int(cols[5]) * 512
-            write_bytes += int(cols[9]) * 512
-            matched = True
+            read, write = int(cols[5]), int(cols[9])
+            if read < 0 or write < 0 or dev_name in matched:
+                return None
+            read_bytes += read * 512
+            write_bytes += write * 512
+            matched.add(dev_name)
         except ValueError:
             continue
-    return (read_bytes, write_bytes) if matched else None
+    return (read_bytes, write_bytes) if matched == allowed else None
 
 
 def _read_fan_rpm(path: Path) -> int | None:
@@ -817,6 +826,8 @@ class UpsMonitor:
         self._device_power: str | None = None
         self._sampled_at_ms: int | None = None
         self._sample_boottime = 0.0
+        self._last_ups_boottime: float | None = None
+        self._timer_checkpoint_bt: float | None = None
         self._client_seqs: dict[str, int] = {}
         self._load_timer()
 
@@ -890,6 +901,20 @@ class UpsMonitor:
                 self._last_shutdown_attempt = attempt
                 # The old process cannot report the result of an in-flight command after restart.
                 self._shutdown_request = "unconfirmed" if request == "pending" else request
+            last_sample = saved.get("last_ups_boottime")
+            if (type(last_sample) in (int, float) and math.isfinite(last_sample)
+                    and started_bt <= last_sample <= now_bt
+                    and now_bt - last_sample <= UPS_MAX_SAMPLE_GAP_SEC):
+                self._last_ups_boottime = float(last_sample)
+                self._timer_checkpoint_bt = float(last_sample)
+            elif self._shutdown_request != "accepted":
+                # Legacy state or a long observation gap does not prove
+                # continuous battery power.
+                self._started_boottime = None
+                self._started_at = None
+                self._last_shutdown_attempt = None
+                self._shutdown_request = None
+                self._unlink_timer_file()
         except (OSError, UnicodeDecodeError, ValueError, TypeError, KeyError, OverflowError, json.JSONDecodeError):
             self._unlink_timer_file()
 
@@ -903,8 +928,10 @@ class UpsMonitor:
                     "started_at": self._started_at,
                     "shutdown_request": self._shutdown_request,
                     "last_shutdown_attempt": self._last_shutdown_attempt,
+                    "last_ups_boottime": self._last_ups_boottime,
                 },
             )
+            self._timer_checkpoint_bt = self._last_ups_boottime
         except OSError:
             pass
 
@@ -922,6 +949,8 @@ class UpsMonitor:
         self._started_at = None
         self._last_shutdown_attempt = None
         self._shutdown_request = None
+        self._last_ups_boottime = None
+        self._timer_checkpoint_bt = None
         self._unlink_timer_file()
 
     def read_uci_ups(self) -> tuple[str | None, str | None, str | None]:
@@ -1039,6 +1068,11 @@ class UpsMonitor:
                 if not self._policy_enabled or state != "UPS":
                     return self._format_snapshot_locked(now_bt)
 
+                if (self._started_boottime is not None and self._shutdown_request != "accepted"
+                        and (self._last_ups_boottime is None
+                             or not 0 <= now_bt - self._last_ups_boottime <= UPS_MAX_SAMPLE_GAP_SEC)):
+                    self._reset_timer_locked()
+                self._last_ups_boottime = now_bt
                 if self._started_boottime is None:
                     self._started_boottime = now_bt
                     self._started_at = int(self.wall_clock())
@@ -1051,6 +1085,9 @@ class UpsMonitor:
                         persist=True,
                     )
 
+                if (self._shutdown_request != "accepted" and
+                        (self._timer_checkpoint_bt is None or now_bt - self._timer_checkpoint_bt >= UPS_SAMPLE_CHECKPOINT_SEC)):
+                    self._save_timer()
                 if not self._attempt_due_locked(now_bt):
                     return self._format_snapshot_locked(now_bt)
 
@@ -1060,6 +1097,10 @@ class UpsMonitor:
                 self._record_sample_locked(confirm_state, confirm_health, confirm_power, confirm_bt)
                 if not self._policy_enabled or confirm_state != "UPS":
                     return self._format_snapshot_locked(confirm_bt)
+                if not 0 <= confirm_bt - now_bt <= UPS_MAX_SAMPLE_GAP_SEC:
+                    self._reset_timer_locked()
+                    return self._format_snapshot_locked(confirm_bt)
+                self._last_ups_boottime = confirm_bt
                 if not self._attempt_due_locked(confirm_bt):
                     return self._format_snapshot_locked(confirm_bt)
                 self._last_shutdown_attempt = confirm_bt
@@ -1117,6 +1158,7 @@ class UpsMonitor:
         return {
             "requestRevision": self._request_revision,
             "sampledAtMs": self._sampled_at_ms,
+            "sampleBootMs": int(self._sample_boottime * 1000) if self._sampled_at_ms is not None else None,
             "sampleAgeMs": max(0, int((now_bt - self._sample_boottime) * 1000)) if self._sampled_at_ms is not None else None,
             "available": available,
             "state": self._last_state,
@@ -1139,9 +1181,9 @@ class UpsMonitor:
 
     def has_active_shutdown_countdown(self) -> bool:
         with self._lock:
-            if self._started_boottime is None or not self._policy_enabled or self._last_state != "UPS":
+            if self._started_boottime is None or not self._policy_enabled:
                 return False
-            return self._shutdown_request in (None, "pending")
+            return self._last_state == "UPS" or self._shutdown_request in ("pending", "accepted")
 
     def snapshot(self) -> dict[str, Any]:
         self._ensure_first_sample()
@@ -1180,10 +1222,18 @@ class UpsMonitorPairing:
         # This exact HTTPS origin will also appear in the plugin's connect-src policy.
         if not re.fullmatch(r"(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?", host):
             raise ValueError("无效的局域网 HTTPS 地址")
-        origin = "https://" + host
-        if urlparse(origin).port == 0:
-            raise ValueError("无效的局域网 HTTPS 端口")
-        return origin
+        parsed = urlparse("https://" + host)
+        if not parsed.hostname or parsed.port == 0:
+            raise ValueError("无效的局域网 HTTPS 地址或端口")
+        hostname = parsed.hostname
+        if ":" in hostname:
+            hostname = "[" + ipaddress.IPv6Address(hostname).compressed + "]"
+        else:
+            labels = hostname.rstrip(".").split(".")
+            if not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                       for label in labels):
+                raise ValueError("无效的局域网 HTTPS 主机名")
+        return "https://" + hostname + (f":{parsed.port}" if parsed.port not in (None, 443) else "")
 
     def _read(self) -> dict[str, str] | None:
         try:
@@ -1193,9 +1243,9 @@ class UpsMonitorPairing:
                 and re.fullmatch(r"[a-f0-9]{32}", data["clientId"])
                 and re.fullmatch(r"[a-f0-9]{64}", data["secret"])
                 and isinstance(data["origin"], str)
-                and data["origin"] == self.origin_for_host(urlparse(data["origin"]).netloc)
+                and data["origin"] == "https://" + urlparse(data["origin"]).netloc
             ):
-                return data
+                return {**data, "origin": self.origin_for_host(urlparse(data["origin"]).netloc)}
         except (OSError, ValueError, KeyError, TypeError):
             pass
         return None
@@ -1229,11 +1279,12 @@ class UpsMonitorPairing:
             return None
         expires = int(time.time()) + UPS_TICKET_TTL_SECONDS
         key = f"{expires}.{self._signature(binding, expires)}"
-        return {"ok": True, "origin": binding["origin"], "key": key, "expiresAt": expires}
+        return {"ok": True, "origin": binding["origin"], "key": key, "expiresAt": expires, "ttlSec": UPS_TICKET_TTL_SECONDS}
 
     def accepts_ticket(self, key: str) -> bool:
         match = re.fullmatch(r"([0-9]{1,12})\.([0-9a-f]{64})", key)
-        if not match or int(match[1]) <= time.time():
+        now = time.time()
+        if not match or not now < int(match[1]) <= now + UPS_TICKET_TTL_SECONDS:
             return False
         binding = self._read()
         return bool(binding and hmac.compare_digest(match[2], self._signature(binding, int(match[1]))))
@@ -1286,6 +1337,8 @@ class DeviceMonitorBackend:
         self._prev_cpu: tuple[int, int] | None = None
         self._prev_net: tuple[int, int] | None = None
         self._prev_disk: tuple[int, int] | None = None
+        self._prev_interfaces: list[str] | None = None
+        self._prev_disks: list[str] | None = None
         self._prev_clock: float | None = None
         self._latest_snapshot: dict[str, Any] | None = None
 
@@ -1390,7 +1443,8 @@ class DeviceMonitorBackend:
                     "unit": "B/s",
                     "source": "unavailable",
                 }
-            elif self._prev_net is not None and dt > 0:
+            elif (self._prev_net is not None and dt > 0 and interfaces == self._prev_interfaces
+                    and all(now >= before for now, before in zip(cur_net, self._prev_net))):
                 net_info = {
                     "interfaces": interfaces,
                     "rxBps": max(0, round((cur_net[0] - self._prev_net[0]) / dt)),
@@ -1401,8 +1455,8 @@ class DeviceMonitorBackend:
             else:
                 net_info = {
                     "interfaces": interfaces,
-                    "rxBps": 0 if interfaces else None,
-                    "txBps": 0 if interfaces else None,
+                    "rxBps": 0 if interfaces and self._prev_clock is None else None,
+                    "txBps": 0 if interfaces and self._prev_clock is None else None,
                     "unit": "B/s",
                     "source": "proc_net_dev" if interfaces else "unavailable",
                 }
@@ -1415,7 +1469,8 @@ class DeviceMonitorBackend:
                     "unit": "B/s",
                     "source": "unavailable",
                 }
-            elif self._prev_disk is not None and dt > 0:
+            elif (self._prev_disk is not None and dt > 0 and disks == self._prev_disks
+                    and all(now >= before for now, before in zip(cur_disk, self._prev_disk))):
                 disk_io = {
                     "devices": disks,
                     "readBps": max(0, round((cur_disk[0] - self._prev_disk[0]) / dt)),
@@ -1426,18 +1481,18 @@ class DeviceMonitorBackend:
             else:
                 disk_io = {
                     "devices": disks,
-                    "readBps": 0 if disks else None,
-                    "writeBps": 0 if disks else None,
+                    "readBps": 0 if disks and self._prev_clock is None else None,
+                    "writeBps": 0 if disks and self._prev_clock is None else None,
                     "unit": "B/s",
                     "source": "proc_diskstats" if disks else "unavailable",
                 }
 
             if cur_cpu is not None:
                 self._prev_cpu = cur_cpu
-            if cur_net is not None:
-                self._prev_net = cur_net
-            if cur_disk is not None:
-                self._prev_disk = cur_disk
+            self._prev_net = cur_net
+            self._prev_disk = cur_disk
+            self._prev_interfaces = interfaces
+            self._prev_disks = disks
             self._prev_clock = now_bt
 
             mem_info = parse_meminfo(_read_text(self.proc_root / "meminfo"))
@@ -2262,6 +2317,8 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         self.user_id = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
         self.uid_num = self.user_id[1:] if self.user_id.startswith("u") else self.user_id
         self.admin_users = _normalize_admin_users(admin_users, self.user_id)
+        if not health_only:
+            _ensure_private_dir(backend.state_dir)
         self.secret_key = (
             b""
             if health_only
@@ -3000,7 +3057,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.OK, self.dm_server.backend.ups_pairing.status())
                     return
                 if sub_path == "/api/ups/monitor-ticket" and session["channel"] == "app_proxy":
-                    ids = parse_qs(parsed_raw.query).get("clientId", [])
+                    ids = parse_qs(parsed_raw.query, keep_blank_values=True).get("clientId", [])
                     ticket = self.dm_server.backend.ups_pairing.issue_ticket(ids[0]) if len(ids) == 1 else None
                     if ticket:
                         self._send_json(HTTPStatus.OK, ticket)
@@ -3177,7 +3234,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             except OSError:
                 self._send_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
-                    {"ok": False, "error": "持久化 UPS 策略失败，配置目录不可写"},
+                    {"ok": False, "error": ("持久化 UPS 配对失败，配置目录不可写" if sub_path == "/api/ups/pairing"
+                                             else "持久化 UPS 策略失败，配置目录不可写")},
                 )
         except Exception:
             _dm_log(

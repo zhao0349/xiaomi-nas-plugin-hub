@@ -22,6 +22,8 @@
 
 Linux 端运行的 `python3 -X utf8 -m unittest discover -s tests -v` 已涵盖前端单测、`npm run build`（含 TypeScript 类型检查）与构建产物一致性校验；当变更命中 UI 巡检范围或强制全量运行时，运行单测期间会并行准备中文字体，两者都成功后随即执行四环境浏览器走查并上传巡检证据，随后校验签名目录与隐私规则、以 `root` 切换用户验证 Unix Socket 代理组隔离权限，并在隔离的 Linux 根目录安装与修复后，使用安装产物完成 PC 备份端到端测试（以测试进程替代 `systemd`）。Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到端脚本先对同一份便携 ZIP 验签后再解压实跑。
 
+如果本地容器禁止创建 Unix Socket，代理、安装后的跨进程通信以及部分测试启动器将无法运行。应在支持套接字的 Linux CI 中补验，不必因此占用 NAS；反过来，Linux 用例和 Windows 测试替身也不能代替 Windows 原生伴侣验证。
+
 并发控制上，同一 PR 的新提交会取消尚未跑完的旧运行，而 `main` 推送与手动检查使用独立并发组，互不取消。两个必需检查固定保留 `Unit Tests, Link Check & Offline Catalog E2E` 与 `Windows Companion PyInstaller Build & .exe E2E` 原名；路径分类失败会直接报错阻断，耗时步骤仅在前置检查成功且未取消时执行，末尾保护检查也会拒绝被取消或最终 E2E 未成功的结果（仅在范围判断明确许可时才跳过整项验证）。日后若启用 GitHub merge queue，须同步补充 `merge_group` 触发器并保持全量验证。
 
 缓存方面，npm 下载缓存以 `package-lock.json` 定位，Windows pip 下载缓存以 `companion/pcbackup/requirements-build.txt` 定位；即使命中缓存，依然完整执行依赖安装、单元测试、干净打包、验签及真实 `.exe` E2E。Dependabot 提交的 Windows 构建依赖更新会始终触发 Windows 验证，自动合并也仍须等待同一 PR head 的整套 `CI` 成功。

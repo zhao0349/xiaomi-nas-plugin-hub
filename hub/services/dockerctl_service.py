@@ -97,6 +97,26 @@ def _dk_log(level: int, event: str, *, persist: bool = False, **fields: Any) -> 
         _dk_log_utils.log_event(_dk_log_utils.get_service_logger("dockerctl"), level, event, persist=persist, **fields)
 
 
+def _upgrade_state_name(state: Any) -> str:
+    if isinstance(state, dict):
+        status = state.get("Status")
+        # Docker marks a container dead before its removal finishes.
+        if status == "removing":
+            return status
+        for flag in ("Dead", "Restarting", "Paused"):
+            if state.get(flag):
+                return flag.lower()
+        if status in ("paused", "restarting", "dead"):
+            return status
+        if status in ("running", "created", "exited") and state.get("Running") is (status == "running"):
+            return status
+    return "unknown"
+
+
+def _matches_upgrade_state(state: Any, *, running: bool) -> bool:
+    return _upgrade_state_name(state) in (("running",) if running else ("created", "exited"))
+
+
 VALID_RESTART_POLICIES = ("no", "always", "unless-stopped", "on-failure")
 VALID_IMAGE_SORTS = ("pulled_desc", "pulled_asc", "created_desc")
 CONTAINER_ID_OR_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -220,7 +240,7 @@ MAX_SUBPROCESS_STDOUT_BYTES = 512 * 1024
 MAX_SUBPROCESS_STDERR_BYTES = 128 * 1024
 
 
-def _read_stream_tail_bounded(stream: Any, max_bytes: int) -> bytes:
+def _read_stream_tail_bounded(stream: Any, max_bytes: int, *, overflow_seen: list[bool] | None = None) -> bytes:
     """Read a subprocess pipe while retaining at most `max_bytes` in RAM (0-swap OOM guard)."""
     if stream is None:
         return b""
@@ -230,6 +250,8 @@ def _read_stream_tail_bounded(stream: Any, max_bytes: int) -> bytes:
             chunk = stream.read(16384)
             if not chunk:
                 break
+            if overflow_seen is not None and len(buf) + len(chunk) > max_bytes:
+                overflow_seen[0] = True
             if len(chunk) >= max_bytes:
                 buf[:] = chunk[-max_bytes:]
             else:
@@ -259,7 +281,7 @@ def _default_cmd_runner(
             stderr=subprocess.PIPE,
             env=_sanitized_docker_subprocess_env(),
         )
-    except FileNotFoundError as exc:
+    except OSError as exc:
         raise SecurityBoundaryError(
             "DAEMON_UNAVAILABLE",
             "未找到宿主机 Docker 客户端二进制或守护进程尚未就绪",
@@ -267,9 +289,10 @@ def _default_cmd_runner(
         ) from exc
 
     out_holder: list[bytes] = [b""]
+    stdout_overflow = [False]
     err_holder: list[bytes] = [b""]
     t_out = threading.Thread(
-        target=lambda: out_holder.__setitem__(0, _read_stream_tail_bounded(proc.stdout, max_stdout_bytes)),
+        target=lambda: out_holder.__setitem__(0, _read_stream_tail_bounded(proc.stdout, max_stdout_bytes, overflow_seen=stdout_overflow)),
         daemon=True,
     )
     t_err = threading.Thread(
@@ -295,6 +318,9 @@ def _default_cmd_runner(
         ) from exc
     t_out.join(timeout=2.0)
     t_err.join(timeout=2.0)
+    structured_output = "--format" in argv[1:] or "inspect" in argv[1:] or (len(argv) >= 3 and argv[1] in ("volume", "network") and argv[2] == "ls")
+    if rc == 0 and structured_output and (stdout_overflow[0] or t_out.is_alive()):
+        raise SecurityBoundaryError("DOCKER_OUTPUT_TOO_LARGE", "Docker 清单输出超过读取上限或未完整返回，请刷新后重试", int(HTTPStatus.BAD_GATEWAY))
     return (
         rc,
         out_holder[0].decode("utf-8", errors="replace"),
@@ -908,7 +934,7 @@ def parse_compose_document(raw_text: str) -> dict[str, Any]:
             doc = json.loads(trimmed, object_pairs_hook=_no_duplicate_json_pairs)
         except SecurityBoundaryError:
             raise
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise SecurityBoundaryError(
                 "UNSUPPORTED_COMPOSE_SYNTAX",
                 "JSON 格式的 Compose 内容解析失败",
@@ -941,7 +967,10 @@ def parse_compose_document(raw_text: str) -> dict[str, Any]:
 
     if not tokens:
         raise SecurityBoundaryError("INVALID_COMPOSE_YAML", "Compose 内容不包含有效配置", int(HTTPStatus.BAD_REQUEST))
-    parsed, next_idx = _parse_strict_yaml_tokens(tokens, 0, 0)
+    try:
+        parsed, next_idx = _parse_strict_yaml_tokens(tokens, 0, 0)
+    except (ValueError, RecursionError) as exc:
+        raise SecurityBoundaryError("UNSUPPORTED_COMPOSE_SYNTAX", "Compose 数值或嵌套结构无效", 400) from exc
     if next_idx != len(tokens) or not isinstance(parsed, dict):
         raise SecurityBoundaryError(
             "UNSUPPORTED_COMPOSE_SYNTAX",
@@ -1136,6 +1165,7 @@ def _assert_not_protected_host_path(
     sandbox: DataPoolSandbox,
     *,
     allow_host_privilege: bool = True,
+    resolved_paths: set[str] | None = None,
 ) -> str:
     """Enforce the permanent hard red line blocking `/data/docker` and `/nas/pool0/*/bak` in all modes."""
     invalid_code = "INVALID_VOLUME_SPEC" if allow_host_privilege else "SYSTEM_MOUNT_DENIED"
@@ -1187,6 +1217,8 @@ def _assert_not_protected_host_path(
         for p_root in pool_roots:
             try:
                 rel = resolved.relative_to(p_root)
+                if resolved_paths is not None:
+                    resolved_paths.add(posixpath.normpath("/nas/pool0/" + rel.as_posix()))
                 if len(rel.parts) >= 2 and rel.parts[1] == "bak":
                     raise SecurityBoundaryError(
                         "PROTECTED_HOST_PATH_DENIED",
@@ -1196,6 +1228,8 @@ def _assert_not_protected_host_path(
             except ValueError:
                 pass
         res_posix = _resolved_posix_path(resolved)
+        if resolved_paths is not None:
+            resolved_paths.add(res_posix)
         if _is_protected_posix_path(res_posix):
             raise SecurityBoundaryError(
                 "PROTECTED_HOST_PATH_DENIED",
@@ -1421,10 +1455,12 @@ def _audit_and_rewrite_service_volume(
         try:
             norm_logical, host_resolved = sandbox.normalize_logical_and_host_path(unescaped_src)
         except SecurityBoundaryError as exc:
+            resolved_paths: set[str] = set()
             norm_host = _assert_not_protected_host_path(
                 unescaped_src,
                 sandbox,
                 allow_host_privilege=allow_host_privilege,
+                resolved_paths=resolved_paths,
             )
             if not allow_host_privilege:
                 raise SecurityBoundaryError(
@@ -1443,22 +1479,30 @@ def _audit_and_rewrite_service_volume(
             if consistency_opt is not None:
                 out_host_bind["consistency"] = consistency_opt
             if findings is not None:
-                note = _protected_parent_exposure_note(norm_host)
+                note = next((note for p in sorted(resolved_paths | {norm_host}) if (note := _protected_parent_exposure_note(p))), "")
                 findings.add(
                     "host_bind_mounts",
                     f"{svc_name}: {norm_host} -> {dst_spec}{mode_suffix}{note}",
-                    high_risk=_is_high_risk_host_mount(
-                        norm_host,
+                    high_risk=any(_is_high_risk_host_mount(
+                        path,
                         mode_tokens=mode_tokens,
                         owner_id=sandbox.owner_id,
-                    ),
+                    ) for path in resolved_paths | {norm_host}),
                 )
             return out_host_bind
 
-        pending_host_dirs.append(norm_logical)
+        if not host_resolved.is_file():
+            pending_host_dirs.append(norm_logical)
         if findings is not None and HOST_AFFECTING_BIND_MODES.intersection(mode_tokens):
             findings.add("host_bind_mounts", f"{svc_name}: {norm_logical} -> {dst_spec}{mode_suffix}", high_risk=True)
-        return f"{_escape_compose_dollars(host_resolved.as_posix())}:{dst_spec}{mode_suffix}"
+        read_only_opt, bind_opt, consistency_opt = _parse_short_bind_mode_tokens(mode_tokens)
+        result = {"type": "bind", "source": _escape_compose_dollars(host_resolved.as_posix()),
+                  "target": dst_spec, "bind": bind_opt}
+        if read_only_opt is not None:
+            result["read_only"] = read_only_opt
+        if consistency_opt is not None:
+            result["consistency"] = consistency_opt
+        return result
 
     if isinstance(vol_entry, dict):
         allowed_vol_keys = (
@@ -1582,10 +1626,12 @@ def _audit_and_rewrite_service_volume(
         try:
             norm_logical, host_resolved = sandbox.normalize_logical_and_host_path(unescaped_src)
         except SecurityBoundaryError as exc:
+            resolved_paths: set[str] = set()
             norm_host = _assert_not_protected_host_path(
                 unescaped_src,
                 sandbox,
                 allow_host_privilege=allow_host_privilege,
+                resolved_paths=resolved_paths,
             )
             if not allow_host_privilege:
                 raise SecurityBoundaryError(
@@ -1616,19 +1662,19 @@ def _audit_and_rewrite_service_volume(
             if findings is not None:
                 options = (["ro"] if out_host_bind.get("read_only") else []) + bind_tokens
                 mode_tag = ":" + ",".join(options) if options else ""
-                note = _protected_parent_exposure_note(norm_host)
+                note = next((note for p in sorted(resolved_paths | {norm_host}) if (note := _protected_parent_exposure_note(p))), "")
                 findings.add(
                     "host_bind_mounts",
                     f"{svc_name}: {norm_host} -> {target}{mode_tag}{note}",
-                    high_risk=_is_high_risk_host_mount(
-                        norm_host,
+                    high_risk=any(_is_high_risk_host_mount(
+                        path,
                         mode_tokens=bind_tokens,
                         owner_id=sandbox.owner_id,
-                    ),
+                    ) for path in resolved_paths | {norm_host}),
                 )
             return out_host_bind
 
-        if clean_bind_opt is None or clean_bind_opt.get("create_host_path") is not False:
+        if (clean_bind_opt is None or clean_bind_opt.get("create_host_path") is not False) and not host_resolved.is_file():
             pending_host_dirs.append(norm_logical)
         if findings is not None and HOST_AFFECTING_BIND_MODES.intersection(bind_tokens):
             findings.add("host_bind_mounts", f"{svc_name}: {norm_logical} -> {target}:{','.join(bind_tokens)}", high_risk=True)
@@ -1642,8 +1688,7 @@ def _audit_and_rewrite_service_volume(
                 vol_entry["read_only"],
                 field_name="volumes[].read_only",
             )
-        if clean_bind_opt is not None:
-            out_bind["bind"] = clean_bind_opt
+        out_bind["bind"] = {**(clean_bind_opt or {}), "create_host_path": False}
         if consistency_val is not None:
             out_bind["consistency"] = consistency_val
         return out_bind
@@ -1723,8 +1768,10 @@ def _audit_service_environment(
     )
 
 
-def _reject_compose_interpolation(node: Any, path: str = "$") -> None:
+def _reject_compose_interpolation(node: Any, path: str = "$", depth: int = 0) -> None:
     """Reject unescaped Docker Compose `$VAR` / `${...}` interpolation while allowing `$$` literal escapes."""
+    if depth > 64 or (isinstance(node, float) and not math.isfinite(node)):
+        raise SecurityBoundaryError("INVALID_COMPOSE_YAML", "Compose 超出嵌套上限或含有非有限数值", 400)
     if isinstance(node, str):
         if "$" in node.replace("$$", ""):
             raise SecurityBoundaryError(
@@ -1734,13 +1781,13 @@ def _reject_compose_interpolation(node: Any, path: str = "$") -> None:
         return
     if isinstance(node, list):
         for idx, item in enumerate(node):
-            _reject_compose_interpolation(item, f"{path}[{idx}]")
+            _reject_compose_interpolation(item, f"{path}[{idx}]", depth + 1)
         return
     if isinstance(node, dict):
         for key, val in node.items():
             key_str = str(key)
             _reject_compose_interpolation(key_str, f"{path}.<key>")
-            _reject_compose_interpolation(val, f"{path}.{key_str}")
+            _reject_compose_interpolation(val, f"{path}.{key_str}", depth + 1)
 
 
 def _audit_compose_top_volumes(
@@ -1899,24 +1946,26 @@ def _audit_compose_top_volumes(
                                 "device": _escape_compose_dollars(host_dev.as_posix()),
                             }
                         except SecurityBoundaryError as exc:
+                            resolved_paths: set[str] = set()
                             norm_dev_host = _assert_not_protected_host_path(
                                 unescaped_dev,
                                 sandbox,
                                 allow_host_privilege=allow_host_privilege,
+                                resolved_paths=resolved_paths,
                             )
                             if not allow_host_privilege:
                                 raise SecurityBoundaryError(
                                     "SYSTEM_MOUNT_DENIED",
                                     "禁止通过命名卷 driver_opts 绑定数据池之外的宿主机目录",
                                 ) from exc
-                            note = _protected_parent_exposure_note(norm_dev_host)
+                            note = next((note for p in sorted(resolved_paths | {norm_dev_host}) if (note := _protected_parent_exposure_note(p))), "")
                             findings.add(
                                 "host_bind_mounts",
                                 f"volumes.{v_name}.driver_opts.device: {norm_dev_host}{note}",
-                                high_risk=_is_high_risk_host_mount(
-                                    norm_dev_host,
+                                high_risk=any(_is_high_risk_host_mount(
+                                    path,
                                     owner_id=sandbox.owner_id,
-                                ),
+                                ) for path in resolved_paths | {norm_dev_host}),
                             )
                             clean_drv_opts = {
                                 **{k: str(v) for k, v in drv_opts.items()},
@@ -2757,9 +2806,10 @@ def validate_compose_download_url(
             )
 
     port = int(raw_port) if raw_port is not None else 443
-    request_target = parsed.path or "/"
+    # Preserve existing percent escapes and URL separators; http.client needs ASCII.
+    request_target = urllib.parse.quote(parsed.path or "/", safe="/%:@!$&'()*+,;=-._~")
     if parsed.query:
-        request_target = f"{request_target}?{parsed.query}"
+        request_target += "?" + urllib.parse.quote(parsed.query, safe="/?%:@!$&'()*+,;=-._~")
 
     is_ip_literal = False
     try:
@@ -3219,10 +3269,12 @@ def download_compose_binary_to_file(
     max_bytes: int = MAX_COMPOSE_DOWNLOAD_BYTES,
     *,
     timeout_sec: float = 30.0,
+    total_timeout_sec: float = 900.0,
     dns_resolver: Callable[..., Any] = socket.getaddrinfo,
     progress_cb: Callable[[int, int | None], None] | None = None,
 ) -> tuple[str, int, str]:
-    with _open_compose_response(url, timeout_sec, dns_resolver) as (resp, clean_url):
+    deadline = time.monotonic() + total_timeout_sec
+    with _open_compose_response(url, min(timeout_sec, total_timeout_sec), dns_resolver) as (resp, clean_url):
         raw_cl = (resp.getheader("Content-Length") or "").strip()
         expected_bytes: int | None = None
         if raw_cl:
@@ -3234,7 +3286,7 @@ def download_compose_binary_to_file(
                         f"Compose 二进制体积超过上限（最大允许 {max_bytes // (1024 * 1024)} MiB）",
                         int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE),
                     )
-                if parsed_cl > 0:
+                if parsed_cl >= 0:
                     expected_bytes = parsed_cl
             except ValueError:
                 pass
@@ -3250,7 +3302,13 @@ def download_compose_binary_to_file(
         try:
             with os.fdopen(fd, "wb") as out_fp:
                 while True:
-                    chunk = resp.read(65536)
+                    if time.monotonic() >= deadline:
+                        raise SecurityBoundaryError("COMPOSE_DOWNLOAD_TIMEOUT", "Compose 二进制下载总时限已到，请重试", int(HTTPStatus.GATEWAY_TIMEOUT))
+                    # read1 permits a deadline check after each received block,
+                    # rather than waiting for an entire requested buffer.
+                    chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(65536)
+                    if time.monotonic() >= deadline:
+                        raise SecurityBoundaryError("COMPOSE_DOWNLOAD_TIMEOUT", "Compose 二进制下载总时限已到，请重试", int(HTTPStatus.GATEWAY_TIMEOUT))
                     if not chunk:
                         break
                     total_bytes += len(chunk)
@@ -3270,6 +3328,11 @@ def download_compose_binary_to_file(
                                 progress_cb(total_bytes, expected_bytes)
                             except Exception:
                                 pass
+                if expected_bytes is not None and total_bytes != expected_bytes:
+                    raise SecurityBoundaryError(
+                        "COMPOSE_DOWNLOAD_FAILED", "Compose 文件下载不完整，请重试",
+                        int(HTTPStatus.BAD_GATEWAY),
+                    )
                 if progress_cb is not None and total_bytes > 0:
                     try:
                         progress_cb(total_bytes, expected_bytes)
@@ -3399,6 +3462,7 @@ class DockerCtlBackend:
         self._stack_locks: dict[str, threading.RLock] = {}
         self._stack_meta_locks: dict[str, threading.RLock] = {}
         self._ops_lock = threading.Lock()
+        self._recovering_upgrade_ids: set[str] = set()
         self.operations_state_file = self.state_dir / "operations-state.json"
         self._operations: dict[str, dict[str, Any]] = {}
         self._op_order: list[str] = []
@@ -3853,11 +3917,7 @@ class DockerCtlBackend:
             cnames = _parse_docker_names(item.get("Names"))
             cname = cnames[0] if cnames else ""
             raw_state = str(item.get("State") or "").strip().lower()
-            norm_state = (
-                "running"
-                if raw_state == "running"
-                else ("restarting" if raw_state == "restarting" else "exited")
-            )
+            norm_state = raw_state if raw_state in {"running", "restarting", "paused"} else "exited"
             cpu_pct, mem_txt = next(
                 (stats_by_name[n] for n in cnames if n in stats_by_name),
                 (0.0, "0 B"),
@@ -3889,7 +3949,7 @@ class DockerCtlBackend:
                 '{{index .Config.Labels "com.docker.compose.project"}}|'
                 '{{index .Config.Labels "com.xiaomi-nas-plugin-hub.managed"}}|'
                 '{{index .Config.Labels "io.xiaomi.pluginhub.managed"}}'
-                '{{else}}||{{end}}'
+                '{{else}}||{{end}}|{{.Image}}'
             )
             try:
                 rc_ins, out_ins, _ = self.cmd_runner(
@@ -3901,7 +3961,7 @@ class DockerCtlBackend:
                     raise
                 rc_ins, out_ins = 1, ""
             if rc_ins == 0:
-                meta_by_full_id: dict[str, tuple[str, str, bool]] = {}
+                meta_by_full_id: dict[str, tuple[str, str, bool, str]] = {}
                 for ln in out_ins.splitlines():
                     parts = ln.split("|")
                     full_id = parts[0].strip() if parts else ""
@@ -3913,11 +3973,12 @@ class DockerCtlBackend:
                     raw_m1 = parts[3].strip().lower() if len(parts) > 3 else ""
                     raw_m2 = parts[4].strip().lower() if len(parts) > 4 else ""
                     managed = raw_m1 == "true" or raw_m2 == "true"
-                    meta_by_full_id[full_id] = (pol_clean, compose_proj, managed)
+                    meta_by_full_id[full_id] = (pol_clean, compose_proj, managed, parts[5].strip() if len(parts) > 5 else "")
                 for entry in raw_containers:
                     full_id = entry.get("fullId", "")
                     if full_id in meta_by_full_id:
-                        pol_clean, compose_proj, managed = meta_by_full_id[full_id]
+                        pol_clean, compose_proj, managed, image_id = meta_by_full_id[full_id]
+                        entry["imageId"] = image_id
                         if pol_clean in VALID_RESTART_POLICIES:
                             entry["restartPolicy"] = pol_clean
                         entry["composeProject"] = compose_proj
@@ -3956,7 +4017,7 @@ class DockerCtlBackend:
         if sort_order not in VALID_IMAGE_SORTS:
             raise SecurityBoundaryError("INVALID_SORT_ORDER", "不支持的镜像排序方式", int(HTTPStatus.BAD_REQUEST))
         containers = self.list_containers() if containers_snapshot is None else containers_snapshot
-        used_images = {c["image"] for c in containers}
+        used_images = {c.get("imageId") or c["image"] for c in containers}
         norm_used: set[str] = set()
         digest_repo_used: set[str] = set()
         for u_img in used_images:
@@ -4245,10 +4306,16 @@ class DockerCtlBackend:
             return self._probe_installed_engines()
 
     def _probe_installed_engines(self) -> tuple[dict[str, Any], list[str] | None, str]:
+        def probe_version(binary: str) -> tuple[int, str, str]:
+            try:
+                return self.cmd_runner([binary, "version"], 10.0)
+            except (SecurityBoundaryError, OSError):
+                return -1, "", "Compose 候选无法运行"
+
         native_bin = (self._native_compose_plugin_finder() or "").strip()
         native_rc, native_out, native_err = -1, "", ""
         if native_bin:
-            native_rc, native_out, native_err = self.cmd_runner([native_bin, "version"], 10.0)
+            native_rc, native_out, native_err = probe_version(native_bin)
         managed_bin = self._managed_compose_bin_path()
         managed_installed = self._is_managed_compose_regular_file()
         meta = self._load_compose_engine_meta() if managed_installed else None
@@ -4298,7 +4365,7 @@ class DockerCtlBackend:
             return payload, [native_bin], ""
 
         if managed_installed and managed_trusted:
-            m_rc, m_out, _ = self.cmd_runner([str(managed_bin), "version"], 10.0)
+            m_rc, m_out, _ = probe_version(str(managed_bin))
             if m_rc == 0:
                 payload = dict(base_payload)
                 payload["available"] = True
@@ -4321,7 +4388,7 @@ class DockerCtlBackend:
                 TRUSTED_EXTERNAL_COMPOSE_DIRS,
                 exclude_dir=self.compose_bin_dir,
             ):
-                e_rc, e_out, _ = self.cmd_runner([ext_bin, "version"], 10.0)
+                e_rc, e_out, _ = probe_version(ext_bin)
                 if e_rc == 0:
                     payload = dict(base_payload)
                     payload["available"] = True
@@ -4778,6 +4845,10 @@ class DockerCtlBackend:
             return out
         kind = args[0]
         message = err.lower()
+        if kind in ("volume", "network") and args[1] == "inspect" and (
+            f"no such {kind}" in message or ("not found" in message and kind in message)
+        ):
+            raise SecurityBoundaryError("DOCKER_RESOURCE_DISAPPEARED", "资源清单已变化，请刷新后再试", 409)
         if kind == "volume" and "volume is in use" in message:
             raise SecurityBoundaryError("VOLUME_IN_USE", "存储卷仍被容器占用，请刷新占用列表", 409)
         if kind == "network" and ("active endpoints" in message or "is in use" in message):
@@ -4789,13 +4860,19 @@ class DockerCtlBackend:
     def _inspect_resources(self, kind: str) -> list[dict[str, Any]]:
         # Inspect networks by full ID: Docker permits multiple networks with the same name.
         list_args = ["--no-trunc"] if kind == "network" else []
-        refs = self._resource_cli(kind, "ls", "-q", *list_args).splitlines()
-        if not refs:
-            return []
-        out = self._resource_cli(kind, "inspect", "--", *refs)
+        for attempt in range(2):
+            refs = self._resource_cli(kind, "ls", "-q", *list_args).splitlines()
+            if not refs:
+                return []
+            try:
+                out = self._resource_cli(kind, "inspect", "--", *refs)
+                break
+            except SecurityBoundaryError as exc:
+                if attempt or exc.code != "DOCKER_RESOURCE_DISAPPEARED":
+                    raise
         try:
             rows = json.loads(out)
-            if not isinstance(rows, list) or len(rows) != len(refs):
+            if not isinstance(rows, list) or len(rows) != len(refs) or not all(isinstance(row, dict) for row in rows):
                 raise ValueError
             return rows
         except ValueError as exc:
@@ -5032,6 +5109,15 @@ class DockerCtlBackend:
         if not targets or len(targets) > 32:
             raise SecurityBoundaryError("INVALID_TARGETS", "请指定 1 到 32 个目标容器", int(HTTPStatus.BAD_REQUEST))
         cleaned_targets = [self._validate_container_ref(t) for t in targets]
+        for tx in self._load_all_container_upgrade_txs():
+            ids = tuple(str(tx.get(k) or "").lower() for k in ("originalContainerId", "newContainerId"))
+            reserved = {str(tx.get(k) or "") for k in ("backupContainerName", "containerName")} - {""}
+            for target in cleaned_targets:
+                matches_id = re.fullmatch(r"[a-fA-F0-9]{4,64}", target) and any(
+                    cid.startswith(target.lower()) for cid in ids
+                )
+                if target in reserved or matches_id:
+                    raise SecurityBoundaryError("UPGRADE_RECOVERY_PENDING", "该容器正在升级或等待恢复，请先处理升级事务", 409)
         self._assert_not_protected_target(cleaned_targets, action)
         if action == "restart" and self._targets_include_protected_container(cleaned_targets) and not confirm_protected_restart:
             raise SecurityBoundaryError(
@@ -5248,6 +5334,8 @@ class DockerCtlBackend:
             raise SecurityBoundaryError("INVALID_IMAGE_REF", "镜像标识格式非法", int(HTTPStatus.BAD_REQUEST))
         rc, _, err = self.cmd_runner([self.docker_bin, "rmi", cleaned_ref], 30.0)
         if rc != 0:
+            if "conflict" in err.lower() and ("container" in err.lower() or "in use" in err.lower()):
+                raise SecurityBoundaryError("IMAGE_IN_USE", "镜像被容器占用，请先处理相关容器", 409)
             raise classify_docker_cli_error(err)
         norm_ref = _normalize_image_ref_key(cleaned_ref)
         hex_candidate = cleaned_ref.lower()
@@ -5690,12 +5778,19 @@ class DockerCtlBackend:
                             trusted, _, reason, _, _ = self._verify_managed_compose_binary()
                             if not trusted:
                                 raise SecurityBoundaryError("COMPOSE_ENGINE_UNTRUSTED", reason, int(HTTPStatus.FORBIDDEN))
-                        if host_priv_findings and not self.is_host_privilege_enabled():
-                            raise SecurityBoundaryError(
-                                "HOST_PRIVILEGE_REQUIRED",
-                                "宿主级权限模式在部署执行前已被关闭或撤销，已中止高权限编排部署",
-                                int(HTTPStatus.FORBIDDEN),
+                        if live_host_priv and not self.is_host_privilege_enabled():
+                            if host_priv_findings:
+                                raise SecurityBoundaryError(
+                                    "HOST_PRIVILEGE_REQUIRED", "部署前宿主级权限已撤销", 403,
+                                )
+                            # Ordinary stacks can proceed only after rechecking both
+                            # syntax and live named-volume ownership without exceptions.
+                            audit_and_rewrite_compose_yaml(
+                                yaml_text, self.sandbox, stack_name=cleaned_stack,
+                                create_host_dirs=False, allow_host_privilege=False,
+                                targets_include_protected_container=self._targets_include_protected_container,
                             )
+                            self._verify_compose_volume_ownership(cleaned_stack, json.loads(safe_yaml))
                         self._update_operation_progress(
                             op_id,
                             stage="启动编排容器",
@@ -5878,8 +5973,10 @@ class DockerCtlBackend:
             return None
         try:
             return engine.inspect_container(cleaned)
-        except (DockerEngineApiError, SecurityBoundaryError):
-            return None
+        except DockerEngineApiError as exc:
+            if exc.status == int(HTTPStatus.NOT_FOUND):
+                return None
+            raise classify_engine_api_error(exc, "CONTAINER_INSPECT_FAILED") from exc
 
     def list_pending_container_upgrades(self) -> list[dict[str, Any]]:
         records = self._load_all_container_upgrade_txs()
@@ -5901,17 +5998,21 @@ class DockerCtlBackend:
             backup_name = str(tx.get("backupContainerName") or "").strip()
             new_id = str(tx.get("newContainerId") or "").strip()
 
-            backup_info = self._try_inspect_container(engine, orig_id)
-            if backup_info is None and backup_name:
-                backup_info = self._try_inspect_container(engine, backup_name)
-            new_info = self._try_inspect_container(engine, new_id) if new_id else None
-            if new_info is None and container_name:
-                cand_info = self._try_inspect_container(engine, container_name)
-                if cand_info is not None and str(cand_info.get("Id") or "").strip() != orig_id:
-                    new_info = cand_info
+            inspect_unknown = False
+            try:
+                backup_info = self._try_inspect_container(engine, orig_id)
+                new_info = self._try_inspect_container(engine, new_id)
+            except SecurityBoundaryError:
+                # A read-only snapshot must not abort the overview or authorize recovery.
+                backup_info = new_info = None
+                inspect_unknown = True
+            if backup_info is not None and str(backup_info.get("Id") or "").strip() != orig_id:
+                backup_info = None
+            if new_info is not None and str(new_info.get("Id") or "").strip() != new_id:
+                new_info = None
             backup_exists = backup_info is not None
             new_exists = new_info is not None
-            new_running = bool(((new_info or {}).get("State") or {}).get("Running"))
+            new_state = _upgrade_state_name((new_info or {}).get("State"))
             pending.append(
                 {
                     "transactionId": tx_id,
@@ -5924,11 +6025,13 @@ class DockerCtlBackend:
                     "wasRunning": bool(tx.get("wasRunning")),
                     "stage": str(tx.get("stage") or "unknown"),
                     "updatedAtMs": int(tx.get("updatedAtMs") or 0),
+                    "inspectUnknown": inspect_unknown,
                     "backupExists": backup_exists,
                     "newContainerExists": new_exists,
-                    "newContainerRunning": new_running,
+                    "newContainerRunning": new_state == "running",
+                    "newContainerState": new_state,
                     "canRollback": backup_exists,
-                    "canFinalize": new_exists,
+                    "canFinalize": new_exists and (not backup_exists or new_state not in ("unknown", "removing")),
                     "lastError": str(tx.get("lastError") or ""),
                 }
             )
@@ -5951,6 +6054,9 @@ class DockerCtlBackend:
         container_name = str(old_inspect.get("Name") or "").strip().lstrip("/") or cleaned_ref
         old_cid = str(old_inspect.get("Id") or "").strip()
         old_cfg = old_inspect.get("Config") or {}
+        if (old_inspect.get("HostConfig") or {}).get("AutoRemove") is True:
+            raise SecurityBoundaryError("AUTO_REMOVE_CONTAINER_UNSUPPORTED",
+                "自动删除容器无法保留旧实例进行升级回滚", int(HTTPStatus.CONFLICT))
         labels = old_cfg.get("Labels") if isinstance(old_cfg.get("Labels"), dict) else {}
 
         if is_protected_container_name(container_name) or is_protected_container_name(cleaned_ref):
@@ -6068,25 +6174,6 @@ class DockerCtlBackend:
         tx_id = f"dk-upg-{secrets.token_hex(6)}"
         tx_record: dict[str, Any] | None = None
 
-        def _rollback_tx(tx: dict[str, Any]) -> None:
-            new_cid = str(tx.get("newContainerId") or "").strip()
-            if new_cid:
-                try:
-                    engine.stop_container(new_cid, timeout_sec=5)
-                except (DockerEngineApiError, SecurityBoundaryError):
-                    pass
-                try:
-                    engine.remove_container(new_cid, force=True)
-                except DockerEngineApiError as exc:
-                    if exc.status != int(HTTPStatus.NOT_FOUND):
-                        raise
-            if tx.get("renamedOld"):
-                engine.rename_container(old_cid, container_name)
-            if tx.get("wasRunning") and (tx.get("stoppedOld") or tx.get("renamedOld")):
-                cur_old = self._try_inspect_container(engine, old_cid)
-                if cur_old is None or not ((cur_old.get("State") or {}).get("Running")):
-                    engine.start_container(old_cid)
-
         try:
             if op_id is None:
                 op_id, _ = self._create_operation(kind="container_upgrade", target=container_name)
@@ -6152,7 +6239,11 @@ class DockerCtlBackend:
                         old_img_inspect = None
 
                 create_body, extra_networks = build_recreate_spec(old_inspect, old_img_inspect, resolved_image)
-                was_running = bool((old_inspect.get("State") or {}).get("Running"))
+                old_state = old_inspect.get("State")
+                was_running = _matches_upgrade_state(old_state, running=True)
+                if not was_running and not _matches_upgrade_state(old_state, running=False):
+                    raise SecurityBoundaryError("CONTAINER_STATE_CONFLICT",
+                        "原容器不处于正常运行或停止状态，未执行重建；请确认容器状态后重试", int(HTTPStatus.CONFLICT))
                 backup_name = f"{container_name}{BACKUP_NAME_MARKER}{(old_cid[:6] or tx_id[-6:])}"
                 tx_record = {
                     "transactionId": tx_id,
@@ -6173,6 +6264,7 @@ class DockerCtlBackend:
                 }
                 self._save_container_upgrade_tx(tx_record)
 
+                mutation_attempted = False
                 try:
                     if was_running:
                         self._update_operation_progress(
@@ -6182,6 +6274,7 @@ class DockerCtlBackend:
                             percent=35.0,
                             detail=f"正在停止 {container_name} 以保留卷数据一致性",
                         )
+                        mutation_attempted = True
                         engine.stop_container(old_cid, timeout_sec=15)
                         tx_record["stoppedOld"] = True
                         tx_record["stage"] = "old_stopped"
@@ -6194,6 +6287,7 @@ class DockerCtlBackend:
                         percent=45.0,
                         detail=f"将旧容器重命名为 {backup_name}",
                     )
+                    mutation_attempted = True
                     engine.rename_container(old_cid, backup_name)
                     tx_record["renamedOld"] = True
                     tx_record["stage"] = "old_renamed"
@@ -6237,17 +6331,14 @@ class DockerCtlBackend:
                         while True:
                             cur_inspect = engine.inspect_container(new_cid)
                             cur_state = cur_inspect.get("State") or {}
-                            is_running = bool(cur_state.get("Running"))
-                            is_restarting = bool(cur_state.get("Restarting"))
-                            is_dead = bool(cur_state.get("Dead"))
                             is_oom = bool(cur_state.get("OOMKilled"))
                             restart_count = int(cur_inspect.get("RestartCount") or cur_state.get("RestartCount") or 0)
                             exit_code = int(cur_state.get("ExitCode") or 0)
-                            if is_dead or is_oom or not is_running or is_restarting or restart_count > 0:
+                            if is_oom or restart_count > 0 or not _matches_upgrade_state(cur_state, running=True):
                                 detail = (
                                     "新容器触发 OOM 内存溢出被终止"
                                     if is_oom
-                                    else f"新容器异常退出或重启（status={cur_state.get('Status')}, exitCode={exit_code}, restartCount={restart_count}）"
+                                    else f"新容器不再正常运行（status={cur_state.get('Status')}, exitCode={exit_code}, restartCount={restart_count}）"
                                 )
                                 raise SecurityBoundaryError(
                                     "NEW_CONTAINER_UNHEALTHY",
@@ -6308,6 +6399,9 @@ class DockerCtlBackend:
                                 "已按 15 秒稳定运行核验通过（非应用层健康检查），旧备份容器已清理（旧镜像已保留）。"
                             )
                     else:
+                        if not _matches_upgrade_state(engine.inspect_container(new_cid).get("State"), running=False):
+                            raise SecurityBoundaryError("NEW_CONTAINER_STATE_CHANGED",
+                                "重建后的容器未保持停止状态", int(HTTPStatus.CONFLICT))
                         health_mode = "stopped_recreated"
                         health_summary = (
                             f"容器 {container_name} 升级前处于停止状态，已按新镜像原地重建并保持停止，"
@@ -6320,6 +6414,22 @@ class DockerCtlBackend:
                     )
                     if not mutated:
                         if tx_record is not None:
+                            try:
+                                current = self._try_inspect_container(engine, old_cid) if mutation_attempted else None
+                            except SecurityBoundaryError:
+                                current = None  # Unknown postcondition; retain the transaction below.
+                            confirmed_unchanged = current is not None and (
+                                str(current.get("Id") or "").strip() == old_cid
+                                and str(current.get("Name") or "").lstrip("/") == container_name
+                                and _matches_upgrade_state(current.get("State"), running=was_running)
+                            )
+                            if mutation_attempted and not confirmed_unchanged:
+                                # A timed-out response is not a failed operation.
+                                # Retain the transaction for explicit recovery.
+                                raise SecurityBoundaryError(
+                                    "CONTAINER_UPGRADE_RECOVERY_REQUIRED",
+                                    "容器变更结果尚未确认，请通过未完成升级恢复入口处理", int(HTTPStatus.CONFLICT),
+                                ) from mut_exc
                             self._delete_container_upgrade_tx(tx_id)
                         if isinstance(mut_exc, DockerEngineApiError):
                             raise classify_engine_api_error(mut_exc, "CONTAINER_UPGRADE_FAILED") from mut_exc
@@ -6339,7 +6449,7 @@ class DockerCtlBackend:
                     tx_record["lastError"] = reason_text
                     self._save_container_upgrade_tx(tx_record)
                     try:
-                        _rollback_tx(tx_record)
+                        self._apply_upgrade_recovery(engine, tx_record, "rollback")
                     except Exception as rb_exc:
                         rb_text = (
                             rb_exc.message
@@ -6487,6 +6597,7 @@ class DockerCtlBackend:
         *,
         transaction_id: str,
         action: str,
+        confirmed_state: str = "",
     ) -> dict[str, Any]:
         cleaned_action = (action or "").strip().lower()
         if cleaned_action not in ("rollback", "finalize"):
@@ -6496,8 +6607,21 @@ class DockerCtlBackend:
                 int(HTTPStatus.BAD_REQUEST),
             )
         tx_path = self._container_upgrade_tx_path(transaction_id)
+        # Reserve the transaction before reading it. Never hold _ops_lock over
+        # Docker calls; independent transactions and status queries stay live.
+        with self._ops_lock:
+            if tx_path.stem in self._recovering_upgrade_ids:
+                raise SecurityBoundaryError("UPGRADE_OPERATION_ACTIVE", "该升级事务正在恢复中", int(HTTPStatus.CONFLICT))
+            self._recovering_upgrade_ids.add(tx_path.stem)
+        try:
+            return self._recover_container_upgrade(tx_path, cleaned_action, confirmed_state)
+        finally:
+            with self._ops_lock:
+                self._recovering_upgrade_ids.discard(tx_path.stem)
+
+    def _recover_container_upgrade(self, tx_path: Path, action: str, confirmed_state: str) -> dict[str, Any]:
         tx = read_private_json(tx_path, default=None) if tx_path.is_file() and not tx_path.is_symlink() else None
-        if not isinstance(tx, dict):
+        if not isinstance(tx, dict) or tx.get("transactionId") != tx_path.stem:
             raise SecurityBoundaryError(
                 "UPGRADE_TRANSACTION_NOT_FOUND",
                 "未找到对应的待恢复升级事务记录",
@@ -6514,8 +6638,22 @@ class DockerCtlBackend:
                         int(HTTPStatus.CONFLICT),
                     )
 
-        engine = self._get_engine_client()
-        tx_id = str(tx.get("transactionId") or transaction_id)
+        self._apply_upgrade_recovery(self._get_engine_client(), tx, action, confirmed_state)
+        self._delete_container_upgrade_tx(tx_path.stem)
+        container_name = str(tx.get("containerName") or "").strip()
+        _dk_log(logging.INFO, "container_upgrade_recovered_" + action, container=container_name, persist=True)
+        result = {"ok": True, "transactionId": tx_path.stem, "action": action, "containerName": container_name}
+        # Recovery is committed. A failed snapshot is neither a failed action nor an empty list.
+        for field, refresh in (("pendingContainerUpgrades", self.list_pending_container_upgrades),
+                               ("containers", self.list_containers)):
+            try:
+                result[field] = refresh()
+            except (SecurityBoundaryError, OSError):
+                _dk_log(logging.WARNING, "container_upgrade_recovery_refresh_failed", field=field)
+        return result
+
+    def _apply_upgrade_recovery(self, engine: DockerEngineClient, tx: dict[str, Any], action: str,
+                                confirmed_state: str = "") -> None:
         container_name = str(tx.get("containerName") or "").strip()
         orig_id = str(tx.get("originalContainerId") or "").strip()
         backup_name = str(tx.get("backupContainerName") or "").strip()
@@ -6523,71 +6661,80 @@ class DockerCtlBackend:
         was_running = bool(tx.get("wasRunning"))
 
         backup_info = self._try_inspect_container(engine, orig_id)
-        if backup_info is None and backup_name:
-            backup_info = self._try_inspect_container(engine, backup_name)
         new_info = self._try_inspect_container(engine, new_id) if new_id else None
-        if new_info is None and container_name:
-            cand = self._try_inspect_container(engine, container_name)
-            if cand is not None and str(cand.get("Id") or "").strip() != orig_id:
-                new_info = cand
+        backup_changed = backup_info is not None and (
+            backup_info.get("Id") != orig_id or
+            str(backup_info.get("Name") or "").lstrip("/") not in {container_name, backup_name}
+        )
+        replacement_changed = new_info is not None and (
+            new_info.get("Id") != new_id or
+            str(new_info.get("Name") or "").lstrip("/") != container_name or new_id == orig_id
+        )
+        if backup_changed or replacement_changed:
+            raise SecurityBoundaryError("RECOVERY_CONTAINER_CONFLICT",
+                "容器身份或名称已变更，升级事务已保留", int(HTTPStatus.CONFLICT))
+        # A name may now belong to an independent container. A missing or
+        # uncommitted ID does not authorize removing that container.
+        occupant = self._try_inspect_container(engine, container_name)
+        if occupant is not None and occupant.get("Id") not in {orig_id, new_id}:
+            raise SecurityBoundaryError("RECOVERY_CONTAINER_CONFLICT",
+                "恢复目标名称已被其他容器占用，请先手动处理，升级事务已保留", int(HTTPStatus.CONFLICT))
 
-        if cleaned_action == "rollback":
+        if action == "rollback":
             if backup_info is None:
                 raise SecurityBoundaryError(
                     "BACKUP_CONTAINER_MISSING",
                     "未检测到原备份容器，无法自动回滚；若新容器正常，请选择「确认保留新容器并清理备份」",
                     int(HTTPStatus.CONFLICT),
                 )
-            for rem_target in {str((new_info or {}).get("Id") or "").strip(), new_id}:
-                if rem_target and rem_target != str(backup_info.get("Id") or "").strip():
-                    try:
-                        engine.stop_container(rem_target, timeout_sec=5)
-                    except (DockerEngineApiError, SecurityBoundaryError):
-                        pass
-                    try:
-                        engine.remove_container(rem_target, force=True)
-                    except DockerEngineApiError as exc:
-                        if exc.status != int(HTTPStatus.NOT_FOUND):
-                            raise classify_engine_api_error(exc, "RECOVER_ROLLBACK_FAILED") from exc
-            backup_cid = str(backup_info.get("Id") or orig_id or backup_name)
-            cur_backup_name = str(backup_info.get("Name") or "").strip().lstrip("/")
-            if cur_backup_name != container_name and container_name:
+            if new_info is not None:
                 try:
-                    engine.rename_container(backup_cid, container_name)
-                except DockerEngineApiError as exc:
-                    raise classify_engine_api_error(exc, "RECOVER_ROLLBACK_FAILED") from exc
-            if was_running and not bool((backup_info.get("State") or {}).get("Running")):
+                    engine.stop_container(new_id, timeout_sec=5)
+                except (DockerEngineApiError, SecurityBoundaryError):
+                    pass  # force-remove the verified replacement, never the occupant by name
                 try:
-                    engine.start_container(backup_cid)
+                    engine.remove_container(new_id, force=True)
                 except DockerEngineApiError as exc:
-                    raise classify_engine_api_error(exc, "RECOVER_ROLLBACK_FAILED") from exc
-            self._delete_container_upgrade_tx(tx_id)
-            _dk_log(logging.INFO, "container_upgrade_recovered_rollback", container=container_name, persist=True)
+                    if exc.status != int(HTTPStatus.NOT_FOUND):
+                        raise classify_engine_api_error(exc, "RECOVER_ROLLBACK_FAILED") from exc
+            # Inspect actual state, not the last acknowledged mutation: Docker
+            # can rename the old container and then lose its response.
+            try:
+                if str(backup_info["Name"]).lstrip("/") != container_name:
+                    engine.rename_container(orig_id, container_name)
+                if bool((backup_info.get("State") or {}).get("Running")) != was_running:
+                    if was_running:
+                        engine.start_container(orig_id)
+                    else:
+                        engine.stop_container(orig_id, timeout_sec=5)
+            except DockerEngineApiError as exc:
+                raise classify_engine_api_error(exc, "RECOVER_ROLLBACK_FAILED") from exc
+            restored = self._try_inspect_container(engine, orig_id)
+            if (not restored or restored.get("Id") != orig_id or
+                    str(restored.get("Name") or "").lstrip("/") != container_name or
+                    not _matches_upgrade_state(restored.get("State"), running=was_running)):
+                raise SecurityBoundaryError("RECOVER_ROLLBACK_FAILED",
+                    "未能确认原容器的名称与运行状态，升级事务已保留", int(HTTPStatus.CONFLICT))
         else:
-            if new_info is None:
+            if new_info is None or not occupant or occupant.get("Id") != new_id:
                 raise SecurityBoundaryError(
                     "NEW_CONTAINER_MISSING",
                     "未检测到重建后的新容器，请选择「回滚到旧容器」以恢复原服务",
                     int(HTTPStatus.CONFLICT),
                 )
             if backup_info is not None:
-                backup_cid = str(backup_info.get("Id") or orig_id or backup_name)
+                state = occupant.get("State")
+                status = _upgrade_state_name(state)
+                if not _matches_upgrade_state(state, running=was_running) and (
+                    status in ("unknown", "removing") or confirmed_state != status
+                ):
+                    raise SecurityBoundaryError("RECOVERY_STATE_CHANGED",
+                        "新容器与升级前状态不符，已保留旧备份；请刷新并核对新容器状态", int(HTTPStatus.CONFLICT))
                 try:
-                    engine.remove_container(backup_cid, force=True)
+                    engine.remove_container(orig_id, force=True)
                 except DockerEngineApiError as exc:
                     if exc.status != int(HTTPStatus.NOT_FOUND):
                         raise classify_engine_api_error(exc, "RECOVER_FINALIZE_FAILED") from exc
-            self._delete_container_upgrade_tx(tx_id)
-            _dk_log(logging.INFO, "container_upgrade_recovered_finalize", container=container_name, persist=True)
-
-        return {
-            "ok": True,
-            "transactionId": tx_id,
-            "action": cleaned_action,
-            "containerName": container_name,
-            "pendingContainerUpgrades": self.list_pending_container_upgrades(),
-            "containers": self.list_containers(),
-        }
 
 
 class DockerCtlHTTPServer(ZeroTrustPluginHTTPServer):
@@ -6728,9 +6875,14 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
         if key not in body or body[key] is None:
             return None
         val = body[key]
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0:
-            raise SecurityBoundaryError("INVALID_FIELD_TYPE", f"字段 {key} 必须为非负数字", int(HTTPStatus.BAD_REQUEST))
-        return float(val)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            try:
+                converted = float(val)
+            except OverflowError:
+                converted = math.inf
+            if math.isfinite(converted) and converted >= 0:
+                return converted
+        raise SecurityBoundaryError("INVALID_FIELD_TYPE", f"字段 {key} 必须为非负数字", int(HTTPStatus.BAD_REQUEST))
 
     @staticmethod
     def _opt_bool(body: dict[str, Any], key: str, *, default: bool = False) -> bool:
@@ -6843,10 +6995,11 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
         if sub_path == "/api/containers/upgrade/recover":
             if not self._require_auth(mutate=True):
                 return
-            body = self._read_json_object(max_bytes=4096, allowed_keys={"transactionId", "action"})
+            body = self._read_json_object(max_bytes=4096, allowed_keys={"transactionId", "action", "confirmedState"})
             res = self.dk_server.backend.recover_container_upgrade(
                 transaction_id=self._req_str(body, "transactionId", default=""),
                 action=self._req_str(body, "action", default=""),
+                confirmed_state=self._req_str(body, "confirmedState", default=""),
             )
             self._send_json(HTTPStatus.OK, res)
             return

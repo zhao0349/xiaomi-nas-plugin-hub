@@ -48,7 +48,7 @@ from .developer_mode import DeveloperModeStore
 from .distribution import PluginDistribution
 from .download_bridge import build_download_bridge_capabilities, stage_export_file
 from .installer import HubError, HubInstaller
-from .manifest import MAX_PACKAGE_BYTES
+from .manifest import MAX_PACKAGE_BYTES, PLUGIN_ID_RE
 from .notifications import (
     DEFAULT_INTERNAL_NOTIFICATION_SOCKET,
     InternalNotificationServer,
@@ -286,6 +286,7 @@ def ensure_lan_tls_certificate(
     key_path: Path,
     *,
     extra_sans: list[str] | None = None,
+    managed_key: bool = False,
 ) -> tuple[Path, Path]:
     """Ensure a persistent ECDSA P-256 LAN TLS cert/key pair exists without overwriting custom certs.
 
@@ -300,6 +301,10 @@ def ensure_lan_tls_certificate(
     cert_exists = cert_path.exists()
     key_exists = key_path.exists()
     if cert_exists and key_exists:
+        if managed_key and os.name == "posix" and key_path.is_file():
+            mode = stat.S_IMODE(key_path.stat().st_mode)
+            if mode & 0o077:
+                key_path.chmod(mode & 0o700)
         create_lan_ssl_context(cert_path, key_path)
         return cert_path, key_path
     if cert_exists != key_exists:
@@ -792,7 +797,12 @@ class HubWebServer(ThreadingHTTPServer):
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._request_slots.acquire(timeout=self.slot_acquire_timeout_sec):
-            reject_overloaded_http_request(self, request)
+            if self.ssl_context is not None and not self.is_unix_socket:
+                # We have not completed TLS; a plaintext HTTP 503 would be
+                # misinterpreted as invalid TLS. Do not spawn another handshake.
+                self.shutdown_request(request)
+            else:
+                reject_overloaded_http_request(self, request)
             return
         try:
             super().process_request(request, client_address)
@@ -1727,7 +1737,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "LAN_SESSION_REQUIRED"})
             return
 
-        if self.command in ("POST", "PUT", "PATCH", "DELETE") and not self._check_same_origin_headers():
+        is_ws = self.headers.get("Upgrade", "").strip().lower() == "websocket"
+        if (self.command in ("POST", "PUT", "PATCH", "DELETE") or is_ws) and not self._check_same_origin_headers():
             self._drain_small_request_body()
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED"})
             return
@@ -2213,12 +2224,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     status_data["sourcesRefreshing"] = source["sourcesRefreshing"]
                 if source_error:
                     status_data["sourceError"] = source_error
-                if uc is not None and self.hub_server.online_catalog:
-                    hub_perm_ignored = bool(ignore_rules and ignore_rules.get("hub", {}).get("mode") == "all")
-                    self.hub_server.hub_updater.cached_release_status(
-                        start_background_refresh=True,
-                        skip_refresh=hub_perm_ignored,
-                    )
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -2687,7 +2692,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 if action == "preview":
                     self._send_json(HTTPStatus.OK, {"ok": True, "source": dist.inspect_source(url)})
                     return
-                dist.add_source(url, self._require_str_field(body, "fingerprint"))
+                source_id = dist.add_source(url, self._require_str_field(body, "fingerprint"))
             elif action in ("enable", "disable", "remove", "refresh"):
                 body = self._read_strict_json_dict(max_bytes=1024, allowed_keys={"id"})
                 source_id = self._require_str_field(body, "id")
@@ -2706,13 +2711,15 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     logging.INFO,
                     "market_source_changed",
                     action=safe_action,
-                    source_id=source_id if safe_action != "add" else None,
+                    source_id=source_id,
                     persist=True,
                 )
             self._send_json(HTTPStatus.OK, {"ok": True, "sources": dist.source_list()})
         except HubError as exc:
             self._send_json(exc.status_code or 400, {"ok": False, "errorCode": exc.code, "error": str(exc)})
-        except (SecurityBoundaryError, OSError):
+        except SecurityBoundaryError as exc:
+            self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+        except OSError:
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": "无法读写 NAS 软件源设置。"})
 
     def _handle_developer_mode(self, route: str) -> None:
@@ -2809,7 +2816,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         window_minutes = DEFAULT_LOG_WINDOW_MINUTES
         if "windowMinutes" in qmap:
             raw_win = (qmap.get("windowMinutes") or [""])[-1].strip()
-            if not raw_win or not re.fullmatch(r"\d+", raw_win):
+            if not re.fullmatch(r"[0-9]{1,8}", raw_win):
                 self._send_json(
                     HTTPStatus.BAD_REQUEST,
                     {
@@ -3040,7 +3047,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 scheme = self._require_str_field(body, "scheme") or "http"
                 port = body.get("port")
                 entry_path = str(body.get("entryPath") or "/")
-                tls_insecure = bool(body.get("tlsInsecure", False))
+                tls_insecure = body.get("tlsInsecure", False)
+                if not isinstance(tls_insecure, bool):
+                    raise SecurityBoundaryError("INVALID_REQUEST", "tlsInsecure 必须为布尔值。", 400)
                 preset_id = self._require_str_field(body, "presetId", required=False)
                 probe_res = probe_loopback_target(
                     scheme=scheme,
@@ -3068,7 +3077,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         "iconPngBase64",
                     },
                 )
-                card = store.create_app(body)
+                with _deploy_lock(self.hub_server.installer.root):
+                    card = store.create_app(body)
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -3097,7 +3107,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
                 key = self._require_str_field(body, "key") or ""
-                card = store.update_app(key, body)
+                with _deploy_lock(self.hub_server.installer.root):
+                    card = store.update_app(key, body)
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -3111,7 +3122,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             if action == "delete":
                 body = self._read_strict_json_dict(max_bytes=2048, allowed_keys={"key"})
                 key = self._require_str_field(body, "key") or ""
-                res = store.delete_app(key)
+                with _deploy_lock(self.hub_server.installer.root):
+                    res = store.delete_app(key)
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -3128,7 +3140,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 pinned = body.get("pinned")
                 if type(pinned) is not bool:
                     raise WebAppError("pinned 必须是布尔值", code="INVALID_REQUEST", status_code=400)
-                card = store.set_pinned(key, pinned)
+                with _deploy_lock(self.hub_server.installer.root):
+                    card = store.set_pinned(key, pinned)
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -3141,6 +3154,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
             self._drain_small_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+        except DeployError as exc:
+            self._send_json(HTTPStatus.CONFLICT, {"ok": False, "errorCode": exc.code, "error": str(exc)})
         except HubError as exc:
             self._send_json(
                 exc.status_code or HTTPStatus.BAD_REQUEST,
@@ -3250,7 +3265,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "此账号不在社区市场白名单中"}, _skip_error_log=True)
                     return
                 login_epoch = self.hub_server.lan_auth.session_epoch
-                auth_ok, err_code = self.hub_server.lan_auth.authenticate_login(password)
+                try:
+                    auth_ok, err_code = self.hub_server.lan_auth.authenticate_login(password)
+                    if auth_ok:
+                        self.hub_server.revocation_store.require_healthy()
+                except SecurityBoundaryError as exc:
+                    self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+                    return
                 if not auth_ok:
                     if err_code == "INVALID_CREDENTIALS":
                         self.hub_server.login_limiter.commit_failure(client_bucket, res_id)
@@ -3485,6 +3506,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 clean_mode = "none"
                 confirm_clean = False
                 proj_enabled = False
+            if not PLUGIN_ID_RE.fullmatch(pkg_id):
+                raise HubError("插件 ID 格式无效。", code="INVALID_PLUGIN_ID", status_code=400)
             source_id = self._require_str_field(body, "sourceId") if "sourceId" in body else "official"
             raw_wait = body.get("waitTimeoutSec")
             wait_sec: float | None = None
@@ -3920,7 +3943,7 @@ def main(argv: list[str] | None = None) -> int:
                     cert_path = args.lan_tls_cert if args.lan_tls_cert is not None else (tls_dir / "lan-cert.pem")
                     key_path = args.lan_tls_key if args.lan_tls_key is not None else (tls_dir / "lan-key.pem")
                     try:
-                        ensure_lan_tls_certificate(cert_path, key_path)
+                        ensure_lan_tls_certificate(cert_path, key_path, managed_key=args.lan_tls_key is None)
                         lan_ssl_ctx = create_lan_ssl_context(cert_path, key_path)
                         lan_tls_cert_path = cert_path
                     except Exception as exc:

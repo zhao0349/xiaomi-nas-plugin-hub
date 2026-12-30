@@ -726,7 +726,7 @@ export interface DockerContainerItem {
   id: string;
   name: string;
   image: string;
-  state: 'running' | 'exited' | 'restarting';
+  state: 'running' | 'exited' | 'restarting' | 'paused';
   statusText: string;
   ports: string;
   cpuPercent: number;
@@ -750,9 +750,10 @@ export interface DockerPendingContainerUpgradeItem {
   wasRunning: boolean;
   stage: string;
   updatedAtMs: number;
+  inspectUnknown?: boolean;
   backupExists: boolean;
   newContainerExists: boolean;
-  newContainerRunning: boolean;
+  newContainerState: string;
   canRollback: boolean;
   canFinalize: boolean;
   lastError: string;
@@ -864,6 +865,14 @@ export interface DockerHostPrivilegeConfirmPayload {
   requestedSha256?: string;
   actualSha256?: string;
   digestTrustSource?: DockerComposeDigestTrustSource;
+}
+
+export function needsNewComposeDigestConfirmation(
+  challenge: DockerHostPrivilegeConfirmPayload, confirmedSha: string | undefined,
+): boolean {
+  return challenge.actionKind === 'compose_engine_install' && challenge.sourceMode === 'custom' &&
+    challenge.digestTrustSource === 'host_privileged_recorded_sha256' &&
+    Boolean(confirmedSha && challenge.actualSha256 && confirmedSha !== challenge.actualSha256);
 }
 
 export interface DockerComposeEngineStatus {
@@ -1259,9 +1268,10 @@ export function normalizeDockerPendingContainerUpgrades(
       wasRunning: Boolean(row.wasRunning),
       stage: String(row.stage ?? 'unknown'),
       updatedAtMs: Number.isFinite(updatedAtMs) ? updatedAtMs : 0,
+      inspectUnknown: Boolean(row.inspectUnknown),
       backupExists: Boolean(row.backupExists),
       newContainerExists: Boolean(row.newContainerExists),
-      newContainerRunning: Boolean(row.newContainerRunning),
+      newContainerState: String(row.newContainerState || 'unknown'),
       canRollback: Boolean(row.canRollback),
       canFinalize: Boolean(row.canFinalize),
       lastError: String(row.lastError ?? ''),
@@ -1373,7 +1383,7 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
     const name = String(raw.name ?? `container-${idx}`);
     const rawState = raw.state;
     const state: DockerContainerItem['state'] =
-      rawState === 'running' ? 'running' : rawState === 'restarting' ? 'restarting' : 'exited';
+      rawState === 'running' || rawState === 'restarting' || rawState === 'paused' ? rawState : 'exited';
     const rawPolicy = raw.restartPolicy;
     const restartPolicy: DockerRestartPolicy =
       rawPolicy === 'no' ||
@@ -3249,6 +3259,8 @@ export function formatDownloadDeleteNotice(
     deleteWithFiles: boolean;
     deferredEngineCancel?: boolean;
     deferredFileCleanup?: boolean;
+    fileCleanupSkipped?: boolean;
+    unverifiedFilesKept?: number;
   },
 ): string {
   const isCompleted = Boolean(task.serverConfirmedCompleted) || task.status === 'completed';
@@ -3257,8 +3269,15 @@ export function formatDownloadDeleteNotice(
       ? `已从任务列表移除「${task.name}」（保留已下载文件）。`
       : `已从下载队列移除「${task.name}」（保留未完成的临时文件）。`;
   }
+  if (options.fileCleanupSkipped) {
+    return `已从任务列表移除「${task.name}」。本次未清理文件。`;
+  }
   if (options.deferredFileCleanup || options.deferredEngineCancel) {
-    return `已从下载队列移除「${task.name}」，后台将在引擎与数据池就绪后自动清理对应文件。`;
+    const files = isCompleted ? '已下载文件' : '临时文件';
+    return `已从任务列表移除「${task.name}」。后台将尝试清理可确认属于该任务的${files}。`;
+  }
+  if (options.unverifiedFilesKept && options.unverifiedFilesKept > 0) {
+    return `已移除「${task.name}」。有 ${options.unverifiedFilesKept} 个文件无法核实，已保留。`;
   }
   return isCompleted
     ? `已移除「${task.name}」并删除已下载文件。`

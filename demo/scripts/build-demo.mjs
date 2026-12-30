@@ -120,6 +120,7 @@ const demoShimPlugin = {
     };
 
     mapShim(/(?:^|\/)lib\/navigation(?:\.ts)?$/, 'demoNavigation.ts');
+    mapShim(/(?:^|\/)lib\/webApps(?:\.ts)?$/, 'demoWebApps.ts');
     mapShim(/(?:^|\/)lib\/nvrPlayer(?:\.ts)?$/, 'demoNvrPlayer.ts');
     mapShim(/(?:^|\/)lib\/nvrAudioDecoder(?:\.ts)?$/, 'demoNvrAudioDecoder.ts');
 

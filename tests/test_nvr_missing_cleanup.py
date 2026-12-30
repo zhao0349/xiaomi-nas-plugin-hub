@@ -85,6 +85,28 @@ class MissingRecordingCleanupTests(unittest.TestCase):
         with closing(sqlite3.connect(self.engine.database_path)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM recordings WHERE format='h264'").fetchone()[0], 3)
 
+    def test_missing_library_root_does_not_forget_records(self):
+        library, index = self.engine.recording_indexes()[0]
+        path = self.sandbox.normalize_logical_and_host_path(library)[1]
+        path.rename(path.with_name(path.name + "-temporarily-away"))
+        result = self.run_scan(self.cleanup)
+        self.assertEqual(result["job"]["status"], "failed")
+        with closing(sqlite3.connect(index)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM recordings WHERE format='h264'").fetchone()[0], 3)
+
+    def test_old_cross_library_rows_do_not_block_valid_cleanup(self):
+        library, index = self.engine.recording_indexes()[0]
+        with closing(sqlite3.connect(index)) as db, db:
+            db.executemany("INSERT INTO recordings VALUES(?,?,?,?,0)", [
+                ("null-path", None, "h264", "2026-12-01"),
+                ("other", str(self.sandbox.data_root / "unrelated" / "a.mp4"), "h264", "2026-12-01"),
+            ])
+        result = self.run_scan(self.cleanup)
+        self.assertEqual((result["job"]["status"], result["job"]["removed"]), ("completed", 2))
+        with closing(sqlite3.connect(index)) as db:
+            self.assertEqual(dict(db.execute("SELECT id,format FROM recordings WHERE id IN ('other','null-path')")),
+                             {"other": "h264", "null-path": "h264"})
+
     def test_cleanup_failure_logs_sqlite_errorcode_and_name(self):
         err = make_sqlite_error(8, "SQLITE_READONLY", "attempt to write a readonly database")
         with patch.object(self.engine, "open_sqlite", side_effect=err), \

@@ -159,6 +159,13 @@ class _MockTargetHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         self._record_and_read()
         if self.path == "/ws" and (self.headers.get("Upgrade") or "").lower() == "websocket":
+            # RFC 6455 requires one key, one version in a client handshake.
+            if len(self.headers.get_all("Sec-WebSocket-Key", [])) != 1 or len(self.headers.get_all("Sec-WebSocket-Version", [])) != 1:
+                self._send(400, b"duplicate WebSocket headers")
+                return
+            if len(self.headers.get_all("X-Forwarded-Host", [])) != 1 or len(self.headers.get_all("X-Forwarded-Proto", [])) != 1:
+                self._send(400, b"duplicate forwarding headers")
+                return
             key = self.headers.get("Sec-WebSocket-Key", "")
             accept = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()).decode("ascii")
             self.send_response(101, "Switching Protocols")
@@ -339,6 +346,39 @@ def _build_external_unix_http_mihub(
 
 
 class WebAppStoreAndProjectionTest(unittest.TestCase):
+    def test_edit_preserves_document_with_a_damaged_card(self) -> None:
+        from hub import web_apps as web_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = WebAppStore(hub_root=root / "hub", nas_root=root, user_id="u10001")
+            card = store.create_app({"name": "A", "target": {"scheme": "http", "port": 19999, "entryPath": "/"},
+                                     "openMode": "proxy_direct", "pinned": False})
+            path = store.hub_root / web_mod.WEB_APPS_FILENAME
+            doc = json.loads(path.read_bytes())
+            doc["apps"].append({"name": "unreadable card"})
+            original = json.dumps(doc).encode()
+            path.write_bytes(original)
+            self.assertEqual(len(load_web_apps_document(store.hub_root)["apps"]), 1)
+            with self.assertRaises(web_mod.WebAppError) as err:
+                store.delete_app(card["key"])
+            self.assertEqual(err.exception.code, "WEB_APPS_CORRUPTED")
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_web_app_icon_commit_failure_restores_old_icon(self) -> None:
+        from hub import web_apps as web_mod
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            store=WebAppStore(hub_root=root/"hub",nas_root=root,user_id="u10001")
+            card=store.create_app({"name":"Original","target":{"scheme":"http","port":19509,"entryPath":"/"},"openMode":"proxy_direct","pinned":True})
+            doc=web_mod.load_web_apps_document(store.hub_root)
+            icon=store.icons_dir/f"{card['key']}.png"
+            old=icon.read_bytes()
+            with patch("hub.web_apps.atomic_write_json", side_effect=OSError("synthetic disk error")):
+                with self.assertRaises(OSError):
+                    store._persist_document_with_projection_sync(doc,doc,sync_card=card,icon_bytes=b"new fixture bytes")
+            self.assertEqual(icon.read_bytes(),old)
+            self.assertEqual(web_mod.load_web_apps_document(store.hub_root),doc)
+
     def test_crud_id_allocation_reserved_ports_png_and_restore_cycle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

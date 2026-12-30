@@ -809,10 +809,10 @@ class CompanionAppWindow:
     def _on_close_requested(self) -> None:
         if self.tray.available and not self.headless_smoke:
             self.root.withdraw()
-            cfg = self.controller.config_store.config
-            if not cfg.firstCloseNotified:
+            with self.controller.config_store.edit() as cfg:
+                notify_first_close = not cfg.firstCloseNotified
                 cfg.firstCloseNotified = True
-                self.controller.config_store.save()
+            if notify_first_close:
                 self.tray.notify(
                     APP_DISPLAY_NAME,
                     "已最小化到系统托盘并继续后台增量同步。如需彻底退出，请在托盘菜单选择「安全退出」。",
@@ -842,7 +842,13 @@ class CompanionAppWindow:
 def launch_gui(controller: CompanionController) -> int:
     _enable_windows_dpi_awareness()
     guard = SingleInstanceGuard(controller.paths.lock_file)
-    if not guard.acquire():
+    try:
+        acquired = guard.acquire()
+    except OSError as exc:
+        controller.logger.error("Unable to acquire GUI instance lock (error %s)", exc.errno)
+        controller.close()
+        return 1
+    if not acquired:
         controller.logger.info("Another GUI instance is already active; signaled existing window and exiting.")
         controller.close()
         return 0

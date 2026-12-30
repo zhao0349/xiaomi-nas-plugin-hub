@@ -11,6 +11,7 @@ Implements the enforceable engineering controls from docs/SECURITY_ARCHITECTURE.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
@@ -23,6 +24,7 @@ import shutil
 import signal
 import socket
 import socketserver
+import ssl
 import stat
 import threading
 import time
@@ -253,6 +255,14 @@ def ensure_private_dir(dir_path: Path, mode: int = 0o700) -> Path:
     except OSError:
         pass
     return dir_path
+
+
+def leaf_certificate_sha256(pem_text: str) -> str:
+    """Match SSLContext.load_cert_chain: pin the first certificate, not the chain."""
+    start = pem_text.index("-----BEGIN CERTIFICATE-----")
+    end = pem_text.index("-----END CERTIFICATE-----", start) + len("-----END CERTIFICATE-----")
+    der_bytes = ssl.PEM_cert_to_DER_cert(pem_text[start:end])
+    return hashlib.sha256(der_bytes).hexdigest()
 
 
 def read_regular_file_bytes(path: Path, max_bytes: int = 1024 * 1024) -> bytes:
@@ -795,6 +805,10 @@ class DataPoolSandbox:
                 validate_subfolder_name(seg)
                 self._assert_no_case_insensitive_conflict(probe, seg)
                 probe = probe / seg
+        # On a real mounted pool the firmware owns owner/data initialization.
+        # Resolve its owner before creating *any* path components.
+        if self.require_mount and os.name == "posix" and os.geteuid() == 0:
+            self.data_owner_ids()
         rel_parts = resolved_target.relative_to(self.pool_mount).parts
         curr = self.pool_mount
         for seg in rel_parts:
@@ -1121,8 +1135,13 @@ class DataPoolSandbox:
 
         candidate = self.data_root if str(rel_subpath) == "." else (self.data_root / Path(rel_subpath.as_posix()))
         # Walk existing path components without following symlinks outside data_root
-        self._verify_no_symlink_escape(candidate)
-        resolved = candidate.resolve()
+        try:
+            self._verify_no_symlink_escape(candidate)
+            resolved = candidate.resolve()
+        except OSError as exc:
+            if exc.errno != errno.ENAMETOOLONG:
+                raise
+            raise SecurityBoundaryError("INVALID_PATH", "目录路径过长，请缩短目录名后重试。", 400) from exc
         try:
             rel_resolved = resolved.relative_to(self.data_root)
         except ValueError as exc:
@@ -1178,9 +1197,9 @@ class DataPoolSandbox:
             if (parent_logical is None or parent_logical == "")
             else parent_logical
         )
-        norm_parent, parent_host = self.normalize_logical_and_host_path(target_logical)
         if (self.require_ready or self.require_mount) and not self.is_pool_ready():
             return []
+        norm_parent, parent_host = self.normalize_logical_and_host_path(target_logical)
         try:
             parent_lst = os.lstat(parent_host)
         except OSError:
@@ -1188,13 +1207,22 @@ class DataPoolSandbox:
         if stat.S_ISLNK(parent_lst.st_mode) or not stat.S_ISDIR(parent_lst.st_mode):
             return []
         bounded_limit = max(1, min(2000, int(max_entries)))
-        max_scan_entries = max(2048, bounded_limit * 8)
+        # Allow ordinary folders containing thousands of non-directory files,
+        # but keep the scan itself bounded on low-resource NAS hardware.
+        max_scan_entries = max(32768, bounded_limit * 32)
         discovered: set[str] = {norm_parent}
         child_names: list[str] = []
         try:
             with os.scandir(parent_host) as it:
                 for idx, entry in enumerate(it):
                     if idx >= max_scan_entries:
+                        if parent_logical:
+                            raise SecurityBoundaryError(
+                                "DIRECTORY_SCAN_LIMIT", "目录包含过多文件，无法完整列出子目录，请直接输入目标路径。",
+                                int(HTTPStatus.CONFLICT),
+                            )
+                        break
+                    if len(child_names) >= bounded_limit:
                         break
                     if entry.name.startswith("."):
                         continue
@@ -1771,6 +1799,15 @@ class BoundedRevocationStore:
                 if tok_epoch >= cur_epoch:
                     self._entries[digest] = int(expires)
             self._persist_locked()
+
+    def require_healthy(self) -> None:
+        with self._lock:
+            if self._corrupted:
+                raise SecurityBoundaryError(
+                    "REVOCATION_STATE_CORRUPTED",
+                    "会话吊销状态损坏，无法建立新会话；请通过 SSH 检查安全状态后重试。",
+                    int(HTTPStatus.SERVICE_UNAVAILABLE),
+                )
 
     def is_revoked(self, token: str) -> bool:
         return self.is_digest_revoked(self._digest(token), _extract_token_epoch(token))

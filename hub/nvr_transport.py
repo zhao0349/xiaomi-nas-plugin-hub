@@ -150,6 +150,11 @@ def _shutdown(sock: socket.socket) -> None:
         pass
 
 
+def _stream_allowed(handler) -> bool:
+    checker = getattr(handler, "_media_stream_allowed", None)
+    return checker() if callable(checker) else True
+
+
 def _tunnel(handler, response, upstream) -> None:
     # Both HTTP parsers can read past the handshake. Drain their buffered
     # readers, including the first frame already received with the 101.
@@ -185,6 +190,8 @@ def _tunnel(handler, response, upstream) -> None:
     incoming.start()
     try:
         while data := response.fp.read1(CHUNK):
+            if not _stream_allowed(handler):
+                break
             handler.wfile.write(data)
     finally:
         _shutdown(handler.connection)
@@ -267,6 +274,9 @@ def relay(handler: BaseHTTPRequestHandler, conn: http.client.HTTPConnection, pat
             if handler.command != "HEAD":
                 active_filter = body_filter if response.status == 200 else None
                 while data := response.read1(CHUNK):
+                    if not _stream_allowed(handler):
+                        active_filter = None
+                        break
                     if active_filter is not None:
                         data = active_filter.feed(data)
                         if not data:

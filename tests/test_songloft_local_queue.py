@@ -25,7 +25,7 @@ with patch.object(sys, "path", [str(BACKEND), str(REPO_ROOT), *sys.path]):
     import engine as songloft_engine
     import library as _songloft_library  # noqa: F401
     import local_music as _songloft_local_music  # noqa: F401
-    from dlna import Device
+    from dlna import Device, DlnaError, _index_devices
     import engine as _songloft_engine
     from engine import Engine
     from local_player import LocalPlayer
@@ -237,6 +237,61 @@ class SongloftShutdownTest(unittest.TestCase):
 
 
 class LocalQueueTest(unittest.TestCase):
+    def test_scan_transient_error_keeps_readiness_until_queried_again(self):
+        api = Songloft(_FakeEngine(), _FakeSandbox())
+        api._scan_maybe_active = True
+        api.call = Mock(side_effect=[ApiError("timeout", 503), {"status": "idle"}])
+        self.assertTrue(api.update_readiness()[0])
+        self.assertFalse(api.update_readiness()[0])
+        self.assertEqual(api.call.call_count, 2)
+
+    def test_duplicate_udn_is_disambiguated_only_across_distinct_peers(self):
+        def device(peer):
+            return Device("dlna:test", "Speaker", peer, "127.0.0.1", "/ctl", "transport")
+        a, b = device("192.0.2.1"), device("192.0.2.2")
+        single = _index_devices([a, a])
+        self.assertEqual(list(single), [f"{a.id}@{a.peer}"])
+        self.assertEqual(next(iter(single.values())).name, a.name)
+        indexed = _index_devices([b, a, a])
+        self.assertEqual(len(indexed), 2)
+        self.assertEqual({d.peer for d in indexed.values()}, {a.peer, b.peer})
+        self.assertTrue(all(d.peer in d.name for d in indexed.values()))
+
+    def test_duplicate_udn_discovery_keeps_existing_queue_and_separates_peer(self):
+        music = _songloft_local_music.LocalMusic(None)
+        self.addCleanup(music.close)
+        a, b = (Device("dlna:test", "Speaker", peer, "127.0.0.1", "/ctl", "transport")
+                for peer in ("192.0.2.1", "192.0.2.2"))
+        a_id, b_id = f"{a.id}@{a.peer}", f"{b.id}@{b.peer}"
+        music.controller._devices = _index_devices([a])
+        queue = music._player(a_id)
+        queue.set_mode("single")
+        queue.state = "playing"
+        music.controller._devices = _index_devices([a, b])
+        with patch.object(Device, "renderer_mac", return_value="synthetic-mac"):
+            self.assertEqual(music.active_for_mac("synthetic-mac")["deviceId"], a_id)
+        other = music._player(b_id)
+        self.assertEqual(other.snapshot()["mode"], "order")
+        self.assertIs(music._player(a_id), queue)
+        self.assertEqual(queue.snapshot()["mode"], "single")
+        music.post("player/mode", {"deviceId": a_id, "mode": "random"})
+
+        # A can disappear while the page still holds its old ID. Neither
+        # the original unqualified ID nor A's new ID may operate on B.
+        music.controller._devices = _index_devices([b])
+        for stale in (a.id, a_id):
+            with self.assertRaises(DlnaError):
+                music.post("player/mode", {"deviceId": stale, "mode": "single"})
+        self.assertIs(music._player(b_id), other)
+        self.assertEqual(other.snapshot()["mode"], "order")
+        music.controller._devices = _index_devices([a, b])
+        music.controller._devices = _index_devices([a])
+        self.assertIs(music._player(a_id), queue)
+        self.assertEqual(queue.snapshot()["mode"], "random")
+        with self.assertRaises(DlnaError):
+            music._player(b_id)
+        self.assertEqual(len(music.players), 2)
+
     def test_engine_supervisor_persists_distinct_failures_and_recovery(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -462,7 +517,7 @@ class LocalQueueTest(unittest.TestCase):
 
         arp = ["aabbccddeeff"]
         dlna_dev = Mock()
-        dlna_dev.id = "dlna:speaker"
+        dlna_dev.id = "dlna:speaker@192.168.31.20"
         dlna_dev.name = "L06A"
         dlna_dev.peer = "192.168.31.20"
         dlna_dev.local_ip = "192.168.31.70"
@@ -508,6 +563,21 @@ class LocalQueueTest(unittest.TestCase):
                 cloud["song"] = None
                 return {"success": True}
             if path == "/player/play":
+                # The local monitor must not acquire the queue lock before cloud takeover commits.
+                if api.local.players:
+                    player = next(iter(api.local.players.values()))
+                    acquired = []
+                    def try_monitor():
+                        ok = player.lock.acquire(blocking=False)
+                        acquired.append(ok)
+                        if ok:
+                            player.lock.release()
+                    monitor = threading.Thread(target=try_monitor)
+                    # This fixture suppresses LocalPlayer's recurring thread.
+                    # Thread.start is patched below; use the saved real start for this probe.
+                    real_thread_start(monitor)
+                    monitor.join(1)
+                    self.assertEqual(acquired, [False])
                 sid = (data or {}).get("song_id") or 101
                 cloud["state"] = "playing"
                 cloud["song"] = next(t for t in tracks if t["id"] == sid)
@@ -527,24 +597,25 @@ class LocalQueueTest(unittest.TestCase):
 
         api.miot = fake_miot
 
+        real_thread_start = threading.Thread.start
         with patch("local_player.threading.Thread.start"):
             try:
                 # 1. Cloud playing -> DLNA GET shows hint; DLNA playback requests require confirmation.
                 cloud["state"] = "playing"
                 cloud["song"] = tracks[0]
-                st, body = _wsgi_call(wsgi, "GET", "/api/local/player", query="deviceId=dlna:speaker")
+                st, body = _wsgi_call(wsgi, "GET", "/api/local/player", query=urlencode({"deviceId": dlna_dev.id}))
                 self.assertEqual(st, 200)
                 self.assertEqual(body["otherPlayback"]["mode"], "cloud")
                 self.assertEqual(body["otherPlayback"]["songTitle"], "Song One")
 
                 st, body = _wsgi_call(wsgi, "POST", "/api/local/player/play",
-                                      body={"deviceId": "dlna:speaker", "playlistId": 1, "songId": 101})
+                                      body={"deviceId": dlna_dev.id, "playlistId": 1, "songId": 101})
                 self.assertEqual((st, body.get("errorCode")), (409, "OTHER_MODE_PLAYING"))
                 self.assertEqual(body["otherPlayback"]["mode"], "cloud")
                 dlna_dev.play.assert_not_called()
 
                 st, _ = _wsgi_call(wsgi, "POST", "/api/local/player/play",
-                                   body={"deviceId": "dlna:speaker", "playlistId": 1, "songId": 101,
+                                   body={"deviceId": dlna_dev.id, "playlistId": 1, "songId": 101,
                                          "confirmTakeover": True})
                 self.assertEqual(st, 200)
                 self.assertEqual(cloud["state"], "idle")
@@ -553,7 +624,7 @@ class LocalQueueTest(unittest.TestCase):
                 st, body = _wsgi_call(wsgi, "GET", "/api/player", query="accountId=acc1&deviceId=dev1")
                 self.assertEqual(st, 200)
                 self.assertEqual(body["otherPlayback"], {
-                    "mode": "local", "state": "playing", "songTitle": "Song One", "deviceId": "dlna:speaker",
+                    "mode": "local", "state": "playing", "songTitle": "Song One", "deviceId": dlna_dev.id,
                 })
 
                 for route, payload in (
@@ -574,33 +645,33 @@ class LocalQueueTest(unittest.TestCase):
                 # 3. Cloud paused -> DLNA takes over silently without confirmation; DLNA pause/paused-seek stay silent.
                 st, _ = _wsgi_call(wsgi, "POST", "/api/player/toggle", body={"accountId": "acc1", "deviceId": "dev1"})
                 self.assertEqual((st, cloud["state"]), (200, "paused"))
-                st, body = _wsgi_call(wsgi, "GET", "/api/local/player", query="deviceId=dlna:speaker")
+                st, body = _wsgi_call(wsgi, "GET", "/api/local/player", query=urlencode({"deviceId": dlna_dev.id}))
                 self.assertIsNone(body["otherPlayback"])
                 st, _ = _wsgi_call(wsgi, "POST", "/api/local/player/play",
-                                   body={"deviceId": "dlna:speaker", "playlistId": 1, "songId": 101})
+                                   body={"deviceId": dlna_dev.id, "playlistId": 1, "songId": 101})
                 self.assertEqual((st, cloud["state"]), (200, "idle"))
 
                 # Pause DLNA, perform paused seek -> must NOT check or release Cloud even if Cloud starts later.
-                st, _ = _wsgi_call(wsgi, "POST", "/api/local/player/toggle", body={"deviceId": "dlna:speaker"})
+                st, _ = _wsgi_call(wsgi, "POST", "/api/local/player/toggle", body={"deviceId": dlna_dev.id})
                 self.assertEqual(st, 200)
                 calls.clear()
                 st, body = _wsgi_call(wsgi, "POST", "/api/local/player/seek",
-                                      body={"deviceId": "dlna:speaker", "position": 42})
+                                      body={"deviceId": dlna_dev.id, "position": 42})
                 self.assertEqual((st, body.get("seekPending")), (200, True))
                 self.assertEqual(calls, [])
 
                 # Resume DLNA via toggle when Cloud is playing -> 409 without confirm, releases Cloud with confirm.
                 cloud["state"] = "playing"
                 cloud["song"] = tracks[1]
-                st, body = _wsgi_call(wsgi, "POST", "/api/local/player/toggle", body={"deviceId": "dlna:speaker"})
+                st, body = _wsgi_call(wsgi, "POST", "/api/local/player/toggle", body={"deviceId": dlna_dev.id})
                 self.assertEqual((st, body.get("errorCode")), (409, "OTHER_MODE_PLAYING"))
                 st, _ = _wsgi_call(wsgi, "POST", "/api/local/player/toggle",
-                                   body={"deviceId": "dlna:speaker", "confirmTakeover": True})
+                                   body={"deviceId": dlna_dev.id, "confirmTakeover": True})
                 self.assertEqual((st, cloud["state"]), (200, "idle"))
 
                 # 4. Offline MIoT error and cold ARP resolution never break DLNA playback.
                 offline_miot[0] = True
-                st, body = _wsgi_call(wsgi, "GET", "/api/local/player", query="deviceId=dlna:speaker")
+                st, body = _wsgi_call(wsgi, "GET", "/api/local/player", query=urlencode({"deviceId": dlna_dev.id}))
                 self.assertEqual(st, 200)
                 self.assertIsNone(body["otherPlayback"])
                 arp[0] = ""
@@ -610,7 +681,7 @@ class LocalQueueTest(unittest.TestCase):
                 offline_miot[0] = False
                 calls.clear()
                 st, _ = _wsgi_call(wsgi, "POST", "/api/local/player/play",
-                                   body={"deviceId": "dlna:speaker", "playlistId": 1, "songId": 101})
+                                   body={"deviceId": dlna_dev.id, "playlistId": 1, "songId": 101})
                 self.assertEqual(st, 200)
                 self.assertIn(("/player/release-to-dlna", {"mac": "aabbccddeeff"}), calls)
             finally:

@@ -20,7 +20,7 @@ export class NvrMediaSessionManager {
 
   constructor(options: NvrMediaSessionManagerOptions = {}) {
     this.refreshLeadMs = options.refreshLeadMs ?? 60_000;
-    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.nowMs = options.nowMs ?? (() => performance.now());
     this.requestSession =
       options.requestSession ??
       (async (ctx) => {
@@ -56,7 +56,7 @@ export class NvrMediaSessionManager {
     if (!this.session) {
       return false;
     }
-    return this.session.expiresAt * 1000 - timeMs > this.refreshLeadMs;
+    return this.session.issuedAtMs + this.session.ttlSec * 1000 - timeMs > this.refreshLeadMs;
   }
 
   invalidate(): void {
@@ -82,14 +82,15 @@ export class NvrMediaSessionManager {
     }
     if (!this.inFlight) {
       const generation = this.generation;
+      const issuedAtMs = this.nowMs();
       this.inFlight = this.requestSession(ctx)
         .then((result) => {
-          if (generation !== this.generation || !result.ok || !result.data || result.data.expiresAt * 1000 <= this.nowMs()) {
+          if (generation !== this.generation || !result.ok || !result.data || !Number.isFinite(result.data.ttlSec) || issuedAtMs + result.data.ttlSec * 1000 <= this.nowMs()) {
             return null;
           }
           const next: NvrMediaSessionState = {
             ...result.data,
-            issuedAtMs: this.nowMs(),
+            issuedAtMs,
           };
           this.session = next;
           return next;

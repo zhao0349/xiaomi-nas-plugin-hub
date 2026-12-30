@@ -116,11 +116,15 @@ class WebdavShare:
         self._error = ""
         self._host = ""
         self._retry_at = 0.0
+        saved_config = read_private_json(self.path, default={}, max_bytes=128 * 1024)
+        if not isinstance(saved_config, dict):
+            saved_config = {}
+            self._error = "共享配置损坏，请重新配置后启用。"
         self._config = {
             "enabled": False, "directory": "", "username": "", "password": "",
             "readOnly": True, "port": 5006, "certificateMode": "selfSigned",
             "customCert": "", "customKey": "", "localTLS": {},
-            **read_private_json(self.path, default={}, max_bytes=128 * 1024),
+            **saved_config,
         }
 
     def status(self) -> dict:
@@ -284,6 +288,8 @@ class WebdavShare:
 
     def _apply(self, c: dict) -> dict:
         self._retry_at = time.monotonic() + 30
+        previous = self._config.copy()
+        was_listening = self._proc is not None and self._proc.poll() is None
         if c["enabled"]:
             directory = self._directory(c)
             cert, key = self._prepare_tls(c)
@@ -312,6 +318,27 @@ class WebdavShare:
                     error=str(exc),
                     **fields,
                 )
+                if was_listening and c != previous:
+                    failed_message = self._error
+                    try:
+                        # Restore the saved intent before checking a directory or TLS
+                        # pair that may have become temporarily unavailable.
+                        atomic_write_private_json(self.path, previous)
+                    except (SecurityBoundaryError, OSError, ValueError) as rollback_exc:
+                        self._error = failed_message + "；恢复原共享配置失败，请重新配置。"
+                        _log(logging.WARNING, "webdav_share_rollback_save_failed",
+                             exc_type=type(rollback_exc).__name__)
+                    else:
+                        self._config = previous
+                        try:
+                            self._apply(previous.copy())
+                        except (SecurityBoundaryError, OSError, ValueError, subprocess.SubprocessError):
+                            self._error = "新配置启动失败，原共享已恢复为待启动：" + failed_message
+                        else:
+                            if self._proc is not None and self._proc.poll() is None:
+                                self._error = "新配置启动失败，已恢复原共享：" + failed_message
+                            else:
+                                self._error = "新配置启动失败，原共享已恢复为待启动：" + failed_message
         elif was_running:
             _log(logging.INFO, "webdav_share_stopped", persist=True)
         return self.status()
@@ -338,9 +365,16 @@ class WebdavShare:
         # The pool can mount after the workbench starts. Preserve the owner's opt-in
         # and retry it without requiring someone to reopen the management UI.
         with self._lock:
-            if (self._config["enabled"] and (self._proc is None or self._proc.poll() is not None)
-                    and time.monotonic() >= self._retry_at):
+            if not self._config["enabled"] or time.monotonic() < self._retry_at:
+                return
+            self._retry_at = time.monotonic() + 30
+            if self._proc is None or self._proc.poll() is not None:
                 self.restore()
+                return
+            if self._config["certificateMode"] == "selfSigned":
+                tls = self._config["localTLS"]
+                if tls.get("renewAfter", 0) <= time.time() or tls.get("host") != _lan_host():
+                    self.restore()
 
     def close(self) -> None:
         with self._lock:

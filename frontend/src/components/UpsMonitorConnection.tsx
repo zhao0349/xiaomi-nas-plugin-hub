@@ -5,7 +5,7 @@ import { useToast } from './NotificationCenterProvider';
 
 type UpsReading = { sampledAtMs: number; ups: UpsSnapshot };
 type Pairing = { paired: boolean; clientId?: string };
-type MonitorTicket = { origin: string; key: string; expiresAt: number };
+type MonitorTicket = { origin: string; key: string; expiresAtTick: number };
 
 interface Props {
   desktop: boolean;
@@ -113,7 +113,7 @@ function WindowsUpsConnection({ apiRoot, sessionToken, hidden, onReading }: Prop
       const current = () => !stopped && round === generation;
       let delay = 1000;
       try {
-        const now = Date.now();
+        const now = performance.now();
         if (now >= renewAt) {
           renewAt = now + 15000;
           try {
@@ -129,14 +129,17 @@ function WindowsUpsConnection({ apiRoot, sessionToken, hidden, onReading }: Prop
             }
             if (!response.ok || data?.ok !== true || typeof data.key !== 'string' || !Number.isFinite(data.expiresAt)) throw new Error();
             monitorSampleUrl(data.origin);
-            ticket = { origin: data.origin, key: data.key, expiresAt: data.expiresAt };
-            renewAt = now + Math.max(15000, Math.min(600000, (data.expiresAt * 1000 - now) - 300000));
+            const ttlMs = Number.isFinite(data.ttlSec)
+              ? Math.max(0, Math.min(900000, data.ttlSec * 1000))
+              : Math.max(0, Math.min(900000, data.expiresAt * 1000 - Date.now()));
+            ticket = { origin: data.origin, key: data.key, expiresAtTick: now + ttlMs };
+            renewAt = now + Math.max(15000, Math.min(600000, ttlMs - 300000));
           } catch {
-            if (!ticket || ticket.expiresAt * 1000 <= Date.now()) throw new Error();
+            if (!ticket || ticket.expiresAtTick <= performance.now()) throw new Error();
           }
         }
         if (!current()) return;
-        if (!ticket || ticket.expiresAt * 1000 <= Date.now()) {
+        if (!ticket || ticket.expiresAtTick <= performance.now()) {
           return;
         }
         const { response, data } = await read(monitorSampleUrl(ticket.origin), {

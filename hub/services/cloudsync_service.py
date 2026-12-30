@@ -181,6 +181,10 @@ def _ledger_shard_key(shard_idx: int) -> str:
     return f"__transfer_ledger_s{shard_idx:02x}__"
 
 
+def _invalid_client_code(value: str) -> bool:
+    return bool(re.search(r"\b(?:invalid[_-]?(?:client(?:[_-]?id)?|app[_-]?id)|(?:app|client)[_-]?id[_-]?invalid)\b", value, re.I))
+
+
 class CloudProviderError(RuntimeError):
     """Structured error from the upstream cloud provider OAuth / API gateway."""
 
@@ -304,6 +308,7 @@ def _open_regular_file_rb(file_path: Path) -> BinaryIO:
         raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "拒绝读取符号链接文件")
     flags = (
         os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
         | getattr(os, "O_BINARY", 0)
@@ -324,30 +329,80 @@ def _open_regular_file_rb(file_path: Path) -> BinaryIO:
         raise
 
 
-def _publish_download(part_path: Path, dest_file: Path, owner_ids: tuple[int, int] | None) -> None:
-    if owner_ids is None:
-        try:
-            os.chmod(part_path, 0o644)
-        except OSError:
-            pass
-        os.replace(part_path, dest_file)
-        return
+def _file_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
-    with _open_regular_file_rb(part_path) as part:
-        fd = part.fileno()
-        original = os.fstat(fd)
-        os.fchown(fd, *owner_ids)
-        try:
+
+def _require_same_file(st: os.stat_result, expected: os.stat_result) -> None:
+    if not stat.S_ISREG(st.st_mode) or _file_identity(st) != _file_identity(expected):
+        raise CloudProviderError("local_file_changed", "本地文件在同步期间发生变化，请稍后重试")
+
+
+def _verify_part(
+    part: BinaryIO, expected_size: int, expected_sha1_lower: str, is_live: Callable[[], bool]
+) -> os.stat_result | None:
+    initial = os.fstat(part.fileno())
+    hasher = hashlib.sha1()
+    verified_len = 0
+    while True:
+        if not is_live():
+            return None
+        buf = part.read(TRANSFER_CHUNK_BYTES)
+        if not buf:
+            break
+        hasher.update(buf)
+        verified_len += len(buf)
+    _require_same_file(os.fstat(part.fileno()), initial)
+    if verified_len != expected_size:
+        raise CloudProviderError("network_error", f"下载文件大小不完整 ({verified_len}/{expected_size} B)，已保留断点供后续重试")
+    if expected_sha1_lower and hasher.hexdigest().lower() != expected_sha1_lower:
+        raise CloudProviderError("network_error", "下载文件 SHA-1 完整性校验不一致")
+    return initial
+
+
+def _publish_download(
+    part: BinaryIO, part_path: Path, dest_file: Path, verified: os.stat_result,
+    owner_ids: tuple[int, int] | None, *, provider_id: str = "",
+) -> None:
+    fd = part.fileno()
+    _require_same_file(os.fstat(fd), verified)
+    _require_same_file(os.lstat(part_path), verified)
+    if dest_file.is_symlink():
+        raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
+    # Verify and publish while the part is still private; only the complete file
+    # acquires the owner's public download mode. Own chmod/chown no longer alter
+    # ctime before the last integrity check.
+    os.fsync(fd)
+    _require_same_file(os.lstat(part_path), verified)
+    os.replace(part_path, dest_file)
+    try:
+        if owner_ids is not None:
+            os.fchown(fd, *owner_ids)
+        if hasattr(os, "fchmod"):
             os.fchmod(fd, 0o644)
-            os.replace(part_path, dest_file)
-        except OSError:
-            # Keep a failed publication private so the task can resume it.
+        else:
+            os.chmod(dest_file, 0o644)
+    except OSError as exc:
+        # The complete bytes are in place, but the final access mode is not
+        # established. Do not report completion; retain the transfer ledger so
+        # the ordinary retry path revalidates and publishes with correct access.
+        raise SecurityBoundaryError(
+            "DOWNLOAD_PUBLISHED_PERMISSIONS_FAILED",
+            "完整下载文件已发布，但权限设置失败，请检查数据池权限后重试",
+            int(HTTPStatus.CONFLICT),
+        ) from exc
+    if os.name == "posix":
+        # The rename has already committed. A filesystem that cannot sync
+        # directories must not make the caller treat it as an uncommitted part.
+        try:
+            dfd = os.open(dest_file.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
-                os.fchmod(fd, 0o600)
+                os.fsync(dfd)
             finally:
-                os.fchown(fd, original.st_uid, original.st_gid)
-            raise
-
+                os.close(dfd)
+        except OSError as exc:
+            _cs_log(provider_id, logging.WARNING, "download_directory_sync_failed",
+                    exc_type=type(exc).__name__, errno=exc.errno)
 
 class TransferIoGuard:
     """Coordinates local partial-artifact file descriptors and upload-session writes with session epochs.
@@ -360,6 +415,13 @@ class TransferIoGuard:
 
     def __init__(self, *, max_state_bytes: int = MAX_UPLOAD_STATE_JSON_BYTES) -> None:
         self.max_state_bytes = max(4096, int(max_state_bytes))
+
+    def upload_read(self):
+        """Standalone transfers don't need account/task quiescence tracking."""
+        return contextlib.nullcontext()
+
+    def ensure_download_space(self, needed_bytes: int) -> None:
+        """Production checks its data pool; standalone callers may supply their own policy."""
 
     def is_live(self) -> bool:
         return True
@@ -404,6 +466,8 @@ class TransferIoGuard:
             st_fd = os.fstat(fd)
             if not stat.S_ISREG(st_fd.st_mode):
                 raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件必须为常规文件")
+            if hasattr(os, "fchmod") and stat.S_IMODE(st_fd.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
             pfh = os.fdopen(fd, "r+b")
         except Exception:
             os.close(fd)
@@ -421,30 +485,12 @@ class TransferIoGuard:
     ) -> bool:
         if not self.is_live():
             return False
-        verify_sha1 = hashlib.sha1()
-        verified_len = 0
-        with _open_regular_file_rb(part_path) as vfh:
-            while True:
-                if not self.is_live():
-                    return False
-                vbuf = vfh.read(TRANSFER_CHUNK_BYTES)
-                if not vbuf:
-                    break
-                verify_sha1.update(vbuf)
-                verified_len += len(vbuf)
-        if verified_len != expected_size:
-            raise CloudProviderError(
-                "network_error",
-                f"下载文件大小不完整 ({verified_len}/{expected_size} B)，已保留断点供后续重试",
-            )
-        if expected_sha1_lower and verify_sha1.hexdigest().lower() != expected_sha1_lower:
-            raise CloudProviderError("network_error", "下载文件 SHA-1 完整性校验不一致")
-        if not self.is_live():
-            return False
-        if dest_file.is_symlink() or part_path.is_symlink():
-            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
-        _publish_download(part_path, dest_file, None)
-        return True
+        with _open_regular_file_rb(part_path) as part:
+            verified = _verify_part(part, expected_size, expected_sha1_lower, self.is_live)
+            if verified is None or not self.is_live():
+                return False
+            _publish_download(part, part_path, dest_file, verified, None)
+            return True
 
     def read_upload_state(
         self,
@@ -924,7 +970,7 @@ INTERNAL_STAGING_DIR_NAMES = frozenset(
 )
 
 
-def _collect_local_regular_files(host_nas_dir: Path) -> list[tuple[str, Path, int]]:
+def _collect_local_regular_files(host_nas_dir: Path) -> list[tuple[str, Path, int, os.stat_result]]:
     try:
         raw_st = os.lstat(host_nas_dir)
     except FileNotFoundError as exc:
@@ -965,7 +1011,7 @@ def _collect_local_regular_files(host_nas_dir: Path) -> list[tuple[str, Path, in
     if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
         raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "本地同步源目录存在非法符号链接")
 
-    collected: list[tuple[str, Path, int]] = []
+    collected: list[tuple[str, Path, int, os.stat_result]] = []
 
     def _walk(cur_dir: Path, rel_prefix: str) -> None:
         try:
@@ -1001,7 +1047,7 @@ def _collect_local_regular_files(host_nas_dir: Path) -> list[tuple[str, Path, in
             if stat.S_ISDIR(lst.st_mode):
                 _walk(child, rel_posix)
             elif stat.S_ISREG(lst.st_mode):
-                collected.append((rel_posix, child, int(lst.st_size)))
+                collected.append((rel_posix, child, int(lst.st_size), lst))
 
     _walk(save_root, "")
     return collected
@@ -1016,24 +1062,35 @@ PROVIDER_USER_AGENT = "XiaomiNASPluginHub/1.0"
 class _BoundedFileSliceReader:
     """Streams `[start_offset, start_offset + length)` from a file in <= 64 KiB chunks with O(1) memory."""
 
-    def __init__(self, file_path: Path, start_offset: int, length: int) -> None:
+    def __init__(self, file_path: Path, start_offset: int, length: int, guard: TransferIoGuard | None = None, expected: os.stat_result | None = None) -> None:
+        self._guard = guard
         self._fh = _open_regular_file_rb(file_path)
-        self._fh.seek(start_offset)
+        self._expected = expected or os.fstat(self._fh.fileno())
+        try:
+            _require_same_file(os.fstat(self._fh.fileno()), self._expected)
+            self._fh.seek(start_offset)
+        except BaseException:
+            self._fh.close()
+            raise
         self._remaining = max(0, int(length))
 
     def __len__(self) -> int:
         return self._remaining
 
     def read(self, amt: int = TRANSFER_CHUNK_BYTES) -> bytes:
+        if self._guard is not None and not self._guard.is_live():
+            raise _TransferJobAborted()
         if self._remaining <= 0:
             return b""
         want = TRANSFER_CHUNK_BYTES if amt is None or amt < 0 else min(int(amt), TRANSFER_CHUNK_BYTES)
         want = min(want, self._remaining)
-        chunk = self._fh.read(want)
+        with self._guard.upload_read() if self._guard is not None else contextlib.nullcontext():
+            chunk = self._fh.read(want)
         if not chunk:
-            self._remaining = 0
-            return b""
+            raise CloudProviderError("local_file_changed", "本地上传文件已截短，请稍后重试")
         self._remaining -= len(chunk)
+        if self._remaining == 0:
+            _require_same_file(os.fstat(self._fh.fileno()), self._expected)
         return chunk
 
     def close(self) -> None:
@@ -1046,12 +1103,16 @@ class _BoundedFileSliceReader:
         self.close()
 
 
-def _compute_file_sha1_and_pre128k_upper(file_path: Path) -> tuple[str, str]:
+def _compute_file_sha1_and_pre128k_upper(file_path: Path, guard: TransferIoGuard | None = None, expected: os.stat_result | None = None) -> tuple[str, str]:
     full_sha1 = hashlib.sha1()
     pre_sha1 = hashlib.sha1()
     pre_remaining = PRE_HASH_115_BYTES
-    with _open_regular_file_rb(file_path) as fh:
+    with guard.upload_read() if guard is not None else contextlib.nullcontext(), _open_regular_file_rb(file_path) as fh:
+        initial = expected or os.fstat(fh.fileno())
+        _require_same_file(os.fstat(fh.fileno()), initial)
         while True:
+            if guard is not None and not guard.is_live():
+                raise _TransferJobAborted()
             buf = fh.read(TRANSFER_CHUNK_BYTES)
             if not buf:
                 break
@@ -1060,15 +1121,16 @@ def _compute_file_sha1_and_pre128k_upper(file_path: Path) -> tuple[str, str]:
                 take = min(len(buf), pre_remaining)
                 pre_sha1.update(buf[:take])
                 pre_remaining -= take
+        _require_same_file(os.fstat(fh.fileno()), initial)
     return full_sha1.hexdigest().upper(), pre_sha1.hexdigest().upper()
 
 
-def _compute_range_sha1_upper(file_path: Path, start_inclusive: int, end_inclusive: int) -> str:
+def _compute_range_sha1_upper(file_path: Path, start_inclusive: int, end_inclusive: int, guard: TransferIoGuard | None = None, expected: os.stat_result | None = None) -> str:
     if start_inclusive < 0 or end_inclusive < start_inclusive:
         raise CloudProviderError("provider_error", "115 二次签名挑战区间非法")
     length = end_inclusive - start_inclusive + 1
     digest = hashlib.sha1()
-    with _BoundedFileSliceReader(file_path, start_inclusive, length) as reader:
+    with _BoundedFileSliceReader(file_path, start_inclusive, length, guard, expected) as reader:
         while True:
             buf = reader.read(TRANSFER_CHUNK_BYTES)
             if not buf:
@@ -1089,6 +1151,8 @@ def _validate_safe_remote_entry_name(raw_name: str) -> str:
         or raw_name in (".", "..")
     ):
         raise SecurityBoundaryError("CLOUD_PATH_TRAVERSAL_DENIED", f"远端文件或目录名称非法: {raw_name!r}")
+    if raw_name in INTERNAL_STAGING_DIR_NAMES or (raw_name.startswith((".115sync.", ".aliyundrivesync.")) and raw_name.endswith(".part")):
+        raise SecurityBoundaryError("CLOUD_RESERVED_LOCAL_NAME", f"云端条目使用本地插件保留名称: {raw_name!r}")
     return raw_name
 
 
@@ -1255,7 +1319,9 @@ def _verify_downloaded_local_file(
                 return False
             hasher.update(chunk)
             remaining -= len(chunk)
-        return hasher.hexdigest().lower() == expected_sha1_lower.lower()
+        return (_file_identity(os.fstat(fd)) == _file_identity(lst)
+                and _file_identity(os.lstat(dest_file)) == _file_identity(lst)
+                and hasher.hexdigest().lower() == expected_sha1_lower.lower())
     except OSError:
         return False
     finally:
@@ -1664,6 +1730,20 @@ class _HttpHttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         self.allowed_origins = allowed_origins
         super().__init__()
 
+    def http_error_302(self, req, fp, code, msg, headers):
+        # The stdlib drains redirect bodies with read() before following a hop.
+        # We use a fresh connection per hop; closing is enough, regardless of body size.
+        class NoDrain:
+            def read(self, size=-1):
+                return b"" if size < 0 else fp.read(size)
+
+            def __getattr__(self, name):
+                return getattr(fp, name)
+
+        return super().http_error_302(req, NoDrain(), code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
     def redirect_request(  # type: ignore[override]
         self,
         req: urllib.request.Request,
@@ -1806,6 +1886,7 @@ def _stream_download_with_range_and_verify(
                         "provider_error",
                         f"远端下载响应头 Content-Length 超出声明大小 ({write_offset + declared_len}/{expected_size} B)",
                     )
+            write_limit = expected_size
             if status_code == 206:
                 if local_start <= 0:
                     raise CloudProviderError(
@@ -1813,6 +1894,8 @@ def _stream_download_with_range_and_verify(
                         "未请求断点续传但存储节点返回 206 Partial Content",
                     )
                 raw_cr = resp.headers.get("Content-Range") if getattr(resp, "headers", None) is not None else None
+                if raw_cr is None:
+                    raise CloudProviderError("provider_error", "断点下载响应缺少 Content-Range")
                 if raw_cr is not None:
                     m_cr = re.fullmatch(
                         r"bytes\s+([0-9]+)-([0-9]+)/([0-9]+|\*)",
@@ -1839,6 +1922,7 @@ def _stream_download_with_range_and_verify(
                             "provider_error",
                             f"远端下载 Content-Range 结束偏移超出文件大小 ({cr_end}/{expected_size} B)",
                         )
+                    write_limit = cr_end + 1
                     if raw_cl is not None and declared_len >= 0 and declared_len != (cr_end - cr_start + 1):
                         raise CloudProviderError(
                             "provider_error",
@@ -1852,6 +1936,10 @@ def _stream_download_with_range_and_verify(
             ) as pfh:
                 if pfh is None:
                     return {"aborted": True, "offsetBytes": global_cursor + local_start}
+                previous_size = os.fstat(pfh.fileno()).st_size
+                if write_offset > previous_size:
+                    raise CloudProviderError("provider_error", "本地断点大小与云端响应不一致")
+                guard.ensure_download_space(max(0, expected_size - previous_size))
                 pfh.seek(write_offset)
                 pfh.truncate(write_offset)
                 cur_pos = write_offset
@@ -1887,11 +1975,11 @@ def _stream_download_with_range_and_verify(
                         continue
                     if not chunk:
                         break
-                    if cur_pos + len(chunk) > expected_size:
+                    if cur_pos + len(chunk) > write_limit:
                         pfh.flush()
                         raise CloudProviderError(
                             "provider_error",
-                            f"远端下载数据流超出声明大小 ({cur_pos + len(chunk)}/{expected_size} B)",
+                            f"远端下载数据流超出声明范围 ({cur_pos + len(chunk)}/{write_limit} B)",
                         )
                     chunk_deadline = time.monotonic() + timeout_sec
                     pfh.write(chunk)
@@ -1903,6 +1991,10 @@ def _stream_download_with_range_and_verify(
                 pfh.flush()
     except (SecurityBoundaryError, CloudProviderError):
         raise
+    except OSError as exc:
+        if exc.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
+            raise SecurityBoundaryError("INSUFFICIENT_POOL_STORAGE", "数据池空间或存储配额不足", 507) from exc
+        raise _map_storage_http_error(exc, fallback_mapper=map_http_error) from exc
     except Exception as exc:
         raise _map_storage_http_error(exc, fallback_mapper=map_http_error) from exc
 
@@ -2264,7 +2356,7 @@ class Open115TransferAdapter:
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
         local_entries = _collect_local_regular_files(host_nas_dir)
-        total_bytes = sum(sz for _, _, sz in local_entries)
+        total_bytes = sum(sz for _, _, sz, _ in local_entries)
         root_cid = self._resolve_folder_cid(access_token, cloud_path, ensure_create=True)
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
@@ -2278,7 +2370,7 @@ class Open115TransferAdapter:
         ledger = guard.read_transfer_ledger(upload_state_factory=upload_state_factory)
         raw_completed = ledger.get("completedFiles") if isinstance(ledger.get("completedFiles"), dict) else {}
         raw_partials = ledger.get("partialFiles") if isinstance(ledger.get("partialFiles"), list) else []
-        current_paths = {rel_p for rel_p, _, _ in local_entries}
+        current_paths = {rel_p for rel_p, _, _, _ in local_entries}
         for stale_rel in raw_partials:
             if isinstance(stale_rel, str) and stale_rel not in current_paths:
                 guard.clear_upload_state(f"115-up-{stale_rel}", upload_state_factory=upload_state_factory)
@@ -2312,10 +2404,10 @@ class Open115TransferAdapter:
         global_cursor = 0
         last_skip_pct = -1
 
-        for rel_posix, file_path, file_size in local_entries:
+        for rel_posix, file_path, file_size, file_identity in local_entries:
             if not guard.is_live():
                 return {"aborted": True, "offsetBytes": global_cursor}
-            file_sha1, pre_sha1 = _compute_file_sha1_and_pre128k_upper(file_path)
+            file_sha1, pre_sha1 = _compute_file_sha1_and_pre128k_upper(file_path, guard, file_identity)
             sess_key = f"115-up-{rel_posix}"
             saved_sess = (
                 guard.read_upload_state(sess_key, upload_state_factory=upload_state_factory)
@@ -2467,7 +2559,7 @@ class Open115TransferAdapter:
                     sign_val = _compute_range_sha1_upper(
                         file_path,
                         _parse_provider_int(s_raw, field_name="sign_check.start"),
-                        _parse_provider_int(e_raw, field_name="sign_check.end"),
+                        _parse_provider_int(e_raw, field_name="sign_check.end"), guard, file_identity,
                     )
                     init_form["sign_key"] = sign_key
                     init_form["sign_val"] = sign_val
@@ -2628,7 +2720,7 @@ class Open115TransferAdapter:
                 )
                 part_headers["Content-Length"] = str(part_len)
                 try:
-                    with _BoundedFileSliceReader(file_path, part_offset, part_len) as slice_reader:
+                    with _BoundedFileSliceReader(file_path, part_offset, part_len, guard, file_identity) as slice_reader:
                         part_req = urllib.request.Request(
                             part_url,
                             data=slice_reader,  # type: ignore[arg-type]
@@ -2640,6 +2732,8 @@ class Open115TransferAdapter:
                         ) as resp_part:
                             etag = str(resp_part.headers.get("ETag") or "").strip()
                             resp_part.read(4096)
+                except _TransferJobAborted:
+                    raise
                 except Exception as exc:
                     mapped_part_exc = _map_storage_http_error(
                         exc,
@@ -2878,8 +2972,13 @@ class Open115TransferAdapter:
                 str(done_rec.get("sha1") or "").strip().lower() if isinstance(done_rec, dict) else ""
             )
             check_sha1_115 = entry_sha1 or rec_sha1_115
-            if (
-                isinstance(done_rec, dict)
+            exact_local_match = (
+                rel_posix not in partial_files and re.fullmatch(r"[0-9a-f]{40}", entry_sha1) is not None
+                and _verify_downloaded_local_file(dest_file, expected_size=f_size,
+                    expected_sha1_lower=entry_sha1, recorded_stat=None, is_live=guard.is_live)
+            )
+            if exact_local_match or (
+                not exact_local_match and isinstance(done_rec, dict)
                 and str(done_rec.get("fileId") or "") == entry_fid
                 and int(done_rec.get("size", -1)) == f_size
                 and (not entry_sha1 or not rec_sha1_115 or rec_sha1_115 == entry_sha1)
@@ -2943,7 +3042,7 @@ class Open115TransferAdapter:
                 return {"aborted": True, "offsetBytes": global_cursor + local_start}
             if not isinstance(down_data, dict) or not down_data:
                 raise CloudProviderError("provider_error", "115 下载链接接口返回空对象")
-            fid_entry = down_data.get(entry_fid) or next(iter(down_data.values()), None)
+            fid_entry = down_data.get(entry_fid)
             if not isinstance(fid_entry, dict):
                 raise CloudProviderError("provider_error", "115 下载链接详情格式非法")
             url_holder = fid_entry.get("url")
@@ -3230,7 +3329,7 @@ class AliyunDriveOpenTransferAdapter:
         if not guard.is_live():
             return {"aborted": True, "offsetBytes": resume_offset_bytes}
         local_entries = _collect_local_regular_files(host_nas_dir)
-        total_bytes = sum(sz for _, _, sz in local_entries)
+        total_bytes = sum(sz for _, _, sz, _ in local_entries)
         drive_id = self.get_default_drive_id(access_token)
         root_folder_id = self._resolve_folder_id(access_token, drive_id, cloud_path, ensure_create=True)
         if not guard.is_live():
@@ -3245,7 +3344,7 @@ class AliyunDriveOpenTransferAdapter:
         ledger = guard.read_transfer_ledger(upload_state_factory=upload_state_factory)
         raw_completed = ledger.get("completedFiles") if isinstance(ledger.get("completedFiles"), dict) else {}
         raw_partials = ledger.get("partialFiles") if isinstance(ledger.get("partialFiles"), list) else []
-        current_paths = {rel_p for rel_p, _, _ in local_entries}
+        current_paths = {rel_p for rel_p, _, _, _ in local_entries}
         for stale_rel in raw_partials:
             if isinstance(stale_rel, str) and stale_rel not in current_paths:
                 guard.clear_upload_state(f"ali-up-{stale_rel}", upload_state_factory=upload_state_factory)
@@ -3279,10 +3378,10 @@ class AliyunDriveOpenTransferAdapter:
         global_cursor = 0
         last_skip_pct = -1
 
-        for rel_posix, file_path, file_size in local_entries:
+        for rel_posix, file_path, file_size, file_identity in local_entries:
             if not guard.is_live():
                 return {"aborted": True, "offsetBytes": global_cursor}
-            file_sha1, _ = _compute_file_sha1_and_pre128k_upper(file_path)
+            file_sha1, _ = _compute_file_sha1_and_pre128k_upper(file_path, guard, file_identity)
 
             sess_key = f"ali-up-{rel_posix}"
             saved_sess = (
@@ -3530,7 +3629,7 @@ class AliyunDriveOpenTransferAdapter:
                         "User-Agent": PROVIDER_USER_AGENT,
                     }
                     try:
-                        with _BoundedFileSliceReader(file_path, part_offset, part_len) as slice_reader:
+                        with _BoundedFileSliceReader(file_path, part_offset, part_len, guard, file_identity) as slice_reader:
                             put_req = urllib.request.Request(
                                 upload_url,
                                 data=slice_reader,  # type: ignore[arg-type]
@@ -3541,6 +3640,8 @@ class AliyunDriveOpenTransferAdapter:
                                 put_req, timeout=self.timeout_sec, opener=self._transfer_opener
                             ) as resp_put:
                                 resp_put.read(4096)
+                    except _TransferJobAborted:
+                        raise
                     except Exception as exc:
                         raise _map_storage_http_error(
                             exc,
@@ -3582,8 +3683,16 @@ class AliyunDriveOpenTransferAdapter:
                     ali_up_ledger.flush_header_if_changed()
                 raise
             comp_fid = str(comp_res.get("file_id") or "").strip()
-            if not comp_fid:
-                raise CloudProviderError("provider_error", "阿里云盘合并完成回执缺少 file_id")
+            if comp_fid != file_id:
+                raise CloudProviderError("provider_error", "阿里云盘合并完成回执 file_id 不一致")
+            if comp_res.get("size") is not None and _parse_provider_int(
+                comp_res["size"], field_name="size"
+            ) != file_size:
+                raise CloudProviderError("provider_error", "阿里云盘合并完成回执大小不一致")
+            comp_hash = str(comp_res.get("content_hash") or "").strip().upper()
+            if comp_hash and (str(comp_res.get("content_hash_name") or "sha1").strip().lower() != "sha1"
+                              or comp_hash != file_sha1):
+                raise CloudProviderError("provider_error", "阿里云盘合并完成回执 SHA-1 不一致")
             guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
             active_partials.discard(rel_posix)
             if not ali_up_ledger.record_completed(
@@ -3771,8 +3880,13 @@ class AliyunDriveOpenTransferAdapter:
                 str(done_rec.get("sha1") or "").strip().lower() if isinstance(done_rec, dict) else ""
             )
             check_sha1_ali = entry_sha1 or rec_sha1_ali
-            if (
-                isinstance(done_rec, dict)
+            exact_local_match = (
+                rel_posix not in partial_files and re.fullmatch(r"[0-9a-f]{40}", entry_sha1) is not None
+                and _verify_downloaded_local_file(dest_file, expected_size=f_size,
+                    expected_sha1_lower=entry_sha1, recorded_stat=None, is_live=guard.is_live)
+            )
+            if exact_local_match or (
+                not exact_local_match and isinstance(done_rec, dict)
                 and str(done_rec.get("fileId") or "") == entry_fid
                 and int(done_rec.get("size", -1)) == f_size
                 and (not entry_sha1 or not rec_sha1_ali or rec_sha1_ali == entry_sha1)
@@ -3995,7 +4109,7 @@ class RealHttpCloudProviderGateway:
                 else _read_http_error_body_safe(exc, max_bytes=8192)
             )
             err_body = raw_bytes.decode("utf-8", errors="ignore").lower()
-            if "client_id" in err_body or "invalid_app" in err_body or "app_id" in err_body:
+            if exc.code in (400, 401, 403) and _invalid_client_code(err_body):
                 return CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
             if exc.code in (401, 403):
                 return CloudProviderError("auth_expired", "登录授权已过期，请重新扫码授权")
@@ -4042,7 +4156,7 @@ class RealHttpCloudProviderGateway:
                 data = json.loads(resp.read(65536).decode("utf-8"))
         except urllib.error.HTTPError as exc:
             err_body = _read_http_error_body_safe(exc, max_bytes=8192).decode("utf-8", errors="ignore").lower()
-            if exc.code in (400, 401, 403, 404) or "invalid" in err_body or "client_id" in err_body:
+            if exc.code in (400, 401, 403) and _invalid_client_code(err_body):
                 raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入") from exc
             raise CloudProviderError("network_error", "暂时无法验证，请重试") from exc
         except CloudProviderError:
@@ -4051,18 +4165,18 @@ class RealHttpCloudProviderGateway:
             raise CloudProviderError("network_error", "暂时无法验证，请重试") from exc
 
         if isinstance(data, dict):
-            if data.get("state") is False or (data.get("state") == 0 and "state" in data):
-                raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
             err_code = str(data.get("code") or data.get("error") or "").lower()
-            if err_code and err_code not in ("0", "200", "ok"):
-                raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
+            if data.get("state") in (False, 0) or (err_code and err_code not in ("0", "200", "ok")):
+                if _invalid_client_code(err_code):
+                    raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
+                raise CloudProviderError("provider_error", "服务商暂未允许生成登录二维码，请稍后重试")
             inner = data.get("data") if isinstance(data.get("data"), dict) else data
             token = str(inner.get("uid") or inner.get("sid") or inner.get("device_code") or "").strip()
             qr_url = str(inner.get("qrcode") or inner.get("qrCodeUrl") or "").strip()
             qr_time = "" if inner.get("time") is None else str(inner.get("time")).strip()
             qr_sign = str(inner.get("sign") or "").strip()
             if provider_id == "115sync" and (not qr_time or not qr_sign):
-                raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
+                raise CloudProviderError("provider_error", "服务商返回的二维码信息不完整")
             if token and qr_url:
                 with self._pkce_lock:
                     if code_verifier:
@@ -4083,7 +4197,7 @@ class RealHttpCloudProviderGateway:
                     out_meta["qrTime"] = qr_time
                     out_meta["qrSign"] = qr_sign
                 return out_meta
-        raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入")
+        raise CloudProviderError("provider_error", "服务商返回的二维码信息不完整")
 
     def _fetch_account_profile(
         self,
@@ -4272,7 +4386,7 @@ class RealHttpCloudProviderGateway:
                     with self._pkce_lock:
                         self._pkce_verifiers.pop(qr_code_token, None)
                     return {"status": "expired"}
-                if "clientid" in err_lower or "client_id" in err_lower or "invalid_client" in err_lower:
+                if http_code in (400, 401, 403) and _invalid_client_code(err_lower):
                     raise CloudProviderError("invalid_app_id", "此 App ID 不可用，请核对后重新输入") from exc
                 raise CloudProviderError(
                     "network_error",
@@ -4673,7 +4787,7 @@ class CloudSyncBackend:
         self._checkpoint_saver_hook = checkpoint_saver_hook
         self._lock = threading.RLock()
         self._lifecycle_lock = threading.RLock()
-        self._refresh_locks: dict[str, threading.Lock] = {}
+        self._app_verify_seq = 0
         self._qr_poll_locks: dict[str, threading.Lock] = {}
         self._job_cond = threading.Condition(self._lock)
         self._active_io_handles: dict[str, int] = {}
@@ -4727,6 +4841,19 @@ class CloudSyncBackend:
         for th in (self._worker_thread, self._scheduler_thread):
             if th is not None and th.is_alive() and th is not cur:
                 th.join(timeout=2.0)
+
+        # One final best-effort attempt for provider-rotated credentials.
+        # If a lifecycle operation is already committing the state, let it finish.
+        if self._lifecycle_lock.acquire(blocking=False):
+            try:
+                with self._lock:
+                    if any(acct.get("tokenPersistPending") for acct in self._state["accounts"].values()):
+                        try:
+                            self._persist_locked()
+                        except (OSError, SecurityBoundaryError):
+                            _cs_log(self.provider_id, logging.WARNING, "token_save_pending_at_shutdown")
+            finally:
+                self._lifecycle_lock.release()
 
     @staticmethod
     def _account_storage_slug(account_id: str) -> str:
@@ -4912,7 +5039,11 @@ class CloudSyncBackend:
                 cleanup_incomplete = bool(acct.get("cleanupPendingArtifacts"))
                 token_persist_pending = bool(acct.get("tokenPersistPending"))
 
-            if exc_type:
+            if exc_type == "auth_expired" and isinstance(pending_qr, dict) and pending_qr.get("appId") == saved_app_id:
+                # The existing account remains attached until reauthorization
+                # completes, but the scheduler must still see auth_expired.
+                phase = "qr_connecting"
+            elif exc_type:
                 phase = "exception"
             elif active_acct_view is not None:
                 phase = "connected"
@@ -5035,6 +5166,9 @@ class CloudSyncBackend:
                 int(HTTPStatus.BAD_REQUEST),
             )
 
+        with self._lock:
+            self._app_verify_seq += 1
+            attempt, epoch = self._app_verify_seq, self._state["sessionEpoch"]
         # Step 1: Verify candidate App ID IN MEMORY against provider OAuth device flow first!
         try:
             qr_meta = self.gateway.verify_and_start_device_auth(self.provider_id, trimmed)
@@ -5048,6 +5182,8 @@ class CloudSyncBackend:
 
         # Step 2: Candidate App ID confirmed valid! If replacing an active session, pause & save checkpoints first.
         with self._lifecycle_lock, self._lock:
+            if attempt != self._app_verify_seq or epoch != self._state["sessionEpoch"]:
+                raise SecurityBoundaryError("stale_request", "验证期间会话或 App ID 选择已变化，请刷新", 409)
             old_app_id = str(self._state.get("savedAppId") or "")
             active_id = self._state.get("activeAccountId")
             snapshot_before = copy.deepcopy(self._state)
@@ -5141,7 +5277,7 @@ class CloudSyncBackend:
                 now = int(self.wall_clock())
                 prev_exc = self._state.get("exceptionType")
                 prev_pending = copy.deepcopy(self._state.get("pendingQr"))
-                self._state["exceptionType"] = None
+                self._state["exceptionType"] = prev_exc if prev_exc == "auth_expired" else None
                 self._state["pendingQr"] = {
                     "appId": saved_app_id,
                     "qrCodeToken": str(qr_meta["qrCodeToken"]),
@@ -5215,7 +5351,7 @@ class CloudSyncBackend:
 
     def poll_qr_session(self) -> dict[str, Any]:
         expired_early: tuple[dict[str, Any], str] | None = None
-        with self._lock:
+        with self._lifecycle_lock, self._lock:
             expected_epoch = int(self._state["sessionEpoch"])
             saved_app_id = str(self._state.get("savedAppId") or "").strip()
             pending = self._state.get("pendingQr")
@@ -5241,7 +5377,7 @@ class CloudSyncBackend:
 
         with self._get_qr_poll_lock(qr_token):
             expired_in_lock: dict[str, Any] | None = None
-            with self._lock:
+            with self._lifecycle_lock, self._lock:
                 if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
                     return {**self.get_status(), "pollStatus": "stale"}
                 pending_cur = self._state.get("pendingQr")
@@ -5423,14 +5559,6 @@ class CloudSyncBackend:
             )
             return auth_result
 
-    def _get_refresh_lock(self, account_id: str) -> threading.Lock:
-        with self._lock:
-            lock = self._refresh_locks.get(account_id)
-            if lock is None:
-                lock = threading.Lock()
-                self._refresh_locks[account_id] = lock
-            return lock
-
     def _try_refresh_account_token(
         self,
         *,
@@ -5442,8 +5570,10 @@ class CloudSyncBackend:
         refresh_fn = getattr(self.gateway, "refresh_access_token", None)
         if not callable(refresh_fn):
             return None
-        acct_refresh_lock = self._get_refresh_lock(account_id)
-        with acct_refresh_lock:
+        # A provider may rotate a single-use token. Finish that transaction
+        # before switching/logging out, so a failed switch cannot restore an
+        # already-consumed token. No transfer handle is held by either caller.
+        with self._lifecycle_lock:
             with self._lock:
                 if (
                     int(self._state["sessionEpoch"]) != expected_epoch
@@ -5986,18 +6116,18 @@ class CloudSyncBackend:
                 active_id = self._state.get("activeAccountId")
                 if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
                     return []
-                if self._state.get("exceptionType") in ("auth_expired", "app_id_invalid"):
-                    return []
                 acct = self._state["accounts"][active_id]
                 if acct.get("schedulerFrozen") or acct.get("cleanupPendingArtifacts"):
                     return []
-                dirty_reclaim = self._reclaim_deferred_partials_locked(acct, pool_ready=self.sandbox.is_pool_ready())
+                dirty_reclaim = False
+                if self._active_job is None and not self._active_io_handles:
+                    dirty_reclaim = self._reclaim_deferred_partials_locked(acct, pool_ready=self.sandbox.is_pool_ready())
                 if dirty_reclaim or acct.get("tokenPersistPending"):
                     try:
                         self._persist_locked()
                     except (OSError, SecurityBoundaryError):
                         pass
-                if not acct.get("accessToken"):
+                if self._state.get("exceptionType") in ("auth_expired", "app_id_invalid") or not acct.get("accessToken"):
                     return []
 
                 now = int(self.wall_clock())
@@ -6016,7 +6146,7 @@ class CloudSyncBackend:
                     if st_cur == "paused" and not task.get("interruptedByRestart") and not task.get("retryOnSchedule"):
                         continue
                     next_run = int(task.get("nextRunAt") or 0)
-                    if next_run <= 0:
+                    if next_run <= 0 or next_run - now > SCHEDULE_INTERVAL_SECONDS[sched]:
                         task["nextRunAt"] = now + SCHEDULE_INTERVAL_SECONDS[sched]
                         dirty_schedule = True
                         continue
@@ -6514,6 +6644,21 @@ class CloudSyncBackend:
                 return backend_ref.state_dir / "accounts" / acct_slug / "partials" / f"{task_id}-{safe_key}.upload-session.json"
 
             class _BackendJobIoGuard(TransferIoGuard):
+                @contextlib.contextmanager
+                def upload_read(self):
+                    # Count local reads, not the network wait between HTTP body reads.
+                    with backend_ref._lock:
+                        if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                            raise _TransferJobAborted()
+                        backend_ref._acquire_io_handle_locked(account_id, task_id)
+                    try:
+                        yield
+                    finally:
+                        backend_ref._release_io_handle(account_id, task_id)
+
+                def ensure_download_space(self, needed_bytes: int) -> None:
+                    backend_ref.sandbox.assert_pool_space_available(needed_bytes)
+
                 def is_live(self) -> bool:
                     with backend_ref._lock:
                         return backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq)
@@ -6550,6 +6695,8 @@ class CloudSyncBackend:
                                 st_fd = os.fstat(fd)
                                 if not stat.S_ISREG(st_fd.st_mode):
                                     raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "断点分片文件必须为常规文件")
+                                if hasattr(os, "fchmod") and stat.S_IMODE(st_fd.st_mode) != 0o600:
+                                    os.fchmod(fd, 0o600)
                                 pfh = os.fdopen(fd, "r+b")
                             except Exception:
                                 os.close(fd)
@@ -6581,33 +6728,17 @@ class CloudSyncBackend:
                         backend_ref._acquire_io_handle_locked(account_id, task_id)
 
                     try:
-                        verify_sha1 = hashlib.sha1()
-                        verified_len = 0
-                        with _open_regular_file_rb(part_path) as vfh:
-                            while True:
-                                if not self.is_live():
-                                    return False
-                                vbuf = vfh.read(TRANSFER_CHUNK_BYTES)
-                                if not vbuf:
-                                    break
-                                verify_sha1.update(vbuf)
-                                verified_len += len(vbuf)
-                        if verified_len != expected_size:
-                            raise CloudProviderError(
-                                "network_error",
-                                f"下载文件大小不完整 ({verified_len}/{expected_size} B)，已保留断点供后续重试",
-                            )
-                        if expected_sha1_lower and verify_sha1.hexdigest().lower() != expected_sha1_lower:
-                            raise CloudProviderError("network_error", "下载文件 SHA-1 完整性校验不一致")
-
-                        with backend_ref._lock:
-                            if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        with _open_regular_file_rb(part_path) as part:
+                            verified = _verify_part(part, expected_size, expected_sha1_lower, self.is_live)
+                            if verified is None:
                                 return False
-                            if dest_file.is_symlink() or part_path.is_symlink():
-                                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
-                            _publish_download(part_path, dest_file, download_owner)
-                            _unrecord_partial_locked(part_path)
-                            return True
+                            with backend_ref._lock:
+                                if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                                    return False
+                                _publish_download(part, part_path, dest_file, verified, download_owner,
+                                                  provider_id=backend_ref.provider_id)
+                                _unrecord_partial_locked(part_path)
+                                return True
                     finally:
                         backend_ref._release_io_handle(account_id, task_id)
 
@@ -6707,6 +6838,28 @@ class CloudSyncBackend:
                         )
                         return True
 
+                def _find_legacy_manifest_scopes(
+                    self,
+                    *, norm_cloud: str, target_root_id: str, exclude_scope: str,
+                    upload_state_factory: Callable[[str], Path] | None = None,
+                ) -> list[tuple[str, dict[str, Any]]]:
+                    if not self.is_live() or not target_root_id:
+                        return []
+                    m_dir = backend_ref.state_dir / "accounts" / acct_slug / "manifests"
+                    if m_dir.is_symlink() or not m_dir.is_dir():
+                        return []
+                    matches = []
+                    prefix = f"{task_id}-"
+                    suffix = "-header.manifest.json"
+                    for path in sorted(m_dir.glob(f"{prefix}*{suffix}")):
+                        scope = path.name[len(prefix):-len(suffix)]
+                        if scope == exclude_scope or not re.fullmatch(r"[0-9a-f]{16}", scope):
+                            continue
+                        doc = self._read_manifest_doc(f"{scope}-header")
+                        if isinstance(doc, dict) and doc.get("cloudPath") == norm_cloud and doc.get("targetRootId") == target_root_id:
+                            matches.append((scope, doc))
+                    return matches
+
                 def _clear_manifest_doc(
                     self,
                     manifest_key: str,
@@ -6731,7 +6884,6 @@ class CloudSyncBackend:
             job_io_guard = _BackendJobIoGuard()
 
             def _make_partial_file(rel_name: str) -> Path:
-                self.sandbox.assert_pool_space_available(TRANSFER_CHUNK_BYTES)
                 safe_rel = re.sub(r"[^A-Za-z0-9._-]", "_", rel_name)[:56] or "chunk"
                 rel_digest = hashlib.sha1(rel_name.encode("utf-8")).hexdigest()[:16]
                 part_path = (

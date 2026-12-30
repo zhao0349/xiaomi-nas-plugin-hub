@@ -43,6 +43,35 @@ class HubDeployTest(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._tmp_dir.cleanup()
 
+    def test_catalog_publish_failure_restores_previous_public_index(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, dest = root / "source", root / "catalog"
+            source.mkdir()
+            dest.mkdir()
+            (source / "catalog.json").write_text("new", encoding="utf-8")
+            (dest / "catalog.json").write_text("old", encoding="utf-8")
+            (dest / "old-icon").write_text("old icon", encoding="utf-8")
+
+            real_replace = os.replace
+
+            def fail_publish(src, dst):
+                if Path(dst) == dest and (Path(src) / "catalog.json").read_text(encoding="utf-8") == "new":
+                    raise OSError("injected catalog publish failure")
+                return real_replace(src, dst)
+
+            with patch.object(deploy_mod.os, "replace", side_effect=fail_publish):
+                with self.assertRaisesRegex(OSError, "injected catalog publish failure"):
+                    deploy_mod._sync_clean_catalog_dir(source, dest)
+            self.assertEqual((dest / "catalog.json").read_text(encoding="utf-8"), "old")
+            self.assertTrue((dest / "old-icon").is_file())
+            self.assertFalse(list(root.glob(".catalog.stage-*")))
+
+            deploy_mod._sync_clean_catalog_dir(source, dest)
+            self.assertEqual((dest / "catalog.json").read_text(encoding="utf-8"), "new")
+            self.assertFalse((dest / "old-icon").exists())
+            self.assertFalse(list(root.glob(".catalog.stage-*")))
+
     def test_preflight_is_read_only_and_reports_checks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "nas"
@@ -296,6 +325,62 @@ class HubDeployTest(unittest.TestCase):
             self.assertTrue(deployed_sh.is_file())
             self.assertNotIn(b"\r\n", deployed_sh.read_bytes())
 
+    def test_upgrade_rollback_stops_hub_and_validates_before_nginx_reload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deploy_mod.deploy_install(user_id="u10001", catalog_dir=self._cat_v1, root=root,
+                                      public_key_sha256=self._fp_v1,
+                                      initial_password_reader=lambda: "Initial test password")
+            calls = []
+            fail_health = deploy_mod.DeployError("HEALTH_FAILED", "simulated")
+            with (patch.object(deploy_mod, "_validate_root", return_value=(root.resolve(), False)),
+                  patch.object(deploy_mod, "_run_preflight_or_raise", return_value={"checks": [], "ok": True, "summary": {}}),
+                  patch.object(deploy_mod, "_verify_anchor_permissions"),
+                  patch.object(deploy_mod, "find_systemctl", return_value="test-systemctl"),
+                  patch.object(deploy_mod, "find_nginx", return_value="test-nginx"),
+                  patch.object(deploy_mod, "_hub_was_active", return_value=True),
+                  patch.object(deploy_mod, "_run_sys", side_effect=lambda argv, **_: calls.append(argv)),
+                  patch.object(deploy_mod, "_probe_hub_health", side_effect=fail_health)):
+                with self.assertRaises(deploy_mod.DeployError):
+                    deploy_mod.deploy_upgrade(user_id="u10001", catalog_dir=self._cat_v11, root=root)
+            rollback = calls[calls.index(["test-systemctl", "stop", "xiaomi-plugin-hub.service"]):]
+            self.assertEqual(rollback, [
+                ["test-systemctl", "stop", "xiaomi-plugin-hub.service"], ["test-systemctl", "daemon-reload"],
+                ["test-nginx", "-t"], ["test-systemctl", "reload", "nginx"],
+                ["test-systemctl", "restart", "xiaomi-plugin-hub.service"],
+            ])
+
+    def test_persistent_nginx_failure_does_not_take_down_previous_hub(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deploy_mod.deploy_install(user_id="u10001", catalog_dir=self._cat_v1, root=root,
+                                      public_key_sha256=self._fp_v1,
+                                      initial_password_reader=lambda: "Initial test password")
+            for after_switch, active in ((False, True), (True, True), (True, False)):
+                with self.subTest(after_switch=after_switch, active=active):
+                    calls = []
+                    def run(argv, *, check_label):
+                        calls.append(argv)
+                        if argv == ["nginx-test", "-t"] and (not after_switch or check_label.startswith("rollback")):
+                            raise deploy_mod.DeployError("SYSTEM_COMMAND_FAILED", "invalid unrelated nginx config")
+                    with (patch.object(deploy_mod, "_validate_root", return_value=(root.resolve(), False)),
+                          patch.object(deploy_mod, "_run_preflight_or_raise", return_value={"summary": {}}),
+                          patch.object(deploy_mod, "_verify_anchor_permissions"),
+                          patch.object(deploy_mod, "find_systemctl", return_value="test-ctl"),
+                          patch.object(deploy_mod, "find_nginx", return_value="nginx-test"),
+                          patch.object(deploy_mod, "_hub_was_active", return_value=active),
+                          patch.object(deploy_mod, "_run_sys", side_effect=run),
+                          patch.object(deploy_mod, "_probe_hub_health", side_effect=deploy_mod.DeployError("HEALTH_FAILED", "fixture"))):
+                        with self.assertRaises(deploy_mod.DeployError) as caught:
+                            deploy_mod.deploy_upgrade(user_id="u10001", catalog_dir=self._cat_v11, root=root)
+                    self.assertEqual(caught.exception.code, "ROLLBACK_INCOMPLETE")
+                    self.assertTrue(Path(caught.exception.details["backupPath"]).is_dir())
+                    self.assertEqual(calls.count(["nginx-test", "-t"]), 2)
+                    self.assertEqual(calls.count(["test-ctl", "reload", "nginx"]), int(after_switch))
+                    self.assertEqual(calls.count(["test-ctl", "stop", "xiaomi-plugin-hub.service"]), int(after_switch))
+                    self.assertEqual(calls.count(["test-ctl", "restart", "xiaomi-plugin-hub.service"]),
+                                     int(after_switch) + int(after_switch and active))
+
     def test_upgrade_anchor_reuse_explicit_rotation_and_atomic_rollback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "nas"
@@ -414,10 +499,10 @@ class HubDeployTest(unittest.TestCase):
 
             replace_path = deploy_mod._replace_tree_or_file
 
-            def fail_catalog_restore(src: Path, dst: Path) -> None:
+            def fail_catalog_restore(src: Path, dst: Path, **kwargs) -> None:
                 if src.name == "catalog" and src.parent.name.startswith(".deploy-backup-"):
                     raise OSError("simulated catalog restore failure")
-                replace_path(src, dst)
+                replace_path(src, dst, **kwargs)
 
             with patch.object(deploy_mod, "_replace_tree_or_file", side_effect=fail_catalog_restore):
                 with self.assertRaises(deploy_mod.DeployError) as incomplete:
@@ -485,6 +570,15 @@ class HubDeployTest(unittest.TestCase):
             stale_repair_dir.mkdir(parents=True, exist_ok=True)
             (stale_repair_dir / "marker.txt").write_text("stale", encoding="utf-8")
 
+            current = hub_root / "current"
+            current.rename(hub_root / "held")
+            try:
+                with self.assertRaises(deploy_mod.DeployError) as missing_runtime:
+                    deploy_mod.deploy_repair(user_id="u10001", root=root, dry_run=True)
+                self.assertEqual(missing_runtime.exception.code, "HUB_RUNTIME_MISSING")
+                self.assertFalse(current.exists())
+            finally:
+                (hub_root / "held").rename(current)
             dry_rep = deploy_mod.deploy_repair(user_id="u10001", root=root, dry_run=True)
             self.assertTrue(dry_rep["dryRun"])
             self.assertFalse((root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf").exists())
@@ -500,6 +594,20 @@ class HubDeployTest(unittest.TestCase):
             preflight_after = deploy_mod.run_preflight(root, user_id="u10001")
             self.assertFalse(any(c["id"] == "stale_deploy_backup" for c in preflight_after["checks"]))
             self.assertTrue((root / "etc/nginx/conf.d/luci/xiaomi-plugin-hub.conf").is_file())
+            malformed_gate = hub_root / "native-projections.json"
+            gate_bytes = malformed_gate.read_bytes() if malformed_gate.exists() else None
+            malformed_gate.unlink(missing_ok=True)
+            malformed_gate.mkdir()
+            try:
+                for dry in (True, False):
+                    with self.assertRaises(deploy_mod.DeployError):
+                        deploy_mod.deploy_uninstall(user_id="u10001", root=root, uninstall_plugins=True, dry_run=dry)
+                    self.assertIn("demoapp", inst.installed())
+            finally:
+                malformed_gate.rmdir()
+                if gate_bytes is not None:
+                    malformed_gate.write_bytes(gate_bytes)
+
             self.assertTrue((root / "home/u10001/plugin/demoapp/src/ui/index.html").is_file())
 
             # Uninstall preserves trust anchor, security state, and plugin by default

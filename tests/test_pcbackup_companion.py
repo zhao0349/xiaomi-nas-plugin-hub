@@ -7,8 +7,10 @@ import contextlib
 import hashlib
 import io
 import json
+import multiprocessing
 import os
 import secrets
+import sqlite3
 import socket
 import ssl
 import subprocess
@@ -19,13 +21,15 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from companion.pcbackup import scanner
 from companion.pcbackup.cache_db import CacheDB
 from companion.pcbackup.cli import main as companion_cli_main
-from companion.pcbackup.config import PairingBundleError, parse_pairing_bundle
+from companion.pcbackup.config import CompanionConfigStore, PairingBundleError, parse_pairing_bundle
 from companion.pcbackup.engine import CompanionController
 from companion.pcbackup.gui_entry import main as companion_gui_main
 from companion.pcbackup.paths import LocalPathSecurityError
@@ -41,13 +45,404 @@ from companion.pcbackup.tls_client import (
 from hub.native_entry import page_request
 from hub.server import create_lan_ssl_context, ensure_lan_tls_certificate
 from scripts.build_pcbackup_companion import package_and_sign_companion_dir
-from scripts.verify_pcbackup_companion import CompanionVerificationError, verify_companion_release
-from tests._pcbackup_tls import start_live_tls_nas
+from scripts.verify_pcbackup_companion import CompanionVerificationError, _scan_companion_zip, verify_companion_release
+from tests._pcbackup_tls import observe_single_tls_peer, start_live_tls_nas
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def _config_writer_process(data_dir, operation, value, started, completed, release=None) -> None:
+    from companion.pcbackup import config as config_mod
+
+    ctrl = CompanionController(data_dir=data_dir)
+    try:
+        if operation == "authorize":
+            real_write = config_mod.atomic_write_bytes
+
+            def pause_before_write(*args, **kwargs):
+                started.set()
+                if not release.wait(20):
+                    raise RuntimeError("Timed out waiting for configuration write test")
+                return real_write(*args, **kwargs)
+
+            with mock.patch.object(config_mod, "atomic_write_bytes", side_effect=pause_before_write):
+                ctrl.authorize_directory(value)
+        elif operation == "pair":
+            real_save = ctrl.secrets_store.save_token
+
+            def pause_after_save(**kwargs):
+                real_save(**kwargs)
+                started.set()
+                if not release.wait(20):
+                    raise RuntimeError("Timed out waiting for credential write test")
+
+            with mock.patch.object(ctrl.secrets_store, "save_token", side_effect=pause_after_save), \
+                    mock.patch.object(PinnedNasClient, "exchange_pairing", return_value={
+                        "deviceId": "synthetic-device", "deviceToken": "synthetic-token-only-for-test",
+                    }), mock.patch.object(ctrl, "refresh_from_nas"):
+                ctrl.pair_with_bundle(value)
+        else:
+            started.set()
+            if operation == "unpair":
+                ctrl.unpair()
+            else:
+                ctrl.revoke_directory(value)
+                ctrl.set_local_paused("pc-job-1", True)
+        completed.set()
+    finally:
+        ctrl.close()
+
+
+class ConfigWriteConcurrencyTest(unittest.TestCase):
+    def _assert_serialized_writes(self, data_dir, first_op, first_value, second_op, second_value):
+        ctx = multiprocessing.get_context("spawn")
+        writing, first_done, second_started, second_done, release = (ctx.Event() for _ in range(5))
+        a = ctx.Process(target=_config_writer_process,
+                        args=(data_dir, first_op, first_value, writing, first_done, release))
+        b = ctx.Process(target=_config_writer_process,
+                        args=(data_dir, second_op, second_value, second_started, second_done))
+        a.start()
+        try:
+            self.assertTrue(writing.wait(15))
+            b.start()
+            self.assertTrue(second_started.wait(15))
+            self.assertFalse(second_done.wait(2), "A concurrent writer bypassed the configuration transaction")
+            release.set()
+            self.assertTrue(first_done.wait(15))
+            self.assertTrue(second_done.wait(15))
+        finally:
+            release.set()
+            for worker in (a, b):
+                if worker.pid is not None:
+                    worker.join(15)
+                    if worker.is_alive():
+                        worker.terminate()
+                        worker.join(5)
+            self.assertEqual(a.exitcode, 0)
+            if b.pid is not None:
+                self.assertEqual(b.exitcode, 0)
+
+    def test_edit_preserves_unreadable_or_malformed_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            store = CompanionConfigStore(path)
+            with store.edit() as cfg:
+                cfg.deviceId = "paired-fixture"
+            store.authorize_directory(tmp)
+            paired = path.read_bytes()
+            with mock.patch.object(Path, "read_text", side_effect=PermissionError("busy")), self.assertRaises(PermissionError):
+                with store.edit() as cfg:
+                    cfg.globalLocalPaused = True
+            self.assertEqual(path.read_bytes(), paired)
+            self.assertEqual(store.config.deviceId, "paired-fixture")
+            self.assertEqual(len(store.config.authorizedSources), 1)
+            for invalid in (b'{"deviceId":', b"[]", b'{"authorizedSources": "bad"}'):
+                with self.subTest(invalid=invalid):
+                    path.write_bytes(invalid)
+                    with self.assertRaises(ValueError), store.edit() as cfg:
+                        cfg.globalLocalPaused = True
+                    self.assertEqual(path.read_bytes(), invalid)
+
+    def test_concurrent_pair_and_unpair_keep_credentials_consistent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            bundle = "XMHUB-PAIR-V1:" + base64.urlsafe_b64encode(json.dumps({
+                "v": 1, "nasUrl": "https://example.invalid:18443", "certSha256": "a" * 64,
+                "pairCode": "synthetic-pairing-example", "expiresAt": int(time.time()) + 60,
+            }).encode("utf-8")).decode("ascii").rstrip("=")
+            # Pause pairing after its local credential write. Unpair must
+            # wait for the matching config write, not delete the credential
+            # and then leave an already-paired configuration on disk.
+            self._assert_serialized_writes(data_dir, "pair", bundle, "unpair", None)
+            ctrl = CompanionController(data_dir=data_dir)
+            try:
+                self.assertEqual(ctrl.config_store.config.deviceId, "")
+                self.assertIsNone(ctrl.secrets_store.load_token())
+            finally:
+                ctrl.close()
+
+    def test_repair_and_unpair_publish_config_before_retiring_credential(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = "XMHUB-PAIR-V1:" + base64.urlsafe_b64encode(json.dumps({
+                "v": 1, "nasUrl": "https://example.invalid:18443", "certSha256": "a" * 64,
+                "pairCode": "synthetic-pairing-example", "expiresAt": int(time.time()) + 60,
+            }).encode()).decode().rstrip("=")
+            ctrl = CompanionController(data_dir=tmp)
+            tokens = ["synthetic-old-device-token", "synthetic-new-device-token"]
+            def pair(i):
+                with mock.patch.object(PinnedNasClient, "exchange_pairing", return_value={
+                    "deviceId": "same-test-device", "deviceToken": tokens[i],
+                }), mock.patch.object(ctrl, "refresh_from_nas"):
+                    ctrl.pair_with_bundle(bundle)
+            try:
+                pair(0)
+                ctrl.secrets_store.pending.write_bytes(b"unfinished")
+                with mock.patch("companion.pcbackup.config.atomic_write_bytes", side_effect=OSError("busy")):
+                    with self.assertRaises(OSError):
+                        pair(1)
+                    with self.assertRaises(OSError):
+                        ctrl.unpair()
+                ctrl.close()
+                ctrl = CompanionController(data_dir=tmp)
+                self.assertEqual(ctrl._make_client().device_token, tokens[0])
+                with mock.patch.object(ctrl.secrets_store, "promote_pending", side_effect=OSError("busy")):
+                    pair(1)
+                ctrl.close()
+                ctrl = CompanionController(data_dir=tmp)
+                self.assertEqual(ctrl._make_client().device_token, tokens[1])
+                with mock.patch("companion.pcbackup.config.atomic_write_bytes", side_effect=OSError("busy")):
+                    with self.assertRaises(OSError):
+                        pair(0)
+                self.assertEqual(ctrl._make_client().device_token, tokens[1])
+                ctrl.unpair()
+                self.assertFalse(ctrl.secrets_store.secrets_file.exists())
+                self.assertFalse(ctrl.secrets_store.pending.exists())
+            finally:
+                ctrl.close()
+
+    def test_staged_credential_is_rejected_by_release_scanner(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SecretsStore(Path(tmp) / "secrets.dpapi")
+            archive = Path(tmp) / "fixture.zip"
+            with zipfile.ZipFile(archive, "w") as zp:
+                zp.writestr("app/" + store.pending.name, b"fixture")
+            with self.assertRaisesRegex(CompanionVerificationError, "forbidden secret/server file"):
+                _scan_companion_zip(archive, "gui", "cli")
+
+    def test_config_lock_rejects_existing_reparse_but_can_be_created(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CompanionConfigStore(Path(tmp) / "config.json")
+            with store.edit():
+                pass
+            with mock.patch("companion.pcbackup.config.is_reparse_or_symlink", return_value=True):
+                with self.assertRaises(LocalPathSecurityError), store.edit():
+                    pass
+
+    def test_changed_lock_identity_does_not_commit_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = CompanionConfigStore(Path(tmp) / "config.json")
+            with store.edit() as cfg:
+                cfg.deviceName = "unchanged"
+            another = Path(tmp) / "another.lock"
+            another.touch()
+            with mock.patch("companion.pcbackup.config.os.fstat", return_value=another.stat()):
+                with self.assertRaises(LocalPathSecurityError), store.edit() as cfg:
+                    cfg.deviceName = "updated"
+            self.assertEqual(CompanionConfigStore(store.config_file).config.deviceName, "unchanged")
+
+    def test_unpair_reports_uncleared_slots_without_disclosing_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ctrl = CompanionController(data_dir=tmp)
+            try:
+                slots = ctrl.secrets_store
+                slots.pending.write_text("pending fixture", encoding="utf-8")
+                slots.secrets_file.write_text("current fixture", encoding="utf-8")
+                real_unlink = Path.unlink
+                def deny_current(path, *args, **kwargs):
+                    if path == slots.secrets_file:
+                        raise PermissionError("private-path-test-marker")
+                    return real_unlink(path, *args, **kwargs)
+                with mock.patch("companion.pcbackup.secrets_store.is_reparse_or_symlink",
+                                side_effect=lambda path, *args: path == slots.pending), \
+                        mock.patch.object(Path, "unlink", deny_current):
+                    ctrl.unpair()
+                self.assertTrue(slots.pending.exists())
+                self.assertTrue(slots.secrets_file.exists())
+                self.assertFalse(ctrl.config_store.config.deviceId)
+                log = ctrl.paths.log_file.read_text(encoding="utf-8")
+                self.assertIn("pending", log)
+                self.assertIn("PermissionError", log)
+                self.assertNotIn("private-path-test-marker", log)
+            finally:
+                ctrl.close()
+
+    def test_sqlite_write_contention_preserves_hashes_and_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cache.sqlite3"
+            db = CacheDB(path)
+            lock = sqlite3.connect(path)
+            try:
+                row = ("source", "item", 1, 1, "fixture-hash", 1, "identity")
+                db.upsert_hashes([row])
+                db.record_run(run_id="original", job_id="job", started_at=1, finished_at=2, phase="done", summary={})
+                db._conn.execute("PRAGMA busy_timeout=1")
+                old_conn = db._conn
+                lock.execute("BEGIN IMMEDIATE")
+                with self.assertRaises(sqlite3.OperationalError):
+                    db.upsert_hashes([row])
+                self.assertIs(db._conn, old_conn)
+                self.assertFalse(old_conn.in_transaction)
+                lock.rollback()
+                self.assertEqual(db.get_cached_hash(source_id="source", rel_path="item", size=1,
+                                                   mtime_ns=1, identity="identity"), "fixture-hash")
+                self.assertEqual(db.list_runs()[0]["runId"], "original")
+                self.assertEqual(db.corrupt_recoveries, 0)
+                self.assertFalse(list(path.parent.glob("*.corrupt.*")))
+            finally:
+                lock.close()
+                db.close()
+
+    def test_concurrent_authorization_and_revocation_preserve_latest_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "companion"
+            old_dir, new_dir = root / "old", root / "new"
+            old_dir.mkdir()
+            new_dir.mkdir()
+            ctrl = CompanionController(data_dir=data_dir)
+            try:
+                source_id = ctrl.authorize_directory(old_dir)["sourceId"]
+            finally:
+                ctrl.close()
+
+            # Process A pauses at its real atomic-write call, after obtaining
+            # its configuration snapshot. Process B must not write a conflicting
+            # update until A commits; without the lock, A can restore B's
+            # revoked authorization when it writes its older snapshot.
+            self._assert_serialized_writes(data_dir, "authorize", new_dir, "revoke", source_id)
+
+            ctrl = CompanionController(data_dir=data_dir)
+            try:
+                with self.assertRaises(LocalPathSecurityError) as caught:
+                    ctrl.config_store.resolve_authorized_source(source_id)
+                self.assertEqual(caught.exception.code, "SOURCE_REVOKED")
+                cfg = ctrl.config_store.config
+                self.assertTrue(any(s.rootPath == str(new_dir.resolve()) and not s.revoked
+                                    for s in cfg.authorizedSources))
+                self.assertIn("pc-job-1", cfg.localPausedJobs)
+            finally:
+                ctrl.close()
+
+
 class PcBackupCompanionTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows-native DPAPI test")
+    def test_dpapi_refuses_ui_and_reports_native_error_for_invalid_fixture(self):
+        from companion.pcbackup import secrets_store
+        self.assertEqual(secrets_store._DPAPI_USER_SCOPE_FLAGS, 1)
+        self.assertEqual(secrets_store.dpapi_unprotect_bytes(secrets_store.dpapi_protect_bytes(b"fixture")), b"fixture")
+        with self.assertRaisesRegex(secrets_store.SecretsStoreError, r"CryptUnprotectData failed: err=[1-9][0-9]*"):
+            secrets_store.dpapi_unprotect_bytes(b"not a DPAPI blob")
+
+    def test_atomic_config_writes_use_distinct_exclusive_temporary_files(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from companion.pcbackup.paths import atomic_write_bytes
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state.json"
+            inputs=[bytes([65+i])*10000 for i in range(8)]
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(lambda data:atomic_write_bytes(path,data),inputs))
+            self.assertIn(path.read_bytes(),inputs)
+            self.assertEqual(list(path.parent.glob(".state.json.*.tmp")),[])
+
+    def test_atomic_config_write_retries_only_windows_sharing_errors(self) -> None:
+        from companion.pcbackup import paths
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            original = b"previous contents"
+            replacement = b"new contents"
+            real_replace = os.replace
+            for winerror in (5, 32):
+                with self.subTest(transient=winerror):
+                    path.write_bytes(original)
+                    denied = PermissionError("simulated Windows sharing conflict")
+                    denied.winerror = winerror
+                    attempts = []
+
+                    def replace(src, dst):
+                        attempts.append(src)
+                        self.assertEqual(path.read_bytes(), original)
+                        self.assertEqual(Path(src).read_bytes(), replacement)
+                        if len(attempts) == 1:
+                            raise denied
+                        real_replace(src, dst)
+
+                    with mock.patch.object(paths.os, "replace", side_effect=replace), mock.patch.object(paths.time, "sleep"):
+                        paths.atomic_write_bytes(path, replacement)
+                    self.assertEqual(len(attempts), 2)
+                    self.assertEqual(attempts[0], attempts[1])
+                    self.assertEqual(path.read_bytes(), replacement)
+                    self.assertEqual(list(path.parent.glob(".state.json.*.tmp")), [])
+
+            path.write_bytes(original)
+            for winerror, expected_attempts in ((5, 6), (32, 6), (None, 1)):
+                with self.subTest(persistent=winerror):
+                    denied = PermissionError("simulated persistent failure")
+                    if winerror is not None:
+                        denied.winerror = winerror
+                    with mock.patch.object(paths.os, "replace", side_effect=denied) as replace, mock.patch.object(paths.time, "sleep"):
+                        with self.assertRaises(PermissionError):
+                            paths.atomic_write_bytes(path, replacement)
+                    self.assertEqual(replace.call_count, expected_attempts)
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(list(path.parent.glob(".state.json.*.tmp")), [])
+
+    def test_certificate_leaf_fingerprint_matches_comment_and_chain(self):
+        from hub.security import leaf_certificate_sha256
+        from hub.native_entry import _read_lan_tls_cert_sha256
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            cert=root/"cert.pem"; key=root/"key.pem"
+            ensure_lan_tls_certificate(cert,key,extra_sans=["IP:127.0.0.1"])
+            pem=cert.read_text()
+            expected=leaf_certificate_sha256(pem)
+            cert.write_text("# normal PEM comment\n"+pem+pem)
+            self.assertEqual(_read_lan_tls_cert_sha256(cert_path=cert),expected)
+
+    def test_cache_replacement_with_preserved_timestamp_misses(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            source=root/"data"; source.mkdir()
+            path=source/"a.txt"; path.write_bytes(b"one")
+            old_time=time.time_ns()-5_000_000_000
+            os.utime(path,ns=(old_time,old_time))
+            # SQLite must release its handles before the temporary directory is removed.
+            with contextlib.closing(CacheDB(root/"cache.sqlite3")) as cache:
+                src=SimpleNamespace(rootPath=str(source),sourceId="fixture")
+                first=scan_authorized_directory(src,cache_db=cache)
+                replacement=source/"replacement";replacement.write_bytes(b"two")
+                os.utime(replacement,ns=(old_time,old_time))
+                replacement.replace(path)
+                second=scan_authorized_directory(src,cache_db=cache)
+                self.assertEqual(first.files[0].sha256,hashlib.sha256(b"one").hexdigest())
+                self.assertEqual(second.files[0].sha256,hashlib.sha256(b"two").hexdigest())
+
+    def test_cached_hash_after_in_place_rewrite_with_restored_mtime(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            data.mkdir()
+            path = data / "fixture"
+            path.write_bytes(b"one")
+            stamp = time.time_ns() - 5_000_000_000
+            os.utime(path, ns=(stamp, stamp))
+            before = path.stat()
+            source = SimpleNamespace(rootPath=str(data), sourceId="fixture")
+            with contextlib.closing(CacheDB(root / "cache.db")) as cache:
+                def scan():
+                    return scan_authorized_directory(source, cache_db=cache).files[0].sha256
+
+                with mock.patch.object(scanner, "_hash_open_fd", wraps=scanner._hash_open_fd) as read:
+                    self.assertEqual(scan(), hashlib.sha256(b"one").hexdigest())
+                    self.assertEqual(scan(), hashlib.sha256(b"one").hexdigest())
+                    self.assertEqual(read.call_count, 1, "unchanged file should hit the cache")
+                    # Keep this file object, its size and its last-write timestamp.
+                    time.sleep(0.03)
+                    with path.open("r+b") as out:
+                        out.write(b"two")
+                    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    after = path.stat()
+                    self.assertEqual((before.st_ino, before.st_mtime_ns), (after.st_ino, after.st_mtime_ns))
+                    self.assertEqual(scan(), hashlib.sha256(b"two").hexdigest())
+                    self.assertEqual(read.call_count, 2)
+                    # A filesystem without a change token must rehash, even
+                    # when a matching path/size/mtime row is already present.
+                    with mock.patch.object(scanner, "_file_identity", return_value=None):
+                        self.assertEqual(scan(), hashlib.sha256(b"two").hexdigest())
+                    self.assertEqual(read.call_count, 3)
+
     def test_web_link_can_only_open_the_gui(self) -> None:
         with mock.patch("companion.pcbackup.gui_entry.companion_main", return_value=0) as run:
             for args in (["xmhub-pcbackup://pair"], ["xmhub-pcbackup://open?folder=test"],
@@ -93,52 +488,18 @@ class PcBackupCompanionTest(unittest.TestCase):
             cert_path, key_path = root / "mitm-cert.pem", root / "mitm-key.pem"
             ensure_lan_tls_certificate(cert_path, key_path, extra_sans=["IP:127.0.0.1"])
             srv_ctx = create_lan_ssl_context(cert_path, key_path)
-            received_plaintext = bytearray()
-            srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv_sock.bind(("127.0.0.1", 0))
-            srv_sock.listen(5)
-            port = srv_sock.getsockname()[1]
-
-            stop_flag = threading.Event()
-
-            def _serve_once() -> None:
-                while not stop_flag.is_set():
-                    srv_sock.settimeout(0.2)
-                    try:
-                        cli, _ = srv_sock.accept()
-                    except TimeoutError:
-                        continue
-                    except OSError:
-                        break
-                    try:
-                        with srv_ctx.wrap_socket(cli, server_side=True) as tls_c:
-                            tls_c.settimeout(0.5)
-                            while True:
-                                try:
-                                    chunk = tls_c.recv(4096)
-                                    if not chunk:
-                                        break
-                                    received_plaintext.extend(chunk)
-                                except Exception:
-                                    break
-                    except Exception:
-                        pass
-
-            t = threading.Thread(target=_serve_once, daemon=True)
-            t.start()
-            try:
+            with observe_single_tls_peer(srv_ctx) as peer:
                 client = PinnedNasClient(
-                    nas_url=f"https://127.0.0.1:{port}",
+                    nas_url=f"https://127.0.0.1:{peer['port']}",
                     cert_sha256="f" * 64,  # intentionally different from mitm cert!
                     device_token="super-secret-bearer-token-never-leak",
                 )
                 with self.assertRaises(TlsPinMismatchError):
                     client.get_jobs()
-                self.assertEqual(bytes(received_plaintext), b"")
-            finally:
-                stop_flag.set()
-                srv_sock.close()
-                t.join(timeout=2.0)
+                self.assertTrue(peer["handshake"].wait(5), peer["errors"])
+                self.assertTrue(peer["closed"].wait(5), peer["errors"])
+                self.assertEqual(peer["errors"], [])
+                self.assertEqual(bytes(peer["received"]), b"")
 
             # Redirect rejection (HTTP 302) using matching pin
             real_fp = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert_path.read_text(encoding="utf-8"))).hexdigest()
@@ -253,14 +614,12 @@ class PcBackupCompanionTest(unittest.TestCase):
                 self.assertTrue(any(i.kind == "skipped" and "链接" in i.reason for i in scan1.issues))
 
             # SQLite cache hit vs full_verify
-            self.assertIsNotNone(
-                ctrl.cache_db.get_cached_hash(
-                    source_id=src_obj.sourceId,
-                    rel_path="keep.txt",
-                    size=(src_dir / "keep.txt").stat().st_size,
-                    mtime_ns=(src_dir / "keep.txt").stat().st_mtime_ns,
-                )
-            )
+            with (src_dir / "keep.txt").open("rb") as kept:
+                st = os.fstat(kept.fileno())
+                self.assertIsNotNone(ctrl.cache_db.get_cached_hash(
+                    source_id=src_obj.sourceId, rel_path="keep.txt", size=st.st_size,
+                    mtime_ns=st.st_mtime_ns, identity=scanner._file_identity(st, kept.fileno()),
+                ))
             # Corrupt SQLite cache file -> automatic quarantine & recovery
             ctrl.cache_db.close()
             ctrl.paths.cache_db.write_bytes(b"NOT A VALID SQLITE DB HEADER" * 16)
@@ -285,6 +644,18 @@ class PcBackupCompanionTest(unittest.TestCase):
             g1.release()
             self.assertTrue(g2.acquire())
             g2.release()
+
+            from companion.pcbackup import single_instance
+            with mock.patch.object(single_instance, "os") as platform_os, \
+                    mock.patch.object(single_instance, "_get_kernel32") as native, \
+                    mock.patch.object(single_instance.ctypes, "get_last_error", return_value=5, create=True):
+                platform_os.name = "nt"
+                native.return_value.CreateMutexW.return_value = None
+                with self.assertRaises(OSError) as denied:
+                    g1.acquire()
+                self.assertEqual(denied.exception.errno, 5)
+                self.assertFalse(g1.acquired)
+                native.return_value.CreateEventW.assert_not_called()
 
     def test_live_tls_e2e_sync_resume_modification_isolation_revocation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

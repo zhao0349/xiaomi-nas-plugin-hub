@@ -245,3 +245,16 @@ test('dispatchNasDownload verifies desktop get_pool_info before prepareNativeFil
   assert.equal(blockedRes.dispatchedVia, 'none');
   assert.equal(blockedRes.fallbackBrowserUrl, null);
 });
+
+test('unanswered Flutter bridge releases its native callback when download acknowledgement times out', async () => {
+  let slot = -1;
+  const bridge = { _callHandler(_name: string, id: number) { slot = id; } };
+  const result = await dispatchNasDownload({
+    filename: 'diag.json', nativeFile: { fileServicePath: '/pool0/data/diag.json', filename: 'diag.json', size: 1, mtime: 1 },
+    capabilities: { androidNormalDownload: true, browserHttp: false },
+    win: { location: { pathname: '/plugin/10001/pluginhub/', protocol: 'https:' }, flutter_inappwebview: bridge },
+  });
+  assert.equal(result.state, 'called');
+  assert.ok(slot >= 0);
+  assert.equal(Object.prototype.hasOwnProperty.call(bridge, slot), false);
+});

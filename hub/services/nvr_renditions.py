@@ -186,11 +186,11 @@ class Renditions:
                 raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "播放缓存已过期，请重新选择时段", 409)
             self.extend_leases((directory,))
 
-    def extend_leases(self, directories):
+    def extend_leases(self, directories, *, seconds=VOD_IDLE):
         with self.lock:
-            expires = time.monotonic() + VOD_IDLE
+            expires = time.monotonic() + seconds
             for directory in directories:
-                self.leases[directory] = expires
+                self.leases[directory] = max(expires, self.leases.get(directory, 0))
 
     @contextmanager
     def work_slot(self, cancel=None):
@@ -410,7 +410,7 @@ class Renditions:
                     shutil.rmtree(directory, ignore_errors=True)
                     raise SecurityBoundaryError("STREAM_UNAVAILABLE", "直播设置已变化，请重新播放", 409)
                 self.live[key] = [proc, directory, time.monotonic()]
-                if self.reaper is None:
+                if self.reaper is None or not self.reaper.is_alive():
                     self.reaper = threading.Thread(target=self._reap, daemon=True)
                     self.reaper.start()
         deadline = time.monotonic() + 12
@@ -424,8 +424,14 @@ class Renditions:
         while not self.closed.wait(1):
             with self.live_lock:
                 for key, (proc, directory, last) in list(self.live.items()):
-                    if (proc.poll() is not None or time.monotonic() - last > LIVE_IDLE
-                            or _size(directory) > 32 * 1024 * 1024):
+                    expired = proc.poll() is not None or time.monotonic() - last > LIVE_IDLE
+                    if not expired:
+                        try:
+                            expired = _size(directory) > 32 * 1024 * 1024
+                        except OSError:
+                            # The cache may be removed while this worker lives.
+                            expired = True
+                    if expired:
                         _stop(proc)
                         shutil.rmtree(directory, ignore_errors=True)
                         del self.live[key]

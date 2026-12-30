@@ -7,6 +7,7 @@ import argparse
 import gzip
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -102,19 +103,24 @@ def _stage_bootstrap_index(source: Path | None, staged: Path, signing_key: Path,
     verify_signed_catalog_dir(staged, public_key)
 
 
+def external_signing_key(path: Path, *protected: Path) -> Path:
+    # Reject both the stored path and its destination: a link inside build inputs
+    # is still an accidental key reference that does not belong in a release.
+    resolved = path.resolve()
+    if any(key.is_relative_to(parent.resolve()) for key in (resolved, Path(os.path.abspath(path))) for parent in protected):
+        raise ValueError("Keep the signing private key outside the repository, catalog and output")
+    return resolved
+
+
 def build_bootstrap(ref: str, signing_key: Path, catalog_dir: Path | None, output: Path) -> tuple[str, str]:
-    signing_key = signing_key.resolve()
     if output.is_symlink():
         raise ValueError("The bootstrap output directory must not be a symlink")
     output = output.resolve()
-    if signing_key.is_relative_to(REPO_ROOT) or signing_key.is_relative_to(output):
-        raise ValueError("Keep the signing private key outside the repository and bootstrap output")
+    signing_key = external_signing_key(signing_key, REPO_ROOT, output, *((catalog_dir,) if catalog_dir is not None else ()))
     if catalog_dir is not None:
         if catalog_dir.is_symlink() or not catalog_dir.is_dir():
             raise ValueError("The signed catalog must be a regular directory")
         catalog_dir = catalog_dir.resolve()
-        if signing_key.is_relative_to(catalog_dir):
-            raise ValueError("Keep the signing private key outside the catalog")
         if output.is_relative_to(catalog_dir) or catalog_dir.is_relative_to(output):
             raise ValueError("Catalog and bootstrap output directories must be separate")
     if output.exists() and (not output.is_dir() or any(output.iterdir())):
@@ -142,6 +148,12 @@ def build_bootstrap(ref: str, signing_key: Path, catalog_dir: Path | None, outpu
         )
         archive = stage / ARCHIVE_NAME
         build_archive(source_tar, catalog, archive, fingerprint)
+        from scripts.verify_release import verify_public_member
+        with tarfile.open(archive, "r:gz") as final:
+            for member in final:
+                if member.isfile():
+                    with final.extractfile(member) as data:
+                        verify_public_member(member.name, data.read())
         signature = stage / SIGNATURE_NAME
         sign_detached(archive, signing_key, signature)
         verify_detached(archive, signature, public_key)

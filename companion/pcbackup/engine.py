@@ -71,8 +71,8 @@ class CompanionController:
         self.paths: CompanionPaths = resolve_companion_paths(data_dir)
         self.logger = setup_companion_logger(self.paths.log_file)
         self.config_store = CompanionConfigStore(self.paths.config_file)
-        self.secrets_store = SecretsStore(self.paths.secrets_file)
-        self.cache_db = CacheDB(self.paths.cache_db)
+        self.secrets_store = SecretsStore(self.paths.secrets_file, logger=self.logger)
+        self.cache_db = CacheDB(self.paths.cache_db, logger=self.logger)
         self.base_path_prefix = base_path_prefix
         if chunk_size_bytes is None:
             env_chunk = os.environ.get("PCBACKUP_COMPANION_CHUNK_BYTES", "").strip()
@@ -84,6 +84,7 @@ class CompanionController:
         self.retry_delays = retry_delays
 
         self._lock = threading.RLock()
+        self._pairing_lock = threading.Lock()
         self._sync_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
@@ -104,7 +105,7 @@ class CompanionController:
     def _init_connection_state(self) -> None:
         cfg = self.config_store.config
         if cfg.deviceId and cfg.nasUrl and cfg.certSha256:
-            tok = self.secrets_store.load_token(expected_device_id=cfg.deviceId)
+            tok = self.secrets_store.load_token(expected_device_id=cfg.deviceId, revision=cfg.credentialRevision)
             if tok:
                 self._connection_state = "ready"
                 self._tls_status = f"已固定指纹 {cfg.certSha256[:12]}..."
@@ -132,7 +133,7 @@ class CompanionController:
             raise NasApiError(status=401, error_code="NOT_PAIRED", message="尚未配对小米 NAS")
         tok: str | None = None
         if require_token:
-            tok = self.secrets_store.load_token(expected_device_id=cfg.deviceId)
+            tok = self.secrets_store.load_token(expected_device_id=cfg.deviceId, revision=cfg.credentialRevision)
             if not tok:
                 raise NasApiError(status=401, error_code="MISSING_COMPANION_TOKEN", message="本机凭据缺失，请重新配对")
         return PinnedNasClient(
@@ -180,12 +181,14 @@ class CompanionController:
             }
 
     def pair_with_bundle(self, bundle_str: str, *, device_name: str | None = None) -> dict[str, Any]:
+        with self._pairing_lock:
+            return self._pair_with_bundle(bundle_str, device_name=device_name)
+
+    def _pair_with_bundle(self, bundle_str: str, *, device_name: str | None = None) -> dict[str, Any]:
         parsed = parse_pairing_bundle(bundle_str)
         with self._lock:
             cfg = self.config_store.config
-            if device_name and device_name.strip():
-                cfg.deviceName = device_name.strip()[:80]
-            eff_name = cfg.deviceName
+            eff_name = device_name.strip()[:80] if device_name and device_name.strip() else cfg.deviceName
             sources_meta = [s.to_heartbeat_metadata() for s in cfg.authorizedSources]
 
         client = PinnedNasClient(
@@ -214,15 +217,23 @@ class CompanionController:
 
         device_id = str(res["deviceId"])
         device_token = str(res["deviceToken"])
-        self.secrets_store.save_token(device_id=device_id, device_token=device_token)
         with self._lock:
-            cfg = self.config_store.config
-            cfg.nasUrl = parsed["nasUrl"]
-            cfg.certSha256 = parsed["certSha256"]
-            cfg.deviceId = device_id
-            cfg.deviceName = str(res.get("deviceName") or eff_name)
-            cfg.ownerId = str(res.get("ownerId") or "")
-            self.config_store.save()
+            def promote() -> None:
+                try:
+                    self.secrets_store.promote_pending()
+                except OSError as exc:
+                    # Config already selects the staged token; it remains usable after restart.
+                    self.logger.warning("Paired credential remains staged (%s)", type(exc).__name__)
+
+            with self.config_store.edit(after_commit=promote) as cfg:
+                self.secrets_store.protect_current(cfg.deviceId, cfg.credentialRevision)
+                cfg.credentialRevision = secrets.token_hex(16)
+                self.secrets_store.save_token(device_id=device_id, device_token=device_token, revision=cfg.credentialRevision)
+                cfg.nasUrl = parsed["nasUrl"]
+                cfg.certSha256 = parsed["certSha256"]
+                cfg.deviceId = device_id
+                cfg.deviceName = str(res.get("deviceName") or eff_name)
+                cfg.ownerId = str(res.get("ownerId") or "")
             self._connection_state = "connected"
             self._tls_status = f"TLS 指纹验证通过 ({cfg.certSha256[:12]}...)"
             self._last_error = None
@@ -235,14 +246,17 @@ class CompanionController:
         return self.get_snapshot()
 
     def unpair(self) -> dict[str, Any]:
-        self.secrets_store.clear_token()
+        with self._pairing_lock:
+            return self._unpair()
+
+    def _unpair(self) -> dict[str, Any]:
         with self._lock:
-            cfg = self.config_store.config
-            cfg.nasUrl = ""
-            cfg.certSha256 = ""
-            cfg.deviceId = ""
-            cfg.ownerId = ""
-            self.config_store.save()
+            with self.config_store.edit(after_commit=self.secrets_store.clear_token) as cfg:
+                cfg.credentialRevision = ""
+                cfg.nasUrl = ""
+                cfg.certSha256 = ""
+                cfg.deviceId = ""
+                cfg.ownerId = ""
             self._jobs = []
             self._connection_state = "unpaired"
             self._tls_status = "未配对"
@@ -288,14 +302,13 @@ class CompanionController:
 
     def set_local_paused(self, job_id: str, paused: bool) -> None:
         with self._lock:
-            cfg = self.config_store.config
-            cur = set(cfg.localPausedJobs)
-            if paused:
-                cur.add(job_id)
-            else:
-                cur.discard(job_id)
-            cfg.localPausedJobs = sorted(cur)
-            self.config_store.save()
+            with self.config_store.edit() as cfg:
+                cur = set(cfg.localPausedJobs)
+                if paused:
+                    cur.add(job_id)
+                else:
+                    cur.discard(job_id)
+                cfg.localPausedJobs = sorted(cur)
         try:
             if self._connection_state in ("ready", "connected"):
                 client = self._make_client()
@@ -312,23 +325,23 @@ class CompanionController:
 
     def set_global_paused(self, paused: bool) -> None:
         with self._lock:
-            self.config_store.config.globalLocalPaused = bool(paused)
-            self.config_store.save()
+            with self.config_store.edit() as cfg:
+                cfg.globalLocalPaused = bool(paused)
         self._wake_event.set()
         self._notify_listeners()
 
     def set_filter_patterns(self, patterns: list[str]) -> None:
         cleaned = [str(p).strip()[:64] for p in patterns if str(p).strip()]
         with self._lock:
-            self.config_store.config.filterPatterns = cleaned
-            self.config_store.save()
+            with self.config_store.edit() as cfg:
+                cfg.filterPatterns = cleaned
         self._notify_listeners()
 
     def set_autostart(self, enabled: bool) -> dict[str, Any]:
         res = apply_autostart(enabled)
         with self._lock:
-            self.config_store.config.autostartEnabled = bool(res.get("enabled"))
-            self.config_store.save()
+            with self.config_store.edit() as cfg:
+                cfg.autostartEnabled = bool(res.get("enabled"))
         self._notify_listeners()
         return res
 

@@ -251,8 +251,13 @@ class WebdavRemote:
             self._publishing = True
             self._status = "updating" if self._cfg["mode"] == "ddns" else "connecting"
             self._message = ""
-            threading.Thread(target=self._publish, args=(self._epoch, self._cfg.copy(), share),
-                             daemon=True, name="webdav-remote").start()
+            try:
+                threading.Thread(target=self._publish, args=(self._epoch, self._cfg.copy(), share),
+                                 daemon=True, name="webdav-remote").start()
+            except (RuntimeError, OSError):
+                self._publishing = False
+                self._status, self._message = "error", "远程发布暂时无法启动，30 秒后重试。"
+                self._retry_at = time.monotonic() + 30
 
     def _publish(self, epoch: int, cfg: dict, share: dict) -> None:
         try:

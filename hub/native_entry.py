@@ -11,19 +11,18 @@ import re
 import secrets
 import shutil
 import socket
-import ssl
 import stat
 import sys
 from html.parser import HTMLParser
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO, Mapping
+from typing import Any, BinaryIO, Mapping, NamedTuple
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from .log_utils import HUB_OWN_LOG_SERVICES, SERVICE_LOG_FILENAMES, cleanup_service_logs
 from .manifest import MAX_PACKAGE_BYTES, PLUGIN_ID_RE
 from .registry import atomic_write_json
-from .security import SecurityBoundaryError, check_mutation_origin_headers, read_regular_file_bytes
+from .security import SecurityBoundaryError, check_mutation_origin_headers, read_regular_file_bytes, leaf_certificate_sha256
 from .version import HUB_VERSION
 
 BASE = PurePosixPath('/data/plugin/plugin-hub')
@@ -68,6 +67,7 @@ ROUTE_MAX_BODY_BYTES: dict[tuple[str | None, str], int] = {
     ('pcbackup', '/api/jobs/plan'): 10 * 1024 * 1024,
     ('pcbackup', '/api/jobs/chunk'): 12 * 1024 * 1024,
     ('pcbackup', '/api/jobs/commit'): 65536,
+    ('webdav', '/api/connections'): 80 * 1024,
     ('dockerctl', '/api/compose/up'): 256 * 1024,
     ('nvr', '/api/snapshots/prepare-download'): 8 * 1024 * 1024,
 }
@@ -117,7 +117,7 @@ def _sanitize_forwarded_query(raw_query: str, *, app_id: str | None = None) -> s
         # page_request has already resolved this app from the installed Unix HTTP entry.
         pairs = [
             (k, v) for k, v in pairs
-            if k and not _has_control_chars(k) and k.lower() not in FIRMWARE_QUERY_CREDENTIALS
+            if k and not _has_control_chars(k) and k.strip().lower() not in FIRMWARE_QUERY_CREDENTIALS
         ]
     else:
         allowed = ALLOWED_BRIDGE_QUERY_KEYS | (
@@ -728,8 +728,7 @@ def _read_lan_tls_cert_sha256(
         if candidate.parent.is_symlink() or candidate.is_symlink() or not candidate.is_file():
             return None
         pem_text = read_regular_file_bytes(candidate, max_bytes=65536).decode('utf-8')
-        der_bytes = ssl.PEM_cert_to_DER_cert(pem_text)
-        return hashlib.sha256(der_bytes).hexdigest()
+        return leaf_certificate_sha256(pem_text)
     except (OSError, UnicodeDecodeError, ValueError, SecurityBoundaryError):
         return None
 
@@ -911,7 +910,9 @@ def page_request(
                 [('Content-Type', 'application/json; charset=utf-8')],
                 b'{"ok":false,"errorCode":"COMPANION_ROUTE_FORBIDDEN","error":"Companion route forbidden"}',
             )
-        if _clean_single_line(env.get('HTTP_ORIGIN'), 512) or _clean_single_line(env.get('HTTP_SEC_FETCH_SITE'), 64).lower() == 'cross-site':
+        origin = env.get('HTTP_ORIGIN') or ''
+        fetch_site = env.get('HTTP_SEC_FETCH_SITE') or ''
+        if origin or _has_control_chars(fetch_site) or fetch_site.strip().lower() == 'cross-site':
             return (
                 403,
                 [('Content-Type', 'application/json; charset=utf-8')],
@@ -1425,27 +1426,18 @@ def _assert_trust_anchor_target_safe(root: Path) -> Path:
     return anchor
 
 
-def withdraw(root: Path, *, clean_security: bool = False, remove_trust_anchor: bool = False) -> None:
-    # Stop/disable the service before this step, then reload systemd and Nginx.
-    security_targets: tuple[Path, Path] | None = None
-    if clean_security:
-        security_targets = _assert_clean_security_targets_safe(root)
-    trust_anchor_target: Path | None = None
-    if remove_trust_anchor:
-        trust_anchor_target = _assert_trust_anchor_target_safe(root)
-        if trust_anchor_target.is_file():
-            from .deploy import _list_valid_managed_plugin_ids, _record_legacy_plugin_signers
-            from .signing import SignatureError, public_key_der_sha256
+class WithdrawalPlan(NamedTuple):
+    targets: list[Path]
+    security_targets: tuple[Path, Path] | None
+    trust_anchor: Path | None
+    remove_restore: bool
 
-            managed_ids = _list_valid_managed_plugin_ids(root)
-            try:
-                previous_fingerprint = public_key_der_sha256(trust_anchor_target)
-            except SignatureError:
-                if managed_ids:
-                    raise
-            else:
-                _record_legacy_plugin_signers(root, managed_ids, previous_fingerprint)
 
+def plan_withdrawal(root: Path, *, clean_security: bool, remove_trust_anchor: bool,
+                   removing: tuple[str, ...] = ()) -> WithdrawalPlan:
+    """Resolve and check unlink targets before stopping services or removing plugins."""
+    security_targets = _assert_clean_security_targets_safe(root) if clean_security else None
+    trust_anchor_target = _assert_trust_anchor_target_safe(root) if remove_trust_anchor else None
     names = [
         '/etc/systemd/system/xiaomi-plugin-hub.service',
         '/etc/systemd/system/xiaomi-plugin-hub-update.service',
@@ -1457,14 +1449,46 @@ def withdraw(root: Path, *, clean_security: bool = False, remove_trust_anchor: b
         str(BASE / 'native-entry.json'),
         str(BASE / 'native-projections.json'),
     ]
+    if clean_security:
+        names.append(str(PROXY_TOKEN_FILE))
     state_dir = _managed_target(root, BASE / 'state')
-    no_managed_plugins = not state_dir.is_dir() or not any(state_dir.glob('*.json'))
+    no_managed_plugins = not any(p.stem not in removing for p in state_dir.glob('*.json'))
     if no_managed_plugins:
         names.extend(('/etc/systemd/system/xiaomi-plugin-hub-restore.service',
                       '/etc/cron.d/xiaomi-plugin-hub-restore',
                       '/data/plugin/plugin-hub/boot-restore.sh',
                       '/etc/syshotplug/pool/50.xiaomi-plugin-hub'))
     targets = [_managed_target(root, name) for name in names]
+    _managed_target(root, '/data/plugin/www/icon')
+    files = list(targets)
+    if security_targets is not None:
+        key, directory = security_targets
+        files += [key, *(directory / name for name in HUB_CLEAN_SECURITY_FILES)]
+    if trust_anchor_target is not None:
+        files.append(trust_anchor_target)
+    for path in files:
+        if path.exists() and not path.is_file():
+            raise RuntimeError(f'Expected a file for withdrawal: {path}')
+    return WithdrawalPlan(targets, security_targets, trust_anchor_target, no_managed_plugins)
+
+
+def withdraw(root: Path, *, clean_security: bool = False, remove_trust_anchor: bool = False) -> None:
+    targets, security_targets, trust_anchor_target, no_managed_plugins = plan_withdrawal(
+        root, clean_security=clean_security, remove_trust_anchor=remove_trust_anchor,
+    )
+    if trust_anchor_target is not None and trust_anchor_target.is_file():
+        from .deploy import _list_valid_managed_plugin_ids, _record_legacy_plugin_signers
+        from .signing import SignatureError, public_key_der_sha256
+
+        managed_ids = _list_valid_managed_plugin_ids(root)
+        try:
+            previous_fingerprint = public_key_der_sha256(trust_anchor_target)
+        except SignatureError:
+            if managed_ids:
+                raise
+        else:
+            _record_legacy_plugin_signers(root, managed_ids, previous_fingerprint)
+
     for target in targets:
         target.unlink(missing_ok=True)
     www_icon_dir = _managed_target(root, '/data/plugin/www/icon')

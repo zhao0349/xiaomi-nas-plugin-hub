@@ -39,7 +39,7 @@ def project_manifest(project):
                 raise ValueError(f"Invalid plugin.json {key}")
             if (key == "autoUpdate" and meta[key] is False) or (key == "suppressUpdate" and meta[key] is True):
                 manifest[key] = meta[key]
-    validate_manifest(manifest)
+    validate_manifest(manifest, for_install=True)
     for name in ("LICENSE", "ui/index.html", "icon.png"):
         item = project / name
         if not item.is_file() or item.is_symlink():

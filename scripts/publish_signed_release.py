@@ -91,9 +91,12 @@ def newest_public_hub(repo: str) -> tuple[int, int, int] | None:
     versions = []
     page = 1
     while True:
-        url = f"https://api.github.com/repos/{repo}/releases?per_page=100&page={page}"
-        with urllib.request.urlopen(url, timeout=30) as response:
-            releases = json.load(response)
+        endpoint = f"repos/{repo}/releases?per_page=100&page={page}"
+        if os.environ.get("GH_TOKEN"):
+            releases = json.loads(command("gh", "api", "--hostname", "github.com", endpoint))
+        else:
+            with urllib.request.urlopen(f"https://api.github.com/{endpoint}", timeout=30) as response:
+                releases = json.load(response)
         for release in releases:
             tag = release["tag_name"]
             if not release["draft"] and not release["prerelease"] and re.fullmatch(r"v(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}", tag):
@@ -279,7 +282,14 @@ def confirm_public_assets(repo: str, tag: str, assets: Path) -> None:
         for attempt in range(5):
             try:
                 with urllib.request.urlopen(url, timeout=30) as response:
-                    digest = hashlib.file_digest(response, "sha256").hexdigest()
+                    h = hashlib.sha256()
+                    remaining = path.stat().st_size
+                    while block := response.read(min(1024 * 1024, remaining + 1)):
+                        remaining -= len(block)
+                        if remaining < 0:
+                            raise ValueError(f"Public asset exceeds expected size: {path.name}")
+                        h.update(block)
+                    digest = h.hexdigest()
                 break
             except (urllib.error.URLError, TimeoutError):
                 if attempt == 4:

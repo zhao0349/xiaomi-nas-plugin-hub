@@ -100,6 +100,11 @@ def _iso(value):
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
+# A recording nominally set to 600 seconds may close at a late keyframe.
+# Keep the normal legacy range cap, allow a bounded overrun only for one clip.
+MAX_LEGACY_CLIP_SECONDS = 610
+
+
 def _db_time(value):
     return value.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f").rstrip("0").rstrip(".")
 
@@ -391,7 +396,7 @@ class NvrMedia:
         values = []
         for offset in range(count):
             day = first + timedelta(days=offset)
-            values.extend((day.date().isoformat(), _db_time(day), _db_time(day + timedelta(days=1))))
+            values.extend((day.date().isoformat(), _db_time_upper(day), _db_time(day + timedelta(days=1))))
         result = {"cameraId": cam, "month": month, "days": [], **self._calendar_info(first)}
         if not self.engine.database_path.exists():
             return result
@@ -478,11 +483,11 @@ class NvrMedia:
                     " grouped AS (SELECT a,b,sum(CASE WHEN previous_end IS NULL OR a>previous_end THEN 1 ELSE 0 END)"
                     " OVER (ORDER BY a,b ROWS UNBOUNDED PRECEDING) bucket FROM running)"
                     " SELECT min(a) a,max(b) b,count(*) n FROM grouped GROUP BY bucket ORDER BY a LIMIT ?",
-                    (a, b, *params, a, b, MAX_COVERAGE_INTERVALS + 1)).fetchall()
+                    (a, b, *params, _db_time_upper(start), b, MAX_COVERAGE_INTERVALS + 1)).fetchall()
                 if len(overview) > MAX_COVERAGE_INTERVALS:
                     raise SecurityBoundaryError("NVR_PLAYLIST_LIMIT", "该范围断档过多，请选择更短的时间范围", 400)
                 page_where = " AND (started_at > ? OR (started_at=? AND id>?))" if after else ""
-                page_values = [*params, a, b]
+                page_values = [*params, _db_time_upper(start), b]
                 if after:
                     page_values.extend((after[0], after[0], after[1]))
                 records = db.execute(_RECORD + " WHERE " + where + " AND ended_at > ? AND started_at < ?"
@@ -525,7 +530,7 @@ class NvrMedia:
         path, info = self._path(rec)
         mode = _param(body, "mode", allowed={"original", "compat_aac"})
         if mode == "compat_aac":
-            if (_utc(rec["ended_at"]) - _utc(rec["started_at"])).total_seconds() > 600:
+            if (_utc(rec["ended_at"]) - _utc(rec["started_at"])).total_seconds() > MAX_LEGACY_CLIP_SECONDS:
                 raise SecurityBoundaryError("NVR_INVALID_RANGE", "兼容导出每次最多 10 分钟，请选择较短的时间范围", 400)
             path, info = self.renditions.export(path, rec["id"], create=True, expected=info)
         inspect_original(path, info)
@@ -637,13 +642,16 @@ class NvrMedia:
             if end - start > timedelta(seconds=600):
                 raise SecurityBoundaryError("NVR_INVALID_RANGE", "一次播放最多准备 10 分钟，请缩小范围", 400)
             records = list(islice(self._rows(cam, start, end, scope=scope), 257))
+        conversion_limit = MAX_LEGACY_CLIP_SECONDS if len(records) == 1 and "recordingId" in q else 600
         if len(records) > 256 or sum((_utc(rec["ended_at"]) - _utc(rec["started_at"])).total_seconds()
-                                     for rec in records) > 600:
+                                     for rec in records) > conversion_limit:
             raise SecurityBoundaryError("NVR_PLAYLIST_LIMIT", "录像范围过大，请从时间轴选择较短的播放范围", 400)
         periods = []
+        leased_directories = set()
         target = 1
         manifest_size = 256
         for rec in records:
+            self.renditions.extend_leases(leased_directories, seconds=180)
             try:
                 path, info = self._path(rec, root)
             except SecurityBoundaryError:
@@ -652,8 +660,11 @@ class NvrMedia:
             rid = rec["id"]
             mode = self._vod_mode(audio, codec)
             if mode:
+                self.renditions.extend_leases(leased_directories, seconds=180)
                 directory = self.renditions.vod(path, mode, expected=info)
                 self.renditions.pin(directory)
+                leased_directories.add(directory)
+                self.renditions.extend_leases(leased_directories, seconds=180)
                 text = self._read_manifest(directory)
 
                 def rewrite(uri):
@@ -683,6 +694,7 @@ class NvrMedia:
                 periods.extend(period)
         if not periods:
             raise SecurityBoundaryError("NVR_RECORDINGS_EMPTY", "该时段没有已封口的录像", 404)
+        self.renditions.extend_leases(leased_directories)
         return _manifest_response(handler, ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-PLAYLIST-TYPE:VOD",
                                             f"#EXT-X-TARGETDURATION:{target}", "#EXT-X-MEDIA-SEQUENCE:0",
                                             *periods, "#EXT-X-ENDLIST"])
@@ -738,6 +750,9 @@ class NvrMedia:
             rec = self._record(rid, cam, root=root)
             source, info = self._path(rec, root)
             if cached := re.fullmatch(VOD_CACHE, asset):
+                if (_utc(rec["ended_at"]) - _utc(rec["started_at"])).total_seconds() > MAX_LEGACY_CLIP_SECONDS:
+                    raise SecurityBoundaryError("NVR_PLAYLIST_LIMIT", "录像范围过大，请从时间轴选择较短的播放范围", 400)
+                inspect_original(source, info)
                 directory = self.renditions.vod(source, cached[1], expected=info)
                 self.renditions.pin(directory)
                 return _stream_file(handler, directory / cached[2], "video/mp4")

@@ -69,9 +69,22 @@ def account_config(fields: dict[str, str]) -> str:
 
 def refreshed_account(text: str) -> dict[str, str]:
     parser = configparser.ConfigParser(interpolation=None)
-    parser.read_string(text)
-    return {key: parser["remote"][key] for key in ("token", "device_id", "captcha_token")
-            if parser["remote"].get(key)}
+    try:
+        parser.read_string(text)
+        if parser.sections() != ["remote"] or parser.defaults():
+            raise ValueError
+        fields = {key: parser["remote"][key] for key in ("token", "device_id", "captcha_token")
+                  if parser["remote"].get(key)}
+        if any(any(ord(c) < 32 or ord(c) == 127 for c in value) for value in fields.values()):
+            raise ValueError
+        if "token" in fields:
+            token = json.loads(fields["token"])
+            if not isinstance(token, dict) or not all(isinstance(token.get(key), str) and token[key]
+                                                       for key in ("access_token", "refresh_token")):
+                raise ValueError
+        return fields
+    except (configparser.Error, ValueError, KeyError):
+        raise invalid_account("网盘授权更新格式无效，已保留原授权，请重新授权后重试") from None
 
 
 def token_expiry(raw: str) -> float:

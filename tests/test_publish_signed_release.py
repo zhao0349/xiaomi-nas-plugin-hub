@@ -85,7 +85,8 @@ class PublishWorkflowTest(unittest.TestCase):
                 tag, name = url.rsplit("/", 2)[1:]
                 return (base / "public-assets" / name).open("rb")
 
-            with (contextlib.chdir(source), patch.object(workflow.urllib.request, "urlopen", side_effect=public_api)):
+            with (contextlib.chdir(source), patch.dict(workflow.os.environ, {"GH_TOKEN": ""}),
+                  patch.object(workflow.urllib.request, "urlopen", side_effect=public_api)):
                 workflow.check_hub_publication("owner/repo", hub_version, public)
                 workflow.promote_stable(base, public, "owner/repo")
                 published_hub = workflow.branch_head(workflow.STABLE_REF)

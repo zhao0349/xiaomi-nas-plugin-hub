@@ -132,13 +132,13 @@ export const PcBackupWorkbench: React.FC = () => {
     pairingId: string;
     nasUrl: string;
     certSha256: string;
-    expiresAt: number;
+    deadlineSec: number;
     pairingBundle: string;
   } | null>(null);
   const [pairingBusy, setPairingBusy] = useState<boolean>(false);
   const [pairingModalError, setPairingModalError] = useState<string | null>(null);
   const pairingTextareaRef = useRef<HTMLTextAreaElement>(null);
-  const [nowSec, setNowSec] = useState<number>(() => Math.floor(Date.now() / 1000));
+  const [nowSec, setNowSec] = useState<number>(() => performance.now() / 1000);
 
   const [revokeTargetDevice, setRevokeTargetDevice] = useState<PcBackupDeviceItem | null>(null);
   const [revokeModalError, setRevokeModalError] = useState<string | null>(null);
@@ -222,9 +222,9 @@ export const PcBackupWorkbench: React.FC = () => {
     if (!pairingModalOpen || !pairingBundleResult) {
       return undefined;
     }
-    setNowSec(Math.floor(Date.now() / 1000));
+    setNowSec(performance.now() / 1000);
     const timer = window.setInterval(() => {
-      setNowSec(Math.floor(Date.now() / 1000));
+      setNowSec(performance.now() / 1000);
     }, 1000);
     return () => window.clearInterval(timer);
   }, [pairingModalOpen, pairingBundleResult]);
@@ -515,13 +515,14 @@ export const PcBackupWorkbench: React.FC = () => {
     }
     setPairingBusy(true);
     setPairingModalError(null);
+    const requestedAt = performance.now() / 1000;
     try {
       const res = await workbenchApiPost<{
         ok?: boolean;
         pairingId?: string;
         nasUrl?: string;
         certSha256?: string;
-        expiresAt?: number;
+        ttlSec?: number;
         pairingBundle?: string;
       }>(ctx, '/api/companion/pairings', {
         nasUrl: pairingNasUrl.trim(),
@@ -531,11 +532,12 @@ export const PcBackupWorkbench: React.FC = () => {
         setPairingModalError(res.error || '生成一次性配对串失败');
         return;
       }
+      setNowSec(performance.now() / 1000);
       setPairingBundleResult({
         pairingId: res.data.pairingId || 'pair',
         nasUrl: res.data.nasUrl || pairingNasUrl.trim(),
         certSha256: res.data.certSha256 || lanTlsCertSha256,
-        expiresAt: res.data.expiresAt || Math.floor(Date.now() / 1000) + 600,
+        deadlineSec: requestedAt + (res.data.ttlSec ?? 600),
         pairingBundle: res.data.pairingBundle,
       });
     } finally {
@@ -544,7 +546,7 @@ export const PcBackupWorkbench: React.FC = () => {
   };
 
   const handleCopyPairingBundle = async () => {
-    if (!pairingBundleResult?.pairingBundle) {
+    if (!pairingBundleResult?.pairingBundle || performance.now() / 1000 >= pairingBundleResult.deadlineSec) {
       return;
     }
     try {
@@ -1295,7 +1297,7 @@ export const PcBackupWorkbench: React.FC = () => {
               <div className="hg-route-summary-row" style={{ flexWrap: 'wrap' }}>
                 <strong>一次性配对串（单次兑换后立即失效）</strong>
                 <span className="hg-dm-status-pill hg-pill-system hg-tabular-nums">
-                  剩余有效期：{formatRemainingPairingSeconds(pairingBundleResult.expiresAt, nowSec)}
+                  剩余有效期：{formatRemainingPairingSeconds(pairingBundleResult.deadlineSec, nowSec)}
                 </span>
               </div>
               <label className="hg-field-label" htmlFor="pcbackup-pairing-bundle-text">
@@ -1315,6 +1317,7 @@ export const PcBackupWorkbench: React.FC = () => {
                 <button
                   type="button"
                   className="hg-btn hg-btn-sm hg-btn-primary"
+                  disabled={nowSec >= pairingBundleResult.deadlineSec}
                   onClick={() => void handleCopyPairingBundle()}
                   data-testid="pcbackup-copy-pairing-btn"
                 >
@@ -1328,7 +1331,7 @@ export const PcBackupWorkbench: React.FC = () => {
                 role="status"
                 data-testid="pcbackup-pairing-copy-notice"
               >
-                已生成 10 分钟一次性配对串（含 NAS 局域网 HTTPS 证书指纹），请复制粘贴至 Windows 伴侣客户端。
+                {nowSec >= pairingBundleResult.deadlineSec ? '配对串已过期，请重新生成。' : '配对串包含 NAS 局域网 HTTPS 证书指纹，请复制到 Windows 伴侣客户端。'}
               </div>
             </div>
           ) : (

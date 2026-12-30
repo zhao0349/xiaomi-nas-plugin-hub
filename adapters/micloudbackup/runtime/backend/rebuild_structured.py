@@ -83,7 +83,7 @@ class _StructuredSource:
         self.files = files
         self.links = links
         self.bound = {}
-        self.snapshot = snapshot_from_allocated_rows(rows, complete=True)
+        self.snapshot = snapshot_from_allocated_rows(sorted(rows, key=lambda r: (r["relPath"], r["itemId"])), complete=True)
 
     def fetch(self, entry, *, metadata, cancel):
         if cancel is not None and cancel.is_set():

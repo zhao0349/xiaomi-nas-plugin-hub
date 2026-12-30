@@ -67,11 +67,22 @@ import {
   type DockerComposeStackItem,
   type DockerContainerUpgradeConfirmPayload,
   type DockerHostPrivilegeChallenge,
+  needsNewComposeDigestConfirmation,
   type DockerHostPrivilegeConfirmPayload,
   type DockerHostPrivilegeStatus,
   type DockerPendingContainerUpgradeItem,
   type DockerUnconfirmedComposeDeploymentItem,
 } from '../lib/pluginWorkbenches';
+
+const RECOVERY_STATE_LABELS: Record<string, string> = {
+  running: '运行中', created: '已创建未启动', exited: '已停止', paused: '已暂停',
+  restarting: '正在重启', dead: '已失效', removing: '正在移除',
+};
+
+function unexpectedRecoveryState(tx: DockerPendingContainerUpgradeItem): boolean {
+  return tx.backupExists && !(tx.wasRunning ? tx.newContainerState === 'running'
+    : ['created', 'exited'].includes(tx.newContainerState));
+}
 
 interface HostPrivChallengeModalState {
   open: boolean;
@@ -165,7 +176,7 @@ export function resolveDockerContainerRemoveEligibility(
       reason: '系统核心容器 miot_central 受保护，禁止删除',
     };
   }
-  if (container.state === 'running' || container.state === 'restarting') {
+  if (container.state !== 'exited') {
     return {
       allowed: false,
       reason: '容器正在运行，请先停止后再删除',
@@ -424,6 +435,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         yaml?: string;
         customUrl?: string;
         customSha256?: string;
+        confirmedSha256?: string;
         confirmHostPrivilege?: boolean;
       }
     >
@@ -1222,7 +1234,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             operation.kind === 'compose_engine_install' ? 'compose_engine_install' : 'compose_up';
           const confirmPayload = parseHostPrivilegeConfirmPayload(res.data, fallbackKind);
           if (
-            confirmPayload && !pendingCtx?.confirmHostPrivilege &&
+            confirmPayload && (!pendingCtx?.confirmHostPrivilege ||
+              needsNewComposeDigestConfirmation(confirmPayload, pendingCtx.confirmedSha256)) &&
             (operation.kind === 'compose_engine_install' || pendingCtx?.yaml)
           ) {
             setHostPrivConfirm({
@@ -2084,6 +2097,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       setStatusNotice('miot_central 为小米 NAS 系统核心容器，禁止停止或删除');
       return;
     }
+    if (container.state === 'paused') return;
     const action = container.state === 'running' || container.state === 'restarting' ? 'stop' : 'start';
     const actionVerb = action === 'start' ? '启动' : '停止';
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
@@ -2371,6 +2385,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       }>(ctx, '/api/containers/upgrade/recover', {
         transactionId: tx.transactionId,
         action,
+        ...(action === 'finalize' && unexpectedRecoveryState(tx) ? { confirmedState: tx.newContainerState } : {}),
       });
       if (!res.ok || !res.data) {
         setStatusNotice(res.error || `${label}失败`);
@@ -2380,6 +2395,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         setPendingContainerUpgrades(
           normalizeDockerPendingContainerUpgrades(res.data.pendingContainerUpgrades),
         );
+      } else {
+        setPendingContainerUpgrades(previous => previous.filter(item => item.transactionId !== tx.transactionId));
       }
       await fetchLiveOverview({ clearNoticeOnSuccess: false });
       setStatusNotice(
@@ -2394,6 +2411,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
   const handleBatchContainerAction = async (action: 'start' | 'stop' | 'restart') => {
     if (selectedIds.length === 0) {
+      return;
+    }
+    if (containers.some(c => selectedIds.includes(c.id) && c.state === 'paused')) {
+      setStatusNotice('所选容器已暂停，请在 Docker 中恢复后再操作');
       return;
     }
     const label = action === 'start' ? '批量启动' : action === 'stop' ? '批量停止' : '批量重启';
@@ -2712,6 +2733,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             kind: 'compose_engine_install',
             customUrl: trimmedUrl,
             customSha256: trimmedSha,
+            confirmedSha256: trimmedConfirmedSha,
             confirmHostPrivilege: Boolean(opts?.confirmHostPrivilege),
           });
           recordIncomingOperation(acceptedOp);
@@ -3240,9 +3262,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   镜像变更：{tx.originalImage || '--'} → {tx.targetImage || '--'}
                 </div>
                 <div>
-                  备份旧容器 {tx.backupContainerName || '--'}：
-                  {tx.backupExists ? '存在' : '缺失'} · 新容器：
-                  {tx.newContainerExists ? (tx.newContainerRunning ? '运行中' : '已创建未运行') : '不存在'}
+                  {tx.inspectUnknown ? '暂时无法确认容器状态，请刷新后重试。' : <>
+                    备份旧容器 {tx.backupContainerName || '--'}：
+                    {tx.backupExists ? '存在' : '缺失'} · 新容器：
+                    {tx.newContainerExists ? RECOVERY_STATE_LABELS[tx.newContainerState] || '状态不明' : '不存在'}
+                  </>}
                 </div>
                 {tx.lastError ? <div>上次记录：{tx.lastError}</div> : null}
               </div>
@@ -3263,7 +3287,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   onClick={() => void handleRecoverPendingUpgrade(tx, 'finalize')}
                   data-testid={`docker-recover-finalize-${tx.transactionId}`}
                 >
-                  <span>确认保留新容器并清理备份</span>
+                  <span>{tx.canFinalize && unexpectedRecoveryState(tx)
+                    ? `仍保留${RECOVERY_STATE_LABELS[tx.newContainerState]}的新容器，删除旧备份`
+                    : '确认保留新容器并清理备份'}</span>
                 </button>
               </div>
             </div>
@@ -3395,7 +3421,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                       <div className="hg-dm-docker-title-row">
                         <HyperGlassCheckbox
                           checked={isChecked}
-                          disabled={isProtected}
+                          disabled={isProtected || (container.state === 'paused' && !isChecked)}
                           onChange={() => toggleSelectContainer(container.id)}
                           ariaLabel={`选择容器 ${container.name}`}
                         />
@@ -3413,7 +3439,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                             ? '● 运行中'
                             : container.state === 'restarting'
                               ? '◌ 重启中'
-                              : '○ 已停止'}
+                              : container.state === 'paused' ? 'Ⅱ 已暂停' : '○ 已停止'}
                         </span>
                         {isProtected ? (
                           <span
@@ -3466,7 +3492,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                       <button
                         type="button"
                         className="hg-btn"
-                        disabled={isProtected || mutationBusy}
+                        disabled={isProtected || mutationBusy || container.state === 'paused'}
                         onClick={() => void handleToggleContainerState(container)}
                         data-testid={`docker-toggle-btn-${container.name}`}
                       >
@@ -3481,7 +3507,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                         <span>
                           {container.state === 'running' || container.state === 'restarting'
                             ? '停止'
-                            : '启动'}
+                            : container.state === 'paused' ? '已暂停' : '启动'}
                         </span>
                       </button>
                       {isProtected ? (

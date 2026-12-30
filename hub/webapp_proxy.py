@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import gzip
 import hashlib
 import hmac
 import html
+import io
 import logging
 import os
 import re
@@ -15,6 +17,7 @@ import ssl
 import threading
 import urllib.parse
 import zlib
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -61,14 +64,16 @@ _STRIP_UPSTREAM_HEADERS = _HOP_BY_HOP_HEADERS | frozenset({
     "x-xmhub-public-prefix",
     "x-xmhub-webapp-hop",
     "x-forwarded-prefix",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "sec-websocket-key",
+    "sec-websocket-version",
 })
 _STRIP_DOWNSTREAM_HEADERS = _HOP_BY_HOP_HEADERS | frozenset({
     "service-worker-allowed",
     "x-frame-options",
 })
 
-_BASE_TAG_RE = re.compile(r"<base\b[^>]{0,512}>", re.IGNORECASE)
-_HEAD_TAG_RE = re.compile(r"<head(?:\s[^>]{0,512})?>", re.IGNORECASE)
 
 
 def _strip_csp_frame_ancestors(raw_csp: str) -> str:
@@ -84,6 +89,13 @@ def _strip_csp_frame_ancestors(raw_csp: str) -> str:
     return "; ".join(kept)
 
 
+def _is_gateway_cookie(name: str) -> bool:
+    lowered = name.strip().lower()
+    return (lowered.startswith(WEB_APP_COOKIE_PREFIX)
+            or lowered in ("sysauth", "sysauth_https", "stok", "xiaomi_plugin_hub_session")
+            or lowered.startswith("xiaomi_") and lowered.endswith("_session"))
+
+
 def _filter_upstream_cookies(raw_cookie: str) -> str:
     kept: list[str] = []
     for segment in raw_cookie.split(";"):
@@ -91,14 +103,9 @@ def _filter_upstream_cookies(raw_cookie: str) -> str:
             continue
         name, val = segment.split("=", 1)
         cname = name.strip()
-        clow = cname.lower()
         if not cname or _has_control_chars(cname) or _has_control_chars(val):
             continue
-        if clow.startswith(WEB_APP_COOKIE_PREFIX):
-            continue
-        if clow in ("sysauth", "stok", "xiaomi_plugin_hub_session"):
-            continue
-        if clow.startswith("xiaomi_") and clow.endswith("_session"):
+        if _is_gateway_cookie(cname):
             continue
         kept.append(f"{cname}={val.strip()}")
     return "; ".join(kept)
@@ -141,7 +148,10 @@ def _rewrite_location_header(
         return cleaned
 
     loc_host = parsed.hostname.lower()
-    loc_port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    try:
+        loc_port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    except ValueError:
+        return cleaned
     client_no_port = _extract_host_without_port(client_host)
     same_loopback = loc_host in ("127.0.0.1", "localhost") and loc_port == target_port
     same_proxy_host = bool(client_no_port) and loc_host == client_no_port
@@ -169,25 +179,26 @@ def _rewrite_upstream_set_cookie(
     public_app_prefix: str,
     client_host: str,
     is_https: bool,
-) -> str:
+) -> str | None:
     parts = [seg.strip() for seg in raw_value.split(";") if seg.strip()]
     if not parts or "=" not in parts[0]:
-        return raw_value
+        return None
     nv = parts[0]
-    client_no_port = _extract_host_without_port(client_host)
+    name, _value = nv.split("=", 1)
+    if not name.strip() or _is_gateway_cookie(name):
+        return None
     rewritten_attrs: list[str] = []
     seen_path = False
 
     for attr in parts[1:]:
-        low = attr.lower()
-        if low.startswith("domain="):
-            dom = attr.split("=", 1)[1].strip().lstrip(".").lower()
-            if dom in ("127.0.0.1", "localhost") or (client_no_port and dom == client_no_port):
-                continue
-            rewritten_attrs.append(attr)
-        elif low.startswith("path="):
+        attr_name, sep, value = attr.partition("=")
+        low = attr_name.strip().lower()
+        if low == "domain":
+            # Reverse-proxied application cookies are scoped to this host.
+            continue
+        elif low == "path":
             seen_path = True
-            orig_path = attr.split("=", 1)[1].strip() or "/"
+            orig_path = value.strip() or "/"
             if not orig_path.startswith("/"):
                 orig_path = "/" + orig_path
             if orig_path == "/":
@@ -197,7 +208,7 @@ def _rewrite_upstream_set_cookie(
             else:
                 new_path = f"{public_app_prefix}{orig_path}"
             rewritten_attrs.append(f"Path={new_path}")
-        elif is_https and (low == "secure" or low == "partitioned" or low.startswith("samesite=")):
+        elif is_https and low in ("secure", "partitioned", "samesite"):
             continue
         else:
             rewritten_attrs.append(attr)
@@ -213,13 +224,33 @@ def rewrite_html_base_href(html_text: str, public_app_prefix: str) -> str:
     """Rewrite existing `<base href>` or inject `<base href>` right after `<head>`."""
     href_val = html.escape(f"{public_app_prefix}/", quote=True)
     base_tag = f'<base href="{href_val}">'
-    if _BASE_TAG_RE.search(html_text):
-        return _BASE_TAG_RE.sub(lambda _m: base_tag, html_text, count=1)
-    head_match = _HEAD_TAG_RE.search(html_text)
-    if head_match:
-        idx = head_match.end()
-        return html_text[:idx] + base_tag + html_text[idx:]
-    return base_tag + html_text
+    # Locate source offsets of actual tags rather than matching strings inside
+    # scripts or comments. Preserve the original HTML bytes elsewhere.
+    class Locator(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=False)
+            self.base = None
+            self.head = None
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "base" and self.base is None:
+                self.base = (self.getpos(), len(self.get_starttag_text()))
+            elif tag == "head" and self.head is None:
+                self.head = (self.getpos(), len(self.get_starttag_text()))
+
+        def handle_startendtag(self, tag, attrs):
+            self.handle_starttag(tag, attrs)
+
+    locator = Locator()
+    locator.feed(html_text)
+    match = locator.base or locator.head
+    if match is None:
+        return base_tag + html_text
+    (row, column), length = match
+    # HTMLParser counts newline characters, not all splitlines separators.
+    offset = sum(len(line) + 1 for line in html_text.split("\n", row - 1)[:row - 1]) + column
+    end = offset + length
+    return html_text[:offset if locator.base else end] + base_tag + html_text[end:]
 
 
 def _status_reason(status: int) -> str:
@@ -312,6 +343,8 @@ class WebAppProxyServer:
                 try:
                     fut.result(timeout=3.0)
                 except Exception:
+                    pass
+                finally:
                     try:
                         loop.call_soon_threadsafe(loop.stop)
                     except RuntimeError:
@@ -338,8 +371,7 @@ class WebAppProxyServer:
                 await asyncio.wait_for(self._server.wait_closed(), timeout=1.5)
             except Exception:
                 pass
-        if self._loop is not None:
-            self._loop.stop()
+        # stop() stops the loop after this coroutine's Future completes.
 
     def _run_loop(self) -> None:
         loop = asyncio.new_event_loop()
@@ -760,6 +792,11 @@ class WebAppProxyServer:
         seen_host = False
         filtered_cookies: list[str] = []
 
+        expectations = header_map.get("expect") or []
+        if expectations and (len(expectations) != 1 or expectations[0].strip().lower() != "100-continue"):
+            await self._send_simple_response(client_writer, 417, b"Expectation failed")
+            return
+
         for raw_name, raw_val in req_headers:
             low = raw_name.lower()
             if low.startswith("x-xiaomi-") or low in _STRIP_UPSTREAM_HEADERS:
@@ -773,7 +810,7 @@ class WebAppProxyServer:
                 continue
             if low == "host":
                 seen_host = True
-            if low == "content-length" or low == "transfer-encoding":
+            if low in ("content-length", "transfer-encoding", "expect"):
                 continue
             out_headers.append((raw_name, raw_val))
 
@@ -812,6 +849,10 @@ class WebAppProxyServer:
         upstream_writer.write(req_head_bytes)
         await upstream_writer.drain()
 
+        if expectations and (has_te or req_content_length):
+            client_writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+            await client_writer.drain()
+
         # Stream request body (if any) without buffering.
         if ws_expected_accept is None:
             if has_te:
@@ -819,16 +860,23 @@ class WebAppProxyServer:
             elif req_content_length and req_content_length > 0:
                 await self._pump_fixed_length(client_reader, upstream_writer, req_content_length)
 
-        resp_head = await self._read_http_head(upstream_reader)
-        if resp_head is None:
-            await self._send_simple_response(client_writer, 502, b"Invalid upstream response")
+        # 100 Continue and 103 Early Hints do not replace the final response.
+        for _ in range(9):
+            resp_head = await self._read_http_head(upstream_reader)
+            if resp_head is None:
+                await self._send_simple_response(client_writer, 502, b"Invalid upstream response")
+                return
+            status_line, resp_headers = resp_head
+            s_parts = status_line.split(" ", 2)
+            if len(s_parts) < 2 or not s_parts[0].startswith("HTTP/1.") or not s_parts[1].isdigit():
+                await self._send_simple_response(client_writer, 502, b"Malformed upstream status")
+                return
+            status_code = int(s_parts[1])
+            if status_code == 101 or not 100 <= status_code < 200:
+                break
+        else:
+            await self._send_simple_response(client_writer, 502, b"Too many interim upstream responses")
             return
-        status_line, resp_headers = resp_head
-        s_parts = status_line.split(" ", 2)
-        if len(s_parts) < 2 or not s_parts[0].startswith("HTTP/1.") or not s_parts[1].isdigit():
-            await self._send_simple_response(client_writer, 502, b"Malformed upstream status")
-            return
-        status_code = int(s_parts[1])
         reason = s_parts[2] if len(s_parts) > 2 else _status_reason(status_code)
 
         # WebSocket 101 Switching Protocols
@@ -903,15 +951,11 @@ class WebAppProxyServer:
                     ),
                 ))
             elif kl == "set-cookie":
-                rewritten_headers.append((
-                    k,
-                    _rewrite_upstream_set_cookie(
-                        v,
-                        public_app_prefix=public_app_prefix,
-                        client_host=client_host,
-                        is_https=is_https,
-                    ),
-                ))
+                rewritten_cookie = _rewrite_upstream_set_cookie(
+                    v, public_app_prefix=public_app_prefix, client_host=client_host, is_https=is_https,
+                )
+                if rewritten_cookie is not None:
+                    rewritten_headers.append((k, rewritten_cookie))
             else:
                 rewritten_headers.append((k, v))
 
@@ -988,14 +1032,23 @@ class WebAppProxyServer:
             remaining -= len(chunk)
 
     @staticmethod
+    def _chunk_length(size_line: bytes) -> int:
+        text, semicolon, _ = size_line[:-2].partition(b";")
+        if semicolon:
+            # RFC 9112 §7.1.1 allows BWS immediately before the extension delimiter.
+            text = text.rstrip(b" \t")
+        if not re.fullmatch(rb"[0-9A-Fa-f]+", text):
+            raise ValueError("Invalid HTTP chunk length")
+        return int(text, 16)
+
+    @staticmethod
     async def _pump_chunked_stream(
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
         while True:
             size_line = await reader.readuntil(b"\r\n")
-            size_tok = size_line[:-2].split(b";", 1)[0].strip()
-            chunk_len = int(size_tok, 16)
+            chunk_len = WebAppProxyServer._chunk_length(size_line)
             if chunk_len == 0:
                 while True:
                     trailer = await reader.readuntil(b"\r\n")
@@ -1070,8 +1123,7 @@ class WebAppProxyServer:
         if resp_chunked:
             while True:
                 size_line = await upstream_reader.readuntil(b"\r\n")
-                size_tok = size_line[:-2].split(b";", 1)[0].strip()
-                chunk_len = int(size_tok, 16)
+                chunk_len = WebAppProxyServer._chunk_length(size_line)
                 if chunk_len == 0:
                     while True:
                         trailer = await upstream_reader.readuntil(b"\r\n")
@@ -1143,14 +1195,14 @@ class WebAppProxyServer:
         did_gunzip = False
         if resp_encoding == "gzip":
             try:
-                dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                decompressed = dec.decompress(raw_bytes, MAX_REWRITE_GZIP_BYTES + 1)
-                if len(decompressed) <= MAX_REWRITE_GZIP_BYTES and dec.eof:
+                with gzip.GzipFile(fileobj=io.BytesIO(raw_bytes)) as stream:
+                    decompressed = stream.read(MAX_REWRITE_GZIP_BYTES + 1)
+                if len(decompressed) <= MAX_REWRITE_GZIP_BYTES:
                     plain_bytes = decompressed
                     did_gunzip = True
                 else:
                     plain_bytes = raw_bytes
-            except zlib.error:
+            except (OSError, EOFError, zlib.error):
                 plain_bytes = raw_bytes
 
         if resp_encoding == "gzip" and not did_gunzip:
@@ -1163,15 +1215,23 @@ class WebAppProxyServer:
             await client_writer.drain()
             return
 
-        rewritten_text = rewrite_html_base_href(
-            plain_bytes.decode("utf-8", errors="replace"),
-            public_app_prefix,
-        )
-        out_bytes = rewritten_text.encode("utf-8")
+        content_type = next((v for k, v in rewritten_headers if k.lower() == "content-type"), "")
+        charset = re.search(r"charset\s*=\s*[\"']?([\w.-]+)", content_type, re.IGNORECASE)
+        encoding = charset.group(1) if charset else "utf-8"
+        try:
+            rewritten_text = rewrite_html_base_href(plain_bytes.decode(encoding), public_app_prefix)
+            out_bytes = rewritten_text.encode(encoding)
+        except (LookupError, UnicodeError):
+            out_headers = list(rewritten_headers)
+            out_headers.extend([("Content-Length", str(len(raw_bytes))), ("Connection", "close")])
+            await self._write_response_head(client_writer, status_code, reason, out_headers)
+            client_writer.write(raw_bytes)
+            await client_writer.drain()
+            return
         out_headers = [
             (k, v)
             for k, v in rewritten_headers
-            if k.lower() != "content-encoding"
+            if k.lower() not in {"content-encoding", "etag", "content-md5"}
         ]
         out_headers.append(("Content-Length", str(len(out_bytes))))
         out_headers.append(("Connection", "close"))
