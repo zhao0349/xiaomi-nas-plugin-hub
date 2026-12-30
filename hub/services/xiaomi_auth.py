@@ -1,4 +1,4 @@
-"""Non-identifying diagnostics and common Xiaomi account error utilities.
+"""Pure Xiaomi response and URL helpers, non-identifying diagnostics, and account errors.
 
 Authentication transport, service-specific exchanges, and account state
 remain in their owning adapters.
@@ -7,10 +7,12 @@ remain in their owning adapters.
 from __future__ import annotations
 
 import email.utils
+import ipaddress
 import re
 import time
+import urllib.parse
 from datetime import timezone
-from typing import Any
+from typing import Any, Callable
 
 
 class XiaomiAuthError(RuntimeError):
@@ -42,6 +44,57 @@ def login_mi_code(value: Any) -> int | None:
     if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,9}", value):
         return int(value)
     return None
+
+
+def is_non_public_ip_literal(hostname: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(hostname.strip("[]"))
+        addr = getattr(addr, "ipv4_mapped", None) or addr
+        return (not addr.is_global) or addr.is_multicast
+    except ValueError:
+        return False
+
+
+def is_allowed_xiaomi_https_url(url: str) -> bool:
+    """Allow only HTTPS URLs pointing to official Xiaomi / Mi domains."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme != "https" or not host or port not in (None, 443) or parsed.username is not None or parsed.password is not None:
+        return False
+    if is_non_public_ip_literal(host):
+        return False
+    return (
+        host == "xiaomi.com"
+        or host.endswith(".xiaomi.com")
+        or host == "mi.com"
+        or host.endswith(".mi.com")
+    )
+
+
+def strip_xiaomi_prefix(raw: bytes | str) -> str:
+    """Decode Xiaomi's optional anti-JSON-hijacking prefix before parsing a response."""
+    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
+    return text.removeprefix("&&&START&&&").strip()
+
+
+def log_poll_changes(emit: Callable[..., None]) -> Callable[..., None]:
+    """Emit transitions once per polling loop, ignoring changing response headers."""
+    previous = None
+
+    def log(outcome: str, *, http: int | None = None, mi_code: Any = None, headers: Any = None,
+            err_code: str | None = None, **flags: bool) -> None:
+        nonlocal previous
+        flags = {k: v for k, v in flags.items() if k in _LOGIN_LOG_FLAGS and type(v) is bool}
+        key = (outcome, http, login_mi_code(mi_code), err_code, tuple(sorted(flags.items())))
+        if key != previous:
+            previous = key
+            emit(outcome=outcome, http=http, mi_code=mi_code, headers=headers, err_code=err_code, **flags)
+
+    return log
 
 
 def http_date_timestamp(raw_value: Any) -> float | None:
