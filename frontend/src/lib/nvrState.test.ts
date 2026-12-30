@@ -11,6 +11,7 @@ import {
   findNextSegmentAfter,
   formatClockTime,
   isNvrQualityMode,
+  recordingDayStartMs,
   recordingLocalTimeToIso,
   playbackSecondsToWallTime,
   wallTimeToPlaybackSeconds,
@@ -568,7 +569,7 @@ test('NvrMediaSessionManager caches, deduplicates, and renews 60s before expiry'
     nowMs: () => currentNowMs,
     requestSession: async () => {
       calls += 1;
-      const expSec = Math.floor((currentNowMs + 600_000) / 1000);
+      const expSec = 601; // NAS clock is unrelated to the client monotonic clock.
       return {
         ok: true,
         data: { expiresAt: expSec, ttlSec: 600, mediaBasePath: '/apps/nvr/media/' },
@@ -623,6 +624,19 @@ test('recording clocks and exports use the NAS timezone instead of the phone tim
   assert.equal(recordingLocalTimeToIso('2026-12-01', '14:04', null, '+08:00'), '2026-12-01T06:04:00.000Z');
   assert.equal(recordingLocalTimeToIso('2026-02-30', '10:00', 'Asia/Shanghai'), null);
   assert.equal(recordingLocalTimeToIso('2026-03-08', '02:30', 'America/New_York'), null);
+  assert.equal(recordingLocalTimeToIso('2026-11-01', '01:30', 'America/New_York'), null);
+  assert.equal(recordingLocalTimeToIso('2026-04-05', '01:45', 'Australia/Lord_Howe'), null);
+  assert.equal(recordingLocalTimeToIso('2026-03-08', '00:00', 'America/Havana'), null);
+  assert.equal(recordingLocalTimeToIso('2026-11-01', '00:00', 'America/Havana'), null);
+  assert.equal(recordingLocalTimeToIso('2026-11-01', '02:15', 'America/New_York'), '2026-11-01T07:15:00.000Z');
+});
+
+test('playback calendar days start at the first instant even when midnight is skipped or repeated', () => {
+  assert.equal(recordingDayStartMs('2026-03-08', 'America/Havana', -300), Date.parse('2026-03-08T05:00:00Z'));
+  assert.equal(recordingDayStartMs('2026-11-01', 'America/Havana', -300), Date.parse('2026-11-01T04:00:00Z'));
+  for (const zone of ['Asia/Shanghai', 'unknown NAS zone']) {
+    assert.equal(recordingDayStartMs('2026-03-08', zone, 480), Date.parse('2026-03-07T16:00:00Z'));
+  }
 });
 
 test('continuous HLS skips gaps across midnight and resumes after the sealed fractional boundary', async () => {

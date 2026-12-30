@@ -885,7 +885,7 @@ class HubServerTest(unittest.TestCase):
                     with (
                         patch("hub.updater._stable_release", return_value=({"version": "99.0.0"}, "fixture", "d" * 64)),
                         patch.object(lan_srv.hub_updater, "_start_update_service") as start,
-                        patch.object(lan_srv.hub_updater, "_update_unit_active", return_value=True),
+                        patch.object(lan_srv.hub_updater, "_update_unit_active", side_effect=lambda: start.called),
                     ):
                         check_st, check_doc, _ = json_request(open_fn, f"{lbase}/api/updates/check", {"target": "hub"}, headers=hdrs)
                         self.assertEqual((check_st, check_doc["checkOutcome"]["kind"]), (200, "update_available"))
@@ -953,6 +953,12 @@ class HubServerTest(unittest.TestCase):
             cert_path, key_path = work / "tls/lan-cert.pem", work / "tls/lan-key.pem"
             ensure_lan_tls_certificate(cert_path, key_path, extra_sans=["IP:192.168.50.10", "DNS:nas.lan"])
             c_bytes, k_bytes = cert_path.read_bytes(), key_path.read_bytes()
+            if os.name == "posix":
+                key_path.chmod(0o640)
+                ensure_lan_tls_certificate(cert_path, key_path)
+                self.assertEqual(key_path.stat().st_mode & 0o777, 0o640)  # explicitly managed elsewhere
+                ensure_lan_tls_certificate(cert_path, key_path, managed_key=True)
+                self.assertEqual(key_path.stat().st_mode & 0o777, 0o600)
             ensure_lan_tls_certificate(cert_path, key_path)
             self.assertEqual((cert_path.read_bytes(), key_path.read_bytes()), (c_bytes, k_bytes))
             key_path.unlink()

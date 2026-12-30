@@ -878,6 +878,105 @@ class PcBackupBackendTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_new_backup_paths_apply_existing_owner_identity_without_touching_old_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            already=root/"existing"
+            already.mkdir()
+            digest = hashlib.sha256(b"").hexdigest()
+            if os.name == "posix":
+                with mock.patch("hub.services.pcbackup_service.os.fchown") as fchown:
+                    dest=PcBackupBackend._verify_safe_subpath(root,"existing/new/file",owner_ids=(1234,5678))
+                    fchown.assert_called_once()
+                    self.assertEqual(fchown.call_args.args[1:],(1234,5678))
+                    fchown.reset_mock()
+                    PcBackupBackend._stream_atomic_replace(None,dest,0,digest,owner_ids=(1234,5678))
+                    fchown.assert_called_once()
+                    self.assertEqual(fchown.call_args.args[1:],(1234,5678))
+            else:
+                # The Windows test backend uses the commit path without POSIX owner IDs.
+                dest=PcBackupBackend._verify_safe_subpath(root,"existing/new/file")
+                PcBackupBackend._stream_atomic_replace(None,dest,0,digest)
+            self.assertEqual(dest, already / "new" / "file")
+            self.assertEqual(dest.read_bytes(), b"")
+
+    def test_batch_dir_to_file_removes_old_descendant_ownership(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool"
+            (pool / "u10001/data").mkdir(parents=True)
+            b = PcBackupBackend(state_dir=root/"state", pool_mount=pool, owner_id="u10001")
+            jid = b.create_job(pc_name="PC",source_path=r"C:\Data",nas_target_path="/nas/pool0/u10001/data/Backup")["id"]
+            for rel,data in (("folder/old.bin", b"old"), ("folder", b"new")):
+                plan = b.plan_incremental_sync(job_id=jid, files=[{"relPath":rel,"size":len(data),"sha256":hashlib.sha256(data).hexdigest()}], mode="batch")
+                b.upload_chunk(job_id=jid,session_id=plan["sessionId"],rel_path=rel,offset=0,chunk_bytes=data)
+                b.commit_incremental_sync(job_id=jid,session_id=plan["sessionId"])
+            self.assertEqual(set(b._manifests[jid]), {"folder"})
+            self.assertEqual((pool/"u10001/data/Backup/folder").read_bytes(), b"new")
+
+    def test_resumable_unmounted_pool_does_not_erase_offsets_and_replan_cleans_parts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root/"pool"
+            (pool/"u10001/data").mkdir(parents=True)
+            b = PcBackupBackend(state_dir=root/"state",pool_mount=pool,owner_id="u10001")
+            jid = b.create_job(pc_name="PC",source_path=r"C:\Data",nas_target_path="/nas/pool0/u10001/data/Backup")["id"]
+            data = b"part"
+            files = [{"relPath":"one","size":8,"sha256":hashlib.sha256(b"partpart").hexdigest()}]
+            sid = b.plan_incremental_sync(job_id=jid,files=files)["sessionId"]
+            b.upload_chunk(job_id=jid,session_id=sid,rel_path="one",offset=0,chunk_bytes=data)
+            with mock.patch.object(b.sandbox,"is_pool_ready",return_value=False):
+                with self.assertRaises(SecurityBoundaryError):
+                    b.get_resumable_session(job_id=jid)
+            self.assertEqual(b.get_resumable_session(job_id=jid)["session"]["uploadedOffsets"], {"one":4})
+            old = pool/"u10001/data/Backup/.xiaomi-pcbackup-staging"/sid
+            self.assertTrue(old.exists())
+            b.plan_incremental_sync(job_id=jid,files=files)
+            self.assertFalse(old.exists())
+
+    def test_zero_byte_only_commit_can_reconcile_interruption_after_publish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root/"pool"
+            (pool/"u10001/data").mkdir(parents=True)
+            b = PcBackupBackend(state_dir=root/"state",pool_mount=pool,owner_id="u10001")
+            jid = b.create_job(pc_name="PC",source_path=r"C:\Data",nas_target_path="/nas/pool0/u10001/data/Backup")["id"]
+            sid = b.plan_incremental_sync(job_id=jid,files=[{"relPath":"empty","size":0,"sha256":hashlib.sha256(b"").hexdigest()}])["sessionId"]
+            original = os.replace
+            def interrupted(src,dest,*args,**kwargs):
+                result = original(src,dest,*args,**kwargs)
+                if Path(dest).name=="empty":
+                    raise KeyboardInterrupt()
+                return result
+            with mock.patch("hub.services.pcbackup_service.os.replace",side_effect=interrupted):
+                with self.assertRaises(KeyboardInterrupt):
+                    b.commit_incremental_sync(job_id=jid,session_id=sid)
+            recovered = PcBackupBackend(state_dir=root/"state",pool_mount=pool,owner_id="u10001")
+            self.assertTrue(recovered.commit_incremental_sync(job_id=jid,session_id=sid)["ok"])
+            self.assertEqual((pool/"u10001/data/Backup/empty").read_bytes(),b"")
+
+    def test_zero_byte_copy_fallback_reconciles_only_recorded_file_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            pool=root/"pool"
+            (pool/"u10001/data").mkdir(parents=True)
+            b=PcBackupBackend(state_dir=root/"state",pool_mount=pool,owner_id="u10001")
+            jid=b.create_job(pc_name="PC",source_path=r"C:\Data",nas_target_path="/nas/pool0/u10001/data/Backup")["id"]
+            sid=b.plan_incremental_sync(job_id=jid,files=[{"relPath":"empty","size":0,"sha256":hashlib.sha256(b"").hexdigest()}])["sessionId"]
+            original=os.replace
+            def interrupted(src,dest,*args,**kwargs):
+                if Path(dest).name=="empty" and Path(src).suffix==".part":
+                    raise OSError(errno.EXDEV,"synthetic cross-directory restriction")
+                value=original(src,dest,*args,**kwargs)
+                if Path(dest).name=="empty":
+                    raise KeyboardInterrupt()
+                return value
+            with mock.patch("hub.services.pcbackup_service.os.replace",side_effect=interrupted):
+                with self.assertRaises(KeyboardInterrupt):
+                    b.commit_incremental_sync(job_id=jid,session_id=sid)
+            recovered=PcBackupBackend(state_dir=root/"state",pool_mount=pool,owner_id="u10001")
+            self.assertTrue(recovered.commit_incremental_sync(job_id=jid,session_id=sid)["ok"])
+
     def test_batch_partial_commit_exclude_rel_paths_and_full_mode_rejection(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

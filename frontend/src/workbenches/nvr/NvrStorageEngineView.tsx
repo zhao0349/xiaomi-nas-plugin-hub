@@ -65,11 +65,11 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   const handleSaveStorage = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
-    const dir = selectedRecordingDir.trim();
+    const dir = selectedRecordingDir;
     const ret = Number(retentionDays);
     const thr = Number(diskThreshold);
     const seconds = Number(segmentSeconds);
-    if (!dir) {
+    if (!dir.trim()) {
       setFormError('请先选择专用录像目录');
       return;
     }

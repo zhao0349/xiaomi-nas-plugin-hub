@@ -370,7 +370,15 @@ class DockerCtlBackendTest(unittest.TestCase):
             out_dollar = json.loads(audit_and_rewrite_compose_yaml(legit_dollar, sb, stack_name="s-ok", create_host_dirs=True))
             self.assertTrue((data_root / "budget$2026").is_dir())
             self.assertFalse((data_root / "budget$$2026").exists())
-            self.assertTrue(out_dollar["services"]["app"]["volumes"][0].endswith("/budget$$2026:/data:ro"))
+            mount = out_dollar["services"]["app"]["volumes"][0]
+            self.assertTrue(mount["source"].endswith("/budget$$2026"))
+            self.assertEqual((mount["target"], mount["read_only"], mount["bind"]["create_host_path"]), ("/data", True, False))
+            file = data_root / "settings.txt"
+            file.write_text("regular bind source")
+            file_mounts = json.dumps({"services": {"app": {"image": "alpine", "volumes": ["/nas/pool0/u10001/data/settings.txt:/settings:ro"]}}})
+            file_doc = json.loads(audit_and_rewrite_compose_yaml(file_mounts, sb))
+            self.assertEqual(file_doc["services"]["app"]["volumes"][0]["source"], str(file))
+            self.assertEqual(file.read_text(), "regular bind source")
 
             try:
                 (data_root / "escape$link").symlink_to("/etc")
@@ -1572,6 +1580,23 @@ class DockerCtlBackendTest(unittest.TestCase):
                 self.assertIn("包含受保护路径 /data/docker", joined_hb)
                 self.assertIn("包含受保护路径 /nas/pool0/*/bak", joined_hb)
 
+            with self.subTest("ordinary_looking_plan_rechecks_live_volume_ownership_after_revoke"):
+                enabled = [True]
+                orig_probe = dk._probe_compose_engine
+                def revoke_after_probe():
+                    result = orig_probe()
+                    enabled[0] = False
+                    return result
+                def check_volume(_stack, _doc, *, allow_host_privilege=False):
+                    if not allow_host_privilege:
+                        raise SecurityBoundaryError("UNOWNED_DOCKER_VOLUME", "synthetic changed ownership", 403)
+                with mock.patch.object(dk, "is_host_privilege_enabled", side_effect=lambda: enabled[0]), \
+                     mock.patch.object(dk, "_probe_compose_engine", side_effect=revoke_after_probe), \
+                     mock.patch.object(dk, "_verify_compose_volume_ownership", side_effect=check_volume):
+                    with self.assertRaises(SecurityBoundaryError) as lost:
+                        dk.deploy_compose_stack(stack_name="ordinary", yaml_text="services:\n  app:\n    image: alpine:3.20")
+                    self.assertEqual(lost.exception.code, "UNOWNED_DOCKER_VOLUME")
+
             with self.subTest("queued_host_privilege_deploy_aborts_if_revoked_before_execution"):
                 queued_yaml = "name: queued-priv\nservices:\n  app:\n    image: alpine:3.20\n    privileged: true\n"
                 recorded_cmds.clear()
@@ -2227,6 +2252,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     "State": {"Running": False, "Status": "exited"},
                 },
             }
+            containers_seed["c" * 64]["State"] = {"Running": True, "Status": "paused"}
             fake_engine = self._build_fake_engine(containers_seed, {})
 
             def runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
@@ -2260,6 +2286,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 engine_client=fake_engine,
             )
             listed = {c["name"]: c for c in dk.list_containers()}
+            self.assertEqual(listed["legacy-managed"]["state"], "paused")
             self.assertEqual((listed["miot_central"]["upgradeSupported"], listed["miot_central"]["composeProject"]), (False, ""))
             self.assertEqual((listed["xiaomi-hub-qbittorrent"]["managedByHub"], listed["xiaomi-hub-qbittorrent"]["upgradeSupported"]), (True, False))
             self.assertEqual((listed["legacy-managed"]["managedByHub"], listed["legacy-managed"]["upgradeSupported"]), (True, False))
@@ -2577,12 +2604,64 @@ class DockerCtlBackendTest(unittest.TestCase):
             self.assertEqual(ctx_loop.exception.code, "CONTAINER_UPGRADE_ROLLED_BACK")
             self.assertEqual(eng_loop.containers[cid_loop]["Name"], "/web")
 
+            # Recreating a paused original as a running container would resume it
+            # without the owner's consent. Leave the old instance untouched.
+            bk, eng, old = make_backend_and_engine([])
+            eng.containers[old]["State"] = {"Running": True, "Status": "paused", "Paused": True}
+            with self.assertRaises(SecurityBoundaryError):
+                bk.upgrade_container(container_id="web", target_image="nginx:1.27")
+            self.assertEqual(list(eng.containers), [old])
+            self.assertEqual((eng.containers[old]["Name"], eng.containers[old]["State"]["Status"]),
+                             ("/web", "paused"))
+
             # 2d. Stopped container recreated in stopped state without start_container
             bk_stop, eng_stop, cid_stop = make_backend_and_engine([], running=False)
             res_stop = bk_stop.upgrade_container(container_id="web", target_image="nginx:1.27")
             self.assertEqual(res_stop["healthVerificationMode"], "stopped_recreated")
             self.assertFalse(any(call[0] == "start_container" for call in eng_stop.calls))
             self.assertNotIn(cid_stop, eng_stop.containers)
+            # A concurrent start after create must not commit a stopped→running upgrade.
+            bk, eng, old = make_backend_and_engine([], running=False)
+            create = eng.create_container
+            def create_then_start(name, body):
+                cid = create(name, body)
+                eng.start_container(cid)
+                return cid
+            with mock.patch.object(eng, "create_container", side_effect=create_then_start):
+                with self.assertRaises(SecurityBoundaryError) as changed:
+                    bk.upgrade_container(container_id="web", target_image="nginx:1.27")
+            self.assertEqual(changed.exception.code, "CONTAINER_UPGRADE_ROLLED_BACK")
+            self.assertEqual(list(eng.containers), [old])
+            self.assertEqual((eng.containers[old]["Name"], eng.containers[old]["State"]["Running"]),
+                             ("/web", False))
+            # Docker applied "stop" but the success response was lost: retain the
+            # transaction instead of claiming the old running state is intact.
+            bk_lost, eng_lost, cid_lost = make_backend_and_engine([], running=True)
+            stop = eng_lost.stop_container
+            def lost_response(cid, timeout_sec=15):
+                stop(cid, timeout_sec)
+                raise TimeoutError("synthetic lost response")
+            eng_lost.stop_container = lost_response
+            with self.assertRaises(SecurityBoundaryError) as lost:
+                bk_lost.upgrade_container(container_id="web", target_image="nginx:1.27")
+            self.assertEqual(lost.exception.code, "CONTAINER_UPGRADE_RECOVERY_REQUIRED")
+            self.assertEqual(bk_lost._load_all_container_upgrade_txs()[0]["originalContainerId"], cid_lost)
+
+            # A rename can take effect before the response is lost. A partial
+            # transaction flag cannot prove the old name is still in place.
+            bk, eng, old = make_backend_and_engine([], running=True)
+            rename = eng.rename_container
+            def rename_then_timeout(cid, name):
+                rename(cid, name)
+                if name != "web":
+                    raise SecurityBoundaryError("DAEMON_TIMEOUT", "synthetic timeout", 504)
+            with mock.patch.object(eng, "rename_container", side_effect=rename_then_timeout):
+                with self.assertRaises(SecurityBoundaryError) as rolled_back:
+                    bk.upgrade_container(container_id="web", target_image="nginx:1.27")
+            self.assertEqual(rolled_back.exception.code, "CONTAINER_UPGRADE_ROLLED_BACK")
+            self.assertEqual((eng.containers[old]["Name"], eng.containers[old]["State"]["Running"]),
+                             ("/web", True))
+            self.assertEqual(bk.list_pending_container_upgrades(), [])
 
     def test_container_upgrade_interrupted_recovery_and_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2659,7 +2738,53 @@ class DockerCtlBackendTest(unittest.TestCase):
                 dk.start_container_upgrade_operation(container_id="jellyfin")
             self.assertEqual((ctx_pend.exception.code, ctx_pend.exception.status), ("UPGRADE_PENDING_RECOVERY", 409))
 
-            rec_rb = dk.recover_container_upgrade(transaction_id=tx_id, action="rollback")
+            # The dashboard submits IDs, not just names. Neither side of the
+            # pending upgrade can be touched, even as part of a batch.
+            unrelated_id = new_id[:11] + "f" * 53
+            with mock.patch.object(dk, "cmd_runner", return_value=(0, "", "")) as runner:
+                for action in ("stop", "remove"):
+                    for target in (orig_id, orig_id[:12], new_id, new_id[:12]):
+                        with self.subTest(action=action, target=target):
+                            runner.reset_mock()
+                            with self.assertRaises(SecurityBoundaryError) as pending:
+                                dk.container_action(targets=[unrelated_id[:12], target], action=action)
+                            self.assertEqual((pending.exception.code, pending.exception.status),
+                                             ("UPGRADE_RECOVERY_PENDING", 409))
+                            runner.assert_not_called()
+                for target in (unrelated_id, unrelated_id[:12]):
+                    self.assertTrue(dk.container_action(targets=[target], action="stop")["ok"])
+                    runner.assert_any_call([dk.docker_bin, "stop", target], 30.0)
+
+            # A deleted replacement may be followed by a new independent container
+            # with the same displayed name; it must not be removed by recovery.
+            foreign_id = "3" * 64
+            foreign = dict(eng1.containers.pop(new_id), Id=foreign_id)
+            eng1.containers[foreign_id] = foreign
+            with self.assertRaises(SecurityBoundaryError) as conflict:
+                dk.recover_container_upgrade(transaction_id=tx_id, action="rollback")
+            self.assertEqual(conflict.exception.code, "RECOVERY_CONTAINER_CONFLICT")
+            self.assertIn(foreign_id, eng1.containers)
+            self.assertTrue((tx_dir / f"{tx_id}.json").exists())
+            eng1.containers[new_id] = dict(eng1.containers.pop(foreign_id), Id=new_id)
+            # Hold rollback inside the fake engine: a simultaneous finalize
+            # must not delete the backup the first request is about to restore.
+            entered, resume = threading.Event(), threading.Event()
+            stop = eng1.stop_container
+            def paused_stop(cid, timeout_sec):
+                entered.set()
+                self.assertTrue(resume.wait(5))
+                return stop(cid, timeout_sec)
+            with mock.patch.object(eng1, "stop_container", side_effect=paused_stop), ThreadPoolExecutor(1) as pool:
+                first = pool.submit(dk.recover_container_upgrade, transaction_id=tx_id, action="rollback")
+                try:
+                    self.assertTrue(entered.wait(5))
+                    with self.assertRaises(SecurityBoundaryError) as busy:
+                        dk.recover_container_upgrade(transaction_id=tx_id, action="finalize")
+                    self.assertEqual(busy.exception.status, 409)
+                    self.assertIn(orig_id, eng1.containers)
+                finally:
+                    resume.set()
+                rec_rb = first.result(timeout=5)
             self.assertEqual((rec_rb["action"], rec_rb["pendingContainerUpgrades"]), ("rollback", []))
             self.assertNotIn(new_id, eng1.containers)
             self.assertEqual(eng1.containers[orig_id]["Name"], "/jellyfin")
@@ -2686,7 +2811,46 @@ class DockerCtlBackendTest(unittest.TestCase):
             )
             eng2 = make_recover_engine()
             dk._engine_client = eng2
-            rec_fin = dk.recover_container_upgrade(transaction_id=tx_id2, action="finalize")
+            # Only a 404 proves that a container is absent. A failed query is
+            # retryable and cannot consume the transaction or remove a container.
+            inspect = eng2.inspect_container
+            def inspect_timeout(ref):
+                if ref == orig_id:
+                    raise SecurityBoundaryError("DAEMON_TIMEOUT", "synthetic timeout", 504)
+                return inspect(ref)
+            with mock.patch.object(eng2, "inspect_container", side_effect=inspect_timeout):
+                with self.assertRaises(SecurityBoundaryError) as timeout:
+                    dk.recover_container_upgrade(transaction_id=tx_id2, action="finalize")
+                self.assertEqual(timeout.exception.code, "DAEMON_TIMEOUT")
+                self.assertTrue((tx_dir / f"{tx_id2}.json").is_file())
+                self.assertEqual(set(eng2.containers), {orig_id, new_id})
+            # The displayed running state may already be stale when the owner clicks.
+            new_state = eng2.containers[new_id]["State"]
+            new_state.update(Running=True, Status="paused", Paused=True)
+            with self.assertRaises(SecurityBoundaryError) as changed:
+                dk.recover_container_upgrade(transaction_id=tx_id2, action="finalize")
+            self.assertEqual(changed.exception.status, 409)
+            self.assertEqual(set(eng2.containers), {orig_id, new_id})
+            row, = dk.get_overview()["pendingContainerUpgrades"]
+            self.assertEqual((row["newContainerState"], row["newContainerRunning"]), ("paused", False))
+            new_state.update(Status="restarting", Paused=False, Restarting=True)
+            with self.assertRaises(SecurityBoundaryError):
+                dk.recover_container_upgrade(transaction_id=tx_id2, action="finalize", confirmed_state="paused")
+            row, = dk.list_pending_container_upgrades()
+            self.assertEqual((row["newContainerState"], row["canFinalize"]), ("restarting", True))
+            # Docker 20.10 may already mark a container dead while removing it.
+            # A stale confirmation for "dead" cannot authorize loss of the backup.
+            new_state.update(Running=False, Status="removing", Restarting=False, Dead=True)
+            row, = dk.list_pending_container_upgrades()
+            self.assertEqual((row["newContainerState"], row["canFinalize"]), ("removing", False))
+            with self.assertRaises(SecurityBoundaryError) as removing:
+                dk.recover_container_upgrade(transaction_id=tx_id2, action="finalize", confirmed_state="dead")
+            self.assertEqual((removing.exception.code, removing.exception.status), ("RECOVERY_STATE_CHANGED", 409))
+            self.assertEqual(set(eng2.containers), {orig_id, new_id})
+            self.assertTrue((tx_dir / f"{tx_id2}.json").is_file())
+            new_state.update(Running=True, Status="restarting", Restarting=True, Dead=False)
+            rec_fin = dk.recover_container_upgrade(transaction_id=tx_id2, action="finalize",
+                                                   confirmed_state="restarting")
             self.assertEqual((rec_fin["action"], rec_fin["pendingContainerUpgrades"]), ("finalize", []))
             self.assertNotIn(orig_id, eng2.containers)
             self.assertEqual(eng2.containers[new_id]["Name"], "/jellyfin")
@@ -2700,6 +2864,74 @@ class DockerCtlBackendTest(unittest.TestCase):
                 self.assertEqual((ctx_busy.exception.code, ctx_busy.exception.status), ("PULL_IN_PROGRESS", 429))
             finally:
                 dk._pull_semaphore.release()
+
+    def test_rollback_keeps_transaction_until_old_container_is_running_normally(self) -> None:
+        for status, flag in (("restarting", "Restarting"), ("paused", "Paused"), ("running", "Dead")):
+            with self.subTest(status=status, flag=flag), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                old, tx_id = "1" * 64, "dk-upg-111111111111"
+                eng = self._build_fake_engine({
+                    old: {"Id": old, "Name": "/web-backup",
+                          "State": {"Running": True, "Status": status, flag: True}},
+                }, {})
+                dk = DockerCtlBackend(state_dir=root / "state", compose_dir=root / "compose",
+                                      pool_mount=root, owner_id="u10001", engine_client=eng,
+                                      cmd_runner=lambda _args, _timeout: (0, "", ""))
+                dk._save_container_upgrade_tx({"transactionId": tx_id, "containerName": "web",
+                    "backupContainerName": "web-backup", "originalContainerId": old, "wasRunning": True})
+                with self.assertRaises(SecurityBoundaryError) as failed:
+                    dk.recover_container_upgrade(transaction_id=tx_id, action="rollback")
+                self.assertEqual(failed.exception.code, "RECOVER_ROLLBACK_FAILED")
+                self.assertTrue(dk._container_upgrade_tx_path(tx_id).is_file())
+                self.assertEqual(eng.containers[old]["Name"], "/web")
+
+                eng.containers[old]["State"] = {"Running": True, "Status": "running"}
+                self.assertTrue(dk.recover_container_upgrade(transaction_id=tx_id, action="rollback")["ok"])
+                self.assertFalse(dk._container_upgrade_tx_path(tx_id).exists())
+
+    def test_pending_upgrade_inspect_failure_is_read_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            one, two = "dk-upg-111111111111", "dk-upg-222222222222"
+            a, b, c = (digit * 64 for digit in "123")
+            eng = self._build_fake_engine({
+                a: {"Id": a, "Name": "/one", "State": {"Running": False, "Status": "exited"}},
+                c: {"Id": c, "Name": "/two", "State": {"Running": True}},
+            }, {})
+            dk = DockerCtlBackend(state_dir=root / "state", compose_dir=root / "compose",
+                                  pool_mount=root, owner_id="u10001", engine_client=eng,
+                                  cmd_runner=lambda _args, _timeout: (0, "", ""))
+            for tx_id, name, orig_id, new_id in [(one, "one", a, ""), (two, "two", b, c)]:
+                dk._save_container_upgrade_tx({"transactionId": tx_id, "containerName": name,
+                                                "originalContainerId": orig_id, "newContainerId": new_id})
+            inspect = eng.inspect_container
+            def temporary_error(ref):
+                if ref == b:
+                    raise DockerEngineApiError(500, "temporarily unavailable", "/containers/inspect")
+                return inspect(ref)
+            with mock.patch.object(eng, "inspect_container", side_effect=temporary_error):
+                rows = dk.get_overview()["pendingContainerUpgrades"]
+                self.assertEqual([(r["transactionId"], r["canRollback"], r["canFinalize"]) for r in rows],
+                                 [(one, True, False), (two, False, False)])
+                self.assertTrue(rows[1]["inspectUnknown"])
+
+                # A separate inspection fails after rollback; the committed action is still a success.
+                with mock.patch.object(dk, "list_containers",
+                                       side_effect=SecurityBoundaryError("DAEMON_TIMEOUT", "", 504)):
+                    result = dk.recover_container_upgrade(transaction_id=one, action="rollback")
+                self.assertTrue(result["ok"])
+                self.assertNotIn("containers", result)  # unavailable is not an empty inventory
+                self.assertEqual(result["pendingContainerUpgrades"], rows[1:])
+                self.assertFalse(dk._container_upgrade_tx_path(one).exists())
+                with self.assertRaises(SecurityBoundaryError):
+                    dk.recover_container_upgrade(transaction_id=two, action="finalize")
+                self.assertTrue(dk._container_upgrade_tx_path(two).is_file())
+                self.assertIn(c, eng.containers)
+            # A subsequent refresh gets a genuine 404 for the backup, not unknown.
+            row, = dk.list_pending_container_upgrades()
+            self.assertFalse(row["inspectUnknown"])
+            self.assertFalse(row["backupExists"])
+            self.assertTrue(row["canFinalize"])
 
     def test_backend_notification_reporter_lifecycle_confirm_remove_and_restart(self) -> None:
         center = NotificationCenter()

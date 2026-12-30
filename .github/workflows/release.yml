@@ -87,7 +87,8 @@ jobs:
       - name: Install the pinned PNG verifier
         if: inputs.target != 'hub' && inputs.target != 'windows-companion' && inputs.target != 'plugin-sdk'
         run: |
-          python -m pip install --only-binary=:all: "$(grep -i '^pillow==' companion/pcbackup/requirements-build.txt)"
+          grep -i '^pillow==' companion/pcbackup/requirements-build.txt > "$RUNNER_TEMP/pillow.lock"
+          python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/pillow.lock"
       - name: Determine the required Go version
         if: inputs.target == 'nvr' || inputs.target == 'songloft' || inputs.target == 'plugins-changed'
         id: go
@@ -117,7 +118,7 @@ jobs:
         id: sign
         shell: bash
         env:
-          XMHUB_RELEASE_SIGNING_KEY: ${{ secrets.XMHUB_RELEASE_SIGNING_KEY }}
+          XMHUB_RELEASE_SIGNING_KEY: ${{ inputs.publish && secrets.XMHUB_RELEASE_SIGNING_KEY || '' }}
           GH_TOKEN: ${{ github.token }}
           PUBLISH: ${{ inputs.publish }}
           TARGET: ${{ inputs.target }}
@@ -126,13 +127,13 @@ jobs:
           umask 077
           key=$(mktemp "$RUNNER_TEMP/xmhub-key.XXXXXXXX")
           trap 'rm -f -- "$key"' EXIT
-          printf '%s\n' "$XMHUB_RELEASE_SIGNING_KEY" > "$key"
-          unset XMHUB_RELEASE_SIGNING_KEY
-          official=$(openssl pkey -pubin -in .github/release-signing.pub -outform DER | sha256sum)
-          signer=$(openssl pkey -in "$key" -pubout -outform DER | sha256sum)
-          test "$signer" = "$official"
           options=()
           if [[ "$PUBLISH" == true ]]; then
+            printf '%s\n' "$XMHUB_RELEASE_SIGNING_KEY" > "$key"
+            unset XMHUB_RELEASE_SIGNING_KEY
+            official=$(openssl pkey -pubin -in .github/release-signing.pub -outform DER | sha256sum)
+            signer=$(openssl pkey -in "$key" -pubout -outform DER | sha256sum)
+            test "$signer" = "$official"
             options+=(--attest-checksums "$RUNNER_TEMP/attest-subjects.sha256")
           else
             openssl ecparam -name prime256v1 -genkey -noout -out "$key"

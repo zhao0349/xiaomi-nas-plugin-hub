@@ -5,16 +5,18 @@ from __future__ import annotations
 import base64
 import ctypes
 import json
+import logging
 import os
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
-from .paths import atomic_write_bytes
+from .paths import atomic_write_bytes, is_reparse_or_symlink
 
 _ENTROPY = b"xiaomi-nas-pcbackup-dpapi-v1"
-# Always 0 -> Current-User DPAPI scope ONLY (never CRYPTPROTECT_LOCAL_MACHINE = 0x4).
-_DPAPI_USER_SCOPE_FLAGS = 0
+# Preserve Current-User scope (never CRYPTPROTECT_LOCAL_MACHINE = 0x4).
+# Non-interactive sync must never open credential UI.
+_DPAPI_USER_SCOPE_FLAGS = 0x1  # CRYPTPROTECT_UI_FORBIDDEN
 
 
 class SecretsStoreError(RuntimeError):
@@ -29,8 +31,8 @@ if os.name == "nt":
             ("pbData", ctypes.POINTER(ctypes.c_ubyte)),
         ]
 
-    _crypt32 = ctypes.windll.crypt32  # type: ignore[attr-defined]
-    _kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    _crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _crypt32.CryptProtectData.argtypes = [
         ctypes.POINTER(_DATA_BLOB),
         wintypes.LPCWSTR,
@@ -73,7 +75,7 @@ def dpapi_protect_bytes(plaintext: bytes) -> bytes:
         ctypes.byref(out_blob),
     )
     if not ok:
-        raise SecretsStoreError(f"CryptProtectData failed: err={ctypes.GetLastError()}")
+        raise SecretsStoreError(f"CryptProtectData failed: err={ctypes.get_last_error()}")
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
@@ -98,7 +100,7 @@ def dpapi_unprotect_bytes(ciphertext: bytes) -> bytes:
         ctypes.byref(out_blob),
     )
     if not ok:
-        raise SecretsStoreError(f"CryptUnprotectData failed: err={ctypes.GetLastError()}")
+        raise SecretsStoreError(f"CryptUnprotectData failed: err={ctypes.get_last_error()}")
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
@@ -108,12 +110,14 @@ def dpapi_unprotect_bytes(ciphertext: bytes) -> bytes:
 class SecretsStore:
     """Stores ONLY the scoped PC Backup companion device token (never Hub passwords)."""
 
-    def __init__(self, secrets_file: Path) -> None:
+    def __init__(self, secrets_file: Path, *, logger: logging.Logger | None = None) -> None:
+        self.logger = logger or logging.getLogger(__name__)
         self.secrets_file = Path(secrets_file)
+        self.pending = self.secrets_file.with_suffix(".pending.dpapi")
 
-    def save_token(self, *, device_id: str, device_token: str) -> None:
+    def save_token(self, *, device_id: str, device_token: str, revision: str = "") -> None:
         payload = json.dumps(
-            {"v": 1, "deviceId": device_id, "deviceToken": device_token},
+            {"v": 1, "deviceId": device_id, "deviceToken": device_token, "revision": revision},
             separators=(",", ":"),
         ).encode("utf-8")
         if os.name == "nt":
@@ -127,13 +131,38 @@ class SecretsStore:
                 {"scheme": "posix-private-0600", "blob": base64.b64encode(payload).decode("ascii")},
                 separators=(",", ":"),
             ).encode("utf-8")
-        atomic_write_bytes(self.secrets_file, wrapper, mode=0o600)
+        atomic_write_bytes(self.pending if revision else self.secrets_file, wrapper, mode=0o600)
 
-    def load_token(self, *, expected_device_id: str | None = None) -> str | None:
-        if self.secrets_file.is_symlink() or not self.secrets_file.is_file():
+    def promote_pending(self) -> None:
+        os.replace(self.pending, self.secrets_file)
+
+    def protect_current(self, device_id: str, revision: str) -> None:
+        # Recover a committed token still in staging before reusing that slot.
+        if not revision:
+            return
+        try:
+            self.pending.lstat()
+        except FileNotFoundError:
+            return
+        if self._read_token(self.secrets_file, device_id, revision) is not None:
+            return  # An unrelated, incomplete staging file can safely be replaced.
+        if self._read_token(self.pending, device_id, revision) is None:
+            raise SecretsStoreError("Cannot verify the current credential before replacing its staging file")
+        self.promote_pending()
+
+    def load_token(self, *, expected_device_id: str | None = None, revision: str | None = None) -> str | None:
+        if revision:
+            # Read staging first: if promotion races this read the new value is now at the main path.
+            pending = self._read_token(self.pending, expected_device_id, revision)
+            if pending is not None:
+                return pending
+        return self._read_token(self.secrets_file, expected_device_id, revision)
+
+    def _read_token(self, path: Path, expected_device_id: str | None, revision: str | None) -> str | None:
+        if is_reparse_or_symlink(path) or not path.is_file():
             return None
         try:
-            wrapper: dict[str, Any] = json.loads(self.secrets_file.read_text(encoding="utf-8"))
+            wrapper: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
         if not isinstance(wrapper, dict):
@@ -159,12 +188,21 @@ class SecretsStore:
             return None
         if expected_device_id and doc.get("deviceId") != expected_device_id:
             return None
+        if revision is not None and revision != doc.get("revision", ""):
+            return None
         tok = doc.get("deviceToken")
         return tok if isinstance(tok, str) and len(tok) >= 16 else None
 
     def clear_token(self) -> None:
-        try:
-            if not self.secrets_file.is_symlink():
-                self.secrets_file.unlink(missing_ok=True)
-        except OSError:
-            pass
+        for slot, path in (("pending", self.pending), ("current", self.secrets_file)):
+            try:
+                st = path.lstat()
+                if is_reparse_or_symlink(path, st):
+                    self.logger.warning("Skipped linked companion credential (%s slot)", slot)
+                    continue
+                path.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                # Config is already unpaired. Report the residue without paths or token data.
+                self.logger.warning("Unable to clear companion credential (%s slot, %s)", slot, type(exc).__name__)

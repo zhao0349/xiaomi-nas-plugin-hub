@@ -929,6 +929,40 @@ export function extractLocalCalendarMonth(dateStr: string): string {
   return /^\d{4}-\d{2}/.test(dateStr) ? dateStr.slice(0, 7) : extractLocalCalendarDate().slice(0, 7);
 }
 
+/** Resolve an exact local time, or the first instant of a calendar day for playback. */
+function recordingZonedInstant(wallMs: number, timeZone: string, dayBoundary: boolean): number | null {
+  const formatter = new Intl.DateTimeFormat('en-GB', { timeZone, year: 'numeric', month: '2-digit',
+    day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+  const localMs = (instant: number) => {
+    const parts = Object.fromEntries(formatter.formatToParts(instant).map((part) => [part.type, part.value]));
+    return Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute, +parts.second);
+  };
+  // Sample both offsets around the transition, including non-hour shifts.
+  const dayMs = 86400000;
+  const offsets = new Set([-dayMs, 0, dayMs].map(delta => localMs(wallMs + delta) - (wallMs + delta)));
+  const possible = [...offsets].map(offsetMs => wallMs - offsetMs);
+  const exact = possible.filter(ms => localMs(ms) === wallMs);
+  if (exact.length) return exact.length === 1 || dayBoundary ? Math.min(...exact) : null;
+  if (!dayBoundary) return null;
+  // Midnight lies inside a forward jump. The two offsets bracket the transition;
+  // the day starts at the jump itself, not necessarily at 01:00.
+  let lo = Math.min(...possible), hi = Math.max(...possible);
+  while (hi - lo > 1) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (localMs(mid) < wallMs) lo = mid; else hi = mid;
+  }
+  return hi;
+}
+
+export function recordingDayStartMs(date: string, zone: string | null | undefined, offsetMinutes: number): number {
+  const midnight = Date.parse(`${date}T00:00:00Z`);
+  if (zone) {
+    try { return recordingZonedInstant(midnight, zone, true)!; }
+    catch { /* Some firmware exposes only a fixed UTC offset. */ }
+  }
+  return midnight - offsetMinutes * 60_000;
+}
+
 /** Resolve a NAS-local wall clock without interpreting it in the phone's timezone. */
 export function recordingLocalTimeToIso(date: string, time: string, timeZone?: string | null, offset = 'Z'): string | null {
   const dateParts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
@@ -941,16 +975,8 @@ export function recordingLocalTimeToIso(date: string, time: string, timeZone?: s
   if (new Date(wallMs).toISOString().slice(0, 10) !== date) return null;
   if (timeZone) {
     try {
-      const formatter = new Intl.DateTimeFormat('en-GB', { timeZone, year: 'numeric', month: '2-digit',
-        day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
-      let instant = wallMs;
-      for (let attempt = 0; attempt < 4; attempt += 1) {
-        const parts = Object.fromEntries(formatter.formatToParts(new Date(instant)).map((part) => [part.type, part.value]));
-        const observed = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute, +parts.second);
-        if (observed === wallMs) return new Date(instant).toISOString();
-        instant += wallMs - observed;
-      }
-      return null; // A missing local time during a clock jump must not silently shift the export.
+      const ms = recordingZonedInstant(wallMs, timeZone, false);
+      return ms === null ? null : new Date(ms).toISOString();
     } catch { /* Firmware labels may not be IANA names; use the day boundary's explicit offset. */ }
   }
   if (!/^(Z|[+-]\d{2}:\d{2})$/.test(offset)) return null;

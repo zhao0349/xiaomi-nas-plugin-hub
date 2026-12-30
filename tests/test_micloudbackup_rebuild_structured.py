@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import itertools
 import json
 import sys
 import threading
@@ -103,7 +104,9 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             ("calllog", "calllog:json", "calllog:csv", "records"),
         ):
             with self.subTest(kind=kind):
-                source = self.source(kind, smsExportMarkdown=True, smsExportCsv=True)
+                with mock.patch.object(fixture.ledger, "time") as clock:
+                    clock.time.return_value = 1700000000
+                    source = self.source(kind, smsExportMarkdown=True, smsExportCsv=True)
                 try:
                     outputs = self.content(source)
                     self.assertTrue(json.loads(outputs[master][1])[rows_key])
@@ -112,7 +115,10 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                     if kind == "sms":
                         self.assertTrue(any(k.startswith("sms_conv:") for k in outputs))
                     # Fresh pull during confirmation proves that rendered content and names are stable.
-                    again = self.source(kind, smsExportMarkdown=True, smsExportCsv=True)
+                    # Ledger writes crossing a second boundary must not change the manifest order.
+                    with mock.patch.object(fixture.ledger, "time") as clock:
+                        clock.time.side_effect = itertools.count(1700000000)
+                        again = self.source(kind, smsExportMarkdown=True, smsExportCsv=True)
                     try:
                         self.assertEqual(again.snapshot, source.snapshot)
                     finally:

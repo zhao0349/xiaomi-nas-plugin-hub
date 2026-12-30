@@ -120,8 +120,7 @@ SECRET_FIELD_PATTERN = (
 _PEM_HEADER_KEYWORDS = ("private", "ec", "rsa", "openssh", "encrypted", "certificate")
 _URL_QUERY_STOP_BEFORE = set(" \t\r\n\"'<>=")
 _URL_QUERY_STOP_AFTER = set(" \t\r\n#\"'<>")
-_URL_QUERY_REL_PREFIXES = ("/api/", "/plugin/", "/cgi-bin/", "/apps/")
-_URL_QUERY_SCHEMES = ("http://", "https://", "rtsp://", "rtsps://")
+_URL_QUERY_SCHEMES = ("http://", "https://", "rtsp://", "rtsps://", "ftp://", "ftps://", "socks5://", "socks5h://")
 _PAIR_BUNDLE_RE = re.compile(r"\bXMHUB-PAIR-V\d+:[A-Za-z0-9_-]{8,}", re.IGNORECASE)
 _AUTH_SCHEME_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE)
 _INTERNAL_HEADER_VAL_RE = re.compile(
@@ -171,7 +170,7 @@ def _strip_controls(text: str) -> str:
 
 def _redact_pem_blocks(text: str) -> str:
     """Linear-time PEM block redaction without polynomial regex backtracking."""
-    lower = text.lower()
+    lower = text.translate(str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"))
     if "-----begin" not in lower:
         return text
     out: list[str] = []
@@ -206,7 +205,7 @@ def _redact_pem_blocks(text: str) -> str:
     return "".join(out)
 
 
-def _redact_url_queries(text: str) -> str:
+def redact_url_queries(text: str) -> str:
     """Linear-time URL/route query string redaction without regex backtracking."""
     if "?" not in text:
         return text
@@ -223,7 +222,7 @@ def _redact_url_queries(text: str) -> str:
             left -= 1
         prefix = text[left:q].lower()
         is_target = any(s in prefix for s in _URL_QUERY_SCHEMES) or any(
-            prefix.startswith(p) for p in _URL_QUERY_REL_PREFIXES
+            prefix.startswith(p) for p in ("/", "./", "../")
         )
         if not is_target:
             out.append(text[pos : q + 1])
@@ -251,7 +250,7 @@ def redact_secrets(text: str) -> str:
     cleaned = _redact_pem_blocks(text)
     cleaned = _PAIR_BUNDLE_RE.sub("XMHUB-PAIR-V1:[REDACTED]", cleaned)
     cleaned = _URL_CREDS_RE.sub(r"\1://[REDACTED]@", cleaned)
-    cleaned = _redact_url_queries(cleaned)
+    cleaned = redact_url_queries(cleaned)
     cleaned = _INTERNAL_HEADER_VAL_RE.sub(r"\1\2[REDACTED]", cleaned)
     cleaned = _AUTH_SCHEME_RE.sub(r"\1 [REDACTED]", cleaned)
     cleaned = _SESSION_COOKIE_RE.sub(r"\1[REDACTED]", cleaned)
@@ -431,8 +430,8 @@ def _format_traceback_bounded(exc_info: Any) -> tuple[str, str]:
         raw_trace = summary
 
     safe_lines: list[str] = []
-    for raw_line in raw_trace.splitlines():
-        cleaned = _strip_controls(redact_secrets(raw_line)).rstrip()
+    for raw_line in redact_secrets(raw_trace).splitlines():
+        cleaned = _strip_controls(raw_line).rstrip()
         if cleaned:
             safe_lines.append(cleaned)
     trace_text = "\n".join(safe_lines)
@@ -533,7 +532,7 @@ class SafePersistentRotatingHandler(logging.Handler):
         self.max_bytes = max(4096, int(max_bytes))
         self.dedup_window_sec = max(0.0, float(dedup_window_sec))
         self._io_lock = threading.Lock()
-        self._dedup: dict[tuple[str, str], dict[str, Any]] = {}
+        self._dedup: dict[tuple[str, str, int, str], dict[str, Any]] = {}
         self._pending: list[bytes] = []
         self._pending_bytes = 0
         self._flush_timer: threading.Timer | None = None
@@ -682,6 +681,11 @@ class SafePersistentRotatingHandler(logging.Handler):
     def close(self) -> None:
         with self._io_lock:
             self._closing = True
+            for state in self._dedup.values():
+                if state["suppressed"]:
+                    self._queue_line_locked(self._format_persistent_line(
+                        state["last_record"], suffix=f"suppressed={state['suppressed']}"))
+            self._dedup.clear()
             self._flush_locked()
         super().close()
 
@@ -694,7 +698,7 @@ class SafePersistentRotatingHandler(logging.Handler):
                      or bool(getattr(record, "xmhub_flush", False)))
         event_key = str(getattr(record, "xmhub_event", "") or record.msg[:64])
         exc_key = str(getattr(record, "xmhub_exc_summary", "") or "").split(":", 1)[0]
-        dedup_key = (event_key, exc_key)
+        dedup_key = (event_key, exc_key, record.levelno, str(getattr(record, "xmhub_error_code", "")))
 
         try:
             with self._io_lock:
@@ -729,7 +733,10 @@ class SafePersistentRotatingHandler(logging.Handler):
                     if len(self._dedup) > 64:
                         oldest_key = min(self._dedup.items(), key=lambda kv: kv[1]["window_start"])[0]
                         if oldest_key != dedup_key:
-                            self._dedup.pop(oldest_key, None)
+                            evicted = self._dedup.pop(oldest_key)
+                            if evicted["suppressed"]:
+                                self._queue_line_locked(self._format_persistent_line(
+                                    evicted["last_record"], suffix=f"suppressed={evicted['suppressed']}"))
                     if flushed_prefix is not None:
                         self._queue_line_locked(flushed_prefix)
 
@@ -902,7 +909,11 @@ def format_kv_message(event: str, **fields: Any) -> str:
         clean_k = _KEY_CLEAN_RE.sub("_", _strip_controls(str(raw_k))).strip("_")
         if not clean_k:
             continue
-        parts.append(f"{clean_k}={_format_kv_value(raw_v)}")
+        # Mask known credential fields before rendering their values, including objects.
+        if re.fullmatch(SECRET_FIELD_PATTERN, clean_k, flags=re.IGNORECASE):
+            parts.append(f"{clean_k}=[REDACTED]")
+        else:
+            parts.append(f"{clean_k}={_format_kv_value(raw_v)}")
     msg = " ".join(parts)
     if len(msg) > MAX_LINE_MESSAGE_CHARS:
         msg = msg[: MAX_LINE_MESSAGE_CHARS - 1] + "…"
@@ -935,6 +946,7 @@ def log_event(
                 "persist": bool(persist or flush) and level >= logging.INFO,
                 "xmhub_flush": bool(flush) and level >= logging.INFO,
                 "xmhub_event": clean_event,
+                "xmhub_error_code": sanitize_inline_text(fields.get("error_code") or "", max_chars=64),
             },
         )
     except Exception:

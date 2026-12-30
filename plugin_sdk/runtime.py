@@ -133,6 +133,38 @@ class Request(WSGIRequestHandler):
         pass  # Application URLs may contain user data.
 
 
+class _GuardedStream:
+    """Keep the WSGI server's default traceback from exposing an author's exception text."""
+
+    def __init__(self, stream, record):
+        self.stream = stream
+        self.iterator = None
+        self.record = record
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            if self.iterator is None:
+                self.iterator = iter(self.stream)
+            return next(self.iterator)
+        except StopIteration:
+            raise
+        except Exception as exc:
+            self.record(exc)
+            raise RuntimeError("Plugin response stream failed") from None
+
+    def close(self):
+        try:
+            close = getattr(self.stream, "close", None)
+            if close is not None:
+                close()
+        except Exception as exc:
+            self.record(exc)
+            raise RuntimeError("Plugin response close failed") from None
+
+
 def response(start, status, body, content_type="text/plain; charset=utf-8"):
     start(status, [("Content-Type", content_type), ("Content-Length", str(len(body)))])
     return [body]
@@ -226,9 +258,17 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
                     )
                 return result
 
+            def _record_stream_error(exc):
+                _emit_ext_log("<3>", plugin_id, "wsgi_stream_failed", exc_type=type(exc).__name__)
+
             try:
-                return backend(environ, _tracked_start)
+                result = backend(environ, _tracked_start)
+                # Preserve normal single-block Content-Length handling for eager responses.
+                return result if type(result) in (list, tuple) else _GuardedStream(result, _record_stream_error)
             except Exception as exc:
+                if started[0]:
+                    _record_stream_error(exc)
+                    raise RuntimeError("Plugin response failed after start") from None
                 _emit_ext_log(
                     "<3>",
                     plugin_id,
@@ -238,8 +278,6 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
                     exc_type=type(exc).__name__,
                     error=str(exc),
                 )
-                if started[0]:
-                    raise
                 return response(
                     start,
                     "500 Internal Server Error",

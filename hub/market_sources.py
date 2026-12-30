@@ -51,11 +51,23 @@ SOURCE_ERRORS = (OSError, http.client.HTTPException, ValueError, SignatureError,
 def subscription_url(value: str) -> str:
     parts = urlsplit(value)
     if (len(value) > 2048 or parts.scheme != "https" or not parts.hostname or parts.netloc != parts.hostname
-            or parts.query or parts.fragment or not re.fullmatch(r"[a-z0-9.-]+", parts.hostname)
+            or parts.query or parts.fragment or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                                                          for label in parts.hostname.split("."))
             or not re.fullmatch(r"/(?:[a-zA-Z0-9_.~-]+/)*catalog\.json", parts.path)
             or any(part in (".", "..") for part in parts.path.split("/"))):
         raise ValueError("请输入以 /catalog.json 结尾的 HTTPS 清单地址。")
     return parts.geturl()
+
+
+def _subscription_key(url: str) -> str:
+    """Compare aliases without replacing existing source URLs, IDs or package bindings."""
+    parts = urlsplit(url)
+    if parts.hostname == "raw.githubusercontent.com":
+        fields = parts.path.split("/")
+        if len(fields) >= 5:
+            fields[1:3] = [field.lower() for field in fields[1:3]]
+            return parts._replace(path="/".join(fields)).geturl()
+    return url
 
 
 @contextmanager
@@ -174,6 +186,7 @@ class MarketSources:
         self.snapshots: dict[str, tuple[float, dict, str | None]] = {}
         self.last_checked_at: dict[str, int] = {}
         self.state_lock = threading.RLock()
+        self.mutation_lock = threading.RLock()
 
     def list(self) -> list[Source]:
         subscriptions = read_private_json(self.settings, default=[])
@@ -342,7 +355,8 @@ class MarketSources:
             url = subscription_url(raw_url.strip())
             if urlsplit(url).hostname == "raw.githubusercontent.com" and len(urlsplit(url).path.strip("/").split("/")) < 4:
                 raise ValueError("GitHub 清单地址必须包含仓库和分支。")
-            if any(s.url == url for s in self.list()):
+            key_url = _subscription_key(url)
+            if any(_subscription_key(s.url) == key_url for s in self.list()):
                 raise HubError("此软件源已添加。更换签名公钥请先移除旧源。", code="SOURCE_EXISTS", status_code=409)
             ensure_private_dir(self.directory)
             with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
@@ -362,13 +376,14 @@ class MarketSources:
                 payload, signature = self._catalog_and_signature(url, archive)
                 doc = self._verify(directory, source, payload, signature)
                 name = doc.get("name") or urlsplit(url).hostname
-                if not isinstance(name, str) or not name.strip() or len(name) > 160:
+                if (not isinstance(name, str) or not name.strip() or len(name) > 160
+                        or not name.isprintable()):
                     raise ValueError("软件源名称无效。")
                 source = Source(source_id, name.strip(), url, fingerprint, pem)
                 if confirmed_fingerprint is not None:
-                    with self.state_lock, self.developer_mode.source_change():
+                    with self.mutation_lock, self.state_lock, self.developer_mode.source_change():
                         subscriptions = self.list()
-                        if any(s.url == url for s in subscriptions):
+                        if any(_subscription_key(s.url) == key_url for s in subscriptions):
                             raise HubError("该软件源已添加。如需更换签名公钥，请先移除旧源。",
                                            code="SOURCE_EXISTS", status_code=409)
                         self._cache(source_id, payload, signature)

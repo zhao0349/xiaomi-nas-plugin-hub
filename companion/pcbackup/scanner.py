@@ -24,6 +24,34 @@ from .paths import (
     safe_open_regular_file,
 )
 
+if os.name == "nt":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class _FileBasicInfo(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_int64) for name in
+                    ("CreationTime", "LastAccessTime", "LastWriteTime", "ChangeTime")] + [
+                        ("FileAttributes", wintypes.DWORD)]
+
+    _get_file_info = ctypes.WinDLL("kernel32").GetFileInformationByHandleEx
+    _get_file_info.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    _get_file_info.restype = wintypes.BOOL
+
+
+def _file_identity(st: os.stat_result, fd: int | None = None) -> str | None:
+    if os.name != "nt":
+        return f"{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}"
+    # Python 3.12 exposes Windows creation time as st_ctime_ns. Use the NT
+    # change time of the already-validated open handle, never a second path.
+    if fd is None or not st.st_ino:
+        return None
+    info = _FileBasicInfo()
+    if not _get_file_info(msvcrt.get_osfhandle(fd), 0, ctypes.byref(info), ctypes.sizeof(info)) or not info.ChangeTime:
+        return None
+    return f"win-change:{st.st_dev}:{st.st_ino}:{info.ChangeTime}"
+
+
 STREAM_BUFFER_BYTES = 1024 * 1024
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
@@ -116,8 +144,17 @@ def scan_authorized_directory(
     root_dir = canonicalize_directory(source.rootPath)
     result = ScanResult(root_dir=root_dir)
     queue: deque[tuple[Path, str]] = deque([(root_dir, "")])
-    pending_cache_rows: list[tuple[str, str, int, int, str, int]] = []
+    pending_cache_rows: list[tuple[str, str, int, int, str, int, str]] = []
     seen_files = 0
+
+    def cached(rel_path: str, st: os.stat_result, file_id: str | None) -> str | None:
+        if (cache_db is None or full_verify or file_id is None
+                or abs(time.time_ns() - st.st_mtime_ns) < 200_000_000):
+            return None
+        return cache_db.get_cached_hash(
+            source_id=source.sourceId, rel_path=rel_path, size=st.st_size,
+            mtime_ns=st.st_mtime_ns, identity=file_id,
+        )
 
     while queue:
         if stop_event is not None and stop_event.is_set():
@@ -192,40 +229,38 @@ def scan_authorized_directory(
 
             file_size = int(lst.st_size)
             mtime_ns = int(lst.st_mtime_ns)
-            digest: str | None = None
+            identity = _file_identity(lst)
 
-            if (
-                not full_verify
-                and cache_db is not None
-                and abs(time.time_ns() - mtime_ns) >= 200_000_000
-            ):
-                digest = cache_db.get_cached_hash(
-                    source_id=source.sourceId,
-                    rel_path=rel_posix,
-                    size=file_size,
-                    mtime_ns=mtime_ns,
-                )
-
+            digest = cached(rel_posix, lst, identity)
             if digest is None:
                 try:
                     computed_ok = False
                     for _ in range(2):
                         fd, fst_before = safe_open_regular_file(root_dir, entry_path)
                         try:
+                            before_id = _file_identity(fst_before, fd)
+                            if os.name == "nt":
+                                digest = cached(rel_posix, fst_before, before_id)
+                                if digest is not None:
+                                    file_size, mtime_ns = fst_before.st_size, fst_before.st_mtime_ns
+                                    break
                             digest_cand = _hash_open_fd(fd, int(fst_before.st_size), check_allowed)
                             fst_after = os.fstat(fd)
+                            after_id = _file_identity(fst_after, fd)
                         finally:
                             os.close(fd)
                         if (
                             int(fst_before.st_size) == int(fst_after.st_size)
                             and int(fst_before.st_mtime_ns) == int(fst_after.st_mtime_ns)
+                            and before_id == after_id
                         ):
                             file_size = int(fst_after.st_size)
                             mtime_ns = int(fst_after.st_mtime_ns)
+                            identity = after_id
                             digest = digest_cand
                             computed_ok = True
                             break
-                    if not computed_ok or digest is None:
+                    if digest is None:
                         result.skipped_count += 1
                         result.issues.append(
                             ScanIssue(path=rel_posix, kind="skipped", reason="计算摘要期间文件正在被写入")
@@ -246,9 +281,9 @@ def scan_authorized_directory(
                     result.issues.append(ScanIssue(path=rel_posix, kind="failed", reason=f"文件读取失败: {exc}"))
                     continue
 
-                if cache_db is not None:
+                if computed_ok and cache_db is not None and identity is not None:
                     pending_cache_rows.append(
-                        (source.sourceId, rel_posix, file_size, mtime_ns, digest, int(time.time()))
+                        (source.sourceId, rel_posix, file_size, mtime_ns, digest, int(time.time()), identity)
                     )
                     if len(pending_cache_rows) >= 256:
                         cache_db.upsert_hashes(pending_cache_rows)

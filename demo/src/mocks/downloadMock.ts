@@ -314,14 +314,24 @@ export class DownloadMock implements DemoEndpointHandler {
         id?: string;
         action?: string;
         deleteWithFiles?: unknown;
+        expectedCompleted?: unknown;
       }>();
       const tid = body.taskId ?? body.id;
       if (body.deleteWithFiles !== undefined && typeof body.deleteWithFiles !== 'boolean') {
         return errorResponse('deleteWithFiles must be a boolean', 400);
       }
+      if (body.expectedCompleted !== undefined && typeof body.expectedCompleted !== 'boolean') {
+        return errorResponse('expectedCompleted must be a boolean', 400);
+      }
       if (body.action === 'delete') {
+        const task = this.tasks.find(t => t.id === tid);
+        if (task && body.deleteWithFiles && task.serverConfirmedCompleted !== (body.expectedCompleted ?? false)) {
+          return errorResponse('下载状态已变化，请重新确认要清理的文件', 409, { errorCode: 'DELETE_SCOPE_CHANGED' });
+        }
         this.tasks = this.tasks.filter((t) => t.id !== tid);
-        return jsonResponse({ ok: true, deletedTaskId: tid });
+        // 预置的 Debian 任务模拟暂停后本地文件发生变化。
+        const kept = task?.id === 'qb-task-3' && body.deleteWithFiles;
+        return jsonResponse({ ok: true, deletedTaskId: tid, ...(kept ? { unverifiedFilesKept: 1 } : {}) });
       }
       let updatedTask: DownloadTaskItem | undefined;
       this.tasks = this.tasks.map((t) => {

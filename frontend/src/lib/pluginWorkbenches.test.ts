@@ -151,6 +151,7 @@ import {
   openCloudLogoutModal,
   openMobilePickerDraft,
   parseContainerUpgradeConfirmPayload,
+  needsNewComposeDigestConfirmation,
   parseHostPrivilegeConfirmPayload,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
   pushTransientModalLayer,
@@ -415,6 +416,7 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
   assert.ok(normImages !== null);
   assert.equal(normImages[0].pulledAtMs, 0);
 
+  assert.equal(normalizeDockerOverviewPayload({ containers: [{ state: 'paused' }] })?.containers[0].state, 'paused');
   assert.equal(normalizeDockerOverviewPayload(null), null);
   const clamped = normalizeDockerOverviewPayload({
     containers: [{ id: 'c1', name: 'web1', image: 'nginx:1.25', state: 'restarting', cpuPercent: Number.NaN }],
@@ -935,6 +937,13 @@ test('download delete modal model and notice formatting', () => {
   );
   assert.equal(
     formatDownloadDeleteNotice(
+      { name: 'movie.mkv', status: 'transferring', serverConfirmedCompleted: false },
+      { deleteWithFiles: true, unverifiedFilesKept: 2 },
+    ),
+    '已移除「movie.mkv」。有 2 个文件无法核实，已保留。',
+  );
+  assert.equal(
+    formatDownloadDeleteNotice(
       { name: 'movie.mkv', status: 'paused', serverConfirmedCompleted: false },
       { deleteWithFiles: false },
     ),
@@ -956,17 +965,24 @@ test('download delete modal model and notice formatting', () => {
   );
   assert.equal(
     formatDownloadDeleteNotice(
-      { name: 'pending.torrent', status: 'queued', serverConfirmedCompleted: false },
-      { deleteWithFiles: true, deferredEngineCancel: true },
+      { name: 'partial.bin', status: 'transferring', serverConfirmedCompleted: false },
+      { deleteWithFiles: true, deferredEngineCancel: true, fileCleanupSkipped: true },
     ),
-    '已从下载队列移除「pending.torrent」，后台将在引擎与数据池就绪后自动清理对应文件。',
+    '已从任务列表移除「partial.bin」。本次未清理文件。',
   );
   assert.equal(
     formatDownloadDeleteNotice(
-      { name: 'offline.iso', status: 'transferring', serverConfirmedCompleted: false },
+      { name: 'pending.torrent', status: 'queued', serverConfirmedCompleted: false },
+      { deleteWithFiles: true, deferredEngineCancel: true },
+    ),
+    '已从任务列表移除「pending.torrent」。后台将尝试清理可确认属于该任务的临时文件。',
+  );
+  assert.equal(
+    formatDownloadDeleteNotice(
+      { name: 'offline.iso', status: 'completed', serverConfirmedCompleted: true },
       { deleteWithFiles: true, deferredFileCleanup: true },
     ),
-    '已从下载队列移除「offline.iso」，后台将在引擎与数据池就绪后自动清理对应文件。',
+    '已从任务列表移除「offline.iso」。后台将尝试清理可确认属于该任务的已下载文件。',
   );
 });
 
@@ -1922,11 +1938,13 @@ test('Docker container upgrade eligibility, pending recovery overview normalizat
         updatedAtMs: 1762600000000,
         backupExists: true,
         newContainerExists: true,
-        newContainerRunning: true,
+        newContainerState: 'paused',
         canRollback: true,
         canFinalize: true,
         lastError: '',
       },
+      { transactionId: 'dk-upg-000000000002', containerName: 'unverified', inspectUnknown: true,
+        canRollback: false, canFinalize: false },
     ],
   });
   assert.ok(overview !== null);
@@ -1936,7 +1954,8 @@ test('Docker container upgrade eligibility, pending recovery overview normalizat
   assert.equal(overview.containers[2].composeProject, 'media');
   assert.equal(overview.containers[2].upgradeSupported, false);
   assert.equal(overview.containers[3].upgradeSupported, true);
-  assert.equal(overview.pendingContainerUpgrades.length, 1);
+  assert.equal(overview.pendingContainerUpgrades.length, 2);
+  assert.equal(overview.pendingContainerUpgrades[0].inspectUnknown, false);
   assert.equal(overview.pendingContainerUpgrades[0].canRollback, true);
 
   assert.equal(
@@ -1962,6 +1981,13 @@ test('Docker container upgrade eligibility, pending recovery overview normalizat
     }),
   );
   assert.ok(html.includes('data-testid="docker-pending-upgrades-banner"'));
+  assert.ok(html.includes('暂时无法确认容器状态，请刷新后重试。'));
+  assert.doesNotMatch(html, /缺失|不存在/);
+  for (const action of ['rollback', 'finalize']) {
+    assert.match(html, new RegExp('<button[^>]*disabled=""[^>]*data-testid="docker-recover-' +
+      action + '-dk-upg-000000000002"'));
+  }
+  assert.ok(html.includes('仍保留已暂停的新容器，删除旧备份'));
   assert.ok(html.includes('data-testid="docker-recover-rollback-dk-upg-aabbcc112233"'));
   assert.ok(html.includes('data-testid="docker-recover-finalize-dk-upg-aabbcc112233"'));
   assert.ok(html.includes('data-testid="docker-upgrade-btn-portainer"'));
@@ -3294,6 +3320,16 @@ test('MiCloud resend uses only a bounded, positive server hint', () => {
   for (const wait of [undefined, 0, -1, 0.5, NaN, Infinity, 86401]) {
     assert.equal(twofaResendDeadline(wait, 10_000), 0);
   }
+});
+
+test('only a changed recorded custom Compose digest reopens a confirmed challenge', () => {
+  const challenge = parseHostPrivilegeConfirmPayload({
+    errorCode: 'HOST_PRIVILEGE_CONFIRM_REQUIRED', actionKind: 'compose_engine_install', sourceMode: 'custom',
+    digestTrustSource: 'host_privileged_recorded_sha256', actualSha256: 'b'.repeat(64),
+  }, 'compose_engine_install')!;
+  assert.equal(needsNewComposeDigestConfirmation(challenge, 'a'.repeat(64)), true);
+  assert.equal(needsNewComposeDigestConfirmation(challenge, 'b'.repeat(64)), false);
+  assert.equal(needsNewComposeDigestConfirmation({ ...challenge, actionKind: 'compose_up' }, 'a'.repeat(64)), false);
 });
 
 test('Songloft cancellation invalidates an old poll immediately and waits for remote settlement once', async () => {

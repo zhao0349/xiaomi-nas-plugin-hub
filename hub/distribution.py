@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import zipfile
+import zlib
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -120,7 +121,7 @@ def _unpack_envelope(path: Path, directory: Path) -> PackageFiles:
                     raise ValueError("Invalid member size")
                 with envelope.open(member) as source, (directory / name).open("xb") as output:
                     shutil.copyfileobj(source, output, CHUNK)
-    except (ValueError, RuntimeError, EOFError, zipfile.BadZipFile, NotImplementedError) as exc:
+    except (ValueError, RuntimeError, EOFError, zipfile.BadZipFile, NotImplementedError, zlib.error) as exc:
         raise HubError("插件包格式无效，请选择有效的 .mihub 文件。",
                        code="INVALID_PLUGIN_PACKAGE", status_code=400) from exc
     path.unlink()
@@ -158,11 +159,11 @@ class PluginDistribution:
     def inspect_source(self, url: str) -> dict:
         return self.sources.inspect(url).public()
 
-    def add_source(self, url: str, fingerprint: str) -> None:
-        self.sources.inspect(url, fingerprint)
+    def add_source(self, url: str, fingerprint: str) -> str:
+        return self.sources.inspect(url, fingerprint).id
 
     def change_source(self, source_id: str, action: str) -> None:
-        with self.sources.state_lock:
+        with self.sources.mutation_lock, self.sources.state_lock:
             sources = self.sources.list()
             source = next((s for s in sources if s.id == source_id), None)
             if not source:
@@ -172,6 +173,7 @@ class PluginDistribution:
             if action == "remove":
                 self.sources.save([s for s in sources if s.id != source_id])
                 self.sources.snapshots.pop(source_id, None)
+                self._icons.clear()  # Entries are keyed by plugin ID, not source ID.
                 (self.sources.directory / (source_id + ".json")).unlink(missing_ok=True)
             elif action in ("enable", "disable"):
                 enabled = action == "enable"
@@ -266,7 +268,12 @@ class PluginDistribution:
             entry = choices[0]
             if len(choices) > 1:
                 state_file = self.installer.state_dir / (plugin_id + ".json")
-                bound = self.installer.installed_source(self.installer._read_state_file(state_file)) if state_file.is_file() else None
+                try:
+                    bound = self.installer.installed_source(self.installer._read_state_file(state_file)) if state_file.exists() or state_file.is_symlink() else None
+                except (ValueError, TypeError, OSError, SecurityBoundaryError):
+                    entry["sourceIssue"] = "无法读取插件安装来源，请修复该插件状态后重试。"
+                    selected.append(entry)
+                    continue
                 matching = next((p for p in choices if p["sourceId"] == bound), None)
                 if matching:
                     entry = matching
@@ -355,6 +362,10 @@ class PluginDistribution:
                 directory = Path(tmp)
                 path = directory / "release.mihub"
                 verified_files: list[PackageFiles] = []
+                key = self.installer.public_key
+                if origin.id != OFFICIAL:
+                    key = directory / "source-public.pem"
+                    key.write_text(origin.pem, encoding="ascii")
 
                 def register_sock(sock: socket.socket) -> None:
                     with self._lock:
@@ -392,6 +403,12 @@ class PluginDistribution:
                         unpacked = _unpack_envelope(asset_path, stage_dir)
                         if sha256_digest(unpacked.bundle) != pkg["sha256"]:
                             raise ValueError("安装包内部摘要与已签名清单不符。")
+                        # A mirror is accepted only after all signed members
+                        # pass verification. The final installation verifies again.
+                        self.installer.verify_package_signer(
+                            unpacked.bundle, unpacked.signature, unpacked.signer_key,
+                            developer_mode=False, trusted_source_key=key,
+                        )
                         verified_files.append(unpacked)
                     except Exception:
                         shutil.rmtree(stage_dir, ignore_errors=True)
@@ -442,12 +459,10 @@ class PluginDistribution:
                                  detail="正在校验签名并安装插件")
                 try:
                     files = verified_files[-1]
-                    key = self.installer.public_key
-                    if origin.id != OFFICIAL:
-                        key = directory / "source-public.pem"
-                        key.write_text(origin.pem, encoding="ascii")
-                    with self.sources.state_lock:
-                        if origin not in self.sources.list():
+                    with self.sources.mutation_lock:
+                        with self.sources.state_lock:
+                            current = origin in self.sources.list()
+                        if not current:
                             raise HubError("下载期间软件源已停用或移除。", code="SOURCE_CHANGED", status_code=409)
                         return self.installer.install_artifact(
                             files.bundle, files.signature, signer_key=files.signer_key, trusted_source_key=key,
@@ -495,7 +510,7 @@ class PluginDistribution:
                     if (package.getinfo("manifest.json").file_size > 1024 * 1024
                             or package.getinfo("icon").file_size > 2 * 1024 * 1024):
                         raise ValueError("Preview metadata exceeds size limit")
-                    manifest = validate_manifest(json.loads(package.read("manifest.json")))
+                    manifest = validate_manifest(json.loads(package.read("manifest.json")), for_install=True)
                     icon = base64.b64encode(package.read("icon")).decode("ascii")
                     description = manifest.get("summary") or manifest["registry"].get("frontend", {}).get("desc", "")
                     if not isinstance(description, str):

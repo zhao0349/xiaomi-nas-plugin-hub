@@ -6,6 +6,7 @@ import copy
 import http.client
 import json
 import logging
+import math
 import random
 import re
 import socket
@@ -66,6 +67,13 @@ PERMANENT_UPDATE_ERRORS = frozenset(
         "UPDATE_TRUST_ANCHOR_INVALID",
     }
 )
+
+
+def _finite_number(value: Any) -> bool:
+    try:
+        return type(value) in (int, float) and math.isfinite(value)
+    except OverflowError:  # Oversized JSON integer cannot be used as a timestamp/load.
+        return False
 
 
 def _default_config() -> dict[str, Any]:
@@ -305,14 +313,9 @@ class IdleProfile:
         else:
             normalized: list[dict[str, Any]] = []
             for item in raw_buckets:
-                if isinstance(item, dict):
-                    normalized.append(
-                        {
-                            "samples": max(0, int(item.get("samples") or 0)),
-                            "activityScore": max(0.0, float(item.get("activityScore") or 0.0)),
-                            "loadEwma": max(0.0, float(item.get("loadEwma") or 0.0)),
-                        }
-                    )
+                if (isinstance(item, dict) and type(item.get("samples")) is int and item["samples"] >= 0
+                        and all(_finite_number(item.get(k)) and item[k] >= 0 for k in ("activityScore", "loadEwma"))):
+                    normalized.append({k: item[k] for k in ("samples", "activityScore", "loadEwma")})
                 else:
                     normalized.append({"samples": 0, "activityScore": 0.0, "loadEwma": 0.0})
             state["hourlyBuckets"] = normalized
@@ -368,9 +371,14 @@ class IdleProfile:
             return [(DEFAULT_QUIET_START_HOUR + offset) % 24 for offset in range(QUIET_WINDOW_HOURS)]
         buckets = self._state["hourlyBuckets"]
         best_start = DEFAULT_QUIET_START_HOUR
-        best_score = sum(float(buckets[(DEFAULT_QUIET_START_HOUR + k) % 24]["activityScore"]) for k in range(QUIET_WINDOW_HOURS))
+        default_window = [buckets[(DEFAULT_QUIET_START_HOUR + k) % 24] for k in range(QUIET_WINDOW_HOURS)]
+        best_score = (sum(float(b["activityScore"]) for b in default_window)
+                      if all(b["samples"] > 0 for b in default_window) else float("inf"))
         for start in range(24):
-            score = sum(float(buckets[(start + k) % 24]["activityScore"]) for k in range(QUIET_WINDOW_HOURS))
+            window = [buckets[(start + k) % 24] for k in range(QUIET_WINDOW_HOURS)]
+            if any(bucket["samples"] <= 0 for bucket in window):
+                continue
+            score = sum(float(bucket["activityScore"]) for bucket in window)
             if score + 1e-6 < best_score:
                 best_score = score
                 best_start = start
@@ -474,7 +482,14 @@ class AutoUpdater:
 
     def _load_config(self) -> dict[str, Any]:
         default = _default_config()
-        raw = read_private_json(self._config_file, default=default)
+        try:
+            raw = read_private_json(self._config_file, default=default)
+        except SecurityBoundaryError as exc:
+            if exc.code != "CORRUPTED_STATE_JSON":
+                raise
+            log_utils.log_event(self._logger, logging.WARNING, "auto_update_config_unreadable",
+                                error_code=exc.code)
+            raw = default
         if not isinstance(raw, dict):
             return default
         return {
@@ -486,17 +501,44 @@ class AutoUpdater:
 
     def _load_state(self) -> dict[str, Any]:
         default = _default_state()
-        raw = read_private_json(self._state_file, default=default)
+        try:
+            raw = read_private_json(self._state_file, default=default)
+        except SecurityBoundaryError as exc:
+            if exc.code != "CORRUPTED_STATE_JSON":
+                raise
+            # The failure/paused state is not trustworthy; fail closed for
+            # automatic installation while preserving the main Hub service.
+            log_utils.log_event(self._logger, logging.WARNING, "auto_update_state_unreadable",
+                                error_code=exc.code)
+            self._config = _default_config()
+            self._persist_config_locked()
+            return default
         if not isinstance(raw, dict):
+            self._config = _default_config()
+            self._persist_config_locked()
             return default
         merged = {**default, **raw}
-        if not isinstance(merged.get("failures"), dict):
-            merged["failures"] = {}
+        for key in ("lastCheckAt", "nextCheckAt", "pendingCheckDiscoveredAt", "pendingExecutionNotBefore",
+                    "totalSampleHours", "baselineCpuPct", "baselineDiskKBps", "baselineNetKBps"):
+            if not _finite_number(merged[key]):
+                merged[key] = default[key]
+        failures = merged["failures"]
+        valid_failures = {k: rec for k, rec in failures.items()
+                          if isinstance(rec, dict) and isinstance(rec.get("version"), str) and rec["version"]
+                          and type(rec.get("count")) is int and rec["count"] >= 1
+                          and type(rec.get("paused")) is bool
+                          and (rec["paused"] or _finite_number(rec.get("backoffUntil")))} if isinstance(failures, dict) else {}
+        if not isinstance(failures, dict) or len(valid_failures) != len(failures):
+            # A damaged failure/pause record must not silently re-enable retries.
+            log_utils.log_event(self._logger, logging.WARNING, "auto_update_failure_state_invalid")
+            self._config = _default_config()
+            self._persist_config_locked()
+        merged["failures"] = valid_failures
         if not isinstance(merged.get("dedupEvents"), dict):
             merged["dedupEvents"] = {}
         if not isinstance(merged.get("history"), list):
             merged["history"] = []
-        merged["history"] = merged["history"][:MAX_HISTORY_ENTRIES]
+        merged["history"] = [entry for entry in merged["history"] if isinstance(entry, dict)][:MAX_HISTORY_ENTRIES]
         return merged
 
     def _persist_config_locked(self) -> None:
@@ -508,8 +550,6 @@ class AutoUpdater:
         atomic_write_private_json(self._state_file, self._state)
         self._dirty_profile = False
         self._last_profile_persist_mono = float(self.monotonic_clock())
-        self._last_profile_plugin_probe_mono: float | None = None
-        self._last_plugin_activity_at: float | None = None
 
     def get_config(self) -> dict[str, bool]:
         with self._lock:
@@ -731,7 +771,8 @@ class AutoUpdater:
             try:
                 hub_status = self.hub_updater.status()
             except SecurityBoundaryError:
-                hub_status = {"status": "failed", "message": "无法查询 Hub 更新服务状态"}
+                # A failed status read says nothing about the dispatched update.
+                return
             if hub_status.get("status") == "installing":
                 return
             msg = str(hub_status.get("message") or "Hub 自动更新未完成")
@@ -864,14 +905,14 @@ class AutoUpdater:
         *,
         now: float,
         sample: dict[str, float] | None,
-    ) -> tuple[bool, bool]:
-        """Return (attempted_or_started_hub, has_pending_work)."""
+    ) -> tuple[bool, bool | None]:
+        """Return (attempted_or_started_hub, has_pending_work); None means unknown."""
         if self.update_center is not None and self.update_center.is_ignored("hub", None):
             return False, False
         try:
             release = self.hub_updater.inspect_release()
         except SecurityBoundaryError:
-            return False, False
+            return False, None
         if not release or not release.get("hasUpdate"):
             return False, False
         if release.get("suppressed"):
@@ -995,8 +1036,14 @@ class AutoUpdater:
         return True, False
 
     def _eligible_plugin_candidates(self, *, include_third_party: bool, now: float) -> tuple[list[dict[str, Any]], bool]:
+        candidates, changed, _ = self._scan_plugin_candidates(include_third_party=include_third_party, now=now)
+        return candidates, changed
+
+    def _scan_plugin_candidates(self, *, include_third_party: bool, now: float) -> tuple[list[dict[str, Any]], bool, bool]:
+        catalog_incomplete = False
         if self.online_catalog:
-            catalog_doc, _err = self.distribution.catalog(cached=False)
+            catalog_doc, error = self.distribution.catalog(cached=False)
+            catalog_incomplete = bool(error)
             packages = catalog_doc.get("packages") or []
         else:
             status_doc = self.installer.catalog_status()
@@ -1111,7 +1158,7 @@ class AutoUpdater:
                     "sourceId": bound,
                 }
             )
-        return candidates, changed_history
+        return candidates, changed_history, catalog_incomplete
 
     def _evaluate_plugin_updates(
         self,
@@ -1119,20 +1166,20 @@ class AutoUpdater:
         now: float,
         sample: dict[str, float] | None,
         include_third_party: bool,
-    ) -> bool:
+    ) -> bool | None:
         try:
-            candidates, changed_history = self._eligible_plugin_candidates(
+            candidates, changed_history, catalog_incomplete = self._scan_plugin_candidates(
                 include_third_party=include_third_party,
                 now=now,
             )
         except Exception:
-            return False
+            return None
 
         if not candidates:
             if changed_history:
                 with self._lock:
                     self._persist_state_locked()
-            return False
+            return None if catalog_incomplete else False
 
         idle_ok, idle_reason, _ = self._current_idle_evaluation(now=now, sample=sample)
         if not idle_ok:
@@ -1175,7 +1222,10 @@ class AutoUpdater:
 
         remaining_pending = False
         deferred_by_plugin = False
-        for item in candidates:
+        for idx, item in enumerate(candidates):
+            if idx > 0:
+                now = float(self.wall_clock())
+                sample = self.load_sampler.sample()
             pid = item["id"]
             name = item["name"]
             from_ver = item["fromVersion"]
@@ -1257,6 +1307,9 @@ class AutoUpdater:
                     title=f"自动更新插件 {name}",
                     initial_stage="queued" if self.online_catalog else "installing",
                     runner_fn=_run_install,
+                    error_mapper=lambda exc: (getattr(exc, "status_code", None) or 500,
+                                              getattr(exc, "code", None) or "PLUGIN_INSTALL_FAILED",
+                                              "插件自动更新失败，请查看 Hub 日志。"),
                     wait_timeout_sec=None,
                 )
             except OperationConflictError:
@@ -1274,10 +1327,14 @@ class AutoUpdater:
                         from_version=from_ver,
                         to_version=to_ver,
                         error_code=err_code,
-                        message=str(exc),
+                        message="插件自动更新失败，请查看 Hub 日志。",
                     )
                     self._persist_state_locked()
             except Exception as exc:
+                if getattr(exc, "code", None) == "DEPLOY_LOCKED":
+                    remaining_pending = True
+                    deferred_by_plugin = True
+                    continue
                 with self._lock:
                     self._record_failure_locked(
                         target_key=target_key,
@@ -1287,7 +1344,7 @@ class AutoUpdater:
                         from_version=from_ver,
                         to_version=to_ver,
                         error_code="PLUGIN_INSTALL_FAILED",
-                        message=str(exc) or "插件自动更新失败",
+                        message="插件自动更新失败，请查看 Hub 日志。",
                     )
                     self._persist_state_locked()
             else:
@@ -1321,9 +1378,12 @@ class AutoUpdater:
             with self._lock:
                 self._state["pendingExecutionNotBefore"] = int(now + PLUGIN_DEFER_RETRY_SEC)
                 self._persist_state_locked()
-        return remaining_pending
+        return True if remaining_pending else (None if catalog_incomplete else False)
 
     def run_once(self) -> None:
+        # A dispatched update can fail without restarting Hub. Reconcile that
+        # terminal status even when the user has since disabled auto updates.
+        self.reconcile_pending_hub_update()
         now = float(self.wall_clock())
         mono_now = float(self.monotonic_clock())
         if (
@@ -1391,7 +1451,7 @@ class AutoUpdater:
             )
 
         with self._lock:
-            if not pending_hub and not pending_plugins:
+            if pending_hub is False and pending_plugins is False:
                 changed = False
                 if self._state.get("pendingCheckDiscoveredAt") is not None:
                     self._state["pendingCheckDiscoveredAt"] = None

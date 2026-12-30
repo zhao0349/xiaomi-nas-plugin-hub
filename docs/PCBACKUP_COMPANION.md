@@ -16,7 +16,7 @@
    - 伴侣 `PinnedHTTPSConnection.connect()` 在每次 TLS 握手成功后、**尚未发出任何 HTTP 请求行和凭据之前**校验服务端叶证书指纹；一旦指纹不符立刻断开，零字节泄露，同时严格拒绝明文 HTTP 降级与 `3xx` 重定向。
 2. **每设备独立 Bearer 令牌 + 系统级 DPAPI 加密**：
    - 配对成功后，NAS 颁发每设备独立高熵不透明 Bearer 令牌（服务端只持久化 `SHA-256` 哈希，不保存明文；独立于 30 天网页管理员会话，网页退出或过期不影响后台续传）。
-   - Windows 本机将令牌经当前用户作用域的 Windows DPAPI（`CryptProtectData`、`dwFlags=0`，不使用机器作用域）加密存入 `secrets.dpapi`，决不落盘 NAS 管理密码或 Cookie。
+   - Windows 本机将令牌经当前用户作用域的 Windows DPAPI（`CryptProtectData`、`CRYPTPROTECT_UI_FORBIDDEN`，不使用机器作用域）加密存入 `secrets.dpapi`，决不落盘 NAS 管理密码或 Cookie。重新配对时会暂存同样加密的 `secrets.pending.dpapi`；若中途退出，请保留它，伴侣会按已保存的配对记录选用正确凭据。
    - Hub 网关与 `pcbackup_service.py` 对伴侣令牌按 **HTTP 方法与精确路径双层白名单**放行（仅限配对换票、心跳、任务拉取、会话/计划/分片/提交与任务状态上报，绝不做前缀通配放行），无法触碰其他 Hub 管理路由或吊销控制；每次分片与提交都检查 `job.deviceId` 与实时吊销状态。浏览器跨源请求及 `app_proxy` 通道均不允许混入伴侣 Bearer 鉴权。
 3. **本机目录独立授权与过滤规则**：
    - 已授权目录清单与稳定 `sourceId` 由 Windows 伴侣自己管，只向 NAS 同步只读目录列表；NAS 网页新建任务时只能从这些 `sourceId` 下拉选取，不允许远端输入任意路径反查 Windows 磁盘。

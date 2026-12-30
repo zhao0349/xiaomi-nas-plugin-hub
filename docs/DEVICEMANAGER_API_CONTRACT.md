@@ -46,7 +46,7 @@
 ## UPS 状态、计时与 Windows 同窗监测
 
 - `ups.state` 报告原厂供电状态，`ADAPTER` 表示市电，`UPS` 表示电池，`DISABLE` 表示未连接。无法读取时可能为 `null`，未识别的原值在下一次 `watch` 查询中用 `UNKNOWN` 表示。`connected` 可为 `true/false/null`。`health` 报告固件健康读数；`devicePower` 的 `wake/sleep` 描述原厂存储电源状态。`sampledAtMs, sampleAgeMs` 提供时间和新鲜度。
-- `policyEnabled` 是已保存的开关，初始默认关闭。`shutdownAfterSec` 默认为 300 秒。`timer.active, elapsedSec, remainingSec, startedAt, bootId` 描述当前连续电池供电周期；`startedAt` 为 Unix 秒。持续电池供电满时长且复核仍符合条件，插件才向系统请求关机。恢复市电或关闭策略可取消尚未提交的倒计时。
+- `policyEnabled` 是已保存的开关，初始默认关闭。`shutdownAfterSec` 默认为 300 秒。`timer.active, elapsedSec, remainingSec, startedAt, bootId` 描述当前连续电池供电周期；正常采样间隔和最近可信采样的短服务重启可续计，超过 30 秒没有可信电池采样则重新确认连续性并计时；`startedAt` 为 Unix 秒。持续电池供电满时长且复核仍符合条件，插件才向系统请求关机。恢复市电或关闭策略可取消尚未提交的倒计时。
 - `timer.shutdownRequest` 可为 `null, pending, accepted, failed, unconfirmed`。进入请求阶段后，`timer.active` 为 `false`、`remainingSec` 为 `null`，界面应继续展示请求结果。`accepted` 表示系统已接收请求，最终关机需另外观察。失败或未确认时，若策略仍生效且电池仍供电，按 30 秒间隔重试，可读 `timer.retryInSec`。`requestRevision` 在发起或更新关机请求、重置已启动的计时时递增。失联时界面应标明最后采样时间。
 - 官方 Windows 窗口展示配对标识 → 机主在 LAN 面板授权 → 官方窗口以该标识领取票据。随后向票据的 `origin` **根路径**请求 `GET /api/ups-monitor/sample`，仅携带 `X-UPS-Monitor-Key`，采用 `credentials: "omit"`。Hub 返回 `{ok, sampledAtMs, ups}`，浏览器的 CORS 预检使用 `OPTIONS /api/ups-monitor/sample`。该通道只授权读取 UPS 样本；票据应保存在页面内存中。
 
@@ -62,3 +62,5 @@
 ## 运行环境
 
 服务单元 `xiaomi-device-manager.service` 从 `/data/plugin/xiaomi-device-manager/current` 运行，业务请求经专用 Unix socket 转发，`127.0.0.1:18080` 仅作探活端口；历史趋势、策略、倒计时与配对状态保存在 `/data/plugin/xiaomi-device-manager/state`。[后端实现](../adapters/devicemanager/runtime/server.py) · [设备管家设计与断电实测](../adapters/devicemanager/DESIGN.md) · [Hub 只读采样入口](../hub/server.py)
+
+UPS 双通道采样以 `ups.timer.bootId` 和 `ups.sampleBootMs`（本次启动的单调毫秒）标识同一次采样。同采样按 `requestRevision` 区分处理结果；`sampleAgeMs` 用于过期判断，`sampledAtMs` 用于显示。

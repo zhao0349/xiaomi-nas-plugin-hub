@@ -54,7 +54,7 @@ class SingleInstanceGuard:
             handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
             last_err = ctypes.get_last_error()
             if not handle:
-                return True
+                raise OSError(last_err, "无法建立单实例锁")
             if last_err == ERROR_ALREADY_EXISTS:
                 kernel32.CloseHandle(handle)
                 self._signal_existing_windows_instance()

@@ -664,7 +664,7 @@ def _validate_card_dict(raw: Any) -> dict[str, Any] | None:
     }
 
 
-def load_web_apps_document(hub_root: Path) -> dict[str, Any]:
+def load_web_apps_document(hub_root: Path, *, for_update: bool = False) -> dict[str, Any]:
     """Safely read `<hub_root>/web-apps.json`, returning valid schema v1 document."""
     if hub_root.is_symlink():
         raise WebAppError(f"Refusing symlink Hub directory: {hub_root}", code="UNSAFE_PATH", status_code=500)
@@ -687,6 +687,9 @@ def load_web_apps_document(hub_root: Path) -> dict[str, Any]:
         if card is not None and card["key"] not in seen_keys:
             seen_keys.add(card["key"])
             valid_apps.append(card)
+        elif for_update:
+            raise WebAppError("卡片配置含损坏或重复条目，已保留原文件；请修复配置后再编辑。",
+                              code="WEB_APPS_CORRUPTED", status_code=409)
     return {"schemaVersion": WEB_APP_SCHEMA_VERSION, "apps": valid_apps}
 
 
@@ -1018,14 +1021,15 @@ def _resolve_same_loopback_redirect(current_path: str, location: str, scheme: st
     if not cleaned or _has_control_chars(cleaned):
         return None
     base_url = f"{scheme}://127.0.0.1:{port}{current_path}"
-    resolved = urllib.parse.urljoin(base_url, cleaned)
-    parsed = urllib.parse.urlsplit(resolved)
-    if parsed.scheme != scheme:
+    try:
+        resolved = urllib.parse.urljoin(base_url, cleaned)
+        parsed = urllib.parse.urlsplit(resolved)
+        host = (parsed.hostname or "").lower()
+        resolved_port = parsed.port or (443 if scheme == "https" else 80)
+    except ValueError:
         return None
-    host = (parsed.hostname or "").lower()
-    if host not in ("127.0.0.1", "localhost"):
+    if parsed.scheme != scheme or host not in ("127.0.0.1", "localhost"):
         return None
-    resolved_port = parsed.port or (443 if scheme == "https" else 80)
     if resolved_port != port:
         return None
     next_path = parsed.path or "/"
@@ -1196,6 +1200,15 @@ def probe_loopback_target(
                     accept="image/png,image/webp,image/jpeg,image/x-icon,image/svg+xml,*/*;q=0.5",
                 )
                 if f_status == 200 and f_bytes and not f_trunc:
+                    if f_headers.get("content-encoding", "").strip().lower() == "gzip":
+                        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                        try:
+                            decoded = dec.decompress(f_bytes, MAX_FAVICON_BYTES + 1)
+                        except zlib.error:
+                            continue
+                        if len(decoded) > MAX_FAVICON_BYTES or not dec.eof or dec.unused_data:
+                            continue
+                        f_bytes = decoded
                     mime = _detect_safe_image_mime(f_bytes, f_headers.get("content-type", ""))
                     if mime is not None:
                         favicon_obj = {
@@ -1715,21 +1728,23 @@ class WebAppStore:
             _mkdir_mode(self.icons_dir, 0o755)
             icon_file = _safe_child_path(self.icons_dir, f"{sync_card['key']}.png")
             if icon_file.is_file():
-                try:
-                    old_icon_bytes = read_regular_file_bytes(icon_file, max_bytes=MAX_ICON_UPLOAD_BYTES)
-                except (SecurityBoundaryError, OSError):
-                    old_icon_bytes = None
-            _atomic_write_public_bytes(icon_file, icon_bytes, mode=0o644)
-
-        if sync_card is not None:
-            sync_card_icon_to_www(self.hub_root, self.nas_root, sync_card)
-
-        atomic_write_json(self.db_path, next_doc, mode=0o600)
+                old_icon_bytes = read_regular_file_bytes(icon_file, max_bytes=MAX_ICON_UPLOAD_BYTES)
+        committed_document = False
         try:
+            if sync_card is not None and icon_bytes is not None:
+                _atomic_write_public_bytes(icon_file, icon_bytes, mode=0o644)
+            if sync_card is not None:
+                sync_card_icon_to_www(self.hub_root, self.nas_root, sync_card)
+            atomic_write_json(self.db_path, next_doc, mode=0o600)
+            committed_document = True
             if self._sync_projections_cb is not None:
                 self._sync_projections_cb()
         except Exception:
-            atomic_write_json(self.db_path, previous_doc, mode=0o600)
+            if committed_document:
+                try:
+                    atomic_write_json(self.db_path, previous_doc, mode=0o600)
+                except Exception:
+                    pass  # Keep original failure visible; continue restoring the icon.
             if sync_card is not None:
                 try:
                     if old_icon_bytes is not None:
@@ -1739,9 +1754,7 @@ class WebAppStore:
                             mode=0o644,
                         )
                         sync_card_icon_to_www(self.hub_root, self.nas_root, sync_card)
-                    elif icon_bytes is not None and not any(
-                        item.get("key") == sync_card["key"] for item in previous_doc.get("apps", [])
-                    ):
+                    elif icon_bytes is not None:
                         _remove_card_icon_files(self.hub_root, self.nas_root, sync_card["key"])
                 except Exception:
                     pass
@@ -1752,7 +1765,7 @@ class WebAppStore:
 
     def create_app(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         with self._lock:
-            previous_doc = load_web_apps_document(self.hub_root)
+            previous_doc = load_web_apps_document(self.hub_root, for_update=True)
             existing = list(previous_doc["apps"])
             clean = self._validate_payload(payload, existing_apps=existing)
             new_id = self._allocate_id_unlocked(existing)
@@ -1800,7 +1813,7 @@ class WebAppStore:
         if not web_app_key_valid(key):
             raise WebAppError("无效的自定义 Web 应用卡片标识", code="INVALID_WEB_APP_KEY", status_code=400)
         with self._lock:
-            previous_doc = load_web_apps_document(self.hub_root)
+            previous_doc = load_web_apps_document(self.hub_root, for_update=True)
             existing = list(previous_doc["apps"])
             idx = next((i for i, item in enumerate(existing) if item["key"] == key), -1)
             if idx < 0:
@@ -1865,7 +1878,7 @@ class WebAppStore:
         if type(pinned) is not bool:
             raise WebAppError("pinned 必须是布尔值", code="INVALID_REQUEST", status_code=400)
         with self._lock:
-            previous_doc = load_web_apps_document(self.hub_root)
+            previous_doc = load_web_apps_document(self.hub_root, for_update=True)
             existing = list(previous_doc["apps"])
             idx = next((i for i, item in enumerate(existing) if item["key"] == key), -1)
             if idx < 0:
@@ -1900,7 +1913,7 @@ class WebAppStore:
         if not web_app_key_valid(key):
             raise WebAppError("无效的自定义 Web 应用卡片标识", code="INVALID_WEB_APP_KEY", status_code=400)
         with self._lock:
-            previous_doc = load_web_apps_document(self.hub_root)
+            previous_doc = load_web_apps_document(self.hub_root, for_update=True)
             existing = list(previous_doc["apps"])
             idx = next((i for i, item in enumerate(existing) if item["key"] == key), -1)
             if idx < 0:

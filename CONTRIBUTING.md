@@ -28,7 +28,7 @@ npm run typecheck:demo && npm run build:demo && npm run test:demo
 
 ```bash
 python -X utf8 scripts/build_catalog.py --allow-missing-rclone --allow-missing-mibee-nvr --allow-missing-songloft --output artifacts/dev-catalog
-python -X utf8 scripts/verify_release.py --allow-missing-mibee-nvr --allow-missing-songloft --catalog-dir artifacts/dev-catalog
+python -X utf8 scripts/verify_release.py --allow-missing-rclone --allow-missing-mibee-nvr --allow-missing-songloft --catalog-dir artifacts/dev-catalog
 ```
 
 省略 `--signing-key` 且未设置 `XMHUB_SIGNING_KEY` 时，首次构建自动创建本机开发私钥，后续复用。隔离测试或 CI 可用 `--signing-key <临时私钥路径> --create-key` 在仓库与输出目录之外创建独立密钥。
@@ -52,3 +52,7 @@ python -X utf8 scripts/verify_release.py --allow-missing-mibee-nvr --allow-missi
 ## 使用 AI 辅助开发
 
 如果你使用 Coding Agent 协助改代码，请让智能体直接遵循仓库根目录的 [`AGENTS.md`](AGENTS.md)（当前有效状态快照见 [`docs/HANDOFF.md`](docs/HANDOFF.md)）；人类开发者按本页说明参与即可，无需专门阅读智能体规范。
+
+### 更新构建依赖
+
+Windows 伴侣使用 CPython 3.12 x64 的 wheel。更新 `companion/pcbackup/requirements-build.txt` 时，从对应 PyPI 正式版本取得 Windows wheel（或通用 wheel）的 SHA-256；Pillow 还需 Linux x86-64 CPython 3.12 wheel，供 CI 和发行校验复用。保持 `--require-hashes`，不要为修复安装错误而去掉摘要。更新工作流 Action 时使用官方版本对应的完整提交 SHA；更新 CNB 基础镜像时使用官方 Python 多架构镜像索引的摘要。

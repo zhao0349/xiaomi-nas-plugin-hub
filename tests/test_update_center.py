@@ -617,6 +617,16 @@ class UpdateCenterTest(unittest.TestCase):
                     sess_hdrs = {"X-Hub-Session": auth["sessionToken"]}
                     mut_hdrs = {**sess_hdrs, "X-CSRF-Token": auth["csrfToken"]}
 
+                    # A failed update-service probe must not hide the signed plugin catalog.
+                    with (patch.object(srv.distribution, "_start_catalog_refresh", return_value=False),
+                          patch.object(srv.hub_updater, "_update_unit_active", side_effect=OSError("systemd unavailable"))):
+                        cat_status, catalog, _ = json_request(urllib.request.urlopen, base + "/api/catalog", headers=sess_hdrs)
+                        self.assertEqual(cat_status, 200, catalog)
+                        self.assertEqual([(p["id"], p["marketPackageAvailable"]) for p in catalog["catalog"]["packages"]],
+                                         [("dockerctl", True)])
+                        update_status, update, _ = json_request(urllib.request.urlopen, base + "/api/hub-update", headers=sess_hdrs)
+                        self.assertEqual((update_status, update["errorCode"]), (503, "UPDATE_SERVICE_UNAVAILABLE"))
+
                     # Missing CSRF rejected on /api/updates/ignore
                     st403, _, _ = json_request(
                         urllib.request.urlopen,

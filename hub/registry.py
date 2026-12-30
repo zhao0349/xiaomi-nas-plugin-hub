@@ -81,6 +81,17 @@ def atomic_write_json(target: Path, payload: Any, mode: int = 0o644) -> None:
         raise
 
 
+def is_official_system_app(record: dict[str, Any], info: dict[str, Any]) -> bool:
+    raw = info["system"] if "system" in info else record.get("system")
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int):
+        return raw == 1
+    if isinstance(raw, str):
+        return raw.strip().lower() in {"true", "1", "yes", "on"}
+    return False
+
+
 class RegistryCoordinator:
     """Serializes .list updates using /run/lock/minas-plugin-restore.lock and atomic rename."""
 
@@ -234,29 +245,53 @@ class RegistryCoordinator:
         record["changetime"] = now
         return record
 
-    def upsert_plugin(self, manifest: dict[str, Any], user_id: str) -> dict[str, Any]:
+    @staticmethod
+    def _owned_entry(entry: Any, plugin_id: int) -> bool:
+        info = entry.get("info") if isinstance(entry, dict) else None
+        return (isinstance(info, dict) and str(info.get("id")) == str(plugin_id)
+                and not is_official_system_app(entry, info))
+
+    def publish_plugin(self, manifest: dict[str, Any], user_id: str, *, remove: bool,
+                       expected: dict[str, Any] | None) -> tuple[dict | None, dict | None] | None:
+        """Commit only the preflighted key, returning its before/after images for rollback."""
+        key = manifest["id"]
         with self._exclusive_lock():
             registry = self._read_unlocked()
-            self.check_conflicts(registry, manifest["id"], manifest["pluginId"], manifest["port"])
-            entry = self.build_entry(manifest, user_id)
-            registry[manifest["id"]] = entry
+            previous = registry.get(key)
+            if remove:
+                if previous != expected or not self._owned_entry(previous, manifest["pluginId"]):
+                    return None
+                entry = None
+                del registry[key]
+            else:
+                if previous != expected or (key in registry and not self._owned_entry(previous, manifest["pluginId"])):
+                    raise RegistryError(f"Registry key {key} changed or belongs to another application")
+                self.check_conflicts(registry, key, manifest["pluginId"], manifest["port"])
+                entry = self.build_entry(manifest, user_id)
+                registry[key] = entry
             atomic_write_json(self.registry_path, registry)
-            return entry
+            return previous, entry
 
-    def remove_plugin(self, plugin_key: str) -> bool:
+    def remove_plugin(self, plugin_key: str, *, expected_id: int | None = None) -> bool:
         with self._exclusive_lock():
             registry = self._read_unlocked()
-            existed = plugin_key in registry
-            registry.pop(plugin_key, None)
+            if plugin_key not in registry:
+                return False
+            if expected_id is not None and not self._owned_entry(registry[plugin_key], expected_id):
+                return False
+            del registry[plugin_key]
             atomic_write_json(self.registry_path, registry)
-            return existed
+            return True
 
-    def restore_plugin_entry(self, plugin_key: str, previous_entry: dict[str, Any] | None) -> None:
+    def restore_plugin_entry(self, plugin_key: str, previous_entry: dict[str, Any] | None, *,
+                             expected: dict[str, Any] | None) -> None:
         """Roll back only the target plugin key under the exclusive lock, preserving other entries."""
         with self._exclusive_lock():
             if not self.registry_path.exists() and not self.registry_path.is_symlink() and previous_entry is None:
                 return
             registry = self._read_unlocked()
+            if registry.get(plugin_key) != expected or (expected is None and plugin_key in registry):
+                return  # Another writer owns the key now.
             if previous_entry is None:
                 if plugin_key not in registry:
                     return

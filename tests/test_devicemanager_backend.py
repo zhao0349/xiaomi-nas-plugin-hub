@@ -270,6 +270,32 @@ class DeviceManagerBackendTest(unittest.TestCase):
             self.assertEqual(points[2]["cpuPercent"], 25.0)
             self.assertIsNone(dm.read_sensors(root / "empty-sys")["summary"]["maxCelsius"])
 
+    def test_counter_membership_change_and_partial_read_reset_baselines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            proc=root/"proc"
+            (proc/"net").mkdir(parents=True)
+            clock=FakeClock()
+            backend=dm.DeviceMonitorBackend(state_dir=root/"state",proc_root=proc,sys_root=root/"sys",
+                pool_mount=root/"pool",statvfs_reader=lambda _:None,clock=clock,wall_clock=clock.wall,
+                boot_id_reader=lambda:"fixture",shutdown_executor=lambda:self.fail("not called"))
+            counters=proc/"net/dev"
+            counters.write_text("eth0: 10 1 0 0 0 0 0 0 12 1\neth1: 10000 1 0 0 0 0 0 0 10000 1")
+            with patch.object(dm,"list_active_physical_interfaces",return_value=["eth0"]):
+                backend.sample_live_snapshot()
+            clock.advance(2)
+            with patch.object(dm,"list_active_physical_interfaces",return_value=["eth0","eth1"]):
+                self.assertIsNone(backend.sample_live_snapshot()["network"]["rxBps"])
+                counters.write_text("eth0: 20 1 0 0 0 0 0 0 22 1")
+                clock.advance(2)
+                self.assertIsNone(backend.sample_live_snapshot()["network"]["rxBps"])
+                counters.write_text("eth0: 30 1 0 0 0 0 0 0 32 1\neth1: 10000 1 0 0 0 0 0 0 10000 1")
+                clock.advance(2)
+                self.assertIsNone(backend.sample_live_snapshot()["network"]["rxBps"])
+                counters.write_text("eth0: 50 1 0 0 0 0 0 0 52 1\neth1: 10000 1 0 0 0 0 0 0 10000 1")
+                clock.advance(2)
+                self.assertEqual(backend.sample_live_snapshot()["network"]["rxBps"],10)
+
     def test_rp05_fan_rpm_when_hwmon_has_no_reading(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sys_root = Path(tmp)
@@ -405,6 +431,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
             # even if the change fell between two requests.
             observed = ups.watch("ADAPTER")
             self.assertEqual(observed["ups"], battery)
+            self.assertEqual(observed["ups"]["sampleBootMs"], int(clock.boottime * 1000))
             self.assertEqual(observed["sampledAtMs"], int(clock.wall() * 1000))
             clock.advance(180.0)
             # Waiting without a new hardware tick must not manufacture a current countdown.
@@ -413,7 +440,14 @@ class DeviceManagerBackendTest(unittest.TestCase):
             self.assertEqual(ups.snapshot(), cached)
             self.assertEqual((cached["sampledAtMs"], cached["timer"]["remainingSec"]), (observed["sampledAtMs"], 300))
             ups2 = dm.UpsMonitor(state_dir=state_dir, cmd_runner=fake_runner, clock=clock, wall_clock=clock.wall, boot_id_reader=lambda: current_boot[0], shutdown_executor=fake_shutdown)
-            self.assertEqual(ups2.tick()["timer"]["remainingSec"], 120)
+            self.assertEqual(ups2.tick()["timer"]["remainingSec"], 300)
+            # A short restart with a recently persisted battery sample
+            # preserves the timer instead of extending the continuous outage.
+            clock.advance(10.0)
+            ups2.tick()
+            ups2 = dm.UpsMonitor(state_dir=state_dir, cmd_runner=fake_runner, clock=clock, wall_clock=clock.wall,
+                                 boot_id_reader=lambda: current_boot[0], shutdown_executor=fake_shutdown)
+            self.assertEqual(ups2.tick()["timer"]["remainingSec"], 290)
 
             uci_values["system.ups.state"] = None
             with patch.object(dm, "_dm_log") as log:
@@ -445,7 +479,10 @@ class DeviceManagerBackendTest(unittest.TestCase):
 
             # Continuous 300s shutdown + 30s retry throttle on shutdown failure
             fail_shutdown[0] = True
-            clock.advance(300.0)
+            for _ in range(19):
+                clock.advance(15.0)
+                ups3.tick()
+            clock.advance(15.0)
             failed = ups3.tick()["timer"]
             self.assertEqual((failed["shutdownRequest"], failed["retryInSec"]), ("failed", 30))
             self.assertIsNone(failed["remainingSec"])
@@ -492,7 +529,10 @@ class DeviceManagerBackendTest(unittest.TestCase):
             ups = dm.UpsMonitor(**args)
             ups.set_policy(True)
             ups.tick()
-            clock.advance(300.0)
+            for _ in range(19):
+                clock.advance(15.0)
+                ups.tick()
+            clock.advance(15.0)
             with patch.object(dm.subprocess, "run", side_effect=subprocess.TimeoutExpired("poweroff", 10)):
                 runner = threading.Thread(target=ups.tick)
                 runner.start()
@@ -529,7 +569,10 @@ class DeviceManagerBackendTest(unittest.TestCase):
             # A response from the prior policy cannot reattach after the owner turns it off.
             ups.set_policy(True)
             ups.tick()
-            clock.advance(300)
+            for _ in range(19):
+                clock.advance(15.0)
+                ups.tick()
+            clock.advance(15.0)
             ups.shutdown_executor = lambda: ups.set_policy(False)
             cancelled = ups.tick()
             self.assertFalse(cancelled["policyEnabled"])
@@ -538,7 +581,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
     def test_ups_secondary_confirmation_aborts_shutdown_when_adapter_restored(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             shutdown_calls: list[float] = []
-            seq = ["UPS", "UPS", "ADAPTER"]
+            seq = ["UPS"] * 21 + ["ADAPTER"]
             c_sec = FakeClock(boottime=1000.0)
             ups_confirm = dm.UpsMonitor(
                 state_dir=Path(tmp) / "confirm",
@@ -550,9 +593,37 @@ class DeviceManagerBackendTest(unittest.TestCase):
             )
             ups_confirm.set_policy(True)
             ups_confirm.tick()
-            c_sec.advance(300.0)
+            for _ in range(19):
+                c_sec.advance(15.0)
+                ups_confirm.tick()
+            c_sec.advance(15.0)
             self.assertFalse(ups_confirm.tick()["timer"]["active"])
             self.assertEqual(shutdown_calls, [])
+
+    def test_ups_stale_samples_cannot_trigger_poweroff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock(boottime=100.0)
+            calls = []
+            args = dict(state_dir=Path(tmp), clock=clock, wall_clock=clock.wall,
+                        boot_id_reader=lambda:"test-boot", shutdown_executor=lambda:calls.append(True),
+                        cmd_runner=lambda cmd,timeout: (0,"UPS" if cmd[-1]=="system.ups.state" else "HEALTH",""))
+            monitor = dm.UpsMonitor(**args)
+            monitor.set_policy(True)
+            monitor.tick()
+            clock.advance(300)
+            self.assertEqual(monitor.tick()["timer"]["remainingSec"], 300)
+            clock.advance(300)
+            restarted = dm.UpsMonitor(**args)
+            self.assertEqual(restarted.tick()["timer"]["remainingSec"], 300)
+            self.assertEqual(calls, [])
+
+    def test_ups_origin_canonicalizes_default_port_and_legacy_binding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pairing = dm.UpsMonitorPairing(Path(tmp))
+            self.assertEqual(pairing.origin_for_host("EXAMPLE.test:443"), "https://example.test")
+            self.assertEqual(pairing.origin_for_host("[2001:DB8::1]:8443"), "https://[2001:db8::1]:8443")
+            dm._atomic_write_json(pairing.path, {"clientId":"a"*32,"secret":"b"*64,"origin":"https://EXAMPLE.test:443"})
+            self.assertEqual(pairing.status()["origin"], "https://example.test")
 
     def test_static_ui_systemd_and_nginx_contracts(self) -> None:
         ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
@@ -567,6 +638,21 @@ class DeviceManagerBackendTest(unittest.TestCase):
         self.assertNotIn("Group=www-data", service_unit)
         self.assertIn("--unix-socket /run/xiaomi-device-manager/http.sock --socket-group www-data", service_unit)
         self.assertIn("proxy_pass http://unix:/run/xiaomi-device-manager/http.sock;", nginx_conf)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX directory permissions")
+    def test_existing_session_key_does_not_skip_state_directory_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state"
+            state.mkdir()
+            key = state / "session.key"
+            key.write_bytes(b"local-test-key" * 3)
+            state.chmod(0o755)
+            backend = dm.DeviceMonitorBackend(state_dir=state, pool_mount=Path(tmp) / "pool")
+            # Bind is unrelated to startup permissions; no listener is needed.
+            with patch.object(dm.ThreadingHTTPServer, "__init__", return_value=None):
+                dm.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=Path(tmp), dev=False)
+            self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o700)
+            self.assertEqual(key.read_bytes(), b"local-test-key" * 3)
 
     def test_health_only_server_and_corrupt_session_key_fail_closed(self) -> None:
         ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
