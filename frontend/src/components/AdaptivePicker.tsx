@@ -32,6 +32,8 @@ export interface AdaptivePickerProps<T extends string = string> {
   value: T;
   onChange: (nextValue: T) => void;
   disabled?: boolean;
+  /** Temporarily unavailable while loading, without dropping keyboard focus. */
+  busy?: boolean;
   className?: string;
   testId?: string;
   triggerLabel?: React.ReactNode;
@@ -85,7 +87,8 @@ export function AdaptivePicker<T extends string = string>({
   options,
   value,
   onChange,
-  disabled = false,
+  disabled: nativeDisabled = false,
+  busy = false,
   className = '',
   testId,
   optionAccessory,
@@ -99,6 +102,7 @@ export function AdaptivePicker<T extends string = string>({
   mobileLayer,
   desktopPosition,
 }: AdaptivePickerProps<T>): React.ReactElement {
+  const disabled = nativeDisabled || busy;
   const generatedId = useId();
   const triggerId = id ?? `hg-picker-${generatedId}`;
   const isMobile = useMobilePicker();
@@ -644,7 +648,9 @@ export function AdaptivePicker<T extends string = string>({
               className={`hg-picker-option ${variant === 'dual-line' ? 'is-dual-line' : ''} ${
                 isSelected ? 'is-selected' : ''
               } ${isHighlighted ? 'is-highlighted' : ''}`}
-              onMouseEnter={() => { if (!disabled && !option.disabled) setHighlightedValue(option.value); }}
+              onPointerMove={event => {
+                if (event.pointerType !== 'touch' && !disabled && !option.disabled) setHighlightedValue(option.value);
+              }}
               onFocus={() => { if (!disabled && !option.disabled) setHighlightedValue(option.value); }}
               onMouseDown={hasOptionAccessory ? undefined : (event) => event.preventDefault()}
               onClick={() => selectDesktop(idx)}
@@ -698,14 +704,16 @@ export function AdaptivePicker<T extends string = string>({
         ref={triggerRef}
         id={triggerId}
         type="button"
-        disabled={disabled}
+        disabled={nativeDisabled}
+        aria-disabled={busy || undefined}
+        aria-busy={busy || undefined}
         className={`hg-picker-trigger ${desktopOpen || mobileDraft.isOpen ? 'is-open' : ''}`}
         aria-haspopup={isMobile ? 'dialog' : hasOptionAccessory ? undefined : 'listbox'}
         aria-expanded={desktopOpen || mobileDraft.isOpen}
         aria-controls={desktopOpen ? popoverId : mobileDraft.isOpen ? sheetId : undefined}
         aria-label={ariaLabel ?? (!label && !id && !ariaLabelledBy ? sheetTitle : undefined)}
         aria-labelledby={ariaLabelledBy}
-        aria-describedby={[!ariaLabel || ariaLabelledBy ? valueId : undefined, ariaDescribedBy].filter(Boolean).join(' ') || undefined}
+        aria-describedby={[label || !ariaLabel || ariaLabelledBy ? valueId : undefined, ariaDescribedBy].filter(Boolean).join(' ') || undefined}
         aria-invalid={ariaInvalid}
         onClick={handleTriggerClick}
         onKeyDown={handleDesktopKeyDown}

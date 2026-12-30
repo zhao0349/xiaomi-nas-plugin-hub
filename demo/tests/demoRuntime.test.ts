@@ -3248,6 +3248,12 @@ test('MiCloudBackup rebuild previews nonempty directories without weakening ordi
   assert.equal((await current(previewId)).state, 'cancelled');
   assert.equal(await count(), initialCount);
 
+  const { MiCloudBackupMock } = await import('../src/mocks/micloudBackupMock');
+  const mixed = Array.from({ length: 2400 }, (_,i) => ({
+    ...ready.entries!.find(entry => entry.status === (i % 2 ? 'different' : 'unknown'))!,
+    relPath: '相机/2025/11/IMG_20251103_122654_长名称_' + i + '.jpg',
+  }));
+  router.plugins.micloudbackup = new MiCloudBackupMock(mixed);
   previewId = await start();
   await current(previewId);
   const refreshed = await current(previewId);
@@ -3255,10 +3261,12 @@ test('MiCloudBackup rebuild previews nonempty directories without weakening ordi
   for (const group of groupRebuildEntries(refreshed.entries ?? [])) {
     if (group.choices.length) selections[group.id] = group.status === 'different' ? 'keep_both' : 'keep_local';
   }
-  const decisions = buildRebuildDecisions(refreshed, selections);
-  assert.ok(decisions);
-  assert.equal((await post('tasks/rebuild/confirm', { previewId, decisions })).status, 200);
-  assert.equal((await post('tasks/rebuild/confirm', { previewId, decisions })).status, 409);
+  const large = Object.fromEntries(mixed.filter(entry => entry.status === 'unknown').map(entry => [entry.relPath, 'keep_local']));
+  assert.equal((await post('tasks/rebuild/confirm', { previewId, decisions: {'*': 'keep_both', ...large} })).status, 413);
+  const choices = buildRebuildDecisions(refreshed, selections);
+  assert.ok(choices);
+  assert.equal((await post('tasks/rebuild/confirm', { previewId, ...choices })).status, 200);
+  assert.equal((await post('tasks/rebuild/confirm', { previewId, ...choices })).status, 409);
   assert.equal((await current(previewId)).state, 'applying');
   const completed = await current(previewId);
   assert.equal(completed.state, 'completed');

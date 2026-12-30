@@ -549,6 +549,10 @@ input[type="number"]::-webkit-outer-spin-button {
   flex-shrink: 0;
 }
 
+.hg-topbar-menu-popover, .hg-card-menu-popover {
+  overflow-y: auto;
+}
+
 .hg-topbar-menu-popover {
   position: absolute;
   top: calc(100% + 8px);
@@ -3630,7 +3634,7 @@ input[type="number"]::-webkit-outer-spin-button {
   transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
 }
 
-.hg-picker-trigger:hover:not(:disabled),
+.hg-picker-trigger:hover:not(:disabled):not([aria-busy="true"]),
 .hg-picker-trigger.is-open {
   border-color: var(--accent-primary);
 }
@@ -3641,7 +3645,8 @@ input[type="number"]::-webkit-outer-spin-button {
   box-shadow: var(--focus-ring);
 }
 
-.hg-picker-trigger:disabled {
+.hg-picker-trigger:disabled,
+.hg-picker-trigger[aria-busy="true"] {
   opacity: 0.55;
   cursor: not-allowed;
 }

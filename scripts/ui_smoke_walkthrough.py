@@ -831,8 +831,10 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                     return f"""(() => {{
                         const menu = {trigger}?.parentElement?.querySelector('[role="menu"]');
                         const items = [...(menu?.querySelectorAll('button[role^=menuitem]:not([disabled])') || [])];
-                        return items.length > 0 && items.every(item => item.tabIndex === -1)
-                            && document.activeElement === items[{edge}];
+                        const item = items[{edge}], rect = item?.getBoundingClientRect();
+                        const hit = rect && document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+                        return !!item && items.every(el => el.tabIndex === -1)
+                            && document.activeElement === item && item.contains(hit);
                     }})()"""
 
                 press("Enter", 13)
@@ -954,7 +956,9 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             cdp.eval_js("document.querySelector('.hg-search-input')?.focus()"); cdp.call("Input.insertText", {"text": "Docker"}); time.sleep(0.18)
             snap("01_pc_app_hub_light", "pc_xiaomi_app", full=True)
             cdp.eval_js("document.querySelector('.hg-search-clear')?.click()"); set_theme("dark")
+            set_env(844, 390, 1.25, False, "dark")  # landscape: last action needs internal scrolling
             check_menu_keys("hubMoreMenuBtn")
+            set_env(1280, 800, 1.25, False, "dark")
             cdp.eval_js("document.getElementById('hubMoreMenuBtn')?.click()"); time.sleep(0.15)
             hub_menu_theme_ok = bool(cdp.eval_js("(()=>{const m=document.querySelector('[data-testid=\"hg-hub-more-menu\"]');if(!m)return false;const btns=[...m.querySelectorAll('.hg-theme-switch button')];const th=m.querySelector('.hg-theme-switch .hg-sliding-thumb');return btns.length===3 && btns.every((b)=>Boolean(b.querySelector('svg')) && (b.textContent||'').trim()==='') && Boolean(th && th.getBoundingClientRect().width>=20);})()"))
             cdp.eval_js("document.getElementById('diagnosticsBtn')?.click()")
@@ -1084,6 +1088,11 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 return Math.abs(r.left) <= 2 && Math.abs(r.top) <= 2 && Math.abs(r.height - window.innerHeight) <= 2;
             })()""", 5.0)
             desktop_micro_app_scroll_ok = bool(desktop_micro_app_scroll_ok and desktop_blur_contained_ok)
+            cdp.eval_js("""(() => {
+                const button = document.getElementById('hg-card-menu-trigger-dockerctl');
+                const sc = button.closest('.hg-desktop-scrollport');
+                if (sc) sc.scrollTop += button.getBoundingClientRect().top - 128;
+            })()""")
             choose_menu_item("hg-card-menu-trigger-dockerctl", "hg-uninstall-trigger-dockerctl")
             wait_u("Boolean(document.querySelector('[role=dialog]'))")
             snap("02_pc_app_uninstall_modal_dark", "pc_xiaomi_app"); esc()

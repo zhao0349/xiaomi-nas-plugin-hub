@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { focusIfLost } from './useModalKeyboardFocus';
 import { useMenuKeyboard } from '../lib/useMenuKeyboard';
 import marketIcon from '../../../assets/icons/hub-store.svg?inline';
 import {
@@ -56,14 +57,19 @@ const BATCH_STATUS_LABELS: Record<BatchItemStatus, string> = {
   interrupted: '已中断',
 };
 
-function UpdateRowMenu({ open, setOpen, children }: {
-  open: boolean;
-  setOpen: (next: boolean) => void;
-  children: (menu: ReturnType<typeof useMenuKeyboard>) => ReactNode;
+function UpdateRowMenu({ focusedRow, children }: {
+  focusedRow: React.RefObject<HTMLDivElement | null>;
+  children: (menu: ReturnType<typeof useMenuKeyboard>, open: boolean) => ReactNode;
 }) {
+  const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLDivElement | null>(null);
   const menu = useMenuKeyboard(open, setOpen, wrap);
-  return <div className="hg-card-menu-wrap" ref={wrap} onBlur={menu.onBlur}>{children(menu)}</div>;
+  return <div className="hg-card-menu-wrap" ref={wrap}
+    onFocus={event => { focusedRow.current = event.currentTarget; }}
+    onBlur={event => {
+      if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget as Node)) focusedRow.current = null;
+      menu.onBlur(event);
+    }}>{children(menu, open)}</div>;
 }
 
 export function UpdateCenterDialog({
@@ -91,22 +97,20 @@ export function UpdateCenterDialog({
   const [confirmHubBatch, setConfirmHubBatch] = useState<string[] | null>(null);
   const [ignoredOpen, setIgnoredOpen] = useState(true);
   const [upToDateOpen, setUpToDateOpen] = useState(false);
-  const [openMenuKey, setOpenMenuKey] = useState<string | null>(null);
 
-  const focusedRowTrigger = useRef<HTMLButtonElement | null>(null);
+  const focusedRow = useRef<HTMLDivElement | null>(null);
   const checkAllButton = useRef<HTMLButtonElement | null>(null);
 
   useLayoutEffect(() => {
-    const previous = focusedRowTrigger.current;
+    const previous = focusedRow.current;
     const fallback = checkAllButton.current;
     if (!previous || previous.isConnected || !fallback) return;
-    focusedRowTrigger.current = null;
+    focusedRow.current = null;
     // A result can move the row into a collapsed section. Don't take focus
     // back if the user moved elsewhere or a nested confirmation is open.
-    const doc = fallback.ownerDocument;
-    if (coveredByNestedModal || doc.activeElement !== doc.body) return;
+    if (coveredByNestedModal) return;
     const dialog = fallback.closest<HTMLElement>('[role="dialog"]');
-    (fallback.disabled ? dialog : fallback)?.focus({ preventScroll: true });
+    focusIfLost(fallback.disabled ? dialog : fallback);
   });
 
   const { pendingUpdates, ignoredItems, upToDateItems } = useMemo(
@@ -226,7 +230,6 @@ export function UpdateCenterDialog({
 
   const renderRowMenu = (entry: UnifiedUpdateEntry, section: 'pending' | 'ignored' | 'uptodate') => {
     const key = entry.item.targetKey;
-    const isOpen = openMenuKey === key;
     const rowLocked = activeBatch || batchBusy || reconnectingHub;
     const rowBusy = checkingTargetKey === key || ignoringTargetKey === key || rowLocked;
     const menuBtnId = `hg-uc-menu-btn-${key}`;
@@ -236,8 +239,8 @@ export function UpdateCenterDialog({
         : entry.item.latestVersion;
 
     return (
-      <UpdateRowMenu open={isOpen} setOpen={next => setOpenMenuKey(previous => next ? key : previous === key ? null : previous)}>
-        {menu => <>
+      <UpdateRowMenu focusedRow={focusedRow}>
+        {(menu, isOpen) => <>
         <button
           id={menuBtnId}
           type="button"
@@ -248,8 +251,6 @@ export function UpdateCenterDialog({
           data-testid={`hg-uc-menu-btn-${key}`}
           disabled={rowLocked}
           aria-disabled={rowBusy || undefined}
-          onFocus={event => { focusedRowTrigger.current = event.currentTarget; }}
-          onBlur={event => { if (event.relatedTarget) focusedRowTrigger.current = null; }}
           onClick={() => { if (!rowBusy) menu.toggle(); }}
           onKeyDown={event => { if (!rowBusy) menu.onTriggerKeyDown(event); }}
           aria-controls={isOpen ? menuBtnId + '-menu' : undefined}
@@ -575,12 +576,11 @@ export function UpdateCenterDialog({
                     entry.kind === 'hub' ? entry.item.currentVersion : entry.item.installedVersion;
                   const toVer = entry.item.latestVersion || fromVer;
                   const canSelect = entry.item.eligible && !activeBatch && !batchBusy && !reconnectingHub;
-                  const isOpen = openMenuKey === key;
 
                   return (
                     <div
                       key={key}
-                      className={`hg-uc-row${!entry.item.eligible ? ' is-disabled' : ''}${isOpen ? ' is-menu-open' : ''}`}
+                      className={`hg-uc-row${!entry.item.eligible ? ' is-disabled' : ''}`}
                       data-testid={`hg-uc-row-${key}`}
                     >
                       <div className="hg-uc-check-wrap">
@@ -719,9 +719,8 @@ export function UpdateCenterDialog({
                     const key = entry.item.targetKey;
                     const curVer =
                       entry.kind === 'hub' ? entry.item.currentVersion : entry.item.installedVersion;
-                    const isOpen = openMenuKey === key;
                     return (
-                      <div key={key} className={`hg-uc-row${isOpen ? ' is-menu-open' : ''}`}>
+                      <div key={key} className="hg-uc-row">
                         {renderEntryIcon(entry)}
                         <div className="hg-uc-row-main">
                           <div className="hg-uc-row-title-line">

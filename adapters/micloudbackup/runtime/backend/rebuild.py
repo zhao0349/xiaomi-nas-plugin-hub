@@ -114,12 +114,12 @@ class RebuildResult:
     retained: tuple[str, ...]
 
 
-def _valid_sha1(value: str | None) -> bool:
+def valid_sha1(value: str | None) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{40}", value) is not None
 
 
 def _known_metadata(entry: CloudEntry) -> bool:
-    return type(entry.size) is int and entry.size >= 0 and _valid_sha1(entry.sha1)
+    return type(entry.size) is int and entry.size >= 0 and valid_sha1(entry.sha1)
 
 
 def _parts(rel_path: str) -> tuple[str, ...]:
@@ -270,19 +270,18 @@ def _scan(sandbox: DataPoolSandbox, logical_root: str, root: Path, *, cancel_eve
     return local, root_stamp, issues
 
 
-def _matches(cloud: CloudEntry, local: LocalEntry, evidence: tuple[LedgerEvidence, ...]) -> bool:
+def _evidence_index(evidence):
+    return {(r.item_id, r.rel_path, r.cloud_sha1.lower(), r.disk_sha1.lower(), r.disk_size)
+            for r in evidence if valid_sha1(r.cloud_sha1) and valid_sha1(r.disk_sha1) and type(r.disk_size) is int}
+
+
+def _matches(cloud: CloudEntry, local: LocalEntry, evidence: set) -> bool:
     if not _known_metadata(cloud):
         return False
     cloud_sha = cloud.sha1.lower()
     if local.size == cloud.size and local.sha1 == cloud_sha:
         return True
-    return any(
-        row.item_id == cloud.item_id and row.rel_path == local.rel_path and _valid_sha1(row.cloud_sha1)
-        and row.cloud_sha1.lower() == cloud_sha and _valid_sha1(row.disk_sha1)
-        and row.disk_sha1.lower() == local.sha1 and type(row.disk_size) is int
-        and row.disk_size == local.size
-        for row in evidence
-    )
+    return (cloud.item_id, local.rel_path, cloud_sha, local.sha1, local.size) in evidence
 
 
 def plan_rebuild(
@@ -298,6 +297,7 @@ def plan_rebuild(
     check_ownership(logical_root)
     manifest = tuple(sorted(manifest, key=lambda e: (str(e.rel_path), str(e.item_id))))
     evidence = tuple(evidence)
+    evidence_index = _evidence_index(evidence)
     local, root_stamp, issues = _scan(sandbox, logical_root, root, cancel_event=cancel_event, excluded_subtree=excluded_subtree)
     try:
         _check_root_aliases(sandbox, root)
@@ -369,7 +369,7 @@ def plan_rebuild(
             status, reason = "unknown", "cloud file lacks a valid size or SHA-1"
         elif l is None:
             status, reason = "cloud_only", ""
-        elif l.kind == "directory" or _matches(c, l, evidence):
+        elif l.kind == "directory" or _matches(c, l, evidence_index):
             status, reason = "identical", ""
         else:
             status, reason = "different", "content mismatch"
@@ -623,6 +623,7 @@ def apply_validated_root(
             children.setdefault(parent_id, []).append((item, ext))
     companion_copies = {}
     copies: dict[str, tuple[str, LocalEntry | None]] = {}
+    evidence_index = _evidence_index(plan.evidence)
     recheck_copies: set[str] = set()
     for entry, action in actions:
         if entry.rel_path in companion_copies or action not in ("keep_cloud", "keep_both"):
@@ -669,7 +670,7 @@ def apply_validated_root(
                     # name or allocate another suffix on every retry; re-create
                     # the checked representation and compare its actual bytes.
                     if (changed_links.intersection((dependencies or {}).get(c.item_id, ()))
-                            or not _matches(c, existing, plan.evidence)):
+                            or not _matches(c, existing, evidence_index)):
                         recheck_copies.add(rel)
                 elif (existing.size, existing.sha1) != (size, content_sha):
                     continue

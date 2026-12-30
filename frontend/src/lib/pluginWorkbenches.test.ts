@@ -3396,7 +3396,9 @@ test('in-place rebuild requires a complete fresh report and explicit allowed cho
   assert.equal(buildRebuildDecisions(snapshot, {}), null);
   assert.equal(buildRebuildDecisions(snapshot, { [different.id]: 'keep_both', [unknown.id]: 'keep_cloud' }), null);
   const choices = { [different.id]: 'keep_both' as const, [unknown.id]: 'keep_local' as const };
-  assert.deepEqual({ ...buildRebuildDecisions(snapshot, choices) }, { '*': 'keep_both', 'private.json': 'keep_local' });
+  const batch = buildRebuildDecisions(snapshot, choices)!;
+  assert.deepEqual({ ...batch.groupDefaults }, choices);
+  assert.equal(Object.keys(batch.decisions).length, 0);
   assert.equal(buildRebuildDecisions({ ...snapshot, state: 'expired' }, choices), null);
   assert.equal(buildRebuildDecisions({ ...snapshot, complete: false }, choices), null);
   assert.equal(buildRebuildDecisions({ ...snapshot, issues: [{ relPath: '', reason: 'unreadable' }] }, choices), null);
@@ -3412,9 +3414,37 @@ test('rebuild choices distinguish private roots, per-path overrides, and a liter
   }));
   const report = { previewId: 'p', state: 'ready' as const, complete: true, entries, issues: [] };
   const batch = { [groupRebuildEntries(entries)[0].id]: 'keep_cloud' as const };
-  const result = buildRebuildDecisions(report, batch, new Map([['*', 'keep_local'], ['/private/memo', 'keep_both']]))!;
-  assert.equal(result['*'], 'keep_local');
-  assert.equal(result['/private/memo'], 'keep_both');
-  assert.equal(result['memo'], 'keep_cloud');
-  assert.equal(result['__proto__'], 'keep_cloud');
+  const result = buildRebuildDecisions(report, batch, new Map([['*', 'keep_local'], ['/private/memo', 'keep_both'], ['__proto__', 'keep_both']]))!;
+  assert.deepEqual(Object.entries(result.decisions).sort(), [['*', 'keep_local'], ['/private/memo', 'keep_both'], ['__proto__', 'keep_both']]);
+  assert.deepEqual({ ...result.groupDefaults }, batch);
+});
+
+test('large mixed rebuilds fit in one confirmation unless the actual UTF-8 exceptions exceed the HTTP limit', async () => {
+  const { buildRebuildDecisions, groupRebuildEntries, rebuildConfirmFits } = await import('../workbenches/micloudbackup/rebuildState');
+  const entries = Array.from({length: 2400}, (_,i) => i % 2
+    ? {relPath: '照片/'.repeat(8) + i, status: 'different' as const, allowedDecisions: ['keep_local', 'keep_cloud', 'keep_both'] as const}
+    : {relPath: '录音/'.repeat(8) + i, status: 'unknown' as const, allowedDecisions: ['keep_local'] as const})
+    .map(e => ({...e, allowedDecisions: [...e.allowedDecisions]}));
+  const report = {previewId:'offline', state:'ready' as const, complete:true, issues:[], entries};
+  const groups = groupRebuildEntries(entries);
+  const defaults = Object.fromEntries(groups.map(g => [g.id, g.status === 'unknown' ? 'keep_local' as const : 'keep_cloud' as const]));
+  const batch = buildRebuildDecisions(report, defaults)!;
+  assert.ok(rebuildConfirmFits({previewId:report.previewId, ...batch}));
+  assert.equal(Object.keys(batch.decisions).length, 0);
+  const exceptions = new Map(entries.filter(e => e.status === 'different').map(e => [e.relPath, 'keep_both' as const]));
+  const custom = buildRebuildDecisions(report, defaults, exceptions)!;
+  assert.ok(!rebuildConfirmFits({previewId:report.previewId, ...custom}));
+});
+
+test('a companion follows its primary while both are kept, without silently submitting an old per-path choice', async () => {
+  const { buildRebuildDecisions, groupRebuildEntries } = await import('../workbenches/micloudbackup/rebuildState');
+  const all = ['keep_cloud','keep_local','keep_both'] as const;
+  const entries = ['song','song.json'].map((relPath,i) => ({relPath, status:'different' as const,
+    allowedDecisions:[...all], copyWith:i ? 'song' : undefined}));
+  const report = {previewId:'offline', state:'ready' as const, complete:true, issues:[], entries};
+  const defaults = {[groupRebuildEntries(entries)[0].id]:'keep_cloud' as const};
+  const overrides = new Map([['song','keep_both' as const], ['song.json','keep_local' as const]]);
+  assert.deepEqual(Object.entries(buildRebuildDecisions(report,defaults,overrides)!.decisions), [['song','keep_both']]);
+  overrides.delete('song');
+  assert.deepEqual(Object.entries(buildRebuildDecisions(report,defaults,overrides)!.decisions), [['song.json','keep_local']]);
 });

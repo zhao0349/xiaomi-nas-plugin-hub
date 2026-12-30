@@ -145,7 +145,7 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
         <div className="hg-diagnostics-controls-main">
           <div className="hg-diag-field-row">
             <AdaptivePicker label="导出范围" ariaLabel="导出范围" sheetTitle="选择导出范围" variant="dual-line"
-              value={query.scope} options={SCOPE_OPTIONS} disabled={loading}
+              value={query.scope} options={SCOPE_OPTIONS} busy={loading}
               onChange={scope => changeScope(scope)} />
           </div>
           {query.scope === 'plugins' && <div className="hg-diag-plugin-list" aria-label="选择受管插件">
@@ -201,10 +201,10 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
         <strong>仅筛选当前查看内容（不影响 ZIP 导出）</strong>
         <div className="hg-diag-field-row">
           <AdaptivePicker label="级别" ariaLabel="查看日志级别" sheetTitle="筛选日志级别" variant="dual-line"
-            value={query.level} options={VIEW_LEVEL_OPTIONS} disabled={loading}
+            value={query.level} options={VIEW_LEVEL_OPTIONS} busy={loading}
             onChange={level => onQueryChange({ ...query, level, page: 1, cursorHistory: [] })} />
           <AdaptivePicker label="来源" ariaLabel="查看日志来源" sheetTitle="筛选日志来源" variant="dual-line"
-            value={query.source} options={sourceOptions} disabled={loading}
+            value={query.source} options={sourceOptions} busy={loading}
             onChange={source => onQueryChange({ ...query, source, page: 1, cursorHistory: [] })} />
         </div>
         <div className="hg-diag-field-row">

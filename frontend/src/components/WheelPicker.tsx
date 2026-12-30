@@ -289,8 +289,8 @@ export function WheelColumn<T extends string = string>({
         return;
     }
     event.preventDefault();
-    if (nextIndex >= 0) commitIndex(nextIndex, true);
-
+    // Keyboard choices take effect immediately, even when reversing direction before the next frame.
+    if (nextIndex >= 0) commitIndex(nextIndex, false);
   };
 
   const activeOptionId = options[activeIndex] ? `${listboxId}-opt-${activeIndex}` : undefined;

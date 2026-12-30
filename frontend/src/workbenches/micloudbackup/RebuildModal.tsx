@@ -5,7 +5,7 @@ import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { ProgressBar } from '../../components/ProgressBar';
 import { mcbGet, mcbPost, MiCloudApiError } from './client';
 import {
-  buildRebuildDecisions, groupRebuildEntries, isRebuildConflict, rebuildIsActive, rebuildMayCancel,
+  buildRebuildDecisions, copiedPrimaries, groupRebuildEntries, rebuildConfirmFits, isRebuildConflict, rebuildIsActive, rebuildMayCancel,
   REBUILD_DECISION_LABELS, REBUILD_STATUS_LABELS,
   type RebuildDecision, type RebuildGroup, type RebuildSnapshot,
 } from './rebuildState';
@@ -22,8 +22,8 @@ function decisionLabel(choice: RebuildDecision | '' | undefined, fallback: strin
   return choice ? REBUILD_DECISION_LABELS[choice] : fallback;
 }
 
-function GroupPaths({ group, overrides, disabled, onOverride }: {
-  group: RebuildGroup; overrides: ReadonlyMap<string, RebuildDecision>; disabled: boolean;
+function GroupPaths({ group, copied, overrides, disabled, onOverride }: {
+  group: RebuildGroup; copied: ReadonlySet<string>; overrides: ReadonlyMap<string, RebuildDecision>; disabled: boolean;
   onOverride: (key: string, value: RebuildDecision | '') => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -45,10 +45,11 @@ function GroupPaths({ group, overrides, disabled, onOverride }: {
             const key = entry.decisionKey ?? entry.relPath;
             const path = (entry.private ? '私密目录 / ' : '') + (entry.relPath || '目标根目录');
             const choice = overrides.get(key);
+            const linked = entry.copyWith !== undefined && copied.has(entry.copyWith);
             return (
               <li key={key}>
                 <span>{path}</span>
-                {group.choices.length > 0 ? <AdaptivePicker variant="dual-line" sheetTitle="单项处理方式"
+                {linked ? <p className="mcb-field-hint">随主文件另存副本：{entry.copyWith}</p> : group.choices.length > 0 ? <AdaptivePicker variant="dual-line" sheetTitle="单项处理方式"
                   ariaLabel={`${path} 处理方式：${decisionLabel(choice, '使用本组选择')}`}
                   disabled={disabled} value={choice ?? ''}
                   options={[{ value: '' as const, label: '使用本组选择' }, ...group.choices.map(value => ({ value, label: REBUILD_DECISION_LABELS[value] }))]}
@@ -85,6 +86,7 @@ export function RebuildModal({ draft, privateDir, accountLabel, onClose, onCompl
   const phase = snapshot?.state;
   const previewId = snapshot?.previewId;
   const groups = useMemo(() => groupRebuildEntries(snapshot?.entries ?? []), [snapshot?.entries]);
+  const copied = useMemo(() => copiedPrimaries(groups, selections, overrides), [groups, selections, overrides]);
   const decisions = useMemo(() => buildRebuildDecisions(snapshot, selections, overrides), [snapshot, selections, overrides]);
 
   useEffect(() => () => requestRef.current?.abort(), []);
@@ -126,9 +128,16 @@ export function RebuildModal({ draft, privateDir, accountLabel, onClose, onCompl
     }
   }, [snapshot, onCompleted]);
 
+  const tooLarge = '单项选择超过 64 KiB。请用批量选择覆盖多数文件，减少单项例外后再确认；本次操作未执行。';
   const post = async (action: 'preview' | 'confirm' | 'cancel') => {
     if (pending.current || (action !== 'preview' && !previewId)) return;
     if (action === 'confirm' && (!decisions || !confirmed || phase !== 'ready' || uncertain)) return;
+    const body = action === 'preview' ? { task: draft } : action === 'confirm' ? { previewId, ...decisions } : { previewId };
+    if (action === 'confirm' && !rebuildConfirmFits(body)) {
+      setError(tooLarge);
+      setConfirmed(false);
+      return;
+    }
     pending.current = true;
     setBusy(true);
     setError('');
@@ -143,7 +152,6 @@ export function RebuildModal({ draft, privateDir, accountLabel, onClose, onCompl
     const ctrl = new AbortController();
     requestRef.current = ctrl;
     try {
-      const body = action === 'preview' ? { task: draft } : action === 'confirm' ? { previewId, decisions } : { previewId };
       const next = await mcbPost<RebuildSnapshot>(`tasks/rebuild/${action}`, body, ctrl.signal);
       if (ctrl.signal.aborted) return;
       setSnapshot(next);
@@ -159,6 +167,11 @@ export function RebuildModal({ draft, privateDir, accountLabel, onClose, onCompl
         setConfirmed(false);
         setUncertain(false);
         setError('目录、云端内容或任务归属已变化，请重新扫描并确认。');
+      } else if (action === 'confirm' && e instanceof MiCloudApiError &&
+                 (e.status === 413 || e.code === 'REBUILD_INVALID_DECISIONS' || e.code === 'REBUILD_BUSY')) {
+        setError(e.status === 413 ? tooLarge : e.message);
+        setConfirmed(false);
+        setUncertain(false);
       } else if (previewId && action !== 'preview') {
         setUncertain(true);
         setConfirmed(false);
@@ -176,8 +189,8 @@ export function RebuildModal({ draft, privateDir, accountLabel, onClose, onCompl
   const active = rebuildIsActive(phase);
   const cancellable = rebuildMayCancel(phase);
   const canClose = !busy && !active && phase !== 'ready' && !uncertain;
-  const canLeaveUnconfirmed = !busy && !canClose && Boolean(error);
-  const canScan = !busy && (!phase || phase === 'expired' || phase === 'cancelled' || phase === 'failed');
+  const canLeaveUnconfirmed = !busy && (active || uncertain) && Boolean(error);
+  const canScan = !busy && (!phase || phase === 'expired' || phase === 'cancelled' || (phase === 'failed' && snapshot?.errorCode !== 'REBUILD_CONFIG_ROLLBACK_FAILED'));
   const progress = snapshot?.progress;
   const knownTotal = Number.isFinite(progress?.total) && (progress?.total ?? 0) > 0 && Number.isFinite(progress?.scanned);
 
@@ -229,7 +242,7 @@ export function RebuildModal({ draft, privateDir, accountLabel, onClose, onCompl
           <div className="hg-modal-warn-box" role="status">
             {phase === 'cancelled' ? '本次操作已取消。已完成的本地写入可能保留，请重新扫描。'
               : phase === 'expired' ? '预览已失效，必须重新扫描和确认。'
-                : '未能完成重建，请检查提示后重新扫描。'}
+                : snapshot?.errorCode === 'REBUILD_CONFIG_ROLLBACK_FAILED' ? '请先核对任务配置，不要重新扫描。' : '未能完成重建，请检查提示后重新扫描。'}
           </div>
         ) : null}
         {phase === 'completed' && !snapshot?.taskId ? (
@@ -264,7 +277,9 @@ export function RebuildModal({ draft, privateDir, accountLabel, onClose, onCompl
                     onChange={choice => { setSelections(prev => ({...prev,[group.id]:choice})); setConfirmed(false); }}
                   /> : <p className="mcb-field-error">无可安全执行的处理方式；请手动处理后再扫描。</p>
                 ) : <p>{group.status === 'identical' ? '不重新下载。' : group.status === 'local_only' ? '保留现有文件。' : '执行时下载缺少的云端文件。'}</p>}
-                <GroupPaths group={group} overrides={overrides} disabled={busy || uncertain} onOverride={(key, value) => {
+                {isRebuildConflict(group.status) && !group.choices.includes('keep_both') && group.entries.some(e => e.copyWith !== undefined && copied.has(e.copyWith)) ?
+                  <p className="mcb-field-error">附属文件无法随主文件另存副本，请更改主文件的处理方式。</p> : null}
+                <GroupPaths group={group} copied={copied} overrides={overrides} disabled={busy || uncertain} onOverride={(key, value) => {
                   setOverrides(prev => { const next = new Map(prev); if (value) next.set(key, value); else next.delete(key); return next; });
                   setConfirmed(false);
                 }} />

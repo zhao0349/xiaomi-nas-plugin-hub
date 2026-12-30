@@ -11,8 +11,11 @@ import unittest
 from unittest import mock
 from urllib.parse import urlsplit
 
+if __package__:
+    from .test_micloudbackup_structured import _StructuredClient, fixture
+else:  # unittest discover -s tests
+    from test_micloudbackup_structured import _StructuredClient, fixture
 from tests.test_micloudbackup_rebuild_production_flow import RebuildWsgiMixin
-from tests.test_micloudbackup_structured import _StructuredClient, fixture
 
 with mock.patch.object(sys, "path", [str(fixture.BACKEND_DIR), *sys.path]):
     import rebuild_structured
@@ -24,6 +27,7 @@ class _Client(_StructuredClient):
     attachment_requests = 0
     include_digest = True
     include_other_attachment = False
+    include_avatar = False
     image = b"\x89PNG\r\n\x1a\nsynthetic-image"
 
     def get_json(self, path, **kw):
@@ -33,6 +37,8 @@ class _Client(_StructuredClient):
                 return 200, {"code": 10016}
             data = {"lastPage": True, "syncTag": "1", "syncIgnoreTag": "1",
                     "group": [], "content": {"c": {"id": "c", "content": {"displayName": "测试"}}}}
+            if self.include_avatar:
+                data["content"]["c"]["content"]["photo"] = [{"type": "photo", "value": "avatar"}]
         elif p == "/note/full/page":
             data = {"lastPage": True, "syncTag": "r", "folders": [], "entries": [{"id": "n", "folderId": "0"}]}
         elif p == "/note/full/folder":
@@ -218,17 +224,86 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
         self.assertEqual(run["status"], "succeeded", run)
         verify()
 
+        if action == "keep_both":
+            # Same size (would pass the ordinary quick-reuse check), different bytes.
+            copy = private / "attachments" / copy_name
+            edited = b"X" * len(self.client.image)
+            copy.write_bytes(edited)
+            self.request("tasks/run", {"taskId": tid})
+            self.assertTrue(self.svc.run_next_job_sync())
+            self.assertIn((a["itemId"], "REBUILD_COPY_CHANGED"),
+                          [(f["itemId"], f["errorCode"]) for f in book.list_failed_items(tid)])
+            self.assertEqual(copy.read_bytes(), edited)
+            self.assertEqual(book.get_synced_item(tid, a["itemId"])["diskSha1"], a["diskSha1"])
+            self.request("tasks/verify", {"taskId": tid, "mode": "deep"})
+            self.assertTrue(self.svc.run_next_job_sync())
+            self.request("tasks/repair", {"taskId": tid, "actions": [{"itemId": a["itemId"], "action": "overwrite"}]})
+            self.assertTrue(self.svc.run_next_job_sync())
+            self.assertEqual(copy.read_bytes(), self.client.image)
+            self.assertEqual(att.read_bytes(), b"local image")
+
+    def test_legacy_attachment_cannot_claim_or_materialize_a_reserved_name(self):
+        from notes import MiCloudError, download_note_attachment
+        target = self.archive / "reserved.png"
+        for contents in (None, self.client.image):
+            with self.subTest(contents=contents):
+                if contents is not None:
+                    target.write_bytes(contents)
+                with self.assertRaises(MiCloudError) as caught:
+                    download_note_attachment(self.client, file_id="new-photo", mime_type="image/png", digest="",
+                        micloud_keys={}, sandbox=self.svc.sandbox, dest_dir=self.archive,
+                        dest_logical_dir=self.task["targetDir"], final_filename=target.name, path_allowed=lambda p: p != target)
+                self.assertEqual(caught.exception.code, "TARGET_NAME_CONFLICT")
+                self.assertEqual(target.read_bytes() if target.exists() else None, contents)
+
+    def test_avatar_does_not_overwrite_an_edit_made_during_cloud_refresh(self):
+        self.client.include_avatar = True
+        source = self.source("contact")
+        try:
+            rel, _ = self.content(source)["contact_avatar:avatar"]
+        finally:
+            source.close()
+        original = self.archive / rel
+        original.parent.mkdir()
+        original.write_bytes(b"original avatar")
+        task = dict(name="联系人", taskType="contact", accountId=self.aid, targetDir=self.task["targetDir"], schedule="manual")
+        pid = self.request("tasks/rebuild/preview", {"task": task})["previewId"]
+        self.wait(pid, "ready")
+        self.request("tasks/rebuild/confirm", {"previewId": pid, "decisions": {"*": "keep_both"}})
+        tid = self.wait(pid, "completed")["taskId"]
+        book = self.svc._get_ledger(self.aid)
+        row = book.get_synced_item(tid, "contact_avatar:avatar")
+        copy = self.archive / row["relPath"]
+        stream = self.client.open_session_stream
+        def edit_during_download(path, **kw):
+            if "/file/full" in path:
+                copy.write_bytes(b"edited during download")
+            return stream(path, **kw)
+        self.client.open_session_stream = edit_during_download
+        self.client.image += b"new cloud version"
+        self.request("tasks/run", {"taskId": tid})
+        self.assertTrue(self.svc.run_next_job_sync())
+        self.assertIn((row["itemId"], "REBUILD_COPY_CHANGED"),
+                      [(f["itemId"], f["errorCode"]) for f in book.list_failed_items(tid)])
+        self.assertEqual(copy.read_bytes(), b"edited during download")
+        self.assertEqual(original.read_bytes(), b"original avatar")
+        self.assertEqual(book.get_synced_item(tid, row["itemId"])["diskSha1"], row["diskSha1"])
+
     def test_shared_attachment_has_distinct_note_owners_after_confirmation_and_normal_sync(self):
         get_json = self.client.get_json
         ids = ["m", "n"]
+        folder_id = "0"
+        reserved = self.archive / "Other/attachments/shared.png"
+        reserved.parent.mkdir(parents=True)
+        reserved.write_bytes(self.client.image)
         def fetch(path, **kwargs):
             endpoint = urlsplit(path).path.rstrip("/")
             if endpoint == "/note/full/page":
-                return 200, {"code": 0, "data": {"lastPage": True, "folders": [],
-                            "entries": [{"id": nid, "folderId": "0"} for nid in ids]}}
+                return 200, {"code": 0, "data": {"lastPage": True, "folders": [{"id": "20", "subject": "Other"}],
+                            "entries": [{"id": nid, "folderId": folder_id} for nid in ids]}}
             if endpoint in ("/note/note/m", "/note/note/n"):
                 nid = endpoint.split("/")[-1]
-                return 200, {"code": 0, "data": {"entry": {"id": nid, "folderId": "0", "subject": nid,
+                return 200, {"code": 0, "data": {"entry": {"id": nid, "folderId": folder_id, "subject": nid,
                             "content": "fixture", "setting": {"data": [{"fileId": "shared", "mimeType": "image/png",
                             "digest": hashlib.sha1(self.client.image).hexdigest()}]}}}}
             return get_json(path, **kwargs)
@@ -260,6 +335,16 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
         run = self.svc.list_runs(task_id=tid, limit=1)[0]
         self.assertEqual(run["status"], "succeeded", run)
         self.assertEqual(verify(), original)
+
+        # A folder move may reuse the old bytes, but cannot adopt a foreign file
+        # in the new folder just because it contains the same image.
+        folder_id = "20"
+        self.request("tasks/run", {"taskId": tid})
+        self.assertTrue(self.svc.run_next_job_sync())
+        self.assertEqual(reserved.read_bytes(), self.client.image)
+        self.assertIn("TARGET_NAME_CONFLICT", [f["errorCode"] for f in book.list_failed_items(tid)])
+        for nid in ids:
+            self.assertNotEqual(self.archive / book.get_synced_item(tid, f"note_att:{nid}:shared")["relPath"], reserved)
 
     def test_wsgi_contact_sms_calllog_adopt_generated_outputs_then_run_normal_backup(self):
         self.client.threads["t1"] = [{"id": "m1", "address": "10086", "body": "短信测试"}]
@@ -300,6 +385,98 @@ class StructuredRebuildTest(RebuildWsgiMixin, unittest.TestCase):
                     self.assertEqual((target / rel).read_bytes(), data)
                     self.assertEqual(book.get_synced_item(tid, item_id)["diskSha1"], hashlib.sha1(data).hexdigest())
                 self.assertEqual(local_only.read_bytes(), b"local only")
+
+    def _rebuild_archive(self, kind, local_files, action, **opts):
+        target = self.data / kind
+        target.mkdir()
+        for name, data in local_files.items():
+            (target / name).write_bytes(data)
+        task = {k: v for k, v in self.task.items() if k != "id"}
+        task.update(name=kind, taskType=kind, targetDir=f"/nas/pool0/u100/data/{kind}", schedule="manual", **opts)
+        pid = self.request("tasks/rebuild/preview", {"task": task})["previewId"]
+        self.wait(pid, "ready")
+        self.request("tasks/rebuild/confirm", {"previewId": pid, "decisions": {"*": action}})
+        return target, self.wait(pid, "completed")["taskId"]
+
+    def _job(self, route, tid, **params):
+        self.request("tasks/" + route, {"taskId": tid, **params})
+        self.assertTrue(self.svc.run_next_job_sync())
+        return self.svc.list_runs(task_id=tid, limit=1)[0]
+
+    def test_retained_master_prevents_cloud_deletion_from_erasing_derived_history(self):
+        for kind, key in (("sms", "messages"), ("calllog", "records")):
+            with self.subTest(kind=kind):
+                rows = ([{"id": "one", "address": "10086", "body": "first"},
+                         {"id": "two", "address": "10086", "body": "second"}] if kind == "sms" else
+                        [{"id": "one", "number": "10086", "type": "incoming"},
+                         {"id": "two", "number": "10010", "type": "outgoing"}])
+                if kind == "sms":
+                    self.client.threads["t1"] = rows
+                else:
+                    self.client.calls = rows
+                target, tid = self._rebuild_archive(kind, {f"{kind}_archive.json": json.dumps({key: []}).encode()},
+                                                    "keep_local", smsExportMarkdown=True)
+                files = [target / f"{kind}_archive.csv", *target.glob("conversations/*.md")]
+                self.assertEqual(len(files), 2 if kind == "sms" else 1)
+                originals = [f.read_bytes() for f in files]
+                del rows[0]
+                self.assertEqual(self._job("run", tid)["status"], "failed")
+                self.assertEqual([f.read_bytes() for f in files], originals)
+                self.assertEqual(self.svc._get_ledger(self.aid).list_failed_items(tid)[0]["errorCode"],
+                                 "REBUILD_LOCAL_RETAINED")
+
+    def test_structured_copy_upgrades_but_local_edit_is_not_overwritten(self):
+        target, tid = self._rebuild_archive("calllog", {"calllog_archive.csv": b"local csv"}, "keep_both")
+        ledger = self.svc._get_ledger(self.aid)
+        row = lambda: ledger.get_synced_item(tid, "calllog:csv")
+        copy = target / row()["relPath"]
+        original = copy.read_bytes()
+        self.client.calls.append({"id": "second", "number": "10010", "type": "outgoing"})
+        self.assertEqual(self._job("run", tid)["status"], "succeeded")
+        self.assertNotEqual(copy.read_bytes(), original)
+        previous = row()["diskSha1"]
+        copy.write_bytes(b"manually edited copy")
+        self.assertEqual(self._job("run", tid)["status"], "partial")
+        self.assertEqual((copy.read_bytes(), row()["diskSha1"]), (b"manually edited copy", previous))
+        self.assertEqual((target / "calllog_archive.csv").read_bytes(), b"local csv")
+        self.assertEqual(ledger.list_failed_items(tid)[0]["errorCode"], "REBUILD_COPY_CHANGED")
+
+    def test_forgotten_master_copy_repair_only_touches_actual_path(self):
+        for kind in ("sms", "calllog"):
+            with self.subTest(kind=kind):
+                name, iid = f"{kind}_archive.json", f"{kind}:json"
+                target, tid = self._rebuild_archive(kind, {name: b"user original"}, "keep_both",
+                                                    smsExportMarkdown=False, smsExportCsv=False, calllogExportCsv=False)
+                ledger = self.svc._get_ledger(self.aid)
+                rel = ledger.get_synced_item(tid, iid)["relPath"]
+                copy = target / rel
+                initial = copy.read_bytes()
+                if kind == "sms":
+                    self.client.threads["t1"].append({"id": "new", "address": "10010", "body": "new message"})
+                else:
+                    self.client.calls.append({"id": "new", "number": "10010", "type": "outgoing"})
+                self.assertEqual(self._job("run", tid)["status"], "succeeded")
+                cloud = copy.read_bytes()
+                self.assertNotEqual(initial, cloud)
+                for contents in (b"damaged copy", initial, None):
+                    if contents is None:
+                        copy.unlink()
+                    else:
+                        copy.write_bytes(contents)
+                    self._job("verify", tid, mode="deep")
+                    self.assertEqual(self._job("repair", tid, actions=[{"itemId": iid, "action": "forget"}])["status"],
+                                     "succeeded")
+                    self._job("verify", tid, mode="deep")
+                    items = self.svc.get_verify_report(tid)["report"]["items"]
+                    self.assertEqual([(e["relPath"], e["status"]) for e in items],
+                                     [(rel, "missing" if contents is None else "sha1_mismatch")])
+                    action = "redownload" if contents is None else "overwrite"
+                    self.assertEqual(self._job("repair", tid, actions=[{"itemId": iid, "action": action}])["status"],
+                                     "succeeded")
+                    self.assertEqual((copy.read_bytes(), (target / name).read_bytes()), (cloud, b"user original"))
+                    self.assertEqual(ledger.get_synced_item(tid, iid)["relPath"], rel)
+                self.assertTrue(any(f.read_bytes() == b"damaged copy" for f in (target / "_history").rglob("*")
+                                    if f.is_file()))
 
     def test_only_current_attachment_digest_can_skip_network(self):
         private = self.data / "private"

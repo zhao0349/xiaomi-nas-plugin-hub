@@ -1,16 +1,20 @@
 """Production activation and reservation lifecycle, with a controllable cloud boundary."""
 from __future__ import annotations
 
+import json
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+
+from tests.test_micloudbackup_rebuild_production_flow import RebuildWsgiMixin
 
 from tests.test_micloudbackup_backend import _isolated_micloud_fixture, mcb_app, auth, service
 
 
 class FixtureProvider:
     def __init__(self):
+        self.entries = ()
         self.apply_calls = 0
         self.fail_commit = False
         self.applying = threading.Event()
@@ -19,9 +23,10 @@ class FixtureProvider:
 
     def preview(self, task, *, cancel, check_ownership):
         check_ownership(task["targetDir"])
-        return SimpleNamespace(logical_root=task["targetDir"], complete=True, entries=(), issues=(), evidence=())
+        return SimpleNamespace(logical_root=task["targetDir"], complete=True, entries=self.entries, issues=(), evidence=())
 
     def apply(self, task, plan, decisions, *, cancel, check_ownership, publish_config, commit_lock):
+        self.applied_decisions = decisions
         self.apply_calls += 1
         self.applying.set()
         if not self.resume.wait(5):
@@ -35,7 +40,7 @@ class FixtureProvider:
         return SimpleNamespace(retained=(), verified=())
 
 
-class RebuildTaskTests(unittest.TestCase):
+class RebuildTaskTests(RebuildWsgiMixin, unittest.TestCase):
     @staticmethod
     def _payload(aid):
         return {"name": "合成归档", "accountId": aid, "taskType": "drive", "driveScope": "all",
@@ -213,3 +218,50 @@ class RebuildTaskTests(unittest.TestCase):
             self._wait(svc, pid, "failed")
             self.assertFalse(svc._tasks)
             self.assertEqual(provider.apply_calls, 1)
+
+    def test_two_large_batch_groups_and_sparse_overrides_fit_in_one_confirm(self):
+        provider = FixtureProvider()
+        provider.entries = tuple(SimpleNamespace(rel_path="照片归档/" * 5 + str(i), reason="", cloud=None, local=True,
+                                                  status="different" if i % 2 else "unknown") for i in range(2400))
+        with _isolated_micloud_fixture(Mock, rebuild_provider=provider) as (svc, _, _, aid):
+            self.app = mcb_app.create_application(svc)
+            pid = self._preview(svc, self._payload(aid))
+            paths = [e.rel_path for e in provider.entries]
+            defaults = {"different:keep_cloud,keep_local,keep_both": "keep_both", "unknown:keep_local": "keep_local"}
+            payload = {"previewId": pid, "decisions": {paths[1]: "keep_cloud"}, "groupDefaults": defaults}
+            # The old single wildcard requires long per-path exceptions in at least one group.
+            old = {k: "keep_local" for k in paths[::2]}
+            self.request("tasks/rebuild/confirm", {"previewId": pid, "decisions": {"*": "keep_both", **old}}, status=413)
+            self.request("tasks/rebuild/confirm", {**payload, "groupDefaults": {**defaults, "unknown:keep_local": "keep_cloud"}}, status=400)
+            self.assertEqual(self.request("tasks/rebuild/status", previewId=pid)["state"], "ready")
+            self.request("tasks/rebuild/confirm", payload)
+            self._wait(svc, pid, "completed")
+            self.assertEqual(provider.applied_decisions, {path: ("keep_cloud" if i == 1 else "keep_both" if i % 2 else "keep_local")
+                                                         for i, path in enumerate(paths)})
+
+    def test_failed_config_rollback_reports_recovery_before_retry(self):
+        provider = FixtureProvider()
+        provider.fail_commit = True
+        with _isolated_micloud_fixture(Mock, rebuild_provider=provider) as (svc, _, _, aid):
+            pid = self._preview(svc, self._payload(aid))
+            save = svc._save_config_locked
+
+            def fail_removal():
+                if not svc._tasks:
+                    raise OSError("cannot save rollback")
+                save()
+
+            with patch.object(svc, "_save_config_locked", fail_removal):
+                svc.rebuild.confirm(pid, {})
+                failed = self._wait(svc, pid, "failed")
+            self.assertEqual(failed["errorCode"], "REBUILD_CONFIG_ROLLBACK_FAILED")
+            self.assertIn("请勿重复创建", failed["error"])
+            self.assertFalse(svc.get_tasks_state()["tasks"])
+            self.assertTrue(json.loads(svc._config_path.read_text())["tasks"])
+            self.assertTrue(svc.close())
+            restarted = service.MiCloudBackupService(svc.state_dir, svc.sandbox, start_realtime=False, start_scheduler=False)
+            try:
+                self.assertFalse(restarted.get_tasks_state()["tasks"])
+                self.assertFalse(json.loads(restarted._config_path.read_text())["tasks"])
+            finally:
+                restarted.close()

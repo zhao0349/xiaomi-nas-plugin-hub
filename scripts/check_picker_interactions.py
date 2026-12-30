@@ -12,7 +12,11 @@ import { createRoot } from 'react-dom/client';
 import { NvrRecordingModePicker } from './frontend/src/workbenches/nvr/NvrRecordingMode';
 import { WheelColumn, WheelGroup } from './frontend/src/components/WheelPicker';
 import { FolderBrowserModal } from './frontend/src/components/FolderBrowserModal';
+import { UpdateCenterDialog } from './frontend/src/components/UpdateCenterDialog';
 import { ModalStackHost } from './frontend/src/components/ModalStack';
+import { AdaptivePicker } from './frontend/src/components/AdaptivePicker';
+import { DiagnosticsModal } from './frontend/src/components/DiagnosticsModal';
+import { newDiagnosticsQuery } from './frontend/src/lib/diagnosticsClient';
 import css from './frontend/src/index.css';
 const root = location.pathname.endsWith('shadow.html') ? document.body.attachShadow({mode:'open'}) : document.body;
 root.appendChild(document.createElement('style')).textContent = css;
@@ -22,14 +26,34 @@ function Wheel({allDisabled}) {
     options={['A','B','C'].map(value => ({value,label:value,disabled:allDisabled || value==='B'}))}
     value={value} onChange={v=>{set(v);record(log=>log+v)}}/></WheelGroup><output>{changes}</output></section>;
 }
+function UpdateFixture({onClose}) {
+  const [hasUpdate, setUpdate] = useState(true);
+  const [checkingAll, setChecking] = useState(false);
+  return <UpdateCenterDialog snapshot={{hub:{targetKey:'hub', id:'hub', name:'Hub', currentVersion:'1',
+    latestVersion:'2', hasUpdate, eligible:true, canCheck:true}, plugins:[]}}
+    checkingAll={checkingAll} onClose={onClose} onCheckAll={()=>{setChecking(true);
+      window.finishCheck=()=>{setUpdate(false);setChecking(false)};}}/>;
+}
+function DesktopCases() {
+  const [value, setValue] = useState('0');
+  const [query, setQuery] = useState(newDiagnosticsQuery), [busy, setBusy] = useState(false);
+  return <><AdaptivePicker id="long" sheetTitle="Long" variant="dual-line" value={value} onChange={setValue}
+    options={Array.from({length:40},(_,i)=>({value:String(i),label:'Row '+i}))}/>
+    <DiagnosticsModal query={query} loading={busy} packages={[]} snapshot={null} error={null}
+      onQueryChange={next=>{setQuery(next);setBusy(true)}}/>
+    <button id="finish" onClick={()=>setBusy(false)}>Finish request</button></>;
+}
 function App() {
   const [modal, setModal] = useState('');
   return <>
     <button id="open-folder" onClick={()=>setModal('folder')}>Folder</button>
     <button id="open-stack" onClick={()=>setModal('stack')}>Stack</button>
+    <button id="updateCenterBtn" onClick={()=>setModal('updates')}>Updates</button>
+    {modal==='updates' && <UpdateFixture onClose={()=>setModal('')}/>}
     <NvrRecordingModePicker camera={{id:'demo',recordingMode:'motion',motionSensitivity:'medium'}}
       disabled={false} onUpdated={()=>{}}/>
     <Wheel allDisabled={false}/><Wheel allDisabled={true}/>
+    <DesktopCases/>
     {modal==='folder' && <FolderBrowserModal modalId="folder" title="Folder" storageLabel="Test"
       directories={['/demo/Photos','/demo/Photos/Child']} initialPath="/demo" rootPath="/demo"
       triggerElementId="open-folder" onCancel={()=>setModal('')} onConfirm={()=>setModal('')}/>}
@@ -56,7 +80,7 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
     with (fixture_dir / 'fixture.js').open('wb') as bundle:
         subprocess.run(['node', '-e', "require('esbuild').buildSync({stdin:{contents:"
                         "require('fs').readFileSync(0,'utf8'),loader:'tsx',resolveDir:process.cwd()},"
-                        "bundle:true,loader:{'.css':'text'},jsx:'automatic',define:"
+                        "bundle:true,loader:{'.css':'text','.svg':'dataurl'},jsx:'automatic',define:"
                         "{'process.env.NODE_ENV':'\\\"production\\\"'}})"],
                        cwd=repo_root, input=FIXTURE.encode(), stdout=bundle, check=True)
 
@@ -89,7 +113,7 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         wait(f'r.activeElement === {select(selector)}')
 
     def press(key, shift=False):
-        code = {'Tab': 9, 'ArrowRight': 39, 'Escape': 27, 'Enter': 13, 'End': 35}[key]
+        code = {'Tab': 9, 'ArrowRight': 39, 'ArrowDown': 40, 'Escape': 27, 'Enter': 13, 'End': 35}[key]
         for kind in ('keyDown', 'keyUp'):
             event = {'type': kind, 'key': key, 'code': key, 'windowsVirtualKeyCode': code,
                      'modifiers': 8 if shift else 0}
@@ -148,6 +172,27 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         js('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
         check_focus('#open-stack')
 
+        # A whole-list result can remove a row while its menu (not the trigger)
+        # owns focus. The re-mounted row in the collapsed section starts closed.
+        for move_away in (False, True):
+            js("q('#updateCenterBtn').click()")
+            close = 'button[aria-label="关闭更新中心"]'
+            check_focus(close)
+            all_btn, row = '[data-testid=hg-uc-check-all-btn]', '#hg-uc-menu-btn-hub'
+            js(f'{select(all_btn)}.click()')
+            focus(row)
+            press('Enter')
+            wait("r.activeElement?.getAttribute('role') === 'menuitem'")
+            if move_away:
+                focus(close)
+            js('window.finishCheck()')
+            check_focus(close if move_away else all_btn)
+            wait(f'!{select(row)}')
+            js("q('[data-testid=hg-uc-uptodate-section] button').click()")
+            wait(f"{select(row)}?.getAttribute('aria-expanded') === 'false'")
+            press('Escape')
+            wait("!q('[aria-label=更新中心]')")
+
         # The stack host has its own trap, but uses the same relative focus rule.
         js("q('#open-stack').click()")
         check_focus('.hg-modal-close-btn')
@@ -202,9 +247,54 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
             wait(f'{selected}.textContent.trim() === {json.dumps(active)} && '
                  f'{select(wheel)}.scrollTop === {(ord(active)-ord("A")) * height} && '
                  f'{log} === {json.dumps(changes)}')
+        # Both key events arrive before Chromium can animate the first scroll.
+        focus(wheel)
+        js("""(async()=>{ for(const key of ['Home','End']) {
+            r.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
+            await Promise.resolve();
+        } })()""")
+        # Native smooth scrolling (if started) may begin on the next frame.
+        js("new Promise(resolve=>setTimeout(resolve,500))")
+        wait(f'{selected}.textContent.trim() === "C" && {select(wheel)}.scrollTop === {2 * height} && '
+             f'{log}.endsWith("AC")')
         disabled = '[role=listbox][aria-label=disabled]'
         settle(disabled, height)
         focus(disabled)
         press('End')
         wait('r.querySelectorAll("output")[1].textContent === ""')
+    cdp.call('Emulation.setTouchEmulationEnabled', {'enabled': False})
+    cdp.call('Emulation.setDeviceMetricsOverride', {
+        'width': 1000, 'height': 840, 'deviceScaleFactor': 1, 'mobile': False,
+    })
+    for filename in ('document.html', 'shadow.html'):
+        cdp.call('Page.navigate', {'url': (fixture_dir / filename).as_uri()})
+        wait(f'location.pathname.endsWith({json.dumps(filename)}) && !!q("#long")')
+        focus('#long')
+        press('Enter')
+        option = '[role=listbox][aria-label=Long] [data-picker-index="1"]'
+        wait(f'!!{select(option)}')
+        point = js(f'((b)=>({{x:b.x+b.width/2,y:b.y+b.height/2}}))({select(option)}.getBoundingClientRect())')
+        cdp.call('Input.dispatchMouseEvent', {'type': 'mouseMoved', **point})
+        wait(f'{select(option)}.classList.contains("is-highlighted")')
+        press('End')
+        js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+        press('Enter')
+        wait('q("#long").textContent.includes("Row 39")')
+
+        scope = 'button[aria-label="导出范围"]'
+        focus(scope)
+        press('Enter')
+        wait("r.activeElement?.getAttribute('role') === 'listbox'")
+        press('ArrowDown')
+        press('Enter')
+        check_focus(scope)
+        wait(f'{select(scope)}.getAttribute("aria-disabled") === "true" && '
+             f'r.getElementById({select(scope)}.getAttribute("aria-describedby")).textContent.includes("全部（含日志）")')
+        press('Enter')
+        wait(f'{select(scope)}.getAttribute("aria-expanded") === "false"')
+        js('q("#finish").click()')
+        check_focus(scope)
+        press('Enter')
+        wait("r.activeElement?.getAttribute('role') === 'listbox'")
+        press('Escape')
     print('Picker keyboard and wheel regressions passed (document + ShadowRoot).')

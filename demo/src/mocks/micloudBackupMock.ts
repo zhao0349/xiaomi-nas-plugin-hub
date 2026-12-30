@@ -1,5 +1,5 @@
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
-import { isRebuildConflict, type RebuildDecision, type RebuildEntry, type RebuildSnapshot } from '../../../frontend/src/workbenches/micloudbackup/rebuildState';
+import { groupRebuildEntries, isRebuildConflict, type RebuildDecision, type RebuildEntry, type RebuildSnapshot } from '../../../frontend/src/workbenches/micloudbackup/rebuildState';
 
 interface DemoRebuild {
   task: Record<string, unknown>;
@@ -321,7 +321,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
   private passwordFlows = new Map<string, DemoPasswordFlow>();
   private seq = 4;
 
-  constructor() {
+  constructor(private readonly rebuildEntries: readonly RebuildEntry[] = REBUILD_ENTRY_FIXTURE) {
     this.reset();
   }
 
@@ -618,7 +618,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       }
       const previewId = `rebuild_demo_${this.seq++}`;
       const sample: DemoRebuild = { task, polls: 0, snapshot: { previewId, state: 'scanning',
-        progress: { scanned: 0, total: REBUILD_ENTRY_FIXTURE.length } } };
+        progress: { scanned: 0, total: this.rebuildEntries.length } } };
       this.rebuild = sample;
       return snapshotResponse(sample);
     }
@@ -633,10 +633,10 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     if (action === 'status' && req.method === 'GET') {
       if (sample.snapshot.state === 'scanning' && ++sample.polls >= 2) {
         sample.snapshot = { ...sample.snapshot, state: 'ready', complete: true, expiresAt: Math.floor(Date.now() / 1000) + 900,
-          evidenceStatus: 'none', entries: [...REBUILD_ENTRY_FIXTURE], issues: [],
-          progress: { scanned: REBUILD_ENTRY_FIXTURE.length, total: REBUILD_ENTRY_FIXTURE.length } };
+          evidenceStatus: 'none', entries: [...this.rebuildEntries], issues: [],
+          progress: { scanned: this.rebuildEntries.length, total: this.rebuildEntries.length } };
       } else if (sample.snapshot.state === 'scanning') {
-        sample.snapshot.progress = { scanned: 3, total: REBUILD_ENTRY_FIXTURE.length };
+        sample.snapshot.progress = { scanned: 3, total: this.rebuildEntries.length };
       } else if (sample.snapshot.state === 'applying' && !sample.finishing && ++sample.polls >= 2) {
         sample.finishing = true;
         const checked = await validate(sample.task);
@@ -650,13 +650,13 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
             sample.snapshot = { ...sample.snapshot, state: 'failed', error: '未能创建重建任务' };
           } else {
             const { task } = (await saved.json()) as { task: MockTask };
-            const retainedCount = REBUILD_ENTRY_FIXTURE.filter(entry => entry.status === 'local_only' || isRebuildConflict(entry.status)).length;
+            const retainedCount = this.rebuildEntries.filter(entry => entry.status === 'local_only' || isRebuildConflict(entry.status)).length;
             sample.snapshot = { ...sample.snapshot, state: 'completed', taskId: task.id, retainedCount,
-              progress: { scanned: REBUILD_ENTRY_FIXTURE.length, total: REBUILD_ENTRY_FIXTURE.length } };
+              progress: { scanned: this.rebuildEntries.length, total: this.rebuildEntries.length } };
           }
         }
       } else if (sample.snapshot.state === 'applying') {
-        sample.snapshot.progress = { scanned: 3, total: REBUILD_ENTRY_FIXTURE.length };
+        sample.snapshot.progress = { scanned: 3, total: this.rebuildEntries.length };
       }
       return snapshotResponse(sample);
     }
@@ -665,16 +665,22 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       return snapshotResponse(sample);
     }
     if (action === 'confirm' && req.method === 'POST') {
+      if (new TextEncoder().encode(req.bodyText).byteLength > 65_536) {
+        return errorResponse('请求正文过大（上限 64 KiB）', 413, { errorCode: 'BODY_TOO_LARGE' });
+      }
       if (sample.snapshot.state !== 'ready' || sample.snapshot.complete !== true) {
         return errorResponse('当前预览无法确认，请重新扫描', 409, { errorCode: 'REBUILD_CHANGED' });
       }
       const raw = body.decisions;
       if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return errorResponse('必须提供冲突处理方式', 400);
       const choices = raw as Record<string, RebuildDecision>;
-      const conflicts = REBUILD_ENTRY_FIXTURE.filter(entry => isRebuildConflict(entry.status));
-      if (Object.keys(choices).some(key => key !== '*' && !conflicts.some(entry => entry.relPath === key)) ||
+      const defaults = body.groupDefaults as Record<string, RebuildDecision> | undefined;
+      const groups = groupRebuildEntries(this.rebuildEntries).filter(g => isRebuildConflict(g.status));
+      if ((defaults !== undefined && (!defaults || typeof defaults !== 'object' || Array.isArray(defaults))) ||
+          Object.entries(defaults ?? {}).some(([id, v]) => !groups.some(g => g.id === id && g.choices.includes(v))) ||
+          Object.keys(choices).some(key => !(defaults === undefined && key === '*') && !groups.some(g => g.entries.some(e => e.relPath === key))) ||
           Object.values(choices).some(value => !['keep_cloud','keep_local','keep_both'].includes(value)) ||
-          conflicts.some(entry => !entry.allowedDecisions?.includes(choices[entry.relPath] ?? choices['*']))) {
+          groups.some(g => g.entries.some(e => !g.choices.includes(choices[e.relPath] ?? (defaults ? defaults[g.id] : choices['*']))))) {
         return errorResponse('冲突处理方式不完整或与扫描结果不匹配', 400, { errorCode: 'REBUILD_INVALID_DECISIONS' });
       }
       const checked = await validate(sample.task);
@@ -684,7 +690,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       }
       if (this.rebuild !== sample || sample.snapshot.state !== 'ready') return errorResponse('预览已被确认或取消', 409, { errorCode: 'REBUILD_CHANGED' });
       sample.polls = 0;
-      sample.snapshot = { previewId, state: 'applying', progress: { scanned: 0, total: REBUILD_ENTRY_FIXTURE.length } };
+      sample.snapshot = { previewId, state: 'applying', progress: { scanned: 0, total: this.rebuildEntries.length } };
       return snapshotResponse(sample);
     }
     return errorResponse('当前状态不允许该重建操作', 409, { errorCode: 'REBUILD_CHANGED' });

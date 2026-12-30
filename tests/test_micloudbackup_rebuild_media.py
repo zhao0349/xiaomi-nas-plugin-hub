@@ -22,7 +22,10 @@ MP3 = b"\xff\xfb\x90\x64" + b"recording" * 10000
 class _MediaClient:
     def __init__(self, *, photo_name="photo.jpg", recording_name="clip.mp3"):
         self.photo_name, self.recording_name = photo_name, recording_name
+        self.photo_sha = digest(JPEG)
         self.fail_page = False
+        self.new_version = None
+        self.final_tag = "p2"
         self.downloads = []
 
     def get_json(self, url, **kwargs):
@@ -40,10 +43,14 @@ class _MediaClient:
             elif aid == "1000":
                 payload = {"content": [dict(item, id="p")], "lastPage": True}
             elif q["tag"] == ["0"]:
-                payload = {"content": [dict(item, id="a"), dict(item, id="gone")],
-                           "lastPage": False, "syncTag": "p2"}
+                payload = {"content": [dict(item, id="a", sha1=self.photo_sha), dict(item, id="gone", fileName="gone.jpg")],
+                           "lastPage": False, "syncTag": "page-2"}
+            elif q["tag"] == ["page-2"]:
+                payload = {"content": [{"id": "gone", "status": "deleted"}], "lastPage": not self.fail_page,
+                           "syncTag": "page-2" if self.fail_page else self.final_tag}
             else:
-                payload = {"content": [{"id": "gone", "status": "deleted"}], "lastPage": not self.fail_page, "syncTag": "p2"}
+                payload = {"content": [dict(item, id="a", sha1=self.new_version)] if self.new_version else [],
+                           "lastPage": True, "syncTag": "p3"}
         elif path == "/sfs/ns/recorder/dir/0/list":
             payload = {"list": [{"id": "r1", "name": self.recording_name + "_10_0_1700000000000_1700000000001",
                                  "size": len(MP3), "sha1": digest(MP3)}]}
@@ -122,6 +129,13 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             matches = [e for e in ready["entries"] if e["private"] and e["relPath"] == "photo.jpg"]
             self.assertEqual([e["status"] for e in matches], ["identical"])
             self.assertFalse(any(e["relPath"].startswith(".vault/") for e in ready["entries"] if not e["private"]))
+            linked = next(e for e in ready["entries"] if e["relPath"] == "相机/photo.jpg.xmp")
+            self.assertEqual(linked["copyWith"], "相机/photo.jpg")
+            rejected = self.request("tasks/rebuild/confirm", {"previewId": pid,
+                "decisions": {"*": "keep_both", linked["decisionKey"]: "keep_local"}}, status=400)
+            self.assertEqual(rejected["errorCode"], "REBUILD_INVALID_DECISIONS")
+            self.assertEqual(self.request("tasks/rebuild/status", previewId=pid)["state"], "ready")
+            self.assertFalse(client.downloads)
             self.request("tasks/rebuild/confirm", {"previewId": pid, "decisions": {"*": "keep_both"}})
             result = self.wait(pid, "completed")
             self.assertEqual(result["state"], "completed", result)
@@ -150,6 +164,52 @@ class MediaRebuildTest(RebuildWsgiMixin, unittest.TestCase):
             self.assertEqual(run["downloadedCount"], 0, run)
             self.assertEqual(client.downloads, ["mock://a"])
             self.assertEqual(original.read_bytes(), b"local photo")
+
+    def test_gallery_replay_with_untrusted_digest_honors_retention_and_late_deletion(self):
+        client = _MediaClient()
+        client.photo_sha = "malformed"
+        with fixture._isolated_micloud_fixture(lambda *_: client) as (svc, _, data, aid):
+            self.svc, self.app = svc, fixture.mcb_app.create_application(svc)
+            original = data / "archive/相机/photo.jpg"
+            original.parent.mkdir(parents=True)
+            original.write_bytes(b"my original")
+            payload = dict(name="恢复相册", taskType="gallery", accountId=aid, selectedAlbumIds=["1"],
+                           targetDir="/nas/pool0/u100/data/archive", dirPreset="album_flat", schedule="manual")
+            pid = self.request("tasks/rebuild/preview", {"task": payload})["previewId"]
+            ready = self.wait(pid, "ready")
+            self.assertEqual([e["status"] for e in ready["entries"] if e["relPath"].endswith(".jpg")], ["unknown"])
+            self.request("tasks/rebuild/confirm", {"previewId": pid, "decisions": {"*": "keep_local"}})
+            tid = self.wait(pid, "completed")["taskId"]
+            book = svc._get_ledger(aid)
+            self.assertFalse(book.get_rebuild_decision(tid, "a")["cloudSha1"])
+            self.assertEqual(book.get_cursor(tid, "1"), "0")
+
+            # An incomplete replay cannot publish page one or advance the cursor.
+            client.fail_page = True
+            self.request("tasks/run", {"taskId": tid})
+            self.assertTrue(svc.run_next_job_sync())
+            self.assertEqual(book.get_cursor(tid, "1"), "0")
+            client.fail_page = False
+            client.photo_sha = digest(JPEG)
+            client.final_tag = None
+            self.request("tasks/run", {"taskId": tid})
+            self.assertTrue(svc.run_next_job_sync())
+            self.assertEqual(book.get_cursor(tid, "1"), "0")  # Never adopt an intermediate page token.
+            client.final_tag = "p2"
+            self.request("tasks/run", {"taskId": tid})
+            self.assertTrue(svc.run_next_job_sync())
+            self.assertEqual(book.get_cursor(tid, "1"), "p2")
+            self.assertEqual([(r["itemId"], r["errorCode"]) for r in book.list_failed_items(tid)],
+                             [("a", "REBUILD_LOCAL_RETAINED")])
+            client.new_version = digest(b"second cloud version")
+            self.request("tasks/run", {"taskId": tid})
+            self.assertTrue(svc.run_next_job_sync())
+            self.assertEqual(book.get_cursor(tid, "1"), "p3")
+            self.assertEqual(book.list_failed_items(tid)[0]["errorCode"], "REBUILD_LOCAL_RETAINED")
+            self.assertEqual(original.read_bytes(), b"my original")
+            self.assertFalse(original.with_name("gone.jpg").exists())
+            self.assertFalse(book.get_synced_item(tid, "gone"))
+            self.assertEqual(client.downloads, [])
 
     def test_recorder_sidecar_and_tag_share_normal_writer_bytes(self):
         client = _MediaClient()

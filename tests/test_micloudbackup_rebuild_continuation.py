@@ -247,6 +247,19 @@ class ContinuedRebuildTest(unittest.TestCase):
             self.assertEqual((root/"photo.jpg.xmp").read_bytes(),b"retained")
             self.assertFalse(book.is_item_synced("t", "sidecar:a"))
 
+            item["geoInfo"] = {"address": "changed again"}
+            mkstemp = tempfile.mkstemp
+            def edit_while_staging(*args, **kwargs):
+                (root/actual).write_bytes(b"edited before publication")
+                return mkstemp(*args, **kwargs)
+            result = stats()
+            with mock.patch.object(tempfile, "mkstemp", side_effect=edit_while_staging):
+                svc._process_single_item(task=task, client=None, ledger=book, gallery_keys={}, album_names={"album":"album"},
+                    item=item, album_id="album", is_shared=False, cancel_event=threading.Event(), stats=result)
+            self.assertEqual(result["failed"], 1)
+            self.assertEqual((root/actual).read_bytes(), b"edited before publication")
+            self.assertEqual(book.list_failed_items("t")[0]["errorCode"], "REBUILD_COPY_CHANGED")
+
     def test_later_foreign_contact_snapshot_not_opened_or_pruned(self):
         import contacts
         with tempfile.TemporaryDirectory() as tmp:

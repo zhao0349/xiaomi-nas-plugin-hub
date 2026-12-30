@@ -1,7 +1,44 @@
-import { useEffect, useId, useRef, type FocusEvent, type KeyboardEvent, type RefObject } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, type FocusEvent, type KeyboardEvent, type RefObject } from 'react';
 import { isTransientModalLayerTop, registerTransientModalLayer } from '../components/useModalKeyboardFocus';
+import { tabbableControls } from './modalStack';
 
 const ITEM_SELECTOR = 'button[role="menuitem"], button[role="menuitemradio"], button[role="menuitemcheckbox"]';
+
+// Keep the CSS placement when it fits, then flip or scroll only the popover.
+function fitMenu(menu: HTMLElement, wrap: HTMLElement) {
+  const view = wrap.ownerDocument.defaultView;
+  if (!view) return;
+  const rect = wrap.getBoundingClientRect();
+  let top = 0, bottom = view.innerHeight;
+  for (let parent = wrap.parentElement; parent; parent = parent.parentElement) {
+    if (/^(auto|scroll|hidden|clip)$/.test(view.getComputedStyle(parent).overflowY)) {
+      const bounds = parent.getBoundingClientRect();
+      top = Math.max(top, bounds.top);
+      bottom = Math.min(bottom, bounds.bottom);
+    }
+  }
+  if (!wrap.closest('.hg-topbar, [role="dialog"]')) {
+    const bar = (wrap.getRootNode() as Document | ShadowRoot).querySelector('.hg-topbar');
+    if (bar) top = Math.max(top, bar.getBoundingClientRect().bottom);
+  }
+  const above = rect.top - top - 8, below = bottom - rect.bottom - 8;
+  const fullHeight = menu.scrollHeight + menu.offsetHeight - menu.clientHeight;
+  const preferUp = menu.classList.contains('hg-card-menu-popover');
+  const up = (preferUp ? above : below) >= fullHeight ? preferUp : above > below;
+  menu.style.top = up ? 'auto' : 'calc(100% + 8px)';
+  menu.style.bottom = up ? 'calc(100% + 8px)' : 'auto';
+  menu.style.maxHeight = Math.max(0, up ? above : below) + 'px';
+}
+
+function focusItem(item: HTMLButtonElement | undefined) {
+  if (!item) return;
+  item.focus({ preventScroll: true });
+  const menu = item.closest<HTMLElement>('[role="menu"]');
+  if (!menu) return;
+  const box = menu.getBoundingClientRect(), row = item.getBoundingClientRect();
+  if (row.top < box.top) menu.scrollTop -= box.top - row.top;
+  else if (row.bottom > box.bottom) menu.scrollTop += row.bottom - box.bottom;
+}
 
 /** Non-modal, button-triggered action menus. Pointer opening and outside dismissal
  * continue to work normally; only the trigger participates in sequential Tab order. */
@@ -17,13 +54,20 @@ export function useMenuKeyboard(
     .filter(item => !item.disabled && item.getAttribute('aria-disabled') !== 'true');
   const focusEdge = (edge: 'first' | 'last') => {
     const enabled = items();
-    enabled[edge === 'first' ? 0 : enabled.length - 1]?.focus({ preventScroll: true });
+    focusItem(enabled[edge === 'first' ? 0 : enabled.length - 1]);
   };
 
-  useEffect(() => {
-    if (!open) return;
+  useLayoutEffect(() => {
+    const element = wrap.current;
+    const menu = element?.querySelector<HTMLElement>('[role="menu"]');
+    if (!open || !element || !menu) return;
+    fitMenu(menu, element);
     focusEdge(initialEdge.current);
     initialEdge.current = 'first';
+    const resize = () => fitMenu(menu, element);
+    const view = menu.ownerDocument.defaultView;
+    view?.addEventListener('resize', resize);
+    return () => view?.removeEventListener('resize', resize);
   }, [open, wrap]);
 
   useEffect(() => {
@@ -92,9 +136,7 @@ export function useMenuKeyboard(
         // wrap once: its focus trap is suspended while this transient menu is open.
         const button = trigger();
         const dialog = button?.closest<HTMLElement>('[role="dialog"]');
-        const tabbables = dialog ? Array.from(dialog.querySelectorAll<HTMLElement>(
-          'button, a[href], input, select, textarea, [tabindex]',
-        )).filter(item => item.tabIndex >= 0 && !item.matches(':disabled') && item.getClientRects().length > 0) : [];
+        const tabbables = dialog ? tabbableControls(dialog) : [];
         const edge = event.key === 'Tab' && button && dialog
           && button === tabbables[event.shiftKey ? 0 : tabbables.length - 1];
         close();
@@ -129,7 +171,7 @@ export function useMenuKeyboard(
       }
       event.preventDefault();
       event.stopPropagation();
-      enabled[next].focus({ preventScroll: true });
+      focusItem(enabled[next]);
     },
     onBlur: (event: FocusEvent<HTMLDivElement>) => {
       if (open && !event.currentTarget.contains(event.relatedTarget as Node | null)) {

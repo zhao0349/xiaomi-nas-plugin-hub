@@ -28,7 +28,7 @@ export function isTransientModalLayerTop(layerId: string): boolean {
 
 // A user can focus the next control before the closing modal's animation frame.
 // Only retry restoration if removing the modal actually left focus nowhere.
-function focusIfLost(target: HTMLElement | null) {
+export function focusIfLost(target: HTMLElement | null) {
   if (!target?.isConnected || typeof target.focus !== 'function') return;
   const root = target.getRootNode() as Document | ShadowRoot;
   const doc = target.ownerDocument;

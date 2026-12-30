@@ -437,6 +437,13 @@ class AccountLedger:
                     int(time.time()),
                 ),
             )
+            if item_id in ("sms:json", "calllog:json"):
+                # Their source and published bytes coincide. Keep the last verified copy digest
+                # alongside the durable choice so forgetting its ordinary row never trusts a rollback.
+                self._conn.execute(
+                    "UPDATE rebuild_choices SET cloud_sha1=? WHERE task_id=? AND item_id=? AND action='keep_both' AND actual=?",
+                    (effective_disk_sha1, task_id, item_id, rel_path),
+                )
             self._conn.execute(
                 "DELETE FROM failed_items WHERE task_id = ? AND item_id = ?",
                 (task_id, str(item_id)),
