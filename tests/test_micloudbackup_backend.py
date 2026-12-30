@@ -809,6 +809,37 @@ class _FakeMiCloudClient(auth.MiCloudClient):
 
 
 class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
+    def test_pending_rebuild_primary_does_not_update_its_existing_companion(self):
+        for kind, side_name, option in (
+            ("gallery", "file.jpg.xmp", "xmpSidecar"),
+            ("recorder", "file.mp3.json", "metadataSidecar"),
+        ):
+            with self.subTest(kind=kind), _isolated_micloud_fixture(lambda *_: self.fail("unexpected cloud access")) as (svc, _, data, aid):
+                root = data / "fixture"
+                root.mkdir()
+                side = root / side_name
+                side.write_bytes(b"previous companion")
+                primary = root / side_name.rsplit(".", 1)[0]
+                primary.write_bytes(b"pending local original")
+                task = dict(id="t", accountId=aid, taskType=kind, targetDir="/nas/pool0/u100/data/fixture", **{option: True})
+                book = svc._get_ledger(aid)
+                book.mark_rebuild_started("t")
+                cloud_digest = hashlib.sha1(b"cloud version").hexdigest()
+                book.record_rebuild_conflict("t", "a", "album", False, primary.name, primary.name,
+                    "REBUILD_CONFLICT", "fixture", "{}", cloud_sha1=cloud_digest)
+                book.record_rebuild_sidecar("t", "sidecar:a", side_name, hashlib.sha1(side.read_bytes()).hexdigest())
+                item = dict(id="a", fileName=primary.name, sha1=cloud_digest, geoInfo={"address": "new"})
+                stats = dict(downloaded=0, skipped=0, failed=0, bytes=0)
+                args = dict(task=task, client=None, ledger=book, item=item, cancel_event=threading.Event(), stats=stats)
+                if kind == "gallery":
+                    svc._process_single_item(**args, gallery_keys={}, album_names={}, album_id="album", is_shared=False)
+                else:
+                    svc._process_single_recording(**args, micloud_keys={})
+                self.assertEqual(stats["failed"], 1)
+                self.assertEqual(primary.read_bytes(), b"pending local original")
+                self.assertEqual(side.read_bytes(), b"previous companion")
+                self.assertTrue(book.is_rebuild_conflict_pending("t", "a"))
+
     def test_sync_legacy_rc4_e2ee_ctr_private_album_retries_and_wsgi(self) -> None:
         app_key_b64 = e2ee.b64u_encode(os.urandom(32))
         block_size = 4 * 1024 * 1024

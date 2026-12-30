@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the installed rebuild HTTP and subsequent sync flows against synthetic cloud data."""
+"""Run the background rebuild and subsequent sync HTTP flows against synthetic cloud data."""
 from pathlib import Path
 import sys
 import unittest

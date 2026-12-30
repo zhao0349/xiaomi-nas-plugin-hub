@@ -1,267 +1,224 @@
-"""Production activation and reservation lifecycle, with a controllable cloud boundary."""
+"""Background rebuild lifecycle with the real task queue and synthetic recordings."""
 from __future__ import annotations
 
-import json
+import socket
 import threading
 import unittest
-from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from contextlib import ExitStack
+from unittest import mock
 
-from tests.test_micloudbackup_rebuild_production_flow import RebuildWsgiMixin
-
-from tests.test_micloudbackup_backend import _isolated_micloud_fixture, mcb_app, auth, service
-
-
-class FixtureProvider:
-    def __init__(self):
-        self.entries = ()
-        self.apply_calls = 0
-        self.fail_commit = False
-        self.applying = threading.Event()
-        self.resume = threading.Event()
-        self.resume.set()
-
-    def preview(self, task, *, cancel, check_ownership):
-        check_ownership(task["targetDir"])
-        return SimpleNamespace(logical_root=task["targetDir"], complete=True, entries=self.entries, issues=(), evidence=())
-
-    def apply(self, task, plan, decisions, *, cancel, check_ownership, publish_config, commit_lock):
-        self.applied_decisions = decisions
-        self.apply_calls += 1
-        self.applying.set()
-        if not self.resume.wait(5):
-            raise RuntimeError("fixture timed out")
-        check_ownership(task["targetDir"])
-        with commit_lock:
-            if self.fail_commit:
-                publish_config(())
-                raise RuntimeError("fixture transaction failure")
-            self.book.commit_rebuild(task["id"], synced_items=[], before_commit=lambda: publish_config(()))
-        return SimpleNamespace(retained=(), verified=())
+from tests.test_micloudbackup_rebuild_production_flow import RebuildWsgiMixin, RecorderCloud
+from tests.test_micloudbackup_backend import _isolated_micloud_fixture, mcb_app, service
 
 
 class RebuildTaskTests(RebuildWsgiMixin, unittest.TestCase):
-    @staticmethod
-    def _payload(aid):
-        return {"name": "合成归档", "accountId": aid, "taskType": "drive", "driveScope": "all",
-                "targetDir": "/nas/pool0/u100/data/archive", "schedule": "daily", "enabled": True}
-
-    def _wait(self, svc, pid, expected):
-        svc.rebuild.thread.join(timeout=5)
-        state = mcb_app._dispatch_get(svc, "/api/tasks/rebuild/status", {"previewId": pid})
-        self.assertEqual(state["state"], expected)
-        return state
-
-    def _preview(self, svc, payload):
-        if isinstance(svc.rebuild.provider, FixtureProvider):
-            svc.rebuild.provider.book = svc._get_ledger(payload["accountId"])
-        response = mcb_app._dispatch_post(svc, "/api/tasks/rebuild/preview", {"task": payload})
-        pid = response["previewId"]
-        self.assertTrue(self._wait(svc, pid, "ready")["complete"])
-        return pid
-
-    def test_default_production_rebuild_does_not_relax_normal_create(self):
-        with _isolated_micloud_fixture(Mock) as (svc, _, data, aid):
-            payload = self._payload(aid)
-            root = data / "archive"
-            root.mkdir()
-            (root / "old.txt").write_text("kept")
-            self.assertTrue(svc.get_tasks_state()["inPlaceRebuildAvailable"])
-            with self.assertRaises(auth.MiCloudError):
-                mcb_app._dispatch_post(svc, "/api/tasks/save", {**payload, "_rebuild_draft_id": "ignored"})
-            self.assertFalse(svc._tasks)
-            self.assertEqual((root / "old.txt").read_text(), "kept")
-
-    def test_preview_no_config_write_then_exclusive_normal_scheduled_task(self):
-        provider = FixtureProvider()
-        with _isolated_micloud_fixture(Mock, rebuild_provider=provider) as (svc, _, data, aid):
-            payload = self._payload(aid)
-            root = data / "archive"
-            root.mkdir()
-            (root / "old.txt").write_text("kept")
-            before = svc._config_path.read_bytes() if svc._config_path.exists() else None
-            pid = self._preview(svc, payload)
-            self.assertEqual(before, svc._config_path.read_bytes() if svc._config_path.exists() else None)
-            self.assertFalse(svc._tasks)
-            self.assertEqual(provider.apply_calls, 0)
-            provider.resume.clear()
-            try:
-                mcb_app._dispatch_post(svc, "/api/tasks/rebuild/confirm", {"previewId": pid, "decisions": {}})
-                self.assertTrue(provider.applying.wait(3))
-                with self.assertRaises(auth.MiCloudError) as got:
-                    svc.save_task({**payload, "taskType": "recorder", "targetDir": payload["targetDir"] + "/new"})
-                self.assertEqual(got.exception.code, "TASK_DIR_CONFLICT")
-                with self.assertRaises(auth.MiCloudError):
-                    svc.delete_account(aid)
-                with self.assertRaises(auth.MiCloudError):
-                    svc.rebuild.confirm(pid, {})
-                self.assertTrue(svc.defer_update()[0])
-            finally:
-                provider.resume.set()
-            completed = self._wait(svc, pid, "completed")
-            task = svc._tasks[completed["taskId"]]
-            self.assertTrue(task["enabled"])
-            self.assertEqual(task["schedule"], "daily")
-            self.assertTrue(svc._get_ledger(aid).get_rebuild_committed(task["id"]))
-            self.assertEqual((root / "old.txt").read_text(), "kept")
-            self.assertTrue(svc.close())
-            restarted = service.MiCloudBackupService(
-                svc.state_dir, svc.sandbox, start_realtime=False, start_scheduler=False,
-            )
-            try:
-                self.assertTrue(restarted.get_tasks_state()["inPlaceRebuildAvailable"])
-                self.assertEqual(restarted._tasks[task["id"]]["schedule"], "daily")
-                restarted.enqueue_task(task["id"])
-            finally:
-                restarted.close()
-
-    def _rebuild_then_detach(self, svc, data, aid):
+    def fixture(self):
+        resources = ExitStack()
+        self.addCleanup(resources.close)
+        resources.enter_context(mock.patch.object(socket.socket, "connect", side_effect=AssertionError("offline only")))
+        resources.enter_context(mock.patch.object(socket.socket, "connect_ex", side_effect=AssertionError("offline only")))
+        self.cloud = RecorderCloud()
+        self.svc, _, data, self.aid = resources.enter_context(_isolated_micloud_fixture(lambda *_: self.cloud))
+        self.app = mcb_app.create_application(self.svc)
+        payload = {"name": "合成归档", "accountId": self.aid, "taskType": "recorder",
+                   "targetDir": "/nas/pool0/u100/data/archive", "schedule": "manual", "dirPreset": "flat",
+                   "selectedCategories": ["recorder"], "metadataSidecar": False, "audioTagBackfillMp3": False}
         root = data / "archive"
         root.mkdir()
-        (root / "old.txt").write_text("kept")
-        svc._accounts_meta["replacement"] = {"userId": "200", "nickname": "other", "status": "ok"}
-        pid = self._preview(svc, self._payload(aid))
-        svc.rebuild.confirm(pid, {})
-        tid = self._wait(svc, pid, "completed")["taskId"]
-        self.assertTrue(svc._get_ledger(aid).get_rebuild_committed(tid))
-        svc.delete_account(aid, delete_tasks=False)
-        return tid
+        return payload, root
 
-    def test_retained_rebuilt_task_survives_restart_without_an_account_ledger(self):
-        for legacy in (False, True):
-            with self.subTest(legacy=legacy), _isolated_micloud_fixture(
-                Mock, rebuild_provider=FixtureProvider(),
-            ) as (svc, _, data, aid):
-                tid = self._rebuild_then_detach(svc, data, aid)
-                if legacy:  # Older configs kept the marker even after explicit detachment.
-                    svc._tasks[tid]["rebuildCommittedTask"] = True
-                    svc._save_config_locked()
-                self.assertTrue(svc.close())
-                restarted = service.MiCloudBackupService(svc.state_dir, svc.sandbox,
-                                                          start_realtime=False, start_scheduler=False)
-                try:
-                    self.assertFalse(restarted._tasks[tid]["enabled"])
-                    if not legacy:
-                        self.assertNotIn("rebuildCommittedTask", restarted._tasks[tid])
-                    with self.assertRaises(auth.MiCloudError) as got:
-                        restarted.save_task(self._payload("replacement"))
-                    self.assertEqual(got.exception.code, "TASK_DIR_CONFLICT")
-                    self.assertFalse((restarted._ledgers_dir / f"{aid}.db").exists())
-                    self.assertEqual((data / "archive" / "old.txt").read_text(), "kept")
-                finally:
-                    restarted.close()
+    def test_task_immediately_owns_directory_and_cancel_resumes_without_overwrite(self):
+        task, root = self.fixture()
+        original = root / "memo.m4a"
+        original.write_bytes(self.cloud.contents)
+        initial = self.request("tasks/rebuild/start", task)
+        tid = initial["taskId"]
+        self.assertTrue(self.task_view(tid)["rebuildPending"])
+        self.assertEqual(self.request("tasks/save", {**task, "targetDir": task["targetDir"] + "/child"},
+                                      status=409)["errorCode"], "TASK_DIR_CONFLICT")
+        self.assertTrue(self.request("tasks/stop", {"taskId": tid})["stopped"])
+        self.assertFalse(self.svc.run_next_job_sync())
+        self.assertTrue(self.task_view(tid)["rebuildPending"])
+        # Automatic triggers use this same enqueue boundary. A stopped rebuild
+        # must not silently restart from schedule or a cloud change notification.
+        for trigger in ("schedule", "realtime"):
+            self.assertFalse(self.svc.enqueue_task(tid, mode="sync", trigger_type=trigger)["queued"])
+        self.assertFalse(self.svc.run_next_job_sync())
+        self.request("tasks/run", {"taskId": tid})
+        self.cloud.resume_listing.clear()
+        worker = threading.Thread(target=self.svc.run_next_job_sync)
+        worker.start()
+        try:
+            self.assertTrue(self.cloud.listing.wait(3))
+            self.assertTrue(self.svc.defer_update()[0])
+            self.assertTrue(self.request("tasks/stop", {"taskId": tid})["stopped"])
+        finally:
+            self.cloud.resume_listing.set()
+            worker.join(10)
+        self.assertFalse(worker.is_alive())
+        self.assertTrue(self.task_view(tid)["rebuildPending"])
+        self.assertEqual(original.read_bytes(), self.cloud.contents)
+        self.svc._save_secrets_locked()
+        self.assertTrue(self.svc.close())
+        restarted = service.MiCloudBackupService(self.svc.state_dir, self.svc.sandbox,
+            client_factory=lambda *_: self.cloud, start_scheduler=False, start_realtime=False)
+        self.addCleanup(restarted.close)
+        self.svc, self.app = restarted, mcb_app.create_application(restarted)
+        self.assertFalse(self.svc.run_next_job_sync())
+        self.assertTrue(self.task_view(tid)["rebuildPending"])
+        for trigger in ("schedule", "realtime"):
+            self.assertFalse(self.svc.enqueue_task(tid, mode="sync", trigger_type=trigger)["queued"])
+        queued = self.request("tasks/run", {"taskId": tid})
+        self.assertEqual(queued["mode"], "rebuild_sync")
+        completed = self.wait_run(tid, "succeeded")
+        self.assertFalse(self.task_view(tid).get("rebuildPending"))
+        self.assertFalse(completed.get("localOnlyReportPath"))
+        self.assertEqual(list(root.glob("_history/rebuild-local-only-*.txt")), [])
+        self.assertEqual(self.cloud.downloads, 0)
 
-    def test_rebind_retained_rebuilt_task_survives_restart_with_new_account(self):
-        with _isolated_micloud_fixture(Mock, rebuild_provider=FixtureProvider()) as (svc, _, data, aid):
-            tid = self._rebuild_then_detach(svc, data, aid)
-            # A retained legacy task can also be edited before a restart.
-            svc._tasks[tid]["rebuildCommittedTask"] = True
-            payload = {**self._payload("replacement"), "id": tid}
-            with self.assertRaises(auth.MiCloudError) as got:
-                svc.save_task(payload)
-            self.assertEqual(got.exception.code, "TASK_DIR_NOT_EMPTY")
-            new_root = payload["targetDir"] + "-other"
-            svc.save_task({**payload, "targetDir": new_root})
-            self.assertTrue(svc.close())
-            restarted = service.MiCloudBackupService(svc.state_dir, svc.sandbox,
-                                                      start_realtime=False, start_scheduler=False)
-            try:
-                self.assertEqual(restarted._tasks[tid]["targetDir"], new_root)
-                self.assertEqual(restarted._tasks[tid]["accountId"], "replacement")
-                self.assertTrue(restarted.enqueue_task(tid)["queued"])
-                self.assertFalse(restarted._get_ledger("replacement").get_rebuild_committed(tid))
-                self.assertEqual((data / "archive" / "old.txt").read_text(), "kept")
-            finally:
-                restarted.close()
+    def test_explicit_stop_remains_paused_when_service_shuts_down_before_worker_returns(self):
+        task, root = self.fixture()
+        (root / "memo.m4a").write_bytes(self.cloud.contents)
+        tid = self.request("tasks/rebuild/start", task)["taskId"]
+        self.cloud.resume_listing.clear()
+        worker = threading.Thread(target=self.svc.run_next_job_sync)
+        worker.start()
+        try:
+            self.assertTrue(self.cloud.listing.wait(3))
+            self.assertTrue(self.request("tasks/stop", {"taskId": tid})["stopped"])
+            # The provider has not returned yet when normal service shutdown begins.
+            self.svc.begin_shutdown()
+        finally:
+            self.cloud.resume_listing.set()
+            worker.join(10)
+        self.assertFalse(worker.is_alive())
+        self.svc._save_secrets_locked()
+        self.assertTrue(self.svc.close())
+        restarted = service.MiCloudBackupService(self.svc.state_dir, self.svc.sandbox,
+            client_factory=lambda *_: self.cloud, start_scheduler=False, start_realtime=False)
+        self.addCleanup(restarted.close)
+        self.svc, self.app = restarted, mcb_app.create_application(restarted)
+        self.assertTrue(self.task_view(tid)["rebuildPending"])
+        self.assertFalse(self.svc.run_next_job_sync())
+        self.assertTrue(self.request("tasks/run", {"taskId": tid})["queued"])
+        self.wait_run(tid, "succeeded")
+        self.assertEqual(self.cloud.downloads, 0)
 
-    def test_interrupted_config_without_sqlite_receipt_never_starts(self):
-        with _isolated_micloud_fixture(Mock) as (svc, _, data, aid):
-            saved = svc.save_task(self._payload(aid))["task"]["id"]
-            with svc._lock:
-                svc._tasks[saved]["rebuildCommittedTask"] = True
-                svc._save_config_locked()
-            self.assertTrue(svc.close())
-            restarted = service.MiCloudBackupService(svc.state_dir, svc.sandbox,
-                                                      start_realtime=False, start_scheduler=False)
-            try:
-                self.assertNotIn(saved, restarted._tasks)
-            finally:
-                restarted.close()
+    def test_batch_conflict_strategy_and_item_overrides_survive_ordinary_sync(self):
+        task, root = self.fixture()
+        self.cloud.items.update(r2="second.m4a", r3="third.m4a")
+        local = b"locally changed recording"
+        for name in self.cloud.items.values():
+            (root / name).write_bytes(local)
+        tid, _ = self.start_rebuild(task, "partial")
+        conflicts = {row["itemId"]: row for row in self.conflicts(tid)}
+        self.assertEqual(set(conflicts), set(self.cloud.items))
+        self.assertFalse(self.task_view(tid).get("rebuildPending"))
+        self.assertTrue(all((root / name).read_bytes() == local for name in self.cloud.items.values()))
+        self.assertEqual(self.cloud.downloads, 0)
 
-    def test_new_directory_claim_or_expired_preview_refuses_confirmation(self):
-        provider = FixtureProvider()
-        with _isolated_micloud_fixture(Mock, rebuild_provider=provider) as (svc, _, data, aid):
-            payload = self._payload(aid)
-            pid = self._preview(svc, payload)
-            saved = svc.save_task({**payload, "name": "other", "targetDir": payload["targetDir"] + "/child"})
-            with self.assertRaises(auth.MiCloudError) as got:
-                svc.rebuild.confirm(pid, {})
-            self.assertEqual(got.exception.code, "TASK_DIR_CONFLICT")
-            svc.delete_task(saved["task"]["id"])
-            svc.rebuild.record["deadline"] = 0
-            with self.assertRaises(auth.MiCloudError) as got:
-                svc.rebuild.confirm(pid, {})
-            self.assertEqual(got.exception.code, "REBUILD_PREVIEW_EXPIRED")
-            self.assertEqual(provider.apply_calls, 0)
+        # Ordinary sync and failed-list clear must leave unresolved choices alone.
+        self.request("tasks/run", {"taskId": tid})
+        self.wait_run(tid, "partial", "failed", "succeeded")
+        self.request("tasks/clear-failed", {"taskId": tid})
+        self.assertEqual({x["itemId"] for x in self.conflicts(tid)}, set(self.cloud.items))
+        self.assertTrue(all((root / name).read_bytes() == local for name in self.cloud.items.values()))
 
-    def test_cancel_and_failed_config_transaction_do_not_leave_published_task(self):
-        provider = FixtureProvider()
-        with _isolated_micloud_fixture(Mock, rebuild_provider=provider) as (svc, _, _, aid):
-            payload = self._payload(aid)
-            pid = self._preview(svc, payload)
-            self.assertEqual(svc.rebuild.cancel(pid)["state"], "cancelled")
-            with self.assertRaises(auth.MiCloudError):
-                svc.rebuild.confirm(pid, {})
-            pid = self._preview(svc, payload)
-            provider.fail_commit = True
-            svc.rebuild.confirm(pid, {})
-            self._wait(svc, pid, "failed")
-            self.assertFalse(svc._tasks)
-            self.assertEqual(provider.apply_calls, 1)
+        # A single default with two per-item overrides resolves all three cases.
+        self.request("tasks/resolve-conflicts", {"taskId": tid, "defaultAction": "keep_local", "actions": [
+            {"itemId": "r2", "action": "keep_both"}, {"itemId": "r3", "action": "keep_cloud"},
+        ]})
+        self.wait_run(tid, "succeeded")
+        self.assertFalse(self.conflicts(tid))
+        book = self.svc._get_ledger(self.aid)
+        row = book.get_synced_item(tid, "r2")
+        copy = root / row["relPath"]
+        self.assertNotEqual(copy, root / "second.m4a")
+        self.assertEqual(copy.read_bytes(), self.cloud.contents)
+        self.assertIn(local, [p.read_bytes() for p in (root / "_history").rglob("*") if p.is_file()])
 
-    def test_two_large_batch_groups_and_sparse_overrides_fit_in_one_confirm(self):
-        provider = FixtureProvider()
-        provider.entries = tuple(SimpleNamespace(rel_path="照片归档/" * 5 + str(i), reason="", cloud=None, local=True,
-                                                  status="different" if i % 2 else "unknown") for i in range(2400))
-        with _isolated_micloud_fixture(Mock, rebuild_provider=provider) as (svc, _, _, aid):
-            self.app = mcb_app.create_application(svc)
-            pid = self._preview(svc, self._payload(aid))
-            paths = [e.rel_path for e in provider.entries]
-            defaults = {"different:keep_cloud,keep_local,keep_both": "keep_both", "unknown:keep_local": "keep_local"}
-            payload = {"previewId": pid, "decisions": {paths[1]: "keep_cloud"}, "groupDefaults": defaults}
-            # The old single wildcard requires long per-path exceptions in at least one group.
-            old = {k: "keep_local" for k in paths[::2]}
-            self.request("tasks/rebuild/confirm", {"previewId": pid, "decisions": {"*": "keep_both", **old}}, status=413)
-            self.request("tasks/rebuild/confirm", {**payload, "groupDefaults": {**defaults, "unknown:keep_local": "keep_cloud"}}, status=400)
-            self.assertEqual(self.request("tasks/rebuild/status", previewId=pid)["state"], "ready")
-            self.request("tasks/rebuild/confirm", payload)
-            self._wait(svc, pid, "completed")
-            self.assertEqual(provider.applied_decisions, {path: ("keep_cloud" if i == 1 else "keep_both" if i % 2 else "keep_local")
-                                                         for i, path in enumerate(paths)})
+        def originals():
+            return [(root / name).read_bytes() for name in self.cloud.items.values()]
+        self.assertEqual(originals(), [local, local, self.cloud.contents])
+        before = self.cloud.downloads
+        self.request("tasks/run", {"taskId": tid})
+        self.wait_run(tid, "succeeded", "partial")
+        self.assertEqual(self.cloud.downloads, before)
+        self.assertEqual(originals(), [local, local, self.cloud.contents])
+        self.assertEqual(copy.read_bytes(), self.cloud.contents)
 
-    def test_failed_config_rollback_reports_recovery_before_retry(self):
-        provider = FixtureProvider()
-        provider.fail_commit = True
-        with _isolated_micloud_fixture(Mock, rebuild_provider=provider) as (svc, _, _, aid):
-            pid = self._preview(svc, self._payload(aid))
-            save = svc._save_config_locked
+    def test_changed_version_explains_why_an_accepted_decision_needs_confirmation_again(self):
+        task, root = self.fixture()
+        local = root / "memo.m4a"
+        local.write_bytes(b"original recording")
+        tid = self.rebuild(task)
+        decision = {"taskId": tid, "defaultAction": "keep_cloud"}
+        self.request("tasks/resolve-conflicts", decision)
+        self.cloud.contents += b"new cloud revision"
+        run = self.wait_run(tid, "failed")
+        self.assertIn("刷新失败列表后重新选择", run["message"])
+        self.assertEqual(local.read_bytes(), b"original recording")
+        self.assertEqual(self.cloud.downloads, 0)
+        self.request("tasks/resolve-conflicts", decision)
+        self.wait_run(tid, "succeeded")
+        self.assertEqual(local.read_bytes(), self.cloud.contents)
 
-            def fail_removal():
-                if not svc._tasks:
-                    raise OSError("cannot save rollback")
-                save()
+    def test_detached_task_retains_ownership_after_restart(self):
+        task, root = self.fixture()
+        original = root / "memo.m4a"
+        original.write_bytes(self.cloud.contents)
+        tid = self.request("tasks/rebuild/start", task)["taskId"]
+        self.request("tasks/stop", {"taskId": tid})
+        self.svc._accounts_meta["replacement"] = {"userId": "200", "nickname": "other", "status": "ok"}
+        self.svc.delete_account(self.aid, delete_tasks=False)
+        self.assertTrue(self.svc.close())
+        restarted = service.MiCloudBackupService(self.svc.state_dir, self.svc.sandbox,
+            start_scheduler=False, start_realtime=False)
+        self.addCleanup(restarted.close)
+        self.svc, self.app = restarted, mcb_app.create_application(restarted)
+        self.assertFalse(self.task_view(tid)["enabled"])
+        self.assertEqual(self.request("tasks/save", {**task, "accountId": "replacement", "targetDir": task["targetDir"] + "/child"},
+                                      status=409)["errorCode"], "TASK_DIR_CONFLICT")
+        self.assertEqual(original.read_bytes(), self.cloud.contents)
+        replacement = {**task, "id": tid, "accountId": "replacement"}
+        self.assertEqual(self.request("tasks/save", replacement, status=409)["errorCode"], "TASK_DIR_NOT_EMPTY")
+        rebound = self.request("tasks/save", {**replacement, "targetDir": task["targetDir"] + "-new"})["task"]
+        self.assertEqual(rebound["accountId"], "replacement")
+        self.assertFalse(rebound["rebuildPending"])
 
-            with patch.object(svc, "_save_config_locked", fail_removal):
-                svc.rebuild.confirm(pid, {})
-                failed = self._wait(svc, pid, "failed")
-            self.assertEqual(failed["errorCode"], "REBUILD_CONFIG_ROLLBACK_FAILED")
-            self.assertIn("请勿重复创建", failed["error"])
-            self.assertFalse(svc.get_tasks_state()["tasks"])
-            self.assertTrue(json.loads(svc._config_path.read_text())["tasks"])
-            self.assertTrue(svc.close())
-            restarted = service.MiCloudBackupService(svc.state_dir, svc.sandbox, start_realtime=False, start_scheduler=False)
-            try:
-                self.assertFalse(restarted.get_tasks_state()["tasks"])
-                self.assertFalse(json.loads(restarted._config_path.read_text())["tasks"])
-            finally:
-                restarted.close()
+    def test_realtime_trigger_skips_rebuild_pending_task_while_running_sibling_task(self):
+        _, root = self.fixture()
+        (root / "memo.m4a").write_bytes(self.cloud.contents)
+        gallery = {
+            "name": "相册重建",
+            "accountId": self.aid,
+            "taskType": "gallery",
+            "targetDir": "/nas/pool0/u100/data/archive",
+            "schedule": "manual",
+            "dirPreset": "ym_flat",
+            "selectedAlbumIds": ["album"],
+            "realtimeEnabled": True,
+        }
+        pending_id = self.request("tasks/rebuild/start", gallery)["taskId"]
+        self.assertTrue(self.request("tasks/stop", {"taskId": pending_id})["stopped"])
+        sibling_dir = root.parent / "sibling"
+        sibling_dir.mkdir()
+        sibling_id = self.request("tasks/save", {
+            **gallery,
+            "name": "常规相册",
+            "targetDir": "/nas/pool0/u100/data/sibling",
+        })["task"]["id"]
+        self.assertTrue(self.svc._tasks[pending_id]["realtimeEnabled"])
+        self.assertTrue(self.svc._tasks[sibling_id]["realtimeEnabled"])
+        with mock.patch.object(self.svc, "_record_auto_trigger_block") as blocked:
+            self.svc._handle_realtime_trigger(self.aid, frozenset({"micloud.gallery.sync"}))
+            self.svc._enqueue_realtime_task(pending_id)
+            blocked.assert_not_called()
+        with self.svc._queue_cond:
+            queued_ids = [j["taskId"] for j in self.svc._queue]
+        self.assertIn(sibling_id, queued_ids)
+        self.assertNotIn(pending_id, queued_ids)
+
+        notif = self.svc._notif_id("x" * 120, "local_only")
+        self.assertLessEqual(len(notif), 96)
+        self.assertTrue(notif.endswith(":local-only"))

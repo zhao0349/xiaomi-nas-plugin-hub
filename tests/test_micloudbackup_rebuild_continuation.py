@@ -34,39 +34,32 @@ def verified(iid, rel, content=b"version one", album="album"):
                 sha1=digest(content), diskSha1=digest(content))
 
 
-class ContinuedRebuildTest(unittest.TestCase):
-    def test_receipt_decisions_and_verified_rows_rollback_together_and_survive_restart(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "book.db"
-            book = f.ledger.AccountLedger(path)
-            scope = f.ledger.rebuild_scope(dict(accountId="me", taskType="gallery", targetDir=ROOT))
-            def publish():
-                raise OSError("config failed")
-            args = dict(scope=scope, synced_items=[verified("a","cloud.jpg")],
-                        decisions=[decision("a", "Photo.jpg", "keep_both", "cloud.jpg"),
-                                   decision("b", "foreign")])
-            with self.assertRaises(OSError):
-                book.commit_rebuild("t", before_commit=publish, **args)
-            self.assertFalse(book.get_rebuild_committed("t"))
-            self.assertIsNone(book.get_rebuild_decision("t","a"))
-            book.commit_rebuild("t", **args)
-            book.close()
-            book = f.ledger.AccountLedger(path)
-            self.addCleanup(book.close)
-            self.assertTrue(book.get_rebuild_committed("t"))
-            self.assertTrue(book.is_rebuild_path_retained("t","PHOTO.JPG."))
-            self.assertTrue(book.is_rebuild_path_retained("t","foreign/blocked/file"))
-            self.assertTrue(book.is_rebuild_path_retained("t","cloud.jpg", item_id="other"))
-            self.assertFalse(book.is_rebuild_path_retained("t","cloud.jpg", item_id="a"))
-            self.assertEqual(book.get_rebuild_decision("t","a")["actualPath"], "cloud.jpg")
-            self.assertFalse(book.is_item_synced("t", "b"))
-            book.delete_task_records("t", retain_rebuild_scope=scope)
-            self.assertFalse(book.get_rebuild_committed("t"))
-            self.assertIsNone(book.get_rebuild_decision("t","a"))
-            self.assertEqual([r["itemId"] for r in book.get_rebuild_evidence(scope)], ["a"])
-            book.commit_rebuild("empty", synced_items=())
-            self.assertTrue(book.get_rebuild_committed("empty"))
+def seed_resolved_rebuild(book, task_id, *, synced_items, decisions=(), scope=None):
+    """Populate a real ledger with verified output/choices from an earlier background run."""
+    rows = {row["itemId"]: row for row in synced_items}
+    book.mark_rebuild_started(task_id)
+    for choice in decisions:
+        iid = choice["itemId"]
+        if iid.startswith("local:"):
+            book.record_rebuild_local_only(task_id, iid, choice["albumId"], choice["relPath"])
+            continue
+        book.record_rebuild_conflict(
+            task_id, iid, choice["albumId"], False, choice["relPath"].rsplit("/", 1)[-1],
+            choice["relPath"], "REBUILD_CONFLICT", "synthetic fixture", "{}", choice["cloudSha1"])
+        action = choice["action"]
+        row = rows.pop(iid, None)
+        book.resolve_rebuild_conflict(task_id, iid, action, actual_path=choice.get("actualPath", ""),
+            cloud_sha1=choice["cloudSha1"], synced_row=row,
+            disk_sha1=choice["cloudSha1"] if choice.get("generated") and action != "keep_local" else "")
+    for row in rows.values():
+        book.record_synced_item(task_id=task_id, item_id=row["itemId"], album_id=row["albumId"],
+            is_shared=row.get("isShared", False), file_name=row["fileName"], rel_path=row["relPath"],
+            size_bytes=row["sizeBytes"], sha1=row["sha1"], disk_sha1=row["diskSha1"],
+            date_taken_ms=row.get("dateTakenMs", 0))
+    book.commit_rebuild_manifest(task_id, scope=scope)
 
+
+class ContinuedRebuildTest(unittest.TestCase):
     def test_normal_drive_update_keeps_edited_rebuild_copy_and_original(self):
         for mode in ("strict", "smart", "append_only"):
             with self.subTest(mode=mode), f._isolated_micloud_fixture(None) as (svc, _, data, aid):
@@ -74,7 +67,7 @@ class ContinuedRebuildTest(unittest.TestCase):
                 book = svc._get_ledger(aid)
                 rel = "folder/cloud-copy"
                 disk = b"verified disk bytes"
-                book.commit_rebuild("t", scope=f.ledger.rebuild_scope(task),
+                seed_resolved_rebuild(book, "t", scope=f.ledger.rebuild_scope(task),
                     synced_items=[dict(verified("f", rel), diskSha1=digest(disk))],
                     decisions=[decision("f", "folder/original", "keep_both", rel)])
                 svc._ledgers.pop(aid).close()
@@ -122,7 +115,7 @@ class ContinuedRebuildTest(unittest.TestCase):
             original, copy = root/"original", root/"copy"
             original.write_bytes(b"retain me")
             copy.write_bytes(b"edited locally")
-            book.commit_rebuild(tid, scope=f.ledger.rebuild_scope(task), synced_items=[verified("f", "copy")],
+            seed_resolved_rebuild(book, tid, scope=f.ledger.rebuild_scope(task), synced_items=[verified("f", "copy")],
                 decisions=[decision("f", "original", "keep_both", "copy")])
 
             def run(mode, status):
@@ -161,7 +154,7 @@ class ContinuedRebuildTest(unittest.TestCase):
             root.mkdir(exist_ok=True)
             (root / "local").write_bytes(b"retain me")
             (root / "copy").write_bytes(b"version one")
-            book.commit_rebuild(tid, scope=f.ledger.rebuild_scope(task), synced_items=[verified("f", "copy")],
+            seed_resolved_rebuild(book, tid, scope=f.ledger.rebuild_scope(task), synced_items=[verified("f", "copy")],
                 decisions=[decision("f", "local", "keep_both", "copy")])
 
             def sync(status, cursor, expected):
@@ -192,7 +185,7 @@ class ContinuedRebuildTest(unittest.TestCase):
         with f._isolated_micloud_fixture(lambda *_: self.fail("unauthorized cloud access")) as (svc, _, data, aid):
             task = dict(accountId=aid, taskType="gallery", targetDir=ROOT, id="t")
             book = svc._get_ledger(aid)
-            book.commit_rebuild("t", synced_items=[], decisions=[decision("a","相册/x.jpg")], scope=f.ledger.rebuild_scope(task))
+            seed_resolved_rebuild(book, "t", synced_items=[], decisions=[decision("a","相册/x.jpg")], scope=f.ledger.rebuild_scope(task))
             dst = data / "backup" / "相册" / "x.jpg"; dst.parent.mkdir(parents=True); dst.write_bytes(b"owner original")
             with mock.patch.object(f.service,"download_and_decrypt_item",side_effect=AssertionError("must not download")):
                 for cloud_sha, failed in ((None,0), (digest(b"version one"),0), (digest(b"version two"),1),
@@ -213,7 +206,7 @@ class ContinuedRebuildTest(unittest.TestCase):
             task = dict(accountId=aid, taskType="recorder", targetDir=ROOT, id="t", dirPreset="flat")
             book = svc._get_ledger(aid)
             copy = "new/cloud.mp3"
-            book.commit_rebuild("t", synced_items=[verified("a",copy,album="recorder")],
+            seed_resolved_rebuild(book, "t", synced_items=[verified("a",copy,album="recorder")],
                 decisions=[decision("a","new/original.mp3","keep_both",copy,album="recorder")],
                 scope=f.ledger.rebuild_scope(task))
             root = data/"backup"; (root/"new").mkdir(parents=True); original=root/"new"/"original.mp3"
@@ -240,7 +233,7 @@ class ContinuedRebuildTest(unittest.TestCase):
             book=svc._get_ledger(aid)
             old=b'{"count":0,"records":[]}'
             copy="calllog_rebuild.json"
-            book.commit_rebuild("t",synced_items=[verified("calllog:json",copy,old,album="calllog")],
+            seed_resolved_rebuild(book, "t",synced_items=[verified("calllog:json",copy,old,album="calllog")],
                 decisions=[decision("calllog:json","calllog_archive.json","keep_both",copy,old,album="calllog")],
                 scope=f.ledger.rebuild_scope(task))
             root=data/"backup"; root.mkdir(); (root/copy).write_bytes(old); (root/"calllog_archive.json").write_text("NOT JSON")
@@ -254,7 +247,7 @@ class ContinuedRebuildTest(unittest.TestCase):
         with f._isolated_micloud_fixture(lambda *_: self.fail("unauthorized cloud access")) as (svc, _, data, aid):
             task=dict(accountId=aid,taskType="contact",targetDir=ROOT,id="t")
             book=svc._get_ledger(aid)
-            book.commit_rebuild("t",synced_items=[],decisions=[decision("local:foreign","contacts_latest.json",album="local")],
+            seed_resolved_rebuild(book, "t",synced_items=[],decisions=[decision("local:foreign","contacts_latest.json",album="local")],
                                 scope=f.ledger.rebuild_scope(task))
             root=data/"backup";root.mkdir();(root/"contacts_latest.json").write_bytes(b"foreign")
             result=stats()
@@ -275,7 +268,7 @@ class ContinuedRebuildTest(unittest.TestCase):
             old = render_xmp_sidecar({**item, "geoInfo":{"address":"old"}}, album_name="album")
             actual = "photo.rebuild.xmp"
             side = decision("sidecar:a", "photo.jpg.xmp", "keep_both", actual, old)
-            book.commit_rebuild("t",scope=f.ledger.rebuild_scope(task),synced_items=[verified("a","photo.jpg")],
+            seed_resolved_rebuild(book, "t",scope=f.ledger.rebuild_scope(task),synced_items=[verified("a","photo.jpg")],
                                 decisions=[dict(side,generated=True)])
             root=data/"backup";root.mkdir();(root/"photo.jpg").write_bytes(b"version one");(root/"photo.jpg.xmp").write_bytes(b"retained");(root/actual).write_bytes(old)
             with mock.patch.object(f.service,"download_and_decrypt_item",side_effect=AssertionError("must not download")):
@@ -309,13 +302,3 @@ class ContinuedRebuildTest(unittest.TestCase):
                 self.assertEqual(contacts.inspect_contact_snapshots(root, exclude=preserve),([],[]))
                 self.assertEqual(contacts.prune_contact_snapshots(root, 1, preserve=preserve),0)
             self.assertEqual(len(list(root.iterdir())),2)
-
-    def test_conflicting_generated_and_retained_paths_rollback_regardless_of_order(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            book=f.ledger.AccountLedger(Path(tmp)/"book.db");self.addCleanup(book.close)
-            generated=dict(decision("sidecar:a","dir/original","keep_both","dir/cloud.xmp"),generated=True)
-            retained=decision("local:owned","dir/CLOUD.XMP")
-            for choices in ([generated,retained], [retained,generated]):
-                with self.assertRaises(ValueError):
-                    book.commit_rebuild("t",synced_items=[],decisions=choices)
-                self.assertFalse(book.get_rebuild_committed("t"))

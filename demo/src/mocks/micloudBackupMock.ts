@@ -1,22 +1,27 @@
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
-import { groupRebuildEntries, isRebuildConflict, type RebuildDecision, type RebuildEntry, type RebuildSnapshot } from '../../../frontend/src/workbenches/micloudbackup/rebuildState';
 import { parseTaskLimit } from '../../../frontend/src/workbenches/micloudbackup/types';
 
-interface DemoRebuild {
-  task: Record<string, unknown>;
-  snapshot: RebuildSnapshot;
+type RebuildDecision = 'keep_cloud' | 'keep_local' | 'keep_both';
+interface RebuildEntry {
+  relPath: string;
+  status: 'identical' | 'cloud_only' | 'local_only' | 'different' | 'unknown' | 'type_conflict';
+  allowedDecisions?: RebuildDecision[];
+  reason?: string;
+}
+interface RebuildJob {
+  mode: 'rebuild_sync' | 'resolve_conflicts';
+  actions?: Map<string, RebuildDecision>;
   polls: number;
-  finishing?: boolean;
 }
 const REBUILD_ENTRY_FIXTURE: readonly RebuildEntry[] = [
-  { relPath: '演示目录/已对应.txt', status: 'identical', hasLocal: true },
-  { relPath: '演示目录/云端新增.txt', status: 'cloud_only', hasLocal: false },
-  { relPath: '演示目录/本地独有.txt', status: 'local_only', hasLocal: true },
-  { relPath: '演示目录/版本不同.txt', status: 'different', hasLocal: true,
+  { relPath: '演示目录/已对应.txt', status: 'identical' },
+  { relPath: '演示目录/云端新增.txt', status: 'cloud_only' },
+  { relPath: '演示目录/本地独有.txt', status: 'local_only' },
+  { relPath: '演示目录/版本不同.txt', status: 'different',
     allowedDecisions: ['keep_cloud', 'keep_local', 'keep_both'], reason: '本地与云端摘要不同（合成样本）' },
-  { relPath: '演示目录/无云端摘要.json', status: 'unknown', hasLocal: true,
+  { relPath: '演示目录/无云端摘要.json', status: 'unknown',
     allowedDecisions: ['keep_local'], reason: '云端没有可验证的摘要，不能判为内容相同' },
-  { relPath: '演示目录/同名项目', status: 'type_conflict', hasLocal: true,
+  { relPath: '演示目录/同名项目', status: 'type_conflict',
     allowedDecisions: ['keep_local'], reason: '本地目录与云端文件同名' },
 ];
 
@@ -97,14 +102,18 @@ interface MockTask {
   lastRunStatus: string;
   lastRunMessage: string;
   runtimeState: 'idle' | 'queued' | 'running';
+  rebuildPending?: boolean;
   progress: {
     phase: string;
+    mode?: 'rebuild_sync' | 'resolve_conflicts';
     currentFile: string;
     downloaded: number;
     skipped: number;
     failed: number;
     bytes: number;
     processed?: number;
+    reused?: number;
+    conflicts?: number;
     totalItems?: number | null;
     percent?: number | null;
   } | null;
@@ -317,12 +326,17 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
   private verifyReports = new Map<string, Record<string, unknown>>();
   private dirs = new Set<string>();
   private nonEmptyDirs = new Set<string>();
-  private rebuild: DemoRebuild | null = null;
+  private rebuildJobs = new Map<string, RebuildJob>();
+  private rebuildReports = new Map<string, string>();
   private qrFlows = new Map<string, { polls: number; createdAt: number; reloginId?: string }>();
   private passwordFlows = new Map<string, DemoPasswordFlow>();
   private seq = 4;
 
-  constructor(private readonly rebuildEntries: readonly RebuildEntry[] = REBUILD_ENTRY_FIXTURE) {
+  constructor(
+    private readonly onNotify?: (payload: Record<string, unknown>) => void,
+    private readonly rebuildEntries: readonly RebuildEntry[] = REBUILD_ENTRY_FIXTURE,
+    private readonly onRemoveNotice?: (id: string) => void,
+  ) {
     this.reset();
   }
 
@@ -342,13 +356,26 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     return candidate;
   }
 
+  private clearTaskRecords(taskId: string): void {
+    this.failedByTask.delete(taskId);
+    this.verifyReports.delete(taskId);
+    this.rebuildJobs.delete(taskId);
+    this.runs = this.runs.filter(run => run.taskId !== taskId);
+    const retainedRuns = new Set(this.runs.map(run => run.runId));
+    for (const runId of this.rebuildReports.keys()) {
+      if (!retainedRuns.has(runId)) this.rebuildReports.delete(runId);
+    }
+    this.onRemoveNotice?.(`micloudbackup:task:${taskId}:local-only`);
+  }
+
   reset(): void {
     const now = Math.floor(Date.now() / 1000);
     this.seq = 4;
     this.runHistoryLimit = 30;
     this.qrFlows.clear();
     this.passwordFlows.clear();
-    this.rebuild = null;
+    this.rebuildJobs.clear();
+    this.rebuildReports.clear();
     this.dirs = new Set<string>([
       `${DEMO_DATA_ROOT}/小米云相册`,
       `${DEMO_DATA_ROOT}/小米云相册/备用`,
@@ -593,114 +620,167 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     return this.handleRequest(req, 'normal');
   }
 
-  private async rebuildRoute(req: DemoRequestContext): Promise<Response> {
-    const action = req.path.slice('/api/tasks/rebuild/'.length);
-    const body = req.bodyJson<Record<string, unknown>>();
-    const snapshotResponse = (sample: DemoRebuild) => jsonResponse({ ok: true, ...sample.snapshot });
-    const taskRequest = (task: Record<string, unknown>): DemoRequestContext => ({
-      ...req, path: '/api/tasks/save', method: 'POST', bodyJson: <T>() => task as T,
-    });
-    const validate = async (task: Record<string, unknown>) => {
-      const account = this.accounts.find(a => a.accountId === task.accountId && a.status === 'ok');
-      if (!account || task.id || !['gallery','recorder','drive','note','contact','sms','calllog'].includes(String(task.taskType))) {
-        return errorResponse('重建需要已连接的账号和有效的新任务配置', 409, { errorCode: 'REBUILD_UNSUPPORTED' });
-      }
-      return this.handleRequest(taskRequest(task), 'preview');
-    };
-    if (action === 'preview' && req.method === 'POST') {
-      if (!body.task || typeof body.task !== 'object' || Array.isArray(body.task)) {
-        return errorResponse('缺少新建任务配置', 400);
-      }
-      const task = JSON.parse(JSON.stringify(body.task)) as Record<string, unknown>;
-      const checked = await validate(task);
-      if (!checked.ok) return checked;
-      if (this.rebuild && ['scanning', 'applying'].includes(this.rebuild.snapshot.state)) {
-        return errorResponse('已有原位重建正在进行，请稍后重试', 409, { errorCode: 'REBUILD_BUSY' });
-      }
-      const previewId = `rebuild_demo_${this.seq++}`;
-      const sample: DemoRebuild = { task, polls: 0, snapshot: { previewId, state: 'scanning',
-        progress: { scanned: 0, total: this.rebuildEntries.length } } };
-      this.rebuild = sample;
-      return snapshotResponse(sample);
-    }
-    const previewId = String(req.method === 'GET' ? req.searchParams.get('previewId') ?? '' : body.previewId ?? '');
-    const sample = this.rebuild;
-    if (!sample || sample.snapshot.previewId !== previewId) {
-      return errorResponse('预览已过期，请重新扫描', 409, { errorCode: 'REBUILD_PREVIEW_EXPIRED' });
-    }
-    if (sample.snapshot.state === 'ready' && (sample.snapshot.expiresAt ?? 0) <= Math.floor(Date.now() / 1000)) {
-      sample.snapshot = { previewId, state: 'expired' };
-    }
-    if (action === 'status' && req.method === 'GET') {
-      if (sample.snapshot.state === 'scanning' && ++sample.polls >= 2) {
-        sample.snapshot = { ...sample.snapshot, state: 'ready', complete: true, expiresAt: Math.floor(Date.now() / 1000) + 900,
-          evidenceStatus: 'none', entries: [...this.rebuildEntries], issues: [],
-          progress: { scanned: this.rebuildEntries.length, total: this.rebuildEntries.length } };
-      } else if (sample.snapshot.state === 'scanning') {
-        sample.snapshot.progress = { scanned: 3, total: this.rebuildEntries.length };
-      } else if (sample.snapshot.state === 'applying' && !sample.finishing && ++sample.polls >= 2) {
-        sample.finishing = true;
-        const checked = await validate(sample.task);
-        if (!checked.ok) {
-          sample.snapshot = { ...sample.snapshot, state: 'expired', error: '任务归属或目标目录已变化，请重新扫描' };
-        } else {
-          // The preview endpoint authorizes this simulated commit only; tasks/save
-          // always enforces independent, empty roots for ordinary new tasks.
-          const saved = await this.handleRequest(taskRequest(sample.task), 'confirm');
-          if (!saved.ok) {
-            sample.snapshot = { ...sample.snapshot, state: 'failed', error: '未能创建重建任务' };
-          } else {
-            const { task } = (await saved.json()) as { task: MockTask };
-            const retainedCount = this.rebuildEntries.filter(entry => entry.status === 'local_only' || isRebuildConflict(entry.status)).length;
-            sample.snapshot = { ...sample.snapshot, state: 'completed', taskId: task.id, retainedCount,
-              progress: { scanned: this.rebuildEntries.length, total: this.rebuildEntries.length } };
-          }
-        }
-      } else if (sample.snapshot.state === 'applying') {
-        sample.snapshot.progress = { scanned: 3, total: this.rebuildEntries.length };
-      }
-      return snapshotResponse(sample);
-    }
-    if (action === 'cancel' && req.method === 'POST' && !sample.finishing && ['scanning','ready','applying'].includes(sample.snapshot.state)) {
-      sample.snapshot = { ...sample.snapshot, state: 'cancelled' };
-      return snapshotResponse(sample);
-    }
-    if (action === 'confirm' && req.method === 'POST') {
-      if (new TextEncoder().encode(req.bodyText).byteLength > 65_536) {
-        return errorResponse('请求正文过大（上限 64 KiB）', 413, { errorCode: 'BODY_TOO_LARGE' });
-      }
-      if (sample.snapshot.state !== 'ready' || sample.snapshot.complete !== true) {
-        return errorResponse('当前预览无法确认，请重新扫描', 409, { errorCode: 'REBUILD_CHANGED' });
-      }
-      const raw = body.decisions;
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return errorResponse('必须提供冲突处理方式', 400);
-      const choices = raw as Record<string, RebuildDecision>;
-      const defaults = body.groupDefaults as Record<string, RebuildDecision> | undefined;
-      const groups = groupRebuildEntries(this.rebuildEntries).filter(g => isRebuildConflict(g.status));
-      if ((defaults !== undefined && (!defaults || typeof defaults !== 'object' || Array.isArray(defaults))) ||
-          Object.entries(defaults ?? {}).some(([id, v]) => !groups.some(g => g.id === id && g.choices.includes(v))) ||
-          Object.keys(choices).some(key => !(defaults === undefined && key === '*') && !groups.some(g => g.entries.some(e => e.relPath === key))) ||
-          Object.values(choices).some(value => !['keep_cloud','keep_local','keep_both'].includes(value)) ||
-          groups.some(g => g.entries.some(e => !g.choices.includes(choices[e.relPath] ?? (defaults ? defaults[g.id] : choices['*']))))) {
-        return errorResponse('冲突处理方式不完整或与扫描结果不匹配', 400, { errorCode: 'REBUILD_INVALID_DECISIONS' });
-      }
-      const checked = await validate(sample.task);
-      if (!checked.ok) {
-        sample.snapshot = { ...sample.snapshot, state: 'expired' };
-        return errorResponse('目录或账号状态已变化，请重新扫描', 409, { errorCode: 'REBUILD_CHANGED' });
-      }
-      if (this.rebuild !== sample || sample.snapshot.state !== 'ready') return errorResponse('预览已被确认或取消', 409, { errorCode: 'REBUILD_CHANGED' });
-      sample.polls = 0;
-      sample.snapshot = { previewId, state: 'applying', progress: { scanned: 0, total: this.rebuildEntries.length } };
-      return snapshotResponse(sample);
-    }
-    return errorResponse('当前状态不允许该重建操作', 409, { errorCode: 'REBUILD_CHANGED' });
+  private queueRebuild(task: MockTask, job: RebuildJob): void {
+    task.runtimeState = 'queued';
+    task.progress = null;
+    this.rebuildJobs.set(task.id, job);
   }
 
-  private async handleRequest(req: DemoRequestContext, mode: 'normal' | 'preview' | 'confirm'): Promise<Response> {
+  // Advance deterministic demo jobs when the same task-list poll used by the
+  // real workbench arrives. No local filesystem or cloud data is involved.
+  private advanceRebuild(): void {
+    const entry = this.rebuildJobs.entries().next().value;
+    if (!entry) return;
+    const [taskId, job] = entry;
+    const task = this.tasks.find(t => t.id === taskId);
+    if (!task) { this.rebuildJobs.delete(taskId); return; }
+    if (this.tasks.some(t => t.id !== taskId && t.runtimeState === 'running')) return;
+    const cloudEntries = this.rebuildEntries.filter(sample => sample.status !== 'local_only');
+    const totalItems = job.mode === 'rebuild_sync' ? cloudEntries.length : job.actions?.size ?? 0;
+    task.runtimeState = 'running';
+    if (++job.polls < 3) {
+      const processed = Math.min(totalItems, job.polls * Math.ceil(totalItems / 2));
+      const checked = cloudEntries.slice(0, processed);
+      const reused = job.mode === 'rebuild_sync' ? checked.filter(sample => sample.status === 'identical').length : 0;
+      const downloaded = job.mode === 'rebuild_sync' ? checked.filter(sample => sample.status === 'cloud_only').length : 0;
+      const conflicts = job.mode === 'rebuild_sync' ? processed - reused - downloaded : 0;
+      const localOnlyPhase = job.mode === 'rebuild_sync' && job.polls === 2;
+      const current = job.mode === 'resolve_conflicts'
+        ? this.failedByTask.get(task.id)?.filter(item => job.actions?.has(String(item.itemId)))[processed - 1]?.fileName
+        : cloudEntries[processed - 1]?.relPath;
+      task.progress = { mode: job.mode, phase: localOnlyPhase ? 'local_only' : job.mode === 'resolve_conflicts' ? 'resolve_conflicts' : 'rebuilding',
+        currentFile: !localOnlyPhase && typeof current === 'string' ? current.split('/').at(-1) ?? '' : '',
+        ...(localOnlyPhase ? {} : { processed, totalItems }),
+        downloaded, skipped: reused, failed: conflicts, bytes: 0, reused, conflicts,
+        percent: localOnlyPhase ? null : totalItems ? Math.round(processed / totalItems * 100) : 100 };
+      return;
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const runId = this.allocateRunId();
+    let downloaded = 0, skipped = 0;
+    let reportPath: string | null = null;
+    let failures = this.failedByTask.get(task.id) ?? [];
+    if (job.mode === 'rebuild_sync') {
+      // Same fixture for each backup type, with a separate private-root sample
+      // where enabled. Different/unknown/type-conflict items await user choice.
+      failures = failures.filter(item => !item.isRebuildConflict);
+      const localOnly: string[] = [];
+      for (const [i, sample] of this.rebuildEntries.entries()) {
+        if (sample.status === 'identical') { skipped++; continue; }
+        if (sample.status === 'cloud_only') { downloaded++; continue; }
+        if (sample.status === 'local_only') {
+          localOnly.push(`${task.targetDir}/${sample.relPath}`);
+          if (task.privateEffectivePath) localOnly.push(`${task.privateEffectivePath}/${sample.relPath}`);
+          continue;
+        }
+        failures.push({ itemId: `demo-rebuild-${i}`, albumId: '', isShared: false,
+          fileName: sample.relPath.split('/').at(-1), relPath: sample.relPath,
+          errorCode: sample.status === 'different' ? 'REBUILD_CONFLICT' : sample.status === 'unknown' ? 'REBUILD_UNKNOWN_DIGEST' : 'REBUILD_TYPE_CONFLICT',
+          errorMessage: sample.reason ?? '现有文件需要确认处理方式', attempts: 1, updatedAt: now,
+          isRebuildConflict: true, allowedDecisions: sample.allowedDecisions ?? ['keep_local'] });
+      }
+      if (localOnly.length) {
+        const stamp = new Date(now * 1000).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
+        reportPath = `${task.targetDir}/_history/rebuild-local-only-${stamp}.txt`;
+        this.rebuildReports.set(runId, localOnly.join('\n') + '\n');
+        this.onNotify?.({ id: `micloudbackup:task:${task.id}:local-only`, ownerPluginId: 'micloudbackup', ownerLabel: '小米云备份',
+          title: '原位重建文件清单', status: 'succeeded', stage: '发现仅本地文件', progressMode: 'determinate', percent: 100,
+          detail: `任务‘${task.name}’重建时发现一些存在于本地，但不包含在云端的文件，可前往‘${reportPath}’查看文件清单。` });
+      }
+      task.rebuildPending = false;
+    } else {
+      failures = failures.filter(item => {
+        const action = item.isRebuildConflict ? job.actions?.get(String(item.itemId)) : undefined;
+        if (!action) return true;
+        if (action === 'keep_local') skipped++;
+        else downloaded++;
+        return false;
+      });
+    }
+    this.failedByTask.set(task.id, failures);
+    task.syncedCount += downloaded + (job.mode === 'rebuild_sync' ? skipped : 0);
+    task.failedCount = failures.length;
+    task.runtimeState = 'idle';
+    task.progress = null;
+    task.lastRunAt = now;
+    const runConflicts = job.mode === 'rebuild_sync' ? failures.filter(item => item.isRebuildConflict).length : 0;
+    task.lastRunStatus = runConflicts ? 'partial' : 'succeeded';
+    task.lastRunMessage = job.mode === 'rebuild_sync'
+      ? `重建同步完成：新增 ${downloaded}，已复用 ${skipped}，待处理冲突 ${runConflicts}，其他失败 0`
+      : `冲突处理完成：已处理 ${downloaded + skipped} 项`;
+    this.runs.unshift({ runId, taskId: task.id, accountId: task.accountId, taskName: task.name,
+      triggerType: job.mode === 'rebuild_sync' ? 'rebuild' : 'resolve_conflicts', status: task.lastRunStatus,
+      startedAt: now - 5, finishedAt: now, downloadedCount: downloaded, skippedCount: skipped,
+      failedCount: runConflicts, bytesTransferred: 0, message: task.lastRunMessage, localOnlyReportPath: reportPath });
+    this.runs.length = Math.min(this.runs.length, this.runHistoryLimit);
+    this.rebuildJobs.delete(taskId);
+  }
+
+  private async handleRequest(req: DemoRequestContext, mode: 'normal' | 'rebuild'): Promise<Response> {
     const p = req.path;
     const m = req.method;
-    if (p.startsWith('/api/tasks/rebuild/')) return this.rebuildRoute(req);
+    if (m === 'POST' && p === '/api/tasks/rebuild/start') {
+      const config = req.bodyJson<Record<string, unknown>>();
+      const account = this.accounts.find(a => a.accountId === config.accountId && a.status === 'ok');
+      if (!account || config.id || !['gallery','recorder','drive','note','contact','sms','calllog'].includes(String(config.taskType))) {
+        return errorResponse('重建需要已连接的账号和有效的新任务配置', 409, { errorCode: 'REBUILD_UNSUPPORTED' });
+      }
+      const response = await this.handleRequest({ ...req, path: '/api/tasks/save' }, 'rebuild');
+      if (!response.ok) return response;
+      const saved = await response.json() as { task: MockTask; privateEffectivePath: string; cursorReset: boolean };
+      const task = this.tasks.find(t => t.id === saved.task.id)!;
+      task.rebuildPending = true;
+      this.queueRebuild(task, { mode: 'rebuild_sync', polls: 0 });
+      return jsonResponse({ ...saved, task: decorateDemoTask(task, this.tasks), queued: true, taskId: task.id, mode: 'rebuild_sync' });
+    }
+    if (m === 'POST' && p === '/api/tasks/resolve-conflicts') {
+      const body = req.bodyJson<{ taskId?: string; defaultAction?: RebuildDecision; actions?: Array<{ itemId: string; action: RebuildDecision }> }>();
+      const task = this.tasks.find(t => t.id === body.taskId);
+      if (!task) return errorResponse('任务不存在', 404, { errorCode: 'TASK_NOT_FOUND' });
+      if (task.rebuildPending) return errorResponse('请先完成原位重建', 409, { errorCode: 'REBUILD_PENDING' });
+      const failures = (this.failedByTask.get(task.id) ?? []).filter(row => row.isRebuildConflict);
+      const actions = new Map<string, RebuildDecision>();
+      const explicit = body.actions ?? [];
+      if (body.defaultAction !== undefined && !['keep_cloud', 'keep_local', 'keep_both'].includes(body.defaultAction)) {
+        return errorResponse('无效的冲突处理方式', 400);
+      }
+      if (!Array.isArray(explicit) || explicit.length > 2000) return errorResponse('无效的冲突处理清单', 400);
+      for (const choice of explicit) {
+        const item = failures.find(row => row.itemId === choice?.itemId);
+        if (!item || actions.has(choice.itemId) || !(item.allowedDecisions as RebuildDecision[]).includes(choice.action)) {
+          return errorResponse('无效的冲突处理项目', 400);
+        }
+        actions.set(choice.itemId, choice.action);
+      }
+      for (const item of failures) {
+        const id = String(item.itemId);
+        const choice = actions.get(id) ?? body.defaultAction;
+        if (!choice) continue;
+        if (!(item.allowedDecisions as RebuildDecision[]).includes(choice)) {
+          return errorResponse('无效的冲突处理方式', 400);
+        }
+        actions.set(id, choice);
+      }
+      if (!actions.size) return errorResponse('请选择冲突处理方式', 400);
+      if (task.runtimeState === 'running') return jsonResponse({ ok: true, queued: false, alreadyRunning: true, taskId: task.id });
+      if (task.runtimeState === 'queued') return jsonResponse({ ok: true, queued: false, alreadyQueued: true,
+        queuedMode: this.rebuildJobs.get(task.id)?.mode ?? 'sync', taskId: task.id });
+      this.queueRebuild(task, { mode: 'resolve_conflicts', actions, polls: 0 });
+      return jsonResponse({ ok: true, queued: true, taskId: task.id, mode: 'resolve_conflicts' });
+    }
+    if (m === 'GET' && p === '/api/tasks/rebuild-report') {
+      const taskId = req.searchParams.get('taskId');
+      const runId = req.searchParams.get('runId') ?? '';
+      const task = this.tasks.find(t => t.id === taskId);
+      const run = this.runs.find(row => row.taskId === taskId && row.runId === runId);
+      const report = this.rebuildReports.get(runId);
+      if (!task || !String(run?.localOnlyReportPath ?? '').startsWith(task.targetDir + '/_history/') || report === undefined) {
+        return errorResponse('重建清单不存在', 404);
+      }
+      return new Response(report, { headers: { 'Content-Type': 'text/plain; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${String(run?.localOnlyReportPath).split('/').at(-1)}"` } });
+    }
+    if (m === 'GET' && (p === '/api/state' || p === '/api/tasks')) this.advanceRebuild();
 
     if (m === 'GET' && p === '/api/state') {
       const active = this.tasks.find((t) => t.runtimeState === 'running');
@@ -710,7 +790,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         defaultDataRoot: DEMO_DATA_ROOT,
         inPlaceRebuildAvailable: true,
         runHistoryLimit: this.runHistoryLimit,
-        queue: { activeTaskId: active?.id ?? null, queuedTaskIds: [] },
+        queue: { activeTaskId: active?.id ?? null, queuedTaskIds: this.tasks.filter(t => t.runtimeState === 'queued').map(t => t.id) },
         accounts,
         tasks: this.tasks.map((t) => decorateDemoTask(t, this.tasks)),
         recentRuns: this.runs.slice(0, this.runHistoryLimit),
@@ -723,6 +803,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       return jsonResponse({
         ok: true,
         defaultDataRoot: DEMO_DATA_ROOT,
+        inPlaceRebuildAvailable: true,
         queue: { activeTaskId: active?.id ?? null, queuedTaskIds: queued },
         tasks: this.tasks.map((t) => decorateDemoTask(t, this.tasks)),
       });
@@ -1130,10 +1211,14 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     if (m === 'POST' && p === '/api/accounts/delete') {
       const body = req.bodyJson<{ accountId?: string; deleteTasks?: boolean }>();
       this.accounts = this.accounts.filter((a) => a.accountId !== body.accountId);
+      for (const task of this.tasks.filter(t => t.accountId === body.accountId)) {
+        this.clearTaskRecords(task.id);
+      }
       if (body.deleteTasks !== false) {
         this.tasks = this.tasks.filter((t) => t.accountId !== body.accountId);
       } else {
-        this.tasks = this.tasks.map((t) => (t.accountId === body.accountId ? { ...t, enabled: false } : t));
+        this.tasks = this.tasks.map((t) => (t.accountId === body.accountId ? { ...t, enabled: false, rebuildPending: false, runtimeState: 'idle', progress: null,
+          syncedCount: 0, failedCount: 0, lastVerifySummary: null } : t));
       }
       return jsonResponse({ ok: true, deleted: true, deletedTaskIds: [] });
     }
@@ -1175,7 +1260,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       }
       const accountId = String(body.accountId || '');
       const acct = this.accounts.find((a) => a.accountId === accountId);
-      const id = (typeof body.id === 'string' ? body.id.trim() : '') || (mode === 'preview' ? 'rebuild-preview-only' : this.allocateTaskId());
+      const id = (typeof body.id === 'string' ? body.id.trim() : '') || this.allocateTaskId();
       const idx = this.tasks.findIndex((t) => t.id === id);
       const prevTask = idx >= 0 ? this.tasks[idx] : null;
       if (prevTask && prevTask.taskType !== taskType) {
@@ -1325,11 +1410,10 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         });
       }
 
-      if (mode === 'preview') {
+      if (mode === 'rebuild') {
         if (![targetDir, privateEffectivePath].some(path => path && this.nonEmptyDirs.has(normalizeDemoPathKey(path)))) {
           return errorResponse('目录为空，请直接创建普通任务', 409, { errorCode: 'REBUILD_UNSUPPORTED' });
         }
-        return jsonResponse({ ok: true });
       }
       const prevFilter = prevTask?.mediaFilter || 'all';
       const cursorReset = Boolean(isGallery && prevTask && prevFilter !== 'all' && prevFilter !== mediaFilter);
@@ -1380,8 +1464,26 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         lastRunStatus: prevTask?.lastRunStatus ?? '',
         lastRunMessage: prevTask?.lastRunMessage ?? '',
         runtimeState: prevTask?.runtimeState ?? 'idle',
+        rebuildPending: prevTask?.rebuildPending ?? false,
         progress: prevTask?.progress ?? null,
       };
+      if (prevTask?.rebuildPending) {
+        // Pending rebuilds bind evidence to the selected roots, scope and layout;
+        // ordinary settings (e.g. name and schedule) remain editable.
+        const layoutKeys: Record<MockTask['taskType'], (keyof MockTask)[]> = {
+          gallery: ['selectedAlbumIds', 'selectedSharedAlbumIds', 'dirPreset', 'mediaFilter', 'xmpSidecar', 'exifBackfillJpeg'],
+          recorder: ['selectedCategories', 'dirPreset', 'metadataSidecar', 'audioTagBackfillMp3'],
+          drive: ['driveScope', 'selectedDriveFolderIds', 'includeDriveRootFiles', 'driveSyncMode'],
+          note: ['includeTodo', 'noteArchiveHistory'],
+          contact: ['contactSnapshotRetention'],
+          sms: ['smsIncludeLocked', 'smsExportMarkdown', 'smsExportCsv', 'smsLookupContacts'],
+          calllog: ['calllogExportCsv', 'calllogLookupContacts'],
+        };
+        if (targetChanged || privChanged || layoutKeys[taskType].some(key =>
+          JSON.stringify(prevTask[key]) !== JSON.stringify(task[key]))) {
+          return errorResponse('请先完成原位重建，再修改备份目录或范围', 409, { errorCode: 'REBUILD_PENDING' });
+        }
+      }
       if (idx >= 0) this.tasks[idx] = { ...this.tasks[idx], ...task };
       else this.tasks.push(task);
       return jsonResponse({ ok: true, task: decorateDemoTask(task, this.tasks), privateEffectivePath, cursorReset });
@@ -1391,8 +1493,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const body = req.bodyJson<{ taskId?: string }>();
       this.tasks = this.tasks.filter((t) => t.id !== body.taskId);
       if (body.taskId) {
-        this.failedByTask.delete(body.taskId);
-        this.verifyReports.delete(body.taskId);
+        this.clearTaskRecords(body.taskId);
       }
       return jsonResponse({ ok: true, deleted: true });
     }
@@ -1682,13 +1783,24 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
           { errorCode: 'TASK_DIR_CONFLICT' },
         );
       }
+      if (task.rebuildPending) {
+        if (task.runtimeState === 'running') return jsonResponse({ ok: true, queued: false, alreadyRunning: true, taskId: task.id });
+        if (task.runtimeState === 'queued') return jsonResponse({ ok: true, queued: false, alreadyQueued: true,
+          queuedMode: 'rebuild_sync', taskId: task.id });
+        this.queueRebuild(task, { mode: 'rebuild_sync', polls: 0 });
+        return jsonResponse({ ok: true, queued: true, taskId: task.id, mode: 'rebuild_sync' });
+      }
       const now = Math.floor(Date.now() / 1000);
       task.lastRunAt = now;
       task.lastRunStatus = 'succeeded';
+      let retried = 0;
       if (p === '/api/tasks/retry-failed') {
-        this.failedByTask.set(task.id, []);
-        task.failedCount = 0;
-        task.lastRunMessage = '失败项重试完成：全部已恢复';
+        const previous = this.failedByTask.get(task.id) ?? [];
+        const conflicts = previous.filter(item => item.isRebuildConflict);
+        retried = previous.length - conflicts.length;
+        this.failedByTask.set(task.id, conflicts);
+        task.failedCount = conflicts.length;
+        task.lastRunMessage = '普通失败项重试完成';
       } else {
         task.syncedCount += 3;
         task.lastRunMessage = '备份完成：新增 3，跳过 12';
@@ -1702,7 +1814,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         status: 'succeeded',
         startedAt: now - 5,
         finishedAt: now,
-        downloadedCount: p.includes('retry') ? 1 : 3,
+        downloadedCount: p.includes('retry') ? retried : 3,
         skippedCount: p.includes('retry') ? 0 : 12,
         failedCount: 0,
         bytesTransferred: 18 * 1024 * 1024,
@@ -1715,22 +1827,46 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
     }
 
     if (m === 'POST' && p === '/api/tasks/stop') {
+      const { taskId } = req.bodyJson<{ taskId?: string }>();
+      const task = this.tasks.find(t => t.id === taskId);
+      if (task && this.rebuildJobs.delete(task.id)) {
+        task.runtimeState = 'idle';
+        task.progress = null;
+        task.lastRunStatus = 'cancelled';
+        task.lastRunMessage = '已停止任务，已完成的文件将保留';
+      }
       return jsonResponse({ ok: true, stopped: true });
     }
 
     if (m === 'GET' && p === '/api/tasks/failed') {
       const taskId = req.searchParams.get('taskId') || '';
-      return jsonResponse({ ok: true, taskId, items: this.failedByTask.get(taskId) || [] });
+      const rawOffset = (req.searchParams.get('offset') ?? '0').trim();
+      const offset = Number(rawOffset);
+      if (!/^[+-]?\d+$/.test(rawOffset) || !Number.isInteger(offset) || offset < 0 || offset > 2 ** 31 - 1) {
+        return errorResponse('失败项页码参数无效', 400, { errorCode: 'INVALID_REQUEST' });
+      }
+      if (!this.tasks.some(t => t.id === taskId)) return errorResponse('任务不存在', 404, { errorCode: 'TASK_NOT_FOUND' });
+      const failures = this.failedByTask.get(taskId) || [];
+      const conflictCount = failures.filter(item => item.isRebuildConflict).length;
+      const items = [...failures].sort((a, b) => Number(!!b.isRebuildConflict) - Number(!!a.isRebuildConflict)
+        || Number(b.updatedAt) - Number(a.updatedAt)
+        || (String(a.itemId) < String(b.itemId) ? -1 : String(a.itemId) > String(b.itemId) ? 1 : 0))
+        .slice(offset, offset + 200).map(item => ({ isRebuildConflict: false, ...item }));
+      const next = offset + items.length;
+      return jsonResponse({ ok: true, taskId, conflictCount, ordinaryCount: failures.length - conflictCount,
+        items, offset, nextOffset: items.length && next < failures.length ? next : null });
     }
 
     if (m === 'POST' && p === '/api/tasks/clear-failed') {
       const body = req.bodyJson<{ taskId?: string }>();
+      const failures = this.failedByTask.get(body.taskId ?? '') ?? [];
+      const conflicts = failures.filter(item => item.isRebuildConflict);
       if (body.taskId) {
-        this.failedByTask.set(body.taskId, []);
+        this.failedByTask.set(body.taskId, conflicts);
         const task = this.tasks.find((t) => t.id === body.taskId);
-        if (task) task.failedCount = 0;
+        if (task) task.failedCount = conflicts.length;
       }
-      return jsonResponse({ ok: true, cleared: 1 });
+      return jsonResponse({ ok: true, cleared: failures.length - conflicts.length });
     }
 
     if (m === 'GET' && p === '/api/runs') {

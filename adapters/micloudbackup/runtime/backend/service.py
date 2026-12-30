@@ -38,9 +38,8 @@ try:
 except ImportError:  # pragma: no cover - isolated tests
     _HubNotificationReporter = None  # type: ignore[assignment]
 
-from rebuild import valid_sha1
-from rebuild_task import RebuildWorkflow
-from rebuild_provider import TaskRebuildProvider
+from rebuild import RebuildError, valid_sha1
+from rebuild_provider import RebuildUserError, TaskRebuildProvider, prepare_conflict_actions
 from rebuild_media import build_source as media_rebuild_source, repair_sidecar_payload
 from rebuild_drive import build_source as drive_rebuild_source
 from rebuild_structured import build_source as structured_rebuild_source
@@ -577,9 +576,9 @@ class MiCloudBackupService:
         self._blocked_alert_state: dict[str, str] = {}
         self._blocked_realtime_tasks: set[str] = set()
         self._stop_event = threading.Event()
-        self.rebuild = RebuildWorkflow(self, rebuild_provider or TaskRebuildProvider(
+        self.rebuild_provider = rebuild_provider or TaskRebuildProvider(
             self.sandbox, get_ledger=self._get_ledger, source_factory=self._rebuild_source
-        ), MiCloudError)
+        )
         # Config and SQLite cannot share a filesystem transaction. If interrupted
         # between publishing config and COMMIT, never schedule the orphaned task.
         # Older configs can also contain disabled tasks kept after their account
@@ -593,6 +592,16 @@ class MiCloudBackupService:
             self._save_config_locked()
         self._scheduler_thread: threading.Thread | None = None
         self._worker_thread: threading.Thread | None = None
+        # Recover interrupted initial rebuilds in the ordinary FIFO queue.
+        # An explicit user stop preserves the pending flag but does not auto-resume.
+        for tid, task in self._tasks.items():
+            if (task.get("rebuildPending") and task.get("enabled", True)
+                    and task.get("lastRunStatus") != "cancelled"
+                    and task.get("accountId") in self._accounts_meta):
+                try:
+                    self.enqueue_task(tid, mode="rebuild_sync", trigger_type="rebuild")
+                except MiCloudError as exc:
+                    self._log(logging.WARNING, "rebuild_resume_deferred", error_code=exc.code)
         if start_scheduler:
             self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True, name="mcb-worker")
             self._worker_thread.start()
@@ -621,6 +630,8 @@ class MiCloudBackupService:
         safe = re.sub(r"[^A-Za-z0-9:._-]", "_", str(task_id or "").strip())
         if mode in ("verify", "repair"):
             return f"micloudbackup:verify:{safe}"[:96]
+        if mode == "local_only":
+            return f"micloudbackup:task:{safe[:66]}:local-only"
         return f"micloudbackup:task:{safe}"[:96]
 
     @staticmethod
@@ -632,6 +643,10 @@ class MiCloudBackupService:
             return f"异常补拉：{clean}"[:120]
         if mode == "retry_failed":
             return f"失败重试：{clean}"[:120]
+        if mode == "rebuild_sync":
+            return f"原位重建：{clean}"[:120]
+        if mode == "resolve_conflicts":
+            return f"处理重建冲突：{clean}"[:120]
         prefix_map = {
             "gallery": "云相册备份",
             "recorder": "云录音备份",
@@ -744,6 +759,11 @@ class MiCloudBackupService:
             self._notifier.remove(self._notif_id(task_id, mode))
         except Exception:
             pass
+
+    def _remove_task_notifications(self, task_id: str) -> None:
+        # Sync, rebuild and conflict resolution share the same task notification.
+        for mode in ("sync", "verify", "local_only"):
+            self._notify_remove(task_id, mode)
 
     def _save_config_locked(self) -> None:
         atomic_write_private_json(
@@ -988,6 +1008,7 @@ class MiCloudBackupService:
             "calllogExportCsv": bool(t.get("calllogExportCsv", True)) if task_type == "calllog" else False,
             "calllogLookupContacts": bool(t.get("calllogLookupContacts", True)) if task_type == "calllog" else False,
             "enabled": bool(t.get("enabled", True)),
+            "rebuildPending": bool(t.get("rebuildPending")),
             "syncedCount": synced_count,
             "failedCount": failed_count,
             "lastVerifySummary": last_verify_summary,
@@ -1062,7 +1083,7 @@ class MiCloudBackupService:
         runs = self.list_runs(limit=run_history_limit)
         return {
             "defaultDataRoot": self.sandbox.default_logical_root,
-            "inPlaceRebuildAvailable": self.rebuild.available,
+            "inPlaceRebuildAvailable": True,
             "runHistoryLimit": run_history_limit,
             "queue": {
                 "activeTaskId": active_task_id,
@@ -1081,7 +1102,7 @@ class MiCloudBackupService:
             queued_task_ids = snap[2]
         return {
             "defaultDataRoot": self.sandbox.default_logical_root,
-            "inPlaceRebuildAvailable": self.rebuild.available,
+            "inPlaceRebuildAvailable": True,
             "queue": {
                 "activeTaskId": active_task_id,
                 "queuedTaskIds": queued_task_ids,
@@ -1097,9 +1118,6 @@ class MiCloudBackupService:
         }
 
     def defer_update(self) -> tuple[bool, str]:
-        with self._lock:
-            if self.rebuild.busy():
-                return True, "正在扫描或执行原位重建"
         with self._queue_cond:
             if self._active_job is not None:
                 return True, "正在执行小米云备份任务"
@@ -1392,8 +1410,6 @@ class MiCloudBackupService:
 
     def delete_account(self, account_id: str, *, delete_tasks: bool = True, wait_timeout: float = 15.0) -> dict[str, Any]:
         with self._lock:
-            if self.rebuild.busy_for_account(account_id):
-                raise MiCloudError("REBUILD_BUSY", "该账号正在扫描或重建，请先取消并等待停止", 409)
             if account_id not in self._accounts_meta:
                 raise MiCloudError("ACCOUNT_NOT_FOUND", "指定的小米账号不存在", 404)
             acct_task_ids = [tid for tid, t in self._tasks.items() if t.get("accountId") == account_id]
@@ -1417,8 +1433,6 @@ class MiCloudBackupService:
         retired_client: MiCloudClient | None = None
         try:
             with self._lock:
-                if self.rebuild.busy_for_account(account_id):
-                    raise MiCloudError("REBUILD_BUSY", "该账号正在扫描或重建，请先取消并等待停止", 409)
                 with self._queue_cond:
                     current_task_ids = [tid for tid, t in self._tasks.items() if t.get("accountId") == account_id]
                     current_task_set = set(current_task_ids)
@@ -1444,6 +1458,7 @@ class MiCloudBackupService:
                                 self._tasks[tid]["enabled"] = False
                                 self._tasks[tid]["updatedAt"] = now_ts
                                 self._tasks[tid].pop("rebuildCommittedTask", None)
+                                self._tasks[tid].pop("rebuildPending", None)
                     self._accounts_meta.pop(account_id, None)
                 self._sessions.pop(account_id, None)
                 self._e2ee_keys.pop(account_id, None)
@@ -1466,6 +1481,8 @@ class MiCloudBackupService:
                 self._save_secrets_locked()
         finally:
             self._retire_client(retired_client)
+        for tid in current_task_ids:
+            self._remove_task_notifications(tid)
         self._reconcile_realtime()
         return {"deleted": True, "deletedTaskIds": current_task_ids if delete_tasks else []}
 
@@ -1644,10 +1661,10 @@ class MiCloudBackupService:
     # Tasks CRUD
     # ------------------------------------------------------------------
 
-    def save_task(self, payload: dict[str, Any], *, _rebuild_draft_id: str | None = None) -> dict[str, Any]:
+    def save_task(self, payload: dict[str, Any], *, _start_rebuild: bool = False) -> dict[str, Any]:
         task_id = str(payload.get("id") or "").strip()
         is_new = not task_id
-        if _rebuild_draft_id is not None and not is_new:
+        if _start_rebuild and not is_new:
             raise MiCloudError("REBUILD_NEW_ONLY", "原位重建仅适用于新建任务", 400)
         if not is_new and not _SAFE_ID_RE.fullmatch(task_id):
             raise MiCloudError("TASK_INVALID_ID", "任务 ID 格式无效", 400)
@@ -2002,7 +2019,15 @@ class MiCloudBackupService:
             self._assert_no_cross_type_dir_conflict_locked(
                 task_id=task_id, task_type=task_type, target_dir=target_dir, private_eff=next_priv_eff,
             )
-            if _rebuild_draft_id is not None:
+            if prev.get("rebuildPending") and rebuild_scope(prev) != rebuild_scope({
+                    **prev, "accountId": account_id, "targetDir": target_dir, **type_options,
+                    "privateEffectivePath": next_priv_eff,
+            }):
+                raise MiCloudError("REBUILD_PENDING", "请先完成原位重建，再修改备份目录或范围", 409)
+            if _start_rebuild:
+                self._assert_rebuild_root_readable(target_dir, "目标目录")
+                if next_priv_eff:
+                    self._assert_rebuild_root_readable(next_priv_eff, "私密目录")
                 target_pending = False
             elif target_changed:
                 self._assert_dir_empty_or_missing(target_dir, "目标目录")
@@ -2011,7 +2036,7 @@ class MiCloudBackupService:
                 target_pending = bool(prev.get("targetDirPendingEmptyCheck", False))
 
             private_pending = False
-            if next_priv_eff and _rebuild_draft_id is None:
+            if next_priv_eff and not _start_rebuild:
                 need_priv_empty = (
                     is_new
                     or str(prev.get("accountId") or "") != account_id
@@ -2034,7 +2059,7 @@ class MiCloudBackupService:
                     private_pending = bool(prev.get("privateDirPendingEmptyCheck", False))
 
             if is_new:
-                task_id = _rebuild_draft_id or f"task_{uuid.uuid4().hex[:10]}"
+                task_id = f"task_{uuid.uuid4().hex[:10]}"
             elif target_changed:
                 cursor_reset = True
             elif task_type == "drive" and scope_changed:
@@ -2083,8 +2108,11 @@ class MiCloudBackupService:
                 "updatedAt": _now_ts(),
                 **type_options,
             }
-            if _rebuild_draft_id is not None:
-                return next_task  # Internal read-only validated draft; never reachable via save HTTP.
+            if _start_rebuild:
+                next_task["rebuildCommittedTask"] = True
+                next_task["rebuildPending"] = True
+            elif prev.get("rebuildPending"):
+                next_task["rebuildPending"] = True
             if prev.get("rebuildCommittedTask") and prev.get("accountId") == account_id:
                 next_task["rebuildCommittedTask"] = True
                 old_private = str(prev.get("privateEffectivePath") or "")
@@ -2093,17 +2121,33 @@ class MiCloudBackupService:
                         and self._get_ledger(account_id).has_private_rebuild_choices(task_id)
                         and (not target_changed or new_private == old_private)):
                     raise MiCloudError("REBUILD_PRIVATE_SCOPE_CHANGED",
-                        "私密目录中有已保留的原位重建文件。请同时选择新的独立目录，或删除任务后重新预览。", 409)
-            self._persist_task_locked(task_id, next_task, reset_target=not is_new and target_changed)
+                        "私密目录中有已保留的原位重建文件。请同时选择新的独立目录，或删除任务后重新原位重建。", 409)
+            self._persist_task_locked(
+                task_id, next_task, reset_target=not is_new and target_changed, start_rebuild=_start_rebuild,
+            )
 
         self._clear_resolved_block_alerts()
         if not enabled or not next_task["realtimeEnabled"]:
             with self._queue_cond:
                 self._pending_realtime_tasks.discard(task_id)
-        self._reconcile_realtime()
+        if not _start_rebuild:
+            self._reconcile_realtime()
         with self._lock:
             view = self._public_task_view(task_id)
         return {"task": view, "privateEffectivePath": next_priv_eff, "cursorReset": cursor_reset}
+
+    def start_rebuild(self, payload: dict[str, Any]) -> dict[str, Any]:
+        # Publish the complete task and its receipt before its first queue entry.
+        # Both operations use the service lock; no cloud or recursive disk
+        # work runs on this request thread.
+        with self._lock:
+            if self._stop_event.is_set():
+                raise MiCloudError("SERVICE_STOPPING", "服务正在停止，请稍后重试", 503)
+            result = self.save_task(payload, _start_rebuild=True)
+            tid = result["task"]["id"]
+            queued = self.enqueue_task(tid, mode="rebuild_sync", trigger_type="rebuild")
+            result["task"] = self._public_task_view(tid)
+            return {**result, **queued}
 
     def _resolve_path_keys(self, logical_path: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
         logical_key = _smb_path_segments_key(logical_path)
@@ -2174,8 +2218,9 @@ class MiCloudBackupService:
         next_task: dict[str, Any],
         *,
         reset_target: bool,
+        start_rebuild: bool = False,
     ) -> None:
-        """Publish a task; roll back its migration if the config cannot be saved."""
+        """Publish a task; roll back its ledger changes if config cannot be saved."""
         previous = self._tasks.get(task_id)
         save_started = False
         config_saved = False
@@ -2188,7 +2233,11 @@ class MiCloudBackupService:
             config_saved = True
 
         try:
-            if reset_target:
+            if start_rebuild:
+                self._get_ledger(str(next_task["accountId"])).mark_rebuild_started(
+                    task_id, before_commit=publish_config,
+                )
+            elif reset_target:
                 # Hold the SQLite transaction open until the atomic JSON config
                 # write succeeds. A config write error rolls the ledger back.
                 self._get_ledger(str(next_task["accountId"])).reset_task_target_state(
@@ -2227,6 +2276,20 @@ class MiCloudBackupService:
                     500,
                 ) from exc
             raise
+
+    def _assert_rebuild_root_readable(self, logical_path: str, label: str) -> None:
+        _, host_path = self.sandbox.normalize_logical_and_host_path(logical_path)
+        try:
+            st = os.lstat(host_path)
+            if not stat.S_ISDIR(st.st_mode):
+                raise MiCloudError("TASK_DIR_UNSAFE", f"{label}不是普通目录", 400)
+            with os.scandir(host_path):
+                pass
+        except FileNotFoundError:
+            # A private destination may not exist yet; the worker can create it.
+            return
+        except OSError as exc:
+            raise MiCloudError("TASK_DIR_UNSAFE", f"无法读取{label}，请检查目录状态与权限", 400) from exc
 
     def _assert_dir_empty_or_missing(self, logical_path: str, label: str = "目标目录") -> None:
         """Require that a newly assigned or migrated destination is missing or strictly empty."""
@@ -2382,9 +2445,6 @@ class MiCloudBackupService:
         if not cand_roots:
             return None
         cand_keys = [self._resolve_path_keys(p) for p in cand_roots]
-        rebuild_conflict = self.rebuild.overlaps(task_id, cand_keys)
-        if rebuild_conflict is not None:
-            return rebuild_conflict
         for other_id, other in self._tasks.items():
             if task_id and other_id == task_id:
                 continue
@@ -2500,6 +2560,7 @@ class MiCloudBackupService:
                     or str(meta.get("status") or "ok") == "auth_expired"
                     or not bool(task.get("enabled", True))
                     or not bool(task.get("realtimeEnabled", False))
+                    or bool(task.get("rebuildPending", False))
                 ):
                     self._blocked_realtime_tasks.discard(tid)
                 bcode, _ = self._compute_task_block_locked(tid)
@@ -2717,8 +2778,10 @@ class MiCloudBackupService:
                             # Malformed pre-existing task configuration is not
                             # trustworthy rebuild evidence.
                             pass
-                    ledger.delete_task_records(task_id, retain_rebuild_scope=scope,
-                                               before_commit=publish_deletion)
+                    ledger.delete_task_records(
+                        task_id, retain_rebuild_scope=scope, keep_existing_source=bool(task.get("rebuildPending")),
+                        before_commit=publish_deletion,
+                    )
                 else:
                     publish_deletion()
             except Exception as exc:
@@ -2743,20 +2806,27 @@ class MiCloudBackupService:
             shared_private=shared_private,
             task=task,
         )
-        self._notify_remove(task_id, "sync")
-        self._notify_remove(task_id, "verify")
+        self._remove_task_notifications(task_id)
         self._clear_resolved_block_alerts()
         self._reconcile_realtime()
         return {"deleted": True}
 
-    def list_failed_items(self, task_id: str) -> dict[str, Any]:
+    def list_failed_items(self, task_id: str, *, offset: int = 0) -> dict[str, Any]:
+        if type(offset) is not int or not 0 <= offset <= 2**31 - 1:
+            raise MiCloudError("INVALID_REQUEST", "失败项页码参数无效", 400)
         with self._lock:
             task = self._tasks.get(task_id)
             if not task:
                 raise MiCloudError("TASK_NOT_FOUND", "备份任务不存在", 404)
             account_id = str(task["accountId"])
-        items = self._get_ledger(account_id).list_failed_items(task_id, include_payload=False)
-        return {"taskId": task_id, "items": items}
+        ledger = self._get_ledger(account_id)
+        items = ledger.list_failed_items(task_id, include_payload=False, offset=offset)
+        total = ledger.count_failed(task_id)
+        conflict_count = ledger.count_rebuild_conflicts(task_id)
+        next_offset = offset + len(items)
+        return {"taskId": task_id, "items": items, "conflictCount": conflict_count,
+                "ordinaryCount": max(0, total - conflict_count), "offset": offset,
+                "nextOffset": next_offset if items and next_offset < total else None}
 
     def clear_failed_items(self, task_id: str) -> dict[str, Any]:
         with self._lock:
@@ -2775,7 +2845,7 @@ class MiCloudBackupService:
         purge_target = "" if (target_dir and any(_paths_overlap(target_dir, ad) for ad in active_dirs)) else target_dir
         purge_private = "" if (private_eff and any(_paths_overlap(private_eff, ad) for ad in active_dirs)) else private_eff
         ledger = self._get_ledger(account_id)
-        failed_ids = ledger.list_failed_item_ids(task_id)
+        failed_ids = ledger.list_failed_item_ids(task_id, include_conflicts=False)
         removed = ledger.clear_failed_items(task_id)
         if failed_ids and (purge_target or purge_private):
             self._safe_purge_task_staging(
@@ -2787,6 +2857,72 @@ class MiCloudBackupService:
                 task=task,
             )
         return {"cleared": removed}
+
+    def enqueue_resolve_conflicts(self, task_id: str, actions: Any, default_action: Any = None) -> dict[str, Any]:
+        allowed = {"keep_cloud", "keep_local", "keep_both"}
+        if actions is None:
+            actions = []
+        if not isinstance(actions, list) or len(actions) > MAX_REPAIR_ACTIONS:
+            raise MiCloudError("REBUILD_INVALID_ACTIONS", "冲突操作参数无效或过多", 400)
+        if default_action is not None and (not isinstance(default_action, str) or default_action not in allowed):
+            raise MiCloudError("REBUILD_INVALID_ACTIONS", "批量冲突操作无效", 400)
+        selected = {}
+        for action in actions:
+            if not isinstance(action, dict):
+                raise MiCloudError("REBUILD_INVALID_ACTIONS", "冲突操作参数无效", 400)
+            iid, value = action.get("itemId"), action.get("action")
+            if not isinstance(iid, str) or not iid or not isinstance(value, str) or value not in allowed or iid in selected:
+                raise MiCloudError("REBUILD_INVALID_ACTIONS", "冲突项或操作无效", 400)
+            selected[iid] = value
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task:
+                raise MiCloudError("TASK_NOT_FOUND", "备份任务不存在", 404)
+            if task.get("rebuildPending"):
+                raise MiCloudError("REBUILD_PENDING", "请先完成原位重建", 409)
+            ledger = self._get_ledger(str(task["accountId"]))
+            pending = {row["itemId"]: row for row in ledger.list_rebuild_conflicts(task_id)}
+            if not selected.keys() <= pending.keys():
+                raise MiCloudError("REBUILD_INVALID_ACTIONS", "冲突项已变化，请刷新后重试", 400)
+            if default_action is not None:
+                selected = {iid: selected.get(iid, default_action) for iid in pending}
+            if not selected or any(value not in pending[iid].get("allowedDecisions", ["keep_local"]) for iid, value in selected.items()):
+                raise MiCloudError("REBUILD_INVALID_ACTIONS", "请为冲突项选择适用的处理方式", 400)
+            try:
+                prepare_conflict_actions(pending, selected)
+            except RebuildUserError as exc:
+                raise MiCloudError("REBUILD_INVALID_ACTIONS", str(exc), 400) from exc
+            return self.enqueue_task(task_id, mode="resolve_conflicts", trigger_type="resolve_conflicts",
+                extra={"actions": [{"itemId": iid, "action": action} for iid, action in selected.items()]})
+
+    def open_rebuild_report(self, task_id: str, run_id: str):
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task:
+                raise MiCloudError("TASK_NOT_FOUND", "备份任务不存在", 404)
+            path = self._get_ledger(str(task["accountId"])).get_run_local_only_report(run_id, task_id)
+            base = str(task["targetDir"]).rstrip("/") + "/_history/"
+            if not isinstance(path, str) or not path.startswith(base) or not re.fullmatch(
+                    r"rebuild-local-only-[0-9]{8}-[0-9]{6}\.txt", path[len(base):]):
+                raise MiCloudError("REBUILD_REPORT_NOT_FOUND", "文件清单不存在", 404)
+            _, host = self.sandbox.normalize_logical_and_host_path(path)
+            try:
+                st = os.lstat(host)
+                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                    raise MiCloudError("REBUILD_REPORT_NOT_FOUND", "文件清单无法读取", 404)
+                fd = os.open(host, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+                try:
+                    opened = os.fstat(fd)
+                    if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                            or (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino)):
+                        raise MiCloudError("REBUILD_REPORT_NOT_FOUND", "文件清单无法读取", 404)
+                    stream = os.fdopen(fd, "rb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                return stream, opened.st_size, path[len(base):]
+            except OSError as exc:
+                raise MiCloudError("REBUILD_REPORT_NOT_FOUND", "文件清单无法读取", 404) from exc
 
     def get_verify_report(self, task_id: str) -> dict[str, Any]:
         with self._lock:
@@ -2864,11 +3000,23 @@ class MiCloudBackupService:
                     "该任务所属小米账号已移除，请先编辑任务重新绑定账号",
                     404,
                 )
+            if task.get("rebuildPending"):
+                if task.get("lastRunStatus") == "cancelled" and trigger_type in ("schedule", "realtime"):
+                    return {"queued": False, "taskId": task_id, "mode": "rebuild_sync", "paused": True}
+                if mode in ("sync", "retry_failed"):
+                    mode = "rebuild_sync"
+                elif mode != "rebuild_sync":
+                    raise MiCloudError("REBUILD_PENDING", "请先完成原位重建", 409)
             extra_map = dict(extra or {})
             is_forget_only_repair = mode == "repair" and all(
                 str(a.get("action") or "") == "forget" for a in (extra_map.get("actions") or [])
             )
-            if mode in ("sync", "retry_failed") or (mode == "repair" and not is_forget_only_repair):
+            if mode == "repair":
+                ledger = self._get_ledger(account_id)
+                if any(ledger.is_rebuild_conflict_pending(task_id, str(a.get("itemId") or ""))
+                       for a in extra_map.get("actions") or []):
+                    raise MiCloudError("REBUILD_CONFLICT", "请在重建冲突列表中处理该项", 409)
+            if mode in ("sync", "retry_failed", "rebuild_sync", "resolve_conflicts") or (mode == "repair" and not is_forget_only_repair):
                 priv_eff = (
                     str(task.get("privateEffectivePath") or "")
                     if (task.get("includePrivateAlbum") or task.get("includePrivateNotes"))
@@ -2893,6 +3041,9 @@ class MiCloudBackupService:
                             "queuedMode": str(j.get("mode") or "sync"),
                             "taskId": task_id,
                         }
+                if mode == "rebuild_sync" and task.get("lastRunStatus") == "cancelled":
+                    resumed = dict(task, lastRunStatus="interrupted", lastRunMessage="原位重建待继续")
+                    self._persist_task_locked(task_id, resumed, reset_target=False)
                 self._queue.append(
                     {
                         "taskId": task_id,
@@ -2911,19 +3062,28 @@ class MiCloudBackupService:
     def stop_task(self, task_id: str) -> dict[str, Any]:
         stopped = False
         removed_modes: list[str] = []
-        with self._queue_cond:
-            self._pending_realtime_tasks.discard(task_id)
-            kept: collections.deque[dict[str, Any]] = collections.deque()
-            for j in self._queue:
-                if j["taskId"] == task_id:
-                    removed_modes.append(str(j.get("mode") or "sync"))
+        stopping_rebuild = False
+        with self._lock:
+            with self._queue_cond:
+                self._pending_realtime_tasks.discard(task_id)
+                kept: collections.deque[dict[str, Any]] = collections.deque()
+                for j in self._queue:
+                    if j["taskId"] == task_id:
+                        removed_modes.append(str(j.get("mode") or "sync"))
+                        stopped = True
+                    else:
+                        kept.append(j)
+                self._queue = kept
+                if self._active_job is not None and self._active_job["taskId"] == task_id:
+                    self._active_job["cancel"].set()
+                    stopping_rebuild = self._active_job["mode"] == "rebuild_sync"
                     stopped = True
-                else:
-                    kept.append(j)
-            self._queue = kept
-            if self._active_job is not None and self._active_job["taskId"] == task_id:
-                self._active_job["cancel"].set()
-                stopped = True
+            if stopping_rebuild or "rebuild_sync" in removed_modes:
+                task = self._tasks.get(task_id)
+                if task and task.get("rebuildPending"):
+                    task["lastRunStatus"] = "cancelled"
+                    task["lastRunMessage"] = "原位重建已停止，重新运行任务可以继续。"
+                    self._save_config_locked()
         for rm in removed_modes:
             self._notify_remove(task_id, rm)
         return {"stopped": stopped}
@@ -2932,7 +3092,7 @@ class MiCloudBackupService:
         """Execute a single queued job synchronously (used by worker thread and tests)."""
         with self._lock:
             with self._queue_cond:
-                if self._stop_event.is_set() or not self._queue or self._active_job is not None or self.rebuild.busy():
+                if self._stop_event.is_set() or not self._queue or self._active_job is not None:
                     return False
                 job = self._queue.popleft()
                 cancel_ev = threading.Event()
@@ -2959,6 +3119,7 @@ class MiCloudBackupService:
                     "cancel": cancel_ev,
                     "progress": {
                         "phase": init_phase,
+                        "mode": job["mode"],
                         "currentFile": "",
                         "downloaded": 0,
                         "skipped": 0,
@@ -3042,6 +3203,9 @@ class MiCloudBackupService:
             "downloading": "正在下载备份",
             "verifying": "正在校验本地文件",
             "repairing": "正在补拉异常文件",
+            "rebuilding": "正在核对本地文件",
+            "local_only": "正在整理仅本地文件清单",
+            "resolve_conflicts": "正在处理重建冲突",
         }
         cur_file = str(snap.get("currentFile") or "")
         processed = snap.get("processed")
@@ -3053,9 +3217,11 @@ class MiCloudBackupService:
             detail = f"正在补拉 {cur_file or '文件'}{count_part}"
         elif phase == "scanning":
             detail = f"{scan_label}{count_part}"
+        elif phase in ("rebuilding", "resolve_conflicts", "local_only"):
+            detail = f"{stage_map[phase]}{('：' + cur_file) if cur_file else ''}{count_part}"
         else:
             detail = (
-                f"{cur_file or '准备中'}{count_part} · "
+                f"{cur_file or stage_map.get(phase, '准备中')}{count_part} · "
                 f"新增 {snap.get('downloaded', 0)} / 跳过 {snap.get('skipped', 0)} / 失败 {snap.get('failed', 0)}"
             )
         raw_pct = snap.get("percent")
@@ -3070,9 +3236,97 @@ class MiCloudBackupService:
             percent=pct,
         )
 
+    def _make_rebuild_ownership_checker(self, task: dict[str, Any], cancel_event: threading.Event):
+        task_id = str(task["id"])
+        account_id = str(task["accountId"])
+        task_type = str(task.get("taskType") or "gallery")
+        roots = {root: self._resolve_path_keys(root) for root in _task_root_paths(task)}
+        with self._lock:
+            account_gen = self._session_gens.get(account_id, 0)
+
+        def check_ownership(root: str) -> None:
+            with self._lock:
+                if cancel_event.is_set() or self._stop_event.is_set():
+                    raise TaskCancelledError("原位重建已停止")
+                current = self._tasks.get(task_id)
+                if (current is None or rebuild_scope(current) != rebuild_scope(task)
+                        or self._session_gens.get(account_id, 0) != account_gen
+                        or root not in roots or self._resolve_path_keys(root) != roots[root]):
+                    raise MiCloudError("REBUILD_CHANGED", "账号、任务或目标目录已变化，请重新运行", 409)
+                self._assert_no_cross_type_dir_conflict_locked(
+                    task_id=task_id, task_type=task_type, target_dir=task["targetDir"],
+                    private_eff=task.get("privateEffectivePath") or "",
+                )
+
+        return check_ownership
+
+    @staticmethod
+    def _release_if_renamed_keep_local(
+        ledger: AccountLedger,
+        task: dict[str, Any],
+        item_id: str,
+        choice: dict[str, str] | None,
+        target_key: str,
+        *,
+        allow_dir_change: bool = True,
+        primary_id: str = "",
+        sidecar_suffix: str = "",
+    ) -> dict[str, str] | None:
+        if (choice and choice["action"] == "keep_local"
+                and choice["relPath"].startswith("/") == target_key.startswith("/")
+                and not ledger.choice_path_matches(choice["relPath"], target_key)):
+            old_rel = choice["relPath"]
+            old_parent, _, old_name = old_rel.rpartition("/")
+            target_parent, _, target_name = target_key.rpartition("/")
+            same_parent = (
+                old_parent.startswith("/") == target_parent.startswith("/")
+                and (
+                    (not old_parent and not target_parent)
+                    or (bool(old_parent and target_parent) and ledger.choice_path_matches(old_parent, target_parent))
+                )
+            )
+            old_base = old_name
+            target_base = target_name
+            if sidecar_suffix:
+                sfx = sidecar_suffix.casefold()
+                if old_base.casefold().endswith(sfx) and target_base.casefold().endswith(sfx):
+                    old_base = old_base[: -len(sidecar_suffix)]
+                    target_base = target_base[: -len(sidecar_suffix)]
+            if (same_parent or not allow_dir_change) and (
+                old_base.casefold() == target_base.casefold()
+                or is_drive_disambiguated_name(old_base, target_base, primary_id or item_id)
+            ):
+                return choice
+            old_logical = old_rel if old_rel.startswith("/") else f"{str(task['targetDir']).rstrip('/')}/{old_rel}"
+            old_local_id = "local:" + hashlib.sha256(old_logical.encode()).hexdigest()
+            ledger.release_renamed_keep_local(str(task["id"]), item_id, old_local_id=old_local_id)
+            return None
+        return choice
+
+    def _reclassify_incomplete_rebuild_items(
+        self,
+        task: dict[str, Any],
+        ledger: AccountLedger,
+        cancel_event: threading.Event,
+        stats: dict[str, int],
+    ) -> set[str]:
+        task_id = str(task["id"])
+        incomplete_ids = ledger.list_failed_item_ids(task_id, error_code="REBUILD_SOURCE_METADATA_INCOMPLETE")
+        incomplete_ids.update(ledger.list_failed_item_ids(task_id, error_code="REBUILD_SIDECAR_PENDING"))
+        if not incomplete_ids:
+            return set()
+        return self.rebuild_provider.reclassify_incomplete_items(
+            task, ledger=ledger, item_ids=incomplete_ids, cancel=cancel_event,
+            check_ownership=self._make_rebuild_ownership_checker(task, cancel_event),
+            progress=self._update_progress, stats=stats,
+        )
+
     @staticmethod
     def _skip_retained(ledger, task_id, item_id, album_id, choice, digest, stats, *, path=""):
         """A user's local original is not a verified cloud download. Never adopt it by name."""
+        if choice and choice["action"] == "pending_conflict":
+            stats["failed"] += 1
+            return True
         kept = choice and choice["action"] == "keep_local"
         if not kept and not (path and ledger.is_rebuild_path_retained(task_id, path, item_id=item_id)):
             return False
@@ -3086,7 +3340,7 @@ class MiCloudBackupService:
         if changed or not kept:
             ledger.record_failed_item(task_id=task_id, item_id=item_id, album_id=album_id,
                 is_shared=False, file_name=(choice["relPath"] if kept else path).rsplit("/", 1)[-1],
-                error_code="REBUILD_LOCAL_RETAINED", error_message="此路径已选择保留本地；云端版本或归属已变化，未写入。请重新预览原位重建以选择处理方式。",
+                error_code="REBUILD_LOCAL_RETAINED", error_message="此路径已选择保留本地；云端版本或归属已变化，未写入。请保留本地文件并核对备份冲突。",
                 attempts=0, item_json="{}")
             stats["failed"] += 1
         else:
@@ -3233,7 +3487,8 @@ class MiCloudBackupService:
         scope_hint = "若照片已移回原相册，请运行一次常规备份，而非仅重试失败项。"
         if choice and choice["action"] == "keep_both" and choice["actualPath"].startswith("/") != private:
             scope_conflict = "照片的私密状态已变化，未写入原位重建副本。请重新预览。"
-        elif sidecar_choice and sidecar_choice["action"] != "keep_local" and sidecar_choice["actualPath"].startswith("/") != private:
+        elif (sidecar_choice and sidecar_choice["action"] not in ("keep_local", "pending_conflict")
+                and sidecar_choice["actualPath"].startswith("/") != private):
             scope_conflict = "照片的私密状态已变化，未写入原位重建伴随文件。请重新预览。"
         if scope_conflict:
             # Do not write either part when a pinned path no longer agrees
@@ -3246,6 +3501,35 @@ class MiCloudBackupService:
             _emit_item_progress()
             return
 
+        file_name = sanitize_media_filename(
+            str(item.get("fileName") or ""),
+            item_id,
+            str(item.get("mimeType") or ""),
+        )
+        date_taken_ms = _safe_date_taken_ms(item.get("dateTaken"))
+        if private:
+            priv_parent_logical, _ = self.sandbox.normalize_logical_and_host_path(str(task["privateParentPath"]))
+            _, target_logical, target_host = validate_private_album_target(
+                self.sandbox,
+                priv_parent_logical,
+                str(task["privateFolderName"]),
+                bool(task.get("privateHideDot", True)),
+            )
+            target_key = f"{target_logical}/{file_name}"
+        else:
+            root_logical, _ = self.sandbox.normalize_logical_and_host_path(str(task["targetDir"]))
+            alb_dir = sanitize_album_dir_name(album_names.get(album_id, f"相册_{album_id[-6:]}"), album_id)
+            rel_parts = compute_target_rel_path(str(task.get("dirPreset") or "album_flat"), alb_dir, file_name, date_taken_ms)
+            target_key = "/".join(rel_parts)
+        known_album_dir = private or album_id in album_names
+        choice = self._release_if_renamed_keep_local(
+            ledger, task, item_id, choice, target_key, allow_dir_change=known_album_dir, primary_id=item_id,
+        )
+        sidecar_choice = self._release_if_renamed_keep_local(
+            ledger, task, "sidecar:" + item_id, sidecar_choice, target_key + ".xmp",
+            allow_dir_change=known_album_dir, primary_id=item_id, sidecar_suffix=".xmp",
+        )
+
         def publish_companion(primary=None):
             if not sidecar_choice:
                 return True
@@ -3253,9 +3537,13 @@ class MiCloudBackupService:
                 render_xmp_sidecar(item, album_name=album_names.get(album_id, "")), cancel_event,
                 primary=primary, event=item, shared=is_shared)
         retained = {"failed": 0, "skipped": 0}
-        if self._skip_retained(ledger, task_id, item_id, album_id, choice, item.get("sha1"), retained):
+        if self._skip_retained(
+            ledger, task_id, item_id, album_id, choice, item.get("sha1"), retained,
+            path=choice["actualPath"] if choice and choice["actualPath"] else target_key,
+        ):
             companion_ok = True
-            if choice and valid_sha1(item.get("sha1")) and item["sha1"].lower() == choice["cloudSha1"]:
+            if (choice and choice["action"] == "keep_local" and valid_sha1(item.get("sha1"))
+                    and item["sha1"].lower() == choice["cloudSha1"]):
                 companion_ok = publish_companion()
             stats["failed" if retained["failed"] or not companion_ok else "skipped"] += 1
             _emit_item_progress()
@@ -3274,12 +3562,6 @@ class MiCloudBackupService:
             _emit_item_progress()
             return
 
-        file_name = sanitize_media_filename(
-            str(item.get("fileName") or ""),
-            item_id,
-            str(item.get("mimeType") or ""),
-        )
-        date_taken_ms = _safe_date_taken_ms(item.get("dateTaken"))
         raw_size = item.get("size")
         item_total_bytes = (
             int(raw_size)
@@ -3288,16 +3570,9 @@ class MiCloudBackupService:
         )
         _emit_item_progress(phase="downloading", current_file=file_name)
 
-        if album_id == PRIVATE_ALBUM_ID:
-            priv_parent_logical, _ = self.sandbox.normalize_logical_and_host_path(str(task["privateParentPath"]))
-            _, target_logical, target_host = validate_private_album_target(
-                self.sandbox,
-                priv_parent_logical,
-                str(task["privateFolderName"]),
-                bool(task.get("privateHideDot", True)),
-            )
+        if private:
             dest_dir = target_host
-            rel_path_display = f"{target_logical}/{file_name}"
+            rel_path_display = target_key
             self._prepare_pending_root_for_write(task, target_logical, consume=False)
 
             def _ensure_dir() -> Path:
@@ -3306,13 +3581,10 @@ class MiCloudBackupService:
                 _, resolved = self.sandbox.ensure_host_dir(target_logical, validate_new_segments=False)
                 return resolved
         else:
-            root_logical, _ = self.sandbox.normalize_logical_and_host_path(str(task["targetDir"]))
-            alb_dir = sanitize_album_dir_name(album_names.get(album_id, f"相册_{album_id[-6:]}"), album_id)
-            rel_parts = compute_target_rel_path(str(task.get("dirPreset") or "album_flat"), alb_dir, file_name, date_taken_ms)
             dir_parts = rel_parts[:-1]
             dest_logical = f"{root_logical.rstrip('/')}/{'/'.join(dir_parts)}" if dir_parts else root_logical
             _, dest_dir = self.sandbox.normalize_logical_and_host_path(dest_logical)
-            rel_path_display = "/".join(rel_parts)
+            rel_path_display = target_key
             self._prepare_pending_root_for_write(task, dest_logical, consume=False)
 
             def _ensure_dir() -> Path:
@@ -3489,17 +3761,44 @@ class MiCloudBackupService:
         if not item_id:
             return
         sidecar_choice = ledger.get_rebuild_decision(task_id, "sidecar:" + item_id) if task.get("metadataSidecar") else None
+        category = str(item.get("category") or "recorder")
+        if category not in VALID_RECORDER_CATEGORIES:
+            category = "recorder"
+        file_name = sanitize_media_filename(
+            str(item.get("fileName") or ""),
+            item_id,
+            str(item.get("mimeType") or ""),
+        )
+        recorded_at_ms = _safe_date_taken_ms(item.get("recordedAtMs"))
+        rel_parts = compute_recorder_rel_path(
+            str(task.get("dirPreset") or "category_ym"),
+            category,
+            file_name,
+            recorded_at_ms,
+        )
+        rel_path_display = "/".join(rel_parts)
+        choice = self._release_if_renamed_keep_local(
+            ledger, task, item_id, ledger.get_rebuild_decision(task_id, item_id), rel_path_display,
+            primary_id=item_id,
+        )
+        sidecar_choice = self._release_if_renamed_keep_local(
+            ledger, task, "sidecar:" + item_id, sidecar_choice, rel_path_display + ".json",
+            primary_id=item_id, sidecar_suffix=".json",
+        )
 
         def publish_companion(primary=None):
             if not sidecar_choice:
                 return True
             return self._apply_sidecar_choice(task, ledger, "sidecar:" + item_id, str(item.get("category") or "recorder"), sidecar_choice,
                 render_recorder_sidecar(item), cancel_event, primary=primary, event=item)
-        choice = ledger.get_rebuild_decision(task_id, item_id)
         retained = {"failed": 0, "skipped": 0}
-        if self._skip_retained(ledger, task_id, item_id, str(item.get("category") or "recorder"), choice, item.get("sha1"), retained):
+        if self._skip_retained(
+            ledger, task_id, item_id, str(item.get("category") or "recorder"), choice, item.get("sha1"), retained,
+            path=choice["actualPath"] if choice and choice["actualPath"] else rel_path_display,
+        ):
             companion_ok = True
-            if choice and valid_sha1(item.get("sha1")) and item["sha1"].lower() == choice["cloudSha1"]:
+            if (choice and choice["action"] == "keep_local" and valid_sha1(item.get("sha1"))
+                    and item["sha1"].lower() == choice["cloudSha1"]):
                 companion_ok = publish_companion()
             stats["failed" if retained["failed"] or not companion_ok else "skipped"] += 1
             _emit_rec_progress()
@@ -3514,15 +3813,6 @@ class MiCloudBackupService:
             _emit_rec_progress()
             return
 
-        category = str(item.get("category") or "recorder")
-        if category not in VALID_RECORDER_CATEGORIES:
-            category = "recorder"
-        file_name = sanitize_media_filename(
-            str(item.get("fileName") or ""),
-            item_id,
-            str(item.get("mimeType") or ""),
-        )
-        recorded_at_ms = _safe_date_taken_ms(item.get("recordedAtMs"))
         raw_size = item.get("size")
         item_total_bytes = (
             int(raw_size)
@@ -3532,16 +3822,9 @@ class MiCloudBackupService:
         _emit_rec_progress(phase="downloading", current_file=file_name)
 
         root_logical, _ = self.sandbox.normalize_logical_and_host_path(str(task["targetDir"]))
-        rel_parts = compute_recorder_rel_path(
-            str(task.get("dirPreset") or "category_ym"),
-            category,
-            file_name,
-            recorded_at_ms,
-        )
         dir_parts = rel_parts[:-1]
         dest_logical = f"{root_logical.rstrip('/')}/{'/'.join(dir_parts)}" if dir_parts else root_logical
         _, dest_dir = self.sandbox.normalize_logical_and_host_path(dest_logical)
-        rel_path_display = "/".join(rel_parts)
         self._prepare_pending_root_for_write(task, dest_logical, consume=False)
 
         def _ensure_dir() -> Path:
@@ -3693,8 +3976,14 @@ class MiCloudBackupService:
         size = max(0, int(item.get("size") or 0))
         if size == 0 and not sha1:
             sha1 = EMPTY_SHA1
-        choice = ledger.get_rebuild_decision(task_id, file_id)
-        if self._skip_retained(ledger, task_id, file_id, top_folder_id or DRIVE_ROOT_FOLDER_ID, choice, sha1, stats):
+        target_key = "/".join(rel_segs)
+        choice = self._release_if_renamed_keep_local(
+            ledger, task, file_id, ledger.get_rebuild_decision(task_id, file_id), target_key,
+        )
+        if self._skip_retained(
+            ledger, task_id, file_id, top_folder_id or DRIVE_ROOT_FOLDER_ID, choice, sha1, stats,
+            path=choice["actualPath"] if choice and choice["actualPath"] else target_key,
+        ):
             return
         if choice:
             rel_segs = tuple(choice["actualPath"].split("/"))
@@ -4171,6 +4460,8 @@ class MiCloudBackupService:
         # Never read a retained original as the baseline for a generated master archive.
         name = f"{kind}_archive.json"
         choice = ledger.get_rebuild_decision(task_id, f"{kind}:json")
+        if choice and choice["action"] == "pending_conflict":
+            return None
         if choice and choice["action"] == "keep_both":
             name = choice["actualPath"]
         if ledger.is_rebuild_path_retained(task_id, name, item_id=f"{kind}:json"):
@@ -6317,6 +6608,10 @@ class MiCloudBackupService:
                     raise TaskCancelledError("任务已停止")
                 item_id = str(entry["itemId"])
                 action = str(entry["action"])
+                if ledger.is_rebuild_conflict_pending(task_id, item_id):
+                    failed_errors[item_id] = "请在重建冲突列表中处理该项"
+                    stats["failed"] += 1
+                    continue
                 if item_id in media_sides:
                     try:
                         result = repair_side(item_id, action)
@@ -7073,6 +7368,8 @@ class MiCloudBackupService:
         stats = {"downloaded": 0, "skipped": 0, "failed": 0, "bytes": 0}
         status = "succeeded"
         message = ""
+        rebuild_completed = False
+        local_only_path = ""
         extra_data = dict(extra or {})
 
         try:
@@ -7102,7 +7399,26 @@ class MiCloudBackupService:
                     self._prepare_pending_root_for_write(
                         task, str(task.get("targetDir") or ""), consume=False
                     )
-            if mode == "verify":
+            if mode in ("rebuild_sync", "resolve_conflicts"):
+                # The worker owns a snapshot of the persisted task. Revalidate
+                # its roots before each provider write.
+                check_ownership = self._make_rebuild_ownership_checker(task, cancel_event)
+
+                if mode == "rebuild_sync":
+                    status, message, completed, report_path = self.rebuild_provider.run(
+                        task, ledger=ledger, cancel=cancel_event, check_ownership=check_ownership,
+                        progress=self._update_progress, stats=stats, run_id=run_id,
+                    )
+                    if report_path:
+                        ledger.set_run_local_only_report(run_id, report_path)
+                        local_only_path = report_path
+                    rebuild_completed = completed
+                else:
+                    status, message = self.rebuild_provider.resolve_conflicts(
+                        task, ledger=ledger, cancel=cancel_event, check_ownership=check_ownership,
+                        progress=self._update_progress, stats=stats, actions=extra_data.get("actions", []),
+                    )
+            elif mode == "verify":
                 verify_mode = str(extra_data.get("verifyMode") or "quick")
                 with self._lock:
                     acct_meta = self._accounts_meta.get(account_id) or {}
@@ -7149,13 +7465,17 @@ class MiCloudBackupService:
                             stats=stats,
                         )
                     elif mode == "retry_failed":
-                        failed_rows = ledger.list_failed_items(task_id, include_payload=True, limit=500)
-                        total_items = len(failed_rows)
+                        handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
+                        failed_rows = [
+                            r for r in ledger.list_failed_items(task_id, include_payload=True, limit=500, include_conflicts=False)
+                            if str(r["itemId"]) not in handled_incomplete
+                        ]
+                        total_items = len(failed_rows) + len(handled_incomplete)
                         self._update_progress(
                             phase="downloading" if total_items > 0 else "preparing",
-                            processed=0,
+                            processed=len(handled_incomplete),
                             totalItems=total_items,
-                            percent=0.0 if total_items > 0 else 100.0,
+                            percent=0.0 if failed_rows else 100.0,
                         )
                         for row in failed_rows:
                             if cancel_event.is_set():
@@ -7212,9 +7532,12 @@ class MiCloudBackupService:
                             totalItems=total_items,
                             percent=_compute_progress_percent(0, total_items, allow_complete=(total_items == 0)),
                         )
+                        handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
                         for item in eligible:
                             if cancel_event.is_set():
                                 raise TaskCancelledError("任务已停止")
+                            if str(item.get("id") or "").strip() in handled_incomplete:
+                                continue
                             self._process_single_recording(
                                 task=task,
                                 client=client,
@@ -7249,18 +7572,22 @@ class MiCloudBackupService:
                             stats=stats,
                         )
                     elif mode == "retry_failed":
-                        failed_rows = ledger.list_failed_items(task_id, include_payload=True, limit=500)
+                        handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
+                        failed_rows = [
+                            r for r in ledger.list_failed_items(task_id, include_payload=True, limit=500, include_conflicts=False)
+                            if str(r["itemId"]) not in handled_incomplete
+                        ]
                         all_nodes = ledger.list_drive_nodes(task_id)
                         folder_map = {str(n["id"]): n for n in all_nodes if n.get("type") == "folder"}
                         node_map = {str(n["id"]): n for n in all_nodes}
                         segment_map = _drive_segment_map(ledger, task_id, all_nodes, old_rows) if all_nodes else {}
                         path_claims = _DrivePathClaims(ledger, task_id, old_rows)
-                        total_items = len(failed_rows)
+                        total_items = len(failed_rows) + len(handled_incomplete)
                         self._update_progress(
                             phase="downloading" if total_items > 0 else "preparing",
-                            processed=0,
+                            processed=len(handled_incomplete),
                             totalItems=total_items,
-                            percent=0.0 if total_items > 0 else 100.0,
+                            percent=0.0 if failed_rows else 100.0,
                         )
                         for row in failed_rows:
                             if cancel_event.is_set():
@@ -7382,9 +7709,12 @@ class MiCloudBackupService:
                             totalItems=total_items,
                             percent=_compute_progress_percent(0, total_items, allow_complete=(total_items == 0)),
                         )
+                        handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
                         for node, rel_segs, top_fid in eligible_files:
                             if cancel_event.is_set():
                                 raise TaskCancelledError("任务已停止")
+                            if str(node.get("id") or "") in handled_incomplete:
+                                continue
                             self._process_single_drive_file(
                                 task=task,
                                 client=client,
@@ -7489,13 +7819,17 @@ class MiCloudBackupService:
                             stats=stats,
                         )
                     elif mode == "retry_failed":
-                        failed_rows = ledger.list_failed_items(task_id, include_payload=True, limit=500)
-                        total_items = len(failed_rows)
+                        handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
+                        failed_rows = [
+                            r for r in ledger.list_failed_items(task_id, include_payload=True, limit=500, include_conflicts=False)
+                            if str(r["itemId"]) not in handled_incomplete
+                        ]
+                        total_items = len(failed_rows) + len(handled_incomplete)
                         self._update_progress(
                             phase="downloading" if total_items > 0 else "preparing",
-                            processed=0,
+                            processed=len(handled_incomplete),
                             totalItems=total_items,
-                            percent=0.0 if total_items > 0 else 100.0,
+                            percent=0.0 if failed_rows else 100.0,
                         )
                         for row in failed_rows:
                             if cancel_event.is_set():
@@ -7559,6 +7893,7 @@ class MiCloudBackupService:
                                 else None
                             ),
                         )
+                        handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
                         for t_idx, alb_id in enumerate(personal_targets):
                             is_last_target = (t_idx == len(personal_targets) - 1) and not shared_targets
                             sync_tag = ledger.get_cursor(task_id, alb_id)
@@ -7606,6 +7941,8 @@ class MiCloudBackupService:
                                 for item in eligible:
                                     if cancel_event.is_set():
                                         raise TaskCancelledError("任务已停止")
+                                    if str(item.get("id") or item.get("sharedGalleryId") or "").strip() in handled_incomplete:
+                                        continue
                                     self._process_single_item(
                                         task=task,
                                         client=client,
@@ -7641,6 +7978,8 @@ class MiCloudBackupService:
                                 for item in eligible:
                                     if cancel_event.is_set():
                                         raise TaskCancelledError("任务已停止")
+                                    if str(item.get("id") or item.get("sharedGalleryId") or "").strip() in handled_incomplete:
+                                        continue
                                     self._process_single_item(
                                         task=task,
                                         client=client,
@@ -7679,6 +8018,17 @@ class MiCloudBackupService:
                 message = f"异常补拉已停止：已恢复 {stats['downloaded']}，跳过 {stats['skipped']}"
             else:
                 message = f"任务已停止：已完成 {stats['downloaded']}，跳过 {stats['skipped']}"
+        except RebuildError as exc:
+            status = "cancelled" if exc.code == "REBUILD_CANCELLED" else "failed"
+            if isinstance(exc, RebuildUserError):
+                message = str(exc)
+            elif mode == "resolve_conflicts":
+                message = ("冲突处理已停止，请在失败列表中重新选择。"
+                           if status == "cancelled" else "冲突处理未完成，请刷新失败列表并重试。")
+            else:
+                message = ("原位重建已停止，重新运行任务可以继续。"
+                           if status == "cancelled" else "原位重建未完成，请检查目录与云端数据后重试。")
+            self._log(logging.WARNING, "rebuild_not_completed", error_code=exc.code)
         except E2eeError as exc:
             status = "e2ee_required" if exc.code == "E2EE_UNLOCK_REQUIRED" else "failed"
             message = str(exc)
@@ -7710,13 +8060,33 @@ class MiCloudBackupService:
             self._prune_runs_to_limit(retain_limit)
         except sqlite3.Error as exc:
             self._log(logging.WARNING, "run_finish_ledger_error", task_id=task_id, exc_type=type(exc).__name__)
-        if mode not in ("verify", "repair"):
+        if mode not in ("verify", "repair", "resolve_conflicts"):
             with self._lock:
                 if task_id in self._tasks:
-                    self._tasks[task_id]["lastRunAt"] = _now_ts()
-                    self._tasks[task_id]["lastRunStatus"] = status
-                    self._tasks[task_id]["lastRunMessage"] = message
+                    current_task = self._tasks[task_id]
+                    current_task["lastRunAt"] = _now_ts()
+                    # An explicit stop is durable as soon as the request returns;
+                    # a later service shutdown must not turn it into an auto-resume.
+                    explicitly_stopped = (mode == "rebuild_sync" and not rebuild_completed
+                                          and current_task.get("lastRunStatus") == "cancelled")
+                    if not explicitly_stopped:
+                        current_task["lastRunStatus"] = ("interrupted" if mode == "rebuild_sync"
+                            and status == "cancelled" and self._stop_event.is_set() else status)
+                        current_task["lastRunMessage"] = message
+                    if mode == "rebuild_sync" and rebuild_completed:
+                        current_task.pop("rebuildPending", None)
                     self._save_config_locked()
+        if mode == "rebuild_sync" and rebuild_completed and local_only_path and self._notifier is not None:
+            try:
+                self._notifier.upsert(
+                    self._notif_id(task_id, "local_only"), title="原位重建文件清单",
+                    status="succeeded", stage="发现仅本地文件", progress_mode="determinate", percent=100.0,
+                    detail=f"任务‘{task_name}’重建时发现一些存在于本地，但不包含在云端的文件，可前往‘{local_only_path}’查看文件清单。",
+                )
+            except Exception:
+                pass
+        if mode == "rebuild_sync" and rebuild_completed:
+            self._reconcile_realtime()
         self._notify_terminal(
             task_id,
             task_name,
@@ -7733,7 +8103,7 @@ class MiCloudBackupService:
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
             with self._queue_cond:
-                while (not self._queue or self.rebuild.busy()) and not self._stop_event.is_set():
+                while not self._queue and not self._stop_event.is_set():
                     self._queue_cond.wait(timeout=1.0)
                 if self._stop_event.is_set():
                     return
@@ -7790,7 +8160,7 @@ class MiCloudBackupService:
                     t_type = str(t.get("taskType") or "gallery")
                     if t_type not in TASK_TYPE_WATERMARKS:
                         continue
-                    if not t.get("enabled", True) or not t.get("realtimeEnabled", False):
+                    if not t.get("enabled", True) or not t.get("realtimeEnabled", False) or t.get("rebuildPending"):
                         continue
                     aid_key = str(t.get("accountId") or "")
                     if aid_key:
@@ -7874,6 +8244,7 @@ class MiCloudBackupService:
                 and str(t.get("taskType") or "gallery") in target_types
                 and bool(t.get("enabled", True))
                 and bool(t.get("realtimeEnabled", False))
+                and not bool(t.get("rebuildPending", False))
                 and not (
                     only_todo_wm
                     and str(t.get("taskType") or "") == "note"
@@ -7898,6 +8269,7 @@ class MiCloudBackupService:
                     or str(meta.get("status") or "ok") == "auth_expired"
                     or not bool(task.get("enabled", True))
                     or not bool(task.get("realtimeEnabled", False))
+                    or bool(task.get("rebuildPending", False))
                 ):
                     return
                 res = self.enqueue_task(tid, mode="sync", trigger_type="realtime")
@@ -7962,7 +8334,6 @@ class MiCloudBackupService:
         """Signal work to stop before the SDK drains already accepted requests."""
         with self._lock:
             self._stop_event.set()
-            self.rebuild.interrupt()
         with self._queue_cond:
             if self._active_job is not None:
                 self._active_job["cancel"].set()
@@ -7986,7 +8357,7 @@ class MiCloudBackupService:
                 lambda: self._active_job is None, timeout=max(0.0, deadline - time.monotonic())
             )
         current = threading.current_thread()
-        threads = (self._worker_thread, self._scheduler_thread, self.rebuild.thread)
+        threads = (self._worker_thread, self._scheduler_thread)
         for thread in threads:
             if thread is not None and thread is not current:
                 thread.join(timeout=max(0.0, deadline - time.monotonic()))

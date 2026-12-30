@@ -9,7 +9,7 @@ import re
 import stat
 import tempfile
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import BinaryIO, Callable, ContextManager, Iterable, Mapping
 
@@ -174,6 +174,15 @@ def _check_root_aliases(sandbox: DataPoolSandbox, root: Path) -> None:
         parent = parent / segment
 
 
+def _stat_entry(path: Path, rel: str) -> LocalEntry:
+    st = path.lstat()
+    if stat.S_ISDIR(st.st_mode):
+        return LocalEntry(rel, "directory", 0, None, _stamp(st))
+    if not stat.S_ISREG(st.st_mode):
+        raise RebuildError("not a regular file or directory")
+    return LocalEntry(rel, "file", st.st_size, None, _stamp(st))
+
+
 def _inspect(path: Path, rel: str, *, cancel_event=None) -> tuple[LocalEntry, None]:
     before = path.lstat()
     if stat.S_ISDIR(before.st_mode):
@@ -203,7 +212,7 @@ def _inspect(path: Path, rel: str, *, cancel_event=None) -> tuple[LocalEntry, No
     return LocalEntry(rel, "file", size, hasher.hexdigest(), _stamp(before)), None
 
 
-def _scan(sandbox: DataPoolSandbox, logical_root: str, root: Path, *, cancel_event=None, excluded_subtree=""
+def _scan(sandbox: DataPoolSandbox, logical_root: str, root: Path, *, cancel_event=None, excluded_subtree="", skip_history=False
           ) -> tuple[dict[str, LocalEntry], tuple[int, ...] | None, list[ScanIssue]]:
     local: dict[str, LocalEntry] = {}
     issues: list[ScanIssue] = []
@@ -237,7 +246,7 @@ def _scan(sandbox: DataPoolSandbox, logical_root: str, root: Path, *, cancel_eve
                 if key in siblings:
                     issues.append(ScanIssue(child_rel, "SMB-equivalent sibling: " + siblings[key]))
                 siblings[key] = name
-                if child_rel == excluded_subtree:
+                if child_rel == excluded_subtree or (skip_history and not rel and drive_smb_name_key(name) == "_history"):
                     continue  # Private destination has its own independent scan.
                 try:
                     # Known downloader scratch is neither backup content nor ours to clean.
@@ -251,7 +260,7 @@ def _scan(sandbox: DataPoolSandbox, logical_root: str, root: Path, *, cancel_eve
                         if stat.S_ISREG((parent / name).lstat().st_mode):
                             continue
                     child = _checked_path(sandbox, root, logical_root, child_rel)
-                    item, _ = _inspect(child, child_rel, cancel_event=cancel_event)
+                    item = _stat_entry(child, child_rel)
                     if item.kind == "directory":
                         if item.stamp[0] != root_stamp[0]:
                             raise RebuildError("nested filesystem is outside this scan")
@@ -284,13 +293,19 @@ def _matches(cloud: CloudEntry, local: LocalEntry, evidence: set) -> bool:
     return (cloud.item_id, local.rel_path, cloud_sha, local.sha1, local.size) in evidence
 
 
+def _plausible_match(cloud: CloudEntry, local: LocalEntry, evidence: set) -> bool:
+    if not _known_metadata(cloud):
+        return False
+    return local.size == cloud.size or (cloud.item_id, local.rel_path, cloud.sha1.lower(), local.size) in evidence
+
+
 def plan_rebuild(
     sandbox: DataPoolSandbox, logical_root: str, manifest: Iterable[CloudEntry], *,
     manifest_complete: bool, check_ownership: Callable[[str], None],
     evidence: Iterable[LedgerEvidence] = (),
-    cancel_event=None, excluded_subtree: str = "",
+    cancel_event=None, excluded_subtree: str = "", only_ids=None, progress=None, known_local=None,
 ) -> RebuildPlan:
-    """Only reads disk. Cloud paths must come from the task's existing path allocator,
+    """Inspect metadata once; read bytes only for plausible matches. Cloud paths must come from the task's existing path allocator,
     including Drive reservations, not be guessed by matching file names."""
     sandbox.ensure_pool_ready()
     logical_root, root = sandbox.normalize_logical_and_host_path(logical_root)
@@ -298,6 +313,7 @@ def plan_rebuild(
     manifest = tuple(sorted(manifest, key=lambda e: (str(e.rel_path), str(e.item_id))))
     evidence = tuple(evidence)
     evidence_index = _evidence_index(evidence)
+    plausible_evidence = {(iid, rel, sha, size) for iid, rel, sha, _, size in evidence_index}
     local, root_stamp, issues = _scan(sandbox, logical_root, root, cancel_event=cancel_event, excluded_subtree=excluded_subtree)
     try:
         _check_root_aliases(sandbox, root)
@@ -356,6 +372,10 @@ def plan_rebuild(
     }
     for rel in sorted(local.keys() | cloud.keys()):
         c, l = cloud.get(rel), local.get(rel)
+        if cancel_event is not None and cancel_event.is_set():
+            raise RebuildError("rebuild cancelled", code="REBUILD_CANCELLED")
+        if progress and c and c.kind == "file" and (only_ids is None or c.item_id in only_ids):
+            progress(rel)
         key = _key(rel)
         if any(key[:n] in uncertain for n in range(1, len(key) + 1)):
             status, reason = "unknown", "physical path could not be verified"
@@ -369,10 +389,29 @@ def plan_rebuild(
             status, reason = "unknown", "cloud file lacks a valid size or SHA-1"
         elif l is None:
             status, reason = "cloud_only", ""
-        elif l.kind == "directory" or _matches(c, l, evidence_index):
+        elif l.kind == "directory":
             status, reason = "identical", ""
+        elif only_ids is not None and c.item_id not in only_ids:
+            status, reason = "deferred", ""
+        elif _plausible_match(c, l, plausible_evidence):
+            try:
+                hashed = (known_local or {}).get(logical_root + "/" + rel)
+                if hashed is None or hashed.stamp != l.stamp:
+                    hashed, _ = _inspect(_checked_path(sandbox, root, logical_root, rel), rel,
+                                         cancel_event=cancel_event)
+                else:
+                    hashed = replace(hashed, rel_path=rel)
+                if hashed.stamp != l.stamp:
+                    raise RebuildError("file changed during rebuild")
+                l = hashed
+                status, reason = ("identical", "") if _matches(c, l, evidence_index) else ("different", "content mismatch")
+            except (OSError, RebuildError, MiCloudError) as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise
+                status, reason = "unknown", "local data could not be verified"
+                issues.append(ScanIssue(rel, f"cannot verify: {type(exc).__name__}"))
         else:
-            status, reason = "different", "content mismatch"
+            status, reason = "different", "size mismatch"
         entries.append(PlanEntry(rel, status, c, l, reason))
     return RebuildPlan(logical_root, root, manifest, manifest_complete is True, evidence,
                        root_stamp, tuple(entries), tuple(issues), excluded_subtree)
@@ -399,10 +438,10 @@ def _validate_destination(sandbox: DataPoolSandbox, plan: RebuildPlan, rel: str,
                           expected: LocalEntry | None, parents: dict[str, tuple[int, ...]], *, cancel_event=None) -> Path:
     path = _destination_path(sandbox, plan, rel, parents)
     try:
-        actual, _ = _inspect(path, rel, cancel_event=cancel_event)
+        actual = _stat_entry(path, rel)
     except FileNotFoundError:
         actual = None
-    if actual != expected:
+    if (actual is None) != (expected is None) or (actual and actual.stamp != expected.stamp):
         raise RebuildError("local path changed since confirmation", code="REBUILD_CHANGED")
     return path
 
@@ -456,22 +495,6 @@ def _history_source(path: Path, original: LocalEntry):
             raise RebuildError("local file changed during history copy", code="REBUILD_CHANGED")
 
 
-def apply_rebuild(sandbox: DataPoolSandbox, plan: RebuildPlan, *, confirmed: bool,
-                  current_manifest: Iterable[CloudEntry], manifest_complete: bool,
-                  check_ownership: Callable[[str], None], cancel_event=None, **options) -> RebuildResult:
-    """Revalidate a standalone plan. Production revalidates all roots together before any writes."""
-    if confirmed is not True:
-        raise RebuildError("explicit confirmation required")
-    if not plan.complete:
-        raise RebuildError("cannot apply an incomplete or ambiguous scan", code="REBUILD_INCOMPLETE")
-    current = plan_rebuild(sandbox, plan.logical_root, current_manifest,
-                           manifest_complete=manifest_complete, check_ownership=check_ownership,
-                           evidence=plan.evidence, cancel_event=cancel_event, excluded_subtree=plan.excluded_subtree)
-    if current != plan:
-        raise RebuildError("local scan or cloud manifest changed since confirmation", code="REBUILD_CHANGED")
-    return apply_validated_root(sandbox, current, check_ownership=check_ownership, cancel_event=cancel_event, **options)
-
-
 def apply_validated_root(
     sandbox: DataPoolSandbox, plan: RebuildPlan, *,
     decisions: Mapping[str, str], fetch: Callable[[CloudEntry], bytes | ContextManager[BinaryIO]],
@@ -483,8 +506,9 @@ def apply_validated_root(
     allow_copy_destination: Callable[[CloudEntry, str], bool] | None = None,
     companions: Mapping[str, tuple[str, str]] | None = None,
     dependencies: Mapping[str, Iterable[str]] | None = None, bind_paths=None,
+    defer_paths=(), selected_ids=None, on_progress=None, on_failure=None,
 ) -> RebuildResult:
-    """Apply a just-revalidated root while its owner holds the task reservation."""
+    """Execute the current background plan, publishing each verified item promptly."""
     if not plan.complete:
         raise RebuildError("cannot apply an incomplete or ambiguous scan", code="REBUILD_INCOMPLETE")
     conflict_paths = {e.rel_path for e in plan.entries if e.status in ("different", "unknown", "type_conflict")}
@@ -496,6 +520,12 @@ def apply_validated_root(
     actions: list[tuple[PlanEntry, str]] = []
     blocked: list[str] = []
     for entry in plan.entries:
+        if entry.rel_path in defer_paths or entry.status == "deferred":
+            actions.append((entry, "defer"))
+            continue
+        if selected_ids is not None and (not entry.cloud or entry.cloud.item_id not in selected_ids):
+            actions.append((entry, "defer"))
+            continue
         if any(entry.rel_path.startswith(parent + "/") for parent in blocked):
             if decisions.get(entry.rel_path, "keep_local") != "keep_local":
                 raise RebuildError("child decision conflicts with retained parent: " + entry.rel_path)
@@ -506,7 +536,7 @@ def apply_validated_root(
             if choice is None:
                 raise RebuildError("conflict requires an explicit decision: " + entry.rel_path)
             if entry.status in ("type_conflict", "unknown"):
-                if choice != "keep_local" or entry.local is None:
+                if choice != "keep_local":
                     raise RebuildError("conflict requires manual resolution: " + entry.rel_path)
                 if entry.status == "type_conflict":
                     blocked.append(entry.rel_path)
@@ -523,13 +553,42 @@ def apply_validated_root(
                     changed_links.intersection(dependencies.get(e.cloud.item_id, ())) else action)
                    for e, action in actions]
 
-    # No disk or ledger writes occur before the complete scan and decision validation.
-    local = {e.rel_path: e.local for e in plan.entries if e.local is not None}
+    # Archive requires a digest even when the original size was different.
+    # Read those bytes only after an explicit keep_cloud decision, never in the background classification.
+    inspected = []
+    for entry, action in actions:
+        if action == "keep_cloud" and entry.local and not entry.local.sha1:
+            if on_progress:
+                on_progress(entry.rel_path, advance=False)
+            hashed, _ = _inspect(_checked_path(sandbox, plan.host_root, plan.logical_root, entry.rel_path),
+                                 entry.rel_path, cancel_event=cancel_event)
+            if hashed.stamp != entry.local.stamp:
+                raise RebuildError("local data changed before history copy", code="REBUILD_CHANGED")
+            entry = replace(entry, local=hashed)
+        inspected.append((entry, action))
+    actions = inspected
+    local = {e.rel_path: e.local for e, _ in actions if e.local is not None}
     parents = {p: item.stamp for p, item in local.items() if item.kind == "directory"}
     local_keys = {_key(rel): rel for rel in local}
     unavailable = {_key(e.rel_path) for e in plan.entries if e.cloud is not None}
     verified: list[VerifiedItem] = []
     retained: list[str] = []
+
+    def remember(item):
+        verified.append(item)
+        record_verified((item,))
+
+    def inspect_candidate(rel):
+        entry = local.get(rel)
+        if entry is not None and entry.kind == "file" and not entry.sha1:
+            if on_progress:
+                on_progress(rel, advance=False)
+            hashed, _ = _inspect(_checked_path(sandbox, plan.host_root, plan.logical_root, rel),
+                                 rel, cancel_event=cancel_event)
+            if hashed.stamp != entry.stamp:
+                raise RebuildError("copy changed during rebuild", code="REBUILD_CHANGED")
+            local[rel] = entry = hashed
+        return entry
 
     def ensure_parent(rel: str) -> None:
         if cancel_event is not None and cancel_event.is_set():
@@ -571,9 +630,10 @@ def apply_validated_root(
                 with os.fdopen(fd, "wb") as output:
                     _stream_to_staging(stream, output, size=size, sha1=sha1, cancel_event=cancel_event)
                     output.flush()
-            raw_item, _ = _inspect(staged, rel, cancel_event=cancel_event)
-            if (raw_item.size, raw_item.sha1) != (size, sha1.lower()):
+            raw_stat = _stat_entry(staged, rel)
+            if raw_stat.kind != "file" or raw_stat.size != size:
                 raise RebuildError("staged file failed verification")
+            raw_item = LocalEntry(rel, "file", size, sha1.lower(), raw_stat.stamp)
             if cloud_entry is not None and prepare_download is not None:
                 prepare_download(cloud_entry, staged)
                 staged_item, _ = _inspect(staged, rel, cancel_event=cancel_event)
@@ -584,8 +644,15 @@ def apply_validated_root(
             def publish() -> LocalEntry:
                 ensure_parent(rel)
                 _validate_destination(sandbox, plan, rel, expected, parents, cancel_event=cancel_event)
+                before = _stat_entry(staged, rel)
                 _publish_verified_file(staged, target, owner_ids, cancel_event, overwrite=expected is not None)
-                written, _ = _inspect(target, rel, cancel_event=cancel_event)
+                written = _stat_entry(target, rel)
+                # Rename publishes the existing verified inode; the NAS fallback
+                # copies to a new inode and must still verify that copied content.
+                if written.stamp[:2] == before.stamp[:2]:
+                    written = LocalEntry(rel, "file", written.size, staged_item.sha1, written.stamp)
+                else:
+                    written, _ = _inspect(target, rel, cancel_event=cancel_event)
                 if (written.size, written.sha1) != (staged_item.size, staged_item.sha1):
                     raise RebuildError("published file failed verification")
                 return written
@@ -615,8 +682,9 @@ def apply_validated_root(
 
     companions = companions or {}
     children = {}
-    for item in plan.entries:
-        if item.cloud and item.cloud.item_id in companions:
+    for item, action in actions:
+        # A companion already kept locally is outside the current copy decision.
+        if action not in ("defer", "keep_local") and item.cloud and item.cloud.item_id in companions:
             parent_id, ext = companions[item.cloud.item_id]
             if not ext.startswith(".") or "/" in ext:
                 raise RebuildError("invalid companion suffix")
@@ -651,16 +719,18 @@ def apply_validated_root(
             if action == "keep_both":
                 for child, ext in children.get(c.item_id, ()):
                     dest = candidate + ext
+                    if allow_copy_destination is not None and not allow_copy_destination(child.cloud, dest):
+                        break
                     _checked_path(sandbox, plan.host_root, plan.logical_root, dest)
                     k = _key(dest)
-                    old = local.get(dest)
+                    old = inspect_candidate(dest)
                     if k in unavailable or (k in local_keys and (not old or old.kind != "file" or
                             (old.size, old.sha1) != (child.cloud.size, child.cloud.sha1))):
                         break
                     linked.append((child.rel_path, dest, old))
                 if len(linked) != len(children.get(c.item_id, ())):
                     continue
-            existing = local.get(candidate)
+            existing = inspect_candidate(candidate)
             if key in local_keys:
                 if existing is None or existing.kind != "file":
                     continue
@@ -669,7 +739,7 @@ def apply_validated_root(
                     # before its ledger transaction failed. Do not trust the
                     # name or allocate another suffix on every retry; re-create
                     # the checked representation and compare its actual bytes.
-                    if (changed_links.intersection((dependencies or {}).get(c.item_id, ()))
+                    if ((dependencies or {}).get(c.item_id)
                             or not _matches(c, existing, evidence_index)):
                         recheck_copies.add(rel)
                 elif (existing.size, existing.sha1) != (size, content_sha):
@@ -686,11 +756,19 @@ def apply_validated_root(
 
     if bind_paths:
         bind_paths({e.cloud.item_id: (copies[e.rel_path][0] if action == "keep_both" else e.rel_path)
-                    for e, action in actions if e.cloud and e.cloud.kind == "file" and action != "keep_local"
+                    for e, action in actions if e.cloud and e.cloud.kind == "file" and action not in ("keep_local", "defer")
                     and e.rel_path not in companion_copies})
 
+    # Rendered dependents (e.g. a note linking to an attachment) are
+    # published only after their referenced items.
+    actions.sort(key=lambda pair: bool(pair[0].cloud and (dependencies or {}).get(pair[0].cloud.item_id)))
+    failed_ids = set()
     for entry, action in actions:
         rel, c, l = entry.rel_path, entry.cloud, entry.local
+        if on_progress and c and c.kind == "file" and (selected_ids is None or c.item_id in selected_ids):
+            on_progress(rel)
+        if c and c.item_id in companions and companions[c.item_id][0] in failed_ids:
+            continue  # Normal retry for a missing primary also restores its sidecar.
         if rel in companion_copies:
             # The original sidecar belongs to the retained original. Put the
             # generated sidecar next to the chosen media copy, even on retries.
@@ -706,9 +784,9 @@ def apply_validated_root(
                 src = io.BytesIO(raw) if isinstance(raw, bytes) else raw
                 with stage(destination, src, size=c.size, sha1=c.sha1, cloud_entry=c) as (publish, _):
                     written = publish()
-            verified.append(_verified(c, destination, written))
+            remember(_verified(c, destination, written))
             continue
-        if action in ("local_only", "keep_local"):
+        if action in ("local_only", "keep_local", "defer"):
             if l is not None:
                 retained.append(rel)
             continue
@@ -723,7 +801,7 @@ def apply_validated_root(
         if action == "identical":
             ensure_parent(rel)
             _validate_destination(sandbox, plan, rel, l, parents, cancel_event=cancel_event)
-            verified.append(_verified(c, rel, l))
+            remember(_verified(c, rel, l))
             continue
         # Download and verify before writing history or replacing the original.
         expected = l if action == "keep_cloud" else None
@@ -735,40 +813,55 @@ def apply_validated_root(
             if existing is not None and rel not in recheck_copies:
                 ensure_parent(destination)
                 _validate_destination(sandbox, plan, destination, existing, parents, cancel_event=cancel_event)
-                verified.append(_verified(c, destination, existing))
+                remember(_verified(c, destination, existing))
                 retained.append(rel)
                 continue
             expected = existing
         # Opening a provider is deliberately after validation of its destination.
         ensure_parent(destination)
         _validate_destination(sandbox, plan, destination, expected, parents, cancel_event=cancel_event)
-        raw = fetch(c)
-        source = io.BytesIO(raw) if isinstance(raw, bytes) else raw
-        if not hasattr(source, "__enter__") or not hasattr(source, "__exit__"):
-            raise RebuildError("cloud provider must return a context-managed stream")
-        with stage(destination, source, size=c.size, sha1=c.sha1,
-                   expected=expected, cloud_entry=c) as (publish, staged_item):
-            if action == "keep_cloud":
-                path = _validate_destination(sandbox, plan, rel, l, parents, cancel_event=cancel_event)
-                archive, existing_archive = copies[rel]
-                if existing_archive is None:
-                    with stage(archive, _history_source(path, l), size=l.size, sha1=l.sha1) as (save, _):
-                        save()
+        try:
+            raw = fetch(c)
+            source = io.BytesIO(raw) if isinstance(raw, bytes) else raw
+            if not hasattr(source, "__enter__") or not hasattr(source, "__exit__"):
+                raise RebuildError("cloud provider must return a context-managed stream")
+            with stage(destination, source, size=c.size, sha1=c.sha1,
+                       expected=expected, cloud_entry=c) as (publish, staged_item):
+                if action == "keep_cloud":
+                    path = _validate_destination(sandbox, plan, rel, l, parents, cancel_event=cancel_event)
+                    archive, existing_archive = copies[rel]
+                    if existing_archive is None:
+                        with stage(archive, _history_source(path, l), size=l.size, sha1=l.sha1) as (save, _):
+                            save()
+                    else:
+                        ensure_parent(archive)
+                        _validate_destination(sandbox, plan, archive, existing_archive, parents, cancel_event=cancel_event)
+                    retained.append(archive)
+                if action == "keep_both":
+                    _validate_destination(sandbox, plan, rel, l, parents, cancel_event=cancel_event)
+                    retained.append(rel)
+                if rel in recheck_copies:
+                    if (staged_item.size, staged_item.sha1) != (expected.size, expected.sha1):
+                        raise RebuildError("existing transformed copy does not match the verified output; resolve manually")
+                    _validate_destination(sandbox, plan, destination, expected, parents, cancel_event=cancel_event)
+                    written = expected
                 else:
-                    ensure_parent(archive)
-                    _validate_destination(sandbox, plan, archive, existing_archive, parents, cancel_event=cancel_event)
-                retained.append(archive)
-            if action == "keep_both":
-                _validate_destination(sandbox, plan, rel, l, parents, cancel_event=cancel_event)
-                retained.append(rel)
-            if rel in recheck_copies:
-                if (staged_item.size, staged_item.sha1) != (expected.size, expected.sha1):
-                    raise RebuildError("existing transformed copy does not match the verified output; resolve manually")
-                _validate_destination(sandbox, plan, destination, expected, parents, cancel_event=cancel_event)
-                written = expected
-            else:
-                written = publish()
-        verified.append(_verified(c, destination, written))
+                    written = publish()
+        except (MiCloudError, RebuildError, OSError) as exc:
+            if (on_failure is None or action != "cloud_only" or getattr(exc, "code", "") in
+                    ("AUTH_EXPIRED", "E2EE_UNLOCK_REQUIRED", "DRIVE_PRIVACY_WITHDRAWN", "REBUILD_CANCELLED")
+                    or (cancel_event is not None and cancel_event.is_set())):
+                raise
+            target = _checked_path(sandbox, plan.host_root, plan.logical_root, destination)
+            if target.exists() or target.is_symlink():
+                # Publication may already have affected the disk. Keep the
+                # rebuild pending so a future run reclassifies actual bytes.
+                raise
+            if not on_failure(entry, exc):
+                raise
+            failed_ids.add(c.item_id)
+            continue
+        remember(_verified(c, destination, written))
 
     # Re-check every verified file before publishing any verified records.
     check_ownership(plan.logical_root)
@@ -776,8 +869,8 @@ def apply_validated_root(
     for item in verified:
         ensure_parent(item.rel_path)
         path = _destination_path(sandbox, plan, item.rel_path, parents)
-        actual, _ = _inspect(path, item.rel_path, cancel_event=cancel_event)
-        if actual.kind != "file" or (actual.sha1, actual.size) != (item.disk_sha1, item.size):
+        actual = _stat_entry(path, item.rel_path)
+        if actual.kind != "file" or actual.stamp != item.stamp:
             raise RebuildError("verified file changed before ledger write", code="REBUILD_CHANGED")
     verified_paths = {item.rel_path for item in verified}
     result = RebuildResult(tuple(verified), tuple(dict.fromkeys(p for p in retained if p not in verified_paths)))
@@ -785,6 +878,4 @@ def apply_validated_root(
         raise RebuildError("rebuild cancelled", code="REBUILD_CANCELLED")
     if commit_result is not None:
         commit_result(result)
-    elif result.verified:
-        record_verified(result.verified)
     return result

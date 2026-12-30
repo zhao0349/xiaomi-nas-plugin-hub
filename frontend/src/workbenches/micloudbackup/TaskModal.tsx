@@ -138,7 +138,7 @@ export interface TaskModalProps {
   onSwitchToEditTask?: (task: MiCloudTaskSummary) => void;
   onClose: () => void;
   onSaved: (cursorReset?: boolean) => void;
-  onRebuilt?: (retainedCount?: number) => void;
+  onRebuildSubmitted?: (created: boolean) => void;
 }
 
 // The backend appends the chosen directory path to this error. Only its
@@ -186,7 +186,7 @@ export function TaskModal({
   onSwitchToEditTask,
   onClose,
   onSaved,
-  onRebuilt,
+  onRebuildSubmitted,
 }: TaskModalProps) {
   const formId = useId();
   const fieldId = (key: string) => formId + '-' + key;
@@ -916,8 +916,7 @@ export function TaskModal({
     }
     const submit = async (payload: Record<string, unknown>) => {
       if (rebuild) {
-        // Keep one immutable server preview draft, never re-save a non-empty
-        // directory with a client-side override to the normal task endpoint.
+        // Freeze the confirmed draft; the separate rebuild endpoint owns non-empty directories.
         setRebuildDraft(JSON.parse(JSON.stringify(payload)) as Record<string, unknown>);
       } else {
         await submitPayload(payload);
@@ -2155,10 +2154,11 @@ export function TaskModal({
         <RebuildModal draft={rebuildDraft} privateDir={anyPrivateEnabled ? effectivePrivatePreview : undefined}
           accountLabel={accountOptions.find(option => option.value === rebuildDraft.accountId)?.label || '所选小米账号'}
           onClose={() => setRebuildDraft(null)}
-          onCompleted={(retainedCount) => {
+          onSubmitted={(created) => {
             setRebuildDraft(null);
-            if (onRebuilt) onRebuilt(retainedCount);
-            else onSaved(false);
+            if (onRebuildSubmitted) onRebuildSubmitted(created);
+            else if (created) onSaved(false);
+            else onClose();
           }}
         />
       )}

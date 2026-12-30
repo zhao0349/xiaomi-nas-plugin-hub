@@ -215,6 +215,7 @@ def sync_drive_records_ex(
     max_pages: int = 500,
     require_full_metadata: bool = False,
     reject_ambiguous_empty: bool = False,
+    on_page=None,
 ) -> tuple[list[dict[str, Any]], str, bool]:
     """Pull incremental or full Drive records, keeping the latest state per node ID."""
     merged: dict[str, dict[str, Any]] = {}
@@ -256,6 +257,8 @@ def sync_drive_records_ex(
                 merged[norm["id"]] = norm
             else:
                 truncated = True
+        if on_page:
+            on_page(page_idx + 1, len(merged))
         if require_full_metadata and (type(data.get("hasMore")) not in (int, bool)
                                       or data["hasMore"] not in (False, True)):
             truncated = True
