@@ -761,7 +761,7 @@ export function AccountLoginModal({
       tabs={[
         { id: 'qr', label: '扫码登录' },
         { id: 'password', label: '账号密码' },
-        { id: 'import', label: '导入 cURL / passToken' },
+        { id: 'import', label: '导入登录凭据' },
       ]}
       tab={tab}
       onTabChange={handleTabChange}
