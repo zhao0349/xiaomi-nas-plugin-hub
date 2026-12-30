@@ -42,38 +42,33 @@
   background: #fff;
 }
 
-.xiaomi-login-form,
-.mcb-form-stack {
+.xiaomi-login-form {
   display: flex;
   flex-direction: column;
   gap: 12px;
   min-width: 0;
 }
 
-.xiaomi-login-field,
-.mcb-field {
+.xiaomi-login-field {
   display: flex;
   flex-direction: column;
   gap: 6px;
   min-width: 0;
 }
 
-.xiaomi-login-label,
-.mcb-field-label {
+.xiaomi-login-label {
   font-size: 12px;
   font-weight: 600;
   color: var(--text-primary, #0f172a);
 }
 
-.xiaomi-login-hint,
-.mcb-field-hint {
+.xiaomi-login-hint {
   font-size: 12px;
   color: var(--text-muted, #64748b);
   margin: 0;
 }
 
-.xiaomi-login-footer,
-.mcb-modal-footer-stack {
+.xiaomi-login-footer {
   width: 100%;
   display: flex;
   flex-direction: column;
@@ -81,8 +76,7 @@
   min-width: 0;
 }
 
-.xiaomi-login-actions,
-.mcb-modal-footer-actions {
+.xiaomi-login-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -92,16 +86,14 @@
   min-width: 0;
 }
 
-.xiaomi-login-alert,
-.mcb-footer-alert {
+.xiaomi-login-alert {
   margin: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
 
-.xiaomi-login-alert-text,
-.mcb-footer-alert-text {
+.xiaomi-login-alert-text {
   margin: 0;
   overflow-wrap: anywhere;
   max-height: 22vh;
@@ -124,14 +116,12 @@
   }
 }
 
-.xiaomi-login-alert.is-attention-highlight,
-.mcb-footer-alert.is-attention-highlight {
+.xiaomi-login-alert.is-attention-highlight {
   animation: xiaomi-login-danger-banner-arrive 0.9s ease-out 1;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .xiaomi-login-alert.is-attention-highlight,
-  .mcb-footer-alert.is-attention-highlight {
+  .xiaomi-login-alert.is-attention-highlight {
     animation: none;
   }
 }
