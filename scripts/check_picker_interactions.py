@@ -313,7 +313,15 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
           if (path.includes('recording-mode') || path.endsWith('runs/settings'))
             return new Promise(done=>{window.answer=data=>done(respond(data));});
           if(path.endsWith('/accounts')) return respond({accounts:[]});
-          if(path.endsWith('/auth/qrcode')) return respond({accountId:'sample',loginUrl:'https://account.xiaomi.com/'});
+          if(path.endsWith('/auth/qrcode')) {
+            const qr=respond({accountId:'sample',loginUrl:'https://account.xiaomi.com/'});
+            return window.delayQr ? new Promise(done=>{window.finishQr=()=>done(qr)}) : qr;
+          }
+          if(path.endsWith('/auth/poll')) return respond({state:'expired',message:'二维码已过期'});
+          if(path.endsWith('/auth/cancel')) {
+            window.cancelledQr=JSON.parse(init.body).accountId;
+            return respond({});
+          }
           if(path.endsWith('/state')) return respond({accounts:[{accountId:'a',nickname:'Test'}],tasks:[],recentRuns:[],
             queue:{activeTaskId:null,queuedTaskIds:[]}, runHistoryLimit:30, inPlaceRebuildAvailable:true});
           if(path.endsWith('tasks/save')) {
@@ -331,9 +339,19 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         js("q('#sl-bind-account-btn').click()")
         check_focus('[data-testid=sl-login-dialog] .hg-modal-close-btn')
         wait("!!q('[data-testid=sl-copy-auth-link]') && !q('[data-testid=sl-login-dialog] [role=tablist]')")
+        wait("q('[data-testid=sl-login-error]')?.textContent.includes('二维码已过期')")
         press('Escape')
         wait("!q('[data-testid=sl-login-dialog]')")
         check_focus('#sl-bind-account-btn')
+        wait("!q('.sl-form [role=alert]')")
+
+        js("window.delayQr=true")  # Cancel before the QR request returns.
+        js("q('#sl-bind-account-btn').click()")
+        wait("typeof window.finishQr==='function'")
+        press('Escape')
+        wait("q('.sl-form [role=status]')?.textContent.includes('已取消获取二维码')")
+        js("window.finishQr()")
+        wait("window.cancelledQr==='sample' && !q('[data-testid=sl-login-dialog]')")
 
         for control, move_away in (('[data-testid=nvr-mode-demo-option-continuous]', True),
                                    ('.nvr-motion-sensitivity [role=radio][aria-checked=true]', False)):
