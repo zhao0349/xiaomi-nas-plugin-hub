@@ -16,6 +16,7 @@ import { UpdateCenterDialog } from './frontend/src/components/UpdateCenterDialog
 import { ModalStackHost } from './frontend/src/components/ModalStack';
 import { AdaptivePicker } from './frontend/src/components/AdaptivePicker';
 import { MiCloudBackupWorkbench } from './frontend/src/workbenches/MiCloudBackupWorkbench';
+import { SongloftAccounts } from './frontend/src/workbenches/songloft/accounts';
 import { setInlineWorkbenchRuntimeContext } from './frontend/src/lib/workbenchClient';
 import { DiagnosticsModal } from './frontend/src/components/DiagnosticsModal';
 import { newDiagnosticsQuery } from './frontend/src/lib/diagnosticsClient';
@@ -55,6 +56,9 @@ function App() {
     <button id="open-backup" onClick={()=>{setInlineWorkbenchRuntimeContext('micloudbackup',
       {basePath:'/fixture',marketPath:'/'});setModal('backup')}}>Backup</button>
     {modal==='backup' && <MiCloudBackupWorkbench/>}
+    <button id="open-songloft" onClick={()=>{setInlineWorkbenchRuntimeContext('songloft',
+      {basePath:'/fixture',marketPath:'/'});setModal('songloft')}}>Songloft</button>
+    {modal==='songloft' && <SongloftAccounts revision={0} onRefresh={()=>{}}/>}
     <NvrRecordingModePicker ctx={{basePath:'/fixture'}} camera={{id:'demo',recordingMode:'motion',motionSensitivity:'medium'}}
       disabled={false} onUpdated={()=>{}}/>
     <Wheel allDisabled={false}/><Wheel allDisabled={true}/>
@@ -308,6 +312,8 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
           const respond=data=>Response.json({ok:true,...data});
           if (path.includes('recording-mode') || path.endsWith('runs/settings'))
             return new Promise(done=>{window.answer=data=>done(respond(data));});
+          if(path.endsWith('/accounts')) return respond({accounts:[]});
+          if(path.endsWith('/auth/qrcode')) return respond({accountId:'sample',loginUrl:'https://account.xiaomi.com/'});
           if(path.endsWith('/state')) return respond({accounts:[{accountId:'a',nickname:'Test'}],tasks:[],recentRuns:[],
             queue:{activeTaskId:null,queuedTaskIds:[]}, runHistoryLimit:30, inPlaceRebuildAvailable:true});
           if(path.endsWith('tasks/save')) {
@@ -318,6 +324,17 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
             state:path.endsWith('/preview')?'scanning':path.endsWith('/cancel')?'cancelled':'ready'});
           return respond({albums:[]});
         }, true)""")
+        # Pointer/assistive activation need not focus the launcher before opening.
+        focus('#open-songloft')
+        press('Enter')
+        wait("!!q('#sl-bind-account-btn')")
+        js("q('#sl-bind-account-btn').click()")
+        check_focus('[data-testid=sl-login-dialog] .hg-modal-close-btn')
+        wait("!!q('[data-testid=sl-copy-auth-link]') && !q('[data-testid=sl-login-dialog] [role=tablist]')")
+        press('Escape')
+        wait("!q('[data-testid=sl-login-dialog]')")
+        check_focus('#sl-bind-account-btn')
+
         for control, move_away in (('[data-testid=nvr-mode-demo-option-continuous]', True),
                                    ('.nvr-motion-sensitivity [role=radio][aria-checked=true]', False)):
             focus(trigger)

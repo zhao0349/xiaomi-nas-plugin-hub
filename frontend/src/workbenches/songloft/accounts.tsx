@@ -194,13 +194,14 @@ export function SongloftAccounts({ revision, onRefresh }: { revision: number; on
     )}
     <div className="sl-row">
       <button className="hg-btn" type="button" aria-disabled={busy || cancelling || modalOpen}
-        data-testid="sl-bind-account-btn" onClick={() => { if (!modalOpen) startLogin(); }}>
+        id="sl-bind-account-btn" data-testid="sl-bind-account-btn" onClick={() => { if (!modalOpen) startLogin(); }}>
         {cancelling ? '正在核对…' : busy ? '正在获取二维码…' : accounts.length ? '绑定其他账号' : '绑定小米账号'}
       </button>
     </div>
     <XiaomiAccountLoginModal
       isOpen={modalOpen}
       modalId="sl-login-modal"
+      triggerElementId="sl-bind-account-btn"
       title="绑定小米账号"
       dialogTestId="sl-login-dialog"
       errorTestId="sl-login-error"

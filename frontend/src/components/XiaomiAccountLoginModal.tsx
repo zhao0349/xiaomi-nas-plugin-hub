@@ -7,6 +7,7 @@ interface XiaomiAccountLoginModalProps {
   modalId: string;
   title: ReactNode;
   subtitle?: ReactNode;
+  triggerElementId?: string;
   dialogTestId?: string;
   errorTestId?: string;
   error: string;
@@ -22,7 +23,7 @@ interface XiaomiAccountLoginModalProps {
 
 /** Controlled presentation only: callers own their session, state and transport. */
 export function XiaomiAccountLoginModal({
-  isOpen, modalId, title, subtitle, dialogTestId, errorTestId, error, errorSequence, onClose,
+  isOpen, modalId, title, subtitle, triggerElementId, dialogTestId, errorTestId, error, errorSequence, onClose,
   cancelDisabled, tabs, tab, onTabChange, children, actions,
 }: XiaomiAccountLoginModalProps) {
   return (
@@ -31,6 +32,7 @@ export function XiaomiAccountLoginModal({
       modalId={modalId}
       title={title}
       subtitle={subtitle}
+      triggerElementId={triggerElementId}
       onClose={onClose}
       dialogTestId={dialogTestId}
       footer={(
@@ -55,7 +57,9 @@ export function XiaomiAccountLoginModal({
       )}
     >
       <div className="xiaomi-login-form">
-        <SegmentedControl options={tabs} value={tab} onChange={onTabChange} ariaLabel="登录方式" />
+        {tabs.length > 1 && (
+          <SegmentedControl options={tabs} value={tab} onChange={onTabChange} ariaLabel="登录方式" />
+        )}
         {children}
       </div>
     </HyperGlassModal>
