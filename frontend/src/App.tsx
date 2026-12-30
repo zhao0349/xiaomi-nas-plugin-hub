@@ -1844,10 +1844,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     const filename = diagnosticsSnapshot.filename;
     const query = diagnosticsSnapshot.query;
     const notifId = `hub:diagnostics:${Date.now().toString(36)}`;
-    const notifTitle = `导出诊断文件：${filename}`;
+    const notifTitle = '导出诊断 ZIP';
     setDiagnosticsDownloading(true);
     setDiagnosticsDownloadNotice(null);
-    showToast(`开始导出诊断文件：${filename}`);
+    showToast('开始导出诊断 ZIP');
     void notificationCenter.publish({
       id: notifId,
       title: notifTitle,
@@ -1861,9 +1861,26 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       const assetBase = readMicroAppPublicPath() || undefined;
       const dispatched = await dispatchNasDownload({
         filename,
-        browserDownloadUrl: hubUrl(
-          buildScopedDiagnosticsEndpoint(query, true),
-        ),
+        // Fetch through the logged-in page. Chromium's download manager can
+        // reject a self-signed LAN certificate even when the page can use it.
+        prepareBrowserFile: async () => {
+          const resp = await fetch(hubUrl(buildScopedDiagnosticsEndpoint(query, true)), {
+            credentials: 'same-origin', cache: 'no-store', headers: buildAuthedHeaders(),
+          });
+          if (!resp.ok) {
+            const body = await resp.json().catch(() => null);
+            const message = body?.error || `下载诊断 ZIP 失败（HTTP ${resp.status}）`;
+            if (resp.status === 401) clearAuthSession(message);
+            throw new Error(message);
+          }
+          if (resp.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/zip') {
+            throw new Error('服务器未返回诊断 ZIP 文件，请刷新面板后重试。');
+          }
+          // The export is a new snapshot, not the one named by the preview.
+          const name = /^attachment;\s*filename="([a-z0-9][a-z0-9._-]*\.zip)"$/i
+            .exec(resp.headers.get('Content-Disposition') || '')?.[1];
+          return { blob: await resp.blob(), filename: name || filename };
+        },
         capabilities: diagnosticsSnapshot.downloadBridge,
         ctx: { basePath: hubPrefix, assetBase },
         clientUnavailableHint: '请复制当前页，或使用独立局域网浏览器下载诊断 ZIP 文件。',
@@ -1903,7 +1920,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           detail: resultText,
           testId: 'hub-diagnostics-notification-card',
         });
-        showToast(`已发起下载：${filename}，请在下载列表中确认。`);
+        showToast(resultText);
       } else {
         void notificationCenter.publish({
           id: notifId,
