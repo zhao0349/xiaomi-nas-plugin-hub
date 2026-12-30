@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import ipaddress
 import json
 import logging
 import math
@@ -19,16 +18,21 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from functools import partial
 from typing import Any, Callable, Iterator
 
 from hub.services.xiaomi_auth import (
     XiaomiAuthError,
     http_date_timestamp as _http_date_timestamp,
+    is_allowed_xiaomi_https_url,
+    is_non_public_ip_literal as _is_ip_non_public,
     is_retryable_login_http,
     login_mi_code as _login_mi_code,
     login_stage_fields,
+    log_poll_changes,
     mask_user_id,
     response_date_timestamp as _response_date_timestamp,
+    strip_xiaomi_prefix,
 )
 
 try:
@@ -338,7 +342,6 @@ def log_login_stage(
 
 DEFAULT_ORIGIN = "https://i.mi.com"
 ACCOUNT_BASE = "https://account.xiaomi.com"
-PASSPORT_PREFIX = "&&&START&&&"
 _PC_SILENT_LOGIN_CALLBACK_QUERY = (
     "callback=https%3A%2F%2Fi.mi.com%2Fsts%3Fsign%3DFFBBANTmX8sZr7uMrJWjMRfR0TU%253D"
     "%26followup%3Dhttps%253A%252F%252Fi.mi.com%252FsilentLogin"
@@ -372,35 +375,6 @@ def renewal_succeeded(result: dict[str, Any]) -> bool:
     if result.get("kind") == "network_error":
         raise MiCloudError("NETWORK_ERROR", "小米登录服务暂时不可用，请稍后重试", 502)
     return bool(result.get("ok"))
-
-
-def _is_ip_non_public(hostname: str) -> bool:
-    try:
-        addr = ipaddress.ip_address(hostname.strip("[]"))
-        addr = getattr(addr, "ipv4_mapped", None) or addr
-        return (not addr.is_global) or addr.is_multicast
-    except ValueError:
-        return False
-
-
-def is_allowed_xiaomi_https_url(url: str) -> bool:
-    """Allow only HTTPS URLs pointing to official Xiaomi / Mi domains."""
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        port = parsed.port
-    except ValueError:
-        return False
-    host = (parsed.hostname or "").lower().rstrip(".")
-    if parsed.scheme != "https" or not host or port not in (None, 443) or parsed.username is not None or parsed.password is not None:
-        return False
-    if _is_ip_non_public(host):
-        return False
-    return (
-        host == "xiaomi.com"
-        or host.endswith(".xiaomi.com")
-        or host == "mi.com"
-        or host.endswith(".mi.com")
-    )
 
 
 def _is_account_host(host: str) -> bool:
@@ -528,13 +502,6 @@ def is_allowed_download_https_url(url: str, *, allow_insecure_test: bool = False
     if _is_ip_non_public(host):
         return False
     return True
-
-
-def strip_xiaomi_prefix(raw: bytes | str) -> str:
-    text = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw
-    if text.startswith(PASSPORT_PREFIX):
-        text = text[len(PASSPORT_PREFIX) :]
-    return text.strip()
 
 
 def _raw_set_cookie_headers(headers: Any) -> list[str]:
@@ -1830,16 +1797,7 @@ class QrLoginManager:
             cookie_scopes = {}
         deadline = time.monotonic() + timeout_sec + 10
         last_http_failure: int | None = None
-        last_log: tuple[Any, ...] | None = None
-
-        def poll_event(*, outcome: str, http: int | None = None, mi_code: Any = None,
-                       headers: Any = None, err_code: str | None = None, **facts: Any) -> None:
-            nonlocal last_log
-            key = (outcome, http, _login_mi_code(mi_code), err_code, tuple(sorted(facts.items())))
-            if key != last_log:
-                last_log = key
-                self._log_stage("poll", outcome=outcome, http=http, mi_code=mi_code,
-                                headers=headers, err_code=err_code, **facts)
+        poll_event = log_poll_changes(partial(self._log_stage, "poll"))
 
         while not cancel_ev.is_set():
             remaining = deadline - time.monotonic()
@@ -3111,24 +3069,10 @@ class PasswordLoginManager:
         cancel_ev: threading.Event,
     ) -> None:
         deadline = time.monotonic() + _TWOFA_PUSH_TTL_SEC
-        last_log_key: tuple[Any, ...] | None = None
-
-        def emit_poll(outcome: str, http: int | None = None, mi_code: Any = None, headers: Any = None, err_code: str | None = None) -> None:
-            nonlocal last_log_key
-            key = (outcome, http, _login_mi_code(mi_code), err_code)
-            if key != last_log_key:
-                last_log_key = key
-                log_login_stage(
-                    self._logger,
-                    mode="password",
-                    stage="identity_push_poll",
-                    outcome=outcome,
-                    http=http,
-                    mi_code=mi_code,
-                    headers=headers,
-                    err_code=err_code,
-                    identity_selected=_IDENTITY_FLAG_TRUST_DEVICE,
-                )
+        emit_poll = log_poll_changes(partial(
+            log_login_stage, self._logger, mode="password", stage="identity_push_poll",
+            identity_selected=_IDENTITY_FLAG_TRUST_DEVICE,
+        ))
 
         while not cancel_ev.is_set():
             remaining = deadline - time.monotonic()
