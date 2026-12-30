@@ -87,6 +87,7 @@ import { isPrivateDirectoryNotEmptyMessage } from '../workbenches/micloudbackup/
 import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBackupWorkbench.tsx';
 import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
 import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
+import { SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
 import {
   buildEndpointUrl,
   resolveWorkbenchRuntimeContext,
@@ -3400,6 +3401,34 @@ test('only a changed recorded custom Compose digest reopens a confirmed challeng
   assert.equal(needsNewComposeDigestConfirmation(challenge, 'a'.repeat(64)), true);
   assert.equal(needsNewComposeDigestConfirmation(challenge, 'b'.repeat(64)), false);
   assert.equal(needsNewComposeDigestConfirmation({ ...challenge, actionKind: 'compose_up' }, 'a'.repeat(64)), false);
+});
+
+test('Songloft QR authorization stays in account settings until opened and offers only supported host actions', () => {
+  const noop = () => {};
+  const settings = renderToStaticMarkup(React.createElement(SongloftAccounts, { revision: 0, onRefresh: noop }));
+  assert.match(settings, /data-testid="sl-bind-account-btn"[^>]*>绑定小米账号/);
+  assert.doesNotMatch(settings, /sl-login-dialog|sl-open-auth-link|sl-copy-auth-link/);
+  const login = { accountId: 'sample', loginUrl: 'https://example.invalid/authorization', qrUrl: '' };
+  for (const channel of ['lan_browser', 'desktop_micro_app', 'mobile_app_webview'] as const) {
+    const html = renderToStaticMarkup(React.createElement(SongloftLoginCode, { login, onInvalid: noop, channel }));
+    assert.match(html, /role="img"[^>]*shape-rendering="crispEdges"/);
+    assert.match(html, /role="status">等待授权中…/);
+    assert.match(html, /data-testid="sl-copy-auth-link"[^>]*>复制授权链接/);
+    if (channel === 'lan_browser') {
+      assert.match(html, /target="_blank" rel="noopener noreferrer" data-testid="sl-open-auth-link"/);
+      assert.doesNotMatch(html, /系统浏览器/);
+    } else {
+      assert.doesNotMatch(html, /sl-open-auth-link|target="_blank"/);
+      assert.match(html, /系统浏览器/);
+    }
+  }
+  const imageOnly = renderToStaticMarkup(React.createElement(SongloftLoginCode, {
+    login: { ...login, loginUrl: '', qrUrl: 'data:image/png;base64,AA==' }, onInvalid: noop,
+    channel: 'lan_browser', statusMessage: '正在重试…',
+  }));
+  assert.match(imageOnly, /alt="小米账号授权二维码"/);
+  assert.match(imageOnly, /role="status">正在重试…/);
+  assert.doesNotMatch(imageOnly, /sl-open-auth-link|sl-copy-auth-link/);
 });
 
 test('Songloft cancellation invalidates an old poll immediately and waits for remote settlement once', async () => {

@@ -48,8 +48,10 @@ class SongloftQrLoginTest(unittest.TestCase):
         marker = "private-fixture"
         with patch.object(fixture.songloft_app, "_songloft_log") as log:
             for state, reason, expected in (
-                ("waiting", marker, "等待扫码"),
-                ("scanned", marker, "已扫码"),
+                ("waiting", marker, "等待授权中"),
+                ("scanned", marker, "等待授权中"),
+                ("waiting", "QR_RETRY", "正在重试"),
+                ("scanned", "QR_CONFIRMING", "正在获取音箱服务授权"),
                 ("expired", "QR_TIMEOUT", "超时"),
                 ("expired", "QR_EXPIRED", "过期"),
                 ("error", "QR_CHALLENGE", "安全验证"),
@@ -70,6 +72,38 @@ class SongloftQrLoginTest(unittest.TestCase):
                                                "account_id": "123", "message": marker})
             self.assertEqual(self.post("poll", accountId=marker)[1],
                              {"ok": True, "state": "success", "message": "小米账号已绑定。"})
+
+    def test_poll_after_cancel_is_not_reported_as_failed_authorization(self):
+        active_flows = set()
+
+        def engine_response(path, *, method, data):
+            flow = data["account_id"]
+            if path.endswith("/qrcode"):
+                active_flows.add(flow)
+                return {"success": True, "account_id": flow,
+                        "qrcode_url": "data:image/png;base64,iVBORw0KGgpmaXh0dXJl"}
+            if path.endswith("/cancel"):
+                active_flows.discard(flow)
+                return {"success": True}
+            if path.endswith("/poll"):
+                reason = "QR_HTTP_403" if flow in active_flows else "QR_GONE"
+                return {"success": True, "state": "failed", "message": reason}
+            self.fail("unexpected engine request")
+
+        self.api.call = engine_response
+        with patch.object(fixture.songloft_app, "_songloft_log") as log:
+            flow = self.post("qrcode")[1]["accountId"]
+            self.assertEqual(self.post("cancel", accountId=flow)[0], 200)
+            status, result = self.post("poll", accountId=flow)
+            self.assertEqual((status, result["state"], result["errorCode"]), (200, "error", "QR_GONE"))
+            log.assert_not_called()
+
+            # Real rejection while a flow is still active must remain visible.
+            flow = self.post("qrcode")[1]["accountId"]
+            status, result = self.post("poll", accountId=flow)
+            self.assertEqual((status, result["state"], result["errorCode"]), (200, "error", "QR_HTTP_403"))
+            log.assert_called_once()
+            self.assertEqual(log.call_args.args[1], "songloft_qr_failed")
 
     def test_miot_qr_protocol(self):
         subprocess.run([fixture._find_node(), str(Path(__file__).with_suffix(".cjs"))], check=True)

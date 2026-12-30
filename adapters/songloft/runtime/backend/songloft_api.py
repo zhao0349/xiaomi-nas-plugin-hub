@@ -126,7 +126,7 @@ def qr_status(result):
     if state == "success" and isinstance(account_id, str) and re.fullmatch(r"[0-9]+", account_id):
         return {"state": state, "message": "小米账号已绑定。"}
     if state in ("waiting", "scanned"):
-        message = "已扫码，请在手机上确认。" if state == "scanned" else "等待扫码…"
+        message = "等待授权中…"
         if reason == "QR_RETRY":
             message = "小米扫码服务暂时不可用，正在重试…"
         if reason == "QR_CONFIRMING":

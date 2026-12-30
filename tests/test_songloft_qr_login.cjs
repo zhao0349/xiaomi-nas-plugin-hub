@@ -208,6 +208,20 @@ test("no double poll or late account write after cancellation", async () => {
   }
 });
 
+test("a late forbidden response to a cancelled poll does not become an authorization failure", async () => {
+  let finish;
+  const response = new Promise(resolve => { finish = resolve; });
+  const f = fixture(response);
+  assert.equal((await f.poll()).state, "waiting");
+  f.ctx.hubCancelQr(f.auth, "flow");
+  finish(reply({}, 403));
+  assert.equal((await f.poll()).message, "QR_GONE");
+  assert.equal(f.qr.progress.state, "waiting");
+  assert.equal(f.qr.progress.message, "");
+  assert.equal(f.qr.busy, false);
+  assert.equal(f.saved.length, 0);
+});
+
 test("server time guides cookie lifetime, and explicit clears win in wire order", () => {
   const f = fixture();
   const headers = new Headers({ Date: "Tue, 01 Jan 2019 00:00:00 GMT" });
@@ -267,7 +281,10 @@ test("a trusted login link survives an unusable image and starts exactly one bou
     assert.equal(result.loginUrl, account + "/fixture");
     assert.equal(result.qrcodeUrl, "");
     assert.equal(new URL(f.calls[0].url).searchParams.get("sid"), "mijia");
-    assert.equal(new URL(f.calls[1].url).searchParams.get("serviceParam"), "a+/=");
+    assert.equal(new URL(f.calls[0].url).searchParams.get("_json"), "true");
+    const browserLinkQuery = new URL(f.calls[1].url).searchParams;
+    assert.equal(browserLinkQuery.get("serviceParam"), "a+/=");
+    assert.equal(browserLinkQuery.has("_json"), false);
     assert.equal(f.calls[3].url, account + "/poll");
     assert.equal(f.calls[3].headers["X-Fetch-Timeout-Ms"], "25000");
     assert.equal(f.calls.length, 4);

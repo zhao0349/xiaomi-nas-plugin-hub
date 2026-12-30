@@ -153,8 +153,10 @@ async function hubGetQRCode(qr) {
   if (![0, 70016].includes(first.code) || ![qs, callback, _sign].every(v => typeof v === "string" && v)) {
     throw new HubLoginError("QR_INIT");
   }
+  // The returned login URL is opened by a browser; request its standard
+  // interactive presentation rather than the JSON-only presentation.
   const query = new URLSearchParams({ _qrsize: "240", qs, sid: "mijia", _sign, callback,
-    _json: "true", _dc: String(Date.now()) });
+    _dc: String(Date.now()) });
   if (typeof serviceParam === "string" && serviceParam) query.set("serviceParam", serviceParam);
   const { data, code } = await init(HUB_ACCOUNT + "/longPolling/loginUrl?" + query);
   const loginUrl = hubXiaomiUrl(data.loginUrl);
@@ -181,15 +183,18 @@ async function hubPollQR(qr) {
     response = await hubLoginRequest(qr.pollUrl, qr.userAgent,
       qr.cookieJar.getCookieHeader(qr.pollUrl), Math.min(25000, remaining));
   } catch (error) {
+    if (qr.cancelled) return pending;
     if (!(error instanceof HubLoginError) && /timeout|timed out|deadline/i.test(String(error))) {
       qr.unavailable = false;
       return pending;
     }
     throw error;
   }
+  if (qr.cancelled) return pending;
   qr.unavailable = response.status === 408 || response.status >= 500;
   if (qr.unavailable) return { ...pending, message: "QR_RETRY" };
   const { data, code } = await hubLoginJson(response);
+  if (qr.cancelled) return pending;
   hubLoginCookies(qr.cookieJar, qr.pollUrl, response.headers);
   if (code === 70016) return pending;
   if (code === 70002) {
@@ -485,10 +490,12 @@ function hubSaveQrAccount(config, id, tokenInfo, passToken, expected, publish) {
 // foreground worker so a cancel can run during a long poll or signed exchange.
 // Background completion must never persist an account by itself.
 async function hubAdvanceQr(qr) {
+  if (qr.cancelled) return;
   qr.busy = true;
   try {
     if (!qr.grant) {
-      qr.progress = await qr.poll();
+      const progress = await qr.poll();
+      if (!qr.cancelled) qr.progress = progress;
     } else {
       const { userId, passToken, cUserId } = qr.grant;
       const exchange = await qr.exchangeToken(passToken, userId, cUserId);
@@ -496,7 +503,9 @@ async function hubAdvanceQr(qr) {
       if (!qr.cancelled) qr.verified = exchange;
     }
   } catch (error) {
-    qr.progress = { state: "failed", message: error instanceof HubLoginError ? error.message : "QR_NETWORK" };
+    if (!qr.cancelled) {
+      qr.progress = { state: "failed", message: error instanceof HubLoginError ? error.message : "QR_NETWORK" };
+    }
   } finally {
     qr.busy = false;
   }

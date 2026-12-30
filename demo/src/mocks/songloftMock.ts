@@ -13,6 +13,8 @@ import {
 } from './types';
 
 const SONGLOFT_POOL_ROOT = '/nas/pool0/u10001/data';
+// A deliberately non-scannable, illustrative PNG. Demo QR codes never direct a phone to a real login.
+const DEMO_QR_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAACgAQAAAACjtFqAAAAAzUlEQVR42u1VwQ3CMBCz2/7JgwnYA9FNYBb2QKwSiTkQKxTxLubRUkJaQQVRCVLycqwod4ktH4X+ypDID8kCIAA039rCOPuE2gY7GKDQmea+bWDUwrGI2UuQIAkS8g4G0J2PLV+f7Mwx+duZculbsl7O96XjJanCqj5edqcGOl4yuJr+nZntF1I5UJ12gKy0rXxS6wU3vsHyA2Dj+Lrkuh+SJMmnXI5/bgYr5MxNjMlkJ5f/YG7WNBNrNFNYjby5OUojvU8beudSgkVG3gBuHz7mXOlWKQAAAABJRU5ErkJggg==';
 const INITIAL_SONGLOFT_DIRS: readonly string[] = [
   SONGLOFT_POOL_ROOT,
   `${SONGLOFT_POOL_ROOT}/Music`,
@@ -293,7 +295,7 @@ export class SongloftMock implements DemoEndpointHandler {
       return okJson({
         accountId: acctId,
         loginUrl: `https://account.xiaomi.com/pass/serviceLogin?demo=${acctId}`,
-        qrUrl: '',
+        qrUrl: DEMO_QR_PNG,
       });
     }
     if (p === '/api/auth/cancel' && req.method === 'POST') {
@@ -305,11 +307,8 @@ export class SongloftMock implements DemoEndpointHandler {
       const polls = this.qrFlows.get(id);
       if (polls === undefined) return okJson({ state: 'error', message: '本次扫码会话已结束，请重新绑定。' });
       this.qrFlows.set(id, polls + 1);
-      if (polls === 0) {
-        return okJson({ state: 'waiting', message: '等待扫码（演示模式将于下一轮自动确认）…' });
-      }
-      if (polls === 1) {
-        return okJson({ state: 'scanned', message: '已扫码，正在完成演示授权…' });
+      if (polls < 2) {
+        return okJson({ state: 'waiting', message: '等待授权中…' });
       }
       this.qrFlows.delete(id);
       if (!this.accounts.some((a) => a.id === id)) {

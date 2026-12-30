@@ -680,14 +680,17 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
     const result = await router.handleFetch('/demo/songloft/api/auth/' + action, {
       method: 'POST', bodyText: JSON.stringify({ accountId }),
     });
-    return await result.json() as { accountId: string; state: string; ok: boolean };
+    return await result.json() as { accountId: string; loginUrl?: string; qrUrl?: string; state: string; ok: boolean };
   };
   const first = await login('qrcode');
   const second = await login('qrcode');
+  assert.notEqual(first.accountId, second.accountId);
+  assert.match(first.qrUrl || '', /^data:image\/png;base64,/);
+  assert.ok(classifyDemoAnchorInterception(first.loginUrl || '').intercepted);
   assert.equal((await login('poll', first.accountId)).state, 'waiting');
   assert.equal((await login('cancel', first.accountId)).ok, true);
   assert.equal((await login('poll', first.accountId)).state, 'error');
-  for (const expected of ['waiting', 'scanned', 'success']) {
+  for (const expected of ['waiting', 'waiting', 'success']) {
     assert.equal((await login('poll', second.accountId)).state, expected);
   }
   const accountResult = await router.handleFetch('/demo/songloft/api/accounts');
