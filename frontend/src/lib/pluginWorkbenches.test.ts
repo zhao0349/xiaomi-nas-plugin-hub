@@ -87,7 +87,7 @@ import { isPrivateDirectoryNotEmptyMessage } from '../workbenches/micloudbackup/
 import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBackupWorkbench.tsx';
 import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
 import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
-import { SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
+import { getSongloftLoginTabs, openXiaomiAuthPopup, SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
 import { SongloftApiError } from '../workbenches/songloft/client.ts';
 import {
   buildEndpointUrl,
@@ -3416,7 +3416,7 @@ test('Songloft QR authorization stays in account settings until opened and offer
     assert.match(html, /role="status">等待授权中…/);
     assert.match(html, /data-testid="sl-copy-auth-link"[^>]*>复制授权链接/);
     if (channel === 'lan_browser') {
-      assert.match(html, /target="_blank" rel="noopener noreferrer" data-testid="sl-open-auth-link"/);
+      assert.doesNotMatch(html, /sl-open-auth-link|target="_blank"/);
       assert.doesNotMatch(html, /系统浏览器/);
     } else {
       assert.doesNotMatch(html, /sl-open-auth-link|target="_blank"/);
@@ -3430,6 +3430,32 @@ test('Songloft QR authorization stays in account settings until opened and offer
   assert.match(imageOnly, /alt="小米账号授权二维码"/);
   assert.match(imageOnly, /role="status">正在重试…/);
   assert.doesNotMatch(imageOnly, /sl-open-auth-link|sl-copy-auth-link/);
+
+  assert.deepEqual(
+    getSongloftLoginTabs('lan_browser').map(t => t.label),
+    ['扫码登录', '账号密码', '导入登录凭据', '跳转登录'],
+  );
+  for (const ch of ['desktop_micro_app', 'mobile_app_webview'] as const) {
+    assert.deepEqual(
+      getSongloftLoginTabs(ch).map(t => t.label),
+      ['扫码登录', '账号密码', '导入登录凭据'],
+    );
+  }
+  const opened: Array<{ url: string; target: string; features: string }> = [];
+  const fakeWin = {
+    screenX: 100, screenY: 50, outerWidth: 1200, outerHeight: 800,
+    open: (url: string, target: string, features: string) => {
+      opened.push({ url, target, features });
+      return null;
+    },
+  };
+  assert.equal(openXiaomiAuthPopup('https://account.xiaomi.com/pass/serviceLogin?sid=mijia', fakeWin), true);
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].target, '_blank');
+  assert.match(opened[0].features, /popup=yes,width=480,height=680,left=460,top=110,.*noopener,noreferrer/);
+  assert.equal(openXiaomiAuthPopup('https://evil.example/pass/serviceLogin', fakeWin), false);
+  assert.equal(opened.length, 1);
+
   const apiErr = new SongloftApiError('会话已过期', 'LOGIN_FLOW_NOT_FOUND', 404);
   assert.equal(apiErr.code, 'LOGIN_FLOW_NOT_FOUND');
   assert.equal(apiErr.status, 404);
