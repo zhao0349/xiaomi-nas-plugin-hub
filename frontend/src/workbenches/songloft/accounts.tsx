@@ -278,7 +278,6 @@ export function SongloftAccounts({
   const qrRequestSeqRef = useRef(0);
   const noticeEpochRef = useRef(0);
   const needsRefreshOnCloseRef = useRef(false);
-  const mountedRef = useRef(true);
   const [qrBusy, setQrBusy] = useState(false);
   const [qrError, setQrError] = useState('');
   const [cancelling, setCancelling] = useState(false);
@@ -408,17 +407,13 @@ export function SongloftAccounts({
     cancelPasswordFlowRemote();
   }, [modalOpen, stopPushPolling, cancelPasswordFlowRemote]);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      const attempt = attemptRef.current;
-      attemptRef.current = null;
-      if (attempt) void attempt.cancel().then(onRefresh);
-      credentialRequests.current.cancel();
-      stopPushPolling();
-      cancelPasswordFlowRemote();
-    };
+  useEffect(() => () => {
+    const attempt = attemptRef.current;
+    attemptRef.current = null;
+    if (attempt) void attempt.cancel().then(onRefresh);
+    credentialRequests.current.cancel();
+    stopPushPolling();
+    cancelPasswordFlowRemote();
   }, []);
 
   const stopWaiting = async (attempt: BindingAttempt, problem?: string) => {
@@ -647,6 +642,12 @@ export function SongloftAccounts({
     return false;
   };
 
+  const finishBindingRequest = (request: AbortController, settledWhileActive: boolean) => {
+    if (credentialRequests.current.finish(request)) setCredBusy(false);
+    // The workbench owns the account list revision, even if settings has since remounted this form.
+    else if (!settledWhileActive) onRefresh();
+  };
+
   const handlePasswordSubmit = async () => {
     if (!accountInput.trim() || !passwordInput || (pwFlowId && (!captchaUrl || !captchaCode.trim()))) return;
     const request = credentialRequests.current.begin();
@@ -682,8 +683,7 @@ export function SongloftAccounts({
       settledWhileActive = true;
       handlePasswordError(e, '登录失败，请检查账号和密码', pwFlowId ? 'captcha' : undefined);
     } finally {
-      if (credentialRequests.current.finish(request)) setCredBusy(false);
-      else if (!settledWhileActive && mountedRef.current) onRefresh();
+      finishBindingRequest(request, settledWhileActive);
     }
   };
 
@@ -802,8 +802,7 @@ export function SongloftAccounts({
       settledWhileActive = true;
       handlePasswordError(e, '二次验证失败，请重试', 'twofa');
     } finally {
-      if (credentialRequests.current.finish(request)) setCredBusy(false);
-      else if (!settledWhileActive && mountedRef.current) onRefresh();
+      finishBindingRequest(request, settledWhileActive);
     }
   };
 
@@ -831,8 +830,7 @@ export function SongloftAccounts({
       }
       showCredError(e instanceof Error ? e.message : '导入凭据验证失败');
     } finally {
-      if (credentialRequests.current.finish(request)) setCredBusy(false);
-      else if (!settledWhileActive && mountedRef.current) onRefresh();
+      finishBindingRequest(request, settledWhileActive);
     }
   };
 
