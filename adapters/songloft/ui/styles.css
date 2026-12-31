@@ -40,6 +40,7 @@
   --text-disabled: #94A3B8;
 
   --accent-primary: #1664FF;
+  --accent-primary-text: var(--accent-primary);
   --accent-primary-hover: #0E53DB;
   --accent-telemetry: #FF6900;
   --hg-task-progress-gradient: linear-gradient(90deg, #1664FF 0%, #0EA5E9 52%, #7C3AED 100%);
@@ -214,6 +215,7 @@
   --text-disabled: #475569;
 
   --accent-primary: #3B82F6;
+  --accent-primary-text: #93C5FD;
   --accent-primary-hover: #2563EB;
   --accent-telemetry: #FF7A1A;
   --hg-task-progress-gradient: linear-gradient(90deg, #3B82F6 0%, #38BDF8 50%, #A78BFA 100%);
@@ -1134,7 +1136,7 @@ main.hg-main:focus:not(:focus-visible) {
 
 .hg-segmented-item.is-selected .hg-segmented-count,
 .hg-segmented-item.is-active .hg-segmented-count {
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
   font-weight: 600;
 }
 
