@@ -43,6 +43,10 @@ export function getActiveElementInRoot(node: Node | null | undefined): HTMLEleme
     null) as HTMLElement | null;
 }
 
+export function hasOpenTransientModalLayer(): boolean {
+  return activeTransientModalStack.length > 0;
+}
+
 // A user can focus the next control before the closing modal's animation frame.
 // Only retry restoration if removing the modal actually left focus nowhere,
 // or if focus is only held by shared modal fallback recovery.
@@ -270,6 +274,10 @@ export function useModalKeyboardFocus({
         recordFocusedDescendant(container, activeEl);
         return;
       }
+      if (lastFocusedElementRef.current) {
+        scheduleFocusRecovery();
+        return;
+      }
       const focusables = tabbableControls(container);
       const preferred = focusables.find(el => el.dataset.autofocus === 'true');
       const initialTarget = preferred ?? focusables[0] ?? container;
@@ -293,6 +301,10 @@ export function useModalKeyboardFocus({
     };
     let mutationObserver: MutationObserver | null = null;
     if (observedContainer) {
+      const currentActive = getActiveElementInRoot(observedContainer);
+      if (currentActive && observedContainer.contains(currentActive)) {
+        recordFocusedDescendant(observedContainer, currentActive);
+      }
       observedContainer.addEventListener('focusin', handleFocusIn);
       observedContainer.addEventListener('focusout', handleFocusOut);
       if (typeof MutationObserver !== 'undefined') {

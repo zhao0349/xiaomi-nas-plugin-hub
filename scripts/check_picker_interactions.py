@@ -1031,7 +1031,7 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         focus('[data-testid=mcb-e2ee-push-btn]')
         press('Enter')
         wait('!!window.resolveDelayedE2ee && q("[data-testid=mcb-e2ee-push-btn]").disabled')
-        js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+        check_focus('[data-testid=mcb-e2ee-code-input]')
         press('Tab', shift=True)
         check_focus('[data-testid=mcb-e2ee-dialog] .hg-modal-close-btn')
         js('(() => { window.resolveDelayedE2ee(); window.resolveDelayedE2ee = null; return true; })()')
