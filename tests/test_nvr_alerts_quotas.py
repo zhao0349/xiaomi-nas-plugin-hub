@@ -258,11 +258,11 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
             )["camera"]["id"]
 
         now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
-        old_cam1 = self._make_seg("cam1_old.mp4")
-        new_cam1 = self._make_seg("cam1_new.mp4")
-        old_cam2 = self._make_seg("cam2_old.mp4")
-        open_cam1 = self._make_seg("cam1_open.mp4")
-        locked_cam1 = self._make_seg("cam1_locked.mp4")
+        old_cam1 = self._make_seg("cam1_old.mp4", size_bytes=1000)
+        new_cam1 = self._make_seg("cam1_new.mp4", size_bytes=1000)
+        old_cam2 = self._make_seg("cam2_old.mp4", size_bytes=1000)
+        open_cam1 = self._make_seg("cam1_open.mp4", size_bytes=1000)
+        locked_cam1 = self._make_seg("cam1_locked.mp4", size_bytes=1000)
 
         t_10d = (now - timedelta(days=10)).strftime("%Y-%m-%d %H:%M:%S")
         t_10d_end = (now - timedelta(days=10) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")
@@ -309,9 +309,9 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
         )
 
         now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
-        p1 = self._make_seg("seg1_protected.mp4")
-        p2 = self._make_seg("seg2_oldest.mp4")
-        p3 = self._make_seg("seg3_newer.mp4")
+        p1 = self._make_seg("seg1_protected.mp4", size_bytes=1000)
+        p2 = self._make_seg("seg2_oldest.mp4", size_bytes=1000)
+        p3 = self._make_seg("seg3_newer.mp4", size_bytes=500)
 
         t1 = (now - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
         t1e = (now - timedelta(hours=3) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")
@@ -478,9 +478,9 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
         )
         now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
         missing_path = str(self.library / "missing_temp.mp4")  # not created on disk
-        fail_unlink_path = self._make_seg("unlink_err.mp4")
-        removable_path = self._make_seg("removable.mp4")
-        keep_path = self._make_seg("keep_newest.mp4")
+        fail_unlink_path = self._make_seg("unlink_err.mp4", size_bytes=600)
+        removable_path = self._make_seg("removable.mp4", size_bytes=600)
+        keep_path = self._make_seg("keep_newest.mp4", size_bytes=600)
 
         times = [
             ((now - timedelta(hours=4)).strftime("%Y-%m-%d %H:%M:%S"),
@@ -592,6 +592,77 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
         self.assertTrue(Path(real1_path).exists())
         self.assertTrue(Path(real2_path).exists())
 
+    def test_quota_pruner_uses_actual_size_and_preserves_length_changed_originals(self):
+        tracks = {"main": {"available": True, "videoCodec": "h264"}, "sub": {"available": False}}
+        with mock.patch.object(nvr_engine, "_probe_pair", return_value=tracks):
+            cam1 = self.engine.save_camera({"name": "前门", "mainUrl": "rtsp://192.168.8.24/main"})["camera"]["id"]
+
+        self.engine.configure_storage(
+            {
+                "recordingDir": "/nas/pool0/u01/data/clips",
+                "retentionDays": 30,
+                "diskThresholdPercent": 85,
+                "maxArchiveGb": 1,
+            }
+        )
+        now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+        # Segment A: intact original (actual 600 B, indexed 600 B).
+        # Segment B: replaced in-place at same path (actual 600 B, stale index 1500 B).
+        path_a = self._make_seg("seg_a_intact.mp4", size_bytes=600)
+        path_b = self._make_seg("seg_b_replaced.mp4", size_bytes=600)
+        t0 = (now - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+        t0e = (now - timedelta(hours=2) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")
+        t1 = (now - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+        t1e = (now - timedelta(hours=1) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")
+        _create_recordings_db(
+            self.engine.database_path,
+            [
+                (cam1, path_a, 600, "h264", t0, t0e),
+                (cam1, path_b, 1500, "h264", t1, t1e),
+            ],
+        )
+
+        # Quota 1800 B; actual on-disk usage is 600 + 600 = 1200 B (<= 1800 B) -> zero deletions.
+        pruner = NvrQuotaPruner(self.engine, now_provider=lambda: now, bytes_per_gib=1800)
+        result = pruner.prune_once()
+        self.assertEqual(result["removed"], 0)
+        self.assertEqual(result["quotaRemoved"], 0)
+        self.assertEqual(result["freedBytes"], 0)
+        self.assertTrue(Path(path_a).exists(), "Intact segment A must not be deleted when actual usage <= quota")
+        self.assertTrue(Path(path_b).exists(), "Length-changed segment B must be preserved")
+
+        conn = sqlite3.connect(str(self.engine.database_path))
+        try:
+            remaining = {row[0] for row in conn.execute("SELECT file_path FROM recordings").fetchall()}
+        finally:
+            conn.close()
+        self.assertEqual(remaining, {path_a, path_b})
+
+        # Even when actual usage (1200 B) exceeds a tighter quota (1000 B) and B is older than A,
+        # length-changed B is preserved while intact A is pruned.
+        self.engine.database_path.unlink()
+        _create_recordings_db(
+            self.engine.database_path,
+            [
+                (cam1, path_b, 1500, "h264", t0, t0e),
+                (cam1, path_a, 600, "h264", t1, t1e),
+            ],
+        )
+        tight_pruner = NvrQuotaPruner(self.engine, now_provider=lambda: now, bytes_per_gib=1000)
+        res_tight = tight_pruner.prune_once()
+        self.assertEqual(res_tight["removed"], 1)
+        self.assertEqual(res_tight["quotaRemoved"], 1)
+        self.assertEqual(res_tight["freedBytes"], 600)
+        self.assertTrue(Path(path_b).exists(), "Length-changed segment B must be preserved even when over quota")
+        self.assertFalse(Path(path_a).exists(), "Intact segment A should be pruned when actual usage > quota")
+
+        conn = sqlite3.connect(str(self.engine.database_path))
+        try:
+            remaining_after = {row[0] for row in conn.execute("SELECT file_path FROM recordings").fetchall()}
+        finally:
+            conn.close()
+        self.assertEqual(remaining_after, {path_b})
+
     def test_history_coverage_does_not_fabricate_motion_events_after_mode_switch(self):
         tracks = {"main": {"available": True, "videoCodec": "h264"}, "sub": {"available": False}}
         with mock.patch.object(nvr_engine, "_probe_pair", return_value=tracks):
@@ -639,7 +710,7 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
             cam1 = self.engine.save_camera({"name": "门口", "mainUrl": "rtsp://192.168.8.21/main"})["camera"]["id"]
 
         now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
-        old_seg = self._make_seg("old_global.mp4")
+        old_seg = self._make_seg("old_global.mp4", size_bytes=1000)
         t_40d = (now - timedelta(days=40)).strftime("%Y-%m-%d %H:%M:%S")
         t_40d_end = (now - timedelta(days=40) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")
         _create_recordings_db(
@@ -742,10 +813,10 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
             }
         )
         now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
-        p1 = self._make_seg("dyn_1.mp4")
-        p2 = self._make_seg("dyn_2.mp4")
-        p3 = self._make_seg("dyn_3.mp4")
-        p4 = self._make_seg("dyn_4.mp4")
+        p1 = self._make_seg("dyn_1.mp4", size_bytes=600)
+        p2 = self._make_seg("dyn_2.mp4", size_bytes=600)
+        p3 = self._make_seg("dyn_3.mp4", size_bytes=600)
+        p4 = self._make_seg("dyn_4.mp4", size_bytes=600)
         times = [
             ((now - timedelta(hours=5 - i)).strftime("%Y-%m-%d %H:%M:%S"),
              (now - timedelta(hours=5 - i) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S"))

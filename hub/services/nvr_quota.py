@@ -42,30 +42,39 @@ def _db_time(value: datetime) -> str:
     return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f").rstrip("0").rstrip(".")
 
 
-def _inspect_recording_file(sandbox: Any, root: Path, raw_path: Any) -> tuple[str, Path | None]:
+def _inspect_recording_file(sandbox: Any, root: Path, raw_path: Any) -> tuple[str, Path | None, int | None]:
     """Classify a recording path as 'exists', 'missing', 'stat_error', or 'unsafe'."""
     if not isinstance(raw_path, str) or not raw_path:
-        return "unsafe", None
+        return "unsafe", None, None
     path = Path(raw_path)
     if ".." in path.parts or root not in path.parents or path.suffix.lower() != ".mp4":
-        return "unsafe", None
+        return "unsafe", None, None
     try:
         sandbox._verify_no_symlink_escape(path.parent)
     except SecurityBoundaryError:
-        return "unsafe", None
+        return "unsafe", None, None
     except OSError as exc:
         _log(logging.WARNING, "nvr_quota_stat_failed", errno=exc.errno)
-        return "stat_error", None
+        return "stat_error", None, None
     try:
         st = os.lstat(path)
     except FileNotFoundError:
-        return "missing", None
+        return "missing", None, None
     except OSError as exc:
         _log(logging.WARNING, "nvr_quota_stat_failed", errno=exc.errno)
-        return "stat_error", None
+        return "stat_error", None, None
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-        return "unsafe", None
-    return "exists", path
+        return "unsafe", None, None
+    return "exists", path, max(0, int(st.st_size))
+
+
+def _size_changed(indexed_size: Any, actual_size: int) -> bool:
+    if indexed_size is None:
+        return False
+    try:
+        return actual_size != int(indexed_size)
+    except (TypeError, ValueError):
+        return True
 
 
 class NvrQuotaPruner:
@@ -116,28 +125,32 @@ class NvrQuotaPruner:
         root: Path,
         rows: list[tuple[Any, Any, Any]],
     ) -> tuple[int, list[tuple[Any, str, int]]] | None:
-        """Sum indexed bytes of confirmed-existing regular files only.
+        """Sum actual on-disk bytes of confirmed-existing regular files only.
 
         Confirmed-missing originals are excluded from usage while keeping their
-        index rows. If any row's filesystem status cannot be determined due to an
-        OSError, returns ``None`` so this round is not treated as over-quota.
+        index rows. Existing files whose on-disk ``st_size`` differs from their
+        recorded ``file_size`` still count their actual on-disk bytes toward
+        current usage, but are preserved (excluded from pruning candidates). If
+        any row's filesystem status cannot be determined due to an OSError,
+        returns ``None`` so this round is not treated as over-quota.
         """
         total_bytes = 0
         existing: list[tuple[Any, str, int]] = []
         for rec_id, raw_path, raw_size in rows:
-            status, _ = _inspect_recording_file(self.engine.sandbox, root, raw_path)
+            status, _, actual_size = _inspect_recording_file(self.engine.sandbox, root, raw_path)
             if status == "stat_error":
                 return None
-            if status != "exists":
+            if status != "exists" or actual_size is None:
                 continue
-            size = max(0, int(raw_size or 0))
-            total_bytes += size
-            existing.append((rec_id, raw_path, size))
+            total_bytes += actual_size
+            if _size_changed(raw_size, actual_size):
+                continue
+            existing.append((rec_id, raw_path, actual_size))
         return total_bytes, existing
 
     def _delete_candidate(self, db: Any, root: Path, rec_id: str, raw_path: str) -> tuple[bool, int, str]:
-        status, safe_path = _inspect_recording_file(self.engine.sandbox, root, raw_path)
-        if status != "exists" or safe_path is None:
+        status, safe_path, actual_size = _inspect_recording_file(self.engine.sandbox, root, raw_path)
+        if status != "exists" or safe_path is None or actual_size is None:
             # Preserve index entries for temporarily missing originals (handled by missing-cleanup).
             return False, 0, status
 
@@ -156,7 +169,10 @@ class NvrQuotaPruner:
             if row is None:
                 db.rollback()
                 return False, 0, "missing_row"
-            file_size = int(row[0] or 0)
+            if _size_changed(row[0], actual_size):
+                # Preserve originals whose on-disk length no longer matches the recorded index.
+                db.rollback()
+                return False, 0, "size_mismatch"
             cur = db.execute(
                 "DELETE FROM recordings WHERE id=? AND file_path=? AND " + _CLOSED_TRACKED,
                 (rec_id, raw_path),
@@ -191,7 +207,7 @@ class NvrQuotaPruner:
                 except sqlite3.Error:
                     pass
             raise
-        return True, max(0, file_size), "deleted"
+        return True, actual_size, "deleted"
 
     def prune_once(self) -> dict[str, int]:
         """Run one pass of per-camera retention and global GiB quota pruning."""
@@ -287,7 +303,7 @@ class NvrQuotaPruner:
                     if measured is not None:
                         total_bytes, candidates = measured
                         if total_bytes > max_bytes:
-                            for rec_id, raw_path, indexed_size in candidates:
+                            for rec_id, raw_path, measured_size in candidates:
                                 if total_bytes <= max_bytes:
                                     break
                                 deleted, size, outcome = self._delete_candidate(db, root, rec_id, raw_path)
@@ -298,7 +314,7 @@ class NvrQuotaPruner:
                                 elif outcome == "missing":
                                     # File vanished concurrently between scan and unlink; keep index
                                     # and stop counting its size toward existing usage.
-                                    total_bytes = max(0, total_bytes - indexed_size)
+                                    total_bytes = max(0, total_bytes - measured_size)
                                 elif outcome == "stat_error":
                                     # Cannot determine status mid-pass; stop treating as over-quota.
                                     break
