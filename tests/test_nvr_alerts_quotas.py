@@ -663,6 +663,65 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
             conn.close()
         self.assertEqual(remaining_after, {path_b})
 
+    def test_quota_pruner_stops_pass_on_mid_pass_size_mismatch(self):
+        tracks = {"main": {"available": True, "videoCodec": "h264"}, "sub": {"available": False}}
+        with mock.patch.object(nvr_engine, "_probe_pair", return_value=tracks):
+            cam1 = self.engine.save_camera({"name": "后院", "mainUrl": "rtsp://192.168.8.25/main"})["camera"]["id"]
+
+        self.engine.configure_storage(
+            {
+                "recordingDir": "/nas/pool0/u01/data/clips",
+                "retentionDays": 30,
+                "diskThresholdPercent": 85,
+                "maxArchiveGb": 1,
+            }
+        )
+        now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+        old_path = self._make_seg("seg_old_1500.mp4", size_bytes=1500)
+        new_path = self._make_seg("seg_new_600.mp4", size_bytes=600)
+        t0 = (now - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
+        t0e = (now - timedelta(hours=2) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")
+        t1 = (now - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S")
+        t1e = (now - timedelta(hours=1) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")
+        # Initial scan sees 1500 + 600 = 2100 B (> 1800 B cap).
+        _create_recordings_db(
+            self.engine.database_path,
+            [
+                (cam1, old_path, 1500, "h264", t0, t0e),
+                (cam1, new_path, 600, "h264", t1, t1e),
+            ],
+        )
+
+        real_lstat = nvr_engine.os.lstat
+        old_stat_calls = {"count": 0}
+
+        def shrink_old_before_recheck(path):
+            if str(path) == old_path:
+                old_stat_calls["count"] += 1
+                # Call 1 is the initial scan (1500 B); before Call 2 (delete recheck),
+                # shrink old_path to 600 B so actual total becomes 1200 B (<= 1800 B).
+                if old_stat_calls["count"] == 2:
+                    Path(old_path).write_bytes(b"x" * 600)
+            return real_lstat(path)
+
+        pruner = NvrQuotaPruner(self.engine, now_provider=lambda: now, bytes_per_gib=1800)
+        with mock.patch("hub.services.nvr_quota.os.lstat", side_effect=shrink_old_before_recheck):
+            result = pruner.prune_once()
+
+        self.assertEqual(old_stat_calls["count"], 2)
+        self.assertEqual(result["removed"], 0)
+        self.assertEqual(result["quotaRemoved"], 0)
+        self.assertEqual(result["freedBytes"], 0)
+        self.assertTrue(Path(old_path).exists(), "Shrunk older segment must be preserved")
+        self.assertTrue(Path(new_path).exists(), "Intact newer segment must not be pruned after size_mismatch")
+
+        conn = sqlite3.connect(str(self.engine.database_path))
+        try:
+            remaining = {row[0] for row in conn.execute("SELECT file_path FROM recordings").fetchall()}
+        finally:
+            conn.close()
+        self.assertEqual(remaining, {old_path, new_path})
+
     def test_history_coverage_does_not_fabricate_motion_events_after_mode_switch(self):
         tracks = {"main": {"available": True, "videoCodec": "h264"}, "sub": {"available": False}}
         with mock.patch.object(nvr_engine, "_probe_pair", return_value=tracks):

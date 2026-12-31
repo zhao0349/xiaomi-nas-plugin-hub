@@ -315,8 +315,10 @@ class NvrQuotaPruner:
                                     # File vanished concurrently between scan and unlink; keep index
                                     # and stop counting its size toward existing usage.
                                     total_bytes = max(0, total_bytes - measured_size)
-                                elif outcome == "stat_error":
-                                    # Cannot determine status mid-pass; stop treating as over-quota.
+                                elif outcome in ("stat_error", "size_mismatch"):
+                                    # Cannot rely on the pre-pass total after a stat error or
+                                    # concurrent file-size change; end this quota pass and
+                                    # recalculate on the next scheduled round.
                                     break
         except _RetentionStateUnavailable:
             # Stop pruning immediately if retention state becomes unreadable mid-pass.
