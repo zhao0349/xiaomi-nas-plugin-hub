@@ -978,12 +978,10 @@ class PcBackupBackend:
             for m_path in sorted(self.manifests_dir.iterdir()):
                 if m_path.is_symlink() or not m_path.is_file():
                     continue
-                if m_path.name.endswith("-versions.json"):
+                if m_path.name.endswith("-versions.json") or m_path.name.endswith("-restore.json"):
                     continue
                 if m_path.name.endswith("-tombstones.json"):
                     m_jid = m_path.name[: -len("-tombstones.json")]
-                elif m_path.name.endswith("-restore.json"):
-                    m_jid = m_path.name[: -len("-restore.json")]
                 elif m_path.name.endswith("-delta.jsonl"):
                     m_jid = m_path.name[: -len("-delta.jsonl")]
                 elif m_path.name.endswith(".json"):
@@ -4976,6 +4974,19 @@ class PcBackupBackend:
             raise SecurityBoundaryError("INVALID_ACTION", "不支持的任务操作", int(HTTPStatus.BAD_REQUEST))
         if action == "delete":
             with self._job_lock(job_id):
+                with self._lock:
+                    job = self._find_job_locked(job_id)
+                    nas_target_path = str(job.get("nasTargetPath") or "")
+                intent_path = (
+                    self._restore_intent_file(job_id)
+                    if SAFE_STATE_ID_RE.fullmatch(job_id)
+                    else None
+                )
+                if intent_path is not None and intent_path.is_file() and not intent_path.is_symlink():
+                    self.sandbox.ensure_pool_ready()
+                    _, host_target_root = self.sandbox.normalize_logical_and_host_path(nas_target_path)
+                    if host_target_root.exists() and not host_target_root.is_symlink() and host_target_root.is_dir():
+                        self._reconcile_pending_restore(job_id, host_target_root)
                 detached_sids: list[tuple[str, str | None]] = []
                 with self._lock:
                     job = self._find_job_locked(job_id)
@@ -5002,7 +5013,6 @@ class PcBackupBackend:
                 if SAFE_STATE_ID_RE.fullmatch(job_id):
                     self._manifest_file(job_id).unlink(missing_ok=True)
                     self._tombstones_file(job_id).unlink(missing_ok=True)
-                    self._restore_intent_file(job_id).unlink(missing_ok=True)
                     self._unlink_manifest_delta_locked(job_id)
                 return {"ok": True, "deletedJobId": job_id}
 
@@ -5899,6 +5909,40 @@ class PcBackupBackend:
                 download_name = base_name
             return fd, size, download_name
 
+    def _record_pre_restore_version(
+        self,
+        job_id: str,
+        host_target_root: Path,
+        norm_rel: str,
+        pre_restore_rec: dict[str, Any] | None,
+        policy: dict[str, Any],
+        *,
+        owner_ids: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
+        """Persist a pre_restore archive entry, prune if configured, and update job archive totals.
+
+        Caller MUST hold `self._job_lock(job_id)` and MUST NOT hold `self._lock`.
+        """
+        versions_updated = False
+        if pre_restore_rec is not None and self._version_blob_exists(host_target_root, pre_restore_rec):
+            self._merge_archived_versions_locked(job_id, {norm_rel: pre_restore_rec})
+            if policy["mode"] != "off":
+                self._prune_versions_locked(
+                    {"id": job_id, "retentionPolicy": policy},
+                    host_target_root,
+                )
+            self._persist_versions_index_locked(job_id, host_target_root, owner_ids=owner_ids)
+            versions_updated = True
+
+        with self._lock:
+            job = self._find_job_locked(job_id)
+            if versions_updated:
+                ver_bytes, ver_count = self._compute_versions_totals(self._versions.get(job_id) or {})
+                job["versionArchiveBytes"] = ver_bytes
+                job["versionArchiveCount"] = ver_count
+                self._persist_locked()
+            return self._public_job_view(job)
+
     def _complete_restore_intent(
         self,
         job_id: str,
@@ -5950,25 +5994,14 @@ class PcBackupBackend:
             self._tombstones[job_id] = tombs_doc
             self._write_bounded_json(self._tombstones_file(job_id), tombs_doc)
 
-        versions_updated = False
-        if pre_restore_rec is not None and self._version_blob_exists(host_target_root, pre_restore_rec):
-            self._merge_archived_versions_locked(job_id, {norm_rel: pre_restore_rec})
-            if policy["mode"] != "off":
-                self._prune_versions_locked(
-                    {"id": job_id, "retentionPolicy": policy},
-                    host_target_root,
-                )
-            self._persist_versions_index_locked(job_id, host_target_root, owner_ids=owner_ids)
-            versions_updated = True
-
-        with self._lock:
-            job = self._find_job_locked(job_id)
-            if versions_updated:
-                ver_bytes, ver_count = self._compute_versions_totals(self._versions.get(job_id) or {})
-                job["versionArchiveBytes"] = ver_bytes
-                job["versionArchiveCount"] = ver_count
-                self._persist_locked()
-            job_view = self._public_job_view(job)
+        job_view = self._record_pre_restore_version(
+            job_id,
+            host_target_root,
+            norm_rel,
+            pre_restore_rec,
+            policy,
+            owner_ids=owner_ids,
+        )
         self._restore_intent_file(job_id).unlink(missing_ok=True)
         return job_view
 
@@ -5977,7 +6010,7 @@ class PcBackupBackend:
 
         Caller MUST hold `self._job_lock(job_id)` and MUST NOT hold `self._lock`.
         Returns the reconciled intent dict if the interrupted restore had already published and was
-        completed; otherwise returns None (including when rolled back).
+        completed; otherwise returns None (including when rolled back or superseded by external edits).
         """
         if not SAFE_STATE_ID_RE.fullmatch(job_id):
             return None
@@ -6002,6 +6035,7 @@ class PcBackupBackend:
         existing = self._locate_existing_regular_file_no_symlink(host_target_root, norm_rel)
         cur_triple = self._lstat_file_triple(existing)
         prev_triple = intent.get("prevStat")
+        pre_restore_rec = intent.get("preRestore") if isinstance(intent.get("preRestore"), dict) else None
         published = False
         if existing is not None and (prev_triple is None or cur_triple != prev_triple):
             verified = self._verify_target_regular_file(
@@ -6009,20 +6043,52 @@ class PcBackupBackend:
             )
             published = verified is not None
 
+        owner_ids = self.sandbox.data_owner_ids() if os.name == "posix" and os.geteuid() == 0 else None
         if published:
-            owner_ids = self.sandbox.data_owner_ids() if os.name == "posix" and os.geteuid() == 0 else None
             self._complete_restore_intent(job_id, host_target_root, intent, owner_ids=owner_ids)
             return intent
 
-        pre_restore_rec = intent.get("preRestore")
-        if isinstance(pre_restore_rec, dict):
-            pre_vid = str(pre_restore_rec.get("versionId") or "").strip()
-            existing_vers = (self._versions.get(job_id) or {}).get(norm_rel) or []
-            if pre_vid and not any(item.get("versionId") == pre_vid for item in existing_vers):
-                self._unlink_version_blob_safe(
-                    self._verify_existing_versions_dir(host_target_root),
-                    str(pre_restore_rec.get("blobName") or ""),
-                )
+        still_pre_restore = False
+        if prev_triple is None:
+            still_pre_restore = existing is None
+        elif existing is not None and cur_triple == prev_triple:
+            if pre_restore_rec is not None:
+                pre_size = _safe_int(pre_restore_rec.get("size"), None)
+                pre_sha = str(pre_restore_rec.get("sha256") or "").strip().lower()
+                if pre_size is not None and pre_size >= 0 and SHA256_HEX_RE.fullmatch(pre_sha):
+                    still_pre_restore = (
+                        self._verify_target_regular_file(
+                            host_target_root, norm_rel, pre_size, pre_sha, None
+                        )
+                        is not None
+                    )
+                else:
+                    still_pre_restore = True
+            else:
+                still_pre_restore = True
+
+        if still_pre_restore:
+            if pre_restore_rec is not None:
+                pre_vid = str(pre_restore_rec.get("versionId") or "").strip()
+                existing_vers = (self._versions.get(job_id) or {}).get(norm_rel) or []
+                if pre_vid and not any(item.get("versionId") == pre_vid for item in existing_vers):
+                    self._unlink_version_blob_safe(
+                        self._verify_existing_versions_dir(host_target_root),
+                        str(pre_restore_rec.get("blobName") or ""),
+                    )
+            intent_path.unlink(missing_ok=True)
+            return None
+
+        if pre_restore_rec is not None:
+            policy = normalize_retention_policy(intent.get("policy"))
+            self._record_pre_restore_version(
+                job_id,
+                host_target_root,
+                norm_rel,
+                pre_restore_rec,
+                policy,
+                owner_ids=owner_ids,
+            )
         intent_path.unlink(missing_ok=True)
         return None
 

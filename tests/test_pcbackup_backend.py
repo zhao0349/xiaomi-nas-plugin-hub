@@ -2012,6 +2012,147 @@ class PcBackupBackendTest(unittest.TestCase):
                     self.assertEqual(vers_after["versions"][1]["sha256"], sha_a)
                     self.assertEqual(retried["job"]["versionArchiveCount"], 2)
 
+        def _setup_interrupted_single_byte_restore(
+            root: Path,
+        ) -> tuple[Path, Path, Path, str, str, str, str]:
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir = root / "state"
+            b1 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            jid = b1.create_job(
+                pc_name="RestoreBranchPC",
+                source_path=r"D:\RestoreBranch",
+                nas_target_path="/nas/pool0/u10001/data/RestoreBranch",
+                retention_policy={"mode": "count", "maxVersions": 5},
+            )["id"]
+            host_root = pool_mount / "u10001" / "data" / "RestoreBranch"
+
+            def _sync(data: bytes) -> None:
+                sha = hashlib.sha256(data).hexdigest()
+                plan = b1.plan_incremental_sync(
+                    job_id=jid,
+                    files=[{"relPath": "doc.txt", "size": len(data), "sha256": sha}],
+                    mode="batch",
+                )
+                sid = plan["sessionId"]
+                if "doc.txt" in plan["uploadPaths"]:
+                    b1.upload_chunk(
+                        job_id=jid,
+                        session_id=sid,
+                        rel_path="doc.txt",
+                        offset=0,
+                        chunk_bytes=data,
+                        file_sha256=sha,
+                    )
+                b1.commit_incremental_sync(job_id=jid, session_id=sid)
+
+            sha_a = hashlib.sha256(b"A").hexdigest()
+            sha_b = hashlib.sha256(b"B").hexdigest()
+            _sync(b"A")
+            _sync(b"B")
+            vid_a = b1.list_file_versions(job_id=jid, rel_path="doc.txt")["versions"][0]["versionId"]
+
+            orig_persist_manifest = b1._persist_commit_manifest
+
+            def _fail_once(*args, **kwargs):
+                raise OSError("simulated manifest persist failure during in-place restore")
+
+            b1._persist_commit_manifest = _fail_once  # type: ignore[method-assign]
+            try:
+                with self.assertRaises(OSError):
+                    b1.restore_file_version(
+                        job_id=jid,
+                        rel_path="doc.txt",
+                        version_id=vid_a,
+                        target_mode="original",
+                    )
+            finally:
+                b1._persist_commit_manifest = orig_persist_manifest  # type: ignore[method-assign]
+
+            self.assertEqual((host_root / "doc.txt").read_bytes(), b"A")
+            intent_doc = json.loads(b1._restore_intent_file(jid).read_text(encoding="utf-8"))
+            b_blob_name = str(intent_doc["preRestore"]["blobName"])
+            self.assertTrue((host_root / ".xiaomi-pcbackup-versions" / b_blob_name).is_file())
+            return pool_mount, state_dir, host_root, jid, sha_a, sha_b, b_blob_name
+
+        with self.subTest(branch="external_edit_A_to_C_then_list_versions"), tempfile.TemporaryDirectory() as tmp:
+            pool_mount, state_dir, host_root, jid, sha_a, sha_b, b_blob_name = (
+                _setup_interrupted_single_byte_restore(Path(tmp))
+            )
+            b2 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            # User modifies A -> C in file manager, then opens version history
+            (host_root / "doc.txt").write_bytes(b"C")
+            vers_after = b2.list_file_versions(job_id=jid, rel_path="doc.txt")
+
+            self.assertEqual((host_root / "doc.txt").read_bytes(), b"C")
+            b_blob_path = host_root / ".xiaomi-pcbackup-versions" / b_blob_name
+            self.assertTrue(b_blob_path.is_file())
+            self.assertEqual(b_blob_path.read_bytes(), b"B")
+            self.assertEqual(len(vers_after["versions"]), 2)
+            self.assertEqual(vers_after["versions"][0]["sha256"], sha_b)
+            self.assertEqual(vers_after["versions"][0]["reason"], "pre_restore")
+            self.assertTrue(vers_after["versions"][0]["available"])
+            self.assertEqual(vers_after["versions"][1]["sha256"], sha_a)
+            # Manifest must NOT be written as A (remains B until next sync)
+            self.assertNotEqual(b2._manifests[jid]["doc.txt"]["sha256"], sha_a)
+            self.assertEqual(b2._manifests[jid]["doc.txt"]["sha256"], sha_b)
+            self.assertFalse(b2._restore_intent_file(jid).exists())
+            # All three indices map B under doc.txt
+            srv_vers = json.loads(b2._versions_file(jid).read_text(encoding="utf-8"))
+            job_idx = json.loads(
+                (host_root / ".xiaomi-pcbackup-versions" / f"index-{jid}.json").read_text(encoding="utf-8")
+            )
+            shared_idx = json.loads(
+                (host_root / ".xiaomi-pcbackup-versions" / "index.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual([v["sha256"] for v in srv_vers["doc.txt"]], [sha_b, sha_a])
+            self.assertEqual([v["sha256"] for v in job_idx["files"]["doc.txt"]], [sha_b, sha_a])
+            self.assertEqual([v["sha256"] for v in shared_idx["files"]["doc.txt"]], [sha_b, sha_a])
+
+        with self.subTest(branch="delete_job_reconciles_before_unbind"), tempfile.TemporaryDirectory() as tmp:
+            pool_mount, state_dir, host_root, jid, sha_a, sha_b, b_blob_name = (
+                _setup_interrupted_single_byte_restore(Path(tmp))
+            )
+            b2 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            b_blob_path = host_root / ".xiaomi-pcbackup-versions" / b_blob_name
+
+            # If persisting version indices fails during delete, do NOT delete the only restore intent
+            orig_persist_vers = b2._persist_versions_index_locked
+
+            def _fail_vers(*args, **kwargs):
+                raise OSError("simulated version index persist failure on delete")
+
+            b2._persist_versions_index_locked = _fail_vers  # type: ignore[method-assign]
+            try:
+                with self.assertRaises(OSError):
+                    b2.mutate_job(job_id=jid, action="delete")
+            finally:
+                b2._persist_versions_index_locked = orig_persist_vers  # type: ignore[method-assign]
+
+            self.assertEqual(len(b2.list_jobs()), 1)
+            self.assertTrue(b2._restore_intent_file(jid).is_file())
+            self.assertTrue(b_blob_path.is_file())
+
+            # Retry delete after restart: reconciles inside job lock before unbind
+            b3 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            res = b3.mutate_job(job_id=jid, action="delete")
+            self.assertTrue(res["ok"])
+            self.assertEqual(b3.list_jobs(), [])
+            self.assertFalse(b3._restore_intent_file(jid).exists())
+            self.assertTrue(b_blob_path.is_file())
+            self.assertEqual(b_blob_path.read_bytes(), b"B")
+
+            srv_vers = json.loads(b3._versions_file(jid).read_text(encoding="utf-8"))
+            job_idx = json.loads(
+                (host_root / ".xiaomi-pcbackup-versions" / f"index-{jid}.json").read_text(encoding="utf-8")
+            )
+            shared_idx = json.loads(
+                (host_root / ".xiaomi-pcbackup-versions" / "index.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual([v["sha256"] for v in srv_vers["doc.txt"]], [sha_b, sha_a])
+            self.assertEqual([v["sha256"] for v in job_idx["files"]["doc.txt"]], [sha_b, sha_a])
+            self.assertEqual([v["sha256"] for v in shared_idx["files"]["doc.txt"]], [sha_b, sha_a])
+
     @staticmethod
     def _pair_test_device(
         backend: PcBackupBackend,
