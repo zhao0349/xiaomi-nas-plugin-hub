@@ -1843,7 +1843,13 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     path.resolve(curDir, '../workbenches/nvr/NvrFullscreenStage.tsx'),
     'utf8',
   );
-  assert.ok(nvrStageSrc.includes("!el.closest('[inert], [aria-hidden=\"true\"]')"));
+  assert.ok(!nvrStageSrc.includes('FOCUSABLE_SELECTOR'));
+  assert.ok(nvrStageSrc.includes('trapModalTabKey(stage, event)'));
+  const modalStackSrc = fs.readFileSync(
+    path.resolve(curDir, './modalStack.ts'),
+    'utf8',
+  );
+  assert.ok(modalStackSrc.includes("!element.closest('[inert], [aria-hidden=\"true\"]')"));
 
   const fakeShell = {} as Element;
   const fakeBody = {} as HTMLElement;
