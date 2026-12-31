@@ -7,6 +7,7 @@ import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { useToast } from '../components/NotificationCenterProvider';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
@@ -394,95 +395,22 @@ export const PcBackupWorkbench: React.FC = () => {
   }, [fetchLiveStatus]);
 
   const hasActiveJobs = hasActivePcBackupJobs(jobs);
-  useEffect(() => {
-    if (!hasActiveJobs || loadingStatus || mutationBusy || typeof window === 'undefined') {
-      return;
-    }
-    let cancelled = false;
-    let timerId: number | null = null;
-    let activeController: AbortController | null = null;
-    let refreshOnVisible = false;
+  const pollPcBackupJobs = useCallback(
+    async (signal: AbortSignal) => {
+      const nextJobs = await fetchLiveJobsLight({ signal, silent: true });
+      if (nextJobs !== null) {
+        return hasActivePcBackupJobs(nextJobs);
+      }
+      return true;
+    },
+    [fetchLiveJobsLight],
+  );
 
-    const clearScheduled = () => {
-      if (timerId !== null) {
-        window.clearTimeout(timerId);
-        timerId = null;
-      }
-    };
-
-    const scheduleNext = () => {
-      clearScheduled();
-      if (cancelled || (typeof document !== 'undefined' && document.hidden)) {
-        return;
-      }
-      timerId = window.setTimeout(() => {
-        void pollOnce();
-      }, PCBACKUP_JOB_POLL_INTERVAL_MS);
-    };
-
-    const pollOnce = async () => {
-      clearScheduled();
-      if (cancelled || activeController || (typeof document !== 'undefined' && document.hidden)) {
-        return;
-      }
-      const controller = new AbortController();
-      activeController = controller;
-      let shouldContinue = true;
-      try {
-        const nextJobs = await fetchLiveJobsLight({ signal: controller.signal, silent: true });
-        if (cancelled || controller.signal.aborted) {
-          return;
-        }
-        if (nextJobs !== null) {
-          shouldContinue = hasActivePcBackupJobs(nextJobs);
-        }
-      } finally {
-        if (activeController === controller) {
-          activeController = null;
-        }
-        if (!cancelled && shouldContinue) {
-          if (refreshOnVisible) {
-            refreshOnVisible = false;
-            void pollOnce();
-          } else {
-            scheduleNext();
-          }
-        }
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (cancelled || typeof document === 'undefined') {
-        return;
-      }
-      if (document.hidden) {
-        clearScheduled();
-        activeController?.abort();
-        return;
-      }
-      if (activeController) {
-        refreshOnVisible = true;
-      } else {
-        void pollOnce();
-      }
-    };
-
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', handleVisibilityChange);
-    }
-    if (typeof document === 'undefined' || !document.hidden) {
-      scheduleNext();
-    }
-
-    return () => {
-      cancelled = true;
-      clearScheduled();
-      activeController?.abort();
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', handleVisibilityChange);
-      }
-    };
-  }, [fetchLiveJobsLight, hasActiveJobs, loadingStatus, mutationBusy]);
+  useVisibilityPolling({
+    enabled: hasActiveJobs && !loadingStatus && !mutationBusy,
+    intervalMs: PCBACKUP_JOB_POLL_INTERVAL_MS,
+    poll: pollPcBackupJobs,
+  });
 
   const handleOpenPairingModal = () => {
     setActionError(null);
