@@ -436,9 +436,9 @@ export const NvrWorkbench: React.FC = () => {
       ) : null}
 
       {/* Live Monitoring Tab */}
-      {activeTab === 'live' ? (
-        <SegmentedTabPanel idPrefix="nvr-workbench" optionId="live">
-          {needsStorageGuide || needsCameraGuide ? (
+      <SegmentedTabPanel idPrefix="nvr-workbench" optionId="live" hidden={activeTab !== 'live'}>
+        {activeTab === 'live' ? (
+          needsStorageGuide || needsCameraGuide ? (
           <div className="hg-dm-panel hg-nvr-onboarding" data-testid="nvr-onboarding-card">
             <div className="hg-dm-panel-head">
               <div className="hg-dm-panel-title-wrap">
@@ -505,13 +505,13 @@ export const NvrWorkbench: React.FC = () => {
             ensureMediaSession={ensureMediaSession}
             onNavigateTab={setActiveTab}
           />
-          )}
-        </SegmentedTabPanel>
-      ) : null}
+          )
+        ) : null}
+      </SegmentedTabPanel>
 
       {/* Historical Playback Tab */}
-      {activeTab === 'playback' ? (
-        <SegmentedTabPanel idPrefix="nvr-workbench" optionId="playback">
+      <SegmentedTabPanel idPrefix="nvr-workbench" optionId="playback" hidden={activeTab !== 'playback'}>
+        {activeTab === 'playback' ? (
           <NvrPlaybackView
             engineStatus={state.engine.status}
             onOpenStorage={() => setActiveTab('storage')}
@@ -522,26 +522,28 @@ export const NvrWorkbench: React.FC = () => {
             ensureMediaSession={ensureMediaSession}
             deviceTimeZone={state.deviceTimeZone}
           />
-        </SegmentedTabPanel>
-      ) : null}
+        ) : null}
+      </SegmentedTabPanel>
 
       {/* Cameras Management Tab */}
-      {activeTab === 'recordings' && (
-        <SegmentedTabPanel idPrefix="nvr-workbench" optionId="recordings">
+      <SegmentedTabPanel idPrefix="nvr-workbench" optionId="recordings" hidden={activeTab !== 'recordings'}>
+        {activeTab === 'recordings' ? (
           <NvrRecordingsView cameras={state.cameras} missingCleanup={missingCleanup}
             capabilities={state.capabilities} runtimeCtx={runtimeCtx} ensureMediaSession={ensureMediaSession}
             deviceTimeZone={state.deviceTimeZone} />
-        </SegmentedTabPanel>
-      )}
+        ) : null}
+      </SegmentedTabPanel>
 
-      {activeTab === 'cameras' ? (
-        <div
-          className="hg-nvr-cameras-root"
-          role="tabpanel"
-          id={segmentedPanelId('nvr-workbench', 'cameras')}
-          aria-labelledby={segmentedTabId('nvr-workbench', 'cameras')}
-          data-testid="nvr-cameras-view"
-        >
+      <div
+        className="hg-nvr-cameras-root"
+        role="tabpanel"
+        id={segmentedPanelId('nvr-workbench', 'cameras')}
+        aria-labelledby={segmentedTabId('nvr-workbench', 'cameras')}
+        hidden={activeTab !== 'cameras'}
+        data-testid={activeTab === 'cameras' ? 'nvr-cameras-view' : undefined}
+      >
+        {activeTab === 'cameras' ? (
+          <>
           <div className="hg-nvr-notice-box">
             <strong>设备分工说明：</strong>
             <span>{state.capabilities.officialIpcNotice}</span>
@@ -663,12 +665,13 @@ export const NvrWorkbench: React.FC = () => {
               })}
             </div>
           )}
-        </div>
-      ) : null}
+          </>
+        ) : null}
+      </div>
 
       {/* Storage & Engine Tab */}
-      {activeTab === 'storage' ? (
-        <SegmentedTabPanel idPrefix="nvr-workbench" optionId="storage">
+      <SegmentedTabPanel idPrefix="nvr-workbench" optionId="storage" hidden={activeTab !== 'storage'}>
+        {activeTab === 'storage' ? (
           <NvrStorageEngineView
             state={state}
             runtimeCtx={runtimeCtx}
@@ -690,8 +693,8 @@ export const NvrWorkbench: React.FC = () => {
               applyStateMutation((prev) => ({ ...prev, engine: nextEngine }));
             }}
           />
-        </SegmentedTabPanel>
-      ) : null}
+        ) : null}
+      </SegmentedTabPanel>
 
       {/* Add/Edit Camera Modal */}
       <NvrCameraModal

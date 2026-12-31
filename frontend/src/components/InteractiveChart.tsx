@@ -393,13 +393,13 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     const currentIdx = activePoint
       ? geometry.plottedPoints.findIndex((pt) => pt.at === activePoint.at)
       : geometry.plottedPoints.length - 1;
-    if (event.key === 'ArrowLeft') {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
       event.preventDefault();
       const nextIdx = Math.max(0, currentIdx - 1);
       setSliderFocused(true);
       setHoveredAt(null);
       setPinnedAt(geometry.plottedPoints[nextIdx].at);
-    } else if (event.key === 'ArrowRight') {
+    } else if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
       event.preventDefault();
       const nextIdx = Math.min(geometry.plottedPoints.length - 1, currentIdx + 1);
       setSliderFocused(true);

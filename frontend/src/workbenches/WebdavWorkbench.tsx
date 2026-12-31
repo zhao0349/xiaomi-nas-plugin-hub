@@ -723,18 +723,20 @@ export const WebdavWorkbench: React.FC = () => {
           { id: 'remote', label: '远程访问' },
         ]}
       />
-      {page === 'share' && (
-        <SegmentedTabPanel idPrefix="webdav-workbench" optionId="share">
-          <WebdavSharePanel />
-        </SegmentedTabPanel>
-      )}
-      {page === 'remote' && (
-        <SegmentedTabPanel idPrefix="webdav-workbench" optionId="remote">
-          <WebdavRemotePanel />
-        </SegmentedTabPanel>
-      )}
-      {page === 'transfer' && (
-        <SegmentedTabPanel idPrefix="webdav-workbench" optionId="transfer" className="hg-workbench-stack">
+      <SegmentedTabPanel idPrefix="webdav-workbench" optionId="share" hidden={page !== 'share'}>
+        {page === 'share' ? <WebdavSharePanel /> : null}
+      </SegmentedTabPanel>
+      <SegmentedTabPanel idPrefix="webdav-workbench" optionId="remote" hidden={page !== 'remote'}>
+        {page === 'remote' ? <WebdavRemotePanel /> : null}
+      </SegmentedTabPanel>
+      <SegmentedTabPanel
+        idPrefix="webdav-workbench"
+        optionId="transfer"
+        className="hg-workbench-stack"
+        hidden={page !== 'transfer'}
+      >
+        {page === 'transfer' ? (
+          <>
       {actionError ? (
         <div className="hg-modal-danger-box" role="alert" data-testid="webdav-action-error">
           {actionError}
@@ -914,9 +916,9 @@ export const WebdavWorkbench: React.FC = () => {
           ))}
         </div>
       </section>
-
-        </SegmentedTabPanel>
-      )}
+          </>
+        ) : null}
+      </SegmentedTabPanel>
 
       {/* Parent Modal: WebDAV Backup Task Modal (§3.3 Nested Modal & Connection Reset Contract) */}
       <HyperGlassModal

@@ -551,13 +551,15 @@ export function UpdateCenterDialog({
         />
       </div>
 
-      {activeTab === 'updates' ? (
-        <div
-          role="tabpanel"
-          id={segmentedPanelId('hg-uc', 'updates')}
-          aria-labelledby={segmentedTabId('hg-uc', 'updates')}
-          data-testid="hg-uc-panel-updates"
-        >
+      <div
+        role="tabpanel"
+        id={segmentedPanelId('hg-uc', 'updates')}
+        aria-labelledby={segmentedTabId('hg-uc', 'updates')}
+        hidden={activeTab !== 'updates'}
+        data-testid={activeTab === 'updates' ? 'hg-uc-panel-updates' : undefined}
+      >
+        {activeTab === 'updates' ? (
+          <>
           <section className="hg-uc-section">
             <div className="hg-uc-section-head">
               <div className="hg-uc-section-title">
@@ -753,15 +755,20 @@ export function UpdateCenterDialog({
               )}
             </section>
           )}
-        </div>
-      ) : (
-        <div
-          className="hg-uc-auto-panel"
-          role="tabpanel"
-          id={segmentedPanelId('hg-uc', 'auto')}
-          aria-labelledby={segmentedTabId('hg-uc', 'auto')}
-          data-testid="hg-uc-panel-auto"
-        >
+          </>
+        ) : null}
+      </div>
+
+      <div
+        className="hg-uc-auto-panel"
+        role="tabpanel"
+        id={segmentedPanelId('hg-uc', 'auto')}
+        aria-labelledby={segmentedTabId('hg-uc', 'auto')}
+        hidden={activeTab !== 'auto'}
+        data-testid={activeTab === 'auto' ? 'hg-uc-panel-auto' : undefined}
+      >
+        {activeTab === 'auto' ? (
+          <>
           <div className="hg-uc-auto-switches">
             <label className="hg-ups-switch-label hg-uc-switch-row" htmlFor="hub-auto-update-switch">
               <span className="hg-ups-switch-copy">
@@ -900,8 +907,9 @@ export function UpdateCenterDialog({
               </div>
             </>
           )}
-        </div>
-      )}
+          </>
+        ) : null}
+      </div>
     </HyperGlassModal>
   );
 }

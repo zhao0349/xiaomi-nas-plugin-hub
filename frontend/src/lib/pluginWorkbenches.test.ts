@@ -3868,7 +3868,9 @@ test('SegmentedControl defaults to radiogroup and links tablist tabs to tabpanel
   }));
   assert.match(loginHtml, /role="tablist"/);
   assert.match(loginHtml, /id="a11y-login-tab-qr"[^>]*role="tab"[^>]*aria-selected="true"[^>]*aria-controls="a11y-login-panel-qr"/);
+  assert.match(loginHtml, /id="a11y-login-tab-password"[^>]*role="tab"[^>]*aria-selected="false"[^>]*aria-controls="a11y-login-panel-password"/);
   assert.match(loginHtml, /role="tabpanel"[^>]*id="a11y-login-panel-qr"[^>]*aria-labelledby="a11y-login-tab-qr"/);
+  assert.match(loginHtml, /role="tabpanel"[^>]*id="a11y-login-panel-password"[^>]*aria-labelledby="a11y-login-tab-password"[^>]*hidden=""/);
 });
 
 test('InteractiveChart exposes horizontal slider role on focusable container and hides decorative SVG', async () => {

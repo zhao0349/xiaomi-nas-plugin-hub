@@ -361,9 +361,19 @@ export function XiaomiAccountLoginModal({
               onChange={onTabChange}
               ariaLabel="登录方式"
             />
-            <SegmentedTabPanel idPrefix={modalId} optionId={tab}>
-              {children}
-            </SegmentedTabPanel>
+            {tabs.map((item) => {
+              const isActive = item.id === tab;
+              return (
+                <SegmentedTabPanel
+                  key={item.id}
+                  idPrefix={modalId}
+                  optionId={item.id}
+                  hidden={!isActive}
+                >
+                  {isActive ? children : null}
+                </SegmentedTabPanel>
+              );
+            })}
           </>
         ) : (
           children

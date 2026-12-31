@@ -56,6 +56,14 @@ function SongloftPages() {
     }
   };
 
+  const allPages: readonly Page[] = ['cloud', 'local', 'settings'];
+  const musicMounted = musicVisible || Boolean(state?.running && lastMusicRevision.current !== null);
+  const renderedPanelIds = new Set<Page>();
+  if (musicMounted) renderedPanelIds.add(mode);
+  if (!state && !musicVisible) renderedPanelIds.add(selected);
+  else if (state && selected === 'settings') renderedPanelIds.add('settings');
+  else if (state && !state.running) renderedPanelIds.add(selected);
+
   return <div className="sl-workbench">
     <div className="sl-toolbar">
       <SegmentedControl role="tablist" idPrefix="sl-page" options={[
@@ -64,7 +72,7 @@ function SongloftPages() {
       <button type="button" className="hg-btn hg-btn-sm" onClick={() => { refresh(); refreshDevices(); }}>刷新</button>
     </div>
     {error && <p role="alert" className="hg-modal-danger-box">{error}</p>}
-    {(musicVisible || (state?.running && lastMusicRevision.current !== null)) && <SegmentedTabPanel
+    {musicMounted && <SegmentedTabPanel
       idPrefix="sl-page"
       optionId={mode}
       className="sl-music-pages"
@@ -80,7 +88,7 @@ function SongloftPages() {
           id={segmentedPanelId('sl-page', selected)} aria-labelledby={segmentedTabId('sl-page', selected)}>
           <p role="status">正在读取点歌台状态…</p>
         </section>)
-      : selected === 'settings' ? <SegmentedTabPanel idPrefix="sl-page" optionId="settings">
+      : selected === 'settings' ? <SegmentedTabPanel idPrefix="sl-page" optionId="settings" className="sl-settings-panel">
           <SongloftSettings state={state} mode={mode} accountSetup={accountSetup} revision={revision}
             refresh={refresh} refreshDevices={refreshDevices} onLogout={onLogout} openMusic={() => navigate(mode)} />
         </SegmentedTabPanel>
@@ -90,5 +98,8 @@ function SongloftPages() {
           <p>在设置中启动音乐引擎，即可打开曲库和歌单。</p>
           <button type="button" className="hg-btn hg-btn-primary" onClick={() => navigate('settings')}>去设置</button>
         </section>}
+    {allPages.filter(id => !renderedPanelIds.has(id)).map(id => (
+      <SegmentedTabPanel key={id} idPrefix="sl-page" optionId={id} hidden />
+    ))}
   </div>;
 }
