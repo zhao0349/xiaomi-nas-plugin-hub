@@ -147,10 +147,102 @@ function statusLabel(item: MiCloudVerifyItem): { text: string; tone: string } {
   return { text: '大小不一致', tone: 'warning' };
 }
 
+export function getVerifyCauseGuidance(
+  item: Pick<MiCloudVerifyItem, 'status' | 'suspectedCorrupted' | 'cloudDeleted'>,
+): string {
+  if (item.cloudDeleted) {
+    return '云端已删除该文件，无法补拉，本地文件已保留';
+  }
+  if (item.status === 'missing') {
+    return '本地目录未找到该文件';
+  }
+  if (item.status === 'unreadable') {
+    return '本地文件无法读取，可能是权限不足或磁盘异常';
+  }
+  if (item.suspectedCorrupted) {
+    return item.status === 'sha1_mismatch'
+      ? '本地文件校验值异常且疑似损坏'
+      : '本地文件远小于云端，可能未下载完整或已损坏';
+  }
+  if (item.status === 'sha1_mismatch') {
+    return '本地文件内容与云端不一致，可能已被修改';
+  }
+  return '本地文件大小与云端不一致，可能已被修改';
+}
+
+export function getVerifyActionConsequence(
+  item: Pick<MiCloudVerifyItem, 'status' | 'suspectedCorrupted' | 'cloudDeleted'>,
+  action: RowActionChoice,
+): string {
+  if (item.status === 'unreadable') {
+    return '当前不可自动处理，请检查权限或磁盘后重新校验';
+  }
+  if (item.cloudDeleted) {
+    return action === 'forget'
+      ? '移除记录将仅从同步账本删除该条目，保留本地文件'
+      : '跳过将保留本地文件与当前记录，也可勾选移除记录';
+  }
+  if (item.status === 'missing') {
+    return action === 'redownload'
+      ? '补拉将从云端重新下载到原目录'
+      : '跳过将暂不下载，本地保持缺失状态';
+  }
+  if (action === 'overwrite') {
+    return item.suspectedCorrupted
+      ? '覆盖重下将替换当前损坏文件'
+      : '覆盖重下将用云端版本替换本地文件';
+  }
+  if (action === 'copy') {
+    return '另存副本将保留本地文件，并将云端版本保存为副本';
+  }
+  return '跳过将保留本地文件不变，也可改为另存副本';
+}
+
+export function sanitizeVerifyErrorMessage(
+  rawError: string | undefined,
+  item?: Pick<MiCloudVerifyItem, 'cloudDeleted' | 'status'>,
+): string {
+  const trimmed = (rawError ?? '').trim();
+  if (!trimmed) return '';
+  if (/(?:^|[^\d])(?:50202|50050)(?:[^\d]|$)/.test(trimmed)) {
+    if (item?.cloudDeleted) {
+      return '';
+    }
+    return '云端文件已删除，无法重新下载；本地副本已安全保留，可勾选「移除记录」清理同步账本';
+  }
+  const cleaned = trimmed
+    .replace(/[（(]\s*\d{4,6}\s*[）)]/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (item?.cloudDeleted && /云端.*已删除/.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
+export function formatRepairFeedbackMessage(params: {
+  taskName: string;
+  submittedCount: number;
+  skippedCount: number;
+  allForget: boolean;
+  resp: { queued?: boolean; alreadyRunning?: boolean; alreadyQueued?: boolean };
+}): string {
+  const { taskName, submittedCount, skippedCount, allForget, resp } = params;
+  if (resp.queued === false) {
+    return formatVerifyEnqueueNotice(taskName, '', resp);
+  }
+  const queueLabel = allForget ? '清理队列' : '补拉队列';
+  if (skippedCount > 0) {
+    return `已将 ${submittedCount} 项加入${queueLabel}；仍有 ${skippedCount} 项保持「跳过」（未勾选处理方式时下方按钮将保持禁用，如需处理请在列表中切换处理方式）。`;
+  }
+  return `已将 ${submittedCount} 项加入${queueLabel}，当前已无剩余待处理异常项。`;
+}
+
 export interface VerifyModalProps {
   task: MiCloudTaskSummary | null;
   latestVerifyRunMarker?: string;
   onClose: () => void;
+  onOpenFailedItems?: (task: MiCloudTaskSummary) => void;
   onActionSubmitted: (msg: string) => void;
 }
 
@@ -158,6 +250,7 @@ export function VerifyModal({
   task,
   latestVerifyRunMarker = '',
   onClose,
+  onOpenFailedItems,
   onActionSubmitted,
 }: VerifyModalProps) {
   const [mode, setMode] = useState<MiCloudVerifyMode>('quick');
@@ -167,6 +260,7 @@ export function VerifyModal({
   const [error, setError] = useState('');
   const [errorSeq, setErrorSeq] = useState(0);
   const [actions, setActions] = useState<Record<string, RowActionChoice>>({});
+  const [lastRepairFeedback, setLastRepairFeedback] = useState('');
 
   const showError = useCallback((msg: string) => {
     setError(msg);
@@ -230,8 +324,12 @@ export function VerifyModal({
       setReport(null);
       setActions({});
       setError('');
+      setLastRepairFeedback('');
       setLoading(false);
       return;
+    }
+    if (prevTrigger.taskId !== nextTrigger.taskId) {
+      setLastRepairFeedback('');
     }
     if (shouldReloadVerifyReport(prevTrigger, nextTrigger)) {
       void loadReport(taskId);
@@ -260,6 +358,7 @@ export function VerifyModal({
     if (!task || busy) return;
     setBusy(true);
     setError('');
+    setLastRepairFeedback('');
     try {
       const resp = await mcbPost<{ queued?: boolean; alreadyRunning?: boolean; alreadyQueued?: boolean }>(
         'tasks/verify',
@@ -295,20 +394,31 @@ export function VerifyModal({
 
   const handleStartRepair = async () => {
     if (!task || busy || counts.total === 0) return;
-    const payloadActions = (report?.items ?? [])
-      .filter((item) => item.status !== 'unreadable')
+    const actionableItems = (report?.items ?? []).filter((item) => item.status !== 'unreadable');
+    const payloadActions = actionableItems
       .map((item) => ({ itemId: item.itemId, action: actions[item.itemId] ?? 'skip' }))
       .filter((entry): entry is { itemId: string; action: MiCloudRepairAction } => {
         if (entry.action === 'skip') return false;
         return true;
       });
     if (payloadActions.length === 0) return;
+    const skippedCount = Math.max(0, actionableItems.length - payloadActions.length);
+    const allForget = counts.total > 0 && counts.forget === counts.total;
     setBusy(true);
     setError('');
     try {
       const resp = await mcbPost<{ queued?: boolean; alreadyRunning?: boolean; alreadyQueued?: boolean }>(
         'tasks/repair',
         { taskId: task.id, actions: payloadActions },
+      );
+      setLastRepairFeedback(
+        formatRepairFeedbackMessage({
+          taskName: task.name,
+          submittedCount: payloadActions.length,
+          skippedCount,
+          allForget,
+          resp,
+        }),
       );
       onActionSubmitted(
         formatVerifyEnqueueNotice(
@@ -362,6 +472,26 @@ export function VerifyModal({
 
   const items = report?.items ?? [];
   const hasCloudDeleted = items.some((item) => Boolean(item.cloudDeleted) && item.status !== 'unreadable');
+  const pendingFailedCount = task?.failedCount ?? 0;
+
+  const failedItemsBridge =
+    task && pendingFailedCount > 0 ? (
+      <div className="mcb-verify-failed-bridge" data-testid="mcb-verify-failed-bridge">
+        <p className="mcb-verify-failed-bridge-text">
+          此任务另有 {pendingFailedCount} 个备份失败项待处理（校验仅检查已同步文件）
+        </p>
+        {onOpenFailedItems ? (
+          <button
+            type="button"
+            className="hg-btn hg-btn-sm mcb-verify-failed-bridge-btn"
+            onClick={() => onOpenFailedItems(task)}
+            data-testid="mcb-verify-open-failed-btn"
+          >
+            查看任务失败项 ({pendingFailedCount})
+          </button>
+        ) : null}
+      </div>
+    ) : null;
 
   return (
     <HyperGlassModal
@@ -370,6 +500,7 @@ export function VerifyModal({
       size="wide"
       title={`本地完整性校验：${task?.name || ''}`}
       subtitle="默认不自动覆盖本地已有文件；请核对本地与云端大小后手动确认补拉。"
+      triggerElementId={task ? `mcb-verify-btn-${task.id}` : undefined}
       onClose={onClose}
       dialogTestId="mcb-verify-dialog"
       footer={
@@ -470,9 +601,12 @@ export function VerifyModal({
         {loading && !report ? (
           <p className="mcb-field-hint">正在读取上次校验报告…</p>
         ) : !report ? (
-          <p className="mcb-field-hint">
-            尚未对此任务执行过完整性校验。点击「开始校验」即可比对本地文件与同步账本（快速校验对机械盘友好，深度校验会逐文件重算 SHA-1）。
-          </p>
+          <>
+            {failedItemsBridge}
+            <p className="mcb-field-hint">
+              尚未对此任务执行过完整性校验。点击「开始校验」即可比对本地文件与同步账本（快速校验对机械盘友好，深度校验会逐文件重算 SHA-1）。
+            </p>
+          </>
         ) : (
           <>
             <div className="mcb-verify-summary">
@@ -493,6 +627,22 @@ export function VerifyModal({
               <span className="mcb-card-sub hg-tabular-nums">校验时间：{formatTimestamp(report.checkedAt)}</span>
             </div>
 
+            {failedItemsBridge}
+
+            {lastRepairFeedback ? (
+              <div
+                role="status"
+                className="mcb-verify-status-banner"
+                data-testid="mcb-verify-repair-feedback"
+              >
+                {lastRepairFeedback}
+              </div>
+            ) : items.length > 0 ? (
+              <div className="mcb-verify-status-banner mcb-verify-status-tip">
+                提示：本地缺失与疑似损坏项已默认勾选；「跳过」项会保留本地文件不变。
+              </div>
+            ) : null}
+
             {report.truncated ? (
               <p className="hg-modal-warn-box" style={{ margin: 0 }}>
                 异常文件超过 2000 项，当前仅展示前 2000 项明细；建议先修复当前批次后再次校验。
@@ -500,12 +650,24 @@ export function VerifyModal({
             ) : null}
 
             {items.length === 0 ? (
-              <p className="hg-modal-info-box" style={{ margin: 0 }}>
-                共检查 {report.totalChecked} 个已同步文件，全部完好无异常
-                {(report.prunedDeletedCount ?? 0) > 0
-                  ? `（已清理 ${report.prunedDeletedCount} 条云端已删除的失效记录）`
-                  : ''}
-                。
+              <p className="hg-modal-info-box" style={{ margin: 0 }} data-testid="mcb-verify-empty-summary">
+                {pendingFailedCount > 0 ? (
+                  <>
+                    共检查 {report.totalChecked} 个已同步文件，已同步部分均通过校验
+                    {(report.prunedDeletedCount ?? 0) > 0
+                      ? `（已清理 ${report.prunedDeletedCount} 条云端已删除的失效记录）`
+                      : ''}
+                    ；但该任务仍有 {pendingFailedCount} 个备份失败项待处理，请点击上方「查看任务失败项 ({pendingFailedCount})」继续处理。
+                  </>
+                ) : (
+                  <>
+                    共检查 {report.totalChecked} 个已同步文件，全部完好无异常
+                    {(report.prunedDeletedCount ?? 0) > 0
+                      ? `（已清理 ${report.prunedDeletedCount} 条云端已删除的失效记录）`
+                      : ''}
+                    。
+                  </>
+                )}
               </p>
             ) : (
               <>
@@ -534,7 +696,7 @@ export function VerifyModal({
                 </div>
 
                 <div className="mcb-table-wrap mcb-verify-table-wrap">
-                  <table className="mcb-table" data-testid="mcb-verify-table">
+                  <table className="mcb-table mcb-verify-table" data-testid="mcb-verify-table">
                     <thead>
                       <tr>
                         <th>处理方式</th>
@@ -548,9 +710,12 @@ export function VerifyModal({
                       {items.map((item) => {
                         const meta = statusLabel(item);
                         const curAction = actions[item.itemId] ?? 'skip';
+                        const causeText = getVerifyCauseGuidance(item);
+                        const consequenceText = getVerifyActionConsequence(item, curAction);
+                        const sanitizedError = sanitizeVerifyErrorMessage(item.error, item);
                         return (
                           <tr key={item.itemId} data-testid={`mcb-verify-row-${item.itemId}`}>
-                            <td style={{ minWidth: 120 }}>
+                            <td className="mcb-verify-col-action" style={{ minWidth: 120 }}>
                               {item.status === 'unreadable' ? (
                                 <span className="mcb-card-sub">不可处理</span>
                               ) : item.cloudDeleted ? (
@@ -590,20 +755,30 @@ export function VerifyModal({
                                 />
                               )}
                             </td>
-                            <td>
+                            <td className="mcb-verify-col-file">
                               <div className="mcb-verify-file">
                                 <strong>{item.fileName}</strong>
                                 <span className="mcb-card-sub">{item.relPath}</span>
-                                {item.error ? <span className="mcb-field-error">{item.error}</span> : null}
+                                <span
+                                  className="mcb-verify-guidance"
+                                  data-testid={`mcb-verify-guidance-${item.itemId}`}
+                                >
+                                  原因：{causeText} · {consequenceText}
+                                </span>
+                                {sanitizedError ? (
+                                  <span className="mcb-field-error">{sanitizedError}</span>
+                                ) : null}
                               </div>
                             </td>
-                            <td>
+                            <td className="mcb-verify-col-status">
                               <span className={`mcb-badge mcb-badge-${meta.tone}`}>{meta.text}</span>
                             </td>
-                            <td className="hg-tabular-nums">
+                            <td className="mcb-verify-col-local hg-tabular-nums" data-label="本地大小">
                               {item.actualSize === null ? '—' : formatBytes(item.actualSize)}
                             </td>
-                            <td className="hg-tabular-nums">{formatBytes(item.expectedSize)}</td>
+                            <td className="mcb-verify-col-cloud hg-tabular-nums" data-label="云端大小">
+                              {formatBytes(item.expectedSize)}
+                            </td>
                           </tr>
                         );
                       })}
