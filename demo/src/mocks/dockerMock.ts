@@ -10,7 +10,7 @@ import {
   type DockerImageSortOrder,
   type DockerNetworkItem,
   type DockerVolumeItem,
-} from '../../../frontend/src/lib/pluginWorkbenches';
+} from '../../../frontend/src/workbenches/docker/model';
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
 
 export class DockerMock implements DemoEndpointHandler {

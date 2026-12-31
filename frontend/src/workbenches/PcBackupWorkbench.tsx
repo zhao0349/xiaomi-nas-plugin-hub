@@ -16,20 +16,21 @@ import {
 } from '../lib/workbenchClient';
 import {
   buildDefaultLanHttpsNasUrl,
-  EMPTY_NAS_DIRECTORIES,
   formatRemainingPairingSeconds,
   getSelectableDevices,
   getSelectableSourcesForDevice,
-  mergeDirectoryOptions,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
-  type AdaptivePickerOption,
   type PcBackupCompanionReleaseInfo,
   type PcBackupDeviceItem,
   type PcBackupJobItem,
   resolvePcBackupJobPresentation,
-  WEBDAV_SCHEDULE_OPTIONS,
-  type WebdavSchedule,
+} from './pcbackup/model';
+import {
+  EMPTY_NAS_DIRECTORIES,
+  mergeDirectoryOptions,
+  type AdaptivePickerOption,
 } from '../lib/pluginWorkbenches';
+import { WEBDAV_SCHEDULE_OPTIONS, type WebdavSchedule } from './webdav/model';
 
 export const PCBACKUP_JOB_POLL_INTERVAL_MS = 3000;
 

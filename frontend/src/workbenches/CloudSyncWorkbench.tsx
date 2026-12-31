@@ -22,22 +22,22 @@ import {
   type CloudSyncViewPhase,
   closeCloudLogoutModal,
   createInitialCloudSyncState,
-  EMPTY_NAS_DIRECTORIES,
   executeCloudLogoutRecoveryAction,
-  formatBackendUnavailableMessage,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
   getCloudLogoutModalPresentation,
   openChangeAppIdFlow,
   openCloudLogoutModal,
-  resolveTaskProgressPresentation,
   resolveVerifyAppIdFailure,
   setCloudLogoutWipeOption,
   startVerifyAppId,
-  WEBDAV_SCHEDULE_OPTIONS,
-  type WebdavDirection,
-  type WebdavSchedule,
+} from './cloudsync/model';
+import {
+  EMPTY_NAS_DIRECTORIES,
+  formatBackendUnavailableMessage,
+  resolveTaskProgressPresentation,
 } from '../lib/pluginWorkbenches';
+import { WEBDAV_SCHEDULE_OPTIONS, type WebdavDirection, type WebdavSchedule } from './webdav/model';
 import { encodeQrMatrix } from '../lib/qrSvg';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {

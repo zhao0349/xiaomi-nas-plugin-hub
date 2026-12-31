@@ -1,0 +1,124 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
+  buildDefaultLanHttpsNasUrl,
+  formatRemainingPairingSeconds,
+  getSelectableDevices,
+  getSelectableSourcesForDevice,
+  resolvePcBackupJobPresentation,
+} from './model.ts';
+import { PcBackupWorkbench, hasActivePcBackupJobs } from '../PcBackupWorkbench.tsx';
+
+function assertNoDemoComparisonCopy(html: string, label: string) {
+  for (const term of ['真实设备模式', '演示', '伪造', '演练']) {
+    assert.ok(!html.includes(term), `${label} live HTML leaked demo-comparison term: ${term}`);
+  }
+}
+
+test('PCBackup paired devices, authorized source selection, and phase presentation', () => {
+  assert.ok(PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE.includes('SMB'));
+
+  assert.equal(buildDefaultLanHttpsNasUrl('http://192.168.31.10:8080/apps/pcbackup', 18443), 'https://192.168.31.10:18443');
+  assert.equal(buildDefaultLanHttpsNasUrl('https://[fd00::1]:443/', 18443), 'https://[fd00::1]:18443');
+  assert.equal(buildDefaultLanHttpsNasUrl('file:///C:/index.html', 18443), 'https://nas.local:18443');
+  assert.equal(formatRemainingPairingSeconds(1605, 1000), '10 分 05 秒');
+
+  const devs = [
+    {
+      deviceId: 'pc-1',
+      deviceName: 'Office-PC',
+      clientVersion: '0.1.0',
+      protocolVersion: 1,
+      createdAt: 100,
+      lastSeenAt: 200,
+      online: true,
+      revoked: false,
+      authorizedSources: [
+        { sourceId: 's-ok', displayName: 'Work', displayPath: 'D:\\Work', available: true, revoked: false },
+        { sourceId: 's-rev', displayName: 'Old', displayPath: 'D:\\Old', available: true, revoked: true },
+      ],
+    },
+    {
+      deviceId: 'pc-2',
+      deviceName: 'Revoked-PC',
+      clientVersion: '0.1.0',
+      protocolVersion: 1,
+      createdAt: 100,
+      lastSeenAt: 200,
+      online: false,
+      revoked: true,
+      authorizedSources: [],
+    },
+  ];
+  assert.deepEqual(getSelectableDevices(devs).map((d) => d.deviceId), ['pc-1']);
+  assert.deepEqual(getSelectableSourcesForDevice(devs[0]).map((s) => s.sourceId), ['s-ok']);
+
+  const baseJob = {
+    id: 'j1',
+    pcName: 'Office-PC',
+    sourcePath: 'D:\\Work',
+    nasTargetPath: '/nas/pool0/u10001/data/Work',
+    scheduleLabel: '每 6 小时增量同步',
+    addedFiles: 1,
+    modifiedFiles: 0,
+    unchangedFiles: 2,
+    transferredBytesText: '10 KB / 10 KB',
+    percent: 100,
+    serverConfirmedCompleted: false,
+    status: 'confirming' as const,
+    phase: 'confirming' as const,
+    lastSyncAt: 'confirming',
+  };
+  assert.equal(resolvePcBackupJobPresentation(baseJob).progress.tone, 'primary');
+  const partial = resolvePcBackupJobPresentation({ ...baseJob, phase: 'completed_with_warnings' });
+  assert.equal(partial.badgeTone, 'warning');
+  assert.equal(partial.progress.isIndeterminateConfirm, false);
+  assert.equal(resolvePcBackupJobPresentation({ ...baseJob, serverConfirmedCompleted: true, phase: 'completed', status: 'completed' }).badgeTone, 'success');
+  assert.equal(resolvePcBackupJobPresentation({ ...baseJob, localPaused: true }).badgeLabel, 'Windows 本机已暂停');
+  assert.equal(resolvePcBackupJobPresentation({ ...baseJob, deviceRevoked: true }).badgeLabel, '设备已吊销');
+
+  const pcbLiveHtml = renderToStaticMarkup(React.createElement(PcBackupWorkbench));
+  assertNoDemoComparisonCopy(pcbLiveHtml, 'PcBackupWorkbench');
+  assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-companion-release-box"'));
+  assert.ok(pcbLiveHtml.includes('data-testid="pcbackup-devices-panel"'));
+  assert.ok(!pcbLiveHtml.includes('X-PCBackup-Companion-Token'));
+  assert.equal(hasActivePcBackupJobs([]), false);
+  assert.equal(hasActivePcBackupJobs([{ status: 'transferring', phase: 'queued' }]), true);
+  assert.equal(hasActivePcBackupJobs([{ status: 'confirming', phase: 'confirming' }]), true);
+  assert.equal(hasActivePcBackupJobs([{ status: 'error', phase: 'scanning' }]), true);
+  assert.equal(
+    hasActivePcBackupJobs([{ status: 'completed', phase: 'hashing' }]),
+    true,
+  );
+  assert.equal(
+    hasActivePcBackupJobs([
+      { status: 'completed', phase: 'queued', pendingCommand: { status: 'dispatched' } },
+    ]),
+    true,
+  );
+  assert.equal(
+    hasActivePcBackupJobs([
+      { status: 'completed', phase: 'queued', pendingCommand: { status: 'acknowledged' } },
+    ]),
+    true,
+  );
+  assert.equal(
+    hasActivePcBackupJobs([
+      { status: 'completed', phase: 'queued', pendingCommand: { status: 'running' } },
+    ]),
+    true,
+  );
+  assert.equal(
+    hasActivePcBackupJobs([
+      { status: 'completed', phase: 'completed', pendingCommand: { status: 'completed' } },
+      { status: 'paused', phase: 'paused', pendingCommand: null },
+      { status: 'completed', phase: 'completed_with_warnings', pendingCommand: null },
+      { status: 'error', phase: 'queued', pendingCommand: null },
+    ]),
+    false,
+  );
+});
+

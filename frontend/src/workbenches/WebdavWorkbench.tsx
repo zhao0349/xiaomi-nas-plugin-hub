@@ -20,12 +20,14 @@ import {
 import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {
   type AdaptivePickerOption,
-  canSaveWebdavTask,
-  computeWebdavRouteSummary,
-  createInitialWebdavTaskForm,
   EMPTY_NAS_DIRECTORIES,
   formatBackendUnavailableMessage,
   mergeDirectoryOptions,
+} from '../lib/pluginWorkbenches';
+import {
+  canSaveWebdavTask,
+  computeWebdavRouteSummary,
+  createInitialWebdavTaskForm,
   resolveWebdavEditPasswordPolicy,
   setWebdavConnection,
   setWebdavDirection,
@@ -35,7 +37,7 @@ import {
   type WebdavProvider,
   type WebdavTaskFormState,
   WEBDAV_SCHEDULE_OPTIONS,
-} from '../lib/pluginWorkbenches';
+} from './webdav/model';
 
 interface SavedWebdavTask {
   id: string;

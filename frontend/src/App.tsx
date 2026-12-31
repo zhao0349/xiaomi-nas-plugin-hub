@@ -1,11 +1,9 @@
-import { copyTextToClipboard } from './lib/clipboard';
-import { useMenuKeyboard } from './lib/useMenuKeyboard';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CountBadge } from './components/CountBadge';
 import { SrOnly } from './components/SrOnly';
+import { useMenuKeyboard } from './lib/useMenuKeyboard';
 import {
   buildHubResourceUrl,
-  buildLanLoginPayload,
   detectFrontendHostChannel,
   detectRuntimeCapabilities,
   formatHostChannelLabel,
@@ -13,61 +11,31 @@ import {
   resolveLanLogoutOutcome,
 } from './lib/navigation';
 import {
-  closeModalById,
-  createModalStackState,
-  popTopModal,
-  pushModal,
-  type ModalStackState,
-} from './lib/modalStack';
-import {
-  assertNever,
   buildPluginMutationPayload,
   filterCatalogPackages,
   formatCleanDataSuccessToast,
   formatHubOperationSuccessToast,
   formatProjectionSuccessToast,
-  formatInstalledTime,
-  formatStorageBytes,
   formatUninstallSuccessToast,
-  getResidualCleanOptions,
-  getUninstallCleanOptions,
   type CatalogPackage,
   type CatalogPayload,
   type PluginCleanMode,
-  type PluginInfoDetail,
 } from './lib/pluginCardState';
 import {
   normalizeHubAuthSecurityStatus,
   resolveAuthSecurityRecoveryHint,
   type HubAuthSecurityStatus,
 } from './lib/authSecurityState';
-import { PluginRequirements } from './components/PluginRequirements';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
-import { HyperGlassRadio } from './components/HyperGlassRadio';
 import { HubAboutDialog } from './components/HubAboutDialog';
-import { HyperGlassModal } from './components/HyperGlassModal';
 import { SkipLink } from './components/SkipLink';
-import { UpdateCenterDialog } from './components/UpdateCenterDialog';
 import { CustomInstallDialog } from './components/CustomInstallDialog';
-import { extractAutoUpdateStatusPayload, type AutoUpdateConfig } from './lib/autoUpdateState';
-import {
-  formatBatchTerminalToast,
-  formatSingleCheckToast,
-  isBatchActive,
-  isHubDisconnectError,
-  type SingleCheckOutcome,
-  type UnifiedUpdateEntry,
-  type UpdateCenterSnapshot,
-  type UpdateIgnoreMode,
-} from './lib/updateCenterState';
-import { DiagnosticsModal } from './components/DiagnosticsModal';
+import { isBatchActive } from './lib/updateCenterState';
 import { WebAppCardDialog } from './components/WebAppCardDialog';
 import { WebAppSection } from './components/WebAppSection';
-import type { WebAppCardItem } from './lib/webApps';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
-import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
+import type { LanPasswordView } from './components/LanPasswordPage';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
-import { ModalStackHost } from './components/ModalStack';
 import { OfficialAppsMonitor } from './components/OfficialAppsMonitor';
 import { NotificationBell } from './components/NotificationBell';
 import {
@@ -85,20 +53,12 @@ import {
   normalizeOperationList,
   type OperationSnapshot,
 } from './lib/operationState';
-import {
-  DIAGNOSTICS_PREPARE_DOWNLOAD_ENDPOINT,
-  buildScopedDiagnosticsEndpoint, diagnosticsExportOptions, newDiagnosticsQuery, serializeScopedDiagnosticsSnapshot,
-  type DiagnosticsQuery, type ScopedDiagnosticsApiResponse, type ScopedDiagnosticsSnapshot,
-  type LogSettings, type LogSettingsResponse,
-} from './lib/diagnosticsClient';
-import { dispatchNasDownload, type NasPreparedNativeFile } from './lib/nasDownload';
 import { readMicroAppPublicPath } from './lib/workbenchClient';
-
-type HubModalPayload =
-  | { kind: 'uninstall'; pkg: CatalogPackage }
-  | { kind: 'clean-data'; pkg: CatalogPackage }
-  | { kind: 'info'; pkg: CatalogPackage }
-  | { kind: 'diagnostics' };
+import { HubAuthView } from './hub/HubAuthView';
+import { useWebApps } from './hub/useWebApps';
+import { useUpdateCenter } from './hub/useUpdateCenter';
+import { HubUpdateCenterModals } from './hub/HubUpdateCenterModals';
+import { HubStackedModals, useHubStackedModals } from './hub/HubStackedModals';
 
 declare global {
   interface Window {
@@ -184,66 +144,17 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const marketVisible = view === 'market';
-  const [authBusy, setAuthBusy] = useState(false);
 
   const [activeCategory, setActiveCategory] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [busyByPluginId, setBusyByPluginId] = useState<Record<string, Exclude<PluginCardBusyAction, null>>>({});
-
-  const [modalState, setModalState] = useState<ModalStackState<HubModalPayload>>(
-    () => createModalStackState<HubModalPayload>(),
-  );
-  const [uninstallCleanMode, setUninstallCleanMode] = useState<PluginCleanMode>('none');
-  const [residualCleanMode, setResidualCleanMode] = useState<'config' | 'all'>('config');
-  const [pluginInfoDetail, setPluginInfoDetail] = useState<PluginInfoDetail | null>(null);
-  const pluginInfoRequest = useRef<AbortController | null>(null);
-  const [pluginInfoLoading, setPluginInfoLoading] = useState<boolean>(false);
-  const [pluginInfoError, setPluginInfoError] = useState<string | null>(null);
-  const [storageExpanded, setStorageExpanded] = useState<boolean>(false);
-  const [diagnosticsQuery, setDiagnosticsQuery] = useState<DiagnosticsQuery>(() => newDiagnosticsQuery());
-  const [diagnosticsSnapshot, setDiagnosticsSnapshot] = useState<ScopedDiagnosticsSnapshot | null>(null);
-  const diagnosticsAbortRef = useRef<AbortController | null>(null);
-  const [diagnosticsLoading, setDiagnosticsLoading] = useState<boolean>(false);
-  const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
-  const [diagnosticsDownloading, setDiagnosticsDownloading] = useState<boolean>(false);
-  const [diagnosticsDownloadNotice, setDiagnosticsDownloadNotice] = useState<{
-    tone: 'info' | 'error';
-    text: string;
-  } | null>(null);
   const [hubMenuOpen, setHubMenuOpen] = useState<boolean>(false);
   const [aboutOpen, setAboutOpen] = useState(false);
-  const [updateCenterOpen, setUpdateCenterOpen] = useState(false);
-  const [confirmCheckIgnored, setConfirmCheckIgnored] = useState<{
-    targetKey: string;
-    targetName: string;
-    isHub: boolean;
-    triggerElementId: string;
-  } | null>(null);
-  const [updateSnapshot, setUpdateSnapshot] = useState<UpdateCenterSnapshot | null>(null);
-  const [checkingUpdatesAll, setCheckingUpdatesAll] = useState(false);
-  const [checkingTargetKey, setCheckingTargetKey] = useState<string | null>(null);
-  const [ignoringTargetKey, setIgnoringTargetKey] = useState<string | null>(null);
-  const [batchUpdateBusy, setBatchUpdateBusy] = useState(false);
-  const [reconnectingHub, setReconnectingHub] = useState(false);
-  const [autoUpdateSaving, setAutoUpdateSaving] = useState(false);
-  const [autoUpdateError, setAutoUpdateError] = useState('');
-  const prevBatchStatusRef = useRef<string | null>(null);
-  const prevUpdatesCheckingRef = useRef<boolean>(false);
-  const updatesSeqRef = useRef<number>(0);
   const [customInstallOpen, setCustomInstallOpen] = useState(false);
-  const webAppsSeqRef = useRef<number>(0);
-  const webAppsAbortRef = useRef<AbortController | null>(null);
   const [authSecurity, setAuthSecurity] = useState<HubAuthSecurityStatus | null>(null);
   const [authSecurityChecking, setAuthSecurityChecking] = useState<boolean>(false);
   const authSecuritySeqRef = useRef<number>(0);
   const authSecurityAbortRef = useRef<AbortController | null>(null);
-  const [webApps, setWebApps] = useState<WebAppCardItem[]>([]);
-  const [webAppReservedPorts, setWebAppReservedPorts] = useState<number[]>([18119, 18443]);
-  const [webAppsLoading, setWebAppsLoading] = useState<boolean>(false);
-  const [webAppDialogOpen, setWebAppDialogOpen] = useState<boolean>(false);
-  const [webAppTriggerId, setWebAppTriggerId] = useState<string>('addWebAppCardBtn');
-  const [editingWebApp, setEditingWebApp] = useState<WebAppCardItem | null>(null);
-  const [busyWebAppKey, setBusyWebAppKey] = useState<string | null>(null);
   const hubMenuWrapRef = useRef<HTMLDivElement | null>(null);
   const hubMenuKeys = useMenuKeyboard(hubMenuOpen, setHubMenuOpen, hubMenuWrapRef);
   const [hubOperations, setHubOperations] = useState<OperationSnapshot[]>([]);
@@ -255,6 +166,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   }>());
   const catalogPackagesRef = useRef<CatalogPackage[]>(catalog.packages);
   catalogPackagesRef.current = catalog.packages;
+  const resetStackedModalsRef = useRef<() => void>(() => undefined);
 
   const hubUrl = useCallback(
     (relPath: string) => buildHubResourceUrl(hubPrefix, relPath),
@@ -279,37 +191,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const shellRef = useRef<HTMLDivElement | null>(null);
   useDesktopScrollViewport(hostChannel, shellRef);
 
-  useEffect(() => {
-    registerAuthCleanup(() => {
-      catalogSeqRef.current += 1;
-      catalogAbortRef.current?.abort();
-      catalogAbortRef.current = null;
-      webAppsSeqRef.current += 1;
-      webAppsAbortRef.current?.abort();
-      webAppsAbortRef.current = null;
-      authSecuritySeqRef.current += 1;
-      authSecurityAbortRef.current?.abort();
-      authSecurityAbortRef.current = null;
-      setAuthSecurity(null);
-      setAuthSecurityChecking(false);
-      setLoading(false);
-      setRefreshing(false);
-      setWebAppsLoading(false);
-      pluginInfoRequest.current?.abort();
-      setAboutOpen(false);
-      setUpdateCenterOpen(false);
-      setConfirmCheckIgnored(null);
-      setUpdateSnapshot(null);
-      setReconnectingHub(false);
-      setCustomInstallOpen(false);
-      setWebAppDialogOpen(false);
-      setEditingWebApp(null);
-      setBusyWebAppKey(null);
-      setWebApps([]);
-      setModalState(createModalStackState<HubModalPayload>());
-      setUninstallCleanMode('none');
-    });
-  }, [registerAuthCleanup, setModalState]);
+
 
   const fetchCatalog = useCallback(
     async (mode: 'load' | 'refresh' | 'background' = 'load', overrideSessionToken?: string) => {
@@ -357,7 +239,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           return;
         }
         if (resp.status === 403 && body?.errorCode === 'PASSWORD_RESET_REQUIRED') {
-          setModalState(createModalStackState<HubModalPayload>());
+          resetStackedModalsRef.current();
           setHubMenuOpen(false);
           setAuthError(null);
           setView('setup');
@@ -394,158 +276,25 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     [clearAuthSession, hubUrl, showToast],
   );
 
-  const fetchWebApps = useCallback(
-    async (overrideSessionToken?: string) => {
-      const reqSeq = ++webAppsSeqRef.current;
-      webAppsAbortRef.current?.abort();
-      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      webAppsAbortRef.current = controller;
-      setWebAppsLoading(true);
-      try {
-        const headers: Record<string, string> = {};
-        const activeSession =
-          overrideSessionToken !== undefined ? overrideSessionToken : sessionTokenRef.current;
-        if (activeSession) {
-          headers['X-Hub-Session'] = activeSession;
-        }
-        const resp = await fetch(hubUrl('api/web-apps'), {
-          method: 'GET',
-          credentials: 'same-origin',
-          cache: 'no-store',
-          headers,
-          signal: controller?.signal,
-        });
-        const body = (await resp.json().catch(() => null)) as {
-          ok?: boolean;
-          apps?: WebAppCardItem[];
-          reservedPorts?: number[];
-          error?: string;
-        } | null;
-        if (reqSeq !== webAppsSeqRef.current || controller?.signal.aborted) {
-          return;
-        }
-        if (resp.status === 401) {
-          clearAuthSession(body?.error || '登录会话已失效，请重新验证管理员身份');
-          return;
-        }
-        if (resp.ok && body?.ok && Array.isArray(body.apps)) {
-          setWebApps(body.apps);
-          if (Array.isArray(body.reservedPorts)) {
-            setWebAppReservedPorts(body.reservedPorts);
-          }
-        }
-      } catch {
-        // Keep current list on transient/aborted fetches
-      } finally {
-        if (webAppsAbortRef.current === controller) {
-          webAppsAbortRef.current = null;
-        }
-        if (reqSeq === webAppsSeqRef.current) {
-          setWebAppsLoading(false);
-        }
-      }
-    },
-    [clearAuthSession, hubUrl],
-  );
+  const webAppsCtrl = useWebApps({
+    hubUrl,
+    sessionTokenRef,
+    buildAuthedHeaders,
+    clearAuthSession,
+    showToast,
+  });
+  const { fetchWebApps } = webAppsCtrl;
 
-  useEffect(() => {
-    void fetchCatalog();
-    return () => {
-      catalogSeqRef.current += 1;
-      catalogAbortRef.current?.abort();
-      catalogAbortRef.current = null;
-      webAppsSeqRef.current += 1;
-      webAppsAbortRef.current?.abort();
-      webAppsAbortRef.current = null;
-      diagnosticsAbortRef.current?.abort();
-      diagnosticsAbortRef.current = null;
-    };
-  }, [fetchCatalog]);
-
-  const ingestUpdateSnapshot = useCallback(
-    (body: Record<string, unknown> | null, advanceSeq = true): UpdateCenterSnapshot | null => {
-      if (!body || !body.hub || !Array.isArray(body.plugins)) {
-        return null;
-      }
-      if (advanceSeq) {
-        updatesSeqRef.current += 1;
-      }
-      const snap: UpdateCenterSnapshot = {
-        checking: Boolean(body.checking),
-        lastCheckedAt: typeof body.lastCheckedAt === 'number' ? body.lastCheckedAt : null,
-        badgeCount: typeof body.badgeCount === 'number' ? body.badgeCount : 0,
-        sourceError: typeof body.sourceError === 'string' ? body.sourceError : null,
-        hub: body.hub as UpdateCenterSnapshot['hub'],
-        plugins: body.plugins as UpdateCenterSnapshot['plugins'],
-        batch: (body.batch as UpdateCenterSnapshot['batch']) ?? null,
-        auto: extractAutoUpdateStatusPayload(body.auto),
-      };
-      setUpdateSnapshot(snap);
-      return snap;
-    },
-    [],
-  );
-
-  const fetchUpdates = useCallback(async () => {
-    const reqSeq = ++updatesSeqRef.current;
-    try {
-      const resp = await fetch(hubUrl('api/updates'), {
-        method: 'GET',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        headers: buildAuthedHeaders(false, false),
-      });
-      if (reqSeq !== updatesSeqRef.current) {
-        return null;
-      }
-      if (resp.status === 401) {
-        const body = (await resp.json().catch(() => null)) as { error?: string } | null;
-        clearAuthSession(body?.error || '登录会话已失效，请重新登录。');
-        return null;
-      }
-      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
-      if (reqSeq !== updatesSeqRef.current) {
-        return null;
-      }
-      if (!resp.ok || !body?.ok) {
-        if (
-          prevBatchStatusRef.current === 'waiting_hub_restart' &&
-          isHubDisconnectError(resp.status, body)
-        ) {
-          setReconnectingHub(true);
-        }
-        return null;
-      }
-      setReconnectingHub(false);
-      const snap = ingestUpdateSnapshot(body, false);
-      if (snap) {
-        const prevStatus = prevBatchStatusRef.current;
-        const nextStatus = snap.batch?.status ?? null;
-        const wasActive = prevStatus === 'running' || prevStatus === 'waiting_hub_restart';
-        const nowActive = isBatchActive(snap.batch);
-        prevBatchStatusRef.current = nextStatus;
-        if (wasActive && !nowActive && snap.batch) {
-          showToast(formatBatchTerminalToast(snap.batch));
-          void refreshNotifications();
-          void fetchCatalog('refresh');
-        }
-        const wasChecking = prevUpdatesCheckingRef.current;
-        prevUpdatesCheckingRef.current = snap.checking;
-        if (wasChecking && !snap.checking) {
-          void fetchCatalog('background');
-        }
-      }
-      return snap;
-    } catch {
-      if (reqSeq !== updatesSeqRef.current) {
-        return null;
-      }
-      if (prevBatchStatusRef.current === 'waiting_hub_restart') {
-        setReconnectingHub(true);
-      }
-      return null;
-    }
-  }, [buildAuthedHeaders, clearAuthSession, fetchCatalog, hubUrl, ingestUpdateSnapshot, refreshNotifications, showToast]);
+  const updateCenter = useUpdateCenter({
+    marketVisible,
+    hubUrl,
+    buildAuthedHeaders,
+    clearAuthSession,
+    showToast,
+    refreshNotifications,
+    fetchCatalog,
+  });
+  const { fetchUpdates } = updateCenter;
 
   const acceptAndRefresh = useCallback(
     (newSession: string, newCsrf: string) => {
@@ -667,37 +416,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     void fetchAuthSecurity();
   }, [fetchAuthSecurity, fetchUpdates, fetchWebApps, marketVisible]);
 
-  const updatePollActive =
-    marketVisible &&
-    (isBatchActive(updateSnapshot?.batch) || reconnectingHub || Boolean(updateSnapshot?.checking));
-  const updatePollDelayMs = isBatchActive(updateSnapshot?.batch) || reconnectingHub ? 1500 : 2000;
-
-  useEffect(() => {
-    if (!updatePollActive) {
-      return;
-    }
-    let cancelled = false;
-    let timerId: number | null = null;
-    const scheduleNext = () => {
-      if (cancelled) {
-        return;
-      }
-      timerId = window.setTimeout(() => {
-        timerId = null;
-        void fetchUpdates().finally(() => {
-          scheduleNext();
-        });
-      }, updatePollDelayMs);
-    };
-    scheduleNext();
-    return () => {
-      cancelled = true;
-      if (timerId !== null) {
-        window.clearTimeout(timerId);
-      }
-    };
-  }, [fetchUpdates, updatePollActive, updatePollDelayMs]);
-
   useEffect(() => {
     if (!marketVisible || !catalog.sourcesRefreshing || loading || refreshing) return;
     const timer = window.setTimeout(() => {
@@ -706,105 +424,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     return () => window.clearTimeout(timer);
   }, [catalog, marketVisible, loading, refreshing, fetchCatalog]);
 
-
-  const handlePasswordReset = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const fields = new FormData(event.currentTarget);
-    const newPassword = String(fields.get('newPassword'));
-    const confirmPassword = String(fields.get('confirmPassword'));
-    if (Array.from(newPassword.trim()).length < 12) {
-      setAuthError('新密码至少需要 12 个字符');
-      return;
-    }
-    if (newPassword !== confirmPassword) {
-      setAuthError('两次输入的新密码不一致');
-      return;
-    }
-    setAuthBusy(true);
-    setAuthError(null);
-    try {
-      const resp = await fetch(hubUrl('api/auth/password'), {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: buildAuthedHeaders(true, true),
-        body: JSON.stringify({ newPassword, confirmPassword }),
-      });
-      const body = await resp.json();
-      if ((view === 'setup' && resp.status === 401) ||
-          (resp.status === 403 && body?.errorCode === 'PASSWORD_RESET_REQUIRED')) {
-        window.location.reload();
-        return;
-      }
-      if (resp.status === 401) {
-        clearAuthSession('会话已失效，请重新登录');
-        return;
-      }
-      if (!resp.ok || !body?.ok || !body.sessionToken || !body.csrfToken) {
-        throw new Error(body?.error || '重置密码失败');
-      }
-      acceptAndRefresh(body.sessionToken, body.csrfToken);
-      showToast('新密码已保存');
-      void fetchAuthSecurity({ overrideSessionToken: body.sessionToken });
-      await fetchCatalog('refresh', body.sessionToken);
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : '重置密码失败');
-    } finally {
-      setAuthBusy(false);
-    }
-  };
-
-  const handleLanLogin = async (event: React.FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const fields = new FormData(event.currentTarget);
-    const loginPayload = buildLanLoginPayload(String(fields.get('userId')), String(fields.get('password')));
-    if (!loginPayload) {
-      setAuthError('请输入 NAS 机主账号 ID 和管理密码');
-      return;
-    }
-
-    setAuthBusy(true);
-    setAuthError(null);
-    try {
-      const resp = await fetch(hubUrl('api/auth/login'), {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(loginPayload),
-      });
-      const body = (await resp.json().catch(() => null)) as {
-        ok?: boolean;
-        sessionToken?: string;
-        csrfToken?: string;
-        errorCode?: string;
-        rateLimitScope?: string;
-        error?: string;
-      } | null;
-
-      if (resp.status === 403 && body?.errorCode === 'PASSWORD_RESET_REQUIRED') {
-        window.location.reload();
-        return;
-      }
-      if (!resp.ok || !body?.ok || !body.sessionToken || !body.csrfToken) {
-        let errMsg = body?.error || '登录失败，请核对机主账号 ID 和管理密码';
-        if (
-          body?.errorCode === 'LOGIN_RATE_LIMITED' &&
-          body?.rateLimitScope === 'global' &&
-          !errMsg.includes('小米')
-        ) {
-          errMsg += '（也可直接从小米智能存储 App 进入插件中心）';
-        }
-        throw new Error(errMsg);
-      }
-
-      acceptAndRefresh(body.sessionToken, body.csrfToken);
-      showToast('已通过局域网管理认证');
-      await fetchCatalog('load', body.sessionToken);
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : '认证请求失败');
-    } finally {
-      setAuthBusy(false);
-    }
-  };
 
   const handleLanLogout = useCallback(async () => {
     const activeSession = sessionTokenRef.current;
@@ -1217,112 +836,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     ],
   );
 
-  const handleOpenPluginInfo = useCallback(
-    async (pkg: CatalogPackage, triggerId: string) => {
-      pluginInfoRequest.current?.abort();
-      setPluginInfoDetail(null);
-      setPluginInfoError(null);
-      setStorageExpanded(false);
-      setModalState((prev) =>
-        pushModal(prev, {
-          id: `info-${pkg.id}`,
-          title: `插件信息 · ${pkg.name}`,
-          triggerElementId: triggerId,
-          payload: { kind: 'info', pkg },
-        }),
-      );
-
-      const request = new AbortController();
-      pluginInfoRequest.current = request;
-      setPluginInfoLoading(true);
-      try {
-        const resp = await fetch(hubUrl(`api/plugin/info?id=${encodeURIComponent(pkg.id)}`), {
-          method: 'GET',
-          signal: request.signal,
-          credentials: 'same-origin',
-          headers: buildAuthedHeaders(false, false),
-        });
-        const body = (await resp.json().catch(() => null)) as {
-          ok?: boolean;
-          plugin?: PluginInfoDetail;
-          error?: string;
-        } | null;
-        if (request.signal.aborted) return;
-        if (resp.status === 401) {
-          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
-          clearAuthSession(authMsg);
-          setPluginInfoError(authMsg);
-          return;
-        }
-        if (!resp.ok || !body?.ok || !body.plugin) {
-          throw new Error(body?.error || '获取插件详细信息失败');
-        }
-        setPluginInfoDetail(body.plugin);
-      } catch (err) {
-        if (!request.signal.aborted) {
-          setPluginInfoError(err instanceof Error ? err.message : '加载插件详细信息失败');
-        }
-      } finally {
-        if (!request.signal.aborted) setPluginInfoLoading(false);
-      }
-    },
-    [buildAuthedHeaders, clearAuthSession, hubUrl],
-  );
-
-  const handleClearPluginCache = useCallback(
-    async (pkg: CatalogPackage) => {
-      setBusyByPluginId((prev) => ({ ...prev, [pkg.id]: 'cache' }));
-      try {
-        const resp = await fetch(hubUrl('api/plugin/clear-cache'), {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: buildAuthedHeaders(true, true),
-          body: JSON.stringify({ id: pkg.id, waitTimeoutSec: 0.4 }),
-        });
-        const body = (await resp.json().catch(() => null)) as Record<string, unknown> & {
-          ok?: boolean;
-          accepted?: boolean;
-          freedBytes?: number;
-          plugin?: PluginInfoDetail;
-          error?: string;
-        } | null;
-        if (resp.status === 401) {
-          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
-          clearAuthSession(authMsg);
-          showToast(authMsg);
-          return;
-        }
-        if (!resp.ok || !body?.ok) {
-          const conflictOp = extractActiveOperationFromPayload(body);
-          if (conflictOp) {
-            recordIncomingHubOperation(conflictOp);
-          }
-          throw new Error(body?.error || '清理插件缓存失败');
-        }
-        if (resp.status === 202 || body.accepted) {
-          const acceptedOp = extractActiveOperationFromPayload(body);
-          if (acceptedOp) {
-            recordIncomingHubOperation(acceptedOp);
-          }
-          showToast(`开始清理缓存：${pkg.name}`);
-          return;
-        }
-        if (body.plugin) {
-          setPluginInfoDetail(body.plugin);
-        }
-        void refreshNotifications();
-        showToast(
-          `已清理「${pkg.name}」缓存 ${formatStorageBytes(body.freedBytes ?? 0)}（配置与 /nas/pool0 用户数据未受影响）`,
-        );
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : '清理插件缓存失败');
-      } finally {
-        clearPluginBusy(pkg.id);
-      }
-    },
-    [buildAuthedHeaders, clearAuthSession, clearPluginBusy, hubUrl, recordIncomingHubOperation, showToast],
-  );
-
   const handleOpenPlugin = useCallback(
     async (pkg: CatalogPackage) => {
       if (!pkg.entryUrl || !pkg.entryUrl.trim()) {
@@ -1335,370 +848,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       showToast(`正在打开 ${pkg.name}`);
     },
     [showToast],
-  );
-
-  const handleOpenAddWebApp = useCallback((triggerId: string) => {
-    setEditingWebApp(null);
-    setWebAppTriggerId(triggerId);
-    setWebAppDialogOpen(true);
-  }, []);
-
-  const handleOpenEditWebApp = useCallback((card: WebAppCardItem, triggerId: string) => {
-    setEditingWebApp(card);
-    setWebAppTriggerId(triggerId);
-    setWebAppDialogOpen(true);
-  }, []);
-
-  const handleToggleWebAppPin = useCallback(
-    async (card: WebAppCardItem) => {
-      setBusyWebAppKey(card.key);
-      try {
-        const resp = await fetch(hubUrl('api/web-apps/pin'), {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: buildAuthedHeaders(true, true),
-          body: JSON.stringify({ key: card.key, pinned: !card.pinned }),
-        });
-        const body = (await resp.json().catch(() => null)) as {
-          ok?: boolean;
-          apps?: WebAppCardItem[];
-          error?: string;
-        } | null;
-        if (resp.status === 401) {
-          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
-          clearAuthSession(authMsg);
-          showToast(authMsg);
-          return;
-        }
-        if (!resp.ok || !body?.ok) {
-          throw new Error(body?.error || '更新原生桌面固定状态失败');
-        }
-        if (Array.isArray(body.apps)) {
-          setWebApps(body.apps);
-        } else {
-          void fetchWebApps();
-        }
-        showToast(
-          !card.pinned
-            ? `已固定「${card.name}」到小米原生桌面`
-            : `已取消「${card.name}」原生桌面固定`,
-        );
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : '更新原生桌面固定状态失败');
-      } finally {
-        setBusyWebAppKey(null);
-      }
-    },
-    [buildAuthedHeaders, clearAuthSession, fetchWebApps, hubUrl, showToast],
-  );
-
-  const handleDeleteWebApp = useCallback(
-    async (card: WebAppCardItem): Promise<boolean> => {
-      setBusyWebAppKey(card.key);
-      try {
-        const resp = await fetch(hubUrl('api/web-apps/delete'), {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: buildAuthedHeaders(true, true),
-          body: JSON.stringify({ key: card.key }),
-        });
-        const body = (await resp.json().catch(() => null)) as {
-          ok?: boolean;
-          apps?: WebAppCardItem[];
-          error?: string;
-        } | null;
-        if (resp.status === 401) {
-          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
-          clearAuthSession(authMsg);
-          showToast(authMsg);
-          return false;
-        }
-        if (!resp.ok || !body?.ok) {
-          throw new Error(body?.error || '删除自定义 Web 应用卡片失败');
-        }
-        if (Array.isArray(body.apps)) {
-          setWebApps(body.apps);
-        } else {
-          void fetchWebApps();
-        }
-        showToast(`已移除「${card.name}」卡片，宿主机 Docker 容器与数据保持不变`);
-        return true;
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : '删除自定义 Web 应用卡片失败');
-        return false;
-      } finally {
-        setBusyWebAppKey(null);
-      }
-    },
-    [buildAuthedHeaders, clearAuthSession, fetchWebApps, hubUrl, showToast],
-  );
-
-  const handleCheckAllUpdates = useCallback(async () => {
-    if (checkingUpdatesAll) {
-      return;
-    }
-    setCheckingUpdatesAll(true);
-    try {
-      const resp = await fetch(hubUrl('api/updates/check'), {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: buildAuthedHeaders(true, true),
-        body: JSON.stringify({ scope: 'all' }),
-      });
-      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
-      if (resp.status === 401) {
-        clearAuthSession(typeof body?.error === 'string' ? body.error : '登录会话已失效，请重新登录。');
-        return;
-      }
-      if (!resp.ok || !body?.ok) {
-        showToast(typeof body?.error === 'string' ? body.error : '检查更新失败，请稍后重试');
-        return;
-      }
-      const snap = ingestUpdateSnapshot(body);
-      prevUpdatesCheckingRef.current = Boolean(snap?.checking);
-      void fetchCatalog('background');
-      if (snap) {
-        showToast(snap.badgeCount > 0 ? `发现 ${snap.badgeCount} 项可用更新` : '已完成更新检查');
-      }
-    } catch {
-      showToast('检查更新失败，请检查网络连接');
-    } finally {
-      setCheckingUpdatesAll(false);
-    }
-  }, [buildAuthedHeaders, checkingUpdatesAll, clearAuthSession, fetchCatalog, hubUrl, ingestUpdateSnapshot, showToast]);
-
-  const executeSingleUpdateCheck = useCallback(async (targetKey: string, clearPermanentIgnore = false) => {
-    setCheckingTargetKey(targetKey);
-    showToast('已发起更新检查');
-    try {
-      const resp = await fetch(hubUrl('api/updates/check'), {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: buildAuthedHeaders(true, true),
-        body: JSON.stringify({
-          target: targetKey,
-          ...(clearPermanentIgnore ? { clearPermanentIgnore: true } : {}),
-        }),
-      });
-      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
-      if (resp.status === 401) {
-        clearAuthSession(typeof body?.error === 'string' ? body.error : '登录会话已失效，请重新登录。');
-        return;
-      }
-      if (!resp.ok || !body?.ok) {
-        showToast(typeof body?.error === 'string' ? body.error : '检查更新失败，请稍后重试');
-        return;
-      }
-      ingestUpdateSnapshot(body);
-      void fetchCatalog('background');
-      if (body.checkOutcome && typeof body.checkOutcome === 'object') {
-        showToast(formatSingleCheckToast(body.checkOutcome as SingleCheckOutcome));
-      }
-    } catch {
-      showToast('检查更新失败，请检查网络连接');
-    } finally {
-      setCheckingTargetKey(null);
-    }
-  }, [buildAuthedHeaders, clearAuthSession, fetchCatalog, hubUrl, ingestUpdateSnapshot, showToast]);
-
-  const requestSingleUpdateCheck = useCallback((
-    targetKey: string,
-    targetName: string,
-    ignoreMode: 'version' | 'all' | null | undefined,
-    triggerElementId: string,
-  ) => {
-    if (ignoreMode === 'all') {
-      setConfirmCheckIgnored({
-        targetKey,
-        targetName,
-        isHub: targetKey === 'hub',
-        triggerElementId,
-      });
-      return;
-    }
-    void executeSingleUpdateCheck(targetKey, false);
-  }, [executeSingleUpdateCheck]);
-
-  const handleSetUpdateIgnore = useCallback(async (
-    targetKey: string,
-    mode: UpdateIgnoreMode,
-    version?: string,
-  ) => {
-    setIgnoringTargetKey(targetKey);
-    try {
-      const resp = await fetch(hubUrl('api/updates/ignore'), {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: buildAuthedHeaders(true, true),
-        body: JSON.stringify({
-          target: targetKey,
-          mode,
-          ...(mode === 'version' && version ? { version } : {}),
-        }),
-      });
-      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
-      if (resp.status === 401) {
-        clearAuthSession(typeof body?.error === 'string' ? body.error : '登录会话已失效，请重新登录。');
-        return;
-      }
-      if (!resp.ok || !body?.ok) {
-        showToast(typeof body?.error === 'string' ? body.error : '更新忽略设置失败');
-        return;
-      }
-      ingestUpdateSnapshot(body);
-      void fetchCatalog('background');
-      if (mode === 'none') {
-        showToast('已取消忽略更新');
-      } else if (mode === 'all') {
-        showToast('已永久忽略更新');
-      } else {
-        showToast(version ? `已忽略版本 ${version}` : '已忽略此版本');
-      }
-    } catch {
-      showToast('保存忽略设置失败，请稍后重试');
-    } finally {
-      setIgnoringTargetKey(null);
-    }
-  }, [buildAuthedHeaders, clearAuthSession, fetchCatalog, hubUrl, ingestUpdateSnapshot, showToast]);
-
-  const handleStartBatchUpdate = useCallback(async (targets: string[]) => {
-    if (targets.length === 0 || batchUpdateBusy) {
-      return;
-    }
-    setBatchUpdateBusy(true);
-    try {
-      const resp = await fetch(hubUrl('api/updates/batch/start'), {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: buildAuthedHeaders(true, true),
-        body: JSON.stringify({ targets }),
-      });
-      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
-      if (resp.status === 401) {
-        clearAuthSession(typeof body?.error === 'string' ? body.error : '登录会话已失效，请重新登录。');
-        return;
-      }
-      if (!resp.ok || !body?.ok) {
-        if (targets.includes('hub') && isHubDisconnectError(resp.status, body)) {
-          prevBatchStatusRef.current = 'waiting_hub_restart';
-          setReconnectingHub(true);
-          return;
-        }
-        showToast(typeof body?.error === 'string' ? body.error : '无法启动批量更新');
-        if (targets.includes('hub')) {
-          void fetchUpdates();
-          void refreshNotifications();
-        }
-        return;
-      }
-      const snap = ingestUpdateSnapshot(body);
-      prevBatchStatusRef.current = snap?.batch?.status ?? null;
-      void refreshNotifications();
-      showToast(targets.includes('hub') ? '已启动批量更新，Hub 重启后将自动续跑' : `已开始批量更新（共 ${targets.length} 项）`);
-    } catch {
-      if (targets.includes('hub')) {
-        prevBatchStatusRef.current = 'waiting_hub_restart';
-        setReconnectingHub(true);
-      } else {
-        showToast('启动批量更新失败，请检查网络连接');
-      }
-    } finally {
-      setBatchUpdateBusy(false);
-    }
-  }, [batchUpdateBusy, buildAuthedHeaders, clearAuthSession, fetchUpdates, hubUrl, ingestUpdateSnapshot, refreshNotifications, showToast]);
-
-  const handleCancelBatchUpdate = useCallback(async () => {
-    if (batchUpdateBusy) {
-      return;
-    }
-    setBatchUpdateBusy(true);
-    try {
-      const resp = await fetch(hubUrl('api/updates/batch/cancel'), {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: buildAuthedHeaders(true, true),
-        body: JSON.stringify({}),
-      });
-      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
-      if (resp.status === 401) {
-        clearAuthSession(typeof body?.error === 'string' ? body.error : '登录会话已失效，请重新登录。');
-        return;
-      }
-      if (!resp.ok || !body?.ok) {
-        showToast(typeof body?.error === 'string' ? body.error : '取消批量更新失败');
-        return;
-      }
-      const snap = ingestUpdateSnapshot(body);
-      prevBatchStatusRef.current = snap?.batch?.status ?? null;
-      void refreshNotifications();
-      showToast('已请求取消剩余批量更新');
-    } catch {
-      showToast('取消批量更新失败，请稍后重试');
-    } finally {
-      setBatchUpdateBusy(false);
-    }
-  }, [batchUpdateBusy, buildAuthedHeaders, clearAuthSession, fetchUpdates, hubUrl, ingestUpdateSnapshot, refreshNotifications, showToast]);
-
-  const handleUpdateAutoConfig = useCallback(async (patch: Partial<AutoUpdateConfig>) => {
-    if (autoUpdateSaving) {
-      return;
-    }
-    setAutoUpdateSaving(true);
-    setAutoUpdateError('');
-    try {
-      const resp = await fetch(hubUrl('api/hub-update/auto'), {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: buildAuthedHeaders(true, true),
-        body: JSON.stringify(patch),
-      });
-      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
-      if (resp.status === 401) {
-        clearAuthSession(typeof body?.error === 'string' ? body.error : '登录会话已失效，请重新登录。');
-        return;
-      }
-      if (!resp.ok || !body?.ok) {
-        throw new Error(typeof body?.error === 'string' ? body.error : '保存自动更新设置失败');
-      }
-      const nextAuto = extractAutoUpdateStatusPayload(body);
-      if (!nextAuto) {
-        throw new Error('自动更新设置返回格式异常');
-      }
-      updatesSeqRef.current += 1;
-      setUpdateSnapshot((prev) => (prev ? { ...prev, auto: nextAuto } : prev));
-    } catch (err) {
-      setAutoUpdateError(err instanceof Error ? err.message : '保存自动更新设置失败');
-    } finally {
-      setAutoUpdateSaving(false);
-    }
-  }, [autoUpdateSaving, buildAuthedHeaders, clearAuthSession, hubUrl]);
-
-  const handleRequestUninstall = useCallback((pkg: CatalogPackage, triggerId: string) => {
-    setUninstallCleanMode('none');
-    setModalState((prev) =>
-      pushModal(prev, {
-        id: `uninstall-${pkg.id}`,
-        title: `卸载「${pkg.name}」？`,
-        triggerElementId: triggerId,
-        payload: { kind: 'uninstall', pkg },
-      }),
-    );
-  }, []);
-
-  const handleRequestCleanData = useCallback(
-    (pkg: CatalogPackage, triggerId: string) => {
-      const opts = getResidualCleanOptions(pkg.id, pkg.residualData, resolveIsExternalPlugin(pkg));
-      setResidualCleanMode(opts[0]?.mode ?? 'config');
-      setModalState((prev) =>
-        pushModal(prev, {
-          id: `clean-data-${pkg.id}`,
-          title: `清理「${pkg.name}」的残留数据？`,
-          triggerElementId: triggerId,
-          payload: { kind: 'clean-data', pkg },
-        }),
-      );
-    },
-    [resolveIsExternalPlugin],
   );
 
   const cancelDownload = async (operationId: string) => {
@@ -1718,249 +867,57 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     }
   };
 
-  const handlePopTopModal = useCallback(() => {
-    pluginInfoRequest.current?.abort();
-    diagnosticsAbortRef.current?.abort();
-    diagnosticsAbortRef.current = null;
-    setUninstallCleanMode('none');
-    setStorageExpanded(false);
-    setModalState((prev) => popTopModal(prev));
-  }, []);
-
-  const loadDiagnosticsSnapshot = useCallback(
-    async (query: DiagnosticsQuery) => {
-      diagnosticsAbortRef.current?.abort();
-      const controller = new AbortController();
-      diagnosticsAbortRef.current = controller;
-      setDiagnosticsLoading(true);
-      setDiagnosticsSnapshot(null);
-      setDiagnosticsError(null);
-      setDiagnosticsDownloadNotice(null);
-      if (query.scope === 'plugins' && query.pluginIds.length === 0) {
-        diagnosticsAbortRef.current = null;
-        setDiagnosticsLoading(false);
-        return;
-      }
-      try {
-        const resp = await fetch(hubUrl(buildScopedDiagnosticsEndpoint(query)), {
-          cache: 'no-store',
-          credentials: 'same-origin',
-          headers: buildAuthedHeaders(false, false),
-          signal: controller.signal,
-        });
-        if (controller.signal.aborted) {
-          return;
-        }
-        const body = (await resp.json().catch(() => null)) as ScopedDiagnosticsApiResponse | null;
-        if (controller.signal.aborted) {
-          return;
-        }
-        if (resp.status === 401) {
-          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
-          clearAuthSession(authMsg);
-          setDiagnosticsError(authMsg);
-          return;
-        }
-        if (!resp.ok || !body?.ok || !body.diagnostics) {
-          throw new Error(body?.error || '生成诊断快照失败');
-        }
-        setDiagnosticsSnapshot(
-          serializeScopedDiagnosticsSnapshot(body.diagnostics, query, body.filename, body.downloadBridge),
-        );
-      } catch (err) {
-        if (controller.signal.aborted) {
-          return;
-        }
-        setDiagnosticsError(err instanceof Error ? err.message : '生成诊断快照失败');
-      } finally {
-        if (diagnosticsAbortRef.current === controller) {
-          diagnosticsAbortRef.current = null;
-          setDiagnosticsLoading(false);
-        }
-      }
-    },
-    [buildAuthedHeaders, clearAuthSession, hubUrl],
-  );
-
-  const handleOpenDiagnostics = useCallback(
-    (triggerId: string, pkg?: CatalogPackage) => {
-      const query = newDiagnosticsQuery(pkg?.id);
-      setDiagnosticsQuery(query);
-      setDiagnosticsSnapshot(null);
-      setDiagnosticsError(null);
-      setDiagnosticsDownloadNotice(null);
-      setModalState((prev) =>
-        pushModal(prev, {
-          id: 'hub-diagnostics',
-          title: '日志与诊断',
-          triggerElementId: triggerId,
-          payload: { kind: 'diagnostics' },
-        }),
-      );
-      void loadDiagnosticsSnapshot(query);
-    },
-    [loadDiagnosticsSnapshot],
-  );
-
-  const changeDiagnosticsQuery = useCallback((query: DiagnosticsQuery, generate = true) => {
-    setDiagnosticsQuery(query);
-    if (generate) void loadDiagnosticsSnapshot(query);
-    else {
-      diagnosticsAbortRef.current?.abort();
-      diagnosticsAbortRef.current = null;
-      setDiagnosticsLoading(false);
-      setDiagnosticsSnapshot(null);
-      setDiagnosticsError(null);
-      setDiagnosticsDownloadNotice(null);
-    }
-  }, [loadDiagnosticsSnapshot]);
-
-  const requestLogSettings = useCallback(async (settings?: LogSettings): Promise<LogSettingsResponse> => {
-    const resp = await fetch(hubUrl('api/log-settings'), {
-      method: settings ? 'POST' : 'GET', cache: 'no-store', credentials: 'same-origin',
-      headers: buildAuthedHeaders(Boolean(settings), Boolean(settings)),
-      ...(settings ? { body: JSON.stringify(settings) } : {}),
-    });
-    const body = await resp.json().catch(() => null);
-    if (resp.status === 401) clearAuthSession(body?.error);
-    if (!resp.ok || !body?.ok || !body.settings || !body.limits || !body.defaults) {
-      throw new Error(body?.error || '无法读取或保存日志设置');
-    }
-    return body;
-  }, [buildAuthedHeaders, clearAuthSession, hubUrl]);
-
-  const handleCopyDiagnostics = useCallback(async () => {
-    if (!diagnosticsSnapshot) {
-      return;
-    }
-    const copied = await copyTextToClipboard(diagnosticsSnapshot.text);
-    if (copied) {
-      showToast('已复制当前页诊断内容至剪贴板');
-    } else {
-      showToast('当前环境不支持直接写入剪贴板，请全选文本复制或点击下载文件');
-    }
-  }, [diagnosticsSnapshot, showToast]);
-
-  const handleDownloadDiagnostics = useCallback(async () => {
-    if (!diagnosticsSnapshot || diagnosticsDownloading) {
-      return;
-    }
-    const filename = diagnosticsSnapshot.filename;
-    const query = diagnosticsSnapshot.query;
-    const notifId = `hub:diagnostics:${Date.now().toString(36)}`;
-    const notifTitle = '导出诊断 ZIP';
-    setDiagnosticsDownloading(true);
-    setDiagnosticsDownloadNotice(null);
-    showToast('开始导出诊断 ZIP');
-    void notificationCenter.publish({
-      id: notifId,
-      title: notifTitle,
-      status: 'running',
-      stage: '正在打包并传输诊断快照',
-      progressMode: 'indeterminate',
-      testId: 'hub-diagnostics-notification-card',
-      leaseMs: 90_000,
-    });
-    try {
-      const assetBase = readMicroAppPublicPath() || undefined;
-      const dispatched = await dispatchNasDownload({
-        filename,
-        // Fetch through the logged-in page. Chromium's download manager can
-        // reject a self-signed LAN certificate even when the page can use it.
-        prepareBrowserFile: async () => {
-          const resp = await fetch(hubUrl(buildScopedDiagnosticsEndpoint(query, true)), {
-            credentials: 'same-origin', cache: 'no-store', headers: buildAuthedHeaders(),
-          });
-          if (!resp.ok) {
-            const body = await resp.json().catch(() => null);
-            const message = body?.error || `下载诊断 ZIP 失败（HTTP ${resp.status}）`;
-            if (resp.status === 401) clearAuthSession(message);
-            throw new Error(message);
-          }
-          if (resp.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== 'application/zip') {
-            throw new Error('服务器未返回诊断 ZIP 文件，请刷新面板后重试。');
-          }
-          // The export is a new snapshot, not the one named by the preview.
-          const name = /^attachment;\s*filename="([a-z0-9][a-z0-9._-]*\.zip)"$/i
-            .exec(resp.headers.get('Content-Disposition') || '')?.[1];
-          return { blob: await resp.blob(), filename: name || filename };
-        },
-        capabilities: diagnosticsSnapshot.downloadBridge,
-        ctx: { basePath: hubPrefix, assetBase },
-        clientUnavailableHint: '请复制当前页，或使用独立局域网浏览器下载诊断 ZIP 文件。',
-        prepareNativeFile: async () => {
-          const resp = await fetch(hubUrl(DIAGNOSTICS_PREPARE_DOWNLOAD_ENDPOINT), {
-            method: 'POST',
-            cache: 'no-store',
-            credentials: 'same-origin',
-            headers: buildAuthedHeaders(true, true),
-            body: JSON.stringify(diagnosticsExportOptions(query)),
-          });
-          const body = (await resp.json().catch(() => null)) as
-            | (NasPreparedNativeFile & { ok?: boolean; error?: string })
-            | null;
-          if (resp.status === 401) {
-            const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
-            clearAuthSession(authMsg);
-            throw new Error(authMsg);
-          }
-          if (!resp.ok || !body?.ok || !body.fileServicePath) {
-            throw new Error(body?.error || '准备完整诊断导出文件失败');
-          }
-          return body;
-        },
-      });
-      const resultText = dispatched.message || dispatched.error || '下载诊断文件失败';
-      setDiagnosticsDownloadNotice({
-        tone: dispatched.ok ? 'info' : 'error',
-        text: resultText,
-      });
-      if (dispatched.ok) {
-        void notificationCenter.publish({
-          id: notifId,
-          title: notifTitle,
-          status: 'succeeded',
-          stage: '已发起下载',
-          detail: resultText,
-          testId: 'hub-diagnostics-notification-card',
-        });
-        showToast(resultText);
-      } else {
-        void notificationCenter.publish({
-          id: notifId,
-          title: notifTitle,
-          status: 'failed',
-          stage: '导出失败',
-          error: resultText,
-          testId: 'hub-diagnostics-notification-card',
-        });
-        showToast(resultText);
-      }
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : '下载诊断文件失败';
-      setDiagnosticsDownloadNotice({ tone: 'error', text: errMsg });
-      void notificationCenter.publish({
-        id: notifId,
-        title: notifTitle,
-        status: 'failed',
-        stage: '导出失败',
-        error: errMsg,
-        testId: 'hub-diagnostics-notification-card',
-      });
-      showToast(errMsg);
-    } finally {
-      setDiagnosticsDownloading(false);
-    }
-  }, [
-    buildAuthedHeaders,
-    clearAuthSession,
-    diagnosticsDownloading,
-    diagnosticsSnapshot,
+  const stackedModals = useHubStackedModals({
     hubPrefix,
     hubUrl,
-    notificationCenter,
+    buildAuthedHeaders,
+    clearAuthSession,
     showToast,
+    refreshNotifications,
+    publishNotification: notificationCenter.publish,
+    busyByPluginId,
+    setBusyByPluginId,
+    clearPluginBusy,
+    recordIncomingHubOperation,
+    resolveIsExternalPlugin,
+  });
+  resetStackedModalsRef.current = stackedModals.resetStackedModalsState;
+
+  useEffect(() => {
+    registerAuthCleanup(() => {
+      catalogSeqRef.current += 1;
+      catalogAbortRef.current?.abort();
+      catalogAbortRef.current = null;
+      authSecuritySeqRef.current += 1;
+      authSecurityAbortRef.current?.abort();
+      authSecurityAbortRef.current = null;
+      setAuthSecurity(null);
+      setAuthSecurityChecking(false);
+      setLoading(false);
+      setRefreshing(false);
+      setAboutOpen(false);
+      setCustomInstallOpen(false);
+      webAppsCtrl.resetWebAppsState();
+      updateCenter.resetUpdateCenterState();
+      stackedModals.resetStackedModalsState();
+    });
+  }, [
+    registerAuthCleanup,
+    stackedModals.resetStackedModalsState,
+    updateCenter.resetUpdateCenterState,
+    webAppsCtrl.resetWebAppsState,
   ]);
+
+  useEffect(() => {
+    void fetchCatalog();
+    return () => {
+      catalogSeqRef.current += 1;
+      catalogAbortRef.current?.abort();
+      catalogAbortRef.current = null;
+      webAppsCtrl.abortWebApps();
+      stackedModals.abortStackedModals();
+    };
+  }, [fetchCatalog, stackedModals.abortStackedModals, webAppsCtrl.abortWebApps]);
 
   const categoryOptions: SegmentedOption[] = useMemo(() => {
     const allOption: SegmentedOption = {
@@ -1993,9 +950,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const hasActiveHostLifecycleOp = useMemo(
     () =>
       activeHubOps.some((op) => op.kind !== 'plugin_clear_cache') ||
-      isBatchActive(updateSnapshot?.batch) ||
-      reconnectingHub,
-    [activeHubOps, reconnectingHub, updateSnapshot?.batch],
+      isBatchActive(updateCenter.updateSnapshot?.batch) ||
+      updateCenter.reconnectingHub,
+    [activeHubOps, updateCenter.reconnectingHub, updateCenter.updateSnapshot?.batch],
   );
 
   const resolveEffectiveBusyAction = useCallback(
@@ -2015,13 +972,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       return null;
     },
     [activeHubOps, busyByPluginId],
-  );
-
-  const topModalEntry = modalState.stack[modalState.stack.length - 1];
-  const topModalPayload = topModalEntry?.payload;
-  const isModalBusy = Boolean(
-    (topModalPayload && 'pkg' in topModalPayload && busyByPluginId[topModalPayload.pkg.id]) ||
-      (topModalPayload?.kind === 'diagnostics' && (diagnosticsLoading || diagnosticsDownloading)),
   );
 
   const shellContent = (
@@ -2063,9 +1013,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
               )}
 
               {marketVisible && (() => {
-                const ucBadgeCount = updateSnapshot?.badgeCount ?? 0;
+                const ucBadgeCount = updateCenter.updateSnapshot?.badgeCount ?? 0;
                 const ucBadgeText = ucBadgeCount > 99 ? '99+' : ucBadgeCount > 0 ? String(ucBadgeCount) : '';
-                const ucActive = isBatchActive(updateSnapshot?.batch) || reconnectingHub;
+                const ucActive = isBatchActive(updateCenter.updateSnapshot?.batch) || updateCenter.reconnectingHub;
                 return (
                   <button
                     id="updateCenterBtn"
@@ -2075,9 +1025,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                       ucActive ? ' is-active' : ''
                     }`}
                     aria-haspopup="dialog"
-                    aria-expanded={updateCenterOpen}
+                    aria-expanded={updateCenter.updateCenterOpen}
                     onClick={() => {
-                      setUpdateCenterOpen(true);
+                      updateCenter.setUpdateCenterOpen(true);
                       void fetchUpdates();
                     }}
                   >
@@ -2149,7 +1099,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                           className="hg-card-menu-item"
                           onClick={() => {
                             hubMenuKeys.close();
-                            handleOpenAddWebApp('hubMoreMenuBtn');
+                            webAppsCtrl.handleOpenAddWebApp('hubMoreMenuBtn');
                           }}
                         >
                           <HyperGlassIcon name="docker-box" size={15} />
@@ -2173,7 +1123,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                           className="hg-card-menu-item"
                           onClick={() => {
                             hubMenuKeys.close();
-                            handleOpenDiagnostics('hubMoreMenuBtn');
+                            stackedModals.handleOpenDiagnostics('hubMoreMenuBtn');
                           }}
                         >
                           <HyperGlassIcon name="diagnostics" size={15} />
@@ -2321,13 +1271,18 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         )}
 
         {view === 'login' || view === 'reset' || view === 'setup' ? (
-          <LanPasswordPage
-            key={view}
+          <HubAuthView
             view={view}
-            busy={authBusy}
-            error={authError}
-            onSubmit={view === 'login' ? handleLanLogin : handlePasswordReset}
-            onCancel={() => { setAuthError(null); setView('market'); }}
+            authError={authError}
+            setAuthError={setAuthError}
+            setView={setView}
+            hubUrl={hubUrl}
+            buildAuthedHeaders={buildAuthedHeaders}
+            acceptAndRefresh={acceptAndRefresh}
+            clearAuthSession={clearAuthSession}
+            showToast={showToast}
+            fetchAuthSecurity={fetchAuthSecurity}
+            fetchCatalog={fetchCatalog}
           />
         ) : (
           <>
@@ -2419,11 +1374,11 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                         onCancelDownload={cancelDownload}
                         hostLifecycleBusy={hasActiveHostLifecycleOp && effectiveBusy === null}
                         onInstallOrUpdate={(target) => void runPluginMutation('install', target)}
-                        onRequestUninstall={handleRequestUninstall}
-                        onRequestCleanData={handleRequestCleanData}
+                        onRequestUninstall={stackedModals.handleRequestUninstall}
+                        onRequestCleanData={stackedModals.handleRequestCleanData}
                         onToggleProjection={(target, nextEnabled) => void handleToggleProjection(target, nextEnabled)}
                         onCheckUpdate={(target, triggerId) =>
-                          requestSingleUpdateCheck(
+                          updateCenter.requestSingleUpdateCheck(
                             `plugin:${target.id}`,
                             target.name,
                             target.ignoreRule?.mode ?? null,
@@ -2431,14 +1386,14 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                           )
                         }
                         onSetUpdateIgnore={(target, mode) =>
-                          void handleSetUpdateIgnore(
+                          void updateCenter.handleSetUpdateIgnore(
                             `plugin:${target.id}`,
                             mode,
                             mode === 'version' ? target.version : undefined,
                           )
                         }
-                        onOpenDiagnostics={(target, triggerId) => handleOpenDiagnostics(triggerId, target)}
-                        onOpenInfo={(target, triggerId) => void handleOpenPluginInfo(target, triggerId)}
+                        onOpenDiagnostics={(target, triggerId) => stackedModals.handleOpenDiagnostics(triggerId, target)}
+                        onOpenInfo={(target, triggerId) => void stackedModals.handleOpenPluginInfo(target, triggerId)}
                         onOpenPlugin={(target) => void handleOpenPlugin(target)}
                         onShowSignature={showToast}
                       />
@@ -2449,15 +1404,15 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
             )}
             {marketVisible && !loading && (
               <WebAppSection
-                apps={webApps}
-                loading={webAppsLoading}
-                busyKey={busyWebAppKey}
+                apps={webAppsCtrl.webApps}
+                loading={webAppsCtrl.webAppsLoading}
+                busyKey={webAppsCtrl.busyWebAppKey}
                 hostChannel={hostChannel}
                 hubUrl={hubUrl}
-                onAddCard={handleOpenAddWebApp}
-                onEditCard={handleOpenEditWebApp}
-                onTogglePin={handleToggleWebAppPin}
-                onDeleteCard={handleDeleteWebApp}
+                onAddCard={webAppsCtrl.handleOpenAddWebApp}
+                onEditCard={webAppsCtrl.handleOpenEditWebApp}
+                onTogglePin={webAppsCtrl.handleToggleWebAppPin}
+                onDeleteCard={webAppsCtrl.handleDeleteWebApp}
               />
             )}
           </>
@@ -2480,30 +1435,17 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         shellContent
       )}
 
-      {marketVisible && webAppDialogOpen && (
+      {marketVisible && webAppsCtrl.webAppDialogOpen && (
         <WebAppCardDialog
-          isOpen={webAppDialogOpen}
-          editingCard={editingWebApp}
-          reservedPorts={webAppReservedPorts}
-          triggerElementId={webAppTriggerId}
+          isOpen={webAppsCtrl.webAppDialogOpen}
+          editingCard={webAppsCtrl.editingWebApp}
+          reservedPorts={webAppsCtrl.webAppReservedPorts}
+          triggerElementId={webAppsCtrl.webAppTriggerId}
           hubUrl={hubUrl}
           buildHeaders={buildAuthedHeaders}
           onAuthExpired={clearAuthSession}
-          onSaved={(nextApps, saved, wasEdit) => {
-            setWebApps(nextApps.length > 0 ? nextApps : [saved]);
-            setWebAppDialogOpen(false);
-            setEditingWebApp(null);
-            showToast(
-              wasEdit
-                ? `已更新「${saved.name}」卡片配置`
-                : `已创建「${saved.name}」卡片${saved.pinned ? '并同步原生桌面入口' : ''}`,
-            );
-            void fetchWebApps();
-          }}
-          onClose={() => {
-            setWebAppDialogOpen(false);
-            setEditingWebApp(null);
-          }}
+          onSaved={webAppsCtrl.handleWebAppSaved}
+          onClose={webAppsCtrl.handleCloseWebAppDialog}
         />
       )}
 
@@ -2526,657 +1468,31 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           }}
         />
       )}
-      {marketVisible && updateCenterOpen && (
-        <UpdateCenterDialog
-          snapshot={updateSnapshot}
-          checkingAll={checkingUpdatesAll}
-          checkingTargetKey={checkingTargetKey}
-          ignoringTargetKey={ignoringTargetKey}
-          batchBusy={batchUpdateBusy}
-          reconnectingHub={reconnectingHub}
-          coveredByNestedModal={Boolean(confirmCheckIgnored)}
-          iconUrl={safeHubIconUrl}
-          onCheckAll={handleCheckAllUpdates}
-          onCheckSingle={async (entry: UnifiedUpdateEntry, triggerElementId: string) => {
-            requestSingleUpdateCheck(
-              entry.item.targetKey,
-              entry.item.name,
-              entry.item.ignoreRule?.mode ?? null,
-              triggerElementId,
-            );
-          }}
-          onSetIgnore={handleSetUpdateIgnore}
-          onStartBatch={handleStartBatchUpdate}
-          onCancelBatch={handleCancelBatchUpdate}
-          onUpdateAutoConfig={handleUpdateAutoConfig}
-          autoSaving={autoUpdateSaving}
-          autoError={autoUpdateError}
-          onClose={() => setUpdateCenterOpen(false)}
-        />
-      )}
-      {marketVisible && confirmCheckIgnored && (
-        <HyperGlassModal
-          isOpen
-          modalId="confirm-check-ignored"
-          nested={updateCenterOpen}
-          triggerElementId={confirmCheckIgnored.triggerElementId}
-          ariaLabel="确认取消永久忽略并检查更新"
-          closeAriaLabel="关闭确认"
-          title="确认取消永久忽略并检查更新？"
-          onClose={() => setConfirmCheckIgnored(null)}
-          footer={
-            <>
-              <button
-                type="button"
-                data-autofocus="true"
-                className="hg-btn hg-btn-glass"
-                onClick={() => setConfirmCheckIgnored(null)}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-primary"
-                data-testid="hg-confirm-check-ignored-btn"
-                onClick={() => {
-                  const targetKey = confirmCheckIgnored.targetKey;
-                  setConfirmCheckIgnored(null);
-                  void executeSingleUpdateCheck(targetKey, true);
-                }}
-              >
-                确认继续
-              </button>
-            </>
-          }
-        >
-          <p style={{ margin: 0, color: 'var(--text-primary)', lineHeight: 1.55 }}>
-            {confirmCheckIgnored.isHub
-              ? '当前 Hub 已配置为永久忽略更新，检查更新将取消这一配置，继续吗？'
-              : '当前插件已配置为永久忽略更新，检查更新将取消这一配置，继续吗？'}
-          </p>
-        </HyperGlassModal>
-      )}
+
+      <HubUpdateCenterModals
+        marketVisible={marketVisible}
+        updateCenter={updateCenter}
+        safeHubIconUrl={safeHubIconUrl}
+      />
+
       {marketVisible && aboutOpen && (
         <HubAboutDialog
           apiUrl={hubUrl('api/hub-update')}
-          currentVersion={updateSnapshot?.hub.currentVersion}
+          currentVersion={updateCenter.updateSnapshot?.hub.currentVersion}
           buildHeaders={buildAuthedHeaders}
           onAuthExpired={clearAuthSession}
           onClose={() => setAboutOpen(false)}
         />
       )}
-      {/* 3-Zone Multi-Layer ModalStack for Uninstall & Plugin Info (§3.3, §7.1) */}
-      <ModalStackHost
-        stack={modalState.stack}
-        lastRestoredTriggerId={modalState.lastRestoredTriggerId}
-        onPopTop={handlePopTopModal}
-        busy={isModalBusy}
-        renderBody={({ entry }) => {
-          const payload = entry.payload;
-          if (!payload) {
-            return null;
-          }
-          if (payload.kind === 'diagnostics') {
-            return (
-              <DiagnosticsModal
-                query={diagnosticsQuery}
-                packages={catalog.packages}
-                loading={diagnosticsLoading || diagnosticsDownloading}
-                error={diagnosticsError}
-                downloadNotice={diagnosticsDownloadNotice}
-                snapshot={diagnosticsSnapshot}
-                onQueryChange={changeDiagnosticsQuery}
-                requestLogSettings={requestLogSettings}
-              />
-            );
-          }
-          const pkg = payload.pkg;
-          if (payload.kind === 'info') {
-            if (pluginInfoLoading && !pluginInfoDetail) {
-              return (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '12px 0' }}>
-                  <HyperGlassIcon name="spinner" size={18} className="hg-spin" />
-                  <span>正在统计插件元信息与 /data 受管占用…</span>
-                </div>
-              );
-            }
-            if (pluginInfoError && !pluginInfoDetail) {
-              return (
-                <div className="hg-modal-danger-box" role="alert">
-                  {pluginInfoError}
-                </div>
-              );
-            }
-            const info = pluginInfoDetail;
-            if (!info) {
-              return null;
-            }
-            const clearingCache = resolveEffectiveBusyAction(pkg.id) === 'cache';
-            const st = info.storage;
-            return (
-              <div className="hg-plugin-info-wrap" data-testid={`hg-plugin-info-modal-${pkg.id}`}>
-                <div className="hg-plugin-info-list">
-                  <PluginRequirements
-                    official={
-                      info.status !== 'external' &&
-                      (info.signatureStatus === 'official' || (!info.signatureStatus && pkg.sourceId === 'official'))
-                    }
-                    extension={info.extension || pkg.extension}
-                  />
-                  <div className="hg-plugin-info-row">
-                    <span>插件名称 / ID</span>
-                    <strong className="tabular-nums">
-                      {info.name}（{info.id}）
-                    </strong>
-                  </div>
-                  <div className="hg-plugin-info-row">
-                    {info.marketPackageAvailable === false ? (
-                      <><span>{info.installedVersion ? '当前版本' : '记录版本'}</span><strong className="tabular-nums">{info.installedVersion || info.version}</strong></>
-                    ) : (
-                      <><span>当前版本 / 仓库版本</span><strong className="tabular-nums">{info.installedVersion || '未安装'} / {info.version}</strong></>
-                    )}
-                  </div>
-                  {(info.dataVersion != null || info.storedDataVersion != null) && (
-                    <div className="hg-plugin-info-row">
-                      <span>数据格式版本</span>
-                      <strong className="tabular-nums">
-                        {info.dataVersion != null
-                          ? `v${info.dataVersion}（兼容 v${info.minDataVersion ?? 1}–v${info.dataVersion}）`
-                          : '未声明'}
-                        {info.storedDataVersion != null
-                          ? ` · 设备留存 v${info.storedDataVersion}`
-                          : ''}
-                      </strong>
-                    </div>
-                  )}
-                  <div className="hg-plugin-info-row">
-                    <span>安装时间</span>
-                    <strong className="tabular-nums">{formatInstalledTime(info.installedAt)}</strong>
-                  </div>
-                  <div className="hg-plugin-info-row">
-                    <span>安装来源</span>
-                    <strong>{info.installSource}</strong>
-                  </div>
-                  {info.signerFingerprint && (
-                    <div className="hg-plugin-info-row">
-                      <span>签名公钥指纹（SHA-256）</span>
-                      <code className="hg-info-code">{info.signerFingerprint}</code>
-                    </div>
-                  )}
-                  <div className="hg-plugin-info-row">
-                    <span>运行状态 / 端口</span>
-                    <strong className="tabular-nums">
-                      {info.serviceStatus} · 端口 {info.port}
-                    </strong>
-                  </div>
-                  {info.unixSocket && (
-                    <div className="hg-plugin-info-row">
-                      <span>Unix Socket</span>
-                      <code className="hg-info-code">{info.unixSocket}</code>
-                    </div>
-                  )}
-                  <div className="hg-plugin-info-row">
-                    <span>原生入口投影</span>
-                    <strong>
-                      {info.nativeProjected
-                        ? `已固定${info.nativeProjectionKey ? `（${info.nativeProjectionKey}）` : ''}`
-                        : info.nativeProjectionAvailable
-                          ? '未固定'
-                          : '未启用'}
-                    </strong>
-                  </div>
-                  {info.installDir && (
-                    <div className="hg-plugin-info-row">
-                      <span>安装目录</span>
-                      <code className="hg-info-code">{info.installDir}</code>
-                    </div>
-                  )}
-                  {info.dataDirs.length > 0 && (
-                    <div className="hg-plugin-info-row">
-                      <span>配置与状态目录</span>
-                      <code className="hg-info-code">{info.dataDirs.join(', ')}</code>
-                    </div>
-                  )}
-                </div>
 
-                {st && (info.managed || st.dataBytes > 0 || st.managedContainer?.present) ? (
-                  <div className="hg-storage-accordion">
-                    <button
-                      type="button"
-                      className="hg-storage-toggle"
-                      data-testid={`hg-storage-toggle-${pkg.id}`}
-                      aria-expanded={storageExpanded}
-                      onClick={() => setStorageExpanded((prev) => !prev)}
-                    >
-                      <span>
-                        <strong>{info.managed ? '存储占用' : '残留数据占用'}</strong>
-                        <span className="hg-storage-sub">点击查看明细</span>
-                      </span>
-                      <span className="hg-storage-total tabular-nums">
-                        <strong>{formatStorageBytes(st.totalBytes)}</strong>
-                        <HyperGlassIcon
-                          name="chevron-down"
-                          size={16}
-                          className={storageExpanded ? 'hg-chevron-rotated' : ''}
-                        />
-                      </span>
-                    </button>
-
-                    {storageExpanded && (
-                      <div className="hg-storage-breakdown">
-                        {info.managed && (
-                          <div className="hg-storage-item">
-                            <div>
-                              <strong>插件本体</strong>
-                            </div>
-                            <span className="tabular-nums">{formatStorageBytes(st.appBytes)}</span>
-                          </div>
-                        )}
-                        <div className="hg-storage-item">
-                          <div>
-                            <strong>用户数据（配置与状态）</strong>
-                          </div>
-                          <span className="tabular-nums">{formatStorageBytes(st.dataBytes)}</span>
-                        </div>
-                        {(info.managed || st.cacheBytes > 0) && (
-                          <div className="hg-storage-item">
-                            <div>
-                              <strong>缓存</strong>
-                            </div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                              <span className="tabular-nums">{formatStorageBytes(st.cacheBytes)}</span>
-                              {info.canClearCache && (
-                                <button
-                                  type="button"
-                                  className="hg-btn hg-btn-glass hg-btn-sm"
-                                  data-testid={`hg-clear-cache-btn-${pkg.id}`}
-                                  disabled={!info.canClearCache || clearingCache || st.cacheBytes <= 0}
-                                  onClick={() => void handleClearPluginCache(pkg)}
-                                >
-                                  {clearingCache ? (
-                                    <>
-                                      <HyperGlassIcon name="spinner" size={14} className="hg-spin" />
-                                      <span>清理中…</span>
-                                    </>
-                                  ) : (
-                                    <>
-                                      <HyperGlassIcon name="broom" size={14} />
-                                      <span>清理缓存</span>
-                                    </>
-                                  )}
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        )}
-                        {st.managedContainer && st.managedContainer.present && (
-                          <div className="hg-storage-item">
-                            <div>
-                              <strong>受管容器（{st.managedContainer.name}）</strong>
-                            </div>
-                            <span className="tabular-nums">
-                              {st.managedContainer.sizeText || '运行中/已创建'}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ) : null}
-
-                <div className="hg-modal-info-box" style={{ marginTop: 10, padding: '10px 12px', fontSize: 12.5 }}>
-                  {info.externalUserDataNote}
-                </div>
-              </div>
-            );
-          }
-
-          if (payload.kind === 'clean-data') {
-            const cleanOpts = getResidualCleanOptions(
-              pkg.id,
-              pkg.residualData,
-              resolveIsExternalPlugin(pkg),
-            );
-            return (
-              <div>
-                <p style={{ margin: 0, color: 'var(--text-primary)', fontWeight: 500 }}>
-                  确认清理已卸载插件「{pkg.name}」留在当前 NAS 上的受管目录吗？
-                </p>
-                {cleanOpts.length === 0 ? (
-                  <div className="hg-modal-info-box" style={{ marginTop: 10, padding: '10px 12px', fontSize: 12.5 }}>
-                    未检测到可清理的残留受管目录。
-                  </div>
-                ) : (
-                  <>
-                    <div
-                      role="radiogroup"
-                      aria-label="残留数据清理选项"
-                      style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 10 }}
-                    >
-                      {cleanOpts.map((opt) => {
-                        const selected = residualCleanMode === opt.mode;
-                        const radioId = `clean-data-${pkg.id}-${opt.mode}`;
-                        return (
-                          <HyperGlassRadio
-                            key={opt.mode}
-                            id={radioId}
-                            name={`clean-data-mode-${pkg.id}`}
-                            value={opt.mode}
-                            checked={selected}
-                            disabled={isModalBusy}
-                            onChange={() => setResidualCleanMode(opt.mode)}
-                            style={{
-                              display: 'flex',
-                              alignItems: 'flex-start',
-                              gap: 8,
-                              padding: '8px 10px',
-                              borderRadius: 10,
-                              border: selected
-                                ? '1px solid rgba(220, 38, 38, 0.55)'
-                                : '1px solid var(--border-hairline)',
-                              background: selected ? 'var(--status-danger-bg)' : 'transparent',
-                              fontSize: 13,
-                              lineHeight: 1.45,
-                            }}
-                            label={
-                              <span>
-                                <strong
-                                  style={{
-                                    display: 'block',
-                                    color: selected ? 'var(--status-danger-text)' : 'var(--text-primary)',
-                                    fontWeight: 600,
-                                  }}
-                                >
-                                  {opt.label}
-                                </strong>
-                                <span
-                                  style={{
-                                    display: 'block',
-                                    fontSize: 12,
-                                    color: 'var(--text-secondary)',
-                                  }}
-                                >
-                                  {opt.description}
-                                </span>
-                              </span>
-                            }
-                          />
-                        );
-                      })}
-                    </div>
-                    <div className="hg-modal-danger-box" style={{ marginTop: 10, padding: '10px 12px', fontSize: 12.5 }}>
-                      <div style={{ fontWeight: 600, color: 'var(--status-danger-text)', marginBottom: 2 }}>
-                        不可逆清理提示（用户存储池与容器仍受保护）
-                      </div>
-                      <div>
-                        将移除所选残留受管目录且不可恢复；
-                        <strong>/nas/pool0 中的用户文件、现有 Docker 容器/镜像/存储卷及官方小米应用均不受影响</strong>
-                        。
-                      </div>
-                    </div>
-                  </>
-                )}
-              </div>
-            );
-          }
-
-          if (payload.kind !== 'uninstall') {
-            return assertNever(payload);
-          }
-          const cleanOptions = getUninstallCleanOptions(pkg.id, resolveIsExternalPlugin(pkg));
-          const isDestructiveClean = uninstallCleanMode !== 'none';
-          return (
-            <div>
-              <p style={{ margin: 0, color: 'var(--text-primary)', fontWeight: 500 }}>
-                确认从当前 NAS 卸载受管插件「{pkg.name}」（版本{' '}
-                <span className="tabular-nums">{pkg.installedVersion ?? pkg.version}</span>，端口{' '}
-                <span className="tabular-nums">{pkg.port}</span>）吗？
-              </p>
-              <div
-                role="radiogroup"
-                aria-label="卸载清理选项"
-                style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 10 }}
-              >
-                {cleanOptions.map((opt) => {
-                  const selected = uninstallCleanMode === opt.mode;
-                  const radioId = `uninstall-clean-${pkg.id}-${opt.mode}`;
-                  return (
-                    <HyperGlassRadio
-                      key={opt.mode}
-                      id={radioId}
-                      name={`uninstall-clean-mode-${pkg.id}`}
-                      value={opt.mode}
-                      checked={selected}
-                      disabled={isModalBusy}
-                      onChange={() => setUninstallCleanMode(opt.mode)}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'flex-start',
-                        gap: 8,
-                        padding: '8px 10px',
-                        borderRadius: 10,
-                        border: selected
-                          ? opt.destructive
-                            ? '1px solid rgba(220, 38, 38, 0.55)'
-                            : '1px solid var(--accent-primary, #2563eb)'
-                          : '1px solid var(--border-hairline)',
-                        background: selected
-                          ? opt.destructive
-                            ? 'var(--status-danger-bg)'
-                            : 'var(--surface-recessed)'
-                          : 'transparent',
-                        fontSize: 13,
-                        lineHeight: 1.45,
-                      }}
-                      label={
-                        <span>
-                          <strong
-                            style={{
-                              display: 'block',
-                              color:
-                                selected && opt.destructive
-                                  ? 'var(--status-danger-text)'
-                                  : 'var(--text-primary)',
-                              fontWeight: 600,
-                            }}
-                          >
-                            {opt.label}
-                          </strong>
-                          <span
-                            style={{
-                              display: 'block',
-                              fontSize: 12,
-                              color: 'var(--text-secondary)',
-                            }}
-                          >
-                            {opt.description}
-                          </span>
-                        </span>
-                      }
-                    />
-                  );
-                })}
-              </div>
-              <div
-                className={isDestructiveClean ? 'hg-modal-danger-box' : 'hg-modal-info-box'}
-                style={{ marginTop: 10, padding: '10px 12px', fontSize: 12.5 }}
-              >
-                <div
-                  style={{
-                    fontWeight: 600,
-                    color: isDestructiveClean
-                      ? 'var(--status-danger-text)'
-                      : 'var(--text-primary)',
-                    marginBottom: 2,
-                  }}
-                >
-                  {isDestructiveClean
-                    ? '不可逆清理提示（用户存储池与容器仍受保护）'
-                    : '数据与配置保留说明'}
-                </div>
-                <div>
-                  {isDestructiveClean ? (
-                    <>
-                      将同时移除所选插件可控配置/状态目录且不可恢复；
-                      <strong>
-                        /nas/pool0 中的用户文件、现有 Docker 容器/镜像/存储卷及官方小米应用均不受影响
-                      </strong>
-                      。
-                    </>
-                  ) : (
-                    <>
-                      卸载操作仅停止并移除本插件的程序运行目录、systemd 服务单元与反向代理配置；
-                      <strong>
-                        您在 NAS 上的历史采样记录、下载文件、同步任务、断点与账号配置将完整保留
-                      </strong>
-                      ，后续重新安装时可无缝恢复。
-                    </>
-                  )}
-                </div>
-              </div>
-            </div>
-          );
-        }}
-        renderFooter={({ entry, onRequestClose }) => {
-          const payload = entry.payload;
-          if (!payload) {
-            return null;
-          }
-          if (payload.kind === 'diagnostics') {
-            return (
-              <>
-                <button
-                  type="button"
-                  data-autofocus="true"
-                  className="hg-btn hg-btn-glass"
-                  disabled={diagnosticsLoading || diagnosticsDownloading}
-                  onClick={onRequestClose}
-                >
-                  关闭
-                </button>
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-glass"
-                  disabled={diagnosticsLoading || diagnosticsDownloading || !diagnosticsSnapshot}
-                  onClick={() => void handleCopyDiagnostics()}
-                >
-                  <HyperGlassIcon name="copy" size={15} />
-                  <span>复制当前页 JSON</span>
-                </button>
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-primary"
-                  data-testid="hg-diagnostics-download-btn"
-                  disabled={diagnosticsLoading || diagnosticsDownloading || !diagnosticsSnapshot}
-                  onClick={() => void handleDownloadDiagnostics()}
-                >
-                  <HyperGlassIcon
-                    name={diagnosticsDownloading ? 'spinner' : 'download-install'}
-                    size={15}
-                    className={diagnosticsDownloading ? 'hg-spin' : ''}
-                  />
-                  <span>{diagnosticsDownloading ? '准备下载中…' : '下载诊断 ZIP'}</span>
-                </button>
-              </>
-            );
-          }
-          const pkg = payload.pkg;
-          if (payload.kind === 'info') {
-            return (
-              <button
-                type="button"
-                data-autofocus="true"
-                className="hg-btn hg-btn-primary"
-                disabled={busyByPluginId[pkg.id] === 'cache'}
-                onClick={onRequestClose}
-              >
-                关闭
-              </button>
-            );
-          }
-          if (payload.kind === 'clean-data') {
-            const cleaning = busyByPluginId[pkg.id] === 'clean_data';
-            const cleanOpts = getResidualCleanOptions(
-              pkg.id,
-              pkg.residualData,
-              resolveIsExternalPlugin(pkg),
-            );
-            return (
-              <>
-                <button
-                  type="button"
-                  data-autofocus="true"
-                  className="hg-btn hg-btn-glass"
-                  disabled={cleaning}
-                  onClick={onRequestClose}
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-danger-solid"
-                  disabled={cleaning || cleanOpts.length === 0}
-                  onClick={async () => {
-                    const ok = await runCleanPluginData(pkg, residualCleanMode);
-                    if (ok) {
-                      setModalState((prev) => closeModalById(prev, entry.id));
-                    }
-                  }}
-                >
-                  {cleaning ? (
-                    <>
-                      <HyperGlassIcon name="spinner" size={15} className="hg-spin" />
-                      <span>正在清理…</span>
-                    </>
-                  ) : (
-                    <>
-                      <HyperGlassIcon name="trash-uninstall" size={15} />
-                      <span>确认清理</span>
-                    </>
-                  )}
-                </button>
-              </>
-            );
-          }
-          const uninstalling = busyByPluginId[pkg.id] === 'uninstall';
-          return (
-            <>
-              <button
-                type="button"
-                data-autofocus="true"
-                className="hg-btn hg-btn-glass"
-                disabled={uninstalling}
-                onClick={onRequestClose}
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-danger-solid"
-                disabled={uninstalling}
-                onClick={async () => {
-                  const ok = await runPluginMutation('uninstall', pkg, uninstallCleanMode);
-                  if (ok) {
-                    setUninstallCleanMode('none');
-                    setModalState((prev) => closeModalById(prev, entry.id));
-                  }
-                }}
-              >
-                {uninstalling ? (
-                  <>
-                    <HyperGlassIcon name="spinner" size={15} className="hg-spin" />
-                    <span>正在卸载…</span>
-                  </>
-                ) : (
-                  <>
-                    <HyperGlassIcon name="trash-uninstall" size={15} />
-                    <span>{uninstallCleanMode === 'none' ? '确认卸载' : '确认卸载并清理'}</span>
-                  </>
-                )}
-              </button>
-            </>
-          );
-        }}
+      <HubStackedModals
+        controller={stackedModals}
+        packages={catalog.packages}
+        busyByPluginId={busyByPluginId}
+        resolveEffectiveBusyAction={resolveEffectiveBusyAction}
+        resolveIsExternalPlugin={resolveIsExternalPlugin}
+        runCleanPluginData={runCleanPluginData}
+        runPluginMutation={runPluginMutation}
       />
 
       <NotificationToastHost id="toastBanner" />

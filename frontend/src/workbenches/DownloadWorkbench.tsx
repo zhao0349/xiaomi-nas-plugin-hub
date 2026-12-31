@@ -22,13 +22,11 @@ import {
 import {
   DOWNLOAD_FILTER_OPTIONS,
   DOWNLOAD_TASK_POLL_INTERVAL_MS,
-  EMPTY_NAS_DIRECTORIES,
   type DownloadManagedEngineSnapshot,
   type DownloadOrphanTaskItem,
   type DownloadTaskFilter,
   type DownloadTaskItem,
   filterDownloadTasks,
-  formatBackendUnavailableMessage,
   formatDownloadDeleteNotice,
   formatDownloadOrphanClearNotice,
   formatDownloadOrphanSummary,
@@ -39,7 +37,8 @@ import {
   resolveDownloadDeleteModalModel,
   resolveDownloadTaskCardModel,
   stepSpeedLimitValue,
-} from '../lib/pluginWorkbenches';
+} from './download/model';
+import { EMPTY_NAS_DIRECTORIES, formatBackendUnavailableMessage } from '../lib/pluginWorkbenches';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {
   resolveWorkbenchRuntimeContext,

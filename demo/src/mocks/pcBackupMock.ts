@@ -1,8 +1,4 @@
-import type {
-  PcBackupCompanionReleaseInfo,
-  PcBackupDeviceItem,
-  PcBackupJobItem,
-} from '../../../frontend/src/lib/pluginWorkbenches';
+import type { PcBackupCompanionReleaseInfo, PcBackupDeviceItem, PcBackupJobItem } from '../../../frontend/src/workbenches/pcbackup/model';
 import {
   errorResponse,
   jsonResponse,

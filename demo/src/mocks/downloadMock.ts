@@ -1,4 +1,4 @@
-import type { DownloadTaskItem } from '../../../frontend/src/lib/pluginWorkbenches';
+import type { DownloadTaskItem } from '../../../frontend/src/workbenches/download/model';
 import {
   errorResponse,
   jsonResponse,

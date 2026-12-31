@@ -1,4 +1,4 @@
-import type { CloudSyncAccountProfile, CloudSyncTask, CloudSyncViewPhase } from '../../../frontend/src/lib/pluginWorkbenches';
+import type { CloudSyncAccountProfile, CloudSyncTask, CloudSyncViewPhase } from '../../../frontend/src/workbenches/cloudsync/model';
 import {
   errorResponse,
   jsonResponse,
