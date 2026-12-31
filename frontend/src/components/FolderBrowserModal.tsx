@@ -12,6 +12,7 @@ import {
 } from '../lib/pluginWorkbenches';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { HyperGlassModal } from './HyperGlassModal';
+import { SrOnly } from './SrOnly';
 
 export interface FolderCreateSubfolderResponse {
   ok: boolean;
@@ -441,7 +442,6 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
           type="button"
           className={`hg-btn hg-btn-sm hg-folder-action-btn hg-folder-copy-btn${pathCopied ? ' is-copied' : ''}`}
           disabled={!currentDir.trim()}
-          aria-label={pathCopied ? '已复制当前路径' : '复制当前路径'}
           title={pathCopied ? '已复制' : '复制路径'}
           data-copied={pathCopied ? 'true' : 'false'}
           onClick={() => void handleCopyPath()}
@@ -449,6 +449,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
         >
           <HyperGlassIcon name={pathCopied ? 'check' : 'copy'} size={14} />
           <span className="hg-folder-btn-label">{pathCopied ? '已复制' : '复制路径'}</span>
+          <SrOnly>{pathCopied ? '，当前目录路径' : '（当前目录）'}</SrOnly>
         </button>
       </div>
 
