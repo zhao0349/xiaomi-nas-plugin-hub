@@ -96,26 +96,85 @@ export function cycleFocusIndex(
   return currentIndex === totalFocusable - 1 ? 0 : currentIndex + 1;
 }
 
+const DOCUMENT_POSITION_PRECEDING = 2;
+const DOCUMENT_POSITION_FOLLOWING = 4;
+
 export function tabbableControls(container: HTMLElement): HTMLElement[] {
-  return getVisibleFocusableElements(container);
+  return getVisibleFocusableElements(container).filter(
+    (element) =>
+      typeof element.closest !== 'function' ||
+      !element.closest('[inert], [aria-hidden="true"]'),
+  );
 }
 
-/** Follow DOM order even if a widget moved focus to an in-dialog tabindex=-1
- * element (for example, a directory list whose focused child was replaced). */
+/**
+ * Returns a focus target only when a Tab / Shift+Tab press crosses a modal
+ * focus boundary, or `null` when native sequential navigation should proceed
+ * (preserving browser sub-segment navigation inside composite inputs such as
+ * `<input type="datetime-local">`).
+ */
 export function nextModalTabStop(
   container: HTMLElement,
   activeEl: HTMLElement | null,
   shiftKey: boolean,
-): HTMLElement | undefined {
+): HTMLElement | null {
   const controls = tabbableControls(container);
-  const currentIndex = activeEl ? controls.indexOf(activeEl) : -1;
-  if (currentIndex < 0 && activeEl && container.contains(activeEl)) {
-    const direction = shiftKey ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING;
-    const ordered = shiftKey ? [...controls].reverse() : controls;
-    const neighbor = ordered.find(el => activeEl.compareDocumentPosition(el) & direction);
-    if (neighbor) return neighbor;
+  if (controls.length === 0) {
+    return container;
   }
-  return controls[cycleFocusIndex(currentIndex, controls.length, shiftKey)];
+  if (!activeEl || !container.contains(activeEl)) {
+    return controls[shiftKey ? controls.length - 1 : 0];
+  }
+  const currentIndex = controls.indexOf(activeEl);
+  if (currentIndex >= 0) {
+    if (shiftKey && currentIndex === 0) {
+      return controls[controls.length - 1];
+    }
+    if (!shiftKey && currentIndex === controls.length - 1) {
+      return controls[0];
+    }
+    return null;
+  }
+  const direction = shiftKey ? DOCUMENT_POSITION_PRECEDING : DOCUMENT_POSITION_FOLLOWING;
+  const hasNeighbor = controls.some(el => Boolean(activeEl.compareDocumentPosition(el) & direction));
+  if (hasNeighbor) {
+    return null;
+  }
+  return controls[shiftKey ? controls.length - 1 : 0];
+}
+
+function resolveActiveElement(container: HTMLElement): HTMLElement | null {
+  const root = container.getRootNode?.() as (Document | ShadowRoot) | null | undefined;
+  const active =
+    (root && 'activeElement' in root ? root.activeElement : null) ??
+    container.ownerDocument?.activeElement ??
+    (typeof document !== 'undefined' ? document.activeElement : null);
+  return active as HTMLElement | null;
+}
+
+/**
+ * Shared boundary-only Tab trap for modal dialogs and window fullscreen overlays.
+ * Leaves interior Tab / Shift+Tab presses unhandled so native browser navigation
+ * works inside composite controls and ShadowRoot/Document trees.
+ */
+export function trapModalTabKey(
+  container: HTMLElement,
+  event: Pick<KeyboardEvent, 'key' | 'shiftKey' | 'preventDefault'> & {
+    altKey?: boolean;
+    ctrlKey?: boolean;
+    metaKey?: boolean;
+  },
+): boolean {
+  if (event.key !== 'Tab' || event.altKey || event.ctrlKey || event.metaKey) {
+    return false;
+  }
+  const target = nextModalTabStop(container, resolveActiveElement(container), event.shiftKey);
+  if (!target) {
+    return false;
+  }
+  event.preventDefault();
+  target.focus({ preventScroll: true });
+  return true;
 }
 
 /**
@@ -128,31 +187,7 @@ export function resolveModalTabWrapTarget(
   activeEl: HTMLElement | null,
   shiftKey: boolean,
 ): HTMLElement | null {
-  const controls = tabbableControls(container);
-  if (controls.length === 0) {
-    return container;
-  }
-  if (!activeEl || !container.contains(activeEl)) {
-    return shiftKey ? controls[controls.length - 1] : controls[0];
-  }
-  const currentIndex = controls.indexOf(activeEl);
-  if (currentIndex >= 0) {
-    if (!shiftKey && currentIndex === controls.length - 1) {
-      return controls[0];
-    }
-    if (shiftKey && currentIndex === 0) {
-      return controls[controls.length - 1];
-    }
-    return null;
-  }
-  const direction = shiftKey ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING;
-  const hasNeighborInDirection = controls.some((el) =>
-    Boolean(activeEl.compareDocumentPosition(el) & direction),
-  );
-  if (!hasNeighborInDirection) {
-    return shiftKey ? controls[controls.length - 1] : controls[0];
-  }
-  return null;
+  return nextModalTabStop(container, activeEl, shiftKey);
 }
 
 /**

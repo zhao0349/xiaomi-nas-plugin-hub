@@ -49,13 +49,16 @@ export function isElementDisabledOrHidden(
   element: HTMLElement,
   containerHasGeometry = false,
 ): boolean {
-  if (!element.isConnected) {
+  if (element.isConnected === false) {
     return true;
   }
   if (
     (typeof element.matches === 'function' && element.matches(':disabled')) ||
     Boolean((element as HTMLButtonElement).disabled)
   ) {
+    return true;
+  }
+  if (typeof element.closest === 'function' && element.closest('[inert], [aria-hidden="true"]')) {
     return true;
   }
   // Chromium can report layout rectangles for controls inside closed <details>.
@@ -108,12 +111,14 @@ export function isElementVisibleAndFocusable(
  * Returns all visible, keyboard-tabbable elements within `container` in DOM order.
  */
 export function getVisibleFocusableElements(container: HTMLElement): HTMLElement[] {
-  if (!container.isConnected) {
+  if (container.isConnected === false) {
     return [];
   }
-  const containerHasGeometry = hasLayoutGeometry(container);
-  const candidates = container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
-  return Array.from(candidates).filter((element) =>
+  const candidates = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+  const containerHasGeometry =
+    hasLayoutGeometry(container) ||
+    (typeof container.getClientRects !== 'function' && candidates.some((el) => hasLayoutGeometry(el)));
+  return candidates.filter((element) =>
     isElementVisibleAndFocusable(element, containerHasGeometry),
   );
 }

@@ -129,7 +129,13 @@ const LiveGridTile: React.FC<LiveGridTileProps> = ({
   return (
     <div className="hg-nvr-grid-tile">
       <div className="hg-nvr-stage-box is-grid">
-        <video ref={videoRef} className="hg-nvr-video" muted playsInline />
+        <video
+          ref={videoRef}
+          className="hg-nvr-video"
+          muted
+          playsInline
+          aria-label={`${camera.name} 实时画面`}
+        />
         <div className="hg-nvr-grid-overlay">
           <span className="hg-nvr-tile-name">{camera.name}</span>
           <span className={`hg-dm-status-pill ${badge.cls}`}>{badge.label}</span>
@@ -142,6 +148,7 @@ const LiveGridTile: React.FC<LiveGridTileProps> = ({
         <button
           type="button"
           className="hg-btn hg-btn-sm"
+          aria-label={`单路放大 ${camera.name}`}
           onClick={() => onFocusCamera(camera.id)}
         >
           单路放大
@@ -541,12 +548,13 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     <div className="hg-nvr-live-root" data-testid="nvr-live-view">
       {/* Camera Switcher & Layout Toggle */}
       <div className="hg-nvr-camera-strip">
-        <div className="hg-nvr-chip-row" role="list" aria-label="切换摄像机">
+        <div className="hg-nvr-chip-row" role="group" aria-label="切换摄像机">
           {cameras.map((cam) => (
             <button
               key={cam.id}
               type="button"
               className={`hg-btn hg-btn-sm ${cam.id === activeCamera.id && viewMode === 'single' ? 'hg-btn-primary' : ''}`}
+              aria-pressed={cam.id === activeCamera.id && viewMode === 'single'}
               onClick={() => {
                 setSelectedCameraId(cam.id);
                 setViewMode('single');
@@ -700,6 +708,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
               className="hg-nvr-video"
               muted
               playsInline
+              aria-label={`${activeCamera.name} 实时画面`}
               onPlaying={(event) => {
                 if (wantsPlayback.current) setPaused(false);
                 else event.currentTarget.pause();

@@ -10,6 +10,9 @@ import {
   isFocusLost,
   resolveModalFocusFallback,
   resolveModalTabWrapTarget,
+  tabbableControls,
+  nextModalTabStop,
+  trapModalTabKey,
 } from './modalStack';
 import {
   resolvePoppedTriggerId,
@@ -234,4 +237,208 @@ test('resolveModalFocusFallback returns nearest remaining control or container w
     querySelectorAll: () => [],
   } as unknown as HTMLElement;
   assert.equal(resolveModalFocusFallback(emptyContainer, 0), emptyContainer);
+});
+
+interface FakeElementOptions {
+  id: string;
+  order?: number;
+  tabIndex?: number;
+  disabled?: boolean;
+  inert?: boolean;
+  ariaHidden?: boolean;
+  collapsedDetailsChild?: boolean;
+  visible?: boolean;
+}
+
+function makeFakeElement(opts: FakeElementOptions) {
+  const focusCalls: Array<FocusOptions | undefined> = [];
+  const order = opts.order ?? 0;
+  const el = {
+    id: opts.id,
+    order,
+    tabIndex: opts.tabIndex ?? 0,
+    focusCalls,
+    matches(selector: string) {
+      return selector === ':disabled' && Boolean(opts.disabled);
+    },
+    closest(selector: string) {
+      if (selector.includes('[inert]') && (opts.inert || opts.ariaHidden)) {
+        return {};
+      }
+      if (selector.includes('details:not([open])') && opts.collapsedDetailsChild) {
+        return {};
+      }
+      return null;
+    },
+    getClientRects() {
+      return opts.visible === false ? [] : [{}];
+    },
+    compareDocumentPosition(other: { order?: number }) {
+      const otherOrder = other.order ?? 0;
+      if (otherOrder > order) return 4; // DOCUMENT_POSITION_FOLLOWING
+      if (otherOrder < order) return 2; // DOCUMENT_POSITION_PRECEDING
+      return 0;
+    },
+    focus(options?: FocusOptions) {
+      focusCalls.push(options);
+    },
+  };
+  return el;
+}
+
+function makeFakeContainer(
+  candidates: ReturnType<typeof makeFakeElement>[],
+  contained: ReturnType<typeof makeFakeElement>[],
+  rootState: { activeElement: unknown; isShadow?: boolean } = { activeElement: null },
+) {
+  const focusCalls: Array<FocusOptions | undefined> = [];
+  const container = {
+    focusCalls,
+    querySelectorAll() {
+      return candidates;
+    },
+    contains(node: unknown) {
+      return node === container || contained.includes(node as ReturnType<typeof makeFakeElement>);
+    },
+    getRootNode() {
+      return rootState.isShadow ? { activeElement: rootState.activeElement } : { activeElement: null };
+    },
+    ownerDocument: {
+      get activeElement() {
+        return rootState.isShadow ? null : rootState.activeElement;
+      },
+    },
+    focus(options?: FocusOptions) {
+      focusCalls.push(options);
+    },
+  };
+  return container as unknown as HTMLElement & { focusCalls: Array<FocusOptions | undefined> };
+}
+
+test('tabbableControls excludes inert, aria-hidden, disabled, hidden, tabindex<0, and collapsed details descendants', () => {
+  const closeBtn = makeFakeElement({ id: 'close', order: 1 });
+  const summaryEl = makeFakeElement({ id: 'summary', order: 2 });
+  const collapsedChild = makeFakeElement({ id: 'collapsed', order: 3, collapsedDetailsChild: true });
+  const negativeTab = makeFakeElement({ id: 'stepper', order: 4, tabIndex: -1 });
+  const disabledBtn = makeFakeElement({ id: 'disabled', order: 5, disabled: true });
+  const inertBtn = makeFakeElement({ id: 'inert', order: 6, inert: true });
+  const ariaHiddenBtn = makeFakeElement({ id: 'aria-hidden', order: 7, ariaHidden: true });
+  const hiddenBtn = makeFakeElement({ id: 'hidden', order: 8, visible: false });
+  const confirmBtn = makeFakeElement({ id: 'confirm', order: 9 });
+
+  const all = [
+    closeBtn,
+    summaryEl,
+    collapsedChild,
+    negativeTab,
+    disabledBtn,
+    inertBtn,
+    ariaHiddenBtn,
+    hiddenBtn,
+    confirmBtn,
+  ];
+  const container = makeFakeContainer(all, all);
+
+  assert.deepEqual(
+    tabbableControls(container).map(el => el.id),
+    ['close', 'summary', 'confirm'],
+  );
+});
+
+test('nextModalTabStop wraps only at boundaries and returns null for interior Tab navigation', () => {
+  const first = makeFakeElement({ id: 'first', order: 1 });
+  const datetimeInput = makeFakeElement({ id: 'datetime', order: 2 });
+  const anchorMiddle = makeFakeElement({ id: 'anchor-middle', order: 3, tabIndex: -1 });
+  const last = makeFakeElement({ id: 'last', order: 4 });
+  const anchorEnd = makeFakeElement({ id: 'anchor-end', order: 5, tabIndex: -1 });
+  const anchorStart = makeFakeElement({ id: 'anchor-start', order: 0, tabIndex: -1 });
+  const outside = makeFakeElement({ id: 'outside', order: 99 });
+
+  const container = makeFakeContainer(
+    [anchorStart, first, datetimeInput, anchorMiddle, last, anchorEnd],
+    [anchorStart, first, datetimeInput, anchorMiddle, last, anchorEnd],
+  );
+
+  // Empty container falls back to the container itself.
+  const emptyContainer = makeFakeContainer([], []);
+  assert.equal(nextModalTabStop(emptyContainer, null, false), emptyContainer);
+  assert.equal(nextModalTabStop(emptyContainer, emptyContainer, true), emptyContainer);
+
+  // Outside focus is redirected to first (Tab) or last (Shift+Tab).
+  assert.equal(nextModalTabStop(container, outside as unknown as HTMLElement, false), first as unknown as HTMLElement);
+  assert.equal(nextModalTabStop(container, outside as unknown as HTMLElement, true), last as unknown as HTMLElement);
+  assert.equal(nextModalTabStop(container, null, false), first as unknown as HTMLElement);
+
+  // Interior Tab / Shift+Tab passes through natively (returns null).
+  assert.equal(nextModalTabStop(container, first as unknown as HTMLElement, false), null);
+  assert.equal(nextModalTabStop(container, datetimeInput as unknown as HTMLElement, false), null);
+  assert.equal(nextModalTabStop(container, datetimeInput as unknown as HTMLElement, true), null);
+  assert.equal(nextModalTabStop(container, last as unknown as HTMLElement, true), null);
+
+  // Boundary Tab / Shift+Tab wraps around.
+  assert.equal(nextModalTabStop(container, last as unknown as HTMLElement, false), first as unknown as HTMLElement);
+  assert.equal(nextModalTabStop(container, first as unknown as HTMLElement, true), last as unknown as HTMLElement);
+
+  // Single-control container wraps onto itself in both directions.
+  const soloContainer = makeFakeContainer([first], [first]);
+  assert.equal(nextModalTabStop(soloContainer, first as unknown as HTMLElement, false), first as unknown as HTMLElement);
+  assert.equal(nextModalTabStop(soloContainer, first as unknown as HTMLElement, true), first as unknown as HTMLElement);
+
+  // In-container tabIndex=-1 element: passthrough when a neighbor exists, wrap when at edge.
+  assert.equal(nextModalTabStop(container, anchorMiddle as unknown as HTMLElement, false), null);
+  assert.equal(nextModalTabStop(container, anchorMiddle as unknown as HTMLElement, true), null);
+  assert.equal(nextModalTabStop(container, anchorEnd as unknown as HTMLElement, false), first as unknown as HTMLElement);
+  assert.equal(nextModalTabStop(container, anchorEnd as unknown as HTMLElement, true), null);
+  assert.equal(nextModalTabStop(container, anchorStart as unknown as HTMLElement, true), last as unknown as HTMLElement);
+  assert.equal(nextModalTabStop(container, anchorStart as unknown as HTMLElement, false), null);
+});
+
+test('trapModalTabKey prevents default only at boundaries in both Document and ShadowRoot contexts', () => {
+  for (const isShadow of [false, true]) {
+    const first = makeFakeElement({ id: 'first', order: 1 });
+    const middle = makeFakeElement({ id: 'middle', order: 2 });
+    const last = makeFakeElement({ id: 'last', order: 3 });
+    const rootState: { activeElement: unknown; isShadow: boolean } = { activeElement: middle, isShadow };
+    const container = makeFakeContainer([first, middle, last], [first, middle, last], rootState);
+
+    let prevented = 0;
+    const makeEvent = (key: string, shiftKey = false, extra: { ctrlKey?: boolean } = {}) => ({
+      key,
+      shiftKey,
+      ...extra,
+      preventDefault() {
+        prevented += 1;
+      },
+    });
+
+    // Interior Tab must not preventDefault or call focus.
+    assert.equal(trapModalTabKey(container, makeEvent('Tab', false)), false);
+    assert.equal(trapModalTabKey(container, makeEvent('Tab', true)), false);
+    assert.equal(prevented, 0);
+    assert.equal(first.focusCalls.length, 0);
+    assert.equal(last.focusCalls.length, 0);
+
+    // Non-Tab and modified Tab keys are ignored.
+    rootState.activeElement = last;
+    assert.equal(trapModalTabKey(container, makeEvent('Enter', false)), false);
+    assert.equal(trapModalTabKey(container, makeEvent('Tab', false, { ctrlKey: true })), false);
+    assert.equal(prevented, 0);
+
+    // Forward Tab on last control prevents default and focuses first with preventScroll.
+    assert.equal(trapModalTabKey(container, makeEvent('Tab', false)), true);
+    assert.equal(prevented, 1);
+    assert.deepEqual(first.focusCalls, [{ preventScroll: true }]);
+
+    // Shift+Tab on first control prevents default and focuses last with preventScroll.
+    rootState.activeElement = first;
+    assert.equal(trapModalTabKey(container, makeEvent('Tab', true)), true);
+    assert.equal(prevented, 2);
+    assert.deepEqual(last.focusCalls, [{ preventScroll: true }]);
+
+    // Empty container prevents default and focuses container with preventScroll.
+    const emptyContainer = makeFakeContainer([], [], { activeElement: null, isShadow });
+    assert.equal(trapModalTabKey(emptyContainer, makeEvent('Tab', false)), true);
+    assert.equal(prevented, 3);
+    assert.deepEqual(emptyContainer.focusCalls, [{ preventScroll: true }]);
+  }
 });

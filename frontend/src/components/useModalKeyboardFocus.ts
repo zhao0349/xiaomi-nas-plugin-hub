@@ -6,7 +6,7 @@ import {
 import {
   isFocusLost,
   resolveModalFocusFallback,
-  resolveModalTabWrapTarget,
+  trapModalTabKey,
 } from '../lib/modalStack';
 import {
   isTopTransientModalLayer,
@@ -332,12 +332,7 @@ export function useModalKeyboardFocus({
 
       if (event.key === 'Tab' && trapFocusRef.current && dialogRef.current) {
         lastAutoFallbackFocusEl = null;
-        const { activeEl } = getRootAndActive(dialogRef.current);
-        const wrapTarget = resolveModalTabWrapTarget(dialogRef.current, activeEl, event.shiftKey);
-        if (wrapTarget) {
-          event.preventDefault();
-          wrapTarget.focus();
-        }
+        trapModalTabKey(dialogRef.current, event);
       }
     };
 
