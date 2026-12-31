@@ -5,6 +5,7 @@ import {
   type OfficialAppItem,
 } from '../lib/pluginCardState';
 import { HyperGlassIcon } from './HyperGlassIcon';
+import { SrOnly } from './SrOnly';
 
 export interface OfficialAppsMonitorProps {
   apps: ReadonlyArray<OfficialAppItem>;
@@ -138,11 +139,11 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
                 className="hg-official-count-btn hg-tabular-nums"
                 aria-expanded={popoverOpen}
                 aria-controls="officialAppsNormalPopover"
-                aria-label={`查看 ${normalApps.length} 个正常运行中的应用`}
                 data-testid="official-apps-normal-trigger"
                 onClick={() => setPopoverOpen((prev) => !prev)}
               >
-                +{normalApps.length}
+                <span data-testid="official-apps-normal-count">+{normalApps.length}</span>
+                <SrOnly>{' 个正常运行中的应用，点击查看列表'}</SrOnly>
               </button>
             </span>
 
