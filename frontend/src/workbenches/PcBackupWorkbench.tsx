@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { usePickerPosition } from '../components/usePickerPosition';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
+import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { useToast } from '../components/NotificationCenterProvider';
 import { copyTextToClipboard } from '../lib/clipboard';
@@ -1292,14 +1294,15 @@ export const PcBackupWorkbench: React.FC = () => {
               <label className="hg-field-label" htmlFor="pcbackup-retention-max-versions">
                 保留最新历史版本数（1–1000）
               </label>
-              <input
+              <HyperGlassNumberInput
                 id="pcbackup-retention-max-versions"
-                type="number"
+                stepperLabel="保留最新历史版本数"
                 min={1}
                 max={1000}
-                className="hg-input hg-tabular-nums"
+                step={1}
+                inputClassName="hg-tabular-nums"
                 value={retentionMaxVersions}
-                onChange={(e) => setRetentionMaxVersions(Number(e.target.value) || 1)}
+                onChange={(val) => setRetentionMaxVersions(Number(val) || 1)}
                 data-testid="pcbackup-retention-max-versions"
               />
             </div>
@@ -1308,14 +1311,16 @@ export const PcBackupWorkbench: React.FC = () => {
               <label className="hg-field-label" htmlFor="pcbackup-retention-days">
                 历史版本保留天数（1–3650 天）
               </label>
-              <input
+              <HyperGlassNumberInput
                 id="pcbackup-retention-days"
-                type="number"
+                stepperLabel="历史版本保留天数"
                 min={1}
                 max={3650}
-                className="hg-input hg-tabular-nums"
+                step={1}
+                unit="天"
+                inputClassName="hg-tabular-nums"
                 value={retentionDays}
-                onChange={(e) => setRetentionDays(Number(e.target.value) || 1)}
+                onChange={(val) => setRetentionDays(Number(val) || 1)}
                 data-testid="pcbackup-retention-days"
               />
             </div>
@@ -1829,15 +1834,16 @@ export const PcBackupWorkbench: React.FC = () => {
               <label className="hg-field-label" htmlFor="pcbackup-edit-retention-count">
                 每个文件最多保留历史版本数（1–1000）
               </label>
-              <input
+              <HyperGlassNumberInput
                 id="pcbackup-edit-retention-count"
-                type="number"
+                stepperLabel="每个文件最多保留历史版本数"
                 min={1}
                 max={1000}
-                className="hg-input hg-tabular-nums"
+                step={1}
+                inputClassName="hg-tabular-nums"
                 value={editRetentionMaxVersions}
                 disabled={retentionModalBusy}
-                onChange={(e) => setEditRetentionMaxVersions(Number(e.target.value) || 1)}
+                onChange={(val) => setEditRetentionMaxVersions(Number(val) || 1)}
                 data-testid="pcbackup-edit-retention-count"
               />
             </div>
@@ -1846,15 +1852,17 @@ export const PcBackupWorkbench: React.FC = () => {
               <label className="hg-field-label" htmlFor="pcbackup-edit-retention-days">
                 历史版本保留天数（1–3650 天）
               </label>
-              <input
+              <HyperGlassNumberInput
                 id="pcbackup-edit-retention-days"
-                type="number"
+                stepperLabel="历史版本保留天数"
                 min={1}
                 max={3650}
-                className="hg-input hg-tabular-nums"
+                step={1}
+                unit="天"
+                inputClassName="hg-tabular-nums"
                 value={editRetentionDays}
                 disabled={retentionModalBusy}
-                onChange={(e) => setEditRetentionDays(Number(e.target.value) || 1)}
+                onChange={(val) => setEditRetentionDays(Number(val) || 1)}
                 data-testid="pcbackup-edit-retention-days"
               />
             </div>
@@ -1951,28 +1959,17 @@ export const PcBackupWorkbench: React.FC = () => {
               </div>
 
               <div className="hg-wb-actions" style={{ flexWrap: 'wrap', gap: 8 }}>
-                <label
-                  style={{
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    fontSize: 13,
-                    cursor: 'pointer',
+                <HyperGlassCheckbox
+                  id="pcbackup-restore-include-deleted"
+                  checked={includeDeleted}
+                  disabled={browseLoading}
+                  onChange={(next) => {
+                    setIncludeDeleted(next);
+                    void fetchBrowseDirectory(restoreJob.id, browsePath, next);
                   }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={includeDeleted}
-                    disabled={browseLoading}
-                    onChange={(e) => {
-                      const next = e.target.checked;
-                      setIncludeDeleted(next);
-                      void fetchBrowseDirectory(restoreJob.id, browsePath, next);
-                    }}
-                    data-testid="pcbackup-restore-include-deleted"
-                  />
-                  <span>显示已删除项目</span>
-                </label>
+                  label="显示已删除项目"
+                  testId="pcbackup-restore-include-deleted"
+                />
                 <button
                   type="button"
                   className="hg-btn hg-btn-sm"
