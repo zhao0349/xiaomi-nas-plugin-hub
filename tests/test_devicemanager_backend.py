@@ -986,11 +986,11 @@ class DeviceManagerBackendTest(unittest.TestCase):
                                 "current_self_test_completion_percent": 40,
                             }
                         }), "")
-                if "-n" in cmd and "standby,0" in cmd:
+                if "-n" in cmd and "standby,0,2" in cmd:
                     dev = cmd[-1]
                     if dev == "/dev/sdb":
-                        return (2, json.dumps({"power_mode": "STANDBY"}), "")
-                    return (0, json.dumps({"power_mode": "ACTIVE or IDLE"}), "")
+                        return (2, json.dumps({"power_mode": {"name": "STANDBY"}}), "")
+                    return (0, json.dumps({"power_mode": {"name": "ACTIVE or IDLE"}}), "")
                 if "-t" in cmd:
                     return (0, "Testing has begun.\n", "")
                 if "-X" in cmd:
@@ -1073,10 +1073,10 @@ class DeviceManagerBackendTest(unittest.TestCase):
             def _runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
                 if cmd[0] == "lsblk":
                     return (0, lsblk_json, "")
-                if "-n" in cmd and "standby,0" in cmd:
+                if "-n" in cmd and "standby,0,2" in cmd:
                     if cmd[-1] == "/dev/sdb":
-                        return (2, json.dumps({"power_mode": "STANDBY"}), "")
-                    return (0, json.dumps({"power_mode": "ACTIVE or IDLE"}), "")
+                        return (2, json.dumps({"power_mode": {"name": "STANDBY"}}), "")
+                    return (0, json.dumps({"power_mode": {"name": "ACTIVE or IDLE"}}), "")
                 if "-t" in cmd:
                     launched.append((cmd[-1], cmd[cmd.index("-t") + 1]))
                     return (0, "Testing has begun.\n", "")
@@ -1278,10 +1278,10 @@ class DeviceManagerBackendTest(unittest.TestCase):
             def _runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
                 if cmd[0] == "lsblk":
                     return (0, lsblk_json, "")
-                if "-n" in cmd and "standby,0" in cmd:
+                if "-n" in cmd and ("standby,0,2" in cmd or "standby,0" in cmd):
                     if cmd[-1] == "/dev/sdb":
-                        return (2, json.dumps({"power_mode": "STANDBY"}), "")
-                    return (0, json.dumps({"power_mode": "ACTIVE or IDLE"}), "")
+                        return (2, json.dumps({"power_mode": {"name": "STANDBY"}}), "")
+                    return (0, json.dumps({"power_mode": {"name": "ACTIVE or IDLE"}}), "")
                 if "-t" in cmd or "-X" in cmd:
                     return (0, "ok\n", "")
                 return (1, "", "offline")
@@ -1459,58 +1459,84 @@ class DeviceManagerBackendTest(unittest.TestCase):
 
     def test_smart_power_state_parsing_and_unknown_guard(self) -> None:
         # Pure parsing synthetic regressions:
-        # 1. Explicit active/idle with 'standby' inside smartctl.argv metadata must NOT be misclassified as standby
+        # 1. Explicit active/idle (both legacy string and smartmontools 7.5 structured object)
+        #    with 'standby' inside smartctl.argv metadata must NOT be misclassified as standby
         active_with_argv = {
-            "smartctl": {"argv": ["smartctl", "-n", "standby,0", "-i", "-j", "/dev/sda"]},
+            "smartctl": {"argv": ["smartctl", "-n", "standby,0,2", "-i", "-j", "/dev/sda"]},
             "power_mode": "ACTIVE or IDLE",
         }
-        active_raw = json.dumps(active_with_argv)
-        self.assertEqual(dm._parse_smart_power_state(0, active_with_argv), "active")
-        self.assertFalse(dm._is_smart_standby(0, active_raw, active_with_argv))
-
-        # 2. Explicit standby
-        standby_payload = {
-            "smartctl": {"argv": ["smartctl", "-n", "standby,0", "-i", "-j", "/dev/sdb"]},
-            "power_mode": "STANDBY",
+        active_struct = {
+            "smartctl": {"argv": ["smartctl", "-n", "standby,0,2", "-i", "-j", "/dev/sda"]},
+            "power_mode": {"name": "ACTIVE or IDLE"},
         }
+        active_raw = json.dumps(active_struct)
+        self.assertEqual(dm._parse_smart_power_state(0, active_with_argv), "active")
+        self.assertEqual(dm._parse_smart_power_state(0, active_struct), "active")
+        self.assertFalse(dm._is_smart_standby(0, active_raw, active_struct))
+
+        # 2. Explicit standby (both legacy string and structured object)
+        standby_payload = {
+            "smartctl": {"argv": ["smartctl", "-n", "standby,0,2", "-i", "-j", "/dev/sdb"]},
+            "power_mode": {"name": "STANDBY"},
+        }
+        self.assertEqual(dm._parse_smart_power_state(2, {"power_mode": "STANDBY"}), "standby")
         self.assertEqual(dm._parse_smart_power_state(2, standby_payload), "standby")
         self.assertTrue(dm._is_smart_standby(2, json.dumps(standby_payload), standby_payload))
 
-        # 3. Empty or unrecognized power_mode (even with 'standby' in argv) -> unknown
+        # 3. Empty, unrecognized string/object name, or unsupported message -> unknown
         unknown_empty: dict[str, Any] = {}
         unknown_weird = {
-            "smartctl": {"argv": ["smartctl", "-n", "standby,0", "-i", "-j", "/dev/sdc"]},
+            "smartctl": {"argv": ["smartctl", "-n", "standby,0,2", "-i", "-j", "/dev/sdc"]},
             "power_mode": "UNRECOGNIZED_STATE",
+        }
+        unknown_struct = {
+            "smartctl": {"argv": ["smartctl", "-n", "standby,0,2", "-i", "-j", "/dev/sdc"]},
+            "power_mode": {"name": "UNKNOWN_VENDOR_MODE"},
+        }
+        unsupported_msg = {
+            "smartctl": {
+                "argv": ["smartctl", "-n", "standby,0,2", "-i", "-j", "/dev/sdd"],
+                "messages": [{"string": "CHECK POWER MODE not implemented, exit(2)"}],
+            }
         }
         self.assertEqual(dm._parse_smart_power_state(1, unknown_empty), "unknown")
         self.assertFalse(dm._is_smart_standby(1, "", unknown_empty))
         self.assertEqual(dm._parse_smart_power_state(0, unknown_weird), "unknown")
+        self.assertEqual(dm._parse_smart_power_state(0, unknown_struct), "unknown")
+        self.assertEqual(dm._parse_smart_power_state(2, unsupported_msg), "unknown")
         self.assertFalse(dm._is_smart_standby(0, json.dumps(unknown_weird), unknown_weird))
 
-        # End-to-end SmartSelfTestManager guard across active / standby / unknown
+        # End-to-end SmartSelfTestManager guard across active / standby / unknown / unsupported
         with tempfile.TemporaryDirectory() as tmp:
             state_dir = Path(tmp) / "state"
             base_ts = 1700000000.0
             now_dt = dm.datetime.fromtimestamp(base_ts)
             launched: list[tuple[str, str]] = []
+            precheck_cmds: list[list[str]] = []
             lsblk_json = json.dumps({
                 "blockdevices": [
                     {"name": "sda", "type": "disk", "model": "ActiveDisk", "tran": "sata"},
                     {"name": "sdb", "type": "disk", "model": "StandbyDisk", "tran": "sata"},
                     {"name": "sdc", "type": "disk", "model": "UnknownDisk", "tran": "sata"},
+                    {"name": "sdd", "type": "disk", "model": "UnsupportedDisk", "tran": "sata"},
                 ]
             })
 
             def _runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
                 if cmd[0] == "lsblk":
                     return (0, lsblk_json, "")
-                if "-n" in cmd and "standby,0" in cmd:
+                if "-n" in cmd and "-i" in cmd:
+                    precheck_cmds.append(list(cmd))
+                    # Must pass STATUS2 so smartctl stops on unsupported/unknown power mode
+                    self.assertIn("standby,0,2", cmd)
                     dev = cmd[-1]
                     if dev == "/dev/sda":
                         return (0, active_raw, "")
                     if dev == "/dev/sdb":
                         return (2, json.dumps(standby_payload), "")
-                    return (0, json.dumps(unknown_weird), "")
+                    if dev == "/dev/sdd":
+                        return (2, json.dumps(unsupported_msg), "")
+                    return (2, json.dumps(unknown_struct), "")
                 if "-t" in cmd:
                     launched.append((cmd[-1], cmd[cmd.index("-t") + 1]))
                     return (0, "Testing has begun.\n", "")
@@ -1537,21 +1563,110 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 "extended": default_sched["extended"],
             })
             results = mgr.tick_schedule()
-            # Only active /dev/sda (with 'standby' in argv) is launched; standby sdb and unknown sdc are skipped
+            # Only active /dev/sda (structured power_mode.name) is launched; standby sdb, unknown sdc, unsupported sdd are skipped
             self.assertEqual(launched, [("/dev/sda", "short")])
+            self.assertEqual(len(precheck_cmds), 4)
             skipped_reasons = {r["device"]: r["reason"] for r in results if r.get("skipped")}
-            self.assertEqual(skipped_reasons, {"/dev/sdb": "standby", "/dev/sdc": "unknown"})
+            self.assertEqual(
+                skipped_reasons,
+                {"/dev/sdb": "standby", "/dev/sdc": "unknown", "/dev/sdd": "unknown"},
+            )
 
-            # Manual run on unknown-state /dev/sdc requires explicit confirmation
-            with self.assertRaises(dm.StandbyConfirmRequiredError) as ctx_unknown:
-                mgr.start_test("sdc", "short", confirm_wake=False)
-            self.assertEqual(ctx_unknown.exception.power_state, "unknown")
+            # Manual run on unknown/unsupported-state drives requires explicit confirmation
+            for dev_name in ("sdc", "sdd"):
+                with self.assertRaises(dm.StandbyConfirmRequiredError) as ctx_unknown:
+                    mgr.start_test(dev_name, "short", confirm_wake=False)
+                self.assertEqual(ctx_unknown.exception.power_state, "unknown")
             self.assertEqual(launched, [("/dev/sda", "short")])
 
             # Explicit confirmWake=True allows manual launch on unknown-state drive
             started_sdc = mgr.start_test("sdc", "short", confirm_wake=True)
             self.assertEqual(started_sdc["test"]["device"], "/dev/sdc")
             self.assertEqual(launched[-1], ("/dev/sdc", "short"))
+
+    def test_smart_selftest_reset_interruption_precedence_and_log_attribution(self) -> None:
+        now_ms = 1700001000000
+        started_ms = 1700000000000
+
+        # 1. Extended test explicitly interrupted by host reset while table[0] is a prior passed Short test
+        reset_payload = {
+            "ata_smart_data": {
+                "self_test": {
+                    "status": {
+                        "value": 32,
+                        "string": "was interrupted by the host with a hard or soft reset",
+                    }
+                }
+            },
+            "ata_smart_self_test_log": {
+                "standard": {
+                    "table": [
+                        {
+                            "type": {"value": 1, "string": "Short offline"},
+                            "status": {"value": 0, "string": "Completed without error", "passed": True},
+                            "lifetime_hours": 100,
+                        }
+                    ]
+                }
+            },
+        }
+        parsed_reset = dm._parse_smart_selftest_progress(
+            reset_payload, "long", started_ms, now_ms, 3600
+        )
+        self.assertFalse(parsed_reset["running"])
+        self.assertEqual(parsed_reset["status"], "aborted")
+        self.assertNotEqual(parsed_reset["status"], "passed")
+
+        # 2. No explicit interruption, but table[0] belongs to a prior Short test while current run is Extended -> unknown
+        mismatched_log_payload = {
+            "ata_smart_data": {
+                "self_test": {
+                    "status": {"value": 0, "string": "completed without error", "passed": True}
+                }
+            },
+            "ata_smart_self_test_log": {
+                "standard": {
+                    "table": [
+                        {
+                            "type": {"value": 1, "string": "Short offline"},
+                            "status": {"value": 0, "string": "Completed without error", "passed": True},
+                            "lifetime_hours": 100,
+                        }
+                    ]
+                }
+            },
+        }
+        parsed_mismatch = dm._parse_smart_selftest_progress(
+            mismatched_log_payload, "long", started_ms, now_ms, 3600
+        )
+        self.assertFalse(parsed_mismatch["running"])
+        self.assertEqual(parsed_mismatch["status"], "unknown")
+        self.assertNotEqual(parsed_mismatch["status"], "passed")
+
+        # 3. Attributable Extended offline passed entry -> passed
+        matched_log_payload = {
+            "ata_smart_data": {
+                "self_test": {
+                    "status": {"value": 0, "string": "completed without error", "passed": True}
+                }
+            },
+            "ata_smart_self_test_log": {
+                "standard": {
+                    "table": [
+                        {
+                            "type": {"value": 2, "string": "Extended offline"},
+                            "status": {"value": 0, "string": "Completed without error", "passed": True},
+                            "lifetime_hours": 102,
+                        }
+                    ]
+                }
+            },
+        }
+        parsed_match = dm._parse_smart_selftest_progress(
+            matched_log_payload, "long", started_ms, now_ms, 3600
+        )
+        self.assertFalse(parsed_match["running"])
+        self.assertEqual(parsed_match["status"], "passed")
 
     def test_smart_selftest_unconfirmed_result_never_marked_passed(self) -> None:
         cases = [
@@ -1578,8 +1693,8 @@ class DeviceManagerBackendTest(unittest.TestCase):
                         return (0, lsblk_json, "")
                     if "-l" in cmd and "selftest" in cmd:
                         return poll_reply
-                    if "-n" in cmd and "standby,0" in cmd:
-                        return (0, json.dumps({"power_mode": "ACTIVE or IDLE"}), "")
+                    if "-n" in cmd and "standby,0,2" in cmd:
+                        return (0, json.dumps({"power_mode": {"name": "ACTIVE or IDLE"}}), "")
                     if "-t" in cmd:
                         return (0, "Testing has begun.\n", "")
                     return (1, "", "unsupported")
@@ -1629,13 +1744,18 @@ class DeviceManagerBackendTest(unittest.TestCase):
                     dev = cmd[-1]
                     if dev == "/dev/sda":
                         return (0, json.dumps({
-                            "power_mode": "ACTIVE or IDLE",
+                            "power_mode": {"name": "ACTIVE or IDLE"},
                             "temperature": {"current": 61},
                             "smart_status": {"passed": True},
                         }), "")
                     if dev == "/dev/sdb":
-                        return (2, json.dumps({"power_mode": "STANDBY"}), "")
-                    return (1, "", "probe failed")
+                        return (2, json.dumps({"power_mode": {"name": "STANDBY"}}), "")
+                    # Synthetic unsupported/unknown negative control: smartctl exits with STATUS2=2 without reading SMART
+                    return (2, json.dumps({
+                        "smartctl": {
+                            "messages": [{"string": "CHECK POWER MODE not implemented, exit(2)"}]
+                        }
+                    }), "")
                 return (1, "", "unsupported")
 
             backend = dm.DeviceMonitorBackend(
@@ -1648,11 +1768,18 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 notification_reporter=_FakeNotifier(),
             )
             try:
-                # Never call get_details(): background diagnostics tick still probes non-waking drives and alerts
+                # Never call get_details(): background diagnostics tick probes with strict -n standby,0,2
                 backend.run_diagnostics_tick()
                 self.assertEqual(len(smart_calls), 3)
                 for call in smart_calls:
-                    self.assertIn("standby,0", call)
+                    self.assertIn("standby,0,2", call)
+                cached = backend.get_cached_drives()
+                self.assertIsNotNone(cached)
+                by_dev = {item["device"]: item for item in cached["items"]}  # type: ignore[index]
+                self.assertEqual(by_dev["/dev/sda"]["powerState"], "active")
+                self.assertEqual(by_dev["/dev/sdb"]["powerState"], "standby")
+                self.assertEqual(by_dev["/dev/sdc"]["powerState"], "unknown")
+                self.assertFalse(by_dev["/dev/sdc"]["smartAvailable"])
                 active_keys = {a["key"] for a in backend.alerts.status()["activeAlerts"]}
                 self.assertEqual(active_keys, {"driveTemp:/dev/sda"})
 

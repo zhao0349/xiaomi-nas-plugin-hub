@@ -787,12 +787,16 @@ def _parse_smart_power_state(rc: int, smart_payload: dict[str, Any]) -> str:
     """Classify drive power state strictly from semantic smartctl JSON fields.
 
     Returns one of: 'standby', 'active', or 'unknown'.
-    Never scans raw serialized stdout or command metadata (e.g. smartctl.argv).
+    Supports both smartmontools 7.5 structured ``power_mode.name`` objects and
+    legacy plain string ``power_mode`` values. Never scans raw serialized stdout
+    or command metadata (e.g. ``smartctl.argv``).
     """
     _ = rc
     if not isinstance(smart_payload, dict) or not smart_payload:
         return "unknown"
     raw_power_mode = smart_payload.get("power_mode")
+    if isinstance(raw_power_mode, dict):
+        raw_power_mode = raw_power_mode.get("name")
     if isinstance(raw_power_mode, str):
         pm = raw_power_mode.strip().lower()
         if pm:
@@ -807,6 +811,13 @@ def _parse_smart_power_state(rc: int, smart_payload: dict[str, Any]) -> str:
             text = str(msg.get("string") if isinstance(msg, dict) else msg).strip().lower()
             if not text:
                 continue
+            if (
+                "not implemented" in text
+                or "unsupported" in text
+                or "unknown" in text
+                or "incomplete response" in text
+            ):
+                return "unknown"
             if "standby" in text or "sleep" in text:
                 return "standby"
             if "active" in text or "idle" in text:
@@ -1458,6 +1469,90 @@ def _validate_schedule_entry(raw: Any, label: str) -> dict[str, Any]:
     }
 
 
+def _ata_log_entry_matches_test_type(entry: dict[str, Any], test_type: str) -> bool | None:
+    """Return True if an ATA self-test log entry matches test_type ('short'|'long'),
+    False if it explicitly belongs to a different test type, or None if type metadata is absent."""
+    if not isinstance(entry, dict) or not entry:
+        return None
+    raw_type = entry.get("type")
+    if isinstance(raw_type, dict):
+        type_str = str(raw_type.get("string") or "").strip().lower()
+        type_val = raw_type.get("value")
+    elif isinstance(raw_type, str):
+        type_str = raw_type.strip().lower()
+        type_val = None
+    else:
+        return None
+
+    if type_str:
+        is_short = "short" in type_str
+        is_extended = "extended" in type_str or "long" in type_str
+        if test_type == "short":
+            if is_short:
+                return True
+            if is_extended or "conveyance" in type_str or "selective" in type_str:
+                return False
+            return None
+        if test_type == "long":
+            if is_extended:
+                return True
+            if is_short or "conveyance" in type_str or "selective" in type_str:
+                return False
+            return None
+    if isinstance(type_val, int) and not isinstance(type_val, bool):
+        if test_type == "short":
+            if type_val in (1, 129):
+                return True
+            if type_val in (2, 3, 4, 130, 131, 132):
+                return False
+        elif test_type == "long":
+            if type_val in (2, 130):
+                return True
+            if type_val in (1, 3, 4, 129, 131, 132):
+                return False
+    return None
+
+
+def _nvme_log_entry_matches_test_type(entry: dict[str, Any], test_type: str) -> bool | None:
+    """Return True if an NVMe self-test log entry matches test_type ('short'|'long'),
+    False if it explicitly belongs to a different test type, or None if type metadata is absent."""
+    if not isinstance(entry, dict) or not entry:
+        return None
+    raw_code = entry.get("self_test_code")
+    if isinstance(raw_code, dict):
+        code_str = str(raw_code.get("string") or "").strip().lower()
+        code_val = raw_code.get("value")
+    elif isinstance(raw_code, str):
+        code_str = raw_code.strip().lower()
+        code_val = None
+    else:
+        return None
+
+    if code_str:
+        if test_type == "short":
+            if "short" in code_str:
+                return True
+            if "extended" in code_str or "long" in code_str:
+                return False
+        elif test_type == "long":
+            if "extended" in code_str or "long" in code_str:
+                return True
+            if "short" in code_str:
+                return False
+    if isinstance(code_val, int) and not isinstance(code_val, bool):
+        if test_type == "short":
+            if code_val == 1:
+                return True
+            if code_val == 2:
+                return False
+        elif test_type == "long":
+            if code_val == 2:
+                return True
+            if code_val == 1:
+                return False
+    return None
+
+
 def _parse_smart_selftest_progress(
     smart_payload: dict[str, Any],
     test_type: str,
@@ -1473,13 +1568,14 @@ def _parse_smart_selftest_progress(
     if isinstance(ata_status, dict):
         rem_pct = ata_status.get("remaining_percent")
         status_str = str(ata_status.get("string") or "").strip()
+        status_lower = status_str.lower()
         passed = ata_status.get("passed")
         val = ata_status.get("value")
         # ATA: remaining_percent present and > 0 (or value 240..255 means in-progress)
         in_progress = (
             (isinstance(rem_pct, (int, float)) and not isinstance(rem_pct, bool) and 0 < float(rem_pct) <= 100)
-            or (isinstance(val, int) and 240 <= val <= 255)
-            or "in progress" in status_str.lower()
+            or (isinstance(val, int) and not isinstance(val, bool) and 240 <= val <= 255)
+            or "in progress" in status_lower
         )
         if in_progress:
             rem_f = float(rem_pct) if isinstance(rem_pct, (int, float)) and not isinstance(rem_pct, bool) else 50.0
@@ -1492,18 +1588,93 @@ def _parse_smart_selftest_progress(
                 "status": "running",
                 "detail": status_str or f"正在执行（已完成 {progress}%）",
             }
-        # Not running: check latest log entry or status.passed
+        # Current ata_smart_data.self_test.status interruption/abort/failure ALWAYS takes
+        # precedence over older entries in ata_smart_self_test_log.standard.table.
+        # ATA status codes: 0x10..0x1F (16..31) aborted by host, 0x20..0x2F (32..47) interrupted by reset.
+        if (
+            (isinstance(val, int) and not isinstance(val, bool) and 16 <= val <= 47)
+            or "aborted" in status_lower
+            or "interrupted" in status_lower
+            or "reset" in status_lower
+        ):
+            return {
+                "running": False,
+                "progressPercent": 100,
+                "remainingSec": 0,
+                "status": "aborted",
+                "detail": status_str or "自检已中止或被中断",
+            }
+        if (
+            passed is False
+            or (isinstance(val, int) and not isinstance(val, bool) and 48 <= val <= 143)
+            or "failed" in status_lower
+            or "fatal" in status_lower
+        ):
+            return {
+                "running": False,
+                "progressPercent": 100,
+                "remainingSec": 0,
+                "status": "failed",
+                "detail": status_str or "SMART 自检未通过",
+            }
+
+        # Check latest log entry only when attributable to the current test_type
         table = _as_dict(_as_dict(smart_payload.get("ata_smart_self_test_log")).get("standard")).get("table")
         latest_entry = table[0] if isinstance(table, list) and table and isinstance(table[0], dict) else {}
+        latest_type_match = _ata_log_entry_matches_test_type(latest_entry, test_type)
+        if latest_type_match is False:
+            return {
+                "running": False,
+                "progressPercent": 100,
+                "remainingSec": 0,
+                "status": "unknown",
+                "detail": "最新自检日志与当前自检类型不匹配（结果未确认）",
+            }
+
         latest_status = _as_dict(latest_entry.get("status"))
         latest_passed = latest_status.get("passed")
-        latest_str = str(latest_status.get("string") or status_str or "").strip()
-        if "aborted" in latest_str.lower():
-            return {"running": False, "progressPercent": 100, "remainingSec": 0, "status": "aborted", "detail": latest_str or "自检已中止"}
-        if latest_passed is False or passed is False:
-            return {"running": False, "progressPercent": 100, "remainingSec": 0, "status": "failed", "detail": latest_str or "SMART 自检未通过"}
-        if latest_passed is True or passed is True or "completed without error" in latest_str.lower():
-            return {"running": False, "progressPercent": 100, "remainingSec": 0, "status": "passed", "detail": latest_str or "自检完成，未发现错误"}
+        latest_val = latest_status.get("value")
+        latest_str = str(latest_status.get("string") or "").strip()
+        latest_lower = latest_str.lower()
+        if latest_status:
+            if (
+                (isinstance(latest_val, int) and not isinstance(latest_val, bool) and 16 <= latest_val <= 47)
+                or "aborted" in latest_lower
+                or "interrupted" in latest_lower
+                or "reset" in latest_lower
+            ):
+                return {
+                    "running": False,
+                    "progressPercent": 100,
+                    "remainingSec": 0,
+                    "status": "aborted",
+                    "detail": latest_str or "自检已中止或被中断",
+                }
+            if (
+                latest_passed is False
+                or (isinstance(latest_val, int) and not isinstance(latest_val, bool) and 48 <= latest_val <= 143)
+                or "failed" in latest_lower
+                or "fatal" in latest_lower
+            ):
+                return {
+                    "running": False,
+                    "progressPercent": 100,
+                    "remainingSec": 0,
+                    "status": "failed",
+                    "detail": latest_str or "SMART 自检未通过",
+                }
+        ata_explicit_pass = passed is True or "completed without error" in status_lower
+        latest_explicit_pass = bool(latest_status) and (
+            latest_passed is True or "completed without error" in latest_lower
+        )
+        if latest_explicit_pass or ata_explicit_pass:
+            return {
+                "running": False,
+                "progressPercent": 100,
+                "remainingSec": 0,
+                "status": "passed",
+                "detail": latest_str or status_str or "自检完成，未发现错误",
+            }
 
     # Check NVMe self-test log
     nvme_log = _as_dict(smart_payload.get("nvme_self_test_log"))
@@ -1527,6 +1698,14 @@ def _parse_smart_selftest_progress(
             }
         nvme_table = nvme_log.get("table")
         if isinstance(nvme_table, list) and nvme_table and isinstance(nvme_table[0], dict):
+            if _nvme_log_entry_matches_test_type(nvme_table[0], test_type) is False:
+                return {
+                    "running": False,
+                    "progressPercent": 100,
+                    "remainingSec": 0,
+                    "status": "unknown",
+                    "detail": "最新 NVMe 自检日志与当前自检类型不匹配（结果未确认）",
+                }
             res_dict = _as_dict(nvme_table[0].get("self_test_result"))
             res_val = res_dict.get("value")
             res_str = str(res_dict.get("string") or "").strip()
@@ -1667,8 +1846,10 @@ class SmartSelfTestManager:
         return disks
 
     def _probe_drive_power_state(self, disk_name: str) -> str:
+        # Specify STATUS2=2 so smartctl exits immediately if the device does not
+        # support CHECK POWER MODE or returns an unknown power mode (smartctl(8) -n).
         rc, out, _err = self.cmd_runner(
-            [self.smartctl_bin, "-n", "standby,0", "-i", "-j", f"/dev/{disk_name}"],
+            [self.smartctl_bin, "-n", "standby,0,2", "-i", "-j", f"/dev/{disk_name}"],
             8.0,
         )
         try:
@@ -1860,7 +2041,7 @@ class SmartSelfTestManager:
             device_path = str(item["device"])
             disk_name = device_path.removeprefix("/dev/")
             rc, out, _err = self.cmd_runner(
-                [self.smartctl_bin, "-n", "standby,0", "-c", "-l", "selftest", "-j", device_path],
+                [self.smartctl_bin, "-n", "standby,0,2", "-c", "-l", "selftest", "-j", device_path],
                 8.0,
             )
             try:
@@ -2692,11 +2873,11 @@ class DeviceMonitorBackend:
             return None
 
     def run_diagnostics_tick(self) -> None:
-        """Poll active SMART self-tests, evaluate schedules, and run alert rules with non-waking drive cache."""
+        """Poll active SMART self-tests, evaluate schedules, and run alert rules with strict non-waking drive cache."""
         self.smart_tests.poll_active_tests()
         self.smart_tests.tick_schedule()
         snap = self.get_live_snapshot()
-        drives_snap = self.collect_drives(force=False)
+        drives_snap = self.collect_drives(force=False, strict_nocheck=True)
         self.alerts.evaluate(snap, drives_snap)
 
     def _load_history(self) -> list[dict[str, Any]]:
@@ -2940,7 +3121,7 @@ class DeviceMonitorBackend:
             "points": points,
         }
 
-    def collect_drives(self, force: bool = False) -> dict[str, Any]:
+    def collect_drives(self, force: bool = False, *, strict_nocheck: bool = False) -> dict[str, Any]:
         if not force:
             now_bt = self.clock()
             with self._drive_lock:
@@ -2998,6 +3179,7 @@ class DeviceMonitorBackend:
                     "items": [],
                 }
 
+            nocheck_arg = "standby,0,2" if strict_nocheck else "standby,0"
             items: list[dict[str, Any]] = []
             for blk in block_devices:
                 if not isinstance(blk, dict):
@@ -3006,7 +3188,7 @@ class DeviceMonitorBackend:
                 if blk.get("type") != "disk" or not PHYSICAL_DISK_RE.fullmatch(name):
                     continue
                 s_rc, s_out, _s_err = self.cmd_runner(
-                    [self.smartctl_bin, "-n", "standby,0", "-H", "-A", "-i", "-j", f"/dev/{name}"],
+                    [self.smartctl_bin, "-n", nocheck_arg, "-H", "-A", "-i", "-j", f"/dev/{name}"],
                     8.0,
                 )
                 try:
@@ -3018,6 +3200,7 @@ class DeviceMonitorBackend:
 
                 power_state = _parse_smart_power_state(s_rc, smart)
                 standby = power_state == "standby"
+                ignore_smart = standby or (strict_nocheck and power_state != "active")
                 if not standby and s_rc not in (0, 2) and not smart:
                     _dm_log(self.logger, logging.WARNING, "drive_probe_failed", cmd="smartctl", device=name, rc=s_rc)
                 raw_cap = _as_dict(smart.get("user_capacity")).get("bytes")
@@ -3034,7 +3217,7 @@ class DeviceMonitorBackend:
                 else:
                     cap_bytes = None
 
-                raw_temp = _as_dict(smart.get("temperature")).get("current")
+                raw_temp = None if ignore_smart else _as_dict(smart.get("temperature")).get("current")
                 temp_c: float | None = (
                     float(raw_temp)
                     if isinstance(raw_temp, (int, float))
@@ -3042,7 +3225,7 @@ class DeviceMonitorBackend:
                     and math.isfinite(float(raw_temp))
                     else None
                 )
-                if temp_c is None:
+                if temp_c is None and not ignore_smart:
                     nvme_temp = _as_dict(smart.get("nvme_smart_health_information_log")).get("temperature")
                     if (
                         isinstance(nvme_temp, (int, float))
@@ -3051,14 +3234,14 @@ class DeviceMonitorBackend:
                     ):
                         temp_c = float(nvme_temp)
 
-                raw_passed = None if standby else _as_dict(smart.get("smart_status")).get("passed")
+                raw_passed = None if ignore_smart else _as_dict(smart.get("smart_status")).get("passed")
                 smart_passed = raw_passed if type(raw_passed) is bool else None
-                smart_avail = bool(not standby and (smart_passed is not None or temp_c is not None))
+                smart_avail = bool(not ignore_smart and (smart_passed is not None or temp_c is not None))
 
                 raw_rot = smart.get("rotation_rate")
                 rot_rate = raw_rot if type(raw_rot) is int and raw_rot >= 0 else None
 
-                raw_poh = None if standby else _as_dict(smart.get("power_on_time")).get("hours")
+                raw_poh = None if ignore_smart else _as_dict(smart.get("power_on_time")).get("hours")
                 if isinstance(raw_poh, bool):
                     poh_hours: int | None = None
                 elif isinstance(raw_poh, int):
@@ -3071,7 +3254,11 @@ class DeviceMonitorBackend:
                 effective_power_state = (
                     "standby"
                     if standby
-                    else ("active" if (power_state == "active" or smart_avail) else "unknown")
+                    else (
+                        "active"
+                        if (power_state == "active" or (not strict_nocheck and smart_avail))
+                        else "unknown"
+                    )
                 )
                 items.append(
                     {
@@ -3086,10 +3273,10 @@ class DeviceMonitorBackend:
                         "smartPassed": smart_passed,
                         "temperatureCelsius": temp_c,
                         "powerOnHours": poh_hours,
-                        "reallocatedSectors": _extract_ata_attr(smart, 5) if not standby else None,
-                        "pendingSectors": _extract_ata_attr(smart, 197) if not standby else None,
-                        "offlineUncorrectable": _extract_ata_attr(smart, 198) if not standby else None,
-                        "crcErrors": _extract_ata_attr(smart, 199) if not standby else None,
+                        "reallocatedSectors": _extract_ata_attr(smart, 5) if not ignore_smart else None,
+                        "pendingSectors": _extract_ata_attr(smart, 197) if not ignore_smart else None,
+                        "offlineUncorrectable": _extract_ata_attr(smart, 198) if not ignore_smart else None,
+                        "crcErrors": _extract_ata_attr(smart, 199) if not ignore_smart else None,
                     }
                 )
 
