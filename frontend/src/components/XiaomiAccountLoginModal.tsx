@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { HyperGlassModal } from './HyperGlassModal';
 import { SegmentedControl, type SegmentedOption } from './SegmentedControl';
@@ -105,9 +106,15 @@ interface XiaomiLoginCaptchaFieldProps {
 export function XiaomiLoginCaptchaField({
   image, code, busy, refreshing, onRefresh, onCodeChange, onKeyDown, refreshTestId, inputTestId,
 }: XiaomiLoginCaptchaFieldProps) {
+  const captchaInputId = useId();
+  const refreshAriaLabel = image
+    ? undefined
+    : refreshing
+      ? '刷新中…正在获取图形验证码'
+      : '点击重试获取图形验证码';
   return (
     <div className="xiaomi-login-field">
-      <span className="xiaomi-login-label">图形验证码</span>
+      <label htmlFor={captchaInputId} className="xiaomi-login-label">图形验证码</label>
       <div className="xiaomi-login-captcha-row">
         <button
           type="button"
@@ -115,14 +122,15 @@ export function XiaomiLoginCaptchaField({
           onClick={onRefresh}
           disabled={busy}
           title="点击刷新验证码"
-          aria-label={image ? '点击刷新验证码' : '点击重试获取图形验证码'}
+          aria-label={refreshAriaLabel}
           data-testid={refreshTestId}
         >
-          {image ? <img className="xiaomi-login-captcha-img" src={image} alt="" /> : (
+          {image ? <img className="xiaomi-login-captcha-img" src={image} alt="图形验证码图片，点击刷新" /> : (
             <span>{refreshing ? '刷新中…' : '点击重试'}</span>
           )}
         </button>
         <input
+          id={captchaInputId}
           type="text"
           className="hg-input"
           value={code}

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { AccountLoginModal, activeQrImage, LoginRequestGate, passwordAttemptRecovery, pollQrLoginStatus, pollTwofaPushStatus, preserveTwofaCodeAfterSelect, startLoginStatusPolling, twofaChannelShortLabel, twofaResendDeadline } from '../workbenches/micloudbackup/AccountModals.tsx';
+import { AccountLoginModal, activeQrImage, LoginRequestGate, passwordAttemptRecovery, pollQrLoginStatus, pollTwofaPushStatus, preserveTwofaCodeAfterSelect, startLoginStatusPolling, twofaChannelShortLabel, TwofaCodeField, twofaResendDeadline } from '../workbenches/micloudbackup/AccountModals.tsx';
 import { MiCloudApiError } from '../workbenches/micloudbackup/client.ts';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
@@ -3233,6 +3233,56 @@ test('Xiaomi login CAPTCHA fallback is accessible and Enter respects IME and rep
   assert.deepEqual(key({ repeat: true }), { accepted: false, prevented: true });
   assert.deepEqual(key({ nativeEvent: { isComposing: true, keyCode: 13 } }), { accepted: false, prevented: false });
   assert.deepEqual(key({ nativeEvent: { isComposing: false, keyCode: 229 } }), { accepted: false, prevented: false });
+});
+
+test('AccountLoginModal 2FA label and CAPTCHA accessible names satisfy WCAG labeling rules', () => {
+  const noop = () => {};
+  const twofaReady = renderToStaticMarkup(React.createElement(TwofaCodeField, {
+    value: '', busy: false, waitSec: 0,
+    onChange: noop, onKeyDown: noop, onResend: noop,
+  }));
+  assert.match(twofaReady, /^<div class="mcb-field">/);
+  assert.doesNotMatch(twofaReady, /<label class="mcb-field">/);
+  const twofaLabelMatch = twofaReady.match(/<label for="([^"]+)" class="mcb-field-label">二次验证码<\/label>/);
+  assert.ok(twofaLabelMatch, '2FA field should render an explicit label for 二次验证码');
+  const twofaId = twofaLabelMatch[1];
+  assert.match(twofaReady, new RegExp(`<input[^>]*\\bid="${twofaId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*data-testid="mcb-2fa-input"`));
+  assert.match(twofaReady, /<\/label><div class="mcb-twofa-code-row">[\s\S]*data-testid="mcb-2fa-resend-btn"[^>]*>重新发送<\/button>/);
+
+  const twofaCountdown = renderToStaticMarkup(React.createElement(TwofaCodeField, {
+    value: '123456', busy: false, waitSec: 42,
+    onChange: noop, onKeyDown: noop, onResend: noop,
+  }));
+  assert.match(twofaCountdown, /<\/label><div class="mcb-twofa-code-row">[\s\S]*data-testid="mcb-2fa-resend-btn"[^>]*>42 秒后可重发<\/button>/);
+
+  const loadedCaptcha = renderToStaticMarkup(React.createElement(XiaomiLoginCaptchaField, {
+    image: 'data:image/png;base64,AA==', code: '', busy: false, refreshing: false,
+    onRefresh: noop, onCodeChange: noop, onKeyDown: noop,
+    refreshTestId: 'mcb-captcha-refresh-btn', inputTestId: 'mcb-captcha-input',
+  }));
+  const captchaLabelMatch = loadedCaptcha.match(/<label for="([^"]+)" class="xiaomi-login-label">图形验证码<\/label>/);
+  assert.ok(captchaLabelMatch, 'CAPTCHA field should render an explicit label for 图形验证码');
+  const captchaId = captchaLabelMatch[1];
+  assert.match(loadedCaptcha, new RegExp(`<input[^>]*\\bid="${captchaId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*data-testid="mcb-captcha-input"`));
+  const loadedBtnMatch = loadedCaptcha.match(/<button[^>]*data-testid="mcb-captcha-refresh-btn"[^>]*>/);
+  assert.ok(loadedBtnMatch, 'CAPTCHA refresh button should render');
+  assert.doesNotMatch(loadedBtnMatch[0], /\baria-label=/, 'loaded CAPTCHA button should not override image alt text with aria-label');
+  assert.match(loadedCaptcha, /<img class="xiaomi-login-captcha-img"[^>]*alt="图形验证码图片，点击刷新"/);
+
+  const refreshingCaptcha = renderToStaticMarkup(React.createElement(XiaomiLoginCaptchaField, {
+    image: '', code: '', busy: true, refreshing: true,
+    onRefresh: noop, onCodeChange: noop, onKeyDown: noop,
+    refreshTestId: 'mcb-captcha-refresh-btn', inputTestId: 'mcb-captcha-input',
+  }));
+  assert.match(refreshingCaptcha, /aria-label="刷新中…正在获取图形验证码"[^>]*data-testid="mcb-captcha-refresh-btn"[^>]*><span>刷新中…<\/span><\/button>/);
+  assert.match(refreshingCaptcha, /role="status">正在获取新的图形验证码…<\/p>/);
+
+  const retryCaptcha = renderToStaticMarkup(React.createElement(XiaomiLoginCaptchaField, {
+    image: '', code: '', busy: false, refreshing: false,
+    onRefresh: noop, onCodeChange: noop, onKeyDown: noop,
+    refreshTestId: 'mcb-captcha-refresh-btn', inputTestId: 'mcb-captcha-input',
+  }));
+  assert.match(retryCaptcha, /aria-label="点击重试获取图形验证码"[^>]*data-testid="mcb-captcha-refresh-btn"[^>]*><span>点击重试<\/span><\/button>/);
 });
 
 test('MiCloud login requests reject duplicates and ignore responses from a cancelled opening', () => {

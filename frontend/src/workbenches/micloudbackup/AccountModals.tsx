@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../../components/HyperGlassTextarea';
@@ -180,6 +180,54 @@ export function preserveTwofaCodeAfterSelect(
 export function twofaResendDeadline(seconds: number | undefined, now: number): number {
   return seconds !== undefined && Number.isInteger(seconds) && seconds > 0 && seconds <= 86400
     ? now + seconds * 1000 : 0;
+}
+
+export interface TwofaCodeFieldProps {
+  value: string;
+  busy: boolean;
+  waitSec: number;
+  onChange: (value: string) => void;
+  onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void;
+  onResend: () => void;
+}
+
+export function TwofaCodeField({
+  value,
+  busy,
+  waitSec,
+  onChange,
+  onKeyDown,
+  onResend,
+}: TwofaCodeFieldProps) {
+  const twofaInputId = useId();
+  return (
+    <div className="mcb-field">
+      <label htmlFor={twofaInputId} className="mcb-field-label">二次验证码</label>
+      <div className="mcb-twofa-code-row">
+        <input
+          id={twofaInputId}
+          type="text"
+          className="hg-input mcb-code-input mcb-grow"
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          onKeyDown={onKeyDown}
+          disabled={busy}
+          placeholder="请输入验证码"
+          autoComplete="one-time-code"
+          data-testid="mcb-2fa-input"
+        />
+        <button
+          type="button"
+          className="hg-btn"
+          onClick={onResend}
+          disabled={busy || waitSec > 0}
+          data-testid="mcb-2fa-resend-btn"
+        >
+          {waitSec > 0 ? `${waitSec} 秒后可重发` : '重新发送'}
+        </button>
+      </div>
+    </div>
+  );
 }
 
 export interface AccountLoginModalProps {
@@ -833,31 +881,14 @@ export function AccountLoginModal({
                     ? `该账号已开启安全验证，已向您其他已登录的小米设备${twofaDevices.length > 0 ? `（${twofaDevices.join('、')}）` : ''}推送 6 位验证码。`
                     : `该账号已开启安全验证，验证码已发送至${twofaChannel === 'phone' ? '手机' : '邮箱'}（${twofaTarget || '已绑定目标'}）。`}
                 </p>
-                <label className="mcb-field">
-                  <span className="mcb-field-label">二次验证码</span>
-                  <div className="mcb-twofa-code-row">
-                    <input
-                      type="text"
-                      className="hg-input mcb-code-input mcb-grow"
-                      value={twofaCode}
-                      onChange={(e) => setTwofaCode(e.target.value)}
-                      onKeyDown={handleCredentialKeyDown}
-                      disabled={busy}
-                      placeholder="请输入验证码"
-                      autoComplete="one-time-code"
-                      data-testid="mcb-2fa-input"
-                    />
-                    <button
-                      type="button"
-                      className="hg-btn"
-                      onClick={() => void handleTwofaSelect(twofaChannel)}
-                      disabled={busy || waitSec > 0}
-                      data-testid="mcb-2fa-resend-btn"
-                    >
-                      {waitSec > 0 ? `${waitSec} 秒后可重发` : '重新发送'}
-                    </button>
-                  </div>
-                </label>
+                <TwofaCodeField
+                  value={twofaCode}
+                  busy={busy}
+                  waitSec={waitSec}
+                  onChange={setTwofaCode}
+                  onKeyDown={handleCredentialKeyDown}
+                  onResend={() => void handleTwofaSelect(twofaChannel)}
+                />
               </>
             )}
           </div>
