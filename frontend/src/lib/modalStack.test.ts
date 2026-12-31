@@ -15,6 +15,7 @@ import {
   resolvePoppedTriggerId,
   focusElementWithoutScroll,
 } from '../components/ModalStack';
+import { focusIfUninterrupted } from '../components/useModalKeyboardFocus';
 
 test('ModalStack pushes nested modals and pops only the topmost layer on Escape/backdrop', () => {
   let state = createModalStackState<{ pkgId: string }>();
@@ -240,4 +241,66 @@ test('isFocusLost detects body, documentElement, null, and ShadowRoot host', () 
   assert.equal(isFocusLost(makeDoc(body), makeDoc(body)), true);
   assert.equal(isFocusLost(makeDoc(docEl), makeDoc(docEl)), true);
   assert.equal(isFocusLost(makeDoc(btn), makeDoc(btn)), false);
+});
+
+test('focusIfUninterrupted hands off when focus is lost, on origin, or stranded, but respects user focus move', () => {
+  const body = { tagName: 'BODY' };
+  const docEl = { tagName: 'HTML' };
+  const doc: { body: unknown; documentElement: unknown; activeElement: unknown } = {
+    body,
+    documentElement: docEl,
+    activeElement: body,
+  };
+
+  const makeEl = (id: string, disabled = false) => {
+    const focusCalls: Array<FocusOptions | undefined> = [];
+    const el = {
+      id,
+      isConnected: true,
+      disabled,
+      focusCalls,
+      ownerDocument: doc,
+      getRootNode: () => doc,
+      matches(selector: string) {
+        return selector === ':disabled' && this.disabled;
+      },
+      getClientRects() {
+        return [{ width: 40 }];
+      },
+      focus(opts?: FocusOptions) {
+        focusCalls.push(opts);
+        doc.activeElement = el;
+      },
+    };
+    return el;
+  };
+
+  const originBtn = makeEl('push-btn');
+  const closeBtn = makeEl('close-btn');
+  const codeInput = makeEl('code-input');
+
+  // 1. Focus lost to body -> hands off to codeInput
+  doc.activeElement = body;
+  assert.equal(focusIfUninterrupted(codeInput as unknown as HTMLElement, originBtn as unknown as HTMLElement), true);
+  assert.equal(doc.activeElement, codeInput);
+  assert.deepEqual(codeInput.focusCalls, [{ preventScroll: true }]);
+
+  // 2. Focus still on originBtn -> hands off to codeInput
+  doc.activeElement = originBtn;
+  assert.equal(focusIfUninterrupted(codeInput as unknown as HTMLElement, originBtn as unknown as HTMLElement), true);
+  assert.equal(doc.activeElement, codeInput);
+  assert.equal(codeInput.focusCalls.length, 2);
+
+  // 3. User deliberately moved focus to closeBtn -> does NOT steal focus
+  doc.activeElement = closeBtn;
+  assert.equal(focusIfUninterrupted(codeInput as unknown as HTMLElement, originBtn as unknown as HTMLElement), false);
+  assert.equal(doc.activeElement, closeBtn);
+  assert.equal(codeInput.focusCalls.length, 2);
+
+  // 4. Active element became disabled -> hands off to codeInput
+  closeBtn.disabled = true;
+  doc.activeElement = closeBtn;
+  assert.equal(focusIfUninterrupted(codeInput as unknown as HTMLElement, originBtn as unknown as HTMLElement), true);
+  assert.equal(doc.activeElement, codeInput);
+  assert.equal(codeInput.focusCalls.length, 3);
 });

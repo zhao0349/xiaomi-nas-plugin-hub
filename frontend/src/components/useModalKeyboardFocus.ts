@@ -32,6 +32,17 @@ export function isTransientModalLayerTop(layerId: string): boolean {
   return isTopTransientModalLayer(activeTransientModalStack, layerId);
 }
 
+export function getActiveElementInRoot(node: Node | null | undefined): HTMLElement | null {
+  if (!node) {
+    return typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+  }
+  const root = node.getRootNode?.() as Document | ShadowRoot | undefined;
+  const doc = node.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+  return ((root && 'activeElement' in root ? root.activeElement : null) ??
+    doc?.activeElement ??
+    null) as HTMLElement | null;
+}
+
 // A user can focus the next control before the closing modal's animation frame.
 // Only retry restoration if removing the modal actually left focus nowhere,
 // or if focus is only held by shared modal fallback recovery.
@@ -44,6 +55,44 @@ export function focusIfLost(target: HTMLElement | null) {
     lastRecoveredFocusTarget = null;
     target.focus({ preventScroll: true });
   }
+}
+
+/**
+ * Performs an explicit focus handoff after an asynchronous state transition
+ * only when the user has not deliberately moved focus to another usable control
+ * while waiting (i.e. focus is still on the initiating control, lost, held by
+ * shared modal fallback recovery, or stranded on a disabled/hidden element).
+ */
+export function focusIfUninterrupted(
+  target: HTMLElement | null,
+  origin: HTMLElement | null = null,
+): boolean {
+  if (!target?.isConnected || typeof target.focus !== 'function') return false;
+  const root = target.getRootNode() as Document | ShadowRoot;
+  const doc = target.ownerDocument;
+  const active = ((root && 'activeElement' in root ? root.activeElement : null) ??
+    doc.activeElement) as HTMLElement | null;
+  if (active === target) {
+    lastRecoveredFocusTarget = null;
+    return true;
+  }
+  const stranded = Boolean(
+    active &&
+      typeof active.matches === 'function' &&
+      (active.matches(':disabled') ||
+        (typeof active.getClientRects === 'function' && active.getClientRects().length === 0)),
+  );
+  const canHandoff =
+    isFocusLost(root, doc) ||
+    (lastRecoveredFocusTarget !== null && active === lastRecoveredFocusTarget) ||
+    (origin !== null && active === origin) ||
+    stranded;
+  if (!canHandoff) {
+    return false;
+  }
+  lastRecoveredFocusTarget = null;
+  target.focus({ preventScroll: true });
+  return true;
 }
 
 export interface UseModalKeyboardFocusOptions {

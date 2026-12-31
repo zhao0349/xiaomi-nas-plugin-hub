@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { focusIfUninterrupted, getActiveElementInRoot } from '../../components/useModalKeyboardFocus';
 import {
   acceptLoginEnter,
   closeReservedXiaomiAuthPopup,
@@ -250,10 +251,15 @@ export function AccountLoginModal({
   const twofaResendBtnRef = useRef<HTMLButtonElement | null>(null);
   const twofaInputRef = useRef<HTMLInputElement | null>(null);
   const pendingFocusRef = useRef<null | 'captcha' | 'twofa-enter' | 'twofa-sent'>(null);
+  const pendingFocusOriginRef = useRef<HTMLElement | null>(null);
   const [focusSeq, setFocusSeq] = useState(0);
 
-  const requestFocus = useCallback((target: 'captcha' | 'twofa-enter' | 'twofa-sent') => {
+  const requestFocus = useCallback((
+    target: 'captcha' | 'twofa-enter' | 'twofa-sent',
+    origin: HTMLElement | null = null,
+  ) => {
     pendingFocusRef.current = target;
+    pendingFocusOriginRef.current = origin;
     setFocusSeq((s) => s + 1);
   }, []);
 
@@ -356,6 +362,7 @@ export function AccountLoginModal({
 
   const resetAll = useCallback(() => {
     pendingFocusRef.current = null;
+    pendingFocusOriginRef.current = null;
     stopQrPolling(true);
     credentialRequests.current.cancel();
     setError('');
@@ -449,8 +456,10 @@ export function AccountLoginModal({
     if (!focusTarget) {
       return;
     }
+    const originEl = pendingFocusOriginRef.current;
     pendingFocusRef.current = null;
-    focusTarget.focus({ preventScroll: true });
+    pendingFocusOriginRef.current = null;
+    focusIfUninterrupted(focusTarget, originEl);
   }, [isOpen, focusSeq, busy, tab, pwFlowId, captchaUrl, twofaChannel, twofaSent, twofaOptions.length, waitSec]);
 
   const startQr = useCallback(async (mode: 'qr' | 'redirect' = 'qr', popup: PopupWindowHandle | null = null) => {
@@ -550,6 +559,8 @@ export function AccountLoginModal({
   const handleTabChange = (next: string) => {
     const nextTab = next as LoginTab;
     if (nextTab === tab) return;
+    pendingFocusRef.current = null;
+    pendingFocusOriginRef.current = null;
     credentialRequests.current.cancel();
     setBusy(false);
     if (tab === 'password') clearPasswordChallenge();
@@ -610,6 +621,7 @@ export function AccountLoginModal({
     if (!accountInput.trim() || !passwordInput || (pwFlowId && (!captchaUrl || !captchaCode.trim()))) return;
     const request = credentialRequests.current.begin();
     if (!request) return;
+    const originEl = getActiveElementInRoot(cancelBtnRef.current);
     setError('');
     setBusy(true);
     try {
@@ -630,11 +642,11 @@ export function AccountLoginModal({
         setCaptchaUrl(resp.captchaDataUrl || '');
         setCaptchaCode('');
         if (resp.captchaDataUrl) {
-          requestFocus('captcha');
+          requestFocus('captcha', originEl);
         }
       } else if (resp.status === 'twofa_required' && resp.flowId) {
         applyTwofaResp(resp);
-        requestFocus('twofa-enter');
+        requestFocus('twofa-enter', originEl);
       } else {
         clearPasswordChallenge();
         showError('登录验证响应不完整，请重新点击「登录」。');
@@ -658,6 +670,7 @@ export function AccountLoginModal({
     if (!pwFlowId || (channel === sentChannel && resendDeadline > Date.now())) return;
     const request = credentialRequests.current.begin();
     if (!request) return;
+    const originEl = getActiveElementInRoot(cancelBtnRef.current);
     stopPushPolling();
     setError('');
     setBusy(true);
@@ -671,7 +684,7 @@ export function AccountLoginModal({
         // A rejected send may restore the previously confirmed channel even
         // when the user asked to switch. Trust the returned channel, not the request.
         applyTwofaResp(resp, preserveTwofaCodeAfterSelect(resp, sentChannel));
-        requestFocus('twofa-sent');
+        requestFocus('twofa-sent', originEl);
       } else {
         clearPasswordChallenge();
         showError('切换验证方式响应不完整，请重新提交账号密码登录。');
@@ -706,6 +719,7 @@ export function AccountLoginModal({
     if (!pwFlowId || twofaChannel) return;
     const request = credentialRequests.current.begin();
     if (!request) return;
+    const originEl = getActiveElementInRoot(cancelBtnRef.current);
     setError('');
     setBusy(true);
     setCaptchaRefreshing(true);
@@ -725,7 +739,7 @@ export function AccountLoginModal({
       setPwFlowId(resp.flowId);
       setCaptchaUrl(resp.captchaDataUrl);
       setCaptchaCode('');
-      requestFocus('captcha');
+      requestFocus('captcha', originEl);
     } catch (e) {
       if (!credentialRequests.current.isCurrent(request)) return;
       if (handlePasswordError(e, '验证码刷新失败，请重试')) return;
@@ -966,6 +980,7 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
   const [errorSeq, setErrorSeq] = useState(0);
   const codeInputRef = useRef<HTMLInputElement | null>(null);
   const pendingFocusCodeRef = useRef(false);
+  const pendingFocusOriginRef = useRef<HTMLElement | null>(null);
   const [focusSeq, setFocusSeq] = useState(0);
 
   const showError = useCallback((msg: string) => {
@@ -975,6 +990,7 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
 
   useEffect(() => {
     pendingFocusCodeRef.current = false;
+    pendingFocusOriginRef.current = null;
     setCode('');
     setPushed(false);
     setError('');
@@ -987,19 +1003,23 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
     }
     const inputEl = codeInputRef.current;
     if (inputEl && inputEl.isConnected && !inputEl.disabled) {
+      const originEl = pendingFocusOriginRef.current;
       pendingFocusCodeRef.current = false;
-      inputEl.focus({ preventScroll: true });
+      pendingFocusOriginRef.current = null;
+      focusIfUninterrupted(inputEl, originEl);
     }
   }, [account, busy, focusSeq]);
 
   const handlePush = async () => {
     if (!account) return;
+    const originEl = getActiveElementInRoot(codeInputRef.current);
     setError('');
     setBusy(true);
     try {
       await mcbPost('accounts/e2ee/push', { accountId: account.accountId });
       setPushed(true);
       pendingFocusCodeRef.current = true;
+      pendingFocusOriginRef.current = originEl;
       setFocusSeq((s) => s + 1);
     } catch (e) {
       showError(e instanceof Error ? e.message : '推送验证码失败，请重试');

@@ -1006,5 +1006,68 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         check_focus('[data-testid=mcb-e2ee-code-input]')
         press('Escape')
         wait('!q("[data-testid=mcb-e2ee-dialog]")')
+
+        # 4. Delayed async state transitions must respect deliberate user focus moves (Shift+Tab to close button)
+        js("""(() => {
+          window.resolveDelayedE2ee = null;
+          window.resolveDelayedLogin = null;
+          window.fetch = (url) => {
+            const u = String(url);
+            const ok = data => Promise.resolve(new Response(JSON.stringify({ok:true, ...data}), {status:200, headers:{'Content-Type':'application/json'}}));
+            if (u.includes('/api/accounts/login-qr/start')) return ok({flowId:'qr2', status:'waiting', qrDataUrl:'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', timeoutSec:60});
+            if (u.includes('/api/accounts/e2ee/push')) {
+              return new Promise(resolve => { window.resolveDelayedE2ee = () => resolve(new Response(JSON.stringify({ok:true, pushed:true}), {status:200, headers:{'Content-Type':'application/json'}})); });
+            }
+            if (u.includes('/api/accounts/login-password/start')) {
+              return new Promise(resolve => { window.resolveDelayedLogin = () => resolve(new Response(JSON.stringify({ok:true, status:'captcha_required', flowId:'pw2', captchaDataUrl:'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'}), {status:200, headers:{'Content-Type':'application/json'}})); });
+            }
+            return ok({});
+          };
+          return true;
+        })()""")
+        # 4a. E2eeUnlockModal: user Shift+Tabs to close button while push is pending -> stays on close -> Enter closes
+        js('q("#open-e2ee-modal").click()')
+        wait('!!q("[data-testid=mcb-e2ee-dialog]")')
+        focus('[data-testid=mcb-e2ee-push-btn]')
+        press('Enter')
+        wait('!!window.resolveDelayedE2ee && q("[data-testid=mcb-e2ee-push-btn]").disabled')
+        js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+        press('Tab', shift=True)
+        check_focus('[data-testid=mcb-e2ee-dialog] .hg-modal-close-btn')
+        js('(() => { window.resolveDelayedE2ee(); window.resolveDelayedE2ee = null; return true; })()')
+        wait('q("[data-testid=mcb-e2ee-push-btn]").textContent.includes("重新推送") && !q("[data-testid=mcb-e2ee-push-btn]").disabled')
+        js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+        check_focus('[data-testid=mcb-e2ee-dialog] .hg-modal-close-btn')
+        press('Enter')
+        wait('!q("[data-testid=mcb-e2ee-dialog]")')
+
+        # 4b. AccountLoginModal: user moves focus to close button while password submit is pending -> stays on close -> Enter closes
+        js('q("#open-login-modal").click()')
+        wait('!!q("[data-testid=mcb-login-dialog]")')
+        js('q("[aria-label=登录方式]").querySelectorAll("button")[1].click()')
+        wait('!!q("[data-testid=mcb-pw-account-input]")')
+        js("""(() => {
+          const setVal = (sel, val) => {
+            const el = q(sel);
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, val);
+            el.dispatchEvent(new Event('input', {bubbles:true}));
+          };
+          setVal('[data-testid=mcb-pw-account-input]', 'user@example.com');
+          setVal('[data-testid=mcb-pw-password-input]', 'secret123');
+          return true;
+        })()""")
+        wait('!q("[data-testid=mcb-pw-submit-btn]").disabled')
+        focus('[data-testid=mcb-pw-submit-btn]')
+        press('Enter')
+        wait('!!window.resolveDelayedLogin && q("[data-testid=mcb-pw-submit-btn]").disabled')
+        js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+        focus('[data-testid=mcb-login-dialog] .hg-modal-close-btn')
+        check_focus('[data-testid=mcb-login-dialog] .hg-modal-close-btn')
+        js('(() => { window.resolveDelayedLogin(); window.resolveDelayedLogin = null; return true; })()')
+        wait('!!q("[data-testid=mcb-captcha-input]") && !q("[data-testid=mcb-captcha-input]").disabled')
+        js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))')
+        check_focus('[data-testid=mcb-login-dialog] .hg-modal-close-btn')
+        press('Enter')
+        wait('!q("[data-testid=mcb-login-dialog]")')
         js('(() => { if (window.__origFetchForFocusCheck) { window.fetch = window.__origFetchForFocusCheck; delete window.__origFetchForFocusCheck; } return true; })()')
     print('Picker keyboard and wheel regressions passed (document + ShadowRoot).')
