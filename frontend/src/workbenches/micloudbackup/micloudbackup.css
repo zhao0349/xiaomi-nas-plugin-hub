@@ -473,6 +473,7 @@
   color: var(--text-muted, #64748b);
 }
 
+.mcb-empty h2,
 .mcb-empty h3 {
   margin: 0;
   color: var(--text-primary, #0f172a);
@@ -763,11 +764,6 @@
   font: inherit;
   cursor: pointer;
   border-radius: 6px;
-}
-
-.mcb-run-item-msg-toggle:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
 }
 
 .mcb-run-item-msg-action {
@@ -1652,11 +1648,6 @@
   text-decoration: underline;
 }
 
-.mcb-link-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
-
 .mcb-link-btn.mcb-run-item-title {
   color: var(--accent-primary, #1664ff);
   overflow: hidden;
@@ -1706,13 +1697,8 @@
   }
 }
 
-.mcb-card:focus {
+.mcb-card:focus:not(:focus-visible) {
   outline: none;
-}
-
-.mcb-card:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
 }
 
 .mcb-card-highlight {
