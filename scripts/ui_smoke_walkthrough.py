@@ -40,7 +40,7 @@ from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend,
 from adapters.dockerctl.runtime.backend.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from hub.services.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
-from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
+from adapters.pcbackup.runtime.backend.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached
 

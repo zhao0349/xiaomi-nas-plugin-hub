@@ -24,9 +24,9 @@ from unittest import mock
 
 from hub import native_entry
 from hub.security import DEFAULT_CSP, SecurityBoundaryError, atomic_write_private_json
-from hub.services import pcbackup_service
+from adapters.pcbackup.runtime.backend import pcbackup_service
 from hub.services.cloudsync_service import _collect_local_regular_files
-from hub.services.pcbackup_service import (
+from adapters.pcbackup.runtime.backend.pcbackup_service import (
     PcBackupBackend,
     PcBackupHTTPServer,
     _resolve_companion_release_manifest_path,
@@ -493,7 +493,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 with self.assertRaises(OSError):
                     b.commit_incremental_sync(job_id=ja, session_id=p_b2)
             orig_os_replace, fail_eio = os.replace, [True]
-            with mock.patch("hub.services.pcbackup_service.os.replace", side_effect=lambda s, d: (_ for _ in ()).throw(OSError(errno.EIO, "eio")) if (fail_eio[0] and not fail_eio.__setitem__(0, False) and str(d).endswith("big.bin")) else orig_os_replace(s, d)):
+            with mock.patch("adapters.pcbackup.runtime.backend.pcbackup_service.os.replace", side_effect=lambda s, d: (_ for _ in ()).throw(OSError(errno.EIO, "eio")) if (fail_eio[0] and not fail_eio.__setitem__(0, False) and str(d).endswith("big.bin")) else orig_os_replace(s, d)):
                 with self.assertRaises(OSError):
                     PcBackupBackend(state_dir=st_a, pool_mount=pool_mount, owner_id="u10001").commit_incremental_sync(job_id=ja, session_id=p_b2)
             self.assertTrue(PcBackupBackend(state_dir=st_a, pool_mount=pool_mount, owner_id="u10001").commit_incremental_sync(job_id=ja, session_id=p_b2)["job"]["serverConfirmedCompleted"])
@@ -907,7 +907,7 @@ class PcBackupBackendTest(unittest.TestCase):
             already.mkdir()
             digest = hashlib.sha256(b"").hexdigest()
             if os.name == "posix":
-                with mock.patch("hub.services.pcbackup_service.os.fchown") as fchown:
+                with mock.patch("adapters.pcbackup.runtime.backend.pcbackup_service.os.fchown") as fchown:
                     dest=PcBackupBackend._verify_safe_subpath(root,"existing/new/file",owner_ids=(1234,5678))
                     fchown.assert_called_once()
                     self.assertEqual(fchown.call_args.args[1:],(1234,5678))
@@ -970,7 +970,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 if Path(dest).name=="empty":
                     raise KeyboardInterrupt()
                 return result
-            with mock.patch("hub.services.pcbackup_service.os.replace",side_effect=interrupted):
+            with mock.patch("adapters.pcbackup.runtime.backend.pcbackup_service.os.replace",side_effect=interrupted):
                 with self.assertRaises(KeyboardInterrupt):
                     b.commit_incremental_sync(job_id=jid,session_id=sid)
             recovered = PcBackupBackend(state_dir=root/"state",pool_mount=pool,owner_id="u10001")
@@ -993,7 +993,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 if Path(dest).name=="empty":
                     raise KeyboardInterrupt()
                 return value
-            with mock.patch("hub.services.pcbackup_service.os.replace",side_effect=interrupted):
+            with mock.patch("adapters.pcbackup.runtime.backend.pcbackup_service.os.replace",side_effect=interrupted):
                 with self.assertRaises(KeyboardInterrupt):
                     b.commit_incremental_sync(job_id=jid,session_id=sid)
             recovered=PcBackupBackend(state_dir=root/"state",pool_mount=pool,owner_id="u10001")
@@ -2360,7 +2360,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 except BaseException as exc:  # pragma: no cover - captured for assertion
                     upload_errors.append(exc)
 
-            with mock.patch("hub.services.pcbackup_service.os.fsync", side_effect=_slow_upload_fsync):
+            with mock.patch("adapters.pcbackup.runtime.backend.pcbackup_service.os.fsync", side_effect=_slow_upload_fsync):
                 t_up = threading.Thread(target=_run_upload)
                 t_up.start()
                 try:
@@ -2441,7 +2441,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 except BaseException as exc:  # pragma: no cover - captured for assertion
                     errors.append(exc)
 
-            with mock.patch("hub.services.pcbackup_service.os.write", side_effect=_barrier_write):
+            with mock.patch("adapters.pcbackup.runtime.backend.pcbackup_service.os.write", side_effect=_barrier_write):
                 t1 = threading.Thread(target=_upload, args=(j1, p1["sessionId"], "a.bin", chunk1, sha1))
                 t2 = threading.Thread(target=_upload, args=(j2, p2["sessionId"], "b.bin", chunk2, sha2))
                 t1.start()
@@ -2613,7 +2613,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 finally:
                     pause_done.set()
 
-            with mock.patch("hub.services.pcbackup_service.os.fsync", side_effect=_slow_fsync_once):
+            with mock.patch("adapters.pcbackup.runtime.backend.pcbackup_service.os.fsync", side_effect=_slow_fsync_once):
                 t_up = threading.Thread(target=_run_up)
                 t_pause = threading.Thread(target=_run_pause)
                 t_up.start()
@@ -2684,7 +2684,7 @@ class PcBackupBackendTest(unittest.TestCase):
                 except BaseException as exc:  # pragma: no cover
                     race_errors.append(exc)
 
-            with mock.patch("hub.services.pcbackup_service.os.fsync", side_effect=_slow_dup_fsync):
+            with mock.patch("adapters.pcbackup.runtime.backend.pcbackup_service.os.fsync", side_effect=_slow_dup_fsync):
                 t_d1 = threading.Thread(target=_run_dup)
                 t_d2 = threading.Thread(target=_run_dup)
                 t_d1.start()

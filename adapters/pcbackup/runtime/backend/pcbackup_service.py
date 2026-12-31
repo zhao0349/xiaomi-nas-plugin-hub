@@ -31,7 +31,7 @@ from http import HTTPStatus
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable
 
-from ..security import (
+from hub.security import (
     DEFAULT_CSP,
     DataPoolSandbox,
     SecurityBoundaryError,
@@ -48,7 +48,7 @@ from ..security import (
 )
 
 try:
-    from .. import log_utils as _pcb_log_utils
+    from hub import log_utils as _pcb_log_utils
 except ImportError:  # pragma: no cover - isolated fallback
     _pcb_log_utils = None  # type: ignore[assignment]
 
