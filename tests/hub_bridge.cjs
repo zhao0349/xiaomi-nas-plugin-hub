@@ -179,7 +179,11 @@ async function verifyHubBridge() {
   await modCtx.openManagedPlugin({ id: 'pcbackup', name: 'PC', installedVersion: '1.0.0', entryUrl: '/plugin/10001/pcbackup/index.html#/' });
   const frameEl = modShadow.children[1].children[1];
   assert.equal(frameEl.tagName, 'IFRAME');
-  assert.equal(frameEl.attributes.sandbox, 'allow-scripts allow-same-origin allow-forms allow-downloads');
+  assert.equal(
+    frameEl.attributes.sandbox,
+    'allow-scripts allow-same-origin allow-forms allow-downloads allow-popups allow-popups-to-escape-sandbox',
+  );
+  assert.equal(frameEl.attributes.sandbox.includes('allow-top-navigation'), false);
   assert.equal(frameEl.src, 'https://127.0.0.1:12345/plugin/10001/pcbackup/index.html#/');
 
   loadedScriptUrls.length = 0;
