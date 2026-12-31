@@ -8,6 +8,7 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useNotificationCenter } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
+import { WorkbenchListState } from '../components/WorkbenchListState';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { copyTextToClipboard } from '../lib/clipboard';
 import {
@@ -144,7 +145,18 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [liveLoaded, setLiveLoaded] = useState<boolean>(false);
   const [poolReady, setPoolReady] = useState<boolean>(false);
   const [nasDirectories, setNasDirectories] = useState<readonly string[]>(EMPTY_NAS_DIRECTORIES);
-  const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
+  const [loadingStatus, setLoadingStatus] = useState<boolean>(
+    () => typeof window !== 'undefined' && resolveWorkbenchRuntimeContext(providerId) !== null,
+  );
+  const [trackedProviderId, setTrackedProviderId] = useState(providerId);
+  if (trackedProviderId !== providerId) {
+    setTrackedProviderId(providerId);
+    setTasks([]);
+    setLiveLoaded(false);
+    setLoadingStatus(
+      typeof window !== 'undefined' && resolveWorkbenchRuntimeContext(providerId) !== null,
+    );
+  }
   const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
   const [mutationBusy, setMutationBusy] = useState<boolean>(false);
@@ -1293,14 +1305,16 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
         {/* Task List with Type B Task Completion Progress Bars */}
         <div className="hg-dm-docker-list" data-testid="download-task-list">
-          {visibleTasks.length === 0 ? (
-            <div className="hg-modal-info-box" data-testid="download-live-empty-state">
-              {!liveLoaded
-                ? '尚未获取到下载引擎任务列表，请刷新重试。'
-                : '当前筛选条件下暂无下载任务。'}
-            </div>
-          ) : null}
-          {visibleTasks.map((task) => {
+          <WorkbenchListState
+            isLoading={loadingStatus}
+            isLoaded={liveLoaded}
+            isEmpty={visibleTasks.length === 0}
+            loadingText="正在读取下载引擎任务列表…"
+            errorText="尚未获取到下载引擎任务列表，请刷新重试。"
+            emptyText="当前筛选条件下暂无下载任务。"
+            testId="download-live-empty-state"
+          >
+            {visibleTasks.map((task) => {
             const model = resolveDownloadTaskCardModel(task, providerId);
             return (
               <div
@@ -1449,6 +1463,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               </div>
             );
           })}
+          </WorkbenchListState>
         </div>
       </section>
 
