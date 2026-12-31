@@ -152,6 +152,8 @@
 
 .mcb-card {
   --picker-trigger-surface: var(--surface-recessed);
+  --picker-control-border: var(--border-hairline);
+  --picker-trigger-shadow: none;
   background: var(--surface-glass-1, rgba(255, 255, 255, 0.7));
   border: 1px solid var(--border-hairline, rgba(15, 23, 42, 0.08));
   border-radius: var(--radius-lg, 16px);
@@ -469,6 +471,8 @@
 
 .mcb-album-box {
   --picker-trigger-surface: var(--surface-glass-3-fallback);
+  --picker-control-border: var(--btn-glass-border);
+  --picker-trigger-shadow: var(--picker-trigger-shadow-raised);
   border: 1px solid var(--border-subtle, rgba(15, 23, 42, 0.1));
   border-radius: 12px;
   background: var(--surface-recessed, rgba(15, 23, 42, 0.03));
@@ -861,9 +865,9 @@
   -webkit-backdrop-filter: none;
 }
 
-.mcb-filter-picker .hg-picker-trigger:hover:not(:disabled) {
+.mcb-filter-picker .hg-picker-trigger:hover:not(:disabled):not(.is-open):not(:focus-visible) {
   background-color: var(--btn-glass-bg-hover-color);
-  border-color: var(--accent-primary);
+  border-color: var(--btn-glass-border-hover);
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
 }
 
@@ -909,8 +913,8 @@
   color: var(--accent-primary);
 }
 
-.mcb-account-picker.is-filtered .hg-picker-trigger {
-  border-color: var(--accent-primary);
+.mcb-account-picker.is-filtered .hg-picker-trigger:not(.is-open):not(:focus-visible) {
+  border-color: var(--btn-glass-border-hover);
 }
 
 .mcb-account-picker-trigger-name {

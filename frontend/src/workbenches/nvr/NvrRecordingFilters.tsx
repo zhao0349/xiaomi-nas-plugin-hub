@@ -192,7 +192,7 @@ function MobileNumberPicker(props: NumberPickerProps) {
       <button
         ref={trigger}
         type="button"
-        className="hg-btn nvr-wheel-trigger hg-tabular-nums"
+        className={`hg-picker-trigger nvr-wheel-trigger hg-tabular-nums${sheetOpen && surface !== null ? ' is-open' : ''}`}
         aria-label={label}
         aria-haspopup="dialog"
         aria-expanded={sheetOpen && surface !== null}

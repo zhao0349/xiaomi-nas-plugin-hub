@@ -268,7 +268,10 @@ function mountStandalonePluginFrame(root, container, market, pkg, validatedEntry
 
   const frame = document.createElement('iframe');
   frame.className = 'managed-plugin-frame';
-  frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-downloads');
+  frame.setAttribute(
+    'sandbox',
+    'allow-scripts allow-same-origin allow-forms allow-downloads allow-popups allow-popups-to-escape-sandbox',
+  );
   frame.setAttribute('allowfullscreen', 'true');
   frame.setAttribute('allow', 'fullscreen; autoplay');
   frame.setAttribute('title', titleEl.textContent);
