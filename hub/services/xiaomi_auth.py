@@ -831,6 +831,8 @@ def follow_redirects_collecting_cookies(
     allow_url_fn: Callable[[str], bool] = is_allowed_xiaomi_https_url,
     timeout: float = 30.0,
     max_hops: int = MAX_REDIRECTS,
+    stop_before_non_account: bool = False,
+    diagnostics: dict[str, Any] | None = None,
 ) -> tuple[int, str, list[tuple[int, str]]]:
     url = start_url
     hops: list[tuple[int, str]] = []
@@ -838,13 +840,33 @@ def follow_redirects_collecting_cookies(
     # A flat, saved cookie has no known scope. Only revoke tokens set in this chain.
     token_scopes: dict[str, tuple[str, str]] = {}
     for _ in range(max_hops):
-        if _has_forbidden_login_url_chars(url) or not allow_url_fn(url):
+        if _has_forbidden_login_url_chars(url):
             raise XiaomiAuthError("UNTRUSTED_REDIRECT", "登录跳转地址不在小米官方域名白名单内", 502)
         parsed = urllib.parse.urlsplit(url)
-        is_account = _is_account_host(parsed.hostname or "")
+        host = (parsed.hostname or "").lower().rstrip(".")
+        is_account = _is_account_host(host)
+        if stop_before_non_account and not is_account:
+            try:
+                port = parsed.port
+            except ValueError:
+                port = -1
+            if (
+                parsed.scheme == "https"
+                and bool(host)
+                and port in (None, 443)
+                and parsed.username is None
+                and parsed.password is None
+                and not is_non_public_ip_literal(host)
+            ):
+                break
+            raise XiaomiAuthError("UNTRUSTED_REDIRECT", "登录跳转地址不在小米官方域名白名单内", 502)
+        if not allow_url_fn(url):
+            raise XiaomiAuthError("UNTRUSTED_REDIRECT", "登录跳转地址不在小米官方域名白名单内", 502)
         send_cookies = account_cookies if is_account else cloud_cookies
         hdrs = {"Cookie": format_cookie_header(send_cookies)} if send_cookies else {}
         status, resp_headers, _ = http_fn(url, headers=hdrs, timeout=timeout)
+        if diagnostics is not None and is_account and "passToken" in find_expired_set_cookies(resp_headers):
+            diagnostics["passTokenExpired"] = True
         scoped_token = "passToken" if is_account else "serviceToken"
         for name, value, attrs in _set_cookie_updates(resp_headers):
             if name == scoped_token:
@@ -873,6 +895,11 @@ def follow_redirects_collecting_cookies(
             url = urllib.parse.urljoin(url, loc)
         except ValueError as exc:
             raise XiaomiAuthError("UNTRUSTED_REDIRECT", "小米登录跳转地址格式无效", 502) from exc
+    if diagnostics is not None:
+        try:
+            diagnostics["finalPath"] = urllib.parse.urlsplit(url).path or "/"
+        except ValueError:
+            diagnostics["finalPath"] = ""
     return status, url, hops
 
 
@@ -922,6 +949,21 @@ def _parse_cookie_string(raw: str) -> dict[str, str]:
     return out
 
 
+def _normalize_credential_value(raw: Any, *, prefix: str = "") -> str:
+    value = str(raw or "").strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1].strip()
+    if prefix and value.lower().startswith(f"{prefix.lower()}="):
+        value = value.split("=", 1)[1].strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1].strip()
+    if "%" in value and re.search(r"%[0-9a-fA-F]{2}", value):
+        decoded = urllib.parse.unquote(value)
+        if not re.search(r"[\s\x00-\x1f\x7f]", decoded):
+            value = decoded
+    return value
+
+
 def parse_curl_or_manual_credentials(
     payload: dict[str, Any],
     *,
@@ -930,11 +972,11 @@ def parse_curl_or_manual_credentials(
 ) -> dict[str, Any]:
     """Parse DevTools cURL text (bash/PowerShell/cmd) or explicit manual credentials."""
     curl_text = str(payload.get("curlText") or "").strip()
-    user_id = str(payload.get("userId") or "").strip()
-    pass_token = str(payload.get("passToken") or "").strip()
-    device_id = str(payload.get("deviceId") or "").strip()
-    trust_token = str(payload.get("trustDeviceAuthToken") or "").strip()
-    service_token = str(payload.get("serviceToken") or "").strip()
+    user_id = _normalize_credential_value(payload.get("userId"), prefix="userId")
+    pass_token = _normalize_credential_value(payload.get("passToken"), prefix="passToken")
+    device_id = _normalize_credential_value(payload.get("deviceId"), prefix="deviceId")
+    trust_token = _normalize_credential_value(payload.get("trustDeviceAuthToken"), prefix="trust_device_auth_token")
+    service_token = _normalize_credential_value(payload.get("serviceToken"), prefix="serviceToken")
 
     account_cookies: dict[str, str] = {}
     cloud_cookies: dict[str, str] = {}
@@ -948,6 +990,12 @@ def parse_curl_or_manual_credentials(
             .replace("`\r\n", " ")
             .replace("`\n", " ")
             .replace('^"', '"')
+            .replace("^%", "%")
+            .replace("^&", "&")
+            .replace("^|", "|")
+            .replace("^<", "<")
+            .replace("^>", ">")
+            .replace("^^", "^")
         )
         extracted: dict[str, str] = {}
         try:
@@ -996,12 +1044,12 @@ def parse_curl_or_manual_credentials(
             else:
                 cloud_cookies[k] = v
 
-        user_id = user_id or extracted.get("userId", "")
-        pass_token = pass_token or extracted.get("passToken", "")
-        device_id = device_id or extracted.get("deviceId", "")
-        trust_token = trust_token or extracted.get("trust_device_auth_token", "")
+        user_id = user_id or _normalize_credential_value(extracted.get("userId", ""))
+        pass_token = pass_token or _normalize_credential_value(extracted.get("passToken", ""))
+        device_id = device_id or _normalize_credential_value(extracted.get("deviceId", ""))
+        trust_token = trust_token or _normalize_credential_value(extracted.get("trust_device_auth_token", ""))
         if not from_account_only:
-            service_token = service_token or extracted.get("serviceToken", "")
+            service_token = service_token or _normalize_credential_value(extracted.get("serviceToken", ""))
 
     if not user_id or not re.fullmatch(r"\d{4,20}", user_id):
         raise XiaomiAuthError("CREDENTIALS_INVALID", "请提供有效的数字 userId", 400)
@@ -1476,6 +1524,7 @@ class PasswordLoginManager:
         default_origin: str = "",
         service_login_query: str = "",
         require_pass_token: bool = False,
+        follow_service_redirects: bool | None = None,
         thread_prefix: str = "xiaomi-2fa",
     ) -> None:
         self._sid = str(sid or "").strip()
@@ -1489,6 +1538,9 @@ class PasswordLoginManager:
         self._default_origin = default_origin
         self._service_login_query = str(service_login_query or "").strip().lstrip("?&").rstrip("&")
         self._require_pass_token = bool(require_pass_token)
+        self._follow_service_redirects = (
+            bool(default_origin) if follow_service_redirects is None else bool(follow_service_redirects)
+        )
         self._thread_prefix = str(thread_prefix or "xiaomi-2fa").strip() or "xiaomi-2fa"
         self._lock = threading.Lock()
         self._flows: dict[str, dict[str, Any]] = {}
@@ -2848,6 +2900,7 @@ class PasswordLoginManager:
                 cloud_cookies=cc,
                 http_fn=self._http_fn,
                 allow_url_fn=self._allow_url_fn,
+                stop_before_non_account=not self._follow_service_redirects,
             )
             # Cookies collected on an intermediate hop do not establish
             # authentication if the final response denies or fails the
@@ -2862,7 +2915,12 @@ class PasswordLoginManager:
                     and str(ac.get("passToken")).upper() != "EXPIRED"
                 )
                 final_host = urllib.parse.urlsplit(final_url).hostname or ""
-                if has_account_pass and not _is_account_host(final_host):
+                stopped_at_service_redirect = (
+                    not self._follow_service_redirects
+                    and not _is_account_host(final_host)
+                    and (redirect_status == 0 or 300 <= redirect_status < 400)
+                )
+                if (has_account_pass and not _is_account_host(final_host)) or stopped_at_service_redirect:
                     cc.clear()
                 else:
                     if redirect_status in (401, 403):

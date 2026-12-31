@@ -902,7 +902,14 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const body = req.bodyJson<{ reloginAccountId?: string }>();
       const flowId = `demo_qr_${this.seq++}`;
       this.qrFlows.set(flowId, { polls: 0, createdAt: Date.now(), reloginId: body.reloginAccountId });
-      return jsonResponse({ ok: true, flowId, status: 'waiting', qrDataUrl: DEMO_QR_SVG, timeoutSec: 300 });
+      return jsonResponse({
+        ok: true,
+        flowId,
+        status: 'waiting',
+        qrDataUrl: DEMO_QR_SVG,
+        loginUrl: `https://account.xiaomi.com/pass/serviceLogin?demo=${flowId}`,
+        timeoutSec: 300,
+      });
     }
 
     if (m === 'GET' && p === '/api/accounts/login-qr/status') {
