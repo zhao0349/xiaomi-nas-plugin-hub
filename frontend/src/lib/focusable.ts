@@ -41,6 +41,45 @@ function hasLayoutGeometry(el: HTMLElement): boolean {
 }
 
 /**
+ * Returns true if `element` is disconnected, disabled, hidden, inert, or inside a closed `<details>`.
+ * Unlike `isElementVisibleAndFocusable`, this allows programmatic `tabIndex={-1}` focus targets
+ * (such as dialogs, error regions, or folder lists).
+ */
+export function isElementDisabledOrHidden(
+  element: HTMLElement,
+  containerHasGeometry = false,
+): boolean {
+  if (!element.isConnected) {
+    return true;
+  }
+  if (
+    (typeof element.matches === 'function' && element.matches(':disabled')) ||
+    Boolean((element as HTMLButtonElement).disabled)
+  ) {
+    return true;
+  }
+  // Chromium can report layout rectangles for controls inside closed <details>.
+  // Only the <summary> (and its children) remains reachable in that case.
+  if (typeof element.closest === 'function' && element.closest('details:not([open]) > :not(summary)')) {
+    return true;
+  }
+  if (isElementVisibilityHidden(element)) {
+    return true;
+  }
+  let current: HTMLElement | null = element;
+  while (current) {
+    if (isNodeHiddenOrInert(current)) {
+      return true;
+    }
+    current = current.parentElement;
+  }
+  if (containerHasGeometry && !hasLayoutGeometry(element)) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Returns true if `element` is connected, enabled, tabbable, and visible
  * (filtering out `hidden`, `inert`, `input[type="hidden"]`, `display: none`,
  * `visibility: hidden`, closed `<details>` descendants, and disconnected nodes).
@@ -53,9 +92,6 @@ export function isElementVisibleAndFocusable(
   element: HTMLElement,
   containerHasGeometry = false,
 ): boolean {
-  if (!element.isConnected) {
-    return false;
-  }
   if (element.tabIndex < 0) {
     return false;
   }
@@ -65,31 +101,7 @@ export function isElementVisibleAndFocusable(
   ) {
     return false;
   }
-  if (
-    (typeof element.matches === 'function' && element.matches(':disabled')) ||
-    Boolean((element as HTMLButtonElement).disabled)
-  ) {
-    return false;
-  }
-  // Chromium can report layout rectangles for controls inside closed <details>.
-  // Only the <summary> (and its children) remains reachable in that case.
-  if (typeof element.closest === 'function' && element.closest('details:not([open]) > :not(summary)')) {
-    return false;
-  }
-  if (isElementVisibilityHidden(element)) {
-    return false;
-  }
-  let current: HTMLElement | null = element;
-  while (current) {
-    if (isNodeHiddenOrInert(current)) {
-      return false;
-    }
-    current = current.parentElement;
-  }
-  if (containerHasGeometry && !hasLayoutGeometry(element)) {
-    return false;
-  }
-  return true;
+  return !isElementDisabledOrHidden(element, containerHasGeometry);
 }
 
 /**

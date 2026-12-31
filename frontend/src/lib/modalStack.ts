@@ -154,3 +154,45 @@ export function resolveModalTabWrapTarget(
   }
   return null;
 }
+
+/**
+ * Returns true when focus has dropped out of the active layer to the document root/body,
+ * ShadowRoot host, null, or a disconnected element.
+ */
+export function isFocusLost(
+  activeEl: Element | null | undefined,
+  doc: Pick<Document, 'body' | 'documentElement'>,
+  root?: Document | ShadowRoot | null,
+): boolean {
+  if (!activeEl) {
+    return true;
+  }
+  if ('isConnected' in activeEl && activeEl.isConnected === false) {
+    return true;
+  }
+  if (activeEl === doc.body || activeEl === doc.documentElement) {
+    return true;
+  }
+  if (typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot && activeEl === root.host) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves the fallback focus target inside a modal/popover layer after the previously
+ * focused control is removed or disabled: picks the nearest remaining visible focusable
+ * control by DOM index, or the container itself when no controls remain.
+ */
+export function resolveModalFocusFallback(
+  container: HTMLElement,
+  lastFocusedIndex: number,
+): HTMLElement {
+  const controls = tabbableControls(container);
+  if (controls.length === 0) {
+    return container;
+  }
+  const clampedIndex =
+    lastFocusedIndex < 0 ? 0 : Math.min(lastFocusedIndex, controls.length - 1);
+  return controls[clampedIndex];
+}

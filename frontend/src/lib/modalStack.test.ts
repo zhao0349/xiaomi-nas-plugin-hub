@@ -7,6 +7,8 @@ import {
   closeModalById,
   getTopModal,
   cycleFocusIndex,
+  isFocusLost,
+  resolveModalFocusFallback,
   resolveModalTabWrapTarget,
 } from './modalStack';
 import {
@@ -181,4 +183,55 @@ test('resolveModalTabWrapTarget delegates internal Tab to browser and wraps only
       globalThis.Node = prevNode;
     }
   }
+});
+
+test('isFocusLost detects null, body, documentElement, and disconnected active elements', () => {
+  const body = { tagName: 'BODY', isConnected: true } as unknown as HTMLElement;
+  const html = { tagName: 'HTML', isConnected: true } as unknown as HTMLElement;
+  const activeBtn = { tagName: 'BUTTON', isConnected: true } as unknown as HTMLElement;
+  const detachedBtn = { tagName: 'BUTTON', isConnected: false } as unknown as HTMLElement;
+  const doc = { body, documentElement: html };
+
+  assert.equal(isFocusLost(null, doc), true);
+  assert.equal(isFocusLost(body, doc), true);
+  assert.equal(isFocusLost(html, doc), true);
+  assert.equal(isFocusLost(detachedBtn, doc), true);
+  assert.equal(isFocusLost(activeBtn, doc), false);
+});
+
+test('resolveModalFocusFallback returns nearest remaining control or container when empty', () => {
+  const makeControl = (id: string) =>
+    ({
+      id,
+      tagName: 'BUTTON',
+      tabIndex: 0,
+      isConnected: true,
+      hidden: false,
+      disabled: false,
+      style: {},
+      parentElement: null,
+      getAttribute: () => null,
+      hasAttribute: () => false,
+      getClientRects: () => [],
+    }) as unknown as HTMLElement;
+
+  const first = makeControl('first');
+  const second = makeControl('second');
+  const container = {
+    id: 'panel',
+    isConnected: true,
+    getClientRects: () => [],
+    querySelectorAll: () => [first, second],
+  } as unknown as HTMLElement;
+
+  assert.equal(resolveModalFocusFallback(container, -1), first);
+  assert.equal(resolveModalFocusFallback(container, 0), first);
+  assert.equal(resolveModalFocusFallback(container, 1), second);
+  assert.equal(resolveModalFocusFallback(container, 5), second);
+
+  const emptyContainer = {
+    ...container,
+    querySelectorAll: () => [],
+  } as unknown as HTMLElement;
+  assert.equal(resolveModalFocusFallback(emptyContainer, 0), emptyContainer);
 });
