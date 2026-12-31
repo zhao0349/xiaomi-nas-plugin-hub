@@ -374,7 +374,8 @@ button.nvr-inline-play:focus-visible {
   cursor: default;
 }
 .nvr-player-track:focus-visible .nvr-player-rail {
-  box-shadow: 0 0 0 2px #93C5FD;
+  outline: 2px solid #93C5FD;
+  outline-offset: 2px;
 }
 .nvr-player-rail {
   position: relative;
