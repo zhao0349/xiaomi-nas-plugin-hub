@@ -18,6 +18,7 @@ import {
   workbenchApiGet,
   workbenchApiPost,
 } from '../lib/workbenchClient';
+import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {
   type AdaptivePickerOption,
   canSaveWebdavTask,
@@ -267,88 +268,18 @@ export const WebdavWorkbench: React.FC = () => {
   }, [fetchLiveStatus]);
 
   const hasRunningTask = savedTasks.some((task) => task.status === 'running');
-  useEffect(() => {
-    if (!hasRunningTask || loadingStatus || mutationBusy || typeof window === 'undefined') {
-      return;
-    }
-    let cancelled = false;
-    let timer: number | null = null;
-    let activeController: AbortController | null = null;
-    let refreshOnVisible = false;
+  const pollWebdavTasks = useCallback(
+    async (signal: AbortSignal) => {
+      await fetchLiveStatus({ signal, tasksOnly: true });
+    },
+    [fetchLiveStatus],
+  );
 
-    const clearScheduled = () => {
-      if (timer !== null) {
-        window.clearTimeout(timer);
-        timer = null;
-      }
-    };
-
-    const scheduleNext = () => {
-      clearScheduled();
-      if (cancelled || (typeof document !== 'undefined' && document.hidden)) {
-        return;
-      }
-      timer = window.setTimeout(() => {
-        void pollOnce();
-      }, 2500);
-    };
-
-    const pollOnce = async () => {
-      clearScheduled();
-      if (cancelled || activeController || (typeof document !== 'undefined' && document.hidden)) {
-        return;
-      }
-      const controller = new AbortController();
-      activeController = controller;
-      try {
-        await fetchLiveStatus({ signal: controller.signal, tasksOnly: true });
-      } finally {
-        if (activeController === controller) {
-          activeController = null;
-        }
-        if (!cancelled) {
-          if (refreshOnVisible) {
-            refreshOnVisible = false;
-            void pollOnce();
-          } else {
-            scheduleNext();
-          }
-        }
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (cancelled || typeof document === 'undefined') {
-        return;
-      }
-      if (document.hidden) {
-        clearScheduled();
-        activeController?.abort();
-        return;
-      }
-      if (activeController) {
-        refreshOnVisible = true;
-      } else {
-        void pollOnce();
-      }
-    };
-
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', handleVisibilityChange);
-    }
-    if (typeof document === 'undefined' || !document.hidden) {
-      scheduleNext();
-    }
-
-    return () => {
-      cancelled = true;
-      clearScheduled();
-      activeController?.abort();
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', handleVisibilityChange);
-      }
-    };
-  }, [fetchLiveStatus, hasRunningTask, loadingStatus, mutationBusy]);
+  useVisibilityPolling({
+    enabled: hasRunningTask && !loadingStatus && !mutationBusy,
+    intervalMs: 2500,
+    poll: pollWebdavTasks,
+  });
 
   const handleOpenCreateConnModal = () => {
     setConnProvider('webdav');
