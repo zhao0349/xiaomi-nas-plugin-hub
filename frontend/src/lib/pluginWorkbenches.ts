@@ -2300,11 +2300,123 @@ export interface CloudSyncCompletedPathItem {
   path: string;
 }
 
+export type CloudSyncDirection = 'upload' | 'download' | 'bidirectional';
+export type CloudSyncConflictPolicy = 'conflict_copy' | 'prefer_local' | 'prefer_remote';
+export type CloudSyncHistoryStatus = 'transferred' | 'skipped' | 'conflicted' | 'failed';
+
+export interface CloudSyncTaskFilters {
+  excludeGlobs: string[];
+  excludeExtensions: string[];
+  maxFileSizeBytes: number;
+}
+
+export interface CloudSyncHistoryEntry {
+  id: string;
+  timestamp: string;
+  path: string;
+  direction: CloudSyncDirection;
+  status: CloudSyncHistoryStatus;
+  bytes: number;
+  reason?: string;
+}
+
+export const CLOUD_SYNC_CONFLICT_POLICY_OPTIONS: readonly AdaptivePickerOption<CloudSyncConflictPolicy>[] = [
+  {
+    value: 'conflict_copy',
+    label: '保留双方版本（最新覆盖，旧版生成冲突副本）',
+    description: '两边均修改时自动保留最新版本，另一侧另存为带时间戳的冲突副本',
+  },
+  {
+    value: 'prefer_local',
+    label: '本地优先（云端版本另存冲突副本）',
+    description: 'NAS 版本保留原路径，云端冲突版本另存为冲突副本',
+  },
+  {
+    value: 'prefer_remote',
+    label: '云端优先（本地版本另存冲突副本）',
+    description: '云端版本保留原路径，本地冲突版本另存为冲突副本',
+  },
+] as const;
+
+export function parseCloudSyncRuleList(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\r\n,，]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function normalizeCloudSyncExtensions(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of parseCloudSyncRuleList(raw)) {
+    const cleaned = item.replace(/^\*+/, '').toLowerCase();
+    const withDot = cleaned.startsWith('.') ? cleaned : `.${cleaned}`;
+    if (withDot.length < 2 || seen.has(withDot)) continue;
+    seen.add(withDot);
+    out.push(withDot);
+  }
+  return out;
+}
+
+export function formatCloudSyncBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0 B';
+  }
+  if (bytes < 1024) {
+    return `${Math.round(bytes)} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatCloudSyncTaskRuleSummary(task: CloudSyncTask): string[] {
+  const chips: string[] = [];
+  if (task.direction === 'bidirectional') {
+    const policyLabel =
+      task.conflictPolicy === 'prefer_local'
+        ? '双向 · 本地优先'
+        : task.conflictPolicy === 'prefer_remote'
+          ? '双向 · 云端优先'
+          : '双向 · 保留冲突副本';
+    chips.push(policyLabel);
+  }
+  const filters = task.filters;
+  if (filters) {
+    const ruleCount = (filters.excludeGlobs?.length ?? 0) + (filters.excludeExtensions?.length ?? 0);
+    if (ruleCount > 0) {
+      chips.push(`排除 ${ruleCount} 项`);
+    }
+    if (typeof filters.maxFileSizeBytes === 'number' && filters.maxFileSizeBytes > 0) {
+      chips.push(`单文件 ≤ ${formatCloudSyncBytes(filters.maxFileSizeBytes)}`);
+    }
+  }
+  const up = typeof task.uploadLimitKbps === 'number' && task.uploadLimitKbps > 0 ? task.uploadLimitKbps : 0;
+  const down = typeof task.downloadLimitKbps === 'number' && task.downloadLimitKbps > 0 ? task.downloadLimitKbps : 0;
+  if (up > 0 && down > 0) {
+    chips.push(`限速 ↑${up} / ↓${down} KB/s`);
+  } else if (up > 0) {
+    chips.push(`上传限速 ${up} KB/s`);
+  } else if (down > 0) {
+    chips.push(`下载限速 ${down} KB/s`);
+  }
+  return chips;
+}
+
 export interface CloudSyncTask {
   id: string;
   accountId: string;
   name: string;
-  direction: WebdavDirection;
+  direction: CloudSyncDirection;
   nasPath: string;
   cloudPath: string;
   schedule: WebdavSchedule;
@@ -2312,6 +2424,10 @@ export interface CloudSyncTask {
   serverConfirmedCompleted: boolean;
   status: TaskProgressStatus;
   lastRunText: string;
+  filters?: CloudSyncTaskFilters;
+  uploadLimitKbps?: number;
+  downloadLimitKbps?: number;
+  conflictPolicy?: CloudSyncConflictPolicy;
 }
 
 export interface CloudSyncAccountProfile {
