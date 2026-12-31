@@ -246,6 +246,8 @@ def _is_windows_reserved_name(name: str) -> bool:
 
 def drive_smb_name_key(name: str) -> str:
     """Conservative sibling comparison for case-insensitive SMB clients."""
+    if name.isascii():
+        return name.rstrip(" .").lower()
     return unicodedata.normalize("NFC", name).rstrip(" .").casefold()
 
 

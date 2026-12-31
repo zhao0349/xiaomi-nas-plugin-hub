@@ -18,6 +18,7 @@
   "vendorModules": [
     "hub/log_utils.py",
     "hub/download_labels.py",
+    "hub/http_delivery.py",
     "hub/security.py",
     "hub/notification_reporter.py",
     "hub/operations.py",
