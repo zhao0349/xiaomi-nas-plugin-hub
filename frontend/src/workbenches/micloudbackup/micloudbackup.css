@@ -766,11 +766,6 @@
   border-radius: 6px;
 }
 
-.mcb-run-item-msg-toggle:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
-
 .mcb-run-item-msg-action {
   font-size: 11.5px;
   font-weight: 600;
@@ -1653,11 +1648,6 @@
   text-decoration: underline;
 }
 
-.mcb-link-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
-
 .mcb-link-btn.mcb-run-item-title {
   color: var(--accent-primary, #1664ff);
   overflow: hidden;
@@ -1707,13 +1697,8 @@
   }
 }
 
-.mcb-card:focus {
+.mcb-card:focus:not(:focus-visible) {
   outline: none;
-}
-
-.mcb-card:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
 }
 
 .mcb-card-highlight {
