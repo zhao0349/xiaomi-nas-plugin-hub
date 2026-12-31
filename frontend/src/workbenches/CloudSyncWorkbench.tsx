@@ -21,6 +21,9 @@ import {
   type CloudSyncExceptionType,
   type CloudSyncHistoryEntry,
   type CloudSyncHistoryStatus,
+  type CloudSyncTaskHistoryResponse,
+  formatCloudSyncHistoryTimestamp,
+  normalizeCloudSyncTaskHistoryPayload,
   type CloudSyncLogoutFailureType,
   type CloudSyncProviderId,
   type CloudSyncState,
@@ -103,17 +106,6 @@ interface LiveCloudTaskActionPayload {
   error?: string;
 }
 
-interface LiveCloudTaskHistoryPayload {
-  ok?: boolean;
-  taskId?: string;
-  entries?: CloudSyncHistoryEntry[];
-  total?: number;
-  page?: number;
-  pageSize?: number;
-  totalPages?: number;
-  error?: string;
-}
-
 const HISTORY_STATUS_META: Record<CloudSyncHistoryStatus, { label: string; pillClass: string }> = {
   transferred: { label: '已传输', pillClass: 'hg-pill-ok' },
   skipped: { label: '已跳过', pillClass: 'hg-pill-system' },
@@ -126,13 +118,6 @@ const HISTORY_DIRECTION_LABEL: Record<CloudSyncDirection, string> = {
   download: '下载',
   bidirectional: '双向',
 };
-
-function formatHistoryTimestamp(iso: string): string {
-  if (!iso) return '—';
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) return iso;
-  return parsed.toLocaleString('zh-CN', { hour12: false });
-}
 
 function buildQrSvgPath(matrix: boolean[][]): string {
   const parts: string[] = [];
@@ -970,7 +955,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       setHistoryError(null);
       try {
         const qs = `?taskId=${encodeURIComponent(taskId)}&page=${page}&pageSize=20`;
-        const res = await workbenchApiGet<LiveCloudTaskHistoryPayload>(
+        const res = await workbenchApiGet<CloudSyncTaskHistoryResponse>(
           ctx,
           `/api/tasks/history${qs}`,
           { signal: controller.signal },
@@ -978,18 +963,15 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         if (controller.signal.aborted || seq !== historySeqRef.current || !mountedRef.current) {
           return;
         }
-        if (!res.ok || !res.data || res.data.ok !== true) {
+        const normalized = res.ok ? normalizeCloudSyncTaskHistoryPayload(res.data, page) : null;
+        if (!normalized) {
           setHistoryError(res.error ?? '读取传输历史失败。');
           return;
         }
-        setHistoryEntries(Array.isArray(res.data.entries) ? res.data.entries : []);
-        setHistoryPage(typeof res.data.page === 'number' ? res.data.page : page);
-        setHistoryTotal(typeof res.data.total === 'number' ? res.data.total : 0);
-        setHistoryTotalPages(
-          typeof res.data.totalPages === 'number' && res.data.totalPages >= 1
-            ? res.data.totalPages
-            : 1,
-        );
+        setHistoryEntries(normalized.entries);
+        setHistoryPage(normalized.page);
+        setHistoryTotal(normalized.total);
+        setHistoryTotalPages(normalized.totalPages);
       } finally {
         if (historyControllerRef.current === controller) {
           historyControllerRef.current = null;
@@ -2381,7 +2363,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     >
                       <span>方向：{dirLabel}</span>
                       <span>大小：{formatCloudSyncBytes(entry.bytes)}</span>
-                      <span>时间：{formatHistoryTimestamp(entry.timestamp)}</span>
+                      <span>时间：{formatCloudSyncHistoryTimestamp(entry.timestamp)}</span>
                     </div>
                     {entry.reason ? (
                       <div

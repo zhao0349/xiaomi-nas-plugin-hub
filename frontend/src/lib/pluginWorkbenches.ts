@@ -2312,12 +2312,104 @@ export interface CloudSyncTaskFilters {
 
 export interface CloudSyncHistoryEntry {
   id: string;
-  timestamp: string;
+  timestamp: number;
   path: string;
   direction: CloudSyncDirection;
   status: CloudSyncHistoryStatus;
   bytes: number;
   reason?: string;
+}
+
+export interface CloudSyncTaskHistoryResponse {
+  ok: boolean;
+  taskId: string;
+  entries: CloudSyncHistoryEntry[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  hasMore: boolean;
+  error?: string;
+}
+
+export function formatCloudSyncHistoryTimestamp(timestampSec: number): string {
+  if (typeof timestampSec !== 'number' || !Number.isFinite(timestampSec) || timestampSec <= 0) {
+    return '—';
+  }
+  const parsed = new Date(timestampSec * 1000);
+  if (Number.isNaN(parsed.getTime())) {
+    return '—';
+  }
+  return parsed.toLocaleString('zh-CN', { hour12: false });
+}
+
+export function normalizeCloudSyncTaskHistoryPayload(
+  raw: unknown,
+  fallbackPage = 1,
+): CloudSyncTaskHistoryResponse | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.ok !== true) {
+    return null;
+  }
+  const rawEntries = Array.isArray(obj.entries) ? obj.entries : [];
+  const entries: CloudSyncHistoryEntry[] = [];
+  for (const item of rawEntries) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const rawDir = String(rec.direction ?? 'upload');
+    const direction: CloudSyncDirection =
+      rawDir === 'download' || rawDir === 'bidirectional' ? rawDir : 'upload';
+    const rawStatus = String(rec.status ?? 'transferred');
+    const status: CloudSyncHistoryStatus =
+      rawStatus === 'skipped' || rawStatus === 'conflicted' || rawStatus === 'failed'
+        ? rawStatus
+        : 'transferred';
+    const ts = typeof rec.timestamp === 'number' && Number.isFinite(rec.timestamp) ? rec.timestamp : 0;
+    const bytes = typeof rec.bytes === 'number' && Number.isFinite(rec.bytes) && rec.bytes >= 0 ? rec.bytes : 0;
+    const entry: CloudSyncHistoryEntry = {
+      id: typeof rec.id === 'string' ? rec.id : '',
+      timestamp: ts,
+      path: typeof rec.path === 'string' ? rec.path : '',
+      direction,
+      status,
+      bytes,
+    };
+    if (typeof rec.reason === 'string' && rec.reason) {
+      entry.reason = rec.reason;
+    }
+    entries.push(entry);
+  }
+  const pageSize =
+    typeof obj.pageSize === 'number' && Number.isFinite(obj.pageSize) && obj.pageSize >= 1
+      ? Math.floor(obj.pageSize)
+      : 20;
+  const page =
+    typeof obj.page === 'number' && Number.isFinite(obj.page) && obj.page >= 1
+      ? Math.floor(obj.page)
+      : Math.max(1, Math.floor(fallbackPage));
+  const total =
+    typeof obj.total === 'number' && Number.isFinite(obj.total) && obj.total >= 0
+      ? Math.floor(obj.total)
+      : entries.length;
+  const totalPages =
+    typeof obj.totalPages === 'number' && Number.isFinite(obj.totalPages) && obj.totalPages >= 1
+      ? Math.floor(obj.totalPages)
+      : Math.max(1, Math.ceil(total / pageSize));
+  const hasMore =
+    typeof obj.hasMore === 'boolean' ? obj.hasMore : page < totalPages;
+  return {
+    ok: true,
+    taskId: typeof obj.taskId === 'string' ? obj.taskId : '',
+    entries,
+    page,
+    pageSize,
+    total,
+    totalPages,
+    hasMore,
+  };
 }
 
 export const CLOUD_SYNC_CONFLICT_POLICY_OPTIONS: readonly AdaptivePickerOption<CloudSyncConflictPolicy>[] = [

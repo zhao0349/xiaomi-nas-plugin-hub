@@ -184,7 +184,7 @@ export class CloudSyncMock implements DemoEndpointHandler {
           'cs-115-1': [
             {
               id: 'h-115-1',
-              timestamp: '2026-04-12T10:18:00Z',
+              timestamp: 1775989080,
               path: '2026-04/IMG_4821.HEIC',
               direction: 'bidirectional',
               status: 'transferred',
@@ -193,7 +193,7 @@ export class CloudSyncMock implements DemoEndpointHandler {
             },
             {
               id: 'h-115-2',
-              timestamp: '2026-04-12T10:17:45Z',
+              timestamp: 1775989065,
               path: '2026-04/album-notes.md',
               direction: 'bidirectional',
               status: 'conflicted',
@@ -202,7 +202,7 @@ export class CloudSyncMock implements DemoEndpointHandler {
             },
             {
               id: 'h-115-3',
-              timestamp: '2026-04-12T10:17:10Z',
+              timestamp: 1775989030,
               path: '.DS_Store',
               direction: 'bidirectional',
               status: 'skipped',
@@ -213,7 +213,7 @@ export class CloudSyncMock implements DemoEndpointHandler {
           'cs-115-2': [
             {
               id: 'h-115-4',
-              timestamp: '2026-04-12T09:50:12Z',
+              timestamp: 1775987412,
               path: 'Episode01.mkv',
               direction: 'download',
               status: 'transferred',
@@ -221,7 +221,7 @@ export class CloudSyncMock implements DemoEndpointHandler {
             },
             {
               id: 'h-115-5',
-              timestamp: '2026-04-12T09:49:00Z',
+              timestamp: 1775987340,
               path: 'Episode01.nfo',
               direction: 'download',
               status: 'skipped',
@@ -234,7 +234,7 @@ export class CloudSyncMock implements DemoEndpointHandler {
           'cs-ali-1': [
             {
               id: 'h-ali-1',
-              timestamp: '2026-04-12T10:30:00Z',
+              timestamp: 1775989800,
               path: 'Q2-Plan.docx',
               direction: 'bidirectional',
               status: 'transferred',
@@ -242,7 +242,7 @@ export class CloudSyncMock implements DemoEndpointHandler {
             },
             {
               id: 'h-ali-2',
-              timestamp: '2026-04-12T10:29:40Z',
+              timestamp: 1775989780,
               path: 'Budget.xlsx',
               direction: 'bidirectional',
               status: 'conflicted',
@@ -251,7 +251,7 @@ export class CloudSyncMock implements DemoEndpointHandler {
             },
             {
               id: 'h-ali-3',
-              timestamp: '2026-04-12T10:29:15Z',
+              timestamp: 1775989755,
               path: 'draft.tmp',
               direction: 'bidirectional',
               status: 'skipped',
@@ -294,19 +294,22 @@ export class CloudSyncMock implements DemoEndpointHandler {
       const taskId = String(req.searchParams.get('taskId') || '').trim();
       const page = Math.max(1, Number(req.searchParams.get('page') || '1') || 1);
       const pageSize = Math.max(1, Math.min(100, Number(req.searchParams.get('pageSize') || '20') || 20));
-      const allEntries = this.historyByTaskId[taskId] ?? [];
+      const statusFilter = String(req.searchParams.get('status') || '').trim();
+      const allEntries = (this.historyByTaskId[taskId] ?? []).filter(
+        (entry) => !statusFilter || entry.status === statusFilter,
+      );
       const total = allEntries.length;
       const totalPages = Math.max(1, Math.ceil(total / pageSize));
-      const clampedPage = Math.min(page, totalPages);
-      const start = (clampedPage - 1) * pageSize;
+      const start = (page - 1) * pageSize;
       return jsonResponse({
         ok: true,
         taskId,
         entries: allEntries.slice(start, start + pageSize),
-        total,
-        page: clampedPage,
+        page,
         pageSize,
+        total,
         totalPages,
+        hasMore: page < totalPages,
       });
     }
     if (p === '/api/directories' && req.method === 'GET') {

@@ -3590,6 +3590,9 @@ test('CloudSync demo supports in-place task update, filters, throttling, bidirec
     assert.equal(hist.entries.length, 2);
     assert.ok(hist.total >= 3);
     assert.ok(hist.totalPages >= 2);
+    assert.equal(hist.hasMore, true);
+    assert.equal(typeof hist.entries[0].timestamp, 'number');
+    assert.ok(hist.entries[0].timestamp > 1_700_000_000);
 
     // Non-structural update preserves completion state
     const upd1 = await (

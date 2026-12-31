@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import errno
 import hashlib
 import http.client
@@ -2492,7 +2493,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     self.assertFalse((nas_dir / "secret.bak").exists())
 
                     hist1 = backend.get_task_history(task_id=task["id"], page=1, page_size=50)
-                    statuses1 = {(e["path"], e["status"]) for e in hist1["items"]}
+                    statuses1 = {(e["path"], e["status"]) for e in hist1["entries"]}
                     self.assertIn(("skip.tmp", "skipped"), statuses1)
                     self.assertIn(("big.dat", "skipped"), statuses1)
                     self.assertIn(("secret.bak", "skipped"), statuses1)
@@ -2536,7 +2537,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     # Conflicted event recorded in history
                     hist2 = backend.get_task_history(task_id=task["id"], page=1, page_size=50)
                     self.assertTrue(
-                        any(e["path"] == "shared.txt" and e["status"] == "conflicted" for e in hist2["items"])
+                        any(e["path"] == "shared.txt" and e["status"] == "conflicted" for e in hist2["entries"])
                     )
 
                     # History rotation cap & pagination
@@ -2550,14 +2551,16 @@ class CloudSyncBackendTest(unittest.TestCase):
                             bytes_count=100,
                             reason="ok " + ("x" * 120),
                         )
-                    h_path = backend._task_history_path(acct_id, task["id"])
-                    self.assertLessEqual(h_path.stat().st_size, cs_mod.MAX_BACKEND_STATE_JSON_BYTES)
                     p1 = backend.get_task_history(task_id=task["id"], page=1, page_size=10)
                     p2 = backend.get_task_history(task_id=task["id"], page=2, page_size=10)
-                    self.assertEqual(len(p1["items"]), 10)
-                    self.assertEqual(len(p2["items"]), 10)
-                    self.assertNotEqual(p1["items"][0]["id"], p2["items"][0]["id"])
+                    h_path = backend._task_history_path(acct_id, task["id"])
+                    self.assertLessEqual(h_path.stat().st_size, cs_mod.MAX_BACKEND_STATE_JSON_BYTES)
+                    self.assertEqual(len(p1["entries"]), 10)
+                    self.assertEqual(len(p2["entries"]), 10)
+                    self.assertNotEqual(p1["entries"][0]["id"], p2["entries"][0]["id"])
                     self.assertGreater(p1["total"], 10)
+                    self.assertGreaterEqual(p1["totalPages"], 2)
+                    self.assertTrue(p1["hasMore"])
 
                     # Delete task cleans up history and baseline files
                     b_path = backend._task_baseline_path(acct_id, task["id"])
@@ -2570,6 +2573,297 @@ class CloudSyncBackendTest(unittest.TestCase):
                     backend.close()
                     srv.shutdown()
                     srv.server_close()
+
+    def test_bidirectional_missing_remote_digest_preserves_baseline_and_requires_verification(self) -> None:
+        """Same-size local edit with missing remote SHA-1 must NOT claim completed or overwrite baseline."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nas_dir = root / "nas"
+            nas_dir.mkdir()
+            (nas_dir / "doc.txt").write_bytes(b"EDIT")
+            orig_sha1 = hashlib.sha1(b"ORIG").hexdigest().upper()
+            baseline_store: dict[str, dict[str, Any]] = {
+                "doc.txt": {
+                    "size": 4,
+                    "sha1": orig_sha1,
+                    "localMtimeNs": 1000,
+                    "remoteId": "rem-1",
+                    "remoteUpdatedAt": 1700000000,
+                }
+            }
+            events: list[dict[str, Any]] = []
+            confirmed_calls: list[bool] = []
+            upload_calls = 0
+            download_calls = 0
+
+            class _MemGuard(TransferIoGuard):
+                def read_baseline_ledger(self, **kwargs: Any) -> dict[str, dict[str, Any]]:
+                    return copy.deepcopy(baseline_store)
+
+                def save_baseline_ledger(self, files_map: dict[str, dict[str, Any]], **kwargs: Any) -> bool:
+                    baseline_store.clear()
+                    baseline_store.update(copy.deepcopy(files_map))
+                    return True
+
+                def record_transfer_event(self, **kwargs: Any) -> None:
+                    events.append(dict(kwargs))
+
+            class _NoDigestAdapter:
+                def list_remote_snapshot(self, **_kw: Any) -> tuple[list[dict[str, Any]], set[str], str]:
+                    return (
+                        [{"relPosix": "doc.txt", "size": 4, "sha1": "", "remoteId": "rem-1", "mtimeSec": 1700000000}],
+                        set(),
+                        "root",
+                    )
+
+                def execute_upload(self, **_kw: Any) -> dict[str, Any]:
+                    nonlocal upload_calls
+                    upload_calls += 1
+                    return {"completed": True, "transferredBytes": 4}
+
+                def execute_download(self, **_kw: Any) -> dict[str, Any]:
+                    nonlocal download_calls
+                    download_calls += 1
+                    return {"completed": True, "transferredBytes": 4}
+
+            guard = _MemGuard()
+            adapter = _NoDigestAdapter()
+
+            for _round in range(2):
+                res = cs_mod._execute_bidirectional_sync(
+                    adapter=adapter,  # type: ignore[arg-type]
+                    access_token="tok",
+                    host_nas_dir=nas_dir,
+                    cloud_path="/Sync",
+                    resume_offset_bytes=0,
+                    partial_file_factory=lambda name: root / name,
+                    progress_callback=lambda pct, off, conf: (confirmed_calls.append(conf) or True),
+                    io_guard=guard,
+                )
+                self.assertFalse(res.get("completed"))
+                self.assertTrue(res.get("verificationRequired"))
+                self.assertEqual(res.get("unverifiedPaths"), ["doc.txt"])
+                self.assertEqual(res.get("transferredBytes"), 0)
+                self.assertEqual(upload_calls, 0)
+                self.assertEqual(download_calls, 0)
+                self.assertEqual(baseline_store["doc.txt"]["sha1"], orig_sha1)
+            self.assertFalse(any(confirmed_calls))
+            self.assertTrue(any(e["path"] == "doc.txt" and e["status"] == "conflicted" for e in events))
+
+    def test_bidirectional_upload_only_updates_baseline_when_canonical_remote_confirmed(self) -> None:
+        """Bidirectional upload must preserve baseline if remote returns a duplicate copy instead of replacing canonical path."""
+        orig_bytes = b"OLD-V1"
+        new_bytes = b"NEW-V2-EDITED"
+        orig_sha1 = hashlib.sha1(orig_bytes).hexdigest().upper()
+        new_sha1 = hashlib.sha1(new_bytes).hexdigest().upper()
+
+        for scenario in ("duplicate_same_name", "duplicate_renamed", "canonical_replaced"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                nas_dir = root / "nas"
+                nas_dir.mkdir()
+                (nas_dir / "doc.txt").write_bytes(new_bytes)
+                baseline_store: dict[str, dict[str, Any]] = {
+                    "doc.txt": {
+                        "size": len(orig_bytes),
+                        "sha1": orig_sha1,
+                        "localMtimeNs": 1000,
+                        "remoteId": "rem-orig",
+                        "remoteUpdatedAt": 1700000000,
+                    }
+                }
+                uploaded = [False]
+                events: list[dict[str, Any]] = []
+
+                class _MemGuard(TransferIoGuard):
+                    def read_baseline_ledger(self, **kwargs: Any) -> dict[str, dict[str, Any]]:
+                        return copy.deepcopy(baseline_store)
+
+                    def save_baseline_ledger(self, files_map: dict[str, dict[str, Any]], **kwargs: Any) -> bool:
+                        baseline_store.clear()
+                        baseline_store.update(copy.deepcopy(files_map))
+                        return True
+
+                    def record_transfer_event(self, **kwargs: Any) -> None:
+                        events.append(dict(kwargs))
+
+                class _SyntheticAdapter:
+                    def list_remote_snapshot(self, **_kw: Any) -> tuple[list[dict[str, Any]], set[str], str]:
+                        if not uploaded[0]:
+                            return (
+                                [{"relPosix": "doc.txt", "size": len(orig_bytes), "sha1": orig_sha1, "remoteId": "rem-orig", "mtimeSec": 1700000000}],
+                                set(),
+                                "root",
+                            )
+                        if scenario == "duplicate_same_name":
+                            return (
+                                [
+                                    {"relPosix": "doc.txt", "size": len(orig_bytes), "sha1": orig_sha1, "remoteId": "rem-orig", "mtimeSec": 1700000000},
+                                    {"relPosix": "doc.txt", "size": len(new_bytes), "sha1": new_sha1, "remoteId": "rem-copy", "mtimeSec": 1700000100},
+                                ],
+                                set(),
+                                "root",
+                            )
+                        if scenario == "duplicate_renamed":
+                            return (
+                                [
+                                    {"relPosix": "doc.txt", "size": len(orig_bytes), "sha1": orig_sha1, "remoteId": "rem-orig", "mtimeSec": 1700000000},
+                                    {"relPosix": "doc (1).txt", "size": len(new_bytes), "sha1": new_sha1, "remoteId": "rem-copy", "mtimeSec": 1700000100},
+                                ],
+                                set(),
+                                "root",
+                            )
+                        return (
+                            [{"relPosix": "doc.txt", "size": len(new_bytes), "sha1": new_sha1, "remoteId": "rem-new", "mtimeSec": 1700000100}],
+                            set(),
+                            "root",
+                        )
+
+                    def execute_upload(self, **_kw: Any) -> dict[str, Any]:
+                        uploaded[0] = True
+                        return {"completed": True, "transferredBytes": len(new_bytes)}
+
+                    def execute_download(self, **_kw: Any) -> dict[str, Any]:
+                        return {"completed": True, "transferredBytes": 0}
+
+                res = cs_mod._execute_bidirectional_sync(
+                    adapter=_SyntheticAdapter(),  # type: ignore[arg-type]
+                    access_token="tok",
+                    host_nas_dir=nas_dir,
+                    cloud_path="/Sync",
+                    resume_offset_bytes=0,
+                    partial_file_factory=lambda name: root / name,
+                    progress_callback=lambda pct, off, conf: True,
+                    io_guard=_MemGuard(),
+                )
+                if scenario == "canonical_replaced":
+                    self.assertTrue(res.get("completed"))
+                    self.assertFalse(res.get("verificationRequired"))
+                    self.assertEqual(baseline_store["doc.txt"]["sha1"], new_sha1)
+                    self.assertEqual(baseline_store["doc.txt"]["remoteId"], "rem-new")
+                else:
+                    self.assertFalse(res.get("completed"))
+                    self.assertTrue(res.get("verificationRequired"))
+                    self.assertEqual(res.get("unverifiedPaths"), ["doc.txt"])
+                    self.assertEqual(baseline_store["doc.txt"]["sha1"], orig_sha1)
+                    self.assertTrue(any(e["path"] == "doc.txt" and e["status"] == "conflicted" for e in events))
+
+    def test_batched_history_writes_avoid_per_file_full_rewrite(self) -> None:
+        """Appending 2000 excluded file history events must batch disk writes instead of rewriting JSON 2000 times."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            src_dir = pool_mount / "u10001" / "data" / "ManyExcluded"
+            src_dir.mkdir(parents=True)
+            gw = StubCloudGateway()
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=False,
+                require_pool_ready=False,
+                require_pool_mount=False,
+            )
+            try:
+                _connect_stub(backend, gw, account_id="acct-batch", account_name="BatchUser", access_token="tok-b")
+                task = backend.create_task(
+                    name="BatchHistory",
+                    direction="upload",
+                    nas_path="/nas/pool0/u10001/data/ManyExcluded",
+                    cloud_path="/ManyExcluded",
+                    schedule="manual",
+                )
+                acct_id = "acct-batch"
+                h_path = backend._task_history_path(acct_id, task["id"])
+
+                orig_write = cs_mod._write_bounded_private_json
+                write_calls = [0]
+                written_bytes = [0]
+
+                def _counting_write(path: Path, data: Any, *, max_bytes: int) -> None:
+                    if path == h_path:
+                        write_calls[0] += 1
+                        written_bytes[0] += len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                    orig_write(path, data, max_bytes=max_bytes)
+
+                with mock.patch.object(cs_mod, "_write_bounded_private_json", side_effect=_counting_write):
+                    for idx in range(2000):
+                        backend._append_task_history(
+                            acct_id,
+                            task["id"],
+                            path=f"skip/excluded-{idx:04d}.tmp",
+                            direction="upload",
+                            status="skipped",
+                            bytes_count=64,
+                            reason="命中排除扩展名 (.tmp)",
+                        )
+                    hist = backend.get_task_history(task_id=task["id"], page=1, page_size=20)
+
+                self.assertLessEqual(write_calls[0], 5, f"expected batched writes <= 5, got {write_calls[0]}")
+                self.assertLess(written_bytes[0], 2 * 1024 * 1024)
+                self.assertEqual(hist["total"], cs_mod.MAX_TRANSFER_HISTORY_ENTRIES)
+                self.assertEqual(hist["totalPages"], cs_mod.MAX_TRANSFER_HISTORY_ENTRIES // 20)
+                self.assertTrue(hist["hasMore"])
+                self.assertEqual(hist["entries"][0]["path"], "skip/excluded-1999.tmp")
+            finally:
+                backend.close()
+
+    def test_update_task_nas_root_change_cleans_old_managed_partials_only(self) -> None:
+        """Changing NAS root in update_task must clean managed partial artifacts in old dir without touching user files."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            old_dir = pool_mount / "u10001" / "data" / "OldRoot"
+            new_dir = pool_mount / "u10001" / "data" / "NewRoot"
+            old_dir.mkdir(parents=True)
+            new_dir.mkdir(parents=True)
+            user_file = old_dir / "ordinary-user-photo.jpg"
+            user_file.write_bytes(b"KEEP-USER-DATA")
+
+            gw = StubCloudGateway()
+            backend = CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "state",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                gateway=gw,
+                start_workers=False,
+                require_pool_ready=False,
+                require_pool_mount=False,
+            )
+            try:
+                _connect_stub(backend, gw, account_id="acct-root", account_name="RootUser", access_token="tok-r")
+                task = backend.create_task(
+                    name="DownloadRoot",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/OldRoot",
+                    cloud_path="/Movies",
+                    schedule="manual",
+                )
+                managed_partial = backend.create_tracked_partial_artifact(
+                    task_id=task["id"],
+                    filename="movie.mkv.part",
+                    content=b"PARTIAL-CHUNK-DATA",
+                    in_nas_dir=True,
+                )
+                self.assertTrue(managed_partial.is_file())
+                self.assertEqual(managed_partial.parent, old_dir)
+
+                updated = backend.update_task(
+                    task_id=task["id"],
+                    nas_path="/nas/pool0/u10001/data/NewRoot",
+                    expected_account_id="acct-root",
+                    expected_session_epoch=backend.current_epoch(),
+                    require_expected_identity=True,
+                )["task"]
+                self.assertEqual(updated["nasPath"], "/nas/pool0/u10001/data/NewRoot")
+                self.assertFalse(managed_partial.exists(), "managed partial in old NAS dir should be cleaned up")
+                self.assertTrue(user_file.is_file(), "ordinary user file in old NAS dir must remain intact")
+                self.assertEqual(user_file.read_bytes(), b"KEEP-USER-DATA")
+            finally:
+                backend.close()
 
 
 if __name__ == "__main__":

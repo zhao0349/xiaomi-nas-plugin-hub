@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import collections
 import contextlib
 import copy
 import email.utils
@@ -5352,8 +5353,11 @@ def _execute_bidirectional_sync(
         return {"aborted": True, "offsetBytes": resume_offset_bytes}
 
     remote_map: dict[str, dict[str, Any]] = {}
+    remote_duplicates: set[str] = set()
     for entry in remote_entries:
         rel_p = str(entry["relPosix"])
+        if rel_p in remote_map:
+            remote_duplicates.add(rel_p)
         remote_map[rel_p] = {
             "size": int(entry["size"]),
             "sha1": str(entry.get("sha1") or "").strip().upper(),
@@ -5369,6 +5373,7 @@ def _execute_bidirectional_sync(
     to_upload: set[str] = set()
     to_download: set[str] = set()
     remote_conflict_downloads: dict[str, str] = {}  # remote_rel -> local_conflict_rel
+    unverified_paths: list[str] = []
     existing_paths: set[str] = set(local_map.keys()) | set(remote_map.keys())
     conflict_policy = guard.conflict_policy
     now_ts = int(guard.wall_clock())
@@ -5407,9 +5412,24 @@ def _execute_bidirectional_sync(
                     # Local was deleted; preserve remote copy without propagating deletion.
                     next_baseline[rel] = dict(base)
         elif loc is not None and rem is not None:
+            if rel in remote_duplicates:
+                if base is not None:
+                    next_baseline[rel] = dict(base)
+                unverified_paths.append(rel)
+                guard.record_transfer_event(
+                    path=rel,
+                    direction="bidirectional",
+                    status="conflicted",
+                    bytes_count=loc["size"],
+                    reason="云端存在同名重复文件，无法可靠比对原路径内容，已保留原基线待核实",
+                )
+                continue
+
+            has_remote_digest = bool(rem["sha1"])
             same_content = (
-                loc["size"] == rem["size"]
-                and (not rem["sha1"] or loc["sha1"] == rem["sha1"])
+                has_remote_digest
+                and loc["size"] == rem["size"]
+                and loc["sha1"] == rem["sha1"]
             )
             if same_content:
                 next_baseline[rel] = {
@@ -5421,6 +5441,19 @@ def _execute_bidirectional_sync(
                 }
                 continue
 
+            if not has_remote_digest:
+                if base is not None:
+                    next_baseline[rel] = dict(base)
+                unverified_paths.append(rel)
+                guard.record_transfer_event(
+                    path=rel,
+                    direction="bidirectional",
+                    status="conflicted",
+                    bytes_count=loc["size"],
+                    reason="云端缺少可靠内容摘要（SHA-1），无法可靠核实内容一致性，已保留原基线待核实",
+                )
+                continue
+
             if base is None:
                 local_changed = True
                 remote_changed = True
@@ -5428,9 +5461,7 @@ def _execute_bidirectional_sync(
                 base_sha1 = str(base.get("sha1") or "").upper()
                 base_size = int(base.get("size", -1))
                 local_changed = (loc["size"] != base_size) or (loc["sha1"] != base_sha1)
-                remote_changed = (rem["size"] != base_size) or (
-                    bool(rem["sha1"]) and rem["sha1"] != base_sha1
-                )
+                remote_changed = (rem["size"] != base_size) or (rem["sha1"] != base_sha1)
 
             if local_changed and not remote_changed:
                 to_upload.add(rel)
@@ -5516,6 +5547,7 @@ def _execute_bidirectional_sync(
         transferred_total += int(res_dl.get("transferredBytes") or 0)
 
     # Phase 2: Upload local-only / local-newer / conflict copies
+    post_remote_by_rel: dict[str, list[dict[str, Any]]] = {}
     if to_upload:
         res_ul = adapter.execute_upload(
             access_token=access_token,
@@ -5532,28 +5564,84 @@ def _execute_bidirectional_sync(
         if res_ul.get("aborted"):
             return res_ul
         transferred_total += int(res_ul.get("transferredBytes") or 0)
+        if not guard.is_live():
+            return {"aborted": True, "offsetBytes": transferred_total}
+        post_snap_res = adapter.list_remote_snapshot(
+            access_token=access_token,
+            cloud_path=cloud_path,
+            io_guard=guard,
+            ensure_root=False,
+            skip_exclusion_record=True,
+        )
+        for post_entry in post_snap_res[0]:
+            p_rel = str(post_entry["relPosix"])
+            post_remote_by_rel.setdefault(p_rel, []).append({
+                "size": int(post_entry["size"]),
+                "sha1": str(post_entry.get("sha1") or "").strip().upper(),
+                "remoteId": str(post_entry.get("remoteId") or post_entry.get("fid") or post_entry.get("fileId") or ""),
+                "mtimeSec": int(post_entry.get("mtimeSec") or 0),
+            })
 
-    # Refresh baseline ledger with final synced local state for all touched files
+    # Refresh baseline ledger ONLY for reliably confirmed synced state
     for rel_p in sorted(to_download | to_upload | set(remote_conflict_downloads.values())):
         target_p = _prepare_safe_dest_path(save_root, rel_p, create_dirs=False)
-        if target_p.is_file() and not target_p.is_symlink():
-            st_now = os.lstat(target_p)
-            sha1_now, _ = _compute_file_sha1_and_pre128k_upper(target_p, guard, st_now)
+        if not (target_p.is_file() and not target_p.is_symlink()):
+            continue
+        st_now = os.lstat(target_p)
+        sha1_now, _ = _compute_file_sha1_and_pre128k_upper(target_p, guard, st_now)
+        if rel_p in to_upload:
+            candidates = post_remote_by_rel.get(rel_p, [])
+            confirmed = (
+                len(candidates) == 1
+                and int(candidates[0]["size"]) == int(st_now.st_size)
+                and bool(candidates[0]["sha1"])
+                and candidates[0]["sha1"] == sha1_now
+            )
+            if confirmed:
+                next_baseline[rel_p] = {
+                    "size": int(st_now.st_size),
+                    "sha1": sha1_now,
+                    "localMtimeNs": int(st_now.st_mtime_ns),
+                    "remoteId": candidates[0]["remoteId"],
+                    "remoteUpdatedAt": candidates[0]["mtimeSec"] or int(guard.wall_clock()),
+                }
+            else:
+                prev_base = baseline_files.get(rel_p)
+                if isinstance(prev_base, dict):
+                    next_baseline[rel_p] = dict(prev_base)
+                else:
+                    next_baseline.pop(rel_p, None)
+                unverified_paths.append(rel_p)
+                guard.record_transfer_event(
+                    path=rel_p,
+                    direction="bidirectional",
+                    status="conflicted",
+                    bytes_count=int(st_now.st_size),
+                    reason="上传后未确认云端原路径已替换为最新内容（可能生成了云端副本或缺少摘要），已保留原基线待核实",
+                )
+        else:
             next_baseline[rel_p] = {
                 "size": int(st_now.st_size),
                 "sha1": sha1_now,
                 "localMtimeNs": int(st_now.st_mtime_ns),
                 "remoteId": remote_map.get(rel_p, {}).get("remoteId", ""),
-                "remoteUpdatedAt": int(guard.wall_clock()),
+                "remoteUpdatedAt": int(remote_map.get(rel_p, {}).get("mtimeSec") or guard.wall_clock()),
             }
 
-    if not progress_callback(100, transferred_total, False):
-        return {"aborted": True, "offsetBytes": transferred_total}
     if not guard.save_baseline_ledger(
         next_baseline,
         cloud_path=cloud_path,
         upload_state_factory=upload_state_factory,
     ):
+        return {"aborted": True, "offsetBytes": transferred_total}
+    if unverified_paths:
+        return {
+            "completed": False,
+            "verificationRequired": True,
+            "unverifiedPaths": sorted(set(unverified_paths)),
+            "transferredBytes": transferred_total,
+        }
+    if not progress_callback(100, transferred_total, False):
         return {"aborted": True, "offsetBytes": transferred_total}
     guard.clear_transfer_ledger(upload_state_factory=upload_state_factory)
     progress_callback(100, transferred_total, True)
@@ -5646,6 +5734,8 @@ class CloudSyncBackend:
         self._active_task_io_handles: dict[tuple[str, str], int] = {}
         self._worker_quiesce_timeout_sec = max(0.2, float(worker_quiesce_timeout_sec))
         self._progress_flush_meta: dict[str, tuple[int, float, int]] = {}
+        self._pending_history: dict[tuple[str, str], collections.deque[dict[str, Any]]] = {}
+        self._pending_history_counts: dict[tuple[str, str], int] = {}
         self._job_queue: list[tuple[int, str, str, int]] = []
         self._active_job: tuple[int, str, str, int] | None = None
         self._stop_event = threading.Event()
@@ -5699,6 +5789,7 @@ class CloudSyncBackend:
         if self._lifecycle_lock.acquire(blocking=False):
             try:
                 with self._lock:
+                    self._flush_all_task_history_locked()
                     if any(acct.get("tokenPersistPending") for acct in self._state["accounts"].values()):
                         try:
                             self._persist_locked()
@@ -6841,6 +6932,62 @@ class CloudSyncBackend:
         safe_tid = re.sub(r"[^A-Za-z0-9._-]", "_", task_id)
         return self.state_dir / "accounts" / acct_slug / "baselines" / f"{safe_tid}.baseline.json"
 
+    def _discard_task_history_buffer_locked(self, account_id: str, task_id: str | None = None) -> None:
+        if task_id is None:
+            keys = [k for k in self._pending_history if k[0] == account_id]
+        else:
+            keys = [(account_id, task_id)]
+        for key in keys:
+            self._pending_history.pop(key, None)
+            self._pending_history_counts.pop(key, None)
+
+    def _flush_task_history_locked(self, account_id: str, task_id: str) -> None:
+        key = (account_id, task_id)
+        pending_buf = self._pending_history.pop(key, None)
+        self._pending_history_counts.pop(key, None)
+        if not pending_buf:
+            return
+        acct = self._state["accounts"].get(account_id)
+        if not isinstance(acct, dict):
+            return
+        if not any(t.get("id") == task_id for t in acct.get("tasks") or []):
+            return
+        pending_entries = list(pending_buf)
+        hist_path = self._task_history_path(account_id, task_id)
+        ensure_private_dir(hist_path.parent, mode=0o700)
+        if len(pending_entries) >= MAX_TRANSFER_HISTORY_ENTRIES:
+            entries = pending_entries[:MAX_TRANSFER_HISTORY_ENTRIES]
+        else:
+            loaded = _read_bounded_private_json(
+                hist_path, default=None, max_bytes=MAX_BACKEND_STATE_JSON_BYTES
+            )
+            existing: list[dict[str, Any]] = (
+                list(loaded.get("entries") or [])
+                if isinstance(loaded, dict) and isinstance(loaded.get("entries"), list)
+                else []
+            )
+            entries = (pending_entries + existing)[:MAX_TRANSFER_HISTORY_ENTRIES]
+        payload: dict[str, Any] = {"version": 1, "taskId": task_id, "entries": entries}
+        # Rotate/trim oldest entries if serialized payload exceeds bounded history cap
+        while len(entries) > 1:
+            encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            if len(encoded) <= MAX_TRANSFER_HISTORY_JSON_BYTES:
+                break
+            entries = entries[: max(1, (len(entries) * 3) // 4)]
+            payload["entries"] = entries
+        try:
+            _write_bounded_private_json(
+                hist_path,
+                payload,
+                max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
+            )
+        except (OSError, SecurityBoundaryError):
+            pass
+
+    def _flush_all_task_history_locked(self) -> None:
+        for account_id, task_id in list(self._pending_history.keys()):
+            self._flush_task_history_locked(account_id, task_id)
+
     def _append_task_history(
         self,
         account_id: str,
@@ -6851,6 +6998,7 @@ class CloudSyncBackend:
         status: str,
         bytes_count: int,
         reason: str = "",
+        flush: bool = False,
     ) -> None:
         if status not in VALID_HISTORY_STATUSES:
             return
@@ -6869,35 +7017,16 @@ class CloudSyncBackend:
                 return
             if not any(t.get("id") == task_id for t in acct.get("tasks") or []):
                 return
-            hist_path = self._task_history_path(account_id, task_id)
-            ensure_private_dir(hist_path.parent, mode=0o700)
-            loaded = _read_bounded_private_json(
-                hist_path, default=None, max_bytes=MAX_BACKEND_STATE_JSON_BYTES
-            )
-            entries: list[dict[str, Any]] = (
-                list(loaded.get("entries") or [])
-                if isinstance(loaded, dict) and isinstance(loaded.get("entries"), list)
-                else []
-            )
-            entries.insert(0, entry)
-            if len(entries) > MAX_TRANSFER_HISTORY_ENTRIES:
-                entries = entries[:MAX_TRANSFER_HISTORY_ENTRIES]
-            payload: dict[str, Any] = {"version": 1, "taskId": task_id, "entries": entries}
-            # Rotate/trim oldest entries if serialized payload exceeds bounded history cap
-            while len(entries) > 1:
-                encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-                if len(encoded) <= MAX_TRANSFER_HISTORY_JSON_BYTES:
-                    break
-                entries = entries[: max(1, (len(entries) * 3) // 4)]
-                payload["entries"] = entries
-            try:
-                _write_bounded_private_json(
-                    hist_path,
-                    payload,
-                    max_bytes=MAX_BACKEND_STATE_JSON_BYTES,
-                )
-            except (OSError, SecurityBoundaryError):
-                pass
+            key = (account_id, task_id)
+            buf = self._pending_history.get(key)
+            if buf is None:
+                buf = collections.deque(maxlen=MAX_TRANSFER_HISTORY_ENTRIES)
+                self._pending_history[key] = buf
+            buf.appendleft(entry)
+            new_count = self._pending_history_counts.get(key, 0) + 1
+            self._pending_history_counts[key] = new_count
+            if flush or new_count >= MAX_TRANSFER_HISTORY_ENTRIES:
+                self._flush_task_history_locked(account_id, task_id)
 
     def get_task_history(
         self,
@@ -6950,6 +7079,7 @@ class CloudSyncBackend:
                     "未找到属于当前活跃账号的指定任务",
                     int(HTTPStatus.NOT_FOUND),
                 )
+            self._flush_task_history_locked(active_id, task_id)
             hist_path = self._task_history_path(active_id, task_id)
             loaded = _read_bounded_private_json(
                 hist_path, default=None, max_bytes=MAX_BACKEND_STATE_JSON_BYTES
@@ -6964,17 +7094,19 @@ class CloudSyncBackend:
         else:
             filtered = [e for e in all_entries if isinstance(e, dict)]
         total = len(filtered)
+        total_pages = max(1, (total + page_size - 1) // page_size)
         start = (page - 1) * page_size
         end = start + page_size
-        items = filtered[start:end]
+        entries = filtered[start:end]
         return {
             "ok": True,
             "taskId": task_id,
-            "items": items,
+            "entries": entries,
             "page": page,
             "pageSize": page_size,
             "total": total,
-            "hasMore": end < total,
+            "totalPages": total_pages,
+            "hasMore": page < total_pages,
         }
 
     def update_task(
@@ -7130,6 +7262,7 @@ class CloudSyncBackend:
             # Quiesce active I/O for this task before mutating state
             prev_task = copy.deepcopy(task)
             prev_ckpts = copy.deepcopy(acct.get("checkpoints") or {})
+            prev_deferred = list(acct.get("deferredPartialCleanup") or [])
             was_active = str(task.get("status") or "") in ("queued", "transferring", "confirming")
             removed_task_jobs = [
                 j for j in self._job_queue if j[1] == active_id and j[2] == task_id
@@ -7180,7 +7313,19 @@ class CloudSyncBackend:
                 else None
             )
 
+            online_removals: list[Path] = []
             if paths_or_dir_changed:
+                pool_ready = self.sandbox.is_pool_ready()
+                self._reclaim_deferred_partials_locked(acct, pool_ready=pool_ready)
+                deferred = list(acct.get("deferredPartialCleanup") or [])
+                for raw_p in list(task.get("partialArtifacts") or []):
+                    p_obj = Path(raw_p)
+                    if self._is_pool_path(p_obj) and not pool_ready:
+                        if raw_p not in deferred:
+                            deferred.append(raw_p)
+                    else:
+                        online_removals.append(p_obj)
+                acct["deferredPartialCleanup"] = deferred
                 task["checkpointOffsetBytes"] = 0
                 task["percent"] = 0
                 task["serverConfirmedCompleted"] = False
@@ -7203,6 +7348,7 @@ class CloudSyncBackend:
                 task.clear()
                 task.update(prev_task)
                 acct["checkpoints"] = prev_ckpts
+                acct["deferredPartialCleanup"] = prev_deferred
                 for j in removed_task_jobs:
                     if j not in self._job_queue:
                         self._job_queue.append(j)
@@ -7215,6 +7361,20 @@ class CloudSyncBackend:
                 raise
 
             if paths_or_dir_changed:
+                post_deferred = list(acct.get("deferredPartialCleanup") or [])
+                for p_obj in online_removals:
+                    try:
+                        self._safe_remove_partial_artifact(p_obj, check_exists=True)
+                    except OSError:
+                        p_str = str(p_obj)
+                        if p_str not in post_deferred:
+                            post_deferred.append(p_str)
+                if post_deferred != list(acct.get("deferredPartialCleanup") or []):
+                    acct["deferredPartialCleanup"] = post_deferred
+                    try:
+                        self._persist_locked()
+                    except (OSError, SecurityBoundaryError):
+                        pass
                 acct_dir = self.state_dir / "accounts" / self._account_storage_slug(active_id)
                 for sub_dir_name, pattern in (
                     ("partials", f"{task_id}-*.upload-session.json"),
@@ -7236,7 +7396,11 @@ class CloudSyncBackend:
                     pass
 
             if task.get("status") == "queued":
-                self._enqueue_task_job_locked(active_id, task_id)
+                job_item = (int(self._state["sessionEpoch"]), active_id, task_id, int(task["runSeq"]))
+                if job_item not in self._job_queue:
+                    self._job_queue.append(job_item)
+                self._wake_event.set()
+                self._job_cond.notify_all()
             return {"ok": True, "task": self._public_task_view(task)}
 
     def create_tracked_partial_artifact(
@@ -8401,7 +8565,7 @@ class CloudSyncBackend:
             used_access_token = access_token
             try:
                 try:
-                    self.gateway.execute_resumable_sync(
+                    sync_res = self.gateway.execute_resumable_sync(
                         provider_id=self.provider_id,
                         app_id=saved_app_id,
                         access_token=access_token,
@@ -8432,7 +8596,7 @@ class CloudSyncBackend:
                         cur_acct_retry = self._state["accounts"][account_id]
                         cur_task_retry = next(t for t in cur_acct_retry.get("tasks", []) if t["id"] == task_id)
                         retry_offset = int(cur_task_retry.get("checkpointOffsetBytes", resume_offset))
-                    self.gateway.execute_resumable_sync(
+                    sync_res = self.gateway.execute_resumable_sync(
                         provider_id=self.provider_id,
                         app_id=saved_app_id,
                         access_token=renewed_access,
@@ -8445,6 +8609,22 @@ class CloudSyncBackend:
                         upload_state_factory=_make_upload_state_file,
                         io_guard=job_io_guard,
                     )
+                if isinstance(sync_res, dict) and sync_res.get("verificationRequired"):
+                    unverified_list = sync_res.get("unverifiedPaths") or []
+                    with self._lock:
+                        if self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                            cur_acct = self._state["accounts"][account_id]
+                            cur_task = next(t for t in cur_acct.get("tasks", []) if t["id"] == task_id)
+                            cur_task["status"] = "paused"
+                            cur_task["serverConfirmedCompleted"] = False
+                            cur_task["lastRunText"] = (
+                                f"双向同步待核实：有 {len(unverified_list)} 个文件未能确认云端内容一致，已保留原基线"
+                            )
+                            try:
+                                self._persist_locked()
+                                dirty_progress = False
+                            except (OSError, SecurityBoundaryError):
+                                pass
             except _TransferJobAborted:
                 return
             except (CloudProviderError, SecurityBoundaryError, OSError) as exc:
@@ -8470,6 +8650,7 @@ class CloudSyncBackend:
                         status="failed",
                         bytes_count=cur_offset,
                         reason=err_summary,
+                        flush=True,
                     )
                     cur_acct.setdefault("checkpoints", {})[task_id] = {
                         "offsetBytes": cur_offset,
@@ -8561,6 +8742,7 @@ class CloudSyncBackend:
             if dir_io_held:
                 self._release_io_handle(account_id, task_id)
             with self._lock:
+                self._flush_task_history_locked(account_id, task_id)
                 if self._active_job == job_key:
                     self._active_job = None
                     self._job_cond.notify_all()
@@ -8763,6 +8945,7 @@ class CloudSyncBackend:
                             self._safe_remove_partial_artifact(mf, check_exists=True)
                         except OSError:
                             cleanup_failures.append(str(mf))
+                self._discard_task_history_buffer_locked(active_id, task_id)
                 for extra_file in (
                     self._task_history_path(active_id, task_id),
                     self._task_baseline_path(active_id, task_id),
@@ -8961,6 +9144,7 @@ class CloudSyncBackend:
                         task["status"] = "paused"
                 self._job_queue = [j for j in self._job_queue if j[1] != active_id]
 
+                self._discard_task_history_buffer_locked(active_id)
                 completed_summary = self._collect_completed_paths(acct)
                 acct["completedPaths"] = completed_summary
 
