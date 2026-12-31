@@ -1470,6 +1470,7 @@ def discover_docker_candidates(
 
 _UNSET = object()
 _SYMLINK_FILE_SIG = (-1, -1, -1, -1)
+_STALE_FILE_SIG = (-2, -2, -2, -2)
 _SYMLINK_DIR_SIG = (-1, -1, -1)
 
 
@@ -1598,16 +1599,19 @@ class WebAppStore:
         self._snapshot = snap
         return snap
 
+    def _refresh_snapshot_from_disk_unlocked(self) -> _WebAppSnapshot:
+        sig_before = self._db_file_signature()
+        doc = load_web_apps_document(self.hub_root)
+        sig_after = self._db_file_signature()
+        return self._publish_snapshot_unlocked(
+            doc,
+            file_signature=sig_after if sig_before == sig_after else sig_before,
+        )
+
     def _try_load_initial_snapshot(self) -> None:
         try:
             with self._lock:
-                sig_before = self._db_file_signature()
-                doc = load_web_apps_document(self.hub_root)
-                sig_after = self._db_file_signature()
-                self._publish_snapshot_unlocked(
-                    doc,
-                    file_signature=sig_after if sig_before == sig_after else sig_before,
-                )
+                self._refresh_snapshot_from_disk_unlocked()
         except WebAppError:
             self._snapshot = None
 
@@ -1628,12 +1632,7 @@ class WebAppStore:
                 sig_before = self._db_file_signature()
                 if latest is not None and sig_before == latest.file_signature:
                     return latest
-                doc = load_web_apps_document(self.hub_root)
-                sig_after = self._db_file_signature()
-                return self._publish_snapshot_unlocked(
-                    doc,
-                    file_signature=sig_after if sig_before == sig_after else sig_before,
-                )
+                return self._refresh_snapshot_from_disk_unlocked()
             finally:
                 self._lock.release()
 
@@ -1642,12 +1641,7 @@ class WebAppStore:
             sig_before = self._db_file_signature()
             if latest is not None and sig_before == latest.file_signature:
                 return latest
-            doc = load_web_apps_document(self.hub_root)
-            sig_after = self._db_file_signature()
-            return self._publish_snapshot_unlocked(
-                doc,
-                file_signature=sig_after if sig_before == sig_after else sig_before,
-            )
+            return self._refresh_snapshot_from_disk_unlocked()
 
     def _scan_reserved_ports_unlocked(self) -> frozenset[int]:
         reserved = set(HUB_RESERVED_PORTS) | set(self._extra_reserved_ports)
@@ -1904,12 +1898,14 @@ class WebAppStore:
                     if icon_file.is_file():
                         old_icon_bytes = read_regular_file_bytes(icon_file, max_bytes=MAX_ICON_UPLOAD_BYTES)
                 committed_document = False
+                written_sig: tuple[int, int, int, int] | None = None
                 try:
                     if sync_card is not None and icon_bytes is not None:
                         _atomic_write_public_bytes(icon_file, icon_bytes, mode=0o644)
                     if sync_card is not None:
                         sync_card_icon_to_www(self.hub_root, self.nas_root, sync_card)
                     atomic_write_json(self.db_path, next_doc, mode=0o600)
+                    written_sig = self._db_file_signature()
                     committed_document = True
                     if self._sync_projections_cb is not None:
                         self._sync_projections_cb()
@@ -1917,7 +1913,8 @@ class WebAppStore:
                     if committed_document:
                         try:
                             atomic_write_json(self.db_path, previous_doc, mode=0o600)
-                            self._publish_snapshot_unlocked(previous_doc)
+                            rollback_sig = self._db_file_signature()
+                            self._publish_snapshot_unlocked(previous_doc, file_signature=rollback_sig)
                         except Exception:
                             pass  # Keep original failure visible; continue restoring the icon.
                     if sync_card is not None:
@@ -1935,7 +1932,13 @@ class WebAppStore:
                             pass
                     raise
 
-                self._publish_snapshot_unlocked(next_doc)
+                if self._sync_projections_cb is not None:
+                    try:
+                        self._refresh_snapshot_from_disk_unlocked()
+                    except WebAppError:
+                        self._publish_snapshot_unlocked(next_doc, file_signature=_STALE_FILE_SIG)
+                else:
+                    self._publish_snapshot_unlocked(next_doc, file_signature=written_sig)
                 if removed_key:
                     _remove_card_icon_files(self.hub_root, self.nas_root, removed_key)
             finally:
