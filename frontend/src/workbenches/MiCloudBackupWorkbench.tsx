@@ -9,7 +9,7 @@ import { AccountLoginModal, E2eeUnlockModal } from './micloudbackup/AccountModal
 import { BatchManageTasksModal } from './micloudbackup/BatchManageTasksModal';
 import { mcbGet, mcbPost } from './micloudbackup/client';
 import { useRebuildReport } from './micloudbackup/RebuildReportAction';
-import { FailedItemsModal } from './micloudbackup/FailedItemsModal';
+import { FailedItemsModal, restoreFailedModalFallbackFocus } from './micloudbackup/FailedItemsModal';
 import { computeTaskOverlaps, formatOverlapLabelPreview } from './micloudbackup/overlap';
 import { TaskRunStatus } from './micloudbackup/TaskRunStatus';
 import { TaskModal } from './micloudbackup/TaskModal';
@@ -95,6 +95,7 @@ function BatchManageIcon() {
 }
 
 export function MiCloudBackupWorkbench() {
+  const workbenchRef = useRef<HTMLDivElement | null>(null);
   const [tab, setTab] = useState<MainTab>('tasks');
   const [state, setState] = useState<MiCloudStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -470,7 +471,7 @@ export function MiCloudBackupWorkbench() {
   };
 
   return (
-    <div className="mcb-workbench" data-testid="mcb-workbench">
+    <div ref={workbenchRef} className="mcb-workbench" data-testid="mcb-workbench">
       <div className="mcb-toolbar">
         <SegmentedControl
           options={[
@@ -771,6 +772,7 @@ export function MiCloudBackupWorkbench() {
                             className="hg-btn hg-btn-sm hg-btn-primary"
                             disabled={legacyRebuild}
                             onClick={() => void handleTaskAction('tasks/run', task, `已将任务「${task.name}」加入${task.rebuildPending ? '重建' : '备份'}队列`)}
+                            id={`mcb-run-task-${task.id}`}
                             data-testid={`mcb-run-task-${task.id}`}
                           >
                             {task.rebuildPending ? '继续重建' : '立即备份'}
@@ -779,6 +781,7 @@ export function MiCloudBackupWorkbench() {
                           <button
                             type="button"
                             className="hg-btn hg-btn-sm"
+                            id={`mcb-run-task-${task.id}`}
                             onClick={() => void handleTaskAction('tasks/stop', task, `已请求停止任务「${task.name}」`)}
                           >
                             停止
@@ -1337,9 +1340,15 @@ export function MiCloudBackupWorkbench() {
       {failedTask && <FailedItemsModal key={failedTask.id} task={failedTask}
         onClose={() => setFailedTaskId(null)}
         onSubmitted={(message) => {
+          const submittedTaskId = failedTask.id;
           setFailedTaskId(null);
           toast(message);
-          void refreshState(true);
+          void refreshState(true).finally(() => {
+            if (typeof window === 'undefined' || typeof document === 'undefined') return;
+            window.requestAnimationFrame(() => {
+              restoreFailedModalFallbackFocus(workbenchRef.current, submittedTaskId);
+            });
+          });
         }} />}
 
       <HyperGlassModal
