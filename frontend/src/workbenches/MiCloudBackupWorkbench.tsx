@@ -5,12 +5,11 @@ import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
-import { focusIfLost, hasOpenTransientModalLayer } from '../components/useModalKeyboardFocus';
 import { AccountLoginModal, E2eeUnlockModal } from './micloudbackup/AccountModals';
 import { BatchManageTasksModal } from './micloudbackup/BatchManageTasksModal';
 import { mcbGet, mcbPost } from './micloudbackup/client';
 import { useRebuildReport } from './micloudbackup/RebuildReportAction';
-import { FailedItemsModal } from './micloudbackup/FailedItemsModal';
+import { FailedItemsModal, restoreFailedModalFallbackFocus } from './micloudbackup/FailedItemsModal';
 import { computeTaskOverlaps, formatOverlapLabelPreview } from './micloudbackup/overlap';
 import { TaskRunStatus } from './micloudbackup/TaskRunStatus';
 import { TaskModal } from './micloudbackup/TaskModal';
@@ -96,6 +95,7 @@ function BatchManageIcon() {
 }
 
 export function MiCloudBackupWorkbench() {
+  const workbenchRef = useRef<HTMLDivElement | null>(null);
   const [tab, setTab] = useState<MainTab>('tasks');
   const [state, setState] = useState<MiCloudStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -471,7 +471,7 @@ export function MiCloudBackupWorkbench() {
   };
 
   return (
-    <div className="mcb-workbench" data-testid="mcb-workbench">
+    <div ref={workbenchRef} className="mcb-workbench" data-testid="mcb-workbench">
       <div className="mcb-toolbar">
         <SegmentedControl
           options={[
@@ -1340,19 +1340,7 @@ export function MiCloudBackupWorkbench() {
           void refreshState(true).finally(() => {
             if (typeof window === 'undefined' || typeof document === 'undefined') return;
             window.requestAnimationFrame(() => {
-              if (
-                hasOpenTransientModalLayer() ||
-                document.querySelector('[role="dialog"][aria-modal="true"]')
-              ) {
-                return;
-              }
-              const card = document.querySelector<HTMLElement>(`[data-testid="mcb-task-card-${submittedTaskId}"]`);
-              if (!card) return;
-              const target =
-                card.querySelector<HTMLElement>(`#mcb-failed-btn-${submittedTaskId}:not(:disabled)`) ??
-                card.querySelector<HTMLElement>(`#mcb-run-task-${submittedTaskId}:not(:disabled)`) ??
-                card.querySelector<HTMLElement>('button:not(:disabled), [href], [tabindex]:not([tabindex="-1"])');
-              focusIfLost(target);
+              restoreFailedModalFallbackFocus(workbenchRef.current, submittedTaskId);
             });
           });
         }} />}

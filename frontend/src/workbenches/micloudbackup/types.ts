@@ -493,8 +493,8 @@ export interface MiCloudFailedRecoveryGuidance {
 
 const FAILED_ITEM_RECOVERY_MAP: Record<string, MiCloudFailedRecoveryGuidance> = {
   BLOCK_DOWNLOAD_FAILED: {
-    reason: '分块下载因网络超时失败',
-    action: '建议点击下方“重试全部失败项”重新拉取。',
+    reason: '分块下载未完成',
+    action: '请按上方错误详情排查后重试。',
   },
   BLOCK_HTTP_ERROR: {
     reason: '分块下载返回 HTTP 异常',

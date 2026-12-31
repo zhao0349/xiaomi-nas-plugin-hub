@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { focusIfLost, hasOpenTransientModalLayer } from '../../components/useModalKeyboardFocus';
 import { mcbGet, mcbPost } from './client';
 import {
   formatFailedItemRecoveryHint,
@@ -9,6 +10,34 @@ import {
   type MiCloudTaskSummary,
   type MiCloudRebuildDecision,
 } from './types';
+
+export function restoreFailedModalFallbackFocus(
+  scope: (HTMLElement & { getRootNode?: () => Node }) | null,
+  taskId: string,
+): boolean {
+  if (!scope) return false;
+  const root = scope.getRootNode?.() as (Document | ShadowRoot | Node) | undefined;
+  const rootHasDialog =
+    root && 'querySelector' in root && typeof root.querySelector === 'function'
+      ? Boolean(root.querySelector('[role="dialog"][aria-modal="true"]'))
+      : false;
+  const docHasDialog =
+    typeof document !== 'undefined' && typeof document.querySelector === 'function'
+      ? Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'))
+      : false;
+  if (hasOpenTransientModalLayer() || rootHasDialog || docHasDialog) {
+    return false;
+  }
+  const card = scope.querySelector<HTMLElement>(`[data-testid="mcb-task-card-${taskId}"]`);
+  if (!card) return false;
+  const target =
+    card.querySelector<HTMLElement>(`#mcb-failed-btn-${taskId}:not(:disabled)`) ??
+    card.querySelector<HTMLElement>(`#mcb-run-task-${taskId}:not(:disabled)`) ??
+    card.querySelector<HTMLElement>('button:not(:disabled), [href], [tabindex]:not([tabindex="-1"])');
+  if (!target) return false;
+  focusIfLost(target);
+  return true;
+}
 
 const CHOICES: { value: MiCloudRebuildDecision; label: string }[] = [
   { value: 'keep_cloud', label: '覆盖为云端版本' },

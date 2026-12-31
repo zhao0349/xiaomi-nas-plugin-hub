@@ -3941,8 +3941,126 @@ test('failedItemRecoveryGuidance covers all known backend error codes and fallba
   }
   assert.equal(
     formatFailedItemRecoveryHint('BLOCK_DOWNLOAD_FAILED'),
-    '建议操作：分块下载因网络超时失败，建议点击下方“重试全部失败项”重新拉取。',
+    '建议操作：分块下载未完成，请按上方错误详情排查后重试。',
   );
+  assert.equal(formatFailedItemRecoveryHint('BLOCK_DOWNLOAD_FAILED').includes('网络超时'), false);
+});
+
+test('restoreFailedModalFallbackFocus resolves task card inside ShadowRoot when last failed row disappears and respects other open modals', async () => {
+  const { restoreFailedModalFallbackFocus } = await import('../workbenches/micloudbackup/FailedItemsModal');
+  const { registerTransientModalLayer } = await import('../components/useModalKeyboardFocus');
+
+  class FakeShadowRoot {
+    host: Record<string, unknown>;
+    activeElement: unknown = null;
+    hasDialog = false;
+    constructor(host: Record<string, unknown>) {
+      this.host = host;
+    }
+    querySelector(selector: string) {
+      if (selector === '[role="dialog"][aria-modal="true"]' && this.hasDialog) {
+        return { role: 'dialog' };
+      }
+      return null;
+    }
+  }
+
+  const prevShadowRoot = (globalThis as Record<string, unknown>).ShadowRoot;
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+
+  const body = { tagName: 'BODY' };
+  const docElement = { tagName: 'HTML' };
+  const host = { tagName: 'DIV', id: 'plugin-shadow-host' };
+  const shadowRoot = new FakeShadowRoot(host);
+  const fakeDoc = {
+    body,
+    documentElement: docElement,
+    activeElement: body as unknown,
+    querySelector: () => null, // Global document cannot see inside ShadowRoot
+  };
+
+  (globalThis as Record<string, unknown>).ShadowRoot = FakeShadowRoot;
+  (globalThis as Record<string, unknown>).document = fakeDoc;
+
+  try {
+    let runBtnFocused = 0;
+    const runBtn = {
+      id: 'mcb-run-task-task_demo_1',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => shadowRoot,
+      focus: () => {
+        runBtnFocused += 1;
+        shadowRoot.activeElement = runBtn;
+        fakeDoc.activeElement = host;
+      },
+    };
+    const card = {
+      querySelector: (selector: string) => {
+        // Last failed item disappeared -> #mcb-failed-btn-task_demo_1 is gone
+        if (selector === '#mcb-failed-btn-task_demo_1:not(:disabled)') return null;
+        if (selector === '#mcb-run-task-task_demo_1:not(:disabled)') return runBtn;
+        return null;
+      },
+    };
+    const scope = {
+      getRootNode: () => shadowRoot,
+      querySelector: (selector: string) =>
+        selector === '[data-testid="mcb-task-card-task_demo_1"]' ? card : null,
+    } as unknown as HTMLElement;
+
+    // 1. Last failed item disappears in ShadowRoot and focus dropped to BODY -> restores to #mcb-run-task-task_demo_1
+    shadowRoot.activeElement = null;
+    fakeDoc.activeElement = body;
+    assert.equal(restoreFailedModalFallbackFocus(scope, 'task_demo_1'), true);
+    assert.equal(runBtnFocused, 1);
+    assert.equal(shadowRoot.activeElement, runBtn);
+
+    // 2. Focus dropped to ShadowRoot host -> also restores to #mcb-run-task-task_demo_1
+    shadowRoot.activeElement = host;
+    fakeDoc.activeElement = host;
+    assert.equal(restoreFailedModalFallbackFocus(scope, 'task_demo_1'), true);
+    assert.equal(runBtnFocused, 2);
+
+    // 3. Another modal opened inside the same ShadowRoot before delayed refresh settles -> must NOT steal focus
+    const otherModalInput = { id: 'verify-modal-close-btn' };
+    shadowRoot.hasDialog = true;
+    shadowRoot.activeElement = otherModalInput;
+    assert.equal(restoreFailedModalFallbackFocus(scope, 'task_demo_1'), false);
+    assert.equal(runBtnFocused, 2);
+    assert.equal(shadowRoot.activeElement, otherModalInput);
+    shadowRoot.hasDialog = false;
+
+    // 4. Another transient modal registered in stack -> must NOT steal focus even if focus is temporarily on body
+    shadowRoot.activeElement = null;
+    fakeDoc.activeElement = body;
+    const unregister = registerTransientModalLayer('mcb-verify-modal');
+    try {
+      assert.equal(restoreFailedModalFallbackFocus(scope, 'task_demo_1'), false);
+      assert.equal(runBtnFocused, 2);
+    } finally {
+      unregister();
+    }
+
+    // 5. User already moved focus to another control inside ShadowRoot -> focusIfLost preserves user focus
+    const otherCardButton = { id: 'mcb-run-task-task_demo_2' };
+    shadowRoot.activeElement = otherCardButton;
+    fakeDoc.activeElement = host;
+    assert.equal(restoreFailedModalFallbackFocus(scope, 'task_demo_1'), true);
+    assert.equal(runBtnFocused, 2);
+    assert.equal(shadowRoot.activeElement, otherCardButton);
+  } finally {
+    if (prevShadowRoot === undefined) {
+      delete (globalThis as Record<string, unknown>).ShadowRoot;
+    } else {
+      (globalThis as Record<string, unknown>).ShadowRoot = prevShadowRoot;
+    }
+    if (prevDocument === undefined) {
+      delete (globalThis as Record<string, unknown>).document;
+    } else {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  }
 });
 
 test('FailedItemsModal renders disabled danger-subtle clear and primary retry buttons during initial loading state', async () => {
