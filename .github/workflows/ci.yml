@@ -186,30 +186,7 @@ jobs:
           )
           PY
 
-      - name: Validate Markdown links
-        run: |
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          root = Path(".")
-          link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
-          for md in sorted(root.rglob("*.md")):
-              text = md.read_text(encoding="utf-8")
-              for m in link_re.finditer(text):
-                  target = m.group(1).strip()
-                  if target.startswith(("http://", "https://", "mailto:", "#")):
-                      continue
-                  path_part = target.split("#", 1)[0]
-                  if not path_part:
-                      continue
-                  resolved = (md.parent / path_part).resolve()
-                  if not resolved.exists():
-                      raise SystemExit(f"Broken relative link in {md}: {target} -> {resolved}")
-          print("All Markdown links verified.")
-          PY
-
-      - name: Check documentation hygiene
+      - name: Check documentation links, anchors, and hygiene
         run: python3 scripts/check_docs_hygiene.py
 
       - name: Scan documentation changes with the release privacy rules
