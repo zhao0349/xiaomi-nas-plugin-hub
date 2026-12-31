@@ -309,10 +309,11 @@ test('filterWebAppCards matches across name, key, summary, port, and container n
   const filteredHtml = renderSection('9443');
   assert.ok(filteredHtml.includes('Portainer CE'));
   assert.ok(!filteredHtml.includes('Jellyfin'));
-  assert.ok(filteredHtml.includes('匹配 1 / 2 个入口'));
+  assert.ok(filteredHtml.includes('已匹配 1 / 2 个自定义 Web 应用'));
 
   const emptySearchHtml = renderSection('no-match-xyz');
-  assert.ok(emptySearchHtml.includes('data-testid="webapp-search-empty-strip"'));
-  assert.ok(emptySearchHtml.includes('未找到匹配的自定义 Web 应用卡片'));
-  assert.ok(emptySearchHtml.includes('no-match-xyz'));
+  assert.ok(emptySearchHtml.includes('已匹配 0 / 2 个自定义 Web 应用'));
+  assert.ok(!emptySearchHtml.includes('data-testid="webapp-empty-strip"'));
+  assert.ok(!emptySearchHtml.includes('data-testid="webapp-search-empty-strip"'));
+  assert.ok(!emptySearchHtml.includes('data-testid="webapp-grid"'));
 });

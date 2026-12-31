@@ -599,7 +599,11 @@ test('filterCatalogPackages supports statusFilter, sourceFilter, sortBy, and pre
   );
   assert.deepEqual(
     filterCatalogPackages(richPackages, 'all', '', { statusFilter: 'updatable' }).map((p) => p.id),
-    ['dockerctl', '115sync'],
+    ['dockerctl'],
+  );
+  assert.deepEqual(
+    filterCatalogPackages(richPackages, 'all', '', { statusFilter: 'entry_missing' }).map((p) => p.id),
+    ['115sync'],
   );
 
   // Source filter

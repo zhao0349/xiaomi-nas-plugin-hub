@@ -63,7 +63,7 @@ import {
 import { DiagnosticsModal } from './components/DiagnosticsModal';
 import { WebAppCardDialog } from './components/WebAppCardDialog';
 import { WebAppSection } from './components/WebAppSection';
-import type { WebAppCardItem } from './lib/webApps';
+import { filterWebAppCards, type WebAppCardItem } from './lib/webApps';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
@@ -192,6 +192,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [statusFilter, setStatusFilter] = useState<CatalogStatusFilter>('all');
   const [sourceFilter, setSourceFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<CatalogSortBy>('default');
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [busyByPluginId, setBusyByPluginId] = useState<Record<string, Exclude<PluginCardBusyAction, null>>>({});
 
@@ -1981,8 +1982,13 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     return [allOption, ...catOptions];
   }, [catalog.categories, catalog.packages]);
 
-  const statusOptions: SegmentedOption[] = useMemo(
-    () => [
+  const entryMissingCount = useMemo(
+    () => catalog.packages.filter((p) => p.status === 'entry_missing').length,
+    [catalog.packages],
+  );
+
+  const statusOptions: SegmentedOption[] = useMemo(() => {
+    const items: SegmentedOption[] = [
       {
         id: 'all',
         label: '全部状态',
@@ -2007,9 +2013,23 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         count: catalog.packages.filter((p) => matchesCatalogStatusFilter(p.status, 'updatable')).length,
         testId: 'market-status-updatable',
       },
-    ],
-    [catalog.packages],
-  );
+    ];
+    if (entryMissingCount > 0) {
+      items.push({
+        id: 'entry_missing',
+        label: '部署异常',
+        count: entryMissingCount,
+        testId: 'market-status-entry-missing',
+      });
+    }
+    return items;
+  }, [catalog.packages, entryMissingCount]);
+
+  useEffect(() => {
+    if (statusFilter === 'entry_missing' && entryMissingCount === 0) {
+      setStatusFilter('all');
+    }
+  }, [entryMissingCount, statusFilter]);
 
   const distinctCatalogSources = useMemo(() => {
     const seen = new Map<string, string>();
@@ -2060,11 +2080,35 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     [catalog.packages, activeCategory, searchQuery, statusFilter, sourceFilter, sortBy],
   );
 
+  const trimmedSearchQuery = searchQuery.trim();
+  const filteredWebApps = useMemo(
+    () => filterWebAppCards(webApps, searchQuery),
+    [webApps, searchQuery],
+  );
+
+  const activeSecondaryFilterCount =
+    (statusFilter !== 'all' ? 1 : 0) +
+    (sourceFilter !== 'all' ? 1 : 0) +
+    (sortBy !== 'default' ? 1 : 0);
+
   const hasActiveMarketFilters =
     activeCategory !== 'all' ||
     statusFilter !== 'all' ||
     sourceFilter !== 'all' ||
-    Boolean(searchQuery);
+    Boolean(trimmedSearchQuery);
+
+  const hidePluginEmptyState =
+    Boolean(trimmedSearchQuery) && filteredWebApps.length > 0;
+  const isUnifiedZeroMatch =
+    Boolean(trimmedSearchQuery) && filteredPackages.length === 0 && filteredWebApps.length === 0;
+
+  const resetMarketFilters = useCallback(() => {
+    setActiveCategory('all');
+    setStatusFilter('all');
+    setSourceFilter('all');
+    setSortBy('default');
+    setSearchQuery('');
+  }, []);
 
   const installedCount = useMemo(
     () => catalog.packages.filter((p) => Boolean(p.installedVersion)).length,
@@ -2426,31 +2470,57 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   ariaLabel="插件分类筛选"
                 />
 
-                <div className="hg-search-wrap">
-                  <span className="hg-search-icon" aria-hidden="true">
-                    <HyperGlassIcon name="search" size={16} />
-                  </span>
-                  <input
-                    type="search"
-                    className="hg-search-input"
-                    aria-label="搜索插件名称、ID、功能或端口"
-                    placeholder="搜索插件名称、ID、功能或端口…"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                  />
-                  {searchQuery && (
-                    <button
-                      type="button"
-                      className="hg-search-clear"
-                      aria-label="清除搜索关键词"
-                      onClick={() => setSearchQuery('')}
-                    >
-                      <HyperGlassIcon name="close" size={14} />
-                    </button>
-                  )}
+                <div className="hg-toolbar-search-line">
+                  <div className="hg-search-wrap">
+                    <span className="hg-search-icon" aria-hidden="true">
+                      <HyperGlassIcon name="search" size={16} />
+                    </span>
+                    <input
+                      type="search"
+                      className="hg-search-input"
+                      aria-label="搜索插件或 Web 应用名称、ID、功能或端口"
+                      placeholder="搜索插件或 Web 应用名称、ID、功能或端口…"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        className="hg-search-clear"
+                        aria-label="清除搜索关键词"
+                        onClick={() => setSearchQuery('')}
+                      >
+                        <HyperGlassIcon name="close" size={14} />
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    className={`hg-btn hg-btn-glass hg-toolbar-filter-toggle${activeSecondaryFilterCount > 0 ? ' is-active' : ''}${mobileFiltersOpen ? ' is-open' : ''}`}
+                    aria-expanded={mobileFiltersOpen}
+                    aria-controls="marketFilterPanel"
+                    data-testid="market-filters-toggle"
+                    onClick={() => setMobileFiltersOpen((prev) => !prev)}
+                  >
+                    <span>筛选</span>
+                    {activeSecondaryFilterCount > 0 && (
+                      <span className="hg-toolbar-filter-badge hg-tabular-nums">
+                        {activeSecondaryFilterCount}
+                      </span>
+                    )}
+                    <HyperGlassIcon
+                      name="chevron-down"
+                      size={14}
+                      className="hg-toolbar-filter-chevron"
+                    />
+                  </button>
                 </div>
 
-                <div className="hg-toolbar-filters">
+                <div
+                  id="marketFilterPanel"
+                  className={`hg-toolbar-filters${mobileFiltersOpen ? ' is-mobile-open' : ''}`}
+                >
                   <SegmentedControl
                     options={statusOptions}
                     value={statusFilter}
@@ -2510,24 +2580,26 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                 </button>
               </section>
             ) : filteredPackages.length === 0 ? (
-              <section className="hg-state-panel" aria-live="polite">
-                <p>没有找到匹配的插件条目。</p>
-                {hasActiveMarketFilters && (
-                  <button
-                    type="button"
-                    className="hg-btn hg-btn-glass"
-                    style={{ marginTop: 12 }}
-                    onClick={() => {
-                      setActiveCategory('all');
-                      setStatusFilter('all');
-                      setSourceFilter('all');
-                      setSearchQuery('');
-                    }}
-                  >
-                    显示全部插件
-                  </button>
-                )}
-              </section>
+              hidePluginEmptyState ? null : (
+                <section className="hg-state-panel" aria-live="polite" data-testid="market-empty-state">
+                  <p>
+                    {isUnifiedZeroMatch
+                      ? '没有找到匹配的插件或自定义 Web 应用。'
+                      : '没有找到匹配的插件条目。'}
+                  </p>
+                  {hasActiveMarketFilters && (
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-glass"
+                      style={{ marginTop: 12 }}
+                      data-testid="market-empty-reset-btn"
+                      onClick={resetMarketFilters}
+                    >
+                      {isUnifiedZeroMatch ? '重置搜索与筛选' : '重置筛选条件'}
+                    </button>
+                  )}
+                </section>
+              )
             ) : (
               <section aria-label="插件列表">
                 <div id="pluginGrid" className="hg-plugin-grid" aria-live="polite">

@@ -384,7 +384,12 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
   }
 }
 
-export type CatalogStatusFilter = 'all' | 'installed' | 'not_installed' | 'updatable';
+export type CatalogStatusFilter =
+  | 'all'
+  | 'installed'
+  | 'not_installed'
+  | 'updatable'
+  | 'entry_missing';
 
 export type CatalogSortBy = 'default' | 'name' | 'status' | 'installed_at';
 
@@ -422,7 +427,9 @@ export function matchesCatalogStatusFilter(
     case 'not_installed':
       return status === 'not_installed';
     case 'updatable':
-      return status === 'update_available' || status === 'entry_missing';
+      return status === 'update_available';
+    case 'entry_missing':
+      return status === 'entry_missing';
     default:
       return assertNever(statusFilter);
   }
