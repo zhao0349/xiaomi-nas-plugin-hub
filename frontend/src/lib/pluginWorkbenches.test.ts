@@ -2579,6 +2579,22 @@ test('MiCloudBackup task overlap detection distinguishes same vs different desti
   assert.deepEqual(overlapAll[0].diffDestLabels, ['相机']);
 });
 
+test('MiCloud task cards keep the run status separate from outstanding failures', async () => {
+  const { TaskRunStatus } = await import('../workbenches/micloudbackup/TaskRunStatus');
+  const render = (lastRunStatus: string, failedCount: number, runtimeState: MiCloudTaskSummary['runtimeState'] = 'idle') =>
+    renderToStaticMarkup(React.createElement(TaskRunStatus, {
+      task: { id: 'task', lastRunStatus, failedCount, runtimeState }, onInspect: () => {},
+    }));
+  for (const [status, label] of [['succeeded', '上次运行成功'], ['e2ee_required', '需解锁 E2EE'],
+    ['interrupted', '运行中断'], ['cancelled', '已停止']]) {
+    const html = render(status, 3);
+    assert.ok(html.includes(label));
+    assert.match(html, /<button[^>]+>查看失败项（3 项待处理）<\/button>/);
+  }
+  assert.match(render('succeeded', 1, 'running'), /运行中/);
+  assert.doesNotMatch(render('succeeded', 0), /待处理|<button/);
+});
+
 test('MiCloudBackup VerifyModal reload trigger and enqueue notices', () => {
   const summaryA = {
     taskId: 'task_1',
@@ -2774,7 +2790,7 @@ test('MiCloudBackup VerifyModal reload trigger and enqueue notices', () => {
     /同步账本/,
   );
 
-  // Raw error code sanitization (50202 / 50050 / parenthesized codes)
+  // Raw error code sanitization: only strip known delete/download-failure prefixes; never rewrite filenames
   assert.equal(
     sanitizeVerifyErrorMessage('云端录音已删除（50202），无法补拉；本地文件已保留', {
       status: 'size_mismatch',
@@ -2782,10 +2798,28 @@ test('MiCloudBackup VerifyModal reload trigger and enqueue notices', () => {
     }),
     '',
   );
-  const sanitizedNonFlagged = sanitizeVerifyErrorMessage('云端录音已删除（50202），无法补拉；本地文件已保留');
-  assert.doesNotMatch(sanitizedNonFlagged, /50202/);
-  assert.match(sanitizedNonFlagged, /云端文件已删除/);
-  assert.doesNotMatch(sanitizeVerifyErrorMessage('下载失败（50301），请稍后重试'), /50301/);
+  assert.equal(
+    sanitizeVerifyErrorMessage('云端录音已删除（50202），无法补拉；本地文件已保留'),
+    '云端录音已删除，无法补拉；本地文件已保留',
+  );
+  assert.equal(
+    sanitizeVerifyErrorMessage('云端文件已删除（50050），无法补拉；本地文件已保留'),
+    '云端文件已删除，无法补拉；本地文件已保留',
+  );
+  assert.equal(
+    sanitizeVerifyErrorMessage('下载失败（50301），请稍后重试'),
+    '下载失败，请稍后重试',
+  );
+  const copyNumericFileMsg = '已将云端版本另存为副本 IMG_50202_cloud_attR4.png，但原附件仍异常';
+  assert.equal(
+    sanitizeVerifyErrorMessage(copyNumericFileMsg, { status: 'sha1_mismatch', cloudDeleted: false }),
+    copyNumericFileMsg,
+  );
+  const copyParensFileMsg = '已将云端版本另存为副本 票据（2025）_cloud_attR4.png，但原附件仍异常';
+  assert.equal(
+    sanitizeVerifyErrorMessage(copyParensFileMsg, { status: 'sha1_mismatch', cloudDeleted: false }),
+    copyParensFileMsg,
+  );
 
   // Inline repair feedback formatting: only reports queued count, never predicts final resolution
   const queuedRepairFeedback = formatRepairFeedbackMessage({
@@ -3650,6 +3684,100 @@ test('Xiaomi login CAPTCHA fallback is accessible and Enter respects IME and rep
   assert.deepEqual(key({ repeat: true }), { accepted: false, prevented: true });
   assert.deepEqual(key({ nativeEvent: { isComposing: true, keyCode: 13 } }), { accepted: false, prevented: false });
   assert.deepEqual(key({ nativeEvent: { isComposing: false, keyCode: 229 } }), { accepted: false, prevented: false });
+});
+
+test('XiaomiLoginPasswordPanel 2FA label and CAPTCHA accessible names satisfy WCAG labeling rules for both plugins', () => {
+  const noop = () => {};
+  const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const basePasswordPanelProps = {
+    busy: false,
+    passwordHint: '密码仅用于向小米官方发起登录。',
+    accountInput: '',
+    passwordInput: '',
+    pwFlowId: '',
+    captchaUrl: '',
+    captchaCode: '',
+    captchaRefreshing: false,
+    onAccountChange: noop,
+    onPasswordChange: noop,
+    onCaptchaCodeChange: noop,
+    onCaptchaRefresh: noop,
+    onKeyDown: noop,
+    twofaChannel: null as 'phone' | null,
+    twofaTarget: '138****0000',
+    twofaDevices: [] as string[],
+    twofaOptions: [] as Array<{ channel: 'phone'; label: string }>,
+    twofaSent: false,
+    twofaPushStatus: '',
+    twofaCode: '',
+    waitSec: 0,
+    completionVerb: '登录' as const,
+    onTwofaOptionBrowse: noop,
+    onTwofaCodeChange: noop,
+    onTwofaResend: noop,
+  };
+
+  for (const testIdPrefix of ['mcb', 'sl'] as const) {
+    const twofaReady = renderToStaticMarkup(React.createElement(XiaomiLoginPasswordPanel, {
+      ...basePasswordPanelProps,
+      testIdPrefix,
+      twofaChannel: 'phone',
+      twofaSent: true,
+      waitSec: 0,
+    }));
+    assert.match(twofaReady, /<div class="xiaomi-login-field"><label for="([^"]+)" class="xiaomi-login-label">二次验证码<\/label>/);
+    assert.doesNotMatch(twofaReady, /<label class="xiaomi-login-field">[\s\S]*二次验证码/);
+    const twofaLabelMatch = twofaReady.match(/<label for="([^"]+)" class="xiaomi-login-label">二次验证码<\/label>/);
+    assert.ok(twofaLabelMatch, `${testIdPrefix}: 2FA field should render an explicit label for 二次验证码`);
+    const twofaId = twofaLabelMatch[1];
+    assert.match(twofaReady, new RegExp(`<input[^>]*\\bid="${escapeRegExp(twofaId)}"[^>]*data-testid="${testIdPrefix}-2fa-input"`));
+    assert.match(twofaReady, new RegExp(`</label><div class="xiaomi-login-twofa-row">[\\s\\S]*data-testid="${testIdPrefix}-2fa-resend-btn"[^>]*>重新发送</button>`));
+
+    const twofaCountdown = renderToStaticMarkup(React.createElement(XiaomiLoginPasswordPanel, {
+      ...basePasswordPanelProps,
+      testIdPrefix,
+      twofaChannel: 'phone',
+      twofaSent: true,
+      twofaCode: '123456',
+      waitSec: 42,
+    }));
+    assert.match(twofaCountdown, new RegExp(`</label><div class="xiaomi-login-twofa-row">[\\s\\S]*data-testid="${testIdPrefix}-2fa-resend-btn"[^>]*>42 秒后可重发</button>`));
+
+    const loadedCaptcha = renderToStaticMarkup(React.createElement(XiaomiLoginPasswordPanel, {
+      ...basePasswordPanelProps,
+      testIdPrefix,
+      pwFlowId: 'flow-captcha',
+      captchaUrl: 'data:image/png;base64,AA==',
+    }));
+    const captchaLabelMatch = loadedCaptcha.match(/<label for="([^"]+)" class="xiaomi-login-label">图形验证码<\/label>/);
+    assert.ok(captchaLabelMatch, `${testIdPrefix}: CAPTCHA field should render an explicit label for 图形验证码`);
+    const captchaId = captchaLabelMatch[1];
+    assert.match(loadedCaptcha, new RegExp(`<input[^>]*\\bid="${escapeRegExp(captchaId)}"[^>]*data-testid="${testIdPrefix}-captcha-input"`));
+    const loadedBtnMatch = loadedCaptcha.match(new RegExp(`<button[^>]*data-testid="${testIdPrefix}-captcha-refresh-btn"[^>]*>`));
+    assert.ok(loadedBtnMatch, `${testIdPrefix}: CAPTCHA refresh button should render`);
+    assert.doesNotMatch(loadedBtnMatch[0], /\baria-label=/, `${testIdPrefix}: loaded CAPTCHA button should not override image alt text with aria-label`);
+    assert.match(loadedCaptcha, /<img class="xiaomi-login-captcha-img"[^>]*alt="图形验证码图片，点击刷新"/);
+
+    const refreshingCaptcha = renderToStaticMarkup(React.createElement(XiaomiLoginPasswordPanel, {
+      ...basePasswordPanelProps,
+      testIdPrefix,
+      busy: true,
+      pwFlowId: 'flow-captcha',
+      captchaUrl: '',
+      captchaRefreshing: true,
+    }));
+    assert.match(refreshingCaptcha, new RegExp(`aria-label="刷新中…正在获取图形验证码"[^>]*data-testid="${testIdPrefix}-captcha-refresh-btn"[^>]*><span>刷新中…</span></button>`));
+    assert.match(refreshingCaptcha, /role="status">正在获取新的图形验证码…<\/p>/);
+
+    const retryCaptcha = renderToStaticMarkup(React.createElement(XiaomiLoginPasswordPanel, {
+      ...basePasswordPanelProps,
+      testIdPrefix,
+      pwFlowId: 'flow-captcha',
+      captchaUrl: '',
+      captchaRefreshing: false,
+    }));
+    assert.match(retryCaptcha, new RegExp(`aria-label="点击重试获取图形验证码"[^>]*data-testid="${testIdPrefix}-captcha-refresh-btn"[^>]*><span>点击重试</span></button>`));
+  }
 });
 
 test('MiCloud login requests reject duplicates and ignore responses from a cancelled opening', () => {

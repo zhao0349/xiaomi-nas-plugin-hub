@@ -202,22 +202,12 @@ export function sanitizeVerifyErrorMessage(
   rawError: string | undefined,
   item?: Pick<MiCloudVerifyItem, 'cloudDeleted' | 'status'>,
 ): string {
-  const trimmed = (rawError ?? '').trim();
-  if (!trimmed) return '';
-  if (/(?:^|[^\d])(?:50202|50050)(?:[^\d]|$)/.test(trimmed)) {
-    if (item?.cloudDeleted) {
-      return '';
-    }
-    return '云端文件已删除，无法重新下载；本地副本已安全保留，可勾选「移除记录」清理同步账本';
-  }
-  const cleaned = trimmed
-    .replace(/[（(]\s*\d{4,6}\s*[）)]/g, '')
-    .replace(/\s{2,}/g, ' ')
-    .trim();
-  if (item?.cloudDeleted && /云端.*已删除/.test(cleaned)) {
-    return '';
-  }
-  return cleaned;
+  const raw = (rawError ?? '').trim();
+  if (!raw) return '';
+  if (item?.cloudDeleted && /^(?:云端录音|云端文件)已删除/.test(raw)) return '';
+  return raw
+    .replace(/^(云端(?:录音|文件)已删除)[（(](?:50202|50050)[）)]/, '$1')
+    .replace(/^(下载失败)[（(]\d{4,6}[）)]/, '$1');
 }
 
 export function getVerifyRemainingAnomalyCount(
