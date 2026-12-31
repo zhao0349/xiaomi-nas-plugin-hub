@@ -166,7 +166,12 @@ export default defineConfig({
           }
 
           syncPluginStaticAssets(hubOutDir, uiOutDir, pluginId, workbenchCss);
-          const versionedAssets = [`assets/${pluginId}.js`, "styles.css", pluginId === "motrix" ? "icon.png" : "icon.svg"];
+          const versionedAssets = [
+            `assets/${pluginId}.js`,
+            "styles.css",
+            "theme-init.js",
+            pluginId === "motrix" ? "icon.png" : "icon.svg",
+          ];
           versionDirectAssets(uiOutDir, versionedAssets);
         }
 
@@ -176,7 +181,7 @@ export default defineConfig({
           fs.appendFileSync(path.join(hubOutDir, "styles.css"), "\n" + css.replace(/\r\n/g, "\n"));
         }
         stripTrailingWhitespace(path.join(hubOutDir, "styles.css"));
-        versionDirectAssets(hubOutDir, ["app.js", "assets/hub-store.js", "styles.css", "icon.png"]);
+        versionDirectAssets(hubOutDir, ["theme-init.js", "navigation.js", "app.js", "assets/hub-store.js", "styles.css", "icon.png"]);
         if (fs.existsSync(path.join(hubOutDir, "webapp-shell.html"))) {
           versionDirectAssets(
             hubOutDir,
