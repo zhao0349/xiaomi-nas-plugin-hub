@@ -4,6 +4,7 @@ import type { FrontendHostChannel } from '../lib/navigation';
 import {
   buildLanDirectUrl,
   formatOpenModeLabel,
+  formatWebAppSectionSubCopy,
   isProxyOpenMode,
   type WebAppCardItem,
 } from '../lib/webApps';
@@ -294,17 +295,12 @@ export const WebAppSection: React.FC<WebAppSectionProps> = ({
   } | null>(null);
   const [deleting, setDeleting] = useState(false);
   const hasActiveSearch = searchQuery.trim().length > 0;
-  const sectionSubCopy = hasActiveSearch
-    ? apps.length > 0
-      ? typeof totalCount === 'number' && totalCount > apps.length
-        ? `已匹配 ${apps.length} / ${totalCount} 个自定义 Web 应用`
-        : `已匹配 ${apps.length} 个自定义 Web 应用`
-      : '当前搜索下暂无匹配的自定义 Web 应用'
-    : apps.length > 0
-      ? `已配置 ${apps.length} 个入口，可按需固定到小米原生桌面`
-      : loading
-        ? '正在读取已保存的自定义 Web 应用卡片…'
-        : '将宿主机第三方 Docker 或本地 Web 服务一键投射到小米原生桌面';
+  const sectionSubCopy = formatWebAppSectionSubCopy({
+    hasActiveSearch,
+    matchedCount: apps.length,
+    totalCount,
+    loading,
+  });
 
   return (
     <section

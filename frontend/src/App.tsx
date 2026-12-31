@@ -60,7 +60,11 @@ import {
 import { DiagnosticsModal } from './components/DiagnosticsModal';
 import { WebAppCardDialog } from './components/WebAppCardDialog';
 import { WebAppSection } from './components/WebAppSection';
-import { filterWebAppCards, type WebAppCardItem } from './lib/webApps';
+import {
+  filterWebAppCards,
+  resolveMarketEmptyDisplayState,
+  type WebAppCardItem,
+} from './lib/webApps';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
@@ -1984,6 +1988,13 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   );
 
   const hasActiveSearch = searchQuery.trim().length > 0;
+  const marketEmptyDisplayState = resolveMarketEmptyDisplayState({
+    catalogLoading: loading,
+    webAppsLoading,
+    filteredPluginCount: filteredPackages.length,
+    filteredWebAppCount: filteredWebApps.length,
+    hasActiveSearch,
+  });
 
   const installedCount = useMemo(
     () => catalog.packages.filter((p) => Boolean(p.installedVersion)).length,
@@ -2389,7 +2400,12 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                 </button>
               </section>
             ) : filteredPackages.length === 0 ? (
-              hasActiveSearch && filteredWebApps.length > 0 ? null : (
+              marketEmptyDisplayState === 'none' ? null : marketEmptyDisplayState === 'loading' ? (
+                <section className="hg-state-panel" aria-live="polite" data-testid="market-search-loading">
+                  <HyperGlassIcon name="spinner" size={24} className="hg-spin" />
+                  <p style={{ marginTop: 10 }}>正在读取自定义 Web 应用列表并匹配搜索结果…</p>
+                </section>
+              ) : (
                 <section className="hg-state-panel" aria-live="polite" data-testid="market-empty-state">
                   <p>{hasActiveSearch ? '没有找到匹配的插件或自定义 Web 应用。' : '没有找到匹配的插件条目。'}</p>
                   {(activeCategory !== 'all' || hasActiveSearch) && (
