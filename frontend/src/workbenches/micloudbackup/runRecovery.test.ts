@@ -152,6 +152,56 @@ test('resolveRunRowActionState gates recovery actions on current account/task st
   );
 });
 
+test('resolveRunRowActionState clears stale actions when a known task transitions failedCount/anomalies from 1 to 0', () => {
+  const healthyAccount = {
+    accountId: 'mi_demo_main',
+    status: 'ok',
+    realtimeStatus: 'connected' as const,
+    e2eeStatus: 'open',
+    e2eeUnlocked: true,
+  };
+  const beforeRefreshTask = {
+    failedCount: 1,
+    lastVerifySummary: {
+      ...verifySummaryClean,
+      okCount: 9,
+      missingCount: 1,
+    },
+  };
+  const afterRefreshTask = {
+    failedCount: 0,
+    lastVerifySummary: verifySummaryClean,
+  };
+
+  // Before refresh: known task still has failedCount=1 and 1 verify anomaly
+  assert.deepEqual(
+    resolveRunRowActionState({ status: 'partial', triggerType: 'schedule' }, beforeRefreshTask, healthyAccount),
+    { taskExists: true, primaryAction: 'failed_items' },
+  );
+  assert.deepEqual(
+    resolveRunRowActionState({ status: 'partial', triggerType: 'verify' }, beforeRefreshTask, healthyAccount),
+    { taskExists: true, primaryAction: 'verify' },
+  );
+  assert.deepEqual(
+    resolveRunRowActionState({ status: 'partial', triggerType: 'repair' }, beforeRefreshTask, healthyAccount),
+    { taskExists: true, primaryAction: 'verify' },
+  );
+
+  // After refresh: same known task now has failedCount=0 and 0 verify anomalies
+  assert.deepEqual(
+    resolveRunRowActionState({ status: 'partial', triggerType: 'schedule' }, afterRefreshTask, healthyAccount),
+    { taskExists: true, primaryAction: null },
+  );
+  assert.deepEqual(
+    resolveRunRowActionState({ status: 'partial', triggerType: 'verify' }, afterRefreshTask, healthyAccount),
+    { taskExists: true, primaryAction: null },
+  );
+  assert.deepEqual(
+    resolveRunRowActionState({ status: 'partial', triggerType: 'repair' }, afterRefreshTask, healthyAccount),
+    { taskExists: true, primaryAction: null },
+  );
+});
+
 test('countVerifyAnomalies and hasUnmatchedRunTaskIds handle edge cases', () => {
   assert.equal(countVerifyAnomalies(null), 0);
   assert.equal(countVerifyAnomalies(verifySummaryClean), 0);

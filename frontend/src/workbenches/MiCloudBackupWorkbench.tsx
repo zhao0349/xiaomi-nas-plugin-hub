@@ -16,6 +16,7 @@ import {
   hasUnmatchedRunTaskIds,
   resolveRunRowActionState,
 } from './micloudbackup/runRecovery';
+import { TaskRunStatus } from './micloudbackup/TaskRunStatus';
 import { TaskModal } from './micloudbackup/TaskModal';
 import { computeLatestVerifyRunMarker, VerifyModal } from './micloudbackup/VerifyModal';
 import {
@@ -243,35 +244,10 @@ export function MiCloudBackupWorkbench() {
           setState((prev) => (prev ? { ...prev, accounts: resp.accounts } : prev));
         }
       } else {
-        const resp = await mcbGet<{
-          runs: MiCloudRunRecord[];
-          runHistoryLimit?: MiCloudRunHistoryLimit;
-        }>('runs', ctrl.signal);
+        const next = await mcbGet<MiCloudStateResponse>('state', ctrl.signal);
         if (!ctrl.signal.aborted) {
-          const missingTasks = hasUnmatchedRunTaskIds(resp.runs, tasksRef.current);
-          if (missingTasks) {
-            setTasksSnapshotStale(true);
-          }
-          setState((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  recentRuns: resp.runs,
-                  runHistoryLimit:
-                    resp.runHistoryLimit !== undefined
-                      ? normalizeRunHistoryLimit(resp.runHistoryLimit)
-                      : prev.runHistoryLimit,
-                }
-              : prev,
-          );
-          if (missingTasks) {
-            try {
-              await refreshTasksOnly(ctrl.signal);
-            } catch {
-              // Keep tasksSnapshotStale=true so unmatched rows display "任务信息待刷新"
-              // rather than asserting "任务已删除" based on a stale snapshot.
-            }
-          }
+          setState(next);
+          setTasksSnapshotStale(false);
         }
       }
     } catch (e) {
@@ -407,9 +383,7 @@ export function MiCloudBackupWorkbench() {
         recentRuns: MiCloudRunRecord[];
       }>('runs/settings', { limit: nextLimit });
       const applied = normalizeRunHistoryLimit(resp.runHistoryLimit);
-      const stale = abortRef.current;
-      abortRef.current = null;
-      stale?.abort();
+      const ctrl = beginRefresh();
       const nextRuns = Array.isArray(resp.recentRuns) ? resp.recentRuns : null;
       const missingTasks = nextRuns ? hasUnmatchedRunTaskIds(nextRuns, tasksRef.current) : false;
       if (missingTasks) {
@@ -424,14 +398,23 @@ export function MiCloudBackupWorkbench() {
             }
           : prev,
       );
-      if (missingTasks) {
-        void refreshState(true);
-      }
       toast(
         resp.deletedCount > 0
           ? `已改为保留最近 ${applied} 条，并清理 ${resp.deletedCount} 条较早记录`
           : `已改为保留最近 ${applied} 条运行记录`,
       );
+      try {
+        const next = await mcbGet<MiCloudStateResponse>('state', ctrl.signal);
+        if (!ctrl.signal.aborted) {
+          setState(next);
+          setTasksSnapshotStale(false);
+        }
+      } catch {
+        // Keep the updated runs/limit already applied above; if unmatched task IDs
+        // exist, tasksSnapshotStale stays true so they show "任务信息待刷新".
+      } finally {
+        finishRefresh(ctrl);
+      }
     } catch (e) {
       toast(e instanceof Error ? e.message : '更新运行记录保留条数失败');
     } finally {
@@ -814,9 +797,6 @@ export function MiCloudBackupWorkbench() {
                 const isStructured = isNote || isContact || isSms || isCalllog;
                 const rtSupported = isRealtimeSupportedTaskType(task.taskType);
                 const overlapUnit = isRecorder ? '个分类' : isDrive ? '项范围' : isStructured ? '项' : '个相册';
-                const stMeta = runStatusMeta(
-                  task.runtimeState !== 'idle' ? task.runtimeState : task.lastRunStatus,
-                );
                 const prog = task.progress;
                 const phaseLabel = prog?.phase === 'scanning'
                   ? isRecorder ? '正在扫描云端录音'
@@ -957,7 +937,10 @@ export function MiCloudBackupWorkbench() {
                             {task.rebuildPending && <span className="mcb-badge mcb-badge-warning">
                               {task.runtimeState === 'idle' ? '待继续重建' : '原位重建'}
                             </span>}
-                            <span className={`mcb-badge mcb-badge-${stMeta.tone}`}>{stMeta.label}</span>
+                            <TaskRunStatus
+                              task={task}
+                              onInspect={(id) => openFailedModal(id, 'tasks', `mcb-failed-btn-${id}`)}
+                            />
                           </div>
                         </div>
                         <span className="mcb-card-sub">{task.accountLabel}</span>
@@ -991,17 +974,6 @@ export function MiCloudBackupWorkbench() {
                         >
                           {verifyAnomaly > 0 ? `校验 (${verifyAnomaly})` : '校验'}
                         </button>
-                        {task.failedCount > 0 ? (
-                          <button
-                            type="button"
-                            className="hg-btn hg-btn-sm"
-                            onClick={() => openFailedModal(task.id, 'tasks', `mcb-failed-btn-${task.id}`)}
-                            id={`mcb-failed-btn-${task.id}`}
-                            data-testid={`mcb-failed-btn-${task.id}`}
-                          >
-                            失败项 ({task.failedCount})
-                          </button>
-                        ) : null}
                         <button
                           type="button"
                           className="hg-btn hg-btn-sm"
