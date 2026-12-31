@@ -305,7 +305,7 @@ class DownloadWorkbenchLoadErrorsTest(unittest.TestCase):
                                 const alert = document.querySelector('[data-testid="download-engine-load-error"]');
                                 const btn = document.querySelector('[data-testid="download-engine-retry-btn"]');
                                 return {
-                                    heading: panel?.querySelector('h4')?.textContent?.trim() || '',
+                                    heading: panel?.querySelector('h3')?.textContent?.trim() || '',
                                     role: alert?.getAttribute('role') || '',
                                     text: alert?.textContent?.trim() || '',
                                     btnText: btn?.textContent?.trim() || '',
@@ -347,7 +347,7 @@ class DownloadWorkbenchLoadErrorsTest(unittest.TestCase):
                                 const statusBtn = document.querySelector('[data-testid="download-status-retry-btn"]');
                                 const panel = document.querySelector('[data-testid="download-managed-engine-panel"]');
                                 return {
-                                    heading: panel?.querySelector('h4')?.textContent?.trim() || '',
+                                    heading: panel?.querySelector('h3')?.textContent?.trim() || '',
                                     statusRole: statusAlert?.getAttribute('role') || '',
                                     statusText: statusAlert?.textContent?.trim() || '',
                                     statusBtnText: statusBtn?.textContent?.trim() || '',
@@ -402,7 +402,7 @@ class DownloadWorkbenchLoadErrorsTest(unittest.TestCase):
                                 const engineBtn = document.querySelector('[data-testid="download-engine-retry-btn"]');
                                 const panel = document.querySelector('[data-testid="download-managed-engine-panel"]');
                                 return {
-                                    heading: panel?.querySelector('h4')?.textContent?.trim() || '',
+                                    heading: panel?.querySelector('h3')?.textContent?.trim() || '',
                                     statusRole: statusAlert?.getAttribute('role') || '',
                                     statusText: statusAlert?.textContent?.trim() || '',
                                     statusBtnText: statusBtn?.textContent?.trim() || '',
