@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import email.message
 import http.client
-import json
 import socket
 import threading
 import unittest
@@ -14,90 +12,23 @@ from typing import Any
 from unittest import mock
 
 from hub.services import xiaomi_auth
+from tests._micloud_auth_fixtures import (
+    FakePassport,
+    passport_headers as _headers,
+    passport_json as _json,
+)
 from tests.test_micloudbackup_backend import auth, mcb_app, service
 
 
-def _json(payload: dict[str, Any]) -> bytes:
-    return ("&&&START&&&" + json.dumps(payload)).encode("utf-8")
-
-
-def _headers(*cookies: str) -> email.message.Message:
-    result = email.message.Message()
-    for cookie in cookies:
-        result.add_header("Set-Cookie", cookie)
-    return result
-
-
-class _Passport:
-    def __init__(self) -> None:
-        self.captcha_url = "/pass/getCode?style=login"
-        self.image_count = 0
-        self.init_count = 0
-        self.submit_count = 0
-        self.images_ok = True
-        self.invalid_submit = False
-        self.initial_image_response: tuple[int, bytes] | None = None
-        self.refresh_started: threading.Event | None = None
-        self.refresh_release: threading.Event | None = None
-        self.requests: list[tuple[str, str]] = []
-        self.challenge_cookies: list[str] = []
-        self.submit_cookies: list[str] = []
-        self.codes: list[str] = []
-
-    def http(
-        self, url: str, *, method: str = "GET", headers: dict[str, str] | None = None,
-        data: bytes | None = None, timeout: float = 30.0,
-    ) -> tuple[int, Any, bytes]:
-        headers = headers or {}
-        cookie = headers.get("Cookie", "")
-        path = urllib.parse.urlsplit(url).path
-        self.requests.append((method, path))
-        if path == "/pass/serviceLogin":
-            self.init_count += 1
-            return 200, _headers("init=fixture; Path=/"), _json({
-                "sid": "i.mi.com", "callback": "https://i.mi.com/sts", "_sign": "fixture", "qs": "fixture",
-            })
-        if path == "/pass/serviceLoginAuth2":
-            self.submit_count += 1
-            self.submit_cookies.append(cookie)
-            form = urllib.parse.parse_qs((data or b"").decode("utf-8"))
-            self.codes.append(form.get("captCode", [""])[0])
-            if self.invalid_submit and form.get("captCode"):
-                return 200, _headers("ick=; Max-Age=0"), _json({"code": 1, "desc": "challenge rejected"})
-            if form.get("captCode"):
-                return 200, _headers(), _json({"code": 0, "userId": "100", "passToken": "fixture"})
-            return 200, _headers("session=fixture; Path=/"), _json({"captchaUrl": self.captcha_url})
-        if path == "/pass/getCode":
-            self.image_count += 1
-            self.challenge_cookies.append(cookie)
-            if self.image_count >= 2 and self.refresh_started is not None:
-                self.refresh_started.set()
-                assert self.refresh_release is not None
-                if not self.refresh_release.wait(3):
-                    raise AssertionError("refresh was not released")
-            if self.initial_image_response is not None:
-                status, body = self.initial_image_response
-                return status, _headers("ick=fixture"), body
-            if not self.images_ok:
-                return 502, _headers("ick=; Max-Age=0"), b"error page"
-            assert "no-cache" in headers["Cache-Control"]
-            if self.image_count == 1:
-                out = _headers("ick=first; Path=/", "stale=fixture; Path=/")
-            else:
-                out = _headers("ick=next; Path=/", "stale=; Max-Age=0")
-            return 200, out, b"\x89PNG\r\n\x1a\n" + bytes([self.image_count]) * 16
-        raise AssertionError(f"unexpected fixture path: {path}")
-
-
 class PasswordCaptchaRefreshTest(unittest.TestCase):
-    def make_manager(self, passport: _Passport) -> auth.PasswordLoginManager:
+    def make_manager(self, passport: FakePassport) -> auth.PasswordLoginManager:
         return auth.PasswordLoginManager(
             on_completed=lambda _session, _relogin: {"accountId": "fixture"},
             http_fn=passport.http,
         )
 
     def test_refresh_rotates_image_and_session_cookies_without_resubmitting_password(self) -> None:
-        up = _Passport()
+        up = FakePassport()
         mgr = self.make_manager(up)
         first = mgr.start("fixture@example.invalid", "fixture")
         self.assertEqual(first["status"], "captcha_required")
@@ -119,7 +50,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
     def test_blank_error_and_untrusted_images_never_publish_a_challenge(self) -> None:
         for fixture in [(200, b""), (200, b"<html>not an image</html>"), (403, b"bad")]:
             with self.subTest(response=fixture):
-                up = _Passport()
+                up = FakePassport()
                 up.initial_image_response = fixture
                 mgr = self.make_manager(up)
                 with self.assertRaises(auth.MiCloudError) as err:
@@ -129,7 +60,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
         for bad_url in ("//example.invalid/getCode", "https://account.xiaomi.com:bogus/pass/getCode",
                         "https://i.mi.com/pass/getCode", "https://fixture@account.xiaomi.com/pass/getCode"):
             with self.subTest(url=bad_url):
-                up = _Passport()
+                up = FakePassport()
                 up.captcha_url = bad_url
                 mgr = self.make_manager(up)
                 with self.assertRaises(auth.MiCloudError) as err:
@@ -138,7 +69,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
                 self.assertEqual(up.image_count, 0)
 
     def test_expired_flow_and_failed_refresh_require_a_new_login(self) -> None:
-        up = _Passport()
+        up = FakePassport()
         mgr = self.make_manager(up)
         with mock.patch.object(auth.time, "monotonic", return_value=100.0):
             first = mgr.start("fixture@example.invalid", "fixture")
@@ -162,7 +93,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
         self.assertEqual(up.submit_count, 2)
 
     def test_stale_invalid_submission_or_wrong_account_cannot_reuse_flow(self) -> None:
-        up = _Passport()
+        up = FakePassport()
         mgr = self.make_manager(up)
         first = mgr.start("fixture@example.invalid", "fixture")
         with self.assertRaises(auth.MiCloudError) as err:
@@ -186,7 +117,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
     def test_password_continuation_binds_both_account_and_relogin_target(self) -> None:
         for original, changed in ((None, "acc_1"), ("acc_1", None), ("acc_1", "acc_2")):
             with self.subTest(original=original, changed=changed):
-                passport = _Passport()
+                passport = FakePassport()
                 completed: list[str | None] = []
                 mgr = auth.PasswordLoginManager(
                     http_fn=passport.http,
@@ -213,7 +144,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
             (http.client.ResponseNotReady(), False),
         ):
             with self.subTest(failure=type(failure).__name__):
-                passport = _Passport()
+                passport = FakePassport()
                 fail = False
 
                 def transport(url: str, **kwargs: Any):
@@ -245,7 +176,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
             ("LOGIN_FAILED", 401), ("LOGIN_2FA_SEND_FAILED", 502), ("LOGIN_2FA_UNSUPPORTED", 400),
         ):
             with self.subTest(code=expected):
-                passport = _Passport()
+                passport = FakePassport()
 
                 def http(url: str, **kwargs: Any):
                     path = urllib.parse.urlsplit(url).path
@@ -271,7 +202,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
                 self.assertEqual(expired.exception.code, "LOGIN_FLOW_NOT_FOUND")
 
     def test_same_flow_cannot_submit_while_challenge_refresh_is_in_flight(self) -> None:
-        up = _Passport()
+        up = FakePassport()
         mgr = self.make_manager(up)
         first = mgr.start("fixture@example.invalid", "fixture")
         up.refresh_started, up.refresh_release = threading.Event(), threading.Event()
@@ -293,7 +224,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
         self.assertIn("ick=next", up.submit_cookies[-1])
 
     def test_continuation_is_not_evicted_at_flow_capacity(self) -> None:
-        up = _Passport()
+        up = FakePassport()
         mgr = self.make_manager(up)
         first = mgr.start("one@example.invalid", "fixture")
         for i in range(auth.MAX_CONCURRENT_FLOWS - 1):
@@ -302,7 +233,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
         self.assertEqual(mgr.refresh_captcha(first["flowId"])["flowId"], first["flowId"])
 
     def test_refresh_does_not_bypass_following_manual_two_factor_challenge(self) -> None:
-        up = _Passport()
+        up = FakePassport()
         completed: list[bool] = []
 
         def http(url: str, *, method: str = "GET", headers: dict[str, str] | None = None,
@@ -351,7 +282,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
             ("redirect", 302), ("redirect", 200), ("timeout", 0), ("bad_status", 0), ("not_ready", 0),
         ):
             with self.subTest(where=where, status=status):
-                up = _Passport()
+                up = FakePassport()
                 completed: list[bool] = []
                 verify_calls: list[str] = []
 
@@ -409,7 +340,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
                 self.assertEqual(verify_calls, ["true"])
 
     def test_refresh_api_uses_only_existing_flow_id(self) -> None:
-        up = _Passport()
+        up = FakePassport()
         mgr = self.make_manager(up)
         first = mgr.start("fixture@example.invalid", "fixture")
         # The normal API router delegates to the service's refresh method;
@@ -425,7 +356,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
         self.assertNotEqual(result["captchaDataUrl"], first["captchaDataUrl"])
 
     def test_two_factor_verify_does_not_duplicate_query_params_or_retry_70014(self) -> None:
-        up = _Passport()
+        up = FakePassport()
         completed: list[bool] = []
         verify_calls: list[dict[str, list[str]]] = []
 
@@ -477,7 +408,7 @@ class PasswordCaptchaRefreshTest(unittest.TestCase):
         self.assertEqual(completed, [True])
 
     def test_two_factor_uses_signed_callback_and_recovers_if_downstream_sts_refuses(self) -> None:
-        up = _Passport()
+        up = FakePassport()
         captured_sessions: list[dict[str, Any]] = []
         init_queries: list[dict[str, list[str]]] = []
 

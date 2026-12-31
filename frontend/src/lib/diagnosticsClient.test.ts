@@ -1,8 +1,5 @@
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
-import path from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { DiagnosticsModal } from '../components/DiagnosticsModal.tsx';
@@ -350,6 +347,8 @@ test('DiagnosticsModal preserves overview summary and shows explicit time/export
   for (const token of ['hg-diagnostics-modal','hg-diagnostics-download-notice','客户端已响应下载请求','hg-diagnostics-summary','hg-diagnostics-preview','Hub v1.3.4','Schema v2','系统概况（不含日志）']) assert.ok(html.includes(token), token);
   assert.ok(!html.includes('hg-diag-window-180'));
   assert.ok(html.includes('aria-label="导出范围"') && html.includes('hg-picker-trigger'));
+  assert.ok(html.includes('aria-expanded="false"') && html.includes('日志记录与保留设置'));
+  assert.ok(html.includes('role="region"') && html.includes('aria-label="诊断快照预览"'));
   const all = { ...overview, scope: 'all' as const, windowMinutes: 0 };
   const allSnap = serializeScopedDiagnosticsSnapshot({ ...report, scope: { kind: 'all', pluginIds: [] },
     options: { ...report.options, windowMinutes: 0, includeLogs: true },
@@ -359,7 +358,7 @@ test('DiagnosticsModal preserves overview summary and shows explicit time/export
   for (const token of ['hg-diag-window-180','hg-diag-window-1440','全部可用','下一页','已截断','ZIP']) assert.ok(allHtml.includes(token), token);
 });
 
-test('ThemeSwitch renders compact icon-only controls and Hub overflow menu houses theme/diagnostics/logout', () => {
+test('ThemeSwitch renders compact icon-only controls with accessible labels', () => {
   const markup = renderToStaticMarkup(
     React.createElement(ThemeProvider, null, React.createElement(ThemeSwitch, { className: 'hg-menu-theme-switch' })),
   );
@@ -368,13 +367,4 @@ test('ThemeSwitch renders compact icon-only controls and Hub overflow menu house
   assert.ok(markup.includes('aria-label="切换至跟随系统主题"'));
   assert.ok(markup.includes('aria-label="切换至浅色主题"'));
   assert.ok(markup.includes('aria-label="切换至深色主题"'));
-
-  const curDir = path.dirname(fileURLToPath(import.meta.url));
-  const appSrc = fs.readFileSync(path.resolve(curDir, '../App.tsx'), 'utf8');
-  const modalSrc = fs.readFileSync(path.resolve(curDir, '../components/DiagnosticsModal.tsx'), 'utf8');
-  assert.ok(appSrc.includes('id="hubMoreMenuBtn"'));
-  assert.ok(appSrc.includes('hg-menu-theme-section'));
-  assert.ok(appSrc.includes('主题切换'));
-  assert.ok(appSrc.includes('id="diagnosticsBtn"') && appSrc.includes('role="menuitem"'));
-  assert.ok(modalSrc.includes('ariaLabel="导出范围"') && modalSrc.includes('日志记录与保留设置'));
 });

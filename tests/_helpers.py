@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import atexit
+from dataclasses import dataclass
 import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import socket
 import tempfile
 import threading
+from typing import Any, Callable
 import urllib.error
+import urllib.parse
 import urllib.request
 from functools import cache
 from pathlib import Path
 from socketserver import BaseServer
-from typing import Any
 from urllib.request import HTTPHandler, Request
 
 from hub.manifest import validate_manifest
@@ -25,6 +28,212 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def start_test_server(server: BaseServer) -> None:
     # shutdown() waits for the serve_forever poll, which defaults to half a second.
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+
+
+@dataclass
+class MockHTTPRequest:
+    """Incoming HTTP request passed to MockHTTPServer route handlers."""
+
+    method: str
+    path: str
+    raw_path: str
+    query: dict[str, list[str]]
+    headers: Any
+    body: bytes
+    handler: BaseHTTPRequestHandler
+
+    @property
+    def text(self) -> str:
+        return self.body.decode("utf-8")
+
+    def json(self) -> Any:
+        return json.loads(self.text or "{}")
+
+    def form(self) -> dict[str, list[str]]:
+        return urllib.parse.parse_qs(self.text)
+
+    def query_first(self, key: str, default: str = "") -> str:
+        return (self.query.get(key) or [default])[0]
+
+
+@dataclass
+class MockHTTPResponse:
+    """HTTP response returned by a MockHTTPServer route."""
+
+    status: int = 200
+    body: Any = b""
+    headers: dict[str, str] | None = None
+    content_type: str | None = None
+
+
+def _normalize_route_key(key: str | tuple[str, str]) -> tuple[str, str]:
+    if isinstance(key, tuple):
+        return key[0].upper(), key[1]
+    return "*", key
+
+
+class MockHTTPServer:
+    """Reusable table-driven offline HTTP mock server and router.
+
+    Supports exact `(method, path)` / `path` routes, prefix routes ending with `*`
+    (e.g. `("POST", "/rpc/command/*")`), a `fallback` handler, JSON/raw-bytes/header
+    responses, query parsing, and thread-safe request call recording.
+    """
+
+    def __init__(
+        self,
+        routes: dict[str | tuple[str, str], Any] | None = None,
+        *,
+        fallback: Callable[[MockHTTPRequest], Any] | None = None,
+        default_not_found: Any = None,
+    ) -> None:
+        self._exact: dict[tuple[str, str], Any] = {}
+        self._prefixes: list[tuple[str, str, Any]] = []
+        for raw_key, target in (routes or {}).items():
+            method, pattern = _normalize_route_key(raw_key)
+            if pattern.endswith("*"):
+                self._prefixes.append((method, pattern[:-1], target))
+            else:
+                self._exact[(method, pattern)] = target
+        self._fallback = fallback
+        self._default_not_found = (
+            default_not_found if default_not_found is not None else MockHTTPResponse(404, b"")
+        )
+        self._calls_lock = threading.Lock()
+        self.calls: list[MockHTTPRequest] = []
+        self._stopped = False
+
+        router = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            disable_nagle_algorithm = True
+
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def _dispatch(self, method: str) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw_body = self.rfile.read(length) if length > 0 else b""
+                parsed = urllib.parse.urlsplit(self.path)
+                req = MockHTTPRequest(
+                    method=method,
+                    path=parsed.path,
+                    raw_path=self.path,
+                    query=urllib.parse.parse_qs(parsed.query),
+                    headers=self.headers,
+                    body=raw_body,
+                    handler=self,
+                )
+                with router._calls_lock:
+                    router.calls.append(req)
+                result = router._resolve(req)
+                if result is None:
+                    return
+                self._write_response(result)
+
+            def _write_response(self, result: Any) -> None:
+                if isinstance(result, MockHTTPResponse):
+                    status, body, extra_hdrs, ctype = (
+                        result.status,
+                        result.body,
+                        result.headers,
+                        result.content_type,
+                    )
+                elif isinstance(result, tuple):
+                    if len(result) == 2:
+                        status, body = result
+                        extra_hdrs, ctype = None, None
+                    elif len(result) == 3:
+                        status, body, extra_hdrs = result
+                        ctype = None
+                    else:
+                        status, body, ctype, extra_hdrs = result
+                elif isinstance(result, (bytes, bytearray)):
+                    status, body, extra_hdrs, ctype = 200, bytes(result), None, "application/octet-stream"
+                elif isinstance(result, str):
+                    status, body, extra_hdrs, ctype = 200, result, None, "text/plain"
+                else:
+                    status, body, extra_hdrs, ctype = 200, result, None, "application/json"
+
+                if isinstance(body, (bytes, bytearray)):
+                    raw = bytes(body)
+                    resolved_ctype = ctype if ctype is not None else "application/octet-stream"
+                elif isinstance(body, str):
+                    raw = body.encode("utf-8")
+                    resolved_ctype = ctype if ctype is not None else "text/plain; charset=utf-8"
+                else:
+                    raw = json.dumps(body).encode("utf-8")
+                    resolved_ctype = ctype if ctype is not None else "application/json"
+
+                self.send_response(status)
+                hdr_dict = dict(extra_hdrs or {})
+                has_ctype = any(k.lower() == "content-type" for k in hdr_dict)
+                if resolved_ctype and not has_ctype:
+                    self.send_header("Content-Type", resolved_ctype)
+                for k, v in hdr_dict.items():
+                    self.send_header(k, v)
+                if not any(k.lower() == "content-length" for k in hdr_dict):
+                    self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                if raw:
+                    self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                self._dispatch("GET")
+
+            def do_POST(self) -> None:
+                self._dispatch("POST")
+
+            def do_PUT(self) -> None:
+                self._dispatch("PUT")
+
+            def do_DELETE(self) -> None:
+                self._dispatch("DELETE")
+
+            def do_PATCH(self) -> None:
+                self._dispatch("PATCH")
+
+            def do_HEAD(self) -> None:
+                self._dispatch("HEAD")
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+
+    def _resolve(self, req: MockHTTPRequest) -> Any:
+        target = self._exact.get((req.method, req.path))
+        if target is None:
+            target = self._exact.get(("*", req.path))
+        if target is None:
+            for method, prefix, candidate in self._prefixes:
+                if (method == "*" or method == req.method) and req.path.startswith(prefix):
+                    target = candidate
+                    break
+        if target is None:
+            target = self._fallback if self._fallback is not None else self._default_not_found
+        return target(req) if callable(target) else target
+
+    @property
+    def port(self) -> int:
+        return int(self.server.server_address[1])
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def start(self) -> MockHTTPServer:
+        start_test_server(self.server)
+        return self
+
+    def stop(self) -> None:
+        if not self._stopped:
+            self._stopped = True
+            self.server.shutdown()
+            self.server.server_close()
+
+    def __enter__(self) -> MockHTTPServer:
+        return self.start()
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.stop()
 
 
 @cache
