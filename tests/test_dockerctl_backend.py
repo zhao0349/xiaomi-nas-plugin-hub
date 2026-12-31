@@ -435,10 +435,10 @@ class DockerCtlBackendTest(unittest.TestCase):
                     ("HOST_NAMESPACE_DENIED", "services:\n  app:\n    image: alpine\n    network_mode: host\n"),
                     ("DANGEROUS_CAPABILITY_DENIED", "services:\n  app:\n    image: alpine\n    cap_add:\n      - SYS_ADMIN\n"),
                     ("DANGEROUS_CAPABILITY_DENIED", "services:\n  app:\n    image: alpine\n    cap_add:\n      - CAP_NET_ADMIN\n"),
-                    ("COMPOSE_INTERPOLATION_DENIED", '{"services":{"app":{"image":"alpine","cap_add":["${PR30_MISSING:-SYS_ADMIN}"]}}}'),
+                    ("DANGEROUS_CAPABILITY_DENIED", '{"services":{"app":{"image":"alpine","cap_add":["${PR30_MISSING:-SYS_ADMIN}"]}}}'),
                     ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    cap_add:\n      - $PR30_MISSING\n"),
-                    ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    security_opt:\n      - '${OPT:-seccomp:unconfined}'\n"),
-                    ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    volumes:\n      - '/nas/pool0/u10001/data/${ESCAPE:-../../../etc}:/data'\n"),
+                    ("SECURITY_OPT_DOWNGRADE_DENIED", "services:\n  app:\n    image: alpine\n    security_opt:\n      - '${OPT:-seccomp:unconfined}'\n"),
+                    ("SYSTEM_MOUNT_DENIED", "services:\n  app:\n    image: alpine\n    volumes:\n      - '/nas/pool0/u10001/data/${ESCAPE:-../../../etc}:/data'\n"),
                     ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    environment:\n      - GATEWAY_PROXY_TOKEN\n"),
                     ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    environment:\n      GATEWAY_PROXY_TOKEN: null\n"),
                     ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    environment:\n      HUB_SESSION_SECRET:\n"),
@@ -3039,6 +3039,326 @@ class DockerCtlBackendTest(unittest.TestCase):
             failed_items = {i["id"]: i for i in center.list_visible()}
             self.assertEqual(failed_items[f"dockerctl:op:{fail_op_id}"]["status"], "failed")
 
+    def test_compose_scoped_env_resolution_and_host_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount=pool_mount, owner_id="u10001")
+
+            # 1. Valid ${VAR} and ${VAR:-default} resolve strictly from stack env_vars before AST audit
+            src_yaml = (
+                "# Community template comment\n"
+                "services:\n"
+                "  app:\n"
+                "    image: alpine:${APP_TAG:-3.20}\n"
+                "    ports:\n"
+                "      - '${APP_PORT}:80'\n"
+                "    volumes:\n"
+                "      - /nas/pool0/u10001/data/${APP_DIR}:/data\n"
+                "    environment:\n"
+                "      TZ: ${TZ}\n"
+                "      PUID: '${PUID:-1000}'\n"
+                "      DB_PASS: '${DB_PASS}'\n"
+                "      PRICE: '$$99'\n"
+            )
+            env_map = {
+                "APP_PORT": "8095",
+                "APP_DIR": "Apps/demo-app",
+                "TZ": "Asia/Shanghai",
+                "DB_PASS": "s3cr$t!pass",
+            }
+            canonical = audit_and_rewrite_compose_yaml(
+                src_yaml,
+                sandbox,
+                stack_name="demo-app",
+                create_host_dirs=False,
+                env_vars=env_map,
+            )
+            parsed = json.loads(canonical)
+            svc = parsed["services"]["app"]
+            self.assertEqual(svc["image"], "alpine:3.20")
+            self.assertEqual(svc["ports"], ["8095:80"])
+            self.assertEqual(svc["environment"]["TZ"], "Asia/Shanghai")
+            self.assertEqual(svc["environment"]["PUID"], "1000")
+            # Literal $ inside resolved env value and $$ in YAML must be escaped as $$ in canonical compose.yaml
+            self.assertEqual(svc["environment"]["DB_PASS"], "s3cr$$t!pass")
+            self.assertEqual(svc["environment"]["PRICE"], "$$99")
+
+            # 2. Host process os.environ must NEVER leak into Compose variable resolution
+            with mock.patch.dict(os.environ, {"HOST_ONLY_SECRET": "leaked_secret_val"}, clear=False):
+                with self.assertRaises(SecurityBoundaryError) as ctx_undef:
+                    audit_and_rewrite_compose_yaml(
+                        "services:\n  app:\n    image: alpine:3.20\n    environment:\n      SECRET: '${HOST_ONLY_SECRET}'\n",
+                        sandbox,
+                        stack_name="demo-app",
+                        create_host_dirs=False,
+                        env_vars={"TZ": "UTC"},
+                    )
+                self.assertEqual(ctx_undef.exception.code, "COMPOSE_INTERPOLATION_DENIED")
+
+            # 3. Security violations introduced AFTER variable expansion are rejected by AST auditor
+            with self.assertRaises(SecurityBoundaryError) as ctx_bak:
+                audit_and_rewrite_compose_yaml(
+                    "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - '${TARGET_HOST_PATH}:/data'\n",
+                    sandbox,
+                    stack_name="demo-app",
+                    create_host_dirs=False,
+                    env_vars={"TARGET_HOST_PATH": "/nas/pool0/u10001/bak"},
+                )
+            self.assertEqual(ctx_bak.exception.code, "PROTECTED_HOST_PATH_DENIED")
+
+            with self.assertRaises(SecurityBoundaryError) as ctx_cap:
+                audit_and_rewrite_compose_yaml(
+                    "services:\n  app:\n    image: alpine:3.20\n    cap_add:\n      - '${CAP_NAME}'\n",
+                    sandbox,
+                    stack_name="demo-app",
+                    create_host_dirs=False,
+                    env_vars={"CAP_NAME": "SYS_ADMIN"},
+                )
+            self.assertEqual(ctx_cap.exception.code, "DANGEROUS_CAPABILITY_DENIED")
+
+            # 4. External env_file remains rejected
+            with self.assertRaises(SecurityBoundaryError) as ctx_ef:
+                audit_and_rewrite_compose_yaml(
+                    "services:\n  app:\n    image: alpine:3.20\n    env_file:\n      - /etc/environment\n",
+                    sandbox,
+                    stack_name="demo-app",
+                    create_host_dirs=False,
+                    env_vars={},
+                )
+            self.assertEqual(ctx_ef.exception.code, "UNSUPPORTED_COMPOSE_FIELD")
+
+    def test_compose_stack_lifecycle_read_action_pull_down_and_source_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            compose_dir = root / "compose"
+            state_dir = root / "state"
+            recorded_cmds: list[list[str]] = []
+            container_state = {"running": True, "present": True}
+
+            def fake_runner(cmd: list[str], timeout: float) -> tuple[int, str, str]:
+                recorded_cmds.append(list(cmd))
+                exe = Path(cmd[0]).name if cmd else ""
+                if exe == "docker" and len(cmd) > 1 and cmd[1] == "compose" and "version" in cmd:
+                    return 0, "Docker Compose version v2.40.3\n", ""
+                if exe == "docker" and len(cmd) > 1 and cmd[1] == "ps":
+                    if not container_state["present"]:
+                        return 0, "", ""
+                    st = "running" if container_state["running"] else "exited"
+                    row = json.dumps({
+                        "ID": "aaa111222333444",
+                        "Names": "media-app-1",
+                        "Image": "alpine:3.20",
+                        "State": st,
+                        "Status": "Up 10 minutes" if container_state["running"] else "Exited (0) 1 minute ago",
+                        "Ports": "0.0.0.0:8096->80/tcp",
+                    })
+                    return 0, row + "\n", ""
+                if exe == "docker" and len(cmd) > 1 and cmd[1] == "stats":
+                    return 0, "", ""
+                if exe == "docker" and len(cmd) > 1 and cmd[1] == "inspect":
+                    return 0, "aaa111222333444|unless-stopped|media-app|false|false|sha256:abc\n", ""
+                if "compose" in cmd:
+                    if "stop" in cmd:
+                        container_state["running"] = False
+                    elif "start" in cmd or "restart" in cmd or "up" in cmd:
+                        container_state["present"] = True
+                        container_state["running"] = True
+                    elif "down" in cmd:
+                        container_state["present"] = False
+                        container_state["running"] = False
+                    return 0, "ok\n", ""
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=state_dir,
+                compose_dir=compose_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=fake_runner,
+                http_long_op_wait_sec=2.0,
+            )
+            self.addCleanup(dk.close)
+            dk._probe_compose_engine = lambda: (  # type: ignore[method-assign]
+                {"available": True, "source": "native_plugin", "version": "v2.40.3"},
+                ["docker", "compose"],
+                "",
+            )
+
+            ui_dir = root / "dk-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            srv = DockerCtlHTTPServer(
+                ("127.0.0.1", 0),
+                backend=dk,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            start_test_server(srv)
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            toks = _bootstrap_http_tokens(srv.server_address[1])
+            base = toks["base"]
+            hdrs = {"X-Dockerctl-Session": toks["sess"], "X-CSRF-Token": toks["csrf"]}
+            get_hdrs = {"X-Dockerctl-Session": toks["sess"]}
+
+            def _get_json(url: str) -> tuple[int, dict[str, Any]]:
+                req = urllib.request.Request(url, headers=get_hdrs)
+                try:
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as err:
+                    return err.code, json.loads(err.read().decode("utf-8"))
+
+            # 1. Deploy stack with user-authored YAML + scoped .env (including secret)
+            source_yaml = (
+                "# Media stack template\n"
+                "services:\n"
+                "  app:\n"
+                "    image: alpine:${TAG:-3.20}\n"
+                "    ports:\n"
+                "      - '${PORT}:80'\n"
+                "    environment:\n"
+                "      TZ: ${TZ}\n"
+                "      API_TOKEN: ${API_TOKEN}\n"
+            )
+            st_up, body_up = _http_post_json(
+                f"{base}/api/compose/up",
+                {
+                    "stackName": "media-app",
+                    "yaml": source_yaml,
+                    "env": {"PORT": "8096", "TZ": "Asia/Shanghai", "API_TOKEN": "tok-super-secret"},
+                    "waitTimeoutSec": 2.0,
+                },
+                hdrs,
+            )
+            self.assertEqual(st_up, 200, body_up)
+            self.assertTrue(body_up["ok"])
+
+            # Verify private 0600 files on disk
+            stack_dir = compose_dir / "media-app"
+            self.assertTrue((stack_dir / "compose.source.yaml").is_file())
+            self.assertTrue((stack_dir / ".env").is_file())
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE((stack_dir / ".env").stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE((stack_dir / "compose.source.yaml").stat().st_mode), 0o600)
+
+            # 2. Enriched /api/overview includes status, counts, and linked containers
+            st_ov, ov = _get_json(f"{base}/api/overview")
+            self.assertEqual(st_ov, 200)
+            stack_entry = next(s for s in ov["composeStacks"] if s["name"] == "media-app")
+            self.assertEqual(stack_entry["status"], "running")
+            self.assertEqual(stack_entry["serviceCount"], 1)
+            self.assertEqual(stack_entry["runningCount"], 1)
+            self.assertEqual(stack_entry["totalCount"], 1)
+            self.assertTrue(stack_entry["hasEnv"])
+            self.assertEqual(stack_entry["envCount"], 3)
+            self.assertEqual(stack_entry["containers"][0]["name"], "media-app-1")
+
+            # 3. GET /api/compose/stack preserves source YAML and masks secrets by default
+            st_get, detail = _get_json(f"{base}/api/compose/stack?name=media-app")
+            self.assertEqual(st_get, 200)
+            self.assertTrue(detail["hasSourceYaml"])
+            self.assertIn("# Media stack template", detail["yaml"])
+            self.assertIn("${API_TOKEN}", detail["yaml"])
+            env_by_key = {e["key"]: e for e in detail["env"]}
+            self.assertEqual(env_by_key["TZ"]["value"], "Asia/Shanghai")
+            self.assertFalse(env_by_key["TZ"]["masked"])
+            self.assertTrue(env_by_key["API_TOKEN"]["secret"])
+            self.assertTrue(env_by_key["API_TOKEN"]["masked"])
+            self.assertEqual(env_by_key["API_TOKEN"]["value"], "")
+
+            # Explicit reveal=1 returns actual secret
+            st_rev, detail_rev = _get_json(f"{base}/api/compose/stack?name=media-app&reveal=1")
+            self.assertEqual(st_rev, 200)
+            env_rev = {e["key"]: e for e in detail_rev["env"]}
+            self.assertEqual(env_rev["API_TOKEN"]["value"], "tok-super-secret")
+            self.assertFalse(env_rev["API_TOKEN"]["masked"])
+
+            # Updating with keepExisting preserves masked secret without revealing
+            st_keep, _ = _http_post_json(
+                f"{base}/api/compose/up",
+                {
+                    "stackName": "media-app",
+                    "yaml": source_yaml,
+                    "env": [
+                        {"key": "PORT", "value": "8097"},
+                        {"key": "TZ", "value": "UTC"},
+                        {"key": "API_TOKEN", "value": "", "keepExisting": True},
+                    ],
+                    "waitTimeoutSec": 2.0,
+                },
+                hdrs,
+            )
+            self.assertEqual(st_keep, 200)
+            _, detail_after = _get_json(f"{base}/api/compose/stack?name=media-app&reveal=1")
+            env_after = {e["key"]: e for e in detail_after["env"]}
+            self.assertEqual(env_after["API_TOKEN"]["value"], "tok-super-secret")
+            self.assertEqual(env_after["PORT"]["value"], "8097")
+
+            # 4. POST /api/compose/action (stop / start / restart)
+            st_stop, body_stop = _http_post_json(f"{base}/api/compose/action", {"stackName": "media-app", "action": "stop"}, hdrs)
+            self.assertEqual(st_stop, 200)
+            self.assertEqual(body_stop["action"], "stop")
+            self.assertEqual(body_stop["composeStacks"][0]["status"], "stopped")
+
+            st_start, body_start = _http_post_json(f"{base}/api/compose/action", {"stackName": "media-app", "action": "start"}, hdrs)
+            self.assertEqual(st_start, 200)
+            self.assertEqual(body_start["composeStacks"][0]["status"], "running")
+
+            st_bad_act, body_bad_act = _http_post_json(f"{base}/api/compose/action", {"stackName": "media-app", "action": "rm"}, hdrs)
+            self.assertEqual(st_bad_act, 400)
+            self.assertEqual(body_bad_act["errorCode"], "INVALID_COMPOSE_ACTION")
+
+            # 5. POST /api/compose/pull runs pull then up -d with operation tracking
+            recorded_cmds.clear()
+            st_pull, body_pull = _http_post_json(
+                f"{base}/api/compose/pull",
+                {"stackName": "media-app", "waitTimeoutSec": 2.0},
+                hdrs,
+            )
+            self.assertEqual(st_pull, 200, body_pull)
+            self.assertEqual(body_pull["operationStatus"], "succeeded")
+            compose_subcmds = [c[-1] if c[-1] in ("pull", "up", "-d") else c for c in recorded_cmds if "compose" in c]
+            self.assertTrue(any("pull" in c for c in recorded_cmds if "compose" in c))
+            self.assertTrue(any("up" in c and "-d" in c for c in recorded_cmds if "compose" in c))
+            self.assertTrue(compose_subcmds)
+
+            # 6. POST /api/compose/down never passes --volumes or -v; supports removeConfig=False and True
+            recorded_cmds.clear()
+            st_down1, body_down1 = _http_post_json(
+                f"{base}/api/compose/down",
+                {"stackName": "media-app", "removeConfig": False, "waitTimeoutSec": 2.0},
+                hdrs,
+            )
+            self.assertEqual(st_down1, 200, body_down1)
+            self.assertFalse(body_down1["removedConfig"])
+            down_cmds = [c for c in recorded_cmds if "down" in c]
+            self.assertEqual(len(down_cmds), 1)
+            self.assertNotIn("--volumes", down_cmds[0])
+            self.assertNotIn("-v", down_cmds[0])
+            self.assertTrue((stack_dir / "compose.yaml").is_file())
+
+            st_down2, body_down2 = _http_post_json(
+                f"{base}/api/compose/down",
+                {"stackName": "media-app", "removeConfig": True, "waitTimeoutSec": 2.0},
+                hdrs,
+            )
+            self.assertEqual(st_down2, 200, body_down2)
+            self.assertTrue(body_down2["removedConfig"])
+            self.assertFalse(stack_dir.exists())
+            self.assertEqual(body_down2["composeStacks"], [])
+
+            st_404, body_404 = _get_json(f"{base}/api/compose/stack?name=media-app")
+            self.assertEqual(st_404, 404)
+            self.assertEqual(body_404["errorCode"], "COMPOSE_STACK_NOT_FOUND")
 
 
 if __name__ == "__main__":

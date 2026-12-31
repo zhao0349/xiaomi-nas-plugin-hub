@@ -781,10 +781,44 @@ export interface DockerImageItem {
   inUse: boolean;
 }
 
+export type DockerComposeStackStatus = 'running' | 'partial' | 'stopped' | 'empty';
+
+export interface DockerComposeStackContainerSummary {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  statusText: string;
+  ports: string;
+}
+
+export interface DockerComposeEnvEntry {
+  key: string;
+  value: string;
+  secret: boolean;
+  masked: boolean;
+}
+
 export interface DockerComposeStackItem {
   name: string;
   updatedAt: number;
   pendingUpdate?: boolean;
+  status?: DockerComposeStackStatus;
+  serviceCount?: number;
+  runningCount?: number;
+  totalCount?: number;
+  hasEnv?: boolean;
+  envCount?: number;
+  containers?: DockerComposeStackContainerSummary[];
+}
+
+export interface DockerComposeStackDetail {
+  stack: DockerComposeStackItem;
+  yaml: string;
+  hasSourceYaml: boolean;
+  pendingUpdate: boolean;
+  candidateYaml?: string;
+  env: DockerComposeEnvEntry[];
 }
 
 export interface DockerUnconfirmedComposeDeploymentItem {
@@ -855,7 +889,7 @@ export interface DockerHostPrivilegeFinding {
 }
 
 export interface DockerHostPrivilegeConfirmPayload {
-  actionKind: 'compose_up' | 'compose_engine_install';
+  actionKind: 'compose_up' | 'compose_pull' | 'compose_engine_install';
   message: string;
   warning: string;
   findings: DockerHostPrivilegeFinding[];
@@ -1174,7 +1208,7 @@ function normalizeDockerFindingsList(rawFindings: unknown): DockerHostPrivilegeF
 
 export function parseHostPrivilegeConfirmPayload(
   raw: unknown,
-  fallbackActionKind: 'compose_up' | 'compose_engine_install',
+  fallbackActionKind: 'compose_up' | 'compose_pull' | 'compose_engine_install',
 ): DockerHostPrivilegeConfirmPayload | null {
   if (!raw || typeof raw !== 'object') {
     return null;
@@ -1184,7 +1218,9 @@ export function parseHostPrivilegeConfirmPayload(
     return null;
   }
   const actionKind =
-    obj.actionKind === 'compose_engine_install' || obj.actionKind === 'compose_up'
+    obj.actionKind === 'compose_engine_install' ||
+    obj.actionKind === 'compose_up' ||
+    obj.actionKind === 'compose_pull'
       ? obj.actionKind
       : fallbackActionKind;
   const findings = normalizeDockerFindingsList(obj.findings);
@@ -1370,6 +1406,81 @@ export function normalizeDockerComposeEnginePayload(
   };
 }
 
+function normalizeDockerComposeStackItem(raw: Record<string, unknown>): DockerComposeStackItem {
+  const updatedAt = Number(raw.updatedAt ?? 0);
+  const rawStatus = String(raw.status ?? '').trim().toLowerCase();
+  const status: DockerComposeStackStatus =
+    rawStatus === 'running' || rawStatus === 'partial' || rawStatus === 'stopped' || rawStatus === 'empty'
+      ? rawStatus
+      : 'empty';
+  const serviceCount = Number(raw.serviceCount ?? 0);
+  const runningCount = Number(raw.runningCount ?? 0);
+  const totalCount = Number(raw.totalCount ?? 0);
+  const envCount = Number(raw.envCount ?? 0);
+  const containers: DockerComposeStackContainerSummary[] = Array.isArray(raw.containers)
+    ? raw.containers
+        .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+        .map((c) => ({
+          id: String(c.id ?? ''),
+          name: String(c.name ?? ''),
+          image: String(c.image ?? ''),
+          state: String(c.state ?? 'exited'),
+          statusText: String(c.statusText ?? ''),
+          ports: String(c.ports ?? '-'),
+        }))
+        .filter((c) => Boolean(c.name || c.id))
+    : [];
+  const entry: DockerComposeStackItem = {
+    name: String(raw.name ?? ''),
+    updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
+    status,
+    serviceCount: Number.isFinite(serviceCount) && serviceCount >= 0 ? serviceCount : 0,
+    runningCount: Number.isFinite(runningCount) && runningCount >= 0 ? runningCount : 0,
+    totalCount: Number.isFinite(totalCount) && totalCount >= 0 ? totalCount : containers.length,
+    hasEnv: Boolean(raw.hasEnv || envCount > 0),
+    envCount: Number.isFinite(envCount) && envCount >= 0 ? envCount : 0,
+    containers,
+  };
+  if (raw.pendingUpdate === true) {
+    entry.pendingUpdate = true;
+  }
+  return entry;
+}
+
+export function normalizeDockerComposeStackDetail(raw: unknown): DockerComposeStackDetail | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const stackObj = obj.stack && typeof obj.stack === 'object' ? (obj.stack as Record<string, unknown>) : null;
+  if (!stackObj) {
+    return null;
+  }
+  const stack = normalizeDockerComposeStackItem(stackObj);
+  if (!stack.name) {
+    return null;
+  }
+  const env: DockerComposeEnvEntry[] = Array.isArray(obj.env)
+    ? obj.env
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => ({
+          key: String(item.key ?? ''),
+          value: String(item.value ?? ''),
+          secret: Boolean(item.secret),
+          masked: Boolean(item.masked),
+        }))
+        .filter((item) => Boolean(item.key))
+    : [];
+  return {
+    stack,
+    yaml: typeof obj.yaml === 'string' ? obj.yaml : '',
+    hasSourceYaml: Boolean(obj.hasSourceYaml),
+    pendingUpdate: Boolean(obj.pendingUpdate),
+    candidateYaml: typeof obj.candidateYaml === 'string' ? obj.candidateYaml : undefined,
+    env,
+  };
+}
+
 export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSnapshot | null {
   if (!data || typeof data !== 'object') {
     return null;
@@ -1443,17 +1554,7 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
   const composeStacks: DockerComposeStackItem[] = Array.isArray(obj.composeStacks)
     ? obj.composeStacks
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-        .map((raw) => {
-          const updatedAt = Number(raw.updatedAt ?? 0);
-          const entry: DockerComposeStackItem = {
-            name: String(raw.name ?? ''),
-            updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
-          };
-          if (raw.pendingUpdate === true) {
-            entry.pendingUpdate = true;
-          }
-          return entry;
-        })
+        .map((raw) => normalizeDockerComposeStackItem(raw))
         .filter((s) => Boolean(s.name))
     : [];
   const unconfirmedComposeDeployments: DockerUnconfirmedComposeDeploymentItem[] = Array.isArray(

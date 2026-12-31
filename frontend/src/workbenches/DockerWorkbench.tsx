@@ -49,6 +49,7 @@ import {
   isHostPrivilegeStateConflict,
   isProtectedDockerContainer,
   normalizeDockerComposeEnginePayload,
+  normalizeDockerComposeStackDetail,
   normalizeDockerHostPrivilegeChallenge,
   normalizeDockerHostPrivilegePayload,
   normalizeDockerNetworksPayload,
@@ -259,6 +260,24 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [composeStacks, setComposeStacks] = useState<DockerComposeStackItem[]>(
     () => initialLiveSnapshot?.composeStacks ?? [],
   );
+  const [selectedComposeStack, setSelectedComposeStack] = useState<string | null>(null);
+  const [composeStackLoading, setComposeStackLoading] = useState(false);
+  const [composeEnvRows, setComposeEnvRows] = useState<
+    Array<{
+      id: string;
+      key: string;
+      value: string;
+      secret: boolean;
+      masked: boolean;
+      keepExisting: boolean;
+    }>
+  >([]);
+  const [composeEnvRevealed, setComposeEnvRevealed] = useState(false);
+  const [composeStackHasSourceYaml, setComposeStackHasSourceYaml] = useState(true);
+  const [composeStackPendingCandidate, setComposeStackPendingCandidate] = useState<string | null>(null);
+  const [composeDownTarget, setComposeDownTarget] = useState<DockerComposeStackItem | null>(null);
+  const [composeDownRemoveConfig, setComposeDownRemoveConfig] = useState(false);
+  const composeEnvRowSeqRef = useRef(0);
   const [unconfirmedComposeDeployments, setUnconfirmedComposeDeployments] = useState<
     DockerUnconfirmedComposeDeploymentItem[]
   >(() => initialLiveSnapshot?.unconfirmedComposeDeployments ?? []);
@@ -341,6 +360,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     payload: DockerHostPrivilegeConfirmPayload;
     stackName?: string;
     yaml?: string;
+    envPayload?: Array<{ key: string; value: string; keepExisting?: boolean }>;
     customUrl?: string;
     customSha256?: string;
   } | null>(null);
@@ -431,9 +451,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     Map<
       string,
       {
-        kind: 'compose_up' | 'compose_engine_install';
+        kind: 'compose_up' | 'compose_pull' | 'compose_down' | 'compose_engine_install';
         stackName?: string;
         yaml?: string;
+        envPayload?: Array<{ key: string; value: string; keepExisting?: boolean }>;
         customUrl?: string;
         customSha256?: string;
         confirmedSha256?: string;
@@ -1220,6 +1241,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           } else if (operation.kind === 'compose_up') {
             refreshScope = mergeRefreshScope(refreshScope, 'overview');
             setStatusNotice(`已验证并部署 Compose 编排栈：${operation.target}`);
+          } else if (operation.kind === 'compose_pull') {
+            refreshScope = mergeRefreshScope(refreshScope, 'overview');
+            setStatusNotice(`已完成 Compose 编排栈拉取与更新：${operation.target}`);
+          } else if (operation.kind === 'compose_down') {
+            refreshScope = mergeRefreshScope(refreshScope, 'overview');
+            setStatusNotice(`已停止并清理 Compose 编排栈：${operation.target}（数据卷已保留）`);
           } else if (operation.kind === 'compose_engine_install') {
             refreshScope = mergeRefreshScope(refreshScope, 'compose_engine');
             setComposeCustomOpen(false);
@@ -1229,20 +1256,29 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           }
         } else if (
           operation.errorCode === 'HOST_PRIVILEGE_CONFIRM_REQUIRED' &&
-          (operation.kind === 'compose_up' || operation.kind === 'compose_engine_install')
+          (operation.kind === 'compose_up' ||
+            operation.kind === 'compose_pull' ||
+            operation.kind === 'compose_engine_install')
         ) {
           const fallbackKind =
-            operation.kind === 'compose_engine_install' ? 'compose_engine_install' : 'compose_up';
+            operation.kind === 'compose_engine_install'
+              ? 'compose_engine_install'
+              : operation.kind === 'compose_pull'
+                ? 'compose_pull'
+                : 'compose_up';
           const confirmPayload = parseHostPrivilegeConfirmPayload(res.data, fallbackKind);
           if (
             confirmPayload && (!pendingCtx?.confirmHostPrivilege ||
               needsNewComposeDigestConfirmation(confirmPayload, pendingCtx.confirmedSha256)) &&
-            (operation.kind === 'compose_engine_install' || pendingCtx?.yaml)
+            (operation.kind === 'compose_engine_install' ||
+              operation.kind === 'compose_pull' ||
+              pendingCtx?.yaml)
           ) {
             setHostPrivConfirm({
               payload: confirmPayload,
-              stackName: pendingCtx?.stackName,
+              stackName: pendingCtx?.stackName ?? operation.target,
               yaml: pendingCtx?.yaml,
+              envPayload: pendingCtx?.envPayload,
               customUrl: pendingCtx?.customUrl,
               customSha256: pendingCtx?.customSha256,
             });
@@ -1306,7 +1342,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   }, [fetchLiveComposeEngine, fetchLiveImages, fetchLiveOverview, hasTrackedOperations, refreshNotifications, scheduleNotificationRefresh]);
 
   const activePullOrComposeOp = useMemo(
-    () => findConflictingOperation(operations, { kinds: ['pull_image', 'compose_up', 'container_upgrade'] }),
+    () =>
+      findConflictingOperation(operations, {
+        kinds: ['pull_image', 'compose_up', 'compose_pull', 'compose_down', 'container_upgrade'],
+      }),
     [operations],
   );
   const activeComposeEngineOp = useMemo(
@@ -2531,11 +2570,315 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
   };
 
+  const buildComposeEnvPayload = () =>
+    composeEnvRows
+      .map((row) => ({
+        key: row.key.trim(),
+        value: row.value,
+        ...(row.keepExisting ? { keepExisting: true } : {}),
+      }))
+      .filter((row) => Boolean(row.key));
+
+  const loadComposeStackDetail = async (
+    stackName: string,
+    opts?: { reveal?: boolean; switchTab?: boolean },
+  ) => {
+    const cleaned = stackName.trim().toLowerCase();
+    if (!cleaned) {
+      return;
+    }
+    if (opts?.switchTab) {
+      setActiveTab('compose');
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setComposeStackName(cleaned);
+      setStatusNotice(formatBackendUnavailableMessage(`读取 Compose 编排栈 ${cleaned}`));
+      return;
+    }
+    setComposeStackLoading(true);
+    try {
+      const revealFlag = opts?.reveal ? '&reveal=1' : '';
+      const res = await workbenchApiGet<Record<string, unknown>>(
+        ctx,
+        `/api/compose/stack?name=${encodeURIComponent(cleaned)}${revealFlag}`,
+      );
+      if (!res.ok || !res.data) {
+        const errCode =
+          res.data && typeof res.data.errorCode === 'string' ? res.data.errorCode : '';
+        if (errCode === 'COMPOSE_STACK_NOT_FOUND') {
+          setSelectedComposeStack(null);
+          setComposeStackName(cleaned);
+          setStatusNotice(
+            `编排栈「${cleaned}」尚未由本控制台纳管；可在此粘贴其 docker-compose.yml 后部署接管`,
+          );
+          return;
+        }
+        setStatusNotice(res.error || `读取 Compose 编排栈 ${cleaned} 失败`);
+        return;
+      }
+      const detail = normalizeDockerComposeStackDetail(res.data);
+      if (!detail) {
+        setStatusNotice(`解析 Compose 编排栈 ${cleaned} 详情失败`);
+        return;
+      }
+      setSelectedComposeStack(detail.stack.name);
+      setComposeStackName(detail.stack.name);
+      setComposeYaml(detail.yaml);
+      setComposeStackHasSourceYaml(detail.hasSourceYaml);
+      setComposeStackPendingCandidate(detail.candidateYaml ?? null);
+      setComposeEnvRevealed(Boolean(opts?.reveal));
+      setComposeEnvRows(
+        detail.env.map((entry) => {
+          composeEnvRowSeqRef.current += 1;
+          return {
+            id: `env-${composeEnvRowSeqRef.current}`,
+            key: entry.key,
+            value: entry.value,
+            secret: entry.secret,
+            masked: entry.masked,
+            keepExisting: entry.masked,
+          };
+        }),
+      );
+      setStatusNotice(`已加载 Compose 编排栈：${detail.stack.name}`);
+    } finally {
+      setComposeStackLoading(false);
+    }
+  };
+
+  const handleNewComposeStack = () => {
+    setSelectedComposeStack(null);
+    setComposeStackName('');
+    setComposeYaml('');
+    setComposeEnvRows([]);
+    setComposeEnvRevealed(false);
+    setComposeStackHasSourceYaml(true);
+    setComposeStackPendingCandidate(null);
+    setStatusNotice('已切换为新建 Compose 编排栈');
+  };
+
+  const handleAddComposeEnvRow = () => {
+    composeEnvRowSeqRef.current += 1;
+    setComposeEnvRows((prev) => [
+      ...prev,
+      {
+        id: `env-${composeEnvRowSeqRef.current}`,
+        key: '',
+        value: '',
+        secret: false,
+        masked: false,
+        keepExisting: false,
+      },
+    ]);
+  };
+
+  const handleUpdateComposeEnvRow = (
+    rowId: string,
+    field: 'key' | 'value',
+    nextVal: string,
+  ) => {
+    setComposeEnvRows((prev) =>
+      prev.map((row) => {
+        if (row.id !== rowId) {
+          return row;
+        }
+        if (field === 'key') {
+          return { ...row, key: nextVal, keepExisting: false };
+        }
+        return { ...row, value: nextVal, masked: false, keepExisting: false };
+      }),
+    );
+  };
+
+  const handleRemoveComposeEnvRow = (rowId: string) => {
+    setComposeEnvRows((prev) => prev.filter((row) => row.id !== rowId));
+  };
+
+  const handleToggleComposeEnvReveal = () => {
+    if (!selectedComposeStack) {
+      setComposeEnvRevealed((prev) => !prev);
+      return;
+    }
+    void loadComposeStackDetail(selectedComposeStack, { reveal: !composeEnvRevealed });
+  };
+
+  const handleComposeStackAction = async (
+    stackName: string,
+    action: 'start' | 'stop' | 'restart',
+  ) => {
+    const labelMap: Record<'start' | 'stop' | 'restart', string> = {
+      start: '启动',
+      stop: '停止',
+      restart: '重启',
+    };
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatBackendUnavailableMessage(`${labelMap[action]} Compose 编排栈 ${stackName}`));
+      return;
+    }
+    setMutationBusy(true);
+    setStatusNotice(`正在${labelMap[action]} Compose 栈 ${stackName}…`);
+    try {
+      const res = await workbenchApiPost<Record<string, unknown>>(ctx, '/api/compose/action', {
+        stackName,
+        action,
+      });
+      if (!res.ok) {
+        setStatusNotice(res.error || `${labelMap[action]} Compose 栈 ${stackName} 失败`);
+        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        return;
+      }
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setStatusNotice(`已${labelMap[action]} Compose 编排栈：${stackName}`);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handlePullComposeStack = async (
+    stackName: string,
+    opts?: { confirmHostPrivilege?: boolean },
+  ) => {
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatBackendUnavailableMessage(`拉取并更新 Compose 编排栈 ${stackName}`));
+      return;
+    }
+    setMutationBusy(true);
+    setStatusNotice(`正在拉取镜像并更新 Compose 栈 ${stackName}…`);
+    try {
+      const res = await workbenchApiPost<
+        Record<string, unknown> & {
+          ok?: boolean;
+          accepted?: boolean;
+          operationId?: string;
+          operationStatus?: string;
+        }
+      >(ctx, '/api/compose/pull', {
+        stackName,
+        confirmHostPrivilege: Boolean(opts?.confirmHostPrivilege),
+        waitTimeoutSec: 0.4,
+      });
+      if (!res.ok || !res.data) {
+        const conflictOp = extractActiveOperationFromPayload(res.data);
+        if (conflictOp) {
+          recordIncomingOperation(conflictOp);
+        } else {
+          scheduleNotificationRefresh();
+        }
+        const confirmPayload = parseHostPrivilegeConfirmPayload(res.data, 'compose_pull');
+        if (confirmPayload && !opts?.confirmHostPrivilege) {
+          setHostPrivConfirm({
+            payload: confirmPayload,
+            stackName,
+          });
+          setStatusNotice('检测到高权限 Compose 能力，请核对风险弹窗并确认后拉取更新');
+          return;
+        }
+        setStatusNotice(res.error || `拉取更新 Compose 栈 ${stackName} 失败`);
+        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        return;
+      }
+      if (res.data.accepted || (res.data.operationId && res.data.operationStatus !== 'succeeded')) {
+        const acceptedOp = extractActiveOperationFromPayload(res.data);
+        if (acceptedOp) {
+          pendingOpContextRef.current.set(acceptedOp.operationId, {
+            kind: 'compose_pull',
+            stackName,
+            confirmHostPrivilege: Boolean(opts?.confirmHostPrivilege),
+          });
+          recordIncomingOperation(acceptedOp);
+        }
+        setStatusNotice(`已转入后台拉取并更新 Compose 栈：${stackName}`);
+        return;
+      }
+      scheduleNotificationRefresh();
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setStatusNotice(`已完成 Compose 编排栈拉取与更新：${stackName}`);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleConfirmComposeDown = async () => {
+    const target = composeDownTarget;
+    if (!target) {
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatBackendUnavailableMessage(`清理 Compose 编排栈 ${target.name}`));
+      return;
+    }
+    const removeConfig = composeDownRemoveConfig;
+    setMutationBusy(true);
+    setStatusNotice(`正在停止并清理 Compose 栈 ${target.name}…`);
+    try {
+      const res = await workbenchApiPost<
+        Record<string, unknown> & {
+          ok?: boolean;
+          accepted?: boolean;
+          operationId?: string;
+          operationStatus?: string;
+        }
+      >(ctx, '/api/compose/down', {
+        stackName: target.name,
+        removeConfig,
+        waitTimeoutSec: 0.4,
+      });
+      if (!res.ok || !res.data) {
+        const conflictOp = extractActiveOperationFromPayload(res.data);
+        if (conflictOp) {
+          recordIncomingOperation(conflictOp);
+        }
+        setStatusNotice(res.error || `清理 Compose 栈 ${target.name} 失败`);
+        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        return;
+      }
+      setComposeDownTarget(null);
+      setComposeDownRemoveConfig(false);
+      if (removeConfig && selectedComposeStack === target.name) {
+        setSelectedComposeStack(null);
+        setComposeStackName('');
+        setComposeYaml('');
+        setComposeEnvRows([]);
+      }
+      if (res.data.accepted || (res.data.operationId && res.data.operationStatus !== 'succeeded')) {
+        const acceptedOp = extractActiveOperationFromPayload(res.data);
+        if (acceptedOp) {
+          pendingOpContextRef.current.set(acceptedOp.operationId, {
+            kind: 'compose_down',
+            stackName: target.name,
+          });
+          recordIncomingOperation(acceptedOp);
+        }
+        setStatusNotice(`已转入后台清理 Compose 栈：${target.name}`);
+        return;
+      }
+      scheduleNotificationRefresh();
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setStatusNotice(
+        removeConfig
+          ? `已停止并移除 Compose 编排栈及配置：${target.name}（数据卷已保留）`
+          : `已停止并清理 Compose 编排栈容器与网络：${target.name}（配置与数据卷已保留）`,
+      );
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
   const handleDeployCompose = async (
-    opts?: { confirmHostPrivilege?: boolean; stackNameOverride?: string; yamlOverride?: string },
+    opts?: {
+      confirmHostPrivilege?: boolean;
+      stackNameOverride?: string;
+      yamlOverride?: string;
+      envOverride?: Array<{ key: string; value: string; keepExisting?: boolean }>;
+    },
   ) => {
     const resolvedStack = (opts?.stackNameOverride ?? inferStackName()).trim().toLowerCase();
     const targetYaml = opts?.yamlOverride ?? composeYaml;
+    const targetEnv = opts?.envOverride ?? buildComposeEnvPayload();
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
       setStatusNotice(
@@ -2560,6 +2903,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       >(ctx, '/api/compose/up', {
         stackName: resolvedStack,
         yaml: targetYaml,
+        env: targetEnv,
         confirmHostPrivilege: Boolean(opts?.confirmHostPrivilege),
         waitTimeoutSec: 0.4,
       });
@@ -2576,6 +2920,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             payload: confirmPayload,
             stackName: resolvedStack,
             yaml: targetYaml,
+            envPayload: targetEnv,
           });
           setStatusNotice('检测到高权限 Compose 能力，请核对风险弹窗并确认后执行');
           return;
@@ -2591,13 +2936,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             kind: 'compose_up',
             stackName: resolvedStack,
             yaml: targetYaml,
+            envPayload: targetEnv,
             confirmHostPrivilege: Boolean(opts?.confirmHostPrivilege),
           });
           recordIncomingOperation(acceptedOp);
         }
+        setSelectedComposeStack(resolvedStack);
         setStatusNotice(`已转入后台部署 Compose 栈：${resolvedStack}`);
         return;
       }
+      setSelectedComposeStack(resolvedStack);
       scheduleNotificationRefresh();
       await fetchLiveOverview({ clearNoticeOnSuccess: false });
       setStatusNotice(`已验证并部署 Compose 编排栈：${resolvedStack}`);
@@ -2742,10 +3090,18 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       });
       return;
     }
+    if (current.payload.actionKind === 'compose_pull') {
+      const targetStack = current.stackName ?? current.payload.stackName ?? '';
+      if (targetStack) {
+        await handlePullComposeStack(targetStack, { confirmHostPrivilege: true });
+      }
+      return;
+    }
     await handleDeployCompose({
       confirmHostPrivilege: true,
       stackNameOverride: current.stackName ?? current.payload.stackName,
       yamlOverride: current.yaml,
+      envOverride: current.envPayload,
     });
   };
 
@@ -3483,21 +3839,38 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                           <span>重启</span>
                         </button>
                       ) : null}
-                      <button
-                        id={`docker-upgrade-btn-${container.name}`}
-                        type="button"
-                        className="hg-btn"
-                        disabled={!upgradeEligibility.supported || mutationBusy || Boolean(activePullOrComposeOp)}
-                        title={
-                          upgradeEligibility.reason ||
-                          '拉取目标镜像并按原配置安全重建升级容器（自动核验健康并保留回滚能力）'
-                        }
-                        onClick={() => handleOpenUpgradeModal(container)}
-                        data-testid={`docker-upgrade-btn-${container.name}`}
-                      >
-                        <HyperGlassIcon name="upgrade-arrow" size={15} />
-                        <span>升级</span>
-                      </button>
+                      {container.composeProject ? (
+                        <button
+                          id={`docker-upgrade-btn-${container.name}`}
+                          type="button"
+                          className="hg-btn"
+                          disabled={mutationBusy || composeStackLoading}
+                          title={`跳转到「Compose 编排」页管理编排栈 ${container.composeProject}`}
+                          onClick={() =>
+                            void loadComposeStackDetail(container.composeProject!, { switchTab: true })
+                          }
+                          data-testid={`docker-upgrade-btn-${container.name}`}
+                        >
+                          <HyperGlassIcon name="compose-topology" size={15} />
+                          <span>管理栈</span>
+                        </button>
+                      ) : (
+                        <button
+                          id={`docker-upgrade-btn-${container.name}`}
+                          type="button"
+                          className="hg-btn"
+                          disabled={!upgradeEligibility.supported || mutationBusy || Boolean(activePullOrComposeOp)}
+                          title={
+                            upgradeEligibility.reason ||
+                            '拉取目标镜像并按原配置安全重建升级容器（自动核验健康并保留回滚能力）'
+                          }
+                          onClick={() => handleOpenUpgradeModal(container)}
+                          data-testid={`docker-upgrade-btn-${container.name}`}
+                        >
+                          <HyperGlassIcon name="upgrade-arrow" size={15} />
+                          <span>升级</span>
+                        </button>
+                      )}
                       <button
                         id={`docker-remove-container-btn-${container.name}`}
                         type="button"
@@ -3882,6 +4255,174 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 </div>
               ) : null}
             </div>
+            <div className="hg-modal-info-box hg-compose-stacks-card" data-testid="docker-compose-stack-list">
+              <div className="hg-wb-toolbar">
+                <div className="hg-dm-panel-title-wrap">
+                  <span className="hg-dm-section-icon">
+                    <HyperGlassIcon name="compose-topology" size={17} />
+                  </span>
+                  <h4 className="hg-dm-panel-title">已管理 Compose 编排栈</h4>
+                  <span className="hg-dm-status-pill hg-pill-system hg-tabular-nums">
+                    {composeStacks.length} 个
+                  </span>
+                </div>
+                <div className="hg-wb-actions">
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-sm"
+                    disabled={mutationBusy || composeStackLoading}
+                    onClick={handleNewComposeStack}
+                    data-testid="docker-compose-new-stack-btn"
+                  >
+                    <HyperGlassIcon name="plus" size={14} />
+                    <span>新建编排栈</span>
+                  </button>
+                </div>
+              </div>
+              {composeStacks.length === 0 ? (
+                <div className="hg-wb-muted-text" style={{ fontSize: 13 }}>
+                  尚未部署受管 Compose 编排栈。可在下方编辑 YAML 与栈内 .env 变量后直接部署。
+                </div>
+              ) : (
+                <div className="hg-compose-stack-list">
+                  {composeStacks.map((stack) => {
+                    const isSelected = selectedComposeStack === stack.name;
+                    const statusLabel =
+                      stack.status === 'running'
+                        ? '● 运行中'
+                        : stack.status === 'partial'
+                          ? '◐ 部分运行'
+                          : stack.status === 'stopped'
+                            ? '○ 已停止'
+                            : '○ 未启动';
+                    const statusPillClass =
+                      stack.status === 'running'
+                        ? 'hg-pill-ok'
+                        : stack.status === 'partial'
+                          ? 'hg-pill-warn'
+                          : 'hg-pill-neutral';
+                    const actionDisabled =
+                      mutationBusy || Boolean(activePullOrComposeOp) || composeStackLoading;
+                    return (
+                      <div
+                        key={stack.name}
+                        className={`hg-compose-stack-row${isSelected ? ' is-selected' : ''}`}
+                        data-testid={`docker-compose-stack-row-${stack.name}`}
+                      >
+                        <div className="hg-compose-stack-main">
+                          <div className="hg-compose-stack-head">
+                            <span className="hg-dm-drive-model">{stack.name}</span>
+                            <span
+                              className={`hg-dm-status-pill ${statusPillClass}`}
+                              data-testid={`docker-compose-stack-status-${stack.name}`}
+                            >
+                              {statusLabel}
+                            </span>
+                            {stack.hasEnv ? (
+                              <span
+                                className="hg-dm-status-pill hg-pill-system hg-tabular-nums"
+                                title="已配置栈内独立 .env 变量文件"
+                              >
+                                .env · {stack.envCount ?? 0}
+                              </span>
+                            ) : null}
+                            {stack.pendingUpdate ? (
+                              <span className="hg-dm-status-pill hg-pill-warn">更新待确认</span>
+                            ) : null}
+                          </div>
+                          <div className="hg-dm-docker-meta hg-tabular-nums">
+                            <span>服务 {stack.serviceCount ?? 0} 个</span>
+                            <span>·</span>
+                            <span>
+                              容器 {stack.runningCount ?? 0}/{stack.totalCount ?? 0} 运行中
+                            </span>
+                            {stack.containers && stack.containers.length > 0 ? (
+                              <>
+                                <span>·</span>
+                                <span>
+                                  {stack.containers
+                                    .slice(0, 3)
+                                    .map((c) => c.name)
+                                    .join('、')}
+                                  {stack.containers.length > 3
+                                    ? ` 等 ${stack.containers.length} 个`
+                                    : ''}
+                                </span>
+                              </>
+                            ) : null}
+                          </div>
+                        </div>
+                        <div className="hg-wb-actions">
+                          <button
+                            type="button"
+                            className={`hg-btn hg-btn-sm${isSelected ? ' hg-btn-primary' : ''}`}
+                            disabled={composeStackLoading}
+                            onClick={() => void loadComposeStackDetail(stack.name)}
+                            data-testid={`docker-compose-edit-btn-${stack.name}`}
+                          >
+                            <span>{isSelected ? '编辑中' : '编辑'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm"
+                            disabled={actionDisabled || stack.status === 'running'}
+                            onClick={() => void handleComposeStackAction(stack.name, 'start')}
+                            data-testid={`docker-compose-start-btn-${stack.name}`}
+                          >
+                            <HyperGlassIcon name="play" size={14} />
+                            <span>启动</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm"
+                            disabled={actionDisabled || (stack.runningCount ?? 0) === 0}
+                            onClick={() => void handleComposeStackAction(stack.name, 'stop')}
+                            data-testid={`docker-compose-stop-btn-${stack.name}`}
+                          >
+                            <HyperGlassIcon name="pause" size={14} />
+                            <span>停止</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm"
+                            disabled={actionDisabled || (stack.totalCount ?? 0) === 0}
+                            onClick={() => void handleComposeStackAction(stack.name, 'restart')}
+                            data-testid={`docker-compose-restart-btn-${stack.name}`}
+                          >
+                            <HyperGlassIcon name="refresh" size={14} />
+                            <span>重启</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm"
+                            disabled={actionDisabled}
+                            onClick={() => void handlePullComposeStack(stack.name)}
+                            data-testid={`docker-compose-pull-btn-${stack.name}`}
+                          >
+                            <HyperGlassIcon name="upgrade-arrow" size={14} />
+                            <span>拉取更新</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="hg-btn hg-btn-sm hg-btn-danger-subtle"
+                            disabled={actionDisabled}
+                            onClick={() => {
+                              setComposeDownRemoveConfig(false);
+                              setComposeDownTarget(stack);
+                            }}
+                            data-testid={`docker-compose-down-btn-${stack.name}`}
+                          >
+                            <HyperGlassIcon name="trash-uninstall" size={14} />
+                            <span>清理</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             <div className="hg-modal-info-box hg-compose-editor-card">
               <div className="hg-wb-toolbar">
                 <div>
@@ -3895,15 +4436,53 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   <button
                     type="button"
                     className="hg-btn hg-btn-primary"
-                    disabled={!composeYaml.trim() || Boolean(activePullOrComposeOp) || mutationBusy}
+                    disabled={
+                      !composeYaml.trim() ||
+                      Boolean(activePullOrComposeOp) ||
+                      mutationBusy ||
+                      composeStackLoading
+                    }
                     onClick={() => void handleDeployCompose()}
                     data-testid="docker-compose-deploy-btn"
                   >
                     <HyperGlassIcon name="check-circle" size={15} />
-                    <span>{activePullOrComposeOp?.kind === 'compose_up' ? '正在部署编排…' : '验证并部署 Compose'}</span>
+                    <span>
+                      {activePullOrComposeOp?.kind === 'compose_up'
+                        ? '正在部署编排…'
+                        : activePullOrComposeOp?.kind === 'compose_pull'
+                          ? '正在拉取更新…'
+                          : activePullOrComposeOp?.kind === 'compose_down'
+                            ? '正在清理编排栈…'
+                            : '验证并部署 Compose'}
+                    </span>
                   </button>
                 </div>
               </div>
+              {composeStackLoading ? (
+                <div className="hg-wb-muted-text" style={{ fontSize: 13 }}>
+                  正在加载编排栈配置与环境变量…
+                </div>
+              ) : null}
+              {selectedComposeStack && !composeStackHasSourceYaml ? (
+                <div className="hg-modal-info-box" style={{ fontSize: 12.5 }}>
+                  该编排栈为旧版本部署，未单独保存原始模板，当前展示的是已审计规范化后的 compose.yaml；重新部署后将自动保留您编写的源模板与变量引用。
+                </div>
+              ) : null}
+              {composeStackPendingCandidate ? (
+                <div className="hg-modal-info-box" style={{ fontSize: 12.5 }}>
+                  <div className="hg-wb-toolbar">
+                    <span>检测到该编排栈存在未确认的候选更新配置。</span>
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm"
+                      onClick={() => setComposeYaml(composeStackPendingCandidate)}
+                      data-testid="docker-compose-load-candidate-btn"
+                    >
+                      载入候选 YAML
+                    </button>
+                  </div>
+                </div>
+              ) : null}
               <div>
                 <label className="hg-field-label" htmlFor="docker-compose-stack-name-input">
                   编排栈名称（stackName，留空时将尝试从 YAML 顶层 name 字段提取）
@@ -3939,6 +4518,92 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 aria-label="Docker Compose YAML 编辑器"
                 rows={11}
               />
+
+              <div className="hg-compose-env-panel" data-testid="docker-compose-env-panel">
+                <div className="hg-wb-toolbar">
+                  <div>
+                    <div className="hg-field-label" style={{ marginBottom: 2 }}>
+                      栈内环境变量（.env · 仅当前编排栈生效，权限 0600）
+                    </div>
+                    <div className="hg-wb-muted-text" style={{ fontSize: 12 }}>
+                      在 YAML 中通过 {'${VAR}'} 或 {'${VAR:-默认值}'} 引用；部署前按本栈 .env 展开并执行安全审计，绝不读取宿主机环境变量。
+                    </div>
+                  </div>
+                  <div className="hg-wb-actions">
+                    {selectedComposeStack && composeEnvRows.some((row) => row.secret) ? (
+                      <button
+                        type="button"
+                        className="hg-btn hg-btn-sm"
+                        disabled={composeStackLoading}
+                        onClick={handleToggleComposeEnvReveal}
+                        data-testid="docker-compose-env-reveal-btn"
+                      >
+                        <span>{composeEnvRevealed ? '隐藏密钥' : '显示密钥'}</span>
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm"
+                      disabled={mutationBusy || composeStackLoading}
+                      onClick={handleAddComposeEnvRow}
+                      data-testid="docker-compose-env-add-btn"
+                    >
+                      <HyperGlassIcon name="plus" size={14} />
+                      <span>添加变量</span>
+                    </button>
+                  </div>
+                </div>
+                {composeEnvRows.length === 0 ? (
+                  <div className="hg-wb-muted-text" style={{ fontSize: 12.5 }}>
+                    暂未配置栈内环境变量。点击「添加变量」可为当前编排栈定义端口、数据路径或密钥。
+                  </div>
+                ) : (
+                  <div className="hg-compose-env-rows">
+                    {composeEnvRows.map((row, idx) => (
+                      <div
+                        key={row.id}
+                        className="hg-compose-env-row"
+                        data-testid={`docker-compose-env-row-${idx}`}
+                      >
+                        <input
+                          type="text"
+                          className="hg-input hg-tabular-nums hg-compose-env-key"
+                          placeholder="例如 APP_PORT"
+                          value={row.key}
+                          aria-label={`环境变量名 ${idx + 1}`}
+                          onChange={(e) => handleUpdateComposeEnvRow(row.id, 'key', e.target.value)}
+                          data-testid={`docker-compose-env-key-${idx}`}
+                        />
+                        <input
+                          type={row.secret && !composeEnvRevealed && !row.keepExisting ? 'password' : 'text'}
+                          className="hg-input hg-tabular-nums hg-compose-env-val"
+                          placeholder={
+                            row.keepExisting
+                              ? '••••••（保留已保存密钥，输入新值可覆盖）'
+                              : '变量值'
+                          }
+                          value={row.value}
+                          aria-label={`环境变量值 ${idx + 1}`}
+                          onChange={(e) => handleUpdateComposeEnvRow(row.id, 'value', e.target.value)}
+                          data-testid={`docker-compose-env-val-${idx}`}
+                        />
+                        {row.secret ? (
+                          <span className="hg-dm-status-pill hg-pill-warn">密钥</span>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="hg-btn hg-btn-sm hg-btn-danger-subtle"
+                          aria-label={`移除环境变量 ${row.key || idx + 1}`}
+                          onClick={() => handleRemoveComposeEnvRow(row.id)}
+                          data-testid={`docker-compose-env-remove-${idx}`}
+                        >
+                          <HyperGlassIcon name="close" size={14} />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         ) : null}
@@ -5205,6 +5870,67 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 {upgradeModalError}
               </div>
             ) : null}
+          </div>
+        ) : null}
+      </HyperGlassModal>
+
+      {/* 3-Zone Compose Stack Clean (down) Confirmation Modal */}
+      <HyperGlassModal
+        isOpen={composeDownTarget !== null}
+        modalId="docker-compose-down-modal"
+        title={composeDownTarget ? `清理 Compose 编排栈 · ${composeDownTarget.name}` : '清理 Compose 编排栈'}
+        subtitle="将停止并移除该编排栈创建的容器与专属网络，默认保留所有命名数据卷与 NAS 目录数据"
+        size="default"
+        triggerElementId={
+          composeDownTarget ? `docker-compose-down-btn-${composeDownTarget.name}` : undefined
+        }
+        closeDisabled={mutationBusy}
+        backdropTestId="docker-compose-down-modal"
+        closeAriaLabel="关闭清理编排栈弹窗"
+        onClose={() => {
+          if (!mutationBusy) {
+            setComposeDownTarget(null);
+            setComposeDownRemoveConfig(false);
+          }
+        }}
+        footer={({ onRequestClose }) => (
+          <>
+            <button type="button" className="hg-btn" disabled={mutationBusy} onClick={onRequestClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-danger"
+              disabled={mutationBusy || Boolean(activePullOrComposeOp)}
+              onClick={() => void handleConfirmComposeDown()}
+              data-testid="docker-compose-down-confirm-btn"
+            >
+              <span>{mutationBusy ? '正在提交清理…' : '确认清理编排栈'}</span>
+            </button>
+          </>
+        )}
+      >
+        {composeDownTarget ? (
+          <div className="hg-workbench-stack" style={{ gap: 12 }}>
+            <div className="hg-modal-info-box">
+              <div>
+                <strong>数据安全保护：</strong>
+                执行 <code>docker compose down --remove-orphans</code> 仅移除该编排栈的容器与网络，绝不传递{' '}
+                <code>--volumes</code>，也不会删除 <code>/nas/pool0</code> 下的用户持久化数据。
+              </div>
+              <div style={{ marginTop: 6 }}>
+                当前状态：服务 {composeDownTarget.serviceCount ?? 0} 个 · 运行中容器{' '}
+                {composeDownTarget.runningCount ?? 0}/{composeDownTarget.totalCount ?? 0} 个
+              </div>
+            </div>
+            <HyperGlassCheckbox
+              id="docker-compose-down-remove-config-checkbox"
+              checked={composeDownRemoveConfig}
+              disabled={mutationBusy}
+              onChange={setComposeDownRemoveConfig}
+              label="清理完成后同时删除已保存的 Compose 配置文件与栈内 .env 文件（仅清理配置文件，不影响 NAS 数据卷）"
+              testId="docker-compose-down-remove-config-checkbox"
+            />
           </div>
         ) : null}
       </HyperGlassModal>
