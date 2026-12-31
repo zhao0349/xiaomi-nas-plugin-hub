@@ -2583,13 +2583,22 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
             });
           }}
           onClearFocusedBatch={() => {
-            const shouldRefresh = updateCenterFocusState !== 'verified';
-            focusBatchCheckSeqRef.current += 1;
-            setUpdateCenterFocusBatchId(null);
-            setUpdateCenterFocusState('idle');
-            if (shouldRefresh) {
-              void fetchUpdates();
+            if (updateCenterFocusState === 'verified') {
+              focusBatchCheckSeqRef.current += 1;
+              setUpdateCenterFocusBatchId(null);
+              setUpdateCenterFocusState('idle');
+              return;
             }
+            const checkSeq = ++focusBatchCheckSeqRef.current;
+            setUpdateCenterFocusState('checking');
+            void fetchUpdates().then((snap) => {
+              if (snap) {
+                setUpdateCenterFocusBatchId(null);
+                setUpdateCenterFocusState('idle');
+              } else if (focusBatchCheckSeqRef.current === checkSeq) {
+                setUpdateCenterFocusState('unverified');
+              }
+            });
           }}
           coveredByNestedModal={Boolean(confirmCheckIgnored)}
           iconUrl={safeHubIconUrl}
