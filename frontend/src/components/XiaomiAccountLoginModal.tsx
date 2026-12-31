@@ -1,9 +1,13 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import type { KeyboardEvent, ReactNode } from 'react';
+import type { KeyboardEvent, ReactNode, Ref } from 'react';
 import { HyperGlassModal } from './HyperGlassModal';
 import { HyperGlassTextarea } from './HyperGlassTextarea';
 import { useToast } from './NotificationCenterProvider';
-import { SegmentedControl, type SegmentedOption } from './SegmentedControl';
+import {
+  SegmentedControl,
+  SegmentedTabPanel,
+  type SegmentedOption,
+} from './SegmentedControl';
 import type { FrontendHostChannel } from '../lib/navigation';
 import {
   copyTextToClipboard,
@@ -304,6 +308,7 @@ interface XiaomiAccountLoginModalProps {
   errorSequence: number;
   onClose: () => void;
   cancelDisabled?: boolean;
+  cancelButtonRef?: Ref<HTMLButtonElement>;
   tabs: ReadonlyArray<SegmentedOption>;
   tab: string;
   onTabChange: (next: string) => void;
@@ -314,7 +319,7 @@ interface XiaomiAccountLoginModalProps {
 /** Controlled presentation only: callers own their session, state and transport. */
 export function XiaomiAccountLoginModal({
   isOpen, modalId, title, subtitle, triggerElementId, dialogTestId, errorTestId, error, errorSequence, onClose,
-  cancelDisabled, tabs, tab, onTabChange, children, actions,
+  cancelDisabled, cancelButtonRef, tabs, tab, onTabChange, children, actions,
 }: XiaomiAccountLoginModalProps) {
   return (
     <HyperGlassModal
@@ -338,7 +343,7 @@ export function XiaomiAccountLoginModal({
             </div>
           ) : null}
           <div className="xiaomi-login-actions">
-            <button type="button" className="hg-btn" onClick={onClose} disabled={cancelDisabled}>
+            <button ref={cancelButtonRef} type="button" className="hg-btn" onClick={onClose} disabled={cancelDisabled}>
               取消
             </button>
             {actions}
@@ -347,10 +352,33 @@ export function XiaomiAccountLoginModal({
       )}
     >
       <div className="xiaomi-login-form">
-        {tabs.length > 1 && (
-          <SegmentedControl options={tabs} value={tab} onChange={onTabChange} ariaLabel="登录方式" />
+        {tabs.length > 1 ? (
+          <>
+            <SegmentedControl
+              role="tablist"
+              idPrefix={modalId}
+              options={tabs}
+              value={tab}
+              onChange={onTabChange}
+              ariaLabel="登录方式"
+            />
+            {tabs.map((item) => {
+              const isActive = item.id === tab;
+              return (
+                <SegmentedTabPanel
+                  key={item.id}
+                  idPrefix={modalId}
+                  optionId={item.id}
+                  hidden={!isActive}
+                >
+                  {isActive ? children : null}
+                </SegmentedTabPanel>
+              );
+            })}
+          </>
+        ) : (
+          children
         )}
-        {children}
       </div>
     </HyperGlassModal>
   );
@@ -547,10 +575,11 @@ interface XiaomiLoginCaptchaFieldProps {
   onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void;
   refreshTestId?: string;
   inputTestId?: string;
+  inputRef?: Ref<HTMLInputElement>;
 }
 
 export function XiaomiLoginCaptchaField({
-  image, code, busy, refreshing, onRefresh, onCodeChange, onKeyDown, refreshTestId, inputTestId,
+  image, code, busy, refreshing, onRefresh, onCodeChange, onKeyDown, refreshTestId, inputTestId, inputRef,
 }: XiaomiLoginCaptchaFieldProps) {
   const captchaInputId = useId();
   const refreshAriaLabel = image
@@ -574,6 +603,7 @@ export function XiaomiLoginCaptchaField({
           )}
         </button>
         <input
+          ref={inputRef}
           id={captchaInputId}
           type="text"
           className="hg-input"
@@ -619,6 +649,9 @@ export interface XiaomiLoginPasswordPanelProps {
   onTwofaOptionBrowse: (option: XiaomiTwofaChannelOption) => void;
   onTwofaCodeChange: (value: string) => void;
   onTwofaResend: (channel: XiaomiTwofaChannel) => void;
+  captchaInputRef?: Ref<HTMLInputElement>;
+  twofaStackRef?: Ref<HTMLDivElement>;
+  twofaInputRef?: Ref<HTMLInputElement>;
 }
 
 export function XiaomiLoginPasswordPanel({
@@ -648,12 +681,15 @@ export function XiaomiLoginPasswordPanel({
   onTwofaOptionBrowse,
   onTwofaCodeChange,
   onTwofaResend,
+  captchaInputRef,
+  twofaStackRef,
+  twofaInputRef,
 }: XiaomiLoginPasswordPanelProps) {
   const twofaInputId = useId();
 
   if (twofaChannel) {
     return (
-      <div className="xiaomi-login-stack">
+      <div ref={twofaStackRef} className="xiaomi-login-stack">
         {twofaOptions.length > 1 ? (
           <SegmentedControl
             options={twofaOptions.map((opt) => ({
@@ -703,6 +739,7 @@ export function XiaomiLoginPasswordPanel({
               <label htmlFor={twofaInputId} className="xiaomi-login-label">二次验证码</label>
               <div className="xiaomi-login-twofa-row">
                 <input
+                  ref={twofaInputRef}
                   id={twofaInputId}
                   type="text"
                   className="hg-input xiaomi-login-code-input xiaomi-login-grow"
@@ -772,6 +809,7 @@ export function XiaomiLoginPasswordPanel({
           onKeyDown={onKeyDown}
           refreshTestId={`${testIdPrefix}-captcha-refresh-btn`}
           inputTestId={`${testIdPrefix}-captcha-input`}
+          inputRef={captchaInputRef}
         />
       ) : null}
       <p className="xiaomi-login-hint">{passwordHint}</p>
@@ -882,6 +920,8 @@ export interface XiaomiLoginFooterActionsProps {
   onTwofaVerify: () => void;
   onPasswordSubmit: () => void;
   onImportSubmit: () => void;
+  twofaSendBtnRef?: Ref<HTMLButtonElement>;
+  twofaResendBtnRef?: Ref<HTMLButtonElement>;
 }
 
 export function XiaomiLoginFooterPrimaryActions({
@@ -907,6 +947,8 @@ export function XiaomiLoginFooterPrimaryActions({
   onTwofaVerify,
   onPasswordSubmit,
   onImportSubmit,
+  twofaSendBtnRef,
+  twofaResendBtnRef,
 }: XiaomiLoginFooterActionsProps) {
   if (tab === 'qr') {
     return (
@@ -938,6 +980,7 @@ export function XiaomiLoginFooterPrimaryActions({
     if (twofaChannel && !twofaSent) {
       return (
         <button
+          ref={twofaSendBtnRef}
           type="button"
           className="hg-btn hg-btn-primary"
           onClick={() => onTwofaSelect(twofaChannel)}
@@ -953,6 +996,7 @@ export function XiaomiLoginFooterPrimaryActions({
     if (twofaChannel === 'device_push') {
       return (
         <button
+          ref={twofaResendBtnRef}
           type="button"
           className="hg-btn hg-btn-primary"
           onClick={() => onTwofaSelect('device_push')}
