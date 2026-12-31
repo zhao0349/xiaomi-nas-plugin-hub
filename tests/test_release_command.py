@@ -5,7 +5,7 @@ import contextlib
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import shlex
 import shutil
 import subprocess
@@ -96,32 +96,40 @@ class ReleaseCommandTest(unittest.TestCase):
             mac_candidates.index("/usr/bin/openssl"),
         )
 
-        # Verify fallback selection under empty PATH for Windows Git UCRT64 and macOS Homebrew OpenSSL 3.
-        with patch.dict(os.environ, PATH=""):
-            ucrt64 = r"C:\Program Files\Git\ucrt64\bin\openssl.exe"
+        # Verify fallback selection with synthetic platform paths and a pinned PATH lookup stub
+        # so the test behaves identically on Windows, macOS, and Linux hosts.
+        def synthetic_path_factory(pure_cls, existing):
+            existing_paths = {pure_cls(item) for item in existing}
 
-            def resolve_ucrt64(path_self, strict=False):
-                if str(path_self) == ucrt64:
-                    return path_self
-                raise FileNotFoundError(str(path_self))
+            class SyntheticPath:
+                def __init__(self, raw):
+                    self._pure = pure_cls(raw)
 
+                def resolve(self, strict=False):
+                    if self._pure in existing_paths:
+                        return self
+                    raise FileNotFoundError(str(self._pure))
+
+                def __str__(self):
+                    return str(self._pure)
+
+            return SyntheticPath
+
+        with patch.object(signing.shutil, "which", return_value=None) as which_mock:
+            ucrt64 = PureWindowsPath(r"C:\Program Files\Git\ucrt64\bin\openssl.exe")
             with (patch.object(signing, "OPENSSL_CANDIDATES", win_candidates),
-                  patch.object(Path, "resolve", resolve_ucrt64),
+                  patch.object(signing, "Path", synthetic_path_factory(PureWindowsPath, (ucrt64,))),
                   patch.object(signing, "_fallback_identity", return_value=(1, 2))):
-                self.assertEqual(signing.find_openssl(), ucrt64)
+                self.assertEqual(signing.find_openssl(), str(ucrt64))
 
-            homebrew = "/opt/homebrew/opt/openssl@3/bin/openssl"
-            system_ssl = "/usr/bin/openssl"
-
-            def resolve_mac(path_self, strict=False):
-                if str(path_self) in (homebrew, system_ssl):
-                    return path_self
-                raise FileNotFoundError(str(path_self))
-
+            homebrew = PurePosixPath("/opt/homebrew/opt/openssl@3/bin/openssl")
+            system_ssl = PurePosixPath("/usr/bin/openssl")
             with (patch.object(signing, "OPENSSL_CANDIDATES", mac_candidates),
-                  patch.object(Path, "resolve", resolve_mac),
+                  patch.object(signing, "Path", synthetic_path_factory(PurePosixPath, (homebrew, system_ssl))),
                   patch.object(signing, "_fallback_identity", return_value=(1, 3))):
-                self.assertEqual(signing.find_openssl(), homebrew)
+                self.assertEqual(signing.find_openssl(), str(homebrew))
+
+            self.assertEqual(which_mock.call_count, 2)
 
         # Verify identical acceptance/rejection rules between hub.signing and scripts/download_plugin_sdk.
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, PATH=""):
