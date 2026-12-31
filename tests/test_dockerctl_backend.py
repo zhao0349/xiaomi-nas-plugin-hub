@@ -3532,7 +3532,6 @@ class DockerCtlBackendTest(unittest.TestCase):
                 native_compose_plugin_finder=lambda: None,
                 external_compose_which=lambda: None,
                 host_privilege_euid_getter=lambda: 0,
-                overview_cache_ttl_sec=0.0,
                 compose_probe_cache_ttl_sec=30.0,
             )
             self.addCleanup(dk.close)
@@ -3549,7 +3548,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 toks = _bootstrap_http_tokens(srv.server_address[1])
                 hdrs = {"X-Dockerctl-Session": toks["sess"]}
 
-                # t=0: overview probes Compose while CLI transiently fails.
+                # t=0: overview probes Compose while CLI transiently fails (populates 1.5s overview cache).
                 st_ov0, b_ov0 = _http_get_json(f"{toks['base']}/api/overview", hdrs)
                 self.assertEqual(st_ov0, 200)
                 self.assertFalse(b_ov0["composeEngine"]["available"])
@@ -3565,7 +3564,8 @@ class DockerCtlBackendTest(unittest.TestCase):
                 self.assertFalse(b_cached["composeEngine"]["available"])
                 self.assertEqual(version_calls[0], 1)
 
-                # Manual re-detect (?refresh=1) bypasses cache, succeeds immediately, and backfills cache.
+                # Manual re-detect (?refresh=1) bypasses cache, succeeds immediately, backfills compose cache,
+                # and invalidates the outer overview cache.
                 st_ref, b_ref = _http_get_json(f"{toks['base']}/api/compose/engine?refresh=1", hdrs)
                 self.assertEqual(st_ref, 200)
                 self.assertTrue(b_ref["composeEngine"]["available"])
@@ -3573,16 +3573,20 @@ class DockerCtlBackendTest(unittest.TestCase):
                 self.assertEqual(b_ref["composeEngine"]["version"], "v2.40.3")
                 self.assertEqual(version_calls[0], 2)
 
-                # t=2 (still within 30s TTL): subsequent normal reads and overview hit the refreshed cache.
+                # t=1.25 (still within the default 1.5s overview TTL from t=0):
+                # GET /api/overview must reflect available=True without re-probing Compose version.
+                mono[0] = 101.25
+                st_ov1, b_ov1 = _http_get_json(f"{toks['base']}/api/overview", hdrs)
+                self.assertEqual(st_ov1, 200)
+                self.assertTrue(b_ov1["composeEngine"]["available"])
+                self.assertEqual(b_ov1["composeEngine"]["source"], "managed_binary")
+                self.assertEqual(version_calls[0], 2)
+
+                # t=2 (still within 30s Compose TTL): subsequent normal reads continue hitting the backfilled cache.
                 mono[0] = 102.0
                 st_norm, b_norm = _http_get_json(f"{toks['base']}/api/compose/engine", hdrs)
                 self.assertEqual(st_norm, 200)
                 self.assertTrue(b_norm["composeEngine"]["available"])
-                self.assertEqual(version_calls[0], 2)
-
-                st_ov1, b_ov1 = _http_get_json(f"{toks['base']}/api/overview", hdrs)
-                self.assertEqual(st_ov1, 200)
-                self.assertTrue(b_ov1["composeEngine"]["available"])
                 self.assertEqual(version_calls[0], 2)
             finally:
                 srv.shutdown()

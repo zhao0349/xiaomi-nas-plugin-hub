@@ -4605,6 +4605,8 @@ class DockerCtlBackend:
 
     def detect_compose_engine(self, *, force: bool = False) -> dict[str, Any]:
         payload, _, _ = self._probe_compose_engine(force=force)
+        if force:
+            self.invalidate_overview_cache()
         return payload
 
     @staticmethod
