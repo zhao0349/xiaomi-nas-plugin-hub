@@ -11,9 +11,19 @@ import {
   type MiCloudRebuildDecision,
 } from './types';
 
+function escapeSelectorValue(value: string): string {
+  return typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(value)
+    : value.replace(/["\\]/g, '\\$&');
+}
+
 export function restoreFailedModalFallbackFocus(
   scope: (HTMLElement & { getRootNode?: () => Node }) | null,
   taskId: string,
+  options?: {
+    runId?: string | null;
+    triggerElementId?: string | null;
+  },
 ): boolean {
   if (!scope) return false;
   const root = scope.getRootNode?.() as (Document | ShadowRoot | Node) | undefined;
@@ -27,6 +37,20 @@ export function restoreFailedModalFallbackFocus(
       : false;
   if (hasOpenTransientModalLayer() || rootHasDialog || docHasDialog) {
     return false;
+  }
+  if (options?.runId) {
+    const escapedRunId = escapeSelectorValue(options.runId);
+    const originButton = options.triggerElementId
+      ? scope.querySelector<HTMLElement>(`#${escapeSelectorValue(options.triggerElementId)}:not(:disabled)`)
+      : null;
+    const locateTaskButton = scope.querySelector<HTMLElement>(
+      `[data-testid="mcb-run-locate-btn-${escapedRunId}"]:not(:disabled)`,
+    );
+    const runTarget = originButton ?? locateTaskButton;
+    if (runTarget) {
+      focusIfLost(runTarget);
+      return true;
+    }
   }
   const card = scope.querySelector<HTMLElement>(`[data-testid="mcb-task-card-${taskId}"]`);
   if (!card) return false;
@@ -94,10 +118,12 @@ function FailedRow({ item, showRecoveryGuidance = true }: { item: MiCloudFailedI
   </>;
 }
 
-export function FailedItemsModal({ task, onClose, onSubmitted }: {
+export function FailedItemsModal({ task, onClose, onSubmitted, onLocateTask, triggerElementId }: {
   task: MiCloudTaskSummary;
   onClose: () => void;
   onSubmitted: (message: string) => void;
+  onLocateTask?: () => void;
+  triggerElementId?: string;
 }) {
   const [offset, setOffset] = useState(0);
   const [knownConflicts, setKnownConflicts] = useState<Map<string, MiCloudFailedItem>>(() => new Map());
@@ -212,7 +238,7 @@ export function FailedItemsModal({ task, onClose, onSubmitted }: {
         setConfirmingClear(false);
         onClose();
       }}
-      triggerElementId={`mcb-failed-btn-${task.id}`}
+      triggerElementId={triggerElementId ?? `mcb-failed-btn-${task.id}`}
       footer={(
         <div className="mcb-modal-footer-stack">
           {error && <div key={errorSeq} role="alert" className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
@@ -255,6 +281,20 @@ export function FailedItemsModal({ task, onClose, onSubmitted }: {
             </div>
           )}
           <div className="mcb-modal-footer-actions">
+            {onLocateTask ? (
+              <button
+                type="button"
+                className="hg-btn"
+                disabled={busy}
+                onClick={() => {
+                  setConfirmingClear(false);
+                  onLocateTask();
+                }}
+                data-testid="mcb-failed-locate-task-btn"
+              >
+                返回原任务
+              </button>
+            ) : null}
             {showOrdinaryActions && <>
               <button
                 ref={clearButtonRef}

@@ -36,7 +36,7 @@ const DAY = 86_400_000;
 function shiftDate(date: string, days: number) {
   return new Date(Date.parse(date + 'T00:00:00Z') + days * DAY).toISOString().slice(0, 10);
 }
-function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession, deviceTimeZone, onOpenRecordings }:
+function CameraPlayback({ cameras, cameraId, runtimeCtx, capabilities, ensureMediaSession, deviceTimeZone, onOpenRecordings }:
   NvrPlaybackViewProps & { cameraId: string }) {
   const [bounds, setBounds] = useState<Bounds | null>(null);
   const [days, setDays] = useState<string[]>([]);
@@ -244,6 +244,7 @@ function CameraPlayback({ cameraId, runtimeCtx, capabilities, ensureMediaSession
         >
           <NvrPlaybackVideo
             clip={queue.activeClip}
+            cameraName={cameras.find((c) => c.id === cameraId)?.name}
             playing={queue.playing}
             rate={queue.rate}
             muted={queue.muted}
