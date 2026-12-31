@@ -6,9 +6,11 @@ import {
   applyComposeEnvRevealUpdate,
   buildComposeEnvPayload,
   createComposeDraftFromDetail,
+  createComposeSubmittedDraftSnapshot,
   createEmptyComposeDraft,
   isComposeDraftDirty,
   markComposeDraftSaved,
+  reconcileComposeDraftAfterDeploy,
   removeComposeDraftEnvRow,
   resolveComposeStackLifecycleControls,
   updateComposeDraftEnvRow,
@@ -214,4 +216,87 @@ test('config-retained empty stacks expose redeploy instead of invalid start acti
     canRestart: true,
     canRedeploy: false,
   });
+});
+
+test('delayed deploy response keeps subsequent same-stack edits dirty and never overwrites another stack', () => {
+  let seq = 0;
+  const nextId = () => `env-${++seq}`;
+
+  // 1. Stack A edits YAML v1 and PORT=8081, then submits deploy
+  let draftA = createComposeDraftFromDetail(SYNTHETIC_STACK_A_DETAIL, false, nextId);
+  const yamlV1 = 'services:\n  web:\n    image: nginx:1.26\n    ports:\n      - "${PORT}:80"\n';
+  const yamlV2 = 'services:\n  web:\n    image: nginx:1.27\n    ports:\n      - "${PORT}:80"\n';
+  draftA = updateComposeDraftYaml(draftA, yamlV1);
+  const portRow = draftA.envRows.find((row) => row.key === 'PORT');
+  assert.ok(portRow);
+  draftA = updateComposeDraftEnvRow(draftA, portRow.id, 'value', '8081');
+  assert.equal(isComposeDraftDirty(draftA), true);
+
+  const submittedV1 = createComposeSubmittedDraftSnapshot(draftA, 'stack-a');
+
+  // 2. While v1 request is in-flight, user continues editing stack A to YAML v2
+  const draftAV2 = updateComposeDraftYaml(draftA, yamlV2);
+  assert.equal(isComposeDraftDirty(draftAV2), true);
+
+  // When v1's delayed success arrives, v2 must remain unsaved (dirty) while baseline advances to v1
+  const reconciledAV2 = reconcileComposeDraftAfterDeploy(draftAV2, submittedV1);
+  assert.equal(reconciledAV2.selectedStack, 'stack-a');
+  assert.equal(reconciledAV2.stackName, 'stack-a');
+  assert.equal(reconciledAV2.yaml, yamlV2);
+  assert.equal(reconciledAV2.baseline.yaml, yamlV1);
+  assert.equal(
+    isComposeDraftDirty(reconciledAV2),
+    true,
+    'post-submit YAML v2 must stay dirty after v1 response arrives',
+  );
+
+  // Also test subsequent env edit while v1 is in-flight
+  const draftAPortV2 = updateComposeDraftEnvRow(draftA, portRow.id, 'value', '9090');
+  const reconciledAPortV2 = reconcileComposeDraftAfterDeploy(draftAPortV2, submittedV1);
+  assert.equal(reconciledAPortV2.envRows.find((row) => row.key === 'PORT')?.value, '9090');
+  assert.equal(reconciledAPortV2.envRows.find((row) => row.key === 'PORT')?.dirty, true);
+  assert.equal(
+    isComposeDraftDirty(reconciledAPortV2),
+    true,
+    'post-submit PORT edit must stay dirty after v1 response arrives',
+  );
+
+  // 3. If user did not edit further before v1 succeeded, draft becomes clean
+  const reconciledClean = reconcileComposeDraftAfterDeploy(draftA, submittedV1);
+  assert.equal(reconciledClean.selectedStack, 'stack-a');
+  assert.equal(reconciledClean.baseline.yaml, yamlV1);
+  assert.equal(isComposeDraftDirty(reconciledClean), false);
+
+  // 4. While v1 request is in-flight, user switches editor to stack B via "编辑"
+  const stackBDetail: DockerComposeStackDetail = {
+    stack: {
+      name: 'stack-b',
+      updatedAt: 1730000100,
+      pendingUpdate: false,
+      status: 'running',
+      serviceCount: 1,
+      runningCount: 1,
+      totalCount: 1,
+      hasEnv: false,
+      envCount: 0,
+    },
+    yaml: 'services:\n  api:\n    image: alpine:3.20\n',
+    hasSourceYaml: true,
+    pendingUpdate: false,
+    env: [],
+  };
+  const draftB = createComposeDraftFromDetail(stackBDetail, false, nextId);
+  const reconciledB = reconcileComposeDraftAfterDeploy(draftB, submittedV1);
+  assert.equal(reconciledB, draftB, 'stack A response must not mutate stack B editor state');
+  assert.equal(reconciledB.selectedStack, 'stack-b');
+  assert.equal(reconciledB.stackName, 'stack-b');
+  assert.equal(reconciledB.yaml, stackBDetail.yaml);
+  assert.equal(reconciledB.baseline.yaml, stackBDetail.yaml);
+  assert.equal(isComposeDraftDirty(reconciledB), false);
+
+  // 5. Renaming stackName away from stack-a while v1 is in-flight must also leave editor untouched
+  const renamedDraft = updateComposeDraftStackName(draftA, 'stack-renamed');
+  const reconciledRenamed = reconcileComposeDraftAfterDeploy(renamedDraft, submittedV1);
+  assert.equal(reconciledRenamed, renamedDraft);
+  assert.equal(isComposeDraftDirty(reconciledRenamed), true);
 });

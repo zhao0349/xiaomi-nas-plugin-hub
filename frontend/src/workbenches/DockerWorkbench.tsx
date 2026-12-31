@@ -4,15 +4,17 @@ import {
   applyComposeEnvRevealUpdate,
   buildComposeEnvPayload,
   createComposeDraftFromDetail,
+  createComposeSubmittedDraftSnapshot,
   createEmptyComposeDraft,
   isComposeDraftDirty,
-  markComposeDraftSaved,
+  reconcileComposeDraftAfterDeploy,
   removeComposeDraftEnvRow,
   resolveComposeStackLifecycleControls,
   updateComposeDraftEnvRow,
   updateComposeDraftStackName,
   updateComposeDraftYaml,
   type ComposeDraftState,
+  type ComposeSubmittedDraftSnapshot,
   type PendingComposeSwitchAction,
 } from '../lib/composeDraftState';
 import { mergeOperationDetails, mergeOverviewOperations } from '../lib/dockerOperationState';
@@ -377,6 +379,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     stackName?: string;
     yaml?: string;
     envPayload?: Array<{ key: string; value: string; keepExisting?: boolean }>;
+    submittedDraft?: ComposeSubmittedDraftSnapshot;
     customUrl?: string;
     customSha256?: string;
   } | null>(null);
@@ -469,6 +472,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         stackName?: string;
         yaml?: string;
         envPayload?: Array<{ key: string; value: string; keepExisting?: boolean }>;
+        submittedDraft?: ComposeSubmittedDraftSnapshot;
         customUrl?: string;
         customSha256?: string;
         confirmedSha256?: string;
@@ -1254,6 +1258,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 : operation.detail || `容器 ${operation.target} 升级完成`;
             setStatusNotice(summary);
           } else if (operation.kind === 'compose_up') {
+            if (pendingCtx?.submittedDraft) {
+              const submitted = pendingCtx.submittedDraft;
+              setComposeDraft((prev) => reconcileComposeDraftAfterDeploy(prev, submitted));
+            }
             refreshScope = mergeRefreshScope(refreshScope, 'overview');
             setStatusNotice(`已验证并部署 Compose 编排栈：${operation.target}`);
           } else if (operation.kind === 'compose_pull') {
@@ -1294,6 +1302,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               stackName: pendingCtx?.stackName ?? operation.target,
               yaml: pendingCtx?.yaml,
               envPayload: pendingCtx?.envPayload,
+              submittedDraft: pendingCtx?.submittedDraft,
               customUrl: pendingCtx?.customUrl,
               customSha256: pendingCtx?.customSha256,
             });
@@ -2949,11 +2958,21 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       stackNameOverride?: string;
       yamlOverride?: string;
       envOverride?: Array<{ key: string; value: string; keepExisting?: boolean }>;
+      submittedDraftOverride?: ComposeSubmittedDraftSnapshot;
     },
   ) => {
     const resolvedStack = (opts?.stackNameOverride ?? inferStackName()).trim().toLowerCase();
     const targetYaml = opts?.yamlOverride ?? composeYaml;
     const targetEnv = opts?.envOverride ?? buildComposeEnvPayload(composeEnvRows);
+    const isEditorDraftDeploy =
+      opts?.stackNameOverride === undefined &&
+      opts?.yamlOverride === undefined &&
+      opts?.envOverride === undefined;
+    const submittedDraft: ComposeSubmittedDraftSnapshot | null =
+      opts?.submittedDraftOverride ??
+      (isEditorDraftDeploy
+        ? createComposeSubmittedDraftSnapshot(composeDraft, resolvedStack)
+        : null);
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
       setStatusNotice(
@@ -2996,6 +3015,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             stackName: resolvedStack,
             yaml: targetYaml,
             envPayload: targetEnv,
+            submittedDraft: submittedDraft ?? undefined,
           });
           setStatusNotice('检测到高权限 Compose 能力，请核对风险弹窗并确认后执行');
           return;
@@ -3012,27 +3032,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             stackName: resolvedStack,
             yaml: targetYaml,
             envPayload: targetEnv,
+            submittedDraft: submittedDraft ?? undefined,
             confirmHostPrivilege: Boolean(opts?.confirmHostPrivilege),
           });
           recordIncomingOperation(acceptedOp);
         }
-        const isEditorDraftDeploy =
-          opts?.stackNameOverride === undefined &&
-          opts?.yamlOverride === undefined &&
-          opts?.envOverride === undefined;
-        setComposeDraft((prev) =>
-          isEditorDraftDeploy ? markComposeDraftSaved(prev, resolvedStack) : prev,
-        );
         setStatusNotice(`已转入后台部署 Compose 栈：${resolvedStack}`);
         return;
       }
-      const isEditorDraftDeploy =
-        opts?.stackNameOverride === undefined &&
-        opts?.yamlOverride === undefined &&
-        opts?.envOverride === undefined;
-      setComposeDraft((prev) =>
-        isEditorDraftDeploy ? markComposeDraftSaved(prev, resolvedStack) : prev,
-      );
+      if (submittedDraft) {
+        setComposeDraft((prev) => reconcileComposeDraftAfterDeploy(prev, submittedDraft));
+      }
       scheduleNotificationRefresh();
       await fetchLiveOverview({ clearNoticeOnSuccess: false });
       setStatusNotice(`已验证并部署 Compose 编排栈：${resolvedStack}`);
@@ -3189,6 +3199,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       stackNameOverride: current.stackName ?? current.payload.stackName,
       yamlOverride: current.yaml,
       envOverride: current.envPayload,
+      submittedDraftOverride: current.submittedDraft,
     });
   };
 

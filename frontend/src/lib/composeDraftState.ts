@@ -22,6 +22,8 @@ export interface ComposeDraftBaseline {
 }
 
 export interface ComposeDraftState {
+  sessionId: number;
+  revision: number;
   selectedStack: string | null;
   stackName: string;
   yaml: string;
@@ -32,12 +34,32 @@ export interface ComposeDraftState {
   baseline: ComposeDraftBaseline;
 }
 
+export interface ComposeSubmittedEnvRowSnapshot {
+  id: string;
+  key: string;
+  value: string;
+  keepExisting: boolean;
+}
+
+export interface ComposeSubmittedDraftSnapshot {
+  sessionId: number;
+  revision: number;
+  resolvedStack: string;
+  submittedStackName: string;
+  yaml: string;
+  envRows: ComposeSubmittedEnvRowSnapshot[];
+}
+
 export type PendingComposeSwitchAction =
   | { kind: 'load'; stackName: string; switchTab?: boolean }
   | { kind: 'new' };
 
+let nextDraftSessionId = 1;
+
 export function createEmptyComposeDraft(stackName = ''): ComposeDraftState {
   return {
+    sessionId: nextDraftSessionId++,
+    revision: 0,
     selectedStack: null,
     stackName,
     yaml: '',
@@ -70,6 +92,8 @@ export function createComposeDraftFromDetail(
     dirty: false,
   }));
   return {
+    sessionId: nextDraftSessionId++,
+    revision: 0,
     selectedStack: detail.stack.name,
     stackName: detail.stack.name,
     yaml: detail.yaml,
@@ -116,14 +140,14 @@ export function updateComposeDraftStackName(
   draft: ComposeDraftState,
   stackName: string,
 ): ComposeDraftState {
-  return { ...draft, stackName };
+  return { ...draft, revision: draft.revision + 1, stackName };
 }
 
 export function updateComposeDraftYaml(
   draft: ComposeDraftState,
   yaml: string,
 ): ComposeDraftState {
-  return { ...draft, yaml };
+  return { ...draft, revision: draft.revision + 1, yaml };
 }
 
 export function addComposeDraftEnvRow(
@@ -132,6 +156,7 @@ export function addComposeDraftEnvRow(
 ): ComposeDraftState {
   return {
     ...draft,
+    revision: draft.revision + 1,
     envRows: [
       ...draft.envRows,
       {
@@ -155,6 +180,7 @@ export function updateComposeDraftEnvRow(
 ): ComposeDraftState {
   return {
     ...draft,
+    revision: draft.revision + 1,
     envRows: draft.envRows.map((row) => {
       if (row.id !== rowId) {
         return row;
@@ -173,6 +199,7 @@ export function removeComposeDraftEnvRow(
 ): ComposeDraftState {
   return {
     ...draft,
+    revision: draft.revision + 1,
     envRows: draft.envRows.filter((row) => row.id !== rowId),
   };
 }
@@ -225,6 +252,27 @@ export function applyComposeEnvRevealUpdate(
   };
 }
 
+export function createComposeSubmittedDraftSnapshot(
+  draft: ComposeDraftState,
+  resolvedStack: string,
+): ComposeSubmittedDraftSnapshot {
+  return {
+    sessionId: draft.sessionId,
+    revision: draft.revision,
+    resolvedStack,
+    submittedStackName: draft.stackName,
+    yaml: draft.yaml,
+    envRows: draft.envRows
+      .filter((row) => Boolean(row.key.trim()))
+      .map((row) => ({
+        id: row.id,
+        key: row.key.trim(),
+        value: row.value,
+        keepExisting: row.keepExisting,
+      })),
+  };
+}
+
 export function markComposeDraftSaved(
   draft: ComposeDraftState,
   resolvedStack: string,
@@ -251,6 +299,80 @@ export function markComposeDraftSaved(
       yaml: draft.yaml,
       envRows: nextRows.map((row) => ({
         originalKey: row.originalKey ?? row.key,
+        key: row.key,
+      })),
+    },
+  };
+}
+
+/**
+ * Reconciles editor draft state when a Compose deploy completes successfully.
+ * - If the editor switched to another stack/session or renamed away from the
+ *   submitted stack, the current editor state is left completely untouched.
+ * - If no edits happened after submission (`revision` matches), marks the draft
+ *   cleanly saved.
+ * - If the user continued editing the same stack after submission, advances the
+ *   saved baseline to the submitted snapshot while preserving all post-submit
+ *   YAML and env edits as unsaved.
+ */
+export function reconcileComposeDraftAfterDeploy(
+  draft: ComposeDraftState,
+  snapshot: ComposeSubmittedDraftSnapshot,
+): ComposeDraftState {
+  if (draft.sessionId !== snapshot.sessionId) {
+    return draft;
+  }
+  const currentStackNorm = draft.stackName.trim().toLowerCase();
+  const submittedStackNorm = snapshot.submittedStackName.trim().toLowerCase();
+  if (
+    currentStackNorm !== submittedStackNorm &&
+    currentStackNorm !== snapshot.resolvedStack
+  ) {
+    return draft;
+  }
+  if (draft.revision === snapshot.revision) {
+    return markComposeDraftSaved(draft, snapshot.resolvedStack);
+  }
+  const submittedById = new Map<string, ComposeSubmittedEnvRowSnapshot>();
+  for (const row of snapshot.envRows) {
+    submittedById.set(row.id, row);
+  }
+  const nextRows = draft.envRows.map((row) => {
+    if (!row.dirty) {
+      return row;
+    }
+    const submittedRow = submittedById.get(row.id);
+    const trimmedKey = row.key.trim();
+    if (
+      submittedRow &&
+      trimmedKey === submittedRow.key &&
+      row.value === submittedRow.value &&
+      row.keepExisting === submittedRow.keepExisting
+    ) {
+      return {
+        ...row,
+        key: trimmedKey,
+        originalKey: trimmedKey,
+        dirty: false,
+      };
+    }
+    return row;
+  });
+  const nextStackName =
+    currentStackNorm === '' || currentStackNorm === snapshot.resolvedStack
+      ? snapshot.resolvedStack
+      : draft.stackName;
+  return {
+    ...draft,
+    selectedStack: snapshot.resolvedStack,
+    stackName: nextStackName,
+    envRows: nextRows,
+    baseline: {
+      selectedStack: snapshot.resolvedStack,
+      stackName: snapshot.resolvedStack,
+      yaml: snapshot.yaml,
+      envRows: snapshot.envRows.map((row) => ({
+        originalKey: row.key,
         key: row.key,
       })),
     },
