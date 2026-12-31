@@ -241,7 +241,7 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
 
     def do_HEAD(self):
         if not self._media_request():
-            self.send_error(405)
+            super().do_HEAD()
 
     def handle_api_get(self, base_prefix, sub_path, query):
         if not self._require_auth():
