@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { SrOnly } from '../../components/SrOnly';
 import {
   axisScale,
   clamp,
@@ -98,9 +99,9 @@ function DateRail({ selectedDate, deviceToday, recordedDays, onSelectDate }: Pic
         {days.map(({ date, weekday }) => (
           <button type="button" key={date} aria-pressed={date === selectedDate} data-date={date} disabled={!recorded.has(date)}
             className={recorded.has(date) ? 'hg-btn-sm has-recordings' : 'hg-btn-sm'}
-            aria-label={`${date} 周${weekday}${recorded.has(date) ? '，有录像' : '，无录像'}`}
             onClick={() => onSelectDate(date)}>
             <span>{weekday}</span><b>{date.slice(-2)}</b>
+            <SrOnly>{`（${date}${recorded.has(date) ? '，有录像' : '，无录像'}）`}</SrOnly>
           </button>
         ))}
       </div>
