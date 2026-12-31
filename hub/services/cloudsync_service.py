@@ -3781,6 +3781,7 @@ class Open115TransferAdapter:
         io_guard: TransferIoGuard | None = None,
         ensure_root: bool = True,
         skip_exclusion_record: bool = False,
+        excluded_paths: set[str] | None = None,
     ) -> tuple[list[dict[str, Any]], set[str]]:
         guard = io_guard or TransferIoGuard()
         root_cid = self._resolve_folder_cid(access_token, cloud_path, ensure_create=ensure_root)
@@ -3828,6 +3829,8 @@ class Open115TransferAdapter:
                     f_size = max(0, _parse_provider_int(item.get("fs"), field_name="fs", default=0))
                     excl_reason = guard.match_exclusion(rel_posix, f_size)
                     if excl_reason is not None:
+                        if excluded_paths is not None:
+                            excluded_paths.add(rel_posix)
                         if not skip_exclusion_record:
                             guard.record_transfer_event(
                                 path=rel_posix,
@@ -4755,6 +4758,7 @@ class AliyunDriveOpenTransferAdapter:
         io_guard: TransferIoGuard | None = None,
         ensure_root: bool = True,
         skip_exclusion_record: bool = False,
+        excluded_paths: set[str] | None = None,
     ) -> tuple[list[dict[str, Any]], set[str], str]:
         guard = io_guard or TransferIoGuard()
         drive_id = self.get_default_drive_id(access_token)
@@ -4839,6 +4843,8 @@ class AliyunDriveOpenTransferAdapter:
                         f_size = max(0, _parse_provider_int(item.get("size"), field_name="size", default=0))
                         excl_reason = guard.match_exclusion(rel_posix, f_size)
                         if excl_reason is not None:
+                            if excluded_paths is not None:
+                                excluded_paths.add(rel_posix)
                             if not skip_exclusion_record:
                                 guard.record_transfer_event(
                                     path=rel_posix,
@@ -5852,7 +5858,10 @@ def _execute_bidirectional_sync(
     if not guard.is_live():
         return {"aborted": True, "offsetBytes": resume_offset_bytes}
 
+    local_excluded_paths: set[str] = set()
+
     def _on_local_excluded(rel_p: str, f_sz: int, reason: str) -> None:
+        local_excluded_paths.add(rel_p)
         guard.record_transfer_event(
             path=rel_p,
             direction="bidirectional",
@@ -5882,12 +5891,14 @@ def _execute_bidirectional_sync(
             "mtimeNs": int(getattr(st_res, "st_mtime_ns", 0)),
         }
 
+    remote_excluded_paths: set[str] = set()
     snap_res = adapter.list_remote_snapshot(
         access_token=access_token,
         cloud_path=cloud_path,
         io_guard=guard,
         ensure_root=True,
         skip_exclusion_record=False,
+        excluded_paths=remote_excluded_paths,
     )
     remote_entries = snap_res[0]
     if not guard.is_live():
@@ -5915,17 +5926,26 @@ def _execute_bidirectional_sync(
     to_download: set[str] = set()
     remote_conflict_downloads: dict[str, str] = {}  # remote_rel -> local_conflict_rel
     unverified_paths: list[str] = []
-    existing_paths: set[str] = set(local_map.keys()) | set(remote_map.keys())
+    excluded_any_side: set[str] = local_excluded_paths | remote_excluded_paths
+    existing_paths: set[str] = set(local_map.keys()) | set(remote_map.keys()) | excluded_any_side
     conflict_policy = guard.conflict_policy
     now_ts = int(guard.wall_clock())
     ts_str = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now_ts))
     save_root = host_nas_dir.resolve()
     next_baseline: dict[str, dict[str, Any]] = {}
 
-    for rel in sorted(set(local_map.keys()) | set(remote_map.keys())):
+    for rel in sorted(existing_paths):
         loc = local_map.get(rel)
         rem = remote_map.get(rel)
         base = baseline_files.get(rel) if isinstance(baseline_files.get(rel), dict) else None
+
+        if rel in excluded_any_side:
+            # At least one side has an existing file at `rel` that was filtered out
+            # (e.g. exceeded maxFileSizeBytes). Never treat a filtered path as absent
+            # and never upload/download to overwrite it; preserve any prior baseline.
+            if base is not None:
+                next_baseline[rel] = dict(base)
+            continue
 
         if loc is not None and rem is None:
             # Local-only: upload if new or locally modified; never auto-delete local!

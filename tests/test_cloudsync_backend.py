@@ -2748,6 +2748,188 @@ class CloudSyncBackendTest(unittest.TestCase):
                     self.assertEqual(baseline_store["doc.txt"]["sha1"], orig_sha1)
                     self.assertTrue(any(e["path"] == "doc.txt" and e["status"] == "conflicted" for e in events))
 
+    def test_bidirectional_size_filtered_files_not_overwritten_in_either_direction(self) -> None:
+        """Bidirectional sync must never treat a size-filtered file on either side as absent or overwrite it."""
+        local_big = b"LOCAL-24-BYTES-CONTENT!!"  # 24 B (> 10 B limit)
+        remote_small = b"SMALL"  # 5 B (<= 10 B limit)
+        local_small = b"TINY!"  # 5 B (<= 10 B limit)
+        remote_big = b"REMOTE-24-BYTES-CONTENT!"  # 24 B (> 10 B limit)
+        self.assertEqual(len(local_big), 24)
+        self.assertEqual(len(remote_small), 5)
+        self.assertEqual(len(local_small), 5)
+        self.assertEqual(len(remote_big), 24)
+
+        orig_report_base = {
+            "size": 6,
+            "sha1": hashlib.sha1(b"BASE-1").hexdigest().upper(),
+            "localMtimeNs": 1000,
+            "remoteId": "rem-report-base",
+            "remoteUpdatedAt": 1700000000,
+        }
+        orig_remote_big_base = {
+            "size": 6,
+            "sha1": hashlib.sha1(b"BASE-2").hexdigest().upper(),
+            "localMtimeNs": 1000,
+            "remoteId": "rem-big-base",
+            "remoteUpdatedAt": 1700000000,
+        }
+
+        for provider_id in ("115sync", "aliyundrivesync"):
+            with self.subTest(provider=provider_id), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                nas_dir = root / "nas"
+                nas_dir.mkdir()
+                (nas_dir / "report.txt").write_bytes(local_big)
+                (nas_dir / "remote_big.txt").write_bytes(local_small)
+                (nas_dir / "new_local_big.txt").write_bytes(local_big)
+
+                baseline_store: dict[str, dict[str, Any]] = {
+                    "report.txt": dict(orig_report_base),
+                    "remote_big.txt": dict(orig_remote_big_base),
+                }
+                events: list[dict[str, Any]] = []
+                upload_calls: list[set[str] | None] = []
+                download_calls: list[set[str] | None] = []
+
+                class _FilteredMemGuard(TransferIoGuard):
+                    def read_baseline_ledger(self, **kwargs: Any) -> dict[str, dict[str, Any]]:
+                        return copy.deepcopy(baseline_store)
+
+                    def save_baseline_ledger(self, files_map: dict[str, dict[str, Any]], **kwargs: Any) -> bool:
+                        baseline_store.clear()
+                        baseline_store.update(copy.deepcopy(files_map))
+                        return True
+
+                    def record_transfer_event(self, **kwargs: Any) -> None:
+                        events.append(dict(kwargs))
+
+                if provider_id == "115sync":
+                    adapter: Any = cs_mod.Open115TransferAdapter(
+                        api_base="http://127.0.0.1:1",
+                        timeout_sec=1.0,
+                        part_bytes=1024,
+                        map_http_error=lambda *a, **kw: cs_mod.CloudProviderError("network_error", "offline"),
+                    )
+                    adapter._resolve_folder_cid = lambda access_token, cloud_path, ensure_create=False: "cid-root"
+                    adapter._list_children = lambda access_token, cid: [
+                        {
+                            "fn": "report.txt",
+                            "fc": "1",
+                            "fid": "fid-report",
+                            "pc": "pc-report",
+                            "fs": len(remote_small),
+                            "sha1": hashlib.sha1(remote_small).hexdigest(),
+                            "te": 1700000100,
+                        },
+                        {
+                            "fn": "remote_big.txt",
+                            "fc": "1",
+                            "fid": "fid-remote-big",
+                            "pc": "pc-remote-big",
+                            "fs": len(remote_big),
+                            "sha1": hashlib.sha1(remote_big).hexdigest(),
+                            "te": 1700000100,
+                        },
+                        {
+                            "fn": "new_local_big.txt",
+                            "fc": "1",
+                            "fid": "fid-new-big",
+                            "pc": "pc-new-big",
+                            "fs": len(remote_small),
+                            "sha1": hashlib.sha1(remote_small).hexdigest(),
+                            "te": 1700000100,
+                        },
+                    ]
+                else:
+                    adapter = cs_mod.AliyunDriveOpenTransferAdapter(
+                        api_base="http://127.0.0.1:1",
+                        timeout_sec=1.0,
+                        part_bytes=1024,
+                        map_http_error=lambda *a, **kw: cs_mod.CloudProviderError("network_error", "offline"),
+                    )
+                    adapter.get_default_drive_id = lambda access_token: "drv-1"
+                    adapter._resolve_folder_id = lambda access_token, drive_id, cloud_path, ensure_create=False: "fld-root"
+                    adapter._post_alipan = lambda path, access_token, payload, required_keys=(): {
+                        "items": [
+                            {
+                                "name": "report.txt",
+                                "type": "file",
+                                "file_id": "ali-report",
+                                "size": len(remote_small),
+                                "content_hash_name": "sha1",
+                                "content_hash": hashlib.sha1(remote_small).hexdigest(),
+                                "updated_at": "2026-01-01T00:00:00Z",
+                            },
+                            {
+                                "name": "remote_big.txt",
+                                "type": "file",
+                                "file_id": "ali-remote-big",
+                                "size": len(remote_big),
+                                "content_hash_name": "sha1",
+                                "content_hash": hashlib.sha1(remote_big).hexdigest(),
+                                "updated_at": "2026-01-01T00:00:00Z",
+                            },
+                            {
+                                "name": "new_local_big.txt",
+                                "type": "file",
+                                "file_id": "ali-new-big",
+                                "size": len(remote_small),
+                                "content_hash_name": "sha1",
+                                "content_hash": hashlib.sha1(remote_small).hexdigest(),
+                                "updated_at": "2026-01-01T00:00:00Z",
+                            },
+                        ],
+                        "next_marker": "",
+                    }
+
+                def _fail_upload(**kw: Any) -> dict[str, Any]:
+                    upload_calls.append(kw.get("only_rel_paths"))
+                    raise AssertionError(f"Unexpected upload for filtered paths: {kw.get('only_rel_paths')}")
+
+                def _fail_download(**kw: Any) -> dict[str, Any]:
+                    download_calls.append(kw.get("only_rel_paths"))
+                    raise AssertionError(f"Unexpected download for filtered paths: {kw.get('only_rel_paths')}")
+
+                adapter.execute_upload = _fail_upload
+                adapter.execute_download = _fail_download
+
+                res = cs_mod._execute_bidirectional_sync(
+                    adapter=adapter,
+                    access_token="tok",
+                    host_nas_dir=nas_dir,
+                    cloud_path="/Sync",
+                    resume_offset_bytes=0,
+                    partial_file_factory=lambda name: root / name,
+                    progress_callback=lambda pct, off, conf: True,
+                    io_guard=_FilteredMemGuard(
+                        filters={
+                            "excludeGlobs": [],
+                            "excludeExtensions": [],
+                            "maxFileSizeBytes": 10,
+                        }
+                    ),
+                )
+
+                self.assertTrue(res.get("completed"))
+                self.assertEqual(res.get("transferredBytes"), 0)
+                self.assertEqual(upload_calls, [])
+                self.assertEqual(download_calls, [])
+                # Original local files and directory contents must be completely untouched (no overwrite, no conflict copy)
+                self.assertEqual((nas_dir / "report.txt").read_bytes(), local_big)
+                self.assertEqual((nas_dir / "remote_big.txt").read_bytes(), local_small)
+                self.assertEqual((nas_dir / "new_local_big.txt").read_bytes(), local_big)
+                self.assertEqual(
+                    sorted(p.name for p in nas_dir.iterdir()),
+                    ["new_local_big.txt", "remote_big.txt", "report.txt"],
+                )
+                # Prior baselines preserved verbatim; unfiltered-prior-absent path stays absent from baseline
+                self.assertEqual(baseline_store, {
+                    "report.txt": orig_report_base,
+                    "remote_big.txt": orig_remote_big_base,
+                })
+                skipped_paths = {e["path"] for e in events if e["status"] == "skipped"}
+                self.assertEqual(skipped_paths, {"report.txt", "remote_big.txt", "new_local_big.txt"})
+
     def test_batched_history_writes_avoid_per_file_full_rewrite(self) -> None:
         """Appending 2000 excluded file history events must batch disk writes instead of rewriting JSON 2000 times."""
         with tempfile.TemporaryDirectory() as tmp:
