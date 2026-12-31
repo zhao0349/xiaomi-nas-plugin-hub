@@ -446,6 +446,25 @@ export function mergePendingBatchOutcomes(
   return next;
 }
 
+export interface NvrOnvifSelectionAction {
+  mode: 'single' | 'batch';
+  isRetryOnly: boolean;
+  count: number;
+}
+
+export function resolveOnvifSelectionAction(
+  selectedDevices: readonly Pick<NvrDiscoveredCamera, 'id'>[],
+  outcomes: Readonly<Record<string, NvrBatchDeviceOutcome>>,
+  activeResolveMode: 'single' | 'batch' | null = null,
+): NvrOnvifSelectionAction {
+  const count = selectedDevices.length;
+  const isRetryOnly =
+    count > 0 && selectedDevices.every((dev) => outcomes[dev.id]?.status === 'error');
+  const mode: 'single' | 'batch' =
+    activeResolveMode === 'batch' || count > 1 || isRetryOnly ? 'batch' : 'single';
+  return { mode, isRetryOnly, count };
+}
+
 export function applyBatchDeviceOutcome(
   selectedIds: readonly string[],
   outcomes: Readonly<Record<string, NvrBatchDeviceOutcome>>,

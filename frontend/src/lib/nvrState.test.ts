@@ -12,6 +12,7 @@ import {
   buildSaveCameraRequestBody,
   mergePendingBatchOutcomes,
   resolveBatchDeviceCredentials,
+  resolveOnvifSelectionAction,
   selectPendingBatchDevices,
   findNextSegmentAfter,
   formatClockTime,
@@ -1860,5 +1861,59 @@ test('batch partial failure preserves saved outcomes, removes succeeded items, a
   assert.deepEqual(
     selectPendingBatchDevices(devices, ['dev-a', 'dev-b'], outcomes).map((d) => d.id),
     ['dev-b'],
+  );
+
+  // Action resolution after A succeeded and B failed:
+  const devC = {
+    id: 'dev-c',
+    ip: '192.168.31.127',
+    port: 80,
+    xaddr: 'http://192.168.31.127/onvif/device_service',
+    name: 'Cam C',
+    manufacturer: 'BrandC',
+    model: 'ModelC',
+    hardware: 'ModelC',
+    source: 'ws-discovery',
+    alreadyAdded: false,
+    existingCameraId: null,
+    existingCameraName: null,
+  };
+  const allDevices = [...devices, devC];
+
+  // 1) Only failed B selected -> retry-only batch action (1 device).
+  assert.deepEqual(
+    resolveOnvifSelectionAction(selectPendingBatchDevices(allDevices, ['dev-b'], outcomes), outcomes),
+    { mode: 'batch', isRetryOnly: true, count: 1 },
+  );
+
+  // 2) Uncheck B and select untried C -> single-device resolve/prefill flow, not retry.
+  assert.deepEqual(
+    resolveOnvifSelectionAction(selectPendingBatchDevices(allDevices, ['dev-c'], outcomes), outcomes),
+    { mode: 'single', isRetryOnly: false, count: 1 },
+  );
+
+  // 3) Mixed selection (failed B + untried C) -> normal batch add (not retry-only).
+  assert.deepEqual(
+    resolveOnvifSelectionAction(selectPendingBatchDevices(allDevices, ['dev-b', 'dev-c'], outcomes), outcomes),
+    { mode: 'batch', isRetryOnly: false, count: 2 },
+  );
+
+  // 4) Multiple failed devices selected -> retry-only batch action.
+  const bothFailedOutcomes = {
+    ...outcomes,
+    'dev-c': { status: 'error' as const, message: '超时' },
+  };
+  assert.deepEqual(
+    resolveOnvifSelectionAction(
+      selectPendingBatchDevices(allDevices, ['dev-b', 'dev-c'], bothFailedOutcomes),
+      bothFailedOutcomes,
+    ),
+    { mode: 'batch', isRetryOnly: true, count: 2 },
+  );
+
+  // 5) In-flight retry of single failed B (status transitioned to pending) keeps batch mode.
+  assert.deepEqual(
+    resolveOnvifSelectionAction(retryTargets, retryOutcomes, 'batch'),
+    { mode: 'batch', isRetryOnly: false, count: 1 },
   );
 });

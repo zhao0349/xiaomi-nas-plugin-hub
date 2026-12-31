@@ -8,6 +8,7 @@ import {
   formatStreamProbeSummary,
   mergePendingBatchOutcomes,
   resolveBatchDeviceCredentials,
+  resolveOnvifSelectionAction,
   resolveRtspEditPasswordPolicy,
   selectPendingBatchDevices,
   type NvrBatchDeviceOutcome,
@@ -134,12 +135,11 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
     () => selectPendingBatchDevices(devices, selectedIds, batchOutcomes),
     [devices, selectedIds, batchOutcomes],
   );
-  const hasBatchOutcomes = useMemo(
-    () => Object.keys(batchOutcomes).length > 0,
-    [batchOutcomes],
+  const selectionAction = useMemo(
+    () => resolveOnvifSelectionAction(selectedDevices, batchOutcomes, activeResolveMode),
+    [selectedDevices, batchOutcomes, activeResolveMode],
   );
-  const useBatchAction =
-    selectedDevices.length > 1 || (selectedDevices.length > 0 && hasBatchOutcomes);
+  const useBatchAction = selectionAction.mode === 'batch';
 
   const mainPolicy = useMemo(
     () =>
@@ -499,7 +499,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                   >
                     {activeResolveMode === 'batch'
                       ? '正在批量添加…'
-                      : hasBatchOutcomes
+                      : selectionAction.isRetryOnly
                         ? `重试失败项（${selectedDevices.length} 台）`
                         : `批量解析并添加（${selectedDevices.length} 台）`}
                   </button>
@@ -648,8 +648,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                     const displayTitle = dev.name || `ONVIF ${dev.ip}`;
                     const showPerDeviceCreds =
                       checked &&
-                      (selectedDevices.length > 1 ||
-                        hasBatchOutcomes ||
+                      (useBatchAction ||
                         Boolean(customCreds.username || customCreds.password));
                     const subtitleParts = [
                       dev.manufacturer,
