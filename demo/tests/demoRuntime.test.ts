@@ -3572,3 +3572,232 @@ test('MiCloudBackup clear-failed clears ordinary failed items while preserving h
   assert.equal(task1.lastRunStatus, originalLastRunStatus);
   assert.equal(task1.lastRunMessage, originalLastRunMessage);
 });
+
+function parseYamlScalarListItem(rawValue: string): string {
+  const trimmed = rawValue.trim();
+  if (trimmed.startsWith("'")) {
+    let out = '';
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (trimmed[i] === "'") {
+        if (trimmed[i + 1] === "'") {
+          out += "'";
+          i += 1;
+          continue;
+        }
+        return out;
+      }
+      out += trimmed[i];
+    }
+    return out;
+  }
+  if (trimmed.startsWith('"')) {
+    let out = '';
+    for (let i = 1; i < trimmed.length; i += 1) {
+      if (trimmed[i] === '\\' && i + 1 < trimmed.length) {
+        out += trimmed[i + 1];
+        i += 1;
+        continue;
+      }
+      if (trimmed[i] === '"') {
+        return out;
+      }
+      out += trimmed[i];
+    }
+    return out;
+  }
+  return trimmed.replace(/\s+#.*$/, '').trim();
+}
+
+function extractWorkflowTriggerPaths(workflowYaml: string, triggerName: 'push' | 'pull_request'): string[] {
+  const lines = workflowYaml.split(/\r?\n/);
+  let inOn = false;
+  let onIndent = -1;
+  let inTrigger = false;
+  let triggerIndent = -1;
+  let inPaths = false;
+  let pathsIndent = -1;
+  const entries: string[] = [];
+
+  for (const line of lines) {
+    if (/^\s*(?:#.*)?$/.test(line)) {
+      continue;
+    }
+    const indent = line.match(/^(\s*)/)?.[1].length ?? 0;
+    const stripped = line.trim();
+
+    if (!inOn) {
+      if (indent === 0 && /^on\s*:(?:\s*(?:#.*)?)?$/.test(stripped)) {
+        inOn = true;
+        onIndent = indent;
+      }
+      continue;
+    }
+
+    if (indent <= onIndent) {
+      break;
+    }
+
+    if (inPaths) {
+      const itemMatch = line.match(/^(\s*)-\s+(.+)$/);
+      if (itemMatch && indent >= pathsIndent) {
+        const parsed = parseYamlScalarListItem(itemMatch[2]);
+        if (parsed) {
+          entries.push(parsed);
+        }
+        continue;
+      }
+      if (indent <= pathsIndent) {
+        inPaths = false;
+      }
+    }
+
+    if (inTrigger && indent <= triggerIndent) {
+      inTrigger = false;
+    }
+
+    if (!inTrigger) {
+      const triggerMatch = stripped.match(/^([A-Za-z0-9_-]+)\s*:(?:\s*(?:#.*)?)?$/);
+      if (triggerMatch && triggerMatch[1] === triggerName) {
+        inTrigger = true;
+        triggerIndent = indent;
+      }
+      continue;
+    }
+
+    if (indent > triggerIndent && /^paths\s*:(?:\s*(?:#.*)?)?$/.test(stripped)) {
+      inPaths = true;
+      pathsIndent = indent;
+    }
+  }
+
+  return entries;
+}
+
+function matchesWorkflowPathFilter(repoRelativePath: string, pattern: string): boolean {
+  const normalizedPath = repoRelativePath.replace(/\\/g, '/').replace(/^\.\//, '');
+  const normalizedPattern = pattern.replace(/\\/g, '/').replace(/^\.\//, '');
+  let regexSource = '^';
+  for (let i = 0; i < normalizedPattern.length; i += 1) {
+    if (normalizedPattern.slice(i, i + 4) === '/**/') {
+      regexSource += '/(?:.*/)?';
+      i += 3;
+      continue;
+    }
+    if (i === 0 && normalizedPattern.slice(0, 3) === '**/') {
+      regexSource += '(?:.*/)?';
+      i += 2;
+      continue;
+    }
+    if (normalizedPattern.slice(i) === '/**') {
+      regexSource += '/.*';
+      i += 2;
+      continue;
+    }
+    if (normalizedPattern.slice(i, i + 2) === '**') {
+      regexSource += '.*';
+      i += 1;
+      continue;
+    }
+    const ch = normalizedPattern[i];
+    if (ch === '*') {
+      regexSource += '[^/]*';
+    } else if (ch === '?') {
+      regexSource += '[^/]';
+    } else {
+      regexSource += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  regexSource += '$';
+  return new RegExp(regexSource).test(normalizedPath);
+}
+
+function extractJoinedRepoPaths(sourceText: string, anchorPattern: RegExp): string[] {
+  const paths = new Set<string>();
+  for (const match of sourceText.matchAll(anchorPattern)) {
+    const rawArgs = match[1];
+    const segments = [...rawArgs.matchAll(/['"]([^'"]+)['"]/g)].map((m) => m[1]);
+    if (segments.length > 0 && segments.every((seg) => seg !== '..')) {
+      paths.add(segments.join('/'));
+    }
+  }
+  return [...paths];
+}
+
+test('deploy-demo-pages workflow paths stay in sync and cover external files read by demo build and tests', () => {
+  const repoRoot = path.resolve(DEMO_ROOT, '..');
+  const workflowPath = path.join(repoRoot, '.github', 'workflows', 'deploy-demo-pages.yml');
+  const workflowText = fs.readFileSync(workflowPath, 'utf8');
+
+  const pushPaths = extractWorkflowTriggerPaths(workflowText, 'push');
+  const pullRequestPaths = extractWorkflowTriggerPaths(workflowText, 'pull_request');
+
+  assert.ok(pushPaths.length > 0, 'deploy-demo-pages.yml on.push.paths must not be empty');
+  assert.deepEqual(
+    pullRequestPaths,
+    pushPaths,
+    'deploy-demo-pages.yml on.push.paths and on.pull_request.paths must stay identical',
+  );
+
+  // Verify parser handles quoted/unquoted entries, inline comments, and directory globs
+  const sampleYaml = [
+    'on:',
+    '  push:',
+    '    paths: # trigger paths',
+    "      - 'assets/icons/**' # single-quoted glob",
+    '      - "hub/web/theme-init.js" # double-quoted file',
+    '      - vite.config.mts # unquoted file',
+    '  pull_request:',
+    '    paths:',
+    '      - assets/icons/**',
+    "      - 'hub/web/theme-init.js'",
+    '      - "vite.config.mts"',
+  ].join('\n');
+  assert.deepEqual(extractWorkflowTriggerPaths(sampleYaml, 'push'), [
+    'assets/icons/**',
+    'hub/web/theme-init.js',
+    'vite.config.mts',
+  ]);
+  assert.deepEqual(extractWorkflowTriggerPaths(sampleYaml, 'pull_request'), [
+    'assets/icons/**',
+    'hub/web/theme-init.js',
+    'vite.config.mts',
+  ]);
+  assert.equal(matchesWorkflowPathFilter('assets/icons/nvr.svg', 'assets/icons/**'), true);
+  assert.equal(matchesWorkflowPathFilter('assets/icons-extra/nvr.svg', 'assets/icons/**'), false);
+
+  const buildScriptText = fs.readFileSync(path.join(DEMO_ROOT, 'scripts', 'build-demo.mjs'), 'utf8');
+  const demoTestText = fs.readFileSync(path.join(DEMO_ROOT, 'tests', 'demoRuntime.test.ts'), 'utf8');
+  const demoAssetsText = fs.readFileSync(path.join(DEMO_ROOT, 'src', 'shims', 'demoAssets.ts'), 'utf8');
+
+  const buildExternalFiles = extractJoinedRepoPaths(
+    buildScriptText,
+    /path\.join\(\s*repoRoot\s*,([^)]+)\)/g,
+  );
+  const testExternalFiles = extractJoinedRepoPaths(
+    demoTestText,
+    /path\.join\(\s*DEMO_ROOT\s*,\s*['"]\.\.['"]\s*,([^)]+)\)/g,
+  );
+  const assetExternalFiles = [
+    ...demoAssetsText.matchAll(/from\s+['"]\.\.\/\.\.\/\.\.\/([^'"]+)['"]/g),
+  ].map((m) => m[1]);
+
+  const requiredExternalFiles = new Set<string>([
+    'hub/web/theme-init.js',
+    'hub/web/icon.png',
+    'vite.config.mts',
+    ...buildExternalFiles,
+    ...testExternalFiles,
+    ...assetExternalFiles,
+  ]);
+
+  assert.ok(buildExternalFiles.includes('hub/web/theme-init.js'));
+  assert.ok(buildExternalFiles.includes('hub/web/icon.png'));
+  assert.ok(testExternalFiles.includes('vite.config.mts'));
+
+  for (const relFile of requiredExternalFiles) {
+    assert.ok(
+      pushPaths.some((pattern) => matchesWorkflowPathFilter(relFile, pattern)),
+      `deploy-demo-pages.yml paths must cover external file read by demo: ${relFile}`,
+    );
+  }
+});
