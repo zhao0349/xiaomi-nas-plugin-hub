@@ -78,6 +78,8 @@ export function FailedItemsModal({ task, onClose, onSubmitted }: {
   const [errorSeq, setErrorSeq] = useState(0);
   const [busy, setBusy] = useState(false);
   const [confirmingClear, setConfirmingClear] = useState(false);
+  const clearButtonRef = useRef<HTMLButtonElement | null>(null);
+  const clearCancelButtonRef = useRef<HTMLButtonElement | null>(null);
   const request = useRef(false);
   const [defaultAction, setDefaultAction] = useState<MiCloudRebuildDecision | ''>('');
   const [overrides, setOverrides] = useState<Map<string, MiCloudRebuildDecision>>(() => new Map());
@@ -131,6 +133,12 @@ export function FailedItemsModal({ task, onClose, onSubmitted }: {
   const showOrdinaryActions = ordinaryCount > 0 || conflictCount === 0;
   const conflictDisabled = disabled || task.rebuildPending === true;
 
+  useEffect(() => {
+    if (confirmingClear && ordinaryCount > 0) {
+      clearCancelButtonRef.current?.focus({ preventScroll: true });
+    }
+  }, [confirmingClear, ordinaryCount]);
+
   async function submit(path: string, body: unknown, message: string) {
     if (request.current || disabled || (path === 'tasks/resolve-conflicts' && conflictDisabled)) return;
     if ((path === 'tasks/clear-failed' || path === 'tasks/retry-failed') && ordinaryActionDisabled) return;
@@ -138,15 +146,27 @@ export function FailedItemsModal({ task, onClose, onSubmitted }: {
     setBusy(true);
     setError('');
     try {
-      const result = await mcbPost<{ queued?: boolean; alreadyRunning?: boolean; alreadyQueued?: boolean }>(path, body);
+      const result = await mcbPost<{
+        cleared?: number;
+        queued?: boolean;
+        alreadyRunning?: boolean;
+        alreadyQueued?: boolean;
+      }>(path, body);
       if (path !== 'tasks/clear-failed' && result.queued !== true) {
         showError(result.alreadyRunning || result.alreadyQueued
           ? '任务已在执行或排队，本次处理未入队，请等待任务结束后重新确认。'
           : '服务端未确认本次处理已入队，请核对任务状态后重试。');
         return;
       }
+      const submittedMessage = path === 'tasks/clear-failed'
+        ? typeof result.cleared === 'number'
+          ? result.cleared > 0
+            ? `已清空 ${result.cleared} 条失败记录（未自动补拉或修复未备份文件）`
+            : '当前没有可清空的普通失败记录'
+          : message
+        : message;
       setConfirmingClear(false);
-      onSubmitted(message);
+      onSubmitted(submittedMessage);
     } catch (e) {
       showError(e instanceof Error ? e.message : '提交失败项处理请求失败');
     } finally {
@@ -163,7 +183,7 @@ export function FailedItemsModal({ task, onClose, onSubmitted }: {
         setConfirmingClear(false);
         onClose();
       }}
-      triggerElementId={`mcb-run-task-${task.id}`}
+      triggerElementId={`mcb-failed-btn-${task.id}`}
       footer={(
         <div className="mcb-modal-footer-stack">
           {error && <div key={errorSeq} role="alert" className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
@@ -179,10 +199,16 @@ export function FailedItemsModal({ task, onClose, onSubmitted }: {
               </p>
               <div className="mcb-failed-clear-confirm-actions">
                 <button
+                  ref={clearCancelButtonRef}
                   type="button"
                   className="hg-btn hg-btn-sm"
                   disabled={busy}
-                  onClick={() => setConfirmingClear(false)}
+                  onClick={() => {
+                    setConfirmingClear(false);
+                    if (clearButtonRef.current?.isConnected && !clearButtonRef.current.disabled) {
+                      clearButtonRef.current.focus({ preventScroll: true });
+                    }
+                  }}
                   data-testid="mcb-clear-failed-cancel-btn"
                 >
                   取消
@@ -202,13 +228,18 @@ export function FailedItemsModal({ task, onClose, onSubmitted }: {
           <div className="mcb-modal-footer-actions">
             {showOrdinaryActions && <>
               <button
+                ref={clearButtonRef}
                 type="button"
                 className="hg-btn hg-btn-danger-subtle"
                 disabled={ordinaryActionDisabled}
                 aria-expanded={confirmingClear}
                 onClick={() => {
                   setError('');
-                  setConfirmingClear(true);
+                  if (confirmingClear) {
+                    clearCancelButtonRef.current?.focus({ preventScroll: true });
+                  } else {
+                    setConfirmingClear(true);
+                  }
                 }}
                 data-testid="mcb-clear-failed-btn"
               >

@@ -5,6 +5,7 @@ import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
+import { focusIfLost, hasOpenTransientModalLayer } from '../components/useModalKeyboardFocus';
 import { AccountLoginModal, E2eeUnlockModal } from './micloudbackup/AccountModals';
 import { BatchManageTasksModal } from './micloudbackup/BatchManageTasksModal';
 import { mcbGet, mcbPost } from './micloudbackup/client';
@@ -623,19 +624,9 @@ export function MiCloudBackupWorkbench() {
                 const isStructured = isNote || isContact || isSms || isCalllog;
                 const rtSupported = isRealtimeSupportedTaskType(task.taskType);
                 const overlapUnit = isRecorder ? '个分类' : isDrive ? '项范围' : isStructured ? '项' : '个相册';
-                const clearedPartialRecords =
-                  task.runtimeState === 'idle' &&
-                  task.lastRunStatus === 'partial' &&
-                  task.failedCount === 0;
-                const stMeta = clearedPartialRecords
-                  ? { label: '失败记录已清空', tone: 'neutral' as const }
-                  : runStatusMeta(
-                      task.runtimeState !== 'idle' ? task.runtimeState : task.lastRunStatus,
-                    );
-                const taskRunMessage =
-                  clearedPartialRecords && task.lastRunMessage && !task.lastRunMessage.includes('已清空')
-                    ? `${task.lastRunMessage} · 失败记录已清空（未自动修复文件）`
-                    : task.lastRunMessage;
+                const stMeta = runStatusMeta(
+                  task.runtimeState !== 'idle' ? task.runtimeState : task.lastRunStatus,
+                );
                 const prog = task.progress;
                 const phaseLabel = prog?.phase === 'scanning'
                   ? isRecorder ? '正在扫描云端录音'
@@ -982,8 +973,8 @@ export function MiCloudBackupWorkbench() {
                           {prog.bytes > 0 ? ` · 已传输 ${formatBytes(prog.bytes)}` : ''}
                         </span>
                       </div>
-                    ) : taskRunMessage ? (
-                      <span className="mcb-card-sub">{taskRunMessage}</span>
+                    ) : task.lastRunMessage ? (
+                      <span className="mcb-card-sub">{task.lastRunMessage}</span>
                     ) : null}
 
                     {!task.blockedCode && diffOverlaps.length > 0 ? (
@@ -1362,13 +1353,19 @@ export function MiCloudBackupWorkbench() {
           void refreshState(true).finally(() => {
             if (typeof window === 'undefined' || typeof document === 'undefined') return;
             window.requestAnimationFrame(() => {
-              const active = document.activeElement;
+              if (
+                hasOpenTransientModalLayer() ||
+                document.querySelector('[role="dialog"][aria-modal="true"]')
+              ) {
+                return;
+              }
               const card = document.querySelector<HTMLElement>(`[data-testid="mcb-task-card-${submittedTaskId}"]`);
-              if (!card || (active && card.contains(active))) return;
+              if (!card) return;
               const target =
+                card.querySelector<HTMLElement>(`#mcb-failed-btn-${submittedTaskId}:not(:disabled)`) ??
                 card.querySelector<HTMLElement>(`#mcb-run-task-${submittedTaskId}:not(:disabled)`) ??
                 card.querySelector<HTMLElement>('button:not(:disabled), [href], [tabindex]:not([tabindex="-1"])');
-              target?.focus({ preventScroll: true });
+              focusIfLost(target);
             });
           });
         }} />}

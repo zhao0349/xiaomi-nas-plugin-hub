@@ -3531,9 +3531,15 @@ test('MiCloudBackup failure pages expose all conflict IDs and allow a default pl
   assert.equal((await (await router.handleFetch(url)).json()).conflictCount, 0);
 });
 
-test('MiCloudBackup clear-failed clears ordinary failed items and updates task_demo_1 lastRunMessage', async () => {
+test('MiCloudBackup clear-failed clears ordinary failed items while preserving historical run summary', async () => {
   const router = new DemoBackendRouter();
   const base = '/demo/micloudbackup/api/';
+  const beforeState = await (await router.handleFetch(base + 'state')).json();
+  const beforeTask1 = beforeState.tasks.find((t: { id: string }) => t.id === 'task_demo_1');
+  assert.ok(beforeTask1);
+  const originalLastRunStatus = beforeTask1.lastRunStatus;
+  const originalLastRunMessage = beforeTask1.lastRunMessage;
+
   const beforeFailed = await (await router.handleFetch(base + 'tasks/failed?taskId=task_demo_1')).json();
   assert.equal(beforeFailed.items.length, 1);
   assert.equal(beforeFailed.items[0].errorCode, 'BLOCK_DOWNLOAD_FAILED');
@@ -3554,6 +3560,6 @@ test('MiCloudBackup clear-failed clears ordinary failed items and updates task_d
   const task1 = stateResp.tasks.find((t: { id: string }) => t.id === 'task_demo_1');
   assert.ok(task1);
   assert.equal(task1.failedCount, 0);
-  assert.match(task1.lastRunMessage, /已清空 1 条失败记录/);
-  assert.doesNotMatch(task1.lastRunMessage, /失败 1/);
+  assert.equal(task1.lastRunStatus, originalLastRunStatus);
+  assert.equal(task1.lastRunMessage, originalLastRunMessage);
 });

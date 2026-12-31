@@ -1872,12 +1872,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       if (body.taskId) {
         this.failedByTask.set(body.taskId, conflicts);
         const task = this.tasks.find((t) => t.id === body.taskId);
-        if (task) {
-          task.failedCount = conflicts.length;
-          if (cleared > 0 && conflicts.length === 0) {
-            task.lastRunMessage = `已清空 ${cleared} 条失败记录（未自动补拉或修复未备份文件）`;
-          }
-        }
+        if (task) task.failedCount = conflicts.length;
       }
       return jsonResponse({ ok: true, cleared });
     }
