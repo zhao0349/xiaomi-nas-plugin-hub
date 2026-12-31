@@ -173,7 +173,7 @@ export function trapModalTabKey(
     return false;
   }
   event.preventDefault();
-  target.focus({ preventScroll: true });
+  target.focus();
   return true;
 }
 
