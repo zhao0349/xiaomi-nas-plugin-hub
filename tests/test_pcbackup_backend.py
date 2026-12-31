@@ -1693,6 +1693,227 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual(del_commit_res[0]["manifestGeneration"], 2)
             self.assertEqual([j["id"] for j in b.list_jobs()], [j2])
 
+    def test_list_jobs_does_not_remove_active_staging_parent_during_first_upload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            b = PcBackupBackend(state_dir=root / "st", pool_mount=pool_mount, owner_id="u10001")
+            target_logical = "/nas/pool0/u10001/data/FirstUploadRace"
+            jid = b.create_job(
+                pc_name="RacePC",
+                source_path=r"C:\Race",
+                nas_target_path=target_logical,
+                schedule="manual",
+            )["id"]
+            host_target = pool_mount / "u10001" / "data" / "FirstUploadRace"
+            stg_root = host_target / ".xiaomi-pcbackup-staging"
+
+            # Case 1: Empty staging parent created just before session subdir creation; list_jobs runs in between.
+            data1 = b"first-upload-payload"
+            sha1 = hashlib.sha256(data1).hexdigest()
+            p1 = b.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "first.bin", "size": len(data1), "sha256": sha1}],
+                mode="full",
+                run_id="run-first-upload-1",
+            )
+            orig_ensure_root = PcBackupBackend._ensure_target_staging_root
+            list_calls = 0
+
+            def _ensure_root_then_list(host_target_root: Path) -> Path:
+                nonlocal list_calls
+                created = orig_ensure_root(host_target_root)
+                list_calls += 1
+                b.list_jobs()
+                return created
+
+            with mock.patch.object(PcBackupBackend, "_ensure_target_staging_root", staticmethod(_ensure_root_then_list)):
+                b.upload_chunk(
+                    job_id=jid,
+                    session_id=p1["sessionId"],
+                    rel_path="first.bin",
+                    offset=0,
+                    chunk_bytes=data1,
+                    chunk_sha256=sha1,
+                    file_sha256=sha1,
+                )
+            self.assertEqual(list_calls, 1)
+            c1 = b.commit_incremental_sync(job_id=jid, session_id=p1["sessionId"])
+            self.assertEqual(c1["manifestGeneration"], 1)
+            self.assertEqual((host_target / "first.bin").read_bytes(), data1)
+            self.assertFalse(stg_root.exists())
+
+            # Case 2: Both orphan sibling subdir and pendingStagingCleanup target the same parent;
+            # list_jobs cleans abandoned subdirs but must not remove the parent directory mid-upload.
+            data2 = b"second-upload-payload"
+            sha2 = hashlib.sha256(data2).hexdigest()
+            p2 = b.plan_incremental_sync(
+                job_id=jid,
+                files=[
+                    {"relPath": "first.bin", "size": len(data1), "sha256": sha1},
+                    {"relPath": "second.bin", "size": len(data2), "sha256": sha2},
+                ],
+                mode="full",
+                run_id="run-first-upload-2",
+            )
+            orphan_sid = "sync-orphan00000001"
+            pending_sid = "sync-pending0000002"
+            (stg_root / orphan_sid).mkdir(parents=True, exist_ok=True)
+            (stg_root / pending_sid).mkdir(parents=True, exist_ok=True)
+            with b._lock:
+                b._state["pendingStagingCleanup"] = [pending_sid]
+                b._state["pendingStagingTargets"] = {pending_sid: target_logical}
+                b._persist_locked()
+
+            with mock.patch.object(PcBackupBackend, "_ensure_target_staging_root", staticmethod(_ensure_root_then_list)):
+                b.upload_chunk(
+                    job_id=jid,
+                    session_id=p2["sessionId"],
+                    rel_path="second.bin",
+                    offset=0,
+                    chunk_bytes=data2,
+                    chunk_sha256=sha2,
+                    file_sha256=sha2,
+                )
+            self.assertEqual(list_calls, 2)
+            self.assertFalse((stg_root / orphan_sid).exists())
+            self.assertFalse((stg_root / pending_sid).exists())
+            self.assertEqual(b._state.get("pendingStagingCleanup"), [])
+            c2 = b.commit_incremental_sync(job_id=jid, session_id=p2["sessionId"])
+            self.assertEqual(c2["manifestGeneration"], 2)
+            self.assertEqual((host_target / "second.bin").read_bytes(), data2)
+            self.assertFalse(stg_root.exists())
+
+    def test_revoke_device_serializes_with_inflight_commit_preserving_consistency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            b = PcBackupBackend(state_dir=root / "st", pool_mount=pool_mount, owner_id="u10001")
+            ticket = b.create_pairing(
+                nas_url="https://127.0.0.1:18443",
+                cert_sha256=hashlib.sha256(b"test-cert-revoke").hexdigest(),
+                label="RevokePC",
+            )
+            bundle_b64 = ticket["pairingBundle"].split(":", 1)[1]
+            bundle = json.loads(
+                base64.urlsafe_b64decode(bundle_b64 + "=" * (-len(bundle_b64) % 4)).decode("utf-8")
+            )
+            paired = b.exchange_pairing(
+                pair_code=bundle["pairCode"],
+                device_name="RevokePC",
+                client_version="1.2.0",
+                authorized_sources=[{"sourceId": "src-1", "displayName": "Docs", "displayPath": r"C:\Docs"}],
+            )
+            device_id = paired["deviceId"]
+            jid = b.create_job(
+                device_id=device_id,
+                source_id="src-1",
+                nas_target_path="/nas/pool0/u10001/data/RevokeDocs",
+                schedule="manual",
+            )["id"]
+            host_target = pool_mount / "u10001" / "data" / "RevokeDocs"
+            data = b"committed-before-revoke-payload"
+            sha = hashlib.sha256(data).hexdigest()
+            plan = b.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "doc.bin", "size": len(data), "sha256": sha}],
+                mode="full",
+                run_id="run-revoke-race",
+                auth_device_id=device_id,
+            )
+            sid = plan["sessionId"]
+            b.upload_chunk(
+                job_id=jid,
+                session_id=sid,
+                rel_path="doc.bin",
+                offset=0,
+                chunk_bytes=data,
+                chunk_sha256=sha,
+                file_sha256=sha,
+                auth_device_id=device_id,
+            )
+
+            orig_verify = PcBackupBackend._stream_verify_part_file
+            commit_entered = threading.Event()
+            commit_release = threading.Event()
+            revoke_done = threading.Event()
+            commit_results: list[dict[str, Any]] = []
+            revoke_results: list[dict[str, Any]] = []
+            errors: list[BaseException] = []
+
+            def _slow_verify(part_path: Path, expected_size: int) -> str:
+                commit_entered.set()
+                self.assertTrue(commit_release.wait(timeout=5.0))
+                return orig_verify(part_path, expected_size)
+
+            def _run_commit() -> None:
+                try:
+                    commit_results.append(
+                        b.commit_incremental_sync(
+                            job_id=jid,
+                            session_id=sid,
+                            auth_device_id=device_id,
+                        )
+                    )
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            def _run_revoke() -> None:
+                try:
+                    revoke_results.append(b.revoke_device(device_id=device_id))
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+                finally:
+                    revoke_done.set()
+
+            with mock.patch.object(PcBackupBackend, "_stream_verify_part_file", staticmethod(_slow_verify)):
+                t_commit = threading.Thread(target=_run_commit)
+                t_revoke = threading.Thread(target=_run_revoke)
+                t_commit.start()
+                try:
+                    self.assertTrue(commit_entered.wait(timeout=5.0))
+                    t_revoke.start()
+                    self.assertFalse(
+                        revoke_done.wait(timeout=0.08),
+                        "revoke_device must wait for in-flight commit on the same device's job",
+                    )
+                    # Unrelated reads must stay responsive while revoke_device waits on the job lock
+                    self.assertEqual(len(b.list_jobs()), 1)
+                    self.assertEqual(len(b.list_devices()), 1)
+                finally:
+                    commit_release.set()
+                    t_commit.join(timeout=5.0)
+                    t_revoke.join(timeout=5.0)
+
+            self.assertEqual(errors, [])
+            self.assertEqual(len(commit_results), 1)
+            self.assertEqual(commit_results[0]["manifestGeneration"], 1)
+            self.assertEqual(len(revoke_results), 1)
+            self.assertTrue(revoke_results[0]["device"]["revoked"])
+
+            # Verify NAS files, persisted manifest, in-memory manifest, and job generation are all consistent
+            self.assertEqual((host_target / "doc.bin").read_bytes(), data)
+            self.assertFalse((host_target / ".xiaomi-pcbackup-staging").exists())
+            disk_manifest = json.loads(b._manifest_file(jid).read_text(encoding="utf-8"))
+            self.assertIn("doc.bin", disk_manifest)
+            self.assertEqual(disk_manifest["doc.bin"]["sha256"], sha)
+            self.assertEqual(b._manifests[jid]["doc.bin"]["sha256"], sha)
+            jobs = b.list_jobs()
+            self.assertEqual(jobs[0]["manifestGeneration"], 1)
+            self.assertEqual(jobs[0]["status"], "completed")
+            self.assertTrue(jobs[0]["deviceRevoked"])
+            self.assertIsNone(b._state["jobs"][0].get("activeSessionId"))
+
+            with self.assertRaises(SecurityBoundaryError) as ctx_rev:
+                b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[{"relPath": "doc.bin", "size": len(data), "sha256": sha}],
+                    auth_device_id=device_id,
+                )
+            self.assertEqual(ctx_rev.exception.code, "DEVICE_REVOKED")
+
 
 if __name__ == "__main__":
     unittest.main()

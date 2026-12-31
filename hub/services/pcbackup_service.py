@@ -29,7 +29,7 @@ import time
 import urllib.parse
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from ..security import (
     DEFAULT_CSP,
@@ -274,6 +274,15 @@ class PcBackupBackend:
                 entry[1] -= 1
                 if entry[1] <= 0 and self._job_locks.get(job_id) is entry:
                     self._job_locks.pop(job_id, None)
+
+    @contextlib.contextmanager
+    def _job_locks_ordered(self, job_ids: Iterable[str]):
+        """Acquire multiple per-job locks in deterministic ascending order to prevent deadlocks."""
+        ordered_ids = sorted({str(jid) for jid in job_ids if isinstance(jid, str) and jid})
+        with contextlib.ExitStack() as stack:
+            for jid in ordered_ids:
+                stack.enter_context(self._job_lock(jid))
+            yield
 
     def update_readiness(self) -> tuple[bool, str]:
         with self._transfer_guard_lock:
@@ -1182,46 +1191,73 @@ class PcBackupBackend:
     def revoke_device(self, *, device_id: str) -> dict[str, Any]:
         if not SAFE_STATE_ID_RE.fullmatch(device_id or ""):
             raise SecurityBoundaryError("DEVICE_NOT_FOUND", "找不到指定的电脑设备", int(HTTPStatus.NOT_FOUND))
-        with self._lock:
-            devices = self._state.get("devices") or {}
-            dev = devices.get(device_id)
-            if not isinstance(dev, dict):
-                raise SecurityBoundaryError("DEVICE_NOT_FOUND", "找不到指定的电脑设备", int(HTTPStatus.NOT_FOUND))
-            now_ts = int(self.wall_clock())
-            prev_dev = copy.deepcopy(dev)
-            prev_jobs = copy.deepcopy(self._state["jobs"])
-            dev["revoked"] = True
-            dev["revokedAt"] = now_ts
-            affected_sids: list[tuple[str, str]] = []
-            for job in self._state["jobs"]:
-                if job.get("deviceId") != device_id:
-                    continue
-                self._live_job_overlay.pop(str(job["id"]), None)
-                active_sid = job.get("activeSessionId")
-                if isinstance(active_sid, str) and active_sid:
-                    affected_sids.append((active_sid, str(job.get("nasTargetPath") or "")))
-                job["activeSessionId"] = None
-                job["pendingCommand"] = None
-                if not job.get("serverConfirmedCompleted") and job.get("status") != "paused":
-                    job["status"] = "queued"
-                    job["phase"] = "queued"
-                job["lastSyncAt"] = "设备授权已吊销 · 已提交的历史 NAS 备份文件完整保留"
-            try:
-                self._persist_locked()
-            except Exception:
-                dev.clear()
-                dev.update(prev_dev)
-                self._state["jobs"] = prev_jobs
-                raise
-            detached_sids: list[tuple[str, str | None]] = []
-            for sid, target_tp in affected_sids:
-                resolved_tp = self._detach_session_mem_locked(sid, nas_target_path=target_tp)
-                detached_sids.append((sid, resolved_tp))
-            dev_view = self._public_device_view(dev, now_ts=now_ts)
-        for sid, resolved_tp in detached_sids:
-            self._finish_session_artifact_cleanup(sid, resolved_tp)
-        _pcb_log(logging.INFO, "pcbackup_device_revoked", device_id=device_id, persist=True)
-        return {"ok": True, "device": dev_view}
+        while True:
+            with self._lock:
+                devices = self._state.get("devices") or {}
+                dev = devices.get(device_id)
+                if not isinstance(dev, dict):
+                    raise SecurityBoundaryError("DEVICE_NOT_FOUND", "找不到指定的电脑设备", int(HTTPStatus.NOT_FOUND))
+                target_job_ids = sorted(
+                    str(j["id"])
+                    for j in self._state["jobs"]
+                    if j.get("deviceId") == device_id and isinstance(j.get("id"), str)
+                )
+            with self._job_locks_ordered(target_job_ids):
+                detached_sids: list[tuple[str, str | None]] = []
+                with self._lock:
+                    devices = self._state.get("devices") or {}
+                    dev = devices.get(device_id)
+                    if not isinstance(dev, dict):
+                        raise SecurityBoundaryError("DEVICE_NOT_FOUND", "找不到指定的电脑设备", int(HTTPStatus.NOT_FOUND))
+                    current_job_ids = sorted(
+                        str(j["id"])
+                        for j in self._state["jobs"]
+                        if j.get("deviceId") == device_id and isinstance(j.get("id"), str)
+                    )
+                    if current_job_ids != target_job_ids:
+                        continue
+                    now_ts = int(self.wall_clock())
+                    prev_dev = copy.deepcopy(dev)
+                    prev_jobs = copy.deepcopy(self._state["jobs"])
+                    dev["revoked"] = True
+                    dev["revokedAt"] = now_ts
+                    affected_sids: list[tuple[str, str]] = []
+                    seen_sids: set[str] = set()
+                    for job in self._state["jobs"]:
+                        if job.get("deviceId") != device_id:
+                            continue
+                        jid = str(job["id"])
+                        target_tp = str(job.get("nasTargetPath") or "")
+                        self._live_job_overlay.pop(jid, None)
+                        active_sid = job.get("activeSessionId")
+                        if isinstance(active_sid, str) and active_sid and active_sid not in seen_sids:
+                            seen_sids.add(active_sid)
+                            affected_sids.append((active_sid, target_tp))
+                        for sid, sdoc in self._sessions.items():
+                            if sdoc.get("jobId") == jid and sid not in seen_sids:
+                                seen_sids.add(sid)
+                                affected_sids.append((sid, target_tp))
+                        job["activeSessionId"] = None
+                        job["pendingCommand"] = None
+                        if not job.get("serverConfirmedCompleted") and job.get("status") != "paused":
+                            job["status"] = "queued"
+                            job["phase"] = "queued"
+                        job["lastSyncAt"] = "设备授权已吊销 · 已提交的历史 NAS 备份文件完整保留"
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        dev.clear()
+                        dev.update(prev_dev)
+                        self._state["jobs"] = prev_jobs
+                        raise
+                    for sid, target_tp in affected_sids:
+                        resolved_tp = self._detach_session_mem_locked(sid, nas_target_path=target_tp)
+                        detached_sids.append((sid, resolved_tp))
+                    dev_view = self._public_device_view(dev, now_ts=now_ts)
+                for sid, resolved_tp in detached_sids:
+                    self._finish_session_artifact_cleanup(sid, resolved_tp)
+                _pcb_log(logging.INFO, "pcbackup_device_revoked", device_id=device_id, persist=True)
+                return {"ok": True, "device": dev_view}
 
     def create_job(
         self,
@@ -1568,7 +1604,13 @@ class PcBackupBackend:
         except OSError:
             return False
 
-    def _purge_target_staging_if_exists(self, target_logical: str | None, session_id: str) -> bool:
+    def _purge_target_staging_if_exists(
+        self,
+        target_logical: str | None,
+        session_id: str,
+        *,
+        remove_empty_parent: bool = True,
+    ) -> bool:
         if not target_logical:
             return True
         try:
@@ -1590,7 +1632,11 @@ class PcBackupBackend:
             return False
         if target_staging is None:
             return True
-        return self._purge_staging_dir_if_exists(target_staging, session_id, remove_empty_parent=True)
+        return self._purge_staging_dir_if_exists(
+            target_staging,
+            session_id,
+            remove_empty_parent=remove_empty_parent,
+        )
 
     def _reclaim_orphan_staging_locked(self) -> bool:
         try:
@@ -1697,7 +1743,11 @@ class PcBackupBackend:
                     cleaned_pending.add(sid)
                     continue
             target_logical = pending_targets.get(sid)
-            target_ok = self._purge_target_staging_if_exists(target_logical, sid)
+            target_ok = self._purge_target_staging_if_exists(
+                target_logical,
+                sid,
+                remove_empty_parent=False,
+            )
             pool_ok = (
                 True
                 if pool_staging is None
@@ -1744,11 +1794,7 @@ class PcBackupBackend:
                 with self._lock:
                     if cname in self._sessions:
                         continue
-                self._purge_staging_dir_if_exists(target_staging, cname, remove_empty_parent=True)
-            try:
-                target_staging.rmdir()
-            except OSError:
-                pass
+                self._purge_staging_dir_if_exists(target_staging, cname, remove_empty_parent=False)
 
         return cleaned_pending
 
