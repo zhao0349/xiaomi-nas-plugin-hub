@@ -902,7 +902,14 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const body = req.bodyJson<{ reloginAccountId?: string }>();
       const flowId = `demo_qr_${this.seq++}`;
       this.qrFlows.set(flowId, { polls: 0, createdAt: Date.now(), reloginId: body.reloginAccountId });
-      return jsonResponse({ ok: true, flowId, status: 'waiting', qrDataUrl: DEMO_QR_SVG, timeoutSec: 300 });
+      return jsonResponse({
+        ok: true,
+        flowId,
+        status: 'waiting',
+        qrDataUrl: DEMO_QR_SVG,
+        loginUrl: `https://account.xiaomi.com/pass/serviceLogin?demo=${flowId}`,
+        timeoutSec: 300,
+      });
     }
 
     if (m === 'GET' && p === '/api/accounts/login-qr/status') {
@@ -1792,6 +1799,7 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       }
       const now = Math.floor(Date.now() / 1000);
       task.lastRunAt = now;
+      task.lastRunStatus = 'succeeded';
       let retried = 0;
       if (p === '/api/tasks/retry-failed') {
         const previous = this.failedByTask.get(task.id) ?? [];
@@ -1799,18 +1807,10 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         retried = previous.length - conflicts.length;
         this.failedByTask.set(task.id, conflicts);
         task.failedCount = conflicts.length;
-        task.lastRunStatus = task.failedCount > 0 ? 'partial' : 'succeeded';
-        task.lastRunMessage =
-          task.failedCount > 0
-            ? `普通失败项重试完成（仍有 ${task.failedCount} 项待处理）`
-            : '普通失败项重试完成';
+        task.lastRunMessage = '普通失败项重试完成';
       } else {
         task.syncedCount += 3;
-        task.lastRunStatus = task.failedCount > 0 ? 'partial' : 'succeeded';
-        task.lastRunMessage =
-          task.failedCount > 0
-            ? `备份完成：新增 3，跳过 12（仍有 ${task.failedCount} 项失败未处理）`
-            : '备份完成：新增 3，跳过 12';
+        task.lastRunMessage = '备份完成：新增 3，跳过 12';
       }
       this.runs.unshift({
         runId: this.allocateRunId(),
@@ -1818,12 +1818,12 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
         accountId: task.accountId,
         taskName: task.name,
         triggerType: p.includes('retry') ? 'retry' : 'manual',
-        status: task.lastRunStatus,
+        status: 'succeeded',
         startedAt: now - 5,
         finishedAt: now,
         downloadedCount: p.includes('retry') ? retried : 3,
         skippedCount: p.includes('retry') ? 0 : 12,
-        failedCount: task.failedCount,
+        failedCount: 0,
         bytesTransferred: 18 * 1024 * 1024,
         message: task.lastRunMessage,
       });

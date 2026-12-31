@@ -11,6 +11,7 @@ import { mcbGet, mcbPost } from './micloudbackup/client';
 import { useRebuildReport } from './micloudbackup/RebuildReportAction';
 import { FailedItemsModal } from './micloudbackup/FailedItemsModal';
 import { computeTaskOverlaps, formatOverlapLabelPreview } from './micloudbackup/overlap';
+import { TaskRunStatus } from './micloudbackup/TaskRunStatus';
 import { TaskModal } from './micloudbackup/TaskModal';
 import { computeLatestVerifyRunMarker, VerifyModal } from './micloudbackup/VerifyModal';
 import {
@@ -89,27 +90,6 @@ function BatchManageIcon() {
       <line x1="13.5" y1="8.25" x2="20" y2="8.25" />
       <rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6" />
       <line x1="13.5" y1="16.75" x2="20" y2="16.75" />
-    </svg>
-  );
-}
-
-function FailureAlertIcon() {
-  return (
-    <svg
-      className="mcb-failed-callout-icon"
-      viewBox="0 0 24 24"
-      width="17"
-      height="17"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <circle cx="12" cy="12" r="9.25" />
-      <line x1="12" y1="8" x2="12" y2="12.5" />
-      <circle cx="12" cy="16" r="0.75" fill="currentColor" stroke="none" />
     </svg>
   );
 }
@@ -644,14 +624,6 @@ export function MiCloudBackupWorkbench() {
                 const isStructured = isNote || isContact || isSms || isCalllog;
                 const rtSupported = isRealtimeSupportedTaskType(task.taskType);
                 const overlapUnit = isRecorder ? '个分类' : isDrive ? '项范围' : isStructured ? '项' : '个相册';
-                const hasUnresolvedFailures = task.runtimeState === 'idle' && task.failedCount > 0;
-                const rawStatusMeta = runStatusMeta(
-                  task.runtimeState !== 'idle' ? task.runtimeState : task.lastRunStatus,
-                );
-                const stMeta =
-                  hasUnresolvedFailures && rawStatusMeta.tone !== 'danger'
-                    ? { label: `仍有 ${task.failedCount} 项失败`, tone: 'warning' as const }
-                    : rawStatusMeta;
                 const prog = task.progress;
                 const phaseLabel = prog?.phase === 'scanning'
                   ? isRecorder ? '正在扫描云端录音'
@@ -787,7 +759,7 @@ export function MiCloudBackupWorkbench() {
                             {task.rebuildPending && <span className="mcb-badge mcb-badge-warning">
                               {task.runtimeState === 'idle' ? '待继续重建' : '原位重建'}
                             </span>}
-                            <span className={`mcb-badge mcb-badge-${stMeta.tone}`}>{stMeta.label}</span>
+                            <TaskRunStatus task={task} onInspect={setFailedTaskId} />
                           </div>
                         </div>
                         <span className="mcb-card-sub">{task.accountLabel}</span>
@@ -796,7 +768,7 @@ export function MiCloudBackupWorkbench() {
                         {task.runtimeState === 'idle' ? (
                           <button
                             type="button"
-                            className={hasUnresolvedFailures ? 'hg-btn hg-btn-sm' : 'hg-btn hg-btn-sm hg-btn-primary'}
+                            className="hg-btn hg-btn-sm hg-btn-primary"
                             disabled={legacyRebuild}
                             onClick={() => void handleTaskAction('tasks/run', task, `已将任务「${task.name}」加入${task.rebuildPending ? '重建' : '备份'}队列`)}
                             data-testid={`mcb-run-task-${task.id}`}
@@ -821,17 +793,6 @@ export function MiCloudBackupWorkbench() {
                         >
                           {verifyAnomaly > 0 ? `校验 (${verifyAnomaly})` : '校验'}
                         </button>
-                        {task.failedCount > 0 && task.runtimeState !== 'idle' ? (
-                          <button
-                            type="button"
-                            className="hg-btn hg-btn-sm"
-                            onClick={() => setFailedTaskId(task.id)}
-                            id={`mcb-failed-btn-${task.id}`}
-                            data-testid={`mcb-failed-btn-${task.id}`}
-                          >
-                            失败项 ({task.failedCount})
-                          </button>
-                        ) : null}
                         <button
                           type="button"
                           className="hg-btn hg-btn-sm"
@@ -935,12 +896,7 @@ export function MiCloudBackupWorkbench() {
                       <div className="mcb-meta-item">
                         <dt>已同步 / 失败</dt>
                         <dd className="hg-tabular-nums">
-                          {task.syncedCount} /{' '}
-                          {task.failedCount > 0 ? (
-                            <span className="mcb-run-count-fail">{task.failedCount}</span>
-                          ) : (
-                            task.failedCount
-                          )}
+                          {task.syncedCount} / {task.failedCount}
                           {verifySum
                             ? ` · 校验${verifyAnomaly > 0 ? `异常 ${verifyAnomaly}` : '正常'}`
                             : ''}
@@ -973,50 +929,6 @@ export function MiCloudBackupWorkbench() {
                       </div>
                     ) : null}
 
-                    {hasUnresolvedFailures ? (
-                      <div
-                        className="hg-modal-danger-box mcb-failed-callout"
-                        role="alert"
-                        data-testid={`mcb-task-failed-callout-${task.id}`}
-                      >
-                        <div className="mcb-failed-callout-body">
-                          <FailureAlertIcon />
-                          <p className="mcb-failed-callout-text">
-                            <strong>有 {task.failedCount} 个文件备份失败未处理：</strong>
-                            {task.lastRunMessage
-                              ? `${task.lastRunMessage}；直接点击「立即备份」不会重试失败文件。`
-                              : '上次运行仍有失败项，直接点击「立即备份」不会重试失败文件。'}
-                          </p>
-                        </div>
-                        <div className="mcb-failed-callout-actions">
-                          <button
-                            type="button"
-                            className="hg-btn hg-btn-sm hg-btn-primary"
-                            disabled={legacyRebuild || task.rebuildPending}
-                            onClick={() =>
-                              void handleTaskAction(
-                                'tasks/retry-failed',
-                                task,
-                                `已将任务「${task.name}」的失败项加入重试队列`,
-                              )
-                            }
-                            data-testid={`mcb-retry-failed-${task.id}`}
-                          >
-                            重试失败项
-                          </button>
-                          <button
-                            type="button"
-                            className="hg-btn hg-btn-sm"
-                            onClick={() => setFailedTaskId(task.id)}
-                            id={`mcb-failed-btn-${task.id}`}
-                            data-testid={`mcb-failed-btn-${task.id}`}
-                          >
-                            查看失败项 ({task.failedCount})
-                          </button>
-                        </div>
-                      </div>
-                    ) : null}
-
                     {task.runtimeState === 'running' && prog ? (
                       <div className="mcb-form-stack">
                         {typeof prog.percent === 'number' && Number.isFinite(prog.percent) ? (
@@ -1045,7 +957,7 @@ export function MiCloudBackupWorkbench() {
                           {prog.bytes > 0 ? ` · 已传输 ${formatBytes(prog.bytes)}` : ''}
                         </span>
                       </div>
-                    ) : !hasUnresolvedFailures && task.lastRunMessage ? (
+                    ) : task.lastRunMessage ? (
                       <span className="mcb-card-sub">{task.lastRunMessage}</span>
                     ) : null}
 
