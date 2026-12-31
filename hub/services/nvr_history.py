@@ -104,8 +104,35 @@ class RecordingHistory:
                     raise invalid("该范围断档过多，请选择更短的时间范围")
                 spans = [{"startTime": _iso(_utc(left)), "endTime": _iso(_utc(right))}
                          for left, right in rows if _utc(right) > _utc(left)]
+        motion_intervals = []
+        motion_provider = getattr(self.media.engine, "motion_events", None)
+        if callable(motion_provider):
+            for item in motion_provider(cam, start, end):
+                try:
+                    m_start = max(start, _utc(item["startTime"].replace("Z", "+00:00")))
+                    m_end = min(end, _utc(item["endTime"].replace("Z", "+00:00")))
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if m_end > m_start:
+                    motion_intervals.append((m_start, m_end))
+        cam_info = self.media._camera(cam)
+        if isinstance(cam_info, dict) and cam_info.get("recordingMode") == "motion":
+            for span in spans:
+                m_start = _utc(span["startTime"].replace("Z", "+00:00"))
+                m_end = _utc(span["endTime"].replace("Z", "+00:00"))
+                if m_end > m_start:
+                    motion_intervals.append((m_start, m_end))
+        motion_intervals.sort(key=lambda pair: (pair[0], pair[1]))
+        merged_motion = []
+        for m_start, m_end in motion_intervals:
+            if merged_motion and (m_start - merged_motion[-1][1]).total_seconds() < 1.0:
+                if m_end > merged_motion[-1][1]:
+                    merged_motion[-1] = (merged_motion[-1][0], m_end)
+            else:
+                merged_motion.append((m_start, m_end))
+        motion_spans = [{"startTime": _iso(left), "endTime": _iso(right)} for left, right in merged_motion]
         return {"cameraId": cam, "from": _iso(start), "to": _iso(end), "coverage": spans,
-                **self.media._calendar_info(start)}
+                "motionEvents": motion_spans, **self.media._calendar_info(start)}
 
     def locate(self, query):
         cam = _param(query, "cameraId")

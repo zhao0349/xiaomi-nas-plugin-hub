@@ -71,6 +71,7 @@ export interface NvrStorageState {
   poolFreeBytes: number | null;
   recordingsBytes: number | null;
   retentionDays: number;
+  maxArchiveGb?: number | null;
   diskThresholdPercent: number;
   diskThresholdNotice: string;
   deviceTimeZone?: string;
@@ -78,6 +79,26 @@ export interface NvrStorageState {
   archiveLayoutAvailable?: boolean;
   updatedAt?: string;
 }
+
+export interface NvrAlertsConfig {
+  enabled: boolean;
+  engineExit: boolean;
+  cameraOffline: boolean;
+  motionDetected: boolean;
+  storageQuota: boolean;
+  cooldownMinutes: number;
+  webhookUrl: string;
+}
+
+export const DEFAULT_NVR_ALERTS_CONFIG: NvrAlertsConfig = {
+  enabled: true,
+  engineExit: true,
+  cameraOffline: true,
+  motionDetected: false,
+  storageQuota: true,
+  cooldownMinutes: 5,
+  webhookUrl: '',
+};
 
 export interface NvrStreamProbe {
   available: boolean;
@@ -118,6 +139,7 @@ export interface NvrCameraItem {
   recordingMode?: NvrRecordingMode;
   motionSensitivity?: NvrMotionSensitivity;
   motionListening?: boolean;
+  retentionDays?: number | null;
   online: boolean;
   recording: boolean;
   archiveChannel?: number;
@@ -155,6 +177,7 @@ export interface NvrStatePayload {
   deviceTimeZone?: string | null;
   engine: NvrEngineState;
   storage: NvrStorageState;
+  alerts?: NvrAlertsConfig;
   cameras: NvrCameraItem[];
   capabilities: NvrCapabilities;
   legacyShm?: NvrLegacyShmState;
@@ -191,6 +214,7 @@ export interface NvrTimelinePayload {
   segments: NvrTimelineSegment[];
   gaps: NvrTimelineGap[];
   coverage?: NvrTimelineGap[];
+  motionEvents?: NvrTimelineGap[];
   nextCursor?: string | null;
   hasMore?: boolean;
   totalRecordings?: number;
@@ -316,6 +340,7 @@ export interface NvrCameraDraft {
   enabled: boolean;
   recordingEnabled: boolean;
   audioEnabled: boolean;
+  retentionDays?: string;
 }
 
 export interface NvrRtspPasswordPolicy {
@@ -1019,6 +1044,15 @@ export function buildSaveCameraRequestBody(
   };
   if (editingCamera) {
     body.id = editingCamera.id;
+  }
+  const retentionRaw = (draft.retentionDays ?? '').trim();
+  if (retentionRaw === '') {
+    body.retentionDays = null;
+  } else {
+    const parsedRetention = Number(retentionRaw);
+    if (Number.isInteger(parsedRetention) && parsedRetention >= 1 && parsedRetention <= 3650) {
+      body.retentionDays = parsedRetention;
+    }
   }
 
   const mainUrlTrimmed = draft.mainUrl.trim();

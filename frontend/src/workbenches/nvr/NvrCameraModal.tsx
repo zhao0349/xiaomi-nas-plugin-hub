@@ -38,6 +38,7 @@ function makeInitialDraft(cam: NvrCameraItem | null): NvrCameraDraft {
       enabled: true,
       recordingEnabled: true,
       audioEnabled: true,
+      retentionDays: '',
     };
   }
   return {
@@ -55,6 +56,7 @@ function makeInitialDraft(cam: NvrCameraItem | null): NvrCameraDraft {
     enabled: cam.enabled,
     recordingEnabled: cam.recordingEnabled,
     audioEnabled: cam.audioEnabled,
+    retentionDays: typeof cam.retentionDays === 'number' && cam.retentionDays >= 1 ? String(cam.retentionDays) : '',
   };
 }
 
@@ -155,6 +157,14 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
     if (!draft.subCleared && subPolicy.requiresPasswordReentry && !draft.subPassword) {
       setErrorMsg('已更改子码流地址，请重新输入子码流 RTSP 密码');
       return;
+    }
+    const retentionText = (draft.retentionDays ?? '').trim();
+    if (retentionText !== '') {
+      const parsedDays = Number(retentionText);
+      if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 3650) {
+        setErrorMsg('独立保留天数需为 1 至 3650 之间的整数，留空则沿用全局保留天数');
+        return;
+      }
     }
 
     if (!runtimeCtx) {
@@ -383,6 +393,27 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
               {subPolicy.hintText}
             </p>
           ) : null}
+        </div>
+
+        <div className="hg-nvr-form-row">
+          <label className="hg-field-label" htmlFor="nvr-cam-retention-days">
+            独立录像保留天数（可选 · 1–3650 天）
+          </label>
+          <input
+            id="nvr-cam-retention-days"
+            type="number"
+            min={1}
+            max={3650}
+            step={1}
+            className="hg-text-input hg-tabular-nums"
+            placeholder="留空则沿用存储页全局保留天数"
+            value={draft.retentionDays ?? ''}
+            onChange={(e) => setDraft((prev) => ({ ...prev, retentionDays: e.target.value }))}
+            data-testid="nvr-cam-retention-days-input"
+          />
+          <p className="hg-field-hint">
+            设置后该摄像机的旧录像将按此天数独立清理，不影响其他摄像机的保留周期。
+          </p>
         </div>
 
         <div className="hg-nvr-form-checks">

@@ -1,12 +1,15 @@
 import React, { useEffect, useState } from 'react';
+import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
 import { useToast } from '../../components/NotificationCenterProvider';
 import { ProgressBar } from '../../components/ProgressBar';
 import { mibeeNvrBinary } from '../../../../adapters/nvr/spec.json';
 import {
+  DEFAULT_NVR_ALERTS_CONFIG,
   formatDurationHms,
   formatStorageCapacity,
+  type NvrAlertsConfig,
   type NvrEngineState,
   type NvrStatePayload,
   type NvrStorageState,
@@ -24,6 +27,7 @@ export interface NvrStorageEngineViewProps {
   onSelectFolderClick: () => void;
   onStorageSaved: (storage: NvrStorageState) => void;
   onEngineUpdated: (engine: NvrEngineState) => void;
+  onAlertsSaved?: (alerts: NvrAlertsConfig) => void;
 }
 
 function invalidStorageInteger(text: string, min: number, max: number): boolean {
@@ -38,12 +42,16 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   onSelectFolderClick,
   onStorageSaved,
   onEngineUpdated,
+  onAlertsSaved,
 }) => {
   const [retentionDays, setRetentionDays] = useState<string>(() =>
     String(state.storage.retentionDays || 30),
   );
   const [diskThreshold, setDiskThreshold] = useState<string>(() =>
     String(state.storage.diskThresholdPercent || 85),
+  );
+  const [maxArchiveGb, setMaxArchiveGb] = useState<string>(() =>
+    state.storage.maxArchiveGb ? String(state.storage.maxArchiveGb) : '0',
   );
   const savedSeconds = state.storage.segmentSeconds ?? 30;
   const savedZone = state.storage.deviceTimeZone || state.deviceTimeZone || '';
@@ -52,14 +60,44 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   const [savingStorage, setSavingStorage] = useState(false);
   const [engineBusy, setEngineBusy] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+
+  const savedAlerts = state.alerts ?? DEFAULT_NVR_ALERTS_CONFIG;
+  const [alertEnabled, setAlertEnabled] = useState<boolean>(savedAlerts.enabled);
+  const [alertEngineExit, setAlertEngineExit] = useState<boolean>(savedAlerts.engineExit);
+  const [alertCameraOffline, setAlertCameraOffline] = useState<boolean>(savedAlerts.cameraOffline);
+  const [alertMotionDetected, setAlertMotionDetected] = useState<boolean>(savedAlerts.motionDetected);
+  const [alertStorageQuota, setAlertStorageQuota] = useState<boolean>(savedAlerts.storageQuota);
+  const [alertCooldown, setAlertCooldown] = useState<string>(String(savedAlerts.cooldownMinutes || 5));
+  const [alertWebhookUrl, setAlertWebhookUrl] = useState<string>(savedAlerts.webhookUrl || '');
+  const [savingAlerts, setSavingAlerts] = useState<boolean>(false);
+  const [alertError, setAlertError] = useState<string | null>(null);
   const toast = useToast();
 
   useEffect(() => {
     setRetentionDays(String(state.storage.retentionDays || 30));
     setDiskThreshold(String(state.storage.diskThresholdPercent || 85));
-  }, [state.storage.retentionDays, state.storage.diskThresholdPercent]);
+    setMaxArchiveGb(state.storage.maxArchiveGb ? String(state.storage.maxArchiveGb) : '0');
+  }, [state.storage.retentionDays, state.storage.diskThresholdPercent, state.storage.maxArchiveGb]);
   useEffect(() => { setSegmentSeconds(String(savedSeconds)); }, [savedSeconds]);
   useEffect(() => { setDeviceTimeZone(savedZone); }, [savedZone]);
+  useEffect(() => {
+    const next = state.alerts ?? DEFAULT_NVR_ALERTS_CONFIG;
+    setAlertEnabled(next.enabled);
+    setAlertEngineExit(next.engineExit);
+    setAlertCameraOffline(next.cameraOffline);
+    setAlertMotionDetected(next.motionDetected);
+    setAlertStorageQuota(next.storageQuota);
+    setAlertCooldown(String(next.cooldownMinutes || 5));
+    setAlertWebhookUrl(next.webhookUrl || '');
+  }, [
+    state.alerts?.enabled,
+    state.alerts?.engineExit,
+    state.alerts?.cameraOffline,
+    state.alerts?.motionDetected,
+    state.alerts?.storageQuota,
+    state.alerts?.cooldownMinutes,
+    state.alerts?.webhookUrl,
+  ]);
 
   const poolTotal = state.storage.poolTotalBytes ?? 0;
   const poolFree = state.storage.poolFreeBytes ?? 0;
@@ -69,9 +107,12 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
 
   const retentionInvalid = invalidStorageInteger(retentionDays, 1, 3650);
   const thresholdInvalid = invalidStorageInteger(diskThreshold, 50, 99);
+  const maxGbInvalid = invalidStorageInteger(maxArchiveGb, 0, 100000);
   const segmentInvalid = invalidStorageInteger(segmentSeconds, 30, 600);
+  const cooldownInvalid = invalidStorageInteger(alertCooldown, 1, 1440);
   const retentionError = '保留天数需为 1 至 3650 之间的整数';
   const thresholdError = '磁盘清理阈值需为 50 至 99 之间的整数';
+  const maxGbError = '录像库空间上限需为 0 至 100000 之间的整数 GB（0 表示不限制）';
   const segmentError = '原片目标时长须为 30 到 600 之间的整数秒';
   const formErrorId = React.useId();
 
@@ -81,6 +122,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
     const dir = selectedRecordingDir;
     const ret = Number(retentionDays);
     const thr = Number(diskThreshold);
+    const maxGb = Number(maxArchiveGb);
     const seconds = Number(segmentSeconds);
     if (!dir.trim()) {
       setFormError('请先选择专用录像目录');
@@ -94,6 +136,10 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
       setFormError(thresholdError);
       return;
     }
+    if (maxGbInvalid) {
+      setFormError(maxGbError);
+      return;
+    }
     if (segmentInvalid) {
       setFormError(segmentError);
       return;
@@ -102,7 +148,14 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
       setFormError('请选择录像时区');
       return;
     }
-    const config = { recordingDir: dir, retentionDays: ret, diskThresholdPercent: thr, segmentSeconds: seconds, deviceTimeZone };
+    const config = {
+      recordingDir: dir,
+      retentionDays: ret,
+      diskThresholdPercent: thr,
+      maxArchiveGb: maxGb > 0 ? maxGb : 0,
+      segmentSeconds: seconds,
+      deviceTimeZone,
+    };
     if (!runtimeCtx) {
       setFormError('未获取到服务端上下文');
       return;
@@ -123,6 +176,44 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
       toast('录像存储策略已保存，引擎将在需要时自动重载生效');
     } finally {
       setSavingStorage(false);
+    }
+  };
+
+  const handleSaveAlerts = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAlertError(null);
+    if (cooldownInvalid) {
+      setAlertError('冷却时间需为 1 至 1440 分钟之间的整数');
+      return;
+    }
+    if (!runtimeCtx) {
+      setAlertError('未获取到服务端上下文');
+      return;
+    }
+    setSavingAlerts(true);
+    try {
+      const res = await workbenchApiPost<{ alerts?: NvrAlertsConfig }>(
+        runtimeCtx,
+        '/api/alerts/config',
+        {
+          enabled: alertEnabled,
+          engineExit: alertEngineExit,
+          cameraOffline: alertCameraOffline,
+          motionDetected: alertMotionDetected,
+          storageQuota: alertStorageQuota,
+          cooldownMinutes: Number(alertCooldown),
+          webhookUrl: alertWebhookUrl.trim(),
+        },
+        { timeoutMs: 15_000 },
+      );
+      if (!res.ok || !res.data?.alerts) {
+        setAlertError(res.error || '保存告警设置失败');
+        return;
+      }
+      onAlertsSaved?.(res.data.alerts);
+      toast('NVR 告警与 Webhook 设置已保存');
+    } finally {
+      setSavingAlerts(false);
     }
   };
 
@@ -251,14 +342,38 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
 
             <div className="hg-wb-grid-2">
               <div>
+                <label className="hg-field-label" htmlFor="nvr-max-archive-gb">
+                  录像库空间上限（0–100000 GB，0 为不限制）
+                </label>
+                <HyperGlassNumberInput
+                  id="nvr-max-archive-gb"
+                  aria-invalid={maxGbInvalid || undefined}
+                  aria-describedby={maxGbInvalid && formError === maxGbError ? formErrorId : undefined}
+                  stepperLabel="录像库上限"
+                  min={0}
+                  max={100000}
+                  step={10}
+                  unit="GB"
+                  value={maxArchiveGb}
+                  onChange={setMaxArchiveGb}
+                />
+              </div>
+              <div>
                 <label className="hg-field-label" htmlFor="nvr-segment-seconds">原片目标时长（30–600 秒）</label>
                 <HyperGlassNumberInput id="nvr-segment-seconds" stepperLabel="原片时长" min={30} max={600} step={1} unit="秒"
                   aria-invalid={segmentInvalid || undefined}
                   aria-describedby={segmentInvalid && formError === segmentError ? formErrorId : undefined}
                   required value={segmentSeconds} onChange={setSegmentSeconds} />
               </div>
+            </div>
+            <div>
               <NvrTimeZonePicker value={deviceTimeZone} onChange={setDeviceTimeZone} ctx={runtimeCtx} />
             </div>
+            {state.storage.maxArchiveGb ? (
+              <p className="hg-field-hint hg-tabular-nums" data-testid="nvr-quota-usage-hint">
+                当前录像库上限：{state.storage.maxArchiveGb} GB（已用 {formatStorageCapacity(state.storage.recordingsBytes)}，超限时优先清理最早的已封口录像，同时保留磁盘安全阈值 {state.storage.diskThresholdPercent}% 作为兜底）。
+              </p>
+            ) : null}
             {poolTotal > 0 ? (
               <div>
                 <p className="hg-field-hint hg-tabular-nums">
@@ -403,6 +518,111 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
           </div>
         </section>
       </div>
+
+      <form className="hg-dm-panel" noValidate onSubmit={(e) => void handleSaveAlerts(e)} data-testid="nvr-alerts-panel">
+        <div className="hg-dm-panel-head">
+          <div className="hg-dm-panel-title-wrap">
+            <span className="hg-dm-section-icon">
+              <HyperGlassIcon name="bell" size={18} />
+            </span>
+            <h3 className="hg-dm-panel-title">异常告警与 Webhook 推送</h3>
+          </div>
+          <span className={`hg-dm-status-pill ${alertEnabled ? 'hg-pill-ok' : 'hg-pill-neutral'}`}>
+            {alertEnabled ? '已启用' : '已关闭'}
+          </span>
+        </div>
+
+        {alertError ? (
+          <div className="hg-nvr-banner is-error" role="alert" data-testid="nvr-alerts-error">
+            {alertError}
+          </div>
+        ) : null}
+
+        <div className="hg-nvr-form">
+          <div className="hg-nvr-form-checks">
+            <HyperGlassCheckbox
+              id="nvr-alert-enabled"
+              checked={alertEnabled}
+              onChange={setAlertEnabled}
+              label="启用 NVR Hub 通知中心告警"
+            />
+            <HyperGlassCheckbox
+              id="nvr-alert-engine-exit"
+              checked={alertEngineExit}
+              disabled={!alertEnabled}
+              onChange={setAlertEngineExit}
+              label="录像引擎意外退出 / 自动恢复"
+            />
+            <HyperGlassCheckbox
+              id="nvr-alert-camera-offline"
+              checked={alertCameraOffline}
+              disabled={!alertEnabled}
+              onChange={setAlertCameraOffline}
+              label="摄像机长时间离线 / 重新上线"
+            />
+            <HyperGlassCheckbox
+              id="nvr-alert-motion"
+              checked={alertMotionDetected}
+              disabled={!alertEnabled}
+              onChange={setAlertMotionDetected}
+              label="移动侦测触发事件"
+            />
+            <HyperGlassCheckbox
+              id="nvr-alert-storage-quota"
+              checked={alertStorageQuota}
+              disabled={!alertEnabled}
+              onChange={setAlertStorageQuota}
+              label="录像配额 / 过期清理通知"
+            />
+          </div>
+
+          <div className="hg-wb-grid-2">
+            <div>
+              <label className="hg-field-label" htmlFor="nvr-alert-cooldown">
+                告警冷却时间（1–1440 分钟）
+              </label>
+              <HyperGlassNumberInput
+                id="nvr-alert-cooldown"
+                stepperLabel="冷却时间"
+                min={1}
+                max={1440}
+                unit="分钟"
+                aria-invalid={cooldownInvalid || undefined}
+                value={alertCooldown}
+                onChange={setAlertCooldown}
+              />
+            </div>
+            <div>
+              <label className="hg-field-label" htmlFor="nvr-alert-webhook">
+                Webhook 回调地址（可选，http / https）
+              </label>
+              <input
+                id="nvr-alert-webhook"
+                type="url"
+                className="hg-text-input"
+                placeholder="https://hooks.example.com/nvr-alerts"
+                value={alertWebhookUrl}
+                onChange={(e) => setAlertWebhookUrl(e.target.value)}
+                data-testid="nvr-alert-webhook-input"
+              />
+            </div>
+          </div>
+          <p className="hg-field-hint">
+            告警将优先写入 Hub 通知中心；若填写 Webhook，将以 JSON POST 方式同步推送。出于安全限制，系统禁止回环、链路本地及云元数据地址，且推送内容永不包含 RTSP 凭据或原始流地址。
+          </p>
+
+          <div className="hg-nvr-actions-row">
+            <button
+              type="submit"
+              className="hg-btn hg-btn-primary"
+              disabled={savingAlerts}
+              data-testid="nvr-save-alerts-btn"
+            >
+              {savingAlerts ? '保存中…' : '保存告警设置'}
+            </button>
+          </div>
+        </div>
+      </form>
     </div>
   );
 };
