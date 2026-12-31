@@ -1,8 +1,67 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { focusIfLost, hasOpenTransientModalLayer } from '../../components/useModalKeyboardFocus';
 import { mcbGet, mcbPost } from './client';
-import { formatTimestamp, type MiCloudFailedItem, type MiCloudTaskSummary, type MiCloudRebuildDecision } from './types';
+import {
+  formatFailedItemRecoveryHint,
+  formatTimestamp,
+  type MiCloudFailedItem,
+  type MiCloudTaskSummary,
+  type MiCloudRebuildDecision,
+} from './types';
+
+function escapeSelectorValue(value: string): string {
+  return typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(value)
+    : value.replace(/["\\]/g, '\\$&');
+}
+
+export function restoreFailedModalFallbackFocus(
+  scope: (HTMLElement & { getRootNode?: () => Node }) | null,
+  taskId: string,
+  options?: {
+    runId?: string | null;
+    triggerElementId?: string | null;
+  },
+): boolean {
+  if (!scope) return false;
+  const root = scope.getRootNode?.() as (Document | ShadowRoot | Node) | undefined;
+  const rootHasDialog =
+    root && 'querySelector' in root && typeof root.querySelector === 'function'
+      ? Boolean(root.querySelector('[role="dialog"][aria-modal="true"]'))
+      : false;
+  const docHasDialog =
+    typeof document !== 'undefined' && typeof document.querySelector === 'function'
+      ? Boolean(document.querySelector('[role="dialog"][aria-modal="true"]'))
+      : false;
+  if (hasOpenTransientModalLayer() || rootHasDialog || docHasDialog) {
+    return false;
+  }
+  if (options?.runId) {
+    const escapedRunId = escapeSelectorValue(options.runId);
+    const originButton = options.triggerElementId
+      ? scope.querySelector<HTMLElement>(`#${escapeSelectorValue(options.triggerElementId)}:not(:disabled)`)
+      : null;
+    const locateTaskButton = scope.querySelector<HTMLElement>(
+      `[data-testid="mcb-run-locate-btn-${escapedRunId}"]:not(:disabled)`,
+    );
+    const runTarget = originButton ?? locateTaskButton;
+    if (runTarget) {
+      focusIfLost(runTarget);
+      return true;
+    }
+  }
+  const card = scope.querySelector<HTMLElement>(`[data-testid="mcb-task-card-${taskId}"]`);
+  if (!card) return false;
+  const target =
+    card.querySelector<HTMLElement>(`#mcb-failed-btn-${taskId}:not(:disabled)`) ??
+    card.querySelector<HTMLElement>(`#mcb-run-task-${taskId}:not(:disabled)`) ??
+    card.querySelector<HTMLElement>('button:not(:disabled), [href], [tabindex]:not([tabindex="-1"])');
+  if (!target) return false;
+  focusIfLost(target);
+  return true;
+}
 
 const CHOICES: { value: MiCloudRebuildDecision; label: string }[] = [
   { value: 'keep_cloud', label: '覆盖为云端版本' },
@@ -45,19 +104,26 @@ interface FailedResponse {
   nextOffset?: number | null;
 }
 
-function FailedRow({ item }: { item: MiCloudFailedItem }) {
+function FailedRow({ item, showRecoveryGuidance = true }: { item: MiCloudFailedItem; showRecoveryGuidance?: boolean }) {
   return <>
     <strong>{item.fileName}</strong>
     {item.relPath && item.relPath !== item.fileName ? <span>{item.relPath}</span> : null}
     <span>错误：{item.errorCode} · {item.errorMessage}</span>
+    {showRecoveryGuidance ? (
+      <p className="mcb-failed-recovery-hint" data-testid="mcb-failed-recovery-hint">
+        {formatFailedItemRecoveryHint(item.errorCode)}
+      </p>
+    ) : null}
     <span className="mcb-card-sub">已重试 {item.attempts} 次 · 更新于 {formatTimestamp(item.updatedAt)}</span>
   </>;
 }
 
-export function FailedItemsModal({ task, onClose, onSubmitted }: {
+export function FailedItemsModal({ task, onClose, onSubmitted, onLocateTask, triggerElementId }: {
   task: MiCloudTaskSummary;
   onClose: () => void;
   onSubmitted: (message: string) => void;
+  onLocateTask?: () => void;
+  triggerElementId?: string;
 }) {
   const [offset, setOffset] = useState(0);
   const [knownConflicts, setKnownConflicts] = useState<Map<string, MiCloudFailedItem>>(() => new Map());
@@ -66,6 +132,9 @@ export function FailedItemsModal({ task, onClose, onSubmitted }: {
   const [error, setError] = useState('');
   const [errorSeq, setErrorSeq] = useState(0);
   const [busy, setBusy] = useState(false);
+  const [confirmingClear, setConfirmingClear] = useState(false);
+  const clearButtonRef = useRef<HTMLButtonElement | null>(null);
+  const clearCancelButtonRef = useRef<HTMLButtonElement | null>(null);
   const request = useRef(false);
   const [defaultAction, setDefaultAction] = useState<MiCloudRebuildDecision | ''>('');
   const [overrides, setOverrides] = useState<Map<string, MiCloudRebuildDecision>>(() => new Map());
@@ -80,6 +149,7 @@ export function FailedItemsModal({ task, onClose, onSubmitted }: {
     setDefaultAction('');
     setOverrides(new Map());
     setKnownConflicts(new Map());
+    setConfirmingClear(false);
   }, [task.id, task.runtimeState]);
 
   useEffect(() => {
@@ -87,6 +157,7 @@ export function FailedItemsModal({ task, onClose, onSubmitted }: {
     setLoading(true);
     setSnapshot(null);
     setError('');
+    setConfirmingClear(false);
     void mcbGet<FailedResponse>(`tasks/failed?taskId=${encodeURIComponent(task.id)}&offset=${offset}`, ctrl.signal)
       .then(response => {
         if (ctrl.signal.aborted) return;
@@ -113,22 +184,44 @@ export function FailedItemsModal({ task, onClose, onSubmitted }: {
     [task.id, knownConflicts, conflictCount, defaultAction, overrides]);
   const tooLarge = !!requestBody && new TextEncoder().encode(JSON.stringify(requestBody)).length > 65536;
   const disabled = busy || loading || task.runtimeState !== 'idle';
+  const ordinaryActionDisabled = disabled || ordinaryCount === 0;
+  const showOrdinaryActions = ordinaryCount > 0 || conflictCount === 0;
   const conflictDisabled = disabled || task.rebuildPending === true;
+
+  useEffect(() => {
+    if (confirmingClear && ordinaryCount > 0) {
+      clearCancelButtonRef.current?.focus({ preventScroll: true });
+    }
+  }, [confirmingClear, ordinaryCount]);
 
   async function submit(path: string, body: unknown, message: string) {
     if (request.current || disabled || (path === 'tasks/resolve-conflicts' && conflictDisabled)) return;
+    if ((path === 'tasks/clear-failed' || path === 'tasks/retry-failed') && ordinaryActionDisabled) return;
     request.current = true;
     setBusy(true);
     setError('');
     try {
-      const result = await mcbPost<{ queued?: boolean; alreadyRunning?: boolean; alreadyQueued?: boolean }>(path, body);
+      const result = await mcbPost<{
+        cleared?: number;
+        queued?: boolean;
+        alreadyRunning?: boolean;
+        alreadyQueued?: boolean;
+      }>(path, body);
       if (path !== 'tasks/clear-failed' && result.queued !== true) {
         showError(result.alreadyRunning || result.alreadyQueued
           ? '任务已在执行或排队，本次处理未入队，请等待任务结束后重新确认。'
           : '服务端未确认本次处理已入队，请核对任务状态后重试。');
         return;
       }
-      onSubmitted(message);
+      const submittedMessage = path === 'tasks/clear-failed'
+        ? typeof result.cleared === 'number'
+          ? result.cleared > 0
+            ? `已清空 ${result.cleared} 条失败记录（未自动补拉或修复未备份文件）`
+            : '当前没有可清空的普通失败记录'
+          : message
+        : message;
+      setConfirmingClear(false);
+      onSubmitted(submittedMessage);
     } catch (e) {
       showError(e instanceof Error ? e.message : '提交失败项处理请求失败');
     } finally {
@@ -140,21 +233,97 @@ export function FailedItemsModal({ task, onClose, onSubmitted }: {
   return (
     <HyperGlassModal
       isOpen modalId="mcb-failed-modal" closeDisabled={busy}
-      title={`失败文件列表：${task.name}`} onClose={onClose}
-      triggerElementId={`mcb-failed-btn-${task.id}`}
+      title={`失败文件列表：${task.name}`}
+      onClose={() => {
+        setConfirmingClear(false);
+        onClose();
+      }}
+      triggerElementId={triggerElementId ?? `mcb-failed-btn-${task.id}`}
       footer={(
         <div className="mcb-modal-footer-stack">
           {error && <div key={errorSeq} role="alert" className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
             data-testid="mcb-failed-modal-error"><p className="mcb-footer-alert-text">{error}</p></div>}
+          {confirmingClear && ordinaryCount > 0 && (
+            <div
+              role="alert"
+              className="hg-modal-danger-box mcb-failed-clear-confirm"
+              data-testid="mcb-clear-failed-confirm"
+            >
+              <p className="mcb-failed-clear-confirm-text">
+                清空后仅移除失败记录，不会自动补拉或修复未备份文件。
+              </p>
+              <div className="mcb-failed-clear-confirm-actions">
+                <button
+                  ref={clearCancelButtonRef}
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={busy}
+                  onClick={() => {
+                    setConfirmingClear(false);
+                    if (clearButtonRef.current?.isConnected && !clearButtonRef.current.disabled) {
+                      clearButtonRef.current.focus({ preventScroll: true });
+                    }
+                  }}
+                  data-testid="mcb-clear-failed-cancel-btn"
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm hg-btn-danger"
+                  disabled={ordinaryActionDisabled}
+                  onClick={() => void submit('tasks/clear-failed', { taskId: task.id }, '已清空失败项记录（未自动修复文件）')}
+                  data-testid="mcb-clear-failed-confirm-btn"
+                >
+                  确认清空（不会修复文件）
+                </button>
+              </div>
+            </div>
+          )}
           <div className="mcb-modal-footer-actions">
-            {ordinaryCount > 0 && <>
-              <button type="button" className="hg-btn" disabled={disabled}
-                onClick={() => void submit('tasks/clear-failed', { taskId: task.id }, '已清空普通失败项列表')}>
+            {onLocateTask ? (
+              <button
+                type="button"
+                className="hg-btn"
+                disabled={busy}
+                onClick={() => {
+                  setConfirmingClear(false);
+                  onLocateTask();
+                }}
+                data-testid="mcb-failed-locate-task-btn"
+              >
+                返回原任务
+              </button>
+            ) : null}
+            {showOrdinaryActions && <>
+              <button
+                ref={clearButtonRef}
+                type="button"
+                className="hg-btn hg-btn-danger-subtle"
+                disabled={ordinaryActionDisabled}
+                aria-expanded={confirmingClear}
+                onClick={() => {
+                  setError('');
+                  if (confirmingClear) {
+                    clearCancelButtonRef.current?.focus({ preventScroll: true });
+                  } else {
+                    setConfirmingClear(true);
+                  }
+                }}
+                data-testid="mcb-clear-failed-btn"
+              >
                 {conflictCount ? '清空普通失败项' : '清空列表'}
               </button>
-              <button type="button" className="hg-btn hg-btn-primary" disabled={disabled || task.rebuildPending}
-                onClick={() => void submit('tasks/retry-failed', { taskId: task.id }, '已将普通失败项加入重试队列')}
-                data-testid="mcb-retry-failed-btn">
+              <button
+                type="button"
+                className="hg-btn hg-btn-primary"
+                disabled={ordinaryActionDisabled || task.rebuildPending}
+                onClick={() => {
+                  setConfirmingClear(false);
+                  void submit('tasks/retry-failed', { taskId: task.id }, '已将普通失败项加入重试队列');
+                }}
+                data-testid="mcb-retry-failed-btn"
+              >
                 {conflictCount ? '重试全部普通失败项' : '重试全部失败项'}
               </button>
             </>}
@@ -186,7 +355,7 @@ export function FailedItemsModal({ task, onClose, onSubmitted }: {
             <div className="mcb-failed-list">
               {conflicts.map(item => (
                 <div key={item.itemId} className="mcb-failed-row" data-testid="mcb-rebuild-conflict-row">
-                  <FailedRow item={item} />
+                  <FailedRow item={item} showRecoveryGuidance={false} />
                   {item.anchorItemId && <span className="mcb-field-hint">
                     关联主文件：{knownConflicts.get(item.anchorItemId)?.relPath || item.anchorItemId}。若主文件也有冲突，两项须采用相同方式。
                   </span>}
