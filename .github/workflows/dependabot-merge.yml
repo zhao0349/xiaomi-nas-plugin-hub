@@ -1,4 +1,4 @@
-name: Merge Windows Dependabot updates
+name: Merge Dependabot updates
 
 on:
   workflow_run:
@@ -13,10 +13,14 @@ jobs:
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
-      startsWith(github.event.workflow_run.head_branch, 'dependabot/pip/companion/pcbackup/') &&
+      (
+        startsWith(github.event.workflow_run.head_branch, 'dependabot/pip/companion/pcbackup/') ||
+        startsWith(github.event.workflow_run.head_branch, 'dependabot/npm_and_yarn/') ||
+        startsWith(github.event.workflow_run.head_branch, 'dependabot/github_actions/')
+      ) &&
       github.event.workflow_run.pull_requests[0].number != null
     concurrency:
-      group: merge-windows-dependabot-main
+      group: merge-dependabot-main
       queue: max
     runs-on: ubuntu-latest
     permissions:
@@ -30,19 +34,195 @@ jobs:
       GH_REPO: ${{ github.repository }}
       PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
       TESTED_SHA: ${{ github.event.workflow_run.head_sha }}
+      WORKFLOW_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
     steps:
-      - name: Merge the tested dependency update
+      - name: Verify pull request eligibility and merge tested update
         shell: bash
         run: |
-          pr=$(gh pr view "$PR_NUMBER" --json author,baseRefName,files,headRefOid,isCrossRepository,state)
-          if ! jq -e --arg sha "$TESTED_SHA" '
-            .state == "OPEN" and .author.login == "app/dependabot" and
-            .baseRefName == "main" and .isCrossRepository == false and .headRefOid == $sha and
-            [.files[].path] == ["companion/pcbackup/requirements-build.txt"]
-          ' <<< "$pr" >/dev/null; then
-            echo "PR is no longer eligible for automatic merge."
+          set -euo pipefail
+
+          pr_json=$(gh pr view "$PR_NUMBER" --json author,baseRefName,commits,files,headRefName,headRefOid,isCrossRepository,state)
+          export PR_JSON="$pr_json"
+
+          if ! python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          ALLOWED_UPDATE_TYPES = {
+              "version-update:semver-patch",
+              "version-update:semver-minor",
+              "security:patch",
+              "security:minor",
+          }
+          ALLOWED_NPM_FILES = {
+              "package.json",
+              "package-lock.json",
+          }
+          # Sensitive workflows (.github/workflows/dependabot-merge.yml and
+          # .github/workflows/release.yml) are intentionally excluded so they
+          # always require human review.
+          ALLOWED_ACTION_WORKFLOW_FILES = {
+              ".github/workflows/ci.yml",
+              ".github/workflows/codeql.yml",
+              ".github/workflows/dependency-review.yml",
+              ".github/workflows/deploy-demo-pages.yml",
+              ".github/workflows/mirror-cnb.yml",
+              ".github/workflows/update-catalog-mirrors.yml",
+          }
+          KV_RE = re.compile(r"^\s*(?:-\s+)?([a-z0-9-]+):\s*(.*?)\s*$")
+
+
+          def reject(reason: str) -> None:
+              print(f"Skipping automatic merge: {reason}")
+              sys.exit(1)
+
+
+          def parse_dependabot_updates(message_body: str) -> list[dict[str, str]]:
+              lines = message_body.splitlines()
+              start_idx = None
+              for idx in range(len(lines) - 1):
+                  if lines[idx].strip() == "---" and lines[idx + 1].strip() == "updated-dependencies:":
+                      start_idx = idx + 2
+                      break
+              if start_idx is None:
+                  return []
+
+              entries: list[dict[str, str]] = []
+              current: dict[str, str] | None = None
+              for line in lines[start_idx:]:
+                  stripped = line.strip()
+                  if stripped == "...":
+                      break
+                  if not stripped:
+                      continue
+                  if stripped.startswith("- "):
+                      if current is not None:
+                          entries.append(current)
+                      current = {}
+                  elif current is None:
+                      break
+                  match = KV_RE.match(line)
+                  if not match:
+                      continue
+                  key, value = match.group(1), match.group(2)
+                  if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+                      value = value[1:-1]
+                  current[key] = value
+              if current is not None:
+                  entries.append(current)
+              return entries
+
+
+          def verify_patch_or_minor_commits(commits: list[dict], expected_head_oid: str) -> None:
+              if not commits:
+                  reject("PR contains no commits.")
+              if commits[-1].get("oid") != expected_head_oid:
+                  reject("HEAD commit does not match tested commit SHA.")
+
+              total_entries = 0
+              for commit in commits:
+                  entries = parse_dependabot_updates(commit.get("messageBody") or "")
+                  if not entries:
+                      reject(
+                          f"Commit {commit.get('oid', '<unknown>')} is missing Dependabot updated-dependencies metadata."
+                      )
+                  for entry in entries:
+                      dep_name = entry.get("dependency-name", "<unknown>")
+                      update_type = entry.get("update-type", "")
+                      if update_type not in ALLOWED_UPDATE_TYPES:
+                          reject(
+                              f"Dependency '{dep_name}' has non-allowlisted update-type '{update_type}'."
+                          )
+                      total_entries += 1
+
+              if total_entries == 0:
+                  reject("No Dependabot dependency updates found in commit metadata.")
+
+
+          pr = json.loads(os.environ["PR_JSON"])
+          tested_sha = os.environ["TESTED_SHA"]
+          workflow_head_branch = os.environ["WORKFLOW_HEAD_BRANCH"]
+
+          if pr.get("state") != "OPEN":
+              reject(f"PR state is '{pr.get('state')}', expected 'OPEN'.")
+          if (pr.get("author") or {}).get("login") != "app/dependabot":
+              reject("PR author is not 'app/dependabot'.")
+          if pr.get("baseRefName") != "main":
+              reject(f"Base branch is '{pr.get('baseRefName')}', expected 'main'.")
+          if pr.get("isCrossRepository") is not False:
+              reject("Cross-repository PRs are not eligible.")
+          if pr.get("headRefOid") != tested_sha:
+              reject("PR headRefOid does not match tested commit SHA.")
+
+          head_ref = pr.get("headRefName") or ""
+          if head_ref != workflow_head_branch:
+              reject("PR headRefName does not match workflow_run head_branch.")
+
+          files = sorted(f["path"] for f in (pr.get("files") or []) if "path" in f)
+          if not files:
+              reject("PR has no changed files.")
+
+          if head_ref.startswith("dependabot/pip/companion/pcbackup/"):
+              if files != ["companion/pcbackup/requirements-build.txt"]:
+                  reject(f"Unexpected files for pip update: {files}")
+              print("Eligible for automatic merge: pip (/companion/pcbackup).")
+              sys.exit(0)
+
+          if head_ref.startswith("dependabot/npm_and_yarn/"):
+              disallowed = [path for path in files if path not in ALLOWED_NPM_FILES]
+              if disallowed:
+                  reject(f"Disallowed files for npm update: {disallowed}")
+              verify_patch_or_minor_commits(pr.get("commits") or [], tested_sha)
+              print("Eligible for automatic merge: npm patch/minor update.")
+              sys.exit(0)
+
+          if head_ref.startswith("dependabot/github_actions/"):
+              disallowed = [path for path in files if path not in ALLOWED_ACTION_WORKFLOW_FILES]
+              if disallowed:
+                  reject(f"Disallowed files for github-actions update: {disallowed}")
+              verify_patch_or_minor_commits(pr.get("commits") or [], tested_sha)
+              print("Eligible for automatic merge: github-actions patch/minor update.")
+              sys.exit(0)
+
+          reject(f"Branch '{head_ref}' is not in the Dependabot auto-merge allowlist.")
+          PY
+          then
             exit 0
           fi
 
           gh pr checks "$PR_NUMBER" --watch --fail-fast --interval 15
+
+          checks_json=$(gh pr view "$PR_NUMBER" --json headRefOid,statusCheckRollup)
+          export CHECKS_JSON="$checks_json"
+
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          data = json.loads(os.environ["CHECKS_JSON"])
+          tested_sha = os.environ["TESTED_SHA"]
+          if data.get("headRefOid") != tested_sha:
+              raise SystemExit("PR headRefOid changed while waiting for checks.")
+
+          rollup = data.get("statusCheckRollup") or []
+          dependency_review_passed = any(
+              (
+                  check.get("name") == "Dependency review"
+                  and check.get("status") == "COMPLETED"
+                  and check.get("conclusion") == "SUCCESS"
+              )
+              or (
+                  check.get("context") == "Dependency review"
+                  and check.get("state") == "SUCCESS"
+              )
+              for check in rollup
+          )
+          if not dependency_review_passed:
+              raise SystemExit("Required check 'Dependency review' has not passed.")
+          print("Verified required check 'Dependency review' passed on tested commit.")
+          PY
+
           gh pr merge "$PR_NUMBER" --merge --match-head-commit "$TESTED_SHA"
