@@ -1,10 +1,36 @@
-import { useEffect, useLayoutEffect, useRef, type PointerEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 
 export interface Move {
   songId: number;
   beforeId?: number;
   afterId?: number;
+}
+
+export type ReorderControl = 'up' | 'down' | 'grip';
+
+export function resolveReorderFocusTarget(
+  control: ReorderControl,
+  index: number,
+  total: number,
+): ReorderControl {
+  if (total < 2 || index < 0 || index >= total) {
+    return 'grip';
+  }
+  if (control === 'up') {
+    return index === 0 ? 'down' : 'up';
+  }
+  if (control === 'down') {
+    return index === total - 1 ? 'up' : 'down';
+  }
+  return 'grip';
+}
+
+export function formatReorderAnnouncement(title: string, toIndex: number, total: number): string {
+  if (total <= 0 || toIndex < 0 || toIndex >= total) {
+    return '';
+  }
+  return `已将《${title}》移至第 ${toIndex + 1} 位，共 ${total} 首`;
 }
 
 interface Props<T extends { id: number; title: string }> {
@@ -28,20 +54,59 @@ function scrollParent(node: HTMLElement): HTMLElement {
 export function ReorderList<T extends { id: number; title: string }>({ items, editing, disabled, render, onMove }: Props<T>) {
   const list = useRef<HTMLUListElement>(null);
   const drag = useRef<{ pointer: number; move: (y: number) => void; finish: (save: boolean) => void } | null>(null);
-  const keyboardHandle = useRef<HTMLButtonElement | null>(null);
+  const pendingFocus = useRef<{ songId: number; control: ReorderControl } | null>(null);
+  const pendingAnnouncement = useRef<{ songId: number; title: string; to: number } | null>(null);
+  const [announcement, setAnnouncement] = useState('');
   useEffect(() => () => drag.current?.finish(false), [editing, items]);
   useEffect(() => { if (disabled) drag.current?.finish(false); }, [disabled]);
+  useEffect(() => {
+    if (!editing) {
+      pendingFocus.current = null;
+      pendingAnnouncement.current = null;
+      setAnnouncement('');
+    }
+  }, [editing]);
   useLayoutEffect(() => {
-    const handle = keyboardHandle.current;
-    if (disabled || !handle) return;
-    keyboardHandle.current = null;
-    const root = handle.getRootNode() as Document | ShadowRoot;
-    if (handle.isConnected && (!root.activeElement || root.activeElement === document.body)) handle.focus();
-  }, [disabled, items]);
+    if (disabled) return;
+    const pending = pendingAnnouncement.current;
+    if (pending) {
+      pendingAnnouncement.current = null;
+      const currentIndex = items.findIndex(item => item.id === pending.songId);
+      if (currentIndex === pending.to) {
+        setAnnouncement(formatReorderAnnouncement(pending.title, currentIndex, items.length));
+      } else {
+        setAnnouncement('');
+      }
+    }
+    const focusState = pendingFocus.current;
+    if (!focusState) return;
+    pendingFocus.current = null;
+    const container = list.current;
+    if (!container || !editing) return;
+    const currentIndex = items.findIndex(item => item.id === focusState.songId);
+    if (currentIndex === -1) return;
+    const targetControl = resolveReorderFocusTarget(focusState.control, currentIndex, items.length);
+    const row = container.children[currentIndex] as HTMLElement | undefined;
+    const target = row?.querySelector<HTMLButtonElement>(`button[data-reorder-control="${targetControl}"]`)
+      ?? row?.querySelector<HTMLButtonElement>('button[data-reorder-control="grip"]');
+    if (!target || !target.isConnected || target.disabled) return;
+    const root = target.getRootNode() as Document | ShadowRoot;
+    const active = root.activeElement;
+    if (!active || active === document.body || (active instanceof HTMLButtonElement && active.disabled)) {
+      target.focus();
+    }
+  }, [disabled, editing, items]);
 
-  function move(from: number, to: number) {
-    if (to !== from && items[to]) onMove({
-      songId: items[from].id, ...(to > from ? { afterId: items[to].id } : { beforeId: items[to].id }),
+  function move(from: number, to: number, focusControl?: ReorderControl) {
+    if (disabled || to === from || !items[from] || !items[to]) return;
+    const item = items[from];
+    if (focusControl) {
+      pendingFocus.current = { songId: item.id, control: focusControl };
+    }
+    pendingAnnouncement.current = { songId: item.id, title: item.title, to };
+    setAnnouncement('');
+    onMove({
+      songId: item.id, ...(to > from ? { afterId: items[to].id } : { beforeId: items[to].id }),
     });
   }
 
@@ -102,7 +167,7 @@ export function ReorderList<T extends { id: number; title: string }>({ items, ed
       } catch {
         /* Ignore if browser already released capture. */
       }
-      if (save) move(from, target);
+      if (save) move(from, target, 'grip');
     }
     try {
       handle.setPointerCapture(pointer);
@@ -115,21 +180,38 @@ export function ReorderList<T extends { id: number; title: string }>({ items, ed
     frame = requestAnimationFrame(scroll);
   }
 
-  return <ul className="sl-tracks sl-sortable" ref={list}>{items.map((item, index) => <li key={item.id}>
-    {render(item, index)}
-    {editing && <button type="button" className="sl-grip" disabled={disabled || items.length < 2}
-      aria-label={`调整《${item.title}》的顺序`} title="拖动调整顺序，也可用上下方向键"
-      onPointerDown={event => start(event, index)}
-      onPointerMove={event => { if (drag.current?.pointer === event.pointerId) drag.current.move(event.clientY); }}
-      onPointerUp={event => { if (drag.current?.pointer === event.pointerId) { drag.current.move(event.clientY); drag.current.finish(true); } }}
-      onPointerCancel={event => { if (drag.current?.pointer === event.pointerId) drag.current.finish(false); }}
-      onLostPointerCapture={event => { if (drag.current?.pointer === event.pointerId) drag.current.finish(false); }}
-      onKeyDown={event => {
-        if (event.key === 'Escape') drag.current?.finish(false);
-        if (drag.current || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
-        event.preventDefault();
-        const to = index + (event.key === 'ArrowUp' ? -1 : 1);
-        if (items[to]) { keyboardHandle.current = event.currentTarget; move(index, to); }
-      }}><HyperGlassIcon name="menu-lines" size={19} /></button>}
-  </li>)}</ul>;
+  return <>
+    <ul className="sl-tracks sl-sortable" ref={list}>{items.map((item, index) => <li key={item.id}>
+      {render(item, index)}
+      {editing && <div className="sl-reorder-controls">
+        <button type="button" className="sl-move-btn" data-reorder-control="up"
+          disabled={disabled || index === 0}
+          aria-label={`上移《${item.title}》`} title="上移一位"
+          onClick={() => move(index, index - 1, 'up')}>
+          <HyperGlassIcon name="chevron-up" size={16} />
+        </button>
+        <button type="button" className="sl-move-btn" data-reorder-control="down"
+          disabled={disabled || index === items.length - 1}
+          aria-label={`下移《${item.title}》`} title="下移一位"
+          onClick={() => move(index, index + 1, 'down')}>
+          <HyperGlassIcon name="chevron-down" size={16} />
+        </button>
+        <button type="button" className="sl-grip" data-reorder-control="grip" disabled={disabled || items.length < 2}
+          aria-label={`调整《${item.title}》的顺序`} title="拖动调整顺序，也可用上下方向键"
+          onPointerDown={event => start(event, index)}
+          onPointerMove={event => { if (drag.current?.pointer === event.pointerId) drag.current.move(event.clientY); }}
+          onPointerUp={event => { if (drag.current?.pointer === event.pointerId) { drag.current.move(event.clientY); drag.current.finish(true); } }}
+          onPointerCancel={event => { if (drag.current?.pointer === event.pointerId) drag.current.finish(false); }}
+          onLostPointerCapture={event => { if (drag.current?.pointer === event.pointerId) drag.current.finish(false); }}
+          onKeyDown={event => {
+            if (event.key === 'Escape') drag.current?.finish(false);
+            if (drag.current || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
+            event.preventDefault();
+            const to = index + (event.key === 'ArrowUp' ? -1 : 1);
+            if (items[to]) move(index, to, 'grip');
+          }}><HyperGlassIcon name="menu-lines" size={19} /></button>
+      </div>}
+    </li>)}</ul>
+    <p className="hg-sr-only" role="status" aria-live="polite" aria-atomic="true">{announcement}</p>
+  </>;
 }
