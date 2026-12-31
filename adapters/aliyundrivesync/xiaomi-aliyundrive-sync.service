@@ -11,7 +11,7 @@ RuntimeDirectoryMode=0750
 UMask=0077
 Environment=NAS_USER_ID=__NAS_USER_ID__
 Environment=STATIC_DIR=/data/plugin/aliyundrive-sync/current/ui
-ExecStart=/usr/bin/python3 /data/plugin/aliyundrive-sync/current/server.py --host 127.0.0.1 --port 18117 --unix-socket /run/xiaomi-aliyundrive-sync/http.sock --socket-group www-data --native-access-file /data/plugin/aliyundrive-sync/native-access.json --proxy-token-file /data/plugin/aliyundrive-sync/gateway-proxy-token
+ExecStart=/usr/bin/python3 /data/plugin/aliyundrive-sync/current/server.py --host 127.0.0.1 --port 18117 --unix-socket /run/xiaomi-aliyundrive-sync/http.sock --socket-group www-data --native-access-file /data/plugin/aliyundrive-sync/native-access.json --proxy-token-file /data/plugin/aliyundrive-sync/gateway-proxy-token --install-state __INSTALL_STATE_FILE__
 Restart=on-failure
 RestartSec=3
 
