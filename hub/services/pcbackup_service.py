@@ -2374,7 +2374,16 @@ class PcBackupBackend:
                 archived_dir_deletes[target_rel] = tomb_vec
                 sess_dirty = True
 
-        for del_rel in active_sess.get("deletedPaths") or []:
+        reconcile_deleted_paths = list(
+            dict.fromkeys(
+                [
+                    *(active_sess.get("deletedPaths") or []),
+                    *delete_plan.keys(),
+                    *archived_deletes.keys(),
+                ]
+            )
+        )
+        for del_rel in reconcile_deleted_paths:
             if not isinstance(del_rel, str):
                 continue
             dplan = delete_plan.get(del_rel)
@@ -2800,6 +2809,7 @@ class PcBackupBackend:
                     committed_manifest=committed,
                     file_tombstones=tombs_doc["files"],
                     dir_tombstones=tombs_doc["dirs"],
+                    allow_owned_ancestor_files=(mode == "batch"),
                 )
                 total_upload_bytes = sum(normalized_manifest[p]["size"] for p in upload_paths)
                 self.sandbox.assert_pool_space_available(total_upload_bytes)
@@ -3342,11 +3352,13 @@ class PcBackupBackend:
         committed_manifest: dict[str, dict[str, Any]],
         file_tombstones: dict[str, dict[str, Any]],
         dir_tombstones: dict[str, list[int]],
+        allow_owned_ancestor_files: bool = False,
     ) -> None:
         if not upload_paths:
             return
         owned_tombstone_files: dict[str, list[int]] | None = None
         tracked_dirs: set[str] | None = None
+        verified_owned_ancestors: set[str] = set()
 
         for rel in upload_paths:
             parts = PurePosixPath(rel).parts
@@ -3364,11 +3376,35 @@ class PcBackupBackend:
                     raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "备份目标子目录不允许包含符号链接")
                 if not stat.S_ISDIR(lst.st_mode):
                     if anc_rel not in deleted_set:
-                        raise SecurityBoundaryError(
-                            "PATH_TYPE_CONFLICT",
-                            f"备份目标父路径 {anc_rel} 已被非本任务同名文件占用，拒绝覆盖",
-                            int(HTTPStatus.CONFLICT),
-                        )
+                        owned_anc_verified = False
+                        if allow_owned_ancestor_files and stat.S_ISREG(lst.st_mode):
+                            if anc_rel in verified_owned_ancestors:
+                                owned_anc_verified = True
+                            else:
+                                anc_meta = committed_manifest.get(anc_rel)
+                                anc_size = _safe_int(anc_meta.get("size"), None) if isinstance(anc_meta, dict) else None
+                                anc_sha = anc_meta.get("sha256") if isinstance(anc_meta, dict) else None
+                                if (
+                                    anc_size is not None
+                                    and isinstance(anc_sha, str)
+                                    and anc_sha
+                                    and cls._verify_target_regular_file(
+                                        root_dir,
+                                        anc_rel,
+                                        anc_size,
+                                        anc_sha,
+                                        anc_meta.get("nasStat"),
+                                    )
+                                    is not None
+                                ):
+                                    verified_owned_ancestors.add(anc_rel)
+                                    owned_anc_verified = True
+                        if not owned_anc_verified:
+                            raise SecurityBoundaryError(
+                                "PATH_TYPE_CONFLICT",
+                                f"备份目标父路径 {anc_rel} 已被非本任务同名文件占用，拒绝覆盖",
+                                int(HTTPStatus.CONFLICT),
+                            )
                     ancestor_will_be_archived = True
                     break
             if ancestor_will_be_archived:
@@ -4000,13 +4036,28 @@ class PcBackupBackend:
                 archived_dir_deletes: dict[str, list[int]] = sess_work["archivedDirDeletes"]
                 published_files: dict[str, list[int]] = sess_work["publishedFiles"]
 
-                for del_rel in sess_work["deletedPaths"]:
+                effective_deleted_paths: list[str] = list(sess_work["deletedPaths"])
+                seen_delete_paths: set[str] = set(effective_deleted_paths)
+                for rel in effective_upload_paths:
+                    parts = PurePosixPath(rel).parts
+                    for depth in range(1, len(parts)):
+                        anc_rel = "/".join(parts[:depth])
+                        if anc_rel in seen_delete_paths or anc_rel not in committed_prev:
+                            continue
+                        seen_delete_paths.add(anc_rel)
+                        effective_deleted_paths.append(anc_rel)
+                for plan_rel in delete_plan:
+                    if plan_rel not in seen_delete_paths:
+                        seen_delete_paths.add(plan_rel)
+                        effective_deleted_paths.append(plan_rel)
+
+                for del_rel in effective_deleted_paths:
                     self._preflight_verify_no_symlinks(host_target_root, del_rel)
 
                 if not sess_work.get("commitStarted"):
                     delete_plan = {}
                     for del_rel in sorted(
-                        sess_work["deletedPaths"],
+                        effective_deleted_paths,
                         key=lambda p: (-len(PurePosixPath(p).parts), p),
                     ):
                         src_meta = committed_prev.get(del_rel)
@@ -4073,7 +4124,7 @@ class PcBackupBackend:
                         }
 
                 archivable_deleted_set: set[str] = set()
-                for del_rel in sess_work["deletedPaths"]:
+                for del_rel in effective_deleted_paths:
                     dplan = delete_plan.get(del_rel)
                     if not isinstance(dplan, dict) or dplan.get("noop") or del_rel in archived_deletes:
                         continue
@@ -4216,7 +4267,7 @@ class PcBackupBackend:
                 mutated_on_nas = False
                 try:
                     for del_rel in sorted(
-                        sess_work["deletedPaths"],
+                        effective_deleted_paths,
                         key=lambda p: (-len(PurePosixPath(p).parts), p),
                     ):
                         if working_manifest is None:
@@ -4497,13 +4548,23 @@ class PcBackupBackend:
         if batch:
             delta_remove: list[str] = []
             if upload_set:
+                delta_remove_seen: set[str] = set()
                 for child in committed_prev:
                     idx = child.find("/")
                     while idx != -1:
                         if child[:idx] in upload_set:
                             delta_remove.append(child)
+                            delta_remove_seen.add(child)
                             break
                         idx = child.find("/", idx + 1)
+                for rel in sorted(upload_set):
+                    idx = rel.find("/")
+                    while idx != -1:
+                        anc = rel[:idx]
+                        if anc in committed_prev and anc not in delta_remove_seen:
+                            delta_remove.append(anc)
+                            delta_remove_seen.add(anc)
+                        idx = rel.find("/", idx + 1)
             delta_set: dict[str, dict[str, Any]] = {}
             for rel, meta in effective_target_manifest.items():
                 entry = {"size": int(meta["size"]), "sha256": str(meta["sha256"])}
