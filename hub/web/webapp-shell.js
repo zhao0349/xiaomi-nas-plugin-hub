@@ -108,20 +108,38 @@
     return btn;
   }
 
+  function setLiveFeedback(feedbackNode, message) {
+    if (!feedbackNode) return;
+    if (feedbackNode.textContent === message) {
+      feedbackNode.textContent = '';
+      if (typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(function () {
+          feedbackNode.textContent = message;
+        });
+      } else {
+        window.setTimeout(function () {
+          feedbackNode.textContent = message;
+        }, 16);
+      }
+      return;
+    }
+    feedbackNode.textContent = message;
+  }
+
   async function copyText(text, feedbackNode, manualInput) {
     try {
       await navigator.clipboard.writeText(text);
       if (manualInput) manualInput.hidden = true;
-      feedbackNode.textContent = '已复制到剪贴板';
+      setLiveFeedback(feedbackNode, '已复制到剪贴板');
     } catch (_err) {
       if (!manualInput) {
-        feedbackNode.textContent = '未能自动复制，请手动选中上方地址复制';
+        setLiveFeedback(feedbackNode, '未能自动复制，请手动选中上方地址复制');
         return;
       }
       manualInput.hidden = false;
       manualInput.focus();
       manualInput.select();
-      feedbackNode.textContent = '未能自动复制，请手动复制已选中的地址';
+      setLiveFeedback(feedbackNode, '未能自动复制，请手动复制已选中的地址');
     }
   }
 
@@ -149,6 +167,9 @@
 
     var feedback = document.createElement('p');
     feedback.className = 'wa-copy-feedback';
+    feedback.setAttribute('role', 'status');
+    feedback.setAttribute('aria-live', 'polite');
+    feedback.setAttribute('aria-atomic', 'true');
 
     if (opts.lanUrl) {
       var urlBox = document.createElement('pre');
@@ -210,6 +231,8 @@
     var feedback = document.createElement('span');
     feedback.className = 'wa-copy-feedback';
     feedback.setAttribute('role', 'status');
+    feedback.setAttribute('aria-live', 'polite');
+    feedback.setAttribute('aria-atomic', 'true');
     right.appendChild(feedback);
 
     var manualInput = document.createElement('input');
