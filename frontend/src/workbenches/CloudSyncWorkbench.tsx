@@ -40,6 +40,7 @@ import {
   type WebdavSchedule,
 } from '../lib/pluginWorkbenches';
 import { encodeQrMatrix } from '../lib/qrSvg';
+import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {
   resolveWorkbenchRuntimeContext,
   type WorkbenchRuntimeContext,
@@ -444,95 +445,22 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
     hasActiveCloudSyncTasks(activeTasks);
   const logoutModalPresentation = getCloudLogoutModalPresentation(state);
 
-  useEffect(() => {
-    if (!hasActiveTasks || loadingStatus || mutationBusy || typeof window === 'undefined') {
-      return;
-    }
-    let cancelled = false;
-    let timerId: number | null = null;
-    let activeController: AbortController | null = null;
-    let refreshOnVisible = false;
+  const pollCloudSyncTasks = useCallback(
+    async (signal: AbortSignal) => {
+      const nextTasks = await fetchLiveTasks({ signal, silent: true });
+      if (nextTasks !== null) {
+        return hasActiveCloudSyncTasks(nextTasks);
+      }
+      return true;
+    },
+    [fetchLiveTasks],
+  );
 
-    const clearScheduled = () => {
-      if (timerId !== null) {
-        window.clearTimeout(timerId);
-        timerId = null;
-      }
-    };
-
-    const scheduleNext = () => {
-      clearScheduled();
-      if (cancelled || (typeof document !== 'undefined' && document.hidden)) {
-        return;
-      }
-      timerId = window.setTimeout(() => {
-        void pollOnce();
-      }, CLOUDSYNC_TASK_POLL_INTERVAL_MS);
-    };
-
-    const pollOnce = async () => {
-      clearScheduled();
-      if (cancelled || activeController || (typeof document !== 'undefined' && document.hidden)) {
-        return;
-      }
-      const controller = new AbortController();
-      activeController = controller;
-      let shouldContinue = true;
-      try {
-        const nextTasks = await fetchLiveTasks({ signal: controller.signal, silent: true });
-        if (cancelled || controller.signal.aborted) {
-          return;
-        }
-        if (nextTasks !== null) {
-          shouldContinue = hasActiveCloudSyncTasks(nextTasks);
-        }
-      } finally {
-        if (activeController === controller) {
-          activeController = null;
-        }
-        if (!cancelled && shouldContinue) {
-          if (refreshOnVisible) {
-            refreshOnVisible = false;
-            void pollOnce();
-          } else {
-            scheduleNext();
-          }
-        }
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (cancelled || typeof document === 'undefined') {
-        return;
-      }
-      if (document.hidden) {
-        clearScheduled();
-        activeController?.abort();
-        return;
-      }
-      if (activeController) {
-        refreshOnVisible = true;
-      } else {
-        void pollOnce();
-      }
-    };
-
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', handleVisibilityChange);
-    }
-    if (typeof document === 'undefined' || !document.hidden) {
-      scheduleNext();
-    }
-
-    return () => {
-      cancelled = true;
-      clearScheduled();
-      activeController?.abort();
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', handleVisibilityChange);
-      }
-    };
-  }, [fetchLiveTasks, hasActiveTasks, loadingStatus, mutationBusy, providerId]);
+  useVisibilityPolling({
+    enabled: hasActiveTasks && !loadingStatus && !mutationBusy,
+    intervalMs: CLOUDSYNC_TASK_POLL_INTERVAL_MS,
+    poll: pollCloudSyncTasks,
+  });
 
   const liveQrMatrix = useMemo(() => {
     if (!qrUrl || qrUrl.startsWith('data:image/')) {
