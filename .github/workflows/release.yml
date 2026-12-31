@@ -27,6 +27,7 @@ jobs:
     name: Build and test Windows companion
     if: github.ref == 'refs/heads/main' && inputs.target == 'windows-companion'
     runs-on: windows-2025
+    timeout-minutes: 25
     outputs:
       artifact: windows-companion-${{ github.run_attempt }}
     steps:
@@ -69,6 +70,7 @@ jobs:
       ${{ !cancelled() && github.ref == 'refs/heads/main' &&
           (needs.windows.result == 'success' || needs.windows.result == 'skipped') }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     environment: release
     permissions:
       contents: read
@@ -170,6 +172,7 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
