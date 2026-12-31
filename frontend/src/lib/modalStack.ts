@@ -1,3 +1,5 @@
+import { getVisibleFocusableElements } from './focusable';
+
 export interface ModalStackEntry<TPayload = unknown> {
   id: string;
   title: string;
@@ -98,13 +100,10 @@ const DOCUMENT_POSITION_PRECEDING = 2;
 const DOCUMENT_POSITION_FOLLOWING = 4;
 
 export function tabbableControls(container: HTMLElement): HTMLElement[] {
-  const candidates = container.querySelectorAll<HTMLElement>('button, [href], input, select, textarea, summary, [tabindex]');
-  // Chromium can report layout rectangles for controls inside closed details.
-  // Only the summary (and its children) remains reachable in that case.
-  return Array.from(candidates).filter(element =>
-    element.tabIndex >= 0 && !element.matches(':disabled') &&
-    !element.closest('[inert], [aria-hidden="true"]') &&
-    !element.closest('details:not([open]) > :not(summary)') && element.getClientRects().length > 0,
+  return getVisibleFocusableElements(container).filter(
+    (element) =>
+      typeof element.closest !== 'function' ||
+      !element.closest('[inert], [aria-hidden="true"]'),
   );
 }
 
@@ -174,18 +173,21 @@ export function trapModalTabKey(
     return false;
   }
   event.preventDefault();
-  target.focus({ preventScroll: true });
+  target.focus();
   return true;
 }
 
 /** Returns true when keyboard focus has dropped out to document.body,
- * document.documentElement, a ShadowRoot host, or null. */
+ * document.documentElement, a ShadowRoot host, a disconnected node, or null. */
 export function isFocusLost(
   root: Document | ShadowRoot | null | undefined,
   doc: Document,
 ): boolean {
   const active = (root && 'activeElement' in root ? root.activeElement : null) ?? doc.activeElement;
   if (!active || active === doc.body || active === doc.documentElement) {
+    return true;
+  }
+  if ('isConnected' in active && active.isConnected === false) {
     return true;
   }
   if (typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot && active === root.host) {

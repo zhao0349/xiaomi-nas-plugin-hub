@@ -105,6 +105,21 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
       >
         <HyperGlassIcon name={TONE_ICON_MAP[activeTone]} size={18} className="hg-toast-icon" />
         <span className="hg-toast-text">{activeText ?? ''}</span>
+        <button
+          type="button"
+          className="hg-toast-dismiss-btn"
+          aria-label="关闭提示"
+          data-testid="hg-toast-dismiss-btn"
+          disabled={!isEntering}
+          onClick={(event) => {
+            event.stopPropagation();
+            if (isEntering) {
+              onDismiss();
+            }
+          }}
+        >
+          <HyperGlassIcon name="close" size={14} />
+        </button>
       </div>
     </div>
   );
