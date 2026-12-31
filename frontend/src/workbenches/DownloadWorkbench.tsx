@@ -67,6 +67,7 @@ import {
   scheduleWindowsToHourGrid,
   stepSpeedLimitValue,
 } from '../lib/pluginWorkbenches';
+import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
@@ -544,122 +545,49 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const shouldPollStatus = hasActiveTasks || speedSchedule.enabled;
 
   // Lightweight background polling while live tasks are active or weekly speed schedule is enabled
-  useEffect(() => {
-    if (!shouldPollStatus || mutationBusy || loadingStatus || typeof window === 'undefined') {
-      return;
-    }
-    const ctx = resolveWorkbenchRuntimeContext(providerId);
-    if (!ctx) {
-      return;
-    }
-    let cancelled = false;
-    let timerId: number | null = null;
-    let activeController: AbortController | null = null;
-    let refreshOnVisible = false;
-
-    const clearScheduled = () => {
-      if (timerId !== null) {
-        window.clearTimeout(timerId);
-        timerId = null;
-      }
-    };
-
-    const scheduleNext = () => {
-      clearScheduled();
-      if (cancelled || (typeof document !== 'undefined' && document.hidden)) {
+  const ctx = typeof window === 'undefined' ? null : resolveWorkbenchRuntimeContext(providerId);
+  const pollDownloadTasks = useCallback(
+    async (signal: AbortSignal) => {
+      const runtimeCtx = resolveWorkbenchRuntimeContext(providerId);
+      if (!runtimeCtx) {
         return;
       }
-      timerId = window.setTimeout(() => {
-        void pollTasksOnce();
-      }, DOWNLOAD_TASK_POLL_INTERVAL_MS);
-    };
+      const res = await workbenchApiGet<LiveDownloadStatusPayload>(
+        runtimeCtx,
+        '/api/status?filter=all',
+        { timeoutMs: 8000, signal },
+      );
+      if (signal.aborted) {
+        return;
+      }
+      if (res.ok && res.data && res.data.ok === true) {
+        const payload = res.data;
+        const nextTasks = Array.isArray(payload.tasks) ? payload.tasks : [];
+        setTasks(nextTasks);
+        setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
+        setSpeedStatus((prev) => mergeDownloadSpeedStatusSnapshot(prev, payload));
+        setPoolReady(Boolean(payload.poolReady));
+        setLiveLoaded(true);
+        const scheduleEnabled =
+          payload.speedSchedule && typeof payload.speedSchedule === 'object'
+            ? Boolean((payload.speedSchedule as { enabled?: unknown }).enabled)
+            : speedSchedule.enabled;
+        return hasActiveDownloadTasks(nextTasks) || scheduleEnabled;
+      }
+      return true;
+    },
+    [providerId, speedSchedule.enabled],
+  );
 
-    const pollTasksOnce = async () => {
-      clearScheduled();
-      if (cancelled || activeController || (typeof document !== 'undefined' && document.hidden)) {
-        return;
-      }
-      if (statusRequestRef.current) {
-        scheduleNext();
-        return;
-      }
-      const controller = new AbortController();
-      activeController = controller;
+  useVisibilityPolling({
+    enabled: shouldPollStatus && !mutationBusy && !loadingStatus && Boolean(ctx),
+    intervalMs: DOWNLOAD_TASK_POLL_INTERVAL_MS,
+    poll: pollDownloadTasks,
+    shouldSkip: () => Boolean(statusRequestRef.current),
+    onControllerChange: (controller) => {
       taskPollRef.current = controller;
-      let shouldContinue = true;
-      try {
-        const res = await workbenchApiGet<LiveDownloadStatusPayload>(
-          ctx,
-          '/api/status?filter=all',
-          { timeoutMs: 8000, signal: controller.signal },
-        );
-        if (cancelled || controller.signal.aborted) {
-          return;
-        }
-        if (res.ok && res.data && res.data.ok === true) {
-          const payload = res.data;
-          const nextTasks = Array.isArray(payload.tasks) ? payload.tasks : [];
-          setTasks(nextTasks);
-          setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
-          setSpeedStatus((prev) => mergeDownloadSpeedStatusSnapshot(prev, payload));
-          setPoolReady(Boolean(payload.poolReady));
-          setLiveLoaded(true);
-          const scheduleEnabled =
-            payload.speedSchedule && typeof payload.speedSchedule === 'object'
-              ? Boolean((payload.speedSchedule as { enabled?: unknown }).enabled)
-              : speedSchedule.enabled;
-          shouldContinue = hasActiveDownloadTasks(nextTasks) || scheduleEnabled;
-        }
-      } finally {
-        if (activeController === controller) {
-          activeController = null;
-        }
-        if (taskPollRef.current === controller) {
-          taskPollRef.current = null;
-        }
-        if (!cancelled && shouldContinue) {
-          if (refreshOnVisible) {
-            refreshOnVisible = false;
-            void pollTasksOnce();
-          } else {
-            scheduleNext();
-          }
-        }
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (cancelled || typeof document === 'undefined') {
-        return;
-      }
-      if (document.hidden) {
-        clearScheduled();
-        activeController?.abort();
-        return;
-      }
-      if (activeController) {
-        refreshOnVisible = true;
-      } else {
-        void pollTasksOnce();
-      }
-    };
-
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', handleVisibilityChange);
-    }
-    if (typeof document === 'undefined' || !document.hidden) {
-      scheduleNext();
-    }
-
-    return () => {
-      cancelled = true;
-      clearScheduled();
-      activeController?.abort();
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', handleVisibilityChange);
-      }
-    };
-  }, [loadingStatus, mutationBusy, providerId, shouldPollStatus, speedSchedule.enabled]);
+    },
+  });
 
   const activeEngineOp = useMemo(
     () => findConflictingOperation(operations, { kinds: ['engine_deploy'] }),
