@@ -1,5 +1,10 @@
 import React, { useCallback, useEffect, useRef } from 'react';
-import { tabbableControls, nextModalTabStop } from '../lib/modalStack';
+import {
+  isFocusLost,
+  nextModalTabStop,
+  resolveModalFocusFallback,
+  tabbableControls,
+} from '../lib/modalStack';
 import {
   isTopTransientModalLayer,
   pushTransientModalLayer,
@@ -9,6 +14,7 @@ import {
 let activeTransientModalStack: string[] = [];
 let nextTransientLayerGen = 0;
 const transientLayerGenerations = new Map<string, number>();
+let lastRecoveredFocusTarget: HTMLElement | null = null;
 
 export function registerTransientModalLayer(layerId: string): () => void {
   const gen = ++nextTransientLayerGen;
@@ -27,14 +33,15 @@ export function isTransientModalLayerTop(layerId: string): boolean {
 }
 
 // A user can focus the next control before the closing modal's animation frame.
-// Only retry restoration if removing the modal actually left focus nowhere.
+// Only retry restoration if removing the modal actually left focus nowhere,
+// or if focus is only held by shared modal fallback recovery.
 export function focusIfLost(target: HTMLElement | null) {
   if (!target?.isConnected || typeof target.focus !== 'function') return;
   const root = target.getRootNode() as Document | ShadowRoot;
   const doc = target.ownerDocument;
-  const active = root.activeElement ?? doc.activeElement;
-  if (!active || active === doc.body || active === doc.documentElement ||
-      (root instanceof ShadowRoot && active === root.host)) {
+  const active = (root && 'activeElement' in root ? root.activeElement : null) ?? doc.activeElement;
+  if (isFocusLost(root, doc) || (lastRecoveredFocusTarget !== null && active === lastRecoveredFocusTarget)) {
+    lastRecoveredFocusTarget = null;
     target.focus({ preventScroll: true });
   }
 }
@@ -46,6 +53,7 @@ export interface UseModalKeyboardFocusOptions {
   triggerElementId?: string;
   triggerRef?: React.RefObject<HTMLElement | null>;
   disabled?: boolean;
+  coveredByNestedModal?: boolean;
   onCancel: () => void;
 }
 
@@ -56,6 +64,7 @@ export function useModalKeyboardFocus({
   triggerElementId,
   triggerRef,
   disabled = false,
+  coveredByNestedModal = false,
   onCancel,
 }: UseModalKeyboardFocusOptions): {
   restoreTriggerFocus: () => void;
@@ -64,7 +73,11 @@ export function useModalKeyboardFocus({
   onCancelRef.current = onCancel;
   const disabledRef = useRef(disabled);
   disabledRef.current = disabled;
+  const coveredByNestedModalRef = useRef(coveredByNestedModal);
+  coveredByNestedModalRef.current = coveredByNestedModal;
   const previousActiveElementRef = useRef<HTMLElement | null>(null);
+  const lastFocusedElementRef = useRef<HTMLElement | null>(null);
+  const lastFocusedIndexRef = useRef(-1);
   const restoredDuringOpenRef = useRef(false);
   const rootNodeRef = useRef<
     (Document & { getElementById?: (id: string) => HTMLElement | null })
@@ -98,6 +111,8 @@ export function useModalKeyboardFocus({
     }
 
     restoredDuringOpenRef.current = false;
+    lastFocusedElementRef.current = null;
+    lastFocusedIndexRef.current = -1;
     const initialRoot = dialogRef.current?.getRootNode?.() as
       | (Document & { getElementById?: (id: string) => HTMLElement | null })
       | (ShadowRoot & { getElementById?: (id: string) => HTMLElement | null })
@@ -111,6 +126,80 @@ export function useModalKeyboardFocus({
     const myGen = ++nextTransientLayerGen;
     transientLayerGenerations.set(layerId, myGen);
     activeTransientModalStack = pushTransientModalLayer(activeTransientModalStack, layerId);
+
+    const recordFocusedDescendant = (container: HTMLElement, target: EventTarget | null) => {
+      if (
+        !isTopTransientModalLayer(activeTransientModalStack, layerId) ||
+        coveredByNestedModalRef.current
+      ) {
+        return;
+      }
+      if (!(target instanceof HTMLElement) || target === container || !container.contains(target)) {
+        return;
+      }
+      lastFocusedElementRef.current = target;
+      const controls = tabbableControls(container);
+      const idx = controls.indexOf(target);
+      if (idx >= 0) {
+        lastFocusedIndexRef.current = idx;
+      }
+    };
+
+    let applyingRecoveryFocus = false;
+    let recoveryFrame: number | null = null;
+    const scheduleFocusRecovery = () => {
+      if (
+        recoveryFrame !== null ||
+        !isTopTransientModalLayer(activeTransientModalStack, layerId) ||
+        coveredByNestedModalRef.current
+      ) {
+        return;
+      }
+      recoveryFrame = window.requestAnimationFrame(() => {
+        recoveryFrame = null;
+        const container = dialogRef.current;
+        if (
+          !container ||
+          !container.isConnected ||
+          !isTopTransientModalLayer(activeTransientModalStack, layerId) ||
+          coveredByNestedModalRef.current
+        ) {
+          return;
+        }
+        const currentRoot = (container.getRootNode?.() ?? rootNodeRef.current) as
+          | Document
+          | ShadowRoot
+          | null;
+        const doc = container.ownerDocument ?? document;
+        const activeEl =
+          ((currentRoot && 'activeElement' in currentRoot ? currentRoot.activeElement : null) ??
+            doc.activeElement) as HTMLElement | null;
+        const strandedOnDisabledDescendant = Boolean(
+          activeEl &&
+            activeEl !== container &&
+            container.contains(activeEl) &&
+            typeof activeEl.matches === 'function' &&
+            (activeEl.matches(':disabled') || activeEl.getClientRects().length === 0),
+        );
+        if (!isFocusLost(currentRoot, doc) && !strandedOnDisabledDescendant) {
+          return;
+        }
+        const fallback = resolveModalFocusFallback(
+          container,
+          strandedOnDisabledDescendant ? activeEl : lastFocusedElementRef.current,
+          lastFocusedIndexRef.current,
+        );
+        if (typeof fallback.focus === 'function') {
+          applyingRecoveryFocus = true;
+          try {
+            fallback.focus({ preventScroll: true });
+            lastRecoveredFocusTarget = fallback;
+          } finally {
+            applyingRecoveryFocus = false;
+          }
+        }
+      });
+    };
 
     // Move focus into the newly opened modal/sheet on initial open
     const focusTimer = window.requestAnimationFrame(() => {
@@ -129,12 +218,46 @@ export function useModalKeyboardFocus({
         ((currentRoot && 'activeElement' in currentRoot ? currentRoot.activeElement : null) ??
           document.activeElement) as Node | null;
       if (activeEl && container.contains(activeEl)) {
+        recordFocusedDescendant(container, activeEl);
         return;
       }
       const focusables = tabbableControls(container);
       const preferred = focusables.find(el => el.dataset.autofocus === 'true');
-      (preferred ?? focusables[0] ?? container).focus({ preventScroll: true });
+      const initialTarget = preferred ?? focusables[0] ?? container;
+      initialTarget.focus({ preventScroll: true });
+      if (initialTarget !== container) {
+        recordFocusedDescendant(container, initialTarget);
+      }
     });
+
+    const observedContainer = dialogRef.current;
+    const handleFocusIn = (event: FocusEvent) => {
+      if (!applyingRecoveryFocus) {
+        lastRecoveredFocusTarget = null;
+      }
+      if (observedContainer) {
+        recordFocusedDescendant(observedContainer, event.target);
+      }
+    };
+    const handleFocusOut = () => {
+      scheduleFocusRecovery();
+    };
+    let mutationObserver: MutationObserver | null = null;
+    if (observedContainer) {
+      observedContainer.addEventListener('focusin', handleFocusIn);
+      observedContainer.addEventListener('focusout', handleFocusOut);
+      if (typeof MutationObserver !== 'undefined') {
+        mutationObserver = new MutationObserver(() => {
+          scheduleFocusRecovery();
+        });
+        mutationObserver.observe(observedContainer, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: ['disabled', 'hidden', 'aria-hidden', 'tabindex'],
+        });
+      }
+    }
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (!isTopTransientModalLayer(activeTransientModalStack, layerId)) {
@@ -160,7 +283,11 @@ export function useModalKeyboardFocus({
             document.activeElement) as HTMLElement | null;
         const next = nextModalTabStop(dialogRef.current, activeEl, event.shiftKey);
         event.preventDefault();
-        next?.focus();
+        if (next) {
+          next.focus({ preventScroll: true });
+        } else if (activeEl !== dialogRef.current && typeof dialogRef.current.focus === 'function') {
+          dialogRef.current.focus({ preventScroll: true });
+        }
       }
     };
 
@@ -169,6 +296,15 @@ export function useModalKeyboardFocus({
     window.addEventListener('keydown', handleKeyDown, true);
     return () => {
       window.cancelAnimationFrame(focusTimer);
+      if (recoveryFrame !== null) {
+        window.cancelAnimationFrame(recoveryFrame);
+        recoveryFrame = null;
+      }
+      mutationObserver?.disconnect();
+      if (observedContainer) {
+        observedContainer.removeEventListener('focusin', handleFocusIn);
+        observedContainer.removeEventListener('focusout', handleFocusOut);
+      }
       window.removeEventListener('keydown', handleKeyDown, true);
       activeTransientModalStack = removeTransientModalLayer(activeTransientModalStack, layerId);
       if (transientLayerGenerations.get(layerId) === myGen) {

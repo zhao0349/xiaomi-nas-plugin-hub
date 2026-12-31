@@ -1,4 +1,4 @@
-import type { KeyboardEvent, ReactNode } from 'react';
+import type { KeyboardEvent, ReactNode, Ref } from 'react';
 import { HyperGlassModal } from './HyperGlassModal';
 import { SegmentedControl, type SegmentedOption } from './SegmentedControl';
 
@@ -14,6 +14,7 @@ interface XiaomiAccountLoginModalProps {
   errorSequence: number;
   onClose: () => void;
   cancelDisabled?: boolean;
+  cancelButtonRef?: Ref<HTMLButtonElement>;
   tabs: ReadonlyArray<SegmentedOption>;
   tab: string;
   onTabChange: (next: string) => void;
@@ -24,7 +25,7 @@ interface XiaomiAccountLoginModalProps {
 /** Controlled presentation only: callers own their session, state and transport. */
 export function XiaomiAccountLoginModal({
   isOpen, modalId, title, subtitle, triggerElementId, dialogTestId, errorTestId, error, errorSequence, onClose,
-  cancelDisabled, tabs, tab, onTabChange, children, actions,
+  cancelDisabled, cancelButtonRef, tabs, tab, onTabChange, children, actions,
 }: XiaomiAccountLoginModalProps) {
   return (
     <HyperGlassModal
@@ -48,7 +49,7 @@ export function XiaomiAccountLoginModal({
             </div>
           ) : null}
           <div className="xiaomi-login-actions">
-            <button type="button" className="hg-btn" onClick={onClose} disabled={cancelDisabled}>
+            <button ref={cancelButtonRef} type="button" className="hg-btn" onClick={onClose} disabled={cancelDisabled}>
               取消
             </button>
             {actions}
@@ -100,10 +101,11 @@ interface XiaomiLoginCaptchaFieldProps {
   onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void;
   refreshTestId?: string;
   inputTestId?: string;
+  inputRef?: Ref<HTMLInputElement>;
 }
 
 export function XiaomiLoginCaptchaField({
-  image, code, busy, refreshing, onRefresh, onCodeChange, onKeyDown, refreshTestId, inputTestId,
+  image, code, busy, refreshing, onRefresh, onCodeChange, onKeyDown, refreshTestId, inputTestId, inputRef,
 }: XiaomiLoginCaptchaFieldProps) {
   return (
     <div className="xiaomi-login-field">
@@ -123,6 +125,7 @@ export function XiaomiLoginCaptchaField({
           )}
         </button>
         <input
+          ref={inputRef}
           type="text"
           className="hg-input"
           value={code}

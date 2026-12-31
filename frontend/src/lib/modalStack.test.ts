@@ -7,6 +7,9 @@ import {
   closeModalById,
   getTopModal,
   cycleFocusIndex,
+  nextModalTabStop,
+  isFocusLost,
+  resolveModalFocusFallback,
 } from './modalStack';
 import {
   resolvePoppedTriggerId,
@@ -98,4 +101,143 @@ test('focusElementWithoutScroll always passes preventScroll and never falls back
   assert.equal(legacyOk, false);
   assert.deepEqual(legacyCalls, [{ preventScroll: true }]);
   assert.equal(focusElementWithoutScroll(null), false);
+});
+
+const DOC_POS_PRECEDING = 2;
+const DOC_POS_FOLLOWING = 4;
+
+interface MockControl {
+  id: string;
+  tabIndex: number;
+  disabled: boolean;
+  isConnected: boolean;
+  order: number;
+  matches: (selector: string) => boolean;
+  closest: (selector: string) => null;
+  getClientRects: () => Array<{ width: number }>;
+  compareDocumentPosition: (other: MockControl) => number;
+}
+
+function makeMockDialog(specs: Array<{ id: string; disabled?: boolean; connected?: boolean }>) {
+  const controls: MockControl[] = specs.map((spec, index) => ({
+    id: spec.id,
+    tabIndex: 0,
+    disabled: Boolean(spec.disabled),
+    isConnected: spec.connected ?? true,
+    order: index,
+    matches(selector: string) {
+      return selector === ':disabled' && this.disabled;
+    },
+    closest() {
+      return null;
+    },
+    getClientRects() {
+      return [{ width: 40 }];
+    },
+    compareDocumentPosition(other: MockControl) {
+      if (other.order > this.order) return DOC_POS_FOLLOWING;
+      if (other.order < this.order) return DOC_POS_PRECEDING;
+      return 0;
+    },
+  }));
+
+  const container = {
+    id: 'dialog',
+    tabIndex: -1,
+    isConnected: true,
+    querySelectorAll() {
+      return controls.filter((c) => c.isConnected);
+    },
+    contains(node: unknown) {
+      return node === container || controls.some((c) => c === node && c.isConnected);
+    },
+  };
+
+  return { container: container as unknown as HTMLElement, controls };
+}
+
+test('nextModalTabStop moves cleanly from dialog fallback focus to first or last control', () => {
+  const prevNode = globalThis.Node;
+  (globalThis as unknown as { Node: { DOCUMENT_POSITION_PRECEDING: number; DOCUMENT_POSITION_FOLLOWING: number } }).Node = {
+    DOCUMENT_POSITION_PRECEDING: DOC_POS_PRECEDING,
+    DOCUMENT_POSITION_FOLLOWING: DOC_POS_FOLLOWING,
+  };
+  try {
+    const { container, controls } = makeMockDialog([
+      { id: 'first' },
+      { id: 'middle', disabled: true },
+      { id: 'last' },
+    ]);
+    assert.equal(nextModalTabStop(container, container, false), controls[0] as unknown as HTMLElement);
+    assert.equal(nextModalTabStop(container, container, true), controls[2] as unknown as HTMLElement);
+
+    // When all controls are disabled, nextModalTabStop returns undefined so focus stays on container.
+    controls[0].disabled = true;
+    controls[2].disabled = true;
+    assert.equal(nextModalTabStop(container, container, false), undefined);
+    assert.equal(nextModalTabStop(container, container, true), undefined);
+  } finally {
+    if (prevNode === undefined) {
+      delete (globalThis as unknown as { Node?: unknown }).Node;
+    } else {
+      globalThis.Node = prevNode;
+    }
+  }
+});
+
+test('resolveModalFocusFallback selects nearest enabled control or falls back to dialog container', () => {
+  const prevNode = globalThis.Node;
+  (globalThis as unknown as { Node: { DOCUMENT_POSITION_PRECEDING: number; DOCUMENT_POSITION_FOLLOWING: number } }).Node = {
+    DOCUMENT_POSITION_PRECEDING: DOC_POS_PRECEDING,
+    DOCUMENT_POSITION_FOLLOWING: DOC_POS_FOLLOWING,
+  };
+  try {
+    // 1. Disabled control -> nearest following enabled control
+    const case1 = makeMockDialog([{ id: 'a' }, { id: 'b', disabled: true }, { id: 'c' }]);
+    assert.equal(
+      resolveModalFocusFallback(case1.container, case1.controls[1] as unknown as HTMLElement, 1),
+      case1.controls[2] as unknown as HTMLElement,
+    );
+
+    // 2. Last control disabled -> nearest preceding enabled control
+    const case2 = makeMockDialog([{ id: 'a' }, { id: 'b' }, { id: 'c', disabled: true }]);
+    assert.equal(
+      resolveModalFocusFallback(case2.container, case2.controls[2] as unknown as HTMLElement, 2),
+      case2.controls[1] as unknown as HTMLElement,
+    );
+
+    // 3. Unmounted control -> clamped lastFocusedIndex
+    const case3 = makeMockDialog([{ id: 'a' }, { id: 'b', connected: false }, { id: 'c' }]);
+    assert.equal(
+      resolveModalFocusFallback(case3.container, case3.controls[1] as unknown as HTMLElement, 1),
+      case3.controls[2] as unknown as HTMLElement,
+    );
+
+    // 4. All controls disabled -> dialog container
+    const case4 = makeMockDialog([{ id: 'a', disabled: true }, { id: 'b', disabled: true }]);
+    assert.equal(
+      resolveModalFocusFallback(case4.container, case4.controls[0] as unknown as HTMLElement, 0),
+      case4.container,
+    );
+  } finally {
+    if (prevNode === undefined) {
+      delete (globalThis as unknown as { Node?: unknown }).Node;
+    } else {
+      globalThis.Node = prevNode;
+    }
+  }
+});
+
+test('isFocusLost detects body, documentElement, null, and ShadowRoot host', () => {
+  const body = { tagName: 'BODY' };
+  const docEl = { tagName: 'HTML' };
+  const btn = { tagName: 'BUTTON' };
+
+  const makeDoc = (activeElement: unknown) =>
+    ({ body, documentElement: docEl, activeElement }) as unknown as Document;
+
+  assert.equal(isFocusLost(makeDoc(null), makeDoc(null)), true);
+  assert.equal(isFocusLost(makeDoc(body), makeDoc(body)), true);
+  assert.equal(isFocusLost(makeDoc(docEl), makeDoc(docEl)), true);
+  assert.equal(isFocusLost(makeDoc(btn), makeDoc(btn)), false);
 });

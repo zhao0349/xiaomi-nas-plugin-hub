@@ -15,7 +15,10 @@ import { FolderBrowserModal } from './frontend/src/components/FolderBrowserModal
 import { UpdateCenterDialog } from './frontend/src/components/UpdateCenterDialog';
 import { ModalStackHost } from './frontend/src/components/ModalStack';
 import { AdaptivePicker } from './frontend/src/components/AdaptivePicker';
+import { HyperGlassModal } from './frontend/src/components/HyperGlassModal';
 import { MiCloudBackupWorkbench } from './frontend/src/workbenches/MiCloudBackupWorkbench';
+import { BatchManageTasksModal } from './frontend/src/workbenches/micloudbackup/BatchManageTasksModal';
+import { AccountLoginModal, E2eeUnlockModal } from './frontend/src/workbenches/micloudbackup/AccountModals';
 import { SongloftWorkbench } from './frontend/src/workbenches/SongloftWorkbench';
 import { setInlineWorkbenchRuntimeContext } from './frontend/src/lib/workbenchClient';
 import { DiagnosticsModal } from './frontend/src/components/DiagnosticsModal';
@@ -46,9 +49,44 @@ function DesktopCases() {
       onQueryChange={next=>{setQuery(next);setBusy(true)}}/>
     <button id="finish" onClick={()=>setBusy(false)}>Finish request</button></>;
 }
+function ModalFocusFixture() {
+  const [kind, setKind] = useState('');
+  const [disA, setDisA] = useState(false);
+  const [showB, setShowB] = useState(true);
+  const [allDis, setAllDis] = useState(false);
+  const [nested, setNested] = useState(false);
+  const tasks = [
+    { id: 't1', name: '相册备份', taskType: 'gallery', targetDir: '/data/photos', runtimeState: 'idle', lastRunStatus: 'success', syncedCount: 10, failedCount: 0 },
+    { id: 't2', name: '云盘备份', taskType: 'drive', targetDir: '/data/drive', runtimeState: 'idle', lastRunStatus: 'success', syncedCount: 5, failedCount: 0 },
+  ];
+  const account = { accountId: 'acc1', nickname: '测试账号', status: 'active' };
+  return <>
+    <button id="open-recovery-modal" onClick={()=>{setDisA(false);setShowB(true);setAllDis(false);setNested(false);setKind('recovery')}}>Recovery</button>
+    <button id="open-batch-modal" onClick={()=>{setInlineWorkbenchRuntimeContext('micloudbackup',{basePath:'/fixture',marketPath:'/'});setKind('batch')}}>Batch</button>
+    <button id="open-login-modal" onClick={()=>{setInlineWorkbenchRuntimeContext('micloudbackup',{basePath:'/fixture',marketPath:'/'});setKind('login')}}>Login</button>
+    <button id="open-e2ee-modal" onClick={()=>{setInlineWorkbenchRuntimeContext('micloudbackup',{basePath:'/fixture',marketPath:'/'});setKind('e2ee')}}>E2EE</button>
+    <HyperGlassModal isOpen={kind==='recovery'} modalId="recovery-modal" title="Recovery" dialogTestId="recovery-dialog"
+      closeDisabled={allDis} coveredByNestedModal={nested} triggerElementId="open-recovery-modal" onClose={()=>setKind('')}>
+      <button data-testid="rec-a" disabled={allDis || disA} onClick={()=>setDisA(true)}>Disable Self</button>
+      {showB ? <button data-testid="rec-b" disabled={allDis} onClick={()=>setShowB(false)}>Unmount Self</button> : null}
+      <button data-testid="rec-c" disabled={allDis} onClick={()=>setAllDis(true)}>Disable All</button>
+      <button data-testid="rec-open-nested" disabled={allDis} onClick={()=>setNested(true)}>Nested</button>
+    </HyperGlassModal>
+    <button id="rec-reenable" onClick={()=>setAllDis(false)}>Reenable</button>
+    <HyperGlassModal isOpen={nested} modalId="recovery-nested" title="Nested" nested dialogTestId="recovery-nested-dialog"
+      onClose={()=>setNested(false)}>
+      <button data-testid="rec-nested-btn" onClick={()=>setNested(false)}>Nested Action</button>
+    </HyperGlassModal>
+    <BatchManageTasksModal isOpen={kind==='batch'} tasks={tasks} accounts={[account]}
+      onClose={()=>setKind('')} onTasksChanged={async ()=>tasks} onNotify={()=>{}}/>
+    <AccountLoginModal isOpen={kind==='login'} reloginAccount={null} onClose={()=>setKind('')} onSuccess={()=>setKind('')}/>
+    <E2eeUnlockModal account={kind==='e2ee' ? account : null} onClose={()=>setKind('')} onUnlocked={()=>setKind('')}/>
+  </>;
+}
 function App() {
   const [modal, setModal] = useState('');
   return <>
+    <ModalFocusFixture/>
     <button id="open-folder" onClick={()=>setModal('folder')}>Folder</button>
     <button id="open-stack" onClick={()=>setModal('stack')}>Stack</button>
     <button id="updateCenterBtn" onClick={()=>setModal('updates')}>Updates</button>
@@ -555,4 +593,188 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         wait(f'!!{select(dialog)} && window.rebuildStarts === 1')
         js('window.answer({taskId:"fixture",queued:true})')
         wait(f'!{select(dialog)} && !q("[data-testid=mcb-task-dialog]") && window.rebuildStarts === 1')
+
+        # 1. Shared useModalKeyboardFocus fallback recovery (disable, unmount, all-disabled + Tab, nested safety)
+        js('q("#open-recovery-modal").click()')
+        wait('!!q("[data-testid=recovery-dialog]")')
+        focus('[data-testid=rec-a]')
+        press('Enter')
+        check_focus('[data-testid=rec-b]')
+        press('Enter')
+        check_focus('[data-testid=rec-c]')
+        press('Enter')
+        check_focus('[data-testid=recovery-dialog]')
+        press('Tab')
+        check_focus('[data-testid=recovery-dialog]')
+        js('q("#rec-reenable").click()')
+        wait('!q("[data-testid=rec-c]").disabled')
+        press('Tab')
+        check_focus('[data-testid=recovery-dialog] .hg-modal-close-btn')
+        focus('[data-testid=recovery-dialog]')
+        press('Tab', shift=True)
+        check_focus('[data-testid=rec-open-nested]')
+        press('Enter')
+        wait('!!q("[data-testid=recovery-nested-dialog]")')
+        focus('[data-testid=rec-nested-btn]')
+        press('Escape')
+        wait('!q("[data-testid=recovery-nested-dialog]")')
+        press('Escape')
+        wait('!q("[data-testid=recovery-dialog]")')
+        check_focus('#open-recovery-modal')
+
+        # 2. BatchManageTasksModal explicit focus handoffs
+        js("""(() => {
+          window.fetch = (url) => {
+            const u = String(url);
+            if (u.includes('/api/tasks/run')) {
+              return new Promise(resolve => { window.resolveBatchRun = resolve; });
+            }
+            return Promise.resolve(new Response(JSON.stringify({ok:true, data:{}}), {status:200, headers:{'Content-Type':'application/json'}}));
+          };
+          return true;
+        })()""")
+        js('q("#open-batch-modal").click()')
+        wait('!!q("[data-testid=mcb-batch-tasks-dialog]")')
+        focus('[data-testid=mcb-batch-select-all]')
+        press('Enter')
+        check_focus('[data-testid=mcb-batch-clear-all]')
+        press('Enter')
+        check_focus('[data-testid=mcb-batch-select-all]')
+        press('Enter')
+        check_focus('[data-testid=mcb-batch-clear-all]')
+        focus('[data-testid=mcb-batch-verify]')
+        press('Enter')
+        wait('!!q("[data-testid=mcb-batch-verify-panel]")')
+        check_focus('[data-testid=mcb-batch-verify-panel] button')
+        press('Enter')
+        wait('!q("[data-testid=mcb-batch-verify-panel]")')
+        check_focus('[data-testid=mcb-batch-verify]')
+        focus('[data-testid=mcb-batch-delete]')
+        press('Enter')
+        wait('!!q("[data-testid=mcb-batch-delete-panel]")')
+        check_focus('[data-testid=mcb-batch-delete-panel] button')
+        press('Enter')
+        wait('!q("[data-testid=mcb-batch-delete-panel]")')
+        check_focus('[data-testid=mcb-batch-delete]')
+        focus('[data-testid=mcb-batch-run]')
+        press('Enter')
+        wait('q("[data-testid=mcb-batch-run]").disabled')
+        check_focus('[data-testid=mcb-batch-tasks-dialog]')
+        js("""(() => {
+          const resolve1 = window.resolveBatchRun;
+          window.resolveBatchRun = null;
+          resolve1(new Response(JSON.stringify({ok:false, error:'任务被拒绝'}), {status:400, headers:{'Content-Type':'application/json'}}));
+          return true;
+        })()""")
+        wait('!!window.resolveBatchRun')
+        js("""(() => {
+          const resolve2 = window.resolveBatchRun;
+          window.resolveBatchRun = null;
+          resolve2(new Response(JSON.stringify({ok:true, data:{queued:true}}), {status:200, headers:{'Content-Type':'application/json'}}));
+          return true;
+        })()""")
+        wait('!!q("[data-testid=mcb-batch-errors]")')
+        check_focus('[data-testid=mcb-batch-errors] button')
+        press('Enter')
+        wait('!q("[data-testid=mcb-batch-errors]")')
+        check_focus('[data-testid=mcb-batch-run]')
+        press('Escape')
+        wait('!q("[data-testid=mcb-batch-tasks-dialog]")')
+
+        # 3. AccountLoginModal (CAPTCHA -> 2FA channel selector / send -> 2FA input -> device_push cooldown) & E2eeUnlockModal
+        js("""(() => {
+          window.mcbLoginStep = 0;
+          window.fetch = (url, init) => {
+            const u = String(url);
+            const ok = data => Promise.resolve(new Response(JSON.stringify({ok:true, ...data}), {status:200, headers:{'Content-Type':'application/json'}}));
+            if (u.includes('/api/accounts/login-qr/start')) return ok({flowId:'qr1', status:'waiting', qrDataUrl:'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', timeoutSec:60});
+            if (u.includes('/api/accounts/login-password/start')) {
+              window.mcbLoginStep += 1;
+              if (window.mcbLoginStep === 1) {
+                return ok({status:'captcha_required', flowId:'pw1', captchaDataUrl:'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'});
+              }
+              return ok({
+                status:'twofa_required', flowId:'pw1', channel:'phone', maskedTarget:'138****0000',
+                challengeSent:false, availableChannels:[
+                  {channel:'phone', label:'手机短信', maskedTarget:'138****0000'},
+                  {channel:'device_push', label:'小米设备', devices:['Xiaomi 14']},
+                ]
+              });
+            }
+            if (u.includes('/api/accounts/login-password/twofa-select')) {
+              const body = JSON.parse(init?.body || '{}');
+              if (body.channel === 'device_push') {
+                return ok({
+                  status:'twofa_required', flowId:'pw1', channel:'device_push', devices:['Xiaomi 14'],
+                  challengeSent:true, resendCooldownSec:30, availableChannels:[
+                    {channel:'phone', label:'手机短信', maskedTarget:'138****0000'},
+                    {channel:'device_push', label:'小米设备', devices:['Xiaomi 14']},
+                  ]
+                });
+              }
+              return ok({
+                status:'twofa_required', flowId:'pw1', channel:'phone', maskedTarget:'138****0000',
+                challengeSent:true, resendCooldownSec:30, availableChannels:[
+                  {channel:'phone', label:'手机短信', maskedTarget:'138****0000'},
+                  {channel:'device_push', label:'小米设备', devices:['Xiaomi 14']},
+                ]
+              });
+            }
+            if (u.includes('/api/accounts/e2ee/push')) return ok({pushed:true});
+            return ok({});
+          };
+          return true;
+        })()""")
+        js('q("#open-login-modal").click()')
+        wait('!!q("[data-testid=mcb-login-dialog]")')
+        js('q("[aria-label=登录方式]").querySelectorAll("button")[1].click()')
+        wait('!!q("[data-testid=mcb-pw-account-input]")')
+        js("""(() => {
+          const setVal = (sel, val) => {
+            const el = q(sel);
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, val);
+            el.dispatchEvent(new Event('input', {bubbles:true}));
+          };
+          setVal('[data-testid=mcb-pw-account-input]', 'user@example.com');
+          setVal('[data-testid=mcb-pw-password-input]', 'secret123');
+          return true;
+        })()""")
+        wait('!q("[data-testid=mcb-pw-submit-btn]").disabled')
+        focus('[data-testid=mcb-pw-submit-btn]')
+        press('Enter')
+        wait('!!q("[data-testid=mcb-captcha-input]") && !q("[data-testid=mcb-captcha-input]").disabled')
+        check_focus('[data-testid=mcb-captcha-input]')
+        js("""(() => {
+          const el = q('[data-testid=mcb-captcha-input]');
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, 'ABCD');
+          el.dispatchEvent(new Event('input', {bubbles:true}));
+          return true;
+        })()""")
+        wait('!q("[data-testid=mcb-pw-submit-btn]").disabled')
+        focus('[data-testid=mcb-pw-submit-btn]')
+        press('Enter')
+        wait('!!q("[aria-label=安全验证方式]")')
+        check_focus('[aria-label=安全验证方式] [tabindex="0"]')
+        focus('[data-testid=mcb-2fa-send-btn]')
+        press('Enter')
+        wait('!!q("[data-testid=mcb-2fa-input]") && !q("[data-testid=mcb-2fa-input]").disabled')
+        check_focus('[data-testid=mcb-2fa-input]')
+        # Switch to device_push and send -> resend button is in cooldown, focus moves to 取消
+        js('q("[aria-label=安全验证方式]").querySelectorAll("button")[1].click()')
+        wait('!!q("[data-testid=mcb-2fa-send-btn]")')
+        focus('[data-testid=mcb-2fa-send-btn]')
+        press('Enter')
+        wait('!!q("[data-testid=mcb-2fa-resend-btn]") && q("[data-testid=mcb-2fa-resend-btn]").disabled')
+        check_focus('.xiaomi-login-actions > button:first-child')
+        press('Escape')
+        wait('!q("[data-testid=mcb-login-dialog]")')
+
+        js('q("#open-e2ee-modal").click()')
+        wait('!!q("[data-testid=mcb-e2ee-dialog]")')
+        focus('[data-testid=mcb-e2ee-push-btn]')
+        press('Enter')
+        wait('q("[data-testid=mcb-e2ee-push-btn]").textContent.includes("重新推送")')
+        check_focus('[data-testid=mcb-e2ee-code-input]')
+        press('Escape')
+        wait('!q("[data-testid=mcb-e2ee-dialog]")')
     print('Picker keyboard and wheel regressions passed (document + ShadowRoot).')

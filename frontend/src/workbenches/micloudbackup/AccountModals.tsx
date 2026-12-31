@@ -245,6 +245,19 @@ export function AccountLoginModal({
   const [twofaPushStatus, setTwofaPushStatus] = useState<string>('');
   const [twofaCode, setTwofaCode] = useState('');
   const cancelPushPollRef = useRef<(() => void) | null>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const captchaInputRef = useRef<HTMLInputElement | null>(null);
+  const twofaStackRef = useRef<HTMLDivElement | null>(null);
+  const twofaSendBtnRef = useRef<HTMLButtonElement | null>(null);
+  const twofaResendBtnRef = useRef<HTMLButtonElement | null>(null);
+  const twofaInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingFocusRef = useRef<null | 'captcha' | 'twofa-enter' | 'twofa-sent'>(null);
+  const [focusSeq, setFocusSeq] = useState(0);
+
+  const requestFocus = useCallback((target: 'captcha' | 'twofa-enter' | 'twofa-sent') => {
+    pendingFocusRef.current = target;
+    setFocusSeq((s) => s + 1);
+  }, []);
 
   // Import state
   const [curlText, setCurlText] = useState('');
@@ -342,6 +355,7 @@ export function AccountLoginModal({
   }, [onSuccess, showError, showChallenge, clearPasswordChallenge, stopPushPolling]);
 
   const resetAll = useCallback(() => {
+    pendingFocusRef.current = null;
     stopQrPolling(true);
     credentialRequests.current.cancel();
     setError('');
@@ -372,6 +386,71 @@ export function AccountLoginModal({
     if (!isOpen) return;
     setTab('qr');
   }, [isOpen, reloginAccount?.accountId, resetAll]);
+
+  useLayoutEffect(() => {
+    if (!isOpen || tab !== 'password' || busy) {
+      return;
+    }
+    const target = pendingFocusRef.current;
+    if (!target) {
+      return;
+    }
+
+    const isEnabled = (el: HTMLElement | null): el is HTMLElement =>
+      Boolean(el && el.isConnected && !('disabled' in el && (el as HTMLButtonElement | HTMLInputElement).disabled));
+
+    let focusTarget: HTMLElement | null = null;
+    if (target === 'captcha') {
+      if (!pwFlowId || twofaChannel) {
+        pendingFocusRef.current = null;
+        return;
+      }
+      if (captchaUrl && isEnabled(captchaInputRef.current)) {
+        focusTarget = captchaInputRef.current;
+      }
+    } else if (target === 'twofa-enter') {
+      if (!twofaChannel) {
+        pendingFocusRef.current = null;
+        return;
+      }
+      const selectorBtn = twofaOptions.length > 1
+        ? (twofaStackRef.current?.querySelector<HTMLElement>('[role="tablist"] [tabindex="0"]') ?? null)
+        : null;
+      if (isEnabled(selectorBtn)) {
+        focusTarget = selectorBtn;
+      } else if (!twofaSent && isEnabled(twofaSendBtnRef.current)) {
+        focusTarget = twofaSendBtnRef.current;
+      } else if (twofaSent && twofaChannel !== 'device_push' && isEnabled(twofaInputRef.current)) {
+        focusTarget = twofaInputRef.current;
+      } else if (twofaSent && twofaChannel === 'device_push' && waitSec === 0 && isEnabled(twofaResendBtnRef.current)) {
+        focusTarget = twofaResendBtnRef.current;
+      } else if (isEnabled(cancelBtnRef.current)) {
+        focusTarget = cancelBtnRef.current;
+      }
+    } else if (target === 'twofa-sent') {
+      if (!twofaChannel) {
+        pendingFocusRef.current = null;
+        return;
+      }
+      if (twofaSent && twofaChannel !== 'device_push' && isEnabled(twofaInputRef.current)) {
+        focusTarget = twofaInputRef.current;
+      } else if (twofaSent && twofaChannel === 'device_push') {
+        focusTarget = waitSec > 0
+          ? (isEnabled(cancelBtnRef.current) ? cancelBtnRef.current : null)
+          : (isEnabled(twofaResendBtnRef.current) ? twofaResendBtnRef.current : isEnabled(cancelBtnRef.current) ? cancelBtnRef.current : null);
+      } else if (!twofaSent && isEnabled(twofaSendBtnRef.current)) {
+        focusTarget = twofaSendBtnRef.current;
+      } else if (isEnabled(cancelBtnRef.current)) {
+        focusTarget = cancelBtnRef.current;
+      }
+    }
+
+    if (!focusTarget) {
+      return;
+    }
+    pendingFocusRef.current = null;
+    focusTarget.focus({ preventScroll: true });
+  }, [isOpen, focusSeq, busy, tab, pwFlowId, captchaUrl, twofaChannel, twofaSent, twofaOptions.length, waitSec]);
 
   const startQr = useCallback(async () => {
     stopQrPolling(true);
@@ -499,8 +578,12 @@ export function AccountLoginModal({
         setPwFlowId(resp.flowId);
         setCaptchaUrl(resp.captchaDataUrl || '');
         setCaptchaCode('');
+        if (resp.captchaDataUrl) {
+          requestFocus('captcha');
+        }
       } else if (resp.status === 'twofa_required' && resp.flowId) {
         applyTwofaResp(resp);
+        requestFocus('twofa-enter');
       } else {
         clearPasswordChallenge();
         showError('登录验证响应不完整，请重新点击「登录」。');
@@ -537,6 +620,7 @@ export function AccountLoginModal({
         // A rejected send may restore the previously confirmed channel even
         // when the user asked to switch. Trust the returned channel, not the request.
         applyTwofaResp(resp, preserveTwofaCodeAfterSelect(resp, sentChannel));
+        requestFocus('twofa-sent');
       } else {
         clearPasswordChallenge();
         showError('切换验证方式响应不完整，请重新提交账号密码登录。');
@@ -590,6 +674,7 @@ export function AccountLoginModal({
       setPwFlowId(resp.flowId);
       setCaptchaUrl(resp.captchaDataUrl);
       setCaptchaCode('');
+      requestFocus('captcha');
     } catch (e) {
       if (!credentialRequests.current.isCurrent(request)) return;
       if (handlePasswordError(e, '验证码刷新失败，请重试')) return;
@@ -692,6 +777,7 @@ export function AccountLoginModal({
     ) : tab === 'password' ? (
       twofaChannel && !twofaSent ? (
         <button
+          ref={twofaSendBtnRef}
           type="button"
           className="hg-btn hg-btn-primary"
           onClick={() => void handleTwofaSelect(twofaChannel)}
@@ -704,6 +790,7 @@ export function AccountLoginModal({
         </button>
       ) : twofaChannel === 'device_push' ? (
         <button
+          ref={twofaResendBtnRef}
           type="button"
           className="hg-btn hg-btn-primary"
           onClick={() => void handleTwofaSelect('device_push')}
@@ -754,6 +841,7 @@ export function AccountLoginModal({
       subtitle="凭据仅存储在 NAS 本地 0600 文件中，支持多账号独立隔离。"
       onClose={handleClose}
       cancelDisabled={busy && tab === 'qr'}
+      cancelButtonRef={cancelBtnRef}
       dialogTestId="mcb-login-dialog"
       errorTestId="mcb-login-error"
       error={error}
@@ -783,7 +871,7 @@ export function AccountLoginModal({
 
       {tab === 'password' ? (
         twofaChannel ? (
-          <div className="mcb-form-stack">
+          <div ref={twofaStackRef} className="mcb-form-stack">
             {twofaOptions.length > 1 ? (
               <SegmentedControl
                 options={twofaOptions.map((opt) => ({
@@ -837,6 +925,7 @@ export function AccountLoginModal({
                   <span className="mcb-field-label">二次验证码</span>
                   <div className="mcb-twofa-code-row">
                     <input
+                      ref={twofaInputRef}
                       type="text"
                       className="hg-input mcb-code-input mcb-grow"
                       value={twofaCode}
@@ -914,6 +1003,7 @@ export function AccountLoginModal({
                 onKeyDown={handleCredentialKeyDown}
                 refreshTestId="mcb-captcha-refresh-btn"
                 inputTestId="mcb-captcha-input"
+                inputRef={captchaInputRef}
               />
             ) : null}
             <p className="mcb-field-hint">
@@ -987,6 +1077,9 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [errorSeq, setErrorSeq] = useState(0);
+  const codeInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingFocusCodeRef = useRef(false);
+  const [focusSeq, setFocusSeq] = useState(0);
 
   const showError = useCallback((msg: string) => {
     setError(msg);
@@ -994,11 +1087,23 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
   }, []);
 
   useEffect(() => {
+    pendingFocusCodeRef.current = false;
     setCode('');
     setPushed(false);
     setError('');
     setBusy(false);
   }, [account?.accountId]);
+
+  useLayoutEffect(() => {
+    if (!account || busy || !pendingFocusCodeRef.current) {
+      return;
+    }
+    const inputEl = codeInputRef.current;
+    if (inputEl && inputEl.isConnected && !inputEl.disabled) {
+      pendingFocusCodeRef.current = false;
+      inputEl.focus({ preventScroll: true });
+    }
+  }, [account, busy, focusSeq]);
 
   const handlePush = async () => {
     if (!account) return;
@@ -1007,6 +1112,8 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
     try {
       await mcbPost('accounts/e2ee/push', { accountId: account.accountId });
       setPushed(true);
+      pendingFocusCodeRef.current = true;
+      setFocusSeq((s) => s + 1);
     } catch (e) {
       showError(e instanceof Error ? e.message : '推送验证码失败，请重试');
     } finally {
@@ -1087,6 +1194,7 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
         <label className="mcb-field">
           <span className="mcb-field-label">第 2 步：输入 6 位数字验证码</span>
           <input
+            ref={codeInputRef}
             type="text"
             inputMode="numeric"
             maxLength={6}

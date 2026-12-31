@@ -93,6 +93,7 @@ export const HyperGlassModal: React.FC<HyperGlassModalProps> = ({
     triggerElementId,
     triggerRef,
     disabled: closeDisabled || coveredByNestedModal,
+    coveredByNestedModal,
     onCancel: onClose,
   });
 

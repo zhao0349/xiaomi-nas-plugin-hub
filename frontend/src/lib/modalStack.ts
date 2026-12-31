@@ -113,11 +113,60 @@ export function nextModalTabStop(
 ): HTMLElement | undefined {
   const controls = tabbableControls(container);
   const currentIndex = activeEl ? controls.indexOf(activeEl) : -1;
-  if (currentIndex < 0 && activeEl && container.contains(activeEl)) {
+  if (currentIndex < 0 && activeEl && activeEl !== container && container.contains(activeEl)) {
     const direction = shiftKey ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING;
     const ordered = shiftKey ? [...controls].reverse() : controls;
     const neighbor = ordered.find(el => activeEl.compareDocumentPosition(el) & direction);
     if (neighbor) return neighbor;
   }
   return controls[cycleFocusIndex(currentIndex, controls.length, shiftKey)];
+}
+
+/** Returns true when keyboard focus has dropped out to document.body,
+ * document.documentElement, a ShadowRoot host, or null. */
+export function isFocusLost(
+  root: Document | ShadowRoot | null | undefined,
+  doc: Document,
+): boolean {
+  const active = (root && 'activeElement' in root ? root.activeElement : null) ?? doc.activeElement;
+  if (!active || active === doc.body || active === doc.documentElement) {
+    return true;
+  }
+  if (typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot && active === root.host) {
+    return true;
+  }
+  return false;
+}
+
+/** Choose the nearest enabled tabbable control inside container when a focused
+ * descendant is disabled or unmounted, falling back to container (tabIndex=-1). */
+export function resolveModalFocusFallback(
+  container: HTMLElement,
+  lastFocusedEl: HTMLElement | null,
+  lastFocusedIndex: number,
+): HTMLElement {
+  const controls = tabbableControls(container);
+  if (controls.length === 0) {
+    return container;
+  }
+  if (lastFocusedEl && lastFocusedEl.isConnected && container.contains(lastFocusedEl)) {
+    if (controls.includes(lastFocusedEl)) {
+      return lastFocusedEl;
+    }
+    const following = controls.find(
+      (el) => Boolean(lastFocusedEl.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING),
+    );
+    if (following) {
+      return following;
+    }
+    for (let i = controls.length - 1; i >= 0; i -= 1) {
+      if (lastFocusedEl.compareDocumentPosition(controls[i]) & Node.DOCUMENT_POSITION_PRECEDING) {
+        return controls[i];
+      }
+    }
+  }
+  if (lastFocusedIndex >= 0) {
+    return controls[Math.min(lastFocusedIndex, controls.length - 1)];
+  }
+  return controls[0];
 }
