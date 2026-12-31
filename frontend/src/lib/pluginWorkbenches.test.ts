@@ -4090,3 +4090,200 @@ test('rebuild conflict choices submit only chosen items or a compact all-pending
   assert.deepEqual(buildConflictRequest('task', items, 2100, 'keep_local', new Map()),
     {taskId:'task',defaultAction:'keep_local',actions:[]});
 });
+
+test('failedItemRecoveryGuidance covers all known backend error codes and fallback', async () => {
+  const { failedItemRecoveryGuidance, formatFailedItemRecoveryHint } = await import(
+    '../workbenches/micloudbackup/types'
+  );
+  const knownCodes = [
+    'BLOCK_DOWNLOAD_FAILED',
+    'BLOCK_HTTP_ERROR',
+    'BLOCK_SHA1_MISMATCH',
+    'FILE_SHA1_MISMATCH',
+    'NETWORK_ERROR',
+    'STORAGE_META_FAILED',
+    'DOWNLOAD_FAILED',
+    'TARGET_NAME_CONFLICT',
+    'NOTE_NAME_CONFLICT',
+    'TODO_WRITE_FAILED',
+    'CONTACT_AVATAR_FAILED',
+  ];
+  const fallback = failedItemRecoveryGuidance('UNKNOWN_CODE_XYZ');
+  assert.ok(fallback.reason.length > 0 && fallback.action.length > 0);
+  for (const code of knownCodes) {
+    const guidance = failedItemRecoveryGuidance(code);
+    assert.ok(guidance.reason.length > 0 && guidance.action.length > 0, `expected guidance for ${code}`);
+    assert.notEqual(guidance.reason, fallback.reason, `expected dedicated reason for ${code}`);
+    const hint = formatFailedItemRecoveryHint(code);
+    assert.match(hint, /^建议操作：/);
+    assert.ok(hint.includes(guidance.reason));
+    assert.ok(hint.includes(guidance.action));
+  }
+  assert.equal(
+    formatFailedItemRecoveryHint('BLOCK_DOWNLOAD_FAILED'),
+    '建议操作：分块下载未完成，请按上方错误详情排查后重试。',
+  );
+  assert.equal(formatFailedItemRecoveryHint('BLOCK_DOWNLOAD_FAILED').includes('网络超时'), false);
+});
+
+test('restoreFailedModalFallbackFocus resolves task card inside ShadowRoot when last failed row disappears and respects other open modals', async () => {
+  const { restoreFailedModalFallbackFocus } = await import('../workbenches/micloudbackup/FailedItemsModal');
+  const { registerTransientModalLayer } = await import('../components/useModalKeyboardFocus');
+
+  class FakeShadowRoot {
+    host: Record<string, unknown>;
+    activeElement: unknown = null;
+    hasDialog = false;
+    constructor(host: Record<string, unknown>) {
+      this.host = host;
+    }
+    querySelector(selector: string) {
+      if (selector === '[role="dialog"][aria-modal="true"]' && this.hasDialog) {
+        return { role: 'dialog' };
+      }
+      return null;
+    }
+  }
+
+  const prevShadowRoot = (globalThis as Record<string, unknown>).ShadowRoot;
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+
+  const body = { tagName: 'BODY' };
+  const docElement = { tagName: 'HTML' };
+  const host = { tagName: 'DIV', id: 'plugin-shadow-host' };
+  const shadowRoot = new FakeShadowRoot(host);
+  const fakeDoc = {
+    body,
+    documentElement: docElement,
+    activeElement: body as unknown,
+    querySelector: () => null, // Global document cannot see inside ShadowRoot
+  };
+
+  (globalThis as Record<string, unknown>).ShadowRoot = FakeShadowRoot;
+  (globalThis as Record<string, unknown>).document = fakeDoc;
+
+  try {
+    let runBtnFocused = 0;
+    const runBtn = {
+      id: 'mcb-run-task-task_demo_1',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => shadowRoot,
+      focus: () => {
+        runBtnFocused += 1;
+        shadowRoot.activeElement = runBtn;
+        fakeDoc.activeElement = host;
+      },
+    };
+    const card = {
+      querySelector: (selector: string) => {
+        // Last failed item disappeared -> #mcb-failed-btn-task_demo_1 is gone
+        if (selector === '#mcb-failed-btn-task_demo_1:not(:disabled)') return null;
+        if (selector === '#mcb-run-task-task_demo_1:not(:disabled)') return runBtn;
+        return null;
+      },
+    };
+    const scope = {
+      getRootNode: () => shadowRoot,
+      querySelector: (selector: string) =>
+        selector === '[data-testid="mcb-task-card-task_demo_1"]' ? card : null,
+    } as unknown as HTMLElement;
+
+    // 1. Last failed item disappears in ShadowRoot and focus dropped to BODY -> restores to #mcb-run-task-task_demo_1
+    shadowRoot.activeElement = null;
+    fakeDoc.activeElement = body;
+    assert.equal(restoreFailedModalFallbackFocus(scope, 'task_demo_1'), true);
+    assert.equal(runBtnFocused, 1);
+    assert.equal(shadowRoot.activeElement, runBtn);
+
+    // 2. Focus dropped to ShadowRoot host -> also restores to #mcb-run-task-task_demo_1
+    shadowRoot.activeElement = host;
+    fakeDoc.activeElement = host;
+    assert.equal(restoreFailedModalFallbackFocus(scope, 'task_demo_1'), true);
+    assert.equal(runBtnFocused, 2);
+
+    // 3. Another modal opened inside the same ShadowRoot before delayed refresh settles -> must NOT steal focus
+    const otherModalInput = { id: 'verify-modal-close-btn' };
+    shadowRoot.hasDialog = true;
+    shadowRoot.activeElement = otherModalInput;
+    assert.equal(restoreFailedModalFallbackFocus(scope, 'task_demo_1'), false);
+    assert.equal(runBtnFocused, 2);
+    assert.equal(shadowRoot.activeElement, otherModalInput);
+    shadowRoot.hasDialog = false;
+
+    // 4. Another transient modal registered in stack -> must NOT steal focus even if focus is temporarily on body
+    shadowRoot.activeElement = null;
+    fakeDoc.activeElement = body;
+    const unregister = registerTransientModalLayer('mcb-verify-modal');
+    try {
+      assert.equal(restoreFailedModalFallbackFocus(scope, 'task_demo_1'), false);
+      assert.equal(runBtnFocused, 2);
+    } finally {
+      unregister();
+    }
+
+    // 5. User already moved focus to another control inside ShadowRoot -> focusIfLost preserves user focus
+    const otherCardButton = { id: 'mcb-run-task-task_demo_2' };
+    shadowRoot.activeElement = otherCardButton;
+    fakeDoc.activeElement = host;
+    assert.equal(restoreFailedModalFallbackFocus(scope, 'task_demo_1'), true);
+    assert.equal(runBtnFocused, 2);
+    assert.equal(shadowRoot.activeElement, otherCardButton);
+  } finally {
+    if (prevShadowRoot === undefined) {
+      delete (globalThis as Record<string, unknown>).ShadowRoot;
+    } else {
+      (globalThis as Record<string, unknown>).ShadowRoot = prevShadowRoot;
+    }
+    if (prevDocument === undefined) {
+      delete (globalThis as Record<string, unknown>).document;
+    } else {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  }
+});
+
+test('FailedItemsModal renders disabled danger-subtle clear and primary retry buttons during initial loading state', async () => {
+  const { FailedItemsModal } = await import('../workbenches/micloudbackup/FailedItemsModal');
+  const html = renderToStaticMarkup(
+    React.createElement(FailedItemsModal, {
+      task: {
+        id: 'task_demo_1',
+        name: '主力相册每日备份',
+        accountId: 'mi_demo_main',
+        accountLabel: '主力小米账号（演示）',
+        taskType: 'gallery',
+        targetDir: '/nas/pool0/u10001/data/小米云相册',
+        selectedAlbumIds: ['1'],
+        selectedSharedAlbumIds: [],
+        includePrivateAlbum: false,
+        privateParentPath: '',
+        privateFolderName: '',
+        privateHideDot: true,
+        privateEffectivePath: '',
+        dirPreset: 'album_flat',
+        mediaFilter: 'all',
+        xmpSidecar: false,
+        schedule: 'daily',
+        dailyTime: '03:00',
+        speedLimitKBps: 0,
+        exifBackfillJpeg: false,
+        realtimeEnabled: false,
+        enabled: true,
+        syncedCount: 1520,
+        failedCount: 1,
+        lastRunAt: 0,
+        lastRunStatus: 'partial',
+        lastRunMessage: '备份完成（部分失败）：新增 12，跳过 1508，失败 1',
+        runtimeState: 'idle',
+        progress: null,
+      },
+      onClose: () => {},
+      onSubmitted: () => {},
+    }),
+  );
+  assert.match(html, /正在加载失败文件/);
+  assert.match(html, /class="hg-btn hg-btn-danger-subtle"[^>]*disabled=""[^>]*data-testid="mcb-clear-failed-btn"/);
+  assert.match(html, /class="hg-btn hg-btn-primary"[^>]*disabled=""[^>]*data-testid="mcb-retry-failed-btn"/);
+  assert.doesNotMatch(html, /mcb-clear-failed-confirm/);
+});
