@@ -15,14 +15,21 @@
     "licenses": "licenses",
     "ui": "ui"
   },
-  "vendorModules": ["hub/log_utils.py", "hub/security.py", "hub/services/xiaomi_auth.py"],
+  "vendorModules": [
+    "hub/log_utils.py",
+    "hub/http_delivery.py",
+    "hub/security.py",
+    "hub/services/xiaomi_auth.py"
+  ],
   "ui": "ui",
   "serviceTemplate": "xmhub-songloft.service",
   "service": "xmhub-songloft.service",
   "nginxTemplate": "xmhub-songloft.conf",
   "nginx": "xmhub-songloft.conf",
   "healthPath": "/healthz",
-  "entry": {"type": "unix-http"},
+  "entry": {
+    "type": "unix-http"
+  },
   "extension": {
     "author": "Xiaomi NAS Plugin Hub",
     "source": "https://github.com/zhao0349/xiaomi-nas-plugin-hub",
@@ -36,10 +43,26 @@
       "title": "小爱点歌台",
       "desc": "在小爱音箱上播放 NAS 音乐",
       "type": "url",
-      "permission": ["admin"],
-      "dev_type": [1, 2, 3, 4],
+      "permission": [
+        "admin"
+      ],
+      "dev_type": [
+        1,
+        2,
+        3,
+        4
+      ],
       "sortid": 11006
     },
-    "info": {"tags": ["media", "music"], "publisher": "community", "ext": {"admin": true}}
+    "info": {
+      "tags": [
+        "media",
+        "music"
+      ],
+      "publisher": "community",
+      "ext": {
+        "admin": true
+      }
+    }
   }
 }
