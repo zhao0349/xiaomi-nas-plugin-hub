@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef } from 'react';
-import { tabbableControls, nextModalTabStop } from '../lib/modalStack';
+import { tabbableControls, trapModalTabKey } from '../lib/modalStack';
 import {
   isTopTransientModalLayer,
   pushTransientModalLayer,
@@ -24,6 +24,10 @@ export function registerTransientModalLayer(layerId: string): () => void {
 
 export function isTransientModalLayerTop(layerId: string): boolean {
   return isTopTransientModalLayer(activeTransientModalStack, layerId);
+}
+
+export function hasOpenTransientModalLayer(): boolean {
+  return activeTransientModalStack.length > 0;
 }
 
 // A user can focus the next control before the closing modal's animation frame.
@@ -152,15 +156,7 @@ export function useModalKeyboardFocus({
       }
 
       if (event.key === 'Tab' && dialogRef.current) {
-        const currentRoot = dialogRef.current.getRootNode?.() as
-          | (Document | ShadowRoot)
-          | undefined;
-        const activeEl =
-          ((currentRoot && 'activeElement' in currentRoot ? currentRoot.activeElement : null) ??
-            document.activeElement) as HTMLElement | null;
-        const next = nextModalTabStop(dialogRef.current, activeEl, event.shiftKey);
-        event.preventDefault();
-        next?.focus();
+        trapModalTabKey(dialogRef.current, event);
       }
     };
 
