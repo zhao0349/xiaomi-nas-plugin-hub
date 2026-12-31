@@ -206,7 +206,7 @@ def version_query_matches(raw_path: str, sha256_hex: str) -> bool:
 
 @dataclass(frozen=True)
 class CachedStaticAsset:
-    """Immutable snapshot of a cached static file with ETag and optional precompressed gzip."""
+    """Immutable snapshot of a cached static file with per-representation ETags and optional precompressed gzip."""
 
     path: str
     mtime_ns: int
@@ -216,6 +216,7 @@ class CachedStaticAsset:
     sha256_hex: str
     etag: str
     gzip_bytes: bytes | None
+    gzip_etag: str | None
     mem_bytes: int
 
 
@@ -289,10 +290,12 @@ class StaticAssetCache:
         sha256_hex = hashlib.sha256(raw).hexdigest()
         etag = f'"{sha256_hex}"'
         gzip_bytes: bytes | None = None
+        gzip_etag: str | None = None
         if is_compressible_content_type(effective_ct) and len(raw) >= GZIP_MIN_BYTES:
             compressed = compress_gzip(raw)
             if len(compressed) < len(raw):
                 gzip_bytes = compressed
+                gzip_etag = f'"{hashlib.sha256(compressed).hexdigest()}"'
 
         mem_bytes = len(raw) + (len(gzip_bytes) if gzip_bytes is not None else 0)
         asset = CachedStaticAsset(
@@ -304,6 +307,7 @@ class StaticAssetCache:
             sha256_hex=sha256_hex,
             etag=etag,
             gzip_bytes=gzip_bytes,
+            gzip_etag=gzip_etag,
             mem_bytes=mem_bytes,
         )
 
@@ -434,16 +438,24 @@ def send_static_file(
         if version_query_matches(raw_path, asset.sha256_hex)
         else REVALIDATE_CACHE_CONTROL
     )
+    accept_encoding_values = handler_header_values(handler, "Accept-Encoding")
+    use_gzip = (
+        asset.gzip_bytes is not None
+        and asset.gzip_etag is not None
+        and accepts_gzip(accept_encoding_values)
+    )
+    selected_etag = asset.gzip_etag if use_gzip else asset.etag
+
     extra_headers: dict[str, str] = {
         "Cache-Control": cache_control,
-        "ETag": asset.etag,
+        "ETag": selected_etag,
         "Vary": "Accept-Encoding",
     }
 
     method = str(getattr(handler, "command", "GET") or "GET").upper()
     if method in ("GET", "HEAD"):
         inm_values = handler_header_values(handler, "If-None-Match")
-        if inm_values and etag_matches(inm_values, asset.etag):
+        if inm_values and etag_matches(inm_values, selected_etag):
             handler._send_bytes(
                 HTTPStatus.NOT_MODIFIED,
                 b"",
@@ -457,6 +469,6 @@ def send_static_file(
         asset.raw_bytes,
         asset.content_type,
         extra_headers,
-        precompressed_gzip=asset.gzip_bytes,
+        precompressed_gzip=asset.gzip_bytes if use_gzip else None,
     )
     return True

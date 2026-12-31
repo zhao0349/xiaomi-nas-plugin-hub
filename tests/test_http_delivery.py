@@ -118,8 +118,15 @@ class HttpDeliveryUnitTest(unittest.TestCase):
             first_probe = http_delivery.StaticAssetCache(max_bytes=1024 * 1024).get(a)
             assert first_probe is not None
             self.assertIsNotNone(first_probe.gzip_bytes)
+            self.assertIsNotNone(first_probe.gzip_etag)
             assert first_probe.gzip_bytes is not None
             self.assertEqual(gzip.decompress(first_probe.gzip_bytes), raw_a)
+            self.assertEqual(first_probe.etag, f'"{hashlib.sha256(raw_a).hexdigest()}"')
+            self.assertEqual(
+                first_probe.gzip_etag,
+                f'"{hashlib.sha256(first_probe.gzip_bytes).hexdigest()}"',
+            )
+            self.assertNotEqual(first_probe.etag, first_probe.gzip_etag)
 
             cache = http_delivery.StaticAssetCache(max_bytes=first_probe.mem_bytes + 32)
             entry_a1 = cache.get(a)
@@ -541,6 +548,118 @@ class HttpDeliveryIntegrationTest(unittest.TestCase):
                 self.assertEqual(body304, b"")
                 self.assertEqual(hdr_map304.get("etag"), etag)
                 self.assertEqual(hdr_map304.get("cache-control"), "private, max-age=31536000, immutable")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_cross_encoding_strong_etag_and_conditional_get_head(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui_dir = root / "ui"
+            assets_dir = ui_dir / "assets"
+            assets_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text("<!doctype html><html><body>demo</body></html>", encoding="utf-8")
+            css_file = assets_dir / "theme.css"
+            raw_css = ("body { background: #101418; color: #f5f7fa; }\n" * 200).encode("utf-8")
+            css_file.write_bytes(raw_css)
+
+            server = ZeroTrustPluginHTTPServer(
+                ("127.0.0.1", 0),
+                _DemoPluginHandler,
+                plugin_id="demo",
+                ui_key="demo",
+                cookie_name="xiaomi_demo_session",
+                session_header_name="X-Demo-Session",
+                state_dir=root / "state",
+                ui_dir=ui_dir,
+                dev=True,
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                # 1. Fetch gzip representation
+                st_gz, hdrs_gz, body_gz = _request(
+                    port, "GET", "/assets/theme.css", {"Accept-Encoding": "gzip"}
+                )
+                self.assertEqual(st_gz, 200)
+                self.assertEqual(hdrs_gz.get("content-encoding"), "gzip")
+                self.assertEqual(hdrs_gz.get("vary"), "Accept-Encoding")
+                self.assertEqual(gzip.decompress(body_gz), raw_css)
+                etag_gz = hdrs_gz.get("etag", "")
+                self.assertEqual(etag_gz, f'"{hashlib.sha256(body_gz).hexdigest()}"')
+
+                # 2. Fetch identity representation
+                st_id, hdrs_id, body_id = _request(
+                    port, "GET", "/assets/theme.css", {"Accept-Encoding": "identity"}
+                )
+                self.assertEqual(st_id, 200)
+                self.assertNotIn("content-encoding", hdrs_id)
+                self.assertEqual(hdrs_id.get("vary"), "Accept-Encoding")
+                self.assertEqual(body_id, raw_css)
+                etag_id = hdrs_id.get("etag", "")
+                self.assertEqual(etag_id, f'"{hashlib.sha256(raw_css).hexdigest()}"')
+                self.assertNotEqual(etag_gz, etag_id)
+
+                # 3. Cross-encoding If-None-Match MUST NOT return 304 on GET or HEAD
+                for method in ("GET", "HEAD"):
+                    st_x1, hdrs_x1, body_x1 = _request(
+                        port,
+                        method,
+                        "/assets/theme.css",
+                        {"Accept-Encoding": "identity", "If-None-Match": etag_gz},
+                    )
+                    self.assertEqual(st_x1, 200)
+                    self.assertNotIn("content-encoding", hdrs_x1)
+                    self.assertEqual(hdrs_x1.get("etag"), etag_id)
+                    self.assertEqual(hdrs_x1.get("content-length"), str(len(raw_css)))
+                    self.assertEqual(body_x1, raw_css if method == "GET" else b"")
+
+                    st_x2, hdrs_x2, body_x2 = _request(
+                        port,
+                        method,
+                        "/assets/theme.css",
+                        {"Accept-Encoding": "gzip", "If-None-Match": etag_id},
+                    )
+                    self.assertEqual(st_x2, 200)
+                    self.assertEqual(hdrs_x2.get("content-encoding"), "gzip")
+                    self.assertEqual(hdrs_x2.get("etag"), etag_gz)
+                    self.assertEqual(hdrs_x2.get("content-length"), str(len(body_gz)))
+                    self.assertEqual(body_x2, body_gz if method == "GET" else b"")
+
+                # 4. Same-encoding If-None-Match returns 304 with the matching representation's ETag
+                with patch.object(Path, "read_bytes", side_effect=AssertionError("unexpected disk read")):
+                    for method in ("GET", "HEAD"):
+                        st_m1, hdrs_m1, body_m1 = _request(
+                            port,
+                            method,
+                            "/assets/theme.css",
+                            {"Accept-Encoding": "gzip", "If-None-Match": etag_gz},
+                        )
+                        self.assertEqual(st_m1, 304)
+                        self.assertEqual(body_m1, b"")
+                        self.assertEqual(hdrs_m1.get("etag"), etag_gz)
+
+                        st_m2, hdrs_m2, body_m2 = _request(
+                            port,
+                            method,
+                            "/assets/theme.css",
+                            {"Accept-Encoding": "identity", "If-None-Match": etag_id},
+                        )
+                        self.assertEqual(st_m2, 304)
+                        self.assertEqual(body_m2, b"")
+                        self.assertEqual(hdrs_m2.get("etag"), etag_id)
+
+                    # Multi-tag If-None-Match containing both variants matches the selected representation
+                    st_both, hdrs_both, body_both = _request(
+                        port,
+                        "GET",
+                        "/assets/theme.css",
+                        {"Accept-Encoding": "identity", "If-None-Match": f"{etag_gz}, {etag_id}"},
+                    )
+                    self.assertEqual(st_both, 304)
+                    self.assertEqual(body_both, b"")
+                    self.assertEqual(hdrs_both.get("etag"), etag_id)
             finally:
                 server.shutdown()
                 server.server_close()
