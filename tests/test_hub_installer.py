@@ -603,6 +603,61 @@ class HubInstallerTest(unittest.TestCase):
             self.assertEqual([c for c in cmds_115 if "pip" in c], [])
             probe.assert_called_once()
 
+    def test_cloudsync_ledger_upgrade_blocks_snapshot_only_packages_with_retained_state(self) -> None:
+        catalog = load_verified_catalog(self._full_catalog_dir, self._full_pub_key)
+        for pid in ("115sync", "aliyundrivesync"):
+            with self.subTest(plugin=pid), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                inst = HubInstaller(self._full_catalog_dir, self._full_pub_key, "u10001",
+                                    root=root / "nas", execute_system=False)
+                current = next(p for p in catalog["packages"] if p["id"] == pid)
+                # Recreate the last pre-journal package's install contract with the same test signer.
+                adapter = root / pid
+                shutil.copytree(REPO_ROOT / "adapters" / pid, adapter)
+                spec = adapter / "spec.json"
+                legacy = json.loads(spec.read_bytes())
+                legacy["version"] = "0.1.13"
+                legacy.pop("dataVersion", None)
+                legacy.pop("minDataVersion", None)
+                spec.write_text(json.dumps(legacy), encoding="utf-8")
+                previous = build_plugin_bundle(adapter, root / "old", self._signing_key)
+                old_files = (root / "old" / previous["bundle"], root / "old" / previous["signature"])
+                inst.install_artifact(*old_files, package_id=pid)
+                account = inst.root / "data/backup/plugins" / pid / "state/accounts/demo"
+                (account / "partials").mkdir(parents=True)
+                checkpoint = account / "checkpoints.json"
+                checkpoint.write_bytes(b'{"task":{"offsetBytes":3,"percent":30}}')
+                self.assertTrue(inst.install(pid)["ok"])
+                unit = inst.root / "etc/systemd/system" / legacy["service"]
+                record = (inst.state_dir / f"{pid}.json").relative_to(inst.root)
+                self.assertIn(f"--install-state /{record.as_posix()}", unit.read_text(encoding="utf-8"))
+                self.assertEqual(json.loads(checkpoint.read_bytes())["task"]["offsetBytes"], 3)
+                self.assertGreater(compare_semver(current["version"], previous["version"]), 0)
+                self.assertEqual((current["minDataVersion"], current["dataVersion"]), (1, 2))
+
+                journal = account / "partials/task-__ledger_journal__.upload-session.json"
+                delta = b'{"ops":[["set","b",{"size":5}]]}\n'
+                journal.write_bytes(delta)
+                checkpoint.write_bytes(b'{"task":{"offsetBytes":8,"percent":80}}')
+                with self.assertRaises(HubError) as online:
+                    inst.install_artifact(*old_files, package_id=pid, channel="online")
+                self.assertEqual(online.exception.code, "PLUGIN_DOWNGRADE")
+                for installed in (True, False):
+                    if not installed:
+                        inst.uninstall(pid, clean_mode="none")
+                    with self.assertRaises(HubError) as manual:
+                        inst.install_artifact(*old_files, package_id=pid)
+                    self.assertEqual(manual.exception.code, "PLUGIN_DATA_INCOMPATIBLE")
+                    # Even a same-version rebuild without journal support must not bypass the watermark.
+                    _, compat = inst.evaluate_install_compatibility(
+                        {**previous, "version": current["version"]}, public_key_der_sha256(self._full_pub_key)
+                    )
+                    self.assertEqual(compat["status"], "incompatible_data_newer")
+                    self.assertEqual(compat["storedDataVersion"], 2)
+                self.assertTrue(inst.install(pid)["ok"])
+                self.assertEqual(json.loads(checkpoint.read_bytes())["task"]["offsetBytes"], 8)
+                self.assertEqual(journal.read_bytes(), delta)
+
     def test_adapter_install_rollback_aborts_on_stop_failure(self) -> None:
         for pid, service_name in (
             ("dockerctl", "xiaomi-dockerctl.service"),

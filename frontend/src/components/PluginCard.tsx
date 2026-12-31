@@ -409,7 +409,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
 
         <div className="hg-plugin-head-meta">
           <div className="hg-plugin-title-row">
-            <h3 className="hg-plugin-title">{pkg.name}</h3>
+            <h2 className="hg-plugin-title">{pkg.name}</h2>
             <div className="hg-status-badges">
               {vm.serviceBadge && (
                 <span
