@@ -3510,6 +3510,34 @@ class MiCloudBackupService:
         return rel, {"path_allowed": allowed, "force_target_path": host, "repair_mode": "overwrite",
                      "before_commit_hook": check_copy}
 
+    @staticmethod
+    def _compose_media_path_allowed(
+        ledger: AccountLedger,
+        task_id: str,
+        item_id: str,
+        rel_path_display: str,
+        base_allowed: Callable[[Path], bool] | None = None,
+        *,
+        check_rebuild_retention: bool = False,
+        sidecar_ext: str = "",
+    ) -> Callable[[Path], bool]:
+        parent = rel_path_display.rpartition("/")[0]
+
+        def _path_allowed(p: Path) -> bool:
+            if base_allowed is not None and not base_allowed(p):
+                return False
+            candidate_rel = f"{parent}/{p.name}" if parent else p.name
+            if check_rebuild_retention:
+                if ledger.is_rebuild_path_retained(task_id, candidate_rel, item_id=item_id):
+                    return False
+                if sidecar_ext and ledger.is_rebuild_path_retained(
+                    task_id, candidate_rel + sidecar_ext, item_id="sidecar:" + item_id
+                ):
+                    return False
+            return not ledger.is_rel_path_owned_by_other(task_id, candidate_rel, item_id=item_id)
+
+        return _path_allowed
+
     def _process_single_item(
         self,
         *,
@@ -3703,6 +3731,9 @@ class MiCloudBackupService:
                     logical = copy_rel if copy_rel.startswith("/") else f"{task['targetDir'].rstrip('/')}/{copy_rel}"
                     def _ensure_dir():
                         return self.sandbox.ensure_host_dir(logical.rpartition("/")[0], validate_new_segments=False)[1]
+                output["path_allowed"] = self._compose_media_path_allowed(
+                    ledger, task_id, item_id, rel_path_display, output.get("path_allowed")
+                )
                 res = download_and_decrypt_item(
                     client,
                     item,
@@ -3943,6 +3974,9 @@ class MiCloudBackupService:
                     logical = copy_rel if copy_rel.startswith("/") else f"{task['targetDir'].rstrip('/')}/{copy_rel}"
                     def _ensure_dir():
                         return self.sandbox.ensure_host_dir(logical.rpartition("/")[0], validate_new_segments=False)[1]
+                output["path_allowed"] = self._compose_media_path_allowed(
+                    ledger, task_id, item_id, rel_path_display, output.get("path_allowed")
+                )
                 res = download_and_decrypt_recording(
                     client,
                     item,
@@ -6950,6 +6984,19 @@ class MiCloudBackupService:
                                 "sha1": str(row.get("sha1") or ""),
                                 "recordedAtMs": int(row.get("dateTakenMs") or 0),
                             }
+                        rec_sidecar = (
+                            bool(task.get("metadataSidecar", False))
+                            and not ledger.get_rebuild_decision(task_id, "sidecar:" + item_id)
+                            and not ledger.is_rebuild_path_retained(task_id, str(row["relPath"]) + ".json")
+                        )
+                        rec_path_allowed = self._compose_media_path_allowed(
+                            ledger,
+                            task_id,
+                            item_id,
+                            str(row["relPath"]),
+                            check_rebuild_retention=True,
+                            sidecar_ext=".json" if rec_sidecar else "",
+                        )
                         res = download_and_decrypt_recording(
                             client,
                             rec_item,
@@ -6960,14 +7007,13 @@ class MiCloudBackupService:
                             ensure_dest_dir=ensure_fn,
                             speed_limit_kbps=int(task.get("speedLimitKBps") or 0),
                             audio_tag_backfill_mp3=bool(task.get("audioTagBackfillMp3", False)),
-                            metadata_sidecar=bool(task.get("metadataSidecar", False))
-                                and not ledger.get_rebuild_decision(task_id, "sidecar:" + item_id)
-                                and not ledger.is_rebuild_path_retained(task_id, str(row["relPath"]) + ".json"),
+                            metadata_sidecar=rec_sidecar,
                             cancel_event=cancel_event,
                             known_disk_sha1s=known_disk_sha1s,
                             resume_enabled=True,
                             force_target_path=host_path,
                             repair_mode=action,
+                            path_allowed=rec_path_allowed,
                         )
                     elif task_type == "drive":
                         drive_prefix = _drive_rel_key(str(row["relPath"]))[:-1]
@@ -7209,6 +7255,19 @@ class MiCloudBackupService:
                             path_allowed=_struct_path_allowed,
                         )
                     else:
+                        gal_sidecar = (
+                            bool(task.get("xmpSidecar", False))
+                            and not ledger.get_rebuild_decision(task_id, "sidecar:" + item_id)
+                            and not ledger.is_rebuild_path_retained(task_id, str(row["relPath"]) + ".xmp")
+                        )
+                        gal_path_allowed = self._compose_media_path_allowed(
+                            ledger,
+                            task_id,
+                            item_id,
+                            str(row["relPath"]),
+                            check_rebuild_retention=True,
+                            sidecar_ext=".xmp" if gal_sidecar else "",
+                        )
                         res = download_and_decrypt_item(
                             client,
                             item_payload,
@@ -7223,13 +7282,12 @@ class MiCloudBackupService:
                             cancel_event=cancel_event,
                             known_disk_sha1s=known_disk_sha1s,
                             resume_enabled=True,
-                            xmp_sidecar=bool(task.get("xmpSidecar", False))
-                                and not ledger.get_rebuild_decision(task_id, "sidecar:" + item_id)
-                                and not ledger.is_rebuild_path_retained(task_id, str(row["relPath"]) + ".xmp"),
+                            xmp_sidecar=gal_sidecar,
                             album_name=album_names.get(alb_id, ""),
                             force_target_path=host_path,
                             repair_mode=action,
                             allow_type_fallback=allow_fallback,
+                            path_allowed=gal_path_allowed,
                         )
                     keep_canonical_anomaly = (
                         action == "copy"

@@ -10205,6 +10205,374 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             finally:
                 svc2.close()
 
+    def test_ledger_rel_path_ownership_lookup_and_smb_case_matching(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            book = ledger.AccountLedger(Path(tmp) / "ledger.db")
+            try:
+                idx_names = {
+                    str(r[0])
+                    for r in book._conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='synced_items'"
+                    ).fetchall()
+                }
+                self.assertIn("idx_synced_items_task_rel_path", idx_names)
+
+                book.record_synced_item(
+                    task_id="t1",
+                    item_id="101",
+                    album_id="1",
+                    is_shared=False,
+                    file_name="IMG_001.jpg",
+                    rel_path="Camera/IMG_001.jpg",
+                    size_bytes=10,
+                    sha1="a" * 40,
+                    date_taken_ms=1700000000000,
+                )
+                book.record_synced_item(
+                    task_id="t1",
+                    item_id="102",
+                    album_id="1",
+                    is_shared=False,
+                    file_name="Café.jpg",
+                    rel_path="Camera/Caf\u00e9.jpg",
+                    size_bytes=10,
+                    sha1="b" * 40,
+                    date_taken_ms=1700000000000,
+                )
+                book.record_synced_item(
+                    task_id="t1",
+                    item_id="103",
+                    album_id="1000",
+                    is_shared=False,
+                    file_name="secret.jpg",
+                    rel_path="/nas/pool0/u100/data/.priv/secret.jpg",
+                    size_bytes=10,
+                    sha1="c" * 40,
+                    date_taken_ms=1700000000000,
+                )
+
+                # Same item_id or different task_id is allowed; other item_id is rejected
+                self.assertFalse(book.is_rel_path_owned_by_other("t1", "Camera/IMG_001.jpg", item_id="101"))
+                self.assertFalse(book.is_rel_path_owned_by_other("t2", "Camera/IMG_001.jpg", item_id="999"))
+                self.assertTrue(book.is_rel_path_owned_by_other("t1", "Camera/IMG_001.jpg", item_id="999"))
+
+                # Case-insensitive SMB matches (ASCII and Unicode NFC/NFD/casefold)
+                self.assertTrue(book.is_rel_path_owned_by_other("t1", "Camera/img_001.JPG", item_id="999"))
+                self.assertTrue(book.is_rel_path_owned_by_other("t1", "camera/IMG_001.jpg", item_id="999"))
+                self.assertTrue(book.is_rel_path_owned_by_other("t1", "Camera/Cafe\u0301.jpg", item_id="999"))
+                self.assertTrue(book.is_rel_path_owned_by_other("t1", "Camera/CAF\u00c9.JPG", item_id="999"))
+                self.assertFalse(book.is_rel_path_owned_by_other("t1", "Camera/Caf\u00e9.jpg", item_id="102"))
+
+                # Private absolute logical path
+                self.assertTrue(
+                    book.is_rel_path_owned_by_other("t1", "/nas/pool0/u100/data/.priv/SECRET.JPG", item_id="999")
+                )
+                self.assertFalse(
+                    book.is_rel_path_owned_by_other("t1", "/nas/pool0/u100/data/.priv/secret.jpg", item_id="103")
+                )
+            finally:
+                book.close()
+
+    def test_gallery_sync_and_repair_enforce_ledger_path_ownership(self) -> None:
+        payload = b"\xff\xd8\xff\xe0" + b"identical-gallery-bytes-0123456789"
+        sha = hashlib.sha1(payload).hexdigest()
+        dl_count: dict[str, int] = {}
+
+        class _FakeGalleryClient:
+            def __init__(self, session: dict[str, Any], _cb: Any = None) -> None:
+                self.session = session
+
+            def get_json(self, path: str, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+                if "/storage" in path:
+                    iid = urllib.parse.unquote(path.split("/image/", 1)[1].split("/storage", 1)[0])
+                    return 200, {
+                        "code": 0,
+                        "data": {
+                            "kss": {
+                                "blocks": [
+                                    {"sha1": sha, "size": len(payload), "urls": [f"https://c.xmssdn.micloud.mi.com/{iid}"]}
+                                ]
+                            }
+                        },
+                    }
+                raise AssertionError(f"unexpected gallery path: {path}")
+
+            def open_download_stream(self, url: str, **_kwargs: Any) -> Any:
+                iid = url.rsplit("/", 1)[-1]
+                dl_count[iid] = dl_count.get(iid, 0) + 1
+                return _make_fake_response(payload)
+
+        with _isolated_micloud_fixture(_FakeGalleryClient) as (svc, _, data, aid):
+            target_dir = data / "gallery"
+            priv_parent = data / "priv_root"
+            target_dir.mkdir()
+            priv_parent.mkdir()
+            task = {
+                "id": "t_gal",
+                "accountId": aid,
+                "taskType": "gallery",
+                "targetDir": "/nas/pool0/u100/data/gallery",
+                "dirPreset": "album_flat",
+                "xmpSidecar": True,
+                "exifBackfillJpeg": False,
+                "includePrivateAlbum": True,
+                "privateParentPath": "/nas/pool0/u100/data/priv_root",
+                "privateFolderName": "PrivateVault",
+                "privateHideDot": True,
+                "privateEffectivePath": "/nas/pool0/u100/data/priv_root/.PrivateVault",
+            }
+            book = svc._get_ledger(aid)
+            client = _FakeGalleryClient(svc._sessions[aid])
+            album_names = {"1": "Camera", "1000": "私密相册"}
+
+            def _sync_one(item_dict: dict[str, Any], album_id: str) -> dict[str, int]:
+                st = {"downloaded": 0, "skipped": 0, "failed": 0, "bytes": 0}
+                svc._process_single_item(
+                    task=task,
+                    client=client,
+                    ledger=book,
+                    gallery_keys={},
+                    album_names=album_names,
+                    item=item_dict,
+                    album_id=album_id,
+                    is_shared=False,
+                    cancel_event=threading.Event(),
+                    stats=st,
+                )
+                return st
+
+            # 1. Two distinct Gallery items with identical filename and SHA-1 + a case-colliding 3rd item
+            item_101 = {
+                "id": "item_101", "fileName": "IMG_001.jpg", "mimeType": "image/jpeg", "type": "image",
+                "size": len(payload), "sha1": sha, "dateTaken": 1700000000000, "geoInfo": {"address": "FirstLocation"},
+            }
+            item_102 = {
+                "id": "item_102", "fileName": "IMG_001.jpg", "mimeType": "image/jpeg", "type": "image",
+                "size": len(payload), "sha1": sha, "dateTaken": 1700000000000, "geoInfo": {"address": "SecondLocation"},
+            }
+            item_103 = {
+                "id": "item_103", "fileName": "img_001.JPG", "mimeType": "image/jpeg", "type": "image",
+                "size": len(payload), "sha1": sha, "dateTaken": 1700000000000, "geoInfo": {"address": "ThirdLocation"},
+            }
+            self.assertEqual(_sync_one(item_101, "1")["downloaded"], 1)
+            self.assertEqual(_sync_one(item_102, "1")["downloaded"], 1)
+            self.assertEqual(_sync_one(item_103, "1")["downloaded"], 1)
+
+            r101 = book.get_synced_item("t_gal", "item_101")
+            r102 = book.get_synced_item("t_gal", "item_102")
+            r103 = book.get_synced_item("t_gal", "item_103")
+            assert r101 and r102 and r103
+            self.assertEqual(r101["relPath"], "Camera/IMG_001.jpg")
+            self.assertEqual(r102["relPath"], f"Camera/{gallery.media_collision_name('IMG_001.jpg', 'item_102')}")
+            self.assertEqual(r103["relPath"], f"Camera/{gallery.media_collision_name('img_001.JPG', 'item_103')}")
+            self.assertEqual(len({r101["relPath"], r102["relPath"], r103["relPath"]}), 3)
+
+            cam_dir = target_dir / "Camera"
+            self.assertEqual((cam_dir / "IMG_001.jpg").read_bytes(), payload)
+            self.assertEqual((cam_dir / r102["fileName"]).read_bytes(), payload)
+            self.assertEqual((cam_dir / r103["fileName"]).read_bytes(), payload)
+            # Each item keeps its own isolated .xmp sidecar
+            xmp_101 = (cam_dir / "IMG_001.jpg.xmp").read_text(encoding="utf-8")
+            xmp_102 = (cam_dir / f"{r102['fileName']}.xmp").read_text(encoding="utf-8")
+            self.assertIn("FirstLocation", xmp_101)
+            self.assertNotIn("SecondLocation", xmp_101)
+            self.assertIn("SecondLocation", xmp_102)
+            self.assertNotIn("FirstLocation", xmp_102)
+
+            # 2. Re-syncing the same item_id reuses its own file without creating extra copies
+            before_files = sorted(p.name for p in cam_dir.iterdir() if not p.name.startswith("."))
+            self.assertEqual(_sync_one(item_101, "1")["skipped"], 1)
+            book.delete_synced_items("t_gal", ["item_101"])
+            dl_before = dl_count.get("item_101", 0)
+            st_resync = _sync_one(item_101, "1")
+            self.assertEqual(st_resync["skipped"], 1)
+            self.assertEqual(dl_count.get("item_101", 0), dl_before)
+            self.assertEqual(book.get_synced_item("t_gal", "item_101")["relPath"], "Camera/IMG_001.jpg")
+            self.assertEqual(sorted(p.name for p in cam_dir.iterdir() if not p.name.startswith(".")), before_files)
+
+            # 3. Duplicate private-album items with identical filename and SHA-1 get distinct paths
+            priv_201 = {
+                "id": "priv_201", "fileName": "secret.jpg", "mimeType": "image/jpeg", "type": "image",
+                "size": len(payload), "sha1": sha, "dateTaken": 1700000000000, "geoInfo": {"address": "PrivOne"},
+            }
+            priv_202 = {
+                "id": "priv_202", "fileName": "secret.jpg", "mimeType": "image/jpeg", "type": "image",
+                "size": len(payload), "sha1": sha, "dateTaken": 1700000000000, "geoInfo": {"address": "PrivTwo"},
+            }
+            self.assertEqual(_sync_one(priv_201, "1000")["downloaded"], 1)
+            self.assertEqual(_sync_one(priv_202, "1000")["downloaded"], 1)
+            rp1 = book.get_synced_item("t_gal", "priv_201")
+            rp2 = book.get_synced_item("t_gal", "priv_202")
+            assert rp1 and rp2
+            self.assertEqual(rp1["relPath"], "/nas/pool0/u100/data/priv_root/.PrivateVault/secret.jpg")
+            self.assertEqual(
+                rp2["relPath"],
+                f"/nas/pool0/u100/data/priv_root/.PrivateVault/{gallery.media_collision_name('secret.jpg', 'priv_202')}",
+            )
+            priv_dir = priv_parent / ".PrivateVault"
+            self.assertIn("PrivOne", (priv_dir / "secret.jpg.xmp").read_text(encoding="utf-8"))
+            self.assertIn("PrivTwo", (priv_dir / f"{rp2['fileName']}.xmp").read_text(encoding="utf-8"))
+
+            # 4. Copy-mode repair avoids a candidate copy path already owned by another item in synced_items
+            default_copy = gallery._choose_copy_path(cam_dir / "IMG_001.jpg", "item_101").name
+            book.record_synced_item(
+                task_id="t_gal",
+                item_id="item_owner",
+                album_id="1",
+                is_shared=False,
+                file_name=default_copy,
+                rel_path=f"Camera/{default_copy}",
+                size_bytes=len(payload),
+                sha1=sha,
+                date_taken_ms=1700000000000,
+            )
+            svc._tasks["t_gal"] = task
+            rep_stats = {"downloaded": 0, "skipped": 0, "failed": 0, "bytes": 0}
+            rep_status, _ = svc._run_repair_body(
+                task=task,
+                client=client,
+                ledger=book,
+                gallery_keys={},
+                album_names=album_names,
+                actions=[{"itemId": "item_101", "action": "copy"}],
+                cancel_event=threading.Event(),
+                stats=rep_stats,
+            )
+            self.assertEqual(rep_status, "succeeded")
+            repaired_101 = book.get_synced_item("t_gal", "item_101")
+            assert repaired_101
+            self.assertNotEqual(repaired_101["relPath"], f"Camera/{default_copy}")
+            self.assertTrue(repaired_101["fileName"].startswith("IMG_001_cloud_"))
+            self.assertTrue((cam_dir / repaired_101["fileName"]).is_file())
+
+    def test_recorder_sync_and_repair_enforce_ledger_path_ownership(self) -> None:
+        audio_plain = b"\x00\x00\x00\x18ftypM4A " + b"identical-recorder-bytes-0123456789"
+        sha = hashlib.sha1(audio_plain).hexdigest()
+        dl_count: dict[str, int] = {}
+
+        class _FakeRecorderClient:
+            def __init__(self, session: dict[str, Any], _cb: Any = None) -> None:
+                self.session = session
+
+            def get_json(self, path: str, **_kwargs: Any) -> tuple[int, dict[str, Any]]:
+                if "/sfs/ns/recorder/dir/0/list" in path:
+                    return 200, {"code": 0, "data": {"list": []}}
+                if "/block/storage" in path:
+                    iid = urllib.parse.unquote(path.split("/file/", 1)[1].split("/block/storage", 1)[0])
+                    return 200, {
+                        "code": 0,
+                        "data": {
+                            "kss": {
+                                "blocks": [
+                                    {"sha1": sha, "size": len(audio_plain), "urls": [f"https://c.xmssdn.micloud.mi.com/{iid}"]}
+                                ]
+                            }
+                        },
+                    }
+                raise AssertionError(f"unexpected recorder path: {path}")
+
+            def open_download_stream(self, url: str, **_kwargs: Any) -> Any:
+                iid = url.rsplit("/", 1)[-1]
+                dl_count[iid] = dl_count.get(iid, 0) + 1
+                return _make_fake_response(audio_plain)
+
+        with _isolated_micloud_fixture(_FakeRecorderClient) as (svc, _, data, aid):
+            target_dir = data / "recorder"
+            target_dir.mkdir()
+            task = {
+                "id": "t_rec",
+                "accountId": aid,
+                "taskType": "recorder",
+                "targetDir": "/nas/pool0/u100/data/recorder",
+                "dirPreset": "category_ym",
+                "metadataSidecar": True,
+                "audioTagBackfillMp3": False,
+                "selectedCategories": ["recorder"],
+            }
+            book = svc._get_ledger(aid)
+            client = _FakeRecorderClient(svc._sessions[aid])
+
+            def _sync_rec(rec_item: dict[str, Any]) -> dict[str, int]:
+                st = {"downloaded": 0, "skipped": 0, "failed": 0, "bytes": 0}
+                svc._process_single_recording(
+                    task=task,
+                    client=client,
+                    ledger=book,
+                    micloud_keys={},
+                    item=rec_item,
+                    cancel_event=threading.Event(),
+                    stats=st,
+                )
+                return st
+
+            rec_101 = {
+                "id": "rec_101", "category": "recorder", "categoryLabel": "普通录音", "typeCode": 0,
+                "title": "meeting", "fileName": "meeting.m4a", "extension": "m4a", "mimeType": "audio/mp4",
+                "size": len(audio_plain), "sha1": sha, "recordedAtMs": 1700000000000, "mark": "FirstNote",
+            }
+            rec_102 = {
+                "id": "rec_102", "category": "recorder", "categoryLabel": "普通录音", "typeCode": 0,
+                "title": "meeting", "fileName": "meeting.m4a", "extension": "m4a", "mimeType": "audio/mp4",
+                "size": len(audio_plain), "sha1": sha, "recordedAtMs": 1700000000000, "mark": "SecondNote",
+            }
+
+            self.assertEqual(_sync_rec(rec_101)["downloaded"], 1)
+            self.assertEqual(_sync_rec(rec_102)["downloaded"], 1)
+            r1 = book.get_synced_item("t_rec", "rec_101")
+            r2 = book.get_synced_item("t_rec", "rec_102")
+            assert r1 and r2
+            self.assertNotEqual(r1["relPath"], r2["relPath"])
+            self.assertEqual(r1["fileName"], "meeting.m4a")
+            self.assertEqual(r2["fileName"], gallery.media_collision_name("meeting.m4a", "rec_102"))
+
+            p1 = target_dir / r1["relPath"]
+            p2 = target_dir / r2["relPath"]
+            self.assertEqual(p1.read_bytes(), audio_plain)
+            self.assertEqual(p2.read_bytes(), audio_plain)
+            side1 = json.loads(p1.with_name(f"{p1.name}.json").read_text(encoding="utf-8"))
+            side2 = json.loads(p2.with_name(f"{p2.name}.json").read_text(encoding="utf-8"))
+            self.assertEqual(side1.get("mark"), "FirstNote")
+            self.assertEqual(side2.get("mark"), "SecondNote")
+
+            # Re-syncing rec_101 after forgetting its ledger row reuses meeting.m4a without extra copies
+            book.delete_synced_items("t_rec", ["rec_101"])
+            dl_before = dl_count.get("rec_101", 0)
+            self.assertEqual(_sync_rec(rec_101)["skipped"], 1)
+            self.assertEqual(dl_count.get("rec_101", 0), dl_before)
+            self.assertEqual(book.get_synced_item("t_rec", "rec_101")["relPath"], r1["relPath"])
+
+            # Copy-mode repair skips a sibling copy name already owned by another item
+            default_copy = gallery._choose_copy_path(p1, "rec_101").name
+            parent_rel = r1["relPath"].rpartition("/")[0]
+            book.record_synced_item(
+                task_id="t_rec",
+                item_id="rec_owner",
+                album_id="recorder",
+                is_shared=False,
+                file_name=default_copy,
+                rel_path=f"{parent_rel}/{default_copy}",
+                size_bytes=len(audio_plain),
+                sha1=sha,
+                date_taken_ms=1700000000000,
+            )
+            svc._tasks["t_rec"] = task
+            rep_stats = {"downloaded": 0, "skipped": 0, "failed": 0, "bytes": 0}
+            rep_status, _ = svc._run_repair_body(
+                task=task,
+                client=client,
+                ledger=book,
+                gallery_keys={},
+                album_names={},
+                actions=[{"itemId": "rec_101", "action": "copy"}],
+                cancel_event=threading.Event(),
+                stats=rep_stats,
+            )
+            self.assertEqual(rep_status, "succeeded")
+            repaired_r1 = book.get_synced_item("t_rec", "rec_101")
+            assert repaired_r1
+            self.assertNotEqual(repaired_r1["relPath"], f"{parent_rel}/{default_copy}")
+            self.assertTrue((target_dir / repaired_r1["relPath"]).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

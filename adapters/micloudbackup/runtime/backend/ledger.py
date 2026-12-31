@@ -13,6 +13,7 @@ import re
 import sqlite3
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterable
@@ -375,6 +376,12 @@ class AccountLedger:
                 "CREATE INDEX IF NOT EXISTS idx_synced_items_item_id ON synced_items(item_id)"
             )
             cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_synced_items_task_rel_path ON synced_items(task_id, rel_path)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_synced_items_task_rel_path_nocase ON synced_items(task_id, rel_path COLLATE NOCASE)"
+            )
+            cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_drive_nodes_task_parent ON drive_nodes(task_id, parent_id)"
             )
             self._conn.commit()
@@ -706,6 +713,50 @@ class AccountLedger:
                 (task_id,),
             ).fetchall()
         return [(str(r["item_id"]), str(r["rel_path"])) for r in rows]
+
+    def is_rel_path_owned_by_other(self, task_id: str, rel_path: str, *, item_id: str) -> bool:
+        """Return True if another item in `task_id` already owns `rel_path` (including SMB case-insensitive matches)."""
+        target = str(rel_path or "")
+        if not target:
+            return False
+        exclude_id = str(item_id or "")
+        with self._lock:
+            if (
+                self._conn.execute(
+                    "SELECT 1 FROM synced_items WHERE task_id = ? AND rel_path = ? AND item_id != ? LIMIT 1",
+                    (task_id, target, exclude_id),
+                ).fetchone()
+                is not None
+            ):
+                return True
+            if (
+                self._conn.execute(
+                    "SELECT 1 FROM synced_items WHERE task_id = ? AND rel_path = ? COLLATE NOCASE AND item_id != ? LIMIT 1",
+                    (task_id, target, exclude_id),
+                ).fetchone()
+                is not None
+            ):
+                return True
+            needs_unicode_smb_scan = any(
+                (seg != seg.rstrip(" ."))
+                or (
+                    not seg.isascii()
+                    and (
+                        seg.upper() != seg.lower()
+                        or unicodedata.normalize("NFC", seg) != seg
+                        or unicodedata.normalize("NFD", seg) != seg
+                    )
+                )
+                for seg in target.split("/")
+            )
+            if not needs_unicode_smb_scan:
+                return False
+            target_key = self._choice_path_key(target)
+            rows = self._conn.execute(
+                "SELECT rel_path FROM synced_items WHERE task_id = ? AND item_id != ?",
+                (task_id, exclude_id),
+            ).fetchall()
+            return any(self._choice_path_key(str(r[0] or "")) == target_key for r in rows)
 
     def record_failed_item(
         self,
