@@ -41,7 +41,9 @@ import sys
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
+from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -126,6 +128,35 @@ STACK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,63}$")
 OPERATION_ID_RE = re.compile(r"^dk-op-[0-9a-f]{12}$")
 MAX_RETAINED_OPERATIONS = 64
 OVERVIEW_FINISHED_WINDOW_MS = 5 * 60 * 1000
+OVERVIEW_PROBE_WORKERS = 4
+OVERVIEW_CACHE_TTL_SEC = 1.5
+COMPOSE_PROBE_CACHE_TTL_SEC = 30.0
+_CONTAINER_INSPECT_FORMAT = (
+    '{"id":{{json .Id}},'
+    '"restartPolicy":{{json .HostConfig.RestartPolicy.Name}},'
+    '"labels":{{if and .Config .Config.Labels}}'
+    '{"com.docker.compose.project":{{json (index .Config.Labels "com.docker.compose.project")}},'
+    '"com.xiaomi-nas-plugin-hub.managed":{{json (index .Config.Labels "com.xiaomi-nas-plugin-hub.managed")}},'
+    '"io.xiaomi.pluginhub.managed":{{json (index .Config.Labels "io.xiaomi.pluginhub.managed")}}}'
+    '{{else}}{}{{end}},'
+    '"image":{{json .Image}},'
+    '"mounts":{{json .Mounts}},'
+    '"networks":{{json .NetworkSettings.Networks}},'
+    '"state":{{if .State}}'
+    '{"Status":{{json .State.Status}},'
+    '"Running":{{json .State.Running}},'
+    '"Paused":{{json .State.Paused}},'
+    '"Restarting":{{json .State.Restarting}},'
+    '"Dead":{{json .State.Dead}}}'
+    '{{else}}null{{end}}}'
+)
+
+
+@dataclass(frozen=True)
+class _ContainerInspectResult:
+    items: dict[str, dict[str, Any]] | None = None
+    strict_error: SecurityBoundaryError | None = None
+_DOCKER_PS_STATES = frozenset({"created", "restarting", "running", "removing", "paused", "exited", "dead"})
 DEFAULT_COMPOSE_VERSION = "v2.40.3"
 DEFAULT_COMPOSE_ARM64_URL = (
     "https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-aarch64"
@@ -3404,6 +3435,8 @@ class DockerCtlBackend:
         upgrade_poll_interval_sec: float = UPGRADE_POLL_INTERVAL_SEC,
         no_healthcheck_stability_sec: float = NO_HEALTHCHECK_STABILITY_SEC,
         notification_reporter: HubNotificationReporter | None = None,
+        overview_cache_ttl_sec: float = OVERVIEW_CACHE_TTL_SEC,
+        compose_probe_cache_ttl_sec: float = COMPOSE_PROBE_CACHE_TTL_SEC,
     ) -> None:
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.compose_dir = ensure_private_dir(compose_dir, mode=0o700)
@@ -3460,6 +3493,18 @@ class DockerCtlBackend:
         self._compose_engine_lock = threading.Lock()
         # Status probes may use the installed binary while a download or deployment runs.
         self._managed_probe_lock = threading.Lock()
+        self._compose_probe_cache_ttl_sec = max(0.0, float(compose_probe_cache_ttl_sec))
+        self._compose_probe_cache: tuple[
+            tuple[Any, ...],
+            float,
+            tuple[dict[str, Any], list[str] | None, str],
+        ] | None = None
+        self._overview_cache_ttl_sec = max(0.0, float(overview_cache_ttl_sec))
+        self._overview_cache_lock = threading.Lock()
+        self._overview_generation = 0
+        self._overview_cache: dict[tuple[str, bool], tuple[int, float, dict[str, Any]]] = {}
+        self._overview_inflight: dict[tuple[str, bool], tuple[int, threading.Event, list[Any]]] = {}
+        self._overview_executor: ThreadPoolExecutor | None = None
         self._stack_locks: dict[str, threading.RLock] = {}
         self._stack_meta_locks: dict[str, threading.RLock] = {}
         self._ops_lock = threading.Lock()
@@ -3532,8 +3577,34 @@ class DockerCtlBackend:
             if th is not cur and th.is_alive():
                 rem = max(0.0, deadline - time.monotonic())
                 th.join(timeout=rem)
+        with self._overview_cache_lock:
+            executor = self._overview_executor
+            self._overview_executor = None
+        if executor is not None:
+            executor.shutdown(wait=True)
         if self._owns_notifier:
             self._notifier.close(timeout=1.5)
+
+    def _get_overview_executor(self) -> ThreadPoolExecutor:
+        with self._overview_cache_lock:
+            if self._overview_executor is None:
+                self._overview_executor = ThreadPoolExecutor(
+                    max_workers=OVERVIEW_PROBE_WORKERS,
+                    thread_name_prefix="dockerctl-overview",
+                )
+            return self._overview_executor
+
+    def _invalidate_compose_probe_cache(self) -> None:
+        with self._managed_probe_lock:
+            self._compose_probe_cache = None
+
+    def invalidate_overview_cache(self, *, include_compose_probe: bool = False) -> None:
+        with self._overview_cache_lock:
+            self._overview_generation += 1
+            self._overview_cache.clear()
+            self._overview_inflight.clear()
+        if include_compose_probe:
+            self._invalidate_compose_probe_cache()
 
     _DOCKER_NOTIF_TEST_IDS: dict[str, str] = {
         "pull_image": "docker-pull-operation-card",
@@ -3643,6 +3714,7 @@ class DockerCtlBackend:
             self._persist_operations_locked()
             view = self._public_operation_view(record, include_result=False)
             self._report_operation_notification(view)
+        self.invalidate_overview_cache()
         return op_id, done_ev
 
     def _update_operation_progress(
@@ -3713,6 +3785,7 @@ class DockerCtlBackend:
                 self._report_operation_notification(view)
             if ev is not None:
                 ev.set()
+        self.invalidate_overview_cache()
 
     def _finish_operation_error(self, op_id: str, exc: Exception) -> None:
         now_ms = int(self.wall_clock() * 1000)
@@ -3754,6 +3827,7 @@ class DockerCtlBackend:
                     self._report_operation_notification(view)
             if ev is not None:
                 ev.set()
+        self.invalidate_overview_cache()
 
     def get_operation(self, operation_id: str) -> dict[str, Any]:
         cleaned = (operation_id or "").strip()
@@ -3883,9 +3957,7 @@ class DockerCtlBackend:
         except ValueError as exc:
             raise SecurityBoundaryError("DAEMON_UNAVAILABLE", "Docker 守护进程返回了无效的容器列表数据", 502) from exc
 
-    def list_containers(self, rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-        if rows is None:
-            rows = self._container_rows()
+    def _fetch_container_stats(self) -> dict[str, tuple[float, str]]:
         stats_by_name: dict[str, tuple[float, str]] = {}
         try:
             rc_st, out_st, _ = self.cmd_runner(
@@ -3895,7 +3967,7 @@ class DockerCtlBackend:
         except SecurityBoundaryError as exc:
             if exc.code not in ("PULL_TIMEOUT", "COMMAND_TIMEOUT"):
                 raise
-            rc_st, out_st = 1, ""
+            return stats_by_name
         if rc_st == 0:
             for line in out_st.splitlines():
                 if not line.strip():
@@ -3908,6 +3980,79 @@ class DockerCtlBackend:
                     stats_by_name[c_name] = (round(float(cpu_raw or 0.0), 2), mem_usage or "0 B")
                 except Exception:
                     continue
+        return stats_by_name
+
+    def _probe_containers_snapshot(
+        self,
+        container_ids: list[str],
+        *,
+        timeout_sec: float = 15.0,
+    ) -> _ContainerInspectResult:
+        if not container_ids:
+            return _ContainerInspectResult(items={})
+        try:
+            rc_ins, raw, err_ins = self.cmd_runner(
+                [
+                    self.docker_bin,
+                    "container",
+                    "inspect",
+                    "--format",
+                    _CONTAINER_INSPECT_FORMAT,
+                    "--",
+                    *container_ids,
+                ],
+                timeout_sec,
+            )
+        except SecurityBoundaryError as exc:
+            if exc.code not in ("PULL_TIMEOUT", "COMMAND_TIMEOUT"):
+                raise
+            return _ContainerInspectResult(items=None, strict_error=exc)
+        if rc_ins != 0:
+            return _ContainerInspectResult(items=None, strict_error=classify_docker_cli_error(err_ins))
+        inspected: dict[str, dict[str, Any]] = {}
+        parse_error: SecurityBoundaryError | None = None
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            try:
+                item = json.loads(line)
+                if not isinstance(item, dict):
+                    raise ValueError("container inspect item must be a JSON object")
+                cid = str(item.get("id") or "").strip()
+                if not cid:
+                    raise KeyError("id")
+                inspected[cid] = item
+            except (KeyError, TypeError, ValueError):
+                if parse_error is None:
+                    parse_error = SecurityBoundaryError(
+                        "INVALID_DOCKER_INVENTORY", "Docker 返回的容器占用清单不完整", 502
+                    )
+                continue
+        return _ContainerInspectResult(items=inspected, strict_error=parse_error)
+
+    def _inspect_containers_snapshot(
+        self,
+        container_ids: list[str],
+        *,
+        strict: bool = False,
+    ) -> dict[str, dict[str, Any]] | None:
+        probe = self._probe_containers_snapshot(container_ids, timeout_sec=15.0 if strict else 10.0)
+        if strict:
+            if probe.strict_error is not None:
+                raise probe.strict_error
+            return probe.items or {}
+        return probe.items
+
+    def list_containers(
+        self,
+        rows: list[dict[str, Any]] | None = None,
+        *,
+        stats_by_name: Mapping[str, tuple[float, str]] | None = None,
+        container_inspect: Mapping[str, dict[str, Any]] | _ContainerInspectResult | None = None,
+    ) -> list[dict[str, Any]]:
+        if rows is None:
+            rows = self._container_rows()
+        resolved_stats = self._fetch_container_stats() if stats_by_name is None else stats_by_name
 
         raw_containers: list[dict[str, Any]] = []
         ids_to_inspect: list[str] = []
@@ -3920,7 +4065,7 @@ class DockerCtlBackend:
             raw_state = str(item.get("State") or "").strip().lower()
             norm_state = raw_state if raw_state in {"running", "restarting", "paused"} else "exited"
             cpu_pct, mem_txt = next(
-                (stats_by_name[n] for n in cnames if n in stats_by_name),
+                (resolved_stats[n] for n in cnames if n in resolved_stats),
                 (0.0, "0 B"),
             )
             if cid:
@@ -3945,45 +4090,31 @@ class DockerCtlBackend:
             )
 
         if ids_to_inspect:
-            inspect_fmt = (
-                '{{.Id}}|{{.HostConfig.RestartPolicy.Name}}|{{if .Config.Labels}}'
-                '{{index .Config.Labels "com.docker.compose.project"}}|'
-                '{{index .Config.Labels "com.xiaomi-nas-plugin-hub.managed"}}|'
-                '{{index .Config.Labels "io.xiaomi.pluginhub.managed"}}'
-                '{{else}}||{{end}}|{{.Image}}'
-            )
-            try:
-                rc_ins, out_ins, _ = self.cmd_runner(
-                    [self.docker_bin, "inspect", "--format", inspect_fmt, *ids_to_inspect],
-                    10.0,
-                )
-            except SecurityBoundaryError as exc:
-                if exc.code not in ("PULL_TIMEOUT", "COMMAND_TIMEOUT"):
-                    raise
-                rc_ins, out_ins = 1, ""
-            if rc_ins == 0:
-                meta_by_full_id: dict[str, tuple[str, str, bool, str]] = {}
-                for ln in out_ins.splitlines():
-                    parts = ln.split("|")
-                    full_id = parts[0].strip() if parts else ""
-                    if not full_id:
-                        continue
-                    pol_clean = parts[1].strip() if len(parts) > 1 else ""
-                    raw_compose = parts[2].strip() if len(parts) > 2 else ""
-                    compose_proj = "" if raw_compose in ("", "<no value>") else raw_compose
-                    raw_m1 = parts[3].strip().lower() if len(parts) > 3 else ""
-                    raw_m2 = parts[4].strip().lower() if len(parts) > 4 else ""
-                    managed = raw_m1 == "true" or raw_m2 == "true"
-                    meta_by_full_id[full_id] = (pol_clean, compose_proj, managed, parts[5].strip() if len(parts) > 5 else "")
+            if isinstance(container_inspect, _ContainerInspectResult):
+                inspected = container_inspect.items
+            elif container_inspect is None:
+                inspected = self._inspect_containers_snapshot(ids_to_inspect, strict=False)
+            else:
+                inspected = container_inspect
+            if inspected:
                 for entry in raw_containers:
                     full_id = entry.get("fullId", "")
-                    if full_id in meta_by_full_id:
-                        pol_clean, compose_proj, managed, image_id = meta_by_full_id[full_id]
-                        entry["imageId"] = image_id
-                        if pol_clean in VALID_RESTART_POLICIES:
-                            entry["restartPolicy"] = pol_clean
-                        entry["composeProject"] = compose_proj
-                        entry["managedByHub"] = managed
+                    info = inspected.get(full_id)
+                    if not isinstance(info, dict):
+                        continue
+                    pol_clean = str(info.get("restartPolicy") or "").strip()
+                    labels = info.get("labels") if isinstance(info.get("labels"), dict) else {}
+                    raw_compose = str(labels.get("com.docker.compose.project") or "").strip()
+                    compose_proj = "" if raw_compose in ("", "<no value>") else raw_compose
+                    raw_m1 = str(labels.get("com.xiaomi-nas-plugin-hub.managed") or "").strip().lower()
+                    raw_m2 = str(labels.get("io.xiaomi.pluginhub.managed") or "").strip().lower()
+                    managed = raw_m1 == "true" or raw_m2 == "true"
+                    image_id = str(info.get("image") or "").strip()
+                    entry["imageId"] = image_id
+                    if pol_clean in VALID_RESTART_POLICIES:
+                        entry["restartPolicy"] = pol_clean
+                    entry["composeProject"] = compose_proj
+                    entry["managedByHub"] = managed
         for entry in raw_containers:
             entry.pop("fullId", None)
             entry.setdefault("composeProject", "")
@@ -4008,12 +4139,19 @@ class DockerCtlBackend:
                 entry["upgradeDisabledReason"] = ""
         return raw_containers
 
+    def _fetch_raw_images_output(self) -> str:
+        rc, out, err = self.cmd_runner([self.docker_bin, "images", "--no-trunc", "--format", "{{json .}}"], 15.0)
+        if rc != 0:
+            raise classify_docker_cli_error(err, "DAEMON_UNAVAILABLE")
+        return out
+
     def list_images(
         self,
         sort_order: str = "pulled_desc",
         containers_snapshot: list[dict[str, Any]] | None = None,
         *,
         prune_missing_meta: bool = False,
+        raw_images_output: str | None = None,
     ) -> list[dict[str, Any]]:
         if sort_order not in VALID_IMAGE_SORTS:
             raise SecurityBoundaryError("INVALID_SORT_ORDER", "不支持的镜像排序方式", int(HTTPStatus.BAD_REQUEST))
@@ -4045,9 +4183,7 @@ class DockerCtlBackend:
 
         with self._lock:
             pre_images_meta_keys = set(self._pulled_at_map.keys())
-        rc, out, err = self.cmd_runner([self.docker_bin, "images", "--no-trunc", "--format", "{{json .}}"], 15.0)
-        if rc != 0:
-            raise classify_docker_cli_error(err, "DAEMON_UNAVAILABLE")
+        out = self._fetch_raw_images_output() if raw_images_output is None else raw_images_output
 
         now_ms = int(self.wall_clock() * 1000)
         images: list[dict[str, Any]] = []
@@ -4302,9 +4438,77 @@ class DockerCtlBackend:
             False,
         )
 
-    def _probe_compose_engine(self) -> tuple[dict[str, Any], list[str] | None, str]:
+    @staticmethod
+    def _lstat_cache_fingerprint(path: Path) -> tuple[Any, ...] | None:
+        try:
+            st = path.lstat()
+        except OSError:
+            return None
+        return (
+            st.st_dev,
+            st.st_ino,
+            st.st_size,
+            st.st_mtime_ns,
+            st.st_ctime_ns,
+            st.st_mode,
+            st.st_uid,
+            st.st_gid,
+        )
+
+    def _compose_probe_cache_key(self) -> tuple[Any, ...]:
+        managed_bin = self._managed_compose_bin_path()
+        try:
+            managed_exec = os.access(managed_bin, os.X_OK)
+        except OSError:
+            managed_exec = False
+        native_bin = (self._native_compose_plugin_finder() or "").strip()
+        ext_bin = (self._external_compose_which() or "").strip()
+        return (
+            self._lstat_cache_fingerprint(self.compose_bin_dir),
+            self._lstat_cache_fingerprint(managed_bin),
+            managed_exec,
+            self._lstat_cache_fingerprint(self.compose_meta_file),
+            bool(self.is_host_privilege_enabled()),
+            native_bin,
+            self._lstat_cache_fingerprint(Path(native_bin)) if native_bin else None,
+            ext_bin,
+            self._lstat_cache_fingerprint(Path(ext_bin)) if ext_bin else None,
+        )
+
+    def _probe_compose_engine(self, *, force: bool = False) -> tuple[dict[str, Any], list[str] | None, str]:
         with self._managed_probe_lock:
-            return self._probe_installed_engines()
+            cache_key = self._compose_probe_cache_key()
+            now = self.monotonic_clock()
+            cached = self._compose_probe_cache
+            if (
+                not force
+                and cached is not None
+                and self._compose_probe_cache_ttl_sec > 0.0
+                and cached[0] == cache_key
+                and 0.0 <= (now - cached[1]) < self._compose_probe_cache_ttl_sec
+            ):
+                payload, cmd_prefix, err_text = cached[2]
+                return (
+                    copy.deepcopy(payload),
+                    list(cmd_prefix) if cmd_prefix is not None else None,
+                    err_text,
+                )
+            result = self._probe_installed_engines()
+            post_key = self._compose_probe_cache_key()
+            if self._compose_probe_cache_ttl_sec > 0.0 and post_key == cache_key:
+                post_now = self.monotonic_clock()
+                self._compose_probe_cache = (
+                    post_key,
+                    post_now,
+                    (
+                        copy.deepcopy(result[0]),
+                        list(result[1]) if result[1] is not None else None,
+                        result[2],
+                    ),
+                )
+            else:
+                self._compose_probe_cache = None
+            return result
 
     def _probe_installed_engines(self) -> tuple[dict[str, Any], list[str] | None, str]:
         def probe_version(binary: str) -> tuple[int, str, str]:
@@ -4400,8 +4604,10 @@ class DockerCtlBackend:
 
         return base_payload, None, native_err
 
-    def detect_compose_engine(self) -> dict[str, Any]:
-        payload, _, _ = self._probe_compose_engine()
+    def detect_compose_engine(self, *, force: bool = False) -> dict[str, Any]:
+        payload, _, _ = self._probe_compose_engine(force=force)
+        if force:
+            self.invalidate_overview_cache()
         return payload
 
     @staticmethod
@@ -4726,6 +4932,8 @@ class DockerCtlBackend:
                     },
                     mode=0o600,
                 )
+                self._compose_probe_cache = None
+            self.invalidate_overview_cache()
             engine_status = self.detect_compose_engine()
             self._update_operation_progress(op_id, detail=f"{source_detail} · 已通过 SHA-256、架构和版本验证")
             result = {
@@ -4832,6 +5040,8 @@ class DockerCtlBackend:
                 managed_bin.unlink()
                 if not self.compose_meta_file.is_symlink():
                     self.compose_meta_file.unlink(missing_ok=True)
+                self._compose_probe_cache = None
+            self.invalidate_overview_cache()
             return {
                 "ok": True,
                 "removed": True,
@@ -4880,9 +5090,20 @@ class DockerCtlBackend:
             raise SecurityBoundaryError("INVALID_DOCKER_INVENTORY", "Docker 返回的卷或网络清单不完整", 502) from exc
 
     def list_storage_topology(
-        self, *kinds: str, container_rows: list[dict[str, Any]] | None = None
+        self,
+        *kinds: str,
+        container_rows: list[dict[str, Any]] | None = None,
+        container_inspect: Mapping[str, dict[str, Any]] | _ContainerInspectResult | None = None,
+        pre_inspected_inventory: Mapping[str, list[dict[str, Any]]] | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
-        inventory = {kind: self._inspect_resources(kind) for kind in kinds}
+        inventory = {
+            kind: (
+                pre_inspected_inventory[kind]
+                if pre_inspected_inventory is not None and kind in pre_inspected_inventory
+                else self._inspect_resources(kind)
+            )
+            for kind in kinds
+        }
         result: dict[str, list[dict[str, Any]]] = {kind + "s": [] for kind in kinds}
         if not any(inventory.values()):
             return result
@@ -4895,13 +5116,17 @@ class DockerCtlBackend:
         network_users: dict[str, set[str]] = {}
         protected_names: set[str] = set()
         if containers:
-            fmt = '{"id":{{json .Id}},"mounts":{{json .Mounts}},"networks":{{json .NetworkSettings.Networks}}}'
-            raw = self._resource_cli("container", "inspect", "--format", fmt, "--", *containers)
+            if isinstance(container_inspect, _ContainerInspectResult):
+                if container_inspect.strict_error is not None:
+                    raise container_inspect.strict_error
+                attachments = container_inspect.items
+            elif container_inspect is not None:
+                attachments = container_inspect
+            else:
+                attachments = self._inspect_containers_snapshot(list(containers), strict=True)
             try:
-                attachments = {}
-                for line in raw.splitlines():
-                    item = json.loads(line)
-                    attachments[item["id"]] = item
+                if attachments is None:
+                    raise ValueError("missing container inspection snapshot")
                 for cid, row in containers.items():
                     item = attachments[cid]
                     names = _parse_docker_names(row["Names"])
@@ -4954,10 +5179,13 @@ class DockerCtlBackend:
         # Docker volume create is idempotent; serialize our check/create so two hub
         # requests cannot both report that they created the same volume.
         with self._lock:
-            if name in self._resource_cli("volume", "ls", "-q").splitlines():
-                raise SecurityBoundaryError("VOLUME_ALREADY_EXISTS", "同名存储卷已存在", 409)
-            self._resource_cli("volume", "create", "--", name)
-            volumes = self.list_storage_topology("volume")["volumes"]
+            try:
+                if name in self._resource_cli("volume", "ls", "-q").splitlines():
+                    raise SecurityBoundaryError("VOLUME_ALREADY_EXISTS", "同名存储卷已存在", 409)
+                self._resource_cli("volume", "create", "--", name)
+                volumes = self.list_storage_topology("volume")["volumes"]
+            finally:
+                self.invalidate_overview_cache()
         return {"ok": True, "volume": next(v for v in volumes if v["name"] == name), "volumes": volumes}
 
     def create_network(self, name: str, driver: str, subnet: str, gateway: str, internal: bool) -> dict[str, Any]:
@@ -4986,10 +5214,13 @@ class DockerCtlBackend:
         if internal:
             args.append("--internal")
         with self._lock:
-            if name in self._resource_cli("network", "ls", "--format", "{{.Name}}").splitlines():
-                raise SecurityBoundaryError("NETWORK_ALREADY_EXISTS", "同名网络已存在", 409)
-            nid = self._resource_cli(*args, "--", name).strip()
-            networks = self.list_storage_topology("network")["networks"]
+            try:
+                if name in self._resource_cli("network", "ls", "--format", "{{.Name}}").splitlines():
+                    raise SecurityBoundaryError("NETWORK_ALREADY_EXISTS", "同名网络已存在", 409)
+                nid = self._resource_cli(*args, "--", name).strip()
+                networks = self.list_storage_topology("network")["networks"]
+            finally:
+                self.invalidate_overview_cache()
         return {"ok": True, "network": next(n for n in networks if n["id"] == nid), "networks": networks}
 
     def remove_resource(self, kind: str, field: str, target: str) -> dict[str, Any]:
@@ -5000,37 +5231,155 @@ class DockerCtlBackend:
             raise SecurityBoundaryError(f"INVALID_{kind.upper()}_NAME", "资源名称格式无效", 400)
         key = kind + "s"
         with self._lock:
-            matches = [item for item in self.list_storage_topology(kind)[key] if item[field] == target]
-            if not matches:
-                raise SecurityBoundaryError(f"{kind.upper()}_NOT_FOUND", "指定的资源不存在", 404)
-            if len(matches) > 1:
-                raise SecurityBoundaryError("AMBIGUOUS_NETWORK_NAME", "存在多个同名网络，请使用网络 ID", 409)
-            item = matches[0]
-            if item["protected"]:
-                raise SecurityBoundaryError(f"PROTECTED_{kind.upper()}", item["protectedReason"], 403)
-            if item["inUse"]:
-                raise SecurityBoundaryError(f"{kind.upper()}_IN_USE", "占用容器：" + "、".join(item["containers"]), 409)
-            self._resource_cli(kind, "rm", "--", item.get("id", target))
-            remaining = self.list_storage_topology(kind)[key]
+            try:
+                matches = [item for item in self.list_storage_topology(kind)[key] if item[field] == target]
+                if not matches:
+                    raise SecurityBoundaryError(f"{kind.upper()}_NOT_FOUND", "指定的资源不存在", 404)
+                if len(matches) > 1:
+                    raise SecurityBoundaryError("AMBIGUOUS_NETWORK_NAME", "存在多个同名网络，请使用网络 ID", 409)
+                item = matches[0]
+                if item["protected"]:
+                    raise SecurityBoundaryError(f"PROTECTED_{kind.upper()}", item["protectedReason"], 403)
+                if item["inUse"]:
+                    raise SecurityBoundaryError(f"{kind.upper()}_IN_USE", "占用容器：" + "、".join(item["containers"]), 409)
+                self._resource_cli(kind, "rm", "--", item.get("id", target))
+                remaining = self.list_storage_topology(kind)[key]
+            finally:
+                self.invalidate_overview_cache()
         return {"ok": True, "removed": target, key: remaining}
 
-    def get_overview(self, image_sort: str = "pulled_desc") -> dict[str, Any]:
+    def _build_overview_uncached(self, image_sort: str = "pulled_desc") -> dict[str, Any]:
         rows = self._container_rows()
-        containers = self.list_containers(rows)
-        images = self.list_images(sort_order=image_sort, containers_snapshot=containers)
+        container_ids = [
+            str(item.get("ID") or "").strip()
+            for item in rows
+            if isinstance(item, dict) and str(item.get("ID") or "").strip()
+        ]
+        executor = self._get_overview_executor()
+        f_stats = executor.submit(self._fetch_container_stats)
+        f_inspect = (
+            executor.submit(self._probe_containers_snapshot, container_ids, timeout_sec=15.0)
+            if container_ids
+            else None
+        )
+        f_images = executor.submit(self._fetch_raw_images_output)
+        f_volumes = executor.submit(self._inspect_resources, "volume")
+        f_networks = executor.submit(self._inspect_resources, "network")
+        f_compose = executor.submit(self.detect_compose_engine)
+
+        ordered_futures = [f for f in (f_inspect, f_stats, f_images, f_volumes, f_networks, f_compose) if f is not None]
+        first_error: BaseException | None = None
+        for fut in ordered_futures:
+            try:
+                fut.result()
+            except BaseException as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+
+        stats_by_name = f_stats.result()
+        container_inspect = f_inspect.result() if f_inspect is not None else _ContainerInspectResult(items={})
+        raw_images_out = f_images.result()
+        volumes_raw = f_volumes.result()
+        networks_raw = f_networks.result()
+        compose_engine = f_compose.result()
+
+        containers = self.list_containers(
+            rows,
+            stats_by_name=stats_by_name,
+            container_inspect=container_inspect,
+        )
+        images = self.list_images(
+            sort_order=image_sort,
+            containers_snapshot=containers,
+            raw_images_output=raw_images_out,
+        )
+        topology = self.list_storage_topology(
+            "volume",
+            "network",
+            container_rows=rows,
+            container_inspect=container_inspect,
+            pre_inspected_inventory={"volume": volumes_raw, "network": networks_raw},
+        )
         stacks = self.list_compose_stacks()
         return {
             "ok": True,
             "containers": containers,
             "images": images,
-            **self.list_storage_topology("volume", "network", container_rows=rows),
+            **topology,
             "composeStacks": stacks,
             "unconfirmedComposeDeployments": self.list_unconfirmed_compose_deployments(),
-            "pendingContainerUpgrades": self.list_pending_container_upgrades(),
-            "composeEngine": self.detect_compose_engine(),
+            "pendingContainerUpgrades": self.list_pending_container_upgrades(
+                container_rows=rows,
+                container_inspect=container_inspect,
+            ),
+            "composeEngine": compose_engine,
             "hostPrivilege": self.get_host_privilege_status(),
             "operations": self.list_operations(overview_only=True),
         }
+
+    def get_overview(self, image_sort: str = "pulled_desc") -> dict[str, Any]:
+        if image_sort not in VALID_IMAGE_SORTS:
+            raise SecurityBoundaryError("INVALID_SORT_ORDER", "不支持的镜像排序方式", int(HTTPStatus.BAD_REQUEST))
+        cache_key = (image_sort, bool(self.is_host_privilege_enabled()))
+        wait_entry: tuple[threading.Event, list[Any]] | None = None
+        done_ev: threading.Event | None = None
+        slot: list[Any] | None = None
+        my_gen = 0
+        with self._overview_cache_lock:
+            now = self.monotonic_clock()
+            cached = self._overview_cache.get(cache_key)
+            if (
+                cached is not None
+                and self._overview_cache_ttl_sec > 0.0
+                and cached[0] == self._overview_generation
+                and 0.0 <= (now - cached[1]) < self._overview_cache_ttl_sec
+            ):
+                cached_payload = copy.deepcopy(cached[2])
+                cached_payload["hostPrivilege"] = self.get_host_privilege_status()
+                cached_payload["operations"] = self.list_operations(overview_only=True)
+                return cached_payload
+            inflight = self._overview_inflight.get(cache_key)
+            if inflight is not None and inflight[0] == self._overview_generation:
+                wait_entry = (inflight[1], inflight[2])
+            else:
+                my_gen = self._overview_generation
+                done_ev = threading.Event()
+                slot = [None, None]
+                self._overview_inflight[cache_key] = (my_gen, done_ev, slot)
+
+        if wait_entry is not None:
+            wait_ev, wait_slot = wait_entry
+            wait_ev.wait()
+            if wait_slot[1] is not None:
+                raise wait_slot[1]
+            return copy.deepcopy(wait_slot[0])
+
+        assert done_ev is not None and slot is not None
+        try:
+            payload = self._build_overview_uncached(image_sort=image_sort)
+            slot[0] = payload
+            with self._overview_cache_lock:
+                cur_inflight = self._overview_inflight.get(cache_key)
+                if cur_inflight is not None and cur_inflight[1] is done_ev:
+                    self._overview_inflight.pop(cache_key, None)
+                if self._overview_generation == my_gen and self._overview_cache_ttl_sec > 0.0:
+                    self._overview_cache[cache_key] = (
+                        my_gen,
+                        self.monotonic_clock(),
+                        copy.deepcopy(payload),
+                    )
+            return copy.deepcopy(payload)
+        except BaseException as exc:
+            slot[1] = exc
+            with self._overview_cache_lock:
+                cur_inflight = self._overview_inflight.get(cache_key)
+                if cur_inflight is not None and cur_inflight[1] is done_ev:
+                    self._overview_inflight.pop(cache_key, None)
+            raise
+        finally:
+            done_ev.set()
 
     def _targets_include_protected_container(self, refs: list[str]) -> bool:
         for raw in refs:
@@ -5128,25 +5477,28 @@ class DockerCtlBackend:
             )
 
         docker_verb = "rm" if action == "remove" else action
-        rc, _, err = self.cmd_runner([self.docker_bin, docker_verb, *cleaned_targets], 30.0)
-        if rc != 0:
-            sec_err = classify_docker_cli_error(err)
+        try:
+            rc, _, err = self.cmd_runner([self.docker_bin, docker_verb, *cleaned_targets], 30.0)
+            if rc != 0:
+                sec_err = classify_docker_cli_error(err)
+                _dk_log(
+                    logging.WARNING,
+                    "container_action_failed",
+                    action=action,
+                    count=len(cleaned_targets),
+                    error_code=sec_err.code,
+                )
+                raise sec_err
             _dk_log(
-                logging.WARNING,
-                "container_action_failed",
+                logging.INFO,
+                "container_action_ok",
                 action=action,
                 count=len(cleaned_targets),
-                error_code=sec_err.code,
+                persist=(action == "remove"),
             )
-            raise sec_err
-        _dk_log(
-            logging.INFO,
-            "container_action_ok",
-            action=action,
-            count=len(cleaned_targets),
-            persist=(action == "remove"),
-        )
-        return {"ok": True, "action": action, "targets": cleaned_targets, "containers": self.list_containers()}
+            return {"ok": True, "action": action, "targets": cleaned_targets, "containers": self.list_containers()}
+        finally:
+            self.invalidate_overview_cache()
 
     def update_restart_policy(self, *, container_id: str, policy: str) -> dict[str, Any]:
         target = self._validate_container_ref(container_id)
@@ -5162,10 +5514,13 @@ class DockerCtlBackend:
                 "系统核心容器 miot_central 不允许关闭或降级自动重启保护",
                 int(HTTPStatus.FORBIDDEN),
             )
-        rc, _, err = self.cmd_runner([self.docker_bin, "update", f"--restart={policy}", target], 15.0)
-        if rc != 0:
-            raise classify_docker_cli_error(err)
-        return {"ok": True, "containerId": target, "restartPolicy": policy}
+        try:
+            rc, _, err = self.cmd_runner([self.docker_bin, "update", f"--restart={policy}", target], 15.0)
+            if rc != 0:
+                raise classify_docker_cli_error(err)
+            return {"ok": True, "containerId": target, "restartPolicy": policy}
+        finally:
+            self.invalidate_overview_cache()
 
     def get_container_logs(self, *, container_id: str, tail: int = 200) -> dict[str, Any]:
         target = self._validate_container_ref(container_id)
@@ -5333,40 +5688,43 @@ class DockerCtlBackend:
         cleaned_ref = (image_ref or "").strip()
         if not IMAGE_REF_RE.fullmatch(cleaned_ref) or cleaned_ref.startswith("-"):
             raise SecurityBoundaryError("INVALID_IMAGE_REF", "镜像标识格式非法", int(HTTPStatus.BAD_REQUEST))
-        rc, _, err = self.cmd_runner([self.docker_bin, "rmi", cleaned_ref], 30.0)
-        if rc != 0:
-            if "conflict" in err.lower() and ("container" in err.lower() or "in use" in err.lower()):
-                raise SecurityBoundaryError("IMAGE_IN_USE", "镜像被容器占用，请先处理相关容器", 409)
-            raise classify_docker_cli_error(err)
-        norm_ref = _normalize_image_ref_key(cleaned_ref)
-        hex_candidate = cleaned_ref.lower()
-        is_hex_id_ref = bool(re.fullmatch(r"(?:sha256:)?[0-9a-f]{4,64}", hex_candidate))
-        hex_prefix = hex_candidate.removeprefix("sha256:")
-        with self._lock:
-            changed = False
-            for key in (cleaned_ref, norm_ref, _strip_docker_io_prefix(cleaned_ref)):
-                if key in self._pulled_at_map:
-                    self._pulled_at_map.pop(key, None)
-                    changed = True
-            if is_hex_id_ref:
-                for k in [
-                    existing
-                    for existing in self._pulled_at_map
-                    if existing == cleaned_ref
-                    or (
-                        existing.startswith("sha256:")
-                        and existing.removeprefix("sha256:").lower().startswith(hex_prefix)
-                    )
-                ]:
-                    self._pulled_at_map.pop(k, None)
-                    changed = True
-            if changed:
-                self._save_image_meta_locked()
-        return {
-            "ok": True,
-            "removedImage": cleaned_ref,
-            "images": self.list_images("pulled_desc", prune_missing_meta=True),
-        }
+        try:
+            rc, _, err = self.cmd_runner([self.docker_bin, "rmi", cleaned_ref], 30.0)
+            if rc != 0:
+                if "conflict" in err.lower() and ("container" in err.lower() or "in use" in err.lower()):
+                    raise SecurityBoundaryError("IMAGE_IN_USE", "镜像被容器占用，请先处理相关容器", 409)
+                raise classify_docker_cli_error(err)
+            norm_ref = _normalize_image_ref_key(cleaned_ref)
+            hex_candidate = cleaned_ref.lower()
+            is_hex_id_ref = bool(re.fullmatch(r"(?:sha256:)?[0-9a-f]{4,64}", hex_candidate))
+            hex_prefix = hex_candidate.removeprefix("sha256:")
+            with self._lock:
+                changed = False
+                for key in (cleaned_ref, norm_ref, _strip_docker_io_prefix(cleaned_ref)):
+                    if key in self._pulled_at_map:
+                        self._pulled_at_map.pop(key, None)
+                        changed = True
+                if is_hex_id_ref:
+                    for k in [
+                        existing
+                        for existing in self._pulled_at_map
+                        if existing == cleaned_ref
+                        or (
+                            existing.startswith("sha256:")
+                            and existing.removeprefix("sha256:").lower().startswith(hex_prefix)
+                        )
+                    ]:
+                        self._pulled_at_map.pop(k, None)
+                        changed = True
+                if changed:
+                    self._save_image_meta_locked()
+            return {
+                "ok": True,
+                "removedImage": cleaned_ref,
+                "images": self.list_images("pulled_desc", prune_missing_meta=True),
+            }
+        finally:
+            self.invalidate_overview_cache()
 
     def _volume_cfg_declares_host_privilege(self, v_cfg: dict[str, Any]) -> bool:
         drv = str(v_cfg.get("driver") or "").strip().lower()
@@ -5754,6 +6112,7 @@ class DockerCtlBackend:
 
                         atomic_write_private_bytes(attempt_file, safe_yaml.encode("utf-8"), mode=0o600)
 
+                    self._invalidate_compose_probe_cache()
                     engine_payload, compose_cmd_prefix, native_probe_err = self._probe_compose_engine()
                     if compose_cmd_prefix is None:
                         if engine_payload.get("managedInstalled") and not engine_payload.get("managedTrusted", True):
@@ -5979,7 +6338,11 @@ class DockerCtlBackend:
                 return None
             raise classify_engine_api_error(exc, "CONTAINER_INSPECT_FAILED") from exc
 
-    def list_pending_container_upgrades(self) -> list[dict[str, Any]]:
+    def list_pending_container_upgrades(
+        self,
+        container_rows: list[dict[str, Any]] | None = None,
+        container_inspect: Mapping[str, dict[str, Any]] | _ContainerInspectResult | None = None,
+    ) -> list[dict[str, Any]]:
         records = self._load_all_container_upgrade_txs()
         if not records:
             return []
@@ -5987,7 +6350,27 @@ class DockerCtlBackend:
             active_op_ids = {
                 oid for oid, op in self._operations.items() if op.get("status") in ACTIVE_OP_STATUSES
             }
-        engine = self._get_engine_client()
+        # Only skip engine.inspect_container when ps actually returned rows; an empty ps
+        # list falls back to direct engine inspection so pending-upgrade recovery tests
+        # with empty CLI stubs (and edge cases with stale transactions) remain accurate.
+        use_snapshot = bool(container_rows)
+        inspect_map = (
+            container_inspect.items
+            if isinstance(container_inspect, _ContainerInspectResult)
+            else container_inspect
+        )
+        rows_by_id: dict[str, dict[str, Any]] = {}
+        rows_by_name: dict[str, dict[str, Any]] = {}
+        if use_snapshot and container_rows:
+            for row in container_rows:
+                if not isinstance(row, dict):
+                    continue
+                cid = str(row.get("ID") or "").strip()
+                if cid:
+                    rows_by_id[cid] = row
+                for alias in _parse_docker_names(row.get("Names")):
+                    rows_by_name.setdefault(alias, row)
+        engine = None if use_snapshot else self._get_engine_client()
         pending: list[dict[str, Any]] = []
         for tx in records:
             op_id = str(tx.get("operationId") or "").strip()
@@ -6000,20 +6383,36 @@ class DockerCtlBackend:
             new_id = str(tx.get("newContainerId") or "").strip()
 
             inspect_unknown = False
-            try:
-                backup_info = self._try_inspect_container(engine, orig_id)
-                new_info = self._try_inspect_container(engine, new_id)
-            except SecurityBoundaryError:
-                # A read-only snapshot must not abort the overview or authorize recovery.
-                backup_info = new_info = None
-                inspect_unknown = True
-            if backup_info is not None and str(backup_info.get("Id") or "").strip() != orig_id:
-                backup_info = None
-            if new_info is not None and str(new_info.get("Id") or "").strip() != new_id:
-                new_info = None
-            backup_exists = backup_info is not None
-            new_exists = new_info is not None
-            new_state = _upgrade_state_name((new_info or {}).get("State"))
+            if use_snapshot:
+                orig_row = rows_by_id.get(orig_id) if orig_id else (rows_by_name.get(backup_name) if backup_name else None)
+                new_row = rows_by_id.get(new_id) if new_id else None
+                backup_exists = orig_row is not None
+                new_exists = new_row is not None
+                if not new_exists:
+                    new_state = "unknown"
+                else:
+                    inspected_new = (inspect_map or {}).get(new_id) if new_id else None
+                    if isinstance(inspected_new, dict) and isinstance(inspected_new.get("state"), dict):
+                        new_state = _upgrade_state_name(inspected_new["state"])
+                    else:
+                        raw_ps_state = str((new_row or {}).get("State") or "").strip().lower()
+                        new_state = raw_ps_state if raw_ps_state in _DOCKER_PS_STATES else "unknown"
+            else:
+                assert engine is not None
+                try:
+                    backup_info = self._try_inspect_container(engine, orig_id)
+                    new_info = self._try_inspect_container(engine, new_id)
+                except SecurityBoundaryError:
+                    # A read-only snapshot must not abort the overview or authorize recovery.
+                    backup_info = new_info = None
+                    inspect_unknown = True
+                if backup_info is not None and str(backup_info.get("Id") or "").strip() != orig_id:
+                    backup_info = None
+                if new_info is not None and str(new_info.get("Id") or "").strip() != new_id:
+                    new_info = None
+                backup_exists = backup_info is not None
+                new_exists = new_info is not None
+                new_state = _upgrade_state_name((new_info or {}).get("State"))
             pending.append(
                 {
                     "transactionId": tx_id,
@@ -6639,8 +7038,11 @@ class DockerCtlBackend:
                         int(HTTPStatus.CONFLICT),
                     )
 
-        self._apply_upgrade_recovery(self._get_engine_client(), tx, action, confirmed_state)
-        self._delete_container_upgrade_tx(tx_path.stem)
+        try:
+            self._apply_upgrade_recovery(self._get_engine_client(), tx, action, confirmed_state)
+            self._delete_container_upgrade_tx(tx_path.stem)
+        finally:
+            self.invalidate_overview_cache()
         container_name = str(tx.get("containerName") or "").strip()
         _dk_log(logging.INFO, "container_upgrade_recovered_" + action, container=container_name, persist=True)
         result = {"ok": True, "transactionId": tx_path.stem, "action": action, "containerName": container_name}
@@ -6821,9 +7223,11 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
         if sub_path == "/api/compose/engine":
             if not self._require_auth(mutate=False):
                 return
+            raw_refresh = (params.get("refresh", [""])[0] or "").strip().lower()
+            force_refresh = raw_refresh in ("1", "true", "yes")
             self._send_json(
                 HTTPStatus.OK,
-                {"ok": True, "composeEngine": self.dk_server.backend.detect_compose_engine()},
+                {"ok": True, "composeEngine": self.dk_server.backend.detect_compose_engine(force=force_refresh)},
             )
             return
         if sub_path == "/api/host-privilege":
@@ -7043,6 +7447,7 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             self._read_json_object(max_bytes=1024, allowed_keys=set())
             kind = sub_path.split("/")[-2]
             challenge = self.dk_server.backend.host_privilege.init_challenge(kind)
+            self.dk_server.backend.invalidate_overview_cache(include_compose_probe=True)
             self._send_json(HTTPStatus.OK, {"ok": True, "challenge": challenge})
             return
 
@@ -7051,6 +7456,7 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                 return
             self._read_json_object(max_bytes=1024, allowed_keys=set())
             status = self.dk_server.backend.host_privilege.cancel_pending()
+            self.dk_server.backend.invalidate_overview_cache(include_compose_probe=True)
             self._send_json(HTTPStatus.OK, {"ok": True, "hostPrivilege": status})
             return
 
@@ -7067,6 +7473,7 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                 keys.add("confirmed")
             body = self._read_json_object(max_bytes=1024, allowed_keys=keys)
             result = self.dk_server.backend.host_privilege.respond_to_challenge(kind, action or "submit", body)
+            self.dk_server.backend.invalidate_overview_cache(include_compose_probe=True)
             hp_state = result.get("hostPrivilege", {}).get("state") if isinstance(result.get("hostPrivilege"), dict) else None
             _dk_log(logging.INFO, "host_privilege_changed", source="web", action=f"{kind}/{action or 'submit'}", state=hp_state, persist=True)
             self._send_json(HTTPStatus.OK, {"ok": True, **result})

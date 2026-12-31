@@ -175,10 +175,17 @@ class MockDeviceMonitorBackend:
             "ups": ups,
         }
 
-    def get_details(self) -> dict[str, Any]:
+    def get_details(self, history_cursor: str | None = None) -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
+        cursor = f"000000000000:{len(self.points)}"
+        if history_cursor is None:
+            history: dict[str, Any] = {"intervalSec": 60, "maxPoints": 1440, "cursor": cursor, "points": self.points}
+        elif history_cursor == cursor:
+            history = {"intervalSec": 60, "maxPoints": 1440, "cursor": cursor, "incremental": True, "points": []}
+        else:
+            history = {"intervalSec": 60, "maxPoints": 1440, "cursor": cursor, "incremental": False, "points": self.points}
         return {
-            "ok": True, "sampledAtMs": now_ms, "history": {"intervalSec": 60, "maxPoints": 1440, "points": self.points},
+            "ok": True, "sampledAtMs": now_ms, "history": history,
             "drives": {"available": True, "cachedAtMs": now_ms - 18_000, "ttlSec": 300, "standbyProtected": True, "items": [
                 {"device": "/dev/sda", "model": "WDC WD40EFZX-68AWUN0", "serial": "WD-WX42D91****", "capacityBytes": 4_000_787_030_016, "rotationRate": 5400, "standby": False, "smartAvailable": True, "smartPassed": True, "temperatureCelsius": 37.0, "powerOnHours": 6420, "reallocatedSectors": 0, "pendingSectors": 0, "offlineUncorrectable": 0, "crcErrors": 0},
                 {"device": "/dev/sdb", "model": "ST4000VN006-3CW104", "serial": "ZW618K****", "capacityBytes": 4_000_787_030_016, "rotationRate": 5400, "standby": True, "smartAvailable": False, "smartPassed": None, "temperatureCelsius": None, "powerOnHours": None, "reallocatedSectors": None, "pendingSectors": None, "offlineUncorrectable": None, "crcErrors": None},
@@ -676,15 +683,13 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 return 0, json.dumps({"ID": "99aa", "Names": "miot_central", "Image": "mi:2.4", "State": "running", "Status": "Up", "Ports": "host"}) + "\n" + json.dumps({"ID": "1122", "Names": "jellyfin-hw", "Image": "jellyfin:10", "State": "running", "Status": "Up", "Ports": "8096"}) + "\n", ""
             if v == "stats":
                 return 0, json.dumps({"Name": "miot_central", "CPUPerc": "0.8%", "MemUsage": "84MiB / 3.7GiB"}) + "\n", ""
-            if v == "inspect":
-                return 0, "99aa|always\n1122|unless-stopped\n", ""
             if v == "container" and sub == "inspect":
                 mounts = [{"Type": "volume", "Name": "jellyfin_config"}]
                 if cache_attached.is_set():
                     mounts.append({"Type": "volume", "Name": "unused_cache"})
                 return 0, "\n".join([
-                    json.dumps({"id": "99aa", "mounts": [{"Type": "volume", "Name": "miot_data"}], "networks": {"miot_internal": {"NetworkID": miot_nid}}}),
-                    json.dumps({"id": "1122", "mounts": mounts, "networks": {"bridge": {"NetworkID": bridge_nid}}}),
+                    json.dumps({"id": "99aa", "restartPolicy": "always", "mounts": [{"Type": "volume", "Name": "miot_data"}], "networks": {"miot_internal": {"NetworkID": miot_nid}}}),
+                    json.dumps({"id": "1122", "restartPolicy": "unless-stopped", "mounts": mounts, "networks": {"bridge": {"NetworkID": bridge_nid}}}),
                 ]) + "\n", ""
             if v == "volume":
                 with dk_lock:
@@ -989,9 +994,9 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             hub_menu_btn_geometry_ok = bool(cdp.eval_js("(()=>{const btn=document.getElementById('hubMoreMenuBtn');const svg=btn?.querySelector('svg');if(!btn||!svg)return false;const br=btn.getBoundingClientRect(),sr=svg.getBoundingClientRect();return br.width>=34 && br.height>=34 && sr.width>=16 && sr.height>=16 && svg.querySelectorAll('line').length===3;})()"))
 
             # Verify Hub category segmented sliding thumb moves across full range without overflow, then restore 'all'
-            hub_slider_before = cdp.eval_js("(()=>{const seg=document.querySelector('.hg-toolbar-row .hg-segmented');const th=seg?.querySelector('.hg-sliding-thumb');const tabs=[...(seg?.querySelectorAll('[role=\"tab\"]')||[])];if(!seg||!th||tabs.length<2)return null;const t0=th.getBoundingClientRect().left;window.__hgSliderMaxOverflow=0;window.__hgSliderTracking=true;const probe=()=>{if(!window.__hgSliderTracking)return;window.__hgSliderMaxOverflow=Math.max(window.__hgSliderMaxOverflow,seg.scrollWidth-seg.clientWidth);requestAnimationFrame(probe);};requestAnimationFrame(probe);tabs[tabs.length-1].click();return {w:th.getBoundingClientRect().width,t0};})()")
+            hub_slider_before = cdp.eval_js("(()=>{const seg=document.querySelector('.hg-toolbar-row .hg-segmented');const th=seg?.querySelector('.hg-sliding-thumb');const radios=[...(seg?.querySelectorAll('[role=\"radio\"]')||[])];if(!seg||seg.getAttribute('role')!=='radiogroup'||!th||radios.length<2)return null;const t0=th.getBoundingClientRect().left;window.__hgSliderMaxOverflow=0;window.__hgSliderTracking=true;const probe=()=>{if(!window.__hgSliderTracking)return;window.__hgSliderMaxOverflow=Math.max(window.__hgSliderMaxOverflow,seg.scrollWidth-seg.clientWidth);requestAnimationFrame(probe);};requestAnimationFrame(probe);radios[radios.length-1].click();return {w:th.getBoundingClientRect().width,t0};})()")
             time.sleep(0.45)
-            hub_slider_moved = cdp.eval_js("(()=>{const seg=document.querySelector('.hg-toolbar-row .hg-segmented');const th=seg?.querySelector('.hg-sliding-thumb');const tabs=[...(seg?.querySelectorAll('[role=\"tab\"]')||[])];if(!seg||!th||!tabs.length)return null;const t1=th.getBoundingClientRect().left;tabs[0].click();return t1;})()")
+            hub_slider_moved = cdp.eval_js("(()=>{const seg=document.querySelector('.hg-toolbar-row .hg-segmented');const th=seg?.querySelector('.hg-sliding-thumb');const radios=[...(seg?.querySelectorAll('[role=\"radio\"]')||[])];if(!seg||!th||!radios.length)return null;const t1=th.getBoundingClientRect().left;radios[0].click();return t1;})()")
             time.sleep(0.45)
             hub_slider_max_overflow = cdp.eval_js("(()=>{window.__hgSliderTracking=false;return Number(window.__hgSliderMaxOverflow ?? 999);})()")
             hub_slider_ok = bool(isinstance(hub_slider_before, dict) and float(hub_slider_before.get("w", 0)) > 20 and isinstance(hub_slider_moved, (int, float)) and float(hub_slider_moved) > float(hub_slider_before.get("t0", 0)) + 20)
