@@ -13,7 +13,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Callable, Collection
 
-from ..security import SecurityBoundaryError
+from hub.security import SecurityBoundaryError
 
 DOCKER_ENGINE_API_VERSION = "v1.41"
 DEFAULT_DOCKER_SOCKET_CANDIDATES: tuple[str, ...] = ("/var/run/docker.sock", "/run/docker.sock")

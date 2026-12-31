@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 from hub import diagnostics, log_utils
 from hub.download_bridge import sanitize_export_filename
 from hub.security import SecurityBoundaryError
-from hub.services import dockerctl_service as docker
+from adapters.dockerctl.runtime.backend import dockerctl_service as docker
 from hub.services import cloudsync_service as cloud
 from hub.services import download_service as download
 from hub.services.download_service import _container_path_to_host_path

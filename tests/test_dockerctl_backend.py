@@ -31,14 +31,14 @@ from hub.notification_reporter import HubNotificationReporter
 from hub.notifications import InternalNotificationServer, NotificationCenter
 from hub.operations import DockerPullProgressParser
 from hub.security import DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json
-from hub.services import dockerctl_service
-from hub.services.docker_container_upgrade import (
+from adapters.dockerctl.runtime.backend import dockerctl_service
+from adapters.dockerctl.runtime.backend.docker_container_upgrade import (
     DockerEngineApiError,
     DockerEngineClient,
     build_recreate_spec,
     compute_healthcheck_timeout_sec,
 )
-from hub.services.dockerctl_service import (
+from adapters.dockerctl.runtime.backend.dockerctl_service import (
     DEFAULT_COMPOSE_ARM64_SHA256,
     DEFAULT_COMPOSE_ARM64_URL,
     DEFAULT_COMPOSE_VERSION,
@@ -621,7 +621,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             dk_k1.deploy_compose_stack(stack_name="media", yaml_text=y1)
             kv1_bytes = (kill_cmp / "media" / "compose.yaml").read_bytes()
             worker_code = (
-                "import sys, time\nfrom pathlib import Path\nfrom hub.services.dockerctl_service import DockerCtlBackend\n"
+                "import sys, time\nfrom pathlib import Path\nfrom adapters.dockerctl.runtime.backend.dockerctl_service import DockerCtlBackend\n"
                 "ready = Path(sys.argv[1])\n"
                 "def hang(argv, _t):\n"
                 "    if '-f' in argv and 'up' in argv:\n"
@@ -698,9 +698,9 @@ class DockerCtlBackendTest(unittest.TestCase):
                 "/usr/bin/suid": ("/usr/bin/suid", mk_stat(stat.S_IFREG | 0o4755, 0)),
             }
             with (
-                mock.patch("hub.services.dockerctl_service.os.lstat", side_effect=lambda p, *_: fake_fs[str(p).replace("\\", "/")][1]),
-                mock.patch("hub.services.dockerctl_service.os.path.realpath", side_effect=lambda p, *_: fake_fs.get(str(p).replace("\\", "/"), (str(p), None))[0]),
-                mock.patch("hub.services.dockerctl_service.os.access", return_value=True),
+                mock.patch("adapters.dockerctl.runtime.backend.dockerctl_service.os.lstat", side_effect=lambda p, *_: fake_fs[str(p).replace("\\", "/")][1]),
+                mock.patch("adapters.dockerctl.runtime.backend.dockerctl_service.os.path.realpath", side_effect=lambda p, *_: fake_fs.get(str(p).replace("\\", "/"), (str(p), None))[0]),
+                mock.patch("adapters.dockerctl.runtime.backend.dockerctl_service.os.access", return_value=True),
             ):
                 self.assertTrue(_is_trusted_host_compose_binary("/usr/bin/docker-compose", TRUSTED_EXTERNAL_COMPOSE_DIRS, enforce_posix_ownership=True))
                 self.assertTrue(_is_trusted_host_compose_binary("/bin/docker-compose", TRUSTED_EXTERNAL_COMPOSE_DIRS, enforce_posix_ownership=True))

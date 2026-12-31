@@ -57,9 +57,10 @@ from hub.server import (
     prepare_unix_socket_path,
     resolve_socket_gid,
 )
-from hub.services import cloudsync_service, dockerctl_service, download_service, webdav_service
+from adapters.dockerctl.runtime.backend import dockerctl_service
+from adapters.dockerctl.runtime.backend.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
+from hub.services import cloudsync_service, download_service, webdav_service
 from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
-from hub.services.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from hub.services.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer

@@ -48,8 +48,8 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterator, Mapping
 
-from ..download_labels import MANAGED_CONTAINER_LABEL_KEY
-from ..notification_reporter import HubNotificationReporter
+from hub.download_labels import MANAGED_CONTAINER_LABEL_KEY
+from hub.notification_reporter import HubNotificationReporter
 from .docker_container_upgrade import (
     BACKUP_NAME_MARKER,
     NO_HEALTHCHECK_STABILITY_SEC,
@@ -64,7 +64,7 @@ from .docker_container_upgrade import (
     collect_container_upgrade_risk_findings,
     compute_healthcheck_timeout_sec,
 )
-from ..operations import (
+from hub.operations import (
     ACTIVE_OP_STATUSES,
     DockerPullProgressParser,
     OperationConflictError,
@@ -74,8 +74,8 @@ from ..operations import (
     run_streaming_command,
     save_operation_state_snapshot,
 )
-from ..root_approval import PENDING_TTL_SEC as HOST_PRIVILEGE_PENDING_TTL_SEC, RootApprovalStore
-from ..security import (
+from hub.root_approval import PENDING_TTL_SEC as HOST_PRIVILEGE_PENDING_TTL_SEC, RootApprovalStore
+from hub.security import (
     DataPoolSandbox,
     SecurityBoundaryError,
     ZeroTrustPluginHTTPServer,
@@ -89,7 +89,7 @@ from ..security import (
 )
 
 try:
-    from .. import log_utils as _dk_log_utils
+    from hub import log_utils as _dk_log_utils
 except ImportError:  # pragma: no cover - isolated fallback
     _dk_log_utils = None  # type: ignore[assignment]
 

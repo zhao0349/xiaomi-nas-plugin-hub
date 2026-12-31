@@ -12,6 +12,7 @@
   "iconName": "dockerctl.icon",
   "runtime": {
     "runtime/server.py": "server.py",
+    "runtime/backend": "backend",
     "ui": "ui"
   },
   "vendorModules": [
@@ -21,9 +22,7 @@
     "hub/security.py",
     "hub/root_approval.py",
     "hub/notification_reporter.py",
-    "hub/operations.py",
-    "hub/services/docker_container_upgrade.py",
-    "hub/services/dockerctl_service.py"
+    "hub/operations.py"
   ],
   "ui": "ui",
   "serviceTemplate": "xiaomi-dockerctl.service",
