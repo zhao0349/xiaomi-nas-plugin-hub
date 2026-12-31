@@ -115,13 +115,6 @@ class RecordingHistory:
                     continue
                 if m_end > m_start:
                     motion_intervals.append((m_start, m_end))
-        cam_info = self.media._camera(cam)
-        if isinstance(cam_info, dict) and cam_info.get("recordingMode") == "motion":
-            for span in spans:
-                m_start = _utc(span["startTime"].replace("Z", "+00:00"))
-                m_end = _utc(span["endTime"].replace("Z", "+00:00"))
-                if m_end > m_start:
-                    motion_intervals.append((m_start, m_end))
         motion_intervals.sort(key=lambda pair: (pair[0], pair[1]))
         merged_motion = []
         for m_start, m_end in motion_intervals:

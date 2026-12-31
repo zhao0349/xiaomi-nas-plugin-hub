@@ -112,7 +112,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   const cooldownInvalid = invalidStorageInteger(alertCooldown, 1, 1440);
   const retentionError = '保留天数需为 1 至 3650 之间的整数';
   const thresholdError = '磁盘清理阈值需为 50 至 99 之间的整数';
-  const maxGbError = '录像库空间上限需为 0 至 100000 之间的整数 GB（0 表示不限制）';
+  const maxGbError = '录像库空间上限需为 0 至 100000 之间的整数 GiB（0 表示不限制）';
   const segmentError = '原片目标时长须为 30 到 600 之间的整数秒';
   const formErrorId = React.useId();
 
@@ -343,7 +343,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
             <div className="hg-wb-grid-2">
               <div>
                 <label className="hg-field-label" htmlFor="nvr-max-archive-gb">
-                  录像库空间上限（0–100000 GB，0 为不限制）
+                  录像库空间上限（0–100000 GiB，0 为不限制）
                 </label>
                 <HyperGlassNumberInput
                   id="nvr-max-archive-gb"
@@ -353,7 +353,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
                   min={0}
                   max={100000}
                   step={10}
-                  unit="GB"
+                  unit="GiB"
                   value={maxArchiveGb}
                   onChange={setMaxArchiveGb}
                 />
@@ -371,7 +371,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
             </div>
             {state.storage.maxArchiveGb ? (
               <p className="hg-field-hint hg-tabular-nums" data-testid="nvr-quota-usage-hint">
-                当前录像库上限：{state.storage.maxArchiveGb} GB（已用 {formatStorageCapacity(state.storage.recordingsBytes)}，超限时优先清理最早的已封口录像，同时保留磁盘安全阈值 {state.storage.diskThresholdPercent}% 作为兜底）。
+                当前录像库上限：{state.storage.maxArchiveGb} GiB（已用 {formatStorageCapacity(state.storage.recordingsBytes)}，超限时优先清理最早的已封口录像，同时保留磁盘安全阈值 {state.storage.diskThresholdPercent}% 作为兜底）。
               </p>
             ) : null}
             {poolTotal > 0 ? (

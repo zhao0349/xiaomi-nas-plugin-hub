@@ -27,8 +27,9 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from hub.security import (
-    DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json,
-    ensure_private_dir, read_private_json, resolve_data_owner_identity,
+    DataPoolSandbox, SecurityBoundaryError, atomic_write_private_bytes,
+    atomic_write_private_json, ensure_private_dir, read_private_json,
+    resolve_data_owner_identity,
 )
 from .nvr_alerts import DEFAULT_OFFLINE_GRACE_SECONDS, NvrAlertManager, normalize_alert_config
 from .nvr_quota import NvrQuotaPruner
@@ -61,6 +62,8 @@ CODECS = {"h264": "h264", "hevc": "h265"}
 STORAGE_CACHE_SECONDS = 30
 LIVE_CACHE_SECONDS = 2
 LIVE_STARTUP_GRACE_SECONDS = 10
+MOTION_EVENTS_MAX_BYTES = 1024 * 1024
+MOTION_EVENTS_MAX_PER_CAMERA = 5000
 
 
 class _EngineResponseError(SecurityBoundaryError):
@@ -766,7 +769,7 @@ class ManagedNvrEngine:
             if pid is not None and (now - self._last_live_poll) >= self._live_poll_interval:
                 self._last_live_poll = now
                 self._live_summary(pid)
-            if (now - self._last_quota_prune) >= self._quota_prune_interval:
+            if pid is not None and (now - self._last_quota_prune) >= self._quota_prune_interval:
                 self._last_quota_prune = now
                 self.quota_pruner.prune_once()
             self.shutdown.wait(1)
@@ -801,7 +804,20 @@ class ManagedNvrEngine:
         return {"alerts": alerts}
 
     def _load_motion_events(self):
-        raw = read_private_json(self.motion_events_file, {})
+        try:
+            raw = read_private_json(
+                self.motion_events_file,
+                {},
+                max_bytes=MOTION_EVENTS_MAX_BYTES,
+            )
+        except (SecurityBoundaryError, OSError, ValueError) as exc:
+            _log(
+                logging.WARNING,
+                "nvr_motion_events_load_failed",
+                exc_type=type(exc).__name__,
+                error_code=getattr(exc, "code", None),
+            )
+            return {}
         if not isinstance(raw, dict):
             return {}
         loaded = {}
@@ -814,11 +830,53 @@ class ManagedNvrEngine:
                         and isinstance(item.get("endTime"), str)):
                     valid.append({"startTime": item["startTime"], "endTime": item["endTime"]})
             if valid:
-                loaded[cam_id] = valid[-5000:]
+                loaded[cam_id] = valid[-MOTION_EVENTS_MAX_PER_CAMERA:]
         return loaded
 
+    def _encode_motion_events_bounded_locked(self) -> bytes:
+        for cid in list(self._motion_events.keys()):
+            if not self._motion_events[cid]:
+                del self._motion_events[cid]
+            elif len(self._motion_events[cid]) > MOTION_EVENTS_MAX_PER_CAMERA:
+                self._motion_events[cid] = self._motion_events[cid][-MOTION_EVENTS_MAX_PER_CAMERA:]
+
+        encoded = json.dumps(self._motion_events, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        while len(encoded) > MOTION_EVENTS_MAX_BYTES and self._motion_events:
+            all_items = [
+                (ev.get("endTime", ""), ev.get("startTime", ""), cid, idx)
+                for cid, items in self._motion_events.items()
+                for idx, ev in enumerate(items)
+            ]
+            total = len(all_items)
+            if total == 0:
+                self._motion_events.clear()
+                encoded = b"{}"
+                break
+            keep_ratio = min(0.95, (MOTION_EVENTS_MAX_BYTES * 0.92) / float(len(encoded)))
+            drop_count = max(1, total - int(total * keep_ratio))
+            all_items.sort()
+            drop_set = {(cid, idx) for _, _, cid, idx in all_items[:drop_count]}
+            trimmed = {}
+            for cid, items in self._motion_events.items():
+                kept = [ev for idx, ev in enumerate(items) if (cid, idx) not in drop_set]
+                if kept:
+                    trimmed[cid] = kept
+            self._motion_events = trimmed
+            encoded = json.dumps(self._motion_events, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return encoded
+
     def _save_motion_events_locked(self):
-        atomic_write_private_json(self.motion_events_file, self._motion_events)
+        encoded = self._encode_motion_events_bounded_locked()
+        try:
+            atomic_write_private_bytes(self.motion_events_file, encoded)
+        except (SecurityBoundaryError, OSError) as exc:
+            _log(
+                logging.WARNING,
+                "nvr_motion_events_save_failed",
+                exc_type=type(exc).__name__,
+                error_code=getattr(exc, "code", None),
+                errno=getattr(exc, "errno", None),
+            )
 
     def record_motion_event(self, camera_id: str, started_at: datetime, ended_at: datetime):
         start_utc = started_at.astimezone(timezone.utc)
@@ -832,7 +890,7 @@ class ManagedNvrEngine:
             events = [e for e in self._motion_events.get(camera_id, []) if e["endTime"] >= cutoff]
             events.append({"startTime": start_iso, "endTime": end_iso})
             events.sort(key=lambda item: (item["startTime"], item["endTime"]))
-            self._motion_events[camera_id] = events[-5000:]
+            self._motion_events[camera_id] = events[-MOTION_EVENTS_MAX_PER_CAMERA:]
             self._save_motion_events_locked()
 
     def _flush_active_motion(self, camera_id: str | None = None):

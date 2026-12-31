@@ -20,7 +20,7 @@ from hub.services.nvr_alerts import (
 )
 from hub.services.nvr_history import RecordingHistory
 from hub.services.nvr_media import NvrMedia
-from hub.services.nvr_quota import NvrQuotaPruner
+from hub.services.nvr_quota import BYTES_PER_GIB, NvrQuotaPruner
 
 
 class _FakeNotificationReporter:
@@ -431,6 +431,279 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
         cov = history.coverage({"cameraId": [cam_id], "from": [from_iso], "to": [to_iso]})
         self.assertTrue(len(cov["coverage"]) >= 1)
         self.assertTrue(len(cov["motionEvents"]) >= 1)
+
+    def test_quota_pruner_preserves_index_on_unlink_failure_and_missing_originals(self):
+        tracks = {"main": {"available": True, "videoCodec": "h264"}, "sub": {"available": False}}
+        with mock.patch.object(nvr_engine, "_probe_pair", return_value=tracks):
+            cam1 = self.engine.save_camera({"name": "院子", "mainUrl": "rtsp://192.168.8.20/main"})["camera"]["id"]
+
+        self.engine.configure_storage(
+            {
+                "recordingDir": "/nas/pool0/u01/data/clips",
+                "retentionDays": 30,
+                "diskThresholdPercent": 85,
+                "maxArchiveGb": 1,
+            }
+        )
+        now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+        missing_path = str(self.library / "missing_temp.mp4")  # not created on disk
+        fail_unlink_path = self._make_seg("unlink_err.mp4")
+        removable_path = self._make_seg("removable.mp4")
+        keep_path = self._make_seg("keep_newest.mp4")
+
+        times = [
+            ((now - timedelta(hours=4)).strftime("%Y-%m-%d %H:%M:%S"),
+             (now - timedelta(hours=4) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")),
+            ((now - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S"),
+             (now - timedelta(hours=3) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")),
+            ((now - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S"),
+             (now - timedelta(hours=2) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")),
+            ((now - timedelta(hours=1)).strftime("%Y-%m-%d %H:%M:%S"),
+             (now - timedelta(hours=1) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")),
+        ]
+        _create_recordings_db(
+            self.engine.database_path,
+            [
+                (cam1, missing_path, 600, "h264", *times[0]),
+                (cam1, fail_unlink_path, 600, "h264", *times[1]),
+                (cam1, removable_path, 600, "h264", *times[2]),
+                (cam1, keep_path, 600, "h264", *times[3]),
+            ],
+        )
+
+        real_unlink = nvr_engine.os.unlink
+
+        def flaky_unlink(path):
+            if str(path) == fail_unlink_path:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_unlink(path)
+
+        pruner = NvrQuotaPruner(self.engine, now_provider=lambda: now, bytes_per_gib=1800)
+        with mock.patch("hub.services.nvr_quota.os.unlink", side_effect=flaky_unlink):
+            result = pruner.prune_once()
+
+        # Only removable_path actually unlinked; missing and failed-unlink rows remain indexed and uncounted.
+        self.assertEqual(result["removed"], 1)
+        self.assertEqual(result["quotaRemoved"], 1)
+        self.assertEqual(result["freedBytes"], 600)
+        self.assertTrue(Path(fail_unlink_path).exists())
+        self.assertFalse(Path(removable_path).exists())
+        self.assertTrue(Path(keep_path).exists())
+
+        conn = sqlite3.connect(str(self.engine.database_path))
+        try:
+            remaining = {row[0] for row in conn.execute("SELECT file_path FROM recordings").fetchall()}
+        finally:
+            conn.close()
+        self.assertEqual(remaining, {missing_path, fail_unlink_path, keep_path})
+
+    def test_history_coverage_does_not_fabricate_motion_events_after_mode_switch(self):
+        tracks = {"main": {"available": True, "videoCodec": "h264"}, "sub": {"available": False}}
+        with mock.patch.object(nvr_engine, "_probe_pair", return_value=tracks):
+            cam_id = self.engine.save_camera(
+                {
+                    "name": "走廊",
+                    "mainUrl": "rtsp://192.168.31.52:554/stream1",
+                    "enabled": True,
+                    "recordingEnabled": True,
+                }
+            )["camera"]["id"]
+
+        now = datetime.now(timezone.utc)
+        from_dt = now - timedelta(hours=2)
+        to_dt = now + timedelta(hours=1)
+        from_iso = from_dt.isoformat().replace("+00:00", "Z")
+        to_iso = to_dt.isoformat().replace("+00:00", "Z")
+
+        from hub.services.nvr_history import _db_time as _hist_db_time
+        cam_dir = self.library / cam_id
+        cam_dir.mkdir(parents=True, exist_ok=True)
+        seg_file = cam_dir / "continuous_old.mp4"
+        seg_file.write_bytes(b"x" * 128)
+        t0 = _hist_db_time(now - timedelta(hours=1))
+        t1 = _hist_db_time(now - timedelta(minutes=30))
+        _create_recordings_db(
+            self.engine.database_path,
+            [(cam_id, str(seg_file), 128, "h264", t0, t1)],
+        )
+
+        # Switch camera from continuous to motion mode AFTER historical continuous recording.
+        with self.engine.lock:
+            self.engine.config["cameras"][cam_id]["recordingMode"] = "motion"
+
+        media = NvrMedia(self.engine, self.base / "cache")
+        self.addCleanup(media.close)
+        history = RecordingHistory(media)
+        cov = history.coverage({"cameraId": [cam_id], "from": [from_iso], "to": [to_iso]})
+        self.assertEqual(len(cov["coverage"]), 1)
+        self.assertEqual(cov["motionEvents"], [], "Old continuous recordings must not be fabricated as motion events")
+
+    def test_stopped_engine_and_unset_limits_do_not_run_redundant_cleanup(self):
+        tracks = {"main": {"available": True, "videoCodec": "h264"}, "sub": {"available": False}}
+        with mock.patch.object(nvr_engine, "_probe_pair", return_value=tracks):
+            cam1 = self.engine.save_camera({"name": "门口", "mainUrl": "rtsp://192.168.8.21/main"})["camera"]["id"]
+
+        now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+        old_seg = self._make_seg("old_global.mp4")
+        t_40d = (now - timedelta(days=40)).strftime("%Y-%m-%d %H:%M:%S")
+        t_40d_end = (now - timedelta(days=40) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")
+        _create_recordings_db(
+            self.engine.database_path,
+            [(cam1, old_seg, 1000, "h264", t_40d, t_40d_end)],
+        )
+
+        # No maxArchiveGb and no per-camera retention override -> reuse MiBeeNvr native cleanup (no-op here).
+        pruner = NvrQuotaPruner(self.engine, now_provider=lambda: now)
+        res = pruner.prune_once()
+        self.assertEqual(res["removed"], 0)
+        self.assertTrue(Path(old_seg).exists())
+
+        # Even with maxArchiveGb set while engine is stopped, _supervise() must not prune until started.
+        self.engine.configure_storage(
+            {
+                "recordingDir": "/nas/pool0/u01/data/clips",
+                "retentionDays": 30,
+                "diskThresholdPercent": 85,
+                "maxArchiveGb": 1,
+            }
+        )
+        self.engine._quota_prune_interval = 0.0
+        self.engine._last_quota_prune = 0.0
+        with mock.patch.object(self.engine.quota_pruner, "prune_once") as mocked_prune:
+            def stop_after_one_tick(_timeout):
+                self.engine.shutdown.set()
+                return True
+
+            with mock.patch.object(self.engine.shutdown, "wait", side_effect=stop_after_one_tick):
+                self.engine._supervise()
+        mocked_prune.assert_not_called()
+
+    def test_motion_events_write_and_read_limits_match_and_corrupt_file_does_not_block_init(self):
+        base_time = datetime.now(timezone.utc) - timedelta(days=1)
+        # Synthetic boundary: 2 cameras x 5000 normal events (previously 1,100,037 bytes > 1 MiB).
+        with self.engine._motion_lock:
+            for cam_idx in range(2):
+                cam_id = f"cam-synth-{cam_idx}"
+                self.engine._motion_events[cam_id] = [
+                    {
+                        "startTime": (base_time + timedelta(seconds=i * 10)).isoformat().replace("+00:00", "Z"),
+                        "endTime": (base_time + timedelta(seconds=i * 10 + 5)).isoformat().replace("+00:00", "Z"),
+                    }
+                    for i in range(nvr_engine.MOTION_EVENTS_MAX_PER_CAMERA)
+                ]
+            self.engine._save_motion_events_locked()
+
+        self.assertTrue(self.engine.motion_events_file.is_file())
+        self.assertLessEqual(
+            self.engine.motion_events_file.stat().st_size,
+            nvr_engine.MOTION_EVENTS_MAX_BYTES,
+        )
+
+        # Restarting engine on same state_dir must succeed cleanly.
+        restarted = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)
+        self.addCleanup(restarted.close)
+        self.assertTrue(len(restarted._motion_events) == 2)
+
+        # Even with 4 cameras x 5000 events, serialized size stays within MOTION_EVENTS_MAX_BYTES.
+        with restarted._motion_lock:
+            for cam_idx in range(4):
+                cam_id = f"cam-many-{cam_idx}"
+                restarted._motion_events[cam_id] = [
+                    {
+                        "startTime": (base_time + timedelta(seconds=i * 10)).isoformat().replace("+00:00", "Z"),
+                        "endTime": (base_time + timedelta(seconds=i * 10 + 5)).isoformat().replace("+00:00", "Z"),
+                    }
+                    for i in range(nvr_engine.MOTION_EVENTS_MAX_PER_CAMERA)
+                ]
+            restarted._save_motion_events_locked()
+        self.assertLessEqual(
+            restarted.motion_events_file.stat().st_size,
+            nvr_engine.MOTION_EVENTS_MAX_BYTES,
+        )
+
+        # Oversized or corrupted motion-events.json must not prevent engine initialization.
+        self.engine.motion_events_file.write_bytes(b"{" + b"x" * (nvr_engine.MOTION_EVENTS_MAX_BYTES + 1024))
+        recovered_oversize = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)
+        self.addCleanup(recovered_oversize.close)
+        self.assertEqual(recovered_oversize._motion_events, {})
+
+        self.engine.motion_events_file.write_text("{corrupt json", encoding="utf-8")
+        recovered_corrupt = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)
+        self.addCleanup(recovered_corrupt.close)
+        self.assertEqual(recovered_corrupt._motion_events, {})
+
+    def test_quota_pruner_dynamic_mid_pass_retention_and_fail_closed_on_error(self):
+        self.assertEqual(BYTES_PER_GIB, 1024 * 1024 * 1024)
+        tracks = {"main": {"available": True, "videoCodec": "h264"}, "sub": {"available": False}}
+        with mock.patch.object(nvr_engine, "_probe_pair", return_value=tracks):
+            cam1 = self.engine.save_camera({"name": "车库", "mainUrl": "rtsp://192.168.8.22/main"})["camera"]["id"]
+
+        self.engine.configure_storage(
+            {
+                "recordingDir": "/nas/pool0/u01/data/clips",
+                "retentionDays": 30,
+                "diskThresholdPercent": 85,
+                "maxArchiveGb": 1,
+            }
+        )
+        now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+        p1 = self._make_seg("dyn_1.mp4")
+        p2 = self._make_seg("dyn_2.mp4")
+        p3 = self._make_seg("dyn_3.mp4")
+        p4 = self._make_seg("dyn_4.mp4")
+        times = [
+            ((now - timedelta(hours=5 - i)).strftime("%Y-%m-%d %H:%M:%S"),
+             (now - timedelta(hours=5 - i) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S"))
+            for i in range(4)
+        ]
+        _create_recordings_db(
+            self.engine.database_path,
+            [
+                (cam1, p1, 600, "h264", *times[0]),  # id=1
+                (cam1, p2, 600, "h264", *times[1]),  # id=2
+                (cam1, p3, 600, "h264", *times[2]),  # id=3
+                (cam1, p4, 600, "h264", *times[3]),  # id=4
+            ],
+        )
+
+        # 1. Fail-closed when retention provider raises at start of pass -> nothing deleted.
+        failing_pruner = NvrQuotaPruner(
+            self.engine,
+            locked_ids_provider=mock.Mock(side_effect=RuntimeError("retention lock unavailable")),
+            now_provider=lambda: now,
+            bytes_per_gib=1000,
+        )
+        res_fail = failing_pruner.prune_once()
+        self.assertEqual(res_fail["removed"], 0)
+        self.assertTrue(all(Path(p).exists() for p in (p1, p2, p3, p4)))
+
+        # 2. Mid-pass new playback/export job locks id=2 after id=1 is checked; then id=3 fails retention read.
+        live_locked: set[str] = set()
+        calls = {"n": 0}
+
+        def dynamic_provider():
+            calls["n"] += 1
+            # Call 1: pre-flight check, Call 2: before id=1 -> unlocked.
+            # Call 3: before id=2 -> new playback job started locking id=2!
+            if calls["n"] == 3:
+                live_locked.add("2")
+            # Call 4: before id=3 -> simulate retention state read failure -> must abort pass!
+            if calls["n"] >= 4:
+                raise RuntimeError("mid-pass retention read error")
+            return set(live_locked)
+
+        dyn_pruner = NvrQuotaPruner(
+            self.engine,
+            locked_ids_provider=dynamic_provider,
+            now_provider=lambda: now,
+            bytes_per_gib=1000,
+        )
+        res_dyn = dyn_pruner.prune_once()
+        self.assertEqual(res_dyn["removed"], 1)
+        self.assertFalse(Path(p1).exists(), "id=1 was unlocked and should be pruned")
+        self.assertTrue(Path(p2).exists(), "id=2 became locked mid-pass and must be preserved")
+        self.assertTrue(Path(p3).exists(), "id=3 must be skipped after retention read error")
+        self.assertTrue(Path(p4).exists(), "id=4 must be preserved")
 
 
 if __name__ == "__main__":
