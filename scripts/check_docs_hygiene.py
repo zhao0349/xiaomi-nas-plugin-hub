@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check docs/VALIDATION.md and docs/HANDOFF.md for acceptance-log regressions."""
+"""Check docs/VALIDATION.md, docs/HANDOFF.md, and AGENTS.md for documentation hygiene regressions."""
 
 from __future__ import annotations
 
@@ -9,10 +9,18 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+AGENTS_REL = Path("AGENTS.md")
 VALIDATION_REL = Path("docs/VALIDATION.md")
 HANDOFF_REL = Path("docs/HANDOFF.md")
 COVERAGE_HEADING = "### RP05 实机覆盖与边界"
 MAX_INTRO_PROSE_LINES = 2
+REQUIRED_AGENTS_COMMANDS: tuple[str, ...] = (
+    "unittest discover -s tests",
+    "test_frontend_build_gate.py",
+    "npm run test:demo",
+    "scripts/check_docs_hygiene.py",
+    "git diff --check",
+)
 
 FORBIDDEN_REF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("PR # reference", re.compile(r"(?<![A-Za-z0-9_/.-])PR\s*#\d+\b", re.IGNORECASE)),
@@ -152,6 +160,15 @@ def _check_validation_coverage_section(lines: list[str]) -> list[str]:
     return errors
 
 
+def _check_agents_local_commands(text: str) -> list[str]:
+    rel = AGENTS_REL.as_posix()
+    return [
+        f"{rel}: missing required local verification command '{command}'"
+        for command in REQUIRED_AGENTS_COMMANDS
+        if command not in text
+    ]
+
+
 def check_docs_hygiene(repo_root: Path = REPO_ROOT) -> list[str]:
     errors: list[str] = []
     for rel in (VALIDATION_REL, HANDOFF_REL):
@@ -163,6 +180,12 @@ def check_docs_hygiene(repo_root: Path = REPO_ROOT) -> list[str]:
         errors.extend(_scan_forbidden_refs(rel, lines))
         if rel == VALIDATION_REL:
             errors.extend(_check_validation_coverage_section(lines))
+
+    agents_target = repo_root / AGENTS_REL
+    if not agents_target.is_file():
+        errors.append(f"{AGENTS_REL.as_posix()}: required file does not exist")
+    else:
+        errors.extend(_check_agents_local_commands(agents_target.read_text(encoding="utf-8")))
     return errors
 
 

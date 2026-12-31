@@ -6,9 +6,22 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from scripts.check_docs_hygiene import check_docs_hygiene
+from scripts.check_docs_hygiene import REQUIRED_AGENTS_COMMANDS, check_docs_hygiene
 from tests._helpers import REPO_ROOT
 
+
+VALID_AGENTS = """# AGENTS.md — Xiaomi NAS Plugin Hub
+
+## 5. 环境与工具约定
+
+### 常用本地验证命令
+
+- `python -X utf8 -m unittest discover -s tests -v`
+- `python -X utf8 -m unittest discover -s tests -p test_frontend_build_gate.py -v`
+- `npm run typecheck:demo && npm run build:demo && npm run test:demo`
+- `git diff --check`
+- `python -X utf8 scripts/check_docs_hygiene.py`
+"""
 
 VALID_HANDOFF = """# HANDOFF.md — 当前开发交接快照
 
@@ -39,11 +52,17 @@ VALID_VALIDATION = """# 验证基线与测试规范
 """
 
 
-def _write_docs(root: Path, validation_text: str = VALID_VALIDATION, handoff_text: str = VALID_HANDOFF) -> None:
+def _write_docs(
+    root: Path,
+    validation_text: str = VALID_VALIDATION,
+    handoff_text: str = VALID_HANDOFF,
+    agents_text: str = VALID_AGENTS,
+) -> None:
     docs = root / "docs"
     docs.mkdir(parents=True, exist_ok=True)
     (docs / "VALIDATION.md").write_text(validation_text, encoding="utf-8")
     (docs / "HANDOFF.md").write_text(handoff_text, encoding="utf-8")
+    (root / "AGENTS.md").write_text(agents_text, encoding="utf-8")
 
 
 class DocsHygieneTest(unittest.TestCase):
@@ -112,4 +131,26 @@ class DocsHygieneTest(unittest.TestCase):
                 self.assertTrue(
                     any(expected_msg in err for err in errors),
                     f"expected '{expected_msg}' in errors for {label}, got {errors}",
+                )
+
+    def test_enforces_agents_local_verification_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_docs(root)
+            (root / "AGENTS.md").unlink()
+            errors = check_docs_hygiene(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("AGENTS.md: required file does not exist", errors[0])
+
+        for command in REQUIRED_AGENTS_COMMANDS:
+            with self.subTest(missing=command), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                stripped = "\n".join(
+                    line for line in VALID_AGENTS.splitlines() if command not in line
+                )
+                _write_docs(root, agents_text=stripped)
+                errors = check_docs_hygiene(root)
+                self.assertTrue(
+                    any(command in err for err in errors),
+                    f"expected missing command '{command}' in errors, got {errors}",
                 )

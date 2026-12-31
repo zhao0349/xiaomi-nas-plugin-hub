@@ -70,3 +70,13 @@
 - 本地 Windows 开发环境默认优先使用 PowerShell 7（`pwsh`）执行命令与脚本。
 - Hub、插件和 Windows 伴侣各自需要升版时，默认只将 `x.y.z` 中的补丁版本号 `z` 加一。仅在机主明确要求时提高主版本号 `x` 或次版本号 `y`。
 - 涉及真实设备变更、版本发布或破坏性清理时，严格控制在机主已明确授权的范围内；超出授权必须先确认，已授权操作不重复打断确认。
+
+### 常用本地验证命令
+
+提交与推送前，按本次改动范围在仓库根目录运行对应的本地检查；离线目录打包签名与完整 CI 路径触发规则见 [`CONTRIBUTING.md`](CONTRIBUTING.md) 和 [`docs/VALIDATION.md`](docs/VALIDATION.md)：
+
+- **完整 Python 与前端单测**：运行 `python -X utf8 -m unittest discover -s tests -v`（涵盖前端单测、类型检查、构建及产物比对）。
+- **仅验证前端构建门禁**：运行 `python -X utf8 -m unittest discover -s tests -p test_frontend_build_gate.py -v`。
+- **演示站兼容与构建校验**：涉及前端或 `demo/` 改动时，运行 `npm run typecheck:demo && npm run build:demo && npm run test:demo`。
+- **UI 四环境浏览器走查**：涉及界面、样式或交互改动时，运行 `python3 -X utf8 scripts/ui_smoke_walkthrough.py --output-dir <tmp-dir> --strict`。
+- **文档规范、空白与隐私扫描**：任何改动（含纯文档 PR）在提交前运行 `git diff --check`、`python -X utf8 scripts/check_docs_hygiene.py` 与 `python -X utf8 scripts/verify_release.py --scan-source-only`。
