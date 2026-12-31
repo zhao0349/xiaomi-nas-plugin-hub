@@ -15,6 +15,7 @@ import { mcbGet, mcbPost } from './micloudbackup/client';
 import { useRebuildReport } from './micloudbackup/RebuildReportAction';
 import { FailedItemsModal } from './micloudbackup/FailedItemsModal';
 import { computeTaskOverlaps, formatOverlapLabelPreview } from './micloudbackup/overlap';
+import { TaskRunStatus } from './micloudbackup/TaskRunStatus';
 import { TaskModal } from './micloudbackup/TaskModal';
 import { computeLatestVerifyRunMarker, VerifyModal } from './micloudbackup/VerifyModal';
 import {
@@ -641,9 +642,6 @@ export function MiCloudBackupWorkbench() {
                 const isStructured = isNote || isContact || isSms || isCalllog;
                 const rtSupported = isRealtimeSupportedTaskType(task.taskType);
                 const overlapUnit = isRecorder ? '个分类' : isDrive ? '项范围' : isStructured ? '项' : '个相册';
-                const stMeta = runStatusMeta(
-                  task.runtimeState !== 'idle' ? task.runtimeState : task.lastRunStatus,
-                );
                 const prog = task.progress;
                 const phaseLabel = prog?.phase === 'scanning'
                   ? isRecorder ? '正在扫描云端录音'
@@ -779,7 +777,7 @@ export function MiCloudBackupWorkbench() {
                             {task.rebuildPending && <span className="mcb-badge mcb-badge-warning">
                               {task.runtimeState === 'idle' ? '待继续重建' : '原位重建'}
                             </span>}
-                            <span className={`mcb-badge mcb-badge-${stMeta.tone}`}>{stMeta.label}</span>
+                            <TaskRunStatus task={task} onInspect={setFailedTaskId} />
                           </div>
                         </div>
                         <span className="mcb-card-sub">{task.accountLabel}</span>
@@ -813,17 +811,6 @@ export function MiCloudBackupWorkbench() {
                         >
                           {verifyAnomaly > 0 ? `校验 (${verifyAnomaly})` : '校验'}
                         </button>
-                        {task.failedCount > 0 ? (
-                          <button
-                            type="button"
-                            className="hg-btn hg-btn-sm"
-                            onClick={() => setFailedTaskId(task.id)}
-                            id={`mcb-failed-btn-${task.id}`}
-                            data-testid={`mcb-failed-btn-${task.id}`}
-                          >
-                            失败项 ({task.failedCount})
-                          </button>
-                        ) : null}
                         <button
                           type="button"
                           className="hg-btn hg-btn-sm"
