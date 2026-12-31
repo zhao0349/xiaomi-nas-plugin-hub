@@ -24,7 +24,7 @@ const DEFAULT_CHART_WIDTH = 760;
 const DESKTOP_CHART_HEIGHT = 230;
 const MOBILE_CHART_HEIGHT = 195;
 
-export const InteractiveChart: React.FC<InteractiveChartProps> = ({
+const InteractiveChartBase: React.FC<InteractiveChartProps> = ({
   points,
   activeMetric,
   onMetricChange,
@@ -47,6 +47,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
   // Preserve user-pinned and hovered/scrubbed sample timestamps cleanly
   const [pinnedAt, setPinnedAt] = useState<number | null>(null);
   const [hoveredAt, setHoveredAt] = useState<number | null>(null);
+  const [sliderFocused, setSliderFocused] = useState<boolean>(false);
 
   const lastTouchActionAtRef = useRef<number>(0);
 
@@ -385,28 +386,53 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     setPinnedAt(nearest.at);
   };
 
-  const handleKeyDown = (event: React.KeyboardEvent<SVGSVGElement>) => {
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
     if (geometry.plottedPoints.length === 0) {
       return;
     }
     const currentIdx = activePoint
       ? geometry.plottedPoints.findIndex((pt) => pt.at === activePoint.at)
       : geometry.plottedPoints.length - 1;
-    if (event.key === 'ArrowLeft') {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
       event.preventDefault();
       const nextIdx = Math.max(0, currentIdx - 1);
+      setSliderFocused(true);
       setHoveredAt(null);
       setPinnedAt(geometry.plottedPoints[nextIdx].at);
-    } else if (event.key === 'ArrowRight') {
+    } else if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
       event.preventDefault();
       const nextIdx = Math.min(geometry.plottedPoints.length - 1, currentIdx + 1);
+      setSliderFocused(true);
       setHoveredAt(null);
       setPinnedAt(geometry.plottedPoints[nextIdx].at);
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      setSliderFocused(true);
+      setHoveredAt(null);
+      setPinnedAt(geometry.plottedPoints[0].at);
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      setSliderFocused(true);
+      setHoveredAt(null);
+      setPinnedAt(geometry.plottedPoints[geometry.plottedPoints.length - 1].at);
     } else if (event.key === 'Escape') {
       setPinnedAt(null);
       setHoveredAt(null);
     }
   };
+
+  const sliderPoint =
+    activePoint ?? latestPoint ?? geometry.plottedPoints[geometry.plottedPoints.length - 1] ?? null;
+  const sliderIndex = sliderPoint
+    ? Math.max(
+        0,
+        geometry.plottedPoints.findIndex((pt) => pt.at === sliderPoint.at),
+      )
+    : 0;
+  const sliderPosition = geometry.plottedPoints.length > 0 ? sliderIndex + 1 : 0;
+  const sliderValueText = sliderPoint
+    ? `第 ${sliderPosition} / ${geometry.plottedPoints.length} 点，${sliderPoint.timeLabel}，${geometry.metric.label} ${sliderPoint.formattedValue}`
+    : undefined;
 
   return (
     <div className="hg-chart-shell">
@@ -449,20 +475,31 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
           </div>
         ) : (
           <div ref={canvasBoxRef} className="hg-chart-canvas-wrap">
-            <svg
-              id="historySvg"
-              ref={svgRef}
-              viewBox={`0 0 ${geometry.width} ${geometry.height}`}
-              style={{ width: '100%', height: `${geometry.height}px` }}
-              className="hg-chart-svg"
-              role="img"
+            <div
+              className="hg-chart-slider"
+              role="slider"
               tabIndex={0}
               aria-label={`24 小时 ${geometry.metric.label} 趋势图，共 ${geometry.plottedPoints.length} 个采样点`}
-              onMouseMove={handleMouseMove}
-              onMouseLeave={handleMouseLeave}
-              onClick={handleClick}
+              aria-orientation="horizontal"
+              aria-valuemin={1}
+              aria-valuemax={geometry.plottedPoints.length}
+              aria-valuenow={sliderPosition}
+              aria-valuetext={sliderValueText}
               onKeyDown={handleKeyDown}
+              onFocus={() => setSliderFocused(true)}
+              onBlur={() => setSliderFocused(false)}
             >
+              <svg
+                id="historySvg"
+                ref={svgRef}
+                viewBox={`0 0 ${geometry.width} ${geometry.height}`}
+                style={{ width: '100%', height: `${geometry.height}px` }}
+                className="hg-chart-svg"
+                aria-hidden="true"
+                onMouseMove={handleMouseMove}
+                onMouseLeave={handleMouseLeave}
+                onClick={handleClick}
+              >
             <defs>
               <linearGradient id={`area-${gradientId}`} x1="0" y1="0" x2="0" y2="1">
                 <stop offset="0%" stopColor="var(--accent-primary)" stopOpacity="0.28" />
@@ -564,18 +601,19 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                 )}
               </>
             )}
-          </svg>
+            </svg>
+            </div>
 
-          {activePoint && popoverLayout ? (
-            <div
-              className={`hg-chart-popover is-${popoverLayout.placement} hg-tabular-nums`}
-              style={{
-                left: `${popoverLayout.leftPx}px`,
-                top: `${popoverLayout.topPx}px`,
-              }}
-              role="status"
-              data-testid="chart-inspection-popover"
-            >
+            {activePoint && popoverLayout ? (
+              <div
+                className={`hg-chart-popover is-${popoverLayout.placement} hg-tabular-nums`}
+                style={{
+                  left: `${popoverLayout.leftPx}px`,
+                  top: `${popoverLayout.topPx}px`,
+                }}
+                role={sliderFocused ? undefined : 'status'}
+                data-testid="chart-inspection-popover"
+              >
               <div className="hg-chart-popover-head">
                 <span className="hg-chart-popover-metric">{geometry.metric.label}</span>
                 {pinnedAt !== null ? (
@@ -608,3 +646,6 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     </div>
   );
 };
+
+export const InteractiveChart = React.memo(InteractiveChartBase);
+InteractiveChart.displayName = 'InteractiveChart';

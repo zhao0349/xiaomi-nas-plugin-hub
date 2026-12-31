@@ -141,7 +141,7 @@ export function WebdavRemotePanel() {
 
   return <section className="hg-dm-panel" aria-label="远程访问">
     <div className="hg-dm-panel-head">
-      <h3 className="hg-dm-panel-title">远程访问</h3>
+      <h2 className="hg-dm-panel-title">远程访问</h2>
       {saved && <span className={`hg-dm-status-pill ${pillTone}`}>{labels[saved.status] || saved.status}</span>}
     </div>
     <form onSubmit={save} style={{ display: 'grid', gap: 14 }}>
