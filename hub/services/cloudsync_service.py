@@ -1326,7 +1326,7 @@ class _ShardedTransferLedger:
                 return True
             if not self._ensure_header_persisted_locked():
                 return False
-            if not self._journal_tail_verified and self._journal_bytes > 0:
+            if not self._journal_tail_verified:
                 existing_raw = self.guard.read_upload_state_bytes(
                     TRANSFER_LEDGER_JOURNAL_KEY,
                     upload_state_factory=self.upload_state_factory,
@@ -1336,24 +1336,30 @@ class _ShardedTransferLedger:
                         return False
                     self._journal_bytes = 0
                     self._journal_tail_verified = True
-                elif _journal_has_truncated_tail(existing_raw):
-                    # Compact recovered valid state + pending ops into v2 shards before removing the broken tail,
-                    # so a truncated trailing record can never become an unrecoverable middle record on future appends.
-                    return self.compact()
                 else:
+                    self._journal_bytes = len(existing_raw)
+                    if _journal_has_truncated_tail(existing_raw):
+                        # Compact recovered valid state + pending ops into v2 shards before removing the broken tail,
+                        # so a truncated trailing record can never become an unrecoverable middle record on future appends.
+                        return self.compact()
                     self._journal_tail_verified = True
             batch = self._pending_ops
             encoded_line = _encode_bounded_private_json(
                 {"ops": batch},
                 max_bytes=self.guard.max_state_bytes,
             )
-            if self._journal_bytes + len(encoded_line) > self.guard.max_state_bytes:
+            prefix_bytes = 1 if self._journal_bytes > 0 else 0
+            if self._journal_bytes + prefix_bytes + len(encoded_line) > self.guard.max_state_bytes:
                 return self.compact()
-            new_size = self.guard.append_upload_state_bytes(
-                TRANSFER_LEDGER_JOURNAL_KEY,
-                encoded_line,
-                upload_state_factory=self.upload_state_factory,
-            )
+            try:
+                new_size = self.guard.append_upload_state_bytes(
+                    TRANSFER_LEDGER_JOURNAL_KEY,
+                    encoded_line,
+                    upload_state_factory=self.upload_state_factory,
+                )
+            except OSError:
+                self._journal_tail_verified = False
+                raise
             if new_size is None:
                 return False
             self._journal_bytes = new_size
@@ -7814,16 +7820,36 @@ class CloudSyncBackend:
                         return
                     cur_acct = self._state["accounts"][account_id]
                     cur_task = next(t for t in cur_acct.get("tasks", []) if t["id"] == task_id)
-                    cur_offset = int(cur_task.get("checkpointOffsetBytes", 0))
-                    cur_pct = int(cur_task.get("percent", 0))
+                    ckpts = cur_acct.setdefault("checkpoints", {})
+                    prev_ckpt = ckpts.get(task_id)
+                    ledger_unflushed = (
+                        job_io_guard.has_unflushed_ledger_failure()
+                        or job_io_guard.has_pending_ledger_changes()
+                    )
+                    if ledger_unflushed:
+                        cur_offset, cur_pct = self._resolve_confirmed_checkpoint_locked(
+                            account_id,
+                            cur_task,
+                            prev_ckpt if isinstance(prev_ckpt, dict) else None,
+                        )
+                        cur_task["checkpointOffsetBytes"] = cur_offset
+                        cur_task["percent"] = cur_pct
+                    else:
+                        cur_offset = int(cur_task.get("checkpointOffsetBytes", 0))
+                        cur_pct = int(cur_task.get("percent", 0))
                     cur_task["status"] = "paused"
                     cur_task["serverConfirmedCompleted"] = False
                     if isinstance(exc, (CloudProviderError, SecurityBoundaryError)):
                         err_summary = exc.message
                     else:
                         err_summary = f"本地文件或存储读写异常 ({exc.strerror or type(exc).__name__})"
-                    cur_task["lastRunText"] = f"同步中断已保存断点：{err_summary}"
-                    cur_acct.setdefault("checkpoints", {})[task_id] = {
+                    if ledger_unflushed:
+                        cur_task["lastRunText"] = (
+                            f"同步中断（账本落盘未确认，断点已回退至上次已保存进度）：{err_summary}"
+                        )
+                    else:
+                        cur_task["lastRunText"] = f"同步中断已保存断点：{err_summary}"
+                    ckpts[task_id] = {
                         "offsetBytes": cur_offset,
                         "percent": cur_pct,
                         "savedAt": int(self.wall_clock()),
@@ -7876,12 +7902,32 @@ class CloudSyncBackend:
                         return
                     cur_acct = self._state["accounts"][account_id]
                     cur_task = next(t for t in cur_acct.get("tasks", []) if t["id"] == task_id)
-                    cur_offset = int(cur_task.get("checkpointOffsetBytes", 0))
-                    cur_pct = int(cur_task.get("percent", 0))
+                    ckpts = cur_acct.setdefault("checkpoints", {})
+                    prev_ckpt = ckpts.get(task_id)
+                    ledger_unflushed = (
+                        job_io_guard.has_unflushed_ledger_failure()
+                        or job_io_guard.has_pending_ledger_changes()
+                    )
+                    if ledger_unflushed:
+                        cur_offset, cur_pct = self._resolve_confirmed_checkpoint_locked(
+                            account_id,
+                            cur_task,
+                            prev_ckpt if isinstance(prev_ckpt, dict) else None,
+                        )
+                        cur_task["checkpointOffsetBytes"] = cur_offset
+                        cur_task["percent"] = cur_pct
+                    else:
+                        cur_offset = int(cur_task.get("checkpointOffsetBytes", 0))
+                        cur_pct = int(cur_task.get("percent", 0))
                     cur_task["status"] = "paused"
                     cur_task["serverConfirmedCompleted"] = False
-                    cur_task["lastRunText"] = f"同步中断已保存断点：后台传输出现未预期异常 ({type(exc).__name__})"
-                    cur_acct.setdefault("checkpoints", {})[task_id] = {
+                    if ledger_unflushed:
+                        cur_task["lastRunText"] = (
+                            f"同步中断（账本落盘未确认，断点已回退至上次已保存进度）：后台传输出现未预期异常 ({type(exc).__name__})"
+                        )
+                    else:
+                        cur_task["lastRunText"] = f"同步中断已保存断点：后台传输出现未预期异常 ({type(exc).__name__})"
+                    ckpts[task_id] = {
                         "offsetBytes": cur_offset,
                         "percent": cur_pct,
                         "savedAt": int(self.wall_clock()),

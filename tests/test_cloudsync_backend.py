@@ -2381,6 +2381,350 @@ class CloudSyncBackendTest(unittest.TestCase):
                     release_worker.set()
                     backend.close()
 
+    def test_ledger_journal_same_process_partial_write_enospc_retry_and_reopen(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guard = TransferIoGuard()
+            real_os_write = os.write
+
+            with self.subTest("after_saved_a_partial_write_b_enospc_same_process_retry"):
+                vdir = root / "partial-b"
+                vdir.mkdir()
+                fac = lambda k, d=vdir: d / f"{k}.upload-session.json"
+                ledger = cs_mod._ShardedTransferLedger(
+                    direction="upload",
+                    guard=guard,
+                    upload_state_factory=fac,
+                    completed_files={},
+                    partial_files=set(),
+                )
+                self.assertTrue(ledger.record_completed("a.bin", {"size": 1, "sha1": "1" * 40}))
+                self.assertTrue(ledger.flush())
+                self.assertTrue(ledger._journal_tail_verified)
+
+                self.assertTrue(ledger.record_completed("b.bin", {"size": 2, "sha1": "2" * 40}))
+                write_calls = {"n": 0}
+
+                def _partial_then_enospc(fd: int, data: bytes) -> int:
+                    write_calls["n"] += 1
+                    if write_calls["n"] == 1:
+                        return real_os_write(fd, data[:8])
+                    raise OSError(errno.ENOSPC, "No space left on device")
+
+                with mock.patch.object(cs_mod.os, "write", side_effect=_partial_then_enospc):
+                    with self.assertRaises(OSError) as ctx_err:
+                        ledger.flush()
+                self.assertEqual(ctx_err.exception.errno, errno.ENOSPC)
+                self.assertFalse(ledger._journal_tail_verified)
+
+                # Same-process retry after space recovers must inspect disk tail and compact cleanly
+                self.assertTrue(ledger.flush())
+
+                # Reopening the ledger must succeed with both A and B (no CORRUPTED_STATE_JSON)
+                reopened = guard.read_transfer_ledger(upload_state_factory=fac)
+                self.assertEqual(
+                    reopened["completedFiles"],
+                    {
+                        "a.bin": {"size": 1, "sha1": "1" * 40},
+                        "b.bin": {"size": 2, "sha1": "2" * 40},
+                    },
+                )
+
+            with self.subTest("first_write_partial_enospc_with_zero_cached_bytes"):
+                vdir = root / "partial-first"
+                vdir.mkdir()
+                fac = lambda k, d=vdir: d / f"{k}.upload-session.json"
+                ledger = cs_mod._ShardedTransferLedger(
+                    direction="upload",
+                    guard=guard,
+                    upload_state_factory=fac,
+                    completed_files={},
+                    partial_files=set(),
+                )
+                self.assertEqual(ledger._journal_bytes, 0)
+                self.assertTrue(ledger._journal_tail_verified)
+
+                self.assertTrue(ledger.record_completed("a.bin", {"size": 1, "sha1": "1" * 40}))
+                # Persist v2 header first so the os.write patch targets the very first journal append
+                self.assertTrue(ledger._ensure_header_persisted_locked())
+                write_calls = {"n": 0}
+
+                def _first_partial_then_enospc(fd: int, data: bytes) -> int:
+                    write_calls["n"] += 1
+                    if write_calls["n"] == 1:
+                        return real_os_write(fd, data[:8])
+                    raise OSError(errno.ENOSPC, "No space left on device")
+
+                with mock.patch.object(cs_mod.os, "write", side_effect=_first_partial_then_enospc):
+                    with self.assertRaises(OSError) as ctx_err:
+                        ledger.flush()
+                self.assertEqual(ctx_err.exception.errno, errno.ENOSPC)
+                self.assertEqual(ledger._journal_bytes, 0)
+                self.assertFalse(ledger._journal_tail_verified)
+                self.assertEqual(fac(cs_mod.TRANSFER_LEDGER_JOURNAL_KEY).stat().st_size, 8)
+
+                # Same-process retry must NOT rely on cached _journal_bytes > 0; must read actual file and recover
+                self.assertTrue(ledger.flush())
+
+                reopened = guard.read_transfer_ledger(upload_state_factory=fac)
+                self.assertEqual(
+                    reopened["completedFiles"],
+                    {"a.bin": {"size": 1, "sha1": "1" * 40}},
+                )
+
+    def test_error_pause_checkpoint_rolls_back_on_unflushed_ledger_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool"
+            data_root = pool_mount / "u10001" / "data" / "sync-src"
+            data_root.mkdir(parents=True)
+            (data_root / "a.bin").write_bytes(b"a")
+            (data_root / "b.bin").write_bytes(b"b")
+
+            def _read_task_ledger(backend: CloudSyncBackend, account_id: str, task_id: str) -> dict[str, Any]:
+                acct_slug = backend._account_storage_slug(account_id)
+                partials_dir = backend.state_dir / "accounts" / acct_slug / "partials"
+                fac = lambda k: partials_dir / f"{task_id}-{k}.upload-session.json"
+                return TransferIoGuard().read_transfer_ledger(upload_state_factory=fac)
+
+            def _wait_task_paused(backend: CloudSyncBackend, task_id: str, timeout: float = 3.0) -> dict[str, Any]:
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    state = backend.get_status()
+                    task = next((t for t in state["tasks"] if t["id"] == task_id), None)
+                    if task is not None and task.get("status") == "paused":
+                        return task
+                    time.sleep(0.02)
+                self.fail("task did not transition to paused within timeout")
+
+            tc = self
+
+            with self.subTest("append_failure_and_exit_flush_failure_roll_back_to_confirmed_a"):
+                st_dir = root / "err-pause-fail-state"
+                real_append = cs_mod._append_bounded_private_bytes
+                fail_append = {"on": False}
+
+                def _maybe_fail_append(*args: Any, **kwargs: Any) -> int:
+                    if fail_append["on"]:
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    return real_append(*args, **kwargs)
+
+                class AutoFlushFailGw(StubCloudGateway):
+                    def execute_resumable_sync(self, **kw: Any) -> dict[str, Any]:
+                        guard = kw["io_guard"]
+                        ufac = kw["upload_state_factory"]
+                        progress_cb = kw["progress_callback"]
+                        ledger = cs_mod._ShardedTransferLedger(
+                            direction="upload",
+                            guard=guard,
+                            upload_state_factory=ufac,
+                            completed_files={},
+                            partial_files=set(),
+                        )
+                        with mock.patch.object(
+                            cs_mod,
+                            "_append_bounded_private_bytes",
+                            side_effect=_maybe_fail_append,
+                        ):
+                            with guard.bind_transfer_ledger(ledger):
+                                # Complete A, flush A, report confirmed 1 byte
+                                tc.assertTrue(ledger.record_completed("a.bin", {"size": 1, "sha1": "1" * 40}))
+                                tc.assertTrue(ledger.flush())
+                                tc.assertTrue(progress_cb(50, 1, False))
+                                # Complete B (buffered) and advance progress to 2 bytes (unconfirmed)
+                                tc.assertTrue(ledger.record_completed("b.bin", {"size": 1, "sha1": "2" * 40}))
+                                tc.assertTrue(ledger.has_pending_changes())
+                                tc.assertTrue(progress_cb(80, 2, False))
+                                # Both auto-save flush and bind_transfer_ledger exit flush fail with ENOSPC
+                                fail_append["on"] = True
+                                ledger.flush()
+                        return {"aborted": False, "offsetBytes": 2}
+
+                gw = AutoFlushFailGw()
+                backend = CloudSyncBackend(
+                    provider_id="115sync",
+                    state_dir=st_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=gw,
+                    start_workers=True,
+                )
+                try:
+                    _connect_stub(backend, gw, account_id="acct-err-fail")
+                    created = backend.create_task(
+                        name="ErrPauseFail",
+                        direction="upload",
+                        nas_path="/nas/pool0/u10001/data/sync-src",
+                        cloud_path="/Backup",
+                        schedule="manual",
+                    )
+                    tid = created["id"]
+                    backend.mutate_task(task_id=tid, action="run_now")
+                    paused_task = _wait_task_paused(backend, tid)
+
+                    self.assertEqual(paused_task["checkpointOffsetBytes"], 1)
+                    self.assertEqual(paused_task["percent"], 50)
+                    self.assertNotIn("已保存断点", paused_task["lastRunText"])
+                    self.assertNotIn("断点已保存", paused_task["lastRunText"])
+                    self.assertIn("No space left on device", paused_task["lastRunText"])
+
+                    ckpt = backend._state["accounts"]["acct-err-fail"]["checkpoints"][tid]
+                    self.assertEqual(ckpt["offsetBytes"], 1)
+                    self.assertEqual(ckpt["percent"], 50)
+
+                    persisted_ledger = _read_task_ledger(backend, "acct-err-fail", tid)
+                    ledger_bytes = sum(
+                        int(v.get("size", 0)) for v in (persisted_ledger.get("completedFiles") or {}).values()
+                    )
+                    self.assertEqual(set((persisted_ledger.get("completedFiles") or {}).keys()), {"a.bin"})
+                    self.assertEqual(ledger_bytes, 1)
+                finally:
+                    backend.close()
+
+            with self.subTest("normal_error_with_successful_exit_flush_keeps_both_at_2"):
+                st_dir = root / "err-pause-ok-state"
+
+                class NormalErrorFlushOkGw(StubCloudGateway):
+                    def execute_resumable_sync(self, **kw: Any) -> dict[str, Any]:
+                        guard = kw["io_guard"]
+                        ufac = kw["upload_state_factory"]
+                        progress_cb = kw["progress_callback"]
+                        ledger = cs_mod._ShardedTransferLedger(
+                            direction="upload",
+                            guard=guard,
+                            upload_state_factory=ufac,
+                            completed_files={},
+                            partial_files=set(),
+                        )
+                        with guard.bind_transfer_ledger(ledger):
+                            tc.assertTrue(ledger.record_completed("a.bin", {"size": 1, "sha1": "1" * 40}))
+                            tc.assertTrue(ledger.flush())
+                            tc.assertTrue(progress_cb(50, 1, False))
+                            tc.assertTrue(ledger.record_completed("b.bin", {"size": 1, "sha1": "2" * 40}))
+                            tc.assertTrue(ledger.has_pending_changes())
+                            tc.assertTrue(progress_cb(80, 2, False))
+                            raise CloudProviderError("network_unreachable", "模拟网络波动")
+                        return {"aborted": False, "offsetBytes": 2}
+
+                gw = NormalErrorFlushOkGw()
+                backend = CloudSyncBackend(
+                    provider_id="115sync",
+                    state_dir=st_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=gw,
+                    start_workers=True,
+                )
+                try:
+                    _connect_stub(backend, gw, account_id="acct-err-ok")
+                    created = backend.create_task(
+                        name="ErrPauseOK",
+                        direction="upload",
+                        nas_path="/nas/pool0/u10001/data/sync-src",
+                        cloud_path="/Backup",
+                        schedule="manual",
+                    )
+                    tid = created["id"]
+                    backend.mutate_task(task_id=tid, action="run_now")
+                    paused_task = _wait_task_paused(backend, tid)
+
+                    self.assertEqual(paused_task["checkpointOffsetBytes"], 2)
+                    self.assertEqual(paused_task["percent"], 80)
+                    self.assertIn("同步中断已保存断点", paused_task["lastRunText"])
+                    self.assertIn("模拟网络波动", paused_task["lastRunText"])
+
+                    ckpt = backend._state["accounts"]["acct-err-ok"]["checkpoints"][tid]
+                    self.assertEqual(ckpt["offsetBytes"], 2)
+                    self.assertEqual(ckpt["percent"], 80)
+
+                    persisted_ledger = _read_task_ledger(backend, "acct-err-ok", tid)
+                    ledger_bytes = sum(
+                        int(v.get("size", 0)) for v in (persisted_ledger.get("completedFiles") or {}).values()
+                    )
+                    self.assertEqual(set((persisted_ledger.get("completedFiles") or {}).keys()), {"a.bin", "b.bin"})
+                    self.assertEqual(ledger_bytes, 2)
+                finally:
+                    backend.close()
+
+            with self.subTest("unexpected_exception_with_unflushed_ledger_rolls_back_to_1"):
+                st_dir = root / "err-pause-crash-state"
+                real_append = cs_mod._append_bounded_private_bytes
+                fail_append = {"on": False}
+
+                def _maybe_fail_append_crash(*args: Any, **kwargs: Any) -> int:
+                    if fail_append["on"]:
+                        raise OSError(errno.ENOSPC, "No space left on device")
+                    return real_append(*args, **kwargs)
+
+                class UnexpectedCrashFailFlushGw(StubCloudGateway):
+                    def execute_resumable_sync(self, **kw: Any) -> dict[str, Any]:
+                        guard = kw["io_guard"]
+                        ufac = kw["upload_state_factory"]
+                        progress_cb = kw["progress_callback"]
+                        ledger = cs_mod._ShardedTransferLedger(
+                            direction="upload",
+                            guard=guard,
+                            upload_state_factory=ufac,
+                            completed_files={},
+                            partial_files=set(),
+                        )
+                        with mock.patch.object(
+                            cs_mod,
+                            "_append_bounded_private_bytes",
+                            side_effect=_maybe_fail_append_crash,
+                        ):
+                            with guard.bind_transfer_ledger(ledger):
+                                tc.assertTrue(ledger.record_completed("a.bin", {"size": 1, "sha1": "1" * 40}))
+                                tc.assertTrue(ledger.flush())
+                                tc.assertTrue(progress_cb(50, 1, False))
+                                tc.assertTrue(ledger.record_completed("b.bin", {"size": 1, "sha1": "2" * 40}))
+                                tc.assertTrue(ledger.has_pending_changes())
+                                tc.assertTrue(progress_cb(80, 2, False))
+                                fail_append["on"] = True
+                                raise RuntimeError("simulated unexpected worker error")
+                        return {"aborted": False, "offsetBytes": 2}
+
+                gw = UnexpectedCrashFailFlushGw()
+                backend = CloudSyncBackend(
+                    provider_id="115sync",
+                    state_dir=st_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=gw,
+                    start_workers=True,
+                )
+                try:
+                    _connect_stub(backend, gw, account_id="acct-err-crash")
+                    created = backend.create_task(
+                        name="ErrPauseCrash",
+                        direction="upload",
+                        nas_path="/nas/pool0/u10001/data/sync-src",
+                        cloud_path="/Backup",
+                        schedule="manual",
+                    )
+                    tid = created["id"]
+                    backend.mutate_task(task_id=tid, action="run_now")
+                    paused_task = _wait_task_paused(backend, tid)
+
+                    self.assertEqual(paused_task["checkpointOffsetBytes"], 1)
+                    self.assertEqual(paused_task["percent"], 50)
+                    self.assertNotIn("已保存断点", paused_task["lastRunText"])
+                    self.assertNotIn("断点已保存", paused_task["lastRunText"])
+                    self.assertIn("RuntimeError", paused_task["lastRunText"])
+
+                    ckpt = backend._state["accounts"]["acct-err-crash"]["checkpoints"][tid]
+                    self.assertEqual(ckpt["offsetBytes"], 1)
+                    self.assertEqual(ckpt["percent"], 50)
+
+                    persisted_ledger = _read_task_ledger(backend, "acct-err-crash", tid)
+                    ledger_bytes = sum(
+                        int(v.get("size", 0)) for v in (persisted_ledger.get("completedFiles") or {}).values()
+                    )
+                    self.assertEqual(set((persisted_ledger.get("completedFiles") or {}).keys()), {"a.bin"})
+                    self.assertEqual(ledger_bytes, 1)
+                finally:
+                    backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()
