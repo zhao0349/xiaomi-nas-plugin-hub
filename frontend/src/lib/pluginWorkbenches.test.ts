@@ -13,7 +13,23 @@ import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox.tsx';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput.tsx';
 import { HyperGlassRadio } from '../components/HyperGlassRadio.tsx';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea.tsx';
-import { acceptLoginEnter, XiaomiAccountLoginModal, XiaomiLoginCaptchaField, XiaomiLoginQrPanel } from '../components/XiaomiAccountLoginModal.tsx';
+import {
+  acceptLoginEnter,
+  closeReservedXiaomiAuthPopup,
+  copyTextToClipboard,
+  getXiaomiQrPresentation,
+  navigateReservedXiaomiAuthPopup,
+  openXiaomiAuthTab,
+  reserveXiaomiAuthPopup,
+  selectElementText,
+  XIAOMI_LOGIN_TABS,
+  XiaomiAccountLoginModal,
+  XiaomiLoginCaptchaField,
+  XiaomiLoginImportPanel,
+  XiaomiLoginPasswordPanel,
+  XiaomiLoginQrPanel,
+  XiaomiLoginRedirectPanel,
+} from '../components/XiaomiAccountLoginModal.tsx';
 import { MobilePickerSheet } from '../components/MobilePickerSheet.tsx';
 import { TimePicker } from '../components/TimePicker.tsx';
 import {
@@ -52,9 +68,15 @@ import {
 } from '../workbenches/micloudbackup/overlap.ts';
 import {
   computeLatestVerifyRunMarker,
+  formatRepairFeedbackMessage,
   formatVerifyEnqueueNotice,
+  getVerifyActionConsequence,
+  getVerifyCauseGuidance,
+  getVerifyRemainingAnomalyCount,
   getVerifySummaryFingerprint,
   resolveRepairActionCopy,
+  resolveVerifyEmptySummary,
+  sanitizeVerifyErrorMessage,
   shouldReloadVerifyReport,
 } from '../workbenches/micloudbackup/VerifyModal.tsx';
 import {
@@ -88,7 +110,7 @@ import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBacku
 import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
 import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
 import { getRedirectStatusMessage, getSongloftLoginTabs, openXiaomiAuthPopup, SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
-import { SongloftApiError } from '../workbenches/songloft/client.ts';
+import { SongloftApiError, SongloftReads } from '../workbenches/songloft/client.ts';
 import {
   buildEndpointUrl,
   resolveWorkbenchRuntimeContext,
@@ -1821,7 +1843,13 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     path.resolve(curDir, '../workbenches/nvr/NvrFullscreenStage.tsx'),
     'utf8',
   );
-  assert.ok(nvrStageSrc.includes("!el.closest('[inert], [aria-hidden=\"true\"]')"));
+  assert.ok(!nvrStageSrc.includes('FOCUSABLE_SELECTOR'));
+  assert.ok(nvrStageSrc.includes('trapModalTabKey(stage, event)'));
+  const modalStackSrc = fs.readFileSync(
+    path.resolve(curDir, './modalStack.ts'),
+    'utf8',
+  );
+  assert.ok(modalStackSrc.includes("!element.closest('[inert], [aria-hidden=\"true\"]')"));
 
   const fakeShell = {} as Element;
   const fakeBody = {} as HTMLElement;
@@ -2557,6 +2585,22 @@ test('MiCloudBackup task overlap detection distinguishes same vs different desti
   assert.deepEqual(overlapAll[0].diffDestLabels, ['相机']);
 });
 
+test('MiCloud task cards keep the run status separate from outstanding failures', async () => {
+  const { TaskRunStatus } = await import('../workbenches/micloudbackup/TaskRunStatus');
+  const render = (lastRunStatus: string, failedCount: number, runtimeState: MiCloudTaskSummary['runtimeState'] = 'idle') =>
+    renderToStaticMarkup(React.createElement(TaskRunStatus, {
+      task: { id: 'task', lastRunStatus, failedCount, runtimeState }, onInspect: () => {},
+    }));
+  for (const [status, label] of [['succeeded', '上次运行成功'], ['e2ee_required', '需解锁 E2EE'],
+    ['interrupted', '运行中断'], ['cancelled', '已停止']]) {
+    const html = render(status, 3);
+    assert.ok(html.includes(label));
+    assert.match(html, /<button[^>]+>查看失败项（3 项待处理）<\/button>/);
+  }
+  assert.match(render('succeeded', 1, 'running'), /运行中/);
+  assert.doesNotMatch(render('succeeded', 0), /待处理|<button/);
+});
+
 test('MiCloudBackup VerifyModal reload trigger and enqueue notices', () => {
   const summaryA = {
     taskId: 'task_1',
@@ -2719,6 +2763,174 @@ test('MiCloudBackup VerifyModal reload trigger and enqueue notices', () => {
   const repairOnlyCopy = resolveRepairActionCopy({ redownload: 1, overwrite: 1, copy: 1, forget: 0, total: 3 });
   assert.equal(repairOnlyCopy.submitLabel, '开始补拉所选项 (3)');
   assert.equal(repairOnlyCopy.queuedNotice, '已将 3 项异常文件加入补拉队列');
+
+  // Status cause guidance and dynamic action consequences
+  assert.match(getVerifyCauseGuidance({ status: 'missing', suspectedCorrupted: false }), /未找到/);
+  assert.match(getVerifyCauseGuidance({ status: 'size_mismatch', suspectedCorrupted: true }), /损坏/);
+  assert.match(getVerifyCauseGuidance({ status: 'size_mismatch', suspectedCorrupted: false }), /大小/);
+  assert.match(getVerifyCauseGuidance({ status: 'sha1_mismatch', suspectedCorrupted: false }), /内容/);
+  assert.match(getVerifyCauseGuidance({ status: 'unreadable', suspectedCorrupted: false }), /无法读取/);
+  assert.match(
+    getVerifyCauseGuidance({ status: 'size_mismatch', suspectedCorrupted: false, cloudDeleted: true }),
+    /云端已删除/,
+  );
+
+  assert.match(
+    getVerifyActionConsequence({ status: 'size_mismatch', suspectedCorrupted: false }, 'skip'),
+    /保留本地文件/,
+  );
+  assert.match(
+    getVerifyActionConsequence({ status: 'size_mismatch', suspectedCorrupted: false }, 'overwrite'),
+    /替换本地文件/,
+  );
+  assert.match(
+    getVerifyActionConsequence({ status: 'size_mismatch', suspectedCorrupted: false }, 'copy'),
+    /保存为副本/,
+  );
+  assert.match(
+    getVerifyActionConsequence({ status: 'missing', suspectedCorrupted: false }, 'redownload'),
+    /重新下载/,
+  );
+  assert.match(
+    getVerifyActionConsequence({ status: 'size_mismatch', suspectedCorrupted: false, cloudDeleted: true }, 'forget'),
+    /同步账本/,
+  );
+
+  // Raw error code sanitization: only strip known delete/download-failure prefixes; never rewrite filenames
+  assert.equal(
+    sanitizeVerifyErrorMessage('云端录音已删除（50202），无法补拉；本地文件已保留', {
+      status: 'size_mismatch',
+      cloudDeleted: true,
+    }),
+    '',
+  );
+  assert.equal(
+    sanitizeVerifyErrorMessage('云端录音已删除（50202），无法补拉；本地文件已保留'),
+    '云端录音已删除，无法补拉；本地文件已保留',
+  );
+  assert.equal(
+    sanitizeVerifyErrorMessage('云端文件已删除（50050），无法补拉；本地文件已保留'),
+    '云端文件已删除，无法补拉；本地文件已保留',
+  );
+  assert.equal(
+    sanitizeVerifyErrorMessage('下载失败（50301），请稍后重试'),
+    '下载失败，请稍后重试',
+  );
+  const copyNumericFileMsg = '已将云端版本另存为副本 IMG_50202_cloud_attR4.png，但原附件仍异常';
+  assert.equal(
+    sanitizeVerifyErrorMessage(copyNumericFileMsg, { status: 'sha1_mismatch', cloudDeleted: false }),
+    copyNumericFileMsg,
+  );
+  const copyParensFileMsg = '已将云端版本另存为副本 票据（2025）_cloud_attR4.png，但原附件仍异常';
+  assert.equal(
+    sanitizeVerifyErrorMessage(copyParensFileMsg, { status: 'sha1_mismatch', cloudDeleted: false }),
+    copyParensFileMsg,
+  );
+
+  // Inline repair feedback formatting: only reports queued count, never predicts final resolution
+  const queuedRepairFeedback = formatRepairFeedbackMessage({
+    taskName: '主力相册每日备份',
+    submittedCount: 1,
+    allForget: false,
+    resp: { queued: true },
+  });
+  assert.match(queuedRepairFeedback, /1 项/);
+  assert.match(queuedRepairFeedback, /补拉队列/);
+  assert.doesNotMatch(queuedRepairFeedback, /无剩余|通过校验/);
+
+  const queuedForgetFeedback = formatRepairFeedbackMessage({
+    taskName: '录音机备份',
+    submittedCount: 2,
+    allForget: true,
+    resp: { queued: true },
+  });
+  assert.match(queuedForgetFeedback, /2 项/);
+  assert.match(queuedForgetFeedback, /清理队列/);
+  assert.doesNotMatch(queuedForgetFeedback, /无剩余/);
+
+  const queuedMixedFeedback = formatRepairFeedbackMessage({
+    taskName: '主力相册每日备份',
+    submittedCount: 3,
+    allForget: false,
+    mixedActions: true,
+    resp: { queued: true },
+  });
+  assert.match(queuedMixedFeedback, /3 项/);
+  assert.match(queuedMixedFeedback, /处理队列/);
+
+  const busyFeedback = formatRepairFeedbackMessage({
+    taskName: '主力相册每日备份',
+    submittedCount: 2,
+    allForget: false,
+    resp: { queued: false, alreadyRunning: true },
+  });
+  assert.equal(busyFeedback, '「主力相册每日备份」正在执行中，请等待当前操作完成');
+
+  // Aggregate anomaly count & empty/truncated summary resolution
+  assert.equal(getVerifyRemainingAnomalyCount(null), 0);
+  assert.equal(
+    getVerifyRemainingAnomalyCount({ missingCount: 1, mismatchCount: 2, unreadableCount: 1 }),
+    4,
+  );
+
+  const truncatedRemaining = resolveVerifyEmptySummary(
+    {
+      totalChecked: 2001,
+      missingCount: 1,
+      mismatchCount: 0,
+      unreadableCount: 0,
+      truncated: true,
+    },
+    1,
+  );
+  assert.equal(truncatedRemaining.tone, 'warn');
+  assert.match(truncatedRemaining.text, /仍有 1 项异常/);
+  assert.match(truncatedRemaining.text, /重新校验/);
+  assert.doesNotMatch(truncatedRemaining.text, /通过校验|无异常/);
+
+  const nonTruncatedRemaining = resolveVerifyEmptySummary(
+    {
+      totalChecked: 10,
+      missingCount: 0,
+      mismatchCount: 0,
+      unreadableCount: 2,
+      truncated: false,
+    },
+    0,
+  );
+  assert.equal(nonTruncatedRemaining.tone, 'warn');
+  assert.match(nonTruncatedRemaining.text, /仍有 2 项异常/);
+  assert.match(nonTruncatedRemaining.text, /重新校验/);
+  assert.doesNotMatch(nonTruncatedRemaining.text, /通过校验|无异常/);
+
+  const cleanWithPendingFailed = resolveVerifyEmptySummary(
+    {
+      totalChecked: 120,
+      missingCount: 0,
+      mismatchCount: 0,
+      unreadableCount: 0,
+      truncated: false,
+    },
+    1,
+  );
+  assert.equal(cleanWithPendingFailed.tone, 'info');
+  assert.match(cleanWithPendingFailed.text, /已同步部分均通过校验/);
+  assert.match(cleanWithPendingFailed.text, /查看任务失败项 \(1\)/);
+
+  const allClean = resolveVerifyEmptySummary(
+    {
+      totalChecked: 120,
+      missingCount: 0,
+      mismatchCount: 0,
+      unreadableCount: 0,
+      prunedDeletedCount: 2,
+      truncated: false,
+    },
+    0,
+  );
+  assert.equal(allClean.tone, 'info');
+  assert.match(allClean.text, /全部完好无异常/);
+  assert.match(allClean.text, /已清理 2 条/);
 });
 
 test('MiCloudBackup realtime trigger label and account status badges', () => {
@@ -3189,6 +3401,7 @@ test('Xiaomi login presentation preserves the real MiCloud modal and supports ca
   assert.match(mc, /扫码登录/);
   assert.match(mc, /账号密码/);
   assert.match(mc, /导入登录凭据/);
+  assert.match(mc, /跳转登录/);
   assert.match(mc, /data-testid="mcb-qr-refresh-btn"/);
   assert.match(mc, /暂未获取到二维码/);
 
@@ -3200,16 +3413,260 @@ test('Xiaomi login presentation preserves the real MiCloud modal and supports ca
     actions: React.createElement('button', { type: 'button' }, '重试'),
     children: React.createElement(XiaomiLoginQrPanel, {
       image: 'data:image/png;base64,AA==', placeholder: '加载中',
-      statusMessage: '等待授权', children: React.createElement('p', null, '示例操作'),
+      statusBadge: '等待授权中',
+      statusMessage: '示例操作说明', children: React.createElement('p', null, '示例操作'),
     }),
   }));
   assert.match(common, /role="alert"[^>]*data-testid="example-error"/);
   assert.match(common, /操作暂时失败/);
   assert.match(common, /disabled="">取消<\/button>/);
   assert.match(common, /alt="小米账号登录二维码"/);
-  assert.match(common, /role="status">等待授权/);
+  assert.match(common, /class="xiaomi-login-status-pill" role="status">等待授权中<\/span>/);
   assert.match(common, /示例操作/);
   assert.doesNotMatch(common, /role="tablist"|加载中|账号密码|导入登录凭据/);
+
+  // Redirect panel: idle hides waiting badge, fallback details, and link; active shows collapsed details.
+  const idleRedirect = renderToStaticMarkup(React.createElement(XiaomiLoginRedirectPanel, {
+    loginUrl: '', flowKey: '', statusBadge: '等待授权中', completionVerb: '绑定', testIdPrefix: 'demo',
+  }));
+  assert.match(idleRedirect, /本页面会自动完成绑定/);
+  assert.doesNotMatch(idleRedirect, /等待授权中|没有弹出窗口|<details|demo-auth-link-code|demo-copy-auth-link|demo-open-auth-tab/);
+
+  const activeRedirect = renderToStaticMarkup(React.createElement(XiaomiLoginRedirectPanel, {
+    loginUrl: 'https://account.xiaomi.com/pass/serviceLogin?sid=mijia',
+    flowKey: 'flow-1',
+    statusBadge: '等待授权中',
+    completionVerb: '登录',
+    testIdPrefix: 'demo',
+  }));
+  assert.match(activeRedirect, /class="xiaomi-login-status-pill" role="status">等待授权中<\/span>/);
+  assert.match(activeRedirect, /<details[^>]*data-testid="demo-redirect-fallback">/);
+  assert.doesNotMatch(activeRedirect, /<details[^>]*open=/);
+  assert.doesNotMatch(activeRedirect, /demo-redirect-channel-notice/);
+  assert.match(activeRedirect, /没有弹出窗口？点击查看解决方案/);
+  assert.match(activeRedirect, /若无法弹出授权窗口，可尝试在新标签页中打开或手动复制链接后访问。/);
+  assert.match(activeRedirect, /data-testid="demo-auth-link-code"[^>]*>https:\/\/account\.xiaomi\.com\/pass\/serviceLogin\?sid=mijia<\/code>/);
+  assert.match(activeRedirect, /data-testid="demo-open-auth-tab"[^>]*>在新标签页打开<\/a>/);
+  assert.match(activeRedirect, /data-testid="demo-copy-auth-link"[^>]*>复制链接<\/button>/);
+
+  // Desktop APP auto-expands fallback details and renders yellow desktop warning box.
+  const desktopRedirect = renderToStaticMarkup(React.createElement(XiaomiLoginRedirectPanel, {
+    loginUrl: 'https://account.xiaomi.com/pass/serviceLogin?sid=mijia',
+    flowKey: 'flow-d',
+    statusBadge: '等待授权中',
+    completionVerb: '登录',
+    testIdPrefix: 'demo',
+    hostChannel: 'desktop_micro_app',
+  }));
+  assert.match(desktopRedirect, /<details[^>]*open=""[^>]*data-testid="demo-redirect-fallback"/);
+  assert.match(desktopRedirect, /class="hg-modal-warn-box xiaomi-login-warn-box" role="note" data-testid="demo-redirect-channel-notice"/);
+  assert.match(desktopRedirect, /在新标签页打开小米账号官方授权页/);
+  assert.match(desktopRedirect, /如果新标签页没有打开/);
+  assert.doesNotMatch(desktopRedirect, /独立窗口|弹出窗口|授权窗口/);
+
+  // Mobile APP auto-expands fallback details and renders two-paragraph yellow guidance box.
+  const mobileRedirect = renderToStaticMarkup(React.createElement(XiaomiLoginRedirectPanel, {
+    loginUrl: 'https://account.xiaomi.com/pass/serviceLogin?sid=mijia',
+    flowKey: 'flow-m',
+    statusBadge: '等待授权中',
+    completionVerb: '绑定',
+    testIdPrefix: 'demo',
+    hostChannel: 'mobile_app_webview',
+  }));
+  assert.match(mobileRedirect, /<details[^>]*open=""[^>]*data-testid="demo-redirect-fallback"/);
+  assert.match(mobileRedirect, /class="hg-modal-warn-box xiaomi-login-warn-box" role="note" data-testid="demo-redirect-channel-notice"/);
+  assert.match(mobileRedirect, /检测到当前环境为手机端APP，请点击下方“在新标签页打开”按钮进行下一步。若多次尝试无效，请手动复制链接到浏览器中访问。/);
+  assert.match(mobileRedirect, /请注意，若成功跳转并授权，在最后一步“登录成功”界面，点击“确定”按钮后会跳转到小米账号管理页面。/);
+
+  // Tab order places 跳转登录 as the 3rd option.
+  assert.deepEqual(XIAOMI_LOGIN_TABS.map(t => t.id), ['qr', 'password', 'redirect', 'import']);
+
+  // Reserved popup severs opener before navigating and closes cleanly on failure.
+  let closed = false;
+  let replacedWith = '';
+  const fakePopup: { opener?: unknown; closed: boolean; location: { replace: (u: string) => void }; close: () => void } = {
+    opener: { parent: true },
+    closed: false,
+    location: { replace: (u: string) => { replacedWith = u; } },
+    close: () => { closed = true; fakePopup.closed = true; },
+  };
+  const reserved = reserveXiaomiAuthPopup({
+    screenX: 100, screenY: 50, outerWidth: 1200, outerHeight: 800,
+    open: () => fakePopup,
+  });
+  assert.ok(reserved);
+  assert.equal(navigateReservedXiaomiAuthPopup(reserved, 'https://evil.example/'), false);
+  assert.equal(replacedWith, '');
+  assert.equal(navigateReservedXiaomiAuthPopup(reserved, 'https://account.xiaomi.com/pass/serviceLogin?sid=mijia'), true);
+  assert.equal(fakePopup.opener, null);
+  assert.equal(replacedWith, 'https://account.xiaomi.com/pass/serviceLogin?sid=mijia');
+  closeReservedXiaomiAuthPopup(reserved);
+  assert.equal(closed, true);
+
+  // Browser popups with a document must navigate via no-referrer meta + anchor
+  // click instead of location.replace so the opener Referer never leaks.
+  const headNodes: Array<Record<string, unknown>> = [];
+  const bodyNodes: Array<Record<string, unknown>> = [];
+  let docPopupReplaced = '';
+  let anchorClicks = 0;
+  const browserPopup = {
+    opener: {} as unknown,
+    closed: false,
+    document: {
+      head: { appendChild: (node: unknown) => { headNodes.push(node as Record<string, unknown>); } },
+      body: { appendChild: (node: unknown) => { bodyNodes.push(node as Record<string, unknown>); } },
+      createElement: (tag: string) => {
+        const el: Record<string, unknown> = { tag };
+        if (tag === 'a') {
+          el.click = () => { anchorClicks += 1; };
+        }
+        return el;
+      },
+    },
+    location: { replace: (url: string) => { docPopupReplaced = url; } },
+    close: () => { browserPopup.closed = true; },
+  };
+  assert.equal(navigateReservedXiaomiAuthPopup(browserPopup, 'https://evil.example/'), false);
+  assert.equal(headNodes.length, 0);
+  assert.equal(bodyNodes.length, 0);
+  assert.equal(docPopupReplaced, '');
+  assert.equal(
+    navigateReservedXiaomiAuthPopup(browserPopup, 'https://ak.account.xiaomi.com/longPolling/login?ticket=lp_test'),
+    true,
+  );
+  assert.equal(browserPopup.opener, null);
+  assert.equal(docPopupReplaced, '');
+  assert.equal(anchorClicks, 1);
+  assert.deepEqual(headNodes, [{ tag: 'meta', name: 'referrer', content: 'no-referrer' }]);
+  assert.equal(bodyNodes.length, 1);
+  assert.equal(bodyNodes[0].tag, 'a');
+  assert.equal(bodyNodes[0].href, 'https://ak.account.xiaomi.com/longPolling/login?ticket=lp_test');
+  assert.equal(bodyNodes[0].rel, 'noreferrer');
+  assert.equal(bodyNodes[0].referrerPolicy, 'no-referrer');
+
+  // Shared password & import panels render caller prefixes consistently.
+  const pwHtml = renderToStaticMarkup(React.createElement(XiaomiLoginPasswordPanel, {
+    testIdPrefix: 'demo', busy: false, passwordHint: '提示', accountInput: '', passwordInput: '',
+    pwFlowId: '', captchaUrl: '', captchaCode: '', captchaRefreshing: false,
+    onAccountChange: noop, onPasswordChange: noop, onCaptchaCodeChange: noop,
+    onCaptchaRefresh: noop, onKeyDown: noop,
+    twofaChannel: null, twofaTarget: '', twofaDevices: [], twofaOptions: [],
+    twofaSent: false, twofaPushStatus: '', twofaCode: '', waitSec: 0, completionVerb: '登录',
+    onTwofaOptionBrowse: noop, onTwofaCodeChange: noop, onTwofaResend: noop,
+  }));
+  assert.match(pwHtml, /data-testid="demo-pw-account-input"/);
+  const impHtml = renderToStaticMarkup(React.createElement(XiaomiLoginImportPanel, {
+    testIdPrefix: 'demo', curlPlaceholder: 'curl', manualHint: 'hint',
+    curlText: '', manualUid: '', manualPassToken: '', manualDeviceId: '',
+    onCurlChange: noop, onUidChange: noop, onDeviceIdChange: noop, onPassTokenChange: noop,
+  }));
+  assert.match(impHtml, /data-testid="demo-import-curl-input"/);
+  assert.equal(XIAOMI_LOGIN_TABS.length, 4);
+});
+
+test('openXiaomiAuthTab, copyTextToClipboard, and selectElementText handle restricted hosts safely', async () => {
+  // openXiaomiAuthTab: valid URL appends, clicks, removes via removeChild; invalid URL is rejected.
+  const appended: Array<Record<string, unknown>> = [];
+  const removed: Array<Record<string, unknown>> = [];
+  let tabClicks = 0;
+  const fakeAnchorDoc = {
+    body: {
+      appendChild: (node: unknown) => { appended.push(node as Record<string, unknown>); },
+      removeChild: (node: unknown) => { removed.push(node as Record<string, unknown>); },
+    },
+    createElement: (tag: string) => {
+      const el: Record<string, unknown> = { tag, style: {} };
+      if (tag === 'a') {
+        el.click = () => { tabClicks += 1; };
+      }
+      return el;
+    },
+  };
+  assert.equal(openXiaomiAuthTab('https://evil.example/auth', fakeAnchorDoc), false);
+  assert.equal(appended.length, 0);
+  assert.equal(openXiaomiAuthTab('https://ak.account.xiaomi.com/longPolling/login?ticket=lp_1', fakeAnchorDoc), true);
+  assert.equal(tabClicks, 1);
+  assert.equal(appended.length, 1);
+  assert.equal(removed.length, 1);
+  assert.equal(appended[0].target, '_blank');
+  assert.equal(appended[0].rel, 'noopener noreferrer');
+  assert.equal(appended[0].referrerPolicy, 'no-referrer');
+
+  // copyTextToClipboard: Async Clipboard success short-circuits fallback.
+  let asyncCopied = '';
+  assert.equal(await copyTextToClipboard('https://account.xiaomi.com/a', {
+    navigator: { clipboard: { writeText: async (v) => { asyncCopied = v; } } },
+  }), true);
+  assert.equal(asyncCopied, 'https://account.xiaomi.com/a');
+
+  // By default the fallback restores focus only on success.
+  let restoredCalls = 0;
+  const makeCopyDoc = (execOk: boolean) => {
+    const bodyNodes: unknown[] = [];
+    const removedNodes: unknown[] = [];
+    let selectedRange: [number, number] | null = null;
+    const doc = {
+      activeElement: { isConnected: true, focus: () => { restoredCalls += 1; } },
+      body: {
+        appendChild: (node: unknown) => { bodyNodes.push(node); },
+        removeChild: (node: unknown) => { removedNodes.push(node); },
+      },
+      createElement: () => ({
+        value: '',
+        style: {},
+        setAttribute: () => {},
+        select: () => {},
+        setSelectionRange: (s: number, e: number) => { selectedRange = [s, e]; },
+      }),
+      execCommand: (cmd: string) => cmd === 'copy' && execOk,
+    };
+    return { doc, bodyNodes, removedNodes, getRange: () => selectedRange };
+  };
+  const okFb = makeCopyDoc(true);
+  assert.equal(await copyTextToClipboard('hello', {
+    navigator: { clipboard: { writeText: async () => { throw new Error('denied'); } } },
+    document: okFb.doc,
+  }), true);
+  assert.equal(okFb.bodyNodes.length, 1);
+  assert.equal(okFb.removedNodes.length, 1);
+  assert.deepEqual(okFb.getRange(), [0, 5]);
+  assert.equal(restoredCalls, 1);
+
+  const failFb = makeCopyDoc(false);
+  assert.equal(await copyTextToClipboard('hello', {
+    navigator: { clipboard: { writeText: async () => { throw new Error('denied'); } } },
+    document: failFb.doc,
+  }), false);
+  assert.equal(failFb.removedNodes.length, 1);
+  assert.equal(restoredCalls, 1, 'failed copy must not steal focus before caller selects URL');
+
+  // selectElementText: prefers ShadowRoot.getSelection() and falls back to setBaseAndExtent.
+  let selectedContents: unknown = null;
+  let extentArgs: unknown[] | null = null;
+  let shadowSelUsed = false;
+  let windowSelUsed = false;
+  const shadowNode = {
+    childNodes: { length: 1 },
+    ownerDocument: { createRange: () => ({ selectNodeContents: (n: unknown) => { selectedContents = n; } }) },
+    getRootNode: () => ({
+      getSelection: () => {
+        shadowSelUsed = true;
+        return {
+          removeAllRanges: () => {},
+          addRange: () => {},
+          toString: () => '',
+          setBaseAndExtent: (...args: unknown[]) => { extentArgs = args; },
+        };
+      },
+    }),
+  };
+  assert.equal(selectElementText(shadowNode, {
+    window: { getSelection: () => { windowSelUsed = true; return null; } },
+  }), true);
+  assert.equal(shadowSelUsed, true);
+  assert.equal(windowSelUsed, false);
+  assert.equal(selectedContents, shadowNode);
+  assert.deepEqual(extentArgs, [shadowNode, 0, shadowNode, 1]);
 });
 
 test('Xiaomi login CAPTCHA fallback is accessible and Enter respects IME and repetition', () => {
@@ -3233,6 +3690,100 @@ test('Xiaomi login CAPTCHA fallback is accessible and Enter respects IME and rep
   assert.deepEqual(key({ repeat: true }), { accepted: false, prevented: true });
   assert.deepEqual(key({ nativeEvent: { isComposing: true, keyCode: 13 } }), { accepted: false, prevented: false });
   assert.deepEqual(key({ nativeEvent: { isComposing: false, keyCode: 229 } }), { accepted: false, prevented: false });
+});
+
+test('XiaomiLoginPasswordPanel 2FA label and CAPTCHA accessible names satisfy WCAG labeling rules for both plugins', () => {
+  const noop = () => {};
+  const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const basePasswordPanelProps = {
+    busy: false,
+    passwordHint: '密码仅用于向小米官方发起登录。',
+    accountInput: '',
+    passwordInput: '',
+    pwFlowId: '',
+    captchaUrl: '',
+    captchaCode: '',
+    captchaRefreshing: false,
+    onAccountChange: noop,
+    onPasswordChange: noop,
+    onCaptchaCodeChange: noop,
+    onCaptchaRefresh: noop,
+    onKeyDown: noop,
+    twofaChannel: null as 'phone' | null,
+    twofaTarget: '138****0000',
+    twofaDevices: [] as string[],
+    twofaOptions: [] as Array<{ channel: 'phone'; label: string }>,
+    twofaSent: false,
+    twofaPushStatus: '',
+    twofaCode: '',
+    waitSec: 0,
+    completionVerb: '登录' as const,
+    onTwofaOptionBrowse: noop,
+    onTwofaCodeChange: noop,
+    onTwofaResend: noop,
+  };
+
+  for (const testIdPrefix of ['mcb', 'sl'] as const) {
+    const twofaReady = renderToStaticMarkup(React.createElement(XiaomiLoginPasswordPanel, {
+      ...basePasswordPanelProps,
+      testIdPrefix,
+      twofaChannel: 'phone',
+      twofaSent: true,
+      waitSec: 0,
+    }));
+    assert.match(twofaReady, /<div class="xiaomi-login-field"><label for="([^"]+)" class="xiaomi-login-label">二次验证码<\/label>/);
+    assert.doesNotMatch(twofaReady, /<label class="xiaomi-login-field">[\s\S]*二次验证码/);
+    const twofaLabelMatch = twofaReady.match(/<label for="([^"]+)" class="xiaomi-login-label">二次验证码<\/label>/);
+    assert.ok(twofaLabelMatch, `${testIdPrefix}: 2FA field should render an explicit label for 二次验证码`);
+    const twofaId = twofaLabelMatch[1];
+    assert.match(twofaReady, new RegExp(`<input[^>]*\\bid="${escapeRegExp(twofaId)}"[^>]*data-testid="${testIdPrefix}-2fa-input"`));
+    assert.match(twofaReady, new RegExp(`</label><div class="xiaomi-login-twofa-row">[\\s\\S]*data-testid="${testIdPrefix}-2fa-resend-btn"[^>]*>重新发送</button>`));
+
+    const twofaCountdown = renderToStaticMarkup(React.createElement(XiaomiLoginPasswordPanel, {
+      ...basePasswordPanelProps,
+      testIdPrefix,
+      twofaChannel: 'phone',
+      twofaSent: true,
+      twofaCode: '123456',
+      waitSec: 42,
+    }));
+    assert.match(twofaCountdown, new RegExp(`</label><div class="xiaomi-login-twofa-row">[\\s\\S]*data-testid="${testIdPrefix}-2fa-resend-btn"[^>]*>42 秒后可重发</button>`));
+
+    const loadedCaptcha = renderToStaticMarkup(React.createElement(XiaomiLoginPasswordPanel, {
+      ...basePasswordPanelProps,
+      testIdPrefix,
+      pwFlowId: 'flow-captcha',
+      captchaUrl: 'data:image/png;base64,AA==',
+    }));
+    const captchaLabelMatch = loadedCaptcha.match(/<label for="([^"]+)" class="xiaomi-login-label">图形验证码<\/label>/);
+    assert.ok(captchaLabelMatch, `${testIdPrefix}: CAPTCHA field should render an explicit label for 图形验证码`);
+    const captchaId = captchaLabelMatch[1];
+    assert.match(loadedCaptcha, new RegExp(`<input[^>]*\\bid="${escapeRegExp(captchaId)}"[^>]*data-testid="${testIdPrefix}-captcha-input"`));
+    const loadedBtnMatch = loadedCaptcha.match(new RegExp(`<button[^>]*data-testid="${testIdPrefix}-captcha-refresh-btn"[^>]*>`));
+    assert.ok(loadedBtnMatch, `${testIdPrefix}: CAPTCHA refresh button should render`);
+    assert.doesNotMatch(loadedBtnMatch[0], /\baria-label=/, `${testIdPrefix}: loaded CAPTCHA button should not override image alt text with aria-label`);
+    assert.match(loadedCaptcha, /<img class="xiaomi-login-captcha-img"[^>]*alt="图形验证码图片，点击刷新"/);
+
+    const refreshingCaptcha = renderToStaticMarkup(React.createElement(XiaomiLoginPasswordPanel, {
+      ...basePasswordPanelProps,
+      testIdPrefix,
+      busy: true,
+      pwFlowId: 'flow-captcha',
+      captchaUrl: '',
+      captchaRefreshing: true,
+    }));
+    assert.match(refreshingCaptcha, new RegExp(`aria-label="刷新中…正在获取图形验证码"[^>]*data-testid="${testIdPrefix}-captcha-refresh-btn"[^>]*><span>刷新中…</span></button>`));
+    assert.match(refreshingCaptcha, /role="status">正在获取新的图形验证码…<\/p>/);
+
+    const retryCaptcha = renderToStaticMarkup(React.createElement(XiaomiLoginPasswordPanel, {
+      ...basePasswordPanelProps,
+      testIdPrefix,
+      pwFlowId: 'flow-captcha',
+      captchaUrl: '',
+      captchaRefreshing: false,
+    }));
+    assert.match(retryCaptcha, new RegExp(`aria-label="点击重试获取图形验证码"[^>]*data-testid="${testIdPrefix}-captcha-refresh-btn"[^>]*><span>点击重试</span></button>`));
+  }
 });
 
 test('MiCloud login requests reject duplicates and ignore responses from a cancelled opening', () => {
@@ -3268,7 +3819,7 @@ test('MiCloud QR images are only scannable while polling a live flow', async () 
   });
   assert.equal(missing?.status, 'expired');
   assert.equal(missing?.flowId, 'gone');
-  assert.match(missing?.error || '', /刷新二维码/);
+  assert.equal(missing?.error, null, 'the active login tab supplies the retry instruction');
   assert.equal(await pollQrLoginStatus('live', async () => {
     throw new MiCloudApiError('网络中断', 'NETWORK_ERROR', 0);
   }), null);
@@ -3404,46 +3955,53 @@ test('only a changed recorded custom Compose digest reopens a confirmed challeng
   assert.equal(needsNewComposeDigestConfirmation({ ...challenge, actionKind: 'compose_up' }, 'a'.repeat(64)), false);
 });
 
-test('Songloft QR authorization stays in account settings until opened and offers only supported host actions', () => {
+test('Songloft QR authorization stays in account settings until opened and aligns with shared 4-tab modal', () => {
   const noop = () => {};
-  const settings = renderToStaticMarkup(React.createElement(SongloftAccounts, { revision: 0, onRefresh: noop }));
+  const settings = renderToStaticMarkup(React.createElement(SongloftAccounts, { revision: 0, onRefresh: noop, onLogout: noop }));
   assert.match(settings, /data-testid="sl-bind-account-btn"[^>]*>绑定小米账号/);
-  assert.doesNotMatch(settings, /sl-login-dialog|sl-open-auth-link|sl-copy-auth-link/);
+  assert.doesNotMatch(settings, /sl-login-dialog|sl-open-auth-link|sl-copy-auth-link|sl-account-list/);
+  const boundCache = new Map([
+    ['accounts', { data: { accounts: [{ id: '10001', name: '10****01', loggedIn: true }] }, checked: Date.now(), revision: 0 }],
+  ]);
+  const boundSettings = renderToStaticMarkup(
+    React.createElement(
+      SongloftReads.Provider,
+      { value: boundCache },
+      React.createElement(SongloftAccounts, { revision: 0, onRefresh: noop, onLogout: noop }),
+    ),
+  );
+  assert.match(boundSettings, /data-testid="sl-account-list"/);
+  assert.match(boundSettings, /data-testid="sl-logout-account-10001"[^>]*>退出登录/);
+  assert.match(boundSettings, /data-testid="sl-bind-account-btn"[^>]*>绑定其他账号/);
   const login = { accountId: 'sample', loginUrl: 'https://example.invalid/authorization', qrUrl: '' };
-  for (const channel of ['lan_browser', 'desktop_micro_app', 'mobile_app_webview'] as const) {
-    const html = renderToStaticMarkup(React.createElement(SongloftLoginCode, { login, onInvalid: noop, channel }));
-    assert.match(html, /role="img"[^>]*shape-rendering="crispEdges"/);
-    assert.match(html, /role="status">等待授权中…/);
-    assert.match(html, /data-testid="sl-copy-auth-link"[^>]*>复制授权链接/);
-    if (channel === 'lan_browser') {
-      assert.doesNotMatch(html, /sl-open-auth-link|target="_blank"/);
-      assert.doesNotMatch(html, /系统浏览器/);
-    } else {
-      assert.doesNotMatch(html, /sl-open-auth-link|target="_blank"/);
-      assert.match(html, /系统浏览器/);
-    }
-  }
+  const html = renderToStaticMarkup(React.createElement(SongloftLoginCode, { login, onInvalid: noop, qrStatus: 'waiting' }));
+  assert.match(html, /role="img"[^>]*shape-rendering="crispEdges"/);
+  assert.match(html, /class="xiaomi-login-status-pill" role="status">等待授权中<\/span>/);
+  assert.match(html, /请使用小米手机「扫一扫」或「设置 → 小米账号」扫码确认/);
+  assert.doesNotMatch(html, /等待授权中…|sl-copy-auth-link|sl-open-auth-link|target="_blank"|系统浏览器/);
+
   const imageOnly = renderToStaticMarkup(React.createElement(SongloftLoginCode, {
     login: { ...login, loginUrl: '', qrUrl: 'data:image/png;base64,AA==' }, onInvalid: noop,
-    channel: 'lan_browser', statusMessage: '正在重试…',
+    qrStatus: 'scanned',
   }));
-  assert.match(imageOnly, /alt="小米账号授权二维码"/);
-  assert.match(imageOnly, /role="status">正在重试…/);
+  assert.match(imageOnly, /alt="小米账号登录二维码"/);
+  assert.match(imageOnly, /class="xiaomi-login-status-pill" role="status">已扫码，待确认<\/span>/);
+  assert.match(imageOnly, /已扫码，请在手机上点击「确认登录」/);
   assert.doesNotMatch(imageOnly, /sl-open-auth-link|sl-copy-auth-link/);
 
-  assert.deepEqual(
-    getSongloftLoginTabs('lan_browser').map(t => t.label),
-    ['扫码登录', '账号密码', '导入登录凭据', '跳转登录'],
-  );
-  for (const ch of ['desktop_micro_app', 'mobile_app_webview'] as const) {
+  assert.equal(getXiaomiQrPresentation('waiting').badge, '等待授权中');
+  assert.equal(getXiaomiQrPresentation('loading').badge, '');
+  assert.equal(getXiaomiQrPresentation('expired').badge, '');
+
+  for (const ch of ['lan_browser', 'desktop_micro_app', 'mobile_app_webview'] as const) {
     assert.deepEqual(
       getSongloftLoginTabs(ch).map(t => t.label),
-      ['扫码登录', '账号密码', '导入登录凭据'],
+      ['扫码登录', '账号密码', '跳转登录', '导入登录凭据'],
     );
   }
   assert.equal(getRedirectStatusMessage(true, ''), '正在获取授权链接…');
   assert.equal(getRedirectStatusMessage(false, ''), '');
-  assert.equal(getRedirectStatusMessage(false, '等待授权中…'), '等待授权中…');
+  assert.equal(getRedirectStatusMessage(false, '等待授权中'), '等待授权中');
   const opened: Array<{ url: string; target: string; features: string }> = [];
   const fakeWin = {
     screenX: 100, screenY: 50, outerWidth: 1200, outerHeight: 800,
@@ -3531,4 +4089,350 @@ test('rebuild conflict choices submit only chosen items or a compact all-pending
     {taskId:'task',defaultAction:'keep_cloud',actions:[{itemId:'folder',action:'keep_local'}]});
   assert.deepEqual(buildConflictRequest('task', items, 2100, 'keep_local', new Map()),
     {taskId:'task',defaultAction:'keep_local',actions:[]});
+});
+
+test('failedItemRecoveryGuidance covers all known backend error codes and fallback', async () => {
+  const { failedItemRecoveryGuidance, formatFailedItemRecoveryHint } = await import(
+    '../workbenches/micloudbackup/types'
+  );
+  const knownCodes = [
+    'BLOCK_DOWNLOAD_FAILED',
+    'BLOCK_HTTP_ERROR',
+    'BLOCK_SHA1_MISMATCH',
+    'FILE_SHA1_MISMATCH',
+    'NETWORK_ERROR',
+    'STORAGE_META_FAILED',
+    'DOWNLOAD_FAILED',
+    'TARGET_NAME_CONFLICT',
+    'NOTE_NAME_CONFLICT',
+    'TODO_WRITE_FAILED',
+    'CONTACT_AVATAR_FAILED',
+  ];
+  const fallback = failedItemRecoveryGuidance('UNKNOWN_CODE_XYZ');
+  assert.ok(fallback.reason.length > 0 && fallback.action.length > 0);
+  for (const code of knownCodes) {
+    const guidance = failedItemRecoveryGuidance(code);
+    assert.ok(guidance.reason.length > 0 && guidance.action.length > 0, `expected guidance for ${code}`);
+    assert.notEqual(guidance.reason, fallback.reason, `expected dedicated reason for ${code}`);
+    const hint = formatFailedItemRecoveryHint(code);
+    assert.match(hint, /^建议操作：/);
+    assert.ok(hint.includes(guidance.reason));
+    assert.ok(hint.includes(guidance.action));
+  }
+  assert.equal(
+    formatFailedItemRecoveryHint('BLOCK_DOWNLOAD_FAILED'),
+    '建议操作：分块下载未完成，请按上方错误详情排查后重试。',
+  );
+  assert.equal(formatFailedItemRecoveryHint('BLOCK_DOWNLOAD_FAILED').includes('网络超时'), false);
+});
+
+test('restoreFailedModalFallbackFocus resolves task card inside ShadowRoot when last failed row disappears and respects other open modals', async () => {
+  const { restoreFailedModalFallbackFocus } = await import('../workbenches/micloudbackup/FailedItemsModal');
+  const { registerTransientModalLayer } = await import('../components/useModalKeyboardFocus');
+
+  class FakeShadowRoot {
+    host: Record<string, unknown>;
+    activeElement: unknown = null;
+    hasDialog = false;
+    constructor(host: Record<string, unknown>) {
+      this.host = host;
+    }
+    querySelector(selector: string) {
+      if (selector === '[role="dialog"][aria-modal="true"]' && this.hasDialog) {
+        return { role: 'dialog' };
+      }
+      return null;
+    }
+  }
+
+  const prevShadowRoot = (globalThis as Record<string, unknown>).ShadowRoot;
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+
+  const body = { tagName: 'BODY' };
+  const docElement = { tagName: 'HTML' };
+  const host = { tagName: 'DIV', id: 'plugin-shadow-host' };
+  const shadowRoot = new FakeShadowRoot(host);
+  const fakeDoc = {
+    body,
+    documentElement: docElement,
+    activeElement: body as unknown,
+    querySelector: () => null, // Global document cannot see inside ShadowRoot
+  };
+
+  (globalThis as Record<string, unknown>).ShadowRoot = FakeShadowRoot;
+  (globalThis as Record<string, unknown>).document = fakeDoc;
+
+  try {
+    let runBtnFocused = 0;
+    const runBtn = {
+      id: 'mcb-run-task-task_demo_1',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => shadowRoot,
+      focus: () => {
+        runBtnFocused += 1;
+        shadowRoot.activeElement = runBtn;
+        fakeDoc.activeElement = host;
+      },
+    };
+    const card = {
+      querySelector: (selector: string) => {
+        // Last failed item disappeared -> #mcb-failed-btn-task_demo_1 is gone
+        if (selector === '#mcb-failed-btn-task_demo_1:not(:disabled)') return null;
+        if (selector === '#mcb-run-task-task_demo_1:not(:disabled)') return runBtn;
+        return null;
+      },
+    };
+    const scope = {
+      getRootNode: () => shadowRoot,
+      querySelector: (selector: string) =>
+        selector === '[data-testid="mcb-task-card-task_demo_1"]' ? card : null,
+    } as unknown as HTMLElement;
+
+    // 1. Last failed item disappears in ShadowRoot and focus dropped to BODY -> restores to #mcb-run-task-task_demo_1
+    shadowRoot.activeElement = null;
+    fakeDoc.activeElement = body;
+    assert.equal(restoreFailedModalFallbackFocus(scope, 'task_demo_1'), true);
+    assert.equal(runBtnFocused, 1);
+    assert.equal(shadowRoot.activeElement, runBtn);
+
+    // 2. Focus dropped to ShadowRoot host -> also restores to #mcb-run-task-task_demo_1
+    shadowRoot.activeElement = host;
+    fakeDoc.activeElement = host;
+    assert.equal(restoreFailedModalFallbackFocus(scope, 'task_demo_1'), true);
+    assert.equal(runBtnFocused, 2);
+
+    // 3. Another modal opened inside the same ShadowRoot before delayed refresh settles -> must NOT steal focus
+    const otherModalInput = { id: 'verify-modal-close-btn' };
+    shadowRoot.hasDialog = true;
+    shadowRoot.activeElement = otherModalInput;
+    assert.equal(restoreFailedModalFallbackFocus(scope, 'task_demo_1'), false);
+    assert.equal(runBtnFocused, 2);
+    assert.equal(shadowRoot.activeElement, otherModalInput);
+    shadowRoot.hasDialog = false;
+
+    // 4. Another transient modal registered in stack -> must NOT steal focus even if focus is temporarily on body
+    shadowRoot.activeElement = null;
+    fakeDoc.activeElement = body;
+    const unregister = registerTransientModalLayer('mcb-verify-modal');
+    try {
+      assert.equal(restoreFailedModalFallbackFocus(scope, 'task_demo_1'), false);
+      assert.equal(runBtnFocused, 2);
+    } finally {
+      unregister();
+    }
+
+    // 5. User already moved focus to another control inside ShadowRoot -> focusIfLost preserves user focus
+    const otherCardButton = { id: 'mcb-run-task-task_demo_2' };
+    shadowRoot.activeElement = otherCardButton;
+    fakeDoc.activeElement = host;
+    assert.equal(restoreFailedModalFallbackFocus(scope, 'task_demo_1'), true);
+    assert.equal(runBtnFocused, 2);
+    assert.equal(shadowRoot.activeElement, otherCardButton);
+  } finally {
+    if (prevShadowRoot === undefined) {
+      delete (globalThis as Record<string, unknown>).ShadowRoot;
+    } else {
+      (globalThis as Record<string, unknown>).ShadowRoot = prevShadowRoot;
+    }
+    if (prevDocument === undefined) {
+      delete (globalThis as Record<string, unknown>).document;
+    } else {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  }
+});
+
+test('restoreFailedModalFallbackFocus restores Runs origin button or same-row locate button when task card is unmounted', async () => {
+  const { restoreFailedModalFallbackFocus } = await import('../workbenches/micloudbackup/FailedItemsModal');
+  const { registerTransientModalLayer } = await import('../components/useModalKeyboardFocus');
+
+  class FakeShadowRoot {
+    host: Record<string, unknown>;
+    activeElement: unknown = null;
+    hasDialog = false;
+    constructor(host: Record<string, unknown>) {
+      this.host = host;
+    }
+    querySelector(selector: string) {
+      return this.hasDialog && selector === '[role="dialog"][aria-modal="true"]' ? { role: 'dialog' } : null;
+    }
+  }
+
+  const prevShadowRoot = (globalThis as Record<string, unknown>).ShadowRoot;
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+  (globalThis as Record<string, unknown>).ShadowRoot = FakeShadowRoot;
+
+  try {
+    const body = { tagName: 'BODY' };
+    const host = { tagName: 'MCB-HOST' };
+    const fakeDoc: {
+      body: typeof body;
+      documentElement: Record<string, unknown>;
+      activeElement: unknown;
+      querySelector: (selector: string) => unknown;
+    } = {
+      body,
+      documentElement: { tagName: 'HTML' },
+      activeElement: body,
+      querySelector: () => null,
+    };
+    (globalThis as Record<string, unknown>).document = fakeDoc;
+
+    const shadowRoot = new FakeShadowRoot(host);
+    let verifyOriginFocused = 0;
+    let locateBtnFocused = 0;
+    const verifyOriginBtn = {
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => shadowRoot,
+      focus: () => {
+        verifyOriginFocused += 1;
+        shadowRoot.activeElement = verifyOriginBtn;
+        fakeDoc.activeElement = host;
+      },
+    };
+    const locateBtn = {
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => shadowRoot,
+      focus: () => {
+        locateBtnFocused += 1;
+        shadowRoot.activeElement = locateBtn;
+        fakeDoc.activeElement = host;
+      },
+    };
+
+    let originMounted = true;
+    const scope = {
+      getRootNode: () => shadowRoot,
+      querySelector: (selector: string) => {
+        if (originMounted && selector === '#mcb-run-verify-btn-run_demo_2:not(:disabled)') {
+          return verifyOriginBtn;
+        }
+        if (selector === '[data-testid="mcb-run-locate-btn-run_demo_2"]:not(:disabled)') {
+          return locateBtn;
+        }
+        if (selector === '[data-testid="mcb-run-locate-btn-run_demo_1"]:not(:disabled)') {
+          return locateBtn;
+        }
+        return null;
+      },
+    } as unknown as HTMLElement;
+
+    // 1. Runs -> Verify -> Failed -> Close while origin verify button is still mounted -> focuses origin button
+    shadowRoot.activeElement = null;
+    fakeDoc.activeElement = body;
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_2',
+        triggerElementId: 'mcb-run-verify-btn-run_demo_2',
+      }),
+      true,
+    );
+    assert.equal(verifyOriginFocused, 1);
+    assert.equal(locateBtnFocused, 0);
+    assert.equal(shadowRoot.activeElement, verifyOriginBtn);
+
+    // 2. Runs -> Failed -> Confirm Clear unmounts #mcb-run-failed-btn-run_demo_1 -> falls back to same-row locate button
+    originMounted = false;
+    shadowRoot.activeElement = host;
+    fakeDoc.activeElement = host;
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_1',
+        triggerElementId: 'mcb-run-failed-btn-run_demo_1',
+      }),
+      true,
+    );
+    assert.equal(locateBtnFocused, 1);
+    assert.equal(shadowRoot.activeElement, locateBtn);
+
+    // 3. Another modal opened before refresh settles -> must NOT steal focus
+    shadowRoot.activeElement = null;
+    fakeDoc.activeElement = body;
+    const unregister = registerTransientModalLayer('mcb-verify-modal');
+    try {
+      assert.equal(
+        restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+          runId: 'run_demo_1',
+          triggerElementId: 'mcb-run-failed-btn-run_demo_1',
+        }),
+        false,
+      );
+      assert.equal(locateBtnFocused, 1);
+    } finally {
+      unregister();
+    }
+
+    // 4. User already focused another control -> focusIfLost preserves user focus
+    const userFocusedBtn = { id: 'mcb-run-locate-btn-run_demo_3' };
+    shadowRoot.activeElement = userFocusedBtn;
+    fakeDoc.activeElement = host;
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_1',
+        triggerElementId: 'mcb-run-failed-btn-run_demo_1',
+      }),
+      true,
+    );
+    assert.equal(locateBtnFocused, 1);
+    assert.equal(shadowRoot.activeElement, userFocusedBtn);
+  } finally {
+    if (prevShadowRoot === undefined) {
+      delete (globalThis as Record<string, unknown>).ShadowRoot;
+    } else {
+      (globalThis as Record<string, unknown>).ShadowRoot = prevShadowRoot;
+    }
+    if (prevDocument === undefined) {
+      delete (globalThis as Record<string, unknown>).document;
+    } else {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  }
+});
+
+test('FailedItemsModal renders disabled danger-subtle clear and primary retry buttons during initial loading state', async () => {
+  const { FailedItemsModal } = await import('../workbenches/micloudbackup/FailedItemsModal');
+  const html = renderToStaticMarkup(
+    React.createElement(FailedItemsModal, {
+      task: {
+        id: 'task_demo_1',
+        name: '主力相册每日备份',
+        accountId: 'mi_demo_main',
+        accountLabel: '主力小米账号（演示）',
+        taskType: 'gallery',
+        targetDir: '/nas/pool0/u10001/data/小米云相册',
+        selectedAlbumIds: ['1'],
+        selectedSharedAlbumIds: [],
+        includePrivateAlbum: false,
+        privateParentPath: '',
+        privateFolderName: '',
+        privateHideDot: true,
+        privateEffectivePath: '',
+        dirPreset: 'album_flat',
+        mediaFilter: 'all',
+        xmpSidecar: false,
+        schedule: 'daily',
+        dailyTime: '03:00',
+        speedLimitKBps: 0,
+        exifBackfillJpeg: false,
+        realtimeEnabled: false,
+        enabled: true,
+        syncedCount: 1520,
+        failedCount: 1,
+        lastRunAt: 0,
+        lastRunStatus: 'partial',
+        lastRunMessage: '备份完成（部分失败）：新增 12，跳过 1508，失败 1',
+        runtimeState: 'idle',
+        progress: null,
+      },
+      onClose: () => {},
+      onSubmitted: () => {},
+    }),
+  );
+  assert.match(html, /正在加载失败文件/);
+  assert.match(html, /class="hg-btn hg-btn-danger-subtle"[^>]*disabled=""[^>]*data-testid="mcb-clear-failed-btn"/);
+  assert.match(html, /class="hg-btn hg-btn-primary"[^>]*disabled=""[^>]*data-testid="mcb-retry-failed-btn"/);
+  assert.doesNotMatch(html, /mcb-clear-failed-confirm/);
 });
