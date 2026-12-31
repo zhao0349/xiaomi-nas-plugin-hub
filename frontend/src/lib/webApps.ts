@@ -355,6 +355,34 @@ export function isProxyOpenMode(mode: WebAppOpenMode): boolean {
   return mode === 'proxy_direct' || mode === 'proxy_rewrite_base';
 }
 
+export function filterWebAppCards(
+  apps: ReadonlyArray<WebAppCardItem>,
+  searchQuery: string,
+): WebAppCardItem[] {
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  if (!normalizedQuery) {
+    return [...apps];
+  }
+  return apps.filter((app) => {
+    if (app.name.toLowerCase().includes(normalizedQuery)) {
+      return true;
+    }
+    if (app.key.toLowerCase().includes(normalizedQuery)) {
+      return true;
+    }
+    if ((app.summary || '').toLowerCase().includes(normalizedQuery)) {
+      return true;
+    }
+    if (app.container?.name && app.container.name.toLowerCase().includes(normalizedQuery)) {
+      return true;
+    }
+    if (String(app.target.port).includes(normalizedQuery)) {
+      return true;
+    }
+    return false;
+  });
+}
+
 function estimateBase64DecodedLength(b64: string): number {
   const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
   return Math.floor((b64.length * 3) / 4) - padding;

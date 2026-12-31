@@ -344,7 +344,7 @@ test('partitionOfficialApps hides uninstalled optional apps, splits system vs ot
 
   const markup = renderToStaticMarkup(React.createElement(OfficialAppsMonitor, { apps: sampleApps }));
   assert.ok(markup.includes('其他应用监测'));
-  assert.ok(markup.includes('包括官方内置的系统应用、官方应用市场安装的应用，以及其他任何不属于本项目管理、但在应用列表中注册的应用。'));
+  assert.ok(!markup.includes('包括官方内置的系统应用、官方应用市场安装的应用，以及其他任何不属于本项目管理、但在应用列表中注册的应用。'));
   assert.ok(markup.includes('异常：百度网盘'));
   assert.ok(markup.includes('+3'));
 });

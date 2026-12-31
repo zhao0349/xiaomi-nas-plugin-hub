@@ -109,9 +109,6 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
           </span>
           <span className="hg-coexistence-label">其他应用监测</span>
         </span>
-        <span className="hg-coexistence-note">
-          包括官方内置的系统应用、官方应用市场安装的应用，以及其他任何不属于本项目管理、但在应用列表中注册的应用。
-        </span>
       </div>
 
       <div id="officialAppList" className="hg-official-pills">
@@ -193,6 +190,10 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
                     </ul>
                   </>
                 ) : null}
+
+                <p className="hg-official-popover-note" data-testid="official-apps-scope-note">
+                  包括官方内置的系统应用、官方应用市场安装的应用，以及其他任何不属于本项目管理、但在应用列表中注册的应用。
+                </p>
 
                 <div className="hg-official-popover-foot">
                   只读监测 · 安装、启停与更新请前往小米官方应用市场或原安装渠道
