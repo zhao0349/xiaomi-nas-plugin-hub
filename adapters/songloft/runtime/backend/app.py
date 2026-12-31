@@ -79,6 +79,7 @@ _LOGIN_API_STAGES = {
     "/api/auth/password/twofa-status": ("password", "api_twofa_status"),
     "/api/auth/password/cancel": ("password", "api_cancel"),
     "/api/auth/import": ("import", "api_import"),
+    "/api/auth/logout": ("logout", "api_logout"),
 }
 
 

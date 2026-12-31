@@ -13,41 +13,65 @@ class Library:
     def __init__(self, api):
         self.api = api
         self.lock = threading.RLock()
+        self._migration_lock = threading.Lock()
+        self._config_lock = threading.Lock()
+        self._migrated = False
+        self._migration_generation = 0
         self.pending_scan = False
 
+    def reset_migration(self):
+        with self.lock:
+            self._migrated = False
+            self._migration_generation += 1
+
+    def _ensure_migrated(self):
+        with self.lock:
+            if self._migrated:
+                return None
+        with self._migration_lock:
+            with self.lock:
+                if self._migrated:
+                    return None
+                gen = self._migration_generation
+            current = self.api.call("/settings/music-path")
+            if current.get("hub_sources") is None:
+                old = current.get("path") or ""
+                root = self.api.sandbox.default_logical_root
+                # Fresh upstream instances use the relative path 'music'.
+                migrated = [old] if old == root or old.startswith(root + "/") else []
+                current.update(hub_sources=migrated, hub_include_video=False)
+                self.api.call("/settings/music-path", method="PUT", data=current)
+            with self.lock:
+                if self._migration_generation == gen:
+                    self._migrated = True
+            return current
+
     def _config(self):
-        current = self.api.call("/settings/music-path")
-        if current.get("hub_sources") is None:
-            old = current.get("path") or ""
-            root = self.api.sandbox.default_logical_root
-            # Fresh upstream instances use the relative path 'music'.
-            migrated = [old] if old == root or old.startswith(root + "/") else []
-            current.update(hub_sources=migrated, hub_include_video=False)
-            self.api.call("/settings/music-path", method="PUT", data=current)
-        return current
+        migrated = self._ensure_migrated()
+        if migrated is not None:
+            return migrated
+        return self.api.call("/settings/music-path")
 
     def sources(self):
-        with self.lock:
-            cfg = self._config()
-            return {"sources": cfg["hub_sources"], "includeVideo": bool(cfg.get("hub_include_video"))}
+        cfg = self._config()
+        return {"sources": cfg["hub_sources"], "includeVideo": bool(cfg.get("hub_include_video"))}
 
     def _store(self, route, data):
-        with self.lock:
-            self._config()  # Migrate the previous single root before the first transaction.
-            request = {**data, "route": route}
-            for key in ("playlistId", "songId", "beforeId", "afterId", "limit", "offset"):
-                if key in request:
-                    request[key] = number(request, key)
-                    if not -(2**63) <= request[key] < 2**63:
-                        raise ApiError("数字参数超出范围")
-            if "songIds" in request:
-                ids = request["songIds"]
-                if not isinstance(ids, list) or any(type(i) is not int or not 0 < i < 2**63 for i in ids):
-                    raise ApiError("歌曲 ID 列表无效")
-            reply = self.api.call("/hub/library", method="POST", data=request)
-            if "error" in reply:
-                raise ApiError(reply["error"], reply["status"])
-            return reply["result"]
+        self._ensure_migrated()  # Migrate the previous single root before the first transaction.
+        request = {**data, "route": route}
+        for key in ("playlistId", "songId", "beforeId", "afterId", "limit", "offset"):
+            if key in request:
+                request[key] = number(request, key)
+                if not -(2**63) <= request[key] < 2**63:
+                    raise ApiError("数字参数超出范围")
+        if "songIds" in request:
+            ids = request["songIds"]
+            if not isinstance(ids, list) or any(type(i) is not int or not 0 < i < 2**63 for i in ids):
+                raise ApiError("歌曲 ID 列表无效")
+        reply = self.api.call("/hub/library", method="POST", data=request)
+        if "error" in reply:
+            raise ApiError(reply["error"], reply["status"])
+        return reply["result"]
 
     def playlist_id(self, pid, song_id=None):
         selection = {"playlistId": pid}
@@ -91,22 +115,23 @@ class Library:
             return  # The owner stopped the engine.
         with self.lock:
             self.pending_scan = False
-            try:
-                self._scan()
-            except ApiError as exc:
-                if exc.status == 409:
-                    self._queue_rescan()
+        try:
+            self._scan()
+        except ApiError as exc:
+            if exc.status == 409:
+                self._queue_rescan()
 
     def _queue_rescan(self):
-        if not self.pending_scan:
-            self.pending_scan = True
-            threading.Thread(target=self._rescan_when_idle, daemon=True).start()
+        with self.lock:
+            if not self.pending_scan:
+                self.pending_scan = True
+                threading.Thread(target=self._rescan_when_idle, daemon=True).start()
 
     def _sources_post(self, data):
         roots = data.get("sources")
         if not isinstance(roots, list) or not isinstance(data.get("includeVideo"), bool):
             raise ApiError("请提交音乐源目录列表和视频开关")
-        with self.lock:
+        with self._config_lock:
             roots = list(dict.fromkeys(self.api.sandbox.require_existing_host_dir(p)[0] for p in roots))
             cfg = self._config()
             cfg.update(hub_sources=roots, hub_include_video=data["includeVideo"],
