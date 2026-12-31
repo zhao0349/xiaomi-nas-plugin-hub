@@ -234,7 +234,7 @@ export function WebdavSharePanel() {
       <div className="hg-dm-panel-head">
         <div className="hg-dm-panel-title-wrap">
           <span className="hg-dm-section-icon"><HyperGlassIcon name="folder" size={20} /></span>
-          <h3 className="hg-dm-panel-title">局域网共享</h3>
+          <h2 className="hg-dm-panel-title">局域网共享</h2>
         </div>
         <span className={'hg-dm-status-pill ' + pillClass}>
           {loaded ? stateText : '等待读取'}

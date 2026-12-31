@@ -9,6 +9,7 @@ import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useToast } from '../components/NotificationCenterProvider';
+import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
 import {
   CLOUD_SYNC_PROVIDERS,
@@ -1020,7 +1021,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <HyperGlassIcon name="plugin-backup" size={18} />
                 </span>
                 <div>
-                  <h3 className="hg-dm-panel-title">{providerMeta.workbenchTitle}</h3>
+                  <h2 className="hg-dm-panel-title">{providerMeta.workbenchTitle}</h2>
                 </div>
               </div>
 
@@ -1147,9 +1148,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <HyperGlassIcon name="qr-code" size={18} />
                 </span>
                 <div>
-                  <h3 className="hg-dm-panel-title" data-testid="cloudsync-connect-heading">
+                  <h2 className="hg-dm-panel-title" data-testid="cloudsync-connect-heading">
                     {providerMeta.connectHeading}
-                  </h3>
+                  </h2>
                   <div
                     className="hg-status-chip hg-tabular-nums"
                     style={{ marginTop: 4, fontSize: 12.5, color: 'var(--text-secondary)', overflowWrap: 'anywhere', maxWidth: '100%' }}
@@ -1196,6 +1197,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   />
                 ) : liveQrMatrix ? (
                   <svg
+                    role="img"
                     width="136"
                     height="136"
                     viewBox={`-4 -4 ${liveQrMatrix.length + 8} ${liveQrMatrix.length + 8}`}
@@ -1306,7 +1308,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   <HyperGlassIcon name="plugin-backup" size={18} />
                 </span>
                 <div>
-                  <h3 className="hg-dm-panel-title">{providerMeta.workbenchTitle}</h3>
+                  <h2 className="hg-dm-panel-title">{providerMeta.workbenchTitle}</h2>
                   <div
                     className="hg-status-chip hg-tabular-nums"
                     style={{
@@ -1426,7 +1428,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                       <HyperGlassIcon name="shield-check" size={18} />
                     </span>
                     <div>
-                      <h3 className="hg-dm-panel-title">{providerMeta.workbenchTitle}</h3>
+                      <h2 className="hg-dm-panel-title">{providerMeta.workbenchTitle}</h2>
                       {exc.accountName ? (
                         <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
                           关联账号：{exc.accountName}
@@ -1482,7 +1484,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               <HyperGlassIcon name="folder" size={18} />
             </span>
             <div>
-              <h3 className="hg-dm-panel-title">同步任务列表</h3>
+              <h2 className="hg-dm-panel-title">同步任务列表</h2>
             </div>
           </div>
         </div>
@@ -1594,20 +1596,25 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                       <span>{task.lastRunText}</span>
                       <span>{progress.statusText}</span>
                     </div>
-                    <div className="hg-progress-track">
-                      <div
-                        className={`hg-progress-fill ${
+                    <ProgressBar
+                      trackOnly
+                      ariaLabel={`${task.name} 同步进度`}
+                      model={{
+                        kind: 'task',
+                        fillPercent: progress.widthPercent,
+                        tone:
                           progress.tone === 'success'
-                            ? 'hg-progress-tone-ok'
+                            ? 'ok'
                             : progress.tone === 'warning'
-                              ? 'hg-progress-tone-warn'
+                              ? 'warn'
                               : progress.tone === 'danger'
-                                ? 'hg-progress-tone-danger'
-                                : 'hg-progress-tone-primary'
-                        }`}
-                        style={{ width: `${progress.widthPercent}%` }}
-                      />
-                    </div>
+                                ? 'danger'
+                                : 'primary',
+                        valueLabel: progress.statusText,
+                        statusLabel: null,
+                        captionLabel: null,
+                      }}
+                    />
                   </div>
                 </div>
               );
