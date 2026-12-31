@@ -6,6 +6,7 @@ import {
 import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { ConfirmActionModal } from '../components/ConfirmActionModal';
 import { useNotificationCenter } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
@@ -151,6 +152,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [deleteModalTask, setDeleteModalTask] = useState<DownloadTaskItem | null>(null);
   const [deleteWithFilesChecked, setDeleteWithFilesChecked] = useState<boolean>(true);
   const [deleteTaskError, setDeleteTaskError] = useState<string | null>(null);
+  const [uninstallModalOpen, setUninstallModalOpen] = useState<boolean>(false);
+  const [uninstallModalError, setUninstallModalError] = useState<string | null>(null);
   const statusRequestRef = useRef<AbortController | null>(null);
   const taskPollRef = useRef<AbortController | null>(null);
   const dirBrowseControllerRef = useRef<AbortController | null>(null);
@@ -583,22 +586,28 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   };
 
   const handleUninstallManagedEngine = async () => {
+    if (mutationBusy || activeEngineOp) {
+      return;
+    }
     const actionLabel = `卸载受管 ${isQb ? 'qBittorrent' : 'Motrix'} 容器`;
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      setNotice(formatBackendUnavailableMessage(actionLabel));
+      setUninstallModalError(formatBackendUnavailableMessage(actionLabel));
       return;
     }
+    setUninstallModalError(null);
     beginMutation();
-    setNotice('正在卸载受管下载引擎容器（已下载文件与配置目录将完整保留）…');
     try {
       const res = await workbenchApiPost<{ ok?: boolean; engineStatus?: unknown }>(
         ctx,
         '/api/engine/uninstall',
         {},
       );
+      if (!mountedRef.current) {
+        return;
+      }
       if (!res.ok || !res.data) {
-        setNotice(res.error || '卸载受管下载引擎失败');
+        setUninstallModalError(res.error || '卸载受管下载引擎失败');
         return;
       }
       if (res.data.engineStatus) {
@@ -608,9 +617,15 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         }
       }
       await fetchLiveStatus();
+      if (!mountedRef.current) {
+        return;
+      }
+      setUninstallModalOpen(false);
       setNotice('已卸载受管下载引擎容器（全部已下载文件与引擎配置目录均已完整保留）');
     } finally {
-      setMutationBusy(false);
+      if (mountedRef.current) {
+        setMutationBusy(false);
+      }
     }
   };
 
@@ -1113,10 +1128,14 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               ) : null}
               {engineSnapshot?.managedEngine.canUninstall ? (
                 <button
+                  id="download-engine-uninstall-btn"
                   type="button"
                   className="hg-btn hg-btn-danger"
                   disabled={Boolean(activeEngineOp) || mutationBusy}
-                  onClick={() => void handleUninstallManagedEngine()}
+                  onClick={() => {
+                    setUninstallModalError(null);
+                    setUninstallModalOpen(true);
+                  }}
                   data-testid="download-engine-uninstall-btn"
                 >
                   <span>卸载受管容器</span>
@@ -1678,6 +1697,30 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           </div>
         ) : null}
       </HyperGlassModal>
+
+      <ConfirmActionModal
+        isOpen={uninstallModalOpen}
+        modalId={`download-uninstall-engine-modal-${providerId}`}
+        title={`卸载受管 ${isQb ? 'qBittorrent' : 'Motrix'} 容器`}
+        subtitle={engineSnapshot?.managedEngine.containerName || (isQb ? 'qBittorrent' : 'Motrix')}
+        impactSummary={`卸载后将停止并移除当前受管 ${isQb ? 'qBittorrent' : 'Motrix'} 下载引擎容器，正在进行的下载连接会中断；全部已下载文件与引擎配置目录将完整保留，后续可随时重新安装恢复。`}
+        impactTone="danger"
+        errorMessage={uninstallModalError}
+        confirmLabel="确认卸载容器"
+        pendingLabel="卸载中…"
+        closeAriaLabel="关闭卸载受管容器确认弹窗"
+        busy={mutationBusy || Boolean(activeEngineOp)}
+        triggerElementId="download-engine-uninstall-btn"
+        dialogTestId="download-uninstall-engine-modal"
+        confirmTestId="download-uninstall-engine-confirm-btn"
+        cancelTestId="download-uninstall-engine-cancel-btn"
+        errorTestId="download-uninstall-engine-error"
+        onClose={() => {
+          setUninstallModalError(null);
+          setUninstallModalOpen(false);
+        }}
+        onConfirm={() => void handleUninstallManagedEngine()}
+      />
     </div>
   );
 };

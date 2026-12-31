@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
+import { ConfirmActionModal } from '../components/ConfirmActionModal';
 import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
@@ -139,6 +140,8 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [newTaskSchedule, setNewTaskSchedule] = useState<WebdavSchedule>('6h');
   const [newTaskError, setNewTaskError] = useState<string | null>(null);
   const [logoutActionError, setLogoutActionError] = useState<string | null>(null);
+  const [deleteTargetTask, setDeleteTargetTask] = useState<CloudSyncTask | null>(null);
+  const [deleteModalError, setDeleteModalError] = useState<string | null>(null);
   const [folderPickerOpen, setFolderPickerOpen] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const toast = useToast();
@@ -823,16 +826,20 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const handleTaskAction = async (
     taskId: string,
     action: 'pause' | 'resume' | 'run_now' | 'delete',
-  ) => {
+    opts?: { inlineError?: (msg: string) => void },
+  ): Promise<boolean> => {
     if (!state.activeAccount || mutationBusy) {
-      return;
+      return false;
     }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      return;
+      opts?.inlineError?.(formatBackendUnavailableMessage('删除同步任务'));
+      return false;
     }
     setMutationBusy(true);
-    setActionError(null);
+    if (!opts?.inlineError) {
+      setActionError(null);
+    }
     try {
       const res = await workbenchApiPost<LiveCloudTaskActionPayload>(ctx, '/api/tasks/action', {
         taskId,
@@ -840,10 +847,15 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         expectedAccountId: state.activeAccount.accountId,
         expectedSessionEpoch: sessionEpoch,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return false;
       if (!res.ok || !res.data || res.data.ok !== true) {
-        setActionError(res.error ?? '更新同步任务失败。');
-        return;
+        const errMsg = res.error ?? '更新同步任务失败。';
+        if (opts?.inlineError) {
+          opts.inlineError(errMsg);
+        } else {
+          setActionError(errMsg);
+        }
+        return false;
       }
       await fetchLiveTasks({ advanceStatusSeq: true });
       const labelMap: Record<typeof action, string> = {
@@ -853,10 +865,24 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         delete: '已删除同步任务',
       };
       toast(labelMap[action]);
+      return true;
     } finally {
       if (mountedRef.current) {
         setMutationBusy(false);
       }
+    }
+  };
+
+  const handleConfirmDeleteTask = async () => {
+    if (!deleteTargetTask || mutationBusy) {
+      return;
+    }
+    setDeleteModalError(null);
+    const ok = await handleTaskAction(deleteTargetTask.id, 'delete', {
+      inlineError: setDeleteModalError,
+    });
+    if (ok && mountedRef.current) {
+      setDeleteTargetTask(null);
     }
   };
 
@@ -1491,10 +1517,14 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                         {task.status === 'paused' ? '继续' : '暂停'}
                       </button>
                       <button
+                        id={`cloudsync-task-delete-${providerId}-${task.id}`}
                         type="button"
                         className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                         disabled={mutationBusy}
-                        onClick={() => void handleTaskAction(task.id, 'delete')}
+                        onClick={() => {
+                          setDeleteModalError(null);
+                          setDeleteTargetTask(task);
+                        }}
                         data-testid={`cloudsync-task-delete-${task.id}`}
                       >
                         删除
@@ -1785,6 +1815,31 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
               ) : null}
         </div>
       </HyperGlassModal>
+
+      <ConfirmActionModal
+        isOpen={deleteTargetTask !== null}
+        modalId={`cloudsync-delete-task-modal-${providerId}`}
+        title="删除同步任务"
+        subtitle={deleteTargetTask?.name}
+        impactSummary="删除后将停止该任务的定时调度并移除任务配置；已同步到 NAS 存储池或网盘中的现有文件不会被删除。"
+        errorMessage={deleteModalError}
+        confirmLabel="确认删除"
+        pendingLabel="删除中…"
+        closeAriaLabel="关闭删除同步任务确认弹窗"
+        busy={mutationBusy}
+        triggerElementId={
+          deleteTargetTask ? `cloudsync-task-delete-${providerId}-${deleteTargetTask.id}` : undefined
+        }
+        dialogTestId="cloudsync-delete-task-modal"
+        confirmTestId="cloudsync-delete-task-confirm-btn"
+        cancelTestId="cloudsync-delete-task-cancel-btn"
+        errorTestId="cloudsync-delete-task-error"
+        onClose={() => {
+          setDeleteModalError(null);
+          setDeleteTargetTask(null);
+        }}
+        onConfirm={() => void handleConfirmDeleteTask()}
+      />
 
       {folderPickerOpen ? (
         <FolderBrowserModal

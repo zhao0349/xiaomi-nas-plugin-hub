@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
+import { ConfirmActionModal } from '../components/ConfirmActionModal';
 import { usePickerPosition } from '../components/usePickerPosition';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
@@ -145,6 +146,8 @@ export const PcBackupWorkbench: React.FC = () => {
 
   const [revokeTargetDevice, setRevokeTargetDevice] = useState<PcBackupDeviceItem | null>(null);
   const [revokeModalError, setRevokeModalError] = useState<string | null>(null);
+  const [deleteTargetJob, setDeleteTargetJob] = useState<PcBackupJobItem | null>(null);
+  const [deleteJobError, setDeleteJobError] = useState<string | null>(null);
   const [expandedIssuesJobs, setExpandedIssuesJobs] = useState<Record<string, boolean>>({});
 
   const [liveLoaded, setLiveLoaded] = useState<boolean>(false);
@@ -557,21 +560,30 @@ export const PcBackupWorkbench: React.FC = () => {
   const handleJobAction = async (
     jobId: string,
     action: 'trigger' | 'full_verify' | 'pause' | 'resume' | 'delete',
-  ) => {
+    opts?: { inlineError?: (msg: string) => void },
+  ): Promise<boolean> => {
     const ctx = resolveWorkbenchRuntimeContext('pcbackup');
     if (!ctx) {
-      return;
+      opts?.inlineError?.('当前未连接到 PC 备份服务端接口');
+      return false;
     }
     setMutationBusy(true);
-    setActionError(null);
+    if (!opts?.inlineError) {
+      setActionError(null);
+    }
     try {
       const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/jobs/action', {
         jobId,
         action,
       });
       if (!res.ok) {
-        setActionError(res.error || '操作 PC 备份任务失败');
-        return;
+        const errMsg = res.error || '操作 PC 备份任务失败';
+        if (opts?.inlineError) {
+          opts.inlineError(errMsg);
+        } else {
+          setActionError(errMsg);
+        }
+        return false;
       }
       await fetchLiveJobsLight({ advanceSeq: true });
       const msgMap: Record<typeof action, string> = {
@@ -582,8 +594,22 @@ export const PcBackupWorkbench: React.FC = () => {
         delete: '已删除 PC 备份任务（NAS 数据目录下的已落盘备份文件完整保留）',
       };
       toast(msgMap[action]);
+      return true;
     } finally {
       setMutationBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteJob = async () => {
+    if (!deleteTargetJob || mutationBusy) {
+      return;
+    }
+    setDeleteJobError(null);
+    const ok = await handleJobAction(deleteTargetJob.id, 'delete', {
+      inlineError: setDeleteJobError,
+    });
+    if (ok && mountedRef.current) {
+      setDeleteTargetJob(null);
     }
   };
 
@@ -1029,10 +1055,14 @@ export const PcBackupWorkbench: React.FC = () => {
                       {job.status === 'paused' ? '继续' : '暂停'}
                     </button>
                     <button
+                      id={`pcbackup-delete-${job.id}`}
                       type="button"
                       className="hg-btn hg-btn-sm hg-btn-danger"
                       disabled={mutationBusy}
-                      onClick={() => void handleJobAction(job.id, 'delete')}
+                      onClick={() => {
+                        setDeleteJobError(null);
+                        setDeleteTargetJob(job);
+                      }}
                       data-testid={`pcbackup-delete-${job.id}`}
                     >
                       删除
@@ -1326,6 +1356,31 @@ export const PcBackupWorkbench: React.FC = () => {
           ) : null}
         </div>
       </HyperGlassModal>
+
+      <ConfirmActionModal
+        isOpen={deleteTargetJob !== null}
+        modalId="pcbackup-delete-job-modal"
+        title="删除 PC 备份任务"
+        subtitle={
+          deleteTargetJob ? `${deleteTargetJob.pcName} · ${deleteTargetJob.sourcePath}` : undefined
+        }
+        impactSummary="删除后将移除该备份任务及其调度规则，Windows 伴侣将不再自动执行此任务；NAS 数据目录下的已落盘备份文件将完整保留，不会被删除。"
+        errorMessage={deleteJobError}
+        confirmLabel="确认删除"
+        pendingLabel="删除中…"
+        closeAriaLabel="关闭删除备份任务确认弹窗"
+        busy={mutationBusy}
+        triggerElementId={deleteTargetJob ? `pcbackup-delete-${deleteTargetJob.id}` : undefined}
+        dialogTestId="pcbackup-delete-job-modal"
+        confirmTestId="pcbackup-delete-job-confirm-btn"
+        cancelTestId="pcbackup-delete-job-cancel-btn"
+        errorTestId="pcbackup-delete-job-error"
+        onClose={() => {
+          setDeleteJobError(null);
+          setDeleteTargetJob(null);
+        }}
+        onConfirm={() => void handleConfirmDeleteJob()}
+      />
 
       {folderModalOpen ? (
         <FolderBrowserModal
