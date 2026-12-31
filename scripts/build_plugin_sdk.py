@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Build the standalone, stdlib-only developer CLI for use outside the Hub checkout."""
 import argparse
-import json
 from pathlib import Path
 import subprocess
 import zipfile

@@ -23,7 +23,7 @@ import unicodedata
 import zlib
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from unittest import mock
 
 import importlib.util

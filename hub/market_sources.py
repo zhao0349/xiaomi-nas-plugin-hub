@@ -25,11 +25,8 @@ from .developer_mode import DeveloperModeStore
 from .installer import HubError
 from .manifest import load_verified_catalog
 from .mirror_transport import (
-    CNB_RAW_CATALOG,
-    CNB_REPOSITORY_URL,
     DEFAULT_GITHUB_MIRROR_PREFIXES,
     GITHUB_RAW_CATALOG,
-    GITHUB_REPOSITORY_URL,
     _accepts_kw,
     official_raw_candidates,
     official_release_candidates,

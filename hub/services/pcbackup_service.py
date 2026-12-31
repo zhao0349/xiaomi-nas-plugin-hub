@@ -31,13 +31,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from ..security import (
-    DEFAULT_CSP,
     DataPoolSandbox,
     SecurityBoundaryError,
     ZeroTrustPluginHTTPServer,
     ZeroTrustPluginRequestHandler,
     atomic_write_private_bytes,
-    atomic_write_private_json,
     ensure_private_dir,
     load_native_access_and_proxy_token,
     leaf_certificate_sha256,

@@ -8,9 +8,7 @@ import http.client
 import inspect
 import io
 import ipaddress
-import os
 import queue
-import re
 import socket
 import string
 import threading
@@ -25,12 +23,10 @@ from urllib.parse import quote, urljoin, urlsplit
 from .manifest import (
     DEFAULT_GITHUB_MIRROR_PREFIXES,
     GITHUB_ALLOWED_HOSTS,
-    MAX_GITHUB_MIRROR_PREFIXES,
-    _is_ip_literal,
     _validate_public_hostname,
     is_allowed_cnb_host,
     normalize_github_mirror_prefix,
-    parse_github_mirrors_input,
+    parse_github_mirrors_input as parse_github_mirrors_input,
     validate_github_mirrors,
 )
 from .security import SecurityBoundaryError

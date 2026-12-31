@@ -18,7 +18,6 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Callable, Sequence
-from urllib.parse import urlsplit
 
 from . import log_utils, native_entry, stable_release
 from .deploy import HUB_BASE_POSIX, TRUSTED_PUBLIC_KEY_POSIX, DeployError, _verify_anchor_permissions

@@ -1,0 +1,15 @@
+target-version = "py312"
+force-exclude = true
+extend-exclude = [
+    "adapters",
+    "artifacts",
+    "demo",
+    "frontend",
+    "node_modules",
+]
+
+[lint]
+select = ["E9", "F821", "F841", "F401"]
+
+[lint.per-file-ignores]
+"tests/**" = ["F841", "F401"]
