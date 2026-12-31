@@ -491,7 +491,7 @@ class PcBackupBackend:
         return self.manifests_dir / f"{job_id}-delta.jsonl"
 
     @classmethod
-    def _append_manifest_delta_bytes(cls, path: Path, payload: bytes) -> int:
+    def _append_manifest_delta_bytes(cls, path: Path, payload: bytes, confirmed_size: int) -> int:
         ensure_private_dir(path.parent, mode=0o700)
         try:
             existing = os.lstat(path)
@@ -500,10 +500,9 @@ class PcBackupBackend:
                     "UNSAFE_TARGET_FILE",
                     "拒绝覆盖符号链接或目录目标",
                 )
-            existing_size = int(existing.st_size)
         except FileNotFoundError:
-            existing_size = 0
-        if existing_size + len(payload) > cls.MAX_STATE_JSON_BYTES:
+            pass
+        if confirmed_size + len(payload) > cls.MAX_STATE_JSON_BYTES:
             raise SecurityBoundaryError(
                 "MANIFEST_TOO_LARGE",
                 "备份元数据增量日志体积超出安全持久化上限",
@@ -526,6 +525,13 @@ class PcBackupBackend:
                     "UNSAFE_TARGET_FILE",
                     "拒绝写入非常规增量日志文件",
                 )
+            if st.st_size < confirmed_size:
+                raise SecurityBoundaryError(
+                    "CORRUPTED_STATE_JSON", "增量日志缺少已确认的记录", int(HTTPStatus.INTERNAL_SERVER_ERROR)
+                )
+            if st.st_size > confirmed_size:
+                # An earlier write/fsync failed. Never append after its unconfirmed suffix.
+                os.ftruncate(fd, confirmed_size)
             if os.name != "nt" and hasattr(os, "fchmod"):
                 os.fchmod(fd, 0o600)
             written = 0
@@ -1498,7 +1504,7 @@ class PcBackupBackend:
                         continue
                     now_ts = int(self.wall_clock())
                     prev_dev = copy.deepcopy(dev)
-                    prev_jobs = copy.deepcopy(self._state["jobs"])
+                    previous_jobs = []
                     dev["revoked"] = True
                     dev["revokedAt"] = now_ts
                     affected_sids: list[tuple[str, str]] = []
@@ -1508,7 +1514,7 @@ class PcBackupBackend:
                             continue
                         jid = str(job["id"])
                         target_tp = str(job.get("nasTargetPath") or "")
-                        self._live_job_overlay.pop(jid, None)
+                        previous_jobs.append((job, dict(job)))
                         active_sid = job.get("activeSessionId")
                         if isinstance(active_sid, str) and active_sid and active_sid not in seen_sids:
                             seen_sids.add(active_sid)
@@ -1528,8 +1534,12 @@ class PcBackupBackend:
                     except Exception:
                         dev.clear()
                         dev.update(prev_dev)
-                        self._state["jobs"] = prev_jobs
+                        for job, previous in previous_jobs:
+                            job.clear()
+                            job.update(previous)
                         raise
+                    for jid in current_job_ids:
+                        self._live_job_overlay.pop(jid, None)
                     for sid, target_tp in affected_sids:
                         resolved_tp = self._detach_session_mem_locked(sid, nas_target_path=target_tp)
                         detached_sids.append((sid, resolved_tp))
@@ -2505,11 +2515,8 @@ class PcBackupBackend:
                 for ck, cv in commit_doc_out.items():
                     live_sess[ck] = cv
         if tombs_dirty:
-            try:
-                self._write_bounded_json(self._tombstones_file(job_id), updated_tombs)
-                self._tombstones[job_id] = updated_tombs
-            except (OSError, SecurityBoundaryError):
-                pass
+            self._write_bounded_json(self._tombstones_file(job_id), updated_tombs)
+            self._tombstones[job_id] = updated_tombs
         if sess_dirty and SAFE_STATE_ID_RE.fullmatch(active_sid):
             try:
                 self._write_commit_journal_json(
@@ -4542,7 +4549,7 @@ class PcBackupBackend:
                     self._manifest_encoded_meta[job_id] = (projected_count, projected_manifest_bytes)
                 else:
                     new_delta_size = self._append_manifest_delta_bytes(
-                        self._manifest_delta_file(job_id), encoded_delta
+                        self._manifest_delta_file(job_id), encoded_delta, cur_delta_bytes
                     )
                     live_manifest = self._manifests.setdefault(job_id, {})
                     for rem in delta_remove:

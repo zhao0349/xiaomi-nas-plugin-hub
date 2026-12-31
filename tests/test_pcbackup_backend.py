@@ -16,6 +16,7 @@ import tracemalloc
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
@@ -458,14 +459,16 @@ class PcBackupBackendTest(unittest.TestCase):
 
             # A retry acknowledged before restart must keep ownership of the archived files.
             sid = b1_r.plan_incremental_sync(job_id=ja, files=[])["sessionId"]
+
             def fail_tombstone_write(path, data):
                 if path == b1_r._tombstones_file(ja):
                     raise OSError(errno.ENOSPC, "tombstones full")
                 return PcBackupBackend._write_bounded_json(path, data)
 
             with mock.patch.object(b1_r, "_write_bounded_json", side_effect=fail_tombstone_write):
-                with self.assertRaises(OSError):
-                    b1_r.commit_incremental_sync(job_id=ja, session_id=sid)
+                for _ in range(2):
+                    with self.assertRaises(OSError):
+                        b1_r.commit_incremental_sync(job_id=ja, session_id=sid)
             self.assertEqual(b1_r.commit_incremental_sync(job_id=ja, session_id=sid)["manifestGeneration"], 2)
             restarted = PcBackupBackend(state_dir=st_a, pool_mount=pool_mount, owner_id="u10001")
             for name, expected in (("a.txt", ba), ("b.txt", bb)):
@@ -1207,11 +1210,11 @@ class PcBackupBackendTest(unittest.TestCase):
                     tombstone_writes += 1
                 orig_write(path, payload)
 
-            def _counting_append(path: Path, payload: bytes) -> int:
+            def _counting_append(path: Path, payload: bytes, confirmed_size: int) -> int:
                 nonlocal delta_writes
                 if path == delta_path:
                     delta_writes += 1
-                return orig_append(path, payload)
+                return orig_append(path, payload, confirmed_size)
 
             orig_conflict = PcBackupBackend._ensure_no_foreign_path_type_conflict
             conflict_posix_calls = 0
@@ -1326,12 +1329,12 @@ class PcBackupBackendTest(unittest.TestCase):
                     tombstone_writes += 1
                 orig_write(path, payload)
 
-            def _counting_append(path: Path, payload: bytes) -> int:
+            def _counting_append(path: Path, payload: bytes, confirmed_size: int) -> int:
                 nonlocal delta_write_bytes, delta_appends
                 if path == delta_path:
                     delta_appends += 1
                     delta_write_bytes += len(payload)
-                return orig_append(path, payload)
+                return orig_append(path, payload, confirmed_size)
 
             changed_rels: set[str] = set()
 
@@ -1639,9 +1642,32 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertTrue(delta_path.is_file())
             self.assertEqual(len(delta_path.read_bytes().splitlines()), 2)
 
+            # A same-process retry must never append past a short, unconfirmed JSONL row.
+            base_file = pool_mount / "u10001/data/PC-Backup/CrashRecover/base.txt"
+            st = base_file.stat()
+            os.utime(base_file, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+            refresh = b.plan_incremental_sync(
+                job_id=jid, mode="batch",
+                files=[{"relPath": "base.txt", "size": len(base_data), "sha256": base_sha}],
+            )
+            self.assertEqual(refresh["uploadPaths"], [])
+            real_write = os.write
+
+            def short_write(fd, data):
+                if os.path.samestat(os.fstat(fd), delta_path.stat()):
+                    if data.startswith(b"{"):
+                        return real_write(fd, data[:9])
+                    raise OSError(errno.ENOSPC, "delta full")
+                return real_write(fd, data)
+
+            with mock.patch.object(os, "write", side_effect=short_write), self.assertRaises(OSError):
+                b.commit_incremental_sync(job_id=jid, session_id=refresh["sessionId"])
+            b.commit_incremental_sync(job_id=jid, session_id=refresh["sessionId"])
+
             # 1. Clean restart before compaction recovers both delta batches
             b_restarted = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
             self.assertEqual(set(b_restarted._manifests[jid]), {"base.txt", "b1.txt", "b2.txt"})
+            self.assertEqual(b_restarted._manifests[jid]["base.txt"]["nasStat"][1], base_file.stat().st_mtime_ns)
             self.assertEqual(b_restarted._manifests[jid]["b1.txt"]["sha256"], hashlib.sha256(b"batch-one").hexdigest())
             self.assertEqual(b_restarted._manifests[jid]["b2.txt"]["sha256"], hashlib.sha256(b"batch-two").hexdigest())
 
@@ -2867,6 +2893,48 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual(c2["manifestGeneration"], 2)
             self.assertEqual((host_target / "second.bin").read_bytes(), data2)
             self.assertFalse(stg_root.exists())
+
+    def test_failed_revoke_preserves_another_devices_terminal_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool"
+            (pool / "u10001/data").mkdir(parents=True)
+            kwargs = dict(state_dir=root / "state", pool_mount=pool, owner_id="u10001")
+            b = PcBackupBackend(**kwargs)
+            dev_a, dev_b = [
+                self._pair_test_device(b, label=name, source_id="src-docs", source_path=r"D:\Docs")
+                for name in ("Alpha", "Beta")
+            ]
+            target = "/nas/pool0/u10001/data/"
+            b.create_job(device_id=dev_a, source_id="src-docs", nas_target_path=target + "Alpha")
+            jid = b.create_job(device_id=dev_b, source_id="src-docs", nas_target_path=target + "Beta")["id"]
+            plan = b.plan_incremental_sync(job_id=jid, mode="batch", files=[
+                {"relPath": "empty.txt", "size": 0, "sha256": hashlib.sha256(b"").hexdigest()},
+            ])
+            b.commit_incremental_sync(job_id=jid, session_id=plan["sessionId"])
+
+            entered, release = threading.Event(), threading.Event()
+            write = b._write_bounded_json
+
+            def delay_snapshot(path, data):
+                if path == b._manifest_file(jid):
+                    entered.set()
+                    self.assertTrue(release.wait(5))
+                return write(path, data)
+
+            with mock.patch.object(b, "_write_bounded_json", side_effect=delay_snapshot), ThreadPoolExecutor(1) as worker:
+                report = worker.submit(b.report_job_state, job_id=jid, auth_device_id=dev_b,
+                                       phase="completed_with_warnings", report_summary={"backedUp": 1, "skipped": 1})
+                try:
+                    self.assertTrue(entered.wait(5))
+                    with mock.patch.object(b, "_persist_locked", side_effect=OSError(errno.EIO, "disk")), self.assertRaises(OSError):
+                        b.revoke_device(device_id=dev_a)
+                finally:
+                    release.set()
+                self.assertEqual(report.result()["job"]["status"], "completed_with_warnings")
+            for backend in (b, PcBackupBackend(**kwargs)):
+                job = backend.list_jobs_for_device(dev_b)[0]
+                self.assertEqual((job["status"], job["reportSummary"]["skipped"]), ("completed_with_warnings", 1))
 
     def test_revoke_device_serializes_with_inflight_commit_preserving_consistency(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
