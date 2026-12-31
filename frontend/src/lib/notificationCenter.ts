@@ -86,6 +86,43 @@ export function isNotificationActive(
   return item.status === 'queued' || item.status === 'running';
 }
 
+const TRANSITION_STATUS_LABELS: Partial<Record<NotificationStatus, string>> = {
+  succeeded: '已完成',
+  failed: '已失败',
+  interrupted: '重启中断',
+};
+
+/**
+ * Formats a concise screen-reader announcement for meaningful notification status transitions
+ * (e.g. entering succeeded / failed / interrupted) while ignoring routine progress ticks.
+ */
+export function formatNotificationTransitionAnnouncement(
+  prev: readonly NotificationItem[],
+  next: readonly NotificationItem[],
+): string | null {
+  const prevById = new Map<string, NotificationStatus>();
+  for (const item of prev) {
+    prevById.set(item.id, item.status);
+  }
+  const messages: string[] = [];
+  for (const item of next) {
+    const prevStatus = prevById.get(item.id);
+    if (prevStatus === item.status) {
+      continue;
+    }
+    const label = TRANSITION_STATUS_LABELS[item.status];
+    if (!label) {
+      continue;
+    }
+    const detail =
+      item.status === 'failed' || item.status === 'interrupted'
+        ? item.error || item.detail
+        : '';
+    messages.push(detail ? `${item.title}：${label}，${detail}` : `${item.title}：${label}`);
+  }
+  return messages.length > 0 ? messages.join('；') : null;
+}
+
 export function sanitizeNotificationLinkAction(raw: unknown): NotificationLinkAction | null {
   if (!raw || typeof raw !== 'object') {
     return null;

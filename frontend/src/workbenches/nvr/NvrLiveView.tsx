@@ -573,7 +573,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
       </div>
 
       {engineStatus !== 'running' ? (
-        <div className="hg-nvr-banner is-warn">
+        <div className="hg-nvr-banner is-warn" role="status" aria-live="polite">
           <span>
             录像引擎当前处于「{engineStatus === 'starting' ? '启动恢复中' : engineStatus === 'failed' ? '异常' : '已停止'}」，实时流暂不可用。
           </span>
@@ -712,15 +712,15 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
           </NvrFullscreenStage>
 
           {statusDetail && playerStatus !== 'playing' && playerStatus !== 'idle' ? (
-            <p className="hg-field-hint">{statusDetail}</p>
+            <p className="hg-field-hint" role="status" aria-live="polite">{statusDetail}</p>
           ) : null}
 
           {plan?.fallbackNotice ? (
-            <div className="hg-nvr-banner is-info">{plan.fallbackNotice}</div>
+            <div className="hg-nvr-banner is-info" role="status" aria-live="polite">{plan.fallbackNotice}</div>
           ) : null}
 
           {wsAudioNotice ? (
-            <div className="hg-nvr-banner is-warn">
+            <div className="hg-nvr-banner is-warn" role="status" aria-live="polite">
               <span>{wsAudioNotice}</span>
               <button
                 type="button"

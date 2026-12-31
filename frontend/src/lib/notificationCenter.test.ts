@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   NotificationSyncController,
   bindGlobalToastHandler,
+  formatNotificationTransitionAnnouncement,
   mergeNotificationItem,
   normalizeNotificationItem,
   resolveHubNotificationsBase,
@@ -387,4 +388,29 @@ test('bindGlobalToastHandler stacks live callbacks safely and NVR stages stay Ch
     assert.equal(rawEnglish.has(label.toLowerCase()), false, `Unexpected raw English stage: ${label}`);
     assert.match(label, /[\u4e00-\u9fff]/, `Expected Chinese stage label, got: ${label}`);
   }
+});
+
+test('formatNotificationTransitionAnnouncement announces terminal transitions without progress chatter', () => {
+  const running = makeItem({ id: 'job-1', title: '安装插件 A', status: 'running', percent: 25 });
+  const runningLater = makeItem({ id: 'job-1', title: '安装插件 A', status: 'running', percent: 80 });
+  const succeeded = makeItem({ id: 'job-1', title: '安装插件 A', status: 'succeeded', percent: 100 });
+  const failed = makeItem({ id: 'job-2', title: '备份任务', status: 'failed', error: '网络超时' });
+  const interrupted = makeItem({ id: 'job-3', title: '批量更新', status: 'interrupted', detail: 'Hub 重启' });
+
+  // Routine progress updates do not trigger announcements
+  assert.equal(formatNotificationTransitionAnnouncement([running], [runningLater]), null);
+
+  // Transition to succeeded announces once
+  assert.equal(
+    formatNotificationTransitionAnnouncement([runningLater], [succeeded]),
+    '安装插件 A：已完成',
+  );
+  // Already succeeded on next poll does not repeat
+  assert.equal(formatNotificationTransitionAnnouncement([succeeded], [succeeded]), null);
+
+  // Failure and interruption transitions include detail/error
+  assert.equal(
+    formatNotificationTransitionAnnouncement([succeeded], [succeeded, failed, interrupted]),
+    '备份任务：已失败，网络超时；批量更新：重启中断，Hub 重启',
+  );
 });
