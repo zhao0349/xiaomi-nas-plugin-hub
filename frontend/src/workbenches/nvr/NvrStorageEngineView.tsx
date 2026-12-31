@@ -269,7 +269,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
               <span className="hg-dm-section-icon">
                 <HyperGlassIcon name="folder" size={18} />
               </span>
-              <h3 className="hg-dm-panel-title">专用录像存储策略</h3>
+              <h2 className="hg-dm-panel-title">专用录像存储策略</h2>
             </div>
           </div>
 
@@ -428,7 +428,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
               <span className="hg-dm-section-icon">
                 <HyperGlassIcon name="camera-video" size={18} />
               </span>
-              <h3 className="hg-dm-panel-title">MiBeeNvr 引擎与宿主机能力</h3>
+              <h2 className="hg-dm-panel-title">MiBeeNvr 引擎与宿主机能力</h2>
             </div>
             <span className={`hg-dm-status-pill ${engineBadge.cls}`} data-testid="nvr-engine-status-pill">
               {engineBadge.label}
@@ -525,7 +525,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
             <span className="hg-dm-section-icon">
               <HyperGlassIcon name="bell" size={18} />
             </span>
-            <h3 className="hg-dm-panel-title">异常告警与 Webhook 推送</h3>
+            <h2 className="hg-dm-panel-title">异常告警与 Webhook 推送</h2>
           </div>
           <span className={`hg-dm-status-pill ${alertEnabled ? 'hg-pill-ok' : 'hg-pill-neutral'}`}>
             {alertEnabled ? '已启用' : '已关闭'}
