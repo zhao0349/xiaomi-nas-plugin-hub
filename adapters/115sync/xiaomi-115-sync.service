@@ -11,7 +11,7 @@ RuntimeDirectoryMode=0750
 UMask=0077
 Environment=NAS_USER_ID=__NAS_USER_ID__
 Environment=STATIC_DIR=/data/plugin/115-sync/current/ui
-ExecStart=/usr/bin/python3 /data/plugin/115-sync/current/server.py --host 127.0.0.1 --port 18115 --unix-socket /run/xiaomi-115-sync/http.sock --socket-group www-data --native-access-file /data/plugin/115-sync/native-access.json --proxy-token-file /data/plugin/115-sync/gateway-proxy-token
+ExecStart=/usr/bin/python3 /data/plugin/115-sync/current/server.py --host 127.0.0.1 --port 18115 --unix-socket /run/xiaomi-115-sync/http.sock --socket-group www-data --native-access-file /data/plugin/115-sync/native-access.json --proxy-token-file /data/plugin/115-sync/gateway-proxy-token --install-state __INSTALL_STATE_FILE__
 Restart=on-failure
 RestartSec=3
 
