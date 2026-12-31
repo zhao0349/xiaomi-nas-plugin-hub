@@ -1861,11 +1861,17 @@ class PcBackupBackend:
         self,
         session_id: str,
         target_logical: str | None,
+        *,
+        remove_empty_parent: bool = True,
     ) -> bool:
         """Remove staging dirs and session JSON files on disk without holding `self._lock`."""
         if not SAFE_STATE_ID_RE.fullmatch(session_id):
             return True
-        cleaned_target = self._purge_target_staging_if_exists(target_logical, session_id)
+        cleaned_target = self._purge_target_staging_if_exists(
+            target_logical,
+            session_id,
+            remove_empty_parent=remove_empty_parent,
+        )
         cleaned_on_pool = False
         try:
             pool_staging = self.sandbox.verify_existing_pool_staging_dir("pcbackup")
@@ -1918,8 +1924,13 @@ class PcBackupBackend:
         target_logical: str | None,
         *,
         persist_on_change: bool = True,
+        remove_empty_parent: bool = True,
     ) -> None:
-        cleaned = self._purge_session_disk_artifacts(session_id, target_logical)
+        cleaned = self._purge_session_disk_artifacts(
+            session_id,
+            target_logical,
+            remove_empty_parent=remove_empty_parent,
+        )
         with self._lock:
             changed = self._record_staging_cleanup_result_locked(session_id, target_logical, cleaned)
             if changed and persist_on_change:
@@ -4400,7 +4411,7 @@ class PcBackupBackend:
                     self._manifests.pop(job_id, None)
                     self._tombstones.pop(job_id, None)
                 for sid, resolved_tp in detached_sids:
-                    self._finish_session_artifact_cleanup(sid, resolved_tp)
+                    self._finish_session_artifact_cleanup(sid, resolved_tp, remove_empty_parent=False)
                 if SAFE_STATE_ID_RE.fullmatch(job_id):
                     self._manifest_file(job_id).unlink(missing_ok=True)
                     self._tombstones_file(job_id).unlink(missing_ok=True)

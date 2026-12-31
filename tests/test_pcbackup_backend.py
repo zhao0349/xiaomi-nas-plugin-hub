@@ -1914,6 +1914,129 @@ class PcBackupBackendTest(unittest.TestCase):
                 )
             self.assertEqual(ctx_rev.exception.code, "DEVICE_REVOKED")
 
+    def test_delete_job_cleanup_does_not_remove_shared_staging_parent_during_recreate_first_upload(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            b = PcBackupBackend(state_dir=root / "st", pool_mount=pool_mount, owner_id="u10001")
+            target_logical = "/nas/pool0/u10001/data/SharedRecreateTarget"
+            host_target = pool_mount / "u10001" / "data" / "SharedRecreateTarget"
+            stg_root = host_target / ".xiaomi-pcbackup-staging"
+
+            old_jid = b.create_job(
+                pc_name="PC-Old",
+                source_path=r"C:\OldDocs",
+                nas_target_path=target_logical,
+                schedule="manual",
+            )["id"]
+            old_data = b"uncommitted-old-job-chunk"
+            old_sha = hashlib.sha256(old_data).hexdigest()
+            old_plan = b.plan_incremental_sync(
+                job_id=old_jid,
+                files=[{"relPath": "old.bin", "size": len(old_data), "sha256": old_sha}],
+                mode="full",
+                run_id="run-old-uncommitted",
+            )
+            old_sid = old_plan["sessionId"]
+            b.upload_chunk(
+                job_id=old_jid,
+                session_id=old_sid,
+                rel_path="old.bin",
+                offset=0,
+                chunk_bytes=old_data,
+                chunk_sha256=old_sha,
+                file_sha256=old_sha,
+            )
+            self.assertTrue((stg_root / old_sid).is_dir())
+
+            orig_purge = b._purge_session_disk_artifacts
+            orig_ensure_root = PcBackupBackend._ensure_target_staging_root
+            delete_in_cleanup = threading.Event()
+            allow_old_cleanup = threading.Event()
+            delete_finished = threading.Event()
+            delete_errors: list[BaseException] = []
+
+            def _gated_purge(
+                session_id: str,
+                target_logical_arg: str | None,
+                *,
+                remove_empty_parent: bool = True,
+            ) -> bool:
+                if session_id == old_sid:
+                    delete_in_cleanup.set()
+                    self.assertTrue(allow_old_cleanup.wait(timeout=5.0))
+                return orig_purge(
+                    session_id,
+                    target_logical_arg,
+                    remove_empty_parent=remove_empty_parent,
+                )
+
+            def _ensure_root_then_finish_old_delete(host_target_root: Path) -> Path:
+                created = orig_ensure_root(host_target_root)
+                allow_old_cleanup.set()
+                self.assertTrue(delete_finished.wait(timeout=5.0))
+                return created
+
+            def _run_delete() -> None:
+                try:
+                    b.mutate_job(job_id=old_jid, action="delete")
+                except BaseException as exc:  # pragma: no cover
+                    delete_errors.append(exc)
+                finally:
+                    delete_finished.set()
+
+            with mock.patch.object(b, "_purge_session_disk_artifacts", side_effect=_gated_purge):
+                t_delete = threading.Thread(target=_run_delete)
+                t_delete.start()
+                try:
+                    self.assertTrue(delete_in_cleanup.wait(timeout=5.0))
+
+                    new_jid = b.create_job(
+                        pc_name="PC-New",
+                        source_path=r"C:\NewDocs",
+                        nas_target_path=target_logical,
+                        schedule="manual",
+                    )["id"]
+                    new_data = b"fresh-recreated-job-payload"
+                    new_sha = hashlib.sha256(new_data).hexdigest()
+                    new_plan = b.plan_incremental_sync(
+                        job_id=new_jid,
+                        files=[{"relPath": "new.bin", "size": len(new_data), "sha256": new_sha}],
+                        mode="full",
+                        run_id="run-new-first-upload",
+                    )
+                    new_sid = new_plan["sessionId"]
+
+                    with mock.patch.object(
+                        PcBackupBackend,
+                        "_ensure_target_staging_root",
+                        staticmethod(_ensure_root_then_finish_old_delete),
+                    ):
+                        b.upload_chunk(
+                            job_id=new_jid,
+                            session_id=new_sid,
+                            rel_path="new.bin",
+                            offset=0,
+                            chunk_bytes=new_data,
+                            chunk_sha256=new_sha,
+                            file_sha256=new_sha,
+                        )
+                finally:
+                    allow_old_cleanup.set()
+                    t_delete.join(timeout=5.0)
+
+            self.assertEqual(delete_errors, [])
+            self.assertFalse((stg_root / old_sid).exists())
+            self.assertTrue((stg_root / new_sid).is_dir())
+
+            committed = b.commit_incremental_sync(job_id=new_jid, session_id=new_sid)
+            self.assertEqual(committed["manifestGeneration"], 1)
+            self.assertEqual((host_target / "new.bin").read_bytes(), new_data)
+            self.assertFalse((host_target / "old.bin").exists())
+            # Normal commit cleanup still removes the now-empty staging parent directory.
+            self.assertFalse(stg_root.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
