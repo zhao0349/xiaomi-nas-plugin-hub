@@ -220,22 +220,62 @@ export function sanitizeVerifyErrorMessage(
   return cleaned;
 }
 
+export function getVerifyRemainingAnomalyCount(
+  report: Pick<MiCloudVerifySummary, 'missingCount' | 'mismatchCount' | 'unreadableCount'> | null | undefined,
+): number {
+  if (!report) return 0;
+  return (
+    Math.max(0, report.missingCount || 0) +
+    Math.max(0, report.mismatchCount || 0) +
+    Math.max(0, report.unreadableCount || 0)
+  );
+}
+
+export function resolveVerifyEmptySummary(
+  report: Pick<
+    MiCloudVerifySummary,
+    'totalChecked' | 'missingCount' | 'mismatchCount' | 'unreadableCount' | 'prunedDeletedCount' | 'truncated'
+  >,
+  pendingFailedCount: number,
+): { tone: 'warn' | 'info'; text: string } {
+  const remainingAnomalies = getVerifyRemainingAnomalyCount(report);
+  if (remainingAnomalies > 0) {
+    return {
+      tone: 'warn',
+      text: report.truncated
+        ? `当前校验报告仍有 ${remainingAnomalies} 项异常，但受明细截断限制当前批次已无更多可展示条目；请点击上方「重新校验」刷新报告后再继续处理。`
+        : `当前校验报告仍有 ${remainingAnomalies} 项异常，但当前未返回可展示明细；请点击上方「重新校验」刷新报告。`,
+    };
+  }
+  const prunedSuffix =
+    (report.prunedDeletedCount ?? 0) > 0
+      ? `（已清理 ${report.prunedDeletedCount} 条云端已删除的失效记录）`
+      : '';
+  if (pendingFailedCount > 0) {
+    return {
+      tone: 'info',
+      text: `共检查 ${report.totalChecked} 个已同步文件，已同步部分均通过校验${prunedSuffix}；但该任务仍有 ${pendingFailedCount} 个备份失败项待处理，请点击上方「查看任务失败项 (${pendingFailedCount})」继续处理。`,
+    };
+  }
+  return {
+    tone: 'info',
+    text: `共检查 ${report.totalChecked} 个已同步文件，全部完好无异常${prunedSuffix}。`,
+  };
+}
+
 export function formatRepairFeedbackMessage(params: {
   taskName: string;
   submittedCount: number;
-  skippedCount: number;
   allForget: boolean;
+  mixedActions?: boolean;
   resp: { queued?: boolean; alreadyRunning?: boolean; alreadyQueued?: boolean };
 }): string {
-  const { taskName, submittedCount, skippedCount, allForget, resp } = params;
+  const { taskName, submittedCount, allForget, mixedActions = false, resp } = params;
   if (resp.queued === false) {
     return formatVerifyEnqueueNotice(taskName, '', resp);
   }
-  const queueLabel = allForget ? '清理队列' : '补拉队列';
-  if (skippedCount > 0) {
-    return `已将 ${submittedCount} 项加入${queueLabel}；仍有 ${skippedCount} 项保持「跳过」（未勾选处理方式时下方按钮将保持禁用，如需处理请在列表中切换处理方式）。`;
-  }
-  return `已将 ${submittedCount} 项加入${queueLabel}，当前已无剩余待处理异常项。`;
+  const queueLabel = allForget ? '清理队列' : mixedActions ? '处理队列' : '补拉队列';
+  return `已将本次所选 ${submittedCount} 项加入${queueLabel}，处理完成后将自动刷新校验报告。`;
 }
 
 export interface VerifyModalProps {
@@ -332,6 +372,7 @@ export function VerifyModal({
       setLastRepairFeedback('');
     }
     if (shouldReloadVerifyReport(prevTrigger, nextTrigger)) {
+      setLastRepairFeedback('');
       void loadReport(taskId);
     }
   }, [taskId, runtimeState, summaryKey, latestVerifyRunMarker, loadReport]);
@@ -402,8 +443,8 @@ export function VerifyModal({
         return true;
       });
     if (payloadActions.length === 0) return;
-    const skippedCount = Math.max(0, actionableItems.length - payloadActions.length);
     const allForget = counts.total > 0 && counts.forget === counts.total;
+    const mixedActions = counts.forget > 0 && counts.forget < counts.total;
     setBusy(true);
     setError('');
     try {
@@ -415,8 +456,8 @@ export function VerifyModal({
         formatRepairFeedbackMessage({
           taskName: task.name,
           submittedCount: payloadActions.length,
-          skippedCount,
           allForget,
+          mixedActions,
           resp,
         }),
       );
@@ -473,6 +514,9 @@ export function VerifyModal({
   const items = report?.items ?? [];
   const hasCloudDeleted = items.some((item) => Boolean(item.cloudDeleted) && item.status !== 'unreadable');
   const pendingFailedCount = task?.failedCount ?? 0;
+  const remainingAnomalyCount = getVerifyRemainingAnomalyCount(report);
+  const displayRemainingCount = Math.max(remainingAnomalyCount, items.length);
+  const emptySummary = report ? resolveVerifyEmptySummary(report, pendingFailedCount) : null;
 
   const failedItemsBridge =
     task && pendingFailedCount > 0 ? (
@@ -638,36 +682,26 @@ export function VerifyModal({
                 {lastRepairFeedback}
               </div>
             ) : items.length > 0 ? (
-              <div className="mcb-verify-status-banner mcb-verify-status-tip">
-                提示：本地缺失与疑似损坏项已默认勾选；「跳过」项会保留本地文件不变。
+              <div className="mcb-verify-status-banner mcb-verify-status-tip" data-testid="mcb-verify-report-tip">
+                {counts.total === 0
+                  ? `当前校验报告仍有 ${displayRemainingCount} 项异常待处理；未勾选处理方式时下方按钮将保持禁用，「跳过」项会保留本地文件不变。`
+                  : `当前校验报告共有 ${displayRemainingCount} 项异常；本地缺失与疑似损坏项已默认勾选，「跳过」项会保留本地文件不变。`}
               </div>
             ) : null}
 
-            {report.truncated ? (
+            {report.truncated && items.length > 0 ? (
               <p className="hg-modal-warn-box" style={{ margin: 0 }}>
                 异常文件超过 2000 项，当前仅展示前 2000 项明细；建议先修复当前批次后再次校验。
               </p>
             ) : null}
 
-            {items.length === 0 ? (
-              <p className="hg-modal-info-box" style={{ margin: 0 }} data-testid="mcb-verify-empty-summary">
-                {pendingFailedCount > 0 ? (
-                  <>
-                    共检查 {report.totalChecked} 个已同步文件，已同步部分均通过校验
-                    {(report.prunedDeletedCount ?? 0) > 0
-                      ? `（已清理 ${report.prunedDeletedCount} 条云端已删除的失效记录）`
-                      : ''}
-                    ；但该任务仍有 {pendingFailedCount} 个备份失败项待处理，请点击上方「查看任务失败项 ({pendingFailedCount})」继续处理。
-                  </>
-                ) : (
-                  <>
-                    共检查 {report.totalChecked} 个已同步文件，全部完好无异常
-                    {(report.prunedDeletedCount ?? 0) > 0
-                      ? `（已清理 ${report.prunedDeletedCount} 条云端已删除的失效记录）`
-                      : ''}
-                    。
-                  </>
-                )}
+            {items.length === 0 && emptySummary ? (
+              <p
+                className={emptySummary.tone === 'warn' ? 'hg-modal-warn-box' : 'hg-modal-info-box'}
+                style={{ margin: 0 }}
+                data-testid="mcb-verify-empty-summary"
+              >
+                {emptySummary.text}
               </p>
             ) : (
               <>

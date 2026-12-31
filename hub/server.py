@@ -2904,9 +2904,12 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 return
             with diagnostics_v2.build_zip(report, spool, work) as source:
                 if not prepare:
+                    # Avoid os.fstat(fd) on unlinked TemporaryFile handles: RP05 fuse.cfs returns ENOENT.
+                    content_length = source.seek(0, os.SEEK_END)
+                    source.seek(0)
                     self._send_bytes(HTTPStatus.OK, source, "application/zip",
                         extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-                        content_length=os.fstat(source.fileno()).st_size)
+                        content_length=content_length)
                     return
                 assert sandbox is not None
                 try:

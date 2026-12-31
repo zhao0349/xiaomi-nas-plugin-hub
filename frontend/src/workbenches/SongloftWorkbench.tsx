@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { SongloftSettings } from './songloft/Settings';
-import { SongloftLibrary } from './songloft/Library';
-import { createSongloftReads, SongloftReads, useRead, type EngineState } from './songloft/client';
+import { SongloftLibrary, useSongloftSpeakers } from './songloft/Library';
+import { createSongloftReads, removeAccountFromReads, SongloftReads, useRead, type EngineState } from './songloft/client';
 import './songloft/songloft.css';
 
 type Mode = 'cloud' | 'local';
@@ -15,6 +15,7 @@ export function SongloftWorkbench() {
 }
 
 function SongloftPages() {
+  const cache = useContext(SongloftReads)!;
   const [lastMode, setLastMode] = useState<Mode | null>(() => {
     try {
       const saved = localStorage.getItem('xmhub-songloft-mode');
@@ -31,6 +32,11 @@ function SongloftPages() {
   const mode = lastMode || 'cloud';
   const selected = page || (!lastMode && state && (!state.running || !state.libraryPath) ? 'settings' : mode);
   const musicVisible = selected !== 'settings' && (state ? state.running : Boolean((lastMode || page) && !error));
+  const speakers = useSongloftSpeakers();
+  const onLogout = (accountId: string) => {
+    removeAccountFromReads(cache, accountId);
+    speakers.removeAccount(accountId);
+  };
   const lastMusicRevision = useRef<number | null>(null);
   useEffect(() => { if (musicVisible) lastMusicRevision.current = revision; }, [musicVisible, revision]);
   useEffect(() => {
@@ -55,12 +61,12 @@ function SongloftPages() {
     {error && <p role="alert" className="hg-modal-danger-box">{error}</p>}
     {(musicVisible || (state?.running && lastMusicRevision.current !== null)) && <div className="sl-music-pages" hidden={!musicVisible}>
       <SongloftLibrary local={mode === 'local'} visible={musicVisible} revision={musicVisible ? revision : lastMusicRevision.current!}
-        deviceRevision={deviceRevision} refresh={refresh} openSettings={() => navigate('settings', true)}
+        deviceRevision={deviceRevision} speakers={speakers} refresh={refresh} openSettings={() => navigate('settings', true)}
         switchMode={targetMode => navigate(targetMode)} />
     </div>}
     {!state ? !musicVisible && !error && <section className="sl-card sl-loading" aria-busy="true"><p role="status">正在读取点歌台状态…</p></section>
       : selected === 'settings' ? <SongloftSettings state={state} mode={mode} accountSetup={accountSetup} revision={revision}
-          refresh={refresh} refreshDevices={refreshDevices} openMusic={() => navigate(mode)} />
+          refresh={refresh} refreshDevices={refreshDevices} onLogout={onLogout} openMusic={() => navigate(mode)} />
       : !state.running && <section className="sl-card"><h2>音乐引擎已停止</h2>
           <p>在设置中启动音乐引擎，即可打开曲库和歌单。</p>
           <button type="button" className="hg-btn hg-btn-primary" onClick={() => navigate('settings')}>去设置</button>
