@@ -1,5 +1,7 @@
-import React, { useId, useRef } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { useSlidingThumb } from '../lib/useSlidingThumb';
+
+const COMPACT_STACK_QUERY = '(max-width: 480px)';
 
 export interface SegmentedOption {
   id: string;
@@ -21,6 +23,8 @@ interface SegmentedControlBaseProps {
   value: string;
   onChange: (nextId: string) => void;
   ariaLabel: string;
+  layout?: 'auto' | 'equal';
+  wrapOnCompact?: boolean;
   className?: string;
   dataTestId?: string;
 }
@@ -71,6 +75,8 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
   ariaLabel,
   role = 'radiogroup',
   idPrefix,
+  layout = 'auto',
+  wrapOnCompact = false,
   className,
   dataTestId,
 }) => {
@@ -78,9 +84,35 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
   const resolvedPrefix = idPrefix || fallbackPrefix;
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const activeIndex = options.findIndex((opt) => opt.id === value);
+  const canCompactStack = layout === 'equal' && wrapOnCompact;
+  const [isCompactViewport, setIsCompactViewport] = useState<boolean>(() => {
+    if (!canCompactStack || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    return window.matchMedia(COMPACT_STACK_QUERY).matches;
+  });
+
+  useEffect(() => {
+    if (!canCompactStack || typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      setIsCompactViewport(false);
+      return undefined;
+    }
+    const mql = window.matchMedia(COMPACT_STACK_QUERY);
+    const sync = () => setIsCompactViewport(mql.matches);
+    sync();
+    if (typeof mql.addEventListener === 'function') {
+      mql.addEventListener('change', sync);
+      return () => mql.removeEventListener('change', sync);
+    }
+    mql.addListener(sync);
+    return () => mql.removeListener(sync);
+  }, [canCompactStack]);
+
+  const isStacked = canCompactStack && isCompactViewport;
   const { containerRef, thumbRef, setItemRef, thumbReady } = useSlidingThumb({
     activeIndex,
     itemCount: options.length,
+    enabled: !isStacked,
   });
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
@@ -108,17 +140,27 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
 
   const isRadio = role === 'radiogroup';
   const containerClasses = ['hg-segmented'];
+  if (layout === 'equal') {
+    containerClasses.push('is-equal');
+    if (wrapOnCompact) {
+      containerClasses.push('is-wrap-compact');
+    }
+  }
   if (thumbReady) {
     containerClasses.push('has-sliding-thumb');
   }
   if (className) {
     containerClasses.push(className);
   }
+  const containerStyle = layout === 'equal'
+    ? ({ '--hg-segmented-cols': Math.max(1, options.length) } as React.CSSProperties)
+    : undefined;
 
   return (
     <div
       ref={containerRef}
       className={containerClasses.join(' ')}
+      style={containerStyle}
       role={role}
       aria-label={ariaLabel}
       data-testid={dataTestId}
