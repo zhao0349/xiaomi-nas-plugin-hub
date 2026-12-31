@@ -35,6 +35,7 @@ export interface NotificationCenterContextValue {
   setPanelOpen: React.Dispatch<React.SetStateAction<boolean>>;
   refresh: () => Promise<void>;
   toast: (message: string) => void;
+  announce: (message: string) => void;
   dismissToast: () => void;
   publish: (input: NotificationPublishInput) => Promise<NotificationPublishResult>;
   remove: (id: string) => Promise<void>;
@@ -110,6 +111,9 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
     message: null,
     key: 0,
   });
+  const [liveAnnouncement, setLiveAnnouncement] = useState<string>('');
+  const liveAnnouncementRef = useRef<string>('');
+  const liveAnnounceTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const broadcastRef = useRef<ReturnType<typeof createNotificationBroadcastChannel>>(null);
   const mountedRef = useRef<boolean>(true);
@@ -118,7 +122,36 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (liveAnnounceTimerRef.current !== null && typeof window !== 'undefined') {
+        window.clearTimeout(liveAnnounceTimerRef.current);
+        liveAnnounceTimerRef.current = null;
+      }
     };
+  }, []);
+
+  const announce = useCallback((message: string) => {
+    const clean = String(message ?? '').trim();
+    if (!clean) {
+      return;
+    }
+    if (liveAnnounceTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(liveAnnounceTimerRef.current);
+      liveAnnounceTimerRef.current = null;
+    }
+    if (liveAnnouncementRef.current === clean && typeof window !== 'undefined') {
+      liveAnnouncementRef.current = '';
+      setLiveAnnouncement('');
+      liveAnnounceTimerRef.current = window.setTimeout(() => {
+        liveAnnounceTimerRef.current = null;
+        if (mountedRef.current) {
+          liveAnnouncementRef.current = clean;
+          setLiveAnnouncement(clean);
+        }
+      }, 24);
+      return;
+    }
+    liveAnnouncementRef.current = clean;
+    setLiveAnnouncement(clean);
   }, []);
 
   const dismissToast = useCallback(() => {
@@ -134,6 +167,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
     if (!clean) {
       return;
     }
+    announce(clean);
     if (typeof window !== 'undefined') {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
@@ -153,7 +187,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       win.__hgToastTimer = timerId;
     }
     setToastState((prev) => ({ message: clean, key: prev.key + 1 }));
-  }, []);
+  }, [announce]);
 
   useEffect(() => {
     if (!registerGlobalToast || typeof window === 'undefined') {
@@ -180,6 +214,11 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       onNotificationsChange: (items) => {
         if (mountedRef.current) {
           setNotifications(items);
+        }
+      },
+      onAnnounce: (msg) => {
+        if (mountedRef.current) {
+          announce(msg);
         }
       },
       onToast: (msg) => {
@@ -232,6 +271,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       controller.clearNotifications();
       return;
     }
+    controller.resetAnnouncementBaseline();
     void refresh();
   }, [assetBase, controller, hubBasePrefix, pollSuspended, refresh]);
 
@@ -353,6 +393,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       setPanelOpen,
       refresh,
       toast,
+      announce,
       dismissToast,
       publish,
       remove,
@@ -365,6 +406,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       toastKey: toastState.key,
     }),
     [
+      announce,
       cancelHubBatchUpdate,
       cancelHubDownload,
       clearFinished,
@@ -386,6 +428,15 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
   return (
     <NotificationCenterContext.Provider value={value}>
       {children}
+      <div
+        className="hg-sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-testid="hg-live-announcer"
+      >
+        {liveAnnouncement}
+      </div>
       {renderToast ? (
         <ToastBanner
           id={toastElementId}
@@ -425,6 +476,7 @@ export function useNotificationCenter(): NotificationCenterContextValue {
     setPanelOpen: () => {},
     refresh: async () => {},
     toast: () => {},
+    announce: () => {},
     dismissToast: () => {},
     publish: async () => 'failed',
     remove: async () => {},
