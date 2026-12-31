@@ -14,7 +14,7 @@ import { NvrFullscreenStage, useNvrFullscreen } from './NvrFullscreenStage';
 import { NVR_PLAYBACK_RATES } from './NvrPlayerControls';
 import { captureVideoFramePngBlob } from '../../lib/nvrPlayer';
 import { NvrTimelineBar } from './NvrTimelineBar';
-import { deviceDate, formatDeviceClockTime } from './nvrTimelineWindow';
+import { deviceDate, formatDeviceClockTime, isValidClockTime } from './nvrTimelineWindow';
 import { useNvrPlaybackQueue } from './useNvrPlaybackQueue';
 
 export interface NvrPlaybackViewProps {
@@ -213,11 +213,16 @@ function CameraPlayback({ cameras, cameraId, runtimeCtx, capabilities, ensureMed
             canPlay,
             onTogglePlay: toggle,
             playTestId: 'nvr-playback-play-toggle-btn',
-            leftSlot: (
-              <time className="nvr-player-time hg-tabular-nums">
+            leftSlot: isValidClockTime(playbackClock) ? (
+              <time className="nvr-player-time hg-tabular-nums" dateTime={playbackClock}>
                 <SrOnly>当前回看时间 </SrOnly>
                 {playbackClock}
               </time>
+            ) : (
+              <span className="nvr-player-time hg-tabular-nums">
+                <SrOnly>当前回看时间 </SrOnly>
+                {playbackClock}
+              </span>
             ),
             snapshot: {
               busy: snapshotBusy,

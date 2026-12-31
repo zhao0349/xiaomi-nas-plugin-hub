@@ -45,46 +45,28 @@ def _comma_pseudo_lines(css: str) -> list[int]:
     return sorted(lines)
 
 
-PROHIBITED_ARIA_LABEL_TAGS = ("div", "span", "p", "pre", "time", "code", "strong", "em")
-_PROHIBITED_ARIA_TAG_RE = re.compile(
-    r"(?<![A-Za-z0-9_$])<(" + "|".join(PROHIBITED_ARIA_LABEL_TAGS) + r")(?=\s|/|>)"
-)
-_ARIA_LABEL_ATTR_RE = re.compile(r"\baria-label(?:ledby)?\s*=")
-_ROLE_ATTR_RE = re.compile(r"\brole\s*=")
-
-
-def _prohibited_aria_label_violations(text: str) -> list[tuple[int, str, str]]:
-    """Find ARIA 1.2 naming-prohibited HTML tags using aria-label(ledby) without an explicit role."""
-    violations: list[tuple[int, str, str]] = []
-    length = len(text)
-    for match in _PROHIBITED_ARIA_TAG_RE.finditer(text):
-        start = match.start()
-        tag_name = match.group(1)
-        i = match.end()
-        brace_depth = 0
-        quote: str | None = None
-        while i < length:
-            ch = text[i]
-            if quote is not None:
-                if ch == "\\" and i + 1 < length:
-                    i += 2
-                    continue
-                if ch == quote:
-                    quote = None
-            elif ch in ("'", '"', "`"):
-                quote = ch
-            elif ch == "{":
-                brace_depth += 1
-            elif ch == "}" and brace_depth > 0:
-                brace_depth -= 1
-            elif ch == ">" and brace_depth == 0:
-                tag = text[start : i + 1]
-                if _ARIA_LABEL_ATTR_RE.search(tag) and not _ROLE_ATTR_RE.search(tag):
-                    lineno = text.count("\n", 0, start) + 1
-                    violations.append((lineno, tag_name, " ".join(tag.split())))
-                break
-            i += 1
-    return violations
+def _run_prohibited_aria_label_scanner(source_text: str | None = None) -> list[dict[str, object]]:
+    """Invoke the TypeScript AST JSX scanner for ARIA 1.2 naming-prohibited HTML tags."""
+    script = REPO_ROOT / "frontend" / "scripts" / "check-prohibited-aria-labels.mjs"
+    env = _build_node_env()
+    node_bin = shutil.which("node", path=env.get("PATH"))
+    if not node_bin:
+        raise AssertionError("node must be available in CI/test environment")
+    cmd = [node_bin, str(script.relative_to(REPO_ROOT).as_posix())]
+    if source_text is not None:
+        cmd.append("--stdin")
+    proc = subprocess.run(
+        cmd,
+        input=source_text,
+        cwd=REPO_ROOT,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return json.loads(proc.stdout)
 
 
 def _build_node_env() -> dict[str, str]:
@@ -281,17 +263,12 @@ class FrontendBuildGateTest(unittest.TestCase):
 
     def test_no_prohibited_aria_labels_on_unroled_elements(self) -> None:
         """ARIA 1.2 prohibits naming on generic/text roles (WCAG 2.2 SC 4.1.2 / axe aria-prohibited-attr)."""
-        src = REPO_ROOT / "frontend" / "src"
-        violations: list[str] = []
-        for path in sorted(src.rglob("*.tsx")):
-            rel = path.relative_to(src).as_posix()
-            text = path.read_text(encoding="utf-8")
-            for lineno, tag_name, snippet in _prohibited_aria_label_violations(text):
-                violations.append(
-                    f"frontend/src/{rel}:{lineno} <{tag_name}> cannot use aria-label/aria-labelledby "
-                    f"without an explicit role (use a semantic landmark, an explicit role, or <SrOnly> / .hg-sr-only): "
-                    f"{snippet}"
-                )
+        violations = [
+            f"{item['file']}:{item['line']} <{item['tag']}> cannot use aria-label/aria-labelledby "
+            f"without an explicit role (use a semantic landmark, an explicit role, or <SrOnly> / .hg-sr-only): "
+            f"{item['snippet']}"
+            for item in _run_prohibited_aria_label_scanner()
+        ]
         self.assertEqual(
             violations,
             [],
@@ -299,25 +276,28 @@ class FrontendBuildGateTest(unittest.TestCase):
         )
 
     def test_prohibited_aria_label_gate_scanner_cases(self) -> None:
-        self.assertEqual(
-            _prohibited_aria_label_violations('<div aria-label="插件列表"></div>'),
-            [(1, "div", '<div aria-label="插件列表">')],
+        sample = "\n".join(
+            [
+                "export function Sample() {",
+                '  // <div aria-label="注释示例" />',
+                "  return (",
+                "    <>",
+                '      <div data-role="card" aria-label="分组" />',
+                '      <div data-aria-label="marker" />',
+                '      <div role="group" aria-label="选择受管插件" />',
+                '      <nav aria-label="日志分页"><button aria-label="上一页" /></nav>',
+                '      <time aria-labelledby="lbl">12:00</time>',
+                "    </>",
+                "  );",
+                "}",
+            ]
         )
         self.assertEqual(
-            _prohibited_aria_label_violations('<time\n  className="t"\n  aria-labelledby="lbl"\n>12:00</time>'),
-            [(1, "time", '<time className="t" aria-labelledby="lbl" >')],
-        )
-        self.assertEqual(
-            _prohibited_aria_label_violations('<span aria-label="x" data-gt={a > b ? 1 : 0}>1</span>'),
-            [(1, "span", '<span aria-label="x" data-gt={a > b ? 1 : 0}>')],
-        )
-        self.assertEqual(
-            _prohibited_aria_label_violations('<div role="group" aria-label="选择受管插件"></div>'),
-            [],
-        )
-        self.assertEqual(
-            _prohibited_aria_label_violations('<nav aria-label="日志分页"><button aria-label="上一页" /></nav>'),
-            [],
+            _run_prohibited_aria_label_scanner(sample),
+            [
+                {"line": 5, "tag": "div", "snippet": '<div data-role="card" aria-label="分组" />'},
+                {"line": 9, "tag": "time", "snippet": '<time aria-labelledby="lbl">'},
+            ],
         )
 
     def test_css_avoids_micro_app_comma_pseudo_selectors(self) -> None:

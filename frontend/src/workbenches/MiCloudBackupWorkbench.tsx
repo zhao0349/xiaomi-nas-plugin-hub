@@ -37,6 +37,7 @@ import {
   formatBytes,
   formatCompactTimestamp,
   formatDriveScopeSummary,
+  formatIsoTimestamp,
   formatRecorderCategoriesSummary,
   formatTimestamp,
   isRealtimeSupportedTaskType,
@@ -1467,6 +1468,8 @@ export function MiCloudBackupWorkbench() {
                       accounts.length > 1 && accountFilterState.effectiveAccountId === 'all';
                     const accountName = showAccountChip ? (accountById.get(run.accountId)?.nickname || '') : '';
                     const fullTime = formatTimestamp(run.startedAt);
+                    const startedAtIso = formatIsoTimestamp(run.startedAt);
+                    const compactTime = formatCompactTimestamp(run.startedAt);
                     const runTask = taskById.get(run.taskId);
                     return (
                       <article
@@ -1493,13 +1496,24 @@ export function MiCloudBackupWorkbench() {
                             )}
                             <span className={`mcb-badge mcb-badge-${meta.tone}`}>{meta.label}</span>
                           </div>
-                          <time
-                            className="mcb-run-item-time hg-tabular-nums"
-                            title={fullTime}
-                          >
-                            <SrOnly>开始时间 {fullTime}</SrOnly>
-                            <span aria-hidden="true">{formatCompactTimestamp(run.startedAt)}</span>
-                          </time>
+                          {startedAtIso ? (
+                            <time
+                              className="mcb-run-item-time hg-tabular-nums"
+                              dateTime={startedAtIso}
+                              title={fullTime}
+                            >
+                              <SrOnly>开始时间 {fullTime}</SrOnly>
+                              <span aria-hidden="true">{compactTime}</span>
+                            </time>
+                          ) : (
+                            <span
+                              className="mcb-run-item-time hg-tabular-nums"
+                              title={fullTime}
+                            >
+                              <SrOnly>开始时间 {fullTime}</SrOnly>
+                              <span aria-hidden="true">{compactTime}</span>
+                            </span>
+                          )}
                         </div>
 
                         <div className="mcb-run-item-metrics">

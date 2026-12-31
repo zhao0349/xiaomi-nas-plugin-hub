@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { SrOnly } from '../../components/SrOnly';
-import { axisScale, clamp, deviceDate, formatDeviceClockTime, recentDates, useCoverageWindow, type CoverageLoader } from './nvrTimelineWindow';
+import { axisScale, clamp, deviceDate, formatDeviceClockTime, isValidClockTime, recentDates, useCoverageWindow, type CoverageLoader } from './nvrTimelineWindow';
 
 export interface NvrTimelineBarProps {
   timeMs: number;
@@ -251,20 +251,30 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
     onSelectDate(date);
   };
   const shownDate = draft === null ? selectedDate : deviceDate(draft, deviceTimeZone, deviceUtcOffsetMinutes ?? 0);
+  const currentClock = clock(timeMs);
+  const draftClock = draft !== null ? clock(draft) : null;
   const shortcuts = '方向键移动，Shift + 方向键移动一大格，Enter 确认，Esc 取消';
   return (
     <section className="hg-nvr-axis" data-testid="nvr-timeline-bar">
       <DateRail selectedDate={shownDate} {...{ deviceToday, recordedDays }} onSelectDate={selectDate} />
       <div className="hg-nvr-axis-clocks hg-tabular-nums">
-        <time><SrOnly>当前时间 </SrOnly>{clock(timeMs)}</time>
-        {draft !== null && <>
+        {isValidClockTime(currentClock) ? (
+          <time className="hg-nvr-axis-clock" dateTime={currentClock}><SrOnly>当前时间 </SrOnly>{currentClock}</time>
+        ) : (
+          <span className="hg-nvr-axis-clock"><SrOnly>当前时间 </SrOnly>{currentClock}</span>
+        )}
+        {draftClock !== null && <>
           <span className="hg-nvr-seek-pending"><small>停止调整 2 秒后定位</small>
             <button type="button" className="hg-btn hg-btn-sm" aria-label="取消定位" onClick={() => {
               cancelDraft();
               track.current?.focus({ preventScroll: true });
             }}>取消</button>
           </span>
-          <time><SrOnly>目标时间 </SrOnly>{clock(draft)}</time>
+          {isValidClockTime(draftClock) ? (
+            <time className="hg-nvr-axis-clock hg-nvr-axis-clock-target" dateTime={draftClock}><SrOnly>目标时间 </SrOnly>{draftClock}</time>
+          ) : (
+            <span className="hg-nvr-axis-clock hg-nvr-axis-clock-target"><SrOnly>目标时间 </SrOnly>{draftClock}</span>
+          )}
         </>}
       </div>
       <div ref={track} role="slider" className="hg-nvr-axis-track hg-tabular-nums" tabIndex={enabled ? 0 : -1}
