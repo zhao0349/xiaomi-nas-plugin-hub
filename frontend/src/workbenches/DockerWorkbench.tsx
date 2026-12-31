@@ -278,7 +278,7 @@ export function appendDockerLogLinesDetailed(
     return {
       lines: sliced,
       appendedCount: incoming.length,
-      mayHaveMissedLines: false,
+      mayHaveMissedLines: tailLimit !== null && incoming.length >= tailLimit,
     };
   }
 

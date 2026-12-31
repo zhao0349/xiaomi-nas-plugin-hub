@@ -578,6 +578,37 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
   assert.equal(continuousTail.mayHaveMissedLines, false);
   assert.equal(continuousTail.lines.length, 100);
 
+  // Empty buffer after 0-line initial fetch (with since -> tailLimit set) hitting tail window must warn,
+  // whereas normal first-screen / no-since fetch (tailLimit omitted) or sub-window incremental fetch must not warn.
+  const emptyBufferIncrementalOverflow = applyDockerLogsPollSuccess(
+    { lines: [], error: null, truncated: false, possibleGap: false },
+    { logs: overflowBatch, truncated: false },
+    { maxLines: DOCKER_LOG_MAX_LINES, tailLimit: 100 },
+  );
+  assert.equal(emptyBufferIncrementalOverflow.lines.length, 100);
+  assert.equal(emptyBufferIncrementalOverflow.truncated, false);
+  assert.equal(emptyBufferIncrementalOverflow.possibleGap, true);
+
+  const emptyBufferNoSinceFullTail = applyDockerLogsPollSuccess(
+    { lines: [], error: null, truncated: false, possibleGap: false },
+    { logs: overflowBatch, truncated: false },
+    { maxLines: DOCKER_LOG_MAX_LINES },
+  );
+  assert.equal(emptyBufferNoSinceFullTail.lines.length, 100);
+  assert.equal(emptyBufferNoSinceFullTail.possibleGap, false);
+
+  const partialBatch = Array.from(
+    { length: 50 },
+    (_, idx) => `2026-12-30T10:00:05.${String(idx).padStart(3, '0')}Z partial-${idx + 1}`,
+  ).join('\n');
+  const emptyBufferIncrementalUnderWindow = applyDockerLogsPollSuccess(
+    { lines: [], error: null, truncated: false, possibleGap: false },
+    { logs: partialBatch, truncated: false },
+    { maxLines: DOCKER_LOG_MAX_LINES, tailLimit: 100 },
+  );
+  assert.equal(emptyBufferIncrementalUnderWindow.lines.length, 50);
+  assert.equal(emptyBufferIncrementalUnderWindow.possibleGap, false);
+
   // Synthetic regression 3: recovery after initial fetch failure clears stale error and re-enables copy/export
   const failedInitialState = {
     lines: [] as string[],
