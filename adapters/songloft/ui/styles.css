@@ -955,9 +955,31 @@ input[type="number"]::-webkit-outer-spin-button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px 16px;
   flex-wrap: wrap;
   min-width: 0;
+}
+
+.hg-toolbar-filters {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+  flex-wrap: wrap;
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+.hg-toolbar-pickers {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  min-width: 0;
+}
+
+.hg-toolbar-picker {
+  min-width: 148px;
 }
 
 /* ============================================================================
@@ -3479,6 +3501,15 @@ input[type="number"]::-webkit-outer-spin-button {
 
   .hg-search-wrap {
     flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .hg-toolbar-pickers {
+    width: 100%;
+  }
+
+  .hg-toolbar-picker {
+    flex: 1 1 140px;
     min-width: 0;
   }
 

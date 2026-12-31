@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { WebAppSection } from '../components/WebAppSection.tsx';
 import {
   applyCandidateToDraft,
   applyPresetToDraft,
@@ -8,6 +11,7 @@ import {
   buildWebAppMutationPayload,
   createEmptyWebAppDraft,
   draftFromWebAppCard,
+  filterWebAppCards,
   formatOpenModeLabel,
   isLocalLanHostname,
   isProxyOpenMode,
@@ -231,4 +235,84 @@ test('LAN URL detection, card draft roundtrip, and openMode helpers work cleanly
   assert.equal(formatOpenModeLabel('proxy_direct'), '标准反代');
   assert.equal(formatOpenModeLabel('proxy_rewrite_base'), '重写 <base> 反代');
   assert.equal(formatOpenModeLabel('redirect'), '局域网引导');
+});
+
+test('filterWebAppCards matches across name, key, summary, port, and container name', () => {
+  const apps: WebAppCardItem[] = [
+    {
+      id: 12001,
+      key: 'xmhubweb12001',
+      name: 'Jellyfin',
+      summary: '家庭影音媒体库',
+      target: { scheme: 'http', port: 8096, entryPath: '/web/', tlsInsecure: false },
+      openMode: 'redirect',
+      sendForwardedPrefix: false,
+      autoRedirectOnLan: true,
+      container: {
+        name: '/media-jellyfin',
+        image: 'jellyfin/jellyfin:latest',
+        composeProject: 'media',
+      },
+      iconVersion: 1,
+      pinned: true,
+      iconUrl: 'catalog/webapp-icons/xmhubweb12001.png?v=1',
+      nativeProjectionUrl: '/plugin/10001/xmhubweb12001/index.html#/',
+      lanProxyPreviewUrl: null,
+      createdAt: 1760000000,
+      updatedAt: 1760000000,
+    },
+    {
+      id: 12002,
+      key: 'xmhubweb12002',
+      name: 'Portainer CE',
+      summary: 'Docker 容器编排控制台',
+      target: { scheme: 'https', port: 9443, entryPath: '/', tlsInsecure: true },
+      openMode: 'proxy_direct',
+      sendForwardedPrefix: false,
+      autoRedirectOnLan: true,
+      container: null,
+      iconVersion: 1,
+      pinned: false,
+      iconUrl: 'catalog/webapp-icons/xmhubweb12002.png?v=1',
+      nativeProjectionUrl: null,
+      lanProxyPreviewUrl: 'api/webapps/xmhubweb12002/proxy/',
+      createdAt: 1760000100,
+      updatedAt: 1760000100,
+    },
+  ];
+
+  assert.equal(filterWebAppCards(apps, '').length, 2);
+  assert.equal(filterWebAppCards(apps, '   ').length, 2);
+  assert.deepEqual(filterWebAppCards(apps, 'jelly').map((a) => a.key), ['xmhubweb12001']);
+  assert.deepEqual(filterWebAppCards(apps, 'xmhubweb12002').map((a) => a.key), ['xmhubweb12002']);
+  assert.deepEqual(filterWebAppCards(apps, '编排').map((a) => a.key), ['xmhubweb12002']);
+  assert.deepEqual(filterWebAppCards(apps, '8096').map((a) => a.key), ['xmhubweb12001']);
+  assert.deepEqual(filterWebAppCards(apps, 'media-jellyfin').map((a) => a.key), ['xmhubweb12001']);
+  assert.deepEqual(filterWebAppCards(apps, 'nonexistent'), []);
+
+  const renderSection = (searchQuery?: string) =>
+    renderToStaticMarkup(
+      React.createElement(WebAppSection, {
+        apps,
+        searchQuery,
+        loading: false,
+        busyKey: null,
+        hostChannel: 'lan_browser',
+        hubUrl: (relPath: string) => `./${relPath}`,
+        onAddCard: () => undefined,
+        onEditCard: () => undefined,
+        onTogglePin: async () => undefined,
+        onDeleteCard: async () => true,
+      }),
+    );
+
+  const filteredHtml = renderSection('9443');
+  assert.ok(filteredHtml.includes('Portainer CE'));
+  assert.ok(!filteredHtml.includes('Jellyfin'));
+  assert.ok(filteredHtml.includes('匹配 1 / 2 个入口'));
+
+  const emptySearchHtml = renderSection('no-match-xyz');
+  assert.ok(emptySearchHtml.includes('data-testid="webapp-search-empty-strip"'));
+  assert.ok(emptySearchHtml.includes('未找到匹配的自定义 Web 应用卡片'));
+  assert.ok(emptySearchHtml.includes('no-match-xyz'));
 });

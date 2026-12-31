@@ -29,8 +29,11 @@ import {
   formatUninstallSuccessToast,
   getResidualCleanOptions,
   getUninstallCleanOptions,
+  matchesCatalogStatusFilter,
   type CatalogPackage,
   type CatalogPayload,
+  type CatalogSortBy,
+  type CatalogStatusFilter,
   type PluginCleanMode,
   type PluginInfoDetail,
 } from './lib/pluginCardState';
@@ -64,6 +67,8 @@ import type { WebAppCardItem } from './lib/webApps';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
+import { AdaptivePicker } from './components/AdaptivePicker';
+import type { AdaptivePickerOption } from './lib/pluginWorkbenches';
 import { ModalStackHost } from './components/ModalStack';
 import { OfficialAppsMonitor } from './components/OfficialAppsMonitor';
 import { NotificationBell } from './components/NotificationBell';
@@ -184,6 +189,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [authBusy, setAuthBusy] = useState(false);
 
   const [activeCategory, setActiveCategory] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<CatalogStatusFilter>('all');
+  const [sourceFilter, setSourceFilter] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<CatalogSortBy>('default');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [busyByPluginId, setBusyByPluginId] = useState<Record<string, Exclude<PluginCardBusyAction, null>>>({});
 
@@ -1973,10 +1981,90 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     return [allOption, ...catOptions];
   }, [catalog.categories, catalog.packages]);
 
-  const filteredPackages = useMemo(
-    () => filterCatalogPackages(catalog.packages, activeCategory, searchQuery),
-    [catalog.packages, activeCategory, searchQuery],
+  const statusOptions: SegmentedOption[] = useMemo(
+    () => [
+      {
+        id: 'all',
+        label: '全部状态',
+        count: catalog.packages.length,
+        testId: 'market-status-all',
+      },
+      {
+        id: 'installed',
+        label: '已安装',
+        count: catalog.packages.filter((p) => matchesCatalogStatusFilter(p.status, 'installed')).length,
+        testId: 'market-status-installed',
+      },
+      {
+        id: 'not_installed',
+        label: '未安装',
+        count: catalog.packages.filter((p) => matchesCatalogStatusFilter(p.status, 'not_installed')).length,
+        testId: 'market-status-not-installed',
+      },
+      {
+        id: 'updatable',
+        label: '可更新',
+        count: catalog.packages.filter((p) => matchesCatalogStatusFilter(p.status, 'updatable')).length,
+        testId: 'market-status-updatable',
+      },
+    ],
+    [catalog.packages],
   );
+
+  const distinctCatalogSources = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const pkg of catalog.packages) {
+      const id = (pkg.sourceId || '').trim();
+      if (!id || seen.has(id)) {
+        continue;
+      }
+      seen.set(id, (pkg.sourceName || '').trim() || id);
+    }
+    return Array.from(seen.entries()).map(([value, label]) => ({ value, label }));
+  }, [catalog.packages]);
+
+  const sourcePickerOptions: AdaptivePickerOption<string>[] = useMemo(() => {
+    if (distinctCatalogSources.length <= 1) {
+      return [];
+    }
+    return [{ value: 'all', label: '全部来源' }, ...distinctCatalogSources];
+  }, [distinctCatalogSources]);
+
+  useEffect(() => {
+    if (
+      sourceFilter !== 'all' &&
+      (distinctCatalogSources.length <= 1 ||
+        !distinctCatalogSources.some((source) => source.value === sourceFilter))
+    ) {
+      setSourceFilter('all');
+    }
+  }, [distinctCatalogSources, sourceFilter]);
+
+  const sortPickerOptions: readonly AdaptivePickerOption<CatalogSortBy>[] = useMemo(
+    () => [
+      { value: 'default', label: '默认排序' },
+      { value: 'name', label: '按名称排序' },
+      { value: 'status', label: '按状态优先' },
+      { value: 'installed_at', label: '按安装时间' },
+    ],
+    [],
+  );
+
+  const filteredPackages = useMemo(
+    () =>
+      filterCatalogPackages(catalog.packages, activeCategory, searchQuery, {
+        statusFilter,
+        sourceFilter,
+        sortBy,
+      }),
+    [catalog.packages, activeCategory, searchQuery, statusFilter, sourceFilter, sortBy],
+  );
+
+  const hasActiveMarketFilters =
+    activeCategory !== 'all' ||
+    statusFilter !== 'all' ||
+    sourceFilter !== 'all' ||
+    Boolean(searchQuery);
 
   const installedCount = useMemo(
     () => catalog.packages.filter((p) => Boolean(p.installedVersion)).length,
@@ -2361,6 +2449,43 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                     </button>
                   )}
                 </div>
+
+                <div className="hg-toolbar-filters">
+                  <SegmentedControl
+                    options={statusOptions}
+                    value={statusFilter}
+                    onChange={(nextId) => setStatusFilter(nextId as CatalogStatusFilter)}
+                    ariaLabel="插件状态筛选"
+                    role="radiogroup"
+                    dataTestId="market-status-filter"
+                  />
+
+                  <div className="hg-toolbar-pickers">
+                    {sourcePickerOptions.length > 0 && (
+                      <AdaptivePicker
+                        sheetTitle="插件来源"
+                        ariaLabel="按插件来源筛选"
+                        variant="wheel"
+                        options={sourcePickerOptions}
+                        value={sourceFilter}
+                        onChange={setSourceFilter}
+                        className="hg-toolbar-picker"
+                        testId="market-source-picker"
+                      />
+                    )}
+
+                    <AdaptivePicker
+                      sheetTitle="排序方式"
+                      ariaLabel="插件排序方式"
+                      variant="wheel"
+                      options={sortPickerOptions}
+                      value={sortBy}
+                      onChange={setSortBy}
+                      className="hg-toolbar-picker"
+                      testId="market-sort-picker"
+                    />
+                  </div>
+                </div>
               </div>
             )}
 
@@ -2387,13 +2512,15 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
             ) : filteredPackages.length === 0 ? (
               <section className="hg-state-panel" aria-live="polite">
                 <p>没有找到匹配的插件条目。</p>
-                {(activeCategory !== 'all' || searchQuery) && (
+                {hasActiveMarketFilters && (
                   <button
                     type="button"
                     className="hg-btn hg-btn-glass"
                     style={{ marginTop: 12 }}
                     onClick={() => {
                       setActiveCategory('all');
+                      setStatusFilter('all');
+                      setSourceFilter('all');
                       setSearchQuery('');
                     }}
                   >
@@ -2447,6 +2574,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
             {marketVisible && !loading && (
               <WebAppSection
                 apps={webApps}
+                searchQuery={searchQuery}
                 loading={webAppsLoading}
                 busyKey={busyWebAppKey}
                 hostChannel={hostChannel}

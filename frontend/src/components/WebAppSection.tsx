@@ -1,8 +1,9 @@
 import { useMenuKeyboard } from '../lib/useMenuKeyboard';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { FrontendHostChannel } from '../lib/navigation';
 import {
   buildLanDirectUrl,
+  filterWebAppCards,
   formatOpenModeLabel,
   isProxyOpenMode,
   type WebAppCardItem,
@@ -12,6 +13,7 @@ import { HyperGlassModal } from './HyperGlassModal';
 
 export interface WebAppSectionProps {
   apps: WebAppCardItem[];
+  searchQuery?: string;
   loading: boolean;
   busyKey: string | null;
   hostChannel: FrontendHostChannel;
@@ -275,6 +277,7 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
 
 export const WebAppSection: React.FC<WebAppSectionProps> = ({
   apps,
+  searchQuery = '',
   loading,
   busyKey,
   hostChannel,
@@ -289,6 +292,11 @@ export const WebAppSection: React.FC<WebAppSectionProps> = ({
     triggerId: string;
   } | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const trimmedQuery = searchQuery.trim();
+  const visibleApps = useMemo(
+    () => filterWebAppCards(apps, searchQuery),
+    [apps, searchQuery],
+  );
 
   return (
     <section
@@ -301,7 +309,9 @@ export const WebAppSection: React.FC<WebAppSectionProps> = ({
           <h2 className="hg-webapp-section-title">自定义 Web 应用卡片</h2>
           <span className="hg-webapp-section-sub tabular-nums">
             {apps.length > 0
-              ? `已配置 ${apps.length} 个入口，可按需固定到小米原生桌面`
+              ? trimmedQuery
+                ? `匹配 ${visibleApps.length} / ${apps.length} 个入口`
+                : `已配置 ${apps.length} 个入口，可按需固定到小米原生桌面`
               : loading
                 ? '正在读取已保存的自定义 Web 应用卡片…'
                 : '将宿主机第三方 Docker 或本地 Web 服务一键投射到小米原生桌面'}
@@ -332,9 +342,21 @@ export const WebAppSection: React.FC<WebAppSectionProps> = ({
             </div>
           </div>
         </div>
+      ) : visibleApps.length === 0 ? (
+        <div className="hg-webapp-empty-strip" data-testid="webapp-search-empty-strip">
+          <div className="hg-webapp-empty-icon" aria-hidden="true">
+            <HyperGlassIcon name="search" size={20} />
+          </div>
+          <div className="hg-webapp-empty-copy">
+            <div className="hg-webapp-empty-title">未找到匹配的自定义 Web 应用卡片</div>
+            <div className="hg-webapp-empty-desc">
+              当前搜索词「{trimmedQuery}」未匹配到已配置的 {apps.length} 个 Web 应用卡片，可尝试按名称、原生键、简介、端口或容器名搜索。
+            </div>
+          </div>
+        </div>
       ) : (
         <div id="webAppGrid" className="hg-plugin-grid" data-testid="webapp-grid">
-          {apps.map((card) => (
+          {visibleApps.map((card) => (
             <WebAppCard
               key={card.key}
               card={card}

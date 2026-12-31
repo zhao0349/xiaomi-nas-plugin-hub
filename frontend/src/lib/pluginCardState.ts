@@ -384,15 +384,70 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
   }
 }
 
+export type CatalogStatusFilter = 'all' | 'installed' | 'not_installed' | 'updatable';
+
+export type CatalogSortBy = 'default' | 'name' | 'status' | 'installed_at';
+
+export interface CatalogFilterOptions {
+  statusFilter?: CatalogStatusFilter;
+  sourceFilter?: string;
+  sortBy?: CatalogSortBy;
+}
+
+const STATUS_SORT_PRIORITY: Record<PluginLifecycleStatus, number> = {
+  update_available: 0,
+  entry_missing: 1,
+  installed: 2,
+  external: 3,
+  not_installed: 4,
+};
+
+function comparePackagesByName(a: CatalogPackage, b: CatalogPackage): number {
+  const nameDiff = a.name.localeCompare(b.name, 'zh-CN');
+  if (nameDiff !== 0) {
+    return nameDiff;
+  }
+  return a.id.localeCompare(b.id);
+}
+
+export function matchesCatalogStatusFilter(
+  status: PluginLifecycleStatus,
+  statusFilter: CatalogStatusFilter,
+): boolean {
+  switch (statusFilter) {
+    case 'all':
+      return true;
+    case 'installed':
+      return status !== 'not_installed';
+    case 'not_installed':
+      return status === 'not_installed';
+    case 'updatable':
+      return status === 'update_available' || status === 'entry_missing';
+    default:
+      return assertNever(statusFilter);
+  }
+}
+
 export function filterCatalogPackages(
   packages: ReadonlyArray<CatalogPackage>,
   category: string,
   searchQuery: string,
+  options?: CatalogFilterOptions,
 ): CatalogPackage[] {
   const normalizedQuery = searchQuery.trim().toLowerCase();
-  return packages.filter((pkg) => {
+  const statusFilter: CatalogStatusFilter = options?.statusFilter ?? 'all';
+  const sourceFilter = options?.sourceFilter ?? 'all';
+  const sortBy: CatalogSortBy = options?.sortBy ?? 'default';
+
+  const filtered = packages.filter((pkg) => {
     const matchesCategory = category === 'all' || pkg.category === category;
     if (!matchesCategory) {
+      return false;
+    }
+    if (!matchesCatalogStatusFilter(pkg.status, statusFilter)) {
+      return false;
+    }
+    if (sourceFilter && sourceFilter !== 'all' && pkg.sourceId !== sourceFilter) {
       return false;
     }
     if (!normalizedQuery) {
@@ -404,6 +459,45 @@ export function filterCatalogPackages(
       pkg.summary.toLowerCase().includes(normalizedQuery) ||
       String(pkg.port).includes(normalizedQuery)
     );
+  });
+
+  if (sortBy === 'default') {
+    return filtered;
+  }
+
+  return filtered.sort((a, b) => {
+    switch (sortBy) {
+      case 'name':
+        return comparePackagesByName(a, b);
+      case 'status': {
+        const rankDiff = STATUS_SORT_PRIORITY[a.status] - STATUS_SORT_PRIORITY[b.status];
+        if (rankDiff !== 0) {
+          return rankDiff;
+        }
+        return comparePackagesByName(a, b);
+      }
+      case 'installed_at': {
+        const aTime =
+          typeof a.installedAt === 'number' && Number.isFinite(a.installedAt) ? a.installedAt : null;
+        const bTime =
+          typeof b.installedAt === 'number' && Number.isFinite(b.installedAt) ? b.installedAt : null;
+        if (aTime !== null && bTime !== null) {
+          if (bTime !== aTime) {
+            return bTime - aTime;
+          }
+          return comparePackagesByName(a, b);
+        }
+        if (aTime !== null) {
+          return -1;
+        }
+        if (bTime !== null) {
+          return 1;
+        }
+        return comparePackagesByName(a, b);
+      }
+      default:
+        return assertNever(sortBy);
+    }
   });
 }
 
