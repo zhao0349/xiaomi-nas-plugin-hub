@@ -235,11 +235,6 @@
   transform: scale(0.99);
 }
 
-.hg-webapp-candidate-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring), var(--btn-glass-shadow);
-}
-
 .hg-webapp-candidate-head {
   display: flex;
   align-items: center;
