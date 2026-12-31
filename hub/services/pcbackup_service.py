@@ -236,6 +236,8 @@ class PcBackupBackend:
         self._manifests: dict[str, dict[str, dict[str, Any]]] = {}
         self._manifest_delta_bytes: dict[str, int] = {}
         self._manifest_delta_entries: dict[str, int] = {}
+        self._manifest_base_hash: dict[str, str | None] = {}
+        self._manifest_encoded_meta: dict[str, tuple[int, int]] = {}
         self._tombstones: dict[str, dict[str, Any]] = {}
         self._sessions: dict[str, dict[str, Any]] = {}
         self._session_flush_meta: dict[str, tuple[int, float]] = {}
@@ -512,6 +514,14 @@ class PcBackupBackend:
         self._manifest_delta_bytes.pop(job_id, None)
         self._manifest_delta_entries.pop(job_id, None)
 
+    def _write_manifest_snapshot_locked(
+        self, job_id: str, manifest: dict[str, dict[str, Any]]
+    ) -> None:
+        self._write_bounded_json(self._manifest_file(job_id), manifest)
+        self._manifest_base_hash.pop(job_id, None)
+        self._manifest_encoded_meta.pop(job_id, None)
+        self._unlink_manifest_delta_locked(job_id)
+
     def _compact_manifest_locked(self, job_id: str) -> bool:
         delta_path = self._manifest_delta_file(job_id)
         has_delta = (
@@ -526,24 +536,104 @@ class PcBackupBackend:
         if not isinstance(manifest, dict):
             manifest = {}
             self._manifests[job_id] = manifest
-        self._write_bounded_json(self._manifest_file(job_id), manifest)
-        self._unlink_manifest_delta_locked(job_id)
+        self._write_manifest_snapshot_locked(job_id, manifest)
         return True
 
-    def _manifest_base_identity(self, job_id: str) -> list[int] | None:
-        manifest_path = self._manifest_file(job_id)
+    def _read_manifest_snapshot_with_hash(
+        self, job_id: str
+    ) -> tuple[dict[str, dict[str, Any]], str | None]:
+        path = self._manifest_file(job_id)
+        if not path.exists() and not path.is_symlink():
+            return {}, None
+        raw = read_regular_file_bytes(path, max_bytes=self.MAX_STATE_JSON_BYTES)
         try:
-            st = os.lstat(manifest_path)
-        except OSError:
+            loaded = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SecurityBoundaryError(
+                "CORRUPTED_STATE_JSON",
+                "敏感状态配置文件内容损坏或编码无效，系统已拒绝静默降级或覆盖",
+                int(HTTPStatus.INTERNAL_SERVER_ERROR),
+            ) from exc
+        base_sha = hashlib.sha256(raw).hexdigest()
+        return (loaded if isinstance(loaded, dict) else {}), base_sha
+
+    def _manifest_base_hash_locked(self, job_id: str) -> str | None:
+        if job_id in self._manifest_base_hash:
+            return self._manifest_base_hash[job_id]
+        manifest_path = self._manifest_file(job_id)
+        if not manifest_path.exists() and not manifest_path.is_symlink():
+            self._manifest_base_hash[job_id] = None
             return None
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            return None
-        return [int(st.st_ino), int(st.st_size)]
+        raw = read_regular_file_bytes(manifest_path, max_bytes=self.MAX_STATE_JSON_BYTES)
+        digest = hashlib.sha256(raw).hexdigest()
+        self._manifest_base_hash[job_id] = digest
+        return digest
+
+    @staticmethod
+    def _manifest_entry_encoded_bytes(rel: str, entry: dict[str, Any]) -> int:
+        return (
+            len(json.dumps(rel, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            + 1
+            + len(json.dumps(entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        )
+
+    def _current_manifest_encoded_meta_locked(
+        self, job_id: str, committed_prev: dict[str, dict[str, Any]]
+    ) -> tuple[int, int]:
+        count = len(committed_prev)
+        cached = self._manifest_encoded_meta.get(job_id)
+        if cached is not None and cached[0] == count:
+            return cached
+        if count == 0:
+            meta = (0, 3)
+        else:
+            encoded_len = len(
+                (json.dumps(committed_prev, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+            )
+            meta = (count, encoded_len)
+        self._manifest_encoded_meta[job_id] = meta
+        return meta
+
+    def _project_manifest_encoded_meta_locked(
+        self,
+        job_id: str,
+        committed_prev: dict[str, dict[str, Any]],
+        delta_set: dict[str, dict[str, Any]],
+        delta_remove: list[str],
+    ) -> tuple[int, int]:
+        cur_count, cur_bytes = self._current_manifest_encoded_meta_locked(job_id, committed_prev)
+        new_count = cur_count
+        byte_delta = 0
+        removed_seen: set[str] = set()
+        for rem in delta_remove:
+            if rem in removed_seen or rem in delta_set:
+                continue
+            removed_seen.add(rem)
+            old_entry = committed_prev.get(rem)
+            if old_entry is not None:
+                byte_delta -= self._manifest_entry_encoded_bytes(rem, old_entry)
+                new_count -= 1
+        for rel, new_entry in delta_set.items():
+            old_entry = committed_prev.get(rel)
+            if old_entry is not None:
+                byte_delta += (
+                    self._manifest_entry_encoded_bytes(rel, new_entry)
+                    - self._manifest_entry_encoded_bytes(rel, old_entry)
+                )
+            else:
+                byte_delta += self._manifest_entry_encoded_bytes(rel, new_entry)
+                new_count += 1
+        old_commas = max(0, cur_count - 1)
+        new_commas = max(0, new_count - 1)
+        projected_bytes = cur_bytes + byte_delta + (new_commas - old_commas)
+        return new_count, projected_bytes
 
     def _replay_manifest_delta(
         self,
         job_id: str,
         manifest: dict[str, dict[str, Any]],
+        *,
+        cur_base_sha: str | None = None,
     ) -> tuple[int, int]:
         delta_path = self._manifest_delta_file(job_id)
         if not delta_path.exists() and not delta_path.is_symlink():
@@ -552,7 +642,7 @@ class PcBackupBackend:
         if not raw:
             delta_path.unlink(missing_ok=True)
             return 0, 0
-        cur_base = self._manifest_base_identity(job_id)
+        missing_trailing_newline = not raw.endswith(b"\n")
         lines = raw.splitlines()
         while lines and not lines[-1].strip():
             lines.pop()
@@ -586,7 +676,14 @@ class PcBackupBackend:
                     "备份增量日志记录格式损坏，系统已拒绝静默降级或覆盖",
                     int(HTTPStatus.INTERNAL_SERVER_ERROR),
                 )
-            if "base" in rec and rec["base"] != cur_base:
+            has_base_sha = "baseSha256" in rec
+            rec_base_sha = rec.get("baseSha256")
+            if (
+                has_base_sha
+                and cur_base_sha is not None
+                and (rec_base_sha is None or isinstance(rec_base_sha, str))
+                and rec_base_sha != cur_base_sha
+            ):
                 obsolete_records += 1
                 continue
             valid_records += 1
@@ -603,11 +700,12 @@ class PcBackupBackend:
                         manifest[rel] = entry
                         applied_entries += 1
         if obsolete_records > 0 and valid_records == 0:
-            delta_path.unlink(missing_ok=True)
+            self._unlink_manifest_delta_locked(job_id)
             return 0, 0
-        if truncated_tail:
-            self._write_bounded_json(self._manifest_file(job_id), manifest)
-            delta_path.unlink(missing_ok=True)
+        if truncated_tail or missing_trailing_newline:
+            if missing_trailing_newline and not truncated_tail:
+                _pcb_log(logging.WARNING, "pcbackup_delta_missing_newline", job_id=job_id)
+            self._write_manifest_snapshot_locked(job_id, manifest)
             return 0, 0
         return applied_entries, len(raw)
 
@@ -641,9 +739,11 @@ class PcBackupBackend:
                     continue
                 job_copy = dict(raw_job)
                 jid = str(job_copy["id"])
-                disk_m = self._read_bounded_json(self._manifest_file(jid), default={})
-                manifest = disk_m if isinstance(disk_m, dict) else {}
-                delta_entries, delta_bytes = self._replay_manifest_delta(jid, manifest)
+                manifest, base_sha = self._read_manifest_snapshot_with_hash(jid)
+                self._manifest_base_hash[jid] = base_sha
+                delta_entries, delta_bytes = self._replay_manifest_delta(
+                    jid, manifest, cur_base_sha=base_sha
+                )
                 self._manifests[jid] = manifest
                 if delta_entries > 0 or delta_bytes > 0:
                     self._manifest_delta_entries[jid] = delta_entries
@@ -2101,9 +2201,9 @@ class PcBackupBackend:
                 pass
         if dirty:
             self._manifests[job_id] = committed
+            self._manifest_encoded_meta.pop(job_id, None)
             try:
-                self._write_bounded_json(self._manifest_file(job_id), committed)
-                self._unlink_manifest_delta_locked(job_id)
+                self._write_manifest_snapshot_locked(job_id, committed)
             except (OSError, SecurityBoundaryError):
                 pass
         if sess_dirty and SAFE_STATE_ID_RE.fullmatch(active_sid):
@@ -3752,6 +3852,7 @@ class PcBackupBackend:
                         working_manifest = dict(committed_prev)
                     partial_tombs = {"files": file_tombs, "dirs": dir_tombs}
                     self._manifests[job_id] = working_manifest
+                    self._manifest_encoded_meta.pop(job_id, None)
                     self._tombstones[job_id] = partial_tombs
                     commit_doc = self._extract_session_commit_doc(sess)
                     for write_fn, target_path, payload in (
@@ -3763,8 +3864,7 @@ class PcBackupBackend:
                         except (OSError, SecurityBoundaryError):
                             pass
                     try:
-                        self._write_bounded_json(self._manifest_file(job_id), working_manifest)
-                        self._unlink_manifest_delta_locked(job_id)
+                        self._write_manifest_snapshot_locked(job_id, working_manifest)
                     except (OSError, SecurityBoundaryError):
                         pass
                 raise
@@ -3805,9 +3905,25 @@ class PcBackupBackend:
                     if committed_prev.get(rel) != entry:
                         delta_set[rel] = entry
                 if delta_set or delta_remove:
+                    projected_count, projected_manifest_bytes = self._project_manifest_encoded_meta_locked(
+                        job_id, committed_prev, delta_set, delta_remove
+                    )
+                    if projected_manifest_bytes > self.MAX_STATE_JSON_BYTES:
+                        try:
+                            self._write_commit_journal_json(
+                                self._session_commit_file(session_id),
+                                self._extract_session_commit_doc(sess),
+                            )
+                        except (OSError, SecurityBoundaryError):
+                            pass
+                        raise SecurityBoundaryError(
+                            "MANIFEST_TOO_LARGE",
+                            "备份元数据序列化体积超出安全持久化上限",
+                            int(HTTPStatus.BAD_REQUEST),
+                        )
                     delta_record: dict[str, Any] = {
                         "v": 1,
-                        "base": self._manifest_base_identity(job_id),
+                        "baseSha256": self._manifest_base_hash_locked(job_id),
                     }
                     if delta_set:
                         delta_record["set"] = delta_set
@@ -3829,8 +3945,7 @@ class PcBackupBackend:
                             target_manifest.pop(rem, None)
                         target_manifest.update(delta_set)
                         try:
-                            self._write_bounded_json(self._manifest_file(job_id), target_manifest)
-                            self._unlink_manifest_delta_locked(job_id)
+                            self._write_manifest_snapshot_locked(job_id, target_manifest)
                         except (OSError, SecurityBoundaryError):
                             try:
                                 self._write_commit_journal_json(
@@ -3841,6 +3956,7 @@ class PcBackupBackend:
                                 pass
                             raise
                         self._manifests[job_id] = target_manifest
+                        self._manifest_encoded_meta[job_id] = (projected_count, projected_manifest_bytes)
                     else:
                         try:
                             new_delta_size = self._append_manifest_delta_bytes(
@@ -3859,6 +3975,7 @@ class PcBackupBackend:
                         for rem in delta_remove:
                             live_manifest.pop(rem, None)
                         live_manifest.update(delta_set)
+                        self._manifest_encoded_meta[job_id] = (projected_count, projected_manifest_bytes)
                         self._manifest_delta_bytes[job_id] = new_delta_size
                         self._manifest_delta_entries[job_id] = cur_delta_entries + added_entries
             else:
@@ -3869,8 +3986,7 @@ class PcBackupBackend:
                         entry["nasStat"] = verified_nas_stats[rel]
                     target_manifest[rel] = entry
                 try:
-                    self._write_bounded_json(self._manifest_file(job_id), target_manifest)
-                    self._unlink_manifest_delta_locked(job_id)
+                    self._write_manifest_snapshot_locked(job_id, target_manifest)
                 except (OSError, SecurityBoundaryError):
                     try:
                         self._write_commit_journal_json(
@@ -4063,6 +4179,12 @@ class PcBackupBackend:
                         "updatedAt": int(self.wall_clock()),
                     }
 
+            if not nas_paused and eff_phase in ("completed", "completed_with_warnings", "failed"):
+                try:
+                    self._compact_manifest_locked(job_id)
+                except (OSError, SecurityBoundaryError):
+                    if eff_phase != "failed":
+                        raise
             if boundary_persist:
                 job.update(updates)
                 self._live_job_overlay.pop(job_id, None)
@@ -4075,12 +4197,6 @@ class PcBackupBackend:
             else:
                 overlay = self._live_job_overlay.setdefault(job_id, {})
                 overlay.update(updates)
-            if not nas_paused and eff_phase in ("completed", "completed_with_warnings", "failed"):
-                try:
-                    self._compact_manifest_locked(job_id)
-                except (OSError, SecurityBoundaryError):
-                    if eff_phase != "failed":
-                        raise
             if eff_phase in ("completed_with_warnings", "failed"):
                 _pcb_log(
                     logging.ERROR if eff_phase == "failed" else logging.WARNING,
@@ -4111,6 +4227,8 @@ class PcBackupBackend:
                 for sid in job_sids:
                     self._remove_session_artifacts_locked(sid, nas_target_path=deleted_target)
                 self._manifests.pop(job_id, None)
+                self._manifest_base_hash.pop(job_id, None)
+                self._manifest_encoded_meta.pop(job_id, None)
                 self._tombstones.pop(job_id, None)
                 if SAFE_STATE_ID_RE.fullmatch(job_id):
                     self._manifest_file(job_id).unlink(missing_ok=True)

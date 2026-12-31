@@ -7,6 +7,7 @@ import errno
 import hashlib
 import json
 import os
+import shutil
 import stat
 import tempfile
 import tracemalloc
@@ -1663,6 +1664,366 @@ class PcBackupBackendTest(unittest.TestCase):
             with self.assertRaises(SecurityBoundaryError) as ctx_corrupt:
                 PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
             self.assertEqual(ctx_corrupt.exception.code, "CORRUPTED_STATE_JSON")
+
+    def test_delta_journal_survives_state_dir_copy_restore_and_handles_staleness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True, exist_ok=True)
+            state_dir = root / "state-orig"
+            b = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            dev_id = self._pair_test_device(b, label="Copy-PC", source_id="src-cp", source_path="D:\\CP")
+            jid = b.create_job(
+                device_id=dev_id,
+                source_id="src-cp",
+                nas_target_path="/nas/pool0/u10001/data/PC-Backup/CopyRestore",
+                schedule="manual",
+            )["id"]
+
+            # 1. Full commit writes snapshot; batch commit appends uncompacted delta
+            base_data = b"base-content"
+            base_sha = hashlib.sha256(base_data).hexdigest()
+            p0 = b.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "base.txt", "size": len(base_data), "sha256": base_sha}],
+                auth_device_id=dev_id,
+                mode="full",
+                run_id="run-cp-0",
+            )
+            b.upload_chunk(
+                job_id=jid,
+                session_id=p0["sessionId"],
+                rel_path="base.txt",
+                offset=0,
+                chunk_bytes=base_data,
+                file_sha256=base_sha,
+                auth_device_id=dev_id,
+            )
+            b.commit_incremental_sync(job_id=jid, session_id=p0["sessionId"], auth_device_id=dev_id)
+
+            b1_data = b"batch-after-base"
+            b1_sha = hashlib.sha256(b1_data).hexdigest()
+            p1 = b.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "b1.txt", "size": len(b1_data), "sha256": b1_sha}],
+                auth_device_id=dev_id,
+                mode="batch",
+                run_id="run-cp-1",
+            )
+            b.upload_chunk(
+                job_id=jid,
+                session_id=p1["sessionId"],
+                rel_path="b1.txt",
+                offset=0,
+                chunk_bytes=b1_data,
+                file_sha256=b1_sha,
+                auth_device_id=dev_id,
+            )
+            b.commit_incremental_sync(job_id=jid, session_id=p1["sessionId"], auth_device_id=dev_id)
+            self.assertTrue(b._manifest_delta_file(jid).is_file())
+
+            # 2. Byte-for-byte copy of state_dir changes inode on POSIX; both entries must load & delta stays intact
+            restored_state_dir = root / "state-restored"
+            shutil.copytree(state_dir, restored_state_dir)
+            if os.name != "nt":
+                self.assertNotEqual(
+                    os.lstat(state_dir / "manifests" / f"{jid}.json").st_ino,
+                    os.lstat(restored_state_dir / "manifests" / f"{jid}.json").st_ino,
+                )
+
+            b_restored = PcBackupBackend(state_dir=restored_state_dir, pool_mount=pool_mount, owner_id="u10001")
+            self.assertEqual(set(b_restored._manifests[jid]), {"base.txt", "b1.txt"})
+            self.assertEqual(b_restored._manifests[jid]["b1.txt"]["sha256"], b1_sha)
+            self.assertTrue(b_restored._manifest_delta_file(jid).is_file())
+
+            # Next plan against restored state sees both files as unchanged (no PATH_TYPE_CONFLICT)
+            p_check = b_restored.plan_incremental_sync(
+                job_id=jid,
+                files=[
+                    {"relPath": "base.txt", "size": len(base_data), "sha256": base_sha},
+                    {"relPath": "b1.txt", "size": len(b1_data), "sha256": b1_sha},
+                ],
+                auth_device_id=dev_id,
+                mode="batch",
+                run_id="run-cp-2",
+            )
+            self.assertEqual(p_check["uploadPaths"], [])
+
+            # 3. If base snapshot is missing (staleness unconfirmed), do not discard delta journal
+            missing_snap_dir = root / "state-missing-snap"
+            shutil.copytree(state_dir, missing_snap_dir)
+            (missing_snap_dir / "manifests" / f"{jid}.json").unlink()
+            b_missing_snap = PcBackupBackend(state_dir=missing_snap_dir, pool_mount=pool_mount, owner_id="u10001")
+            self.assertIn("b1.txt", b_missing_snap._manifests[jid])
+            self.assertTrue(b_missing_snap._manifest_delta_file(jid).is_file())
+
+            # 4. If snapshot was replaced by a newer snapshot (crash before delta unlink), confirmed stale delta is cleaned
+            stale_dir = root / "state-stale-delta"
+            shutil.copytree(state_dir, stale_dir)
+            newer_snapshot = {
+                "base.txt": b_restored._manifests[jid]["base.txt"],
+                "b1.txt": b_restored._manifests[jid]["b1.txt"],
+                "newer.txt": {"size": 1, "sha256": "f" * 64},
+            }
+            PcBackupBackend._write_bounded_json(stale_dir / "manifests" / f"{jid}.json", newer_snapshot)
+            b_stale = PcBackupBackend(state_dir=stale_dir, pool_mount=pool_mount, owner_id="u10001")
+            self.assertEqual(set(b_stale._manifests[jid]), {"base.txt", "b1.txt", "newer.txt"})
+            self.assertFalse(b_stale._manifest_delta_file(jid).exists())
+
+    def test_delta_journal_enforces_merged_manifest_limit_and_compacts_before_terminal_persist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True, exist_ok=True)
+            state_dir = root / "state-cap"
+            b = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            dev_id = self._pair_test_device(b, label="Cap-PC", source_id="src-cap", source_path="D:\\Cap")
+            jid = b.create_job(
+                device_id=dev_id,
+                source_id="src-cap",
+                nas_target_path="/nas/pool0/u10001/data/PC-Backup/CapLimit",
+                schedule="manual",
+            )["id"]
+
+            # Seed base manifest (~40 entries, ~6.4 KiB)
+            empty_sha = hashlib.sha256(b"").hexdigest()
+            base_manifest: dict[str, dict[str, Any]] = {
+                f"seed_{i:02d}.txt": {
+                    "size": 0,
+                    "sha256": empty_sha,
+                    "nasStat": [10_000 + i, 1_700_000_000_000_000_000, 1_700_000_000_000_000_000],
+                }
+                for i in range(40)
+            }
+            b._manifests[jid] = dict(base_manifest)
+            b._write_bounded_json(b._manifest_file(jid), base_manifest)
+            base_bytes = b._manifest_file(jid).stat().st_size
+
+            # Allow 1 additional 1-byte file (~155 B), reject the 2nd before confirming the batch
+            scaled_limit = base_bytes + 220
+            run_id = "run-cap-limit"
+            with mock.patch.object(PcBackupBackend, "MAX_STATE_JSON_BYTES", scaled_limit):
+                b.report_job_state(job_id=jid, auth_device_id=dev_id, phase="scanning", run_id=run_id)
+
+                # Batch 1 fits within scaled_limit
+                d1 = b"a"
+                s1 = hashlib.sha256(d1).hexdigest()
+                p1 = b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[{"relPath": "f1.txt", "size": 1, "sha256": s1}],
+                    auth_device_id=dev_id,
+                    mode="batch",
+                    run_id=run_id,
+                )
+                b.upload_chunk(
+                    job_id=jid,
+                    session_id=p1["sessionId"],
+                    rel_path="f1.txt",
+                    offset=0,
+                    chunk_bytes=d1,
+                    file_sha256=s1,
+                    auth_device_id=dev_id,
+                )
+                b.commit_incremental_sync(job_id=jid, session_id=p1["sessionId"], auth_device_id=dev_id)
+                self.assertIn("f1.txt", b._manifests[jid])
+                # Verify incremental accounting matches exact compact JSON encoding byte-for-byte
+                exact_len = len(
+                    (json.dumps(b._manifests[jid], ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                )
+                self.assertEqual(b._manifest_encoded_meta[jid], (len(b._manifests[jid]), exact_len))
+
+                # Batch 2 pushes merged manifest over scaled_limit -> rejected BEFORE confirming batch
+                d2 = b"b"
+                s2 = hashlib.sha256(d2).hexdigest()
+                p2 = b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[{"relPath": "f2.txt", "size": 1, "sha256": s2}],
+                    auth_device_id=dev_id,
+                    mode="batch",
+                    run_id=run_id,
+                )
+                b.upload_chunk(
+                    job_id=jid,
+                    session_id=p2["sessionId"],
+                    rel_path="f2.txt",
+                    offset=0,
+                    chunk_bytes=d2,
+                    file_sha256=s2,
+                    auth_device_id=dev_id,
+                )
+                with self.assertRaises(SecurityBoundaryError) as ctx_cap:
+                    b.commit_incremental_sync(job_id=jid, session_id=p2["sessionId"], auth_device_id=dev_id)
+                self.assertEqual(ctx_cap.exception.code, "MANIFEST_TOO_LARGE")
+                self.assertNotIn("f2.txt", b._manifests[jid])
+
+                # Job must NOT be marked completed in memory or on disk after restart
+                job_now = next(j for j in b._state["jobs"] if j["id"] == jid)
+                self.assertNotEqual(job_now["status"], "completed")
+                self.assertFalse(job_now["serverConfirmedCompleted"])
+
+                b_restarted = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+                job_restarted = next(j for j in b_restarted._state["jobs"] if j["id"] == jid)
+                self.assertNotEqual(job_restarted["status"], "completed")
+                self.assertFalse(job_restarted["serverConfirmedCompleted"])
+
+            # Terminal report_job_state must compact BEFORE persisting terminal status/reportSummary
+            b2 = PcBackupBackend(state_dir=root / "state-term", pool_mount=pool_mount, owner_id="u10001")
+            dev2 = self._pair_test_device(b2, label="Term-PC", source_id="src-term", source_path="D:\\Term")
+            jid2 = b2.create_job(
+                device_id=dev2,
+                source_id="src-term",
+                nas_target_path="/nas/pool0/u10001/data/PC-Backup/TermCompact",
+                schedule="manual",
+            )["id"]
+            d_t = b"x"
+            s_t = hashlib.sha256(d_t).hexdigest()
+            pt = b2.plan_incremental_sync(
+                job_id=jid2,
+                files=[{"relPath": "t.txt", "size": 1, "sha256": s_t}],
+                auth_device_id=dev2,
+                mode="batch",
+                run_id="run-term",
+            )
+            b2.upload_chunk(
+                job_id=jid2,
+                session_id=pt["sessionId"],
+                rel_path="t.txt",
+                offset=0,
+                chunk_bytes=d_t,
+                file_sha256=s_t,
+                auth_device_id=dev2,
+            )
+            b2.commit_incremental_sync(job_id=jid2, session_id=pt["sessionId"], auth_device_id=dev2)
+            # Transition to confirming so persisted status on disk is NOT completed
+            b2.report_job_state(job_id=jid2, auth_device_id=dev2, phase="confirming", run_id="run-term")
+            self.assertEqual(next(j for j in b2._state["jobs"] if j["id"] == jid2)["status"], "confirming")
+
+            with (
+                mock.patch.object(
+                    b2,
+                    "_compact_manifest_locked",
+                    side_effect=SecurityBoundaryError("MANIFEST_TOO_LARGE", "boom", 400),
+                ),
+                self.assertRaises(SecurityBoundaryError) as ctx_term,
+            ):
+                b2.report_job_state(
+                    job_id=jid2,
+                    auth_device_id=dev2,
+                    phase="completed",
+                    run_id="run-term",
+                    report_summary={"backedUp": 1, "unchanged": 0, "filtered": 0, "skipped": 0, "failed": 0},
+                )
+            self.assertEqual(ctx_term.exception.code, "MANIFEST_TOO_LARGE")
+            # Persisted state must still be confirming (NOT completed) after restart
+            b2_restarted = PcBackupBackend(state_dir=root / "state-term", pool_mount=pool_mount, owner_id="u10001")
+            j2_restarted = next(j for j in b2_restarted._state["jobs"] if j["id"] == jid2)
+            self.assertEqual(j2_restarted["status"], "confirming")
+            self.assertIsNone(j2_restarted.get("reportSummary"))
+
+    def test_delta_journal_missing_trailing_newline_repairs_before_next_append(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True, exist_ok=True)
+            state_dir = root / "state-nl"
+            b = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            dev_id = self._pair_test_device(b, label="NL-PC", source_id="src-nl", source_path="D:\\NL")
+            jid = b.create_job(
+                device_id=dev_id,
+                source_id="src-nl",
+                nas_target_path="/nas/pool0/u10001/data/PC-Backup/MissingNewline",
+                schedule="manual",
+            )["id"]
+
+            # Seed base.txt via full commit
+            base_data = b"base"
+            base_sha = hashlib.sha256(base_data).hexdigest()
+            p0 = b.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "base.txt", "size": len(base_data), "sha256": base_sha}],
+                auth_device_id=dev_id,
+                mode="full",
+                run_id="run-nl-0",
+            )
+            b.upload_chunk(
+                job_id=jid,
+                session_id=p0["sessionId"],
+                rel_path="base.txt",
+                offset=0,
+                chunk_bytes=base_data,
+                file_sha256=base_sha,
+                auth_device_id=dev_id,
+            )
+            b.commit_incremental_sync(job_id=jid, session_id=p0["sessionId"], auth_device_id=dev_id)
+
+            # Batch 1 appends a complete JSON record; strip ONLY the trailing '\n'
+            b1_data = b"batch-1"
+            b1_sha = hashlib.sha256(b1_data).hexdigest()
+            p1 = b.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "b1.txt", "size": len(b1_data), "sha256": b1_sha}],
+                auth_device_id=dev_id,
+                mode="batch",
+                run_id="run-nl-1",
+            )
+            b.upload_chunk(
+                job_id=jid,
+                session_id=p1["sessionId"],
+                rel_path="b1.txt",
+                offset=0,
+                chunk_bytes=b1_data,
+                file_sha256=b1_sha,
+                auth_device_id=dev_id,
+            )
+            b.commit_incremental_sync(job_id=jid, session_id=p1["sessionId"], auth_device_id=dev_id)
+
+            delta_path = b._manifest_delta_file(jid)
+            raw_delta = delta_path.read_bytes()
+            self.assertTrue(raw_delta.endswith(b"\n"))
+            delta_path.write_bytes(raw_delta[:-1])
+
+            # Restart 1: replays complete record and compacts/repairs line boundary
+            b_r1 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            self.assertEqual(set(b_r1._manifests[jid]), {"base.txt", "b1.txt"})
+            self.assertFalse(delta_path.exists())
+
+            # Batch 2 commits cleanly after Restart 1
+            b2_data = b"batch-2"
+            b2_sha = hashlib.sha256(b2_data).hexdigest()
+            p2 = b_r1.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "b2.txt", "size": len(b2_data), "sha256": b2_sha}],
+                auth_device_id=dev_id,
+                mode="batch",
+                run_id="run-nl-2",
+            )
+            b_r1.upload_chunk(
+                job_id=jid,
+                session_id=p2["sessionId"],
+                rel_path="b2.txt",
+                offset=0,
+                chunk_bytes=b2_data,
+                file_sha256=b2_sha,
+                auth_device_id=dev_id,
+            )
+            b_r1.commit_incremental_sync(job_id=jid, session_id=p2["sessionId"], auth_device_id=dev_id)
+            self.assertTrue(delta_path.is_file())
+
+            # Restart 2: all 3 files survive without line concatenation or PATH_TYPE_CONFLICT
+            b_r2 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            self.assertEqual(set(b_r2._manifests[jid]), {"base.txt", "b1.txt", "b2.txt"})
+            p_verify = b_r2.plan_incremental_sync(
+                job_id=jid,
+                files=[
+                    {"relPath": "base.txt", "size": len(base_data), "sha256": base_sha},
+                    {"relPath": "b1.txt", "size": len(b1_data), "sha256": b1_sha},
+                    {"relPath": "b2.txt", "size": len(b2_data), "sha256": b2_sha},
+                ],
+                auth_device_id=dev_id,
+                mode="batch",
+                run_id="run-nl-3",
+            )
+            self.assertEqual(p_verify["uploadPaths"], [])
 
 
 if __name__ == "__main__":
