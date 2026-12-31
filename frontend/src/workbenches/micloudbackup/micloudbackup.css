@@ -784,6 +784,39 @@
   overflow-wrap: anywhere;
 }
 
+.mcb-failed-recovery-hint {
+  margin: 2px 0 0;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--accent-primary, #1d4ed8);
+}
+
+.mcb-failed-clear-confirm {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mcb-failed-clear-confirm-text {
+  margin: 0;
+  flex: 1 1 220px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.mcb-failed-clear-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .mcb-filter-bar {
   display: flex;
   flex-wrap: nowrap;

@@ -623,9 +623,19 @@ export function MiCloudBackupWorkbench() {
                 const isStructured = isNote || isContact || isSms || isCalllog;
                 const rtSupported = isRealtimeSupportedTaskType(task.taskType);
                 const overlapUnit = isRecorder ? '个分类' : isDrive ? '项范围' : isStructured ? '项' : '个相册';
-                const stMeta = runStatusMeta(
-                  task.runtimeState !== 'idle' ? task.runtimeState : task.lastRunStatus,
-                );
+                const clearedPartialRecords =
+                  task.runtimeState === 'idle' &&
+                  task.lastRunStatus === 'partial' &&
+                  task.failedCount === 0;
+                const stMeta = clearedPartialRecords
+                  ? { label: '失败记录已清空', tone: 'neutral' as const }
+                  : runStatusMeta(
+                      task.runtimeState !== 'idle' ? task.runtimeState : task.lastRunStatus,
+                    );
+                const taskRunMessage =
+                  clearedPartialRecords && task.lastRunMessage && !task.lastRunMessage.includes('已清空')
+                    ? `${task.lastRunMessage} · 失败记录已清空（未自动修复文件）`
+                    : task.lastRunMessage;
                 const prog = task.progress;
                 const phaseLabel = prog?.phase === 'scanning'
                   ? isRecorder ? '正在扫描云端录音'
@@ -773,6 +783,7 @@ export function MiCloudBackupWorkbench() {
                             className="hg-btn hg-btn-sm hg-btn-primary"
                             disabled={legacyRebuild}
                             onClick={() => void handleTaskAction('tasks/run', task, `已将任务「${task.name}」加入${task.rebuildPending ? '重建' : '备份'}队列`)}
+                            id={`mcb-run-task-${task.id}`}
                             data-testid={`mcb-run-task-${task.id}`}
                           >
                             {task.rebuildPending ? '继续重建' : '立即备份'}
@@ -781,6 +792,7 @@ export function MiCloudBackupWorkbench() {
                           <button
                             type="button"
                             className="hg-btn hg-btn-sm"
+                            id={`mcb-run-task-${task.id}`}
                             onClick={() => void handleTaskAction('tasks/stop', task, `已请求停止任务「${task.name}」`)}
                           >
                             停止
@@ -970,8 +982,8 @@ export function MiCloudBackupWorkbench() {
                           {prog.bytes > 0 ? ` · 已传输 ${formatBytes(prog.bytes)}` : ''}
                         </span>
                       </div>
-                    ) : task.lastRunMessage ? (
-                      <span className="mcb-card-sub">{task.lastRunMessage}</span>
+                    ) : taskRunMessage ? (
+                      <span className="mcb-card-sub">{taskRunMessage}</span>
                     ) : null}
 
                     {!task.blockedCode && diffOverlaps.length > 0 ? (
@@ -1344,9 +1356,21 @@ export function MiCloudBackupWorkbench() {
       {failedTask && <FailedItemsModal key={failedTask.id} task={failedTask}
         onClose={() => setFailedTaskId(null)}
         onSubmitted={(message) => {
+          const submittedTaskId = failedTask.id;
           setFailedTaskId(null);
           toast(message);
-          void refreshState(true);
+          void refreshState(true).finally(() => {
+            if (typeof window === 'undefined' || typeof document === 'undefined') return;
+            window.requestAnimationFrame(() => {
+              const active = document.activeElement;
+              const card = document.querySelector<HTMLElement>(`[data-testid="mcb-task-card-${submittedTaskId}"]`);
+              if (!card || (active && card.contains(active))) return;
+              const target =
+                card.querySelector<HTMLElement>(`#mcb-run-task-${submittedTaskId}:not(:disabled)`) ??
+                card.querySelector<HTMLElement>('button:not(:disabled), [href], [tabindex]:not([tabindex="-1"])');
+              target?.focus({ preventScroll: true });
+            });
+          });
         }} />}
 
       <HyperGlassModal

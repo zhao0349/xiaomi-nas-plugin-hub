@@ -3532,3 +3532,82 @@ test('rebuild conflict choices submit only chosen items or a compact all-pending
   assert.deepEqual(buildConflictRequest('task', items, 2100, 'keep_local', new Map()),
     {taskId:'task',defaultAction:'keep_local',actions:[]});
 });
+
+test('failedItemRecoveryGuidance covers all known backend error codes and fallback', async () => {
+  const { failedItemRecoveryGuidance, formatFailedItemRecoveryHint } = await import(
+    '../workbenches/micloudbackup/types'
+  );
+  const knownCodes = [
+    'BLOCK_DOWNLOAD_FAILED',
+    'BLOCK_HTTP_ERROR',
+    'BLOCK_SHA1_MISMATCH',
+    'FILE_SHA1_MISMATCH',
+    'NETWORK_ERROR',
+    'STORAGE_META_FAILED',
+    'DOWNLOAD_FAILED',
+    'TARGET_NAME_CONFLICT',
+    'NOTE_NAME_CONFLICT',
+    'TODO_WRITE_FAILED',
+    'CONTACT_AVATAR_FAILED',
+  ];
+  const fallback = failedItemRecoveryGuidance('UNKNOWN_CODE_XYZ');
+  assert.ok(fallback.reason.length > 0 && fallback.action.length > 0);
+  for (const code of knownCodes) {
+    const guidance = failedItemRecoveryGuidance(code);
+    assert.ok(guidance.reason.length > 0 && guidance.action.length > 0, `expected guidance for ${code}`);
+    assert.notEqual(guidance.reason, fallback.reason, `expected dedicated reason for ${code}`);
+    const hint = formatFailedItemRecoveryHint(code);
+    assert.match(hint, /^建议操作：/);
+    assert.ok(hint.includes(guidance.reason));
+    assert.ok(hint.includes(guidance.action));
+  }
+  assert.equal(
+    formatFailedItemRecoveryHint('BLOCK_DOWNLOAD_FAILED'),
+    '建议操作：分块下载因网络超时失败，建议点击下方“重试全部失败项”重新拉取。',
+  );
+});
+
+test('FailedItemsModal renders disabled danger-subtle clear and primary retry buttons during initial loading state', async () => {
+  const { FailedItemsModal } = await import('../workbenches/micloudbackup/FailedItemsModal');
+  const html = renderToStaticMarkup(
+    React.createElement(FailedItemsModal, {
+      task: {
+        id: 'task_demo_1',
+        name: '主力相册每日备份',
+        accountId: 'mi_demo_main',
+        accountLabel: '主力小米账号（演示）',
+        taskType: 'gallery',
+        targetDir: '/nas/pool0/u10001/data/小米云相册',
+        selectedAlbumIds: ['1'],
+        selectedSharedAlbumIds: [],
+        includePrivateAlbum: false,
+        privateParentPath: '',
+        privateFolderName: '',
+        privateHideDot: true,
+        privateEffectivePath: '',
+        dirPreset: 'album_flat',
+        mediaFilter: 'all',
+        xmpSidecar: false,
+        schedule: 'daily',
+        dailyTime: '03:00',
+        speedLimitKBps: 0,
+        exifBackfillJpeg: false,
+        realtimeEnabled: false,
+        enabled: true,
+        syncedCount: 1520,
+        failedCount: 1,
+        lastRunAt: 0,
+        lastRunStatus: 'partial',
+        lastRunMessage: '备份完成（部分失败）：新增 12，跳过 1508，失败 1',
+        runtimeState: 'idle',
+        progress: null,
+      },
+      onClose: () => {},
+      onSubmitted: () => {},
+    }),
+  );
+  assert.match(html, /正在加载失败文件/);
+  assert.match(html, /class="hg-btn hg-btn-danger-subtle"[^>]*disabled=""[^>]*data-testid="mcb-clear-failed-btn"/);
+  assert.match(html, /class="hg-btn hg-btn-primary"[^>]*disabled=""[^>]*data-testid="mcb-retry-failed-btn"/);
+  assert.doesNotMatch(html, /mcb-clear-failed-confirm/);
+});
