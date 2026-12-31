@@ -3354,3 +3354,124 @@ export function formatDownloadOrphanClearNotice(result: {
   }
   return `已从下载引擎清除 ${clearedCount} 个残留任务。`;
 }
+
+export function isDownloadEngineHealthy(
+  snapshot: DownloadManagedEngineSnapshot | null,
+  hasActiveOp: boolean = false,
+): boolean {
+  if (!snapshot || hasActiveOp) {
+    return false;
+  }
+  return (
+    snapshot.managedEngine.running &&
+    snapshot.diskSpace.sufficient &&
+    !snapshot.managedEngine.idleIoHardening.needsRedeploy &&
+    snapshot.managedEngine.status !== 'external_conflict'
+  );
+}
+
+export function isDockerComposeEngineHealthy(
+  composeEngine: DockerComposeEngineStatus | null,
+  hasActiveOp: boolean = false,
+): boolean {
+  if (!composeEngine || hasActiveOp) {
+    return false;
+  }
+  return composeEngine.available && composeEngine.managedTrusted !== false;
+}
+
+export interface DockerComposeStackRow {
+  name: string;
+  updatedAt: number;
+  pendingBadge: '更新待确认' | '新建待确认' | null;
+  containerCount: number;
+  runningContainerCount: number;
+}
+
+export function buildDockerComposeStackRows(
+  composeStacks: readonly DockerComposeStackItem[],
+  unconfirmedComposeDeployments: readonly DockerUnconfirmedComposeDeploymentItem[],
+  containers: readonly DockerContainerItem[],
+): DockerComposeStackRow[] {
+  const containerStats = new Map<string, { total: number; running: number }>();
+  for (const container of containers) {
+    const project = container.composeProject?.trim();
+    if (!project) {
+      continue;
+    }
+    const prev = containerStats.get(project) ?? { total: 0, running: 0 };
+    prev.total += 1;
+    if (container.state === 'running') {
+      prev.running += 1;
+    }
+    containerStats.set(project, prev);
+  }
+
+  const unconfirmedByName = new Map<string, DockerUnconfirmedComposeDeploymentItem>();
+  for (const item of unconfirmedComposeDeployments) {
+    const name = item.name.trim();
+    if (!name) {
+      continue;
+    }
+    unconfirmedByName.set(name, item);
+  }
+
+  const rows: DockerComposeStackRow[] = [];
+  const seen = new Set<string>();
+
+  for (const stack of composeStacks) {
+    const name = stack.name.trim();
+    if (!name || seen.has(name)) {
+      continue;
+    }
+    seen.add(name);
+    const unconfirmed = unconfirmedByName.get(name);
+    const pendingBadge: DockerComposeStackRow['pendingBadge'] = unconfirmed
+      ? unconfirmed.kind === 'update'
+        ? '更新待确认'
+        : '新建待确认'
+      : stack.pendingUpdate
+        ? '更新待确认'
+        : null;
+    const stats = containerStats.get(name) ?? { total: 0, running: 0 };
+    rows.push({
+      name,
+      updatedAt: stack.updatedAt > 0 ? stack.updatedAt : (unconfirmed?.updatedAt ?? 0),
+      pendingBadge,
+      containerCount: stats.total,
+      runningContainerCount: stats.running,
+    });
+  }
+
+  for (const item of unconfirmedComposeDeployments) {
+    const name = item.name.trim();
+    if (!name || seen.has(name)) {
+      continue;
+    }
+    seen.add(name);
+    const stats = containerStats.get(name) ?? { total: 0, running: 0 };
+    rows.push({
+      name,
+      updatedAt: item.updatedAt,
+      pendingBadge: item.kind === 'update' ? '更新待确认' : '新建待确认',
+      containerCount: stats.total,
+      runningContainerCount: stats.running,
+    });
+  }
+
+  return rows;
+}
+
+export function formatComposeStackUpdatedAt(updatedAt: number): string {
+  if (!Number.isFinite(updatedAt) || updatedAt <= 0) {
+    return '--';
+  }
+  const ms = updatedAt < 1e12 ? updatedAt * 1000 : updatedAt;
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) {
+    return '--';
+  }
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+

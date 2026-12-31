@@ -124,8 +124,12 @@ import {
   HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
   STANDALONE_WORKBENCH_PLUGIN_IDS,
   buildDefaultLanHttpsNasUrl,
+  buildDockerComposeStackRows,
   buildDockerNetworkRemovePayload,
   buildHostPrivilegeChallengeTriplet,
+  formatComposeStackUpdatedAt,
+  isDockerComposeEngineHealthy,
+  isDownloadEngineHealthy,
   canSubmitHostPrivilegeRequest,
   canSubmitHostPrivilegeRevoke,
   cancelMobilePickerDraft,
@@ -4435,4 +4439,138 @@ test('FailedItemsModal renders disabled danger-subtle clear and primary retry bu
   assert.match(html, /class="hg-btn hg-btn-danger-subtle"[^>]*disabled=""[^>]*data-testid="mcb-clear-failed-btn"/);
   assert.match(html, /class="hg-btn hg-btn-primary"[^>]*disabled=""[^>]*data-testid="mcb-retry-failed-btn"/);
   assert.doesNotMatch(html, /mcb-clear-failed-confirm/);
+});
+
+test('isDownloadEngineHealthy collapses only when running, sufficient disk, no redeploy needed, no external conflict, and idle', () => {
+  const healthy = normalizeDownloadEngineStatusPayload(
+    {
+      managedEngine: {
+        containerName: 'xiaomi-hub-qbittorrent',
+        exists: true,
+        running: true,
+        status: 'running',
+        loopbackBind: '127.0.0.1:18088',
+        idleIoHardening: { applied: true, needsRedeploy: false, summary: '' },
+      },
+      diskSpace: { sufficient: true, freeMiB: 2048, minRequiredMiB: 512 },
+      bridgeNat: { docker0Cidr: '172.17.0.0/16', natNeeded: false, masqueradeRuleActive: true },
+    },
+    'qbittorrent',
+  );
+  assert.ok(healthy !== null);
+  assert.equal(isDownloadEngineHealthy(healthy, false), true);
+  assert.equal(isDownloadEngineHealthy(healthy, true), false);
+  assert.equal(isDownloadEngineHealthy(null, false), false);
+  assert.equal(
+    isDownloadEngineHealthy({ ...healthy, managedEngine: { ...healthy.managedEngine, running: false } }, false),
+    false,
+  );
+  assert.equal(
+    isDownloadEngineHealthy({ ...healthy, diskSpace: { ...healthy.diskSpace, sufficient: false } }, false),
+    false,
+  );
+  assert.equal(
+    isDownloadEngineHealthy(
+      {
+        ...healthy,
+        managedEngine: {
+          ...healthy.managedEngine,
+          idleIoHardening: { ...healthy.managedEngine.idleIoHardening, applied: false, needsRedeploy: true, summary: 'needs redeploy' },
+        },
+      },
+      false,
+    ),
+    false,
+  );
+  assert.equal(
+    isDownloadEngineHealthy(
+      { ...healthy, managedEngine: { ...healthy.managedEngine, status: 'external_conflict' } },
+      false,
+    ),
+    false,
+  );
+});
+
+test('isDockerComposeEngineHealthy collapses only when available, trusted, and idle', () => {
+  const ready = {
+    available: true,
+    source: 'managed_binary' as const,
+    version: 'v2.40.3',
+    binaryPath: '/data/plugin/dockerctl/bin/docker-compose',
+    managedInstalled: true,
+    managedBinaryPath: '/data/plugin/dockerctl/bin/docker-compose',
+    managedTrusted: true,
+    canUninstallManaged: true,
+    defaultRelease: { version: 'v2.40.3', url: 'https://example.com', sha256: 'abc' },
+  };
+  assert.equal(isDockerComposeEngineHealthy(ready, false), true);
+  assert.equal(isDockerComposeEngineHealthy(ready, true), false);
+  assert.equal(isDockerComposeEngineHealthy(null, false), false);
+  assert.equal(isDockerComposeEngineHealthy({ ...ready, available: false }, false), false);
+  assert.equal(isDockerComposeEngineHealthy({ ...ready, managedTrusted: false }, false), false);
+});
+
+test('buildDockerComposeStackRows merges stacks, unconfirmed deployments, and associated container counts', () => {
+  const rows = buildDockerComposeStackRows(
+    [
+      { name: 'media-stack', updatedAt: 1_762_600_000 },
+      { name: 'home-automation', updatedAt: 1_762_500_000_000, pendingUpdate: true },
+    ],
+    [
+      { name: 'home-automation', kind: 'update', updatedAt: 1_762_550_000 },
+      { name: 'fresh-draft', kind: 'create', updatedAt: 1_762_650_000 },
+    ],
+    [
+      {
+        id: 'c1',
+        name: 'jellyfin',
+        image: 'jellyfin/jellyfin:latest',
+        state: 'running',
+        statusText: 'Up',
+        ports: '8096',
+        cpuPercent: 1,
+        memoryText: '200 MB',
+        restartPolicy: 'unless-stopped',
+        composeProject: 'media-stack',
+      },
+      {
+        id: 'c2',
+        name: 'sonarr',
+        image: 'lscr.io/linuxserver/sonarr:latest',
+        state: 'exited',
+        statusText: 'Exited',
+        ports: '8989',
+        cpuPercent: 0,
+        memoryText: '0 MB',
+        restartPolicy: 'unless-stopped',
+        composeProject: 'media-stack',
+      },
+    ],
+  );
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows[0], {
+    name: 'media-stack',
+    updatedAt: 1_762_600_000,
+    pendingBadge: null,
+    containerCount: 2,
+    runningContainerCount: 1,
+  });
+  assert.deepEqual(rows[1], {
+    name: 'home-automation',
+    updatedAt: 1_762_500_000_000,
+    pendingBadge: '更新待确认',
+    containerCount: 0,
+    runningContainerCount: 0,
+  });
+  assert.deepEqual(rows[2], {
+    name: 'fresh-draft',
+    updatedAt: 1_762_650_000,
+    pendingBadge: '新建待确认',
+    containerCount: 0,
+    runningContainerCount: 0,
+  });
+  assert.equal(formatComposeStackUpdatedAt(0), '--');
+  assert.equal(formatComposeStackUpdatedAt(Number.NaN), '--');
+  assert.match(formatComposeStackUpdatedAt(1_762_600_000), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+  assert.match(formatComposeStackUpdatedAt(1_762_600_000_000), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
 });
