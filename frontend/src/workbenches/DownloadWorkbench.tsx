@@ -40,6 +40,7 @@ import {
   type DownloadTaskSortDirection,
   type DownloadTorrentSubmissionItem,
   createInitialDownloadSpeedStatus,
+  computeSettledDownloadUris,
   executeBatchDownloadSubmission,
   executeBulkDownloadActionBatches,
   filterAndSortDownloadTasks,
@@ -55,6 +56,8 @@ import {
   normalizeDownloadEngineStatusPayload,
   normalizeDownloadOrphanTasks,
   parseBatchDownloadUris,
+  reconcileUnconfirmedDownloadItemsAfterRefresh,
+  removeSettledDownloadUrisFromInput,
   resolveDownloadDeleteModalModel,
   resolveDownloadTaskCardModel,
   scheduleWindowsToHourGrid,
@@ -244,7 +247,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const sessionOpIdsRef = useRef<Set<string>>(new Set());
   const prevActiveOpsRef = useRef<Map<string, OperationSnapshot>>(new Map());
 
-  const fetchLiveStatus = useCallback(async (): Promise<boolean> => {
+  const fetchLiveStatus = useCallback(async (
+    onTasksLoaded?: (loadedTasks: DownloadTaskItem[]) => void,
+  ): Promise<boolean> => {
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
       return false;
@@ -289,11 +294,13 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       const dirs = Array.isArray(payload.directories)
         ? payload.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
         : [];
+      const loadedTasks = Array.isArray(payload.tasks) ? payload.tasks : [];
       if (taskChange === taskChangeRef.current) {
-        setTasks(Array.isArray(payload.tasks) ? payload.tasks : []);
+        setTasks(loadedTasks);
         setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
         setSpeedStatus((prev) => mergeDownloadSpeedStatusSnapshot(prev, payload));
       }
+      onTasksLoaded?.(loadedTasks);
       setPoolReady(Boolean(payload.poolReady));
       setNasDirectories(dirs);
       setSavePath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
@@ -393,6 +400,25 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setNewTaskError(null);
     setUnconfirmedSubmitItems([]);
     setNewTaskModalOpen(false);
+  };
+
+  const handleRefreshUnconfirmedItems = async () => {
+    if (loadingStatus || mutationBusy) {
+      return;
+    }
+    let loadedTasks: DownloadTaskItem[] = [];
+    const ok = await fetchLiveStatus((nextTasks) => {
+      loadedTasks = nextTasks;
+    });
+    if (!mountedRef.current) return;
+    if (!ok) {
+      setNewTaskError('刷新任务列表失败，待核实项目已保留，请检查连接后重试核实。');
+      return;
+    }
+    setNewTaskError(null);
+    setUnconfirmedSubmitItems((prev) =>
+      reconcileUnconfirmedDownloadItemsAfterRefresh(prev, true, loadedTasks),
+    );
   };
 
   const handleCloseNatModal = () => {
@@ -1269,7 +1295,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         if (!mountedRef.current) return;
         if (!res.ok || !res.data || res.data.ok !== true) {
           if (isDownloadTransportUncertain(res)) {
-            setMagnetOrUrl('');
+            setMagnetOrUrl((prev) => removeSettledDownloadUrisFromInput(prev, [singleUri]));
             setUnconfirmedSubmitItems([singleUri]);
             setNewTaskError(null);
           } else {
@@ -1280,7 +1306,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         setNewTaskError(null);
         setUnconfirmedSubmitItems([]);
         setNewTaskModalOpen(false);
-        setMagnetOrUrl('');
+        setMagnetOrUrl((prev) => removeSettledDownloadUrisFromInput(prev, [singleUri]));
         const created = res.data.task;
         if (created) {
           setTasks((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
@@ -1288,6 +1314,24 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         setNotice(`已添加下载任务「${res.data.task?.name ?? safeName}」至 ${savePath}`);
         return;
       }
+
+      let prevRetryUris = [...uris];
+      let prevRetryTorrentIds = torrentSnapshot.map((item) => item.id);
+      const applySettledDelta = (nextRetryUris: readonly string[], nextRetryTorrentIds: readonly string[]) => {
+        const newlySettledUris = computeSettledDownloadUris(prevRetryUris, nextRetryUris);
+        const nextTorrentSet = new Set(nextRetryTorrentIds);
+        const newlySettledTorrentIds = new Set(
+          prevRetryTorrentIds.filter((id) => !nextTorrentSet.has(id)),
+        );
+        prevRetryUris = [...nextRetryUris];
+        prevRetryTorrentIds = [...nextRetryTorrentIds];
+        if (newlySettledUris.length > 0) {
+          setMagnetOrUrl((prev) => removeSettledDownloadUrisFromInput(prev, newlySettledUris));
+        }
+        if (newlySettledTorrentIds.size > 0) {
+          setSelectedTorrents((prev) => prev.filter((item) => !newlySettledTorrentIds.has(item.id)));
+        }
+      };
 
       const result = await executeBatchDownloadSubmission({
         uris,
@@ -1312,16 +1356,12 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         },
         onRemainingState: ({ retryUris, retryTorrentIds }) => {
           if (!mountedRef.current) return;
-          const keepIds = new Set(retryTorrentIds);
-          setMagnetOrUrl(retryUris.join('\n'));
-          setSelectedTorrents((prev) => prev.filter((item) => keepIds.has(item.id)));
+          applySettledDelta(retryUris, retryTorrentIds);
         },
       });
       if (!mountedRef.current) return;
 
-      const keepIds = new Set(result.retryTorrentIds);
-      setMagnetOrUrl(result.retryUris.join('\n'));
-      setSelectedTorrents((prev) => prev.filter((item) => keepIds.has(item.id)));
+      applySettledDelta(result.retryUris, result.retryTorrentIds);
       setUnconfirmedSubmitItems(result.unconfirmedLabels);
 
       if (result.failedCount === 0 && result.unconfirmedCount === 0) {
@@ -1741,7 +1781,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                   ? '定时限速 · 切换失败'
                   : speedScheduleSyncStatus === 'pending'
                     ? '定时限速 · 待同步'
-                    : activeSpeedMode === 'alternative'
+                    : activeSpeedMode === 'alternative' && effectiveSpeedLimits
                       ? `定时限速 · 备用生效 (${effectiveSpeedLimits.downloadLimitMib}/${effectiveSpeedLimits.uploadLimitMib}M)`
                       : '定时限速 · 已开启'}
             </button>
@@ -1756,9 +1796,10 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             data-testid="download-schedule-error-banner"
           >
             定时限速切换未生效：计划目标为{scheduledSpeedMode === 'alternative' ? '备用限速' : '默认限速'}（
-            {scheduledSpeedLimits.downloadLimitMib}/{scheduledSpeedLimits.uploadLimitMib} MiB/s），当前引擎实际确认仍为
-            {activeSpeedMode === 'alternative' ? '备用限速' : '默认限速'}（
-            {effectiveSpeedLimits.downloadLimitMib}/{effectiveSpeedLimits.uploadLimitMib} MiB/s）。
+            {scheduledSpeedLimits.downloadLimitMib}/{scheduledSpeedLimits.uploadLimitMib} MiB/s），
+            {activeSpeedMode === 'unknown' || !effectiveSpeedLimits
+              ? '当前引擎实际限速状态未知（尚未确认下发）。'
+              : `当前引擎实际确认仍为${activeSpeedMode === 'alternative' ? '备用限速' : '默认限速'}（${effectiveSpeedLimits.downloadLimitMib}/${effectiveSpeedLimits.uploadLimitMib} MiB/s）。`}
             {speedScheduleError ? `原因：${speedScheduleError}` : ''}
           </div>
         ) : null}
@@ -1999,6 +2040,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               rows={4}
               className="hg-tabular-nums"
               style={{ marginTop: 6 }}
+              disabled={mutationBusy}
               placeholder={
                 isQb
                   ? '每行输入一条链接，例如：\nmagnet:?xt=urn:btih:...\nhttps://example.org/image.torrent'
@@ -2149,18 +2191,26 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 {unconfirmedSubmitItems.slice(0, 5).join('、')}
                 {unconfirmedSubmitItems.length > 5 ? ` 等 ${unconfirmedSubmitItems.length} 项` : ''}
               </div>
-              <button
-                type="button"
-                className="hg-btn hg-btn-sm"
-                disabled={loadingStatus || mutationBusy}
-                onClick={() => {
-                  setUnconfirmedSubmitItems([]);
-                  void fetchLiveStatus();
-                }}
-                data-testid="download-unconfirmed-refresh-btn"
-              >
-                刷新任务列表核实
-              </button>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={loadingStatus || mutationBusy}
+                  onClick={() => void handleRefreshUnconfirmedItems()}
+                  data-testid="download-unconfirmed-refresh-btn"
+                >
+                  {loadingStatus ? '刷新核实中…' : '刷新任务列表核实'}
+                </button>
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={loadingStatus || mutationBusy}
+                  onClick={() => setUnconfirmedSubmitItems([])}
+                  data-testid="download-unconfirmed-dismiss-btn"
+                >
+                  已核对 / 放弃提示
+                </button>
+              </div>
             </div>
           ) : null}
           {newTaskError ? (

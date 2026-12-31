@@ -3940,33 +3940,39 @@ class DownloadBackend:
         target_mode, target_dl, target_ul = self._evaluate_speed_schedule_locked()
         enabled = bool(schedule.get("enabled"))
         if enabled:
-            confirmed_mode = (
-                self._applied_speed_mode
-                if self._applied_speed_mode in ("default", "alternative")
-                else "default"
-            )
-            confirmed_dl, confirmed_ul = (
-                self._applied_speed_limits
-                if self._applied_speed_limits is not None
-                else (base_dl, base_ul)
-            )
+            if (
+                self._applied_speed_mode in ("default", "alternative")
+                and self._applied_speed_limits is not None
+            ):
+                confirmed_mode: str = self._applied_speed_mode
+                confirmed_limits: dict[str, int] | None = {
+                    "downloadLimitMib": self._applied_speed_limits[0],
+                    "uploadLimitMib": self._applied_speed_limits[1],
+                }
+            else:
+                confirmed_mode = "unknown"
+                confirmed_limits = None
             if self._speed_schedule_apply_error:
                 sync_status = "error"
-            elif self._applied_speed_mode == target_mode and self._applied_speed_limits == (target_dl, target_ul):
+            elif (
+                confirmed_limits is not None
+                and confirmed_mode == target_mode
+                and self._applied_speed_limits == (target_dl, target_ul)
+            ):
                 sync_status = "synced"
             else:
                 sync_status = "pending"
         else:
             confirmed_mode = "default"
-            confirmed_dl, confirmed_ul = (base_dl, base_ul)
+            confirmed_limits = {
+                "downloadLimitMib": base_dl,
+                "uploadLimitMib": base_ul,
+            }
             sync_status = "error" if self._speed_schedule_apply_error else "synced"
         return {
             "speedSchedule": schedule,
             "activeSpeedMode": confirmed_mode,
-            "effectiveSpeedLimits": {
-                "downloadLimitMib": confirmed_dl,
-                "uploadLimitMib": confirmed_ul,
-            },
+            "effectiveSpeedLimits": confirmed_limits,
             "scheduledSpeedMode": target_mode,
             "scheduledSpeedLimits": {
                 "downloadLimitMib": target_dl,

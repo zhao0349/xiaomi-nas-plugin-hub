@@ -182,6 +182,9 @@ import {
   normalizeDownloadSpeedSchedule,
   parseBatchDownloadUris,
   parseDownloadSizeBytes,
+  computeSettledDownloadUris,
+  reconcileUnconfirmedDownloadItemsAfterRefresh,
+  removeSettledDownloadUrisFromInput,
   scheduleWindowsToHourGrid,
   searchDownloadTasks,
   sortDownloadTasks,
@@ -4828,4 +4831,105 @@ test('download speed schedule poll merge updates activeSpeedMode and distinguish
   assert.deepEqual(recoveredPoll.effectiveSpeedLimits, { downloadLimitMib: 25, uploadLimitMib: 6 });
   assert.equal(recoveredPoll.speedScheduleSyncStatus, 'synced');
   assert.equal(recoveredPoll.speedScheduleError, null);
+
+  // Restart with first apply failing: backend reports activeSpeedMode='unknown' and effectiveSpeedLimits=null
+  const restartUnknown = mergeDownloadSpeedStatusSnapshot(initial, {
+    speedLimits: { downloadLimitMib: 80, uploadLimitMib: 20 },
+    speedSchedule: {
+      enabled: true,
+      altDownloadLimitMib: 25,
+      altUploadLimitMib: 6,
+      windows: [{ day: 0, startHour: 0, endHour: 8 }],
+    },
+    activeSpeedMode: 'unknown',
+    effectiveSpeedLimits: null,
+    scheduledSpeedMode: 'default',
+    scheduledSpeedLimits: { downloadLimitMib: 80, uploadLimitMib: 20 },
+    speedScheduleSyncStatus: 'error',
+    speedScheduleError: 'engine starting up',
+  });
+  assert.equal(restartUnknown.activeSpeedMode, 'unknown');
+  assert.equal(restartUnknown.effectiveSpeedLimits, null);
+  assert.equal(restartUnknown.speedScheduleSyncStatus, 'error');
+  assert.deepEqual(restartUnknown.scheduledSpeedLimits, { downloadLimitMib: 80, uploadLimitMib: 20 });
+});
+
+test('download unconfirmed items stay intact when verification refresh fails and only clear confirmed items on success', () => {
+  const pending = [
+    'https://example.org/part-4.iso',
+    'https://example.org/part-5.iso',
+    'https://example.org/part-6.iso',
+  ];
+
+  // GET /api/status disconnects -> all 3 pending items must remain intact
+  const afterFailedRefresh = reconcileUnconfirmedDownloadItemsAfterRefresh(pending, false, []);
+  assert.deepEqual(afterFailedRefresh, pending);
+
+  // Subsequent GET succeeds with only part-4 confirmed in engine task list -> keep part-5 & part-6 until verified or dismissed
+  const afterPartialRefresh = reconcileUnconfirmedDownloadItemsAfterRefresh(afterFailedRefresh, true, [
+    { sourceUri: 'https://example.org/part-4.iso' },
+  ]);
+  assert.deepEqual(afterPartialRefresh, [
+    'https://example.org/part-5.iso',
+    'https://example.org/part-6.iso',
+  ]);
+
+  // Once all remaining items appear in refreshed list -> cleared
+  const afterFullRefresh = reconcileUnconfirmedDownloadItemsAfterRefresh(afterPartialRefresh, true, [
+    { sourceUri: 'https://example.org/part-5.iso' },
+    { sourceUri: 'https://example.org/part-6.iso' },
+  ]);
+  assert.deepEqual(afterFullRefresh, []);
+});
+
+test('download delayed 2-URI submission removes only submitted snapshot items and preserves a newly typed 3rd draft URI', async () => {
+  const submittedSnapshot = ['https://example.org/one.iso', 'https://example.org/two.iso'];
+  let currentInput = submittedSnapshot.join('\n');
+  let prevRetryUris = [...submittedSnapshot];
+
+  const res = await executeBatchDownloadSubmission({
+    uris: submittedSnapshot,
+    torrents: [],
+    uriChunkSize: 3,
+    readTorrent: async () => '',
+    sendTorrentBatch: async () => ({ ok: true, status: 200, data: { ok: true }, error: null }),
+    sendUriBatch: async (chunk) => {
+      // Simulate a 3rd draft URI being added while the 2-item request is in flight
+      currentInput = `${currentInput}\nhttps://example.org/three-draft.iso`;
+      return {
+        ok: true,
+        status: 200,
+        error: null,
+        data: {
+          ok: true,
+          tasks: chunk.map((u, i) => ({
+            id: `draft-t-${i + 1}`,
+            name: u,
+            sourceUri: u,
+            sizeText: '1 MiB',
+            downloadSpeedText: '1 MiB/s',
+            uploadSpeedText: '0 B/s',
+            etaText: '1m',
+            percent: 0,
+            serverConfirmedCompleted: false,
+            status: 'transferring' as const,
+            category: 'downloading' as const,
+            savePath: '/nas/pool0/u10001/data/Downloads',
+            peersText: '1',
+          })),
+          results: chunk.map((u, i) => ({ index: i, sourceUri: u, ok: true })),
+        },
+      };
+    },
+    onRemainingState: ({ retryUris }) => {
+      const settled = computeSettledDownloadUris(prevRetryUris, retryUris);
+      prevRetryUris = [...retryUris];
+      currentInput = removeSettledDownloadUrisFromInput(currentInput, settled);
+    },
+  });
+
+  assert.equal(res.createdTasks.length, 2);
+  assert.deepEqual(res.retryUris, []);
+  // Only the 2 submitted snapshot items were removed; the 3rd draft URI survives intact
+  assert.equal(currentInput, 'https://example.org/three-draft.iso');
 });

@@ -10,7 +10,7 @@
 
 | 方法与路径 | 输入 | 成功结果 |
 | --- | --- | --- |
-| GET `/api/status` 或 GET `/api/tasks` | 查询 `filter=all\|downloading\|completed\|stopped`，默认 `all` | 同一份对象，含 `providerId, poolReady, speedLimits, speedSchedule, activeSpeedMode, effectiveSpeedLimits, scheduledSpeedMode, scheduledSpeedLimits, speedScheduleSyncStatus, speedScheduleError, tasks, totalCount, orphanTasks, directories, operations`。按 `category` 筛选 `tasks`，`totalCount` 始终是全部本地任务数；仅支持引擎任务列举的驱动会在存在未登记残留任务时返回非空 `orphanTasks`。`activeSpeedMode` 与 `effectiveSpeedLimits` 表示引擎当前已确认生效的模式与速率，`scheduledSpeedMode` 与 `scheduledSpeedLimits` 表示按当前 NAS 本地时间计算出的计划目标；跨时段下发失败时 `speedScheduleSyncStatus` 为 `error` 并附带 `speedScheduleError`，不会将未确认的目标速率宣称为已生效。 |
+| GET `/api/status` 或 GET `/api/tasks` | 查询 `filter=all\|downloading\|completed\|stopped`，默认 `all` | 同一份对象，含 `providerId, poolReady, speedLimits, speedSchedule, activeSpeedMode, effectiveSpeedLimits, scheduledSpeedMode, scheduledSpeedLimits, speedScheduleSyncStatus, speedScheduleError, tasks, totalCount, orphanTasks, directories, operations`。按 `category` 筛选 `tasks`，`totalCount` 始终是全部本地任务数；仅支持引擎任务列举的驱动会在存在未登记残留任务时返回非空 `orphanTasks`。`activeSpeedMode` 与 `effectiveSpeedLimits` 表示引擎当前已确认生效的模式与速率（重启后首次定时限速尚未确认下发或首次下发失败时分别为 `"unknown"` 与 `null`），`scheduledSpeedMode` 与 `scheduledSpeedLimits` 表示按当前 NAS 本地时间计算出的计划目标；跨时段下发失败时 `speedScheduleSyncStatus` 为 `error` 并附带 `speedScheduleError`，不会将未确认的目标速率或默认限速宣称为已生效。 |
 | GET `/api/directories` | 可选查询 `parent`，默认机主数据根 | `directories: string[]`。可访问时包括当前父目录及其可选的直接子目录，目录项是完整逻辑路径。 |
 | POST `/api/directories/mkdir` | `{parentPath?, name}`，省略父目录使用机主数据根；`name` 为单级目录名 | `path, directories`，分别为创建的目录和刷新的父目录列表。 |
 | POST `/api/tasks` | `{sourceUri, savePath}`。插件支持的链接类型见各自文档 | `task`，其中 `id` 是后续动作使用的工作台任务 ID。 |

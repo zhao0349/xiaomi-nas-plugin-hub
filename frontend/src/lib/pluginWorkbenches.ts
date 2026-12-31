@@ -2181,7 +2181,8 @@ export const DOWNLOAD_TORRENT_SUBMIT_CHUNK_SIZE = 2;
 
 export type DownloadTaskSortBy = 'default' | 'name' | 'progress' | 'size' | 'status';
 export type DownloadTaskSortDirection = 'asc' | 'desc';
-export type DownloadSpeedMode = 'default' | 'alternative';
+export type DownloadSpeedMode = 'default' | 'alternative' | 'unknown';
+export type DownloadScheduledSpeedMode = 'default' | 'alternative';
 export type DownloadSpeedScheduleSyncStatus = 'synced' | 'pending' | 'error';
 
 export interface DownloadSpeedLimits {
@@ -2207,8 +2208,8 @@ export interface DownloadSpeedStatusSnapshot {
   uploadLimitMib: number;
   speedSchedule: DownloadSpeedSchedule;
   activeSpeedMode: DownloadSpeedMode;
-  effectiveSpeedLimits: DownloadSpeedLimits;
-  scheduledSpeedMode: DownloadSpeedMode;
+  effectiveSpeedLimits: DownloadSpeedLimits | null;
+  scheduledSpeedMode: DownloadScheduledSpeedMode;
   scheduledSpeedLimits: DownloadSpeedLimits;
   speedScheduleSyncStatus: DownloadSpeedScheduleSyncStatus;
   speedScheduleError: string | null;
@@ -2224,7 +2225,7 @@ export interface DownloadSpeedStatusPayloadLike {
   effectiveSpeedLimits?: {
     downloadLimitMib?: number;
     uploadLimitMib?: number;
-  };
+  } | null;
   scheduledSpeedMode?: unknown;
   scheduledSpeedLimits?: {
     downloadLimitMib?: number;
@@ -2275,7 +2276,9 @@ export function mergeDownloadSpeedStatusSnapshot(
       ? normalizeDownloadSpeedSchedule(payload.speedSchedule, downloadLimitMib, uploadLimitMib)
       : prev.speedSchedule;
   const activeSpeedMode: DownloadSpeedMode =
-    payload.activeSpeedMode === 'alternative' || payload.activeSpeedMode === 'default'
+    payload.activeSpeedMode === 'alternative' ||
+    payload.activeSpeedMode === 'default' ||
+    payload.activeSpeedMode === 'unknown'
       ? payload.activeSpeedMode
       : prev.activeSpeedMode;
   const fallbackEffective: DownloadSpeedLimits =
@@ -2285,33 +2288,59 @@ export function mergeDownloadSpeedStatusSnapshot(
           uploadLimitMib: speedSchedule.altUploadLimitMib,
         }
       : { downloadLimitMib, uploadLimitMib };
-  const effectiveSpeedLimits: DownloadSpeedLimits = {
-    downloadLimitMib:
-      typeof payload.effectiveSpeedLimits?.downloadLimitMib === 'number' &&
-      Number.isFinite(payload.effectiveSpeedLimits.downloadLimitMib)
-        ? payload.effectiveSpeedLimits.downloadLimitMib
-        : fallbackEffective.downloadLimitMib,
-    uploadLimitMib:
-      typeof payload.effectiveSpeedLimits?.uploadLimitMib === 'number' &&
-      Number.isFinite(payload.effectiveSpeedLimits.uploadLimitMib)
-        ? payload.effectiveSpeedLimits.uploadLimitMib
-        : fallbackEffective.uploadLimitMib,
-  };
-  const scheduledSpeedMode: DownloadSpeedMode =
+  let effectiveSpeedLimits: DownloadSpeedLimits | null;
+  if (payload.effectiveSpeedLimits === null || activeSpeedMode === 'unknown') {
+    effectiveSpeedLimits = null;
+  } else if (
+    payload.effectiveSpeedLimits &&
+    typeof payload.effectiveSpeedLimits === 'object'
+  ) {
+    effectiveSpeedLimits = {
+      downloadLimitMib:
+        typeof payload.effectiveSpeedLimits.downloadLimitMib === 'number' &&
+        Number.isFinite(payload.effectiveSpeedLimits.downloadLimitMib)
+          ? payload.effectiveSpeedLimits.downloadLimitMib
+          : fallbackEffective.downloadLimitMib,
+      uploadLimitMib:
+        typeof payload.effectiveSpeedLimits.uploadLimitMib === 'number' &&
+        Number.isFinite(payload.effectiveSpeedLimits.uploadLimitMib)
+          ? payload.effectiveSpeedLimits.uploadLimitMib
+          : fallbackEffective.uploadLimitMib,
+    };
+  } else if (
+    payload.effectiveSpeedLimits === undefined &&
+    prev.effectiveSpeedLimits === null &&
+    payload.activeSpeedMode === undefined
+  ) {
+    effectiveSpeedLimits = null;
+  } else {
+    effectiveSpeedLimits = fallbackEffective;
+  }
+  const scheduledSpeedMode: DownloadScheduledSpeedMode =
     payload.scheduledSpeedMode === 'alternative' || payload.scheduledSpeedMode === 'default'
       ? payload.scheduledSpeedMode
-      : activeSpeedMode;
+      : activeSpeedMode === 'alternative'
+        ? 'alternative'
+        : 'default';
+  const fallbackScheduled: DownloadSpeedLimits =
+    effectiveSpeedLimits ??
+    (scheduledSpeedMode === 'alternative' && speedSchedule.enabled
+      ? {
+          downloadLimitMib: speedSchedule.altDownloadLimitMib,
+          uploadLimitMib: speedSchedule.altUploadLimitMib,
+        }
+      : { downloadLimitMib, uploadLimitMib });
   const scheduledSpeedLimits: DownloadSpeedLimits = {
     downloadLimitMib:
       typeof payload.scheduledSpeedLimits?.downloadLimitMib === 'number' &&
       Number.isFinite(payload.scheduledSpeedLimits.downloadLimitMib)
         ? payload.scheduledSpeedLimits.downloadLimitMib
-        : effectiveSpeedLimits.downloadLimitMib,
+        : fallbackScheduled.downloadLimitMib,
     uploadLimitMib:
       typeof payload.scheduledSpeedLimits?.uploadLimitMib === 'number' &&
       Number.isFinite(payload.scheduledSpeedLimits.uploadLimitMib)
         ? payload.scheduledSpeedLimits.uploadLimitMib
-        : effectiveSpeedLimits.uploadLimitMib,
+        : fallbackScheduled.uploadLimitMib,
   };
   const speedScheduleSyncStatus: DownloadSpeedScheduleSyncStatus =
     payload.speedScheduleSyncStatus === 'synced' ||
@@ -2658,6 +2687,70 @@ export async function executeBatchDownloadSubmission<TFile = unknown>(
     unconfirmedCount: unconfirmedLabels.length,
     errorMessages,
   };
+}
+
+export function reconcileUnconfirmedDownloadItemsAfterRefresh(
+  pendingItems: readonly string[],
+  refreshOk: boolean,
+  refreshedTasks: readonly Pick<DownloadTaskItem, 'sourceUri'>[],
+): string[] {
+  if (!refreshOk || pendingItems.length === 0) {
+    return [...pendingItems];
+  }
+  const confirmedUris = new Set<string>();
+  for (const task of refreshedTasks) {
+    if (typeof task.sourceUri === 'string' && task.sourceUri.trim().length > 0) {
+      confirmedUris.add(task.sourceUri.trim());
+    }
+  }
+  return pendingItems.filter((item) => !confirmedUris.has(item.trim()));
+}
+
+export function computeSettledDownloadUris(
+  prevRetryUris: readonly string[],
+  nextRetryUris: readonly string[],
+): string[] {
+  const remainingCounts = new Map<string, number>();
+  for (const uri of nextRetryUris) {
+    remainingCounts.set(uri, (remainingCounts.get(uri) ?? 0) + 1);
+  }
+  const settled: string[] = [];
+  for (const uri of prevRetryUris) {
+    const count = remainingCounts.get(uri) ?? 0;
+    if (count > 0) {
+      remainingCounts.set(uri, count - 1);
+    } else {
+      settled.push(uri);
+    }
+  }
+  return settled;
+}
+
+export function removeSettledDownloadUrisFromInput(
+  currentInput: string,
+  settledUris: readonly string[],
+): string {
+  if (settledUris.length === 0) {
+    return currentInput;
+  }
+  const toRemove = new Map<string, number>();
+  for (const uri of settledUris) {
+    const trimmed = uri.trim();
+    if (!trimmed) continue;
+    toRemove.set(trimmed, (toRemove.get(trimmed) ?? 0) + 1);
+  }
+  const keptLines: string[] = [];
+  for (const rawLine of currentInput.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const count = toRemove.get(trimmed) ?? 0;
+    if (count > 0) {
+      toRemove.set(trimmed, count - 1);
+      continue;
+    }
+    keptLines.push(trimmed);
+  }
+  return keptLines.join('\n');
 }
 
 export const DOWNLOAD_SORT_OPTIONS: readonly AdaptivePickerOption<DownloadTaskSortBy>[] = [

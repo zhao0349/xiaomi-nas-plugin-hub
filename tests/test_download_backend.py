@@ -3150,6 +3150,84 @@ class DownloadBackendTest(unittest.TestCase):
             finally:
                 backend.close()
 
+    def test_speed_schedule_restart_first_apply_failure_reports_unknown_not_default(self) -> None:
+        class RestartFlakyDriver(StubDownloadDriver):
+            def __init__(self) -> None:
+                super().__init__()
+                self.limits = [(25, 6)]
+                self.fail_apply = True
+
+            def apply_speed_limits(self, download_limit_mib: int, upload_limit_mib: int) -> None:
+                if self.fail_apply:
+                    raise SecurityBoundaryError("ENGINE_RPC_ERROR", "engine starting up", 502)
+                super().apply_speed_limits(download_limit_mib, upload_limit_mib)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
+            mon_alt_ts = time.mktime((2026, 1, 5, 2, 0, 0, 0, 0, -1))
+            mon_def_ts = time.mktime((2026, 1, 5, 14, 0, 0, 0, 0, -1))
+
+            # Persist an enabled schedule (default 80/20, alternative 25/6)
+            initial_driver = StubDownloadDriver()
+            initial = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-st",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=initial_driver,
+                wall_clock=lambda: mon_alt_ts,
+                start_reconciler=False,
+            )
+            try:
+                initial.update_speed_schedule(
+                    enabled=True,
+                    alt_download_limit_mib=25,
+                    alt_upload_limit_mib=6,
+                    windows=[{"day": 0, "startHour": 0, "endHour": 8}],
+                )
+            finally:
+                initial.close()
+
+            # Plugin restarts in default window while engine still holds old 25/6 and rejects first apply
+            restart_driver = RestartFlakyDriver()
+            restarted = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-st",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=restart_driver,
+                wall_clock=lambda: mon_def_ts,
+                start_reconciler=True,
+                reconcile_poll_sec=0.03,
+            )
+            try:
+                st_err = restarted.get_status()
+                self.assertEqual(st_err["speedScheduleSyncStatus"], "error")
+                self.assertIn("engine starting up", st_err["speedScheduleError"] or "")
+                # Must NOT falsely report default 80/20 as engine-confirmed
+                self.assertEqual(st_err["activeSpeedMode"], "unknown")
+                self.assertIsNone(st_err["effectiveSpeedLimits"])
+                # Target still reflects the planned default window
+                self.assertEqual(st_err["scheduledSpeedMode"], "default")
+                self.assertEqual(st_err["scheduledSpeedLimits"], {"downloadLimitMib": 80, "uploadLimitMib": 20})
+
+                # Once engine recovers, reconciler applies 80/20 and confirms it
+                restart_driver.fail_apply = False
+                deadline = time.monotonic() + 2.0
+                st_ok = restarted.get_status()
+                while time.monotonic() < deadline and st_ok["speedScheduleSyncStatus"] != "synced":
+                    time.sleep(0.03)
+                    st_ok = restarted.get_status()
+                self.assertEqual(st_ok["speedScheduleSyncStatus"], "synced")
+                self.assertIsNone(st_ok["speedScheduleError"])
+                self.assertEqual(st_ok["activeSpeedMode"], "default")
+                self.assertEqual(st_ok["effectiveSpeedLimits"], {"downloadLimitMib": 80, "uploadLimitMib": 20})
+                self.assertEqual(restart_driver.limits[-1], (80, 20))
+            finally:
+                restarted.close()
+
 
 if __name__ == "__main__":
     unittest.main()
