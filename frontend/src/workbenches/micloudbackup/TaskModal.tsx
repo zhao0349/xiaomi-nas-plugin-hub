@@ -1331,7 +1331,7 @@ export function TaskModal({
                   </button>
                 </div>
               </div>
-              {recorderError ? <p className="mcb-field-error">{recorderError}</p> : null}
+              {recorderError ? <p className="mcb-field-error" role="alert">{recorderError}</p> : null}
               <div className="mcb-album-list">
                 {recorderCategories.map((item) => (
                   <div key={item.category} className="mcb-album-item">
@@ -1405,7 +1405,7 @@ export function TaskModal({
                         </button>
                       </div>
                     </div>
-                    {driveFoldersError ? <p className="mcb-field-error">{driveFoldersError}</p> : null}
+                    {driveFoldersError ? <p className="mcb-field-error" role="alert">{driveFoldersError}</p> : null}
                     <div className="mcb-album-list">
                       {visibleDriveFolders.length === 0 ? (
                         <p className="mcb-field-hint">
@@ -1489,7 +1489,7 @@ export function TaskModal({
                     {noteSummaryLoading ? '刷新中…' : '刷新统计'}
                   </button>
                 </div>
-                {noteSummaryError ? <p className="mcb-field-error">{noteSummaryError}</p> : null}
+                {noteSummaryError ? <p className="mcb-field-error" role="alert">{noteSummaryError}</p> : null}
                 <p className="mcb-field-hint">
                   按云端文件夹输出可读 Markdown、原始附件（attachments/）与去密后的无损 JSON（完整保留思维导图结构与元数据）。
                 </p>
@@ -1728,7 +1728,7 @@ export function TaskModal({
                 label="隐藏空相册"
               />
             </div>
-            {albumsError ? <p className="mcb-field-error">{albumsError}</p> : null}
+            {albumsError ? <p className="mcb-field-error" role="alert">{albumsError}</p> : null}
             <div className="mcb-album-list">
               {visibleAlbums.length === 0 ? (
                 <p className="mcb-field-hint">{albumsLoading ? '正在加载云相册列表…' : '暂无匹配相册'}</p>
