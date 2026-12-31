@@ -484,7 +484,7 @@ export function NvrTimeZonePicker({ value, onChange, ctx }: {
           type="button"
           ref={trigger}
           id="nvr-device-time-zone"
-          className={`hg-btn nvr-zone-trigger${isExpanded ? ' is-open' : ''}`}
+          className={`hg-picker-trigger nvr-zone-trigger${isExpanded ? ' is-open' : ''}`}
           title={triggerText}
           aria-haspopup={isMobile ? 'dialog' : 'listbox'}
           aria-expanded={isExpanded}

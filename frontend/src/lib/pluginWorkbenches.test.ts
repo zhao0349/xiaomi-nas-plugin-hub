@@ -13,7 +13,23 @@ import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox.tsx';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput.tsx';
 import { HyperGlassRadio } from '../components/HyperGlassRadio.tsx';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea.tsx';
-import { acceptLoginEnter, XiaomiAccountLoginModal, XiaomiLoginCaptchaField, XiaomiLoginQrPanel } from '../components/XiaomiAccountLoginModal.tsx';
+import {
+  acceptLoginEnter,
+  closeReservedXiaomiAuthPopup,
+  copyTextToClipboard,
+  getXiaomiQrPresentation,
+  navigateReservedXiaomiAuthPopup,
+  openXiaomiAuthTab,
+  reserveXiaomiAuthPopup,
+  selectElementText,
+  XIAOMI_LOGIN_TABS,
+  XiaomiAccountLoginModal,
+  XiaomiLoginCaptchaField,
+  XiaomiLoginImportPanel,
+  XiaomiLoginPasswordPanel,
+  XiaomiLoginQrPanel,
+  XiaomiLoginRedirectPanel,
+} from '../components/XiaomiAccountLoginModal.tsx';
 import { MobilePickerSheet } from '../components/MobilePickerSheet.tsx';
 import { TimePicker } from '../components/TimePicker.tsx';
 import {
@@ -88,7 +104,7 @@ import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBacku
 import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
 import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
 import { getRedirectStatusMessage, getSongloftLoginTabs, openXiaomiAuthPopup, SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
-import { SongloftApiError } from '../workbenches/songloft/client.ts';
+import { SongloftApiError, SongloftReads } from '../workbenches/songloft/client.ts';
 import {
   buildEndpointUrl,
   resolveWorkbenchRuntimeContext,
@@ -3189,6 +3205,7 @@ test('Xiaomi login presentation preserves the real MiCloud modal and supports ca
   assert.match(mc, /扫码登录/);
   assert.match(mc, /账号密码/);
   assert.match(mc, /导入登录凭据/);
+  assert.match(mc, /跳转登录/);
   assert.match(mc, /data-testid="mcb-qr-refresh-btn"/);
   assert.match(mc, /暂未获取到二维码/);
 
@@ -3200,16 +3217,260 @@ test('Xiaomi login presentation preserves the real MiCloud modal and supports ca
     actions: React.createElement('button', { type: 'button' }, '重试'),
     children: React.createElement(XiaomiLoginQrPanel, {
       image: 'data:image/png;base64,AA==', placeholder: '加载中',
-      statusMessage: '等待授权', children: React.createElement('p', null, '示例操作'),
+      statusBadge: '等待授权中',
+      statusMessage: '示例操作说明', children: React.createElement('p', null, '示例操作'),
     }),
   }));
   assert.match(common, /role="alert"[^>]*data-testid="example-error"/);
   assert.match(common, /操作暂时失败/);
   assert.match(common, /disabled="">取消<\/button>/);
   assert.match(common, /alt="小米账号登录二维码"/);
-  assert.match(common, /role="status">等待授权/);
+  assert.match(common, /class="xiaomi-login-status-pill" role="status">等待授权中<\/span>/);
   assert.match(common, /示例操作/);
   assert.doesNotMatch(common, /role="tablist"|加载中|账号密码|导入登录凭据/);
+
+  // Redirect panel: idle hides waiting badge, fallback details, and link; active shows collapsed details.
+  const idleRedirect = renderToStaticMarkup(React.createElement(XiaomiLoginRedirectPanel, {
+    loginUrl: '', flowKey: '', statusBadge: '等待授权中', completionVerb: '绑定', testIdPrefix: 'demo',
+  }));
+  assert.match(idleRedirect, /本页面会自动完成绑定/);
+  assert.doesNotMatch(idleRedirect, /等待授权中|没有弹出窗口|<details|demo-auth-link-code|demo-copy-auth-link|demo-open-auth-tab/);
+
+  const activeRedirect = renderToStaticMarkup(React.createElement(XiaomiLoginRedirectPanel, {
+    loginUrl: 'https://account.xiaomi.com/pass/serviceLogin?sid=mijia',
+    flowKey: 'flow-1',
+    statusBadge: '等待授权中',
+    completionVerb: '登录',
+    testIdPrefix: 'demo',
+  }));
+  assert.match(activeRedirect, /class="xiaomi-login-status-pill" role="status">等待授权中<\/span>/);
+  assert.match(activeRedirect, /<details[^>]*data-testid="demo-redirect-fallback">/);
+  assert.doesNotMatch(activeRedirect, /<details[^>]*open=/);
+  assert.doesNotMatch(activeRedirect, /demo-redirect-channel-notice/);
+  assert.match(activeRedirect, /没有弹出窗口？点击查看解决方案/);
+  assert.match(activeRedirect, /若无法弹出授权窗口，可尝试在新标签页中打开或手动复制链接后访问。/);
+  assert.match(activeRedirect, /data-testid="demo-auth-link-code"[^>]*>https:\/\/account\.xiaomi\.com\/pass\/serviceLogin\?sid=mijia<\/code>/);
+  assert.match(activeRedirect, /data-testid="demo-open-auth-tab"[^>]*>在新标签页打开<\/a>/);
+  assert.match(activeRedirect, /data-testid="demo-copy-auth-link"[^>]*>复制链接<\/button>/);
+
+  // Desktop APP auto-expands fallback details and renders yellow desktop warning box.
+  const desktopRedirect = renderToStaticMarkup(React.createElement(XiaomiLoginRedirectPanel, {
+    loginUrl: 'https://account.xiaomi.com/pass/serviceLogin?sid=mijia',
+    flowKey: 'flow-d',
+    statusBadge: '等待授权中',
+    completionVerb: '登录',
+    testIdPrefix: 'demo',
+    hostChannel: 'desktop_micro_app',
+  }));
+  assert.match(desktopRedirect, /<details[^>]*open=""[^>]*data-testid="demo-redirect-fallback"/);
+  assert.match(desktopRedirect, /class="hg-modal-warn-box xiaomi-login-warn-box" role="note" data-testid="demo-redirect-channel-notice"/);
+  assert.match(desktopRedirect, /在新标签页打开小米账号官方授权页/);
+  assert.match(desktopRedirect, /如果新标签页没有打开/);
+  assert.doesNotMatch(desktopRedirect, /独立窗口|弹出窗口|授权窗口/);
+
+  // Mobile APP auto-expands fallback details and renders two-paragraph yellow guidance box.
+  const mobileRedirect = renderToStaticMarkup(React.createElement(XiaomiLoginRedirectPanel, {
+    loginUrl: 'https://account.xiaomi.com/pass/serviceLogin?sid=mijia',
+    flowKey: 'flow-m',
+    statusBadge: '等待授权中',
+    completionVerb: '绑定',
+    testIdPrefix: 'demo',
+    hostChannel: 'mobile_app_webview',
+  }));
+  assert.match(mobileRedirect, /<details[^>]*open=""[^>]*data-testid="demo-redirect-fallback"/);
+  assert.match(mobileRedirect, /class="hg-modal-warn-box xiaomi-login-warn-box" role="note" data-testid="demo-redirect-channel-notice"/);
+  assert.match(mobileRedirect, /检测到当前环境为手机端APP，请点击下方“在新标签页打开”按钮进行下一步。若多次尝试无效，请手动复制链接到浏览器中访问。/);
+  assert.match(mobileRedirect, /请注意，若成功跳转并授权，在最后一步“登录成功”界面，点击“确定”按钮后会跳转到小米账号管理页面。/);
+
+  // Tab order places 跳转登录 as the 3rd option.
+  assert.deepEqual(XIAOMI_LOGIN_TABS.map(t => t.id), ['qr', 'password', 'redirect', 'import']);
+
+  // Reserved popup severs opener before navigating and closes cleanly on failure.
+  let closed = false;
+  let replacedWith = '';
+  const fakePopup: { opener?: unknown; closed: boolean; location: { replace: (u: string) => void }; close: () => void } = {
+    opener: { parent: true },
+    closed: false,
+    location: { replace: (u: string) => { replacedWith = u; } },
+    close: () => { closed = true; fakePopup.closed = true; },
+  };
+  const reserved = reserveXiaomiAuthPopup({
+    screenX: 100, screenY: 50, outerWidth: 1200, outerHeight: 800,
+    open: () => fakePopup,
+  });
+  assert.ok(reserved);
+  assert.equal(navigateReservedXiaomiAuthPopup(reserved, 'https://evil.example/'), false);
+  assert.equal(replacedWith, '');
+  assert.equal(navigateReservedXiaomiAuthPopup(reserved, 'https://account.xiaomi.com/pass/serviceLogin?sid=mijia'), true);
+  assert.equal(fakePopup.opener, null);
+  assert.equal(replacedWith, 'https://account.xiaomi.com/pass/serviceLogin?sid=mijia');
+  closeReservedXiaomiAuthPopup(reserved);
+  assert.equal(closed, true);
+
+  // Browser popups with a document must navigate via no-referrer meta + anchor
+  // click instead of location.replace so the opener Referer never leaks.
+  const headNodes: Array<Record<string, unknown>> = [];
+  const bodyNodes: Array<Record<string, unknown>> = [];
+  let docPopupReplaced = '';
+  let anchorClicks = 0;
+  const browserPopup = {
+    opener: {} as unknown,
+    closed: false,
+    document: {
+      head: { appendChild: (node: unknown) => { headNodes.push(node as Record<string, unknown>); } },
+      body: { appendChild: (node: unknown) => { bodyNodes.push(node as Record<string, unknown>); } },
+      createElement: (tag: string) => {
+        const el: Record<string, unknown> = { tag };
+        if (tag === 'a') {
+          el.click = () => { anchorClicks += 1; };
+        }
+        return el;
+      },
+    },
+    location: { replace: (url: string) => { docPopupReplaced = url; } },
+    close: () => { browserPopup.closed = true; },
+  };
+  assert.equal(navigateReservedXiaomiAuthPopup(browserPopup, 'https://evil.example/'), false);
+  assert.equal(headNodes.length, 0);
+  assert.equal(bodyNodes.length, 0);
+  assert.equal(docPopupReplaced, '');
+  assert.equal(
+    navigateReservedXiaomiAuthPopup(browserPopup, 'https://ak.account.xiaomi.com/longPolling/login?ticket=lp_test'),
+    true,
+  );
+  assert.equal(browserPopup.opener, null);
+  assert.equal(docPopupReplaced, '');
+  assert.equal(anchorClicks, 1);
+  assert.deepEqual(headNodes, [{ tag: 'meta', name: 'referrer', content: 'no-referrer' }]);
+  assert.equal(bodyNodes.length, 1);
+  assert.equal(bodyNodes[0].tag, 'a');
+  assert.equal(bodyNodes[0].href, 'https://ak.account.xiaomi.com/longPolling/login?ticket=lp_test');
+  assert.equal(bodyNodes[0].rel, 'noreferrer');
+  assert.equal(bodyNodes[0].referrerPolicy, 'no-referrer');
+
+  // Shared password & import panels render caller prefixes consistently.
+  const pwHtml = renderToStaticMarkup(React.createElement(XiaomiLoginPasswordPanel, {
+    testIdPrefix: 'demo', busy: false, passwordHint: '提示', accountInput: '', passwordInput: '',
+    pwFlowId: '', captchaUrl: '', captchaCode: '', captchaRefreshing: false,
+    onAccountChange: noop, onPasswordChange: noop, onCaptchaCodeChange: noop,
+    onCaptchaRefresh: noop, onKeyDown: noop,
+    twofaChannel: null, twofaTarget: '', twofaDevices: [], twofaOptions: [],
+    twofaSent: false, twofaPushStatus: '', twofaCode: '', waitSec: 0, completionVerb: '登录',
+    onTwofaOptionBrowse: noop, onTwofaCodeChange: noop, onTwofaResend: noop,
+  }));
+  assert.match(pwHtml, /data-testid="demo-pw-account-input"/);
+  const impHtml = renderToStaticMarkup(React.createElement(XiaomiLoginImportPanel, {
+    testIdPrefix: 'demo', curlPlaceholder: 'curl', manualHint: 'hint',
+    curlText: '', manualUid: '', manualPassToken: '', manualDeviceId: '',
+    onCurlChange: noop, onUidChange: noop, onDeviceIdChange: noop, onPassTokenChange: noop,
+  }));
+  assert.match(impHtml, /data-testid="demo-import-curl-input"/);
+  assert.equal(XIAOMI_LOGIN_TABS.length, 4);
+});
+
+test('openXiaomiAuthTab, copyTextToClipboard, and selectElementText handle restricted hosts safely', async () => {
+  // openXiaomiAuthTab: valid URL appends, clicks, removes via removeChild; invalid URL is rejected.
+  const appended: Array<Record<string, unknown>> = [];
+  const removed: Array<Record<string, unknown>> = [];
+  let tabClicks = 0;
+  const fakeAnchorDoc = {
+    body: {
+      appendChild: (node: unknown) => { appended.push(node as Record<string, unknown>); },
+      removeChild: (node: unknown) => { removed.push(node as Record<string, unknown>); },
+    },
+    createElement: (tag: string) => {
+      const el: Record<string, unknown> = { tag, style: {} };
+      if (tag === 'a') {
+        el.click = () => { tabClicks += 1; };
+      }
+      return el;
+    },
+  };
+  assert.equal(openXiaomiAuthTab('https://evil.example/auth', fakeAnchorDoc), false);
+  assert.equal(appended.length, 0);
+  assert.equal(openXiaomiAuthTab('https://ak.account.xiaomi.com/longPolling/login?ticket=lp_1', fakeAnchorDoc), true);
+  assert.equal(tabClicks, 1);
+  assert.equal(appended.length, 1);
+  assert.equal(removed.length, 1);
+  assert.equal(appended[0].target, '_blank');
+  assert.equal(appended[0].rel, 'noopener noreferrer');
+  assert.equal(appended[0].referrerPolicy, 'no-referrer');
+
+  // copyTextToClipboard: Async Clipboard success short-circuits fallback.
+  let asyncCopied = '';
+  assert.equal(await copyTextToClipboard('https://account.xiaomi.com/a', {
+    navigator: { clipboard: { writeText: async (v) => { asyncCopied = v; } } },
+  }), true);
+  assert.equal(asyncCopied, 'https://account.xiaomi.com/a');
+
+  // By default the fallback restores focus only on success.
+  let restoredCalls = 0;
+  const makeCopyDoc = (execOk: boolean) => {
+    const bodyNodes: unknown[] = [];
+    const removedNodes: unknown[] = [];
+    let selectedRange: [number, number] | null = null;
+    const doc = {
+      activeElement: { isConnected: true, focus: () => { restoredCalls += 1; } },
+      body: {
+        appendChild: (node: unknown) => { bodyNodes.push(node); },
+        removeChild: (node: unknown) => { removedNodes.push(node); },
+      },
+      createElement: () => ({
+        value: '',
+        style: {},
+        setAttribute: () => {},
+        select: () => {},
+        setSelectionRange: (s: number, e: number) => { selectedRange = [s, e]; },
+      }),
+      execCommand: (cmd: string) => cmd === 'copy' && execOk,
+    };
+    return { doc, bodyNodes, removedNodes, getRange: () => selectedRange };
+  };
+  const okFb = makeCopyDoc(true);
+  assert.equal(await copyTextToClipboard('hello', {
+    navigator: { clipboard: { writeText: async () => { throw new Error('denied'); } } },
+    document: okFb.doc,
+  }), true);
+  assert.equal(okFb.bodyNodes.length, 1);
+  assert.equal(okFb.removedNodes.length, 1);
+  assert.deepEqual(okFb.getRange(), [0, 5]);
+  assert.equal(restoredCalls, 1);
+
+  const failFb = makeCopyDoc(false);
+  assert.equal(await copyTextToClipboard('hello', {
+    navigator: { clipboard: { writeText: async () => { throw new Error('denied'); } } },
+    document: failFb.doc,
+  }), false);
+  assert.equal(failFb.removedNodes.length, 1);
+  assert.equal(restoredCalls, 1, 'failed copy must not steal focus before caller selects URL');
+
+  // selectElementText: prefers ShadowRoot.getSelection() and falls back to setBaseAndExtent.
+  let selectedContents: unknown = null;
+  let extentArgs: unknown[] | null = null;
+  let shadowSelUsed = false;
+  let windowSelUsed = false;
+  const shadowNode = {
+    childNodes: { length: 1 },
+    ownerDocument: { createRange: () => ({ selectNodeContents: (n: unknown) => { selectedContents = n; } }) },
+    getRootNode: () => ({
+      getSelection: () => {
+        shadowSelUsed = true;
+        return {
+          removeAllRanges: () => {},
+          addRange: () => {},
+          toString: () => '',
+          setBaseAndExtent: (...args: unknown[]) => { extentArgs = args; },
+        };
+      },
+    }),
+  };
+  assert.equal(selectElementText(shadowNode, {
+    window: { getSelection: () => { windowSelUsed = true; return null; } },
+  }), true);
+  assert.equal(shadowSelUsed, true);
+  assert.equal(windowSelUsed, false);
+  assert.equal(selectedContents, shadowNode);
+  assert.deepEqual(extentArgs, [shadowNode, 0, shadowNode, 1]);
 });
 
 test('Xiaomi login CAPTCHA fallback is accessible and Enter respects IME and repetition', () => {
@@ -3268,7 +3529,7 @@ test('MiCloud QR images are only scannable while polling a live flow', async () 
   });
   assert.equal(missing?.status, 'expired');
   assert.equal(missing?.flowId, 'gone');
-  assert.match(missing?.error || '', /刷新二维码/);
+  assert.equal(missing?.error, null, 'the active login tab supplies the retry instruction');
   assert.equal(await pollQrLoginStatus('live', async () => {
     throw new MiCloudApiError('网络中断', 'NETWORK_ERROR', 0);
   }), null);
@@ -3404,46 +3665,53 @@ test('only a changed recorded custom Compose digest reopens a confirmed challeng
   assert.equal(needsNewComposeDigestConfirmation({ ...challenge, actionKind: 'compose_up' }, 'a'.repeat(64)), false);
 });
 
-test('Songloft QR authorization stays in account settings until opened and offers only supported host actions', () => {
+test('Songloft QR authorization stays in account settings until opened and aligns with shared 4-tab modal', () => {
   const noop = () => {};
-  const settings = renderToStaticMarkup(React.createElement(SongloftAccounts, { revision: 0, onRefresh: noop }));
+  const settings = renderToStaticMarkup(React.createElement(SongloftAccounts, { revision: 0, onRefresh: noop, onLogout: noop }));
   assert.match(settings, /data-testid="sl-bind-account-btn"[^>]*>绑定小米账号/);
-  assert.doesNotMatch(settings, /sl-login-dialog|sl-open-auth-link|sl-copy-auth-link/);
+  assert.doesNotMatch(settings, /sl-login-dialog|sl-open-auth-link|sl-copy-auth-link|sl-account-list/);
+  const boundCache = new Map([
+    ['accounts', { data: { accounts: [{ id: '10001', name: '10****01', loggedIn: true }] }, checked: Date.now(), revision: 0 }],
+  ]);
+  const boundSettings = renderToStaticMarkup(
+    React.createElement(
+      SongloftReads.Provider,
+      { value: boundCache },
+      React.createElement(SongloftAccounts, { revision: 0, onRefresh: noop, onLogout: noop }),
+    ),
+  );
+  assert.match(boundSettings, /data-testid="sl-account-list"/);
+  assert.match(boundSettings, /data-testid="sl-logout-account-10001"[^>]*>退出登录/);
+  assert.match(boundSettings, /data-testid="sl-bind-account-btn"[^>]*>绑定其他账号/);
   const login = { accountId: 'sample', loginUrl: 'https://example.invalid/authorization', qrUrl: '' };
-  for (const channel of ['lan_browser', 'desktop_micro_app', 'mobile_app_webview'] as const) {
-    const html = renderToStaticMarkup(React.createElement(SongloftLoginCode, { login, onInvalid: noop, channel }));
-    assert.match(html, /role="img"[^>]*shape-rendering="crispEdges"/);
-    assert.match(html, /role="status">等待授权中…/);
-    assert.match(html, /data-testid="sl-copy-auth-link"[^>]*>复制授权链接/);
-    if (channel === 'lan_browser') {
-      assert.doesNotMatch(html, /sl-open-auth-link|target="_blank"/);
-      assert.doesNotMatch(html, /系统浏览器/);
-    } else {
-      assert.doesNotMatch(html, /sl-open-auth-link|target="_blank"/);
-      assert.match(html, /系统浏览器/);
-    }
-  }
+  const html = renderToStaticMarkup(React.createElement(SongloftLoginCode, { login, onInvalid: noop, qrStatus: 'waiting' }));
+  assert.match(html, /role="img"[^>]*shape-rendering="crispEdges"/);
+  assert.match(html, /class="xiaomi-login-status-pill" role="status">等待授权中<\/span>/);
+  assert.match(html, /请使用小米手机「扫一扫」或「设置 → 小米账号」扫码确认/);
+  assert.doesNotMatch(html, /等待授权中…|sl-copy-auth-link|sl-open-auth-link|target="_blank"|系统浏览器/);
+
   const imageOnly = renderToStaticMarkup(React.createElement(SongloftLoginCode, {
     login: { ...login, loginUrl: '', qrUrl: 'data:image/png;base64,AA==' }, onInvalid: noop,
-    channel: 'lan_browser', statusMessage: '正在重试…',
+    qrStatus: 'scanned',
   }));
-  assert.match(imageOnly, /alt="小米账号授权二维码"/);
-  assert.match(imageOnly, /role="status">正在重试…/);
+  assert.match(imageOnly, /alt="小米账号登录二维码"/);
+  assert.match(imageOnly, /class="xiaomi-login-status-pill" role="status">已扫码，待确认<\/span>/);
+  assert.match(imageOnly, /已扫码，请在手机上点击「确认登录」/);
   assert.doesNotMatch(imageOnly, /sl-open-auth-link|sl-copy-auth-link/);
 
-  assert.deepEqual(
-    getSongloftLoginTabs('lan_browser').map(t => t.label),
-    ['扫码登录', '账号密码', '导入登录凭据', '跳转登录'],
-  );
-  for (const ch of ['desktop_micro_app', 'mobile_app_webview'] as const) {
+  assert.equal(getXiaomiQrPresentation('waiting').badge, '等待授权中');
+  assert.equal(getXiaomiQrPresentation('loading').badge, '');
+  assert.equal(getXiaomiQrPresentation('expired').badge, '');
+
+  for (const ch of ['lan_browser', 'desktop_micro_app', 'mobile_app_webview'] as const) {
     assert.deepEqual(
       getSongloftLoginTabs(ch).map(t => t.label),
-      ['扫码登录', '账号密码', '导入登录凭据'],
+      ['扫码登录', '账号密码', '跳转登录', '导入登录凭据'],
     );
   }
   assert.equal(getRedirectStatusMessage(true, ''), '正在获取授权链接…');
   assert.equal(getRedirectStatusMessage(false, ''), '');
-  assert.equal(getRedirectStatusMessage(false, '等待授权中…'), '等待授权中…');
+  assert.equal(getRedirectStatusMessage(false, '等待授权中'), '等待授权中');
   const opened: Array<{ url: string; target: string; features: string }> = [];
   const fakeWin = {
     screenX: 100, screenY: 50, outerWidth: 1200, outerHeight: 800,

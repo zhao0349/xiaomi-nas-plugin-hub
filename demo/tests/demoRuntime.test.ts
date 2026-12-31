@@ -8,10 +8,16 @@ import { DemoBackendRouter } from '../src/mocks/router.ts';
 import {
   classifyDemoAnchorInterception,
   classifyDemoWindowOpen,
+  createDemoReservedPopup,
   resolveDemoImageDataUrl,
   syncDemoWorkbenchContexts,
   type DemoAssetIconMap,
 } from '../src/runtime/installDemoRuntime.ts';
+import {
+  closeReservedXiaomiAuthPopup,
+  navigateReservedXiaomiAuthPopup,
+  reserveXiaomiAuthPopup,
+} from '../../frontend/src/components/XiaomiAccountLoginModal.tsx';
 import { resolveWorkbenchRuntimeContext } from '../../frontend/src/lib/workbenchClient.ts';
 import { STANDALONE_WORKBENCH_PLUGIN_IDS } from '../../frontend/src/lib/pluginWorkbenches.ts';
 import { summarizeDiagnosticsReport, type DiagnosticsReport } from '../../frontend/src/lib/diagnosticsClient.ts';
@@ -735,6 +741,28 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   assert.equal(okImport.account.id, '10099');
   const boundAfterImport = ((await (await router.handleFetch('/demo/songloft/api/accounts')).json()) as { accounts: { id: string }[] }).accounts.map((a) => a.id);
   assert.ok(boundAfterImport.includes('10099'));
+
+  // Songloft logout removes account & its speakers, and returns 404 on repeat logout
+  const devicesBeforeLogout = ((await (await router.handleFetch('/demo/songloft/api/devices')).json()) as { devices: { accountId: string }[] }).devices;
+  assert.ok(devicesBeforeLogout.some((d) => d.accountId === '10099'));
+  const logoutRes = await router.handleFetch('/demo/songloft/api/auth/logout', {
+    method: 'POST',
+    bodyText: JSON.stringify({ accountId: '10099' }),
+  });
+  assert.equal(logoutRes.status, 200);
+  const logoutJson = await logoutRes.json() as { ok: boolean; accountId: string; loggedOut: boolean };
+  assert.deepEqual(logoutJson, { ok: true, accountId: '10099', loggedOut: true });
+  const boundAfterLogout = ((await (await router.handleFetch('/demo/songloft/api/accounts')).json()) as { accounts: { id: string }[] }).accounts.map((a) => a.id);
+  assert.ok(!boundAfterLogout.includes('10099'));
+  const devicesAfterLogout = ((await (await router.handleFetch('/demo/songloft/api/devices')).json()) as { devices: { accountId: string }[] }).devices;
+  assert.ok(!devicesAfterLogout.some((d) => d.accountId === '10099'));
+  const repeatLogout = await router.handleFetch('/demo/songloft/api/auth/logout', {
+    method: 'POST',
+    bodyText: JSON.stringify({ accountId: '10099' }),
+  });
+  assert.equal(repeatLogout.status, 404);
+  const repeatLogoutJson = await repeatLogout.json() as { ok: boolean; errorCode?: string };
+  assert.equal(repeatLogoutJson.errorCode, 'ACCOUNT_NOT_FOUND');
 
   // 3. Docker: protected container guard & volume creation
   const dkOverview = (await (await router.handleFetch('/demo/dockerctl/api/overview')).json()) as { ok: boolean; containers: Array<{ name: string }> };
@@ -1464,6 +1492,44 @@ test('Demo link and window.open interceptors handle unopenable links gracefully 
     const res = classifyDemoAnchorInterception(href);
     assert.equal(res.intercepted, false, `Expected real/local href to remain openable: ${href}`);
   }
+
+  // Reserved about:blank popups must stay intercepted when navigated to demo OAuth URLs,
+  // ignore post-close navigations, and still forward allowed public URLs.
+  const notices: string[] = [];
+  const forwarded: string[] = [];
+  const mockDispatch = (targetUrl: string) => {
+    const res = classifyDemoAnchorInterception(targetUrl);
+    if (res.intercepted && res.message) {
+      notices.push(res.message);
+      return;
+    }
+    forwarded.push(targetUrl);
+  };
+  const fakeWindow = {
+    open(url: string) {
+      assert.equal(url, 'about:blank');
+      return createDemoReservedPopup(mockDispatch);
+    },
+  };
+  const reserved = reserveXiaomiAuthPopup(fakeWindow);
+  assert.ok(reserved);
+  reserved.opener = fakeWindow;
+  assert.equal(
+    navigateReservedXiaomiAuthPopup(reserved, 'https://account.xiaomi.com/pass/serviceLogin?demo=demo_qr_1'),
+    true,
+  );
+  assert.equal(reserved.opener, null);
+  assert.equal(notices.length, 1);
+  assert.equal(forwarded.length, 0);
+
+  closeReservedXiaomiAuthPopup(reserved);
+  assert.equal(reserved.closed, true);
+  reserved.location?.replace('https://github.com/zhao0349/xiaomi-nas-plugin-hub');
+  assert.equal(forwarded.length, 0);
+
+  const openPopup = createDemoReservedPopup(mockDispatch);
+  openPopup.location.replace('https://github.com/zhao0349/xiaomi-nas-plugin-hub');
+  assert.deepEqual(forwarded, ['https://github.com/zhao0349/xiaomi-nas-plugin-hub']);
 });
 
 test('download mock validates deleteWithFiles boolean and returns deletedTaskId', async () => {
