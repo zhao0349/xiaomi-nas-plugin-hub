@@ -5,6 +5,7 @@ import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
+import { ProgressBar } from '../components/ProgressBar';
 import { TransferRouteSummary } from '../components/TransferRouteSummary';
 import { useToast } from '../components/NotificationCenterProvider';
 import { copyTextToClipboard } from '../lib/clipboard';
@@ -752,7 +753,7 @@ export const PcBackupWorkbench: React.FC = () => {
               <HyperGlassIcon name="shield-check" size={18} />
             </span>
             <div>
-              <h3 className="hg-dm-panel-title">已配对 Windows 伴侣设备</h3>
+              <h2 className="hg-dm-panel-title">已配对 Windows 伴侣设备</h2>
             </div>
           </div>
           <div className="hg-wb-actions" style={{ minWidth: 0, maxWidth: '100%', flex: '0 1 auto' }}>
@@ -925,7 +926,7 @@ export const PcBackupWorkbench: React.FC = () => {
               <HyperGlassIcon name="pc-sync" size={18} />
             </span>
             <div>
-              <h3 className="hg-dm-panel-title">新建单向增量备份任务</h3>
+              <h2 className="hg-dm-panel-title">新建单向增量备份任务</h2>
             </div>
           </div>
           <span className="hg-dm-status-pill hg-pill-system">测试版</span>
@@ -1099,7 +1100,7 @@ export const PcBackupWorkbench: React.FC = () => {
               <HyperGlassIcon name="storage-pool" size={18} />
             </span>
             <div>
-              <h3 className="hg-dm-panel-title">增量备份任务与恢复指引</h3>
+              <h2 className="hg-dm-panel-title">增量备份任务与恢复指引</h2>
             </div>
           </div>
         </div>
@@ -1222,18 +1223,25 @@ export const PcBackupWorkbench: React.FC = () => {
                     <span style={{ overflowWrap: 'anywhere' }}>{job.lastSyncAt}</span>
                     <span>{progress.statusText}</span>
                   </div>
-                  <div className="hg-progress-track">
-                    <div
-                      className={`hg-progress-fill ${
+                  <ProgressBar
+                    trackOnly
+                    ariaLabel={`${job.pcName} ${job.sourceName || job.sourcePath} 备份进度`}
+                    model={{
+                      kind: 'task',
+                      fillPercent: progress.widthPercent,
+                      tone:
                         progress.tone === 'success'
-                          ? 'hg-progress-tone-ok'
+                          ? 'ok'
                           : progress.tone === 'warning'
-                            ? 'hg-progress-tone-warn'
-                            : progress.tone === 'danger' ? 'hg-progress-tone-danger' : 'hg-progress-tone-primary'
-                      }`}
-                      style={{ width: `${progress.widthPercent}%` }}
-                    />
-                  </div>
+                            ? 'warn'
+                            : progress.tone === 'danger'
+                              ? 'danger'
+                              : 'primary',
+                      valueLabel: progress.statusText,
+                      statusLabel: null,
+                      captionLabel: null,
+                    }}
+                  />
                 </div>
 
                 <div className="hg-dm-drive-stats hg-tabular-nums">
@@ -1264,6 +1272,8 @@ export const PcBackupWorkbench: React.FC = () => {
                     <button
                       type="button"
                       className="hg-btn hg-btn-sm"
+                      aria-expanded={issuesExpanded}
+                      aria-controls={`pcbackup-issues-panel-${job.id}`}
                       onClick={() =>
                         setExpandedIssuesJobs((prev) => ({
                           ...prev,
@@ -1275,7 +1285,7 @@ export const PcBackupWorkbench: React.FC = () => {
                       {issuesExpanded ? `收起明细 (${issues.length})` : `查看跳过/失败明细 (${issues.length})`}
                     </button>
                     {issuesExpanded ? (
-                      <div className="hg-completed-path-list" style={{ marginTop: 8, overflowWrap: 'anywhere' }}>
+                      <div id={`pcbackup-issues-panel-${job.id}`} className="hg-completed-path-list" style={{ marginTop: 8, overflowWrap: 'anywhere' }}>
                         {issues.map((it, idx) => (
                           <div key={`${job.id}-issue-${idx}`}>
                             [{it.kind}] {it.path} — {it.reason}
