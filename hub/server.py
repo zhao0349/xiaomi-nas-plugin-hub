@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import hmac
 import html as html_lib
@@ -22,7 +21,6 @@ import socketserver
 import ssl
 import stat
 import subprocess
-import sys
 import threading
 import time
 from http import HTTPStatus
@@ -63,7 +61,7 @@ from .updater import HubUpdater
 from .version import HUB_VERSION
 from .native_entry import (
     MANAGED_APP_BRIDGES, PCBACKUP_COMPANION_ALLOWED_ROUTES, UnixConnection,
-    WEB_APP_PROJECTION_PATTERN, WEBAPP_PROXY_SOCKET,
+    WEBAPP_PROXY_SOCKET,
     _load_bridged_app_runtime, page_request,
 )
 from .nvr_transport import relay as relay_nvr_media, revoke_native_media

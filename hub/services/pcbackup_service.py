@@ -31,13 +31,11 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 from ..security import (
-    DEFAULT_CSP,
     DataPoolSandbox,
     SecurityBoundaryError,
     ZeroTrustPluginHTTPServer,
     ZeroTrustPluginRequestHandler,
     atomic_write_private_bytes,
-    atomic_write_private_json,
     ensure_private_dir,
     load_native_access_and_proxy_token,
     leaf_certificate_sha256,
@@ -366,17 +364,6 @@ class PcBackupBackend:
             if isinstance(mapped, str) and mapped.strip():
                 return mapped.strip()
         return None
-
-    def _session_staging_dir(self, session_id: str) -> Path:
-        if not SAFE_STATE_ID_RE.fullmatch(session_id):
-            raise SecurityBoundaryError("SESSION_NOT_FOUND", "同步会话标识格式非法", int(HTTPStatus.BAD_REQUEST))
-        target_logical = self._resolve_session_target_logical_locked(session_id)
-        if target_logical:
-            _, host_target_root = self.sandbox.ensure_host_dir(target_logical)
-            res = self._target_session_staging_dir(host_target_root, session_id, create=True)
-            assert res is not None
-            return res
-        return ensure_private_dir(self._pool_staging_root() / session_id, mode=0o700)
 
     @classmethod
     def _write_bounded_json(cls, path: Path, payload: Any) -> None:

@@ -15,7 +15,6 @@ from . import __version__
 from .autostart import get_autostart_status, set_autostart as apply_autostart
 from .cache_db import CacheDB
 from .config import (
-    AuthorizedSource,
     CompanionConfigStore,
     parse_pairing_bundle,
 )

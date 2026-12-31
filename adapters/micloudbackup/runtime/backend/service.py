@@ -59,14 +59,12 @@ from audio_meta import render_recorder_sidecar
 from xmp import render_xmp_sidecar
 from calllog import list_calllogs, merge_calllog_records, render_calllog_csv
 from contacts import (
-    build_phone_name_map,
     download_contact_avatar,
     extract_contact_avatars,
     fetch_contact_phone_map,
     fetch_contacts_initdata,
     fetch_contacts_vcard,
     inspect_contact_snapshots,
-    parse_vcard_contacts,
     prune_contact_snapshots,
     validate_vcard_export,
 )
@@ -105,10 +103,8 @@ from gallery import (
 )
 from ledger import AccountLedger, rebuild_scope
 from mipush import (
-    CONTACT_WATERMARK_NAME,
     DEFAULT_DEBOUNCE_SEC,
     NOTE_WATERMARK_NAME,
-    SMS_WATERMARK_NAME,
     TASK_TYPE_WATERMARKS,
     TODO_WATERMARK_NAME,
     WATERMARK_TO_TASK_TYPES,

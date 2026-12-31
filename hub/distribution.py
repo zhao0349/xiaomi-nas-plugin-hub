@@ -19,7 +19,6 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Sequence
-from urllib.parse import urlsplit
 
 from .installer import HubError, HubInstaller
 from .manifest import MAX_PACKAGE_BYTES, PLUGIN_ID_RE, validate_manifest
