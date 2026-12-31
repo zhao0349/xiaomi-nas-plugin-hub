@@ -1553,6 +1553,46 @@ def _nvme_log_entry_matches_test_type(entry: dict[str, Any], test_type: str) -> 
     return None
 
 
+def _extract_selftest_log_fingerprint(smart_payload: dict[str, Any]) -> str | None:
+    """Return a canonical fingerprint of the latest ATA or NVMe self-test log table state,
+    or None if no self-test log section is present in smart_payload."""
+    ata_std = _as_dict(_as_dict(smart_payload.get("ata_smart_self_test_log")).get("standard"))
+    if "table" in ata_std or "count" in ata_std:
+        table = ata_std.get("table")
+        if isinstance(table, list) and table and isinstance(table[0], dict):
+            first = table[0]
+            sig = {
+                "kind": "ata",
+                "count": ata_std.get("count", len(table)),
+                "len": len(table),
+                "type": first.get("type"),
+                "status": first.get("status"),
+                "lifetime_hours": first.get("lifetime_hours"),
+                "lba_of_first_error": first.get("lba_of_first_error"),
+            }
+            return json.dumps(sig, sort_keys=True, ensure_ascii=False)
+        return json.dumps({"kind": "ata", "count": ata_std.get("count", 0), "len": 0}, sort_keys=True)
+
+    nvme_log = _as_dict(smart_payload.get("nvme_self_test_log"))
+    if nvme_log and ("table" in nvme_log or "current_self_test_operation" in nvme_log):
+        nvme_table = nvme_log.get("table")
+        if isinstance(nvme_table, list) and nvme_table and isinstance(nvme_table[0], dict):
+            first = nvme_table[0]
+            sig = {
+                "kind": "nvme",
+                "len": len(nvme_table),
+                "self_test_code": first.get("self_test_code"),
+                "self_test_result": first.get("self_test_result"),
+                "power_on_hours": first.get("power_on_hours"),
+                "nsid": first.get("nsid"),
+                "failing_lba": first.get("failing_lba"),
+            }
+            return json.dumps(sig, sort_keys=True, ensure_ascii=False)
+        return json.dumps({"kind": "nvme", "len": 0}, sort_keys=True)
+
+    return None
+
+
 def _parse_smart_selftest_progress(
     smart_payload: dict[str, Any],
     test_type: str,
@@ -1561,8 +1601,23 @@ def _parse_smart_selftest_progress(
     estimated_duration_sec: int,
     *,
     read_failed: bool = False,
+    observed_running: bool = False,
+    baseline_log_fingerprint: str | None = None,
 ) -> dict[str, Any]:
-    """Parse ATA or NVMe self-test execution progress and completion status from smartctl -j output."""
+    """Parse ATA or NVMe self-test execution progress and completion status from smartctl -j output.
+
+    Only attributes a completion ('passed') to the current round when either:
+    - a running -> completed transition was observed in this round (observed_running=True), or
+    - a newly added log entry compared to baseline_log_fingerprint explicitly matches test_type.
+    Explicit current ATA interruption/abort/failure always takes precedence over older log entries.
+    """
+    current_fp = _extract_selftest_log_fingerprint(smart_payload)
+    log_changed = (
+        baseline_log_fingerprint is not None
+        and current_fp is not None
+        and current_fp != baseline_log_fingerprint
+    )
+
     # Check ATA self-test status first
     ata_status = _as_dict(_as_dict(smart_payload.get("ata_smart_data")).get("self_test")).get("status")
     if isinstance(ata_status, dict):
@@ -1583,6 +1638,7 @@ def _parse_smart_selftest_progress(
             rem_sec = max(1, int(round(estimated_duration_sec * (rem_f / 100.0))))
             return {
                 "running": True,
+                "observedRunning": True,
                 "progressPercent": progress,
                 "remainingSec": rem_sec,
                 "status": "running",
@@ -1599,6 +1655,7 @@ def _parse_smart_selftest_progress(
         ):
             return {
                 "running": False,
+                "observedRunning": False,
                 "progressPercent": 100,
                 "remainingSec": 0,
                 "status": "aborted",
@@ -1612,68 +1669,77 @@ def _parse_smart_selftest_progress(
         ):
             return {
                 "running": False,
+                "observedRunning": False,
                 "progressPercent": 100,
                 "remainingSec": 0,
                 "status": "failed",
                 "detail": status_str or "SMART 自检未通过",
             }
 
-        # Check latest log entry only when attributable to the current test_type
+        # Check latest log entry ONLY when it explicitly matches test_type (True, not False/None)
+        # AND is attributable to this round (newly added vs pre-start baseline or observed running).
         table = _as_dict(_as_dict(smart_payload.get("ata_smart_self_test_log")).get("standard")).get("table")
         latest_entry = table[0] if isinstance(table, list) and table and isinstance(table[0], dict) else {}
         latest_type_match = _ata_log_entry_matches_test_type(latest_entry, test_type)
-        if latest_type_match is False:
-            return {
-                "running": False,
-                "progressPercent": 100,
-                "remainingSec": 0,
-                "status": "unknown",
-                "detail": "最新自检日志与当前自检类型不匹配（结果未确认）",
-            }
+        latest_attributable = bool(latest_entry) and latest_type_match is True and (observed_running or log_changed)
 
-        latest_status = _as_dict(latest_entry.get("status"))
-        latest_passed = latest_status.get("passed")
-        latest_val = latest_status.get("value")
-        latest_str = str(latest_status.get("string") or "").strip()
-        latest_lower = latest_str.lower()
-        if latest_status:
-            if (
-                (isinstance(latest_val, int) and not isinstance(latest_val, bool) and 16 <= latest_val <= 47)
-                or "aborted" in latest_lower
-                or "interrupted" in latest_lower
-                or "reset" in latest_lower
-            ):
-                return {
-                    "running": False,
-                    "progressPercent": 100,
-                    "remainingSec": 0,
-                    "status": "aborted",
-                    "detail": latest_str or "自检已中止或被中断",
-                }
-            if (
-                latest_passed is False
-                or (isinstance(latest_val, int) and not isinstance(latest_val, bool) and 48 <= latest_val <= 143)
-                or "failed" in latest_lower
-                or "fatal" in latest_lower
-            ):
-                return {
-                    "running": False,
-                    "progressPercent": 100,
-                    "remainingSec": 0,
-                    "status": "failed",
-                    "detail": latest_str or "SMART 自检未通过",
-                }
+        if latest_attributable:
+            latest_status = _as_dict(latest_entry.get("status"))
+            latest_passed = latest_status.get("passed")
+            latest_val = latest_status.get("value")
+            latest_str = str(latest_status.get("string") or "").strip()
+            latest_lower = latest_str.lower()
+            if latest_status:
+                if (
+                    (isinstance(latest_val, int) and not isinstance(latest_val, bool) and 16 <= latest_val <= 47)
+                    or "aborted" in latest_lower
+                    or "interrupted" in latest_lower
+                    or "reset" in latest_lower
+                ):
+                    return {
+                        "running": False,
+                        "observedRunning": False,
+                        "progressPercent": 100,
+                        "remainingSec": 0,
+                        "status": "aborted",
+                        "detail": latest_str or "自检已中止或被中断",
+                    }
+                if (
+                    latest_passed is False
+                    or (isinstance(latest_val, int) and not isinstance(latest_val, bool) and 48 <= latest_val <= 143)
+                    or "failed" in latest_lower
+                    or "fatal" in latest_lower
+                ):
+                    return {
+                        "running": False,
+                        "observedRunning": False,
+                        "progressPercent": 100,
+                        "remainingSec": 0,
+                        "status": "failed",
+                        "detail": latest_str or "SMART 自检未通过",
+                    }
+                if latest_passed is True or "completed without error" in latest_lower:
+                    return {
+                        "running": False,
+                        "observedRunning": False,
+                        "progressPercent": 100,
+                        "remainingSec": 0,
+                        "status": "passed",
+                        "detail": latest_str or status_str or "自检完成，未发现错误",
+                    }
+
+        # ATA status value=0/passed=true also means "no self-test has ever been run" (ataprint.cpp),
+        # so only accept it without a new matching log entry when we observed running -> completed
+        # in this round and there is no conflicting/untyped log entry.
         ata_explicit_pass = passed is True or "completed without error" in status_lower
-        latest_explicit_pass = bool(latest_status) and (
-            latest_passed is True or "completed without error" in latest_lower
-        )
-        if latest_explicit_pass or ata_explicit_pass:
+        if observed_running and ata_explicit_pass and not latest_entry:
             return {
                 "running": False,
+                "observedRunning": False,
                 "progressPercent": 100,
                 "remainingSec": 0,
                 "status": "passed",
-                "detail": latest_str or status_str or "自检完成，未发现错误",
+                "detail": status_str or "自检完成，未发现错误",
             }
 
     # Check NVMe self-test log
@@ -1691,6 +1757,7 @@ def _parse_smart_selftest_progress(
             rem_sec = max(1, int(round(estimated_duration_sec * ((100 - progress) / 100.0))))
             return {
                 "running": True,
+                "observedRunning": True,
                 "progressPercent": progress,
                 "remainingSec": rem_sec,
                 "status": "running",
@@ -1698,31 +1765,47 @@ def _parse_smart_selftest_progress(
             }
         nvme_table = nvme_log.get("table")
         if isinstance(nvme_table, list) and nvme_table and isinstance(nvme_table[0], dict):
-            if _nvme_log_entry_matches_test_type(nvme_table[0], test_type) is False:
-                return {
-                    "running": False,
-                    "progressPercent": 100,
-                    "remainingSec": 0,
-                    "status": "unknown",
-                    "detail": "最新 NVMe 自检日志与当前自检类型不匹配（结果未确认）",
-                }
-            res_dict = _as_dict(nvme_table[0].get("self_test_result"))
-            res_val = res_dict.get("value")
-            res_str = str(res_dict.get("string") or "").strip()
-            if res_val == 0:
-                return {"running": False, "progressPercent": 100, "remainingSec": 0, "status": "passed", "detail": res_str or "NVMe 自检完成，未发现错误"}
-            if res_val in (1, 2):
-                return {"running": False, "progressPercent": 100, "remainingSec": 0, "status": "aborted", "detail": res_str or "NVMe 自检已中止"}
-            if isinstance(res_val, int):
-                return {"running": False, "progressPercent": 100, "remainingSec": 0, "status": "failed", "detail": res_str or "NVMe 自检异常"}
+            nvme_type_match = _nvme_log_entry_matches_test_type(nvme_table[0], test_type)
+            if nvme_type_match is True and (observed_running or log_changed):
+                res_dict = _as_dict(nvme_table[0].get("self_test_result"))
+                res_val = res_dict.get("value")
+                res_str = str(res_dict.get("string") or "").strip()
+                if res_val == 0:
+                    return {
+                        "running": False,
+                        "observedRunning": False,
+                        "progressPercent": 100,
+                        "remainingSec": 0,
+                        "status": "passed",
+                        "detail": res_str or "NVMe 自检完成，未发现错误",
+                    }
+                if res_val in (1, 2):
+                    return {
+                        "running": False,
+                        "observedRunning": False,
+                        "progressPercent": 100,
+                        "remainingSec": 0,
+                        "status": "aborted",
+                        "detail": res_str or "NVMe 自检已中止",
+                    }
+                if isinstance(res_val, int):
+                    return {
+                        "running": False,
+                        "observedRunning": False,
+                        "progressPercent": 100,
+                        "remainingSec": 0,
+                        "status": "failed",
+                        "detail": res_str or "NVMe 自检异常",
+                    }
 
-    # Fallback: estimate elapsed time if smartctl gave empty/unparseable status
+    # Fallback: keep waiting until estimated duration elapses when no attributable round result yet
     elapsed_sec = max(0.0, (now_ms - started_at_ms) / 1000.0)
     if elapsed_sec < max(5.0, float(estimated_duration_sec)):
         progress = max(0, min(95, int((elapsed_sec / max(1.0, float(estimated_duration_sec))) * 100)))
         rem_sec = max(1, int(estimated_duration_sec - elapsed_sec))
         return {
             "running": True,
+            "observedRunning": False,
             "progressPercent": progress,
             "remainingSec": rem_sec,
             "status": "running",
@@ -1730,10 +1813,11 @@ def _parse_smart_selftest_progress(
         }
     return {
         "running": False,
+        "observedRunning": False,
         "progressPercent": 100,
         "remainingSec": 0,
         "status": "unknown",
-        "detail": "无法读取自检结果（结果未确认）" if read_failed else "未识别到设备自检结果（结果未确认）",
+        "detail": "无法读取自检结果（结果未确认）" if read_failed else "未识别到本轮自检结果（结果未确认）",
     }
 
 
@@ -1860,6 +1944,25 @@ class SmartSelfTestManager:
             payload = {}
         return _parse_smart_power_state(rc, payload)
 
+    def _probe_selftest_log_baseline(self, device_path: str) -> str | None:
+        rc, out, _err = self.cmd_runner(
+            [self.smartctl_bin, "-n", "standby,0,2", "-l", "selftest", "-j", device_path],
+            8.0,
+        )
+        if rc != 0 or not out.strip():
+            return None
+        try:
+            payload = json.loads(out)
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        return _extract_selftest_log_fingerprint(payload)
+
+    @staticmethod
+    def _public_active_record(rec: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in rec.items() if not k.startswith("_")}
+
     def _notify_test(
         self,
         disk_name: str,
@@ -1933,6 +2036,8 @@ class SmartSelfTestManager:
                 elif not confirm_wake:
                     raise StandbyConfirmRequiredError(device_path, power_state=power_state)
 
+            baseline_fp = self._probe_selftest_log_baseline(device_path) if power_state == "active" else None
+
             rc, out, err = self.cmd_runner([self.smartctl_bin, "-t", test_type, device_path], 10.0)
             if rc != 0:
                 detail_msg = (err or out or f"smartctl exited with code {rc}").strip()[:240]
@@ -1961,6 +2066,8 @@ class SmartSelfTestManager:
                 "estimatedDurationSec": est_sec,
                 "remainingSec": est_sec,
                 "detail": f"已启动 {'快速' if test_type == 'short' else '扩展'}自检",
+                "_observedRunning": False,
+                "_baselineLogFingerprint": baseline_fp,
             }
             with self._state_lock:
                 self._active_tests[device_path] = active_record
@@ -1981,7 +2088,7 @@ class SmartSelfTestManager:
                 source=source,
                 persist=True,
             )
-            return {"skipped": False, "test": copy_snapshot(active_record)}
+            return {"skipped": False, "test": copy_snapshot(self._public_active_record(active_record))}
 
     def abort_test(self, raw_device: Any) -> dict[str, Any]:
         disk_name = _normalize_physical_disk_name(raw_device)
@@ -2059,6 +2166,8 @@ class SmartSelfTestManager:
                 now_ms,
                 int(item.get("estimatedDurationSec") or 120),
                 read_failed=(rc != 0),
+                observed_running=bool(item.get("_observedRunning", False)),
+                baseline_log_fingerprint=item.get("_baselineLogFingerprint"),
             )
             if parsed["running"]:
                 with self._state_lock:
@@ -2068,6 +2177,8 @@ class SmartSelfTestManager:
                         cur["remainingSec"] = parsed["remainingSec"]
                         cur["updatedAtMs"] = now_ms
                         cur["detail"] = parsed["detail"]
+                        if parsed.get("observedRunning"):
+                            cur["_observedRunning"] = True
                 self._notify_test(
                     disk_name,
                     item["testType"],
@@ -2203,7 +2314,9 @@ class SmartSelfTestManager:
     def status(self) -> dict[str, Any]:
         with self._state_lock:
             return {
-                "active": copy_snapshot(self._active_tests),
+                "active": copy_snapshot(
+                    {k: self._public_active_record(v) for k, v in self._active_tests.items()}
+                ),
                 "history": copy_snapshot(self._history),
                 "schedule": copy_snapshot(self._schedule),
             }
@@ -2808,6 +2921,8 @@ class DeviceMonitorBackend:
         self._drive_probe_lock = threading.Lock()
         self._drive_cache: dict[str, Any] | None = None
         self._drive_cache_clock: float | None = None
+        self._bg_drive_cache: dict[str, Any] | None = None
+        self._bg_drive_cache_clock: float | None = None
 
         self._docker_lock = threading.Lock()
         self._docker_probe_lock = threading.Lock()
@@ -2870,6 +2985,12 @@ class DeviceMonitorBackend:
                 and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
             ):
                 return copy_snapshot(self._drive_cache)
+            if (
+                self._bg_drive_cache is not None
+                and self._bg_drive_cache_clock is not None
+                and (now_bt - self._bg_drive_cache_clock) < self.drive_ttl_sec
+            ):
+                return copy_snapshot(self._bg_drive_cache)
             return None
 
     def run_diagnostics_tick(self) -> None:
@@ -3121,6 +3242,15 @@ class DeviceMonitorBackend:
             "points": points,
         }
 
+    @staticmethod
+    def _supports_strict_ata_nocheck(disk_name: str, blk: dict[str, Any]) -> bool:
+        """Return True only when smartctl -n standby,0,2 (STATUS2) can guarantee non-waking
+        exit on unknown/unsupported power mode. Per smartctl(8), STATUS2 applies to ATA only."""
+        if "tran" in blk:
+            tran = str(blk.get("tran") or "").strip().lower()
+            return tran in ("sata", "ata")
+        return bool(re.fullmatch(r"sd[a-z]+", disk_name))
+
     def collect_drives(self, force: bool = False, *, strict_nocheck: bool = False) -> dict[str, Any]:
         if not force:
             now_bt = self.clock()
@@ -3131,6 +3261,13 @@ class DeviceMonitorBackend:
                     and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
                 ):
                     return copy_snapshot(self._drive_cache)
+                if (
+                    strict_nocheck
+                    and self._bg_drive_cache is not None
+                    and self._bg_drive_cache_clock is not None
+                    and (now_bt - self._bg_drive_cache_clock) < self.drive_ttl_sec
+                ):
+                    return copy_snapshot(self._bg_drive_cache)
 
         with self._drive_probe_lock:
             if not force:
@@ -3142,9 +3279,16 @@ class DeviceMonitorBackend:
                         and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
                     ):
                         return copy_snapshot(self._drive_cache)
+                    if (
+                        strict_nocheck
+                        and self._bg_drive_cache is not None
+                        and self._bg_drive_cache_clock is not None
+                        and (now_bt - self._bg_drive_cache_clock) < self.drive_ttl_sec
+                    ):
+                        return copy_snapshot(self._bg_drive_cache)
 
             rc, out, _err = self.cmd_runner(
-                ["lsblk", "-b", "-J", "-o", "NAME,TYPE,SIZE,MODEL,SERIAL,ROTA"],
+                ["lsblk", "-b", "-J", "-o", "NAME,TYPE,SIZE,MODEL,SERIAL,ROTA,TRAN"],
                 5.0,
             )
             if rc != 0 or not out.strip():
@@ -3187,22 +3331,30 @@ class DeviceMonitorBackend:
                 name = str(blk.get("name") or "")
                 if blk.get("type") != "disk" or not PHYSICAL_DISK_RE.fullmatch(name):
                     continue
-                s_rc, s_out, _s_err = self.cmd_runner(
-                    [self.smartctl_bin, "-n", nocheck_arg, "-H", "-A", "-i", "-j", f"/dev/{name}"],
-                    8.0,
-                )
-                try:
-                    smart = json.loads(s_out) if s_out.strip() else {}
-                except (json.JSONDecodeError, ValueError, RecursionError):
-                    smart = {}
-                if not isinstance(smart, dict):
-                    smart = {}
+                if strict_nocheck and not self._supports_strict_ata_nocheck(name, blk):
+                    # Non-ATA transports (e.g. NVMe/USB/unknown) have no smartctl STATUS2
+                    # non-waking guarantee; skip deep SMART read during unattended background sampling.
+                    smart: dict[str, Any] = {}
+                    power_state = "unknown"
+                    standby = False
+                    ignore_smart = True
+                else:
+                    s_rc, s_out, _s_err = self.cmd_runner(
+                        [self.smartctl_bin, "-n", nocheck_arg, "-H", "-A", "-i", "-j", f"/dev/{name}"],
+                        8.0,
+                    )
+                    try:
+                        smart = json.loads(s_out) if s_out.strip() else {}
+                    except (json.JSONDecodeError, ValueError, RecursionError):
+                        smart = {}
+                    if not isinstance(smart, dict):
+                        smart = {}
 
-                power_state = _parse_smart_power_state(s_rc, smart)
-                standby = power_state == "standby"
-                ignore_smart = standby or (strict_nocheck and power_state != "active")
-                if not standby and s_rc not in (0, 2) and not smart:
-                    _dm_log(self.logger, logging.WARNING, "drive_probe_failed", cmd="smartctl", device=name, rc=s_rc)
+                    power_state = _parse_smart_power_state(s_rc, smart)
+                    standby = power_state == "standby"
+                    ignore_smart = standby or (strict_nocheck and power_state != "active")
+                    if not standby and s_rc not in (0, 2) and not smart:
+                        _dm_log(self.logger, logging.WARNING, "drive_probe_failed", cmd="smartctl", device=name, rc=s_rc)
                 raw_cap = _as_dict(smart.get("user_capacity")).get("bytes")
                 if raw_cap is None:
                     raw_cap = blk.get("size")
@@ -3290,8 +3442,12 @@ class DeviceMonitorBackend:
                 "items": items,
             }
             with self._drive_lock:
-                self._drive_cache = payload
-                self._drive_cache_clock = finish_bt
+                if strict_nocheck:
+                    self._bg_drive_cache = payload
+                    self._bg_drive_cache_clock = finish_bt
+                else:
+                    self._drive_cache = payload
+                    self._drive_cache_clock = finish_bt
             return copy_snapshot(payload)
 
     def _get_docker_stats(self) -> tuple[dict[str, dict[str, str]], int | None]:

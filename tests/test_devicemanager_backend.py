@@ -955,7 +955,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 commands.append(list(cmd))
                 if cmd[0] == "lsblk":
                     return (0, lsblk_json, "")
-                if "-l" in cmd and "selftest" in cmd and "-j" in cmd:
+                if "-c" in cmd and "-l" in cmd and "selftest" in cmd and "-j" in cmd:
                     dev = cmd[-1]
                     if dev == "/dev/sda":
                         if ata_poll_stage[0] == 0:
@@ -986,6 +986,8 @@ class DeviceManagerBackendTest(unittest.TestCase):
                                 "current_self_test_completion_percent": 40,
                             }
                         }), "")
+                if "-l" in cmd and "selftest" in cmd and "-j" in cmd:
+                    return (0, json.dumps({"ata_smart_self_test_log": {"standard": {"table": []}}}), "")
                 if "-n" in cmd and "standby,0,2" in cmd:
                     dev = cmd[-1]
                     if dev == "/dev/sdb":
@@ -1617,7 +1619,8 @@ class DeviceManagerBackendTest(unittest.TestCase):
         self.assertEqual(parsed_reset["status"], "aborted")
         self.assertNotEqual(parsed_reset["status"], "passed")
 
-        # 2. No explicit interruption, but table[0] belongs to a prior Short test while current run is Extended -> unknown
+        # 2. No explicit interruption, but table[0] belongs to a prior Short test while current run is Extended:
+        #    keeps waiting before timeout, and resolves to unknown (never passed) after timeout
         mismatched_log_payload = {
             "ata_smart_data": {
                 "self_test": {
@@ -1636,14 +1639,19 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 }
             },
         }
-        parsed_mismatch = dm._parse_smart_selftest_progress(
+        parsed_mismatch_early = dm._parse_smart_selftest_progress(
             mismatched_log_payload, "long", started_ms, now_ms, 3600
         )
-        self.assertFalse(parsed_mismatch["running"])
-        self.assertEqual(parsed_mismatch["status"], "unknown")
-        self.assertNotEqual(parsed_mismatch["status"], "passed")
+        self.assertTrue(parsed_mismatch_early["running"])
+        self.assertNotEqual(parsed_mismatch_early["status"], "passed")
+        parsed_mismatch_timeout = dm._parse_smart_selftest_progress(
+            mismatched_log_payload, "long", started_ms, started_ms + 3700 * 1000, 3600
+        )
+        self.assertFalse(parsed_mismatch_timeout["running"])
+        self.assertEqual(parsed_mismatch_timeout["status"], "unknown")
+        self.assertNotEqual(parsed_mismatch_timeout["status"], "passed")
 
-        # 3. Attributable Extended offline passed entry -> passed
+        # 3. Attributable Extended offline passed entry (new vs pre-start baseline or after observed running) -> passed
         matched_log_payload = {
             "ata_smart_data": {
                 "self_test": {
@@ -1662,11 +1670,166 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 }
             },
         }
-        parsed_match = dm._parse_smart_selftest_progress(
-            matched_log_payload, "long", started_ms, now_ms, 3600
+        empty_baseline = dm._extract_selftest_log_fingerprint(
+            {"ata_smart_self_test_log": {"standard": {"table": []}}}
         )
-        self.assertFalse(parsed_match["running"])
-        self.assertEqual(parsed_match["status"], "passed")
+        parsed_match_new = dm._parse_smart_selftest_progress(
+            matched_log_payload,
+            "long",
+            started_ms,
+            now_ms,
+            3600,
+            baseline_log_fingerprint=empty_baseline,
+        )
+        self.assertFalse(parsed_match_new["running"])
+        self.assertEqual(parsed_match_new["status"], "passed")
+
+        parsed_match_observed = dm._parse_smart_selftest_progress(
+            matched_log_payload,
+            "long",
+            started_ms,
+            now_ms,
+            3600,
+            observed_running=True,
+        )
+        self.assertFalse(parsed_match_observed["running"])
+        self.assertEqual(parsed_match_observed["status"], "passed")
+
+        # Pre-existing Extended offline entry unchanged from baseline with no observed running -> never passed
+        same_baseline = dm._extract_selftest_log_fingerprint(matched_log_payload)
+        parsed_stale_same_type = dm._parse_smart_selftest_progress(
+            matched_log_payload,
+            "long",
+            started_ms,
+            started_ms + 3700 * 1000,
+            3600,
+            observed_running=False,
+            baseline_log_fingerprint=same_baseline,
+        )
+        self.assertFalse(parsed_stale_same_type["running"])
+        self.assertEqual(parsed_stale_same_type["status"], "unknown")
+
+    def test_smart_selftest_round_attribution_empty_history_and_untyped_logs(self) -> None:
+        # 1. 1-hour extended ATA self-test polled after 2.1s with value=0, passed=true and empty history
+        #    must NOT immediately report passed; keeps waiting and becomes unknown after timeout without succeeded notif.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            now = [1700000000.0]
+            notifications: list[dict[str, Any]] = []
+
+            class _FakeNotifier:
+                def upsert(self, task_id: str, **kwargs: Any) -> None:
+                    notifications.append({"task_id": task_id, **kwargs})
+
+            lsblk_json = json.dumps({
+                "blockdevices": [{"name": "sda", "type": "disk", "model": "WDC", "tran": "sata"}]
+            })
+            ata_never_run_payload = json.dumps({
+                "ata_smart_data": {
+                    "self_test": {
+                        "status": {"value": 0, "string": "completed without error", "passed": True}
+                    }
+                },
+                "ata_smart_self_test_log": {"standard": {"table": []}},
+            })
+
+            def _runner_empty(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+                if cmd[0] == "lsblk":
+                    return (0, lsblk_json, "")
+                if "-l" in cmd and "selftest" in cmd:
+                    return (0, ata_never_run_payload, "")
+                if "-n" in cmd and "standby,0,2" in cmd:
+                    return (0, json.dumps({"power_mode": {"name": "ACTIVE or IDLE"}}), "")
+                if "-t" in cmd:
+                    return (0, "Testing has begun.\nPlease wait 60 minutes for test to complete.\n", "")
+                return (1, "", "unsupported")
+
+            mgr = dm.SmartSelfTestManager(
+                state_dir,
+                cmd_runner=_runner_empty,
+                wall_clock=lambda: now[0],
+                notifier=_FakeNotifier(),
+            )
+            mgr.start_test("sda", "long")
+            # First poll only 2.1s later: must keep waiting, never immediately passed
+            now[0] += 2.1
+            mgr.poll_active_tests()
+            st_early = mgr.status()
+            self.assertIn("/dev/sda", st_early["active"])
+            self.assertEqual(st_early["history"], [])
+            self.assertNotIn("succeeded", [n.get("status") for n in notifications])
+
+            # After 1-hour timeout with still no round evidence: unknown, never succeeded
+            now[0] += 3700.0
+            mgr.poll_active_tests()
+            st_done = mgr.status()
+            self.assertEqual(st_done["active"], {})
+            self.assertEqual(st_done["history"][0]["status"], "unknown")
+            self.assertNotIn("succeeded", [n.get("status") for n in notifications])
+            self.assertEqual(notifications[-1]["status"], "interrupted")
+
+        # 2. Untyped ATA & NVMe old logs (type matcher returns None) must NEVER be marked passed
+        started_ms = 1700000000000
+        untyped_ata = {
+            "ata_smart_data": {
+                "self_test": {"status": {"value": 0, "string": "completed without error", "passed": True}}
+            },
+            "ata_smart_self_test_log": {
+                "standard": {
+                    "table": [
+                        {"status": {"value": 0, "string": "Completed without error", "passed": True}, "lifetime_hours": 50}
+                    ]
+                }
+            },
+        }
+        untyped_nvme = {
+            "nvme_self_test_log": {
+                "current_self_test_operation": {"value": 0, "string": "No device self-test operation in progress"},
+                "table": [
+                    {"self_test_result": {"value": 0, "string": "Operation completed without error"}, "power_on_hours": 50}
+                ],
+            }
+        }
+        for label, payload in (("ata_untyped", untyped_ata), ("nvme_untyped", untyped_nvme)):
+            with self.subTest(case=label):
+                early = dm._parse_smart_selftest_progress(
+                    payload, "long", started_ms, started_ms + 2100, 3600
+                )
+                self.assertTrue(early["running"])
+                self.assertNotEqual(early["status"], "passed")
+                timed_out = dm._parse_smart_selftest_progress(
+                    payload, "long", started_ms, started_ms + 3700 * 1000, 3600
+                )
+                self.assertFalse(timed_out["running"])
+                self.assertEqual(timed_out["status"], "unknown")
+                self.assertNotEqual(timed_out["status"], "passed")
+
+        # 3. Newly added NVMe log entry with matching type vs pre-start baseline -> passed
+        nvme_before = dm._extract_selftest_log_fingerprint(
+            {"nvme_self_test_log": {"table": []}}
+        )
+        nvme_after = {
+            "nvme_self_test_log": {
+                "current_self_test_operation": {"value": 0, "string": "No device self-test operation in progress"},
+                "table": [
+                    {
+                        "self_test_code": {"value": 2, "string": "Extended device self-test operation"},
+                        "self_test_result": {"value": 0, "string": "Operation completed without error"},
+                        "power_on_hours": 51,
+                    }
+                ],
+            }
+        }
+        parsed_nvme_new = dm._parse_smart_selftest_progress(
+            nvme_after,
+            "long",
+            started_ms,
+            started_ms + 30000,
+            3600,
+            baseline_log_fingerprint=nvme_before,
+        )
+        self.assertFalse(parsed_nvme_new["running"])
+        self.assertEqual(parsed_nvme_new["status"], "passed")
 
     def test_smart_selftest_unconfirmed_result_never_marked_passed(self) -> None:
         cases = [
@@ -1815,6 +1978,94 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 self.assertEqual(backend.alerts.status()["activeAlerts"], [])
             finally:
                 backend.close()
+
+    def test_nvme_background_strict_sampling_does_not_alter_details_in_either_order(self) -> None:
+        # Same synthetic NVMe device (42°C, smart passed, no ATA power_mode) tested in both call orders:
+        # Order 1: background run_diagnostics_tick() first -> get_details() second
+        # Order 2: get_details() first -> background run_diagnostics_tick() second -> get_details() third
+        lsblk_json = json.dumps({
+            "blockdevices": [
+                {
+                    "name": "nvme0n1",
+                    "type": "disk",
+                    "size": 1000204886016,
+                    "model": "NVMe SSD 1TB",
+                    "serial": "NVME-001",
+                    "rota": False,
+                    "tran": "nvme",
+                }
+            ]
+        })
+        nvme_smart_json = json.dumps({
+            "model_name": "NVMe SSD 1TB",
+            "serial_number": "NVME-001",
+            "temperature": {"current": 42},
+            "smart_status": {"passed": True},
+        })
+
+        def _make_backend(root: Path, smart_calls: list[list[str]]) -> tuple[dm.DeviceMonitorBackend, FakeClock]:
+            clock = FakeClock(boottime=1000.0, walltime=1700000000.0)
+
+            def _runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+                if cmd[0] == "lsblk":
+                    return (0, lsblk_json, "")
+                if "smartctl" in cmd[0]:
+                    smart_calls.append(list(cmd))
+                    return (0, nvme_smart_json, "")
+                return (1, "", "unsupported")
+
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                pool_mount=root / "pool0",
+                cmd_runner=_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                drive_ttl_sec=300,
+            )
+            return backend, clock
+
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            # Order 1: background first, then interactive get_details()
+            calls_bg_first: list[list[str]] = []
+            b1, _c1 = _make_backend(Path(tmp1), calls_bg_first)
+            try:
+                b1.run_diagnostics_tick()
+                # Background strict sampling MUST skip deep SMART read on non-ATA NVMe
+                self.assertEqual(calls_bg_first, [])
+                # Interactive details must NOT hit the unsampled background cache; it must query and show 42°C
+                det1 = b1.get_details()
+                self.assertEqual(len(calls_bg_first), 1)
+                self.assertIn("standby,0", calls_bg_first[0])
+                nvme1 = det1["drives"]["items"][0]
+                self.assertEqual(nvme1["device"], "/dev/nvme0n1")
+                self.assertEqual(nvme1["temperatureCelsius"], 42.0)
+                self.assertTrue(nvme1["smartPassed"])
+                self.assertTrue(nvme1["smartAvailable"])
+            finally:
+                b1.close()
+
+            # Order 2: interactive get_details() first, then background tick, then get_details() again
+            calls_det_first: list[list[str]] = []
+            b2, c2 = _make_backend(Path(tmp2), calls_det_first)
+            try:
+                det2_first = b2.get_details()
+                self.assertEqual(len(calls_det_first), 1)
+                nvme2 = det2_first["drives"]["items"][0]
+                self.assertEqual(nvme2["device"], "/dev/nvme0n1")
+                self.assertEqual(nvme2["temperatureCelsius"], 42.0)
+                self.assertTrue(nvme2["smartPassed"])
+                self.assertTrue(nvme2["smartAvailable"])
+
+                # Background tick within TTL reuses fresh interactive cache with 0 extra smartctl calls
+                c2.advance(30.0)
+                b2.run_diagnostics_tick()
+                self.assertEqual(len(calls_det_first), 1)
+
+                det2_after = b2.get_details()
+                self.assertEqual(det2_after["drives"]["items"][0]["temperatureCelsius"], 42.0)
+                self.assertEqual(det2_after["drives"]["items"], det1["drives"]["items"])
+            finally:
+                b2.close()
 
 
 if __name__ == "__main__":
