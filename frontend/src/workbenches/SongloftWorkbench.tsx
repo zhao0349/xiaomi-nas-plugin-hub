@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useRef, useState } from 'react';
 import {
   SegmentedControl,
   SegmentedTabPanel,
@@ -6,8 +6,8 @@ import {
   segmentedTabId,
 } from '../components/SegmentedControl';
 import { SongloftSettings } from './songloft/Settings';
-import { SongloftLibrary } from './songloft/Library';
-import { createSongloftReads, SongloftReads, useRead, type EngineState } from './songloft/client';
+import { SongloftLibrary, useSongloftSpeakers } from './songloft/Library';
+import { createSongloftReads, removeAccountFromReads, SongloftReads, useRead, type EngineState } from './songloft/client';
 import './songloft/songloft.css';
 
 type Mode = 'cloud' | 'local';
@@ -20,6 +20,7 @@ export function SongloftWorkbench() {
 }
 
 function SongloftPages() {
+  const cache = useContext(SongloftReads)!;
   const [lastMode, setLastMode] = useState<Mode | null>(() => {
     try {
       const saved = localStorage.getItem('xmhub-songloft-mode');
@@ -36,6 +37,11 @@ function SongloftPages() {
   const mode = lastMode || 'cloud';
   const selected = page || (!lastMode && state && (!state.running || !state.libraryPath) ? 'settings' : mode);
   const musicVisible = selected !== 'settings' && (state ? state.running : Boolean((lastMode || page) && !error));
+  const speakers = useSongloftSpeakers();
+  const onLogout = (accountId: string) => {
+    removeAccountFromReads(cache, accountId);
+    speakers.removeAccount(accountId);
+  };
   const lastMusicRevision = useRef<number | null>(null);
   useEffect(() => { if (musicVisible) lastMusicRevision.current = revision; }, [musicVisible, revision]);
   useEffect(() => {
@@ -65,7 +71,7 @@ function SongloftPages() {
       hidden={!musicVisible}
     >
       <SongloftLibrary local={mode === 'local'} visible={musicVisible} revision={musicVisible ? revision : lastMusicRevision.current!}
-        deviceRevision={deviceRevision} refresh={refresh} openSettings={() => navigate('settings', true)}
+        deviceRevision={deviceRevision} speakers={speakers} refresh={refresh} openSettings={() => navigate('settings', true)}
         switchMode={targetMode => navigate(targetMode)} />
     </SegmentedTabPanel>}
     {!state ? !musicVisible && (error
@@ -76,7 +82,7 @@ function SongloftPages() {
         </section>)
       : selected === 'settings' ? <SegmentedTabPanel idPrefix="sl-page" optionId="settings">
           <SongloftSettings state={state} mode={mode} accountSetup={accountSetup} revision={revision}
-            refresh={refresh} refreshDevices={refreshDevices} openMusic={() => navigate(mode)} />
+            refresh={refresh} refreshDevices={refreshDevices} onLogout={onLogout} openMusic={() => navigate(mode)} />
         </SegmentedTabPanel>
       : !state.running && <section className="sl-card" role="tabpanel"
           id={segmentedPanelId('sl-page', selected)} aria-labelledby={segmentedTabId('sl-page', selected)}>
