@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -112,4 +113,41 @@ class DocsHygieneTest(unittest.TestCase):
                 self.assertTrue(
                     any(expected_msg in err for err in errors),
                     f"expected '{expected_msg}' in errors for {label}, got {errors}",
+                )
+
+    def test_sdk_release_docs_match_published_releases(self) -> None:
+        ext_doc = (REPO_ROOT / "docs" / "EXTENSION_DEVELOPMENT.md").read_text(encoding="utf-8")
+        self.assertNotRegex(
+            ext_doc,
+            r"sdk-vX\.Y\.Z[^\n]*从\s*`?1\.6\.0`?\s*起步",
+            "docs/EXTENSION_DEVELOPMENT.md must not claim standalone sdk-vX.Y.Z tags start at 1.6.0",
+        )
+        self.assertRegex(
+            ext_doc,
+            r"sdk-vX\.Y\.Z[^\n]*从\s*`?1\.6\.1`?\s*起步",
+            "docs/EXTENSION_DEVELOPMENT.md should state standalone sdk-vX.Y.Z tags start at 1.6.1",
+        )
+
+        deploy_lines = (REPO_ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8").splitlines()
+        release_example_lines = [
+            line for line in deploy_lines if "docs/releases/<标签>.md" in line
+        ]
+        self.assertTrue(
+            release_example_lines,
+            "expected docs/releases/<标签>.md example line in docs/DEPLOYMENT.md",
+        )
+
+        releases_dir = REPO_ROOT / "docs" / "releases"
+        cited_files: list[str] = []
+        for line in release_example_lines:
+            cited_files.extend(re.findall(r"`([A-Za-z0-9._-]+\.md)`", line))
+        self.assertTrue(
+            cited_files,
+            "expected at least one release note filename example on the docs/releases/<标签>.md line",
+        )
+        for filename in cited_files:
+            with self.subTest(release_note=filename):
+                self.assertTrue(
+                    (releases_dir / filename).is_file(),
+                    f"docs/DEPLOYMENT.md cites missing release note example: docs/releases/{filename}",
                 )
