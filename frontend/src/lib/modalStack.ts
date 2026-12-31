@@ -122,7 +122,7 @@ export function nextModalTabStop(
   if (controls.length === 0) {
     return container;
   }
-  if (!activeEl || !container.contains(activeEl)) {
+  if (!activeEl || activeEl === container || !container.contains(activeEl)) {
     return controls[shiftKey ? controls.length - 1 : 0];
   }
   const currentIndex = controls.indexOf(activeEl);
@@ -177,57 +177,54 @@ export function trapModalTabKey(
   return true;
 }
 
-/**
- * Resolves a manual focus wrap target ONLY when Tab / Shift+Tab would escape the container
- * (first/last boundary, outside focus, tabindex=-1 without an in-direction neighbor, or empty container).
- * Returns `null` for internal Tab navigation so the native browser handles focus movement and scrolling.
- */
-export function resolveModalTabWrapTarget(
-  container: HTMLElement,
-  activeEl: HTMLElement | null,
-  shiftKey: boolean,
-): HTMLElement | null {
-  return nextModalTabStop(container, activeEl, shiftKey);
-}
-
-/**
- * Returns true when focus has dropped out of the active layer to the document root/body,
- * ShadowRoot host, null, or a disconnected element.
- */
+/** Returns true when keyboard focus has dropped out to document.body,
+ * document.documentElement, a ShadowRoot host, a disconnected node, or null. */
 export function isFocusLost(
-  activeEl: Element | null | undefined,
-  doc: Pick<Document, 'body' | 'documentElement'>,
-  root?: Document | ShadowRoot | null,
+  root: Document | ShadowRoot | null | undefined,
+  doc: Document,
 ): boolean {
-  if (!activeEl) {
+  const active = (root && 'activeElement' in root ? root.activeElement : null) ?? doc.activeElement;
+  if (!active || active === doc.body || active === doc.documentElement) {
     return true;
   }
-  if ('isConnected' in activeEl && activeEl.isConnected === false) {
+  if ('isConnected' in active && active.isConnected === false) {
     return true;
   }
-  if (activeEl === doc.body || activeEl === doc.documentElement) {
-    return true;
-  }
-  if (typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot && activeEl === root.host) {
+  if (typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot && active === root.host) {
     return true;
   }
   return false;
 }
 
-/**
- * Resolves the fallback focus target inside a modal/popover layer after the previously
- * focused control is removed or disabled: picks the nearest remaining visible focusable
- * control by DOM index, or the container itself when no controls remain.
- */
+/** Choose the nearest enabled tabbable control inside container when a focused
+ * descendant is disabled or unmounted, falling back to container (tabIndex=-1). */
 export function resolveModalFocusFallback(
   container: HTMLElement,
+  lastFocusedEl: HTMLElement | null,
   lastFocusedIndex: number,
 ): HTMLElement {
   const controls = tabbableControls(container);
   if (controls.length === 0) {
     return container;
   }
-  const clampedIndex =
-    lastFocusedIndex < 0 ? 0 : Math.min(lastFocusedIndex, controls.length - 1);
-  return controls[clampedIndex];
+  if (lastFocusedEl && lastFocusedEl.isConnected && container.contains(lastFocusedEl)) {
+    if (controls.includes(lastFocusedEl)) {
+      return lastFocusedEl;
+    }
+    const following = controls.find(
+      (el) => Boolean(lastFocusedEl.compareDocumentPosition(el) & DOCUMENT_POSITION_FOLLOWING),
+    );
+    if (following) {
+      return following;
+    }
+    for (let i = controls.length - 1; i >= 0; i -= 1) {
+      if (lastFocusedEl.compareDocumentPosition(controls[i]) & DOCUMENT_POSITION_PRECEDING) {
+        return controls[i];
+      }
+    }
+  }
+  if (lastFocusedIndex >= 0) {
+    return controls[Math.min(lastFocusedIndex, controls.length - 1)];
+  }
+  return controls[0];
 }

@@ -1,11 +1,9 @@
 import React, { useCallback, useEffect, useRef } from 'react';
-import {
-  getVisibleFocusableElements,
-  isElementDisabledOrHidden,
-} from '../lib/focusable';
+import { isElementDisabledOrHidden } from '../lib/focusable';
 import {
   isFocusLost,
   resolveModalFocusFallback,
+  tabbableControls,
   trapModalTabKey,
 } from '../lib/modalStack';
 import {
@@ -17,7 +15,7 @@ import {
 let activeTransientModalStack: string[] = [];
 let nextTransientLayerGen = 0;
 const transientLayerGenerations = new Map<string, number>();
-let lastAutoFallbackFocusEl: HTMLElement | null = null;
+let lastRecoveredFocusTarget: HTMLElement | null = null;
 
 export function registerTransientModalLayer(layerId: string): () => void {
   const gen = ++nextTransientLayerGen;
@@ -35,30 +33,79 @@ export function isTransientModalLayerTop(layerId: string): boolean {
   return isTopTransientModalLayer(activeTransientModalStack, layerId);
 }
 
+export function getActiveElementInRoot(node: Node | null | undefined): HTMLElement | null {
+  if (!node) {
+    return typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+  }
+  const root = node.getRootNode?.() as Document | ShadowRoot | undefined;
+  const doc = node.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+  return ((root && 'activeElement' in root ? root.activeElement : null) ??
+    doc?.activeElement ??
+    null) as HTMLElement | null;
+}
+
 export function hasOpenTransientModalLayer(): boolean {
   return activeTransientModalStack.length > 0;
 }
 
 // A user can focus the next control before the closing modal's animation frame.
-// Only retry restoration if removing the modal actually left focus nowhere
-// (or on an automatic container fallback that has not been overridden by user navigation).
+// Only retry restoration if removing the modal actually left focus nowhere,
+// or if focus is only held by shared modal fallback recovery.
 export function focusIfLost(target: HTMLElement | null) {
   if (!target?.isConnected || typeof target.focus !== 'function') return;
   const root = target.getRootNode() as Document | ShadowRoot;
   const doc = target.ownerDocument;
-  const active = root.activeElement ?? doc.activeElement;
+  const active = (root && 'activeElement' in root ? root.activeElement : null) ?? doc.activeElement;
   if (
-    isFocusLost(active, doc, root) ||
-    (lastAutoFallbackFocusEl !== null &&
-      active === lastAutoFallbackFocusEl &&
-      target !== lastAutoFallbackFocusEl)
+    isFocusLost(root, doc) ||
+    (lastRecoveredFocusTarget !== null &&
+      active === lastRecoveredFocusTarget &&
+      target !== lastRecoveredFocusTarget)
   ) {
-    lastAutoFallbackFocusEl = null;
+    lastRecoveredFocusTarget = null;
     target.focus({ preventScroll: true });
   }
 }
 
 export type ModalKeyboardLayerKind = 'modal' | 'popover' | 'alertdialog';
+
+/**
+ * Performs an explicit focus handoff after an asynchronous state transition
+ * only when the user has not deliberately moved focus to another usable control
+ * while waiting (i.e. focus is still on the initiating control, lost, held by
+ * shared modal fallback recovery, or stranded on a disabled/hidden element).
+ */
+export function focusIfUninterrupted(
+  target: HTMLElement | null,
+  origin: HTMLElement | null = null,
+): boolean {
+  if (!target?.isConnected || typeof target.focus !== 'function') return false;
+  const root = target.getRootNode() as Document | ShadowRoot;
+  const doc = target.ownerDocument;
+  const active = ((root && 'activeElement' in root ? root.activeElement : null) ??
+    doc.activeElement) as HTMLElement | null;
+  if (active === target) {
+    lastRecoveredFocusTarget = null;
+    return true;
+  }
+  const stranded = Boolean(
+    active &&
+      typeof active.matches === 'function' &&
+      (active.matches(':disabled') ||
+        (typeof active.getClientRects === 'function' && active.getClientRects().length === 0)),
+  );
+  const canHandoff =
+    isFocusLost(root, doc) ||
+    (lastRecoveredFocusTarget !== null && active === lastRecoveredFocusTarget) ||
+    (origin !== null && active === origin) ||
+    stranded;
+  if (!canHandoff) {
+    return false;
+  }
+  lastRecoveredFocusTarget = null;
+  target.focus({ preventScroll: true });
+  return true;
+}
 
 export interface UseModalKeyboardFocusOptions {
   layerId: string;
@@ -71,6 +118,7 @@ export interface UseModalKeyboardFocusOptions {
   initialFocus?: 'auto' | 'first' | 'container';
   trapFocus?: boolean;
   restoreFocusOnClose?: boolean;
+  coveredByNestedModal?: boolean;
   onCancel: () => void;
 }
 
@@ -85,6 +133,7 @@ export function useModalKeyboardFocus({
   initialFocus = 'auto',
   trapFocus = true,
   restoreFocusOnClose = true,
+  coveredByNestedModal = false,
   onCancel,
 }: UseModalKeyboardFocusOptions): {
   restoreTriggerFocus: () => void;
@@ -97,8 +146,13 @@ export function useModalKeyboardFocus({
   trapFocusRef.current = trapFocus;
   const restoreFocusOnCloseRef = useRef(restoreFocusOnClose);
   restoreFocusOnCloseRef.current = restoreFocusOnClose;
+  const coveredByNestedModalRef = useRef(coveredByNestedModal);
+  coveredByNestedModalRef.current = coveredByNestedModal;
   const previousActiveElementRef = useRef<HTMLElement | null>(null);
+  const lastFocusedElementRef = useRef<HTMLElement | null>(null);
+  const lastFocusedIndexRef = useRef(-1);
   const restoredDuringOpenRef = useRef(false);
+  const layerGenRef = useRef(0);
   const rootNodeRef = useRef<
     (Document & { getElementById?: (id: string) => HTMLElement | null })
     | (ShadowRoot & { getElementById?: (id: string) => HTMLElement | null })
@@ -121,8 +175,18 @@ export function useModalKeyboardFocus({
     if (!targetEl || !targetEl.isConnected || typeof targetEl.focus !== 'function') {
       return;
     }
+    const restoreGen = layerGenRef.current;
     targetEl.focus({ preventScroll: true });
-    window.requestAnimationFrame(() => focusIfLost(targetEl));
+    window.requestAnimationFrame(() => {
+      const currentTopId = activeTransientModalStack[activeTransientModalStack.length - 1];
+      const currentTopGen = currentTopId
+        ? (transientLayerGenerations.get(currentTopId) ?? Infinity)
+        : 0;
+      if (restoreGen > 0 && currentTopGen >= restoreGen) {
+        return;
+      }
+      focusIfLost(targetEl);
+    });
   }, [dialogRef, triggerElementId, triggerRef]);
 
   useEffect(() => {
@@ -131,6 +195,8 @@ export function useModalKeyboardFocus({
     }
 
     restoredDuringOpenRef.current = false;
+    lastFocusedElementRef.current = null;
+    lastFocusedIndexRef.current = -1;
     const initialRoot = dialogRef.current?.getRootNode?.() as
       | (Document & { getElementById?: (id: string) => HTMLElement | null })
       | (ShadowRoot & { getElementById?: (id: string) => HTMLElement | null })
@@ -142,19 +208,95 @@ export function useModalKeyboardFocus({
       ((initialRoot && 'activeElement' in initialRoot ? initialRoot.activeElement : null) ??
         document.activeElement) as HTMLElement | null;
     const myGen = ++nextTransientLayerGen;
+    layerGenRef.current = myGen;
     transientLayerGenerations.set(layerId, myGen);
     activeTransientModalStack = pushTransientModalLayer(activeTransientModalStack, layerId);
-
-    let disposed = false;
-    let recoveryTimer: number | null = null;
-    let lastFocusedEl: HTMLElement | null = null;
-    let lastFocusedIndex = -1;
 
     const hasContainerGeometry = (el: HTMLElement) =>
       typeof el.getClientRects === 'function' && el.getClientRects().length > 0;
 
-    const getRootAndActive = (container: HTMLElement) => {
-      const currentRoot = (container.getRootNode?.() ?? rootNodeRef.current) as
+    const recordFocusedDescendant = (container: HTMLElement, target: EventTarget | null) => {
+      if (
+        !isTopTransientModalLayer(activeTransientModalStack, layerId) ||
+        coveredByNestedModalRef.current
+      ) {
+        return;
+      }
+      if (!(target instanceof HTMLElement) || target === container || !container.contains(target)) {
+        return;
+      }
+      lastFocusedElementRef.current = target;
+      const controls = tabbableControls(container);
+      const idx = controls.indexOf(target);
+      if (idx >= 0) {
+        lastFocusedIndexRef.current = idx;
+      }
+    };
+
+    let applyingRecoveryFocus = false;
+    let recoveryFrame: number | null = null;
+    const scheduleFocusRecovery = () => {
+      if (
+        recoveryFrame !== null ||
+        !isTopTransientModalLayer(activeTransientModalStack, layerId) ||
+        coveredByNestedModalRef.current
+      ) {
+        return;
+      }
+      recoveryFrame = window.requestAnimationFrame(() => {
+        recoveryFrame = null;
+        const container = dialogRef.current;
+        if (
+          !container ||
+          !container.isConnected ||
+          !isTopTransientModalLayer(activeTransientModalStack, layerId) ||
+          coveredByNestedModalRef.current
+        ) {
+          return;
+        }
+        const currentRoot = (container.getRootNode?.() ?? rootNodeRef.current) as
+          | Document
+          | ShadowRoot
+          | null;
+        const doc = container.ownerDocument ?? document;
+        const activeEl =
+          ((currentRoot && 'activeElement' in currentRoot ? currentRoot.activeElement : null) ??
+            doc.activeElement) as HTMLElement | null;
+        const strandedOnDisabledDescendant = Boolean(
+          activeEl &&
+            activeEl !== container &&
+            container.contains(activeEl) &&
+            isElementDisabledOrHidden(activeEl, hasContainerGeometry(container)),
+        );
+        if (!isFocusLost(currentRoot, doc) && !strandedOnDisabledDescendant) {
+          return;
+        }
+        const fallback = resolveModalFocusFallback(
+          container,
+          strandedOnDisabledDescendant ? activeEl : lastFocusedElementRef.current,
+          lastFocusedIndexRef.current,
+        );
+        if (typeof fallback.focus === 'function') {
+          applyingRecoveryFocus = true;
+          try {
+            fallback.focus({ preventScroll: true });
+            lastRecoveredFocusTarget = fallback;
+            if (fallback !== container) {
+              recordFocusedDescendant(container, fallback);
+            }
+          } finally {
+            applyingRecoveryFocus = false;
+          }
+        }
+      });
+    };
+
+    const focusLayer = () => {
+      const container = dialogRef.current;
+      if (!container || !container.isConnected) {
+        return;
+      }
+      const currentRoot = container.getRootNode?.() as
         | (Document & { getElementById?: (id: string) => HTMLElement | null })
         | (ShadowRoot & { getElementById?: (id: string) => HTMLElement | null })
         | null;
@@ -165,145 +307,28 @@ export function useModalKeyboardFocus({
       const activeEl =
         ((currentRoot && 'activeElement' in currentRoot ? currentRoot.activeElement : null) ??
           doc.activeElement) as HTMLElement | null;
-      return { currentRoot, doc, activeEl };
-    };
-
-    const recordFocus = (target: EventTarget | null) => {
-      const container = dialogRef.current;
-      if (!container || !(target instanceof HTMLElement) || !container.contains(target)) {
-        return;
-      }
-      if (target !== lastAutoFallbackFocusEl) {
-        lastAutoFallbackFocusEl = null;
-      }
-      lastFocusedEl = target;
-      if (target === container) {
-        return;
-      }
-      const controls = getVisibleFocusableElements(container);
-      const idx = controls.indexOf(target);
-      if (idx >= 0) {
-        lastFocusedIndex = idx;
-      }
-    };
-
-    const recoverFocusIfLost = () => {
-      recoveryTimer = null;
-      if (disposed) {
-        return;
-      }
-      const container = dialogRef.current;
-      if (
-        !container ||
-        !container.isConnected ||
-        container.getAttribute('aria-hidden') === 'true' ||
-        !isTopTransientModalLayer(activeTransientModalStack, layerId)
-      ) {
-        return;
-      }
-      const { currentRoot, doc, activeEl } = getRootAndActive(container);
-      const lost = isFocusLost(activeEl, doc, currentRoot);
-      const activeInsideUnavailable =
-        Boolean(activeEl) &&
-        activeEl !== container &&
-        container.contains(activeEl) &&
-        isElementDisabledOrHidden(activeEl as HTMLElement, hasContainerGeometry(container));
-      if (!lost && !activeInsideUnavailable) {
-        return;
-      }
-      const fallback = resolveModalFocusFallback(container, lastFocusedIndex);
-      if (fallback && typeof fallback.focus === 'function') {
-        lastAutoFallbackFocusEl = fallback;
-        fallback.focus();
-        lastFocusedEl = fallback;
-        if (fallback !== container) {
-          const controls = getVisibleFocusableElements(container);
-          const idx = controls.indexOf(fallback);
-          if (idx >= 0) {
-            lastFocusedIndex = idx;
-          }
-        }
-      }
-    };
-
-    const scheduleFocusRecovery = () => {
-      if (disposed || recoveryTimer !== null) {
-        return;
-      }
-      recoveryTimer = window.requestAnimationFrame(recoverFocusIfLost);
-    };
-
-    const handleFocusIn = (event: FocusEvent) => {
-      recordFocus(event.target);
-    };
-
-    const handleFocusOut = (event: FocusEvent) => {
-      const container = dialogRef.current;
-      if (!container || event.relatedTarget !== null) {
-        return;
-      }
-      const target = event.target;
-      if (!(target instanceof HTMLElement) || target === container) {
-        return;
-      }
-      if (isElementDisabledOrHidden(target, hasContainerGeometry(container))) {
-        scheduleFocusRecovery();
-      }
-    };
-
-    const observedContainer = dialogRef.current;
-    let observer: MutationObserver | null = null;
-    if (observedContainer) {
-      observedContainer.addEventListener('focusin', handleFocusIn);
-      observedContainer.addEventListener('focusout', handleFocusOut);
-      if (typeof MutationObserver !== 'undefined') {
-        observer = new MutationObserver(() => {
-          const container = dialogRef.current;
-          if (disposed || !container || !container.isConnected || !lastFocusedEl) {
-            return;
-          }
-          const { currentRoot, doc, activeEl } = getRootAndActive(container);
-          if (
-            isFocusLost(activeEl, doc, currentRoot) ||
-            !lastFocusedEl.isConnected ||
-            (lastFocusedEl !== container &&
-              isElementDisabledOrHidden(lastFocusedEl, hasContainerGeometry(container)))
-          ) {
-            scheduleFocusRecovery();
-          }
-        });
-        observer.observe(observedContainer, {
-          childList: true,
-          subtree: true,
-          attributes: true,
-          attributeFilter: ['disabled', 'hidden', 'inert', 'aria-hidden', 'tabindex'],
-        });
-      }
-    }
-
-    const focusLayer = () => {
-      const container = dialogRef.current;
-      if (!container || !container.isConnected) {
-        return;
-      }
-      const { activeEl } = getRootAndActive(container);
       if (activeEl && container.contains(activeEl)) {
-        recordFocus(activeEl);
+        recordFocusedDescendant(container, activeEl);
+        return;
+      }
+      if (lastFocusedElementRef.current) {
+        scheduleFocusRecovery();
         return;
       }
       if (initialFocus === 'container') {
         container.focus({ preventScroll: true });
-        recordFocus(container);
         return;
       }
-      const focusables = getVisibleFocusableElements(container);
+      const focusables = tabbableControls(container);
       const preferred =
         initialFocus === 'auto'
           ? focusables.find((el) => el.dataset.autofocus === 'true')
           : undefined;
-      const target = preferred ?? focusables[0] ?? container;
-      target.focus({ preventScroll: true });
-      recordFocus(target);
+      const initialTarget = preferred ?? focusables[0] ?? container;
+      initialTarget.focus({ preventScroll: true });
+      if (initialTarget !== container) {
+        recordFocusedDescendant(container, initialTarget);
+      }
     };
 
     // Move focus into popover/alertdialog layers immediately and verify on the next animation frame
@@ -312,13 +337,46 @@ export function useModalKeyboardFocus({
     }
     const focusTimer = window.requestAnimationFrame(focusLayer);
 
+    const observedContainer = dialogRef.current;
+    const handleFocusIn = (event: FocusEvent) => {
+      if (!applyingRecoveryFocus) {
+        lastRecoveredFocusTarget = null;
+      }
+      if (observedContainer) {
+        recordFocusedDescendant(observedContainer, event.target);
+      }
+    };
+    const handleFocusOut = () => {
+      scheduleFocusRecovery();
+    };
+    let mutationObserver: MutationObserver | null = null;
+    if (observedContainer) {
+      const currentActive = getActiveElementInRoot(observedContainer);
+      if (currentActive && observedContainer.contains(currentActive)) {
+        recordFocusedDescendant(observedContainer, currentActive);
+      }
+      observedContainer.addEventListener('focusin', handleFocusIn);
+      observedContainer.addEventListener('focusout', handleFocusOut);
+      if (typeof MutationObserver !== 'undefined') {
+        mutationObserver = new MutationObserver(() => {
+          scheduleFocusRecovery();
+        });
+        mutationObserver.observe(observedContainer, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: ['disabled', 'hidden', 'inert', 'aria-hidden', 'tabindex'],
+        });
+      }
+    }
+
     const handleKeyDown = (event: KeyboardEvent) => {
       if (!isTopTransientModalLayer(activeTransientModalStack, layerId)) {
         return;
       }
 
       if (event.key === 'Escape') {
-        lastAutoFallbackFocusEl = null;
+        lastRecoveredFocusTarget = null;
         event.preventDefault();
         event.stopPropagation();
         if (!disabledRef.current) {
@@ -331,7 +389,7 @@ export function useModalKeyboardFocus({
       }
 
       if (event.key === 'Tab' && trapFocusRef.current && dialogRef.current) {
-        lastAutoFallbackFocusEl = null;
+        lastRecoveredFocusTarget = null;
         trapModalTabKey(dialogRef.current, event);
       }
     };
@@ -340,18 +398,17 @@ export function useModalKeyboardFocus({
     const capturedPrevActive = previousActiveElementRef.current;
     window.addEventListener('keydown', handleKeyDown, true);
     return () => {
-      disposed = true;
       window.cancelAnimationFrame(focusTimer);
-      if (recoveryTimer !== null) {
-        window.cancelAnimationFrame(recoveryTimer);
-        recoveryTimer = null;
+      if (recoveryFrame !== null) {
+        window.cancelAnimationFrame(recoveryFrame);
+        recoveryFrame = null;
       }
-      observer?.disconnect();
+      mutationObserver?.disconnect();
       if (observedContainer) {
         observedContainer.removeEventListener('focusin', handleFocusIn);
         observedContainer.removeEventListener('focusout', handleFocusOut);
-        if (lastAutoFallbackFocusEl && observedContainer.contains(lastAutoFallbackFocusEl)) {
-          lastAutoFallbackFocusEl = null;
+        if (lastRecoveredFocusTarget && observedContainer.contains(lastRecoveredFocusTarget)) {
+          lastRecoveredFocusTarget = null;
         }
       }
       window.removeEventListener('keydown', handleKeyDown, true);
