@@ -227,6 +227,22 @@ def _apply_ledger_journal_op(
             completed_files.pop(key, None)
 
 
+def _journal_has_truncated_tail(raw_bytes: bytes) -> bool:
+    """Return True if the last non-empty line in a ledger journal is truncated or invalid JSON."""
+    if not raw_bytes:
+        return False
+    raw_lines = raw_bytes.split(b"\n")
+    non_empty_indices = [idx for idx, line in enumerate(raw_lines) if line.strip()]
+    if not non_empty_indices:
+        return False
+    last_line = raw_lines[non_empty_indices[-1]]
+    try:
+        json.loads(last_line.decode("utf-8"))
+        return False
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return True
+
+
 def _replay_transfer_ledger_journal(
     raw_bytes: bytes,
     completed_files: dict[str, dict[str, Any]],
@@ -554,26 +570,65 @@ class TransferIoGuard:
     def __init__(self, *, max_state_bytes: int = MAX_UPLOAD_STATE_JSON_BYTES) -> None:
         self.max_state_bytes = max(4096, int(max_state_bytes))
         self._active_ledger: _ShardedTransferLedger | None = None
+        self._ledger_ref_lock = threading.Lock()
+        self._allow_pausing_flush_local = threading.local()
+        self._last_ledger_flush_failed = False
+
+    def is_ledger_flush_live(self) -> bool:
+        return self.is_live()
+
+    def has_pending_ledger_changes(self) -> bool:
+        with self._ledger_ref_lock:
+            ledger = self._active_ledger
+        if ledger is None:
+            return False
+        return ledger.has_pending_changes()
+
+    def has_unflushed_ledger_failure(self) -> bool:
+        with self._ledger_ref_lock:
+            return self._last_ledger_flush_failed
 
     @contextlib.contextmanager
     def bind_transfer_ledger(self, ledger: _ShardedTransferLedger) -> Iterator[None]:
-        prev = self._active_ledger
-        self._active_ledger = ledger
+        with self._ledger_ref_lock:
+            prev = self._active_ledger
+            self._active_ledger = ledger
+            self._last_ledger_flush_failed = False
         try:
             yield
         finally:
+            flush_ok = True
             try:
                 if ledger.has_pending_changes():
-                    ledger.flush()
+                    flush_ok = self.flush_active_ledger(allow_pausing=True)
             except Exception:
-                pass
-            self._active_ledger = prev
+                flush_ok = False
+            with self._ledger_ref_lock:
+                if not flush_ok or ledger.has_pending_changes():
+                    self._last_ledger_flush_failed = True
+                self._active_ledger = prev
 
-    def flush_active_ledger(self) -> bool:
-        ledger = self._active_ledger
+    def flush_active_ledger(self, *, allow_pausing: bool = False) -> bool:
+        with self._ledger_ref_lock:
+            ledger = self._active_ledger
         if ledger is None:
-            return True
-        return ledger.flush()
+            return not self.has_unflushed_ledger_failure()
+        prev_allow = bool(getattr(self._allow_pausing_flush_local, "active", False))
+        if allow_pausing:
+            self._allow_pausing_flush_local.active = True
+        try:
+            ok = bool(ledger.flush()) and not ledger.has_pending_changes()
+            if ok:
+                with self._ledger_ref_lock:
+                    self._last_ledger_flush_failed = False
+            return ok
+        except Exception:
+            with self._ledger_ref_lock:
+                self._last_ledger_flush_failed = True
+            raise
+        finally:
+            if allow_pausing:
+                self._allow_pausing_flush_local.active = prev_allow
 
     def upload_read(self):
         """Standalone transfers don't need account/task quiescence tracking."""
@@ -1067,6 +1122,7 @@ class _ShardedTransferLedger:
         )
         self._journal_bytes: int = initial_journal_bytes
         self._journal_entries: int = 0
+        self._journal_tail_verified: bool = initial_journal_bytes == 0
         if initial_journal_bytes > 0:
             # Existing uncompacted journal on disk may hold deltas for any shard.
             self._dirty_shards.update(range(TRANSFER_LEDGER_SHARD_COUNT))
@@ -1202,6 +1258,7 @@ class _ShardedTransferLedger:
             self._dirty_shards.clear()
             self._journal_bytes = 0
             self._journal_entries = 0
+            self._journal_tail_verified = True
             self._last_flush_mono = time.monotonic()
             return True
 
@@ -1258,6 +1315,7 @@ class _ShardedTransferLedger:
             self._dirty_shards.clear()
             self._journal_bytes = 0
             self._journal_entries = 0
+            self._journal_tail_verified = True
             self._last_flush_mono = time.monotonic()
             return True
 
@@ -1268,6 +1326,22 @@ class _ShardedTransferLedger:
                 return True
             if not self._ensure_header_persisted_locked():
                 return False
+            if not self._journal_tail_verified and self._journal_bytes > 0:
+                existing_raw = self.guard.read_upload_state_bytes(
+                    TRANSFER_LEDGER_JOURNAL_KEY,
+                    upload_state_factory=self.upload_state_factory,
+                )
+                if existing_raw is None:
+                    if not self.guard.is_ledger_flush_live():
+                        return False
+                    self._journal_bytes = 0
+                    self._journal_tail_verified = True
+                elif _journal_has_truncated_tail(existing_raw):
+                    # Compact recovered valid state + pending ops into v2 shards before removing the broken tail,
+                    # so a truncated trailing record can never become an unrecoverable middle record on future appends.
+                    return self.compact()
+                else:
+                    self._journal_tail_verified = True
             batch = self._pending_ops
             encoded_line = _encode_bounded_private_json(
                 {"ops": batch},
@@ -1284,6 +1358,7 @@ class _ShardedTransferLedger:
                 return False
             self._journal_bytes = new_size
             self._journal_entries += len(batch)
+            self._journal_tail_verified = True
             self._pending_ops = []
             self._pending_bytes = 0
             self._pending_transferred_bytes = 0
@@ -5250,6 +5325,9 @@ class CloudSyncBackend:
         self._active_job: tuple[int, str, str, int] | None = None
         self._active_job_guard: TransferIoGuard | None = None
         self._active_job_guard_key: tuple[str, str] | None = None
+        self._pausing_tasks: set[tuple[str, str]] = set()
+        self._pausing_accounts: set[str] = set()
+        self._confirmed_checkpoint_progress: dict[tuple[str, str], tuple[int, int, int]] = {}
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._scheduler_poll_sec = max(0.05, float(scheduler_poll_sec))
@@ -5291,20 +5369,58 @@ class CloudSyncBackend:
         *,
         account_id: str | None = None,
         task_id: str | None = None,
-    ) -> None:
+        allow_pausing: bool = False,
+    ) -> bool:
         with self._lock:
             guard = self._active_job_guard
             key = self._active_job_guard_key
         if guard is None or key is None:
-            return
+            return True
         if account_id is not None and key[0] != account_id:
-            return
+            return True
         if task_id is not None and key[1] != task_id:
-            return
+            return True
         try:
-            guard.flush_active_ledger()
+            ok = bool(guard.flush_active_ledger(allow_pausing=allow_pausing))
+            return ok and not guard.has_pending_ledger_changes() and not guard.has_unflushed_ledger_failure()
         except Exception:
-            pass
+            return False
+
+    def _resolve_confirmed_checkpoint_locked(
+        self,
+        account_id: str,
+        task: dict[str, Any],
+        prev_ckpt: dict[str, Any] | None,
+    ) -> tuple[int, int]:
+        task_id = str(task.get("id") or "")
+        run_seq = int(task.get("runSeq", 0))
+        conf = self._confirmed_checkpoint_progress.get((account_id, task_id))
+        if conf is not None and conf[0] == run_seq:
+            return conf[1], conf[2]
+        if isinstance(prev_ckpt, dict):
+            return int(prev_ckpt.get("offsetBytes", 0)), int(prev_ckpt.get("percent", 0))
+        return 0, 0
+
+    @contextlib.contextmanager
+    def _pause_active_account_and_flush_under_lifecycle_lock(self) -> Iterator[bool]:
+        pausing_acct: str | None = None
+        with self._lock:
+            cand_active = self._state.get("activeAccountId")
+            if isinstance(cand_active, str) and cand_active in self._state["accounts"]:
+                pausing_acct = cand_active
+                self._pausing_accounts.add(pausing_acct)
+        try:
+            flush_ok = True
+            if pausing_acct is not None:
+                flush_ok = self._flush_active_ledger_unlocked(
+                    account_id=pausing_acct,
+                    allow_pausing=True,
+                )
+            yield flush_ok
+        finally:
+            if pausing_acct is not None:
+                with self._lock:
+                    self._pausing_accounts.discard(pausing_acct)
 
     def close(self) -> None:
         self._flush_active_ledger_unlocked()
@@ -5592,7 +5708,13 @@ class CloudSyncBackend:
         acct["deferredPartialCleanup"] = deferred
         acct["cleanupPendingArtifacts"] = []
 
-    def _pause_and_checkpoint_account_locked(self, account_id: str, *, bump_run_seq: bool = True) -> None:
+    def _pause_and_checkpoint_account_locked(
+        self,
+        account_id: str,
+        *,
+        bump_run_seq: bool = True,
+        ledger_flush_confirmed: bool = True,
+    ) -> None:
         acct = self._state["accounts"].get(account_id)
         if not isinstance(acct, dict):
             return
@@ -5602,9 +5724,9 @@ class CloudSyncBackend:
         acct["schedulerFrozen"] = True
         checkpoints: dict[str, Any] = dict(acct.get("checkpoints") or {})
         for task in acct.get("tasks") or []:
-            if bump_run_seq:
-                task["runSeq"] = int(task.get("runSeq", 0)) + 1
             if task.get("serverConfirmedCompleted"):
+                if bump_run_seq:
+                    task["runSeq"] = int(task.get("runSeq", 0)) + 1
                 continue
             status = task.get("status")
             was_auto_resumable = status in ("queued", "transferring", "confirming") or bool(
@@ -5613,13 +5735,26 @@ class CloudSyncBackend:
             if status in ("queued", "transferring", "confirming"):
                 if status == "queued" and int(task.get("checkpointOffsetBytes", 0)) == 0:
                     task["wasQueuedBeforeLogout"] = True
+                if ledger_flush_confirmed:
+                    save_offset = int(task.get("checkpointOffsetBytes", 0))
+                    save_pct = int(task.get("percent", 0))
+                    task["lastRunText"] = "已暂停并保存断点 · 重新登录可继续"
+                else:
+                    prev_ckpt = checkpoints.get(task["id"])
+                    save_offset, save_pct = self._resolve_confirmed_checkpoint_locked(
+                        account_id, task, prev_ckpt if isinstance(prev_ckpt, dict) else None
+                    )
+                    task["checkpointOffsetBytes"] = save_offset
+                    task["percent"] = save_pct
+                    task["lastRunText"] = "已暂停 · 账本落盘未确认，断点已回退至上次已保存进度"
                 task["status"] = "paused"
-                task["lastRunText"] = "已暂停并保存断点 · 重新登录可继续"
                 checkpoints[task["id"]] = {
-                    "offsetBytes": int(task.get("checkpointOffsetBytes", 0)),
-                    "percent": int(task.get("percent", 0)),
+                    "offsetBytes": save_offset,
+                    "percent": save_pct,
                     "savedAt": int(self.wall_clock()),
                 }
+            if bump_run_seq:
+                task["runSeq"] = int(task.get("runSeq", 0)) + 1
             if was_auto_resumable and str(task.get("schedule") or "manual") in SCHEDULE_INTERVAL_SECONDS:
                 task["scheduleSuspendedOnLogout"] = True
             else:
@@ -5656,8 +5791,11 @@ class CloudSyncBackend:
             raise SecurityBoundaryError(exc.reason, exc.message, status_code) from exc
 
         # Step 2: Candidate App ID confirmed valid! If replacing an active session, pause & save checkpoints first.
-        self._flush_active_ledger_unlocked()
-        with self._lifecycle_lock, self._lock:
+        with (
+            self._lifecycle_lock,
+            self._pause_active_account_and_flush_under_lifecycle_lock() as flush_ok,
+            self._lock,
+        ):
             if attempt != self._app_verify_seq or epoch != self._state["sessionEpoch"]:
                 raise SecurityBoundaryError("stale_request", "验证期间会话或 App ID 选择已变化，请刷新", 409)
             old_app_id = str(self._state.get("savedAppId") or "")
@@ -5667,7 +5805,11 @@ class CloudSyncBackend:
             try:
                 if isinstance(active_id, str) and active_id in self._state["accounts"]:
                     self._fence_and_quiesce_account_locked(active_id)
-                    self._pause_and_checkpoint_account_locked(active_id, bump_run_seq=False)
+                    self._pause_and_checkpoint_account_locked(
+                        active_id,
+                        bump_run_seq=False,
+                        ledger_flush_confirmed=flush_ok,
+                    )
                     # Invalidate old app tokens — never carry old app user tokens into new App ID
                     active_acct = self._state["accounts"][active_id]
                     active_acct["accessToken"] = ""
@@ -5922,8 +6064,11 @@ class CloudSyncBackend:
                     int(HTTPStatus.BAD_GATEWAY),
                 )
 
-            self._flush_active_ledger_unlocked()
-            with self._lifecycle_lock, self._lock:
+            with (
+                self._lifecycle_lock,
+                self._pause_active_account_and_flush_under_lifecycle_lock() as flush_ok,
+                self._lock,
+            ):
                 if not self._is_qr_poll_still_current_locked(expected_epoch, saved_app_id, qr_token):
                     return {**self.get_status(), "pollStatus": "stale"}
                 state_snapshot = copy.deepcopy(self._state)
@@ -5934,7 +6079,11 @@ class CloudSyncBackend:
                     try:
                         self._fence_and_quiesce_account_locked(old_active_id)
                         epoch_advanced = True
-                        self._pause_and_checkpoint_account_locked(old_active_id, bump_run_seq=False)
+                        self._pause_and_checkpoint_account_locked(
+                            old_active_id,
+                            bump_run_seq=False,
+                            ledger_flush_confirmed=flush_ok,
+                        )
                         if old_active_id != acct_id:
                             old_acct = self._state["accounts"][old_active_id]
                             old_acct["accessToken"] = ""
@@ -6656,6 +6805,31 @@ class CloudSyncBackend:
     ) -> bool:
         if self._stop_event.is_set():
             return False
+        if account_id in self._pausing_accounts or (account_id, task_id) in self._pausing_tasks:
+            return False
+        if worker_epoch != int(self._state["sessionEpoch"]) or self._state.get("activeAccountId") != account_id:
+            return False
+        cur_acct = self._state["accounts"].get(account_id)
+        if not isinstance(cur_acct, dict) or cur_acct.get("schedulerFrozen") or cur_acct.get("cleanupPendingArtifacts"):
+            return False
+        cur_task = next((t for t in cur_acct.get("tasks", []) if t["id"] == task_id), None)
+        if cur_task is None or int(cur_task.get("runSeq", 0)) != run_seq:
+            return False
+        if cur_task.get("status") in ("paused", "completed"):
+            return False
+        return True
+
+    def _is_job_pausing_flush_allowed_locked(
+        self,
+        worker_epoch: int,
+        account_id: str,
+        task_id: str,
+        run_seq: int,
+    ) -> bool:
+        if self._stop_event.is_set():
+            return False
+        if account_id not in self._pausing_accounts and (account_id, task_id) not in self._pausing_tasks:
+            return False
         if worker_epoch != int(self._state["sessionEpoch"]) or self._state.get("activeAccountId") != account_id:
             return False
         cur_acct = self._state["accounts"].get(account_id)
@@ -7017,6 +7191,11 @@ class CloudSyncBackend:
             nas_path = str(task["nasPath"])
             cloud_path = str(task["cloudPath"])
             resume_offset = int(task.get("checkpointOffsetBytes", 0))
+            self._confirmed_checkpoint_progress[(account_id, task_id)] = (
+                run_seq,
+                resume_offset,
+                int(task.get("percent", 0)),
+            )
             self._acquire_io_handle_locked(account_id, task_id)
 
         dirty_progress = False
@@ -7235,6 +7414,19 @@ class CloudSyncBackend:
                         )
                         return loaded if isinstance(loaded, dict) else None
 
+                def _is_ledger_state_op_allowed_locked(self) -> bool:
+                    if backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        return True
+                    if bool(getattr(self._allow_pausing_flush_local, "active", False)):
+                        return backend_ref._is_job_pausing_flush_allowed_locked(
+                            worker_epoch, account_id, task_id, run_seq
+                        )
+                    return False
+
+                def is_ledger_flush_live(self) -> bool:
+                    with backend_ref._lock:
+                        return self._is_ledger_state_op_allowed_locked()
+
                 def save_upload_state(
                     self,
                     session_key: str,
@@ -7244,7 +7436,7 @@ class CloudSyncBackend:
                 ) -> bool:
                     encoded = _encode_bounded_private_json(payload, max_bytes=self.max_state_bytes)
                     with backend_ref._lock:
-                        if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        if not self._is_ledger_state_op_allowed_locked():
                             return False
                         sess_path = _upload_session_path_unlocked(session_key)
                         ensure_private_dir(sess_path.parent, mode=0o700)
@@ -7264,7 +7456,7 @@ class CloudSyncBackend:
                     upload_state_factory: Callable[[str], Path] | None,
                 ) -> bytes | None:
                     with backend_ref._lock:
-                        if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        if not self._is_ledger_state_op_allowed_locked():
                             return None
                         sess_path = _upload_session_path_unlocked(session_key)
                         if not sess_path.exists() and not sess_path.is_symlink():
@@ -7278,7 +7470,7 @@ class CloudSyncBackend:
                     upload_state_factory: Callable[[str], Path] | None,
                 ) -> int:
                     with backend_ref._lock:
-                        if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        if not self._is_ledger_state_op_allowed_locked():
                             return 0
                         sess_path = _upload_session_path_unlocked(session_key)
                         try:
@@ -7301,7 +7493,7 @@ class CloudSyncBackend:
                             int(HTTPStatus.BAD_REQUEST),
                         )
                     with backend_ref._lock:
-                        if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        if not self._is_ledger_state_op_allowed_locked():
                             return None
                         sess_path = _upload_session_path_unlocked(session_key)
                         ensure_private_dir(sess_path.parent, mode=0o700)
@@ -7325,7 +7517,7 @@ class CloudSyncBackend:
                     upload_state_factory: Callable[[str], Path] | None,
                 ) -> None:
                     with backend_ref._lock:
-                        if not backend_ref._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
+                        if not self._is_ledger_state_op_allowed_locked():
                             return
                         sess_path = _upload_session_path_unlocked(session_key)
                         try:
@@ -7454,9 +7646,13 @@ class CloudSyncBackend:
                     or (cur_offset - last_persisted_offset) >= PROGRESS_PERSIST_INTERVAL_BYTES
                     or (now_mono - last_persisted_mono) >= PROGRESS_PERSIST_INTERVAL_SEC
                 )
+                ledger_confirmed_now = False
                 if should_persist and not confirmed:
                     if not job_io_guard.flush_active_ledger():
                         return False
+                    ledger_confirmed_now = True
+                elif not confirmed and not job_io_guard.has_pending_ledger_changes():
+                    ledger_confirmed_now = True
                 with self._lock:
                     if not self._is_job_live_locked(worker_epoch, account_id, task_id, run_seq):
                         return False
@@ -7520,6 +7716,12 @@ class CloudSyncBackend:
                             last_persisted_offset = cur_offset
                             last_persisted_mono = now_mono
                             dirty_progress = False
+                            if ledger_confirmed_now:
+                                self._confirmed_checkpoint_progress[(account_id, task_id)] = (
+                                    run_seq,
+                                    cur_offset,
+                                    clamped_pct,
+                                )
                         return updated
                     updated = self.update_worker_progress(
                         worker_epoch=worker_epoch,
@@ -7531,6 +7733,12 @@ class CloudSyncBackend:
                         persist=should_persist,
                     )
                     if updated:
+                        if ledger_confirmed_now:
+                            self._confirmed_checkpoint_progress[(account_id, task_id)] = (
+                                run_seq,
+                                cur_offset,
+                                clamped_pct,
+                            )
                         if should_persist:
                             last_persisted_offset = cur_offset
                             last_persisted_mono = now_mono
@@ -7794,7 +8002,122 @@ class CloudSyncBackend:
             require=require_expected_identity,
         )
         if action == "pause":
-            self._flush_active_ledger_unlocked(task_id=task_id)
+            with self._lifecycle_lock:
+                pausing_key: tuple[str, str] | None = None
+                with self._lock:
+                    active_id = self._state.get("activeAccountId")
+                    if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
+                        raise SecurityBoundaryError(
+                            "ACCOUNT_NOT_CONNECTED",
+                            "当前无已连接账号",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                    self._assert_expected_identity_locked(
+                        active_id=active_id,
+                        expected_account_id=cleaned_expected_acct,
+                        expected_session_epoch=checked_expected_epoch,
+                        require=require_expected_identity,
+                        action_hint="操作任务",
+                    )
+                    acct = self._state["accounts"][active_id]
+                    if acct.get("cleanupPendingArtifacts") or acct.get("schedulerFrozen"):
+                        raise SecurityBoundaryError(
+                            "CLEANUP_INCOMPLETE_LOCKED",
+                            "当前账号正在等待继续清理未完成缓存或切换状态，暂不能操作同步任务",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                    tasks: list[dict[str, Any]] = acct.get("tasks", [])
+                    task = next((t for t in tasks if t["id"] == task_id and t["accountId"] == active_id), None)
+                    if task is None:
+                        raise SecurityBoundaryError(
+                            "TASK_NOT_FOUND",
+                            "未找到属于当前活跃账号的指定任务",
+                            int(HTTPStatus.NOT_FOUND),
+                        )
+                    if task.get("serverConfirmedCompleted"):
+                        raise SecurityBoundaryError(
+                            "TASK_ALREADY_COMPLETED",
+                            "已完成同步校验的任务不可暂停",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                    pausing_key = (active_id, task_id)
+                    self._pausing_tasks.add(pausing_key)
+                try:
+                    # With pausing_key set, the worker can no longer advance checkpointOffsetBytes
+                    # or start new transfer I/O, while this final flush still commits already-recorded
+                    # ledger ops under the active runSeq before fencing.
+                    flush_ok = self._flush_active_ledger_unlocked(
+                        account_id=pausing_key[0],
+                        task_id=task_id,
+                        allow_pausing=True,
+                    )
+                    with self._lock:
+                        acct = self._state["accounts"][pausing_key[0]]
+                        task = next((t for t in acct.get("tasks", []) if t["id"] == task_id), None)
+                        if task is None:
+                            raise SecurityBoundaryError(
+                                "TASK_NOT_FOUND",
+                                "未找到属于当前活跃账号的指定任务",
+                                int(HTTPStatus.NOT_FOUND),
+                            )
+                        if task.get("serverConfirmedCompleted"):
+                            raise SecurityBoundaryError(
+                                "TASK_ALREADY_COMPLETED",
+                                "已完成同步校验的任务不可暂停",
+                                int(HTTPStatus.CONFLICT),
+                            )
+                        prev_task = copy.deepcopy(task)
+                        prev_queue = list(self._job_queue)
+                        ckpts = acct.setdefault("checkpoints", {})
+                        had_ckpt = task_id in ckpts
+                        prev_ckpt = copy.deepcopy(ckpts.get(task_id)) if had_ckpt else None
+                        if flush_ok:
+                            save_offset = int(task.get("checkpointOffsetBytes", 0))
+                            save_pct = int(task.get("percent", 0))
+                            last_run_text = "已手动暂停 · 断点已保存"
+                            self._confirmed_checkpoint_progress[pausing_key] = (
+                                int(task.get("runSeq", 0)),
+                                save_offset,
+                                save_pct,
+                            )
+                        else:
+                            save_offset, save_pct = self._resolve_confirmed_checkpoint_locked(
+                                pausing_key[0], task, prev_ckpt
+                            )
+                            task["checkpointOffsetBytes"] = save_offset
+                            task["percent"] = save_pct
+                            last_run_text = "已手动暂停 · 账本落盘未确认，断点已回退至上次已保存进度"
+                        task.pop("interruptedByRestart", None)
+                        task.pop("retryOnSchedule", None)
+                        task.pop("scheduleSuspendedOnLogout", None)
+                        task.pop("wasQueuedBeforeLogout", None)
+                        task["runSeq"] = int(task.get("runSeq", 0)) + 1
+                        task["status"] = "paused"
+                        task["lastRunText"] = last_run_text
+                        self._job_queue = [
+                            j for j in self._job_queue if not (j[1] == pausing_key[0] and j[2] == task_id)
+                        ]
+                        ckpts[task_id] = {
+                            "offsetBytes": save_offset,
+                            "percent": save_pct,
+                            "savedAt": int(self.wall_clock()),
+                        }
+                        try:
+                            self._persist_locked()
+                        except Exception:
+                            task.clear()
+                            task.update(prev_task)
+                            self._job_queue = prev_queue
+                            if had_ckpt:
+                                ckpts[task_id] = prev_ckpt
+                            else:
+                                ckpts.pop(task_id, None)
+                            raise
+                        return {"ok": True, "task": self._public_task_view(task)}
+                finally:
+                    if pausing_key is not None:
+                        with self._lock:
+                            self._pausing_tasks.discard(pausing_key)
         with self._lifecycle_lock, self._lock:
             active_id = self._state.get("activeAccountId")
             if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
@@ -7926,46 +8249,7 @@ class CloudSyncBackend:
                         except (OSError, SecurityBoundaryError):
                             pass
                 return {"ok": True, "deletedTaskId": task_id}
-            if action == "pause":
-                if task.get("serverConfirmedCompleted"):
-                    raise SecurityBoundaryError(
-                        "TASK_ALREADY_COMPLETED",
-                        "已完成同步校验的任务不可暂停",
-                        int(HTTPStatus.CONFLICT),
-                    )
-                prev_task = copy.deepcopy(task)
-                prev_queue = list(self._job_queue)
-                ckpts = acct.setdefault("checkpoints", {})
-                had_ckpt = task_id in ckpts
-                prev_ckpt = copy.deepcopy(ckpts.get(task_id)) if had_ckpt else None
-                task.pop("interruptedByRestart", None)
-                task.pop("retryOnSchedule", None)
-                task.pop("scheduleSuspendedOnLogout", None)
-                task.pop("wasQueuedBeforeLogout", None)
-                task["runSeq"] = int(task.get("runSeq", 0)) + 1
-                task["status"] = "paused"
-                task["lastRunText"] = "已手动暂停 · 断点已保存"
-                self._job_queue = [
-                    j for j in self._job_queue if not (j[1] == active_id and j[2] == task_id)
-                ]
-                ckpts[task_id] = {
-                    "offsetBytes": int(task.get("checkpointOffsetBytes", 0)),
-                    "percent": int(task.get("percent", 0)),
-                    "savedAt": int(self.wall_clock()),
-                }
-                try:
-                    self._persist_locked()
-                except Exception:
-                    task.clear()
-                    task.update(prev_task)
-                    self._job_queue = prev_queue
-                    if had_ckpt:
-                        ckpts[task_id] = prev_ckpt
-                    else:
-                        ckpts.pop(task_id, None)
-                    raise
-                return {"ok": True, "task": self._public_task_view(task)}
-            elif action in ("resume", "run_now"):
+            if action in ("resume", "run_now"):
                 if action == "resume" and task.get("serverConfirmedCompleted"):
                     raise SecurityBoundaryError(
                         "TASK_ALREADY_COMPLETED",
@@ -8027,9 +8311,12 @@ class CloudSyncBackend:
         )
         evict_qr_token = ""
         try:
-            if not wipe_local_data:
-                self._flush_active_ledger_unlocked()
-            with self._lifecycle_lock, self._lock:
+            pause_ctx = (
+                self._pause_active_account_and_flush_under_lifecycle_lock()
+                if not wipe_local_data
+                else contextlib.nullcontext(True)
+            )
+            with self._lifecycle_lock, pause_ctx as flush_ok, self._lock:
                 active_id = self._state.get("activeAccountId")
                 if not isinstance(active_id, str) or active_id not in self._state["accounts"]:
                     if cleaned_expected_acct is not None or checked_expected_epoch is not None:
@@ -8056,7 +8343,11 @@ class CloudSyncBackend:
                     prev_queue = list(self._job_queue)
                     try:
                         self._fence_and_quiesce_account_locked(active_id)
-                        self._pause_and_checkpoint_account_locked(active_id, bump_run_seq=False)
+                        self._pause_and_checkpoint_account_locked(
+                            active_id,
+                            bump_run_seq=False,
+                            ledger_flush_confirmed=flush_ok,
+                        )
                         acct = self._state["accounts"][active_id]
                         acct["accessToken"] = ""
                         acct["refreshToken"] = ""

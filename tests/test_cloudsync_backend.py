@@ -2155,6 +2155,232 @@ class CloudSyncBackendTest(unittest.TestCase):
             self.assertEqual(len(replayed["completedFiles"]), n_files)
             self.assertEqual(replayed["completedFiles"]["DCIM/2026-12/Album_099/IMG_009999.JPG"]["size"], 4096)
 
+    def test_ledger_journal_truncated_tail_recover_append_and_reopen(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guard = TransferIoGuard()
+
+            for variant_name, broken_tail in (
+                ("truncated_tail_without_newline", b'{"ops":[["set","partial_crash.bin",{"size":99'),
+                ("truncated_tail_with_newline", b'{"ops":[["set","partial_crash.bin",{"size":99\n'),
+            ):
+                with self.subTest(variant_name):
+                    vdir = root / variant_name
+                    vdir.mkdir()
+                    fac = lambda k, d=vdir: d / f"{k}.upload-session.json"
+
+                    # Step 1: Write A and flush to journal
+                    ledger1 = cs_mod._ShardedTransferLedger(
+                        direction="upload",
+                        guard=guard,
+                        upload_state_factory=fac,
+                        completed_files={},
+                        partial_files=set(),
+                    )
+                    self.assertTrue(ledger1.record_completed("a.bin", {"size": 1, "sha1": "1" * 40}))
+                    self.assertTrue(ledger1.flush())
+
+                    journal_path = fac(cs_mod.TRANSFER_LEDGER_JOURNAL_KEY)
+                    self.assertTrue(journal_path.is_file())
+                    with open(journal_path, "ab") as jfh:
+                        jfh.write(broken_tail)
+
+                    # Step 2: Restart #1 recovers A safely despite truncated trailing line
+                    recovered_1 = guard.read_transfer_ledger(upload_state_factory=fac)
+                    self.assertEqual(list(recovered_1["completedFiles"].keys()), ["a.bin"])
+                    self.assertEqual(recovered_1["completedFiles"]["a.bin"]["size"], 1)
+
+                    # Step 3: Append B and flush after recovery
+                    ledger2 = cs_mod._ShardedTransferLedger(
+                        direction="upload",
+                        guard=guard,
+                        upload_state_factory=fac,
+                        completed_files=dict(recovered_1["completedFiles"]),
+                        partial_files=set(),
+                    )
+                    self.assertTrue(ledger2.record_completed("b.bin", {"size": 2, "sha1": "2" * 40}))
+                    self.assertTrue(ledger2.flush())
+
+                    # Step 4: Restart #2 must succeed and return both A and B (no CORRUPTED_STATE_JSON)
+                    recovered_2 = guard.read_transfer_ledger(upload_state_factory=fac)
+                    self.assertEqual(
+                        recovered_2["completedFiles"],
+                        {
+                            "a.bin": {"size": 1, "sha1": "1" * 40},
+                            "b.bin": {"size": 2, "sha1": "2" * 40},
+                        },
+                    )
+
+            with self.subTest("middle_record_corruption_still_rejected"):
+                mdir = root / "corrupt-middle"
+                mdir.mkdir()
+                mfac = lambda k: mdir / f"{k}.upload-session.json"
+                jpath = mfac(cs_mod.TRANSFER_LEDGER_JOURNAL_KEY)
+                jpath.write_bytes(
+                    b'{"ops":[["set","a.bin",{"size":1}]]}\n'
+                    b'{"ops":[["set","corrupted_middle\n'
+                    b'{"ops":[["set","c.bin",{"size":3}]]}\n'
+                )
+                with self.assertRaises(SecurityBoundaryError) as ctx_mid:
+                    guard.read_transfer_ledger(upload_state_factory=mfac)
+                self.assertEqual(ctx_mid.exception.code, "CORRUPTED_STATE_JSON")
+
+    def test_manual_pause_checkpoint_never_leads_persisted_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool"
+            data_root = pool_mount / "u10001" / "data" / "sync-src"
+            data_root.mkdir(parents=True)
+            (data_root / "a.bin").write_bytes(b"a")
+            (data_root / "b.bin").write_bytes(b"b")
+
+            def _read_task_ledger(backend: CloudSyncBackend, account_id: str, task_id: str) -> dict[str, Any]:
+                acct_slug = backend._account_storage_slug(account_id)
+                partials_dir = backend.state_dir / "accounts" / acct_slug / "partials"
+                fac = lambda k: partials_dir / f"{task_id}-{k}.upload-session.json"
+                return TransferIoGuard().read_transfer_ledger(upload_state_factory=fac)
+
+            tc = self
+
+            with self.subTest("coordinated_pause_flushes_pending_batch_b_before_fencing"):
+                st_dir = root / "pause-ok-state"
+                b_reported = threading.Event()
+                release_worker = threading.Event()
+
+                class CoordinatedPauseGw(StubCloudGateway):
+                    def execute_resumable_sync(self, **kw: Any) -> dict[str, Any]:
+                        guard = kw["io_guard"]
+                        ufac = kw["upload_state_factory"]
+                        progress_cb = kw["progress_callback"]
+                        ledger = cs_mod._ShardedTransferLedger(
+                            direction="upload",
+                            guard=guard,
+                            upload_state_factory=ufac,
+                            completed_files={},
+                            partial_files=set(),
+                        )
+                        with guard.bind_transfer_ledger(ledger):
+                            # Complete A, flush A, report 1 byte
+                            tc.assertTrue(ledger.record_completed("a.bin", {"size": 1, "sha1": "1" * 40}))
+                            tc.assertTrue(ledger.flush())
+                            tc.assertTrue(progress_cb(50, 1, False))
+                            # Complete B (buffered in memory, not yet flushed) and advance progress to 2 bytes
+                            tc.assertTrue(ledger.record_completed("b.bin", {"size": 1, "sha1": "2" * 40}))
+                            tc.assertTrue(ledger.has_pending_changes())
+                            tc.assertTrue(progress_cb(80, 2, False))
+                            b_reported.set()
+                            release_worker.wait(timeout=3.0)
+                        return {"aborted": True, "offsetBytes": 2}
+
+                gw = CoordinatedPauseGw()
+                backend = CloudSyncBackend(
+                    provider_id="115sync",
+                    state_dir=st_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=gw,
+                    start_workers=True,
+                )
+                try:
+                    _connect_stub(backend, gw, account_id="acct-pause-ok")
+                    created = backend.create_task(
+                        name="PauseSyncOK",
+                        direction="upload",
+                        nas_path="/nas/pool0/u10001/data/sync-src",
+                        cloud_path="/Backup",
+                        schedule="manual",
+                    )
+                    tid = created["id"]
+                    backend.mutate_task(task_id=tid, action="run_now")
+                    self.assertTrue(b_reported.wait(timeout=3.0))
+                    paused = backend.mutate_task(task_id=tid, action="pause")
+                    release_worker.set()
+
+                    self.assertEqual(paused["task"]["status"], "paused")
+                    self.assertEqual(paused["task"]["lastRunText"], "已手动暂停 · 断点已保存")
+                    self.assertEqual(paused["task"]["checkpointOffsetBytes"], 2)
+
+                    persisted_ledger = _read_task_ledger(backend, "acct-pause-ok", tid)
+                    ledger_bytes = sum(int(v.get("size", 0)) for v in (persisted_ledger.get("completedFiles") or {}).values())
+                    self.assertEqual(set((persisted_ledger.get("completedFiles") or {}).keys()), {"a.bin", "b.bin"})
+                    self.assertEqual(ledger_bytes, paused["task"]["checkpointOffsetBytes"])
+                finally:
+                    release_worker.set()
+                    backend.close()
+
+            with self.subTest("unconfirmed_flush_failure_rolls_back_checkpoint_and_honest_status"):
+                st_dir = root / "pause-fail-state"
+                b_reported = threading.Event()
+                release_worker = threading.Event()
+
+                class FailFlushPauseGw(StubCloudGateway):
+                    def execute_resumable_sync(self, **kw: Any) -> dict[str, Any]:
+                        guard = kw["io_guard"]
+                        ufac = kw["upload_state_factory"]
+                        progress_cb = kw["progress_callback"]
+                        ledger = cs_mod._ShardedTransferLedger(
+                            direction="upload",
+                            guard=guard,
+                            upload_state_factory=ufac,
+                            completed_files={},
+                            partial_files=set(),
+                        )
+                        with guard.bind_transfer_ledger(ledger):
+                            # Complete A, flush A, report 1 byte (confirmed)
+                            tc.assertTrue(ledger.record_completed("a.bin", {"size": 1, "sha1": "1" * 40}))
+                            tc.assertTrue(ledger.flush())
+                            tc.assertTrue(progress_cb(50, 1, False))
+                            # Complete B (buffered, not flushed) and report 2 bytes (unconfirmed)
+                            tc.assertTrue(ledger.record_completed("b.bin", {"size": 1, "sha1": "2" * 40}))
+                            tc.assertTrue(ledger.has_pending_changes())
+                            tc.assertTrue(progress_cb(80, 2, False))
+                            b_reported.set()
+                            release_worker.wait(timeout=3.0)
+                        return {"aborted": True, "offsetBytes": 2}
+
+                gw = FailFlushPauseGw()
+                backend = CloudSyncBackend(
+                    provider_id="115sync",
+                    state_dir=st_dir,
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    gateway=gw,
+                    start_workers=True,
+                )
+                try:
+                    _connect_stub(backend, gw, account_id="acct-pause-fail")
+                    created = backend.create_task(
+                        name="PauseSyncFail",
+                        direction="upload",
+                        nas_path="/nas/pool0/u10001/data/sync-src",
+                        cloud_path="/Backup",
+                        schedule="manual",
+                    )
+                    tid = created["id"]
+                    backend.mutate_task(task_id=tid, action="run_now")
+                    self.assertTrue(b_reported.wait(timeout=3.0))
+
+                    # Inject an append I/O failure during pause so B cannot be persisted to the ledger
+                    with mock.patch.object(
+                        cs_mod,
+                        "_append_bounded_private_bytes",
+                        side_effect=OSError("simulated disk full during pause"),
+                    ):
+                        paused = backend.mutate_task(task_id=tid, action="pause")
+                    release_worker.set()
+
+                    self.assertEqual(paused["task"]["status"], "paused")
+                    self.assertEqual(paused["task"]["checkpointOffsetBytes"], 1)
+                    self.assertNotIn("断点已保存", paused["task"]["lastRunText"])
+
+                    persisted_ledger = _read_task_ledger(backend, "acct-pause-fail", tid)
+                    ledger_bytes = sum(int(v.get("size", 0)) for v in (persisted_ledger.get("completedFiles") or {}).values())
+                    self.assertEqual(set((persisted_ledger.get("completedFiles") or {}).keys()), {"a.bin"})
+                    self.assertEqual(ledger_bytes, paused["task"]["checkpointOffsetBytes"])
+                finally:
+                    release_worker.set()
+                    backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()
