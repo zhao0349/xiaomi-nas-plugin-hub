@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { focusIfLost, hasOpenTransientModalLayer } from '../../components/useModalKeyboardFocus';
 import { mcbGet, mcbPost } from './client';
 import {
@@ -242,7 +243,7 @@ export function FailedItemsModal({ task, onClose, onSubmitted, onLocateTask, tri
       footer={(
         <div className="mcb-modal-footer-stack">
           {error && <div key={errorSeq} role="alert" className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
-            data-testid="mcb-failed-modal-error"><p className="mcb-footer-alert-text">{error}</p></div>}
+            data-testid="mcb-failed-modal-error"><ScrollableRegion as="p" label="错误详情" className="mcb-footer-alert-text">{error}</ScrollableRegion></div>}
           {confirmingClear && ordinaryCount > 0 && (
             <div
               role="alert"

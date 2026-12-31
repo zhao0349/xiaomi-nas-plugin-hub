@@ -3,6 +3,7 @@ import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { ProgressBar } from '../../components/ProgressBar';
+import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { mcbGet, mcbPost } from './client';
 import {
   formatBytes,
@@ -548,7 +549,9 @@ export function VerifyModal({
               className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
               data-testid="mcb-verify-error"
             >
-              <p className="mcb-footer-alert-text">{error}</p>
+              <ScrollableRegion as="p" label="错误详情" className="mcb-footer-alert-text">
+                {error}
+              </ScrollableRegion>
             </div>
           ) : null}
           <div className="mcb-modal-footer-actions mcb-modal-footer-actions-split">

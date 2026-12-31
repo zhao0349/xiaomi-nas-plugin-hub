@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { focusIfUninterrupted, getActiveElementInRoot } from '../../components/useModalKeyboardFocus';
 import {
   acceptLoginEnter,
@@ -1064,7 +1065,9 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
               className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
               data-testid="mcb-e2ee-error"
             >
-              <p className="mcb-footer-alert-text">{error}</p>
+              <ScrollableRegion as="p" label="错误详情" className="mcb-footer-alert-text">
+                {error}
+              </ScrollableRegion>
             </div>
           ) : null}
           <div className="mcb-modal-footer-actions">
