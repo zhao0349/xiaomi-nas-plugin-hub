@@ -3039,6 +3039,106 @@ class DockerCtlBackendTest(unittest.TestCase):
             failed_items = {i["id"]: i for i in center.list_visible()}
             self.assertEqual(failed_items[f"dockerctl:op:{fail_op_id}"]["status"], "failed")
 
+    def test_container_logs_timestamps_since_validation_and_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True)
+            recorded_cmds: list[list[str]] = []
+            log_output = ["line-1\nline-2\n"]
+
+            def runner(cmd: list[str], timeout: float) -> tuple[int, str, str]:
+                recorded_cmds.append(list(cmd))
+                if len(cmd) >= 2 and cmd[1] == "logs":
+                    return 0, log_output[0], ""
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=root / "dk-state",
+                compose_dir=root / "dk-compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=runner,
+                require_pool_ready=False,
+            )
+            self.addCleanup(dk.close)
+
+            ui_dir = root / "dk-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            srv = DockerCtlHTTPServer(
+                ("127.0.0.1", 0),
+                backend=dk,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            start_test_server(srv)
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            toks = _bootstrap_http_tokens(srv.server_address[1])
+            hdrs = {"X-Dockerctl-Session": toks["sess"]}
+
+            def _get_json(path: str) -> tuple[int, dict[str, Any]]:
+                req = urllib.request.Request(f"{toks['base']}{path}", headers=hdrs, method="GET")
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as err:
+                    return err.code, json.loads(err.read().decode("utf-8"))
+
+            with self.subTest("default_request_returns_truncated_false_and_fetched_at"):
+                recorded_cmds.clear()
+                st, body = _get_json("/api/containers/logs?id=jellyfin-hw&tail=100")
+                self.assertEqual(st, 200)
+                self.assertEqual(body["ok"], True)
+                self.assertEqual(body["containerId"], "jellyfin-hw")
+                self.assertEqual(body["logs"], "line-1\nline-2")
+                self.assertEqual(body["truncated"], False)
+                self.assertRegex(body["fetchedAt"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+                self.assertEqual(recorded_cmds[-1], ["/data/docker/docker", "logs", "--tail", "100", "jellyfin-hw"])
+
+            with self.subTest("timestamps_and_valid_since_passed_to_docker_cli"):
+                for since_val in ("2026-12-30T10:15:30Z", "1700000000", "10m"):
+                    recorded_cmds.clear()
+                    q = urllib.parse.urlencode({"id": "jellyfin-hw", "tail": "200", "timestamps": "1", "since": since_val})
+                    st, body = _get_json(f"/api/containers/logs?{q}")
+                    self.assertEqual(st, 200)
+                    self.assertEqual(body["ok"], True)
+                    self.assertEqual(
+                        recorded_cmds[-1],
+                        ["/data/docker/docker", "logs", "--tail", "200", "--timestamps", "--since", since_val, "jellyfin-hw"],
+                    )
+
+                recorded_cmds.clear()
+                st, _ = _get_json("/api/containers/logs?id=jellyfin-hw&timestamps=false")
+                self.assertEqual(st, 200)
+                self.assertNotIn("--timestamps", recorded_cmds[-1])
+
+            with self.subTest("invalid_parameters_and_leading_dashes_rejected_with_400"):
+                for bad_query, exp_code in (
+                    ("id=jellyfin-hw&tail=abc", "INVALID_TAIL"),
+                    ("id=jellyfin-hw&timestamps=yes", "INVALID_TIMESTAMPS"),
+                    ("id=jellyfin-hw&timestamps=--follow", "INVALID_TIMESTAMPS"),
+                    ("id=jellyfin-hw&since=-10m", "INVALID_SINCE"),
+                    ("id=jellyfin-hw&since=--follow", "INVALID_SINCE"),
+                    ("id=jellyfin-hw&since=not-a-timestamp", "INVALID_SINCE"),
+                    ("id=jellyfin-hw&since=2026-99-99T99:99:99Z", "INVALID_SINCE"),
+                ):
+                    recorded_cmds.clear()
+                    st, body = _get_json(f"/api/containers/logs?{bad_query}")
+                    self.assertEqual((st, body.get("errorCode")), (400, exp_code), msg=bad_query)
+                    self.assertEqual(recorded_cmds, [], msg=bad_query)
+
+            with self.subTest("truncated_flag_true_when_output_exceeds_65536_chars"):
+                log_output[0] = "A" * 70000
+                st, body = _get_json("/api/containers/logs?id=jellyfin-hw&tail=500")
+                self.assertEqual(st, 200)
+                self.assertEqual(body["truncated"], True)
+                self.assertEqual(len(body["logs"]), 65536)
 
 
 if __name__ == "__main__":

@@ -5166,14 +5166,76 @@ class DockerCtlBackend:
             raise classify_docker_cli_error(err)
         return {"ok": True, "containerId": target, "restartPolicy": policy}
 
-    def get_container_logs(self, *, container_id: str, tail: int = 200) -> dict[str, Any]:
+    _LOG_SINCE_UNIX_RE = re.compile(r"^\d{1,12}(?:\.\d{1,9})?$")
+    _LOG_SINCE_ISO_RE = re.compile(
+        r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})?$"
+    )
+    _LOG_SINCE_DURATION_RE = re.compile(r"^(?:\d+(?:ms|s|m|h))+$")
+
+    @classmethod
+    def _validate_log_since(cls, since: str | None) -> str | None:
+        if since is None:
+            return None
+        cleaned = str(since).strip()
+        if not cleaned:
+            return None
+        if cleaned.startswith("-") or len(cleaned) > 64:
+            raise SecurityBoundaryError(
+                "INVALID_SINCE",
+                "since 参数格式无效，不允许以短横线开头或超过长度限制",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if cls._LOG_SINCE_UNIX_RE.match(cleaned) or cls._LOG_SINCE_DURATION_RE.match(cleaned):
+            return cleaned
+        if cls._LOG_SINCE_ISO_RE.match(cleaned):
+            try:
+                # Truncate fractional seconds to 6 digits for Python <3.11 compatibility if needed
+                iso_candidate = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+                iso_candidate = re.sub(r"(\.\d{6})\d+", r"\1", iso_candidate)
+                datetime.datetime.fromisoformat(iso_candidate)
+            except ValueError as exc:
+                raise SecurityBoundaryError(
+                    "INVALID_SINCE",
+                    "since 参数不是有效的时间值",
+                    int(HTTPStatus.BAD_REQUEST),
+                ) from exc
+            return cleaned
+        raise SecurityBoundaryError(
+            "INVALID_SINCE",
+            "since 参数仅支持 RFC3339 时间、Unix 时间戳或相对时长（如 10m）",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+
+    def get_container_logs(
+        self,
+        *,
+        container_id: str,
+        tail: int = 200,
+        timestamps: bool = False,
+        since: str | None = None,
+    ) -> dict[str, Any]:
         target = self._validate_container_ref(container_id)
         bounded_tail = max(1, min(500, int(tail)))
-        rc, out, err = self.cmd_runner([self.docker_bin, "logs", "--tail", str(bounded_tail), target], 10.0)
+        cleaned_since = self._validate_log_since(since)
+        cmd = [self.docker_bin, "logs", "--tail", str(bounded_tail)]
+        if timestamps:
+            cmd.append("--timestamps")
+        if cleaned_since is not None:
+            cmd.extend(["--since", cleaned_since])
+        cmd.append(target)
+        fetched_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rc, out, err = self.cmd_runner(cmd, 10.0)
         if rc != 0:
             raise classify_docker_cli_error(err)
         combined = (out + ("\n" + err if err else "")).strip()
-        return {"ok": True, "containerId": target, "logs": combined[-65536:]}
+        truncated = len(combined) > 65536
+        return {
+            "ok": True,
+            "containerId": target,
+            "logs": combined[-65536:],
+            "truncated": truncated,
+            "fetchedAt": fetched_at,
+        }
 
     def _pull_docker_image_with_progress(
         self,
@@ -6855,7 +6917,36 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                     "tail 参数必须为整数",
                     int(HTTPStatus.BAD_REQUEST),
                 ) from exc
-            self._send_json(HTTPStatus.OK, self.dk_server.backend.get_container_logs(container_id=cid, tail=tail))
+            raw_timestamps = (params.get("timestamps", [""])[0] or "").strip()
+            if not raw_timestamps:
+                timestamps = False
+            elif raw_timestamps.startswith("-"):
+                raise SecurityBoundaryError(
+                    "INVALID_TIMESTAMPS",
+                    "timestamps 参数仅允许 0 / 1 / true / false",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            elif raw_timestamps.lower() in {"1", "true"}:
+                timestamps = True
+            elif raw_timestamps.lower() in {"0", "false"}:
+                timestamps = False
+            else:
+                raise SecurityBoundaryError(
+                    "INVALID_TIMESTAMPS",
+                    "timestamps 参数仅允许 0 / 1 / true / false",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            raw_since = (params.get("since", [""])[0] or "").strip()
+            since = self.dk_server.backend._validate_log_since(raw_since) if raw_since else None
+            self._send_json(
+                HTTPStatus.OK,
+                self.dk_server.backend.get_container_logs(
+                    container_id=cid,
+                    tail=tail,
+                    timestamps=timestamps,
+                    since=since,
+                ),
+            )
             return
         super().handle_api_get(base_prefix, sub_path, query)
 

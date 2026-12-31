@@ -50,8 +50,13 @@ import {
 import { CloudSyncWorkbench, hasActiveCloudSyncTasks } from '../workbenches/CloudSyncWorkbench.tsx';
 import {
   DEFAULT_DOCKER_LOG_TAIL,
+  DOCKER_LOG_MAX_LINES,
   DOCKER_LOG_TAIL_OPTIONS,
   DockerWorkbench,
+  appendDockerLogLines,
+  buildDockerLogsApiPath,
+  filterDockerLogLines,
+  formatDockerLogFilename,
   normalizeDockerContainersList,
   normalizeDockerImagesList,
   resolveDockerContainerRemoveEligibility,
@@ -434,6 +439,67 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
 
   assert.equal(DEFAULT_DOCKER_LOG_TAIL, '200');
   assert.deepEqual(DOCKER_LOG_TAIL_OPTIONS.map((opt) => opt.id), ['100', '200', '500']);
+  assert.equal(DOCKER_LOG_MAX_LINES, 2000);
+
+  // Docker container log API path, filtering, incremental append deduplication, capping, and filename formatting
+  assert.equal(
+    buildDockerLogsApiPath('c-1', { tail: '200' }),
+    '/api/containers/logs?id=c-1&tail=200',
+  );
+  assert.equal(
+    buildDockerLogsApiPath('c-1', { tail: '500', timestamps: true, since: '2026-12-30T10:00:00Z' }),
+    '/api/containers/logs?id=c-1&tail=500&timestamps=1&since=2026-12-30T10%3A00%3A00Z',
+  );
+
+  const sampleLogLines = [
+    '2026-12-30T10:00:00Z INFO Server started on port 8096',
+    '2026-12-30T10:00:01Z WARN Cache miss for user-1',
+    '2026-12-30T10:00:02Z ERROR Failed to connect to upstream',
+  ];
+  const emptyFilter = filterDockerLogLines(sampleLogLines, '   ');
+  assert.equal(emptyFilter.hasQuery, false);
+  assert.equal(emptyFilter.matchCount, 3);
+  assert.equal(emptyFilter.totalCount, 3);
+
+  const matchedFilter = filterDockerLogLines(sampleLogLines, 'error');
+  assert.equal(matchedFilter.hasQuery, true);
+  assert.equal(matchedFilter.matchCount, 1);
+  assert.equal(matchedFilter.totalCount, 3);
+  assert.deepEqual(matchedFilter.lines, ['2026-12-30T10:00:02Z ERROR Failed to connect to upstream']);
+
+  const zeroFilter = filterDockerLogLines(sampleLogLines, 'nonexistent-token');
+  assert.equal(zeroFilter.hasQuery, true);
+  assert.equal(zeroFilter.matchCount, 0);
+  assert.deepEqual(zeroFilter.lines, []);
+
+  // Deduplicate overlapping boundary lines returned by Docker --since (1s granularity)
+  const deduped = appendDockerLogLines(
+    ['line-1', 'line-2', 'line-3'],
+    'line-2\nline-3\nline-4\nline-5',
+  );
+  assert.deepEqual(deduped, ['line-1', 'line-2', 'line-3', 'line-4', 'line-5']);
+
+  // Exact duplicate tail poll produces no duplicate lines
+  const noNewLines = appendDockerLogLines(['line-1', 'line-2'], 'line-1\nline-2');
+  assert.deepEqual(noNewLines, ['line-1', 'line-2']);
+
+  // Cap buffered log lines at DOCKER_LOG_MAX_LINES (2,000)
+  const seedLines = Array.from({ length: 1998 }, (_, idx) => `seed-${idx + 1}`);
+  const capped = appendDockerLogLines(seedLines, 'seed-1998\nnew-1\nnew-2\nnew-3\nnew-4');
+  assert.equal(capped.length, 2000);
+  assert.equal(capped[0], 'seed-3');
+  assert.equal(capped[capped.length - 1], 'new-4');
+
+  // Sanitized .log filename formatting
+  const fixedDate = new Date('2026-12-30T08:05:09Z');
+  assert.equal(
+    formatDockerLogFilename('/jellyfin_hw:prod/1', fixedDate),
+    'jellyfin_hw-prod-1-20261230-080509.log',
+  );
+  assert.equal(
+    formatDockerLogFilename('   ///   ', fixedDate),
+    'container-20261230-080509.log',
+  );
   assert.equal(resolveDockerTabRefreshScope('images', false), 'overview');
   assert.equal(resolveDockerTabRefreshScope('volumes', false), 'overview');
   assert.equal(resolveDockerTabRefreshScope('images', true), 'images');
