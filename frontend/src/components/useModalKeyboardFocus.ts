@@ -16,6 +16,50 @@ let activeTransientModalStack: string[] = [];
 let nextTransientLayerGen = 0;
 const transientLayerGenerations = new Map<string, number>();
 let lastRecoveredFocusTarget: HTMLElement | null = null;
+let suppressedBackdropTarget: EventTarget | null = null;
+let suppressedBackdropTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearSuppressedBackdropTarget() {
+  suppressedBackdropTarget = null;
+  if (suppressedBackdropTimer !== null) {
+    clearTimeout(suppressedBackdropTimer);
+    suppressedBackdropTimer = null;
+  }
+}
+
+/**
+ * Records the primary target of a capture-phase pointerdown that dismissed a
+ * topmost transient popover so an underlying ModalStackHost backdrop does not
+ * also pop on the paired mousedown of the same gesture, without blocking clicks
+ * on normal controls.
+ */
+export function suppressBackdropMouseDownForEvent(
+  event: Pick<Event, 'target'> & { composedPath?: () => EventTarget[] },
+): void {
+  clearSuppressedBackdropTarget();
+  const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+  const primaryTarget = path[0] ?? event.target ?? null;
+  if (!primaryTarget) {
+    return;
+  }
+  suppressedBackdropTarget = primaryTarget;
+  suppressedBackdropTimer = setTimeout(() => {
+    suppressedBackdropTarget = null;
+    suppressedBackdropTimer = null;
+  }, 0);
+}
+
+/**
+ * Consumes a pending backdrop mousedown suppression when the mousedown target
+ * matches the element from the dismissing pointerdown gesture.
+ */
+export function consumeSuppressedBackdropMouseDown(target: EventTarget | null): boolean {
+  if (!target || suppressedBackdropTarget !== target) {
+    return false;
+  }
+  clearSuppressedBackdropTarget();
+  return true;
+}
 
 export function registerTransientModalLayer(layerId: string): () => void {
   const gen = ++nextTransientLayerGen;

@@ -3,7 +3,11 @@ import { HyperGlassIcon } from './HyperGlassIcon';
 import { getVisibleFocusableElements } from '../lib/focusable';
 import { trapModalTabKey, type ModalStackEntry } from '../lib/modalStack';
 import { acquireModalScrollLock, resolveScrollLockTarget } from '../lib/modalScrollLock';
-import { isTransientModalLayerTop, registerTransientModalLayer } from './useModalKeyboardFocus';
+import {
+  consumeSuppressedBackdropMouseDown,
+  isTransientModalLayerTop,
+  registerTransientModalLayer,
+} from './useModalKeyboardFocus';
 
 /**
  * Resolves the element ID to restore focus to when a modal layer is popped.
@@ -206,7 +210,13 @@ export function ModalStackHost<TPayload = unknown>({
             key={entry.id}
             className={`hg-modal-backdrop${isTop ? ' is-top' : ' is-underlay'}`}
             onMouseDown={(event) => {
-              if (event.target === event.currentTarget && isTop && !busy) {
+              if (
+                event.target === event.currentTarget &&
+                isTop &&
+                !busy &&
+                !consumeSuppressedBackdropMouseDown(event.currentTarget) &&
+                isTransientModalLayerTop(`modal-stack:${entry.id}`)
+              ) {
                 onPopTop();
               }
             }}

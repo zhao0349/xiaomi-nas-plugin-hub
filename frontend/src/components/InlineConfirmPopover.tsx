@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef } from 'react';
 import {
   isTransientModalLayerTop,
+  suppressBackdropMouseDownForEvent,
   useModalKeyboardFocus,
 } from './useModalKeyboardFocus';
 
@@ -99,6 +100,7 @@ export const InlineConfirmPopover: React.FC<InlineConfirmPopoverProps> = ({
           isTopLayer: isTransientModalLayerTop(layerId),
         })
       ) {
+        suppressBackdropMouseDownForEvent(event);
         onDismissRef.current();
       }
     };

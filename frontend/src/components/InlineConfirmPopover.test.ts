@@ -6,12 +6,15 @@ import {
   InlineConfirmPopover,
   shouldDismissInlinePopoverOnPointerDown,
 } from './InlineConfirmPopover';
+import { getMarketSourceActionAria } from './MarketSourcesPanel';
 import { PluginInstallButton } from './PluginInstallButton';
 import {
+  consumeSuppressedBackdropMouseDown,
   focusIfLost,
   isTransientModalLayerTop,
   registerTransientModalLayer,
   resolveUsableFocusTarget,
+  suppressBackdropMouseDownForEvent,
 } from './useModalKeyboardFocus';
 import { trapModalTabKey } from '../lib/modalStack';
 
@@ -358,4 +361,132 @@ test('InlineConfirmPopover and PluginInstallButton render dialog ARIA attributes
   );
   assert.match(downloadingBtnMarkup, /aria-haspopup="dialog"/);
   assert.match(downloadingBtnMarkup, /aria-expanded="false"/);
+});
+
+test('suppressBackdropMouseDownForEvent blocks only the paired backdrop mousedown (Document & ShadowRoot) and leaves normal controls unaffected', async () => {
+  const backdropEl = { id: 'modal-backdrop' } as unknown as EventTarget;
+  const shadowHostEl = { id: 'shadow-host' } as unknown as EventTarget;
+  const normalBtnEl = { id: 'normal-button' } as unknown as EventTarget;
+
+  const unregisterModal = registerTransientModalLayer('modal-stack:upload');
+  try {
+    const unregisterPopover = registerTransientModalLayer('market-source-confirm-s1');
+    let popCount = 0;
+    const simulateBackdropMouseDown = (target: EventTarget) => {
+      if (
+        !consumeSuppressedBackdropMouseDown(target) &&
+        isTransientModalLayerTop('modal-stack:upload')
+      ) {
+        popCount += 1;
+      }
+    };
+
+    // Gesture 1 (ShadowRoot): pointerdown target is retargeted to shadowHostEl, composedPath()[0] is backdropEl
+    suppressBackdropMouseDownForEvent({
+      target: shadowHostEl,
+      composedPath: () => [backdropEl, shadowHostEl],
+    });
+    // Popover unmounts before mousedown fires on backdrop
+    unregisterPopover();
+    // Paired mousedown on backdrop is suppressed -> outer modal stays open
+    simulateBackdropMouseDown(backdropEl);
+    assert.equal(popCount, 0);
+
+    // Gesture 2: second click on backdrop is NOT suppressed -> outer modal closes
+    simulateBackdropMouseDown(backdropEl);
+    assert.equal(popCount, 1);
+
+    // Clicking a normal control while popover is open does not suppress backdrop clicks
+    suppressBackdropMouseDownForEvent({
+      target: normalBtnEl,
+      composedPath: () => [normalBtnEl, backdropEl],
+    });
+    assert.equal(consumeSuppressedBackdropMouseDown(backdropEl), false);
+    // Stale suppression clears on next macrotask if mousedown never targets it
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(consumeSuppressedBackdropMouseDown(normalBtnEl), false);
+  } finally {
+    unregisterModal();
+  }
+});
+
+test('getMarketSourceActionAria matches actual dialog vs direct/inline branches by developerEnabled', () => {
+  // Developer mode OFF: enabled source "停用" and "移除" both open InlineConfirmPopover dialog
+  assert.deepEqual(
+    getMarketSourceActionAria({
+      sourceId: 'community',
+      sourceEnabled: true,
+      developerEnabled: false,
+      confirmation: null,
+      removeId: '',
+    }),
+    {
+      toggleHasPopup: 'dialog',
+      toggleExpanded: false,
+      removeHasPopup: 'dialog',
+      removeExpanded: false,
+    },
+  );
+  assert.deepEqual(
+    getMarketSourceActionAria({
+      sourceId: 'community',
+      sourceEnabled: true,
+      developerEnabled: false,
+      confirmation: { id: 'community', action: 'disable' },
+      removeId: '',
+    }),
+    {
+      toggleHasPopup: 'dialog',
+      toggleExpanded: true,
+      removeHasPopup: 'dialog',
+      removeExpanded: false,
+    },
+  );
+  assert.deepEqual(
+    getMarketSourceActionAria({
+      sourceId: 'community',
+      sourceEnabled: false,
+      developerEnabled: false,
+      confirmation: { id: 'community', action: 'remove' },
+      removeId: '',
+    }),
+    {
+      toggleHasPopup: undefined,
+      toggleExpanded: undefined,
+      removeHasPopup: 'dialog',
+      removeExpanded: true,
+    },
+  );
+
+  // Developer mode ON: "停用" is direct execution (no dialog ARIA), "移除" expands inline removeId (no dialog ARIA)
+  assert.deepEqual(
+    getMarketSourceActionAria({
+      sourceId: 'community',
+      sourceEnabled: true,
+      developerEnabled: true,
+      confirmation: null,
+      removeId: '',
+    }),
+    {
+      toggleHasPopup: undefined,
+      toggleExpanded: undefined,
+      removeHasPopup: undefined,
+      removeExpanded: false,
+    },
+  );
+  assert.deepEqual(
+    getMarketSourceActionAria({
+      sourceId: 'community',
+      sourceEnabled: true,
+      developerEnabled: true,
+      confirmation: null,
+      removeId: 'community',
+    }),
+    {
+      toggleHasPopup: undefined,
+      toggleExpanded: undefined,
+      removeHasPopup: undefined,
+      removeExpanded: true,
+    },
+  );
 });

@@ -15,6 +15,32 @@ export interface SourceConfirmation {
   action: RestrictedAction;
   trigger: HTMLButtonElement;
 }
+
+export function getMarketSourceActionAria(options: {
+  sourceId: string;
+  sourceEnabled: boolean;
+  developerEnabled: boolean;
+  confirmation: Pick<SourceConfirmation, 'id' | 'action'> | null;
+  removeId: string;
+}): {
+  toggleHasPopup: 'dialog' | undefined;
+  toggleExpanded: boolean | undefined;
+  removeHasPopup: 'dialog' | undefined;
+  removeExpanded: boolean;
+} {
+  const disableUsesDialog = options.sourceEnabled && !options.developerEnabled;
+  const removeUsesDialog = !options.developerEnabled;
+  return {
+    toggleHasPopup: disableUsesDialog ? 'dialog' : undefined,
+    toggleExpanded: disableUsesDialog
+      ? options.confirmation?.id === options.sourceId && options.confirmation.action === 'disable'
+      : undefined,
+    removeHasPopup: removeUsesDialog ? 'dialog' : undefined,
+    removeExpanded: removeUsesDialog
+      ? options.confirmation?.id === options.sourceId && options.confirmation.action === 'remove'
+      : options.removeId === options.sourceId,
+  };
+}
 interface Props {
   hubUrl: (path: string) => string;
   buildHeaders: (json: boolean, csrf: boolean) => Record<string, string>;
@@ -122,7 +148,15 @@ export function MarketSourcesPanel({
   return <section aria-labelledby="hg-custom-sources-title" className="hg-custom-install-section hg-sources">
       <h3 id="hg-custom-sources-title" ref={heading} tabIndex={-1}>自定义源</h3>
       {!developerEnabled && <p>添加或重新启用软件源需要开启开发者模式。已启用的源可继续使用，也可停用或移除。</p>}
-      {sources.map(source => <section key={source.id} className="hg-source-item">
+      {sources.map(source => {
+        const actionAria = getMarketSourceActionAria({
+          sourceId: source.id,
+          sourceEnabled: source.enabled,
+          developerEnabled,
+          confirmation,
+          removeId,
+        });
+        return <section key={source.id} className="hg-source-item">
         <strong>{source.name}</strong>
         <small>{source.url}</small>
         <small>SHA-256 指纹 <code>{source.fingerprint || '不可用'}</code></small>
@@ -146,16 +180,16 @@ export function MarketSourcesPanel({
               type="button"
               className="hg-btn hg-btn-glass"
               disabled={busy || removeId === source.id || (!source.enabled && !developerEnabled)}
-              aria-haspopup={source.enabled ? 'dialog' : undefined}
-              aria-expanded={source.enabled ? (confirmation?.id === source.id && confirmation.action === 'disable') : undefined}
+              aria-haspopup={actionAria.toggleHasPopup}
+              aria-expanded={actionAria.toggleExpanded}
               onClick={e => source.enabled ? void changeSource('disable', source.id, e.currentTarget) : void run('enable', {id: source.id})}
             >{source.enabled ? '停用' : '启用'}</button>
             <button
               type="button"
               className="hg-btn hg-btn-glass"
               disabled={busy || removeId === source.id}
-              aria-haspopup="dialog"
-              aria-expanded={confirmation?.id === source.id && confirmation.action === 'remove'}
+              aria-haspopup={actionAria.removeHasPopup}
+              aria-expanded={actionAria.removeExpanded}
               onClick={e => {
                 removeTrigger.current = e.currentTarget;
                 if (developerEnabled) setRemoveId(source.id);
@@ -199,7 +233,8 @@ export function MarketSourcesPanel({
             )}
           </InlineConfirmPopover>
         </div>
-      </section>)}
+      </section>;
+      })}
       <form onSubmit={event => {
         event.preventDefault();
         if (!busy && developerEnabled) void run('preview', {url: url.trim()});
