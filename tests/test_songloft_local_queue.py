@@ -933,3 +933,230 @@ class LocalQueueTest(unittest.TestCase):
                 self.assertEqual((st, oob_body.get("errorCode")), (403, "SYSTEM_PARTITION_DENIED"))
             finally:
                 api.local.close()
+
+    def test_local_player_controls_do_not_block_on_slow_device_state(self):
+        device = Mock()
+        start_poll = threading.Event()
+        poll_entered = threading.Event()
+        stop_monitor = threading.Event()
+
+        def slow_state():
+            poll_entered.set()
+            time.sleep(0.5)
+            return {"state": "STOPPED", "position": 10, "duration": 200, "uri": "http://nas/1"}
+
+        device.state.side_effect = slow_state
+        player = LocalPlayer(device, lambda _, song: f"http://nas/{song['id']}")
+        tracks = [{"id": 1, "title": "Song 1", "artist": "Artist", "duration": 200, "file_path": "/1.mp3"}]
+
+        slept = threading.Event()
+
+        def controlled_sleep(_seconds):
+            if not slept.is_set():
+                slept.set()
+                start_poll.wait(2.0)
+                return
+            stop_monitor.wait(2.0)
+
+        with patch("local_player.time.sleep", side_effect=controlled_sleep):
+            player.play("demo", tracks, 0)
+            player.toggle()  # Pause so paused seek is exercised under active monitor poll.
+            start_poll.set()
+            self.assertTrue(poll_entered.wait(2.0))
+            try:
+                t0 = time.perf_counter()
+                snap = player.snapshot()
+                snap_elapsed = time.perf_counter() - t0
+                self.assertEqual(snap["state"], "paused")
+                self.assertLess(snap_elapsed, 0.05)
+
+                t0 = time.perf_counter()
+                player.set_mode("loop")
+                mode_elapsed = time.perf_counter() - t0
+                self.assertEqual(player.snapshot()["mode"], "loop")
+                self.assertLess(mode_elapsed, 0.05)
+
+                t0 = time.perf_counter()
+                pending = player.seek(45)
+                seek_elapsed = time.perf_counter() - t0
+                self.assertEqual(pending, 45)
+                self.assertTrue(player.snapshot()["seekPending"])
+                self.assertLess(seek_elapsed, 0.05)
+
+                t0 = time.perf_counter()
+                player.close()
+                close_elapsed = time.perf_counter() - t0
+                self.assertEqual(player.snapshot()["state"], "stopped")
+                self.assertLess(close_elapsed, 0.05)
+            finally:
+                stop_monitor.set()
+                thread = player.thread
+                if thread is not None:
+                    thread.join(2.0)
+
+    def test_local_player_generation_guard_discards_stale_observe_results(self):
+        tracks_a = [
+            {"id": 1, "title": "One", "artist": "", "duration": 20, "file_path": "/1.mp3"},
+            {"id": 2, "title": "Two", "artist": "", "duration": 20, "file_path": "/2.mp3"},
+        ]
+        tracks_b = [
+            {"id": 3, "title": "Three", "artist": "", "duration": 180, "file_path": "/3.mp3"},
+        ]
+
+        def run_stale_poll(mutate, poll_status, *, pre_observed=True, pre_pos=19):
+            device = Mock()
+            entered = threading.Event()
+            release = threading.Event()
+
+            def blocked_state():
+                entered.set()
+                release.wait(2.0)
+                return poll_status
+
+            device.state.side_effect = blocked_state
+            player = LocalPlayer(device, lambda _, song: f"http://nas/{song['id']}")
+            real_thread_start = threading.Thread.start
+            with patch("local_player.threading.Thread.start"):
+                player.play("A", tracks_a, 0)
+                with player._state_lock:
+                    player.observed = pre_observed
+                    player.position = pre_pos
+                    player.since = time.monotonic() - 2
+                worker = threading.Thread(target=player._observe, daemon=True)
+                real_thread_start(worker)
+                self.assertTrue(entered.wait(2.0))
+                device.set_uri.reset_mock()
+                device.play.reset_mock()
+                device.stop.reset_mock()
+                mutate(player)
+                release.set()
+                worker.join(2.0)
+                self.assertFalse(worker.is_alive())
+            return player, device
+
+        # 1. Stale EOF poll started before play() must not overwrite new playlist or advance.
+        player, device = run_stale_poll(
+            lambda p: p.play("B", tracks_b, 0),
+            {"state": "STOPPED", "position": 20, "duration": 20, "uri": "http://nas/1"},
+        )
+        self.assertEqual(player.snapshot()["song"]["id"], 3)
+        self.assertEqual(player.snapshot()["state"], "playing")
+        self.assertEqual(player.snapshot()["position"], 0)
+        device.set_uri.assert_called_once()
+
+        # 2. Stale poll started before seek() must not overwrite the new position or advance.
+        player, device = run_stale_poll(
+            lambda p: p.seek(8),
+            {"state": "PLAYING", "position": 1, "duration": 20, "uri": "http://nas/1"},
+        )
+        self.assertEqual(player.snapshot()["song"]["id"], 1)
+        self.assertEqual(player.snapshot()["position"], 8)
+        device.set_uri.assert_not_called()
+
+        # 3. Stale EOF poll started before close() must not revive playback or call stop/set_uri.
+        player, device = run_stale_poll(
+            lambda p: p.close(),
+            {"state": "STOPPED", "position": 20, "duration": 20, "uri": "http://nas/1"},
+        )
+        self.assertEqual(player.snapshot()["state"], "stopped")
+        self.assertIsNone(player.snapshot()["song"])
+        device.set_uri.assert_not_called()
+        device.stop.assert_not_called()
+
+    def test_library_read_only_calls_run_concurrently_during_blocked_store(self):
+        sandbox = _FakeSandbox()
+        sandbox.default_logical_root = "/nas/pool0/u10001/data"
+        api = Songloft(_FakeEngine(), sandbox)
+        slow_entered = threading.Event()
+
+        def fake_call(path, *, method="GET", data=None, image=False, timeout=40):
+            if path == "/settings/music-path":
+                return {"path": "music", "hub_sources": ["/nas/pool0/u10001/data/Music"], "hub_include_video": False}
+            if path == "/scan/progress":
+                return {"status": "scanning", "total_files": 50, "scanned_files": 12, "failed_files": 0}
+            if path == "/hub/library":
+                route = data["route"]
+                if route == "songs":
+                    slow_entered.set()
+                    time.sleep(0.5)
+                    return {"result": {"songs": []}}
+                if route == "count":
+                    return {"result": 12}
+                if route == "playlists":
+                    return {"result": [{"id": 1, "name": "Demo"}]}
+            raise AssertionError(f"Unexpected call: {method} {path}")
+
+        api.call = fake_call
+        # Prime one-time migration before launching the slow call.
+        self.assertEqual(api.library.get("/api/library/playlists", {}), [{"id": 1, "name": "Demo"}])
+
+        slow_result = {}
+
+        def run_slow():
+            slow_result["songs"] = api.library.get("/api/library/songs", {})
+
+        worker = threading.Thread(target=run_slow, daemon=True)
+        worker.start()
+        self.assertTrue(slow_entered.wait(2.0))
+        try:
+            t0 = time.perf_counter()
+            progress = api.library.get("/api/library/scan/progress", {})
+            playlists = api.library.get("/api/library/playlists", {})
+            elapsed = time.perf_counter() - t0
+            self.assertEqual(progress["local_song_count"], 12)
+            self.assertEqual(playlists, [{"id": 1, "name": "Demo"}])
+            self.assertLess(elapsed, 0.2)
+        finally:
+            worker.join(2.0)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(slow_result["songs"], {"songs": []})
+
+    def test_library_migration_runs_once_per_session_and_resets_on_engine_stop(self):
+        class _ToggleEngine(_FakeEngine):
+            def __init__(self):
+                self.running = True
+
+            def state(self):
+                return {"running": self.running}
+
+            def start(self):
+                self.running = True
+
+            def stop(self):
+                self.running = False
+
+        engine = _ToggleEngine()
+        sandbox = _FakeSandbox()
+        sandbox.default_logical_root = "/nas/pool0/u10001/data"
+        api = Songloft(engine, sandbox)
+        music_path_cfg = {"path": "/nas/pool0/u10001/data/Music"}
+        calls = []
+
+        def fake_call(path, *, method="GET", data=None, image=False, timeout=40):
+            calls.append((method, path))
+            if path == "/settings/music-path":
+                if method == "PUT":
+                    music_path_cfg.clear()
+                    music_path_cfg.update(data)
+                return dict(music_path_cfg)
+            if path == "/scan/progress":
+                return {"status": "idle", "total_files": 0, "scanned_files": 0, "failed_files": 0}
+            if path == "/hub/library":
+                return {"result": 5 if data["route"] == "count" else []}
+            raise AssertionError(f"Unexpected call: {method} {path}")
+
+        api.call = fake_call
+
+        api.library.get("/api/library/playlists", {})
+        api.library.get("/api/library/songs", {})
+        api.library.get("/api/library/scan/progress", {})
+        self.assertEqual(calls.count(("GET", "/settings/music-path")), 1)
+        self.assertEqual(calls.count(("PUT", "/settings/music-path")), 1)
+        self.assertEqual(music_path_cfg["hub_sources"], ["/nas/pool0/u10001/data/Music"])
+
+        # Stopping and restarting the engine resets the cached migration flag.
+        api.post("/api/engine/stop", {})
+        api.post("/api/engine/start", {})
+        api.library.get("/api/library/playlists", {})
+        self.assertEqual(calls.count(("GET", "/settings/music-path")), 2)
+        self.assertEqual(calls.count(("PUT", "/settings/music-path")), 1)

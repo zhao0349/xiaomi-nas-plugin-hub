@@ -217,6 +217,8 @@ class Songloft:
 
     def _request(self, method, path, data, token, image=False, *, timeout=40):
         if not self.engine.state()["running"]:
+            if hasattr(self, "library"):
+                self.library.reset_migration()
             raise ApiError("请先启动 Songloft 引擎", 503)
         headers = {"Accept": "image/*" if image else "application/json"}
         if token:
@@ -278,6 +280,7 @@ class Songloft:
             if player.snapshot().get("state") == "playing":
                 return True, "正在使用局域网音箱播放音乐"
         if not self.engine.state().get("running"):
+            self.library.reset_migration()
             with self._state_lock:
                 self._active_cloud_targets.clear()
                 self._scan_maybe_active = False
@@ -357,6 +360,8 @@ class Songloft:
                     view.update(self.cloud_settings())
             except ApiError as exc:
                 view["engineError"] = str(exc)
+        else:
+            self.library.reset_migration()
         return view
 
     def settings(self, data, *, local=False):
@@ -453,10 +458,12 @@ class Songloft:
             }
         if path in ("/api/engine/start", "/api/engine/stop"):
             if path.endswith("/start"):
+                self.library.reset_migration()
                 self.engine.start()
             else:
                 self.local.close()
                 self.engine.stop()
+                self.library.reset_migration()
                 with self._state_lock:
                     self._active_cloud_targets.clear()
                     self._scan_maybe_active = False
