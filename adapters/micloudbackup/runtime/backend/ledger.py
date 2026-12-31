@@ -792,6 +792,10 @@ class AccountLedger:
         # A bulk decision covers all pending rows, not just the first UI page.
         return self._failed_items(task_id, include_payload=include_payload, limit=None, pending=True)
 
+    def list_non_conflict_failed_items(self, task_id: str, *, include_payload: bool = True) -> list[dict[str, Any]]:
+        # Scope pruning evaluates all ordinary failed rows, not just the first UI page.
+        return self._failed_items(task_id, include_payload=include_payload, limit=None, pending=False)
+
     def _failed_items(self, task_id: str, *, include_payload: bool, limit: int | None,
                       pending: bool | None, offset: int = 0) -> list[dict[str, Any]]:
         sql = """
