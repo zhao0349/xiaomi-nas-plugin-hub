@@ -1358,3 +1358,214 @@ class LocalQueueTest(unittest.TestCase):
             self.assertFalse(snap["seekPending"])
             self.assertEqual(synth["state"], "PLAYING")
             self.assertEqual(synth["position"], 40)
+
+    def test_local_player_set_mode_during_slow_play_preserves_new_mode(self):
+        tracks = [
+            {"id": 1, "title": "Song A", "artist": "Artist", "duration": 200, "file_path": "/a.mp3"},
+            {"id": 2, "title": "Song B", "artist": "Artist", "duration": 180, "file_path": "/b.mp3"},
+        ]
+        synth = {"state": "STOPPED", "uri": "", "position": 0, "duration": 0}
+        set_uri_entered = threading.Event()
+        release_set_uri = threading.Event()
+        block_next_set_uri = [False]
+
+        device = Mock()
+
+        def fake_set_uri(uri, _title, _mime):
+            if block_next_set_uri[0]:
+                block_next_set_uri[0] = False
+                set_uri_entered.set()
+                release_set_uri.wait(2.0)
+            synth["uri"] = uri
+            synth["position"] = 0
+            synth["duration"] = 200 if uri.endswith("/1") else 180
+
+        def fake_play():
+            synth["state"] = "PLAYING"
+
+        device.set_uri.side_effect = fake_set_uri
+        device.play.side_effect = fake_play
+        device.state.side_effect = lambda: dict(synth)
+
+        player = LocalPlayer(device, lambda _, song: f"http://nas/{song['id']}")
+        real_thread_start = threading.Thread.start
+        with patch("local_player.threading.Thread.start"):
+            player.play("demo", tracks, 0, mode="order")
+            self.assertEqual(player.snapshot()["mode"], "order")
+
+            # Window 1 plays Song B carrying current mode="order" while set_uri is slow.
+            block_next_set_uri[0] = True
+            play_errors = []
+
+            def run_play_b():
+                try:
+                    player.play("demo", tracks, 1, mode="order")
+                except Exception as exc:
+                    play_errors.append(exc)
+
+            play_thread = threading.Thread(target=run_play_b, daemon=True)
+            real_thread_start(play_thread)
+            self.assertTrue(set_uri_entered.wait(2.0))
+
+            # Snapshot stays fast and non-blocking while play is in flight.
+            t0 = time.perf_counter()
+            self.assertEqual(player.snapshot()["mode"], "order")
+            self.assertLess(time.perf_counter() - t0, 0.05)
+
+            # Window 2 switches mode to "single" while Song B is still starting.
+            mode_errors = []
+
+            def run_set_mode():
+                try:
+                    player.set_mode("single")
+                except Exception as exc:
+                    mode_errors.append(exc)
+
+            mode_thread = threading.Thread(target=run_set_mode, daemon=True)
+            real_thread_start(mode_thread)
+            time.sleep(0.05)
+            self.assertTrue(mode_thread.is_alive())
+
+            # Release Song B start; set_mode applies afterwards so mode stays "single".
+            release_set_uri.set()
+            play_thread.join(2.0)
+            mode_thread.join(2.0)
+            self.assertFalse(play_thread.is_alive())
+            self.assertFalse(mode_thread.is_alive())
+            self.assertEqual(play_errors, [])
+            self.assertEqual(mode_errors, [])
+
+            snap = player.snapshot()
+            self.assertEqual(snap["state"], "playing")
+            self.assertEqual(snap["song"]["id"], 2)
+            self.assertEqual(snap["mode"], "single")
+            self.assertEqual(synth["state"], "PLAYING")
+            self.assertEqual(synth["uri"], "http://nas/2")
+
+    def test_local_player_auto_finish_stop_failure_reaches_threshold_and_discards_superseded(self):
+        tracks = [
+            {"id": 1, "title": "Last Song", "artist": "Artist", "duration": 200, "file_path": "/1.mp3"},
+        ]
+
+        # 1. Last track in order mode wraps from end to opening seconds; 3 consecutive
+        #    auto-finish stop failures must end the queue and expose the error message.
+        device = Mock()
+        device.state.return_value = {"state": "PLAYING", "position": 1, "duration": 200, "uri": "http://nas/1"}
+        device.stop.side_effect = DlnaError("音箱停止失败")
+
+        player = LocalPlayer(device, lambda _, song: f"http://nas/{song['id']}")
+        real_thread_start = threading.Thread.start
+        with patch("local_player.threading.Thread.start"):
+            player.play("demo", tracks, 0, mode="order")
+        with player._state_lock:
+            player.observed = True
+            player.position = 199
+            player.since = time.monotonic() - 2
+
+        step_gate = threading.Event()
+        iter_done = threading.Event()
+        sleep_calls = [0]
+
+        def stepped_sleep(_seconds):
+            sleep_calls[0] += 1
+            if sleep_calls[0] > 1:
+                iter_done.set()
+            step_gate.wait(2.0)
+            step_gate.clear()
+
+        with patch("local_player.time.sleep", side_effect=stepped_sleep):
+            monitor = threading.Thread(target=player._monitor, daemon=True)
+            player.thread = monitor
+            real_thread_start(monitor)
+            try:
+                for expected_calls in (1, 2):
+                    iter_done.clear()
+                    step_gate.set()
+                    self.assertTrue(iter_done.wait(2.0))
+                    self.assertEqual(device.stop.call_count, expected_calls)
+                    snap = player.snapshot()
+                    self.assertEqual(snap["state"], "playing")
+                    self.assertEqual(snap["error"], "")
+
+                iter_done.clear()
+                step_gate.set()
+                self.assertTrue(iter_done.wait(2.0))
+                self.assertEqual(device.stop.call_count, 3)
+                snap = player.snapshot()
+                self.assertEqual(snap["state"], "stopped")
+                self.assertEqual(snap["error"], "音箱停止失败")
+
+                # Let monitor observe stopped state and exit cleanly.
+                step_gate.set()
+                monitor.join(2.0)
+                self.assertFalse(monitor.is_alive())
+                self.assertIsNone(player.thread)
+            finally:
+                step_gate.set()
+                monitor.join(2.0)
+
+        # 2. If a newer control (e.g. close) supersedes an in-flight auto-finish stop
+        #    before it fails on the 3rd attempt, the stale error must still be discarded.
+        device2 = Mock()
+        device2.state.return_value = {"state": "PLAYING", "position": 1, "duration": 200, "uri": "http://nas/1"}
+        third_stop_entered = threading.Event()
+        release_third_stop = threading.Event()
+        stop_attempts = [0]
+
+        def failing_stop():
+            stop_attempts[0] += 1
+            if stop_attempts[0] == 3:
+                third_stop_entered.set()
+                release_third_stop.wait(2.0)
+            raise DlnaError("音箱停止失败")
+
+        device2.stop.side_effect = failing_stop
+
+        player2 = LocalPlayer(device2, lambda _, song: f"http://nas/{song['id']}")
+        with patch("local_player.threading.Thread.start"):
+            player2.play("demo", tracks, 0, mode="order")
+        with player2._state_lock:
+            player2.observed = True
+            player2.position = 199
+            player2.since = time.monotonic() - 2
+
+        step_gate2 = threading.Event()
+        iter_done2 = threading.Event()
+        sleep_calls2 = [0]
+
+        def stepped_sleep2(_seconds):
+            sleep_calls2[0] += 1
+            if sleep_calls2[0] > 1:
+                iter_done2.set()
+            step_gate2.wait(2.0)
+            step_gate2.clear()
+
+        with patch("local_player.time.sleep", side_effect=stepped_sleep2):
+            monitor2 = threading.Thread(target=player2._monitor, daemon=True)
+            player2.thread = monitor2
+            real_thread_start(monitor2)
+            try:
+                for _ in (1, 2):
+                    iter_done2.clear()
+                    step_gate2.set()
+                    self.assertTrue(iter_done2.wait(2.0))
+
+                # Trigger 3rd stop attempt and close() while stop() is still in flight.
+                iter_done2.clear()
+                step_gate2.set()
+                self.assertTrue(third_stop_entered.wait(2.0))
+                player2.close()
+                release_third_stop.set()
+                self.assertTrue(iter_done2.wait(2.0))
+
+                snap2 = player2.snapshot()
+                self.assertEqual(snap2["state"], "stopped")
+                self.assertEqual(snap2["error"], "")
+
+                step_gate2.set()
+                monitor2.join(2.0)
+                self.assertFalse(monitor2.is_alive())
+            finally:
+                release_third_stop.set()
+                step_gate2.set()
+                monitor2.join(2.0)

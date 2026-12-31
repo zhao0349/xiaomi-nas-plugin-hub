@@ -194,9 +194,10 @@ class LocalPlayer:
                     self._generation += 1
 
     def set_mode(self, mode):
-        with self._state_lock:
-            self.mode = mode
-            self.random_played.clear()
+        with self.lock:
+            with self._state_lock:
+                self.mode = mode
+                self.random_played.clear()
 
     def seek(self, position):
         with self.lock:
@@ -227,7 +228,7 @@ class LocalPlayer:
                     self._in_flight -= 1
                     self._generation += 1
 
-    def _advance(self, stop_if_last, direction=1, manual=False, expected_gen=None):
+    def _advance(self, stop_if_last, direction=1, manual=False, expected_gen=None, settled_gen=None):
         with self.lock:
             with self._state_lock:
                 if expected_gen is not None and self._generation != expected_gen:
@@ -285,6 +286,8 @@ class LocalPlayer:
                 with self._state_lock:
                     self._in_flight -= 1
                     self._generation += 1
+                    if settled_gen is not None and self._close_gen == close_gen:
+                        settled_gen[0] = self._generation
 
     def step(self, direction):
         with self.lock:
@@ -293,7 +296,7 @@ class LocalPlayer:
                     raise DlnaError("请先在该音箱上播放一首歌")
             self._advance(True, direction, manual=True)
 
-    def _observe(self):
+    def _observe(self, settled_gen=None):
         with self._state_lock:
             if self._in_flight or self.state not in ("playing", "paused") or not self.tracks:
                 return
@@ -363,7 +366,7 @@ class LocalPlayer:
                     self.state = "stopped"
                     self.resume_position = None
         if advance_stop_if_last is not None:
-            self._advance(advance_stop_if_last, expected_gen=gen)
+            self._advance(advance_stop_if_last, expected_gen=gen, settled_gen=settled_gen)
 
     def _monitor(self):
         failures = 0
@@ -376,12 +379,13 @@ class LocalPlayer:
                 if self._in_flight:
                     continue
                 gen = self._generation
+            settled_gen = [gen]
             try:
-                self._observe()
+                self._observe(settled_gen)
                 failures = 0
             except (OSError, DlnaError) as exc:
                 with self._state_lock:
-                    if self._in_flight or self._generation != gen:
+                    if self._in_flight or self._generation != settled_gen[0]:
                         failures = 0
                         continue
                     failures += 1
@@ -389,7 +393,7 @@ class LocalPlayer:
                         self._fail(str(exc))
             except Exception:
                 with self._state_lock:
-                    if self._in_flight or self._generation != gen:
+                    if self._in_flight or self._generation != settled_gen[0]:
                         failures = 0
                         continue
                     self._fail("读取本地队列或生成下一首的播放地址失败，请重新播放")
