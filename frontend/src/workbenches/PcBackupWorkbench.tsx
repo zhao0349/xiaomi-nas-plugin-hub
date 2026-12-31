@@ -15,6 +15,7 @@ import {
 } from '../lib/workbenchClient';
 import {
   buildDefaultLanHttpsNasUrl,
+  buildPcBackupDeviceDisplayLabels,
   EMPTY_NAS_DIRECTORIES,
   formatRemainingPairingSeconds,
   getSelectableDevices,
@@ -175,6 +176,14 @@ export const PcBackupWorkbench: React.FC = () => {
   const companionDownloadUrl = companionRelease.available ? companionRelease.downloadUrl : null;
 
   const selectableDevices = useMemo(() => getSelectableDevices(devices), [devices]);
+  const deviceDisplayLabels = useMemo(
+    () => buildPcBackupDeviceDisplayLabels(devices),
+    [devices],
+  );
+  const deviceById = useMemo(
+    () => new Map(devices.map((dev) => [dev.deviceId, dev])),
+    [devices],
+  );
   const selectedDeviceObj = useMemo(
     () => selectableDevices.find((d) => d.deviceId === selectedDeviceId) ?? null,
     [selectableDevices, selectedDeviceId],
@@ -193,11 +202,11 @@ export const PcBackupWorkbench: React.FC = () => {
         const authorizedCount = getSelectableSourcesForDevice(dev).length;
         return {
           value: dev.deviceId,
-          label: dev.deviceName,
+          label: deviceDisplayLabels.get(dev.deviceId) ?? dev.deviceName,
           description: `${dev.online ? '在线' : '离线'} · 已授权 ${authorizedCount} 个目录`,
         };
       }),
-    [selectableDevices],
+    [selectableDevices, deviceDisplayLabels],
   );
   const sourceOptions = useMemo<AdaptivePickerOption[]>(
     () => selectableSources.map((src) => ({
@@ -593,8 +602,9 @@ export const PcBackupWorkbench: React.FC = () => {
       }
       setRevokeModalError(null);
       setRevokeTargetDevice(null);
+      const targetLabel = deviceDisplayLabels.get(target.deviceId) ?? target.deviceName;
       await fetchLiveStatus();
-      toast(`已吊销电脑「${target.deviceName}」的同步令牌（NAS 已提交的历史备份文件完整保留）`);
+      toast(`已吊销电脑「${targetLabel}」的同步令牌（NAS 已提交的历史备份文件完整保留）`);
     } finally {
       setMutationBusy(false);
     }
@@ -626,8 +636,13 @@ export const PcBackupWorkbench: React.FC = () => {
         return;
       }
       await fetchLiveStatus();
+      const createdDeviceLabel =
+        res.data.job.deviceId === dev.deviceId &&
+        dev.deviceName.trim() === res.data.job.pcName.trim()
+          ? (deviceDisplayLabels.get(dev.deviceId) ?? res.data.job.pcName)
+          : res.data.job.pcName;
       toast(
-        `已创建 PC 备份任务：${res.data.job.pcName} · ${res.data.job.sourcePath} → NAS (${res.data.job.nasTargetPath})`,
+        `已创建 PC 备份任务：${createdDeviceLabel} · ${res.data.job.sourcePath} → NAS (${res.data.job.nasTargetPath})`,
       );
     } finally {
       setMutationBusy(false);
@@ -817,7 +832,9 @@ export const PcBackupWorkbench: React.FC = () => {
                 >
                   <div className="hg-dm-drive-head" style={{ flexWrap: 'wrap' }}>
                     <div className="hg-dm-drive-title-group" style={{ flex: '1 1 200px', minWidth: 0 }}>
-                      <span className="hg-dm-drive-dev">{dev.deviceName}</span>
+                      <span className="hg-dm-drive-dev">
+                        {deviceDisplayLabels.get(dev.deviceId) ?? dev.deviceName}
+                      </span>
                       <span className="hg-dm-drive-meta">
                         v{dev.clientVersion}
                       </span>
@@ -988,11 +1005,14 @@ export const PcBackupWorkbench: React.FC = () => {
               : !nasTargetPath.trim()
                 ? '请先在步骤 3 选择小米 NAS 目标目录，即可创建任务'
                 : null;
+          const selectedDeviceLabel = selectedDeviceObj
+            ? (deviceDisplayLabels.get(selectedDeviceObj.deviceId) ?? selectedDeviceObj.deviceName)
+            : '';
           const pcBackupRouteSource =
             selectedDeviceObj && selectedSourceObj
-              ? `${selectedDeviceObj.deviceName} · ${selectedSourceObj.displayPath}`
+              ? `${selectedDeviceLabel} · ${selectedSourceObj.displayPath}`
               : selectedDeviceObj
-                ? `${selectedDeviceObj.deviceName} · 待选择`
+                ? `${selectedDeviceLabel} · 待选择`
                 : '待选择';
           const pcBackupRouteDestination = nasTargetPath.trim()
             ? `小米 NAS · ${nasTargetPath.trim()}`
@@ -1106,6 +1126,11 @@ export const PcBackupWorkbench: React.FC = () => {
             const issues = summary?.issues ?? [];
             const issuesExpanded = Boolean(expandedIssuesJobs[job.id]);
             const canPauseResume = !job.deviceRevoked;
+            const matchedDevice = job.deviceId ? deviceById.get(job.deviceId) : undefined;
+            const jobDeviceLabel =
+              matchedDevice && matchedDevice.deviceName.trim() === job.pcName.trim()
+                ? (deviceDisplayLabels.get(matchedDevice.deviceId) ?? job.pcName)
+                : job.pcName;
             return (
               <div
                 key={job.id}
@@ -1114,7 +1139,7 @@ export const PcBackupWorkbench: React.FC = () => {
               >
                 <div className="hg-dm-drive-head" style={{ flexWrap: 'wrap' }}>
                   <div className="hg-dm-drive-title-group" style={{ flex: '1 1 220px', minWidth: 0 }}>
-                    <span className="hg-dm-drive-dev">{job.pcName}</span>
+                    <span className="hg-dm-drive-dev">{jobDeviceLabel}</span>
                     <span className="hg-dm-drive-model" title={job.sourcePath}>
                       {job.sourceName ? `${job.sourceName} (${job.sourcePath})` : job.sourcePath}
                     </span>
@@ -1412,7 +1437,11 @@ export const PcBackupWorkbench: React.FC = () => {
         isOpen={Boolean(revokeTargetDevice)}
         modalId="pcbackup-revoke-device-modal"
         title="吊销 Windows 电脑同步授权"
-        subtitle={revokeTargetDevice ? revokeTargetDevice.deviceName : undefined}
+        subtitle={
+          revokeTargetDevice
+            ? (deviceDisplayLabels.get(revokeTargetDevice.deviceId) ?? revokeTargetDevice.deviceName)
+            : undefined
+        }
         closeDisabled={mutationBusy}
         dialogTestId="pcbackup-revoke-device-dialog"
         onClose={() => {
