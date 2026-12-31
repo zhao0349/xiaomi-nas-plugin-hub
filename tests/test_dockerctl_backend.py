@@ -79,6 +79,18 @@ def _bootstrap_http_tokens(port: int) -> dict[str, str]:
     }
 
 
+def _http_get_json(url: str, hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
+    req = urllib.request.Request(url, headers=dict(hdrs), method="GET")
+    try:
+        with _NO_PROXY_OPEN(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+        finally:
+            exc.close()
+
+
 def _http_post_json(url: str, payload: dict[str, Any], hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
     req = urllib.request.Request(
         url,
@@ -3482,6 +3494,99 @@ class DockerCtlBackendTest(unittest.TestCase):
                     self.assertEqual(overview["volumes"], [])
                 # Must execute container inspect at most once per cold overview refresh.
                 self.assertEqual(len(inspect_calls), 1)
+
+    def test_compose_engine_manual_refresh_bypasses_cache_and_backfills(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            bin_dir = root / "bin"
+            bin_dir.mkdir(parents=True)
+            managed_bin = bin_dir / "docker-compose"
+            payload_bytes = b"\x7fELF" + b"\x00" * 64
+            managed_bin.write_bytes(payload_bytes)
+            managed_bin.chmod(0o755)
+            payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+
+            mono = [100.0]
+            cli_healthy = [False]
+            version_calls = [0]
+
+            def runner(argv: list[str], timeout: float) -> tuple[int, str, str]:
+                if argv == [str(managed_bin), "version"]:
+                    version_calls[0] += 1
+                    if not cli_healthy[0]:
+                        return 1, "", "transient cli failure"
+                    return 0, "Docker Compose version v2.40.3\n", ""
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=root / "state",
+                compose_dir=root / "compose",
+                compose_bin_dir=bin_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=runner,
+                monotonic_clock=lambda: mono[0],
+                trusted_compose_sha256s=[payload_sha],
+                native_compose_plugin_finder=lambda: None,
+                external_compose_which=lambda: None,
+                host_privilege_euid_getter=lambda: 0,
+                overview_cache_ttl_sec=0.0,
+                compose_probe_cache_ttl_sec=30.0,
+            )
+            self.addCleanup(dk.close)
+
+            ui_dir = root / "dk-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=dk, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
+            start_test_server(srv)
+            try:
+                toks = _bootstrap_http_tokens(srv.server_address[1])
+                hdrs = {"X-Dockerctl-Session": toks["sess"]}
+
+                # t=0: overview probes Compose while CLI transiently fails.
+                st_ov0, b_ov0 = _http_get_json(f"{toks['base']}/api/overview", hdrs)
+                self.assertEqual(st_ov0, 200)
+                self.assertFalse(b_ov0["composeEngine"]["available"])
+                self.assertEqual(version_calls[0], 1)
+
+                # CLI recovers while binary file identity remains unchanged.
+                cli_healthy[0] = True
+                mono[0] = 101.0
+
+                # Default GET /api/compose/engine still reuses the 30s cache.
+                st_cached, b_cached = _http_get_json(f"{toks['base']}/api/compose/engine", hdrs)
+                self.assertEqual(st_cached, 200)
+                self.assertFalse(b_cached["composeEngine"]["available"])
+                self.assertEqual(version_calls[0], 1)
+
+                # Manual re-detect (?refresh=1) bypasses cache, succeeds immediately, and backfills cache.
+                st_ref, b_ref = _http_get_json(f"{toks['base']}/api/compose/engine?refresh=1", hdrs)
+                self.assertEqual(st_ref, 200)
+                self.assertTrue(b_ref["composeEngine"]["available"])
+                self.assertEqual(b_ref["composeEngine"]["source"], "managed_binary")
+                self.assertEqual(b_ref["composeEngine"]["version"], "v2.40.3")
+                self.assertEqual(version_calls[0], 2)
+
+                # t=2 (still within 30s TTL): subsequent normal reads and overview hit the refreshed cache.
+                mono[0] = 102.0
+                st_norm, b_norm = _http_get_json(f"{toks['base']}/api/compose/engine", hdrs)
+                self.assertEqual(st_norm, 200)
+                self.assertTrue(b_norm["composeEngine"]["available"])
+                self.assertEqual(version_calls[0], 2)
+
+                st_ov1, b_ov1 = _http_get_json(f"{toks['base']}/api/overview", hdrs)
+                self.assertEqual(st_ov1, 200)
+                self.assertTrue(b_ov1["composeEngine"]["available"])
+                self.assertEqual(version_calls[0], 2)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

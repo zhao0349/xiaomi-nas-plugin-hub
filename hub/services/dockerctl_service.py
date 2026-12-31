@@ -4474,13 +4474,14 @@ class DockerCtlBackend:
             self._lstat_cache_fingerprint(Path(ext_bin)) if ext_bin else None,
         )
 
-    def _probe_compose_engine(self) -> tuple[dict[str, Any], list[str] | None, str]:
+    def _probe_compose_engine(self, *, force: bool = False) -> tuple[dict[str, Any], list[str] | None, str]:
         with self._managed_probe_lock:
             cache_key = self._compose_probe_cache_key()
             now = self.monotonic_clock()
             cached = self._compose_probe_cache
             if (
-                cached is not None
+                not force
+                and cached is not None
                 and self._compose_probe_cache_ttl_sec > 0.0
                 and cached[0] == cache_key
                 and 0.0 <= (now - cached[1]) < self._compose_probe_cache_ttl_sec
@@ -4602,8 +4603,8 @@ class DockerCtlBackend:
 
         return base_payload, None, native_err
 
-    def detect_compose_engine(self) -> dict[str, Any]:
-        payload, _, _ = self._probe_compose_engine()
+    def detect_compose_engine(self, *, force: bool = False) -> dict[str, Any]:
+        payload, _, _ = self._probe_compose_engine(force=force)
         return payload
 
     @staticmethod
@@ -7219,9 +7220,11 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
         if sub_path == "/api/compose/engine":
             if not self._require_auth(mutate=False):
                 return
+            raw_refresh = (params.get("refresh", [""])[0] or "").strip().lower()
+            force_refresh = raw_refresh in ("1", "true", "yes")
             self._send_json(
                 HTTPStatus.OK,
-                {"ok": True, "composeEngine": self.dk_server.backend.detect_compose_engine()},
+                {"ok": True, "composeEngine": self.dk_server.backend.detect_compose_engine(force=force_refresh)},
             )
             return
         if sub_path == "/api/host-privilege":
