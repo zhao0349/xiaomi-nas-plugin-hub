@@ -867,6 +867,128 @@ export interface HistoryPoint {
   diskIoBps: number | null;
 }
 
+export function getLatestHistoryTimestamp(
+  points: ReadonlyArray<HistoryPoint> | null | undefined,
+): number | null {
+  if (!points || points.length === 0) {
+    return null;
+  }
+  let latest: number | null = null;
+  for (let i = points.length - 1; i >= 0; i -= 1) {
+    const at = points[i]?.at;
+    if (typeof at === 'number' && Number.isFinite(at) && at >= 0) {
+      const normalized = Math.floor(at);
+      if (latest === null || normalized > latest) {
+        latest = normalized;
+      }
+    }
+  }
+  return latest;
+}
+
+function isSameHistoryPoint(a: HistoryPoint, b: HistoryPoint): boolean {
+  return (
+    a.at === b.at &&
+    a.cpuPercent === b.cpuPercent &&
+    a.memoryPercent === b.memoryPercent &&
+    a.storagePercent === b.storagePercent &&
+    (a.storageUsedBytes ?? null) === (b.storageUsedBytes ?? null) &&
+    a.maxTempCelsius === b.maxTempCelsius &&
+    (a.maxFanRpm ?? null) === (b.maxFanRpm ?? null) &&
+    a.networkBps === b.networkBps &&
+    a.diskIoBps === b.diskIoBps
+  );
+}
+
+function areHistoryPointsEqual(
+  a: ReadonlyArray<HistoryPoint>,
+  b: ReadonlyArray<HistoryPoint>,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  if (a.length === 0) {
+    return true;
+  }
+  if (!isSameHistoryPoint(a[a.length - 1], b[b.length - 1])) {
+    return false;
+  }
+  for (let i = 0; i < a.length - 1; i += 1) {
+    if (!isSameHistoryPoint(a[i], b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Merges incoming `/api/details` history points into the client buffer while:
+ * - Preserving the exact `prevPoints` array reference when zero new points arrive
+ *   or when a full fallback snapshot matches the existing buffer.
+ * - Appending/deduplicating incremental points and trimming to `maxPoints`.
+ */
+export function mergeHistoryPoints(
+  prevPoints: HistoryPoint[],
+  incomingPoints: ReadonlyArray<HistoryPoint> | null | undefined,
+  options?: { incremental?: boolean; maxPoints?: number },
+): HistoryPoint[] {
+  const incoming = Array.isArray(incomingPoints) ? incomingPoints : [];
+  const rawLimit = options?.maxPoints;
+  const limit =
+    rawLimit !== undefined && Number.isFinite(rawLimit) && rawLimit >= 0
+      ? Math.floor(rawLimit)
+      : 1440;
+
+  if (options?.incremental === true) {
+    if (incoming.length === 0) {
+      if (limit === 0) {
+        return prevPoints.length === 0 ? prevPoints : [];
+      }
+      return prevPoints.length <= limit ? prevPoints : prevPoints.slice(-limit);
+    }
+    if (limit === 0) {
+      return prevPoints.length === 0 ? prevPoints : [];
+    }
+
+    const prevLastAt = prevPoints.length > 0 ? prevPoints[prevPoints.length - 1].at : null;
+    let strictlyNewer = true;
+    let lastSeenAt = prevLastAt;
+    for (let i = 0; i < incoming.length; i += 1) {
+      const at = incoming[i].at;
+      if (lastSeenAt !== null && at <= lastSeenAt) {
+        strictlyNewer = false;
+        break;
+      }
+      lastSeenAt = at;
+    }
+
+    if (strictlyNewer) {
+      const combined = [...prevPoints, ...incoming];
+      return combined.length > limit ? combined.slice(-limit) : combined;
+    }
+
+    const byTimestamp = new Map<number, HistoryPoint>();
+    for (const pt of prevPoints) {
+      byTimestamp.set(pt.at, pt);
+    }
+    for (const pt of incoming) {
+      byTimestamp.set(pt.at, pt);
+    }
+    const merged = Array.from(byTimestamp.values()).sort((a, b) => a.at - b.at);
+    const trimmed = merged.length > limit ? merged.slice(-limit) : merged;
+    return areHistoryPointsEqual(prevPoints, trimmed) ? prevPoints : trimmed;
+  }
+
+  const next = limit === 0 ? [] : incoming.length > limit ? incoming.slice(-limit) : incoming;
+  if (areHistoryPointsEqual(prevPoints, next)) {
+    return prevPoints;
+  }
+  return Array.isArray(next) ? [...next] : [];
+}
+
 export interface HistoryMetricMeta {
   key: HistoryMetricKey;
   label: string;

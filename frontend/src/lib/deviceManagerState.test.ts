@@ -17,20 +17,24 @@ import {
   deriveSmartDriveModel,
   deriveUpsPanelModel,
   findNearestPointByX,
+  getLatestHistoryTimestamp,
   invalidateChannelInFlight,
   issueChannelRequest,
   mapClientXToChartX,
+  mergeHistoryPoints,
   reconcileActiveInspectionPoint,
   reconcileSelectedPoint,
   shouldReportChannelError,
   type HistoryPoint,
 } from './deviceManagerState.ts';
+import { InteractiveChart } from '../components/InteractiveChart.tsx';
 import {
   createDeviceManagerRuntimeController,
   DeviceManagerApp,
   resolveDeviceManagerBasePath,
   resolveMetaToken,
   selectUpsReading, receiveUps,
+  type DetailsSnapshotPayload,
   type LiveSnapshotPayload,
 } from '../DeviceManagerApp.tsx';
 
@@ -798,5 +802,134 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
     }));
     assert.match(htmlEmpty, /暂无匹配的物理磁盘/);
     assert.match(htmlEmpty, /当前没有创建的 Docker 容器/);
+  });
+
+  it('merges incremental history points, trims to maxPoints, and preserves array references when unchanged', () => {
+    const mkPoint = (at: number, cpu: number): HistoryPoint => ({
+      at,
+      cpuPercent: cpu,
+      memoryPercent: 40,
+      storagePercent: 50,
+      storageUsedBytes: 1024 * 1024 * 1024,
+      maxTempCelsius: 45,
+      maxFanRpm: 1200,
+      networkBps: 1000,
+      diskIoBps: 2000,
+    });
+
+    const p1 = mkPoint(60_000, 10);
+    const p2 = mkPoint(120_000, 20);
+    const p3 = mkPoint(180_000, 30);
+    const p4 = mkPoint(240_000, 40);
+
+    // Initial full snapshot
+    const initial = mergeHistoryPoints([], [p1, p2], { incremental: false, maxPoints: 3 });
+    assert.deepEqual(initial.map((p) => p.at), [60_000, 120_000]);
+    assert.equal(getLatestHistoryTimestamp(initial), 120_000);
+
+    // Zero-delta incremental poll preserves exact array reference
+    const sameRefEmpty = mergeHistoryPoints(initial, [], { incremental: true, maxPoints: 3 });
+    assert.strictEqual(sameRefEmpty, initial);
+
+    // Full-snapshot fallback with identical points (e.g. demo mock) preserves exact array reference
+    const sameRefFull = mergeHistoryPoints(
+      initial,
+      [mkPoint(60_000, 10), mkPoint(120_000, 20)],
+      { maxPoints: 3 },
+    );
+    assert.strictEqual(sameRefFull, initial);
+
+    // Incremental append + maxPoints trimming
+    const afterP3 = mergeHistoryPoints(initial, [p3], { incremental: true, maxPoints: 3 });
+    assert.notStrictEqual(afterP3, initial);
+    assert.deepEqual(afterP3.map((p) => p.at), [60_000, 120_000, 180_000]);
+
+    const afterP4 = mergeHistoryPoints(afterP3, [p4], { incremental: true, maxPoints: 3 });
+    assert.deepEqual(afterP4.map((p) => p.at), [120_000, 180_000, 240_000]);
+
+    // Full-snapshot reset (e.g. clock rollback or server history reset) replaces buffer
+    const reset = mergeHistoryPoints(afterP4, [p1], { incremental: false, maxPoints: 3 });
+    assert.deepEqual(reset.map((p) => p.at), [60_000]);
+  });
+
+  it('tracks historySince cursor across periodic polls and omits it on initial load and refreshAll', async () => {
+    const mkPoint = (at: number, cpu: number): HistoryPoint => ({
+      at,
+      cpuPercent: cpu,
+      memoryPercent: 40,
+      storagePercent: 50,
+      storageUsedBytes: 1024,
+      maxTempCelsius: 42,
+      maxFanRpm: 1100,
+      networkBps: 500,
+      diskIoBps: 600,
+    });
+    const p1 = mkPoint(1_700_000_060_000, 11);
+    const p2 = mkPoint(1_700_000_120_000, 22);
+    const p3 = mkPoint(1_700_000_180_000, 33);
+
+    const detailsUrls: string[] = [];
+    const responses: Array<DetailsSnapshotPayload> = [
+      { ok: true, sampledAtMs: p1.at, history: { intervalSec: 60, maxPoints: 2, points: [p1] } },
+      { ok: true, sampledAtMs: p1.at + 15_000, history: { intervalSec: 60, maxPoints: 2, incremental: true, points: [] } },
+      { ok: true, sampledAtMs: p2.at, history: { intervalSec: 60, maxPoints: 2, incremental: true, points: [p2] } },
+      { ok: true, sampledAtMs: p3.at, history: { intervalSec: 60, maxPoints: 2, incremental: true, points: [p3] } },
+      { ok: true, sampledAtMs: p3.at + 5_000, history: { intervalSec: 60, maxPoints: 2, points: [p2, p3] } },
+    ];
+    let respIdx = 0;
+    const emitted: DetailsSnapshotPayload[] = [];
+
+    const ctrl = createDeviceManagerRuntimeController({
+      basePath: '/apps/devicemanager',
+      sessionToken: 'sess',
+      csrfToken: 'csrf',
+      setIntervalImpl: () => 1,
+      clearIntervalImpl: () => {},
+      fetchImpl: (async (url: string) => {
+        if (url.includes('api/details')) {
+          detailsUrls.push(url);
+          return fakeRes(responses[respIdx++]);
+        }
+        return fakeRes({ ok: true, sampledAtMs: p1.at });
+      }) as typeof fetch,
+      onLiveUpdate: () => {},
+      onDetailsUpdate: (d) => emitted.push(d),
+      onToast: () => {},
+    });
+
+    try {
+      // 1. Initial load omits historySince
+      assert.equal(await ctrl.fetchDetails(), true);
+      assert.equal(detailsUrls[0], '/apps/devicemanager/api/details');
+      assert.deepEqual(emitted[0].history?.points.map((p) => p.at), [p1.at]);
+
+      // 2. Periodic poll passes historySince=<p1.at>; 0-point delta keeps exact array reference
+      assert.equal(await ctrl.fetchDetails(), true);
+      assert.equal(detailsUrls[1], `/apps/devicemanager/api/details?historySince=${p1.at}`);
+      assert.strictEqual(emitted[1].history?.points, emitted[0].history?.points);
+
+      // 3. Periodic poll receives p2; merges into [p1, p2]
+      assert.equal(await ctrl.fetchDetails(), true);
+      assert.equal(detailsUrls[2], `/apps/devicemanager/api/details?historySince=${p1.at}`);
+      assert.deepEqual(emitted[2].history?.points.map((p) => p.at), [p1.at, p2.at]);
+
+      // 4. Next poll advances cursor to p2.at, merges p3 and trims to maxPoints=2 -> [p2, p3]
+      assert.equal(await ctrl.fetchDetails(), true);
+      assert.equal(detailsUrls[3], `/apps/devicemanager/api/details?historySince=${p2.at}`);
+      assert.deepEqual(emitted[3].history?.points.map((p) => p.at), [p2.at, p3.at]);
+
+      // 5. Manual refreshAll() omits historySince and preserves array reference when full payload matches
+      await ctrl.refreshAll();
+      assert.equal(detailsUrls[4], '/apps/devicemanager/api/details');
+      assert.strictEqual(emitted[4].history?.points, emitted[3].history?.points);
+    } finally {
+      ctrl.stop();
+    }
+
+    // InteractiveChart must be memoized with React.memo
+    assert.equal(
+      (InteractiveChart as unknown as { $$typeof?: symbol }).$$typeof,
+      Symbol.for('react.memo'),
+    );
   });
 });

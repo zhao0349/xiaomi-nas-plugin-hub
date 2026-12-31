@@ -172,10 +172,23 @@ class MockDeviceMonitorBackend:
             "ups": ups,
         }
 
-    def get_details(self) -> dict[str, Any]:
+    def get_details(self, history_since: int | None = None) -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
+        if history_since is None:
+            history: dict[str, Any] = {"intervalSec": 60, "maxPoints": 1440, "points": self.points}
+        else:
+            latest_at = self.points[-1]["at"] if self.points else None
+            if latest_at is None or history_since > latest_at:
+                history = {"intervalSec": 60, "maxPoints": 1440, "incremental": False, "points": self.points}
+            else:
+                history = {
+                    "intervalSec": 60,
+                    "maxPoints": 1440,
+                    "incremental": True,
+                    "points": [pt for pt in self.points if pt["at"] > history_since],
+                }
         return {
-            "ok": True, "sampledAtMs": now_ms, "history": {"intervalSec": 60, "maxPoints": 1440, "points": self.points},
+            "ok": True, "sampledAtMs": now_ms, "history": history,
             "drives": {"available": True, "cachedAtMs": now_ms - 18_000, "ttlSec": 300, "standbyProtected": True, "items": [
                 {"device": "/dev/sda", "model": "WDC WD40EFZX-68AWUN0", "serial": "WD-WX42D91****", "capacityBytes": 4_000_787_030_016, "rotationRate": 5400, "standby": False, "smartAvailable": True, "smartPassed": True, "temperatureCelsius": 37.0, "powerOnHours": 6420, "reallocatedSectors": 0, "pendingSectors": 0, "offlineUncorrectable": 0, "crcErrors": 0},
                 {"device": "/dev/sdb", "model": "ST4000VN006-3CW104", "serial": "ZW618K****", "capacityBytes": 4_000_787_030_016, "rotationRate": 5400, "standby": True, "smartAvailable": False, "smartPassed": None, "temperatureCelsius": None, "powerOnHours": None, "reallocatedSectors": None, "pendingSectors": None, "offlineUncorrectable": None, "crcErrors": None},

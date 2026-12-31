@@ -1598,13 +1598,42 @@ class DeviceMonitorBackend:
             self._save_history_locked()
         return point
 
-    def get_history(self) -> dict[str, Any]:
+    def get_history(self, since_ms: int | None = None) -> dict[str, Any]:
         with self._history_lock:
-            # Older samples keep their original readings, including unknown byte counts and RPM.
-            points = [{"storageUsedBytes": None, "maxFanRpm": None, **item} for item in self._history]
+            if since_ms is None:
+                # Older samples keep their original readings, including unknown byte counts and RPM.
+                points = [{"storageUsedBytes": None, "maxFanRpm": None, **item} for item in self._history]
+                return {
+                    "intervalSec": self.history_interval_sec,
+                    "maxPoints": self.max_history_points,
+                    "points": points,
+                }
+
+            latest_at: int | None = None
+            for item in reversed(self._history):
+                at_ms = _history_point_at_ms(item)
+                if at_ms is not None:
+                    latest_at = at_ms
+                    break
+
+            if latest_at is None or since_ms > latest_at:
+                points = [{"storageUsedBytes": None, "maxFanRpm": None, **item} for item in self._history]
+                return {
+                    "intervalSec": self.history_interval_sec,
+                    "maxPoints": self.max_history_points,
+                    "incremental": False,
+                    "points": points,
+                }
+
+            points = [
+                {"storageUsedBytes": None, "maxFanRpm": None, **item}
+                for item in self._history
+                if (at_ms := _history_point_at_ms(item)) is not None and at_ms > since_ms
+            ]
         return {
             "intervalSec": self.history_interval_sec,
             "maxPoints": self.max_history_points,
+            "incremental": True,
             "points": points,
         }
 
@@ -1617,7 +1646,7 @@ class DeviceMonitorBackend:
                     and self._drive_cache_clock is not None
                     and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
                 ):
-                    return copy_snapshot(self._drive_cache)
+                    return self._drive_cache
 
         with self._drive_probe_lock:
             if not force:
@@ -1628,7 +1657,7 @@ class DeviceMonitorBackend:
                         and self._drive_cache_clock is not None
                         and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
                     ):
-                        return copy_snapshot(self._drive_cache)
+                        return self._drive_cache
 
             rc, out, _err = self.cmd_runner(
                 ["lsblk", "-b", "-J", "-o", "NAME,TYPE,SIZE,MODEL,SERIAL,ROTA"],
@@ -1766,7 +1795,7 @@ class DeviceMonitorBackend:
             with self._drive_lock:
                 self._drive_cache = payload
                 self._drive_cache_clock = finish_bt
-            return copy_snapshot(payload)
+            return payload
 
     def _get_docker_stats(self) -> tuple[dict[str, dict[str, str]], int | None]:
         now_bt = self.clock()
@@ -1833,7 +1862,7 @@ class DeviceMonitorBackend:
                     and self._docker_payload_clock is not None
                     and (now_bt - self._docker_payload_clock) < self.docker_stats_ttl_sec
                 ):
-                    return copy_snapshot(self._docker_payload_cache)
+                    return self._docker_payload_cache
 
         with self._docker_collect_lock:
             if not force:
@@ -1844,7 +1873,7 @@ class DeviceMonitorBackend:
                         and self._docker_payload_clock is not None
                         and (now_bt - self._docker_payload_clock) < self.docker_stats_ttl_sec
                     ):
-                        return copy_snapshot(self._docker_payload_cache)
+                        return self._docker_payload_cache
 
             rc, out, _err = self.cmd_runner(
                 [self.docker_bin, "ps", "-a", "--format", "{{json .}}"],
@@ -1935,16 +1964,23 @@ class DeviceMonitorBackend:
             with self._docker_lock:
                 self._docker_payload_cache = payload
                 self._docker_payload_clock = finish_bt
-            return copy_snapshot(payload)
+            return payload
 
-    def get_details(self) -> dict[str, Any]:
+    def get_details(self, history_since: int | None = None) -> dict[str, Any]:
         return {
             "ok": True,
             "sampledAtMs": int(self.wall_clock() * 1000),
             "drives": self.collect_drives(),
             "docker": self.collect_docker(),
-            "history": self.get_history(),
+            "history": self.get_history(since_ms=history_since),
         }
+
+
+def _history_point_at_ms(item: dict[str, Any]) -> int | None:
+    raw_at = item.get("at")
+    if isinstance(raw_at, (int, float)) and not isinstance(raw_at, bool) and math.isfinite(float(raw_at)):
+        return int(raw_at)
+    return None
 
 
 def copy_snapshot(obj: dict[str, Any]) -> dict[str, Any]:
@@ -3083,7 +3119,20 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             if sub_path == "/api/details":
                 if not self._require_auth(mutate=False):
                     return
-                self._send_json(HTTPStatus.OK, self.dm_server.backend.get_details())
+                since_values = parse_qs(parsed_raw.query, keep_blank_values=True).get("historySince", [])
+                history_since: int | None = None
+                if since_values:
+                    raw_since = since_values[0] if len(since_values) == 1 else ""
+                    if len(since_values) != 1 or not raw_since.isascii() or not raw_since.isdigit():
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "无效的 historySince 参数"})
+                        return
+                    history_since = int(raw_since)
+                details = (
+                    self.dm_server.backend.get_details()
+                    if history_since is None
+                    else self.dm_server.backend.get_details(history_since=history_since)
+                )
+                self._send_json(HTTPStatus.OK, details)
                 return
             if sub_path.startswith("/api/"):
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})

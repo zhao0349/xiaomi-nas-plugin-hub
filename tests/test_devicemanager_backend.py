@@ -931,6 +931,105 @@ class DeviceManagerBackendTest(unittest.TestCase):
         finally:
             handler.wfile.close()
 
+    def test_details_incremental_history_cursor_validation_and_cache_hits(self) -> None:
+        ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
+        mono = [1000.0]
+        wall = [1_700_000_000.0]
+
+        def fake_cmd(cmd: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+            if cmd[:1] == ["lsblk"]:
+                return 0, json.dumps({"blockdevices": [{"name": "sda", "type": "disk", "size": 1000, "model": "TestHDD", "serial": "S1", "rota": True}]}), ""
+            if "smartctl" in cmd[0]:
+                return 0, json.dumps({"smart_status": {"passed": True}, "temperature": {"current": 36}, "power_on_time": {"hours": 100}, "rotation_rate": 7200}), ""
+            if "docker" in cmd[0] and len(cmd) > 1 and cmd[1] == "ps":
+                return 0, json.dumps({"ID": "c1", "Names": "app1", "Image": "alpine", "State": "running", "Status": "Up 1h", "Ports": "", "RunningFor": "1h"}) + "\n", ""
+            if "docker" in cmd[0] and len(cmd) > 1 and cmd[1] == "stats":
+                return 0, json.dumps({"Name": "app1", "CPUPerc": "0.5%", "MemPerc": "1.0%", "MemUsage": "10MiB / 1GiB", "NetIO": "1kB / 1kB", "BlockIO": "0B / 0B", "PIDs": "2"}) + "\n", ""
+            if "docker" in cmd[0] and len(cmd) > 1 and cmd[1] == "version":
+                return 0, "27.0.0\n", ""
+            return 1, "", "unsupported"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                pool_mount=root / "pool0",
+                cmd_runner=fake_cmd,
+                clock=lambda: mono[0],
+                wall_clock=lambda: wall[0],
+            )
+            p1 = backend.record_history_point(backend.sample_live_snapshot())
+            mono[0] += 60.0
+            wall[0] += 60.0
+            p2 = backend.record_history_point(backend.sample_live_snapshot())
+
+            # Warm drive and docker caches, then verify cache hits perform zero copy_snapshot calls
+            first_details = backend.get_details()
+            self.assertTrue(first_details["drives"]["available"])
+            self.assertTrue(first_details["docker"]["available"])
+            with patch.object(dm, "copy_snapshot", side_effect=AssertionError("copy_snapshot must not run on cache hit")):
+                cached_drives = backend.collect_drives()
+                cached_docker = backend.collect_docker()
+                cached_details = backend.get_details(history_since=p2["at"])
+            self.assertIs(cached_drives, first_details["drives"])
+            self.assertIs(cached_docker, first_details["docker"])
+            self.assertIs(cached_details["drives"], first_details["drives"])
+            self.assertIs(cached_details["docker"], first_details["docker"])
+            self.assertEqual(cached_details["history"]["incremental"], True)
+            self.assertEqual(cached_details["history"]["points"], [])
+
+            server = dm.DeviceManagerHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, dev=False, trusted_proxy=True)
+            port = server.server_address[1]
+            start_test_server(server)
+            try:
+                base = f"http://127.0.0.1:{port}/plugin/u10001/devicemanager"
+                mtls = {"X-Real-IP": "192.168.31.88", "X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=nas.10001.client"}
+                with urlopen(Request(f"{base}/index.html", headers=mtls), timeout=5) as r:
+                    html = r.read().decode("utf-8")
+                sess_tok = re.search(r'<meta name="session-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
+                auth_hdrs = {"X-DeviceManager-Session": sess_tok}
+
+                # 1. Omitted historySince -> full history without incremental flag
+                with urlopen(Request(f"{base}/api/details", headers=auth_hdrs), timeout=5) as r:
+                    body_full = json.loads(r.read().decode("utf-8"))
+                self.assertNotIn("incremental", body_full["history"])
+                self.assertEqual([pt["at"] for pt in body_full["history"]["points"]], [p1["at"], p2["at"]])
+
+                # 2. historySince == lastAt -> empty delta with incremental: true
+                with urlopen(Request(f"{base}/api/details?historySince={p2['at']}", headers=auth_hdrs), timeout=5) as r:
+                    body_empty = json.loads(r.read().decode("utf-8"))
+                self.assertIs(body_empty["history"]["incremental"], True)
+                self.assertEqual(body_empty["history"]["points"], [])
+
+                # 3. New point recorded -> only newer point returned with incremental: true
+                mono[0] += 60.0
+                wall[0] += 60.0
+                p3 = backend.record_history_point(backend.sample_live_snapshot())
+                with urlopen(Request(f"{base}/api/details?historySince={p2['at']}", headers=auth_hdrs), timeout=5) as r:
+                    body_delta = json.loads(r.read().decode("utf-8"))
+                self.assertIs(body_delta["history"]["incremental"], True)
+                self.assertEqual([pt["at"] for pt in body_delta["history"]["points"]], [p3["at"]])
+
+                # 4. historySince ahead of server -> full snapshot with incremental: false
+                future_ms = p3["at"] + 120_000
+                with urlopen(Request(f"{base}/api/details?historySince={future_ms}", headers=auth_hdrs), timeout=5) as r:
+                    body_reset = json.loads(r.read().decode("utf-8"))
+                self.assertIs(body_reset["history"]["incremental"], False)
+                self.assertEqual([pt["at"] for pt in body_reset["history"]["points"]], [p1["at"], p2["at"], p3["at"]])
+
+                # 5. Malformed historySince -> HTTP 400 with ok: false
+                for bad_query in ("historySince=", "historySince=-1", "historySince=abc", "historySince=12.5", "historySince=+10", "historySince=1&historySince=2"):
+                    with self.assertRaises(HTTPError) as ctx:
+                        urlopen(Request(f"{base}/api/details?{bad_query}", headers=auth_hdrs), timeout=5)
+                    self.assertEqual(ctx.exception.code, 400, msg=bad_query)
+                    err_body = json.loads(ctx.exception.read().decode("utf-8"))
+                    self.assertIs(err_body.get("ok"), False, msg=bad_query)
+                    self.assertTrue(err_body.get("error"), msg=bad_query)
+                    ctx.exception.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

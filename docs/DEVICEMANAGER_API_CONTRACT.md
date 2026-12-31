@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | GET `/healthz` | 无 | `ok, service, version`。可匿名探活 |
 | GET `/api/live` | 无 | `ok, sampledAtMs, updatedAt, hostname, platform, kernel, uptimeSec, cpu, memory, storage, network, diskIo, sensors, ups` |
-| GET `/api/details` | 无 | `ok, sampledAtMs, drives, docker, history`。慢速数据有各自的缓存时间 |
+| GET `/api/details` | 可选查询 `historySince`（非负整数 Unix 毫秒） | `ok, sampledAtMs, drives, docker, history`。慢速数据有各自的缓存时间；省略 `historySince` 时返回完整历史，传入时按游标增量返回或回退完整历史 |
 | GET `/api/ups/watch` | 可选查询 `mode=ADAPTER`、`UPS`、`DISABLE` 或 `UNKNOWN` | `ok, sampledAtMs, ups`。首次省略立即返回。传入上次模式时，供电变化、关机请求状态变化、电池供电新样本，或等待约 15 秒后返回 |
 | POST `/api/ups/policy` | `{enabled: boolean, clientSeq?, clientId?}` | `{ok:true, applied:true, ups}`。同一客户端提交的序号小于或等于已接收值时返回 409，响应带最新 `ups` 与 `applied:false` |
 | GET `/api/ups/pairing` | 从已登录的 LAN 管理面板调用 | `{ok:true, paired:false}` 或 `{ok:true, paired:true, origin, clientId}` |
@@ -31,7 +31,7 @@
 | `sensors` | `available, summary, temperatures[], fans[]`。温度条目给出 `chip, label, source, celsius`。`summary.maxCelsius` 对应可用传感器的最高温，可依 `sensorLabel, sensorSource, chip` 确认来源。风扇条目给出 `id, label, chip, source, rpm`，`summary.fanCount` 为读到转速的通道数 |
 | `drives` | `available, cachedAtMs, ttlSec, standbyProtected, items[]`。每盘有 `device, model, serial, capacityBytes, rotationRate, standby, smartAvailable, smartPassed, temperatureCelsius, powerOnHours` 及重映射、待处理、不可校正扇区和 CRC 错误计数。SMART 默认缓存 300 秒；待机盘允许健康读数为空 |
 | `docker` | `available, serviceActive, version, error, cachedAtMs, statsTtlSec, counts, containers[]`。计数分 `total/running/exited/other`。每个容器有 `id, name, image, state, status, ports, runningFor, system, stats`。统计默认缓存 10 秒，`stats` 可为 `null`，可用时含 `cpuPercent, memoryPercent, memoryUsage, networkIo, blockIo, pids` |
-| `history` | `intervalSec, maxPoints, points[]`。默认每 60 秒保存一个点，最多 1440 点。每点含 `at`（Unix 毫秒）、`cpuPercent, memoryPercent, storagePercent, storageUsedBytes, maxTempCelsius, maxFanRpm, networkBps, diskIoBps`。后两项分别是收发、读写合计的字节速率；任一分量缺失时，对应合计为 `null` |
+| `history` | `intervalSec, maxPoints, points[]`，传入 `historySince` 时附带 `incremental`（布尔值）。默认每 60 秒保存一个点，最多 1440 点。`historySince` 小于等于最新采样点时间戳时仅返回 `at > historySince` 的新增点并标记 `incremental: true`；大于最新采样点时间戳（如时钟回拨或历史清空）时返回完整列表并标记 `incremental: false`。每点含 `at`（Unix 毫秒）、`cpuPercent, memoryPercent, storagePercent, storageUsedBytes, maxTempCelsius, maxFanRpm, networkBps, diskIoBps`。后两项分别是收发、读写合计的字节速率；任一分量缺失时，对应合计为 `null` |
 
 风扇转速优先采自 `hwmon`。没有有效的 hwmon 转速时，设备管家读取 RP05 原厂 `mifan rpm` 使用的节点 `/sys/module/mifan_rpm/parameters/p_rpm`，来源标记为 `mifan_rpm`（已在固件 `1.0.10.499` 确认）。`rpm: 0` 表示传感器报告零转速，`fans: []` 表示没有可用读数。
 
@@ -55,7 +55,7 @@
 | 场景 | 响应及处理 |
 | --- | --- |
 | 会话失效或写请求校验失败 | 401 或 403，重新从原工作台打开并读取当前会话。部分错误仅含 `ok:false, error` |
-| 无效模式、配对标识、字段或请求体 | 策略或配对写入参数有误返回 400；从错误入口读取配对、领票或修改配对返回 403 |
+| 无效模式、`historySince`、配对标识、字段或请求体 | 查询参数、策略或配对写入参数有误返回 400；从错误入口读取配对、领票或修改配对返回 403 |
 | 策略更新乱序 | 409，读取响应的 `ups` 还原服务端状态。持久化失败时返回 500 |
 | 领票或采样失败 | 403 `UPS_MONITOR_NOT_PAIRED` 表示尚未配对或提供的客户端标识无效，401 `UPS_TICKET_INVALID` 需要重新领票；Hub 返回 503 `PLUGIN_UNAVAILABLE` 时保留最后一次有效采样并标明非实时 |
 
