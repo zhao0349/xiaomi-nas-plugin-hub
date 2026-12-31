@@ -30,16 +30,7 @@ class PluginSdkInitTests(unittest.TestCase):
                     subprocess.run(init, cwd=project, check=True, capture_output=True)
                     self.assertIn("/.xmhub-dev/", (project / ".gitignore").read_text(encoding="utf-8"))
                     self.assertIn("https://github.com/example/formats", (project / "README.md").read_text(encoding="utf-8"))
-                    sdk_version = (Path(__file__).resolve().parents[1] / "plugin_sdk/VERSION").read_text(encoding="ascii").strip()
-                    workflow_text = (project / ".github/workflows/release.yml").read_text(encoding="utf-8")
-                    self.assertIn(
-                        f"uses: zhao0349/xiaomi-nas-plugin-hub/.github/workflows/publish-extension.yml@sdk-v{sdk_version}",
-                        workflow_text,
-                    )
-                    self.assertIn(f"sdk_version: '{sdk_version}'", workflow_text)
-                    self.assertIn("PLUGIN_SOURCE_SIGNING_KEY: ${{ secrets.PLUGIN_SOURCE_SIGNING_KEY }}", workflow_text)
-                    self.assertNotIn("@main", workflow_text)
-                    self.assertNotIn("build_plugin_sdk.py", workflow_text)
+                    self.assertFalse((project / ".github/workflows/release.yml").exists())
                     subprocess.run([*cli, "pack", ".", "--unsigned", "--out", "out"],
                                    cwd=project, check=True, capture_output=True)
                     with zipfile.ZipFile(project / "out/formats-0.1.0.mihub") as asset:
@@ -189,16 +180,22 @@ class PluginSdkInitTests(unittest.TestCase):
         ])
 
     def test_reusable_publish_extension_workflow_contract(self) -> None:
+        from scripts.download_plugin_sdk import PUBLIC_KEY_SHA256
+
         workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/publish-extension.yml").read_text(
             encoding="utf-8"
         )
         self.assertIn("workflow_call:", workflow)
         self.assertIn("sdk_version:", workflow)
         self.assertIn("PLUGIN_SOURCE_SIGNING_KEY:", workflow)
-        self.assertIn("scripts/download_plugin_sdk.py", workflow)
+        self.assertIn(PUBLIC_KEY_SHA256, workflow)
+        self.assertIn("openssl dgst -sha256 -verify", workflow)
+        self.assertIn("plugin_sdk/VERSION", workflow)
+        self.assertIn("plugin_sdk/MIN_HUB_VERSION", workflow)
         self.assertNotIn("build_plugin_sdk.py", workflow)
+        self.assertNotIn("ref:", workflow)
         self.assertIn("umask 077", workflow)
-        self.assertIn("trap 'rm -f -- \"$key\"' EXIT", workflow)
+        self.assertIn("trap 'rm -rf -- \"$work\"' EXIT", workflow)
         self.assertIn('publish . --key "$key"', workflow)
         # Top-level permissions stay read-only; write is scoped to the publish job.
         top_part, jobs_part = workflow.split("\njobs:\n", 1)

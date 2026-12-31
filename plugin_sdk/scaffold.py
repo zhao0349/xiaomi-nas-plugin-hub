@@ -32,13 +32,6 @@ def init_project(args):
         (stage / "LICENSE").write_bytes(default_license.read_bytes())
         (stage / "icon.png").write_bytes(template.joinpath("icon.png").read_bytes())
         (stage / ".gitignore").write_bytes(template.joinpath("gitignore.txt").read_bytes())
-        sdk_version = sdk.joinpath("VERSION").read_text(encoding="ascii").strip()
-        workflows = stage / ".github" / "workflows"
-        workflows.mkdir(parents=True)
-        workflow = template.joinpath("release.yml.tmpl").read_text(encoding="utf-8")
-        (workflows / "release.yml").write_text(
-            workflow.replace("__SDK_VERSION__", sdk_version), encoding="utf-8"
-        )
         readme = template.joinpath("README.md.tmpl").read_text(encoding="utf-8")
         backend_hint = "查询由 `backend/app.py` 处理。" if args.template == "wsgi" else "查询在浏览器中完成。"
         (stage / "README.md").write_text(readme.format(name=name, source=args.source, backend=backend_hint),

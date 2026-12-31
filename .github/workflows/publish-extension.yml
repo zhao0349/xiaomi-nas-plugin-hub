@@ -4,7 +4,7 @@ on:
   workflow_call:
     inputs:
       sdk_version:
-        description: Released SDK version to download and verify (for example, 1.6.1)
+        description: Released SDK version to download and verify (for example, 1.6.2)
         required: true
         type: string
     secrets:
@@ -28,32 +28,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Validate SDK version input
-        id: validate
-        shell: bash
-        env:
-          SDK_VERSION: ${{ inputs.sdk_version }}
-        run: |
-          set -euo pipefail
-          if [[ ! "$SDK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::sdk_version must be a stable X.Y.Z release version (for example, 1.6.1)."
-            exit 1
-          fi
-          echo "sdk_tag=sdk-v$SDK_VERSION" >> "$GITHUB_OUTPUT"
-
       - name: Checkout plugin repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          persist-credentials: false
-
-      - name: Checkout verified SDK downloader
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: zhao0349/xiaomi-nas-plugin-hub
-          ref: ${{ steps.validate.outputs.sdk_tag }}
-          path: .xmhub-tools
-          sparse-checkout: scripts/download_plugin_sdk.py
-          sparse-checkout-cone-mode: false
           persist-credentials: false
 
       - name: Set up Python
@@ -70,15 +47,53 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
+          if [[ ! "$SDK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::sdk_version must be a stable X.Y.Z release version (for example, 1.6.2)."
+            exit 1
+          fi
           if [[ -z "$SIGNING_KEY" ]]; then
             echo "::error::PLUGIN_SOURCE_SIGNING_KEY secret is empty."
             exit 1
           fi
-          key=$(mktemp "$RUNNER_TEMP/extension.XXXXXXXX")
-          trap 'rm -f -- "$key"' EXIT
+
+          work=$(mktemp -d "$RUNNER_TEMP/xmhub-publish.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+
+          releases="https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases/download"
+          expected_pub_sha="b75e02cedf6244df4b18a9fe4f40fbb5f3c36f19c8b6150b687f47f8f9eb232a"
+
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+            "$releases/v1.1.0/repository-public.pem" -o "$work/repository-public.pem"
+          actual_pub_sha=$(openssl pkey -pubin -in "$work/repository-public.pem" -outform DER | sha256sum | awk '{print $1}')
+          if [[ "$actual_pub_sha" != "$expected_pub_sha" ]]; then
+            echo "::error::Downloaded repository public key fingerprint mismatch."
+            exit 1
+          fi
+
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+            "$releases/sdk-v$SDK_VERSION/xmhub-plugin-$SDK_VERSION.pyz" -o "$work/xmhub-plugin.pyz"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 --retry-delay 2 \
+            "$releases/sdk-v$SDK_VERSION/xmhub-plugin-$SDK_VERSION.pyz.sig" -o "$work/xmhub-plugin.pyz.sig"
+
+          openssl dgst -sha256 -verify "$work/repository-public.pem" \
+            -signature "$work/xmhub-plugin.pyz.sig" "$work/xmhub-plugin.pyz" >/dev/null
+
+          python3 - "$work/xmhub-plugin.pyz" "$SDK_VERSION" <<'PY'
+          import sys
+          import zipfile
+
+          archive, expected = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(archive, "r") as zf:
+              version = zf.read("plugin_sdk/VERSION").decode("ascii").strip()
+              min_hub = zf.read("plugin_sdk/MIN_HUB_VERSION").decode("ascii").strip()
+          if version != expected:
+              raise SystemExit(f"Embedded SDK version ({version}) does not match requested ({expected}).")
+          if not min_hub:
+              raise SystemExit("Embedded plugin_sdk/MIN_HUB_VERSION is empty.")
+          PY
+
+          key="$work/extension.key"
           printf '%s\n' "$SIGNING_KEY" > "$key"
           unset SIGNING_KEY
           gh auth setup-git
-          python3 .xmhub-tools/scripts/download_plugin_sdk.py "$SDK_VERSION" --output "$RUNNER_TEMP/xmhub-plugin.pyz"
-          rm -rf .xmhub-tools
-          python3 "$RUNNER_TEMP/xmhub-plugin.pyz" publish . --key "$key"
+          python3 "$work/xmhub-plugin.pyz" publish . --key "$key"
