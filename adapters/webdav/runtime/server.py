@@ -7,16 +7,19 @@ import sys
 from pathlib import Path
 
 _resolved = Path(__file__).resolve()
-_candidates = [_resolved.parent / "_vendor"]
+_runtime_dir = _resolved.parent
+if str(_runtime_dir) not in sys.path:
+    sys.path.insert(0, str(_runtime_dir))
+_candidates = [_runtime_dir / "_vendor"]
 if len(_resolved.parents) > 3:
     _candidates.append(_resolved.parents[3])
 for candidate in _candidates:
-    if (candidate / "hub" / "services" / "webdav_service.py").is_file():
+    if (candidate / "hub" / "security.py").is_file():
         if str(candidate) not in sys.path:
             sys.path.insert(0, str(candidate))
         break
 
-from hub.services.webdav_service import run_webdav_cli
+from backend.webdav_service import run_webdav_cli
 
 
 def main(argv: list[str] | None = None) -> int:

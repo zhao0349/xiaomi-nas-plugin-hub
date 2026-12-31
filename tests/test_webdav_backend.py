@@ -25,7 +25,7 @@ from hub.security import (
     SecurityBoundaryError,
     atomic_write_private_json as real_atomic_write_json,
 )
-from hub.services.webdav_service import (
+from adapters.webdav.runtime.backend.webdav_service import (
     MAX_WEBDAV_SECRETS_JSON_BYTES,
     MAX_WEBDAV_STATE_JSON_BYTES,
     WebdavBackend,
@@ -86,20 +86,20 @@ def _patched_public_dns():
             else [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 443)))]
         )
 
-    with mock.patch("hub.services.webdav_service.socket.getaddrinfo", side_effect=_fake_dns):
+    with mock.patch("adapters.webdav.runtime.backend.webdav_service.socket.getaddrinfo", side_effect=_fake_dns):
         yield
 
 
 class WebdavBackendTest(unittest.TestCase):
     def test_invalid_rotated_token_is_rejected_before_save(self):
-        from hub.services.webdav_cloud import refreshed_account
+        from adapters.webdav.runtime.backend.webdav_cloud import refreshed_account
         with self.assertRaises(SecurityBoundaryError):
             refreshed_account("[remote]\ntoken = invalid-token")
         self.assertEqual(refreshed_account('[remote]\ntoken = {"access_token":"a","refresh_token":"b"}'),
                          {"token":'{"access_token":"a","refresh_token":"b"}'})
 
     def test_non_object_share_config_does_not_abort_webdav(self):
-        from hub.services.webdav_share import WebdavShare
+        from adapters.webdav.runtime.backend.webdav_share import WebdavShare
         from hub.security import DataPoolSandbox
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
@@ -111,30 +111,30 @@ class WebdavBackendTest(unittest.TestCase):
             self.assertTrue(share.status()["error"])
 
     def test_remote_publish_start_failure_releases_retry_state(self):
-        from hub.services.webdav_remote import WebdavRemote
+        from adapters.webdav.runtime.backend.webdav_remote import WebdavRemote
         with tempfile.TemporaryDirectory() as tmp:
             remote = WebdavRemote(Path(tmp),"/unused",lambda:{"running":True,"port":5006})
             remote._cfg["mode"]="ddns"
-            with mock.patch("hub.services.webdav_remote.threading.Thread.start",side_effect=RuntimeError("unavailable")):
+            with mock.patch("adapters.webdav.runtime.backend.webdav_remote.threading.Thread.start",side_effect=RuntimeError("unavailable")):
                 remote.tick()
             self.assertFalse(remote._publishing)
             self.assertEqual(remote._status,"error")
             self.assertGreater(remote._retry_at,time.monotonic())
 
     def test_running_share_checks_leaf_renewal_when_host_changes(self):
-        from hub.services.webdav_share import WebdavShare
+        from adapters.webdav.runtime.backend.webdav_share import WebdavShare
         with tempfile.TemporaryDirectory() as tmp:
             share=WebdavShare(Path(tmp),DataPoolSandbox(Path(tmp)/"pool","u10001"),"/unused")
             share._config.update(enabled=True,certificateMode="selfSigned",
                                  localTLS={"host":"192.0.2.10","renewAfter":time.time()+3600})
             share._proc=mock.Mock()
             share._proc.poll.return_value=None
-            with mock.patch("hub.services.webdav_share._lan_host",return_value="192.0.2.11"), mock.patch.object(share,"restore") as renew:
+            with mock.patch("adapters.webdav.runtime.backend.webdav_share._lan_host",return_value="192.0.2.11"), mock.patch.object(share,"restore") as renew:
                 share.tick()
                 renew.assert_called_once()
 
     def test_running_share_rolls_back_when_new_port_fails(self):
-        from hub.services.webdav_share import WebdavShare
+        from adapters.webdav.runtime.backend.webdav_share import WebdavShare
         with tempfile.TemporaryDirectory() as tmp:
             work=Path(tmp)
             sandbox=DataPoolSandbox(work/"pool","u10001")
@@ -156,7 +156,7 @@ class WebdavBackendTest(unittest.TestCase):
             self.assertIn("恢复原共享",status["error"])
 
     def test_share_rollback_keeps_old_config_when_old_directory_or_tls_is_unavailable(self):
-        from hub.services.webdav_share import WebdavShare
+        from adapters.webdav.runtime.backend.webdav_share import WebdavShare
         for failed_stage in ("directory", "tls"):
             with self.subTest(failed_stage=failed_stage), tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
@@ -327,7 +327,7 @@ class WebdavBackendTest(unittest.TestCase):
                             with self.assertRaises(SecurityBoundaryError) as ctx_v6:
                                 fn(bad_v6)
                             self.assertEqual((ctx_v6.exception.code, ctx_v6.exception.status), ("INVALID_WEBDAV_URL", 400))
-                    with mock.patch("hub.services.webdav_service.socket.getaddrinfo", return_value=[(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:127.0.0.1", 443, 0, 0))]):
+                    with mock.patch("adapters.webdav.runtime.backend.webdav_service.socket.getaddrinfo", return_value=[(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:127.0.0.1", 443, 0, 0))]):
                         with self.assertRaises(SecurityBoundaryError):
                             validate_remote_webdav_url("https://rebind.attacker.example/dav", resolve_dns=True)
                     for ok_lan in ("http://192.168.31.200:5005/dav", "http://[fd12:3456:789a::50]/dav"):
@@ -356,7 +356,7 @@ class WebdavBackendTest(unittest.TestCase):
                     return real_getaddrinfo(host, port, *args, **kwargs)
 
                 with self.subTest("settings_retired_remote_dirs_and_singleflight_rclone_sync"), \
-                        mock.patch("hub.services.webdav_service.socket.getaddrinfo", side_effect=_stub_remote_dav_dns):
+                        mock.patch("adapters.webdav.runtime.backend.webdav_service.socket.getaddrinfo", side_effect=_stub_remote_dav_dns):
                     st_set, _, _ = _http_req_json(f"{toks['base']}/api/settings", post_h, {"httpsEnabled": True, "readOnlyGuest": True})
                     self.assertEqual(st_set, 404)
                     self.assertNotIn("settings", _http_req_json(f"{toks['base']}/api/status", get_h)[1])
@@ -410,7 +410,7 @@ class WebdavBackendTest(unittest.TestCase):
                 encoding="utf-8",
             )
             real_popen = subprocess.Popen
-            with mock.patch("hub.services.webdav_service.subprocess.Popen", side_effect=lambda cmd, **kw: real_popen([sys.executable, "-u", str(fake_rclone), *cmd[1:]], **kw)):
+            with mock.patch("adapters.webdav.runtime.backend.webdav_service.subprocess.Popen", side_effect=lambda cmd, **kw: real_popen([sys.executable, "-u", str(fake_rclone), *cmd[1:]], **kw)):
                 with mock.patch.dict("os.environ", {"FAKE_RCLONE_MODE": "progress"}):
                     self.assertEqual(_default_rclone_runner("rclone", ["copy", "--links=false", "src", "remote:dst"], dav_url="https://dav.example.com/f", username="u", password="", timeout_sec=0.18)[0], 0)
                 t0 = time.monotonic()
@@ -433,7 +433,7 @@ class WebdavBackendTest(unittest.TestCase):
                 def terminate(self) -> None: pass
                 def kill(self) -> None: pass
 
-            with mock.patch("hub.services.webdav_service.subprocess.Popen", side_effect=_OkProc):
+            with mock.patch("adapters.webdav.runtime.backend.webdav_service.subprocess.Popen", side_effect=_OkProc):
                 self.assertEqual(_default_rclone_runner("/usr/bin/rclone", ["copy", "--links=false", "/src", "remote:/dst"], dav_url="https://dav.example.com/box", username="u", password="p")[0], 0)
             copy_cmds = [c for c in spawned if "copy" in c]
             self.assertEqual(len(copy_cmds), 1)
@@ -442,7 +442,7 @@ class WebdavBackendTest(unittest.TestCase):
 
             stop_ev, active_set, active_lock = threading.Event(), set(), threading.Lock()
             stop_ev.set()
-            with mock.patch("hub.services.webdav_service.subprocess.Popen") as p_spy:
+            with mock.patch("adapters.webdav.runtime.backend.webdav_service.subprocess.Popen") as p_spy:
                 rc130, _, err130 = _default_rclone_runner("rclone", ["copy", "s", "r:d"], dav_url="https://93.184.216.34/dav", username="", password="", timeout_sec=1.0, stop_event=stop_ev, active_procs=active_set, active_procs_lock=active_lock)
             self.assertEqual((rc130, p_spy.called, active_set), (130, False, set()))
             self.assertIn("aborted", err130)
@@ -523,7 +523,7 @@ class WebdavBackendTest(unittest.TestCase):
                     self.assertEqual((t1_done["status"], t1_done["nextRunAt"]), ("completed", 2900))
 
                     cur_t[0] = 5000.0
-                    with mock.patch("hub.services.webdav_service.threading.Thread.start", autospec=True, side_effect=RuntimeError("no thread")):
+                    with mock.patch("adapters.webdav.runtime.backend.webdav_service.threading.Thread.start", autospec=True, side_effect=RuntimeError("no thread")):
                         self.assertEqual(b_race.tick_scheduler(), [])
                     for tid in (t1["id"], t2["id"]):
                         item = next(t for t in b_race.get_status()["tasks"] if t["id"] == tid)
@@ -624,15 +624,15 @@ class WebdavBackendTest(unittest.TestCase):
                         raise OSError(errno.ENOSPC, "state full")
                     real_atomic_write_json(path, payload, mode=mode)
 
-                with mock.patch("hub.services.webdav_service.atomic_write_private_json", side_effect=fail_secrets):
+                with mock.patch("adapters.webdav.runtime.backend.webdav_service.atomic_write_private_json", side_effect=fail_secrets):
                     with self.assertRaises(OSError):
                         wd.upsert_connection(name="P1Fail", url="https://93.184.216.34/dav", username="a", password="pw")
-                with mock.patch("hub.services.webdav_service.atomic_write_private_json", side_effect=fail_state):
+                with mock.patch("adapters.webdav.runtime.backend.webdav_service.atomic_write_private_json", side_effect=fail_state):
                     with self.assertRaises(OSError):
                         wd.upsert_connection(name="P2Fail", url="https://93.184.216.34/dav", username="a", password="pw")
 
                 conn = wd.upsert_connection(name="Stable", url="https://93.184.216.34/dav", username="a", password="orig-pw")
-                with mock.patch("hub.services.webdav_service.atomic_write_private_json", side_effect=fail_state):
+                with mock.patch("adapters.webdav.runtime.backend.webdav_service.atomic_write_private_json", side_effect=fail_state):
                     with self.assertRaises(OSError):
                         wd.upsert_connection(connection_id=conn["id"], name="Stable", url="https://93.184.216.34:8443/d2", username="a", password="new-pw")
             finally:
@@ -757,7 +757,7 @@ class WebdavBackendTest(unittest.TestCase):
                 release.set(); srv.shutdown(); srv.server_close(); b.close()
 
     def test_share_start_reports_exit_or_readiness_timeout_without_process_output(self) -> None:
-        from hub.services import webdav_share as ws
+        from adapters.webdav.runtime.backend import webdav_share as ws
 
         for rc, reason in ((7, "child_exit"), (None, "probe_timeout")):
             with self.subTest(rc=rc), tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
@@ -784,13 +784,13 @@ class WebdavBackendTest(unittest.TestCase):
                 self.assertEqual(proc.terminate.call_count, int(rc is None))
 
     def test_webdav_remote_verify_share_certificate_enforces_tls_v1_2(self) -> None:
-        from hub.services.webdav_remote import _verify_share_certificate
+        from adapters.webdav.runtime.backend.webdav_remote import _verify_share_certificate
 
         fake_ctx = mock.MagicMock()
         fake_ctx.verify_flags = 0
         with (
-            mock.patch("hub.services.webdav_remote.ssl.create_default_context", return_value=fake_ctx),
-            mock.patch("hub.services.webdav_remote.socket.create_connection") as create_conn,
+            mock.patch("adapters.webdav.runtime.backend.webdav_remote.ssl.create_default_context", return_value=fake_ctx),
+            mock.patch("adapters.webdav.runtime.backend.webdav_remote.socket.create_connection") as create_conn,
         ):
             sock_obj = mock.MagicMock()
             create_conn.return_value.__enter__.return_value = sock_obj

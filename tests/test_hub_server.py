@@ -59,11 +59,12 @@ from hub.server import (
 )
 from adapters.dockerctl.runtime.backend import dockerctl_service
 from adapters.dockerctl.runtime.backend.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
-from hub.services import cloudsync_service, download_service, webdav_service
+from adapters.webdav.runtime.backend import webdav_service
+from adapters.webdav.runtime.backend.webdav_service import WebdavBackend, WebdavHTTPServer
+from hub.services import cloudsync_service, download_service
 from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from adapters.pcbackup.runtime.backend.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
-from hub.services.webdav_service import WebdavBackend, WebdavHTTPServer
 from hub.version import HUB_VERSION
 from tests._helpers import (
     build_sample_catalog,
