@@ -20,8 +20,31 @@ export const SkipLink: React.FC<SkipLinkProps> = ({
       target = document.getElementById(targetId);
     }
     if (target) {
-      target.focus();
-      target.scrollIntoView?.({ block: 'start' });
+      target.focus({ preventScroll: true });
+      const scrollContainer = target.closest<HTMLElement>('[data-hg-scroll-container="true"]');
+      const topbar =
+        root instanceof Document || root instanceof ShadowRoot
+          ? root.querySelector<HTMLElement>('.hg-topbar')
+          : null;
+      const targetRect = target.getBoundingClientRect?.();
+      const containerRect = scrollContainer?.getBoundingClientRect?.();
+      const topbarRect = topbar?.getBoundingClientRect?.();
+      const visibleTop = Math.max(
+        containerRect ? containerRect.top : 0,
+        topbarRect ? topbarRect.bottom : 0,
+      );
+      const visibleBottom = containerRect
+        ? containerRect.bottom
+        : typeof window !== 'undefined'
+          ? window.innerHeight
+          : 0;
+      const needsScroll =
+        !targetRect ||
+        targetRect.top < visibleTop - 1 ||
+        (visibleBottom > 0 && targetRect.top >= visibleBottom);
+      if (needsScroll) {
+        target.scrollIntoView?.({ block: 'start' });
+      }
     }
   };
 
