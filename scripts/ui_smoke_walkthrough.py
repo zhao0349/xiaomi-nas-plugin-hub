@@ -660,15 +660,13 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 return 0, json.dumps({"ID": "99aa", "Names": "miot_central", "Image": "mi:2.4", "State": "running", "Status": "Up", "Ports": "host"}) + "\n" + json.dumps({"ID": "1122", "Names": "jellyfin-hw", "Image": "jellyfin:10", "State": "running", "Status": "Up", "Ports": "8096"}) + "\n", ""
             if v == "stats":
                 return 0, json.dumps({"Name": "miot_central", "CPUPerc": "0.8%", "MemUsage": "84MiB / 3.7GiB"}) + "\n", ""
-            if v == "inspect":
-                return 0, "99aa|always\n1122|unless-stopped\n", ""
             if v == "container" and sub == "inspect":
                 mounts = [{"Type": "volume", "Name": "jellyfin_config"}]
                 if cache_attached.is_set():
                     mounts.append({"Type": "volume", "Name": "unused_cache"})
                 return 0, "\n".join([
-                    json.dumps({"id": "99aa", "mounts": [{"Type": "volume", "Name": "miot_data"}], "networks": {"miot_internal": {"NetworkID": miot_nid}}}),
-                    json.dumps({"id": "1122", "mounts": mounts, "networks": {"bridge": {"NetworkID": bridge_nid}}}),
+                    json.dumps({"id": "99aa", "restartPolicy": "always", "mounts": [{"Type": "volume", "Name": "miot_data"}], "networks": {"miot_internal": {"NetworkID": miot_nid}}}),
+                    json.dumps({"id": "1122", "restartPolicy": "unless-stopped", "mounts": mounts, "networks": {"bridge": {"NetworkID": bridge_nid}}}),
                 ]) + "\n", ""
             if v == "volume":
                 with dk_lock:
