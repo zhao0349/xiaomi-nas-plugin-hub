@@ -16,6 +16,7 @@ import {
   formatUpdateSummaryText,
   isBatchActive,
   partitionUpdateItems,
+  resolveFocusedBatchStatus,
   type BatchItemStatus,
   type UnifiedUpdateEntry,
   type UpdateCenterSnapshot,
@@ -34,6 +35,9 @@ interface Props {
   ignoringTargetKey: string | null;
   batchBusy: boolean;
   reconnectingHub: boolean;
+  focusedBatchId?: string | null;
+  focusedBatchChecking?: boolean;
+  onClearFocusedBatch?: () => void;
   coveredByNestedModal?: boolean;
   iconUrl: (relPath: string) => string;
   onCheckAll: () => Promise<void>;
@@ -80,6 +84,9 @@ export function UpdateCenterDialog({
   ignoringTargetKey,
   batchBusy,
   reconnectingHub,
+  focusedBatchId = null,
+  focusedBatchChecking = false,
+  onClearFocusedBatch,
   coveredByNestedModal = false,
   iconUrl,
   onCheckAll,
@@ -159,9 +166,15 @@ export function UpdateCenterDialog({
 
   const batch = snapshot?.batch ?? null;
   const activeBatch = isBatchActive(batch);
+  const focusedBatchStatus = useMemo(
+    () => resolveFocusedBatchStatus(snapshot, focusedBatchId),
+    [snapshot, focusedBatchId],
+  );
+  const isFocusedBatchVerifying = Boolean(focusedBatchId?.trim()) && Boolean(focusedBatchChecking);
+  const isFocusedBatchStale = !isFocusedBatchVerifying && focusedBatchStatus === 'stale';
   const retryableTargets = useMemo(
-    () => collectRetryableBatchTargets(snapshot),
-    [snapshot],
+    () => collectRetryableBatchTargets(snapshot, focusedBatchId),
+    [snapshot, focusedBatchId],
   );
   const selectedTargets = eligibleKeys.filter((k) => selectedKeys.has(k));
   const allSelected = eligibleKeys.length > 0 && selectedTargets.length === eligibleKeys.length;
@@ -454,7 +467,48 @@ export function UpdateCenterDialog({
         </div>
       )}
 
-      {batch && batchProgress && (
+      {isFocusedBatchVerifying ? (
+        <div
+          className="hg-uc-batch-banner"
+          role="status"
+          data-testid="hg-uc-focus-batch-checking"
+        >
+          <div className="hg-uc-batch-head">
+            <span className="hg-uc-batch-head-left">
+              <HyperGlassIcon name="spinner" size={15} className="hg-spin" />
+              <span>正在核对通知对应的更新批次状态…</span>
+            </span>
+          </div>
+        </div>
+      ) : isFocusedBatchStale ? (
+        <div
+          className="hg-uc-stale-batch-card"
+          role="status"
+          data-testid="hg-uc-stale-batch-notice"
+        >
+          <div className="hg-uc-stale-batch-head">
+            <HyperGlassIcon name="alert-triangle" size={15} />
+            <span>该通知对应的批量更新已过期</span>
+          </div>
+          <div>
+            {batch
+              ? '当前更新中心已记录更新的批量任务，为避免误操作其他批次，无法直接从此通知重试原批次失败项。'
+              : '原批量更新记录已不存在，无法直接从此通知重试原批次失败项。'}
+          </div>
+          {onClearFocusedBatch && (
+            <div className="hg-uc-stale-batch-actions">
+              <button
+                type="button"
+                className="hg-btn hg-btn-glass hg-btn-sm"
+                data-testid="hg-uc-view-current-update-center-btn"
+                onClick={onClearFocusedBatch}
+              >
+                查看更新中心
+              </button>
+            </div>
+          )}
+        </div>
+      ) : batch && batchProgress && (
         <div
           className={`hg-uc-batch-banner ${activeBatch ? 'is-active' : ''} ${batch.status === 'failed' ? 'is-failed' : ''}`}
           data-testid="hg-uc-batch-banner"

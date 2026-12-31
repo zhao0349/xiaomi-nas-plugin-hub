@@ -6659,6 +6659,34 @@ html {
   gap: 8px;
 }
 
+.hg-uc-stale-batch-card {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(217, 119, 6, 0.36);
+  background: var(--status-warn-bg);
+  color: var(--status-warn-text);
+  font-size: 12.5px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hg-uc-stale-batch-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.hg-uc-stale-batch-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .hg-uc-tabs-wrap {
   margin-top: 14px;
   margin-bottom: 12px;

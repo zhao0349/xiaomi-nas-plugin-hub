@@ -205,11 +205,30 @@ export function defaultSelectedTargets(pendingUpdates: ReadonlyArray<UnifiedUpda
     .map((entry) => entry.item.targetKey);
 }
 
+export type FocusedBatchMatchStatus = 'none' | 'matched' | 'stale';
+
+export function resolveFocusedBatchStatus(
+  snapshot: UpdateCenterSnapshot | null | undefined,
+  focusedBatchId: string | null | undefined,
+): FocusedBatchMatchStatus {
+  const targetId = focusedBatchId?.trim();
+  if (!targetId || !snapshot) {
+    return 'none';
+  }
+  const currentBatchId = snapshot.batch?.batchId?.trim() || '';
+  return currentBatchId === targetId ? 'matched' : 'stale';
+}
+
 export function collectRetryableBatchTargets(
   snapshot: UpdateCenterSnapshot | null | undefined,
+  expectedBatchId?: string | null,
 ): string[] {
   const batch = snapshot?.batch;
   if (!snapshot || !batch || batch.items.length === 0) {
+    return [];
+  }
+  const normalizedExpected = expectedBatchId?.trim();
+  if (normalizedExpected && batch.batchId?.trim() !== normalizedExpected) {
     return [];
   }
   const { pendingUpdates } = partitionUpdateItems(snapshot);

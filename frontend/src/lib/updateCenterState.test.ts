@@ -11,6 +11,7 @@ import {
   isBatchActive,
   isHubDisconnectError,
   partitionUpdateItems,
+  resolveFocusedBatchStatus,
   type BatchUpdateSnapshot,
   type UpdateCenterSnapshot,
 } from './updateCenterState';
@@ -307,4 +308,34 @@ test('collectRetryableBatchTargets filters failed/interrupted eligible items and
     batch: baseBatch,
   });
   assert.deepEqual(collectRetryableBatchTargets(snapIneligible), []);
+
+  // Guard against retrying a different batch when expectedBatchId is specified
+  assert.deepEqual(collectRetryableBatchTargets(makeSnapshot({ batch: baseBatch }), 'b-retry'), ['plugin:nvr']);
+  assert.deepEqual(collectRetryableBatchTargets(makeSnapshot({ batch: baseBatch }), 'b-older-A'), []);
+});
+
+test('resolveFocusedBatchStatus detects matched vs stale batch notifications', () => {
+  const batchB: BatchUpdateSnapshot = {
+    batchId: 'batch-B',
+    status: 'failed',
+    createdAt: 10,
+    updatedAt: 20,
+    finishedAt: 30,
+    cancelRequested: false,
+    currentTarget: null,
+    hubFromVersion: null,
+    hubTargetVersion: null,
+    items: [],
+  };
+
+  const snapWithB = makeSnapshot({ batch: batchB });
+  const snapWithoutBatch = makeSnapshot({ batch: null });
+
+  assert.equal(resolveFocusedBatchStatus(snapWithB, null), 'none');
+  assert.equal(resolveFocusedBatchStatus(snapWithB, ''), 'none');
+  assert.equal(resolveFocusedBatchStatus(null, 'batch-A'), 'none');
+  assert.equal(resolveFocusedBatchStatus(snapWithB, 'batch-B'), 'matched');
+  assert.equal(resolveFocusedBatchStatus(snapWithB, '  batch-B  '), 'matched');
+  assert.equal(resolveFocusedBatchStatus(snapWithB, 'batch-A'), 'stale');
+  assert.equal(resolveFocusedBatchStatus(snapWithoutBatch, 'batch-A'), 'stale');
 });

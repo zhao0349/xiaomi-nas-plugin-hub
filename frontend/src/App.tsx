@@ -210,6 +210,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [hubMenuOpen, setHubMenuOpen] = useState<boolean>(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [updateCenterOpen, setUpdateCenterOpen] = useState(false);
+  const [updateCenterFocusBatchId, setUpdateCenterFocusBatchId] = useState<string | null>(null);
+  const [updateCenterFocusChecking, setUpdateCenterFocusChecking] = useState(false);
+  const focusBatchCheckSeqRef = useRef<number>(0);
   const [confirmCheckIgnored, setConfirmCheckIgnored] = useState<{
     targetKey: string;
     targetName: string;
@@ -295,6 +298,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       pluginInfoRequest.current?.abort();
       setAboutOpen(false);
       setUpdateCenterOpen(false);
+      focusBatchCheckSeqRef.current += 1;
+      setUpdateCenterFocusBatchId(null);
+      setUpdateCenterFocusChecking(false);
       setConfirmCheckIgnored(null);
       setUpdateSnapshot(null);
       setReconnectingHub(false);
@@ -1589,6 +1595,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         return;
       }
       const snap = ingestUpdateSnapshot(body);
+      focusBatchCheckSeqRef.current += 1;
+      setUpdateCenterFocusBatchId(null);
+      setUpdateCenterFocusChecking(false);
       prevBatchStatusRef.current = snap?.batch?.status ?? null;
       void refreshNotifications();
       showToast(targets.includes('hub') ? '已启动批量更新，Hub 重启后将自动续跑' : `已开始批量更新（共 ${targets.length} 项）`);
@@ -2074,6 +2083,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                     aria-expanded={updateCenterOpen}
                     aria-label={ucBadgeCount > 0 ? `更新中心（${ucBadgeCount} 项可用更新）` : '更新中心'}
                     onClick={() => {
+                      focusBatchCheckSeqRef.current += 1;
+                      setUpdateCenterFocusBatchId(null);
+                      setUpdateCenterFocusChecking(false);
                       setUpdateCenterOpen(true);
                       void fetchUpdates();
                     }}
@@ -2105,9 +2117,22 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
 
               {marketVisible && (
                 <NotificationBell
-                  onOpenUpdateCenter={() => {
+                  onOpenUpdateCenter={(batchId) => {
+                    const normalizedBatchId = batchId?.trim() || null;
+                    const checkSeq = ++focusBatchCheckSeqRef.current;
+                    setUpdateCenterFocusBatchId(normalizedBatchId);
                     setUpdateCenterOpen(true);
-                    void fetchUpdates();
+                    if (normalizedBatchId) {
+                      setUpdateCenterFocusChecking(true);
+                      void fetchUpdates().finally(() => {
+                        if (focusBatchCheckSeqRef.current === checkSeq) {
+                          setUpdateCenterFocusChecking(false);
+                        }
+                      });
+                    } else {
+                      setUpdateCenterFocusChecking(false);
+                      void fetchUpdates();
+                    }
                   }}
                 />
               )}
@@ -2538,6 +2563,13 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           ignoringTargetKey={ignoringTargetKey}
           batchBusy={batchUpdateBusy}
           reconnectingHub={reconnectingHub}
+          focusedBatchId={updateCenterFocusBatchId}
+          focusedBatchChecking={updateCenterFocusChecking}
+          onClearFocusedBatch={() => {
+            focusBatchCheckSeqRef.current += 1;
+            setUpdateCenterFocusBatchId(null);
+            setUpdateCenterFocusChecking(false);
+          }}
           coveredByNestedModal={Boolean(confirmCheckIgnored)}
           iconUrl={safeHubIconUrl}
           onCheckAll={handleCheckAllUpdates}
@@ -2555,7 +2587,12 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           onUpdateAutoConfig={handleUpdateAutoConfig}
           autoSaving={autoUpdateSaving}
           autoError={autoUpdateError}
-          onClose={() => setUpdateCenterOpen(false)}
+          onClose={() => {
+            focusBatchCheckSeqRef.current += 1;
+            setUpdateCenterOpen(false);
+            setUpdateCenterFocusBatchId(null);
+            setUpdateCenterFocusChecking(false);
+          }}
         />
       )}
       {marketVisible && confirmCheckIgnored && (

@@ -21,7 +21,7 @@ const STATUS_BADGE_MAP: Record<
 
 export interface NotificationBellProps {
   className?: string;
-  onOpenUpdateCenter?: () => void;
+  onOpenUpdateCenter?: (batchId?: string) => void;
 }
 
 export const NotificationBell: React.FC<NotificationBellProps> = ({
@@ -275,7 +275,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
                             data-testid={`hg-notification-open-update-center-${item.id}`}
                             onClick={() => {
                               setPanelOpen(false);
-                              onOpenUpdateCenter?.();
+                              onOpenUpdateCenter?.(item.actionTarget ?? undefined);
                             }}
                           >
                             前往重试
