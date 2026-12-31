@@ -60,6 +60,7 @@ from ..security import (
     ensure_private_dir,
     load_native_access_and_proxy_token,
     read_private_json,
+    read_regular_file_bytes,
     sigterm_shutdown_context,
 )
 
