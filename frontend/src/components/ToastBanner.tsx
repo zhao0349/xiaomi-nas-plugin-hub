@@ -78,8 +78,6 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
           isEntering ? ' visible is-entering' : isExiting ? ' visible is-exiting' : ''
         }`}
         hidden={isHidden}
-        role="status"
-        aria-live="polite"
         data-testid="hg-toast-banner"
         onClick={() => {
           if (isEntering) {
@@ -89,6 +87,21 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
       >
         <HyperGlassIcon name="shield-check" size={18} />
         <span className="hg-toast-text">{activeText ?? ''}</span>
+        <button
+          type="button"
+          className="hg-toast-dismiss-btn"
+          aria-label="关闭提示"
+          data-testid="hg-toast-dismiss-btn"
+          disabled={!isEntering}
+          onClick={(event) => {
+            event.stopPropagation();
+            if (isEntering) {
+              onDismiss();
+            }
+          }}
+        >
+          <HyperGlassIcon name="close" size={14} />
+        </button>
       </div>
     </div>
   );
