@@ -3367,6 +3367,15 @@ test('MiCloudBackup rebuild immediately creates a queued task, reports progress,
     .notifications.some((item: { detail?: string }) => item.detail?.includes(run.localOnlyReportPath));
   assert.ok(await hasReportNotice());
 
+  // A later successful run does not erase older conflicts or count them as new failures.
+  assert.equal((await post('tasks/run', { taskId })).status, 200);
+  const latest = (await (await router.handleFetch(base + 'runs?taskId=' + taskId)).json()).runs[0];
+  assert.equal(latest.status, 'succeeded');
+  assert.equal(latest.failedCount, 0);
+  const pending = (await state()).tasks.find((item: { id: string }) => item.id === taskId);
+  assert.equal(pending.failedCount, rows.length);
+  assert.equal(pending.lastRunStatus, latest.status);
+
   // Choosing cloud for an item with no reliable digest must not remove it;
   // default + per-item override supports mixed decisions.
   assert.equal((await post('tasks/resolve-conflicts', { taskId, defaultAction: 'keep_cloud' })).status, 400);
@@ -3529,4 +3538,37 @@ test('MiCloudBackup failure pages expose all conflict IDs and allow a default pl
   assert.equal(run.downloadedCount, 1);
   assert.equal(run.skippedCount, 200);
   assert.equal((await (await router.handleFetch(url)).json()).conflictCount, 0);
+});
+
+test('MiCloudBackup clear-failed clears ordinary failed items while preserving historical run summary', async () => {
+  const router = new DemoBackendRouter();
+  const base = '/demo/micloudbackup/api/';
+  const beforeState = await (await router.handleFetch(base + 'state')).json();
+  const beforeTask1 = beforeState.tasks.find((t: { id: string }) => t.id === 'task_demo_1');
+  assert.ok(beforeTask1);
+  const originalLastRunStatus = beforeTask1.lastRunStatus;
+  const originalLastRunMessage = beforeTask1.lastRunMessage;
+
+  const beforeFailed = await (await router.handleFetch(base + 'tasks/failed?taskId=task_demo_1')).json();
+  assert.equal(beforeFailed.items.length, 1);
+  assert.equal(beforeFailed.items[0].errorCode, 'BLOCK_DOWNLOAD_FAILED');
+
+  const clearResp = await (
+    await router.handleFetch(base + 'tasks/clear-failed', {
+      method: 'POST',
+      bodyText: JSON.stringify({ taskId: 'task_demo_1' }),
+    })
+  ).json();
+  assert.equal(clearResp.ok, true);
+  assert.equal(clearResp.cleared, 1);
+
+  const afterFailed = await (await router.handleFetch(base + 'tasks/failed?taskId=task_demo_1')).json();
+  assert.equal(afterFailed.items.length, 0);
+
+  const stateResp = await (await router.handleFetch(base + 'state')).json();
+  const task1 = stateResp.tasks.find((t: { id: string }) => t.id === 'task_demo_1');
+  assert.ok(task1);
+  assert.equal(task1.failedCount, 0);
+  assert.equal(task1.lastRunStatus, originalLastRunStatus);
+  assert.equal(task1.lastRunMessage, originalLastRunMessage);
 });
