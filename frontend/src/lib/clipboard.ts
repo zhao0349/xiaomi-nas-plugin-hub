@@ -11,6 +11,8 @@ interface ClipboardHostDocument {
 
 export interface CopyTextToClipboardOptions {
   focusAnchor?: { getRootNode?: () => unknown } | null;
+  canFallback?: () => boolean;
+  restoreFocusOnFailure?: boolean;
   navigator?: ClipboardHostNavigator;
   document?: ClipboardHostDocument;
 }
@@ -19,8 +21,8 @@ export interface CopyTextToClipboardOptions {
  * Copy text using Async Clipboard first, then a hidden readonly textarea element
  * with `document.execCommand('copy')` (matches repo fallback pattern for
  * untrusted HTTPS LAN certs and Electron/WebView hosts).
- * Focus is restored only when copy succeeds so callers can keep manual
- * selection active on failure.
+ * By default a failed fallback leaves focus to the caller for manual selection.
+ * Callers that only show a notice can restore the focus held just before fallback.
  */
 export async function copyTextToClipboard(
   text: string,
@@ -38,6 +40,7 @@ export async function copyTextToClipboard(
     copied = false;
   }
   if (copied) return true;
+  if (options.canFallback && !options.canFallback()) return false;
 
   const doc = options.document ?? (typeof document !== 'undefined' ? (document as unknown as ClipboardHostDocument) : undefined);
   if (!doc?.body || typeof doc.body.appendChild !== 'function' || typeof doc.createElement !== 'function') {
@@ -85,7 +88,7 @@ export async function copyTextToClipboard(
     } catch {
       // Ignore cleanup errors.
     }
-    if (copied && prevFocused && prevFocused.isConnected && typeof prevFocused.focus === 'function') {
+    if ((copied || options.restoreFocusOnFailure) && prevFocused?.isConnected && typeof prevFocused.focus === 'function') {
       try {
         prevFocused.focus({ preventScroll: true });
       } catch {

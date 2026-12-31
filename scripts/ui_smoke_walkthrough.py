@@ -333,7 +333,9 @@ AUDIT_PROBE_JS = r"""
       const style = getComputedStyle(rp), parentBg = effectiveBg(rp.parentElement), fill = effectiveBg(rp);
       innerChecks.restartPickerContrast = {
         raised: lum(fill) > lum(parentBg),
-        hasSubtleBorder: parseRgba(style.borderTopColor)[3] > 0,
+        hasSubtleBorder: parseFloat(style.borderTopWidth) > 0 &&
+          style.borderTopStyle !== 'none' && style.borderTopStyle !== 'hidden' &&
+          parseRgba(style.borderTopColor)[3] > 0,
         hasElevation: style.boxShadow !== 'none'
       };
     }
@@ -1283,6 +1285,18 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             nav(app_url("dockerctl"), "[data-testid='docker-restart-picker-jellyfin-hw-trigger']"); set_theme("light")
             wait_for_brand_logo()
             snap("09_desktop_chromium_docker_light", "desktop_chromium", full=True)
+            # Even with border:none the computed color can remain opaque.
+            border_detected = cdp.eval_js("""(() => {
+                const picker = document.querySelector('.hg-docker-container-row .hg-picker-trigger:not(:disabled)');
+                const saved = picker.style.cssText;
+                try {
+                    picker.style.transition = 'none';
+                    picker.style.border = 'none';
+                    return (""" + AUDIT_PROBE_JS + """).innerChecks.restartPickerContrast?.hasSubtleBorder;
+                } finally { picker.style.cssText = saved; }
+            })()""")
+            if border_detected is not False:
+                raise AssertionError("Docker restart picker probe did not reject border:none")
             dk_btn_and_slider_ok = bool(cdp.eval_js("(()=>{if(document.querySelector('.hg-theme-switch'))return false;const bs=[...document.querySelectorAll('.hg-btn:not(.hg-btn-ghost)')];const th=document.querySelector('.hg-segmented .hg-sliding-thumb');const tab=document.querySelector('[data-testid=\"docker-tab-compose\"]');if(!bs.length||!th||!tab)return false;const hasOptics=bs.every((el)=>{const s=getComputedStyle(el);return s.backgroundImage.includes('gradient') && s.boxShadow!=='none' && s.backgroundColor!=='rgba(0, 0, 0, 0)';});tab.click();return hasOptics && th.getBoundingClientRect().width>20;})()"))
             time.sleep(0.45)
             dk_slider_moved = bool(cdp.eval_js("(()=>{const th=document.querySelector('.hg-segmented .hg-sliding-thumb');return Boolean(th && th.style.transform.includes('translate3d(') && th.getBoundingClientRect().left > 40);})()"))

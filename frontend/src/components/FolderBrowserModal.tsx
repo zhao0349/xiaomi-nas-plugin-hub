@@ -13,7 +13,6 @@ import {
 } from '../lib/pluginWorkbenches';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { HyperGlassModal } from './HyperGlassModal';
-import { focusIfLost } from './useModalKeyboardFocus';
 
 export interface FolderCreateSubfolderResponse {
   ok: boolean;
@@ -200,8 +199,13 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
     if (!targetPath.trim() || pathCopied) {
       return;
     }
-    const copied = await copyTextToClipboard(targetPath, { focusAnchor: copyBtnRef.current });
-    if (!mountedRef.current || currentDirRef.current !== targetPath) {
+    const isCurrent = () => mountedRef.current && currentDirRef.current === targetPath && copyBtnRef.current !== null;
+    const copied = await copyTextToClipboard(targetPath, {
+      focusAnchor: copyBtnRef.current,
+      canFallback: isCurrent,
+      restoreFocusOnFailure: true,
+    });
+    if (!isCurrent()) {
       return;
     }
     if (copied) {
@@ -219,7 +223,6 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
         }, 2000);
       }
     } else {
-      focusIfLost(copyBtnRef.current);
       setSubfolderNotice(`当前环境不支持一键写入剪贴板，请手动复制路径：${targetPath}`);
       setSubfolderNoticeIsError(false);
     }

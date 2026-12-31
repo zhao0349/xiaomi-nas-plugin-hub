@@ -39,6 +39,7 @@ export function isQrBackedXiaomiLoginTab(tab: XiaomiLoginTab): boolean {
 }
 
 function redirectActionLabel(channel: FrontendHostChannel, linkReady: boolean): string {
+  if (channel === 'desktop_micro_app') return '打开小米授权页';
   return channel === 'mobile_app_webview' && !linkReady ? '获取授权链接' : '打开小米授权窗口';
 }
 
@@ -413,7 +414,8 @@ export function XiaomiLoginRedirectPanel({
   const toast = useToast();
   const validUrl = XIAOMI_AUTH_URL_RE.test(loginUrl) ? loginUrl : '';
   const mobile = hostChannel === 'mobile_app_webview';
-  const defaultExpanded = hostChannel === 'desktop_micro_app' || mobile;
+  const desktop = hostChannel === 'desktop_micro_app';
+  const defaultExpanded = desktop || mobile;
   const [detailsOpen, setDetailsOpen] = useState(defaultExpanded);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'fallback'>('idle');
   const codeRef = useRef<HTMLElement>(null);
@@ -444,6 +446,8 @@ export function XiaomiLoginRedirectPanel({
       <p className="hg-modal-info-box xiaomi-login-info-box">
         {mobile ? (
           <>{validUrl ? '请点击「在新标签页打开」' : '请先点击下方「获取授权链接」，再手动打开链接'}，登录小米账号并确认授权。本页面会自动完成{completionVerb}。</>
+        ) : desktop ? (
+          <>点击下方按钮后，桌面端 APP 会在新标签页打开小米账号官方授权页。登录并确认授权后，本页面会自动完成{completionVerb}。</>
         ) : (
           <>点击下方按钮后，将弹出独立的小米账号官方授权窗口。请在窗口中登录并确认授权，完成后本页面会自动完成{completionVerb}。</>
         )}
@@ -461,18 +465,18 @@ export function XiaomiLoginRedirectPanel({
             data-testid={`${testIdPrefix}-redirect-fallback`}
           >
             <summary className="xiaomi-login-fallback-summary">
-              <span>{mobile ? '授权链接与打开方式' : '没有弹出窗口？点击查看解决方案'}</span>
+              <span>{defaultExpanded ? '授权链接与打开方式' : '没有弹出窗口？点击查看解决方案'}</span>
               <span className="xiaomi-login-fallback-chevron" aria-hidden="true">▾</span>
             </summary>
             <div className="xiaomi-login-fallback-body">
-              {hostChannel === 'desktop_micro_app' ? (
+              {desktop ? (
                 <div
                   className="hg-modal-warn-box xiaomi-login-warn-box"
                   role="note"
                   data-testid={`${testIdPrefix}-redirect-channel-notice`}
                 >
                   <p>
-                    检测到当前环境为桌面端APP，已自动以新标签页形式拉起。若未弹出窗口，可再次点击下方按钮尝试拉起，或手动复制授权链接到浏览器中访问。
+                    如果新标签页没有打开，请再次点击下方按钮，或复制授权链接到浏览器中打开。
                   </p>
                 </div>
               ) : mobile ? (

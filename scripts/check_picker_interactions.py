@@ -203,6 +203,26 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         wait("!q('.hg-folder-tree-list')")
         check_focus('#open-folder')
 
+        # Deny the asynchronous write only after the user has moved on.
+        # A closed dialog must not attempt a late copy, even if it could succeed.
+        press('Enter')
+        wait(f'!!{select(folder)}')
+        js("""(Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+              writeText:()=>new Promise((_,reject)=>{window.denyCopy=()=>reject(new Error('denied'))})
+            }}), document.execCommand=()=>{window.fallbackCopies++;return false}, true)""")
+        for key, target, attempts in (('Tab', folder, 1), ('Escape', '#open-folder', 0)):
+            focus('[data-testid=folder-browser-copy-btn]')
+            js('(window.denyCopy=null, window.fallbackCopies=0)')
+            press('Enter')
+            wait("typeof window.denyCopy === 'function'")
+            press(key)
+            check_focus(target)
+            js('new Promise(done=>{window.denyCopy();requestAnimationFrame(()=>done(true))})')
+            if key == 'Tab':
+                wait("q('[data-testid=folder-browser-dialog]')?.textContent.includes('请手动复制路径')")
+            check_focus(target)
+            assert js('window.fallbackCopies') == attempts, f'unexpected number of fallback copies after {key}'
+
         # Closing and moving to another control can happen before the next frame.
         # A delayed focus retry must not undo the second action.
         js("q('#open-folder').click()")

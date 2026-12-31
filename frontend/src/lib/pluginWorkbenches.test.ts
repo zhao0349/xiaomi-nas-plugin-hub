@@ -3264,7 +3264,9 @@ test('Xiaomi login presentation preserves the real MiCloud modal and supports ca
   }));
   assert.match(desktopRedirect, /<details[^>]*open=""[^>]*data-testid="demo-redirect-fallback"/);
   assert.match(desktopRedirect, /class="hg-modal-warn-box xiaomi-login-warn-box" role="note" data-testid="demo-redirect-channel-notice"/);
-  assert.match(desktopRedirect, /检测到当前环境为桌面端APP，已自动以新标签页形式拉起。若未弹出窗口，可再次点击下方按钮尝试拉起，或手动复制授权链接到浏览器中访问。/);
+  assert.match(desktopRedirect, /在新标签页打开小米账号官方授权页/);
+  assert.match(desktopRedirect, /如果新标签页没有打开/);
+  assert.doesNotMatch(desktopRedirect, /独立窗口|弹出窗口|授权窗口/);
 
   // Mobile APP auto-expands fallback details and renders two-paragraph yellow guidance box.
   const mobileRedirect = renderToStaticMarkup(React.createElement(XiaomiLoginRedirectPanel, {
@@ -3401,7 +3403,7 @@ test('openXiaomiAuthTab, copyTextToClipboard, and selectElementText handle restr
   }), true);
   assert.equal(asyncCopied, 'https://account.xiaomi.com/a');
 
-  // copyTextToClipboard: execCommand fallback restores focus only on success.
+  // By default the fallback restores focus only on success.
   let restoredCalls = 0;
   const makeCopyDoc = (execOk: boolean) => {
     const bodyNodes: unknown[] = [];
