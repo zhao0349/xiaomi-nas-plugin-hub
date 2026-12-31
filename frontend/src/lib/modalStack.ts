@@ -123,7 +123,7 @@ export function nextModalTabStop(
   if (controls.length === 0) {
     return container;
   }
-  if (!activeEl || !container.contains(activeEl)) {
+  if (!activeEl || activeEl === container || !container.contains(activeEl)) {
     return controls[shiftKey ? controls.length - 1 : 0];
   }
   const currentIndex = controls.indexOf(activeEl);
@@ -176,4 +176,53 @@ export function trapModalTabKey(
   event.preventDefault();
   target.focus({ preventScroll: true });
   return true;
+}
+
+/** Returns true when keyboard focus has dropped out to document.body,
+ * document.documentElement, a ShadowRoot host, or null. */
+export function isFocusLost(
+  root: Document | ShadowRoot | null | undefined,
+  doc: Document,
+): boolean {
+  const active = (root && 'activeElement' in root ? root.activeElement : null) ?? doc.activeElement;
+  if (!active || active === doc.body || active === doc.documentElement) {
+    return true;
+  }
+  if (typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot && active === root.host) {
+    return true;
+  }
+  return false;
+}
+
+/** Choose the nearest enabled tabbable control inside container when a focused
+ * descendant is disabled or unmounted, falling back to container (tabIndex=-1). */
+export function resolveModalFocusFallback(
+  container: HTMLElement,
+  lastFocusedEl: HTMLElement | null,
+  lastFocusedIndex: number,
+): HTMLElement {
+  const controls = tabbableControls(container);
+  if (controls.length === 0) {
+    return container;
+  }
+  if (lastFocusedEl && lastFocusedEl.isConnected && container.contains(lastFocusedEl)) {
+    if (controls.includes(lastFocusedEl)) {
+      return lastFocusedEl;
+    }
+    const following = controls.find(
+      (el) => Boolean(lastFocusedEl.compareDocumentPosition(el) & DOCUMENT_POSITION_FOLLOWING),
+    );
+    if (following) {
+      return following;
+    }
+    for (let i = controls.length - 1; i >= 0; i -= 1) {
+      if (lastFocusedEl.compareDocumentPosition(controls[i]) & DOCUMENT_POSITION_PRECEDING) {
+        return controls[i];
+      }
+    }
+  }
+  if (lastFocusedIndex >= 0) {
+    return controls[Math.min(lastFocusedIndex, controls.length - 1)];
+  }
+  return controls[0];
 }

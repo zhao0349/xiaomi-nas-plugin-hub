@@ -901,7 +901,7 @@ def page_request(
     method = env.get('REQUEST_METHOD', 'GET')
     if app_id == 'nvr' and subpath.startswith('/media/'):
         return 403, [], b'Media gateway required'
-    if method not in ('GET', 'POST'):
+    if method not in ('GET', 'HEAD', 'POST'):
         return 405, [], b'Method not allowed'
     if companion_auth_mode:
         if lan_market_prefix is None or is_direct_projection or app_id != 'pcbackup' or (method, subpath) not in PCBACKUP_COMPANION_ALLOWED_ROUTES:
@@ -930,7 +930,7 @@ def page_request(
     max_body = ROUTE_MAX_BODY_BYTES.get((app_id, subpath), DEFAULT_MAX_BODY_BYTES) if method == 'POST' else 0
     if length < 0:
         return 400, [], b'Invalid Content-Length'
-    if method == 'GET' and length > 0:
+    if method in ('GET', 'HEAD') and length > 0:
         return 400, [], b'GET requests must not include a body'
     if length > max_body:
         return 413, [], b'Request too large'
@@ -1013,7 +1013,12 @@ def page_request(
         cookie_val = _extract_cookie_value(env.get('HTTP_COOKIE', ''), cookie_name) if cookie_name else None
         if cookie_val is not None:
             headers['Cookie'] = cookie_name + '=' + cookie_val
-        forward_header_map = [session_header, ('HTTP_X_CSRF_TOKEN', 'X-CSRF-Token')] if session_header else []
+        forward_header_map = [
+            ('HTTP_ACCEPT_ENCODING', 'Accept-Encoding'),
+            ('HTTP_IF_NONE_MATCH', 'If-None-Match'),
+        ]
+        if session_header:
+            forward_header_map.extend([session_header, ('HTTP_X_CSRF_TOKEN', 'X-CSRF-Token')])
         if method == 'POST':
             forward_header_map.append(('CONTENT_TYPE', 'Content-Type'))
         for cgi_name, header in forward_header_map:
@@ -1068,6 +1073,10 @@ def page_request(
         response = connection.getresponse()
         allowed = {
             'content-type',
+            'content-encoding',
+            'cache-control',
+            'etag',
+            'vary',
             'set-cookie',
             'location',
             'retry-after',
@@ -1099,9 +1108,15 @@ def page_request(
             response_headers.append((k, v))
         raw_ct = next((v for k, v in response_headers if k.lower() == 'content-type'), '').lower()
         ct_media = raw_ct.split(';', 1)[0].strip()
+        has_content_encoding = any(k.lower() == 'content-encoding' for k, _ in response_headers)
         body = response.read()
-        if ct_media in ('text/html', 'application/xhtml+xml') or (
-            not ct_media and body.lstrip().startswith(b'<')
+        if (
+            response.status != 304
+            and not has_content_encoding
+            and (
+                ct_media in ('text/html', 'application/xhtml+xml')
+                or (not ct_media and body.lstrip().startswith(b'<'))
+            )
         ):
             body = body.replace(b'__COMMUNITY_BASE_PATH__', public_prefix.encode())
             body = body.replace(b'__PLUGIN_MARKET_PATH__', (market_prefix + '/').encode())
@@ -1129,14 +1144,20 @@ def cgi_main() -> None:
         status, headers, body = 504, [], b'Community market request timed out'
     except (OSError, ValueError, http.client.HTTPException, SecurityBoundaryError):
         status, headers, body = 503, [], b'Community market unavailable'
-    output = f'Status: {status}\r\nCache-Control: no-store\r\n'.encode()
     safe_headers = [
         (name, value)
         for name, value in headers
         if not _has_control_chars(str(name)) and not _has_control_chars(str(value))
     ]
+    has_cache_control = any(str(name).lower() == 'cache-control' for name, _ in safe_headers)
+    output = f'Status: {status}\r\n'.encode()
+    if not has_cache_control:
+        output += b'Cache-Control: no-store\r\n'
     output += b''.join(f'{name}: {value}\r\n'.encode() for name, value in safe_headers)
-    sys.stdout.buffer.write(output + f'Content-Length: {len(body)}\r\n\r\n'.encode() + body)
+    if int(status) in (204, 304):
+        sys.stdout.buffer.write(output + b'\r\n')
+    else:
+        sys.stdout.buffer.write(output + f'Content-Length: {len(body)}\r\n\r\n'.encode() + body)
 
 
 def _mkdir_traversable(dir_path: Path, mode: int = 0o755) -> None:

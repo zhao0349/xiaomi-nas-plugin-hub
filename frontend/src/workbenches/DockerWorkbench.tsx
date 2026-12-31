@@ -8,7 +8,12 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { useNotificationCenter } from '../components/NotificationCenterProvider';
-import { SegmentedControl, type SegmentedOption } from '../components/SegmentedControl';
+import {
+  SegmentedControl,
+  segmentedPanelId,
+  segmentedTabId,
+  type SegmentedOption,
+} from '../components/SegmentedControl';
 import {
   OPERATION_POLL_INTERVAL_MS,
   extractActiveOperationFromPayload,
@@ -3283,6 +3288,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       <section className="hg-dm-panel">
         <div className="hg-wb-toolbar">
           <SegmentedControl
+            role="tablist"
+            idPrefix="docker-workbench"
             ariaLabel="Docker 控制台视图切换"
             value={activeTab}
             onChange={(nextId) =>
@@ -3361,8 +3368,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         </div>
 
         {/* Tab 1: Containers */}
-        {activeTab === 'containers' ? (
-          <div className="hg-dm-docker-list" data-testid="docker-containers-list">
+        <div
+          className="hg-dm-docker-list"
+          role="tabpanel"
+          id={segmentedPanelId('docker-workbench', 'containers')}
+          aria-labelledby={segmentedTabId('docker-workbench', 'containers')}
+          hidden={activeTab !== 'containers'}
+          data-testid={activeTab === 'containers' ? 'docker-containers-list' : undefined}
+        >
+          {activeTab === 'containers' ? (
+            <>
             {containers.length === 0 ? (() => {
               const emptyPresentation = resolveDockerContainersEmptyState(liveSnapshotLoaded);
               return (
@@ -3551,12 +3566,21 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 </div>
               );
             })}
-          </div>
-        ) : null}
+            </>
+          ) : null}
+        </div>
 
         {/* Tab 2: Images */}
-        {activeTab === 'images' ? (
-          <div className="hg-workbench-stack" data-testid="docker-images-view">
+        <div
+          className="hg-workbench-stack"
+          role="tabpanel"
+          id={segmentedPanelId('docker-workbench', 'images')}
+          aria-labelledby={segmentedTabId('docker-workbench', 'images')}
+          hidden={activeTab !== 'images'}
+          data-testid={activeTab === 'images' ? 'docker-images-view' : undefined}
+        >
+          {activeTab === 'images' ? (
+            <>
             <div className="hg-folder-new-row">
               <input
                 type="text"
@@ -3650,12 +3674,21 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 );
               })}
             </div>
-          </div>
-        ) : null}
+            </>
+          ) : null}
+        </div>
 
         {/* Tab 3: Compose */}
-        {activeTab === 'compose' ? (
-          <div className="hg-workbench-stack" data-testid="docker-compose-view">
+        <div
+          className="hg-workbench-stack"
+          role="tabpanel"
+          id={segmentedPanelId('docker-workbench', 'compose')}
+          aria-labelledby={segmentedTabId('docker-workbench', 'compose')}
+          hidden={activeTab !== 'compose'}
+          data-testid={activeTab === 'compose' ? 'docker-compose-view' : undefined}
+        >
+          {activeTab === 'compose' ? (
+            <>
             {/* Collapsible Host-Level Privilege Control Panel (Collapsed by default when DISABLED) */}
             <div className="hg-modal-info-box" data-testid="docker-host-privilege-panel">
               <div className="hg-wb-toolbar">
@@ -3984,12 +4017,21 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 rows={11}
               />
             </div>
-          </div>
-        ) : null}
+            </>
+          ) : null}
+        </div>
 
         {/* Tab 4: Volumes & Networks */}
-        {activeTab === 'volumes' ? (
-          <div className="hg-wb-grid-2" data-testid="docker-volumes-view">
+        <div
+          className="hg-wb-grid-2"
+          role="tabpanel"
+          id={segmentedPanelId('docker-workbench', 'volumes')}
+          aria-labelledby={segmentedTabId('docker-workbench', 'volumes')}
+          hidden={activeTab !== 'volumes'}
+          data-testid={activeTab === 'volumes' ? 'docker-volumes-view' : undefined}
+        >
+          {activeTab === 'volumes' ? (
+            <>
             {/* Persistent Volumes Card */}
             <div className="hg-dm-drive-card hg-docker-topology-card" data-testid="docker-volumes-card">
               <div className="hg-docker-topology-head">
@@ -4230,8 +4272,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 </div>
               )}
             </div>
-          </div>
-        ) : null}
+            </>
+          ) : null}
+        </div>
       </section>
 
       {/* 3-Zone Container Logs Modal */}
