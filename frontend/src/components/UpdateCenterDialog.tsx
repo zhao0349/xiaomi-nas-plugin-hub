@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { focusIfLost } from './useModalKeyboardFocus';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { focusIfLost, useModalKeyboardFocus } from './useModalKeyboardFocus';
 import { useMenuKeyboard } from '../lib/useMenuKeyboard';
 import marketIcon from '../../../assets/icons/hub-store.svg?inline';
 import {
@@ -104,6 +104,19 @@ export function UpdateCenterDialog({
 
   const focusedRow = useRef<HTMLDivElement | null>(null);
   const checkAllButton = useRef<HTMLButtonElement | null>(null);
+  const confirmDialogRef = useRef<HTMLDivElement | null>(null);
+  const confirmTriggerRef = useRef<HTMLElement | null>(null);
+  const confirmDescId = `hg-uc-hub-confirm-desc-${useId()}`;
+
+  const { restoreTriggerFocus: restoreConfirmTriggerFocus } = useModalKeyboardFocus({
+    layerId: 'update-center-hub-confirm',
+    layerKind: 'alertdialog',
+    isOpen: Boolean(confirmHubBatch),
+    dialogRef: confirmDialogRef,
+    triggerRef: confirmTriggerRef,
+    disabled: batchBusy || reconnectingHub,
+    onCancel: () => setConfirmHubBatch(null),
+  });
 
   useLayoutEffect(() => {
     const previous = focusedRow.current;
@@ -180,6 +193,10 @@ export function UpdateCenterDialog({
       return;
     }
     if (targets.includes('hub')) {
+      const root = checkAllButton.current?.getRootNode?.() as (Document | ShadowRoot) | undefined;
+      confirmTriggerRef.current =
+        ((root && 'activeElement' in root ? root.activeElement : null) ??
+          (typeof document !== 'undefined' ? document.activeElement : null)) as HTMLElement | null;
       setConfirmHubBatch(targets);
       return;
     }
@@ -420,8 +437,16 @@ export function UpdateCenterDialog({
       </div>
 
       {confirmHubBatch && (
-        <div className="hg-uc-confirm-card" role="alertdialog" aria-label="确认包含 Hub 的批量更新" data-testid="hg-uc-hub-confirm">
-          <div>
+        <div
+          ref={confirmDialogRef}
+          className="hg-uc-confirm-card"
+          role="alertdialog"
+          aria-label="确认包含 Hub 的批量更新"
+          aria-describedby={confirmDescId}
+          tabIndex={-1}
+          data-testid="hg-uc-hub-confirm"
+        >
+          <div id={confirmDescId}>
             本次更新包含 Hub 本体（{snapshot?.hub.currentVersion} → {hubConfirmVersion}）。升级期间管理面板会短暂断开重连
             {confirmRemainingCount > 0
               ? `，重启后系统将在后台自动继续更新其余 ${confirmRemainingCount} 款插件（关闭页面也不会中断）。`
@@ -432,7 +457,10 @@ export function UpdateCenterDialog({
             <button
               type="button"
               className="hg-btn hg-btn-glass hg-btn-sm"
-              onClick={() => setConfirmHubBatch(null)}
+              onClick={() => {
+                setConfirmHubBatch(null);
+                restoreConfirmTriggerFocus();
+              }}
             >
               取消
             </button>
