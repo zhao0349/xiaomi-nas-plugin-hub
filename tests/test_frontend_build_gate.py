@@ -100,6 +100,15 @@ class FrontendBuildGateTest(unittest.TestCase):
                     REPO_ROOT / "adapters" / pid / "ui" / ("icon.png" if pid == "motrix" else "icon.svg"),
                 ]
             )
+        nvr_chunks_dir = REPO_ROOT / "adapters" / "nvr" / "ui" / "assets" / "chunks"
+
+        def _collect_nvr_chunks() -> list[Path]:
+            return sorted(nvr_chunks_dir.glob("*.js")) if nvr_chunks_dir.is_dir() else []
+
+        nvr_chunks_before = _collect_nvr_chunks()
+        self.assertTrue(nvr_chunks_before, f"Expected code-split NVR chunks in {nvr_chunks_dir}")
+        tracked_bundles.extend(nvr_chunks_before)
+
         for path in tracked_bundles:
             self.assertTrue(path.is_file(), f"Required static closure file missing: {path}")
 
@@ -108,6 +117,13 @@ class FrontendBuildGateTest(unittest.TestCase):
         # The production build runs tsc --noEmit before bundling.
         for task in ("test:unit", "build"):
             subprocess.run([npm_bin, "run", task], cwd=REPO_ROOT, env=build_env, check=True)
+
+        nvr_chunks_after = _collect_nvr_chunks()
+        self.assertEqual(
+            [p.relative_to(REPO_ROOT).as_posix() for p in nvr_chunks_after],
+            [p.relative_to(REPO_ROOT).as_posix() for p in nvr_chunks_before],
+            "adapters/nvr/ui/assets/chunks/*.js is out of sync with frontend/src; run 'npm run build'",
+        )
 
         for path, digest_before in hashes_before.items():
             rel = path.relative_to(REPO_ROOT).as_posix()
@@ -323,6 +339,24 @@ class FrontendBuildGateTest(unittest.TestCase):
                     self.assertNotIn("download-workbench-", bundle_js)
                 if pid not in ("115sync", "aliyundrivesync"):
                     self.assertNotIn("cloudsync-workbench-", bundle_js)
+                if pid == "nvr":
+                    nvr_decoder_markers = ("LevelController", "FLVDemuxer", "TransmuxingController")
+                    for marker in nvr_decoder_markers:
+                        self.assertNotIn(
+                            marker,
+                            bundle_js,
+                            f"nvr.js entry bundle should not inline video decoder symbol {marker!r}",
+                        )
+                    chunks_dir = ui_dir / "assets" / "chunks"
+                    chunk_files = sorted(chunks_dir.glob("*.js")) if chunks_dir.is_dir() else []
+                    self.assertTrue(chunk_files, f"Expected split decoder chunks under {chunks_dir}")
+                    chunks_combined = "\n".join(p.read_text(encoding="utf-8") for p in chunk_files)
+                    for marker in nvr_decoder_markers:
+                        self.assertIn(
+                            marker,
+                            chunks_combined,
+                            f"Expected split NVR chunks to contain video decoder symbol {marker!r}",
+                        )
 
     def test_walkthrough_strict_inner_checks_gate(self) -> None:
         from scripts.ui_smoke_walkthrough import validate_expected_inner_checks
