@@ -245,7 +245,7 @@
   font: inherit;
   color: var(--text-primary);
   background: var(--surface-recessed);
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--border-control);
   padding: 6px 8px;
   border-radius: 7px;
 }
