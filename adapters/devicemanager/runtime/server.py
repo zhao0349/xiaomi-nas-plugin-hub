@@ -65,6 +65,8 @@ try:
 except ImportError:  # pragma: no cover - fallback when vendored log_utils is absent
     _dm_log_utils = None  # type: ignore[assignment]
 
+from hub import http_delivery as _dm_http_delivery
+
 
 def _dm_log(
     logger: logging.Logger | None,
@@ -2313,6 +2315,7 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         self._last_user_activity_at: float | None = None
         self._bound_unix_socket = False
         self._bound_socket_identity: tuple[int, int] | None = None
+        self.static_asset_cache = _dm_http_delivery.StaticAssetCache()
         raw_uid = (user_id or os.environ.get("NAS_USER_ID", "u10001")).strip() or "u10001"
         self.user_id = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
         self.uid_num = self.user_id[1:] if self.user_id.startswith("u") else self.user_id
@@ -2521,19 +2524,35 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         payload: bytes,
         content_type: str,
         extra_headers: dict[str, str] | None = None,
+        *,
+        precompressed_gzip: bytes | None = None,
     ) -> None:
         safe_content_type = _validate_http_header_part(content_type, label="Content-Type")
+        body_bytes, effective_extra = _dm_http_delivery.negotiate_payload_delivery(
+            int(status),
+            payload,
+            safe_content_type,
+            extra_headers,
+            _dm_http_delivery.handler_header_values(self, "Accept-Encoding"),
+            precompressed_gzip=precompressed_gzip,
+        )
         safe_extra = [
             (
                 _validate_http_header_part(k, label="header name"),
                 _validate_http_header_part(v, label="header value"),
             )
-            for k, v in (extra_headers or {}).items()
+            for k, v in effective_extra.items()
         ]
+        has_cache_control = any(k.lower() == "cache-control" for k, _ in safe_extra)
+        status_int = int(status)
+        bodyless_status = status_int in (204, 304)
+        is_head = getattr(self, "command", "GET") == "HEAD"
         self.send_response(status)
         self.send_header("Content-Type", safe_content_type)
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Cache-Control", "no-store")
+        if not bodyless_status:
+            self.send_header("Content-Length", str(len(body_bytes)))
+        if not has_cache_control:
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         connect_src = "'self'"
@@ -2549,7 +2568,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         try:
             self.end_headers()
-            self.wfile.write(payload)
+            if not bodyless_status and not is_head:
+                self.wfile.write(body_bytes)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
@@ -3090,19 +3110,9 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                 return
 
             static_file = self._resolve_static(sub_path)
-            if static_file is None:
+            if static_file is None or not _dm_http_delivery.send_static_file(self, static_file):
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
                 return
-            suffix = static_file.suffix.lower()
-            if suffix in (".js", ".mjs"):
-                mime = "application/javascript; charset=utf-8"
-            elif suffix == ".css":
-                mime = "text/css; charset=utf-8"
-            elif suffix == ".svg":
-                mime = "image/svg+xml"
-            else:
-                mime = mimetypes.guess_type(static_file.name)[0] or "application/octet-stream"
-            self._send_bytes(HTTPStatus.OK, static_file.read_bytes(), mime)
         except Exception:
             _dm_log(
                 self._logger(),
@@ -3117,6 +3127,35 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
                 _skip_error_log=True,
             )
+
+    def do_HEAD(self) -> None:
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
+        try:
+            urlparse(self.path)
+        except ValueError:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
+        if getattr(getattr(self, "server", None), "health_only", False):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
+            )
+            return
+        _, sub_path = normalize_plugin_route(self.path)
+        if sub_path in ("/", "/index.html", "/healthz") or sub_path.startswith(("/api/", "/internal/")):
+            self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
+            return
+        static_file = self._resolve_static(sub_path)
+        if static_file is None or not _dm_http_delivery.send_static_file(self, static_file):
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
 
     def do_POST(self) -> None:
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
