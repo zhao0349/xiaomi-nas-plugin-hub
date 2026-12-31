@@ -509,7 +509,7 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
                 raise PermissionError(13, "Permission denied", str(path))
             return real_unlink(path)
 
-        pruner = NvrQuotaPruner(self.engine, now_provider=lambda: now, bytes_per_gib=1800)
+        pruner = NvrQuotaPruner(self.engine, now_provider=lambda: now, bytes_per_gib=1200)
         with mock.patch("hub.services.nvr_quota.os.unlink", side_effect=flaky_unlink):
             result = pruner.prune_once()
 
@@ -527,6 +527,70 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
         finally:
             conn.close()
         self.assertEqual(remaining, {missing_path, fail_unlink_path, keep_path})
+
+    def test_quota_pruner_excludes_missing_originals_and_skips_when_stat_indeterminate(self):
+        tracks = {"main": {"available": True, "videoCodec": "h264"}, "sub": {"available": False}}
+        with mock.patch.object(nvr_engine, "_probe_pair", return_value=tracks):
+            cam1 = self.engine.save_camera({"name": "阳台", "mainUrl": "rtsp://192.168.8.23/main"})["camera"]["id"]
+
+        self.engine.configure_storage(
+            {
+                "recordingDir": "/nas/pool0/u01/data/clips",
+                "retentionDays": 30,
+                "diskThresholdPercent": 85,
+                "maxArchiveGb": 1,
+            }
+        )
+        now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc)
+        missing_path = str(self.library / "missing_1200.mp4")  # not created on disk
+        real1_path = self._make_seg("real_600_a.mp4", size_bytes=600)
+        real2_path = self._make_seg("real_600_b.mp4", size_bytes=600)
+        times = [
+            ((now - timedelta(hours=3 - i)).strftime("%Y-%m-%d %H:%M:%S"),
+             (now - timedelta(hours=3 - i) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S"))
+            for i in range(3)
+        ]
+        # Limit = 1800 B; existing = 600 + 600 = 1200 B (within limit); missing indexed = 1200 B (total index = 2400 B).
+        _create_recordings_db(
+            self.engine.database_path,
+            [
+                (cam1, missing_path, 1200, "h264", *times[0]),
+                (cam1, real1_path, 600, "h264", *times[1]),
+                (cam1, real2_path, 600, "h264", *times[2]),
+            ],
+        )
+
+        pruner = NvrQuotaPruner(self.engine, now_provider=lambda: now, bytes_per_gib=1800)
+        result = pruner.prune_once()
+        self.assertEqual(result["removed"], 0)
+        self.assertEqual(result["quotaRemoved"], 0)
+        self.assertEqual(result["freedBytes"], 0)
+        self.assertTrue(Path(real1_path).exists(), "Existing segment must not be pruned when real usage <= quota")
+        self.assertTrue(Path(real2_path).exists(), "Existing segment must not be pruned when real usage <= quota")
+
+        conn = sqlite3.connect(str(self.engine.database_path))
+        try:
+            remaining = {row[0] for row in conn.execute("SELECT file_path FROM recordings").fetchall()}
+        finally:
+            conn.close()
+        self.assertEqual(remaining, {missing_path, real1_path, real2_path})
+
+        # If stat fails with a non-ENOENT OSError, usage cannot be determined -> do not treat as over-quota.
+        real_lstat = nvr_engine.os.lstat
+
+        def indeterminate_lstat(path):
+            if str(path) == missing_path:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_lstat(path)
+
+        tight_pruner = NvrQuotaPruner(self.engine, now_provider=lambda: now, bytes_per_gib=1000)
+        with mock.patch("hub.services.nvr_quota.os.lstat", side_effect=indeterminate_lstat):
+            res_err = tight_pruner.prune_once()
+        self.assertEqual(res_err["removed"], 0)
+        self.assertEqual(res_err["quotaRemoved"], 0)
+        self.assertEqual(res_err["freedBytes"], 0)
+        self.assertTrue(Path(real1_path).exists())
+        self.assertTrue(Path(real2_path).exists())
 
     def test_history_coverage_does_not_fabricate_motion_events_after_mode_switch(self):
         tracks = {"main": {"available": True, "videoCodec": "h264"}, "sub": {"available": False}}

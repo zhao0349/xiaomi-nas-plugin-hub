@@ -42,19 +42,30 @@ def _db_time(value: datetime) -> str:
     return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f").rstrip("0").rstrip(".")
 
 
-def _safe_recording_path(sandbox: Any, root: Path, raw_path: Any) -> Path | None:
+def _inspect_recording_file(sandbox: Any, root: Path, raw_path: Any) -> tuple[str, Path | None]:
+    """Classify a recording path as 'exists', 'missing', 'stat_error', or 'unsafe'."""
     if not isinstance(raw_path, str) or not raw_path:
-        return None
+        return "unsafe", None
     path = Path(raw_path)
     if ".." in path.parts or root not in path.parents or path.suffix.lower() != ".mp4":
-        return None
+        return "unsafe", None
     try:
         sandbox._verify_no_symlink_escape(path.parent)
-        if path.is_symlink():
-            return None
-    except (OSError, SecurityBoundaryError):
-        return None
-    return path
+    except SecurityBoundaryError:
+        return "unsafe", None
+    except OSError as exc:
+        _log(logging.WARNING, "nvr_quota_stat_failed", errno=exc.errno)
+        return "stat_error", None
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return "missing", None
+    except OSError as exc:
+        _log(logging.WARNING, "nvr_quota_stat_failed", errno=exc.errno)
+        return "stat_error", None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return "unsafe", None
+    return "exists", path
 
 
 class NvrQuotaPruner:
@@ -100,25 +111,40 @@ class NvrQuotaPruner:
             )
             raise _RetentionStateUnavailable() from exc
 
-    def _delete_candidate(self, db: Any, root: Path, rec_id: str, raw_path: str) -> tuple[bool, int]:
-        safe_path = _safe_recording_path(self.engine.sandbox, root, raw_path)
-        if safe_path is None:
-            return False, 0
-        try:
-            st = os.lstat(safe_path)
-        except FileNotFoundError:
+    def _measure_existing_candidates(
+        self,
+        root: Path,
+        rows: list[tuple[Any, Any, Any]],
+    ) -> tuple[int, list[tuple[Any, str, int]]] | None:
+        """Sum indexed bytes of confirmed-existing regular files only.
+
+        Confirmed-missing originals are excluded from usage while keeping their
+        index rows. If any row's filesystem status cannot be determined due to an
+        OSError, returns ``None`` so this round is not treated as over-quota.
+        """
+        total_bytes = 0
+        existing: list[tuple[Any, str, int]] = []
+        for rec_id, raw_path, raw_size in rows:
+            status, _ = _inspect_recording_file(self.engine.sandbox, root, raw_path)
+            if status == "stat_error":
+                return None
+            if status != "exists":
+                continue
+            size = max(0, int(raw_size or 0))
+            total_bytes += size
+            existing.append((rec_id, raw_path, size))
+        return total_bytes, existing
+
+    def _delete_candidate(self, db: Any, root: Path, rec_id: str, raw_path: str) -> tuple[bool, int, str]:
+        status, safe_path = _inspect_recording_file(self.engine.sandbox, root, raw_path)
+        if status != "exists" or safe_path is None:
             # Preserve index entries for temporarily missing originals (handled by missing-cleanup).
-            return False, 0
-        except OSError as exc:
-            _log(logging.WARNING, "nvr_quota_stat_failed", errno=exc.errno)
-            return False, 0
-        if not stat.S_ISREG(st.st_mode):
-            return False, 0
+            return False, 0, status
 
         # Re-read live playback/export retention immediately before deletion so jobs
         # started mid-pass protect subsequent candidates, and fail closed on error.
         if str(rec_id) in self._read_locked_ids():
-            return False, 0
+            return False, 0, "locked"
 
         committed = False
         try:
@@ -129,7 +155,7 @@ class NvrQuotaPruner:
             ).fetchone()
             if row is None:
                 db.rollback()
-                return False, 0
+                return False, 0, "missing_row"
             file_size = int(row[0] or 0)
             cur = db.execute(
                 "DELETE FROM recordings WHERE id=? AND file_path=? AND " + _CLOSED_TRACKED,
@@ -137,17 +163,17 @@ class NvrQuotaPruner:
             )
             if cur.rowcount != 1:
                 db.rollback()
-                return False, 0
+                return False, 0, "missing_row"
             try:
                 os.unlink(safe_path)
             except FileNotFoundError:
                 # File vanished concurrently; preserve index and do not report freed space.
                 db.rollback()
-                return False, 0
+                return False, 0, "missing"
             except OSError as exc:
                 _log(logging.WARNING, "nvr_quota_unlink_failed", errno=exc.errno)
                 db.rollback()
-                return False, 0
+                return False, 0, "unlink_error"
             db.commit()
             committed = True
         except sqlite3.IntegrityError:
@@ -157,7 +183,7 @@ class NvrQuotaPruner:
                     db.rollback()
                 except sqlite3.Error:
                     pass
-            return False, 0
+            return False, 0, "protected"
         except Exception:
             if not committed:
                 try:
@@ -165,7 +191,7 @@ class NvrQuotaPruner:
                 except sqlite3.Error:
                     pass
             raise
-        return True, max(0, file_size)
+        return True, max(0, file_size), "deleted"
 
     def prune_once(self) -> dict[str, int]:
         """Run one pass of per-camera retention and global GiB quota pruning."""
@@ -243,7 +269,7 @@ class NvrQuotaPruner:
                             (cam_id, cutoff, len(prefix), prefix),
                         ).fetchall()
                         for rec_id, raw_path in expired:
-                            deleted, size = self._delete_candidate(db, root, rec_id, raw_path)
+                            deleted, size, _outcome = self._delete_candidate(db, root, rec_id, raw_path)
                             if deleted:
                                 retention_removed += 1
                                 freed_bytes += size
@@ -251,30 +277,31 @@ class NvrQuotaPruner:
                 # Phase 2: Global GiB archive cap (oldest closed segments first)
                 if has_max_archive:
                     max_bytes = max_archive_gb * self._bytes_per_gib
-                    total_bytes = int(
-                        db.execute(
-                            "SELECT COALESCE(SUM(file_size), 0) FROM recordings WHERE "
-                            + _CLOSED_TRACKED
-                            + " AND substr(file_path,1,?)=?",
-                            (len(prefix), prefix),
-                        ).fetchone()[0]
-                        or 0
-                    )
-                    if total_bytes > max_bytes:
-                        candidates = db.execute(
-                            "SELECT id, file_path, file_size FROM recordings WHERE "
-                            + _CLOSED_TRACKED
-                            + " AND substr(file_path,1,?)=? ORDER BY started_at ASC, id ASC",
-                            (len(prefix), prefix),
-                        ).fetchall()
-                        for rec_id, raw_path, _size in candidates:
-                            if total_bytes <= max_bytes:
-                                break
-                            deleted, size = self._delete_candidate(db, root, rec_id, raw_path)
-                            if deleted:
-                                quota_removed += 1
-                                freed_bytes += size
-                                total_bytes = max(0, total_bytes - size)
+                    rows = db.execute(
+                        "SELECT id, file_path, file_size FROM recordings WHERE "
+                        + _CLOSED_TRACKED
+                        + " AND substr(file_path,1,?)=? ORDER BY started_at ASC, id ASC",
+                        (len(prefix), prefix),
+                    ).fetchall()
+                    measured = self._measure_existing_candidates(root, rows)
+                    if measured is not None:
+                        total_bytes, candidates = measured
+                        if total_bytes > max_bytes:
+                            for rec_id, raw_path, indexed_size in candidates:
+                                if total_bytes <= max_bytes:
+                                    break
+                                deleted, size, outcome = self._delete_candidate(db, root, rec_id, raw_path)
+                                if deleted:
+                                    quota_removed += 1
+                                    freed_bytes += size
+                                    total_bytes = max(0, total_bytes - size)
+                                elif outcome == "missing":
+                                    # File vanished concurrently between scan and unlink; keep index
+                                    # and stop counting its size toward existing usage.
+                                    total_bytes = max(0, total_bytes - indexed_size)
+                                elif outcome == "stat_error":
+                                    # Cannot determine status mid-pass; stop treating as over-quota.
+                                    break
         except _RetentionStateUnavailable:
             # Stop pruning immediately if retention state becomes unreadable mid-pass.
             pass
