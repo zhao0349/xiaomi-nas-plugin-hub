@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, refactor]
   # Keep all PR target branches, including stacked feature branches.
   pull_request: {}
   workflow_dispatch: {}
@@ -212,6 +212,27 @@ jobs:
       - name: Check documentation hygiene
         run: python3 scripts/check_docs_hygiene.py
 
+      - name: Check file-size and import-boundary ratchet
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE" ]]; then
+            base="$PR_BASE"
+          elif [[ -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            base="$BEFORE"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            base="HEAD~1"
+          else
+            base=""
+          fi
+          if [[ -z "$base" ]]; then
+            echo "Skipping refactor gate: no parent/base commit available."
+            exit 0
+          fi
+          python3 scripts/check_refactor_gate.py --base "$base" --candidate HEAD
+
       - name: Scan documentation changes with the release privacy rules
         if: steps.scope.outputs.docs_only == 'true'
         run: python3 scripts/verify_release.py --scan-source-only
@@ -224,6 +245,7 @@ jobs:
     if: >-
       ${{
         always() &&
+        !(github.event_name == 'push' && github.ref == 'refs/heads/refactor') &&
         (
           needs.changes.result != 'success' ||
           needs.changes.outputs.force_full == 'true' ||
@@ -459,6 +481,7 @@ jobs:
     if: >-
       ${{
         always() &&
+        !(github.event_name == 'push' && github.ref == 'refs/heads/refactor') &&
         (
           needs.changes.result != 'success' ||
           needs.changes.outputs.force_full == 'true' ||

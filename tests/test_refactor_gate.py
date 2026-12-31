@@ -1,0 +1,272 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from scripts import check_refactor_gate as gate
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+class RefactorGateTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self._tmp.name)
+        _git(self.repo, "init", "-b", "main")
+        _git(self.repo, "config", "user.name", "Test Bot")
+        _git(self.repo, "config", "user.email", "test@example.com")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write(self, rel: str, content: str | bytes) -> None:
+        target = self.repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            target.write_bytes(content)
+        else:
+            target.write_text(content, encoding="utf-8")
+
+    def _commit(self, msg: str) -> str:
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "commit", "-m", msg)
+        return _git(self.repo, "rev-parse", "HEAD")
+
+    def _lines(self, count: int, prefix: str = "x = ") -> str:
+        return "".join(f"{prefix}{i}\n" for i in range(count))
+
+    def test_new_files_and_category_limits(self) -> None:
+        self._write("README.md", "# Base\n")
+        base = self._commit("base")
+
+        self._write("hub/small.py", self._lines(100))
+        self._write("tests/test_small.py", self._lines(800))
+        self._write("docs/guide.md", self._lines(500, prefix="line "))
+        self._write("adapters/nvr/patches/fix.patch", self._lines(1000, prefix="+line "))
+        ok_commit = self._commit("within limits")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, ok_commit), [])
+
+        self._write("hub/too_long.py", self._lines(1001))
+        self._write("tests/test_too_long.py", self._lines(801))
+        self._write("docs/too_long.md", self._lines(501, prefix="line "))
+        bad_commit = self._commit("over limits")
+        errors = gate.evaluate_refs(self.repo, base, bad_commit)
+        self.assertEqual(len(errors), 3)
+        self.assertTrue(any("hub/too_long.py" in e for e in errors))
+        self.assertTrue(any("tests/test_too_long.py" in e for e in errors))
+        self.assertTrue(any("docs/too_long.md" in e for e in errors))
+
+    def test_oversized_ratchet_shrink_grow_minify_and_permanent_reset(self) -> None:
+        self._write("hub/big.py", self._lines(1200))
+        base = self._commit("base oversized")
+
+        # Shrinking both lines and bytes passes.
+        self._write("hub/big.py", self._lines(1150))
+        shrunk = self._commit("shrink")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, shrunk), [])
+
+        # Growing lines fails.
+        self._write("hub/big.py", self._lines(1201))
+        grown_lines = self._commit("grow lines")
+        errors = gate.evaluate_refs(self.repo, base, grown_lines)
+        self.assertTrue(any("hub/big.py" in e and "lines 1200 -> 1201" in e for e in errors))
+
+        # Minifying onto fewer lines while exceeding 64 KiB fails on bytes.
+        self._write("hub/big.py", "a = '" + ("x" * 70000) + "'\n")
+        minified = self._commit("minified bytes")
+        errors = gate.evaluate_refs(self.repo, base, minified)
+        self.assertTrue(any("hub/big.py" in e and "bytes" in e for e in errors))
+
+        # Drop below default limits -> default limit applies permanently on next commit.
+        self._write("hub/big.py", self._lines(950))
+        below_default = self._commit("below default")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, below_default), [])
+
+        self._write("hub/big.py", self._lines(1001))
+        regrown = self._commit("regrow past default")
+        errors = gate.evaluate_refs(self.repo, below_default, regrown)
+        self.assertTrue(any("hub/big.py" in e and "allowed <= 1000" in e for e in errors))
+
+    def test_stacked_changes_cumulatively_exceeding_limits_fail(self) -> None:
+        self._write("hub/mod.py", self._lines(900))
+        base = self._commit("base 900")
+
+        self._write("hub/mod.py", self._lines(960))
+        first = self._commit("first +60")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, first), [])
+
+        self._write("hub/mod.py", self._lines(1020))
+        second = self._commit("second +60")
+        errors = gate.evaluate_refs(self.repo, base, second)
+        self.assertTrue(any("hub/mod.py" in e and "lines 900 -> 1020" in e for e in errors))
+
+    def test_rename_of_oversized_file_is_blocked_normal_rename_passes(self) -> None:
+        self._write("hub/legacy.py", self._lines(1200))
+        self._write("tests/test_big.py", self._lines(900))
+        self._write("hub/small.py", self._lines(50))
+        base = self._commit("base")
+
+        # Renaming a normal file passes.
+        _git(self.repo, "mv", "hub/small.py", "hub/small_renamed.py")
+        ok_rename = self._commit("rename small")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, ok_rename), [])
+
+        # Renaming an oversized file to evade baseline fails.
+        _git(self.repo, "mv", "hub/legacy.py", "hub/legacy_moved.py")
+        bad_rename = self._commit("rename oversized")
+        errors = gate.evaluate_refs(self.repo, ok_rename, bad_rename)
+        self.assertTrue(any("Rename of oversized file blocked" in e and "hub/legacy_moved.py" in e for e in errors))
+
+        # Renaming an oversized test (900 > 800) to a production path (limit 1000) is also blocked.
+        _git(self.repo, "mv", "tests/test_big.py", "hub/disguised_test.py")
+        bad_reclass = self._commit("rename test to prod")
+        errors = gate.evaluate_refs(self.repo, bad_rename, bad_reclass)
+        self.assertTrue(any("Rename of oversized file blocked" in e and "hub/disguised_test.py" in e for e in errors))
+
+    def test_exclusions_only_cover_declared_generated_lock_and_vendored_files(self) -> None:
+        self._write("README.md", "# Base\n")
+        base = self._commit("base")
+
+        # Excluded generated Vite outputs, lockfiles, licenses, and upstream ViBe code pass.
+        self._write("hub/web/styles.css", self._lines(2000, prefix="/* css */ "))
+        self._write("adapters/dockerctl/ui/assets/dockerctl.js", "a" * 80000 + "\n")
+        self._write("adapters/nvr/ui/assets/chunks/hls-1234.js", "b" * 80000 + "\n")
+        self._write("package-lock.json", self._lines(3000, prefix="{} // "))
+        self._write("scripts/nvr-motion-eval/vibe/vibe.c", self._lines(1500, prefix="// "))
+        self._write("adapters/webdav/licenses/NOTICE.txt", self._lines(2000, prefix="notice "))
+        excluded_ok = self._commit("excluded generated")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, excluded_ok), [])
+
+        # Hand-authored files under hub/web and adapters/*/ui are still enforced.
+        self._write("hub/web/app.js", self._lines(1001, prefix="// "))
+        self._write("adapters/dockerctl/ui/custom.js", self._lines(1001, prefix="// "))
+        handwritten_bad = self._commit("handwritten ui")
+        errors = gate.evaluate_refs(self.repo, excluded_ok, handwritten_bad)
+        self.assertEqual(len(errors), 2)
+        self.assertTrue(any("hub/web/app.js" in e for e in errors))
+        self.assertTrue(any("adapters/dockerctl/ui/custom.js" in e for e in errors))
+
+    def test_hub_services_new_file_and_import_boundary_ratchet(self) -> None:
+        self._write("hub/__init__.py", "")
+        self._write("hub/log_utils.py", "def log(): pass\n")
+        self._write("hub/security.py", "def sec(): pass\n")
+        self._write("hub/installer.py", "from hub import deploy\n")
+        self._write("hub/deploy.py", "from hub import installer\n")
+        self._write("hub/alpha.py", "X = 1\n")
+        self._write("hub/beta.py", "Y = 2\n")
+        self._write("hub/services/__init__.py", "")
+        self._write("hub/services/legacy_a.py", "A = 1\n")
+        self._write("hub/services/legacy_b.py", "B = 2\n")
+        self._write("adapters/foo/runtime/server.py", "from hub import log_utils, security\n")
+        self._write("adapters/foo/spec.json", json.dumps({"vendorModules": ["hub/log_utils.py", "hub/services/legacy_a.py"]}))
+        self._write("adapters/bar/runtime/server.py", "from hub import log_utils\n")
+        base = self._commit("base graph")
+
+        # 1. Adding a new file under hub/services/ is blocked.
+        self._write("hub/services/new_plugin.py", "Z = 3\n")
+        c1 = self._commit("new hub service")
+        errors = gate.evaluate_refs(self.repo, base, c1)
+        self.assertTrue(any("Forbidden new file under hub/services/: hub/services/new_plugin.py" in e for e in errors))
+
+        # 2. Adding a new hub/ circular import cycle is blocked.
+        _git(self.repo, "checkout", "-B", "cycle-test", base)
+        self._write("hub/alpha.py", "from hub import beta\n")
+        self._write("hub/beta.py", "from hub import alpha\n")
+        c2 = self._commit("new cycle")
+        errors = gate.evaluate_refs(self.repo, base, c2)
+        self.assertTrue(any("New circular import edge inside hub/: hub/alpha.py -> hub/beta.py" in e for e in errors))
+        self.assertTrue(any("New circular import edge inside hub/: hub/beta.py -> hub/alpha.py" in e for e in errors))
+
+        # 3. Swapping one forbidden vendorModules edge for another is blocked.
+        _git(self.repo, "checkout", "-B", "swap-test", base)
+        self._write("adapters/foo/spec.json", json.dumps({"vendorModules": ["hub/log_utils.py", "hub/services/legacy_b.py"]}))
+        c3 = self._commit("swap vendorModules")
+        errors = gate.evaluate_refs(self.repo, base, c3)
+        self.assertTrue(
+            any("Forbidden new vendorModules edge: adapters/foo/spec.json -> hub/services/legacy_b.py" in e for e in errors)
+        )
+
+        # 4. Cross-plugin AST import and Hub -> plugin import are blocked.
+        _git(self.repo, "checkout", "-B", "cross-test", base)
+        self._write("adapters/bar/runtime/server.py", "from adapters.foo.runtime import server\n")
+        self._write("hub/alpha.py", "from hub.services import legacy_a\n")
+        c4 = self._commit("cross and hub-to-plugin")
+        errors = gate.evaluate_refs(self.repo, base, c4)
+        self.assertTrue(any("adapters/bar/runtime/server.py -> adapters/foo/runtime/server.py" in e for e in errors))
+        self.assertTrue(any("hub/alpha.py -> hub/services/legacy_a.py" in e for e in errors))
+
+        # 5. Breaking an existing cycle and removing a forbidden edge passes.
+        _git(self.repo, "checkout", "-B", "cleanup-test", base)
+        self._write("hub/deploy.py", "X = 1\n")
+        self._write("adapters/foo/spec.json", json.dumps({"vendorModules": ["hub/log_utils.py"]}))
+        c5 = self._commit("cleanup")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, c5), [])
+
+    def test_exceptions_read_from_base_and_reject_self_serving_updates(self) -> None:
+        self._write("scripts/refactor_gate_exceptions.json", json.dumps({"version": 1, "exceptions": {}}))
+        self._write("hub/target.py", self._lines(100))
+        base = self._commit("base")
+
+        # Self-serving PR: adds exception and grows hub/target.py in the same change -> rejected.
+        self._write(
+            "scripts/refactor_gate_exceptions.json",
+            json.dumps({
+                "version": 1,
+                "exceptions": {
+                    "hub/target.py": {"max_lines": 1500, "max_bytes": 90000, "reason": "self-exempt"}
+                },
+            }),
+        )
+        self._write("hub/target.py", self._lines(1200))
+        self_serving = self._commit("self serving")
+        errors = gate.evaluate_refs(self.repo, base, self_serving)
+        self.assertTrue(any("Self-serving exception rejected" in e for e in errors))
+        self.assertTrue(any("Size ratchet failed for hub/target.py" in e for e in errors))
+
+        # Wildcard exception is rejected.
+        _git(self.repo, "checkout", "-B", "wildcard-test", base)
+        self._write(
+            "scripts/refactor_gate_exceptions.json",
+            json.dumps({
+                "version": 1,
+                "exceptions": {"hub/*.py": {"max_lines": 1500, "reason": "too broad"}},
+            }),
+        )
+        wildcard = self._commit("wildcard")
+        errors = gate.evaluate_refs(self.repo, base, wildcard)
+        self.assertTrue(any("wildcard" in e.lower() for e in errors))
+
+        # Dedicated policy-only commit passes, and subsequent commit honors base exception.
+        _git(self.repo, "checkout", "-B", "policy-test", base)
+        self._write(
+            "scripts/refactor_gate_exceptions.json",
+            json.dumps({
+                "version": 1,
+                "exceptions": {
+                    "hub/target.py": {"max_lines": 1300, "max_bytes": 90000, "reason": "maintainer approved"}
+                },
+            }),
+        )
+        policy_commit = self._commit("dedicated policy")
+        self.assertEqual(gate.evaluate_refs(self.repo, base, policy_commit), [])
+
+        self._write("hub/target.py", self._lines(1250))
+        followup_ok = self._commit("within base exception")
+        self.assertEqual(gate.evaluate_refs(self.repo, policy_commit, followup_ok), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
