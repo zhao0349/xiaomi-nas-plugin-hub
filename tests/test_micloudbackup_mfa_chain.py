@@ -8,6 +8,7 @@ import unittest
 import urllib.parse
 from typing import Any
 
+from hub.services import xiaomi_auth
 from tests.test_micloudbackup_backend import auth
 from tests.test_micloudbackup_captcha_refresh import _headers, _json
 
@@ -150,7 +151,7 @@ class ConsecutiveIdentityChallengeTest(unittest.TestCase):
                     self.assertFalse(next_step["challengeSent"])
                     # A newly advertised challenge expires through the original
                     # TTL and cannot be reactivated with old choices.
-                    mgr._flows[fid]["updatedAt"] -= auth.PASSWORD_FLOW_TTL_SEC + 1
+                    mgr._flows[fid]["updatedAt"] -= xiaomi_auth.PASSWORD_FLOW_TTL_SEC + 1
                 else:
                     with self.assertRaises(auth.MiCloudError) as err:
                         mgr.verify_2fa(fid, "111111")

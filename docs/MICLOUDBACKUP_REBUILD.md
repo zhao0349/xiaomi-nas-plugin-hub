@@ -35,7 +35,7 @@
 
 仓库根目录运行：
 
-    python -B scripts/demo_micloud_rebuild.py
+    python3 -m unittest tests.test_micloudbackup_rebuild_production_flow
 
 此命令通过正式 WSGI 路由、临时数据池和 SQLite 账本演示重建任务。测试使用合成云端数据，不使用真实凭据或对外启动服务；具体覆盖范围与结果以运行时输出为准。其他重建业务回归见 `tests/test_micloudbackup_rebuild*.py`。
 

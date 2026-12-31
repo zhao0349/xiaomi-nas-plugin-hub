@@ -256,7 +256,7 @@ class PushSessionTest(unittest.TestCase):
                     mgr.cancel(fid)
                 else:
                     with mgr._lock:
-                        mgr._flows[fid]["updatedAt"] = time.monotonic() - auth.PASSWORD_FLOW_TTL_SEC - 1
+                        mgr._flows[fid]["updatedAt"] = time.monotonic() - xiaomi_auth.PASSWORD_FLOW_TTL_SEC - 1
                     with self.assertRaises(auth.MiCloudError):
                         mgr.twofa_status(fid)
                 new = mgr.start("another-fixture@example.invalid", "fixture")["flowId"]

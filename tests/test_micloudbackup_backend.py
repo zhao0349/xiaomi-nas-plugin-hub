@@ -217,7 +217,7 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
         msg.add_header("Set-Cookie", "past=val; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
         msg.add_header("Set-Cookie", "serviceToken=good_tok; Path=/; Secure")
         self.assertEqual(auth.parse_set_cookie_pairs(msg), {"serviceToken": "good_tok"})
-        self.assertEqual(auth.find_expired_set_cookies(msg), ["passToken", "old", "past"])
+        self.assertEqual(xiaomi_auth.find_expired_set_cookies(msg), ["passToken", "old", "past"])
 
         bash_curl = (
             "curl 'https://i.mi.com/common/check' \\\n"
@@ -330,7 +330,7 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
         for offset in (600, -600):
             with self.subTest(offset=offset), mock.patch.object(auth.time, "time", return_value=server_ts + offset):
                 self.assertEqual(auth.parse_set_cookie_pairs(headers), valid)
-                self.assertEqual(auth.find_expired_set_cookies(headers), clears)
+                self.assertEqual(xiaomi_auth.find_expired_set_cookies(headers), clears)
 
         # Without an unambiguous server Date, retain the previous conservative
         # local-clock filtering instead of accepting every non-epoch Expires.
@@ -338,7 +338,7 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
             fallback = {**missing_or_bad_date, "set-cookie": [f"ick=fixture; Expires={future}"]}
             with mock.patch.object(auth.time, "time", return_value=server_ts + 600):
                 self.assertEqual(auth.parse_set_cookie_pairs(fallback), {})
-                self.assertEqual(auth.find_expired_set_cookies(fallback), ["ick"])
+                self.assertEqual(xiaomi_auth.find_expired_set_cookies(fallback), ["ick"])
         with mock.patch.object(auth.time, "time", return_value=server_ts + 600):
             self.assertEqual(
                 auth.parse_set_cookie_pairs({"DaTe": date, "set-cookie": f"ick=fixture; Expires={future}"}),

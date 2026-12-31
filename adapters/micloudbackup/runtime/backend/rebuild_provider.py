@@ -116,17 +116,6 @@ class TaskPlan:
     def entries(self):
         return tuple(e for p in self.roots for e in p.entries)
 
-    def linked_copies(self):
-        """Decision keys of sidecars and the media files whose copies they follow."""
-        links = {}
-        for root in self.roots:
-            paths = {e.item_id: self.key(root.logical_root, e.rel_path) for e in root.manifest}
-            for iid, path in paths.items():
-                anchor = self.context.snapshot.item_metadata.get(iid, {}).get("anchor")
-                if anchor in paths:
-                    links[path] = paths[anchor]
-        return links
-
     def key(self, root, path):
         return path if root == self.logical_root else root + "/" + path
 
@@ -283,10 +272,6 @@ class TaskRebuildProvider:
         except BaseException:
             _close(source)
             raise
-
-    @staticmethod
-    def _logical(plan, root, path):
-        return plan.key(root.logical_root, path)
 
     @staticmethod
     def _row(plan, root, snap, item):

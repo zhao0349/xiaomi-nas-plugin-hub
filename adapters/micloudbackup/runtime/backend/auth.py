@@ -17,9 +17,7 @@ from typing import Any, Callable
 from hub.services.xiaomi_auth import (
     ACCOUNT_BASE,
     DEFAULT_UA,
-    MAX_CONCURRENT_FLOWS,
     MAX_REDIRECTS,
-    PASSWORD_FLOW_TTL_SEC,
     PasswordLoginManager as _SharedPasswordLoginManager,
     QrLoginManager as _SharedQrLoginManager,
     XiaomiAuthError,
@@ -27,7 +25,6 @@ from hub.services.xiaomi_auth import (
     _millis,
     _NoRedirectHandler,
     default_http_request,
-    find_expired_set_cookies,
     follow_redirects_collecting_cookies,
     format_cookie_header,
     is_allowed_xiaomi_https_url,
