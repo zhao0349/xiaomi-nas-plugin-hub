@@ -4037,7 +4037,11 @@ class DownloadBackend:
 
             prev_dl = int(self._state["downloadLimitMib"])
             prev_ul = int(self._state["uploadLimitMib"])
-            active_mode, _, _ = self._evaluate_speed_schedule_locked()
+            schedule = self._state.get("speedSchedule")
+            if isinstance(schedule, dict) and schedule.get("enabled"):
+                active_mode, _, _ = self._evaluate_speed_schedule_locked()
+            else:
+                active_mode = "default"
             applied_to_driver = active_mode == "default"
             if applied_to_driver:
                 self.driver.apply_speed_limits(next_dl, next_ul)
