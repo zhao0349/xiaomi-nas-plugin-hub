@@ -4,6 +4,7 @@ import type { NvrPlaybackClip } from '../../lib/nvrContinuousPlayback';
 
 interface Props {
   clip: NvrPlaybackClip | null;
+  cameraName?: string;
   playing: boolean;
   rate: number;
   muted: boolean;
@@ -19,7 +20,8 @@ interface Props {
 }
 
 export function NvrPlaybackVideo(props: Props) {
-  const { clip, playing, muted, rate, videoRef, playerRef } = props;
+  const { clip, cameraName, playing, muted, rate, videoRef, playerRef } = props;
+  const trimmedCameraName = cameraName?.trim();
   const latest = useRef(props);
   latest.current = props;
 
@@ -88,6 +90,7 @@ export function NvrPlaybackVideo(props: Props) {
       ref={videoRef}
       className="hg-nvr-video"
       data-testid="nvr-playback-video"
+      aria-label={trimmedCameraName ? `${trimmedCameraName} 历史回放视频` : '历史回放视频'}
       playsInline
       controls={false}
       preload="auto"

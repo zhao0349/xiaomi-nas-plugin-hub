@@ -628,6 +628,9 @@ class HubInstallerTest(unittest.TestCase):
                 checkpoint = account / "checkpoints.json"
                 checkpoint.write_bytes(b'{"task":{"offsetBytes":3,"percent":30}}')
                 self.assertTrue(inst.install(pid)["ok"])
+                unit = inst.root / "etc/systemd/system" / legacy["service"]
+                record = (inst.state_dir / f"{pid}.json").relative_to(inst.root)
+                self.assertIn(f"--install-state /{record.as_posix()}", unit.read_text(encoding="utf-8"))
                 self.assertEqual(json.loads(checkpoint.read_bytes())["task"]["offsetBytes"], 3)
                 self.assertGreater(compare_semver(current["version"], previous["version"]), 0)
                 self.assertEqual((current["minDataVersion"], current["dataVersion"]), (1, 2))

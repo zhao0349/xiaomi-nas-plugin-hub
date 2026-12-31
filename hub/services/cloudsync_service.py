@@ -8615,7 +8615,9 @@ class CloudSyncHTTPServer(ZeroTrustPluginHTTPServer):
         health_only: bool = False,
         default_dedicated_socket: str | Path | None = None,
         defer_workers: bool = False,
+        install_state: Path | None = None,
     ) -> None:
+        self._install_state = install_state
         self.backend = backend
         self._defer_workers = defer_workers
         pid = backend.provider_id
@@ -8648,8 +8650,20 @@ class CloudSyncHTTPServer(ZeroTrustPluginHTTPServer):
         # Hub probes health before committing an install. Keep serving the probe,
         # but don't let a due task write a journal that a rollback cannot read.
         if self._defer_workers and not _hub_deploy_in_progress():
-            self.backend.start_background_workers()
             self._defer_workers = False
+            if self._install_state is not None:
+                # A failed rollback may release the lock without stopping this process.
+                # Only a published journal-capable installation may dispatch transfers.
+                try:
+                    state = read_private_json(self._install_state)
+                except (OSError, SecurityBoundaryError):
+                    state = None
+                manifest = state.get("manifest") if isinstance(state, dict) and state.get("managed") is True else None
+                if (not isinstance(manifest, dict) or manifest.get("id") != self.backend.provider_id
+                        or manifest.get("dataVersion") != 2):
+                    _cs_log(self.backend.provider_id, logging.WARNING, "cloudsync_install_not_published")
+                    return
+            self.backend.start_background_workers()
 
 
 class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
@@ -8981,6 +8995,7 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
     parser.add_argument("--user-id", default=os.environ.get("NAS_USER_ID", "").strip() or "u10001")
     _raw_na = os.environ.get("NATIVE_ACCESS_FILE", "").strip()
     parser.add_argument("--native-access-file", type=Path, default=None)
+    parser.add_argument("--install-state", type=Path)
     _raw_pt = os.environ.get("GATEWAY_PROXY_TOKEN_FILE", "").strip()
     parser.add_argument("--proxy-token-file", type=Path, default=Path(_raw_pt) if _raw_pt else None)
     parser.add_argument("--dev", action="store_true")
@@ -9013,7 +9028,7 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
         optional_native_access=(args.native_access_file is None and bool(_raw_na)),
     )
 
-    defer_workers = not args.dev and _hub_deploy_in_progress()
+    defer_workers = not args.dev and (args.install_state is not None or _hub_deploy_in_progress())
     backend = CloudSyncBackend(
         provider_id=provider_id,
         state_dir=args.state_dir,
@@ -9046,6 +9061,7 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
                         require_account_header=bool(admin_users is not None),
                         default_dedicated_socket=default_socket,
                         defer_workers=defer_workers,
+                        install_state=args.install_state,
                     )
                     health_srv = CloudSyncHTTPServer(
                         (args.host, args.port),
@@ -9100,6 +9116,7 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
                     proxy_token=None,
                     cgi_proxy_token=None,
                     defer_workers=defer_workers,
+                    install_state=args.install_state,
                 )
                 register_active_server(srv)
                 if not stop_requested.is_set() or dispatched_box[0]:

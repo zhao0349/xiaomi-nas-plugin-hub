@@ -105,15 +105,18 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
     def test_candidate_service_waits_for_hub_commit_before_starting_transfers(self):
         self.addCleanup(os.umask, os.umask(0o077))
         serve_forever = cloud.CloudSyncHTTPServer.serve_forever
-        for rollback in (True, False):
+        for outcome in ("committed", "rolled_back", "stop_failed"):
             with (
-                self.subTest(rollback=rollback),
+                self.subTest(outcome=outcome),
                 tempfile.TemporaryDirectory() as temp,
                 contextlib.ExitStack() as install,
             ):
                 root = Path(temp)
                 lock = root / cloud._HUB_DEPLOY_LOCK.relative_to("/")
                 install.enter_context(_deploy_lock(root))
+                installed = root / "115sync.json"
+                state = {"managed": True, "manifest": {"id": "115sync", "version": "0.1.13"}}
+                installed.write_text(json.dumps(state), encoding="utf-8")
 
                 def serve(server):
                     if server.health_only:
@@ -122,12 +125,19 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     server.service_actions()
                     self.assertIsNone(backend._worker_thread)
                     self.assertIsNone(backend._scheduler_thread)
-                    if rollback:
+                    if outcome == "rolled_back":
                         return  # Hub stops the candidate before releasing its lock.
+                    if outcome == "committed":
+                        state["manifest"].update(version="0.1.14", dataVersion=2)
+                        installed.write_text(json.dumps(state), encoding="utf-8")
                     install.close()
                     server.service_actions()
-                    self.assertTrue(backend._worker_thread.is_alive())
-                    self.assertTrue(backend._scheduler_thread.is_alive())
+                    if outcome == "stop_failed":
+                        self.assertIsNone(backend._worker_thread)
+                        self.assertIsNone(backend._scheduler_thread)
+                    else:
+                        self.assertTrue(backend._worker_thread.is_alive())
+                        self.assertTrue(backend._scheduler_thread.is_alive())
                     with patch.object(cloud, "_hub_deploy_in_progress") as probe:
                         server.service_actions()
                         probe.assert_not_called()
@@ -139,6 +149,7 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     cloud.run_cloudsync_cli("115sync", 0, "", [
                         "--state-dir", str(root / "state"), "--pool-mount", str(root / "pool"),
                         "--unix-socket", str(root / "sync.sock"), "--socket-group", "", "--port", "0",
+                        "--install-state", str(installed),
                     ])
 
     def test_production_legacy_manifest_is_migrated_without_probe_artifacts(self):

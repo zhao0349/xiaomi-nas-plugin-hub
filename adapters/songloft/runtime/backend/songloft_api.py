@@ -176,7 +176,7 @@ class Songloft:
             thread_prefix="sl-qr",
         )
         self._password_manager = PasswordLoginManager(
-            sid="mijia",
+            sid="i.mi.com",
             on_completed=self._finalize_xiaomi_login,
             http_fn=http_fn,
             default_origin="",
@@ -217,6 +217,8 @@ class Songloft:
 
     def _request(self, method, path, data, token, image=False, *, timeout=40):
         if not self.engine.state()["running"]:
+            if hasattr(self, "library"):
+                self.library.reset_migration()
             raise ApiError("请先启动 Songloft 引擎", 503)
         headers = {"Accept": "image/*" if image else "application/json"}
         if token:
@@ -278,6 +280,7 @@ class Songloft:
             if player.snapshot().get("state") == "playing":
                 return True, "正在使用局域网音箱播放音乐"
         if not self.engine.state().get("running"):
+            self.library.reset_migration()
             with self._state_lock:
                 self._active_cloud_targets.clear()
                 self._scan_maybe_active = False
@@ -316,10 +319,16 @@ class Songloft:
             raise ApiError("无效的歌曲 ID")
         return self.call(f"/songs/{song_id}/cover?local_only=1&w=192", image=True)
 
-    def miot(self, path, data=None):
-        result = self.call("/jsplugin/miot" + path, method="POST" if data is not None else "GET", data=data)
+    def miot(self, path, data=None, *, method=None):
+        http_method = method or ("POST" if data is not None else "GET")
+        result = self.call("/jsplugin/miot" + path, method=http_method, data=data)
         if not isinstance(result, dict) or result.get("success") is not True:
             # Upstream errors can include URLs and account parameters.
+            if path.startswith("/account"):
+                reason = result.get("error") if isinstance(result, dict) else None
+                if isinstance(reason, str) and reason.strip().lower() == "account not found":
+                    raise ApiError("该小米账号已退出或不存在，请刷新后重试", 404, code="ACCOUNT_NOT_FOUND")
+                raise ApiError("退出小米账号失败，请确认引擎已启动后重试", 502)
             if path.startswith("/auth/"):
                 reason = result.get("error") if isinstance(result, dict) else None
                 if isinstance(reason, str) and reason in QR_MESSAGES:
@@ -357,6 +366,8 @@ class Songloft:
                     view.update(self.cloud_settings())
             except ApiError as exc:
                 view["engineError"] = str(exc)
+        else:
+            self.library.reset_migration()
         return view
 
     def settings(self, data, *, local=False):
@@ -453,10 +464,12 @@ class Songloft:
             }
         if path in ("/api/engine/start", "/api/engine/stop"):
             if path.endswith("/start"):
+                self.library.reset_migration()
                 self.engine.start()
             else:
                 self.local.close()
                 self.engine.stop()
+                self.library.reset_migration()
                 with self._state_lock:
                     self._active_cloud_targets.clear()
                     self._scan_maybe_active = False
@@ -523,6 +536,15 @@ class Songloft:
             session = parse_curl_or_manual_credentials(data, require_pass_token=True)
             account = self._finalize_xiaomi_login(session, None)
             return {"account": account}
+        if path == "/api/auth/logout":
+            account_id = field(data, "accountId")
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", account_id):
+                raise ApiError("无效的小米账号标识", 400)
+            self.miot("/account?" + urlencode({"account_id": account_id}), method="DELETE")
+            with self._state_lock:
+                for key in [k for k in self._active_cloud_targets if k[0] == account_id]:
+                    self._active_cloud_targets.pop(key, None)
+            return {"accountId": account_id, "loggedOut": True}
         if path in ("/api/player/play", "/api/player/toggle", "/api/player/previous", "/api/player/next",
                     "/api/player/seek", "/api/player/mode"):
             command = {"account_id": field(data, "accountId"), "device_id": field(data, "deviceId")}
