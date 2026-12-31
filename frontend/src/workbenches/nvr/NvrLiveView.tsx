@@ -129,7 +129,13 @@ const LiveGridTile: React.FC<LiveGridTileProps> = ({
   return (
     <div className="hg-nvr-grid-tile">
       <div className="hg-nvr-stage-box is-grid">
-        <video ref={videoRef} className="hg-nvr-video" muted playsInline />
+        <video
+          ref={videoRef}
+          className="hg-nvr-video"
+          muted
+          playsInline
+          aria-label={`${camera.name} 实时画面`}
+        />
         <div className="hg-nvr-grid-overlay">
           <span className="hg-nvr-tile-name">{camera.name}</span>
           <span className={`hg-dm-status-pill ${badge.cls}`}>{badge.label}</span>
@@ -142,6 +148,7 @@ const LiveGridTile: React.FC<LiveGridTileProps> = ({
         <button
           type="button"
           className="hg-btn hg-btn-sm"
+          aria-label={`单路放大 ${camera.name}`}
           onClick={() => onFocusCamera(camera.id)}
         >
           单路放大
@@ -541,12 +548,13 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
     <div className="hg-nvr-live-root" data-testid="nvr-live-view">
       {/* Camera Switcher & Layout Toggle */}
       <div className="hg-nvr-camera-strip">
-        <div className="hg-nvr-chip-row" role="list" aria-label="切换摄像机">
+        <div className="hg-nvr-chip-row" role="group" aria-label="切换摄像机">
           {cameras.map((cam) => (
             <button
               key={cam.id}
               type="button"
               className={`hg-btn hg-btn-sm ${cam.id === activeCamera.id && viewMode === 'single' ? 'hg-btn-primary' : ''}`}
+              aria-pressed={cam.id === activeCamera.id && viewMode === 'single'}
               onClick={() => {
                 setSelectedCameraId(cam.id);
                 setViewMode('single');
@@ -573,7 +581,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
       </div>
 
       {engineStatus !== 'running' ? (
-        <div className="hg-nvr-banner is-warn">
+        <div className="hg-nvr-banner is-warn" role="status" aria-live="polite">
           <span>
             录像引擎当前处于「{engineStatus === 'starting' ? '启动恢复中' : engineStatus === 'failed' ? '异常' : '已停止'}」，实时流暂不可用。
           </span>
@@ -700,6 +708,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
               className="hg-nvr-video"
               muted
               playsInline
+              aria-label={`${activeCamera.name} 实时画面`}
               onPlaying={(event) => {
                 if (wantsPlayback.current) setPaused(false);
                 else event.currentTarget.pause();
@@ -712,15 +721,15 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
           </NvrFullscreenStage>
 
           {statusDetail && playerStatus !== 'playing' && playerStatus !== 'idle' ? (
-            <p className="hg-field-hint">{statusDetail}</p>
+            <p className="hg-field-hint" role="status" aria-live="polite">{statusDetail}</p>
           ) : null}
 
           {plan?.fallbackNotice ? (
-            <div className="hg-nvr-banner is-info">{plan.fallbackNotice}</div>
+            <div className="hg-nvr-banner is-info" role="status" aria-live="polite">{plan.fallbackNotice}</div>
           ) : null}
 
           {wsAudioNotice ? (
-            <div className="hg-nvr-banner is-warn">
+            <div className="hg-nvr-banner is-warn" role="status" aria-live="polite">
               <span>{wsAudioNotice}</span>
               <button
                 type="button"

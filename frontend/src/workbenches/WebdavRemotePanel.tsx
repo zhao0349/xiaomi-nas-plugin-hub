@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { useToast } from '../components/NotificationCenterProvider';
+import { copyTextToClipboard } from '../lib/clipboard';
 import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
 import type { AdaptivePickerOption } from '../lib/pluginWorkbenches';
 
@@ -140,7 +141,7 @@ export function WebdavRemotePanel() {
 
   return <section className="hg-dm-panel" aria-label="远程访问">
     <div className="hg-dm-panel-head">
-      <h3 className="hg-dm-panel-title">远程访问</h3>
+      <h2 className="hg-dm-panel-title">远程访问</h2>
       {saved && <span className={`hg-dm-status-pill ${pillTone}`}>{labels[saved.status] || saved.status}</span>}
     </div>
     <form onSubmit={save} style={{ display: 'grid', gap: 14 }}>
@@ -190,8 +191,14 @@ export function WebdavRemotePanel() {
       {saved?.url && <>
         {field('客户端连接地址', <input className="hg-input" ref={addressRef} readOnly value={saved.url} onFocus={e => e.target.select()} />)}
         <div><button type="button" className="hg-btn" onClick={async () => {
-          try { await navigator.clipboard.writeText(saved.url); toast('已复制连接地址。'); }
-          catch { addressRef.current?.focus(); addressRef.current?.select(); toast('已选中，请手动复制地址。'); }
+          const copied = await copyTextToClipboard(saved.url, { focusAnchor: addressRef.current });
+          if (copied) {
+            toast('已复制连接地址。');
+          } else {
+            addressRef.current?.focus();
+            addressRef.current?.select();
+            toast('已选中，请手动复制地址。');
+          }
         }}>复制地址</button></div>
         <p className="hg-field-hint">用手机关闭 Wi-Fi，在 WebDAV 客户端打开该地址，登录后读取一个文件，即可确认外网访问。</p>
       </>}

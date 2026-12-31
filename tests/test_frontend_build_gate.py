@@ -30,6 +30,21 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _comma_pseudo_lines(css: str) -> list[int]:
+    """Track functional selectors across newlines and nested parentheses."""
+    stack: list[int | None] = []
+    lines = set()
+    for token in re.finditer(r"""/\*.*?\*/|"[^"]*"|'[^']*'|:(?:not|is|where|has)\(|[(),]""", css, re.I | re.S):
+        value = token[0]
+        if value.endswith("("):
+            stack.append(token.start() if value.startswith(":") else None)
+        elif value == ")" and stack:
+            stack.pop()
+        elif value == "," and stack and stack[-1] is not None:
+            lines.add(css.count("\n", 0, stack[-1]) + 1)
+    return sorted(lines)
+
+
 def _build_node_env() -> dict[str, str]:
     env = dict(os.environ)
     nvmrc = (REPO_ROOT / ".nvmrc").read_text(encoding="utf-8").strip()
@@ -85,6 +100,15 @@ class FrontendBuildGateTest(unittest.TestCase):
                     REPO_ROOT / "adapters" / pid / "ui" / ("icon.png" if pid == "motrix" else "icon.svg"),
                 ]
             )
+        nvr_chunks_dir = REPO_ROOT / "adapters" / "nvr" / "ui" / "assets" / "chunks"
+
+        def _collect_nvr_chunks() -> list[Path]:
+            return sorted(nvr_chunks_dir.glob("*.js")) if nvr_chunks_dir.is_dir() else []
+
+        nvr_chunks_before = _collect_nvr_chunks()
+        self.assertTrue(nvr_chunks_before, f"Expected code-split NVR chunks in {nvr_chunks_dir}")
+        tracked_bundles.extend(nvr_chunks_before)
+
         for path in tracked_bundles:
             self.assertTrue(path.is_file(), f"Required static closure file missing: {path}")
 
@@ -93,6 +117,13 @@ class FrontendBuildGateTest(unittest.TestCase):
         # The production build runs tsc --noEmit before bundling.
         for task in ("test:unit", "build"):
             subprocess.run([npm_bin, "run", task], cwd=REPO_ROOT, env=build_env, check=True)
+
+        nvr_chunks_after = _collect_nvr_chunks()
+        self.assertEqual(
+            [p.relative_to(REPO_ROOT).as_posix() for p in nvr_chunks_after],
+            [p.relative_to(REPO_ROOT).as_posix() for p in nvr_chunks_before],
+            "adapters/nvr/ui/assets/chunks/*.js is out of sync with frontend/src; run 'npm run build'",
+        )
 
         for path, digest_before in hashes_before.items():
             rel = path.relative_to(REPO_ROOT).as_posix()
@@ -162,6 +193,29 @@ class FrontendBuildGateTest(unittest.TestCase):
                 ):
                     violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassCheckbox: {snippet}")
         self.assertEqual(violations, [], "Native form controls found:\n" + "\n".join(violations))
+
+    def test_css_avoids_micro_app_comma_pseudo_selectors(self) -> None:
+        """@micro-zoe/micro-app's CSS scoper splits selectors on commas, corrupting :not(a, b) specificity."""
+        src = REPO_ROOT / "frontend" / "src"
+        violations = []
+        for path in sorted(src.rglob("*.css")):
+            rel = path.relative_to(src).as_posix()
+            css = path.read_text(encoding="utf-8")
+            lines = css.splitlines()
+            for lineno in _comma_pseudo_lines(css):
+                violations.append(f"frontend/src/{rel}:{lineno}: {lines[lineno - 1].strip()}")
+        self.assertEqual(
+            violations,
+            [],
+            "Comma-separated functional pseudo-classes break micro-app CSS scoping:\n"
+            + "\n".join(violations),
+        )
+
+    def test_css_gate_distinguishes_nested_lists_from_chained_selectors(self) -> None:
+        self.assertEqual(_comma_pseudo_lines(".a:not(\n :disabled,\n [aria-disabled]) {}"), [1])
+        self.assertEqual(_comma_pseudo_lines(".a:has(:not(:disabled), .b) {}"), [1])
+        self.assertEqual(_comma_pseudo_lines(".a:is(:where(.b,\n.c)) {}"), [1])
+        self.assertEqual(_comma_pseudo_lines("/* :not(a, b) */ .a:not(.x):not(:focus-visible), .b {}"), [])
 
     def test_plugin_workbenches_independent_closures_isolation_and_csp_html(self) -> None:
         required_by_plugin = {
@@ -285,6 +339,24 @@ class FrontendBuildGateTest(unittest.TestCase):
                     self.assertNotIn("download-workbench-", bundle_js)
                 if pid not in ("115sync", "aliyundrivesync"):
                     self.assertNotIn("cloudsync-workbench-", bundle_js)
+                if pid == "nvr":
+                    nvr_decoder_markers = ("LevelController", "FLVDemuxer", "TransmuxingController")
+                    for marker in nvr_decoder_markers:
+                        self.assertNotIn(
+                            marker,
+                            bundle_js,
+                            f"nvr.js entry bundle should not inline video decoder symbol {marker!r}",
+                        )
+                    chunks_dir = ui_dir / "assets" / "chunks"
+                    chunk_files = sorted(chunks_dir.glob("*.js")) if chunks_dir.is_dir() else []
+                    self.assertTrue(chunk_files, f"Expected split decoder chunks under {chunks_dir}")
+                    chunks_combined = "\n".join(p.read_text(encoding="utf-8") for p in chunk_files)
+                    for marker in nvr_decoder_markers:
+                        self.assertIn(
+                            marker,
+                            chunks_combined,
+                            f"Expected split NVR chunks to contain video decoder symbol {marker!r}",
+                        )
 
     def test_walkthrough_strict_inner_checks_gate(self) -> None:
         from scripts.ui_smoke_walkthrough import validate_expected_inner_checks
@@ -300,7 +372,9 @@ class FrontendBuildGateTest(unittest.TestCase):
             (wheel_screen, {"wheelLensAlignment": {"rowCount": 5, "lensHeight": 40.0, "itemHeight": 40.0, "lensInsideViewport": True, "deltaY": 6.5}}, "wheel deltaY"),
             ("05_pc_app_inline_dockerctl_light", {"brandLogo": {"isImg": True, "hasSpanLogo": True, "loaded": True}}, "invalid brandLogo image state"),
             ("08a_desktop_chromium_lan_reset_light", {"lanAuthCard": {"width": 250.0}}, "invalid lanAuthCard"),
-            ("09_desktop_chromium_docker_light", {"restartPickerContrast": {"raised": True, "boundary": 2.5}}, "recessed restart picker must have raised fill and 3:1 boundary"),
+            ("09_desktop_chromium_docker_light", {"restartPickerContrast": {"raised": False, "hasSubtleBorder": True, "hasElevation": True}}, "recessed restart picker must have raised fill with subtle border and elevation"),
+            ("09_desktop_chromium_docker_light", {"restartPickerContrast": {"raised": True, "hasSubtleBorder": False, "hasElevation": True}}, "recessed restart picker must have raised fill with subtle border and elevation"),
+            ("09_desktop_chromium_docker_light", {"restartPickerContrast": {"raised": True, "hasSubtleBorder": True, "hasElevation": False}}, "recessed restart picker must have raised fill with subtle border and elevation"),
         )
         for screen, probes, expected_error in cases:
             with self.subTest(screen=screen, error=expected_error):

@@ -1279,7 +1279,14 @@ class MiCloudBackupService:
                     err_code=None if renew_ok else ("NETWORK_ERROR" if renew.get("kind") == "network_error" else "AUTH_RENEW_FAILED"),
                 )
                 if not renewal_succeeded(renew):
-                    raise MiCloudError("AUTH_RENEW_FAILED", "无法使用 passToken 换取小米云访问凭据，请检查网络或重新登录", 401)
+                    reason = renew.get("reason")
+                    if reason == "pass_token_expired":
+                        msg = "导入的 passToken 已被小米判定失效（EXPIRED），请重新登录小米账号获取最新 passToken，或改用扫码、跳转或密码登录"
+                    elif reason == "twofa_required":
+                        msg = "小米账号要求二次安全验证，无法仅凭 passToken 静默换票，请改用扫码、跳转或账号密码登录"
+                    else:
+                        msg = "无法使用 passToken 换取小米云访问凭据，请检查网络或重新登录"
+                    raise MiCloudError("AUTH_RENEW_FAILED", msg, 401)
             try:
                 chk = client.common_check()
             except MiCloudError as exc:

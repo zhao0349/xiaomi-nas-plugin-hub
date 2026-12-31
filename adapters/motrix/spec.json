@@ -18,6 +18,7 @@
   "vendorModules": [
     "hub/log_utils.py",
     "hub/download_labels.py",
+    "hub/http_delivery.py",
     "hub/security.py",
     "hub/notification_reporter.py",
     "hub/operations.py",
@@ -39,14 +40,25 @@
       "desc": "Motrix Server 下载管理器",
       "icon": "/motrix.icon?v=0.3.34",
       "type": "url",
-      "dev_type": [1, 2, 3, 4],
+      "dev_type": [
+        1,
+        2,
+        3,
+        4
+      ],
       "url": [
         {
-          "dev_type": [1],
+          "dev_type": [
+            1
+          ],
           "url": "/index.html#/downloads/all"
         },
         {
-          "dev_type": [2, 3, 4],
+          "dev_type": [
+            2,
+            3,
+            4
+          ],
           "url": "/index.html#/downloads/all"
         }
       ],
@@ -54,7 +66,9 @@
       "widget": []
     },
     "info": {
-      "tags": ["tool"],
+      "tags": [
+        "tool"
+      ],
       "desc": "Motrix Server 下载管理器",
       "developer": "minas",
       "publisher": "community",

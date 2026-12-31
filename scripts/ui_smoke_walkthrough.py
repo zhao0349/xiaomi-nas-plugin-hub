@@ -8,6 +8,7 @@ import http.client
 import importlib.util
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,8 @@ import time
 import urllib.parse
 import urllib.request
 import zipfile
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from functools import partial
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
@@ -172,10 +174,17 @@ class MockDeviceMonitorBackend:
             "ups": ups,
         }
 
-    def get_details(self) -> dict[str, Any]:
+    def get_details(self, history_cursor: str | None = None) -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
+        cursor = f"000000000000:{len(self.points)}"
+        if history_cursor is None:
+            history: dict[str, Any] = {"intervalSec": 60, "maxPoints": 1440, "cursor": cursor, "points": self.points}
+        elif history_cursor == cursor:
+            history = {"intervalSec": 60, "maxPoints": 1440, "cursor": cursor, "incremental": True, "points": []}
+        else:
+            history = {"intervalSec": 60, "maxPoints": 1440, "cursor": cursor, "incremental": False, "points": self.points}
         return {
-            "ok": True, "sampledAtMs": now_ms, "history": {"intervalSec": 60, "maxPoints": 1440, "points": self.points},
+            "ok": True, "sampledAtMs": now_ms, "history": history,
             "drives": {"available": True, "cachedAtMs": now_ms - 18_000, "ttlSec": 300, "standbyProtected": True, "items": [
                 {"device": "/dev/sda", "model": "WDC WD40EFZX-68AWUN0", "serial": "WD-WX42D91****", "capacityBytes": 4_000_787_030_016, "rotationRate": 5400, "standby": False, "smartAvailable": True, "smartPassed": True, "temperatureCelsius": 37.0, "powerOnHours": 6420, "reallocatedSectors": 0, "pendingSectors": 0, "offlineUncorrectable": 0, "crcErrors": 0},
                 {"device": "/dev/sdb", "model": "ST4000VN006-3CW104", "serial": "ZW618K****", "capacityBytes": 4_000_787_030_016, "rotationRate": 5400, "standby": True, "smartAvailable": False, "smartPassed": None, "temperatureCelsius": None, "powerOnHours": None, "reallocatedSectors": None, "pendingSectors": None, "offlineUncorrectable": None, "crcErrors": None},
@@ -325,14 +334,16 @@ AUDIT_PROBE_JS = r"""
       const ratio = Number(contrastRatio(fg, bg).toFixed(2)), minRatio = fs >= 18 ? 3.0 : 4.5;
       if (ratio < minRatio) contrastWarnings.push({ selector: sel, ratio, minRatio });
     }
-    // The container row has a recessed background; its enabled selector must be distinguishable.
+    // The container row has a recessed background; its enabled selector should sit raised with a flat subtle boundary.
     const rp = root.querySelector('.hg-docker-container-row .hg-picker-trigger:not(:disabled)');
     if (rp && isVisible(rp)) {
       const style = getComputedStyle(rp), parentBg = effectiveBg(rp.parentElement), fill = effectiveBg(rp);
-      const border = blend(parseRgba(style.borderTopColor), fill);
       innerChecks.restartPickerContrast = {
         raised: lum(fill) > lum(parentBg),
-        boundary: Number(Math.min(contrastRatio(border, fill), contrastRatio(border, parentBg)).toFixed(2))
+        hasSubtleBorder: parseFloat(style.borderTopWidth) > 0 &&
+          style.borderTopStyle !== 'none' && style.borderTopStyle !== 'hidden' &&
+          parseRgba(style.borderTopColor)[3] > 0,
+        hasElevation: style.boxShadow !== 'none'
       };
     }
     const si = root.querySelector('.hg-search-input'), sc = root.querySelector('.hg-search-clear');
@@ -364,7 +375,13 @@ AUDIT_PROBE_JS = r"""
       const dot = op.querySelector('.hg-official-dot'), lbl = op.querySelector('.hg-official-normal-label'), btn = op.querySelector('.hg-official-count-btn');
       const deltas = [dot, lbl, btn].filter((n) => n && isBoxRendered(n)).map((n) => { const nr = n.getBoundingClientRect(); return Math.abs((nr.top + nr.height / 2) - pMid); });
       const bCs = btn ? getComputedStyle(btn) : null;
-      innerChecks.officialPillAlignment = { symmetricPadding: bCs ? Math.abs(parseFloat(bCs.paddingTop || '0') - parseFloat(bCs.paddingBottom || '0')) <= 0.1 : false, maxDeltaY: deltas.length ? Number(Math.max(...deltas).toFixed(2)) : 0 };
+      const bRect = btn && isBoxRendered(btn) ? btn.getBoundingClientRect() : null;
+      innerChecks.officialPillAlignment = {
+        symmetricPadding: bCs ? Math.abs(parseFloat(bCs.paddingTop || '0') - parseFloat(bCs.paddingBottom || '0')) <= 0.1 : false,
+        maxDeltaY: deltas.length ? Number(Math.max(...deltas).toFixed(2)) : 0,
+        countBtnWidth: bRect ? Number(bRect.width.toFixed(2)) : 0,
+        countBtnHeight: bRect ? Number(bRect.height.toFixed(2)) : 0,
+      };
     }
     const strips = [...root.querySelectorAll('.hg-status-strip')].filter((el) => isBoxRendered(el));
     if (strips.length > 0) {
@@ -483,13 +500,18 @@ def validate_expected_inner_checks(captures: list[dict[str, Any]]) -> list[str]:
         elif not sc.get("withinHorizontalBounds") or not sc.get("withinVerticalBounds") or float(sc.get("centerDeltaY", 999)) > 4.0:
             failures.append(f"01_pc_app_hub_light: invalid searchClearInside ({sc})")
 
-    for hub_screen in ("01_pc_app_hub_light", "01a_pc_app_hub_official_alert_light"):
+    for hub_screen in ("01_pc_app_hub_light", "01a_pc_app_hub_official_alert_light", "06_mobile_app_360_hub_light"):
         if (hi := get_inner(hub_screen)) is None:
             continue
         op = hi.get("officialPillAlignment")
         if not isinstance(op, dict):
             failures.append(f"{hub_screen}: missing officialPillAlignment probe")
-        elif not op.get("symmetricPadding") or float(op.get("maxDeltaY", 999)) > 2.0:
+        elif (
+            not op.get("symmetricPadding")
+            or float(op.get("maxDeltaY", 999)) > 2.0
+            or float(op.get("countBtnWidth", 0)) < 24.0
+            or float(op.get("countBtnHeight", 0)) < 24.0
+        ):
             failures.append(f"{hub_screen}: invalid officialPillAlignment ({op})")
 
     for dm in ("03_pc_app_shadow_dm_normal_light", "04_pc_app_shadow_dm_ups_emergency_dark", "04a_pc_app_shadow_dm_high_usage_light", "07_mobile_app_390_dm_ups_dark"):
@@ -521,8 +543,8 @@ def validate_expected_inner_checks(captures: list[dict[str, Any]]) -> list[str]:
     for screen in ("05_pc_app_inline_dockerctl_light", "09_desktop_chromium_docker_light"):
         if (ai := get_inner(screen)) is not None:
             pc = ai.get("restartPickerContrast")
-            if not isinstance(pc, dict) or not pc.get("raised") or float(pc.get("boundary", 0)) < 3.0:
-                failures.append(f"{screen}: recessed restart picker must have raised fill and 3:1 boundary ({pc})")
+            if not isinstance(pc, dict) or not pc.get("raised") or not pc.get("hasSubtleBorder") or not pc.get("hasElevation"):
+                failures.append(f"{screen}: recessed restart picker must have raised fill with subtle border and elevation ({pc})")
 
     if (wi := get_inner("13_mobile_chromium_wheel_picker_light")) is not None:
         w = wi.get("wheelLensAlignment")
@@ -660,15 +682,13 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 return 0, json.dumps({"ID": "99aa", "Names": "miot_central", "Image": "mi:2.4", "State": "running", "Status": "Up", "Ports": "host"}) + "\n" + json.dumps({"ID": "1122", "Names": "jellyfin-hw", "Image": "jellyfin:10", "State": "running", "Status": "Up", "Ports": "8096"}) + "\n", ""
             if v == "stats":
                 return 0, json.dumps({"Name": "miot_central", "CPUPerc": "0.8%", "MemUsage": "84MiB / 3.7GiB"}) + "\n", ""
-            if v == "inspect":
-                return 0, "99aa|always\n1122|unless-stopped\n", ""
             if v == "container" and sub == "inspect":
                 mounts = [{"Type": "volume", "Name": "jellyfin_config"}]
                 if cache_attached.is_set():
                     mounts.append({"Type": "volume", "Name": "unused_cache"})
                 return 0, "\n".join([
-                    json.dumps({"id": "99aa", "mounts": [{"Type": "volume", "Name": "miot_data"}], "networks": {"miot_internal": {"NetworkID": miot_nid}}}),
-                    json.dumps({"id": "1122", "mounts": mounts, "networks": {"bridge": {"NetworkID": bridge_nid}}}),
+                    json.dumps({"id": "99aa", "restartPolicy": "always", "mounts": [{"Type": "volume", "Name": "miot_data"}], "networks": {"miot_internal": {"NetworkID": miot_nid}}}),
+                    json.dumps({"id": "1122", "restartPolicy": "unless-stopped", "mounts": mounts, "networks": {"bridge": {"NetworkID": bridge_nid}}}),
                 ]) + "\n", ""
             if v == "volume":
                 with dk_lock:
@@ -769,7 +789,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         nvr_srv = NvrHTTPServer(("127.0.0.1", 0), engine=nvr_engine, media=nvr_media, install_state=installer.state_dir / "nvr.json", ui_dir=REPO_ROOT / "adapters" / "nvr" / "ui", **kw_proxy)
         gw_srv = AppGatewayServer(hub_port=hub_app.server_port, plugin_ports={"devicemanager": dm_srv.server_port, "dockerctl": dk_srv.server_port, "pcbackup": pcb_srv.server_port, "webdav": wd_srv.server_port, "qbittorrent": qb_srv.server_port, "motrix": mx_srv.server_port, "115sync": c115_srv.server_port, "aliyundrivesync": ali_srv.server_port, "nvr": nvr_srv.server_port}, proxy_token=proxy_tok)
 
-        servers = [hub_app, hub_lan, dm_srv, dk_srv, pcb_srv, wd_srv, qb_srv, mx_srv, c115_srv, ali_srv, nvr_srv, gw_srv]
+        # Give synthetic pages a real, isolated storage origin. Only serve the fixture files.
+        fixtures = root / "ui-fixtures"
+        for name in ("tests/webapp_shell_copy.html", "hub/web/styles.css", "hub/web/webapp-shell.css", "hub/web/webapp-shell.js"):
+            (fixtures / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO_ROOT / name, fixtures / name)
+        fixture_srv = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(fixtures)))
+        fixture_origin = f"http://127.0.0.1:{fixture_srv.server_port}"
+        servers = [hub_app, hub_lan, dm_srv, dk_srv, pcb_srv, wd_srv, qb_srv, mx_srv, c115_srv, ali_srv, nvr_srv, gw_srv, fixture_srv]
         for s in servers:
             threading.Thread(target=s.serve_forever, daemon=True).start()
 
@@ -804,7 +831,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         try:
             cdp = CDPClient(ws_url)
             cdp.call("Page.enable"); cdp.call("Runtime.enable"); cdp.call("DOM.enable")
-            check_picker_interactions(cdp, REPO_ROOT, root / "picker-interactions")
+            check_picker_interactions(cdp, REPO_ROOT, fixtures / "picker", fixture_origin + "/picker")
             gw_p, lan_p, cur_w = gw_srv.server_port, hub_lan.server_port, 1280
 
             def set_env(w: int, h: int, dpr: float, mob: bool, theme: str) -> None:
@@ -945,7 +972,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             app_url = lambda pid: f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/apps/{pid}/index.html"
 
-            nav((REPO_ROOT / "tests/webapp_shell_copy.html").as_uri(), "[data-copy-result]")
+            nav(f"{fixture_origin}/tests/webapp_shell_copy.html", "[data-copy-result]")
             copy_result = cdp.eval_js("document.documentElement.dataset.copyResult")
             if copy_result != "passed":
                 raise AssertionError(f"Web app desktop copy fallback: {copy_result}")
@@ -966,9 +993,9 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             hub_menu_btn_geometry_ok = bool(cdp.eval_js("(()=>{const btn=document.getElementById('hubMoreMenuBtn');const svg=btn?.querySelector('svg');if(!btn||!svg)return false;const br=btn.getBoundingClientRect(),sr=svg.getBoundingClientRect();return br.width>=34 && br.height>=34 && sr.width>=16 && sr.height>=16 && svg.querySelectorAll('line').length===3;})()"))
 
             # Verify Hub category segmented sliding thumb moves across full range without overflow, then restore 'all'
-            hub_slider_before = cdp.eval_js("(()=>{const seg=document.querySelector('.hg-toolbar-row .hg-segmented');const th=seg?.querySelector('.hg-sliding-thumb');const tabs=[...(seg?.querySelectorAll('[role=\"tab\"]')||[])];if(!seg||!th||tabs.length<2)return null;const t0=th.getBoundingClientRect().left;window.__hgSliderMaxOverflow=0;window.__hgSliderTracking=true;const probe=()=>{if(!window.__hgSliderTracking)return;window.__hgSliderMaxOverflow=Math.max(window.__hgSliderMaxOverflow,seg.scrollWidth-seg.clientWidth);requestAnimationFrame(probe);};requestAnimationFrame(probe);tabs[tabs.length-1].click();return {w:th.getBoundingClientRect().width,t0};})()")
+            hub_slider_before = cdp.eval_js("(()=>{const seg=document.querySelector('.hg-toolbar-row .hg-segmented');const th=seg?.querySelector('.hg-sliding-thumb');const radios=[...(seg?.querySelectorAll('[role=\"radio\"]')||[])];if(!seg||seg.getAttribute('role')!=='radiogroup'||!th||radios.length<2)return null;const t0=th.getBoundingClientRect().left;window.__hgSliderMaxOverflow=0;window.__hgSliderTracking=true;const probe=()=>{if(!window.__hgSliderTracking)return;window.__hgSliderMaxOverflow=Math.max(window.__hgSliderMaxOverflow,seg.scrollWidth-seg.clientWidth);requestAnimationFrame(probe);};requestAnimationFrame(probe);radios[radios.length-1].click();return {w:th.getBoundingClientRect().width,t0};})()")
             time.sleep(0.45)
-            hub_slider_moved = cdp.eval_js("(()=>{const seg=document.querySelector('.hg-toolbar-row .hg-segmented');const th=seg?.querySelector('.hg-sliding-thumb');const tabs=[...(seg?.querySelectorAll('[role=\"tab\"]')||[])];if(!seg||!th||!tabs.length)return null;const t1=th.getBoundingClientRect().left;tabs[0].click();return t1;})()")
+            hub_slider_moved = cdp.eval_js("(()=>{const seg=document.querySelector('.hg-toolbar-row .hg-segmented');const th=seg?.querySelector('.hg-sliding-thumb');const radios=[...(seg?.querySelectorAll('[role=\"radio\"]')||[])];if(!seg||!th||!radios.length)return null;const t1=th.getBoundingClientRect().left;radios[0].click();return t1;})()")
             time.sleep(0.45)
             hub_slider_max_overflow = cdp.eval_js("(()=>{window.__hgSliderTracking=false;return Number(window.__hgSliderMaxOverflow ?? 999);})()")
             hub_slider_ok = bool(isinstance(hub_slider_before, dict) and float(hub_slider_before.get("w", 0)) > 20 and isinstance(hub_slider_moved, (int, float)) and float(hub_slider_moved) > float(hub_slider_before.get("t0", 0)) + 20)
@@ -1274,6 +1301,18 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             nav(app_url("dockerctl"), "[data-testid='docker-restart-picker-jellyfin-hw-trigger']"); set_theme("light")
             wait_for_brand_logo()
             snap("09_desktop_chromium_docker_light", "desktop_chromium", full=True)
+            # Even with border:none the computed color can remain opaque.
+            border_detected = cdp.eval_js("""(() => {
+                const picker = document.querySelector('.hg-docker-container-row .hg-picker-trigger:not(:disabled)');
+                const saved = picker.style.cssText;
+                try {
+                    picker.style.transition = 'none';
+                    picker.style.border = 'none';
+                    return (""" + AUDIT_PROBE_JS + """).innerChecks.restartPickerContrast?.hasSubtleBorder;
+                } finally { picker.style.cssText = saved; }
+            })()""")
+            if border_detected is not False:
+                raise AssertionError("Docker restart picker probe did not reject border:none")
             dk_btn_and_slider_ok = bool(cdp.eval_js("(()=>{if(document.querySelector('.hg-theme-switch'))return false;const bs=[...document.querySelectorAll('.hg-btn:not(.hg-btn-ghost)')];const th=document.querySelector('.hg-segmented .hg-sliding-thumb');const tab=document.querySelector('[data-testid=\"docker-tab-compose\"]');if(!bs.length||!th||!tab)return false;const hasOptics=bs.every((el)=>{const s=getComputedStyle(el);return s.backgroundImage.includes('gradient') && s.boxShadow!=='none' && s.backgroundColor!=='rgba(0, 0, 0, 0)';});tab.click();return hasOptics && th.getBoundingClientRect().width>20;})()"))
             time.sleep(0.45)
             dk_slider_moved = bool(cdp.eval_js("(()=>{const th=document.querySelector('.hg-segmented .hg-sliding-thumb');return Boolean(th && th.style.transform.includes('translate3d(') && th.getBoundingClientRect().left > 40);})()"))
@@ -1516,6 +1555,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             if nvr_engine.recording_root() != library:
                 raise AssertionError("NVR saved a different library than the selected folder")
 
+            cdp.eval_js("document.querySelector('[data-testid=\"nvr-tab-recordings\"]')?.click()")
+            nvr_recordings_ok = wait_u("Boolean(document.querySelector('[data-testid=\"nvr-recordings-view\"]'))", 5.0)
+            nvr_time_inputs_ok = bool(nvr_recordings_ok and cdp.eval_js("""(() => {
+              const inputs = [...document.querySelectorAll('[data-testid="nvr-recordings-view"] .hg-time-field input')]
+                .filter((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+              return inputs.length >= 6 && inputs.every((el) => { const r = el.getBoundingClientRect(); return r.width >= 24 && r.height >= 24; });
+            })()"""))
+
             set_env(390, 844, 3.0, True, "light")
             nav(app_url("nvr"), "[data-testid='nvr-workbench']"); set_theme("light")
             cdp.eval_js("document.querySelector('[data-testid=\"nvr-tab-playback\"]')?.click()")
@@ -1529,6 +1576,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 and nvr_cam_modal_closed
                 and nvr_folder_open
                 and nvr_folder_closed
+                and nvr_time_inputs_ok
                 and nvr_playback_ok
                 and nvr_cameras_ok
             )

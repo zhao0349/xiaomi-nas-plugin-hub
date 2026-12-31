@@ -71,7 +71,10 @@
   opacity: 0;
   cursor: inherit;
 }
-.hg-package-picker:focus-within { box-shadow: var(--focus-ring), var(--btn-glass-shadow); }
+.hg-package-picker:focus-within {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: var(--focus-outline-offset, 2px);
+}
 .hg-package-picker[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
 .hg-source-error { color: var(--text-secondary); font-size: 14px; }
 
@@ -100,4 +103,4 @@
 .hg-signature-badge[data-signature="unsigned"] {
   color: var(--status-danger-icon);
 }
-.hg-signature-badge:focus-visible { outline: 2px solid var(--accent-primary); }
+.hg-signature-badge:focus-visible { outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF); }

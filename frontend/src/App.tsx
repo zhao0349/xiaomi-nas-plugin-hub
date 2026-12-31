@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from './lib/clipboard';
 import { useMenuKeyboard } from './lib/useMenuKeyboard';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -43,6 +44,7 @@ import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HyperGlassRadio } from './components/HyperGlassRadio';
 import { HubAboutDialog } from './components/HubAboutDialog';
 import { HyperGlassModal } from './components/HyperGlassModal';
+import { SkipLink } from './components/SkipLink';
 import { UpdateCenterDialog } from './components/UpdateCenterDialog';
 import { CustomInstallDialog } from './components/CustomInstallDialog';
 import { extractAutoUpdateStatusPayload, type AutoUpdateConfig } from './lib/autoUpdateState';
@@ -1829,10 +1831,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     if (!diagnosticsSnapshot) {
       return;
     }
-    try {
-      await navigator.clipboard.writeText(diagnosticsSnapshot.text);
+    const copied = await copyTextToClipboard(diagnosticsSnapshot.text);
+    if (copied) {
       showToast('已复制当前页诊断内容至剪贴板');
-    } catch {
+    } else {
       showToast('当前环境不支持直接写入剪贴板，请全选文本复制或点击下载文件');
     }
   }, [diagnosticsSnapshot, showToast]);
@@ -2022,6 +2024,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
 
   const shellContent = (
     <>
+      <SkipLink />
       {/* Sticky Top Bar */}
       <header className="hg-topbar">
         <div className="hg-topbar-inner">
@@ -2238,7 +2241,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         </div>
       </header>
 
-      <main className="hg-main">
+      <main id="main-content" tabIndex={-1} className="hg-main">
         {/* Official App Read-Only Status Monitor (§7.1) */}
         {marketVisible && (
           <>

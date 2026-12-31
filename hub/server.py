@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from urllib.parse import parse_qs, parse_qsl, quote, unquote, urlencode, urlparse, urlsplit
 
-from . import log_utils, native_entry
+from . import http_delivery, log_utils, native_entry
 from . import diagnostics_v2
 from .auto_updater import AutoUpdater
 from .deploy import DeployError, _deploy_lock
@@ -515,6 +515,11 @@ class HubWebServer(ThreadingHTTPServer):
         self.developer_mode = (shared_security_from.developer_mode if shared_security_from
                                else DeveloperModeStore(installer.security_state_dir))
         self.ssl_context = ssl_context
+        self.static_asset_cache = (
+            shared_security_from.static_asset_cache
+            if shared_security_from is not None
+            else http_delivery.StaticAssetCache()
+        )
         self.hub_updater = shared_security_from.hub_updater if shared_security_from else HubUpdater(installer)
         self.online_catalog = installer.catalog_dir == installer.hub_root / "catalog"
         if shared_security_from is not None and not health_only:
@@ -925,21 +930,41 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         extra_headers: dict[str, str] | None = None,
         csp: str | None = None,
         content_length: int | None = None,
+        *,
+        precompressed_gzip: bytes | None = None,
     ) -> None:
-        if not isinstance(payload, (bytes, bytearray, memoryview)) and (content_length is None or content_length < 0):
+        is_bytes = isinstance(payload, (bytes, bytearray, memoryview))
+        if not is_bytes and (content_length is None or content_length < 0):
             raise ValueError("streaming response requires known length")
         safe_content_type = validate_http_header_part(content_type, label="Content-Type")
+        effective_extra: dict[str, str] = dict(extra_headers) if extra_headers else {}
+        body_bytes: bytes | None = None
+        if is_bytes:
+            body_bytes, effective_extra = http_delivery.negotiate_payload_delivery(
+                int(status),
+                payload,
+                safe_content_type,
+                effective_extra,
+                http_delivery.handler_header_values(self, "Accept-Encoding"),
+                precompressed_gzip=precompressed_gzip,
+            )
         safe_extra = [
             (
                 validate_http_header_part(header_name, label="header name"),
                 validate_http_header_part(header_val, label="header value"),
             )
-            for header_name, header_val in (extra_headers or {}).items()
+            for header_name, header_val in effective_extra.items()
         ]
+        has_cache_control = any(name.lower() == "cache-control" for name, _ in safe_extra)
+        status_int = int(status)
+        bodyless_status = status_int in (204, 304)
+        is_head = getattr(self, "command", "GET") == "HEAD"
         self.send_response(status)
         self.send_header("Content-Type", safe_content_type)
-        self.send_header("Content-Length", str(len(payload) if isinstance(payload, (bytes, bytearray, memoryview)) else content_length))
-        self.send_header("Cache-Control", "no-store")
+        if not bodyless_status:
+            self.send_header("Content-Length", str(len(body_bytes) if body_bytes is not None else content_length))
+        if not has_cache_control:
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         self.send_header(
@@ -951,8 +976,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self.send_header(header_name, header_val)
         try:
             self.end_headers()
-            if isinstance(payload, (bytes, bytearray, memoryview)):
-                self.wfile.write(payload)
+            if bodyless_status or is_head:
+                return
+            if body_bytes is not None:
+                self.wfile.write(body_bytes)
             else:
                 while chunk := payload.read(64 * 1024):
                     self.wfile.write(chunk)
@@ -1526,6 +1553,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 "Origin",
                 "Sec-Fetch-Site",
                 "User-Agent",
+                "Accept-Encoding",
+                "If-None-Match",
                 "Cookie",
                 "Content-Type",
                 "Content-Length",
@@ -1560,6 +1589,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False, "errorCode": "PLUGIN_UNAVAILABLE"})
             return
         self.send_response(status)
+        has_cache_control = False
         for name, value in headers:
             name_text = str(name)
             value_text = str(value)
@@ -1568,14 +1598,19 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 or "\r" in value_text or "\n" in value_text or "\x00" in value_text
             ):
                 continue
+            if name_text.lower() == "cache-control":
+                has_cache_control = True
             self.send_header(
                 name_text.replace("\r", "").replace("\n", ""),
                 value_text.replace("\r", "").replace("\n", ""),
             )
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
+        if not has_cache_control:
+            self.send_header("Cache-Control", "no-store")
+        if int(status) not in (204, 304):
+            self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(body)
+        if int(status) not in (204, 304) and self.command != "HEAD":
+            self.wfile.write(body)
 
     def _serve_lan_nvr_media(self, subpath: str) -> None:
         self.close_connection = True
@@ -1714,8 +1749,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             target = self._resolve_static(WEB_DIR, subpath)
             if target is not None:
                 mime = "application/javascript; charset=utf-8" if subpath.endswith(".js") else "text/css; charset=utf-8"
-                self._send_bytes(HTTPStatus.OK, target.read_bytes(), mime)
-                return
+                if http_delivery.send_static_file(self, target, content_type=mime):
+                    return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
 
@@ -1964,13 +1999,34 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 pass
 
     def do_HEAD(self) -> None:
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
         base, path, _ = normalize_hub_route(self.path)
-        if path.startswith("/apps/nvr/media/"):
+        if getattr(getattr(self, "server", None), "health_only", False):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
+            )
+            return
+        if path.startswith("/apps/nvr/media/") or (
+            path.startswith("/apps/") and not path.startswith("/apps/nvr/api/") and "/api/" not in path
+        ):
             self._serve_lan_plugin(base, path)
-        elif re.fullmatch(r"/web-apps/(?:xmhubweb[0-9]+)/app(?:/.*)?", path):
+            return
+        if re.fullmatch(r"/web-apps/(?:xmhubweb[0-9]+)/app(?:/.*)?", path):
             self._serve_lan_webapp_proxy(base, path)
-        else:
-            self.send_error(501, "Unsupported method ('HEAD')")
+            return
+        if not path.startswith(("/api/", "/catalog/", "/web-apps/")) and path not in ("/", "/index.html", "/healthz"):
+            target = self._resolve_static(WEB_DIR, path)
+            if target is not None and http_delivery.send_static_file(self, target):
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+        self.send_error(501, "Unsupported method ('HEAD')")
 
     def do_PUT(self) -> None:
         base, path, _ = normalize_hub_route(self.path)
@@ -2427,8 +2483,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             if entry:
                 icon_name = entry[1]["paths"]["iconName"]
                 target = self._resolve_static(installer._host("/data/plugin/www/icon"), icon_name)
-                if target and target.stat().st_size <= 2 * 1024 * 1024:
-                    self._send_bytes(HTTPStatus.OK, target.read_bytes(), "image/png")
+                if target and http_delivery.send_static_file(
+                    self, target, content_type="image/png", max_file_bytes=2 * 1024 * 1024
+                ):
                     return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
@@ -2440,8 +2497,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 raw_icon = self.hub_server.installer.retained_dir / f"{match[1]}.png"
                 if not raw_icon.is_symlink():
                     target = self._resolve_static(self.hub_server.installer.retained_dir, f"{match[1]}.png")
-                    if target and target.stat().st_size <= 2 * 1024 * 1024:
-                        self._send_bytes(HTTPStatus.OK, target.read_bytes(), "image/png")
+                    if target and http_delivery.send_static_file(
+                        self, target, content_type="image/png", max_file_bytes=2 * 1024 * 1024
+                    ):
                         return
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
@@ -2458,19 +2516,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         else:
             target = self._resolve_static(WEB_DIR, req_path)
 
-        if target is None:
+        if target is None or not http_delivery.send_static_file(self, target):
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
-        suffix = target.suffix.lower()
-        if suffix in (".js", ".mjs"):
-            mime = "application/javascript; charset=utf-8"
-        elif suffix == ".css":
-            mime = "text/css; charset=utf-8"
-        elif suffix == ".svg":
-            mime = "image/svg+xml"
-        else:
-            mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-        self._send_bytes(HTTPStatus.OK, target.read_bytes(), mime)
 
     def _drain_small_request_body(self, max_bytes: int = 65536) -> None:
         try:
@@ -2904,9 +2952,12 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 return
             with diagnostics_v2.build_zip(report, spool, work) as source:
                 if not prepare:
+                    # Avoid os.fstat(fd) on unlinked TemporaryFile handles: RP05 fuse.cfs returns ENOENT.
+                    content_length = source.seek(0, os.SEEK_END)
+                    source.seek(0)
                     self._send_bytes(HTTPStatus.OK, source, "application/zip",
                         extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-                        content_length=os.fstat(source.fileno()).st_size)
+                        content_length=content_length)
                     return
                 assert sandbox is not None
                 try:

@@ -5,6 +5,7 @@ import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { useToast } from '../components/NotificationCenterProvider';
+import { copyTextToClipboard } from '../lib/clipboard';
 import { getParentDirectoryPath } from '../lib/folderBrowserState';
 import type { AdaptivePickerOption } from '../lib/pluginWorkbenches';
 import { resolveWorkbenchRuntimeContext, workbenchApiGet, workbenchApiPost } from '../lib/workbenchClient';
@@ -202,10 +203,10 @@ export function WebdavSharePanel() {
   };
 
   const copyAddress = async () => {
-    try {
-      await navigator.clipboard.writeText(share.address);
+    const copied = await copyTextToClipboard(share.address, { focusAnchor: addressInput.current });
+    if (copied) {
       toast('已复制 HTTPS 地址。');
-    } catch {
+    } else {
       addressInput.current?.focus();
       addressInput.current?.select();
       toast('已选中地址，可以通过系统菜单复制。');
@@ -225,7 +226,7 @@ export function WebdavSharePanel() {
       <div className="hg-dm-panel-head">
         <div className="hg-dm-panel-title-wrap">
           <span className="hg-dm-section-icon"><HyperGlassIcon name="folder" size={20} /></span>
-          <h3 className="hg-dm-panel-title">局域网共享</h3>
+          <h2 className="hg-dm-panel-title">局域网共享</h2>
         </div>
         <span className={'hg-dm-status-pill ' + pillClass}>
           {loaded ? stateText : '等待读取'}
