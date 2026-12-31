@@ -597,11 +597,10 @@ def assemble(args, commit: str, work: Path) -> None:
     elif args.target == SDK_TARGET:
         archive_name, sig_name = names
         sdk_version = tag.removeprefix("sdk-v")
-        source_version = git(ROOT, "show", f"{commit}:{sdk.VERSION_PATH}").strip()
-        if source_version != sdk_version:
-            raise ValueError(f"SDK version in {sdk.VERSION_PATH} ({source_version}) differs from requested version ({sdk_version})")
-        built_archive = assets / archive_name
-        sdk.build(built_archive, source=ROOT, commit=commit)
+        build_dir = work / "sdk-build"
+        build_dir.mkdir()
+        sdk.build_release(build_dir, ROOT, sdk_version, commit, key)
+        built_archive = build_dir / archive_name
         if archive_name in uploaded:
             draft_dir = work / "draft-sdk"
             draft_dir.mkdir()
@@ -612,12 +611,13 @@ def assemble(args, commit: str, work: Path) -> None:
                     f"Draft release {tag} archive {archive_name} differs from commit build; "
                     "delete the draft release and retry"
                 )
+        shutil.move(built_archive, assets / archive_name)
         if sig_name in uploaded:
             output("gh", "release", "download", tag, "--repo", REPOSITORY,
                    "--pattern", sig_name, "--dir", assets, "--clobber")
         else:
-            sign_detached(built_archive, key, assets / sig_name)
-        built_subjects.append(built_archive)
+            shutil.move(build_dir / sig_name, assets / sig_name)
+        built_subjects.append(assets / archive_name)
     elif args.target == COMPANION_TARGET:
         zip_name, sig_name = names
         if zip_name in uploaded:

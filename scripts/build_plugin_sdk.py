@@ -61,6 +61,14 @@ def release_metadata(archive: Path, version: str, commit: str, minimum: str) -> 
             "minHubVersion": minimum, "sha256": sha256_digest(archive)}
 
 
+def _scan_archive_members(archive: Path) -> None:
+    from scripts.verify_release import verify_public_member
+    with zipfile.ZipFile(archive, "r") as zf:
+        for item in zf.infolist():
+            if not item.is_dir():
+                verify_public_member(item.filename, zf.read(item))
+
+
 def build_release(output: Path, source: Path, version: str, commit: str, key: Path) -> None:
     from hub.signing import sign_detached
     source_version = subprocess.check_output(["git", "show", f"{commit}:{VERSION_PATH}"], cwd=source, text=True).strip()
@@ -68,11 +76,7 @@ def build_release(output: Path, source: Path, version: str, commit: str, key: Pa
         raise ValueError(f"SDK version in {VERSION_PATH} ({source_version}) differs from requested version ({version})")
     archive, signature = (output / name for name in release_names(version))
     build(archive, source=source, commit=commit)
-    from scripts.verify_release import verify_public_member
-    with zipfile.ZipFile(archive) as zf:
-        for item in zf.infolist():
-            if not item.is_dir():
-                verify_public_member(item.filename, zf.read(item))
+    _scan_archive_members(archive)
     sign_detached(archive, key, signature)
 
 
@@ -85,6 +89,52 @@ def verify_release(output: Path, version: str, minimum: str, key: Path) -> None:
         actual_min = zf.read(MIN_HUB_PATH).decode("ascii").strip()
     if actual_version != version or actual_min != minimum:
         raise ValueError("SDK archive version or minHubVersion differs from the release")
+    _scan_archive_members(archive)
+
+
+def _parse_numeric_version(version: str) -> tuple[int, ...] | None:
+    parts = version.split(".")
+    if len(parts) != 3 or not all(part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def check_version_bump(base: str, head: str, *, source: Path = ROOT) -> list[str]:
+    changed = {
+        path.decode("utf-8", errors="surrogateescape")
+        for path in subprocess.check_output(
+            ["git", "diff", "--name-only", "--no-renames", "-z", base, head],
+            cwd=source,
+        ).split(b"\0")
+        if path
+    }
+    touched = sorted(changed & (set(FILES) - {VERSION_PATH}))
+    if not touched:
+        return []
+    try:
+        base_version = subprocess.check_output(
+            ["git", "show", f"{base}:{VERSION_PATH}"], cwd=source, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except subprocess.CalledProcessError:
+        base_version = ""
+    head_version = subprocess.check_output(
+        ["git", "show", f"{head}:{VERSION_PATH}"], cwd=source, text=True
+    ).strip()
+    base_tuple = _parse_numeric_version(base_version) if base_version else None
+    head_tuple = _parse_numeric_version(head_version) if head_version else None
+    bumped = (
+        VERSION_PATH in changed
+        and bool(head_version)
+        and head_version != base_version
+        and (base_tuple is None or head_tuple is None or head_tuple > base_tuple)
+    )
+    if not bumped:
+        raise ValueError(
+            f"Packaged SDK files changed ({', '.join(touched)}) without bumping {VERSION_PATH} "
+            f"({base_version or '<missing>'} -> {head_version or '<missing>'}). "
+            f"Bump {VERSION_PATH} in the same change."
+        )
+    return touched
 
 
 if __name__ == "__main__":

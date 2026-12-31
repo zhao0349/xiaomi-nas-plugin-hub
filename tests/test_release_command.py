@@ -16,9 +16,10 @@ from unittest.mock import patch
 import zipfile
 
 from hub.signing import SignatureError, ensure_signing_key, find_openssl, sha256_digest, sign_detached
-from scripts import actions_release, build_plugin_sdk as sdk, download_plugin_sdk, publish_signed_release as workflow
+from scripts import actions_release, build_plugin_sdk as sdk, download_plugin_sdk, publish_signed_release as workflow, verify_release
 from scripts.build_pcbackup_companion import package_and_sign_companion_dir
 from scripts.verify_pcbackup_companion import verify_companion_release
+from scripts.verify_release import VerificationError
 from tests._helpers import REPO_ROOT
 
 
@@ -971,3 +972,149 @@ class ReleaseCommandTest(unittest.TestCase):
             self.assertEqual(sdk_tag, "sdk-v1.6.0")
             self.assertEqual(sdk_names, ["xmhub-plugin-1.6.0.pyz", "xmhub-plugin-1.6.0.pyz.sig"])
             self.assertIn("### SDK 更新\n\n- 独立发版", sdk_notes)
+
+    def test_sdk_assemble_uses_build_release_and_blocks_forbidden_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            source = work / "src"
+            source.mkdir()
+            for directory in ("scripts", "hub", "plugin_sdk"):
+                shutil.copytree(REPO_ROOT / directory, source / directory,
+                                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+            for name in ("LICENSE", "COPYING.md", ".gitattributes"):
+                shutil.copyfile(REPO_ROOT / name, source / name)
+            private = work / "signing.pem"
+            public = source / ".github/release-signing.pub"
+            ensure_signing_key(private, public, create=True)
+
+            def git_raw(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "core.autocrlf=false", "-c", "user.name=Fixture",
+                     "-c", "user.email=test@example.test", *args],
+                    cwd=source, text=True, encoding="utf-8",
+                ).strip()
+
+            git_raw("init", "-q", "-b", "main")
+            git_raw("add", ".")
+            git_raw("commit", "-qm", "clean sdk")
+            clean_commit = git_raw("rev-parse", "HEAD")
+
+            # Clean assemble must route through sdk.build_release and invoke verify_public_member.
+            clean_stage = work / "stage-clean"
+            clean_ns = argparse.Namespace(
+                target="plugin-sdk", output=clean_stage, signing_key=private,
+                rehearsal=True, companion_zip=None, rclone_bin=None, mibee_nvr_bin=None,
+            )
+            with (contextlib.chdir(source),
+                  patch.object(actions_release, "ROOT", source),
+                  patch.object(actions_release, "OFFICIAL", public),
+                  patch.object(sdk, "build_release", wraps=sdk.build_release) as wrapped_build_release,
+                  patch.object(verify_release, "verify_public_member", wraps=verify_release.verify_public_member) as wrapped_scan,
+                  tempfile.TemporaryDirectory(dir=work) as s_tmp):
+                actions_release.assemble(clean_ns, clean_commit, Path(s_tmp))
+            self.assertEqual(wrapped_build_release.call_count, 1)
+            self.assertGreater(wrapped_scan.call_count, 0)
+
+            # Inject a private key marker into a packaged SDK member and commit it.
+            cli_path = source / "plugin_sdk/cli.py"
+            secret_marker = "-----BEGIN " + "PRIVATE KEY-----"
+            cli_path.write_text(cli_path.read_text(encoding="utf-8") + f"\n# {secret_marker}\n", encoding="utf-8")
+            git_raw("add", "plugin_sdk/cli.py")
+            git_raw("commit", "-qm", "inject forbidden content")
+            bad_commit = git_raw("rev-parse", "HEAD")
+
+            bad_stage = work / "stage-bad"
+            bad_ns = argparse.Namespace(
+                target="plugin-sdk", output=bad_stage, signing_key=private,
+                rehearsal=True, companion_zip=None, rclone_bin=None, mibee_nvr_bin=None,
+            )
+            with (contextlib.chdir(source),
+                  patch.object(actions_release, "ROOT", source),
+                  patch.object(actions_release, "OFFICIAL", public),
+                  tempfile.TemporaryDirectory(dir=work) as s_tmp,
+                  self.assertRaises(VerificationError)):
+                actions_release.assemble(bad_ns, bad_commit, Path(s_tmp))
+            self.assertEqual(list((bad_stage / "assets").iterdir()), [])
+
+    def test_sdk_verify_release_rejects_signed_archive_with_secret_or_forbidden_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            private = work / "signing.pem"
+            public = work / "signing.pub"
+            ensure_signing_key(private, public, create=True)
+            sdk_ver = (REPO_ROOT / sdk.VERSION_PATH).read_text(encoding="ascii").strip()
+            min_hub = (REPO_ROOT / sdk.MIN_HUB_PATH).read_text(encoding="ascii").strip()
+            arch_name, sig_name = sdk.release_names(sdk_ver)
+
+            # 1. Validly signed archive containing a secret payload.
+            secret_dir = work / "secret-dist"
+            secret_dir.mkdir()
+            secret_arch = secret_dir / arch_name
+            sdk.build(secret_arch)
+            with zipfile.ZipFile(secret_arch, "a") as zf:
+                zf.writestr("plugin_sdk/leaked.txt", ("-----BEGIN " + "PRIVATE KEY-----\n").encode("ascii"))
+            sign_detached(secret_arch, private, secret_dir / sig_name)
+            with self.assertRaises(VerificationError):
+                sdk.verify_release(secret_dir, sdk_ver, min_hub, public)
+
+            # 2. Validly signed archive containing a forbidden file name (.env).
+            forbidden_dir = work / "forbidden-dist"
+            forbidden_dir.mkdir()
+            forbidden_arch = forbidden_dir / arch_name
+            sdk.build(forbidden_arch)
+            with zipfile.ZipFile(forbidden_arch, "a") as zf:
+                zf.writestr(".env", b"DEBUG=1\n")
+            sign_detached(forbidden_arch, private, forbidden_dir / sig_name)
+            with self.assertRaises(VerificationError):
+                sdk.verify_release(forbidden_dir, sdk_ver, min_hub, public)
+
+    def test_sdk_check_version_bump_enforces_version_update_on_packaged_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            (repo / "plugin_sdk").mkdir()
+            (repo / "plugin_sdk/VERSION").write_text("1.6.1\n", encoding="ascii")
+            (repo / "plugin_sdk/cli.py").write_text("def main():\n    return 0\n", encoding="utf-8")
+            (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+
+            def git_raw(*args):
+                return subprocess.check_output(
+                    ["git", "-c", "core.autocrlf=false", "-c", "user.name=Fixture",
+                     "-c", "user.email=test@example.test", *args],
+                    cwd=repo, text=True, encoding="utf-8",
+                ).strip()
+
+            git_raw("init", "-q", "-b", "main")
+            git_raw("add", ".")
+            git_raw("commit", "-qm", "base")
+            base = git_raw("rev-parse", "HEAD")
+
+            # Unrelated file change passes.
+            (repo / "README.md").write_text("# Demo updated\n", encoding="utf-8")
+            git_raw("add", "README.md")
+            git_raw("commit", "-qm", "docs only")
+            docs_commit = git_raw("rev-parse", "HEAD")
+            self.assertEqual(sdk.check_version_bump(base, docs_commit, source=repo), [])
+
+            # Packaged SDK file change without VERSION bump fails.
+            (repo / "plugin_sdk/cli.py").write_text("def main():\n    return 1\n", encoding="utf-8")
+            git_raw("add", "plugin_sdk/cli.py")
+            git_raw("commit", "-qm", "edit sdk cli without bump")
+            no_bump = git_raw("rev-parse", "HEAD")
+            with self.assertRaisesRegex(ValueError, "plugin_sdk/cli.py"):
+                sdk.check_version_bump(base, no_bump, source=repo)
+
+            # Downgrading VERSION also fails.
+            (repo / "plugin_sdk/VERSION").write_text("1.6.0\n", encoding="ascii")
+            git_raw("add", "plugin_sdk/VERSION")
+            git_raw("commit", "-qm", "downgrade sdk version")
+            downgrade = git_raw("rev-parse", "HEAD")
+            with self.assertRaisesRegex(ValueError, "without bumping"):
+                sdk.check_version_bump(base, downgrade, source=repo)
+
+            # Bumping VERSION passes.
+            (repo / "plugin_sdk/VERSION").write_text("1.6.2\n", encoding="ascii")
+            git_raw("add", "plugin_sdk/VERSION")
+            git_raw("commit", "-qm", "bump sdk version")
+            bumped = git_raw("rev-parse", "HEAD")
+            self.assertEqual(sdk.check_version_bump(base, bumped, source=repo), ["plugin_sdk/cli.py"])
