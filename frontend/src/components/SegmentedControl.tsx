@@ -185,6 +185,11 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
 
   if (collapseToPicker) {
     const selectedOpt = options.find((opt) => opt.id === value) ?? options[0];
+    const selectedLabel = selectedOpt
+      ? typeof selectedOpt.count === 'number'
+        ? `${selectedOpt.label} ${selectedOpt.count}`
+        : selectedOpt.label
+      : undefined;
     return (
       <AdaptivePicker
         sheetTitle={mobilePickerTitle ?? ariaLabel}
@@ -192,7 +197,7 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
         options={pickerOptions}
         value={selectedOpt?.id ?? value}
         onChange={onChange}
-        ariaLabel={ariaLabel}
+        ariaLabel={selectedLabel ? `${ariaLabel}：${selectedLabel}` : ariaLabel}
         className={`hg-segmented-picker${className ? ` ${className}` : ''}`}
         testId={dataTestId}
         triggerLabel={
