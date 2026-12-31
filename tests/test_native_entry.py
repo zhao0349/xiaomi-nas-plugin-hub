@@ -1007,6 +1007,15 @@ esac""")
             with self.assertRaisesRegex(VerificationError, "missing runtime/_vendor/hub/security.py"):
                 verify_release_catalog(inc_cat, repo_root=None)
 
+            # build_catalog rejects vendorModules outside hub/ and shared/, and forbids hub/services/
+            for bad_vendor in ("scripts/build_catalog.py", "adapters/dockerctl/runtime/server.py", "hub/services/dockerctl_service.py"):
+                (adapters_v / "dockerctl" / "spec.json").write_text(
+                    json.dumps({**spec, "vendorModules": ["hub/security.py", bad_vendor]}),
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(RuntimeError, "Invalid vendorModules entry"):
+                    build_catalog(output_dir=work / f"bad-{abs(hash(bad_vendor))}", signing_key=signing_key, adapters_root=adapters_v, plugin_ids=["dockerctl"])
+
     def test_boot_unit_contracts_and_restore_write_ahead_recovery(self) -> None:
         hub_unit = (REPO_ROOT / "adapters/hub-store/xiaomi-plugin-hub.service").read_text(encoding="utf-8")
         restore_unit = (REPO_ROOT / "adapters/hub-restore/xiaomi-plugin-hub-restore.service").read_text(encoding="utf-8")

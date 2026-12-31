@@ -196,6 +196,10 @@ def build_plugin_bundle(
                     raise RuntimeError(
                         f"Invalid vendorModules entry {mod_rel!r}: must be a .py path under hub/ or shared/"
                     )
+                if rel_p.parts[:2] == ("hub", "services"):
+                    raise RuntimeError(
+                        f"Invalid vendorModules entry {mod_rel!r}: plugin modules must not live under hub/services/"
+                    )
                 raw_mod = REPO_ROOT / rel_p
                 if raw_mod.is_symlink() or not raw_mod.is_file():
                     raise RuntimeError(f"Missing or symlink vendor module {mod_rel!r}")

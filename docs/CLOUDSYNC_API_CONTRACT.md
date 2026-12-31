@@ -75,4 +75,4 @@ App ID 长度须为 4–64 个 ASCII 字符（首字符为字母或数字，其�
 
 常规错误统一返回 `{ok:false, errorCode, error}`，清理未完成则采用上文独立结构；另外健康检查在云端连通异常时也可能返回 HTTP 200 及 `phase: "exception"`，调用方应以业务字段为准（所有返回报文均绝不包含供应商访问令牌或刷新令牌）。
 
-路由与后台服务由 [`CloudSyncRequestHandler` 与 `CloudSyncBackend`](../hub/services/cloudsync_service.py) 实现，[云盘后端测试](../tests/test_cloudsync_backend.py)已通过本地服务与模拟供应商覆盖扫码、双账号隔离、退出清理、分片上传及断点下载；RP05 实机覆盖范围与真实账号待验边界见[验收基线](VALIDATION.md#rp05-实机覆盖与边界)。
+路由与后台服务由 [`CloudSyncRequestHandler` 与 `CloudSyncBackend`](../shared/plugin_families/cloudsync/cloudsync_service.py) 实现，[云盘后端测试](../tests/test_cloudsync_backend.py)已通过本地服务与模拟供应商覆盖扫码、双账号隔离、退出清理、分片上传及断点下载；RP05 实机覆盖范围与真实账号待验边界见[验收基线](VALIDATION.md#rp05-实机覆盖与边界)。

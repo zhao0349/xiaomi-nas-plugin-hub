@@ -15,7 +15,7 @@
 | PR 或 `main` 推送，仅涉及文档、`demo/**` 或 `.github/workflows/deploy-demo-pages.yml` | 跳过 | 跳过 | 跳过 |
 | PR 或 `main` 推送，改动仅涉及非 UI 且非 Windows 路径（如 `adapters/songloft/`、镜像/发版脚本、`plugin_sdk/` 或其他后端单测） | 完整运行 | 跳过 | 跳过 |
 | PR 或 `main` 推送，改动涉及前端、构建配置、图标、`hub/`（仅 `hub/web/` 或非 PC 备份插件服务）、其他 `adapters/`（含仅重生成的 `adapters/pcbackup/ui/styles.css`）或浏览器走查脚本 | 完整运行 | 完整运行 | 跳过 |
-| PR 或 `main` 推送，改动命中伴侣源码/打包依赖（`companion/`）、PC 备份适配器本体及 `adapters/pcbackup/ui/index.html`、`hub/services/pcbackup_service.py`、共享 Hub 核心（`hub/` 顶层模块）、相关打包/测试夹具、`LICENSE` / `.gitattributes` / `.github/release-signing.pub` 或 `.github/workflows/ci.yml` | 完整运行 | 按上行 UI 规则判定 | 完整运行 |
+| PR 或 `main` 推送，改动命中伴侣源码/打包依赖（`companion/`）、PC 备份适配器本体及 `adapters/pcbackup/ui/index.html`、`adapters/pcbackup/runtime/backend/pcbackup_service.py`、`shared/plugin_families/cloudsync/cloudsync_service.py`、共享 Hub 核心（`hub/` 顶层模块）、相关打包/测试夹具、`LICENSE` / `.gitattributes` / `.github/release-signing.pub` 或 `.github/workflows/ci.yml` | 完整运行 | 按上行 UI 规则判定 | 完整运行 |
 | 手动 `workflow_dispatch`、`merge_group`、`refs/tags/*` 或无法可靠确定变更范围 | 完整运行 | 完整运行 | 完整运行 |
 
 [CI 工作流](../.github/workflows/ci.yml) 通过正向路径清单分别判定是否需要执行 Windows 伴侣验证与四环境浏览器走查（跨范围重命名按新旧两个路径联合判定），`main` 推送与 PR 共用同一套路径分类逻辑：仅当变更命中 Windows 伴侣源码、PC 备份适配器（不含与伴侣 TLS 夹具无关的 `adapters/pcbackup/ui/` 样式与脚本）、共享 Hub 核心、相关构建/测试夹具或基础发布元数据/工作流时才触发 Windows 验证；Dependabot 提交的 `companion/pcbackup/requirements-build.txt` 更新也会命中伴侣目录从而触发完整 Windows 验证。

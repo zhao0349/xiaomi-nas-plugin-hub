@@ -92,12 +92,10 @@ jobs:
               ".github/workflows/ci.yml",
               "LICENSE",
               "adapters/devicemanager/assets/devicemanager.png",
-              "hub/services/__init__.py",
-              "hub/services/pcbackup_service.py",
-              "hub/services/cloudsync_service.py",
               "scripts/build_pcbackup_companion.py",
               "scripts/e2e_pcbackup_windows_exe.py",
               "scripts/verify_pcbackup_companion.py",
+              "shared/plugin_families/cloudsync/cloudsync_service.py",
               "tests/_helpers.py",
               "tests/_pcbackup_tls.py",
               "tests/test_pcbackup_backend.py",
@@ -121,6 +119,7 @@ jobs:
               "assets/icons/",
               "hub/",
               "adapters/",
+              "shared/",
           )
           # Songloft is not mounted in scripts/ui_smoke_walkthrough.py. If it is
           # added later, editing scripts/ui_smoke_walkthrough.py triggers UI smoke
@@ -140,9 +139,8 @@ jobs:
                       not path.startswith("adapters/pcbackup/ui/")
                       or path == "adapters/pcbackup/ui/index.html"
                   )
-              # Shared Hub core modules & metadata under hub/ (excluding hub/web/
-              # and unrelated plugin services under hub/services/).
-              if path.startswith("hub/") and not path.startswith(("hub/web/", "hub/services/")):
+              # Shared Hub core modules & metadata under hub/ (excluding hub/web/).
+              if path.startswith("hub/") and not path.startswith("hub/web/"):
                   return True
               return False
 

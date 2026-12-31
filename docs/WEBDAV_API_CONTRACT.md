@@ -82,4 +82,4 @@ NAS 路径位于 `/nas/pool0/<owner>/data` 下。远端路径以 `/` 为根，�
 | 404 `CONNECTION_NOT_FOUND / TASK_NOT_FOUND`；409 `CONNECTION_IN_USE / TASK_ALREADY_RUNNING / CONNECTION_CHANGED` | 刷新连接和任务快照，核对任务引用与当前执行后再操作 |
 | 502 `REMOTE_WEBDAV_ERROR / REMOTE_MKDIR_FAILED` | 核查远端服务是否在线、账号权限、父路径与 TLS；异步复制失败从任务状态和最近执行结果读取 |
 
-接口行为与后端实现见 [WebDAV 后端](../hub/services/webdav_service.py)，随包传输程序与校验摘要见[适配器清单](../adapters/webdav/spec.json)；工作台任务及 ARM64 `rclone` 的实测范围见[验收基线](VALIDATION.md#rp05-实机覆盖与边界)。
+接口行为与后端实现见 [WebDAV 后端](../adapters/webdav/runtime/backend/webdav_service.py)，随包传输程序与校验摘要见[适配器清单](../adapters/webdav/spec.json)；工作台任务及 ARM64 `rclone` 的实测范围见[验收基线](VALIDATION.md#rp05-实机覆盖与边界)。

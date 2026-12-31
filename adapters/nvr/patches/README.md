@@ -122,7 +122,7 @@ not a deployable NVR release.
   both sample tables and fragment plans when a storage-pool restore preserves
   the original size and modification time.
 - A lightweight `hub-sql` CLI subcommand exposes newline-delimited JSON RPC
-  over stdio to Python services (`hub/services/nvr_sqlite.py`) using the exact
+  over stdio to Python services (`adapters/nvr/runtime/backend/nvr_sqlite.py`) using the exact
   same embedded `modernc.org/sqlite` driver, standard sidecar `-shm`, and
   embedded `time/tzdata` (`local_clock` UDF) as the recorder engine. The worker
   auto-exits after ~30 seconds idle (`NVR_HUB_SQL_IDLE_MS`) with `GOMEMLIMIT=32MiB`.
