@@ -45,6 +45,48 @@ def _comma_pseudo_lines(css: str) -> list[int]:
     return sorted(lines)
 
 
+PROHIBITED_ARIA_LABEL_TAGS = ("div", "span", "p", "pre", "time", "code", "strong", "em")
+_PROHIBITED_ARIA_TAG_RE = re.compile(
+    r"(?<![A-Za-z0-9_$])<(" + "|".join(PROHIBITED_ARIA_LABEL_TAGS) + r")(?=\s|/|>)"
+)
+_ARIA_LABEL_ATTR_RE = re.compile(r"\baria-label(?:ledby)?\s*=")
+_ROLE_ATTR_RE = re.compile(r"\brole\s*=")
+
+
+def _prohibited_aria_label_violations(text: str) -> list[tuple[int, str, str]]:
+    """Find ARIA 1.2 naming-prohibited HTML tags using aria-label(ledby) without an explicit role."""
+    violations: list[tuple[int, str, str]] = []
+    length = len(text)
+    for match in _PROHIBITED_ARIA_TAG_RE.finditer(text):
+        start = match.start()
+        tag_name = match.group(1)
+        i = match.end()
+        brace_depth = 0
+        quote: str | None = None
+        while i < length:
+            ch = text[i]
+            if quote is not None:
+                if ch == "\\" and i + 1 < length:
+                    i += 2
+                    continue
+                if ch == quote:
+                    quote = None
+            elif ch in ("'", '"', "`"):
+                quote = ch
+            elif ch == "{":
+                brace_depth += 1
+            elif ch == "}" and brace_depth > 0:
+                brace_depth -= 1
+            elif ch == ">" and brace_depth == 0:
+                tag = text[start : i + 1]
+                if _ARIA_LABEL_ATTR_RE.search(tag) and not _ROLE_ATTR_RE.search(tag):
+                    lineno = text.count("\n", 0, start) + 1
+                    violations.append((lineno, tag_name, " ".join(tag.split())))
+                break
+            i += 1
+    return violations
+
+
 def _build_node_env() -> dict[str, str]:
     env = dict(os.environ)
     nvmrc = (REPO_ROOT / ".nvmrc").read_text(encoding="utf-8").strip()
@@ -236,6 +278,47 @@ class FrontendBuildGateTest(unittest.TestCase):
                 ):
                     violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassCheckbox: {snippet}")
         self.assertEqual(violations, [], "Native form controls found:\n" + "\n".join(violations))
+
+    def test_no_prohibited_aria_labels_on_unroled_elements(self) -> None:
+        """ARIA 1.2 prohibits naming on generic/text roles (WCAG 2.2 SC 4.1.2 / axe aria-prohibited-attr)."""
+        src = REPO_ROOT / "frontend" / "src"
+        violations: list[str] = []
+        for path in sorted(src.rglob("*.tsx")):
+            rel = path.relative_to(src).as_posix()
+            text = path.read_text(encoding="utf-8")
+            for lineno, tag_name, snippet in _prohibited_aria_label_violations(text):
+                violations.append(
+                    f"frontend/src/{rel}:{lineno} <{tag_name}> cannot use aria-label/aria-labelledby "
+                    f"without an explicit role (use a semantic landmark, an explicit role, or <SrOnly> / .hg-sr-only): "
+                    f"{snippet}"
+                )
+        self.assertEqual(
+            violations,
+            [],
+            "Prohibited aria-label/aria-labelledby on unroled HTML elements:\n" + "\n".join(violations),
+        )
+
+    def test_prohibited_aria_label_gate_scanner_cases(self) -> None:
+        self.assertEqual(
+            _prohibited_aria_label_violations('<div aria-label="插件列表"></div>'),
+            [(1, "div", '<div aria-label="插件列表">')],
+        )
+        self.assertEqual(
+            _prohibited_aria_label_violations('<time\n  className="t"\n  aria-labelledby="lbl"\n>12:00</time>'),
+            [(1, "time", '<time className="t" aria-labelledby="lbl" >')],
+        )
+        self.assertEqual(
+            _prohibited_aria_label_violations('<span aria-label="x" data-gt={a > b ? 1 : 0}>1</span>'),
+            [(1, "span", '<span aria-label="x" data-gt={a > b ? 1 : 0}>')],
+        )
+        self.assertEqual(
+            _prohibited_aria_label_violations('<div role="group" aria-label="选择受管插件"></div>'),
+            [],
+        )
+        self.assertEqual(
+            _prohibited_aria_label_violations('<nav aria-label="日志分页"><button aria-label="上一页" /></nav>'),
+            [],
+        )
 
     def test_css_avoids_micro_app_comma_pseudo_selectors(self) -> None:
         """@micro-zoe/micro-app's CSS scoper splits selectors on commas, corrupting :not(a, b) specificity."""

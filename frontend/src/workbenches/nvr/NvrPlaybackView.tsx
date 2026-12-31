@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { useToast } from '../../components/NotificationCenterProvider';
+import { SrOnly } from '../../components/SrOnly';
 import { exclusiveEndMs, locatePlayback, recentPlaybackBounds } from '../../lib/nvrContinuousPlayback';
 import { dispatchNvrSnapshotDownload } from '../../lib/nvrDownloadBridge';
 import {
@@ -213,7 +214,8 @@ function CameraPlayback({ cameras, cameraId, runtimeCtx, capabilities, ensureMed
             onTogglePlay: toggle,
             playTestId: 'nvr-playback-play-toggle-btn',
             leftSlot: (
-              <time className="nvr-player-time hg-tabular-nums" aria-label="当前回看时间">
+              <time className="nvr-player-time hg-tabular-nums">
+                <SrOnly>当前回看时间 </SrOnly>
                 {playbackClock}
               </time>
             ),

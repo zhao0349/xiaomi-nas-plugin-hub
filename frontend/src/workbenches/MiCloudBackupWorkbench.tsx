@@ -4,6 +4,7 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
+import { SrOnly } from '../components/SrOnly';
 import {
   SegmentedControl,
   SegmentedTabPanel,
@@ -1495,9 +1496,9 @@ export function MiCloudBackupWorkbench() {
                           <time
                             className="mcb-run-item-time hg-tabular-nums"
                             title={fullTime}
-                            aria-label={`开始时间 ${fullTime}`}
                           >
-                            {formatCompactTimestamp(run.startedAt)}
+                            <SrOnly>开始时间 {fullTime}</SrOnly>
+                            <span aria-hidden="true">{formatCompactTimestamp(run.startedAt)}</span>
                           </time>
                         </div>
 

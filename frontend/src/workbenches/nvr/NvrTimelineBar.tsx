@@ -256,7 +256,7 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
     <section className="hg-nvr-axis" data-testid="nvr-timeline-bar">
       <DateRail selectedDate={shownDate} {...{ deviceToday, recordedDays }} onSelectDate={selectDate} />
       <div className="hg-nvr-axis-clocks hg-tabular-nums">
-        <time aria-label="当前时间">{clock(timeMs)}</time>
+        <time><SrOnly>当前时间 </SrOnly>{clock(timeMs)}</time>
         {draft !== null && <>
           <span className="hg-nvr-seek-pending"><small>停止调整 2 秒后定位</small>
             <button type="button" className="hg-btn hg-btn-sm" aria-label="取消定位" onClick={() => {
@@ -264,7 +264,7 @@ function Timeline({ timeMs, selectedDate, deviceToday, deviceTimeZone, deviceUtc
               track.current?.focus({ preventScroll: true });
             }}>取消</button>
           </span>
-          <time aria-label="目标时间">{clock(draft)}</time>
+          <time><SrOnly>目标时间 </SrOnly>{clock(draft)}</time>
         </>}
       </div>
       <div ref={track} role="slider" className="hg-nvr-axis-track hg-tabular-nums" tabIndex={enabled ? 0 : -1}
