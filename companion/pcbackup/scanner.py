@@ -87,14 +87,29 @@ class ScanResult:
     total_bytes: int = 0
 
 
-def _matches_filter_pattern(name: str, patterns: Sequence[str]) -> bool:
-    target = name.lower() if os.name == "nt" else name
+def _matches_filter_pattern(
+    name: str,
+    patterns: Sequence[str],
+    rel_posix: str = "",
+    is_dir: bool = False,
+) -> bool:
+    case_insensitive = os.name == "nt"
+    target_name = name.lower() if case_insensitive else name
+    target_rel = rel_posix.lower() if case_insensitive else rel_posix
     for pat in patterns:
-        cleaned = pat.strip()
+        cleaned = pat.strip().replace("\\", "/")
         if not cleaned:
             continue
-        p = cleaned.lower() if os.name == "nt" else cleaned
-        if fnmatch.fnmatchcase(target, p):
+        dir_only = cleaned.endswith("/")
+        if dir_only:
+            cleaned = cleaned.rstrip("/")
+            if not cleaned or not is_dir:
+                continue
+        p = cleaned.lower() if case_insensitive else cleaned
+        if "/" in p:
+            if target_rel and fnmatch.fnmatchcase(target_rel, p):
+                return True
+        elif fnmatch.fnmatchcase(target_name, p):
             return True
     return False
 
@@ -198,6 +213,9 @@ def scan_authorized_directory(
                 continue
 
             if stat.S_ISDIR(lst.st_mode):
+                if _matches_filter_pattern(name, filter_patterns, rel_posix=rel_posix, is_dir=True):
+                    result.filtered_count += 1
+                    continue
                 invalid_reason = _validate_nas_rel_constraints(rel_posix, name)
                 if invalid_reason:
                     result.skipped_count += 1
@@ -217,7 +235,7 @@ def scan_authorized_directory(
                 continue
 
             # Ordinary hidden dotfiles are NOT excluded by default; only explicit temp filter rules apply.
-            if _matches_filter_pattern(name, filter_patterns):
+            if _matches_filter_pattern(name, filter_patterns, rel_posix=rel_posix, is_dir=False):
                 result.filtered_count += 1
                 continue
 
