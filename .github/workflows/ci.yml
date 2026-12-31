@@ -217,7 +217,7 @@ jobs:
         run: python3 scripts/check_docs_hygiene.py
 
       - name: Check plugin_sdk/VERSION bump when packaged SDK files change
-        if: steps.scope.outputs.docs_only != 'true' && steps.scope.outputs.base != ''
+        if: steps.scope.outputs.base != ''
         env:
           DIFF_BASE: ${{ steps.scope.outputs.base }}
           DIFF_HEAD: ${{ steps.scope.outputs.head }}

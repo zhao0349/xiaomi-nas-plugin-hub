@@ -19,6 +19,14 @@ FILES = (
     "plugin_sdk/templates/gitignore.txt", "plugin_sdk/templates/README.md.tmpl",
     "hub/manifest.py", "hub/signing.py", "scripts/prepare_catalog_branch.py",
 )
+MAPPED_FILES: tuple[tuple[str, str], ...] = (
+    ("LICENSE", "plugin_sdk/LICENSE"),
+    ("COPYING.md", "plugin_sdk/COPYING.md"),
+)
+
+
+def packaged_source_paths() -> frozenset[str]:
+    return frozenset((*FILES, *(src for src, _ in MAPPED_FILES)))
 
 
 def build(output: Path, *, source: Path = ROOT, commit: str | None = None) -> None:
@@ -41,8 +49,8 @@ def build(output: Path, *, source: Path = ROOT, commit: str | None = None) -> No
         for package in ("hub", "scripts"):
             write(package + "/__init__.py", b"")
         write("__main__.py", b"from plugin_sdk.cli import main\nmain()\n")
-        write("plugin_sdk/LICENSE", read("LICENSE"))
-        write("plugin_sdk/COPYING.md", read("COPYING.md"))
+        for src_path, archive_name in MAPPED_FILES:
+            write(archive_name, read(src_path))
 
 
 def release_names(version: str) -> tuple[str, str]:
@@ -92,14 +100,9 @@ def verify_release(output: Path, version: str, minimum: str, key: Path) -> None:
     _scan_archive_members(archive)
 
 
-def _parse_numeric_version(version: str) -> tuple[int, ...] | None:
-    parts = version.split(".")
-    if len(parts) != 3 or not all(part.isdigit() for part in parts):
-        return None
-    return tuple(int(part) for part in parts)
-
-
 def check_version_bump(base: str, head: str, *, source: Path = ROOT) -> list[str]:
+    from hub.version import parse_version
+
     changed = {
         path.decode("utf-8", errors="surrogateescape")
         for path in subprocess.check_output(
@@ -108,7 +111,21 @@ def check_version_bump(base: str, head: str, *, source: Path = ROOT) -> list[str
         ).split(b"\0")
         if path
     }
-    touched = sorted(changed & (set(FILES) - {VERSION_PATH}))
+    touched = sorted(changed & (packaged_source_paths() - {VERSION_PATH}))
+    if not touched and VERSION_PATH not in changed:
+        return []
+    try:
+        head_version = subprocess.check_output(
+            ["git", "show", f"{head}:{VERSION_PATH}"], cwd=source, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+    except subprocess.CalledProcessError:
+        head_version = ""
+    try:
+        head_tuple = parse_version(head_version)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid SDK version in {VERSION_PATH} ({head_version or '<missing>'}): {exc}"
+        ) from exc
     if not touched:
         return []
     try:
@@ -117,16 +134,14 @@ def check_version_bump(base: str, head: str, *, source: Path = ROOT) -> list[str
         ).strip()
     except subprocess.CalledProcessError:
         base_version = ""
-    head_version = subprocess.check_output(
-        ["git", "show", f"{head}:{VERSION_PATH}"], cwd=source, text=True
-    ).strip()
-    base_tuple = _parse_numeric_version(base_version) if base_version else None
-    head_tuple = _parse_numeric_version(head_version) if head_version else None
+    try:
+        base_tuple = parse_version(base_version) if base_version else None
+    except ValueError:
+        base_tuple = None
     bumped = (
         VERSION_PATH in changed
-        and bool(head_version)
         and head_version != base_version
-        and (base_tuple is None or head_tuple is None or head_tuple > base_tuple)
+        and (base_tuple is None or head_tuple > base_tuple)
     )
     if not bumped:
         raise ValueError(

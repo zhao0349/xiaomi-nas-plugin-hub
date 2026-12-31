@@ -1075,6 +1075,8 @@ class ReleaseCommandTest(unittest.TestCase):
             (repo / "plugin_sdk").mkdir()
             (repo / "plugin_sdk/VERSION").write_text("1.6.1\n", encoding="ascii")
             (repo / "plugin_sdk/cli.py").write_text("def main():\n    return 0\n", encoding="utf-8")
+            (repo / "LICENSE").write_text("GPLv3\n", encoding="utf-8")
+            (repo / "COPYING.md").write_text("# Copying\n", encoding="utf-8")
             (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
 
             def git_raw(*args):
@@ -1104,7 +1106,15 @@ class ReleaseCommandTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "plugin_sdk/cli.py"):
                 sdk.check_version_bump(base, no_bump, source=repo)
 
-            # Downgrading VERSION also fails.
+            # Invalid new VERSION (non-3-part semver such as 1.6) fails.
+            (repo / "plugin_sdk/VERSION").write_text("1.6\n", encoding="ascii")
+            git_raw("add", "plugin_sdk/VERSION")
+            git_raw("commit", "-qm", "invalid two-part sdk version")
+            invalid_ver = git_raw("rev-parse", "HEAD")
+            with self.assertRaisesRegex(ValueError, "Invalid SDK version"):
+                sdk.check_version_bump(base, invalid_ver, source=repo)
+
+            # Downgrading VERSION (1.6.1 -> 1.6.0) also fails.
             (repo / "plugin_sdk/VERSION").write_text("1.6.0\n", encoding="ascii")
             git_raw("add", "plugin_sdk/VERSION")
             git_raw("commit", "-qm", "downgrade sdk version")
@@ -1112,9 +1122,25 @@ class ReleaseCommandTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "without bumping"):
                 sdk.check_version_bump(base, downgrade, source=repo)
 
-            # Bumping VERSION passes.
+            # Bumping VERSION (1.6.1 -> 1.6.2) passes.
             (repo / "plugin_sdk/VERSION").write_text("1.6.2\n", encoding="ascii")
             git_raw("add", "plugin_sdk/VERSION")
             git_raw("commit", "-qm", "bump sdk version")
             bumped = git_raw("rev-parse", "HEAD")
             self.assertEqual(sdk.check_version_bump(base, bumped, source=repo), ["plugin_sdk/cli.py"])
+
+            # Modifying LICENSE or COPYING.md alone (both packaged into the SDK archive) requires a VERSION bump.
+            for extra_path in ("LICENSE", "COPYING.md"):
+                git_raw("checkout", "-q", "-B", f"test-{extra_path}", base)
+                (repo / extra_path).write_text(f"updated {extra_path}\n", encoding="utf-8")
+                git_raw("add", extra_path)
+                git_raw("commit", "-qm", f"edit {extra_path} without bump")
+                extra_no_bump = git_raw("rev-parse", "HEAD")
+                with self.assertRaisesRegex(ValueError, extra_path):
+                    sdk.check_version_bump(base, extra_no_bump, source=repo)
+
+                (repo / "plugin_sdk/VERSION").write_text("1.6.2\n", encoding="ascii")
+                git_raw("add", "plugin_sdk/VERSION")
+                git_raw("commit", "-qm", f"bump version for {extra_path}")
+                extra_bumped = git_raw("rev-parse", "HEAD")
+                self.assertEqual(sdk.check_version_bump(base, extra_bumped, source=repo), [extra_path])
