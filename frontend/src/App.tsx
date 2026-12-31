@@ -1,6 +1,8 @@
 import { copyTextToClipboard } from './lib/clipboard';
 import { useMenuKeyboard } from './lib/useMenuKeyboard';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CountBadge } from './components/CountBadge';
+import { SrOnly } from './components/SrOnly';
 import {
   buildHubResourceUrl,
   buildLanLoginPayload,
@@ -2088,7 +2090,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                     }`}
                     aria-haspopup="dialog"
                     aria-expanded={updateCenterOpen}
-                    aria-label={ucBadgeCount > 0 ? `更新中心（${ucBadgeCount} 项可用更新）` : '更新中心'}
                     onClick={() => {
                       focusBatchCheckSeqRef.current += 1;
                       setUpdateCenterFocusBatchId(null);
@@ -2110,14 +2111,14 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                       size={18}
                       className={ucActive ? 'hg-spin' : undefined}
                     />
-                    {ucBadgeText ? (
-                      <span
-                        className="hg-notif-badge is-primary hg-tabular-nums"
-                        data-testid="hg-update-center-badge"
-                      >
-                        {ucBadgeText}
-                      </span>
-                    ) : null}
+                    <SrOnly>
+                      {ucBadgeCount > 0 ? `更新中心（${ucBadgeCount} 项可用更新）` : '更新中心'}
+                    </SrOnly>
+                    <CountBadge
+                      text={ucBadgeText}
+                      tone="primary"
+                      testId="hg-update-center-badge"
+                    />
                   </button>
                 );
               })()}

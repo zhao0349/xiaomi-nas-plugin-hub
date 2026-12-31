@@ -4,7 +4,9 @@ import {
   isNotificationActive,
   type NotificationItem,
 } from '../lib/notificationCenter';
+import { CountBadge } from './CountBadge';
 import { HyperGlassIcon } from './HyperGlassIcon';
+import { SrOnly } from './SrOnly';
 import { useNotificationCenter } from './NotificationCenterProvider';
 import { ProgressBar } from './ProgressBar';
 import { useModalKeyboardFocus } from './useModalKeyboardFocus';
@@ -117,7 +119,6 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
         aria-haspopup="dialog"
         aria-expanded={panelOpen}
         aria-controls={panelOpen ? panelId : undefined}
-        aria-label={summary.totalCount > 0 ? `通知中心（${summary.totalCount} 条通知）` : '通知中心'}
         data-testid="hg-notification-bell-btn"
         onClick={handleToggle}
       >
@@ -130,14 +131,14 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
           </span>
         ) : null}
         <HyperGlassIcon name="bell" size={18} />
-        {summary.totalCount > 0 ? (
-          <span
-            className={`hg-notif-badge is-${summary.badgeTone} hg-tabular-nums`}
-            data-testid="hg-notification-badge"
-          >
-            {summary.badgeText}
-          </span>
-        ) : null}
+        <SrOnly>
+          {summary.totalCount > 0 ? `通知中心（${summary.totalCount} 条通知）` : '通知中心'}
+        </SrOnly>
+        <CountBadge
+          text={summary.totalCount > 0 ? summary.badgeText : ''}
+          tone={summary.badgeTone}
+          testId="hg-notification-badge"
+        />
       </button>
 
       {panelOpen ? (
