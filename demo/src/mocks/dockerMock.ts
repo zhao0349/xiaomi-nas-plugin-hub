@@ -712,11 +712,54 @@ export class DockerMock implements DemoEndpointHandler {
       } else if (existing) {
         Object.assign(nextEnv, existing.env);
       }
+      const nextYaml = String(body.yaml ?? existing?.yaml ?? 'services:\n  app:\n    image: nginx:alpine\n');
       this.composeStackFiles[stackName] = {
-        yaml: String(body.yaml ?? existing?.yaml ?? 'services:\n  app:\n    image: nginx:alpine\n'),
+        yaml: nextYaml,
         env: nextEnv,
         updatedAt: Math.floor(Date.now() / 1000),
       };
+      const existingStackContainers = this.containers.filter((c) => c.composeProject === stackName);
+      if (existingStackContainers.length > 0) {
+        for (const c of existingStackContainers) {
+          c.state = 'running';
+          c.statusText = '运行中 · 刚刚部署';
+          c.cpuPercent = c.cpuPercent || 3.2;
+        }
+      } else {
+        const serviceNames: string[] = [];
+        let inServices = false;
+        for (const line of nextYaml.split('\n')) {
+          if (/^services:\s*$/.test(line)) {
+            inServices = true;
+            continue;
+          }
+          if (inServices) {
+            if (/^\S/.test(line) && !line.trim().startsWith('#')) {
+              break;
+            }
+            const m = /^ {2}([A-Za-z0-9._-]+):\s*$/.exec(line);
+            if (m) {
+              serviceNames.push(m[1]);
+            }
+          }
+        }
+        const servicesToCreate = serviceNames.length > 0 ? serviceNames : ['app'];
+        for (const svc of servicesToCreate) {
+          const imageMatch = nextYaml.match(new RegExp(`${svc}:[\\s\\S]*?image:\\s*([^\\s#]+)`));
+          this.containers.push({
+            id: `c-${stackName}-${svc}`,
+            name: `${stackName}-${svc}-1`,
+            image: imageMatch?.[1] || 'nginx:alpine',
+            state: 'running',
+            statusText: '运行中 · 刚刚部署',
+            ports: '无端口映射',
+            cpuPercent: 2.1,
+            memoryText: '96 MB',
+            restartPolicy: 'unless-stopped',
+            composeProject: stackName,
+          });
+        }
+      }
       this.composeStacks = this.buildComposeStackSummaries();
       this.notifyOpSucceeded(
         `部署 Compose 栈 ${stackName}`,

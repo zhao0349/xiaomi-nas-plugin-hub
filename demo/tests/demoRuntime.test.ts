@@ -898,6 +898,60 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   assert.equal(dkPullStack.ok, true);
   assert.equal(dkPullStack.composeStacks.find((s) => s.name === 'media-stack')?.status, 'running');
 
+  const dkDownKeepConfig = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/down', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'media-stack', removeConfig: false }),
+    })
+  ).json()) as {
+    ok: boolean;
+    removedConfig: boolean;
+    composeStacks: Array<{ name: string; status?: string; totalCount?: number }>;
+  };
+  assert.equal(dkDownKeepConfig.ok, true);
+  assert.equal(dkDownKeepConfig.removedConfig, false);
+  const emptyMediaStack = dkDownKeepConfig.composeStacks.find((s) => s.name === 'media-stack');
+  assert.equal(emptyMediaStack?.status, 'empty');
+  assert.equal(emptyMediaStack?.totalCount, 0);
+
+  // start action only operates on existing containers and must not recreate removed containers
+  const dkStartEmptyStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/action', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'media-stack', action: 'start' }),
+    })
+  ).json()) as {
+    ok: boolean;
+    composeStacks: Array<{ name: string; status?: string; totalCount?: number }>;
+  };
+  assert.equal(dkStartEmptyStack.ok, true);
+  assert.equal(
+    dkStartEmptyStack.composeStacks.find((s) => s.name === 'media-stack')?.status,
+    'empty',
+  );
+
+  // redeploy via POST /api/compose/up recreates containers and preserves masked secrets
+  const dkRedeployStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/up', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        stackName: 'media-stack',
+        env: [
+          { key: 'IMMICH_PORT', value: '2283' },
+          { key: 'TZ', value: 'Asia/Shanghai' },
+          { key: 'DB_PASSWORD', value: '', keepExisting: true },
+        ],
+      }),
+    })
+  ).json()) as {
+    ok: boolean;
+    composeStacks: Array<{ name: string; status?: string; totalCount?: number }>;
+  };
+  assert.equal(dkRedeployStack.ok, true);
+  const redeployedMedia = dkRedeployStack.composeStacks.find((s) => s.name === 'media-stack');
+  assert.equal(redeployedMedia?.status, 'running');
+  assert.ok((redeployedMedia?.totalCount ?? 0) >= 1);
+
   const dkDownStack = (await (
     await router.handleFetch('/demo/dockerctl/api/compose/down', {
       method: 'POST',

@@ -10,6 +10,7 @@ import {
   isComposeDraftDirty,
   markComposeDraftSaved,
   removeComposeDraftEnvRow,
+  resolveComposeStackLifecycleControls,
   updateComposeDraftEnvRow,
   updateComposeDraftStackName,
   updateComposeDraftYaml,
@@ -151,4 +152,66 @@ test('switching from stack A to unmanaged stack B (404) requires dirty handling 
   // Removing a row or changing stack name marks draft dirty again
   assert.equal(isComposeDraftDirty(removeComposeDraftEnvRow(savedB, savedB.envRows[0].id)), true);
   assert.equal(isComposeDraftDirty(updateComposeDraftStackName(savedB, 'stack-c')), true);
+});
+
+test('config-retained empty stacks expose redeploy instead of invalid start action', () => {
+  // After compose down (removeConfig: false), stack is empty (0/0 containers)
+  const emptyControls = resolveComposeStackLifecycleControls({
+    status: 'empty',
+    runningCount: 0,
+    totalCount: 0,
+  });
+  assert.deepEqual(emptyControls, {
+    isEmptyStack: true,
+    primaryAction: 'redeploy',
+    canStart: false,
+    canStop: false,
+    canRestart: false,
+    canRedeploy: true,
+  });
+
+  // Stopped stack with existing containers can start and restart
+  const stoppedControls = resolveComposeStackLifecycleControls({
+    status: 'stopped',
+    runningCount: 0,
+    totalCount: 2,
+  });
+  assert.deepEqual(stoppedControls, {
+    isEmptyStack: false,
+    primaryAction: 'start',
+    canStart: true,
+    canStop: false,
+    canRestart: true,
+    canRedeploy: false,
+  });
+
+  // Partial stack can start remaining, stop running, or restart
+  const partialControls = resolveComposeStackLifecycleControls({
+    status: 'partial',
+    runningCount: 1,
+    totalCount: 2,
+  });
+  assert.deepEqual(partialControls, {
+    isEmptyStack: false,
+    primaryAction: 'start',
+    canStart: true,
+    canStop: true,
+    canRestart: true,
+    canRedeploy: false,
+  });
+
+  // Fully running stack disables start and allows stop/restart
+  const runningControls = resolveComposeStackLifecycleControls({
+    status: 'running',
+    runningCount: 2,
+    totalCount: 2,
+  });
+  assert.deepEqual(runningControls, {
+    isEmptyStack: false,
+    primaryAction: 'start',
+    canStart: false,
+    canStop: true,
+    canRestart: true,
+    canRedeploy: false,
+  });
 });

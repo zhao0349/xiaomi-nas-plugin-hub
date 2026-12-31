@@ -53,7 +53,7 @@
 | POST `/api/compose/engine/uninstall` | `{}` | `removed, composeEngine`。卸载对象是插件管理的引擎 |
 | GET `/api/compose/stack` | 查询参数 `name`（必填栈名）、`reveal`（可选 `1` 或 `true` 以明文返回密钥类变量，默认脱敏） | `stack, yaml, hasSourceYaml, pendingUpdate, candidateYaml?, env` |
 | POST `/api/compose/up` | `{stackName, yaml, env?, waitTimeoutSec?, confirmHostPrivilege?}`。`yaml` 是编排文本，`env` 可为键值对象或 `{key, value, keepExisting?}[]`；栈名归一为小写，长 2–64 个字符，以字母或数字开头，可含 `-` 和 `_` | `stackName, composeStacks, operationId, operationStatus`，或 202 |
-| POST `/api/compose/action` | `{stackName, action}`，`action` 为 `start / stop / restart` | `stackName, action, composeStacks, containers` |
+| POST `/api/compose/action` | `{stackName, action}`，`action` 为 `start / stop / restart`（仅作用于既有容器，不重建已移除容器；清理保留配置后的空栈需通过 `POST /api/compose/up` 重新部署） | `stackName, action, composeStacks, containers` |
 | POST `/api/compose/pull` | `{stackName, waitTimeoutSec?, confirmHostPrivilege?}`。拉取镜像前重新按本栈 `.env` 审计编排配置 | `stackName, composeStacks, operationId, operationStatus`，或 202 |
 | POST `/api/compose/down` | `{stackName, removeConfig?, waitTimeoutSec?}`。仅停止并移除编排容器与网络，绝不传递 `--volumes`；`removeConfig:true` 时额外删除已保存配置与 `.env` | `stackName, removedConfig, composeStacks, operationId, operationStatus`，或 202 |
 

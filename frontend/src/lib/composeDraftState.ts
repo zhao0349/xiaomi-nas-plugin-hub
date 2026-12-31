@@ -268,3 +268,48 @@ export function buildComposeEnvPayload(
     }))
     .filter((row) => Boolean(row.key));
 }
+
+export type ComposeStackPrimaryAction = 'start' | 'redeploy';
+
+export interface ComposeStackLifecycleControls {
+  isEmptyStack: boolean;
+  primaryAction: ComposeStackPrimaryAction;
+  canStart: boolean;
+  canStop: boolean;
+  canRestart: boolean;
+  canRedeploy: boolean;
+}
+
+/**
+ * Resolves valid lifecycle actions for a managed Compose stack.
+ * `docker compose start/stop/restart` only operates on existing containers;
+ * a config-retained empty stack (e.g. after `compose down` with `removeConfig: false`)
+ * must redeploy via `POST /api/compose/up` instead of calling `start`.
+ */
+export function resolveComposeStackLifecycleControls(stack: {
+  status?: string;
+  runningCount?: number;
+  totalCount?: number;
+}): ComposeStackLifecycleControls {
+  const totalCount = Math.max(0, Number(stack.totalCount ?? 0));
+  const runningCount = Math.max(0, Number(stack.runningCount ?? 0));
+  const isEmptyStack = stack.status === 'empty' || totalCount === 0;
+  if (isEmptyStack) {
+    return {
+      isEmptyStack: true,
+      primaryAction: 'redeploy',
+      canStart: false,
+      canStop: false,
+      canRestart: false,
+      canRedeploy: true,
+    };
+  }
+  return {
+    isEmptyStack: false,
+    primaryAction: 'start',
+    canStart: stack.status !== 'running',
+    canStop: runningCount > 0,
+    canRestart: true,
+    canRedeploy: false,
+  };
+}

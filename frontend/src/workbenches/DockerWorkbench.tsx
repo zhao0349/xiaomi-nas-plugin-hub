@@ -8,6 +8,7 @@ import {
   isComposeDraftDirty,
   markComposeDraftSaved,
   removeComposeDraftEnvRow,
+  resolveComposeStackLifecycleControls,
   updateComposeDraftEnvRow,
   updateComposeDraftStackName,
   updateComposeDraftYaml,
@@ -2774,6 +2775,44 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
   };
 
+  const handleRedeployComposeStack = async (stackName: string) => {
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatBackendUnavailableMessage(`重新部署 Compose 编排栈 ${stackName}`));
+      return;
+    }
+    setMutationBusy(true);
+    setStatusNotice(`正在读取已保存配置并重新部署 Compose 栈 ${stackName}…`);
+    let delegated = false;
+    try {
+      const res = await workbenchApiGet<Record<string, unknown>>(
+        ctx,
+        `/api/compose/stack?name=${encodeURIComponent(stackName)}`,
+      );
+      const detail = res.ok ? normalizeDockerComposeStackDetail(res.data) : null;
+      if (!res.ok || !detail || !detail.yaml.trim()) {
+        setStatusNotice(res.error || `无法读取已保存的 Compose 配置：${stackName}`);
+        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        return;
+      }
+      const savedEnv = detail.env.map((entry) => ({
+        key: entry.key,
+        value: entry.value,
+        ...(entry.masked ? { keepExisting: true } : {}),
+      }));
+      delegated = true;
+      await handleDeployCompose({
+        stackNameOverride: stackName,
+        yamlOverride: detail.yaml,
+        envOverride: savedEnv,
+      });
+    } finally {
+      if (!delegated) {
+        setMutationBusy(false);
+      }
+    }
+  };
+
   const handlePullComposeStack = async (
     stackName: string,
     opts?: { confirmHostPrivilege?: boolean },
@@ -2977,18 +3016,22 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           });
           recordIncomingOperation(acceptedOp);
         }
+        const isEditorDraftDeploy =
+          opts?.stackNameOverride === undefined &&
+          opts?.yamlOverride === undefined &&
+          opts?.envOverride === undefined;
         setComposeDraft((prev) =>
-          !opts?.yamlOverride || opts.yamlOverride === prev.yaml
-            ? markComposeDraftSaved(prev, resolvedStack)
-            : prev,
+          isEditorDraftDeploy ? markComposeDraftSaved(prev, resolvedStack) : prev,
         );
         setStatusNotice(`已转入后台部署 Compose 栈：${resolvedStack}`);
         return;
       }
+      const isEditorDraftDeploy =
+        opts?.stackNameOverride === undefined &&
+        opts?.yamlOverride === undefined &&
+        opts?.envOverride === undefined;
       setComposeDraft((prev) =>
-        !opts?.yamlOverride || opts.yamlOverride === prev.yaml
-          ? markComposeDraftSaved(prev, resolvedStack)
-          : prev,
+        isEditorDraftDeploy ? markComposeDraftSaved(prev, resolvedStack) : prev,
       );
       scheduleNotificationRefresh();
       await fetchLiveOverview({ clearNoticeOnSuccess: false });
@@ -4347,6 +4390,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                           : 'hg-pill-neutral';
                     const actionDisabled =
                       mutationBusy || Boolean(activePullOrComposeOp) || composeStackLoading;
+                    const lifecycleControls = resolveComposeStackLifecycleControls(stack);
                     return (
                       <div
                         key={stack.name}
@@ -4380,6 +4424,14 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                             <span>
                               容器 {stack.runningCount ?? 0}/{stack.totalCount ?? 0} 运行中
                             </span>
+                            {lifecycleControls.isEmptyStack ? (
+                              <>
+                                <span>·</span>
+                                <span data-testid={`docker-compose-empty-hint-${stack.name}`}>
+                                  已保留配置，点击「重新部署」重建容器
+                                </span>
+                              </>
+                            ) : null}
                             {stack.containers && stack.containers.length > 0 ? (
                               <>
                                 <span>·</span>
@@ -4406,20 +4458,34 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                           >
                             <span>{isSelected ? '编辑中' : '编辑'}</span>
                           </button>
+                          {lifecycleControls.primaryAction === 'redeploy' ? (
+                            <button
+                              type="button"
+                              className="hg-btn hg-btn-sm"
+                              disabled={actionDisabled || !lifecycleControls.canRedeploy}
+                              title="当前编排栈已无容器，仅保留配置；点击将复用已保存的 YAML 与 .env 重新部署"
+                              onClick={() => void handleRedeployComposeStack(stack.name)}
+                              data-testid={`docker-compose-redeploy-btn-${stack.name}`}
+                            >
+                              <HyperGlassIcon name="play" size={14} />
+                              <span>重新部署</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="hg-btn hg-btn-sm"
+                              disabled={actionDisabled || !lifecycleControls.canStart}
+                              onClick={() => void handleComposeStackAction(stack.name, 'start')}
+                              data-testid={`docker-compose-start-btn-${stack.name}`}
+                            >
+                              <HyperGlassIcon name="play" size={14} />
+                              <span>启动</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="hg-btn hg-btn-sm"
-                            disabled={actionDisabled || stack.status === 'running'}
-                            onClick={() => void handleComposeStackAction(stack.name, 'start')}
-                            data-testid={`docker-compose-start-btn-${stack.name}`}
-                          >
-                            <HyperGlassIcon name="play" size={14} />
-                            <span>启动</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="hg-btn hg-btn-sm"
-                            disabled={actionDisabled || (stack.runningCount ?? 0) === 0}
+                            disabled={actionDisabled || !lifecycleControls.canStop}
                             onClick={() => void handleComposeStackAction(stack.name, 'stop')}
                             data-testid={`docker-compose-stop-btn-${stack.name}`}
                           >
@@ -4429,7 +4495,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                           <button
                             type="button"
                             className="hg-btn hg-btn-sm"
-                            disabled={actionDisabled || (stack.totalCount ?? 0) === 0}
+                            disabled={actionDisabled || !lifecycleControls.canRestart}
                             onClick={() => void handleComposeStackAction(stack.name, 'restart')}
                             data-testid={`docker-compose-restart-btn-${stack.name}`}
                           >
