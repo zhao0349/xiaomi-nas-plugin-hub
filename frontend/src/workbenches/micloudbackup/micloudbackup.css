@@ -1,5 +1,41 @@
 @import "../../components/XiaomiAccountLoginModal.css";
 
+:root,
+:root[data-theme="light"],
+:host,
+:host([data-theme="light"]),
+.dm-shell[data-theme="light"] {
+  --mcb-badge-recorder-text: #115E59;
+  --mcb-badge-recorder-bg: rgba(13, 148, 136, 0.13);
+  --mcb-badge-drive-text: #3730A3;
+  --mcb-badge-drive-bg: rgba(99, 102, 241, 0.13);
+  --mcb-badge-note-text: #92400E;
+  --mcb-badge-note-bg: rgba(245, 158, 11, 0.14);
+  --mcb-badge-contact-text: #075985;
+  --mcb-badge-contact-bg: rgba(14, 165, 233, 0.13);
+  --mcb-badge-sms-text: #065F46;
+  --mcb-badge-sms-bg: rgba(16, 185, 129, 0.13);
+  --mcb-badge-calllog-text: #6B21A8;
+  --mcb-badge-calllog-bg: rgba(168, 85, 247, 0.13);
+}
+
+:root[data-theme="dark"],
+:host([data-theme="dark"]),
+.dm-shell[data-theme="dark"] {
+  --mcb-badge-recorder-text: #5EEAD4;
+  --mcb-badge-recorder-bg: rgba(45, 212, 191, 0.16);
+  --mcb-badge-drive-text: #A5B4FC;
+  --mcb-badge-drive-bg: rgba(129, 140, 248, 0.16);
+  --mcb-badge-note-text: #FCD34D;
+  --mcb-badge-note-bg: rgba(251, 191, 36, 0.16);
+  --mcb-badge-contact-text: #7DD3FC;
+  --mcb-badge-contact-bg: rgba(56, 189, 248, 0.16);
+  --mcb-badge-sms-text: #6EE7B7;
+  --mcb-badge-sms-bg: rgba(52, 211, 153, 0.16);
+  --mcb-badge-calllog-text: #D8B4FE;
+  --mcb-badge-calllog-bg: rgba(192, 132, 252, 0.16);
+}
+
 .mcb-form-stack {
   display: flex;
   flex-direction: column;
@@ -226,43 +262,43 @@
 }
 
 .mcb-badge-success {
-  background: rgba(16, 185, 129, 0.14);
-  color: #059669;
+  background: var(--status-ok-bg);
+  color: var(--status-ok-text);
 }
 
 .mcb-badge-primary {
-  background: rgba(37, 99, 235, 0.14);
-  color: #2563eb;
+  background: var(--status-system-bg);
+  color: var(--status-system-text);
 }
 
 .mcb-badge-recorder {
-  background: rgba(13, 148, 136, 0.15);
-  color: #0f766e;
+  background: var(--mcb-badge-recorder-bg);
+  color: var(--mcb-badge-recorder-text);
 }
 
 .mcb-badge-drive {
-  background: rgba(99, 102, 241, 0.15);
-  color: #4f46e5;
+  background: var(--mcb-badge-drive-bg);
+  color: var(--mcb-badge-drive-text);
 }
 
 .mcb-badge-note {
-  background: rgba(245, 158, 11, 0.16);
-  color: #b45309;
+  background: var(--mcb-badge-note-bg);
+  color: var(--mcb-badge-note-text);
 }
 
 .mcb-badge-contact {
-  background: rgba(14, 165, 233, 0.15);
-  color: #0369a1;
+  background: var(--mcb-badge-contact-bg);
+  color: var(--mcb-badge-contact-text);
 }
 
 .mcb-badge-sms {
-  background: rgba(16, 185, 129, 0.15);
-  color: #047857;
+  background: var(--mcb-badge-sms-bg);
+  color: var(--mcb-badge-sms-text);
 }
 
 .mcb-badge-calllog {
-  background: rgba(168, 85, 247, 0.15);
-  color: #7e22ce;
+  background: var(--mcb-badge-calllog-bg);
+  color: var(--mcb-badge-calllog-text);
 }
 
 .mcb-type-cards {
@@ -351,13 +387,13 @@
 }
 
 .mcb-badge-warning {
-  background: rgba(245, 158, 11, 0.16);
-  color: #b45309;
+  background: var(--status-warn-bg);
+  color: var(--status-warn-text);
 }
 
 .mcb-badge-danger {
-  background: rgba(239, 68, 68, 0.14);
-  color: #dc2626;
+  background: var(--status-danger-bg);
+  color: var(--status-danger-text);
 }
 
 .mcb-meta-list {
@@ -465,7 +501,7 @@
 
 .mcb-field-error {
   font-size: 12px;
-  color: #dc2626;
+  color: var(--status-danger-text);
   margin: 0;
 }
 
@@ -788,6 +824,39 @@
   overflow-wrap: anywhere;
 }
 
+.mcb-failed-recovery-hint {
+  margin: 2px 0 0;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--accent-primary, #1d4ed8);
+}
+
+.mcb-failed-clear-confirm {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mcb-failed-clear-confirm-text {
+  margin: 0;
+  flex: 1 1 220px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.mcb-failed-clear-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .mcb-filter-bar {
   display: flex;
   flex-wrap: nowrap;
@@ -1075,9 +1144,58 @@
   gap: 6px 8px;
 }
 
+.mcb-verify-failed-bridge {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 12px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: var(--status-warn-surface, rgba(245, 158, 11, 0.1));
+  border: 1px solid var(--status-warn-border, rgba(245, 158, 11, 0.35));
+  color: var(--status-warn-text, #92400e);
+  font-size: 12.5px;
+  line-height: 1.45;
+  min-width: 0;
+}
+
+.mcb-verify-failed-bridge-text {
+  margin: 0;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mcb-verify-failed-bridge-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.mcb-verify-status-banner {
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(59, 130, 246, 0.08);
+  border: 1px solid rgba(59, 130, 246, 0.24);
+  color: var(--accent-primary, #1d4ed8);
+  font-size: 12.5px;
+  line-height: 1.5;
+  min-width: 0;
+}
+
 .mcb-verify-table-wrap {
   max-height: 360px;
   overflow-y: auto;
+}
+
+.mcb-verify-table .mcb-verify-col-action {
+  width: 132px;
+  white-space: nowrap;
+}
+
+.mcb-verify-table .mcb-verify-col-status,
+.mcb-verify-table .mcb-verify-col-local,
+.mcb-verify-table .mcb-verify-col-cloud {
+  white-space: nowrap;
+  width: 1%;
 }
 
 .mcb-verify-file {
@@ -1086,6 +1204,13 @@
   gap: 2px;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.mcb-verify-guidance {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted, #64748b);
+  margin-top: 2px;
 }
 
 .mcb-grow {
@@ -1118,6 +1243,112 @@
 
   .mcb-card-actions {
     justify-content: flex-start;
+  }
+
+  .mcb-verify-failed-bridge {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .mcb-verify-failed-bridge-btn {
+    align-self: flex-start;
+  }
+
+  .mcb-verify-table-wrap {
+    max-height: none;
+    overflow-y: visible;
+    overflow-x: hidden;
+  }
+
+  .mcb-verify-table .mcb-verify-col-status,
+  .mcb-verify-table .mcb-verify-col-local,
+  .mcb-verify-table .mcb-verify-col-cloud,
+  .mcb-verify-table .mcb-verify-col-action {
+    width: auto;
+    white-space: normal;
+  }
+
+  .mcb-verify-table {
+    display: block;
+    width: 100%;
+  }
+
+  .mcb-verify-table thead {
+    display: none;
+  }
+
+  .mcb-verify-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+  }
+
+  .mcb-verify-table tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 12px;
+    padding: 12px;
+    border-radius: 12px;
+    border: 1px solid var(--border-subtle, rgba(15, 23, 42, 0.1));
+    background: var(--surface-glass-1, rgba(255, 255, 255, 0.6));
+    box-sizing: border-box;
+    width: 100%;
+  }
+
+  .mcb-verify-table td {
+    display: block;
+    padding: 0;
+    border-bottom: none;
+    min-width: 0;
+  }
+
+  .mcb-verify-table .mcb-verify-col-file {
+    grid-column: 1 / -1;
+    order: 1;
+  }
+
+  .mcb-verify-table .mcb-verify-col-status {
+    grid-column: 1 / -1;
+    order: 2;
+  }
+
+  .mcb-verify-table .mcb-verify-col-local,
+  .mcb-verify-table .mcb-verify-col-cloud {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 12px;
+  }
+
+  .mcb-verify-table .mcb-verify-col-local {
+    grid-column: 1 / 2;
+    order: 3;
+  }
+
+  .mcb-verify-table .mcb-verify-col-cloud {
+    grid-column: 2 / 3;
+    order: 4;
+  }
+
+  .mcb-verify-table .mcb-verify-col-local::before,
+  .mcb-verify-table .mcb-verify-col-cloud::before {
+    content: attr(data-label);
+    font-size: 11px;
+    color: var(--text-muted, #64748b);
+  }
+
+  .mcb-verify-table .mcb-verify-col-action {
+    grid-column: 1 / -1;
+    order: 5;
+    min-width: 0 !important;
+    padding-top: 4px;
+    border-top: 1px solid var(--border-subtle, rgba(15, 23, 42, 0.08));
+  }
+
+  .mcb-verify-table .mcb-verify-col-action .hg-adaptive-picker {
+    width: 100%;
+    max-width: none;
   }
 }
 
