@@ -867,6 +867,81 @@ export interface HistoryPoint {
   diskIoBps: number | null;
 }
 
+function isSameHistoryPoint(a: HistoryPoint, b: HistoryPoint): boolean {
+  return (
+    a.at === b.at &&
+    a.cpuPercent === b.cpuPercent &&
+    a.memoryPercent === b.memoryPercent &&
+    a.storagePercent === b.storagePercent &&
+    (a.storageUsedBytes ?? null) === (b.storageUsedBytes ?? null) &&
+    a.maxTempCelsius === b.maxTempCelsius &&
+    (a.maxFanRpm ?? null) === (b.maxFanRpm ?? null) &&
+    a.networkBps === b.networkBps &&
+    a.diskIoBps === b.diskIoBps
+  );
+}
+
+function areHistoryPointsEqual(
+  a: ReadonlyArray<HistoryPoint>,
+  b: ReadonlyArray<HistoryPoint>,
+): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (a.length !== b.length) {
+    return false;
+  }
+  if (a.length === 0) {
+    return true;
+  }
+  if (!isSameHistoryPoint(a[a.length - 1], b[b.length - 1])) {
+    return false;
+  }
+  for (let i = 0; i < a.length - 1; i += 1) {
+    if (!isSameHistoryPoint(a[i], b[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Merges incoming `/api/details` history points into the client buffer while:
+ * - Preserving the exact `prevPoints` array reference when zero new points arrive
+ *   or when a full fallback snapshot matches the existing buffer.
+ * - Appending server-verified contiguous incremental points in exact server order
+ *   and trimming to `maxPoints`.
+ */
+export function mergeHistoryPoints(
+  prevPoints: HistoryPoint[],
+  incomingPoints: ReadonlyArray<HistoryPoint> | null | undefined,
+  options?: { incremental?: boolean; maxPoints?: number },
+): HistoryPoint[] {
+  const incoming = Array.isArray(incomingPoints) ? incomingPoints : [];
+  const rawLimit = options?.maxPoints;
+  const limit =
+    rawLimit !== undefined && Number.isFinite(rawLimit) && rawLimit >= 0
+      ? Math.floor(rawLimit)
+      : 1440;
+
+  if (options?.incremental === true) {
+    if (limit === 0) {
+      return prevPoints.length === 0 ? prevPoints : [];
+    }
+    if (incoming.length === 0) {
+      return prevPoints.length <= limit ? prevPoints : prevPoints.slice(-limit);
+    }
+    const combined = [...prevPoints, ...incoming];
+    return combined.length > limit ? combined.slice(-limit) : combined;
+  }
+
+  const next = limit === 0 ? [] : incoming.length > limit ? incoming.slice(-limit) : incoming;
+  if (areHistoryPointsEqual(prevPoints, next)) {
+    return prevPoints;
+  }
+  return Array.isArray(next) ? [...next] : [];
+}
+
 export interface HistoryMetricMeta {
   key: HistoryMetricKey;
   label: string;

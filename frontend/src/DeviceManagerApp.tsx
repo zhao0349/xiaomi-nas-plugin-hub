@@ -19,6 +19,7 @@ import {
   formatWallClockTime,
   invalidateChannelInFlight,
   issueChannelRequest,
+  mergeHistoryPoints,
   shouldReportChannelError,
   type AlertRulesConfig,
   type AlertsPayload,
@@ -156,11 +157,15 @@ export interface DetailsSnapshotPayload {
   history?: {
     intervalSec: number;
     maxPoints: number;
+    cursor?: string | null;
+    incremental?: boolean;
     points: HistoryPoint[];
   };
   smartTests?: SmartTestsPayload;
   alerts?: AlertsPayload;
 }
+
+const EMPTY_HISTORY_POINTS: ReadonlyArray<HistoryPoint> = [];
 
 export type UpsPolicySyncState = 'idle' | 'submitting' | 'reconciling' | 'unconfirmed';
 
@@ -261,7 +266,7 @@ export interface DeviceManagerRuntimeController {
   start: () => void;
   stop: () => void;
   fetchLive: (options?: { force?: boolean }) => Promise<boolean>;
-  fetchDetails: (options?: { force?: boolean }) => Promise<boolean>;
+  fetchDetails: (options?: { force?: boolean; fullHistory?: boolean }) => Promise<boolean>;
   refreshAll: () => Promise<void>;
   toggleUpsPolicy: (nextEnabled: boolean) => Promise<void>;
   getState: () => {
@@ -486,6 +491,8 @@ export function createDeviceManagerRuntimeController(
   let watchDeadline: unknown = null;
   let watchRetry: unknown = null;
   let watchMode = '';
+  let acceptedHistoryPoints: HistoryPoint[] = [];
+  let historyCursor: string | null = null;
 
   const setPolicySync = (next: UpsPolicySyncState) => {
     if (policySyncState === next) {
@@ -700,19 +707,56 @@ export function createDeviceManagerRuntimeController(
     );
   };
 
-  const fetchDetails = async (options?: { force?: boolean }): Promise<boolean> => {
+  const fetchDetails = async (options?: {
+    force?: boolean;
+    fullHistory?: boolean;
+  }): Promise<boolean> => {
+    const pointsAtRequest = acceptedHistoryPoints;
+    const relPath =
+      !options?.fullHistory && historyCursor
+        ? `api/details?historyCursor=${encodeURIComponent(historyCursor)}`
+        : 'api/details';
     return runChannelGet<DetailsSnapshotPayload & { error?: string }>(
       'details',
-      'api/details',
+      relPath,
       detailsTimeoutMs,
       '详情采样请求失败',
-      (body) => env.onDetailsUpdate(body),
+      (body) => {
+        if (body.history) {
+          const incremental = body.history.incremental === true;
+          const mergedPoints = mergeHistoryPoints(
+            incremental ? pointsAtRequest : acceptedHistoryPoints,
+            body.history.points,
+            {
+              incremental,
+              maxPoints: body.history.maxPoints,
+            },
+          );
+          acceptedHistoryPoints = mergedPoints;
+          historyCursor =
+            typeof body.history.cursor === 'string' && body.history.cursor.trim().length > 0
+              ? body.history.cursor.trim()
+              : null;
+          env.onDetailsUpdate({
+            ...body,
+            history: {
+              ...body.history,
+              points: mergedPoints,
+            },
+          });
+          return;
+        }
+        env.onDetailsUpdate(body);
+      },
       options,
     );
   };
 
   const refreshAll = async (): Promise<void> => {
-    await Promise.all([fetchLive({ force: true }), fetchDetails({ force: true })]);
+    await Promise.all([
+      fetchLive({ force: true }),
+      fetchDetails({ force: true, fullHistory: true }),
+    ]);
   };
 
   const toggleUpsPolicy = async (nextEnabled: boolean): Promise<void> => {
@@ -1695,7 +1739,7 @@ export const DeviceManagerWorkbench: React.FC<{
           </div>
 
           <InteractiveChart
-            points={details?.history?.points ?? []}
+            points={details?.history?.points ?? EMPTY_HISTORY_POINTS}
             activeMetric={activeMetric}
             onMetricChange={setActiveMetric}
             intervalSec={details?.history?.intervalSec ?? 60}

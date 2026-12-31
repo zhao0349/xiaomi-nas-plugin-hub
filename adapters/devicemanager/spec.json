@@ -16,7 +16,8 @@
   },
   "vendorModules": [
     "hub/log_utils.py",
-    "hub/notification_reporter.py"
+    "hub/notification_reporter.py",
+    "hub/http_delivery.py"
   ],
   "ui": "ui",
   "serviceTemplate": "xiaomi-device-manager.service",

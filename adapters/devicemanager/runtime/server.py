@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import hashlib
 import hmac
 import json
@@ -70,6 +71,8 @@ try:
     from hub.notification_reporter import HubNotificationReporter as _HubNotificationReporter
 except ImportError:  # pragma: no cover - fallback when vendored notification_reporter is absent
     _HubNotificationReporter = None  # type: ignore[assignment]
+
+from hub import http_delivery as _dm_http_delivery
 
 
 def _dm_log(
@@ -2314,11 +2317,11 @@ class SmartSelfTestManager:
     def status(self) -> dict[str, Any]:
         with self._state_lock:
             return {
-                "active": copy_snapshot(
+                "active": copy.deepcopy(
                     {k: self._public_active_record(v) for k, v in self._active_tests.items()}
                 ),
-                "history": copy_snapshot(self._history),
-                "schedule": copy_snapshot(self._schedule),
+                "history": copy.deepcopy(self._history),
+                "schedule": copy.deepcopy(self._schedule),
             }
 
     def summary(self) -> dict[str, Any]:
@@ -2838,9 +2841,9 @@ class HardwareAlertManager:
             key=lambda item: (0 if item.get("severity") == "critical" else 1, str(item.get("key") or "")),
         )
         return {
-            "rules": copy_snapshot(self._rules),
-            "activeAlerts": copy_snapshot(active_list),
-            "recentEvents": copy_snapshot(self._state.get("recentEvents") or []),
+            "rules": copy.deepcopy(self._rules),
+            "activeAlerts": copy.deepcopy(active_list),
+            "recentEvents": copy.deepcopy(self._state.get("recentEvents") or []),
         }
 
     def status(self) -> dict[str, Any]:
@@ -2935,6 +2938,10 @@ class DeviceMonitorBackend:
 
         self._history_lock = threading.Lock()
         self._history: list[dict[str, Any]] = self._load_history()
+        self._history_epoch: str = ""
+        self._history_seq: int = 0
+        self._history_meta: list[tuple[int, tuple[Any, ...]]] = []
+        self._reset_history_meta_locked()
 
         self.ups = UpsMonitor(
             state_dir=state_dir,
@@ -3018,6 +3025,21 @@ class DeviceMonitorBackend:
             _atomic_write_json(self.history_file, self._history, mode=0o600)
         except OSError:
             pass
+
+    def _reset_history_meta_locked(self) -> None:
+        self._history_epoch = secrets.token_hex(6)
+        self._history_meta = []
+        self._history_seq = 0
+        for item in self._history:
+            self._history_seq += 1
+            self._history_meta.append((self._history_seq, _history_point_fingerprint(item)))
+
+    def _sync_history_meta_locked(self) -> None:
+        if len(self._history) != len(self._history_meta):
+            self._reset_history_meta_locked()
+
+    def _current_history_cursor_locked(self) -> str:
+        return f"{self._history_epoch}:{self._history_seq}"
 
     def _read_uptime_sec(self) -> int | None:
         raw = _read_text(self.proc_root / "uptime")
@@ -3215,8 +3237,10 @@ class DeviceMonitorBackend:
         }
         window_ms = int(self.history_interval_sec * 900)
         with self._history_lock:
+            self._sync_history_meta_locked()
             if self.max_history_points <= 0:
                 self._history.clear()
+                self._reset_history_meta_locked()
                 self._save_history_locked()
                 return point
             last_at: int | None = None
@@ -3224,23 +3248,75 @@ class DeviceMonitorBackend:
                 raw_last_at = self._history[-1].get("at", 0)
                 if isinstance(raw_last_at, (int, float)) and not isinstance(raw_last_at, bool) and math.isfinite(float(raw_last_at)):
                     last_at = int(raw_last_at)
+            self._history_seq += 1
+            fp = _history_point_fingerprint(point)
             if last_at is not None and (point["at"] - last_at) < window_ms:
                 self._history[-1] = point
+                self._history_meta[-1] = (self._history_seq, fp)
             else:
                 self._history.append(point)
-            del self._history[: -self.max_history_points]
+                self._history_meta.append((self._history_seq, fp))
+            if len(self._history) > self.max_history_points:
+                del self._history[: -self.max_history_points]
+                del self._history_meta[: -self.max_history_points]
             self._save_history_locked()
         return point
 
-    def get_history(self) -> dict[str, Any]:
+    def get_history(self, cursor: str | None = None) -> dict[str, Any]:
         with self._history_lock:
-            # Older samples keep their original readings, including unknown byte counts and RPM.
-            points = [{"storageUsedBytes": None, "maxFanRpm": None, **item} for item in self._history]
-        return {
-            "intervalSec": self.history_interval_sec,
-            "maxPoints": self.max_history_points,
-            "points": points,
-        }
+            self._sync_history_meta_locked()
+            if cursor is None:
+                # Older samples keep their original readings, including unknown byte counts and RPM.
+                points = [_normalize_history_point(item) for item in self._history]
+                return {
+                    "intervalSec": self.history_interval_sec,
+                    "maxPoints": self.max_history_points,
+                    "cursor": self._current_history_cursor_locked(),
+                    "points": points,
+                }
+
+            match = HISTORY_CURSOR_RE.fullmatch(cursor)
+            if match and match.group(1) == self._history_epoch:
+                cursor_seq = int(match.group(2))
+                if cursor_seq == 0:
+                    if not self._history and self._history_seq == 0:
+                        return {
+                            "intervalSec": self.history_interval_sec,
+                            "maxPoints": self.max_history_points,
+                            "cursor": self._current_history_cursor_locked(),
+                            "incremental": True,
+                            "points": [],
+                        }
+                else:
+                    matched_idx: int | None = None
+                    for idx in range(len(self._history_meta) - 1, -1, -1):
+                        entry_seq, entry_fp = self._history_meta[idx]
+                        if entry_seq == cursor_seq:
+                            if _history_point_fingerprint(self._history[idx]) == entry_fp:
+                                matched_idx = idx
+                            else:
+                                self._reset_history_meta_locked()
+                            break
+                        if entry_seq < cursor_seq:
+                            break
+                    if matched_idx is not None:
+                        points = [_normalize_history_point(item) for item in self._history[matched_idx + 1 :]]
+                        return {
+                            "intervalSec": self.history_interval_sec,
+                            "maxPoints": self.max_history_points,
+                            "cursor": self._current_history_cursor_locked(),
+                            "incremental": True,
+                            "points": points,
+                        }
+
+            points = [_normalize_history_point(item) for item in self._history]
+            return {
+                "intervalSec": self.history_interval_sec,
+                "maxPoints": self.max_history_points,
+                "cursor": self._current_history_cursor_locked(),
+                "incremental": False,
+                "points": points,
+            }
 
     @staticmethod
     def _supports_strict_ata_nocheck(disk_name: str, blk: dict[str, Any]) -> bool:
@@ -3260,14 +3336,14 @@ class DeviceMonitorBackend:
                     and self._drive_cache_clock is not None
                     and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
                 ):
-                    return copy_snapshot(self._drive_cache)
+                    return self._drive_cache
                 if (
                     strict_nocheck
                     and self._bg_drive_cache is not None
                     and self._bg_drive_cache_clock is not None
                     and (now_bt - self._bg_drive_cache_clock) < self.drive_ttl_sec
                 ):
-                    return copy_snapshot(self._bg_drive_cache)
+                    return self._bg_drive_cache
 
         with self._drive_probe_lock:
             if not force:
@@ -3278,14 +3354,14 @@ class DeviceMonitorBackend:
                         and self._drive_cache_clock is not None
                         and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
                     ):
-                        return copy_snapshot(self._drive_cache)
+                        return self._drive_cache
                     if (
                         strict_nocheck
                         and self._bg_drive_cache is not None
                         and self._bg_drive_cache_clock is not None
                         and (now_bt - self._bg_drive_cache_clock) < self.drive_ttl_sec
                     ):
-                        return copy_snapshot(self._bg_drive_cache)
+                        return self._bg_drive_cache
 
             rc, out, _err = self.cmd_runner(
                 ["lsblk", "-b", "-J", "-o", "NAME,TYPE,SIZE,MODEL,SERIAL,ROTA,TRAN"],
@@ -3448,7 +3524,7 @@ class DeviceMonitorBackend:
                 else:
                     self._drive_cache = payload
                     self._drive_cache_clock = finish_bt
-            return copy_snapshot(payload)
+            return payload
 
     def _get_docker_stats(self) -> tuple[dict[str, dict[str, str]], int | None]:
         now_bt = self.clock()
@@ -3515,7 +3591,7 @@ class DeviceMonitorBackend:
                     and self._docker_payload_clock is not None
                     and (now_bt - self._docker_payload_clock) < self.docker_stats_ttl_sec
                 ):
-                    return copy_snapshot(self._docker_payload_cache)
+                    return self._docker_payload_cache
 
         with self._docker_collect_lock:
             if not force:
@@ -3526,7 +3602,7 @@ class DeviceMonitorBackend:
                         and self._docker_payload_clock is not None
                         and (now_bt - self._docker_payload_clock) < self.docker_stats_ttl_sec
                     ):
-                        return copy_snapshot(self._docker_payload_cache)
+                        return self._docker_payload_cache
 
             rc, out, _err = self.cmd_runner(
                 [self.docker_bin, "ps", "-a", "--format", "{{json .}}"],
@@ -3617,18 +3693,40 @@ class DeviceMonitorBackend:
             with self._docker_lock:
                 self._docker_payload_cache = payload
                 self._docker_payload_clock = finish_bt
-            return copy_snapshot(payload)
+            return payload
 
-    def get_details(self) -> dict[str, Any]:
+    def get_details(self, history_cursor: str | None = None) -> dict[str, Any]:
         return {
             "ok": True,
             "sampledAtMs": int(self.wall_clock() * 1000),
             "drives": self.collect_drives(),
             "docker": self.collect_docker(),
-            "history": self.get_history(),
+            "history": self.get_history(cursor=history_cursor),
             "smartTests": self.smart_tests.status(),
             "alerts": self.alerts.status(),
         }
+
+
+HISTORY_CURSOR_RE = re.compile(r"^([0-9a-f]{12}):([0-9]{1,12})$")
+_HISTORY_FINGERPRINT_KEYS = (
+    "at",
+    "cpuPercent",
+    "memoryPercent",
+    "storagePercent",
+    "storageUsedBytes",
+    "maxTempCelsius",
+    "maxFanRpm",
+    "networkBps",
+    "diskIoBps",
+)
+
+
+def _normalize_history_point(item: dict[str, Any]) -> dict[str, Any]:
+    return {"storageUsedBytes": None, "maxFanRpm": None, **item}
+
+
+def _history_point_fingerprint(item: dict[str, Any]) -> tuple[Any, ...]:
+    return tuple(item.get(key) for key in _HISTORY_FINGERPRINT_KEYS)
 
 
 def copy_snapshot(obj: dict[str, Any]) -> dict[str, Any]:
@@ -3997,6 +4095,7 @@ class DeviceManagerHTTPServer(ThreadingHTTPServer):
         self._last_user_activity_at: float | None = None
         self._bound_unix_socket = False
         self._bound_socket_identity: tuple[int, int] | None = None
+        self.static_asset_cache = _dm_http_delivery.StaticAssetCache()
         raw_uid = (user_id or os.environ.get("NAS_USER_ID", "u10001")).strip() or "u10001"
         self.user_id = raw_uid if raw_uid.startswith("u") else f"u{raw_uid}"
         self.uid_num = self.user_id[1:] if self.user_id.startswith("u") else self.user_id
@@ -4205,19 +4304,35 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         payload: bytes,
         content_type: str,
         extra_headers: dict[str, str] | None = None,
+        *,
+        precompressed_gzip: bytes | None = None,
     ) -> None:
         safe_content_type = _validate_http_header_part(content_type, label="Content-Type")
+        body_bytes, effective_extra = _dm_http_delivery.negotiate_payload_delivery(
+            int(status),
+            payload,
+            safe_content_type,
+            extra_headers,
+            _dm_http_delivery.handler_header_values(self, "Accept-Encoding"),
+            precompressed_gzip=precompressed_gzip,
+        )
         safe_extra = [
             (
                 _validate_http_header_part(k, label="header name"),
                 _validate_http_header_part(v, label="header value"),
             )
-            for k, v in (extra_headers or {}).items()
+            for k, v in effective_extra.items()
         ]
+        has_cache_control = any(k.lower() == "cache-control" for k, _ in safe_extra)
+        status_int = int(status)
+        bodyless_status = status_int in (204, 304)
+        is_head = getattr(self, "command", "GET") == "HEAD"
         self.send_response(status)
         self.send_header("Content-Type", safe_content_type)
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Cache-Control", "no-store")
+        if not bodyless_status:
+            self.send_header("Content-Length", str(len(body_bytes)))
+        if not has_cache_control:
+            self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
         connect_src = "'self'"
@@ -4233,7 +4348,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         try:
             self.end_headers()
-            self.wfile.write(payload)
+            if not bodyless_status and not is_head:
+                self.wfile.write(body_bytes)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
@@ -4767,26 +4883,29 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             if sub_path == "/api/details":
                 if not self._require_auth(mutate=False):
                     return
-                self._send_json(HTTPStatus.OK, self.dm_server.backend.get_details())
+                cursor_values = parse_qs(parsed_raw.query, keep_blank_values=True).get("historyCursor", [])
+                history_cursor: str | None = None
+                if cursor_values:
+                    raw_cursor = cursor_values[0] if len(cursor_values) == 1 else ""
+                    if len(cursor_values) != 1 or not HISTORY_CURSOR_RE.fullmatch(raw_cursor):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "无效的 historyCursor 参数"})
+                        return
+                    history_cursor = raw_cursor
+                details = (
+                    self.dm_server.backend.get_details()
+                    if history_cursor is None
+                    else self.dm_server.backend.get_details(history_cursor=history_cursor)
+                )
+                self._send_json(HTTPStatus.OK, details)
                 return
             if sub_path.startswith("/api/"):
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
                 return
 
             static_file = self._resolve_static(sub_path)
-            if static_file is None:
+            if static_file is None or not _dm_http_delivery.send_static_file(self, static_file):
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
                 return
-            suffix = static_file.suffix.lower()
-            if suffix in (".js", ".mjs"):
-                mime = "application/javascript; charset=utf-8"
-            elif suffix == ".css":
-                mime = "text/css; charset=utf-8"
-            elif suffix == ".svg":
-                mime = "image/svg+xml"
-            else:
-                mime = mimetypes.guess_type(static_file.name)[0] or "application/octet-stream"
-            self._send_bytes(HTTPStatus.OK, static_file.read_bytes(), mime)
         except Exception:
             _dm_log(
                 self._logger(),
@@ -4801,6 +4920,35 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "errorCode": "INTERNAL_ERROR", "error": "内部服务处理异常，请稍后重试"},
                 _skip_error_log=True,
             )
+
+    def do_HEAD(self) -> None:
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
+        try:
+            urlparse(self.path)
+        except ValueError:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
+        if getattr(getattr(self, "server", None), "health_only", False):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
+            )
+            return
+        _, sub_path = normalize_plugin_route(self.path)
+        if sub_path in ("/", "/index.html", "/healthz") or sub_path.startswith(("/api/", "/internal/")):
+            self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
+            return
+        static_file = self._resolve_static(sub_path)
+        if static_file is None or not _dm_http_delivery.send_static_file(self, static_file):
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
 
     def do_POST(self) -> None:
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
