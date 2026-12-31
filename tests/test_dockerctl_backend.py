@@ -79,6 +79,18 @@ def _bootstrap_http_tokens(port: int) -> dict[str, str]:
     }
 
 
+def _http_get_json(url: str, hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
+    req = urllib.request.Request(url, headers=dict(hdrs), method="GET")
+    try:
+        with _NO_PROXY_OPEN(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+        finally:
+            exc.close()
+
+
 def _http_post_json(url: str, payload: dict[str, Any], hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
     req = urllib.request.Request(
         url,
@@ -268,8 +280,11 @@ class DockerCtlBackendTest(unittest.TestCase):
                         {"Name": "jellyfin-hw", "CPUPerc": "3.20%", "MemUsage": "412MiB / 8GiB"},
                     ]
                     return 0, "\n".join(json.dumps(r) for r in rows) + "\n", ""
-                if verb == "inspect":
-                    return 0, "99aa88bb77cc66dd|always\n1122334455667788|unless-stopped\n", ""
+                if verb == "container" and len(argv) > 2 and argv[2] == "inspect":
+                    return 0, "\n".join([
+                        json.dumps({"id": "99aa88bb77cc66dd", "restartPolicy": "always", "labels": {}, "image": "", "mounts": [], "networks": {}}),
+                        json.dumps({"id": "1122334455667788", "restartPolicy": "unless-stopped", "labels": {}, "image": "", "mounts": [], "networks": {}}),
+                    ]) + "\n", ""
                 if verb == "logs":
                     return 0, "Jellyfin server ready on 8096\n", ""
                 return 0, "", ""
@@ -957,7 +972,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             (pool_mount / "u10001" / "data").mkdir(parents=True)
             dk_to = DockerCtlBackend(
                 state_dir=root / "to-st", compose_dir=root / "to-cmp", pool_mount=pool_mount, owner_id="u10001",
-                cmd_runner=lambda cmd, _t: (0, json.dumps({"ID": "abc123456789", "Names": "app1", "Image": "nginx:1.25", "State": "running", "Status": "Up", "Ports": ""}) + "\n", "") if cmd[1] == "ps" else (_ for _ in ()).throw(SecurityBoundaryError("COMMAND_TIMEOUT", "timeout", 504)) if cmd[1] in ("stats", "inspect") else (0, "", ""),
+                cmd_runner=lambda cmd, _t: (0, json.dumps({"ID": "abc123456789", "Names": "app1", "Image": "nginx:1.25", "State": "running", "Status": "Up", "Ports": ""}) + "\n", "") if cmd[1] == "ps" else (_ for _ in ()).throw(SecurityBoundaryError("COMMAND_TIMEOUT", "timeout", 504)) if cmd[1] in ("stats", "inspect", "container") else (0, "", ""),
             )
             try:
                 ctrs = dk_to.list_containers()
@@ -2265,14 +2280,14 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, "\n".join(json.dumps(r) for r in rows), ""
                 if args[0] == "stats":
                     return 0, "", ""
-                if args[0] == "inspect":
+                if args[:2] == ["container", "inspect"]:
                     lines = [
-                        f"{'a'*64}|always|<no value>|<no value>|<no value>",
-                        f"{'b'*64}|unless-stopped|<no value>|true|<no value>",
-                        f"{'c'*64}|no|<no value>|<no value>|true",
-                        f"{'d'*64}|unless-stopped|media-stack|<no value>|<no value>",
-                        f"{'e'*64}|always|<no value>|<no value>|<no value>",
-                        f"{'f'*64}|no|<no value>|<no value>|<no value>",
+                        json.dumps({"id": "a" * 64, "restartPolicy": "always", "labels": {}, "image": "", "mounts": [], "networks": {}}),
+                        json.dumps({"id": "b" * 64, "restartPolicy": "unless-stopped", "labels": {"com.xiaomi-nas-plugin-hub.managed": "true"}, "image": "", "mounts": [], "networks": {}}),
+                        json.dumps({"id": "c" * 64, "restartPolicy": "no", "labels": {"io.xiaomi.pluginhub.managed": "true"}, "image": "", "mounts": [], "networks": {}}),
+                        json.dumps({"id": "d" * 64, "restartPolicy": "unless-stopped", "labels": {"com.docker.compose.project": "media-stack"}, "image": "", "mounts": [], "networks": {}}),
+                        json.dumps({"id": "e" * 64, "restartPolicy": "always", "labels": {}, "image": "", "mounts": [], "networks": {}}),
+                        json.dumps({"id": "f" * 64, "restartPolicy": "no", "labels": {}, "image": "", "mounts": [], "networks": {}}),
                     ]
                     return 0, "\n".join(lines) + "\n", ""
                 return 0, "", ""
@@ -2379,8 +2394,11 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, "\n".join(json.dumps(r) for r in rows), ""
                 if args[0] == "stats":
                     return 0, "", ""
-                if args[0] == "inspect":
-                    return 0, "\n".join(f"{cid}|always|<no value>|<no value>|<no value>" for cid in fake_engine.containers), ""
+                if args[:2] == ["container", "inspect"]:
+                    return 0, "\n".join(
+                        json.dumps({"id": cid, "restartPolicy": "always", "labels": {}, "image": "", "mounts": [], "networks": {}})
+                        for cid in fake_engine.containers
+                    ), ""
                 return 0, "", ""
 
             dk = DockerCtlBackend(
@@ -3159,6 +3177,24 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, row + "\n", ""
                 if exe == "docker" and len(cmd) > 1 and cmd[1] == "stats":
                     return 0, "", ""
+                if exe == "docker" and len(cmd) > 2 and cmd[1] == "container" and cmd[2] == "inspect":
+                    return (
+                        0,
+                        json.dumps({
+                            "id": "aaa111222333444",
+                            "restartPolicy": "unless-stopped",
+                            "labels": {"com.docker.compose.project": "media-app"},
+                            "image": "sha256:abc",
+                            "mounts": [],
+                            "networks": {},
+                            "state": {
+                                "Status": "running" if container_state["running"] else "exited",
+                                "Running": container_state["running"],
+                            },
+                        })
+                        + "\n",
+                        "",
+                    )
                 if exe == "docker" and len(cmd) > 1 and cmd[1] == "inspect":
                     return 0, "aaa111222333444|unless-stopped|media-app|false|false|sha256:abc\n", ""
                 if "compose" in cmd:
@@ -3182,7 +3218,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 http_long_op_wait_sec=2.0,
             )
             self.addCleanup(dk.close)
-            dk._probe_compose_engine = lambda: (  # type: ignore[method-assign]
+            dk._probe_compose_engine = lambda *, force=False: (  # type: ignore[method-assign]
                 {"available": True, "source": "native_plugin", "version": "v2.40.3"},
                 ["docker", "compose"],
                 "",
@@ -3359,6 +3395,541 @@ class DockerCtlBackendTest(unittest.TestCase):
             st_404, body_404 = _get_json(f"{base}/api/compose/stack?name=media-app")
             self.assertEqual(st_404, 404)
             self.assertEqual(body_404["errorCode"], "COMPOSE_STACK_NOT_FOUND")
+
+    def test_overview_dedupes_container_inspect_and_pending_upgrades_without_engine_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            orig_id = "1" * 64
+            new_id = "2" * 64
+            miot_id = "9" * 64
+            net_id = "a" * 64
+            ps_rows = [
+                {"ID": miot_id, "Names": "/miot_central", "Image": "registry.mi.com/miot:1.0", "State": "running", "Status": "Up 5d", "Ports": "host"},
+                {"ID": orig_id, "Names": "web-upgrade-bak-123456", "Image": "nginx:1.25", "State": "exited", "Status": "Exited (0)", "Ports": ""},
+                {"ID": new_id, "Names": "web", "Image": "nginx:1.27", "State": "running", "Status": "Up 1m", "Ports": "0.0.0.0:8080->80/tcp"},
+            ]
+            recorded: list[list[str]] = []
+            rec_lock = threading.Lock()
+
+            def runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                args = argv[1:]
+                with rec_lock:
+                    recorded.append(args)
+                if args[0] == "ps":
+                    return 0, "\n".join(json.dumps(r) for r in ps_rows) + "\n", ""
+                if args[0] == "stats":
+                    return 0, json.dumps({"Name": "web", "CPUPerc": "1.25%", "MemUsage": "32MiB / 3.7GiB"}) + "\n", ""
+                if args[:2] == ["container", "inspect"]:
+                    details = [
+                        {
+                            "id": miot_id,
+                            "restartPolicy": "always",
+                            "labels": {},
+                            "image": "sha256:miotimg",
+                            "mounts": [{"Type": "volume", "Name": "miot_vol"}],
+                            "networks": {"miot_net": {"NetworkID": net_id}},
+                            "state": {"Running": True, "Status": "running"},
+                        },
+                        {
+                            "id": orig_id,
+                            "restartPolicy": "unless-stopped",
+                            "labels": {},
+                            "image": "sha256:oldimg",
+                            "mounts": [{"Type": "volume", "Name": "web_data"}],
+                            "networks": {"bridge": {"NetworkID": "b" * 64}},
+                            "state": {"Running": False, "Status": "exited"},
+                        },
+                        {
+                            "id": new_id,
+                            "restartPolicy": "unless-stopped",
+                            "labels": {"com.docker.compose.project": "web-stack"},
+                            "image": "sha256:newimg",
+                            "mounts": [{"Type": "volume", "Name": "web_data"}],
+                            "networks": {"bridge": {"NetworkID": "b" * 64}},
+                            "state": {"Running": True, "Status": "running"},
+                        },
+                    ]
+                    return 0, "\n".join(json.dumps(d) for d in details) + "\n", ""
+                if args[0] == "images":
+                    return 0, json.dumps({"ID": "sha256:newimg", "Repository": "nginx", "Tag": "1.27", "Size": "40MB", "CreatedAt": "2026-01-01 00:00:00 +0000 UTC"}) + "\n", ""
+                if args[:2] == ["volume", "ls"]:
+                    return 0, "miot_vol\nweb_data\n", ""
+                if args[:2] == ["volume", "inspect"]:
+                    return 0, json.dumps([
+                        {"Name": "miot_vol", "Driver": "local", "Scope": "local"},
+                        {"Name": "web_data", "Driver": "local", "Scope": "local"},
+                    ]), ""
+                if args[:2] == ["network", "ls"]:
+                    return 0, f"{net_id}\n", ""
+                if args[:2] == ["network", "inspect"]:
+                    return 0, json.dumps([{"Id": net_id, "Name": "miot_net", "Driver": "bridge", "Scope": "local"}]), ""
+                return 0, "", ""
+
+            fake_engine = self._build_fake_engine({}, {})
+            dk = DockerCtlBackend(
+                state_dir=root / "state",
+                compose_dir=root / "compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=runner,
+                engine_client=fake_engine,
+            )
+            self.addCleanup(dk.close)
+            dk._save_container_upgrade_tx({
+                "transactionId": "dk-upg-abcdef012345",
+                "containerName": "web",
+                "backupContainerName": "web-upgrade-bak-123456",
+                "originalContainerId": orig_id,
+                "newContainerId": new_id,
+                "originalImage": "nginx:1.25",
+                "targetImage": "nginx:1.27",
+                "wasRunning": True,
+                "stage": "verifying",
+            })
+
+            with mock.patch.object(fake_engine, "inspect_container", side_effect=AssertionError("must not call engine.inspect_container")):
+                overview = dk.get_overview()
+
+            container_inspects = [c for c in recorded if c[:2] == ["container", "inspect"] or c[0] == "inspect"]
+            self.assertEqual(len(container_inspects), 1)
+            self.assertEqual(container_inspects[0][:2], ["container", "inspect"])
+            self.assertEqual(sum(c[0] == "ps" for c in recorded), 1)
+
+            ctrs = {c["name"]: c for c in overview["containers"]}
+            self.assertEqual((ctrs["miot_central"]["protectedSystem"], ctrs["miot_central"]["restartPolicy"]), (True, "always"))
+            self.assertEqual((ctrs["web"]["composeProject"], ctrs["web"]["restartPolicy"], ctrs["web"]["cpuPercent"]), ("web-stack", "unless-stopped", 1.25))
+            self.assertTrue(overview["images"][0]["inUse"])
+
+            vols = {v["name"]: v for v in overview["volumes"]}
+            self.assertTrue(vols["miot_vol"]["protected"])
+            self.assertEqual(vols["web_data"]["containers"], ["web", "web-upgrade-bak-123456"])
+            self.assertTrue(overview["networks"][0]["protected"])
+
+            pending = overview["pendingContainerUpgrades"]
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(
+                (pending[0]["backupExists"], pending[0]["newContainerExists"], pending[0]["newContainerRunning"], pending[0]["newContainerState"], pending[0]["canRollback"], pending[0]["canFinalize"]),
+                (True, True, True, "running", True, True),
+            )
+
+    def test_compose_engine_stat_keyed_cache_and_security_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            bin_dir = root / "bin"
+            bin_dir.mkdir(mode=0o755)
+            managed_bin = bin_dir / "docker-compose"
+            payload_bytes = b"\x7fELF" + b"\x00" * 64
+            managed_bin.write_bytes(payload_bytes)
+            managed_bin.chmod(0o755)
+            payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+
+            mono = [100.0]
+            version_calls = [0]
+
+            def runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                if argv[0] == str(managed_bin) and argv[1:] == ["version"]:
+                    version_calls[0] += 1
+                    return 0, "Docker Compose version v2.40.3\n", ""
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=root / "state",
+                compose_dir=root / "compose",
+                compose_bin_dir=bin_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=runner,
+                monotonic_clock=lambda: mono[0],
+                trusted_compose_sha256s=[payload_sha],
+                native_compose_plugin_finder=lambda: None,
+                external_compose_which=lambda: None,
+                host_privilege_euid_getter=lambda: 0,
+                overview_cache_ttl_sec=0.0,
+                compose_probe_cache_ttl_sec=30.0,
+            )
+            self.addCleanup(dk.close)
+
+            with mock.patch.object(
+                dockerctl_service,
+                "_sha256_regular_file",
+                wraps=dockerctl_service._sha256_regular_file,
+            ) as hash_spy:
+                ov1 = dk.get_overview()
+                ov2 = dk.get_overview()
+                self.assertTrue(ov1["composeEngine"]["available"])
+                self.assertEqual(ov1["composeEngine"]["source"], "managed_binary")
+                self.assertEqual(ov2["composeEngine"], ov1["composeEngine"])
+                self.assertEqual(hash_spy.call_count, 1)
+                self.assertEqual(version_calls[0], 1)
+
+                # Toggling host privilege immediately invalidates the stat-keyed cache.
+                _approve_host_privilege(dk.host_privilege)
+                dk.detect_compose_engine()
+                self.assertEqual(hash_spy.call_count, 2)
+                self.assertEqual(version_calls[0], 2)
+
+                # Changing file permission bits immediately bypasses cache and rejects insecure mode.
+                if os.name == "posix":
+                    managed_bin.chmod(0o777)
+                    bad_perm = dk.detect_compose_engine()
+                    self.assertFalse(bad_perm["managedTrusted"])
+                    self.assertFalse(bad_perm["available"])
+                    managed_bin.chmod(0o755)
+                    restored = dk.detect_compose_engine()
+                    self.assertTrue(restored["managedTrusted"])
+                    self.assertEqual(hash_spy.call_count, 3)
+
+                # Mutating file content triggers immediate re-verification and rejects tampered binary.
+                managed_bin.write_bytes(b"\x7fELF" + b"\x01" * 65)
+                tampered = dk.detect_compose_engine()
+                self.assertFalse(tampered["managedTrusted"])
+                self.assertFalse(tampered["available"])
+                self.assertEqual(hash_spy.call_count, 4)
+
+                # Restore trusted binary, verify once, then advance monotonic clock past TTL.
+                managed_bin.write_bytes(payload_bytes)
+                managed_bin.chmod(0o755)
+                self.assertTrue(dk.detect_compose_engine()["managedTrusted"])
+                self.assertEqual(hash_spy.call_count, 5)
+                mono[0] += 31.0
+                self.assertTrue(dk.detect_compose_engine()["managedTrusted"])
+                self.assertEqual(hash_spy.call_count, 6)
+
+    def test_overview_singleflight_coalescing_mutation_invalidation_and_parallel_latency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            ps_started = threading.Event()
+            ps_release = threading.Event()
+            ps_calls = [0]
+            vol_names = ["vol_a"]
+            active_probes = [0]
+            max_concurrent = [0]
+            probe_lock = threading.Lock()
+            delay_sec = 0.08
+            gate_ps = [True]
+
+            def runner(argv: list[str], _timeout: float) -> tuple[int, str, str]:
+                args = argv[1:]
+                if args[0] == "ps":
+                    with probe_lock:
+                        ps_calls[0] += 1
+                    if gate_ps[0]:
+                        ps_started.set()
+                        ps_release.wait(timeout=5.0)
+                    return 0, json.dumps({"ID": "a" * 64, "Names": "app1", "Image": "nginx:1.25", "State": "running", "Status": "Up", "Ports": ""}) + "\n", ""
+                if args[0] in ("stats", "images") or args[:2] in (["container", "inspect"], ["volume", "ls"], ["network", "ls"]):
+                    with probe_lock:
+                        active_probes[0] += 1
+                        if active_probes[0] > max_concurrent[0]:
+                            max_concurrent[0] = active_probes[0]
+                    try:
+                        time.sleep(delay_sec)
+                    finally:
+                        with probe_lock:
+                            active_probes[0] -= 1
+                if args[0] == "stats":
+                    return 0, json.dumps({"Name": "app1", "CPUPerc": "1.0%", "MemUsage": "16MiB / 3.7GiB"}) + "\n", ""
+                if args[:2] == ["container", "inspect"]:
+                    return 0, json.dumps({"id": "a" * 64, "restartPolicy": "always", "labels": {}, "image": "sha256:img1", "mounts": [], "networks": {}}) + "\n", ""
+                if args[0] == "images":
+                    return 0, json.dumps({"ID": "sha256:img1", "Repository": "nginx", "Tag": "1.25", "Size": "30MB", "CreatedAt": "2026-01-01 00:00:00 +0000 UTC"}) + "\n", ""
+                if args[:2] == ["volume", "ls"]:
+                    return 0, "\n".join(vol_names) + "\n", ""
+                if args[:2] == ["volume", "inspect"]:
+                    return 0, json.dumps([{"Name": n, "Driver": "local", "Scope": "local"} for n in vol_names]), ""
+                if args[:2] == ["volume", "create"]:
+                    vol_names.append(args[-1])
+                    return 0, args[-1], ""
+                if args[:2] == ["network", "ls"]:
+                    return 0, "b" * 64 + "\n", ""
+                if args[:2] == ["network", "inspect"]:
+                    return 0, json.dumps([{"Id": "b" * 64, "Name": "bridge", "Driver": "bridge", "Scope": "local"}]), ""
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=root / "state",
+                compose_dir=root / "compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=runner,
+                native_compose_plugin_finder=lambda: None,
+                external_compose_which=lambda: None,
+                overview_cache_ttl_sec=2.0,
+            )
+            self.addCleanup(dk.close)
+
+            # 1. Concurrent get_overview calls coalesce into a single backend probe pass.
+            with ThreadPoolExecutor(max_workers=4) as caller_pool:
+                futs = [caller_pool.submit(dk.get_overview) for _ in range(4)]
+                self.assertTrue(ps_started.wait(timeout=5.0))
+                time.sleep(0.03)
+                ps_release.set()
+                results = [f.result(timeout=5.0) for f in futs]
+
+            self.assertEqual(ps_calls[0], 1)
+            for res in results:
+                self.assertEqual(res["volumes"][0]["name"], "vol_a")
+
+            # 2. Immediate repeat within TTL hits cache without spawning subprocesses.
+            cached_res = dk.get_overview()
+            self.assertEqual(ps_calls[0], 1)
+            self.assertEqual(cached_res["volumes"][0]["name"], "vol_a")
+
+            # 3. Any mutation invalidates overview cache immediately so next read is fresh.
+            gate_ps[0] = False
+            dk.create_volume("vol_b")
+            ps_before = ps_calls[0]
+            t0 = time.monotonic()
+            fresh = dk.get_overview()
+            elapsed = time.monotonic() - t0
+            self.assertEqual(ps_calls[0], ps_before + 1)
+            self.assertEqual([v["name"] for v in fresh["volumes"]], ["vol_a", "vol_b"])
+
+            # 4. Simulated latency benchmark: 5 slow branches (5 * 0.08s = 0.40s serial)
+            # finish well under serial sum on the bounded 4-thread pool.
+            self.assertGreaterEqual(max_concurrent[0], 2)
+            self.assertLessEqual(max_concurrent[0], dockerctl_service.OVERVIEW_PROBE_WORKERS)
+            self.assertLess(elapsed, delay_sec * 4.0)
+
+    def test_container_inspect_format_is_slim_and_within_output_limit(self) -> None:
+        fmt = dockerctl_service._CONTAINER_INSPECT_FORMAT
+        self.assertNotIn("{{json .State}}", fmt)
+        self.assertNotIn("{{json .Config.Labels}}", fmt)
+        for field in (".State.Status", ".State.Running", ".State.Paused", ".State.Restarting", ".State.Dead"):
+            self.assertIn(field, fmt)
+        for label_key in (
+            "com.docker.compose.project",
+            "com.xiaomi-nas-plugin-hub.managed",
+            "io.xiaomi.pluginhub.managed",
+        ):
+            self.assertIn(label_key, fmt)
+
+        # Exercise the real run_docker_command subprocess 512 KiB output cap with 30 containers
+        # carrying large Health.Log entries and large unrelated labels.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            fake_docker = root / "fake-docker"
+            fake_docker.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:1] == ['ps']:\n"
+                "    for i in range(30):\n"
+                "        print(json.dumps({'ID': f'{i+1:064x}', 'Names': f'svc-{i}', 'Image': 'nginx:1.25', 'State': 'running', 'Status': 'Up 1h', 'Ports': ''}))\n"
+                "elif args[:2] == ['container', 'inspect']:\n"
+                "    fmt_arg = args[args.index('--format') + 1] if '--format' in args else ''\n"
+                "    ids = args[args.index('--') + 1:]\n"
+                "    big_log = 'health-output ' * 300\n"
+                "    big_label = 'x' * 2048\n"
+                "    for idx, cid in enumerate(ids):\n"
+                "        if '{{json .State}}' in fmt_arg:\n"
+                "            state = {'Status': 'running', 'Running': True, 'Paused': False, 'Restarting': False, 'Dead': False, 'Health': {'Status': 'healthy', 'Log': [{'Output': big_log} for _ in range(5)]}}\n"
+                "        else:\n"
+                "            state = {'Status': 'running', 'Running': True, 'Paused': False, 'Restarting': False, 'Dead': False}\n"
+                "        if '{{json .Config.Labels}}' in fmt_arg:\n"
+                "            labels = {'com.docker.compose.project': 'stack', 'huge.label': big_label}\n"
+                "        else:\n"
+                "            labels = {'com.docker.compose.project': 'stack', 'com.xiaomi-nas-plugin-hub.managed': '', 'io.xiaomi.pluginhub.managed': ''}\n"
+                "        print(json.dumps({'id': cid, 'restartPolicy': 'unless-stopped', 'labels': labels, 'image': 'sha256:img1', 'mounts': [], 'networks': {}, 'state': state}))\n"
+                "elif args[:1] in (['stats'], ['images']):\n"
+                "    pass\n"
+                "elif args[:2] in (['volume', 'ls'], ['network', 'ls']):\n"
+                "    pass\n",
+                encoding="utf-8",
+            )
+            fake_docker.chmod(0o755)
+            dk = DockerCtlBackend(
+                docker_bin=str(fake_docker),
+                state_dir=root / "state",
+                compose_dir=root / "compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                native_compose_plugin_finder=lambda: None,
+                external_compose_which=lambda: None,
+                overview_cache_ttl_sec=0.0,
+            )
+            self.addCleanup(dk.close)
+            overview = dk.get_overview()
+            self.assertEqual(len(overview["containers"]), 30)
+            self.assertTrue(all(c["composeProject"] == "stack" for c in overview["containers"]))
+
+    def test_overview_container_inspect_failure_does_not_retry_within_same_pass(self) -> None:
+        cid = "c" * 64
+        for case_name, has_volume, inspect_behavior, expected_code in (
+            (
+                "timeout_with_volume",
+                True,
+                lambda: (_ for _ in ()).throw(SecurityBoundaryError("PULL_TIMEOUT", "inspect timeout", 504)),
+                "PULL_TIMEOUT",
+            ),
+            (
+                "timeout_without_volume",
+                False,
+                lambda: (_ for _ in ()).throw(SecurityBoundaryError("COMMAND_TIMEOUT", "inspect timeout", 504)),
+                None,
+            ),
+            (
+                "nonzero_rc_with_volume",
+                True,
+                lambda: (1, "", "Cannot connect to the Docker daemon"),
+                "DAEMON_UNAVAILABLE",
+            ),
+            (
+                "invalid_json_with_volume",
+                True,
+                lambda: (0, "{not-valid-json\n", ""),
+                "INVALID_DOCKER_INVENTORY",
+            ),
+        ):
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pool_mount = root / "pool0"
+                (pool_mount / "u10001" / "data").mkdir(parents=True)
+                inspect_calls: list[tuple[list[str], float]] = []
+
+                def runner(argv: list[str], timeout: float) -> tuple[int, str, str]:
+                    args = argv[1:]
+                    if args[:1] == ["ps"]:
+                        return 0, json.dumps({"ID": cid, "Names": "app1", "Image": "nginx:1.25", "State": "running", "Status": "Up", "Ports": ""}) + "\n", ""
+                    if args[:2] == ["container", "inspect"]:
+                        inspect_calls.append((args, timeout))
+                        return inspect_behavior()
+                    if args[:2] == ["volume", "ls"]:
+                        return 0, ("vol_a\n" if has_volume else ""), ""
+                    if args[:2] == ["volume", "inspect"]:
+                        return 0, json.dumps([{"Name": "vol_a", "Driver": "local", "Scope": "local"}]), ""
+                    if args[:2] == ["network", "ls"]:
+                        return 0, "", ""
+                    return 0, "", ""
+
+                dk = DockerCtlBackend(
+                    state_dir=root / "state",
+                    compose_dir=root / "compose",
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    cmd_runner=runner,
+                    native_compose_plugin_finder=lambda: None,
+                    external_compose_which=lambda: None,
+                    overview_cache_ttl_sec=0.0,
+                )
+                self.addCleanup(dk.close)
+
+                if expected_code is not None:
+                    with self.assertRaises(SecurityBoundaryError) as ctx:
+                        dk.get_overview()
+                    self.assertEqual(ctx.exception.code, expected_code)
+                else:
+                    overview = dk.get_overview()
+                    self.assertEqual(len(overview["containers"]), 1)
+                    self.assertEqual(overview["containers"][0]["restartPolicy"], "no")
+                    self.assertEqual(overview["volumes"], [])
+                # Must execute container inspect at most once per cold overview refresh.
+                self.assertEqual(len(inspect_calls), 1)
+
+    def test_compose_engine_manual_refresh_bypasses_cache_and_backfills(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            bin_dir = root / "bin"
+            bin_dir.mkdir(parents=True)
+            managed_bin = bin_dir / "docker-compose"
+            payload_bytes = b"\x7fELF" + b"\x00" * 64
+            managed_bin.write_bytes(payload_bytes)
+            managed_bin.chmod(0o755)
+            payload_sha = hashlib.sha256(payload_bytes).hexdigest()
+
+            mono = [100.0]
+            cli_healthy = [False]
+            version_calls = [0]
+
+            def runner(argv: list[str], timeout: float) -> tuple[int, str, str]:
+                if argv == [str(managed_bin), "version"]:
+                    version_calls[0] += 1
+                    if not cli_healthy[0]:
+                        return 1, "", "transient cli failure"
+                    return 0, "Docker Compose version v2.40.3\n", ""
+                return 0, "", ""
+
+            dk = DockerCtlBackend(
+                state_dir=root / "state",
+                compose_dir=root / "compose",
+                compose_bin_dir=bin_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=runner,
+                monotonic_clock=lambda: mono[0],
+                trusted_compose_sha256s=[payload_sha],
+                native_compose_plugin_finder=lambda: None,
+                external_compose_which=lambda: None,
+                host_privilege_euid_getter=lambda: 0,
+                compose_probe_cache_ttl_sec=30.0,
+            )
+            self.addCleanup(dk.close)
+
+            ui_dir = root / "dk-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            srv = DockerCtlHTTPServer(("127.0.0.1", 0), backend=dk, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
+            start_test_server(srv)
+            try:
+                toks = _bootstrap_http_tokens(srv.server_address[1])
+                hdrs = {"X-Dockerctl-Session": toks["sess"]}
+
+                # t=0: overview probes Compose while CLI transiently fails (populates 1.5s overview cache).
+                st_ov0, b_ov0 = _http_get_json(f"{toks['base']}/api/overview", hdrs)
+                self.assertEqual(st_ov0, 200)
+                self.assertFalse(b_ov0["composeEngine"]["available"])
+                self.assertEqual(version_calls[0], 1)
+
+                # CLI recovers while binary file identity remains unchanged.
+                cli_healthy[0] = True
+                mono[0] = 101.0
+
+                # Default GET /api/compose/engine still reuses the 30s cache.
+                st_cached, b_cached = _http_get_json(f"{toks['base']}/api/compose/engine", hdrs)
+                self.assertEqual(st_cached, 200)
+                self.assertFalse(b_cached["composeEngine"]["available"])
+                self.assertEqual(version_calls[0], 1)
+
+                # Manual re-detect (?refresh=1) bypasses cache, succeeds immediately, backfills compose cache,
+                # and invalidates the outer overview cache.
+                st_ref, b_ref = _http_get_json(f"{toks['base']}/api/compose/engine?refresh=1", hdrs)
+                self.assertEqual(st_ref, 200)
+                self.assertTrue(b_ref["composeEngine"]["available"])
+                self.assertEqual(b_ref["composeEngine"]["source"], "managed_binary")
+                self.assertEqual(b_ref["composeEngine"]["version"], "v2.40.3")
+                self.assertEqual(version_calls[0], 2)
+
+                # t=1.25 (still within the default 1.5s overview TTL from t=0):
+                # GET /api/overview must reflect available=True without re-probing Compose version.
+                mono[0] = 101.25
+                st_ov1, b_ov1 = _http_get_json(f"{toks['base']}/api/overview", hdrs)
+                self.assertEqual(st_ov1, 200)
+                self.assertTrue(b_ov1["composeEngine"]["available"])
+                self.assertEqual(b_ov1["composeEngine"]["source"], "managed_binary")
+                self.assertEqual(version_calls[0], 2)
+
+                # t=2 (still within 30s Compose TTL): subsequent normal reads continue hitting the backfilled cache.
+                mono[0] = 102.0
+                st_norm, b_norm = _http_get_json(f"{toks['base']}/api/compose/engine", hdrs)
+                self.assertEqual(st_norm, 200)
+                self.assertTrue(b_norm["composeEngine"]["available"])
+                self.assertEqual(version_calls[0], 2)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

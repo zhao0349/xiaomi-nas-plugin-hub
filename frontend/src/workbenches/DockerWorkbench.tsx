@@ -928,6 +928,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       signal?: AbortSignal;
       clearNoticeOnSuccess?: boolean;
       showSpinner?: boolean;
+      forceRefresh?: boolean;
     }) => {
       if (typeof window === 'undefined') {
         return false;
@@ -957,7 +958,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       try {
         const res = await workbenchApiGet<{ ok?: boolean; composeEngine?: unknown; error?: string }>(
           ctx,
-          '/api/compose/engine',
+          opts?.forceRefresh ? '/api/compose/engine?refresh=1' : '/api/compose/engine',
           { timeoutMs: 8000, signal: controller.signal },
         );
         if (controller.signal.aborted || seq !== composeEngineSeqRef.current || !mountedRef.current) {
@@ -4248,7 +4249,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     type="button"
                     className="hg-btn"
                     disabled={refreshingComposeEngine || Boolean(activeComposeEngineOp) || mutationBusy}
-                    onClick={() => void fetchLiveComposeEngine({ showSpinner: true })}
+                    onClick={() => void fetchLiveComposeEngine({ showSpinner: true, forceRefresh: true })}
                     data-testid="docker-compose-engine-refresh-btn"
                   >
                     <HyperGlassIcon
