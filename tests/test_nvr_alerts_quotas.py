@@ -189,6 +189,37 @@ class NvrAlertManagerTests(unittest.TestCase):
             self.assertNotIn("mainUrl", item)
             self.assertNotIn("rtsp://", json.dumps(item, ensure_ascii=False))
 
+    def test_default_alert_policy_enables_faults_only_and_allows_opt_in(self):
+        self.assertTrue(DEFAULT_ALERT_CONFIG["enabled"])
+        self.assertTrue(DEFAULT_ALERT_CONFIG["engineExit"])
+        self.assertTrue(DEFAULT_ALERT_CONFIG["cameraOffline"])
+        self.assertFalse(DEFAULT_ALERT_CONFIG["motionDetected"])
+        self.assertFalse(DEFAULT_ALERT_CONFIG["storageQuota"])
+
+        reporter = _FakeNotificationReporter()
+        cfg = dict(DEFAULT_ALERT_CONFIG)
+        mgr = NvrAlertManager(
+            lambda: cfg,
+            notification_reporter=reporter,
+            async_webhook=False,
+        )
+        # Routine motion and quota notifications are disabled by default.
+        self.assertFalse(mgr.notify_motion_detected("cam-1", "客厅", started_at="2026-12-30T12:00:00Z"))
+        self.assertFalse(mgr.notify_storage_quota_pruned(removed_count=2, freed_bytes=2048, reason="quota"))
+        self.assertEqual(len(reporter.events), 0)
+
+        # Fault alerts and their recovery remain enabled by default.
+        self.assertTrue(mgr.notify_engine_exit(1, "crash"))
+        self.assertTrue(mgr.notify_engine_recovered())
+        self.assertEqual(len(reporter.events), 2)
+
+        # Opting in enables motion and storage quota notifications.
+        cfg["motionDetected"] = True
+        cfg["storageQuota"] = True
+        self.assertTrue(mgr.notify_motion_detected("cam-1", "客厅", started_at="2026-12-30T12:05:00Z"))
+        self.assertTrue(mgr.notify_storage_quota_pruned(removed_count=2, freed_bytes=2048, reason="quota"))
+        self.assertEqual(len(reporter.events), 4)
+
 
 class NvrQuotaAndEngineTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -704,6 +735,60 @@ class NvrQuotaAndEngineTests(unittest.TestCase):
         self.assertTrue(Path(p2).exists(), "id=2 became locked mid-pass and must be preserved")
         self.assertTrue(Path(p3).exists(), "id=3 must be skipped after retention read error")
         self.assertTrue(Path(p4).exists(), "id=4 must be preserved")
+
+    def test_alert_defaults_for_fresh_install_upgrade_and_explicit_user_config(self):
+        # 1. Fresh install defaults: fault alerts enabled, motion & routine quota disabled.
+        fresh_alerts = self.engine.alerts_config()
+        self.assertEqual(fresh_alerts["enabled"], True)
+        self.assertEqual(fresh_alerts["engineExit"], True)
+        self.assertEqual(fresh_alerts["cameraOffline"], True)
+        self.assertEqual(fresh_alerts["motionDetected"], False)
+        self.assertEqual(fresh_alerts["storageQuota"], False)
+
+        # 2. Upgrade from legacy config.json without an "alerts" key applies the same defaults.
+        legacy_dir = self.base / "legacy_state"
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "recordingDir": "/nas/pool0/u01/data/clips",
+                    "retentionDays": 30,
+                    "diskThresholdPercent": 85,
+                    "cameras": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        upgraded = nvr_engine.ManagedNvrEngine(legacy_dir, self.sandbox, self.binary)
+        self.addCleanup(upgraded.close)
+        upgraded_alerts = upgraded.alerts_config()
+        self.assertEqual(upgraded_alerts["enabled"], True)
+        self.assertEqual(upgraded_alerts["engineExit"], True)
+        self.assertEqual(upgraded_alerts["cameraOffline"], True)
+        self.assertEqual(upgraded_alerts["motionDetected"], False)
+        self.assertEqual(upgraded_alerts["storageQuota"], False)
+
+        # 3. Existing explicit user config is preserved across restarts.
+        upgraded.configure_alerts(
+            {
+                "enabled": True,
+                "engineExit": False,
+                "cameraOffline": True,
+                "motionDetected": True,
+                "storageQuota": True,
+                "cooldownMinutes": 15,
+            }
+        )
+        upgraded.close()
+        reloaded = nvr_engine.ManagedNvrEngine(legacy_dir, self.sandbox, self.binary)
+        self.addCleanup(reloaded.close)
+        reloaded_alerts = reloaded.alerts_config()
+        self.assertEqual(reloaded_alerts["enabled"], True)
+        self.assertEqual(reloaded_alerts["engineExit"], False)
+        self.assertEqual(reloaded_alerts["cameraOffline"], True)
+        self.assertEqual(reloaded_alerts["motionDetected"], True)
+        self.assertEqual(reloaded_alerts["storageQuota"], True)
+        self.assertEqual(reloaded_alerts["cooldownMinutes"], 15)
 
 
 if __name__ == "__main__":

@@ -38,8 +38,8 @@ DEFAULT_ALERT_CONFIG: dict[str, Any] = {
     "enabled": True,
     "engineExit": True,
     "cameraOffline": True,
-    "motionDetected": True,
-    "storageQuota": True,
+    "motionDetected": False,
+    "storageQuota": False,
     "cooldownMinutes": 5,
     "webhookUrl": "",
 }

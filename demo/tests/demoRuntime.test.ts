@@ -3577,11 +3577,15 @@ test('NVR demo mock supports alerts/webhook validation, maxArchiveGb, per-camera
   const router = new DemoBackendRouter();
   const base = '/demo/nvr/api/';
 
-  // Initial state includes alerts config, maxArchiveGb, and cam-living retentionDays.
+  // Initial state includes alerts config (fault-only defaults), maxArchiveGb, and cam-living retentionDays.
   const stateResp = await (await router.handleFetch(base + 'state')).json();
   assert.equal(stateResp.ok, true);
   assert.equal(stateResp.storage.maxArchiveGb, 500);
   assert.equal(stateResp.alerts.enabled, true);
+  assert.equal(stateResp.alerts.engineExit, true);
+  assert.equal(stateResp.alerts.cameraOffline, true);
+  assert.equal(stateResp.alerts.motionDetected, false);
+  assert.equal(stateResp.alerts.storageQuota, false);
   const living = stateResp.cameras.find((c: { id: string }) => c.id === 'cam-living');
   assert.equal(living.retentionDays, 14);
 

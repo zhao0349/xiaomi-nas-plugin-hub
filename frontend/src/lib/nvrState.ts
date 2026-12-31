@@ -95,7 +95,7 @@ export const DEFAULT_NVR_ALERTS_CONFIG: NvrAlertsConfig = {
   engineExit: true,
   cameraOffline: true,
   motionDetected: false,
-  storageQuota: true,
+  storageQuota: false,
   cooldownMinutes: 5,
   webhookUrl: '',
 };
