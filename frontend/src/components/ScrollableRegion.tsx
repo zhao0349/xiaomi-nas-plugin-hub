@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { HTMLAttributes, ReactNode, Ref } from 'react';
+import React, { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
+import type { HTMLAttributes, ReactNode } from 'react';
 
 export type ScrollableRegionTag = 'div' | 'p' | 'code';
 
@@ -30,15 +30,6 @@ const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffec
 export function isElementOverflowing(el: OverflowMetrics | null | undefined): boolean {
   if (!el) return false;
   return el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth;
-}
-
-export function assignRef<T>(ref: Ref<T> | undefined, value: T | null): void {
-  if (!ref) return;
-  if (typeof ref === 'function') {
-    ref(value);
-  } else {
-    (ref as { current: T | null }).current = value;
-  }
 }
 
 export function observeElementOverflow(
@@ -99,10 +90,7 @@ export const ScrollableRegion = React.forwardRef<HTMLElement, ScrollableRegionPr
     const localRef = useRef<HTMLElement | null>(null);
     const [overflowing, setOverflowing] = useState(false);
 
-    const handleRef = useCallback((node: HTMLElement | null) => {
-      localRef.current = node;
-      assignRef(forwardedRef, node);
-    }, [forwardedRef]);
+    useImperativeHandle(forwardedRef, () => localRef.current as HTMLElement, [as]);
 
     useIsomorphicLayoutEffect(() => {
       const node = localRef.current;
@@ -119,7 +107,7 @@ export const ScrollableRegion = React.forwardRef<HTMLElement, ScrollableRegionPr
       as,
       {
         ...rest,
-        ref: handleRef,
+        ref: localRef,
         className: combinedClassName,
         ...getScrollableRegionAriaProps(overflowing, label),
       },

@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
   ScrollableRegion,
-  assignRef,
   getScrollableRegionAriaProps,
   isElementOverflowing,
   observeElementOverflow,
@@ -72,18 +73,147 @@ test('observeElementOverflow measures on mount, reacts to ResizeObserver changes
   assert.doesNotThrow(() => noopCleanup());
 });
 
-test('assignRef forwards DOM nodes and unmount nulls to callback refs and RefObjects', () => {
-  const fakeNode = { tagName: 'CODE' } as unknown as HTMLElement;
-  const seen: Array<HTMLElement | null> = [];
-  assignRef((node) => { seen.push(node); }, fakeNode);
-  assignRef((node) => { seen.push(node); }, null);
-  assert.deepEqual(seen, [fakeNode, null]);
+async function withMinimalDom(run: (container: HTMLElement) => void): Promise<void> {
+  const g = globalThis as Record<string, unknown>;
+  const prevWindow = g.window;
+  const prevDocument = g.document;
 
-  const refObj: React.RefObject<HTMLElement | null> = { current: null };
-  assignRef(refObj, fakeNode);
-  assert.equal(refObj.current, fakeNode);
-  assignRef(refObj, null);
-  assert.equal(refObj.current, null);
+  const createNode = (tagName: string) => {
+    const node: Record<string, unknown> = {
+      nodeType: 1,
+      tagName: tagName.toUpperCase(),
+      nodeName: tagName.toUpperCase(),
+      namespaceURI: 'http://www.w3.org/1999/xhtml',
+      childNodes: [] as Array<Record<string, unknown>>,
+      parentNode: null as Record<string, unknown> | null,
+      style: {},
+      attributes: new Map<string, string>(),
+      scrollHeight: 0,
+      clientHeight: 0,
+      scrollWidth: 0,
+      clientWidth: 0,
+      appendChild(child: Record<string, unknown>) {
+        child.parentNode = this;
+        (this.childNodes as Array<Record<string, unknown>>).push(child);
+        return child;
+      },
+      removeChild(child: Record<string, unknown>) {
+        const list = this.childNodes as Array<Record<string, unknown>>;
+        const idx = list.indexOf(child);
+        if (idx >= 0) list.splice(idx, 1);
+        child.parentNode = null;
+        return child;
+      },
+      insertBefore(child: Record<string, unknown>, ref: Record<string, unknown> | null) {
+        child.parentNode = this;
+        const list = this.childNodes as Array<Record<string, unknown>>;
+        const idx = ref ? list.indexOf(ref) : -1;
+        if (idx >= 0) list.splice(idx, 0, child);
+        else list.push(child);
+        return child;
+      },
+      setAttribute(k: string, v: string) {
+        (this.attributes as Map<string, string>).set(k, String(v));
+      },
+      removeAttribute(k: string) {
+        (this.attributes as Map<string, string>).delete(k);
+      },
+      addEventListener() {},
+      removeEventListener() {},
+      set textContent(v: string) {
+        this.childNodes = v ? [{ nodeType: 3, nodeValue: v }] : [];
+      },
+      get textContent() {
+        return (this.childNodes as Array<{ nodeValue?: string }>).map((c) => c.nodeValue ?? '').join('');
+      },
+    };
+    return node;
+  };
+
+  const win: Record<string, unknown> = { HTMLIFrameElement: class HTMLIFrameElement {} };
+  const doc: Record<string, unknown> = {
+    nodeType: 9,
+    activeElement: null,
+    defaultView: win,
+    createElement: (tag: string) => {
+      const el = createNode(tag);
+      el.ownerDocument = doc;
+      return el;
+    },
+    createTextNode: (text: string) => ({ nodeType: 3, nodeValue: text, ownerDocument: doc }),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  win.document = doc;
+
+  g.window = win;
+  g.document = doc;
+
+  try {
+    run((doc.createElement as (tag: string) => unknown)('div') as HTMLElement);
+    // React's scheduler uses setImmediate in Node; drain pending immediate callbacks before restoring globals.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  } finally {
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+    if (prevDocument === undefined) delete g.document;
+    else g.document = prevDocument;
+  }
+}
+
+test('ScrollableRegion preserves React 19 callback ref cleanup (invoked once on unmount and on tag change) and updates RefObject refs', async () => {
+  await withMinimalDom((container) => {
+    const root = createRoot(container);
+    const seenTags: Array<string | null> = [];
+    const cleanupCounts: number[] = [];
+
+    const callbackRef = (node: HTMLElement | null) => {
+      seenTags.push(node ? node.tagName : null);
+      const idx = cleanupCounts.length;
+      cleanupCounts.push(0);
+      return () => {
+        cleanupCounts[idx] += 1;
+      };
+    };
+
+    flushSync(() => {
+      root.render(
+        React.createElement(ScrollableRegion, { as: 'div', label: '错误详情', ref: callbackRef }, '短消息'),
+      );
+    });
+    assert.deepEqual(seenTags, ['DIV']);
+    assert.deepEqual(cleanupCounts, [0]);
+
+    flushSync(() => {
+      root.render(
+        React.createElement(ScrollableRegion, { as: 'code', label: '授权链接', ref: callbackRef }, 'https://example.test'),
+      );
+    });
+    assert.deepEqual(seenTags, ['DIV', 'CODE']);
+    assert.deepEqual(cleanupCounts, [1, 0]);
+
+    flushSync(() => {
+      root.unmount();
+    });
+    assert.deepEqual(seenTags, ['DIV', 'CODE']);
+    assert.deepEqual(cleanupCounts, [1, 1]);
+
+    // Also verify RefObject forwarding sets the DOM node on mount and clears it on unmount.
+    const refObj = React.createRef<HTMLElement>();
+    const root2 = createRoot(container);
+    flushSync(() => {
+      root2.render(
+        React.createElement(ScrollableRegion, { as: 'code', label: '授权链接', ref: refObj }, 'https://example.test'),
+      );
+    });
+    assert.equal(refObj.current?.tagName, 'CODE');
+
+    flushSync(() => {
+      root2.unmount();
+    });
+    assert.equal(refObj.current, null);
+  });
 });
 
 test('getScrollableRegionAriaProps applies tabIndex, role, and aria-label only when overflowing', () => {
