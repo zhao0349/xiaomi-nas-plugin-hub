@@ -3932,8 +3932,9 @@ test('labeled buttons use SrOnly context spans and count badges hide decorative 
     onConfirm: noop,
   }));
   const copyBtn = folderHtml.match(/<button[^>]*data-testid="folder-browser-copy-btn"[^>]*>.*?<\/button>/)?.[0] ?? '';
-  assert.doesNotMatch(copyBtn, /\baria-label=/);
-  assert.ok(copyBtn.includes('<span class="hg-folder-btn-label">复制路径</span><span class="hg-sr-only">（当前目录）</span>'));
+  assert.match(copyBtn, /\baria-label="复制路径（当前目录）"/);
+  assert.ok(copyBtn.includes('<span class="hg-folder-btn-label">复制路径</span>'));
+  assert.doesNotMatch(copyBtn, /hg-sr-only/);
 
   const monitorHtml = renderToStaticMarkup(React.createElement(OfficialAppsMonitor, {
     apps: [

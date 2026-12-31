@@ -136,6 +136,26 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
     def check_focus(selector):
         wait(f'!!{select(selector)} && r.activeElement === {select(selector)}')
 
+    def ax_name(selector):
+        res = cdp.call('Runtime.evaluate', {
+            'expression': f"(document.body?.shadowRoot || document).querySelector({json.dumps(selector)})",
+            'returnByValue': False,
+        })
+        object_id = (res.get('result') or {}).get('objectId')
+        assert object_id, f'Element not found for AX name check: {selector}'
+        try:
+            tree = cdp.call('Accessibility.getPartialAXTree', {
+                'objectId': object_id,
+                'fetchRelatives': False,
+            })
+            nodes = tree.get('nodes') or []
+            for node in nodes:
+                if not node.get('ignored'):
+                    return str((node.get('name') or {}).get('value') or '')
+            raise AssertionError(f'No non-ignored AX node for {selector}: {nodes}')
+        finally:
+            cdp.call('Runtime.releaseObject', {'objectId': object_id})
+
     def click_tab(group, label):
         tabs = select(f'[role=tablist][aria-label="{group}"]')
         js(f'[...{tabs}.querySelectorAll("[role=tab]")].find(t=>'
@@ -222,6 +242,37 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
                 wait("q('[data-testid=folder-browser-dialog]')?.textContent.includes('请手动复制路径')")
             check_focus(target)
             assert js('window.fallbackCopies') == attempts, f'unexpected number of fallback copies after {key}'
+
+        # Copy-path button must keep a full accessible name with action verb before and
+        # after click at both 360px (label visible) and 359px (label hidden via CSS).
+        js("""(Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+              writeText:()=>Promise.resolve()
+            }}), true)""")
+        for width, expect_hidden in ((360, False), (359, True)):
+            cdp.call('Emulation.setDeviceMetricsOverride', {
+                'width': width, 'height': 844, 'deviceScaleFactor': 1, 'mobile': True,
+            })
+            js("q('#open-folder').click()")
+            copy_btn = '[data-testid=folder-browser-copy-btn]'
+            wait(f'!!{select(copy_btn)} && !{select(copy_btn)}.disabled')
+            wait(f"(getComputedStyle({select(copy_btn + ' .hg-folder-btn-label')}).display === 'none') === {str(expect_hidden).lower()}")
+            before_name = ax_name(copy_btn)
+            assert before_name == '复制路径（当前目录）', f'{filename}@{width}px before copy: {before_name!r}'
+            if not expect_hidden:
+                visible_before = js(f"{select(copy_btn + ' .hg-folder-btn-label')}.textContent.trim()")
+                assert before_name.startswith(visible_before), f'{filename}@{width}px label mismatch: {visible_before!r} vs {before_name!r}'
+            js(f'{select(copy_btn)}.click()')
+            wait(f"{select(copy_btn)}?.getAttribute('data-copied') === 'true'")
+            after_name = ax_name(copy_btn)
+            assert after_name == '已复制当前目录路径', f'{filename}@{width}px after copy: {after_name!r}'
+            if not expect_hidden:
+                visible_after = js(f"{select(copy_btn + ' .hg-folder-btn-label')}.textContent.trim()")
+                assert after_name.startswith(visible_after), f'{filename}@{width}px copied label mismatch: {visible_after!r} vs {after_name!r}'
+            js("q('[data-testid=folder-browser-close]').click()")
+            wait("!q('[data-testid=folder-browser-dialog]')")
+        cdp.call('Emulation.setDeviceMetricsOverride', {
+            'width': 390, 'height': 844, 'deviceScaleFactor': 1, 'mobile': True,
+        })
 
         # Closing and moving to another control can happen before the next frame.
         # A delayed focus retry must not undo the second action.
