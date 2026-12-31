@@ -11,6 +11,8 @@ export interface ProgressBarProps {
   ariaLabel: string;
   barId?: string;
   showHeader?: boolean;
+  trackOnly?: boolean;
+  fillTestId?: string;
   className?: string;
 }
 
@@ -20,11 +22,40 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
   ariaLabel,
   barId,
   showHeader = false,
+  trackOnly = false,
+  fillTestId,
   className = '',
 }) => {
   const resolvedModel =
     providedModel ??
     deriveProgressBarModel(spec ?? { kind: 'capacity', percent: 0 });
+
+  const track = (
+    <div
+      className={`hg-progress-track hg-progress-track-${resolvedModel.kind}${trackOnly && className ? ` ${className}` : ''}`}
+      role="progressbar"
+      aria-label={ariaLabel}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={Math.round(resolvedModel.fillPercent)}
+      aria-valuetext={
+        resolvedModel.statusLabel
+          ? `${resolvedModel.valueLabel} (${resolvedModel.statusLabel})`
+          : resolvedModel.valueLabel
+      }
+    >
+      <div
+        id={barId}
+        className={`hg-progress-fill hg-progress-tone-${resolvedModel.tone}`}
+        style={{ width: `${resolvedModel.fillPercent.toFixed(1)}%` }}
+        data-testid={fillTestId}
+      />
+    </div>
+  );
+
+  if (trackOnly) {
+    return track;
+  }
 
   return (
     <div className={`hg-progress-wrap ${className}`.trim()}>
@@ -40,25 +71,7 @@ export const ProgressBar: React.FC<ProgressBarProps> = ({
           )}
         </div>
       )}
-      <div
-        className={`hg-progress-track hg-progress-track-${resolvedModel.kind}`}
-        role="progressbar"
-        aria-label={ariaLabel}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={Math.round(resolvedModel.fillPercent)}
-        aria-valuetext={
-          resolvedModel.statusLabel
-            ? `${resolvedModel.valueLabel} (${resolvedModel.statusLabel})`
-            : resolvedModel.valueLabel
-        }
-      >
-        <div
-          id={barId}
-          className={`hg-progress-fill hg-progress-tone-${resolvedModel.tone}`}
-          style={{ width: `${resolvedModel.fillPercent.toFixed(1)}%` }}
-        />
-      </div>
+      {track}
       {resolvedModel.captionLabel && (
         <div className="hg-progress-caption tabular-nums">{resolvedModel.captionLabel}</div>
       )}

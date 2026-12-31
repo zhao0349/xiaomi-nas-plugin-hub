@@ -899,6 +899,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       signal?: AbortSignal;
       clearNoticeOnSuccess?: boolean;
       showSpinner?: boolean;
+      forceRefresh?: boolean;
     }) => {
       if (typeof window === 'undefined') {
         return false;
@@ -928,7 +929,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       try {
         const res = await workbenchApiGet<{ ok?: boolean; composeEngine?: unknown; error?: string }>(
           ctx,
-          '/api/compose/engine',
+          opts?.forceRefresh ? '/api/compose/engine?refresh=1' : '/api/compose/engine',
           { timeoutMs: 8000, signal: controller.signal },
         );
         if (controller.signal.aborted || seq !== composeEngineSeqRef.current || !mountedRef.current) {
@@ -3749,6 +3750,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 <button
                   type="button"
                   className="hg-btn hg-btn-sm"
+                  aria-expanded={hostPrivPanelOpen}
+                  aria-controls="docker-host-privilege-panel-content"
                   onClick={() => setHostPrivPanelOpen((prev) => !prev)}
                   data-testid="docker-host-privilege-panel-toggle"
                 >
@@ -3756,7 +3759,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 </button>
               </div>
               {hostPrivPanelOpen ? (
-                <div className="hg-workbench-stack" style={{ marginTop: 10 }}>
+                <div id="docker-host-privilege-panel-content" className="hg-workbench-stack" style={{ marginTop: 10 }}>
                   <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
                     开启后将允许在 Compose 中使用特权模式（privileged）、宿主机网络与命名空间、硬件设备直通、内核能力（cap_add）、数据池外目录挂载，以及自定义来源的 Compose 引擎。每次高权限部署前仍会弹出二次风险核对；/data/docker、/nas/pool0/*/bak 与 miot_central 系统核心容器始终禁止触碰。
                   </p>
@@ -3952,7 +3955,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                             type="button"
                             className="hg-btn"
                             disabled={refreshingComposeEngine || Boolean(activeComposeEngineOp) || mutationBusy}
-                            onClick={() => void fetchLiveComposeEngine({ showSpinner: true })}
+                            onClick={() => void fetchLiveComposeEngine({ showSpinner: true, forceRefresh: true })}
                             data-testid="docker-compose-engine-refresh-btn"
                           >
                             <HyperGlassIcon
@@ -4072,7 +4075,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 >
                   <div className="hg-wb-toolbar">
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-                      <h4 className="hg-dm-panel-title">已部署 Compose 栈</h4>
+                      <h2 className="hg-dm-panel-title">已部署 Compose 栈</h2>
                       <span
                         className="hg-dm-status-pill hg-pill-neutral hg-tabular-nums"
                         data-testid="docker-compose-stacks-count"
@@ -4155,11 +4158,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             <div className="hg-modal-info-box hg-compose-editor-card">
               <div className="hg-wb-toolbar">
                 <div>
-                  <h4 className="hg-dm-panel-title">
+                  <h2 className="hg-dm-panel-title">
                     {composeStackName.trim()
                       ? `${composeStackName.trim()} · docker-compose.yml`
                       : 'Compose 编排配置 · docker-compose.yml'}
-                  </h4>
+                  </h2>
                 </div>
                 <div className="hg-wb-actions">
                   <button

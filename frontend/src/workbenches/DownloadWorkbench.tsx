@@ -7,6 +7,7 @@ import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useNotificationCenter } from '../components/NotificationCenterProvider';
+import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { copyTextToClipboard } from '../lib/clipboard';
 import {
@@ -1039,9 +1040,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               <HyperGlassIcon name="plugin-download" size={18} />
             </span>
             <div>
-              <h3 className="hg-dm-panel-title">
+              <h2 className="hg-dm-panel-title">
                 {isQb ? 'qBittorrent 极速下载工作台' : 'Motrix 多协议下载工作台'}
-              </h3>
+              </h2>
             </div>
           </div>
 
@@ -1211,6 +1212,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                       <button
                         type="button"
                         className="hg-btn"
+                        aria-expanded={engineConfigExpanded}
+                        aria-controls={`download-engine-image-form-${providerId}`}
                         disabled={Boolean(activeEngineOp) || mutationBusy}
                         onClick={() => setEngineConfigExpanded((prev) => !prev)}
                         data-testid="download-engine-config-toggle"
@@ -1282,7 +1285,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                     </p>
                   ) : null}
                   {engineConfigExpanded ? (
-                    <div className="hg-workbench-stack" style={{ marginTop: 10 }} data-testid="download-engine-image-form">
+                    <div id={`download-engine-image-form-${providerId}`} className="hg-workbench-stack" style={{ marginTop: 10 }} data-testid="download-engine-image-form">
                       <div>
                         <label className="hg-field-label" htmlFor={`download-engine-image-${providerId}`}>
                           容器镜像引用（支持官方推荐 ARM64 镜像或自定义镜像名）
@@ -1558,21 +1561,26 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                   </div>
                 </div>
 
-                <div className="hg-progress-track">
-                  <div
-                    className={`hg-progress-fill ${
+                <ProgressBar
+                  trackOnly
+                  ariaLabel={`${task.name} 下载进度`}
+                  fillTestId={`download-progress-fill-${task.id}`}
+                  model={{
+                    kind: 'task',
+                    fillPercent: model.widthPercent,
+                    tone:
                       model.percentTone === 'success'
-                        ? 'hg-progress-tone-ok'
+                        ? 'ok'
                         : model.percentTone === 'warning'
-                          ? 'hg-progress-tone-warn'
+                          ? 'warn'
                           : model.percentTone === 'danger'
-                            ? 'hg-progress-tone-danger'
-                            : 'hg-progress-tone-primary'
-                    }`}
-                    style={{ width: `${model.widthPercent}%` }}
-                    data-testid={`download-progress-fill-${task.id}`}
-                  />
-                </div>
+                            ? 'danger'
+                            : 'primary',
+                    valueLabel: model.percentText,
+                    statusLabel: null,
+                    captionLabel: null,
+                  }}
+                />
               </div>
             );
           })}
