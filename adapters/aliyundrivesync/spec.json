@@ -1,7 +1,9 @@
 {
   "id": "aliyundrivesync",
   "name": "阿里云盘备份",
-  "version": "0.1.13",
+  "version": "0.1.14",
+  "dataVersion": 2,
+  "minDataVersion": 1,
   "category": "backup",
   "summary": "扫码连接阿里云盘并同步 NAS 文件",
   "pluginId": 1002,
@@ -16,6 +18,7 @@
   },
   "vendorModules": [
     "hub/log_utils.py",
+    "hub/http_delivery.py",
     "hub/security.py",
     "hub/services/cloudsync_service.py"
   ],
@@ -27,7 +30,7 @@
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
   "registry": {
-    "icon": "/icon/aliyundrive-sync.icon?v=0.1.13",
+    "icon": "/icon/aliyundrive-sync.icon?v=0.1.14",
     "frontend": {
       "title": "阿里云盘备份",
       "type": "url",

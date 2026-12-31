@@ -370,13 +370,16 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
               </span>
             )}
           </div>
-          {report.logs.enabled && logCount > 0 && <pre className="hg-diagnostics-preview" aria-label="当前页日志">
+          {report.logs.enabled && logCount > 0 && <pre className="hg-diagnostics-preview" role="region" tabIndex={0} aria-label="当前页日志">
             {report.logs.entries.map(entry => `${entry.timestamp || '时间未知'} [${entry.level?.toUpperCase() || 'UNKNOWN'}] [${entry.source}] ${entry.message || ''}${entry.truncated ? '（已截断）' : ''}`).join('\n')}
           </pre>}
           <details open={!report.logs.enabled}>
             <summary>查看当前页 JSON 详情</summary>
           <pre
             className="hg-diagnostics-preview"
+            role="region"
+            aria-label="诊断快照预览"
+            tabIndex={0}
             data-testid="hg-diagnostics-preview"
           >
             {snapshot.text}
