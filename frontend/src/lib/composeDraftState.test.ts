@@ -8,6 +8,7 @@ import {
   createComposeDraftFromDetail,
   createComposeSubmittedDraftSnapshot,
   createEmptyComposeDraft,
+  inferComposeStackName,
   isComposeDraftDirty,
   markComposeDraftSaved,
   reconcileComposeDraftAfterDeploy,
@@ -299,4 +300,65 @@ test('delayed deploy response keeps subsequent same-stack edits dirty and never 
   const reconciledRenamed = reconcileComposeDraftAfterDeploy(renamedDraft, submittedV1);
   assert.equal(reconciledRenamed, renamedDraft);
   assert.equal(isComposeDraftDirty(reconciledRenamed), true);
+});
+
+test('auto-named draft changed to another YAML name while deploy is in-flight preserves next deploy target B', () => {
+  const yamlStackA = 'name: stack-a\nservices:\n  web:\n    image: nginx:1.25\n';
+  const yamlStackAV2 = 'name: stack-a\nservices:\n  web:\n    image: nginx:1.26\n';
+  const yamlStackB = 'name: stack-b\nservices:\n  web:\n    image: nginx:1.25\n';
+  const yamlUnnamed = 'services:\n  web:\n    image: nginx:1.25\n';
+
+  // 1. Blank stackName input; target is inferred from YAML (`name: stack-a`)
+  let draft = createEmptyComposeDraft('');
+  draft = updateComposeDraftYaml(draft, yamlStackA);
+  const firstTarget = inferComposeStackName(draft.stackName, draft.yaml);
+  assert.equal(firstTarget, 'stack-a');
+  const submittedA = createComposeSubmittedDraftSnapshot(draft, firstTarget);
+
+  // 2. While stack-a deploy is in-flight, user keeps stackName blank and edits YAML to `name: stack-b`
+  const draftEditedToB = updateComposeDraftYaml(draft, yamlStackB);
+  const afterDelayedA = reconcileComposeDraftAfterDeploy(draftEditedToB, submittedA);
+  assert.equal(
+    afterDelayedA,
+    draftEditedToB,
+    'delayed stack-a response must not overwrite blank stackName when YAML now targets stack-b',
+  );
+  assert.equal(afterDelayedA.stackName, '');
+  assert.equal(afterDelayedA.selectedStack, null);
+  assert.equal(afterDelayedA.yaml, yamlStackB);
+  assert.equal(isComposeDraftDirty(afterDelayedA), true);
+
+  // Crucial regression assertion: the second deploy submission resolves target to `stack-b`, not `stack-a`
+  const secondTarget = inferComposeStackName(afterDelayedA.stackName, afterDelayedA.yaml);
+  assert.equal(
+    secondTarget,
+    'stack-b',
+    'second deploy submission must target stack-b instead of stale stack-a',
+  );
+
+  // 3. If user removed `name:` completely while stackName stays blank, delayed A also must not inject stack-a
+  const draftRemovedName = updateComposeDraftYaml(draft, yamlUnnamed);
+  const afterDelayedAUnnamed = reconcileComposeDraftAfterDeploy(draftRemovedName, submittedA);
+  assert.equal(afterDelayedAUnnamed, draftRemovedName);
+  assert.equal(afterDelayedAUnnamed.stackName, '');
+  assert.equal(inferComposeStackName(afterDelayedAUnnamed.stackName, afterDelayedAUnnamed.yaml), '');
+
+  // 4. Control: if user edited YAML for the SAME stack (`name: stack-a` v1 -> v2), baseline advances to v1 while v2 stays dirty
+  const draftSameStackV2 = updateComposeDraftYaml(draft, yamlStackAV2);
+  const afterDelayedASameStack = reconcileComposeDraftAfterDeploy(draftSameStackV2, submittedA);
+  assert.equal(afterDelayedASameStack.selectedStack, 'stack-a');
+  assert.equal(afterDelayedASameStack.stackName, 'stack-a');
+  assert.equal(afterDelayedASameStack.yaml, yamlStackAV2);
+  assert.equal(afterDelayedASameStack.baseline.yaml, yamlStackA);
+  assert.equal(isComposeDraftDirty(afterDelayedASameStack), true);
+  assert.equal(
+    inferComposeStackName(afterDelayedASameStack.stackName, afterDelayedASameStack.yaml),
+    'stack-a',
+  );
+
+  // 5. Control: if user made no edits after submitting auto-named stack-a, delayed success marks it cleanly saved
+  const afterDelayedAClean = reconcileComposeDraftAfterDeploy(draft, submittedA);
+  assert.equal(afterDelayedAClean.selectedStack, 'stack-a');
+  assert.equal(afterDelayedAClean.stackName, 'stack-a');
+  assert.equal(isComposeDraftDirty(afterDelayedAClean), false);
 });

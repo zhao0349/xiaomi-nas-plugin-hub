@@ -6,6 +6,7 @@ import {
   createComposeDraftFromDetail,
   createComposeSubmittedDraftSnapshot,
   createEmptyComposeDraft,
+  inferComposeStackName,
   isComposeDraftDirty,
   reconcileComposeDraftAfterDeploy,
   removeComposeDraftEnvRow,
@@ -1161,17 +1162,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     );
   };
 
-  const inferStackName = useCallback((): string => {
-    const manual = composeStackName.trim().toLowerCase();
-    if (manual) {
-      return manual;
-    }
-    const nameMatch = composeYaml.match(/^name[ \t]*:[ \t]*['"]?([A-Za-z0-9][A-Za-z0-9_-]{1,63})['"]?[ \t]*(?:#.*)?\r?$/m);
-    if (nameMatch) {
-      return nameMatch[1].toLowerCase();
-    }
-    return '';
-  }, [composeStackName, composeYaml]);
+  const inferStackName = useCallback(
+    (): string => inferComposeStackName(composeStackName, composeYaml),
+    [composeStackName, composeYaml],
+  );
 
   const recordIncomingOperation = useCallback((op: OperationSnapshot) => {
     trackActiveOperation(op);

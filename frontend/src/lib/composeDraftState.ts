@@ -305,10 +305,30 @@ export function markComposeDraftSaved(
   };
 }
 
+const COMPOSE_YAML_TOP_LEVEL_NAME_RE =
+  /^name[ \t]*:[ \t]*['"]?([A-Za-z0-9][A-Za-z0-9_-]{1,63})['"]?[ \t]*(?:#.*)?\r?$/m;
+
+/**
+ * Resolves the target Compose stack name using the same precedence as deploy submission:
+ * explicit stack name input first, otherwise the top-level `name:` field in YAML.
+ */
+export function inferComposeStackName(stackName: string, yaml: string): string {
+  const manual = stackName.trim().toLowerCase();
+  if (manual) {
+    return manual;
+  }
+  const nameMatch = yaml.match(COMPOSE_YAML_TOP_LEVEL_NAME_RE);
+  if (nameMatch) {
+    return nameMatch[1].toLowerCase();
+  }
+  return '';
+}
+
 /**
  * Reconciles editor draft state when a Compose deploy completes successfully.
- * - If the editor switched to another stack/session or renamed away from the
- *   submitted stack, the current editor state is left completely untouched.
+ * - If the editor switched to another stack/session, renamed away from the
+ *   submitted stack, or (while auto-naming from YAML) changed the YAML target
+ *   to another stack, the current editor state is left completely untouched.
  * - If no edits happened after submission (`revision` matches), marks the draft
  *   cleanly saved.
  * - If the user continued editing the same stack after submission, advances the
@@ -322,11 +342,17 @@ export function reconcileComposeDraftAfterDeploy(
   if (draft.sessionId !== snapshot.sessionId) {
     return draft;
   }
+  const resolvedStackNorm = snapshot.resolvedStack.trim().toLowerCase();
   const currentStackNorm = draft.stackName.trim().toLowerCase();
   const submittedStackNorm = snapshot.submittedStackName.trim().toLowerCase();
-  if (
+  if (currentStackNorm === '') {
+    const currentInferredTarget = inferComposeStackName(draft.stackName, draft.yaml);
+    if (currentInferredTarget !== resolvedStackNorm) {
+      return draft;
+    }
+  } else if (
     currentStackNorm !== submittedStackNorm &&
-    currentStackNorm !== snapshot.resolvedStack
+    currentStackNorm !== resolvedStackNorm
   ) {
     return draft;
   }
@@ -359,7 +385,7 @@ export function reconcileComposeDraftAfterDeploy(
     return row;
   });
   const nextStackName =
-    currentStackNorm === '' || currentStackNorm === snapshot.resolvedStack
+    currentStackNorm === '' || currentStackNorm === resolvedStackNorm
       ? snapshot.resolvedStack
       : draft.stackName;
   return {
