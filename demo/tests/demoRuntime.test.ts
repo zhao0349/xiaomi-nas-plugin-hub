@@ -3639,4 +3639,3 @@ test('NVR demo mock supports alerts/webhook validation, maxArchiveGb, per-camera
   assert.ok(Array.isArray(covResp.coverage) && covResp.coverage.length > 0);
   assert.ok(Array.isArray(covResp.motionEvents) && covResp.motionEvents.length > 0);
 });
-

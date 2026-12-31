@@ -1759,4 +1759,3 @@ test('findAdjacentMotionEvent steps to previous and next motion events with boun
   assert.equal(findAdjacentMotionEvent(events, 300_000, 'next'), null);
   assert.equal(findAdjacentMotionEvent(events, 350_000, 'prev'), 300_000);
 });
-

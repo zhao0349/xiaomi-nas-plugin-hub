@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
 import {
   buildProbeCameraRequestBody,
   buildSaveCameraRequestBody,
@@ -399,16 +400,16 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
           <label className="hg-field-label" htmlFor="nvr-cam-retention-days">
             独立录像保留天数（可选 · 1–3650 天）
           </label>
-          <input
+          <HyperGlassNumberInput
             id="nvr-cam-retention-days"
-            type="number"
             min={1}
             max={3650}
             step={1}
-            className="hg-text-input hg-tabular-nums"
+            unit="天"
+            stepperLabel="独立录像保留天数"
             placeholder="留空则沿用存储页全局保留天数"
             value={draft.retentionDays ?? ''}
-            onChange={(e) => setDraft((prev) => ({ ...prev, retentionDays: e.target.value }))}
+            onChange={(value) => setDraft((prev) => ({ ...prev, retentionDays: value }))}
             data-testid="nvr-cam-retention-days-input"
           />
           <p className="hg-field-hint">
