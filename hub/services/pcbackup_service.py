@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import copy
 import errno
 import functools
@@ -28,7 +29,7 @@ import time
 import urllib.parse
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from ..security import (
     DEFAULT_CSP,
@@ -193,6 +194,7 @@ class PcBackupBackend:
     MANIFEST_DELTA_MAX_ENTRIES = 5000
     CHECKPOINT_FLUSH_BYTES = 16 * 1024 * 1024
     CHECKPOINT_FLUSH_SEC = 5.0
+    MAX_CONCURRENT_HEAVY_IO = 2
     _COMMIT_JOURNAL_KEYS = (
         "commitStarted",
         "commitGeneration",
@@ -217,6 +219,7 @@ class PcBackupBackend:
         mount_checker: Callable[[Path], bool] = os.path.ismount,
         free_space_reader: Callable[[Path], tuple[int, int] | None] | None = None,
         min_free_reserve_bytes: int | None = None,
+        max_concurrent_heavy_io: int = MAX_CONCURRENT_HEAVY_IO,
     ) -> None:
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.manifests_dir = ensure_private_dir(self.state_dir / "manifests", mode=0o700)
@@ -233,6 +236,10 @@ class PcBackupBackend:
         )
         self.wall_clock = wall_clock
         self._lock = threading.RLock()
+        self._job_locks_guard = threading.Lock()
+        self._job_locks: dict[str, list[Any]] = {}
+        self._heavy_io_sem = threading.BoundedSemaphore(max(1, int(max_concurrent_heavy_io)))
+        self._orphan_cleanup_lock = threading.Lock()
         self._manifests: dict[str, dict[str, dict[str, Any]]] = {}
         self._manifest_delta_bytes: dict[str, int] = {}
         self._manifest_delta_entries: dict[str, int] = {}
@@ -250,6 +257,38 @@ class PcBackupBackend:
         self._state = self._load_state()
         if self._reclaim_orphan_staging_locked():
             self._persist_locked()
+
+    @contextlib.contextmanager
+    def _job_lock(self, job_id: str):
+        """Acquire a per-job reentrant lock.
+
+        Strict lock order: `_job_lock(job_id)` -> `_heavy_io_sem` -> `_lock`.
+        Never acquire `_job_lock` while holding `_lock`.
+        """
+        with self._job_locks_guard:
+            entry = self._job_locks.get(job_id)
+            if entry is None:
+                entry = [threading.RLock(), 0]
+                self._job_locks[job_id] = entry
+            entry[1] += 1
+            lock = entry[0]
+        try:
+            with lock:
+                yield
+        finally:
+            with self._job_locks_guard:
+                entry[1] -= 1
+                if entry[1] <= 0 and self._job_locks.get(job_id) is entry:
+                    self._job_locks.pop(job_id, None)
+
+    @contextlib.contextmanager
+    def _job_locks_ordered(self, job_ids: Iterable[str]):
+        """Acquire multiple per-job locks in deterministic ascending order to prevent deadlocks."""
+        ordered_ids = sorted({str(jid) for jid in job_ids if isinstance(jid, str) and jid})
+        with contextlib.ExitStack() as stack:
+            for jid in ordered_ids:
+                stack.enter_context(self._job_lock(jid))
+            yield
 
     def update_readiness(self) -> tuple[bool, str]:
         with self._transfer_guard_lock:
@@ -1083,16 +1122,31 @@ class PcBackupBackend:
         }
 
     def list_jobs(self) -> list[dict[str, Any]]:
+        if self._orphan_cleanup_lock.acquire(blocking=False):
+            try:
+                cleaned_pending = self._reclaim_orphan_staging_unlocked()
+                if cleaned_pending:
+                    with self._lock:
+                        prev_pending = list(self._state.get("pendingStagingCleanup") or [])
+                        prev_pending_targets = dict(self._state.get("pendingStagingTargets") or {})
+                        new_pending = [sid for sid in prev_pending if sid not in cleaned_pending]
+                        new_targets = {
+                            sid: tp
+                            for sid, tp in prev_pending_targets.items()
+                            if sid not in cleaned_pending
+                        }
+                        if new_pending != prev_pending or new_targets != prev_pending_targets:
+                            self._state["pendingStagingCleanup"] = new_pending
+                            self._state["pendingStagingTargets"] = new_targets
+                            try:
+                                self._persist_locked()
+                            except Exception:
+                                self._state["pendingStagingCleanup"] = prev_pending
+                                self._state["pendingStagingTargets"] = prev_pending_targets
+                                raise
+            finally:
+                self._orphan_cleanup_lock.release()
         with self._lock:
-            prev_pending = list(self._state.get("pendingStagingCleanup") or [])
-            prev_pending_targets = dict(self._state.get("pendingStagingTargets") or {})
-            if self._reclaim_orphan_staging_locked():
-                try:
-                    self._persist_locked()
-                except Exception:
-                    self._state["pendingStagingCleanup"] = prev_pending
-                    self._state["pendingStagingTargets"] = prev_pending_targets
-                    raise
             return [self._public_job_view(j) for j in self._state["jobs"]]
 
     def list_jobs_for_device(self, device_id: str) -> list[dict[str, Any]]:
@@ -1417,41 +1471,73 @@ class PcBackupBackend:
     def revoke_device(self, *, device_id: str) -> dict[str, Any]:
         if not SAFE_STATE_ID_RE.fullmatch(device_id or ""):
             raise SecurityBoundaryError("DEVICE_NOT_FOUND", "找不到指定的电脑设备", int(HTTPStatus.NOT_FOUND))
-        with self._lock:
-            devices = self._state.get("devices") or {}
-            dev = devices.get(device_id)
-            if not isinstance(dev, dict):
-                raise SecurityBoundaryError("DEVICE_NOT_FOUND", "找不到指定的电脑设备", int(HTTPStatus.NOT_FOUND))
-            now_ts = int(self.wall_clock())
-            prev_dev = copy.deepcopy(dev)
-            prev_jobs = copy.deepcopy(self._state["jobs"])
-            dev["revoked"] = True
-            dev["revokedAt"] = now_ts
-            affected_sids: list[tuple[str, str]] = []
-            for job in self._state["jobs"]:
-                if job.get("deviceId") != device_id:
-                    continue
-                self._live_job_overlay.pop(str(job["id"]), None)
-                active_sid = job.get("activeSessionId")
-                if isinstance(active_sid, str) and active_sid:
-                    affected_sids.append((active_sid, str(job.get("nasTargetPath") or "")))
-                job["activeSessionId"] = None
-                job["pendingCommand"] = None
-                if not job.get("serverConfirmedCompleted") and job.get("status") != "paused":
-                    job["status"] = "queued"
-                    job["phase"] = "queued"
-                job["lastSyncAt"] = "设备授权已吊销 · 已提交的历史 NAS 备份文件完整保留"
-            try:
-                self._persist_locked()
-            except Exception:
-                dev.clear()
-                dev.update(prev_dev)
-                self._state["jobs"] = prev_jobs
-                raise
-            for sid, target_tp in affected_sids:
-                self._remove_session_artifacts_locked(sid, nas_target_path=target_tp)
-            _pcb_log(logging.INFO, "pcbackup_device_revoked", device_id=device_id, persist=True)
-            return {"ok": True, "device": self._public_device_view(dev, now_ts=now_ts)}
+        while True:
+            with self._lock:
+                devices = self._state.get("devices") or {}
+                dev = devices.get(device_id)
+                if not isinstance(dev, dict):
+                    raise SecurityBoundaryError("DEVICE_NOT_FOUND", "找不到指定的电脑设备", int(HTTPStatus.NOT_FOUND))
+                target_job_ids = sorted(
+                    str(j["id"])
+                    for j in self._state["jobs"]
+                    if j.get("deviceId") == device_id and isinstance(j.get("id"), str)
+                )
+            with self._job_locks_ordered(target_job_ids):
+                detached_sids: list[tuple[str, str | None]] = []
+                with self._lock:
+                    devices = self._state.get("devices") or {}
+                    dev = devices.get(device_id)
+                    if not isinstance(dev, dict):
+                        raise SecurityBoundaryError("DEVICE_NOT_FOUND", "找不到指定的电脑设备", int(HTTPStatus.NOT_FOUND))
+                    current_job_ids = sorted(
+                        str(j["id"])
+                        for j in self._state["jobs"]
+                        if j.get("deviceId") == device_id and isinstance(j.get("id"), str)
+                    )
+                    if current_job_ids != target_job_ids:
+                        continue
+                    now_ts = int(self.wall_clock())
+                    prev_dev = copy.deepcopy(dev)
+                    prev_jobs = copy.deepcopy(self._state["jobs"])
+                    dev["revoked"] = True
+                    dev["revokedAt"] = now_ts
+                    affected_sids: list[tuple[str, str]] = []
+                    seen_sids: set[str] = set()
+                    for job in self._state["jobs"]:
+                        if job.get("deviceId") != device_id:
+                            continue
+                        jid = str(job["id"])
+                        target_tp = str(job.get("nasTargetPath") or "")
+                        self._live_job_overlay.pop(jid, None)
+                        active_sid = job.get("activeSessionId")
+                        if isinstance(active_sid, str) and active_sid and active_sid not in seen_sids:
+                            seen_sids.add(active_sid)
+                            affected_sids.append((active_sid, target_tp))
+                        for sid, sdoc in self._sessions.items():
+                            if sdoc.get("jobId") == jid and sid not in seen_sids:
+                                seen_sids.add(sid)
+                                affected_sids.append((sid, target_tp))
+                        job["activeSessionId"] = None
+                        job["pendingCommand"] = None
+                        if not job.get("serverConfirmedCompleted") and job.get("status") != "paused":
+                            job["status"] = "queued"
+                            job["phase"] = "queued"
+                        job["lastSyncAt"] = "设备授权已吊销 · 已提交的历史 NAS 备份文件完整保留"
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        dev.clear()
+                        dev.update(prev_dev)
+                        self._state["jobs"] = prev_jobs
+                        raise
+                    for sid, target_tp in affected_sids:
+                        resolved_tp = self._detach_session_mem_locked(sid, nas_target_path=target_tp)
+                        detached_sids.append((sid, resolved_tp))
+                    dev_view = self._public_device_view(dev, now_ts=now_ts)
+                for sid, resolved_tp in detached_sids:
+                    self._finish_session_artifact_cleanup(sid, resolved_tp)
+                _pcb_log(logging.INFO, "pcbackup_device_revoked", device_id=device_id, persist=True)
+                return {"ok": True, "device": dev_view}
 
     def create_job(
         self,
@@ -1625,17 +1711,13 @@ class PcBackupBackend:
         except ValueError:
             return False
 
-    def _ensure_no_target_conflict_locked(
+    def _ensure_no_target_conflict_against(
         self,
         norm_nas_target: str,
         host_target_root: Path,
-        *,
-        exclude_job_id: str | None = None,
+        other_targets: list[str],
     ) -> None:
-        for other in self._state["jobs"]:
-            if exclude_job_id is not None and other.get("id") == exclude_job_id:
-                continue
-            other_target = str(other.get("nasTargetPath") or "")
+        for other_target in other_targets:
             if not other_target:
                 continue
             overlaps = self._paths_overlap(norm_nas_target, other_target)
@@ -1651,6 +1733,20 @@ class PcBackupBackend:
                     f"NAS 目标目录 {norm_nas_target} 与现有备份任务目录 ({other_target}) 重叠，请指定独立子目录",
                     int(HTTPStatus.CONFLICT),
                 )
+
+    def _ensure_no_target_conflict_locked(
+        self,
+        norm_nas_target: str,
+        host_target_root: Path,
+        *,
+        exclude_job_id: str | None = None,
+    ) -> None:
+        other_targets = [
+            str(other.get("nasTargetPath") or "")
+            for other in self._state["jobs"]
+            if exclude_job_id is None or other.get("id") != exclude_job_id
+        ]
+        self._ensure_no_target_conflict_against(norm_nas_target, host_target_root, other_targets)
 
     EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 
@@ -1788,7 +1884,13 @@ class PcBackupBackend:
         except OSError:
             return False
 
-    def _purge_target_staging_if_exists(self, target_logical: str | None, session_id: str) -> bool:
+    def _purge_target_staging_if_exists(
+        self,
+        target_logical: str | None,
+        session_id: str,
+        *,
+        remove_empty_parent: bool = True,
+    ) -> bool:
         if not target_logical:
             return True
         try:
@@ -1810,7 +1912,11 @@ class PcBackupBackend:
             return False
         if target_staging is None:
             return True
-        return self._purge_staging_dir_if_exists(target_staging, session_id, remove_empty_parent=True)
+        return self._purge_staging_dir_if_exists(
+            target_staging,
+            session_id,
+            remove_empty_parent=remove_empty_parent,
+        )
 
     def _reclaim_orphan_staging_locked(self) -> bool:
         try:
@@ -1889,11 +1995,94 @@ class PcBackupBackend:
             dirty = True
         return dirty
 
-    def _fsync_dirty_session_parts_locked(self, session_id: str) -> None:
-        """Ensure all buffered `.part` bytes for `session_id` hit stable media BEFORE persisting checkpoint offsets."""
-        dirty = self._session_dirty_parts.get(session_id)
-        if not dirty:
-            return
+    def _reclaim_orphan_staging_unlocked(self) -> set[str]:
+        """Reclaim orphan staging directories without holding `self._lock` during filesystem I/O.
+
+        Returns the set of `pendingStagingCleanup` session IDs that were resolved and can be removed.
+        """
+        try:
+            pool_staging = self.sandbox.verify_existing_pool_staging_dir("pcbackup")
+        except SecurityBoundaryError:
+            return set()
+        with self._lock:
+            pending = list(self._state.get("pendingStagingCleanup") or [])
+            pending_targets = dict(self._state.get("pendingStagingTargets") or {})
+            job_targets: list[str] = []
+            seen_targets: set[str] = set()
+            for job in self._state.get("jobs") or []:
+                tp = job.get("nasTargetPath")
+                if isinstance(tp, str) and tp and tp not in seen_targets:
+                    seen_targets.add(tp)
+                    job_targets.append(tp)
+
+        cleaned_pending: set[str] = set()
+        still_pending_set: set[str] = set()
+        for sid in pending:
+            with self._lock:
+                if sid in self._sessions:
+                    cleaned_pending.add(sid)
+                    continue
+            target_logical = pending_targets.get(sid)
+            target_ok = self._purge_target_staging_if_exists(
+                target_logical,
+                sid,
+                remove_empty_parent=False,
+            )
+            pool_ok = (
+                True
+                if pool_staging is None
+                else self._purge_staging_dir_if_exists(pool_staging, sid)
+            )
+            if target_ok and pool_ok:
+                cleaned_pending.add(sid)
+            else:
+                still_pending_set.add(sid)
+
+        if pool_staging is not None:
+            try:
+                children = list(pool_staging.iterdir())
+            except OSError:
+                children = []
+            for child in children:
+                cname = child.name
+                if not SAFE_STATE_ID_RE.fullmatch(cname) or cname in still_pending_set:
+                    continue
+                with self._lock:
+                    if cname in self._sessions:
+                        continue
+                self._purge_staging_dir_if_exists(pool_staging, cname)
+
+        if not self.sandbox.is_pool_ready():
+            return cleaned_pending
+
+        for tp in job_targets:
+            try:
+                _, host_target_root = self.sandbox.normalize_logical_and_host_path(tp)
+                target_staging = self._verify_existing_target_staging_root(host_target_root)
+            except (SecurityBoundaryError, OSError):
+                continue
+            if target_staging is None:
+                continue
+            try:
+                t_children = list(target_staging.iterdir())
+            except OSError:
+                t_children = []
+            for child in t_children:
+                cname = child.name
+                if not SAFE_STATE_ID_RE.fullmatch(cname) or cname in still_pending_set:
+                    continue
+                with self._lock:
+                    if cname in self._sessions:
+                        continue
+                self._purge_staging_dir_if_exists(target_staging, cname, remove_empty_parent=False)
+
+        return cleaned_pending
+
+    @staticmethod
+    def _fsync_part_paths(part_paths: list[Path]) -> list[Path]:
+        """Fsync the given `.part` files on disk without holding `self._lock`."""
+        if not part_paths:
+            return []
         sync_flags = (
             os.O_RDWR
             | getattr(os, "O_NOFOLLOW", 0)
@@ -1901,9 +2090,10 @@ class PcBackupBackend:
         )
         if hasattr(os, "O_BINARY"):
             sync_flags |= getattr(os, "O_BINARY")
-        for part_path in sorted(list(dirty), key=str):
+        synced: list[Path] = []
+        for part_path in sorted(set(part_paths), key=str):
             if not part_path.exists() and not part_path.is_symlink():
-                dirty.discard(part_path)
+                synced.append(part_path)
                 continue
             fd = os.open(part_path, sync_flags)
             try:
@@ -1913,8 +2103,121 @@ class PcBackupBackend:
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            synced.append(part_path)
+        return synced
+
+    def _discard_dirty_parts_locked(self, session_id: str, synced_paths: list[Path]) -> None:
+        if not synced_paths:
+            return
+        dirty = self._session_dirty_parts.get(session_id)
+        if dirty is None:
+            return
+        for part_path in synced_paths:
             dirty.discard(part_path)
+        if not dirty:
+            self._session_dirty_parts.pop(session_id, None)
+
+    def _fsync_dirty_session_parts_locked(self, session_id: str) -> None:
+        """Ensure all buffered `.part` bytes for `session_id` hit stable media BEFORE persisting checkpoint offsets."""
+        dirty = self._session_dirty_parts.get(session_id)
+        if not dirty:
+            return
+        synced = self._fsync_part_paths(list(dirty))
+        self._discard_dirty_parts_locked(session_id, synced)
+
+    def _detach_session_mem_locked(
+        self,
+        session_id: str,
+        *,
+        nas_target_path: str | None = None,
+    ) -> str | None:
+        target_logical = self._resolve_session_target_logical_locked(session_id, nas_target_path)
+        self._sessions.pop(session_id, None)
+        self._session_flush_meta.pop(session_id, None)
         self._session_dirty_parts.pop(session_id, None)
+        return target_logical
+
+    def _purge_session_disk_artifacts(
+        self,
+        session_id: str,
+        target_logical: str | None,
+        *,
+        remove_empty_parent: bool = True,
+    ) -> bool:
+        """Remove staging dirs and session JSON files on disk without holding `self._lock`."""
+        if not SAFE_STATE_ID_RE.fullmatch(session_id):
+            return True
+        cleaned_target = self._purge_target_staging_if_exists(
+            target_logical,
+            session_id,
+            remove_empty_parent=remove_empty_parent,
+        )
+        cleaned_on_pool = False
+        try:
+            pool_staging = self.sandbox.verify_existing_pool_staging_dir("pcbackup")
+        except SecurityBoundaryError:
+            cleaned_on_pool = False
+        else:
+            cleaned_on_pool = (
+                True
+                if pool_staging is None
+                else self._purge_staging_dir_if_exists(pool_staging, session_id)
+            )
+        self._session_plan_file(session_id).unlink(missing_ok=True)
+        self._session_offsets_file(session_id).unlink(missing_ok=True)
+        self._session_commit_file(session_id).unlink(missing_ok=True)
+        return cleaned_target and cleaned_on_pool
+
+    def _record_staging_cleanup_result_locked(
+        self,
+        session_id: str,
+        target_logical: str | None,
+        cleaned: bool,
+    ) -> bool:
+        if not SAFE_STATE_ID_RE.fullmatch(session_id):
+            return False
+        pending = list(self._state.get("pendingStagingCleanup") or [])
+        pending_targets = dict(self._state.get("pendingStagingTargets") or {})
+        changed = False
+        if cleaned:
+            if session_id in pending:
+                self._state["pendingStagingCleanup"] = [s for s in pending if s != session_id]
+                changed = True
+            if session_id in pending_targets:
+                pending_targets.pop(session_id, None)
+                self._state["pendingStagingTargets"] = pending_targets
+                changed = True
+        else:
+            if session_id not in pending:
+                pending.append(session_id)
+                self._state["pendingStagingCleanup"] = pending
+                changed = True
+            if target_logical and pending_targets.get(session_id) != target_logical:
+                pending_targets[session_id] = target_logical
+                self._state["pendingStagingTargets"] = pending_targets
+                changed = True
+        return changed
+
+    def _finish_session_artifact_cleanup(
+        self,
+        session_id: str,
+        target_logical: str | None,
+        *,
+        persist_on_change: bool = True,
+        remove_empty_parent: bool = True,
+    ) -> None:
+        cleaned = self._purge_session_disk_artifacts(
+            session_id,
+            target_logical,
+            remove_empty_parent=remove_empty_parent,
+        )
+        with self._lock:
+            changed = self._record_staging_cleanup_result_locked(session_id, target_logical, cleaned)
+            if changed and persist_on_change:
+                try:
+                    self._persist_locked()
+                except (OSError, SecurityBoundaryError):
+                    pass
 
     def _remove_session_artifacts_locked(
         self,
@@ -1922,41 +2225,9 @@ class PcBackupBackend:
         *,
         nas_target_path: str | None = None,
     ) -> None:
-        target_logical = self._resolve_session_target_logical_locked(session_id, nas_target_path)
-        self._sessions.pop(session_id, None)
-        self._session_flush_meta.pop(session_id, None)
-        self._session_dirty_parts.pop(session_id, None)
-        if SAFE_STATE_ID_RE.fullmatch(session_id):
-            cleaned_target = self._purge_target_staging_if_exists(target_logical, session_id)
-            cleaned_on_pool = False
-            try:
-                pool_staging = self.sandbox.verify_existing_pool_staging_dir("pcbackup")
-            except SecurityBoundaryError:
-                cleaned_on_pool = False
-            else:
-                cleaned_on_pool = (
-                    True
-                    if pool_staging is None
-                    else self._purge_staging_dir_if_exists(pool_staging, session_id)
-                )
-            pending = list(self._state.get("pendingStagingCleanup") or [])
-            pending_targets = dict(self._state.get("pendingStagingTargets") or {})
-            if cleaned_target and cleaned_on_pool:
-                if session_id in pending:
-                    self._state["pendingStagingCleanup"] = [s for s in pending if s != session_id]
-                if session_id in pending_targets:
-                    pending_targets.pop(session_id, None)
-                    self._state["pendingStagingTargets"] = pending_targets
-            else:
-                if session_id not in pending:
-                    pending.append(session_id)
-                    self._state["pendingStagingCleanup"] = pending
-                if target_logical:
-                    pending_targets[session_id] = target_logical
-                    self._state["pendingStagingTargets"] = pending_targets
-            self._session_plan_file(session_id).unlink(missing_ok=True)
-            self._session_offsets_file(session_id).unlink(missing_ok=True)
-            self._session_commit_file(session_id).unlink(missing_ok=True)
+        target_logical = self._detach_session_mem_locked(session_id, nas_target_path=nas_target_path)
+        cleaned = self._purge_session_disk_artifacts(session_id, target_logical)
+        self._record_staging_cleanup_result_locked(session_id, target_logical, cleaned)
 
     @classmethod
     def _locate_matching_tombstone_file(
@@ -1975,18 +2246,49 @@ class PcBackupBackend:
             return None
         return cand
 
-    def _reconcile_interrupted_commit_locked(self, job: dict[str, Any], host_target_root: Path) -> None:
-        job_id = str(job["id"])
-        active_sid = str(job.get("activeSessionId") or "")
-        if not active_sid:
-            return
-        active_sess = self._sessions.get(active_sid)
-        if (
-            not isinstance(active_sess, dict)
-            or active_sess.get("jobId") != job_id
-            or not active_sess.get("commitStarted")
-        ):
-            return
+    def _reconcile_interrupted_commit(self, job_id: str, host_target_root: Path) -> None:
+        """Reconcile an interrupted commit journal without holding `self._lock` during disk I/O.
+
+        Caller MUST hold `self._job_lock(job_id)` and MUST NOT hold `self._lock`.
+        """
+        with self._lock:
+            job = next((j for j in self._state["jobs"] if j["id"] == job_id), None)
+            if job is None:
+                return
+            active_sid = str(job.get("activeSessionId") or "")
+            if not active_sid:
+                return
+            active_sess_live = self._sessions.get(active_sid)
+            if (
+                not isinstance(active_sess_live, dict)
+                or active_sess_live.get("jobId") != job_id
+                or not active_sess_live.get("commitStarted")
+            ):
+                return
+            active_sess = {
+                **active_sess_live,
+                "deletePlan": dict(active_sess_live.get("deletePlan"))
+                if isinstance(active_sess_live.get("deletePlan"), dict)
+                else {},
+                "dirDeletePlan": dict(active_sess_live.get("dirDeletePlan"))
+                if isinstance(active_sess_live.get("dirDeletePlan"), dict)
+                else {},
+                "archivedDeletes": dict(active_sess_live.get("archivedDeletes"))
+                if isinstance(active_sess_live.get("archivedDeletes"), dict)
+                else {},
+                "archivedDirDeletes": dict(active_sess_live.get("archivedDirDeletes"))
+                if isinstance(active_sess_live.get("archivedDirDeletes"), dict)
+                else {},
+                "publishedFiles": dict(active_sess_live.get("publishedFiles"))
+                if isinstance(active_sess_live.get("publishedFiles"), dict)
+                else {},
+                "zeroPublishIntents": dict(active_sess_live.get("zeroPublishIntents"))
+                if isinstance(active_sess_live.get("zeroPublishIntents"), dict)
+                else {},
+            }
+            committed = dict(self._manifests.get(job_id) or {})
+            tombs_doc = self._normalize_tombstones_doc(self._tombstones.get(job_id))
+
         try:
             sess_staging_dir = self._locate_existing_session_staging_dir(host_target_root, active_sid)
         except SecurityBoundaryError:
@@ -1994,15 +2296,11 @@ class PcBackupBackend:
         staging_accessible = sess_staging_dir is not None
 
         target_manifest = active_sess.get("targetManifest") or {}
-        delete_plan = active_sess.get("deletePlan") if isinstance(active_sess.get("deletePlan"), dict) else {}
-        dir_delete_plan = (
-            active_sess.get("dirDeletePlan") if isinstance(active_sess.get("dirDeletePlan"), dict) else {}
-        )
-        archived_deletes = active_sess.setdefault("archivedDeletes", {})
-        archived_dir_deletes = active_sess.setdefault("archivedDirDeletes", {})
-        published_files = active_sess.setdefault("publishedFiles", {})
-        committed = dict(self._manifests.get(job_id) or {})
-        tombs_doc = self._normalize_tombstones_doc(self._tombstones.get(job_id))
+        delete_plan = active_sess["deletePlan"]
+        dir_delete_plan = active_sess["dirDeletePlan"]
+        archived_deletes = active_sess["archivedDeletes"]
+        archived_dir_deletes = active_sess["archivedDirDeletes"]
+        published_files = active_sess["publishedFiles"]
         file_tombs: dict[str, dict[str, Any]] = dict(tombs_doc["files"])
         dir_tombs: dict[str, list[int]] = dict(tombs_doc["dirs"])
         dirty = False
@@ -2192,8 +2490,21 @@ class PcBackupBackend:
                             if stale_tomb is not None:
                                 stale_tomb.unlink(missing_ok=True)
 
+        if not (tombs_dirty or dirty or sess_dirty):
+            return
+        updated_tombs = {"files": file_tombs, "dirs": dir_tombs}
+        commit_doc_out = self._extract_session_commit_doc(active_sess)
+        with self._lock:
+            job_now = next((j for j in self._state["jobs"] if j["id"] == job_id), None)
+            if job_now is None or str(job_now.get("activeSessionId") or "") != active_sid:
+                return
+            live_sess = self._sessions.get(active_sid)
+            if not isinstance(live_sess, dict) or live_sess.get("jobId") != job_id:
+                return
+            if sess_dirty:
+                for ck, cv in commit_doc_out.items():
+                    live_sess[ck] = cv
         if tombs_dirty:
-            updated_tombs = {"files": file_tombs, "dirs": dir_tombs}
             try:
                 self._write_bounded_json(self._tombstones_file(job_id), updated_tombs)
                 self._tombstones[job_id] = updated_tombs
@@ -2203,10 +2514,11 @@ class PcBackupBackend:
             try:
                 self._write_commit_journal_json(
                     self._session_commit_file(active_sid),
-                    self._extract_session_commit_doc(active_sess),
+                    commit_doc_out,
                 )
             except (OSError, SecurityBoundaryError):
                 pass
+
         if dirty:
             self._write_manifest_snapshot_locked(job_id, committed)
             self._manifests[job_id] = committed
@@ -2234,45 +2546,66 @@ class PcBackupBackend:
         job_id: str,
         auth_device_id: str | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
-            job = self._find_job_locked(job_id)
-            self._verify_job_ownership_locked(job, auth_device_id)
-            active_sid = str(job.get("activeSessionId") or "")
-            if not active_sid:
-                return {"ok": True, "session": None}
-            sess = self._sessions.get(active_sid)
-            if not isinstance(sess, dict) or sess.get("jobId") != job_id:
-                return {"ok": True, "session": None}
-            now_ts = int(self.wall_clock())
-            created_at = _safe_int(sess.get("createdAt"), now_ts) or now_ts
-            if not sess.get("commitStarted") and (now_ts - created_at) > SESSION_MAX_AGE_SEC:
-                job["activeSessionId"] = None
-                self._persist_locked()
-                self._remove_session_artifacts_locked(
-                    active_sid, nas_target_path=str(job.get("nasTargetPath") or "")
-                )
+        with self._job_lock(job_id):
+            expired_cleanup: tuple[str, str | None] | None = None
+            with self._lock:
+                job = self._find_job_locked(job_id)
+                self._verify_job_ownership_locked(job, auth_device_id)
+                active_sid = str(job.get("activeSessionId") or "")
+                if not active_sid:
+                    return {"ok": True, "session": None}
+                sess = self._sessions.get(active_sid)
+                if not isinstance(sess, dict) or sess.get("jobId") != job_id:
+                    return {"ok": True, "session": None}
+                now_ts = int(self.wall_clock())
+                created_at = _safe_int(sess.get("createdAt"), now_ts) or now_ts
+                if not sess.get("commitStarted") and (now_ts - created_at) > SESSION_MAX_AGE_SEC:
+                    job["activeSessionId"] = None
+                    self._persist_locked()
+                    resolved_tp = self._detach_session_mem_locked(
+                        active_sid, nas_target_path=str(job.get("nasTargetPath") or "")
+                    )
+                    expired_cleanup = (active_sid, resolved_tp)
+                else:
+                    nas_target_path = str(job["nasTargetPath"])
+            if expired_cleanup is not None:
+                self._finish_session_artifact_cleanup(expired_cleanup[0], expired_cleanup[1])
                 return {"ok": True, "session": None}
 
             host_target_root: Path | None = None
             if self.sandbox.is_pool_ready():
                 try:
-                    _, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
+                    _, host_target_root = self.sandbox.ensure_host_dir(nas_target_path)
                 except SecurityBoundaryError:
                     host_target_root = None
             if host_target_root is None:
-                raise SecurityBoundaryError("DATA_POOL_NOT_READY", "备份目标暂不可用，请稍后重试", int(HTTPStatus.SERVICE_UNAVAILABLE))
-            self._reconcile_interrupted_commit_locked(job, host_target_root)
+                raise SecurityBoundaryError(
+                    "DATA_POOL_NOT_READY",
+                    "备份目标暂不可用，请稍后重试",
+                    int(HTTPStatus.SERVICE_UNAVAILABLE),
+                )
+            self._reconcile_interrupted_commit(job_id, host_target_root)
 
-            staging_dir = (
-                self._locate_existing_session_staging_dir(host_target_root, active_sid)
-                if host_target_root is not None
-                else None
-            )
+            with self._lock:
+                job = self._find_job_locked(job_id)
+                self._verify_job_ownership_locked(job, auth_device_id)
+                sess = self._sessions.get(active_sid)
+                if (
+                    str(job.get("activeSessionId") or "") != active_sid
+                    or not isinstance(sess, dict)
+                    or sess.get("jobId") != job_id
+                ):
+                    return {"ok": True, "session": None}
+                upload_paths_snap = list(sess.get("uploadPaths") or [])
+                uploaded_offsets_snap = dict(sess.get("uploadedOffsets") or {})
+                target_manifest_snap = sess.get("targetManifest") or {}
+
+            staging_dir = self._locate_existing_session_staging_dir(host_target_root, active_sid)
             offsets_changed = False
             cleaned_offsets: dict[str, int] = {}
-            for rel in sess.get("uploadPaths") or []:
-                rec_off = int(sess["uploadedOffsets"].get(rel, 0))
-                exp_sz = int(sess["targetManifest"][rel]["size"])
+            for rel in upload_paths_snap:
+                rec_off = int(uploaded_offsets_snap.get(rel, 0))
+                exp_sz = int(target_manifest_snap[rel]["size"])
                 if exp_sz == 0:
                     actual_off = 0
                 elif staging_dir is None:
@@ -2290,35 +2623,46 @@ class PcBackupBackend:
                         actual_off = 0
                 cleaned_offsets[rel] = actual_off
                 if actual_off != rec_off:
-                    sess["uploadedOffsets"][rel] = actual_off
                     offsets_changed = True
-            if offsets_changed:
-                try:
-                    self._write_bounded_json(self._session_offsets_file(active_sid), sess["uploadedOffsets"])
-                except (OSError, SecurityBoundaryError):
-                    pass
 
-            upload_set = set(sess.get("uploadPaths") or [])
-            return {
-                "ok": True,
-                "session": {
-                    "sessionId": active_sid,
-                    "jobId": job_id,
-                    "baseGeneration": _safe_int(sess.get("baseGeneration"), 0) or 0,
-                    "mode": sess.get("mode", "full"),
-                    "runId": sess.get("runId"),
-                    "commitStarted": bool(sess.get("commitStarted", False)),
-                    "uploadPaths": list(sess.get("uploadPaths") or []),
-                    "uploadedOffsets": cleaned_offsets,
-                    "targetManifest": {
-                        rel: {"size": int(m["size"]), "sha256": str(m["sha256"])}
-                        for rel, m in (sess.get("targetManifest") or {}).items()
-                        if rel in upload_set
+            with self._lock:
+                job = self._find_job_locked(job_id)
+                self._verify_job_ownership_locked(job, auth_device_id)
+                sess = self._sessions.get(active_sid)
+                if (
+                    str(job.get("activeSessionId") or "") != active_sid
+                    or not isinstance(sess, dict)
+                    or sess.get("jobId") != job_id
+                ):
+                    return {"ok": True, "session": None}
+                if offsets_changed:
+                    sess["uploadedOffsets"].update(cleaned_offsets)
+                    try:
+                        self._write_bounded_json(self._session_offsets_file(active_sid), sess["uploadedOffsets"])
+                    except (OSError, SecurityBoundaryError):
+                        pass
+
+                upload_set = set(sess.get("uploadPaths") or [])
+                return {
+                    "ok": True,
+                    "session": {
+                        "sessionId": active_sid,
+                        "jobId": job_id,
+                        "baseGeneration": _safe_int(sess.get("baseGeneration"), 0) or 0,
+                        "mode": sess.get("mode", "full"),
+                        "runId": sess.get("runId"),
+                        "commitStarted": bool(sess.get("commitStarted", False)),
+                        "uploadPaths": list(sess.get("uploadPaths") or []),
+                        "uploadedOffsets": cleaned_offsets,
+                        "targetManifest": {
+                            rel: {"size": int(m["size"]), "sha256": str(m["sha256"])}
+                            for rel, m in (sess.get("targetManifest") or {}).items()
+                            if rel in upload_set
+                        },
+                        "totalBytes": int(sess.get("totalBytes") or 0),
+                        "createdAt": created_at,
                     },
-                    "totalBytes": int(sess.get("totalBytes") or 0),
-                    "createdAt": created_at,
-                },
-            }
+                }
 
     @_tracked_transfer_call
     def plan_incremental_sync(
@@ -2378,149 +2722,186 @@ class PcBackupBackend:
                         int(HTTPStatus.BAD_REQUEST),
                     )
 
-        with self._lock:
-            job = self._find_job_locked(job_id)
-            self._verify_job_ownership_locked(job, auth_device_id)
-            if job.get("status") == "paused":
-                raise SecurityBoundaryError(
-                    "JOB_PAUSED",
-                    "备份任务已暂停，请先恢复任务后再生成增量计划",
-                    int(HTTPStatus.CONFLICT),
-                )
-            norm_nas_target, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
-            self._ensure_no_target_conflict_locked(
-                norm_nas_target, host_target_root, exclude_job_id=job_id
-            )
-            self._reconcile_interrupted_commit_locked(job, host_target_root)
-            base_generation = _safe_int(job.get("manifestGeneration", 0), 0) or 0
-            committed: dict[str, dict[str, Any]] = self._manifests.get(job_id) or {}
-
-            added_paths: list[str] = []
-            modified_paths: list[str] = []
-            unchanged_paths: list[str] = []
-            for rel, meta in sorted(normalized_manifest.items()):
-                prev = committed.get(rel)
-                if not isinstance(prev, dict):
-                    added_paths.append(rel)
-                elif (
-                    prev.get("sha256") == meta["sha256"]
-                    and _safe_int(prev.get("size"), -1) == meta["size"]
-                    and self._verify_target_regular_file(
-                        host_target_root,
-                        rel,
-                        int(meta["size"]),
-                        str(meta["sha256"]),
-                        prev.get("nasStat"),
+        with self._job_lock(job_id):
+            with self._lock:
+                job = self._find_job_locked(job_id)
+                self._verify_job_ownership_locked(job, auth_device_id)
+                if job.get("status") == "paused":
+                    raise SecurityBoundaryError(
+                        "JOB_PAUSED",
+                        "备份任务已暂停，请先恢复任务后再生成增量计划",
+                        int(HTTPStatus.CONFLICT),
                     )
-                    is not None
-                ):
-                    unchanged_paths.append(rel)
-                else:
-                    modified_paths.append(rel)
+                nas_target_path = str(job["nasTargetPath"])
+                other_targets = [
+                    str(other.get("nasTargetPath") or "")
+                    for other in self._state["jobs"]
+                    if other.get("id") != job_id
+                ]
 
-            deleted_paths = (
-                []
-                if mode == "batch"
-                else sorted(rel for rel in committed if rel not in normalized_manifest)
-            )
-            upload_paths = added_paths + modified_paths
-            tombs_doc = self._normalize_tombstones_doc(self._tombstones.get(job_id))
-            self._ensure_no_foreign_path_type_conflict(
-                host_target_root,
-                upload_paths=upload_paths,
-                deleted_set=set(deleted_paths),
-                committed_manifest=committed,
-                file_tombstones=tombs_doc["files"],
-                dir_tombstones=tombs_doc["dirs"],
-            )
-            total_upload_bytes = sum(normalized_manifest[p]["size"] for p in upload_paths)
-            self.sandbox.assert_pool_space_available(total_upload_bytes)
+            with self._heavy_io_sem:
+                norm_nas_target, host_target_root = self.sandbox.ensure_host_dir(nas_target_path)
+                self._ensure_no_target_conflict_against(norm_nas_target, host_target_root, other_targets)
+                self._reconcile_interrupted_commit(job_id, host_target_root)
 
-            session_id = f"sync-{secrets.token_hex(8)}"
-            session_dir_path = host_target_root / PCBACKUP_STAGING_DIRNAME / session_id
+                with self._lock:
+                    job = self._find_job_locked(job_id)
+                    self._verify_job_ownership_locked(job, auth_device_id)
+                    if job.get("status") == "paused":
+                        raise SecurityBoundaryError(
+                            "JOB_PAUSED",
+                            "备份任务已暂停，请先恢复任务后再生成增量计划",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                    base_generation = _safe_int(job.get("manifestGeneration", 0), 0) or 0
+                    committed: dict[str, dict[str, Any]] = self._manifests.get(job_id) or {}
+                    tombs_doc = self._normalize_tombstones_doc(self._tombstones.get(job_id))
 
-            stale_sids = [s for s, sdoc in self._sessions.items() if sdoc.get("jobId") == job_id]
-            prev_job = copy.deepcopy(job)
-            prev_pending = list(self._state.get("pendingStagingCleanup") or [])
-            prev_pending_targets = dict(self._state.get("pendingStagingTargets") or {})
-            superseded_ids = list(job.get("supersededSessionIds") or [])
-            for stale_sid in stale_sids:
-                if stale_sid not in superseded_ids:
-                    superseded_ids.append(stale_sid)
+                added_paths: list[str] = []
+                modified_paths: list[str] = []
+                unchanged_paths: list[str] = []
+                for rel, meta in sorted(normalized_manifest.items()):
+                    prev = committed.get(rel)
+                    if not isinstance(prev, dict):
+                        added_paths.append(rel)
+                    elif (
+                        prev.get("sha256") == meta["sha256"]
+                        and _safe_int(prev.get("size"), -1) == meta["size"]
+                        and self._verify_target_regular_file(
+                            host_target_root,
+                            rel,
+                            int(meta["size"]),
+                            str(meta["sha256"]),
+                            prev.get("nasStat"),
+                        )
+                        is not None
+                    ):
+                        unchanged_paths.append(rel)
+                    else:
+                        modified_paths.append(rel)
 
-            initial_offsets = {p: 0 for p in upload_paths}
-            plan_doc = {
-                "sessionId": session_id,
-                "jobId": job_id,
-                "nasTargetPath": norm_nas_target,
-                "baseGeneration": base_generation,
-                "mode": mode,
-                "runId": cleaned_run_id,
-                "stagingDir": str(session_dir_path),
-                "targetManifest": normalized_manifest,
-                "uploadPaths": upload_paths,
-                "deletedPaths": deleted_paths,
-                "totalBytes": total_upload_bytes,
-                "createdAt": int(self.wall_clock()),
-            }
-            plan_file = self._session_plan_file(session_id)
-            offsets_file = self._session_offsets_file(session_id)
-            popped_stale: dict[str, dict[str, Any]] = {}
-            try:
-                self._write_bounded_json(plan_file, plan_doc)
-                self._write_bounded_json(offsets_file, initial_offsets)
-                for stale_sid in stale_sids:
-                    popped = self._sessions.pop(stale_sid, None)
-                    if popped is not None:
-                        popped_stale[stale_sid] = popped
-                self._sessions[session_id] = {**plan_doc, "uploadedOffsets": initial_offsets}
-                self._session_flush_meta[session_id] = (0, float(self.wall_clock()))
-                job["supersededSessionIds"] = superseded_ids[-16:]
-                job["activeSessionId"] = session_id
-                if cleaned_run_id:
-                    job["runId"] = cleaned_run_id
-
-                job["addedFiles"] = len(added_paths)
-                job["modifiedFiles"] = len(modified_paths)
-                job["unchangedFiles"] = len(unchanged_paths)
-                job["deletedMarkedFiles"] = len(deleted_paths)
-                job["serverConfirmedCompleted"] = False
-                if total_upload_bytes == 0:
-                    job["percent"] = 100
-                    job["status"] = "confirming"
-                    job["phase"] = "confirming"
-                    job["transferredBytesText"] = "0 B / 0 B"
-                    job["lastSyncAt"] = "增量比对完成（无新增字节）· 等待提交确认"
-                else:
-                    job["percent"] = 0
-                    job["status"] = "transferring"
-                    job["phase"] = "transferring"
-                    job["transferredBytesText"] = f"0 B / {format_bytes_human(total_upload_bytes)}"
-                    job["lastSyncAt"] = "正在传输增量分块 (0%)…"
-                self._persist_locked()
-            except Exception:
-                job.clear()
-                job.update(prev_job)
-                self._sessions.pop(session_id, None)
-                self._session_flush_meta.pop(session_id, None)
-                self._session_dirty_parts.pop(session_id, None)
-                self._sessions.update(popped_stale)
-                self._state["pendingStagingCleanup"] = prev_pending
-                self._state["pendingStagingTargets"] = prev_pending_targets
-                plan_file.unlink(missing_ok=True)
-                offsets_file.unlink(missing_ok=True)
-                raise
-
-            for stale_sid in stale_sids:
-                stale = popped_stale.get(stale_sid) or {}
-                self._remove_session_artifacts_locked(
-                    stale_sid, nas_target_path=str(stale.get("nasTargetPath") or norm_nas_target)
+                deleted_paths = (
+                    []
+                    if mode == "batch"
+                    else sorted(rel for rel in committed if rel not in normalized_manifest)
                 )
-            if list(self._state.get("pendingStagingCleanup") or []) != prev_pending:
+                upload_paths = added_paths + modified_paths
+                self._ensure_no_foreign_path_type_conflict(
+                    host_target_root,
+                    upload_paths=upload_paths,
+                    deleted_set=set(deleted_paths),
+                    committed_manifest=committed,
+                    file_tombstones=tombs_doc["files"],
+                    dir_tombstones=tombs_doc["dirs"],
+                )
+                total_upload_bytes = sum(normalized_manifest[p]["size"] for p in upload_paths)
+                self.sandbox.assert_pool_space_available(total_upload_bytes)
+
+            stale_cleanup_targets: list[tuple[str, str | None]] = []
+            with self._lock:
+                job = self._find_job_locked(job_id)
+                self._verify_job_ownership_locked(job, auth_device_id)
+                if job.get("status") == "paused":
+                    raise SecurityBoundaryError(
+                        "JOB_PAUSED",
+                        "备份任务已暂停，请先恢复任务后再生成增量计划",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                if (_safe_int(job.get("manifestGeneration", 0), 0) or 0) != base_generation:
+                    raise SecurityBoundaryError(
+                        "STALE_BACKUP_SESSION",
+                        "备份任务清单版本在规划期间发生变化，请重新生成增量计划",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                self._ensure_no_target_conflict_locked(
+                    norm_nas_target, host_target_root, exclude_job_id=job_id
+                )
+
+                session_id = f"sync-{secrets.token_hex(8)}"
+                session_dir_path = host_target_root / PCBACKUP_STAGING_DIRNAME / session_id
+
+                stale_sids = [s for s, sdoc in self._sessions.items() if sdoc.get("jobId") == job_id]
+                prev_job = copy.deepcopy(job)
+                prev_pending = list(self._state.get("pendingStagingCleanup") or [])
+                prev_pending_targets = dict(self._state.get("pendingStagingTargets") or {})
+                superseded_ids = list(job.get("supersededSessionIds") or [])
+                for stale_sid in stale_sids:
+                    if stale_sid not in superseded_ids:
+                        superseded_ids.append(stale_sid)
+
+                initial_offsets = {p: 0 for p in upload_paths}
+                plan_doc = {
+                    "sessionId": session_id,
+                    "jobId": job_id,
+                    "nasTargetPath": norm_nas_target,
+                    "baseGeneration": base_generation,
+                    "mode": mode,
+                    "runId": cleaned_run_id,
+                    "stagingDir": str(session_dir_path),
+                    "targetManifest": normalized_manifest,
+                    "uploadPaths": upload_paths,
+                    "deletedPaths": deleted_paths,
+                    "totalBytes": total_upload_bytes,
+                    "createdAt": int(self.wall_clock()),
+                }
+                plan_file = self._session_plan_file(session_id)
+                offsets_file = self._session_offsets_file(session_id)
+                popped_stale: dict[str, dict[str, Any]] = {}
                 try:
+                    self._write_bounded_json(plan_file, plan_doc)
+                    self._write_bounded_json(offsets_file, initial_offsets)
+                    for stale_sid in stale_sids:
+                        popped = self._sessions.pop(stale_sid, None)
+                        if popped is not None:
+                            popped_stale[stale_sid] = popped
+                    self._sessions[session_id] = {**plan_doc, "uploadedOffsets": initial_offsets}
+                    self._session_flush_meta[session_id] = (0, float(self.wall_clock()))
+                    job["supersededSessionIds"] = superseded_ids[-16:]
+                    job["activeSessionId"] = session_id
+                    if cleaned_run_id:
+                        job["runId"] = cleaned_run_id
+
+                    job["addedFiles"] = len(added_paths)
+                    job["modifiedFiles"] = len(modified_paths)
+                    job["unchangedFiles"] = len(unchanged_paths)
+                    job["deletedMarkedFiles"] = len(deleted_paths)
+                    job["serverConfirmedCompleted"] = False
+                    if total_upload_bytes == 0:
+                        job["percent"] = 100
+                        job["status"] = "confirming"
+                        job["phase"] = "confirming"
+                        job["transferredBytesText"] = "0 B / 0 B"
+                        job["lastSyncAt"] = "增量比对完成（无新增字节）· 等待提交确认"
+                    else:
+                        job["percent"] = 0
+                        job["status"] = "transferring"
+                        job["phase"] = "transferring"
+                        job["transferredBytesText"] = f"0 B / {format_bytes_human(total_upload_bytes)}"
+                        job["lastSyncAt"] = "正在传输增量分块 (0%)…"
                     self._persist_locked()
-                except (OSError, SecurityBoundaryError):
-                    pass
+                except Exception:
+                    job.clear()
+                    job.update(prev_job)
+                    self._sessions.pop(session_id, None)
+                    self._session_flush_meta.pop(session_id, None)
+                    self._session_dirty_parts.pop(session_id, None)
+                    self._sessions.update(popped_stale)
+                    self._state["pendingStagingCleanup"] = prev_pending
+                    self._state["pendingStagingTargets"] = prev_pending_targets
+                    plan_file.unlink(missing_ok=True)
+                    offsets_file.unlink(missing_ok=True)
+                    raise
+
+                for stale_sid in stale_sids:
+                    stale = popped_stale.get(stale_sid) or {}
+                    resolved_tp = self._detach_session_mem_locked(
+                        stale_sid, nas_target_path=str(stale.get("nasTargetPath") or norm_nas_target)
+                    )
+                    stale_cleanup_targets.append((stale_sid, resolved_tp))
+                job_view = self._public_job_view(job)
+
+            for stale_sid, resolved_tp in stale_cleanup_targets:
+                self._finish_session_artifact_cleanup(stale_sid, resolved_tp)
 
             return {
                 "ok": True,
@@ -2531,7 +2912,7 @@ class PcBackupBackend:
                 "unchangedPaths": unchanged_paths,
                 "deletedPaths": deleted_paths,
                 "totalUploadBytes": total_upload_bytes,
-                "job": self._public_job_view(job),
+                "job": job_view,
             }
 
     @_tracked_transfer_call
@@ -2561,85 +2942,120 @@ class PcBackupBackend:
             if hashlib.sha256(chunk_bytes).hexdigest() != norm_chunk_sha:
                 raise SecurityBoundaryError("CHUNK_CHECKSUM_MISMATCH", "分片内容 SHA-256 校验失败", int(HTTPStatus.BAD_REQUEST))
 
-        with self._lock:
-            job = self._find_job_locked(job_id)
-            self._verify_job_ownership_locked(job, auth_device_id)
-            if job.get("status") == "paused":
-                raise SecurityBoundaryError(
-                    "JOB_PAUSED",
-                    "备份任务已暂停，请先恢复任务后再继续上传分片",
-                    int(HTTPStatus.CONFLICT),
-                )
-            if session_id in (job.get("supersededSessionIds") or []):
-                raise SecurityBoundaryError(
-                    "STALE_BACKUP_SESSION",
-                    "当前增量备份会话已被更新的备份计划取代，请重新生成增量清单",
-                    int(HTTPStatus.CONFLICT),
-                )
-            sess = self._sessions.get(session_id)
-            if not isinstance(sess, dict) or sess.get("jobId") != job_id:
-                raise SecurityBoundaryError(
-                    "SESSION_NOT_FOUND",
-                    "未找到对应的增量备份传输会话",
-                    int(HTTPStatus.NOT_FOUND),
-                )
-            if int(sess.get("baseGeneration", 0)) != int(job.get("manifestGeneration", 0)) or (
-                job.get("activeSessionId") and job.get("activeSessionId") != session_id
-            ):
-                prev_pending = list(self._state.get("pendingStagingCleanup") or [])
-                self._remove_session_artifacts_locked(session_id)
-                if list(self._state.get("pendingStagingCleanup") or []) != prev_pending:
-                    try:
-                        self._persist_locked()
-                    except (OSError, SecurityBoundaryError):
-                        pass
+        with self._job_lock(job_id):
+            stale_cleanup_target: str | None = None
+            stale_detected = False
+            with self._lock:
+                job = self._find_job_locked(job_id)
+                self._verify_job_ownership_locked(job, auth_device_id)
+                if job.get("status") == "paused":
+                    raise SecurityBoundaryError(
+                        "JOB_PAUSED",
+                        "备份任务已暂停，请先恢复任务后再继续上传分片",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                if session_id in (job.get("supersededSessionIds") or []):
+                    raise SecurityBoundaryError(
+                        "STALE_BACKUP_SESSION",
+                        "当前增量备份会话已被更新的备份计划取代，请重新生成增量清单",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                sess = self._sessions.get(session_id)
+                if not isinstance(sess, dict) or sess.get("jobId") != job_id:
+                    raise SecurityBoundaryError(
+                        "SESSION_NOT_FOUND",
+                        "未找到对应的增量备份传输会话",
+                        int(HTTPStatus.NOT_FOUND),
+                    )
+                base_generation = int(job.get("manifestGeneration", 0))
+                if int(sess.get("baseGeneration", 0)) != base_generation or (
+                    job.get("activeSessionId") and job.get("activeSessionId") != session_id
+                ):
+                    stale_cleanup_target = self._detach_session_mem_locked(session_id)
+                    stale_detected = True
+                else:
+                    if sess.get("commitStarted"):
+                        raise SecurityBoundaryError(
+                            "COMMIT_IN_PROGRESS",
+                            "当前增量备份会话已进入提交落盘阶段，禁止继续上传分片，请重试提交或重新生成增量计划",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                    if norm_rel not in sess["uploadedOffsets"]:
+                        raise SecurityBoundaryError(
+                            "UNPLANNED_FILE",
+                            "禁止上传不在本次增量计划中的文件",
+                            int(HTTPStatus.FORBIDDEN),
+                        )
+                    expected_meta = sess["targetManifest"][norm_rel]
+                    if file_sha256 is not None and file_sha256 != "":
+                        norm_file_sha = file_sha256.strip().lower()
+                        if norm_file_sha != str(expected_meta["sha256"]):
+                            raise SecurityBoundaryError(
+                                "FILE_VERSION_CONFLICT",
+                                f"文件 {norm_rel} 本地内容已变更，与当前传输会话版本不一致，请重新规划",
+                                int(HTTPStatus.CONFLICT),
+                            )
+                    current_offset = int(sess["uploadedOffsets"][norm_rel])
+                    nas_target_path = str(job["nasTargetPath"])
+                    expected_size_int = int(expected_meta["size"])
+                    is_idempotent_replay = offset < current_offset
+                    if is_idempotent_replay:
+                        if offset + len(chunk_bytes) > current_offset:
+                            raise SecurityBoundaryError(
+                                "OFFSET_MISMATCH",
+                                f"重传分片边界超出服务端当前偏移量 {current_offset}",
+                                int(HTTPStatus.CONFLICT),
+                            )
+                        if len(chunk_bytes) == 0:
+                            return {
+                                "ok": True,
+                                "relPath": norm_rel,
+                                "nextOffset": current_offset,
+                                "idempotentReplay": True,
+                                "job": self._public_job_view(job),
+                            }
+                        other_offsets_sum = 0
+                        total = int(sess["totalBytes"])
+                        last_flushed_bytes, last_flushed_at = (0, 0.0)
+                        dirty_parts_snapshot: list[Path] = []
+                        new_offset = current_offset
+                    else:
+                        if offset != current_offset:
+                            raise SecurityBoundaryError(
+                                "OFFSET_MISMATCH",
+                                f"断点偏移量不匹配，服务端当前偏移量为 {current_offset}",
+                                int(HTTPStatus.CONFLICT),
+                            )
+                        new_offset = current_offset + len(chunk_bytes)
+                        if new_offset > expected_size_int:
+                            raise SecurityBoundaryError(
+                                "FILE_SIZE_OVERFLOW",
+                                "分片累计字节数超出清单声明大小",
+                                int(HTTPStatus.BAD_REQUEST),
+                            )
+                        other_offsets_sum = sum(
+                            int(v) for k, v in sess["uploadedOffsets"].items() if k != norm_rel
+                        )
+                        total = int(sess["totalBytes"])
+                        last_flushed_bytes, last_flushed_at = self._session_flush_meta.get(session_id, (0, 0.0))
+                        dirty_parts_snapshot = sorted(
+                            list(self._session_dirty_parts.get(session_id) or ()), key=str
+                        )
+
+            if stale_detected:
+                self._finish_session_artifact_cleanup(session_id, stale_cleanup_target)
                 raise SecurityBoundaryError(
                     "STALE_BACKUP_SESSION",
                     "当前增量备份会话所基于的历史清单版本已过期，请重新生成增量清单",
                     int(HTTPStatus.CONFLICT),
                 )
-            if sess.get("commitStarted"):
-                raise SecurityBoundaryError(
-                    "COMMIT_IN_PROGRESS",
-                    "当前增量备份会话已进入提交落盘阶段，禁止继续上传分片，请重试提交或重新生成增量计划",
-                    int(HTTPStatus.CONFLICT),
-                )
-            if norm_rel not in sess["uploadedOffsets"]:
-                raise SecurityBoundaryError(
-                    "UNPLANNED_FILE",
-                    "禁止上传不在本次增量计划中的文件",
-                    int(HTTPStatus.FORBIDDEN),
-                )
-            expected_meta = sess["targetManifest"][norm_rel]
-            if file_sha256 is not None and file_sha256 != "":
-                norm_file_sha = file_sha256.strip().lower()
-                if norm_file_sha != str(expected_meta["sha256"]):
-                    raise SecurityBoundaryError(
-                        "FILE_VERSION_CONFLICT",
-                        f"文件 {norm_rel} 本地内容已变更，与当前传输会话版本不一致，请重新规划",
-                        int(HTTPStatus.CONFLICT),
-                    )
-            current_offset = int(sess["uploadedOffsets"][norm_rel])
-            _, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
+
+            _, host_target_root = self.sandbox.ensure_host_dir(nas_target_path)
             part_key = hashlib.sha256(norm_rel.encode("utf-8")).hexdigest()
 
-            if offset < current_offset:
-                if offset + len(chunk_bytes) > current_offset:
-                    raise SecurityBoundaryError(
-                        "OFFSET_MISMATCH",
-                        f"重传分片边界超出服务端当前偏移量 {current_offset}",
-                        int(HTTPStatus.CONFLICT),
-                    )
+            if is_idempotent_replay:
                 staging_existing = self._locate_existing_session_staging_dir(host_target_root, session_id)
                 part_existing = (staging_existing / f"{part_key}.part") if staging_existing is not None else None
-                if len(chunk_bytes) == 0:
-                    return {
-                        "ok": True,
-                        "relPath": norm_rel,
-                        "nextOffset": current_offset,
-                        "idempotentReplay": True,
-                        "job": self._public_job_view(job),
-                    }
                 if part_existing is None or part_existing.is_symlink() or not part_existing.is_file():
                     raise SecurityBoundaryError(
                         "CHUNK_CONFLICT",
@@ -2672,36 +3088,21 @@ class PcBackupBackend:
                         f"重传分片与已暂存字节不一致（offset={offset}），禁止拼接不同内容",
                         int(HTTPStatus.CONFLICT),
                     )
-                return {
-                    "ok": True,
-                    "relPath": norm_rel,
-                    "nextOffset": current_offset,
-                    "idempotentReplay": True,
-                    "job": self._public_job_view(job),
-                }
+                with self._lock:
+                    job = self._find_job_locked(job_id)
+                    self._verify_job_ownership_locked(job, auth_device_id)
+                    return {
+                        "ok": True,
+                        "relPath": norm_rel,
+                        "nextOffset": current_offset,
+                        "idempotentReplay": True,
+                        "job": self._public_job_view(job),
+                    }
 
-            if offset != current_offset:
-                raise SecurityBoundaryError(
-                    "OFFSET_MISMATCH",
-                    f"断点偏移量不匹配，服务端当前偏移量为 {current_offset}",
-                    int(HTTPStatus.CONFLICT),
-                )
-            new_offset = current_offset + len(chunk_bytes)
-            expected_size_int = int(expected_meta["size"])
-            if new_offset > expected_size_int:
-                raise SecurityBoundaryError(
-                    "FILE_SIZE_OVERFLOW",
-                    "分片累计字节数超出清单声明大小",
-                    int(HTTPStatus.BAD_REQUEST),
-                )
             self.sandbox.assert_pool_space_available(len(chunk_bytes))
 
-            next_transferred = (
-                sum(int(v) for k, v in sess["uploadedOffsets"].items() if k != norm_rel) + new_offset
-            )
-            total = int(sess["totalBytes"])
+            next_transferred = other_offsets_sum + new_offset
             now_ts = float(self.wall_clock())
-            last_flushed_bytes, last_flushed_at = self._session_flush_meta.get(session_id, (0, 0.0))
             should_flush_flash = (
                 total < 65536
                 or last_flushed_bytes == 0
@@ -2743,60 +3144,104 @@ class PcBackupBackend:
                     written += n
                 if should_flush_flash:
                     os.fsync(fd)
-                    dirty_set = self._session_dirty_parts.get(session_id)
-                    if dirty_set is not None:
-                        dirty_set.discard(part_file)
-                else:
-                    self._session_dirty_parts.setdefault(session_id, set()).add(part_file)
             finally:
                 os.close(fd)
 
-            prev_job = copy.deepcopy(job)
-            sess["uploadedOffsets"][norm_rel] = new_offset
-            transferred = next_transferred
-            pct = 100 if total == 0 else min(100, int((transferred * 100) // total))
-            job["percent"] = pct
-            job["serverConfirmedCompleted"] = False
-            job["transferredBytesText"] = f"{format_bytes_human(transferred)} / {format_bytes_human(total)}"
-            if transferred >= total:
-                # Type B semantic: 100% uploaded stays `confirming` until commit verifies SHA-256 & replaces!
-                job["status"] = "confirming"
-                job["phase"] = "confirming"
-                job["lastSyncAt"] = "分块上传已完成 · 等待服务端完整性校验与落盘确认"
-            else:
-                job["status"] = "transferring"
-                job["phase"] = "transferring"
-                job["lastSyncAt"] = f"正在传输增量分块 ({pct}%)…"
-
+            synced_other_parts: list[Path] = []
             if should_flush_flash:
                 # Sync any other dirty `.part` files in this session FIRST before persisting offsets JSON!
-                try:
-                    self._fsync_dirty_session_parts_locked(session_id)
-                    self._write_bounded_json(self._session_offsets_file(session_id), sess["uploadedOffsets"])
-                except Exception:
-                    job.clear()
-                    job.update(prev_job)
-                    sess["uploadedOffsets"][norm_rel] = current_offset
-                    raise
-                try:
-                    self._persist_locked()
-                except Exception:
-                    job.clear()
-                    job.update(prev_job)
-                    sess["uploadedOffsets"][norm_rel] = current_offset
+                other_dirty = [p for p in dirty_parts_snapshot if p != part_file]
+                if other_dirty:
+                    synced_other_parts = self._fsync_part_paths(other_dirty)
+
+            with self._lock:
+                job = self._find_job_locked(job_id)
+                self._verify_job_ownership_locked(job, auth_device_id)
+                if job.get("status") == "paused":
+                    raise SecurityBoundaryError(
+                        "JOB_PAUSED",
+                        "备份任务已暂停，请先恢复任务后再继续上传分片",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                if session_id in (job.get("supersededSessionIds") or []):
+                    raise SecurityBoundaryError(
+                        "STALE_BACKUP_SESSION",
+                        "当前增量备份会话已被更新的备份计划取代，请重新生成增量清单",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                sess = self._sessions.get(session_id)
+                if not isinstance(sess, dict) or sess.get("jobId") != job_id:
+                    raise SecurityBoundaryError(
+                        "SESSION_NOT_FOUND",
+                        "未找到对应的增量备份传输会话",
+                        int(HTTPStatus.NOT_FOUND),
+                    )
+                if (
+                    int(sess.get("baseGeneration", 0)) != base_generation
+                    or int(job.get("manifestGeneration", 0)) != base_generation
+                    or (job.get("activeSessionId") and job.get("activeSessionId") != session_id)
+                ):
+                    raise SecurityBoundaryError(
+                        "STALE_BACKUP_SESSION",
+                        "当前增量备份会话所基于的历史清单版本已过期，请重新生成增量清单",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                if sess.get("commitStarted"):
+                    raise SecurityBoundaryError(
+                        "COMMIT_IN_PROGRESS",
+                        "当前增量备份会话已进入提交落盘阶段，禁止继续上传分片，请重试提交或重新生成增量计划",
+                        int(HTTPStatus.CONFLICT),
+                    )
+
+                if should_flush_flash:
+                    self._discard_dirty_parts_locked(session_id, [*synced_other_parts, part_file])
+                else:
+                    self._session_dirty_parts.setdefault(session_id, set()).add(part_file)
+
+                prev_job = copy.deepcopy(job)
+                sess["uploadedOffsets"][norm_rel] = new_offset
+                transferred = next_transferred
+                pct = 100 if total == 0 else min(100, int((transferred * 100) // total))
+                job["percent"] = pct
+                job["serverConfirmedCompleted"] = False
+                job["transferredBytesText"] = f"{format_bytes_human(transferred)} / {format_bytes_human(total)}"
+                if transferred >= total:
+                    # Type B semantic: 100% uploaded stays `confirming` until commit verifies SHA-256 & replaces!
+                    job["status"] = "confirming"
+                    job["phase"] = "confirming"
+                    job["lastSyncAt"] = "分块上传已完成 · 等待服务端完整性校验与落盘确认"
+                else:
+                    job["status"] = "transferring"
+                    job["phase"] = "transferring"
+                    job["lastSyncAt"] = f"正在传输增量分块 ({pct}%)…"
+
+                if should_flush_flash:
                     try:
                         self._write_bounded_json(self._session_offsets_file(session_id), sess["uploadedOffsets"])
-                    except (OSError, SecurityBoundaryError):
-                        pass
-                    raise
-                self._session_flush_meta[session_id] = (transferred, now_ts)
-            return {
-                "ok": True,
-                "relPath": norm_rel,
-                "nextOffset": new_offset,
-                "idempotentReplay": False,
-                "job": self._public_job_view(job),
-            }
+                    except Exception:
+                        job.clear()
+                        job.update(prev_job)
+                        sess["uploadedOffsets"][norm_rel] = current_offset
+                        raise
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        job.clear()
+                        job.update(prev_job)
+                        sess["uploadedOffsets"][norm_rel] = current_offset
+                        try:
+                            self._write_bounded_json(self._session_offsets_file(session_id), sess["uploadedOffsets"])
+                        except (OSError, SecurityBoundaryError):
+                            pass
+                        raise
+                    self._session_flush_meta[session_id] = (transferred, now_ts)
+                return {
+                    "ok": True,
+                    "relPath": norm_rel,
+                    "nextOffset": new_offset,
+                    "idempotentReplay": False,
+                    "job": self._public_job_view(job),
+                }
 
     @staticmethod
     def _preflight_verify_no_symlinks(root_dir: Path, rel_posix: str) -> None:
@@ -3343,691 +3788,681 @@ class PcBackupBackend:
         auth_device_id: str | None = None,
     ) -> dict[str, Any]:
         has_excludes_arg, normalized_excludes = self._normalize_exclude_rel_paths(exclude_rel_paths)
-        with self._lock:
-            job = self._find_job_locked(job_id)
-            self._verify_job_ownership_locked(job, auth_device_id)
-            if session_id in (job.get("supersededSessionIds") or []):
-                raise SecurityBoundaryError(
-                    "STALE_BACKUP_SESSION",
-                    "待提交的备份会话已被更新的备份计划取代，拒绝覆盖最新清单",
-                    int(HTTPStatus.CONFLICT),
-                )
-            if (
-                isinstance(session_id, str)
-                and bool(session_id)
-                and job.get("lastCommittedSessionId") == session_id
-                and _safe_int(job.get("lastCommittedGeneration"), -1)
-                == _safe_int(job.get("manifestGeneration"), -2)
-            ):
-                if job.get("activeSessionId"):
+        with self._job_lock(job_id):
+            stale_cleanup_target: str | None = None
+            stale_detected = False
+            with self._lock:
+                job = self._find_job_locked(job_id)
+                self._verify_job_ownership_locked(job, auth_device_id)
+                if session_id in (job.get("supersededSessionIds") or []):
                     raise SecurityBoundaryError(
                         "STALE_BACKUP_SESSION",
                         "待提交的备份会话已被更新的备份计划取代，拒绝覆盖最新清单",
                         int(HTTPStatus.CONFLICT),
                     )
-                return {
-                    "ok": True,
-                    "idempotentReplay": True,
-                    "manifestGeneration": int(job.get("manifestGeneration", 0)),
-                    "job": self._public_job_view(job),
-                }
-            if job.get("status") == "paused":
-                raise SecurityBoundaryError(
-                    "JOB_PAUSED",
-                    "备份任务已暂停，请先恢复任务后再提交增量同步",
-                    int(HTTPStatus.CONFLICT),
-                )
-            sess = self._sessions.get(session_id)
-            if not isinstance(sess, dict) or sess.get("jobId") != job_id:
-                raise SecurityBoundaryError(
-                    "SESSION_NOT_FOUND",
-                    "未找到待提交的增量备份会话",
-                    int(HTTPStatus.NOT_FOUND),
-                )
-            if int(sess.get("baseGeneration", 0)) != int(job.get("manifestGeneration", 0)) or (
-                job.get("activeSessionId") and job.get("activeSessionId") != session_id
-            ):
-                prev_pending = list(self._state.get("pendingStagingCleanup") or [])
-                self._remove_session_artifacts_locked(session_id)
-                if list(self._state.get("pendingStagingCleanup") or []) != prev_pending:
-                    try:
-                        self._persist_locked()
-                    except (OSError, SecurityBoundaryError):
-                        pass
+                if (
+                    isinstance(session_id, str)
+                    and bool(session_id)
+                    and job.get("lastCommittedSessionId") == session_id
+                    and _safe_int(job.get("lastCommittedGeneration"), -1)
+                    == _safe_int(job.get("manifestGeneration"), -2)
+                ):
+                    if job.get("activeSessionId"):
+                        raise SecurityBoundaryError(
+                            "STALE_BACKUP_SESSION",
+                            "待提交的备份会话已被更新的备份计划取代，拒绝覆盖最新清单",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                    return {
+                        "ok": True,
+                        "idempotentReplay": True,
+                        "manifestGeneration": int(job.get("manifestGeneration", 0)),
+                        "job": self._public_job_view(job),
+                    }
+                if job.get("status") == "paused":
+                    raise SecurityBoundaryError(
+                        "JOB_PAUSED",
+                        "备份任务已暂停，请先恢复任务后再提交增量同步",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                sess = self._sessions.get(session_id)
+                if not isinstance(sess, dict) or sess.get("jobId") != job_id:
+                    raise SecurityBoundaryError(
+                        "SESSION_NOT_FOUND",
+                        "未找到待提交的增量备份会话",
+                        int(HTTPStatus.NOT_FOUND),
+                    )
+                base_generation = int(job.get("manifestGeneration", 0))
+                if int(sess.get("baseGeneration", 0)) != base_generation or (
+                    job.get("activeSessionId") and job.get("activeSessionId") != session_id
+                ):
+                    stale_cleanup_target = self._detach_session_mem_locked(session_id)
+                    stale_detected = True
+                else:
+                    if has_excludes_arg and sess.get("mode", "full") != "batch":
+                        raise SecurityBoundaryError(
+                            "INVALID_COMMIT_OPTIONS",
+                            "仅 batch 增量会话支持 excludeRelPaths 部分提交",
+                            int(HTTPStatus.BAD_REQUEST),
+                        )
+                    if sess.get("commitStarted"):
+                        recorded_excludes = sorted(
+                            p for p in (sess.get("excludedRelPaths") or []) if isinstance(p, str)
+                        )
+                        if has_excludes_arg and normalized_excludes != recorded_excludes:
+                            raise SecurityBoundaryError(
+                                "COMMIT_ALREADY_STARTED",
+                                "会话已开始提交，禁止更改 excludeRelPaths 列表",
+                                int(HTTPStatus.CONFLICT),
+                            )
+                        active_excludes = set(recorded_excludes)
+                    else:
+                        session_upload_set = set(sess["uploadPaths"])
+                        unknown_excludes = [p for p in normalized_excludes if p not in session_upload_set]
+                        if unknown_excludes:
+                            raise SecurityBoundaryError(
+                                "INVALID_EXCLUDE_PATHS",
+                                f"excludeRelPaths 包含非本会话待传路径: {unknown_excludes[0]}",
+                                int(HTTPStatus.BAD_REQUEST),
+                            )
+                        active_excludes = set(normalized_excludes)
+                    effective_upload_paths = [p for p in sess["uploadPaths"] if p not in active_excludes]
+                    effective_target_manifest = {
+                        k: v for k, v in sess["targetManifest"].items() if k not in active_excludes
+                    }
+                    nas_target_path = str(job["nasTargetPath"])
+                    other_targets = [
+                        str(other.get("nasTargetPath") or "")
+                        for other in self._state["jobs"]
+                        if other.get("id") != job_id
+                    ]
+
+            if stale_detected:
+                self._finish_session_artifact_cleanup(session_id, stale_cleanup_target)
                 raise SecurityBoundaryError(
                     "STALE_BACKUP_SESSION",
                     "待提交的备份会话所基于的历史清单版本已过期，拒绝覆盖最新清单",
                     int(HTTPStatus.CONFLICT),
                 )
-            if has_excludes_arg and sess.get("mode", "full") != "batch":
-                raise SecurityBoundaryError(
-                    "INVALID_COMMIT_OPTIONS",
-                    "仅 batch 增量会话支持 excludeRelPaths 部分提交",
-                    int(HTTPStatus.BAD_REQUEST),
-                )
-            if sess.get("commitStarted"):
-                recorded_excludes = sorted(
-                    p for p in (sess.get("excludedRelPaths") or []) if isinstance(p, str)
-                )
-                if has_excludes_arg and normalized_excludes != recorded_excludes:
-                    raise SecurityBoundaryError(
-                        "COMMIT_ALREADY_STARTED",
-                        "会话已开始提交，禁止更改 excludeRelPaths 列表",
-                        int(HTTPStatus.CONFLICT),
-                    )
-                active_excludes = set(recorded_excludes)
-            else:
-                session_upload_set = set(sess["uploadPaths"])
-                unknown_excludes = [p for p in normalized_excludes if p not in session_upload_set]
-                if unknown_excludes:
-                    raise SecurityBoundaryError(
-                        "INVALID_EXCLUDE_PATHS",
-                        f"excludeRelPaths 包含非本会话待传路径: {unknown_excludes[0]}",
-                        int(HTTPStatus.BAD_REQUEST),
-                    )
-                active_excludes = set(normalized_excludes)
-            effective_upload_paths = [p for p in sess["uploadPaths"] if p not in active_excludes]
-            effective_target_manifest = {
-                k: v for k, v in sess["targetManifest"].items() if k not in active_excludes
-            }
-            norm_nas_target, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
-            self._ensure_no_target_conflict_locked(
-                norm_nas_target, host_target_root, exclude_job_id=job_id
-            )
-            self._reconcile_interrupted_commit_locked(job, host_target_root)
-            owner_ids = self.sandbox.data_owner_ids() if os.name == "posix" and os.geteuid() == 0 else None
-            staging_dir = self._locate_existing_session_staging_dir(host_target_root, session_id)
-            if (staging_dir is None and not sess.get("commitStarted")
-                    and any(int(effective_target_manifest[rel]["size"]) == 0 for rel in effective_upload_paths)):
-                staging_dir = self._target_session_staging_dir(host_target_root, session_id)
-            self._fsync_dirty_session_parts_locked(session_id)
 
-            # 1a. Re-verify all skipped `unchanged` entries still exist on NAS with verified content & stat identity!
-            committed_prev = self._manifests.get(job_id) or {}
-            verified_nas_stats: dict[str, list[int]] = {}
-            upload_set = set(effective_upload_paths)
-            for rel, meta in effective_target_manifest.items():
-                if rel in upload_set:
-                    continue
-                prev_entry = committed_prev.get(rel)
-                prev_stat = (
-                    prev_entry.get("nasStat")
-                    if isinstance(prev_entry, dict)
-                    and _safe_int(prev_entry.get("size"), -1) == int(meta["size"])
-                    and str(prev_entry.get("sha256") or "") == str(meta["sha256"])
-                    else None
-                )
-                cur_stat = self._verify_target_regular_file(
-                    host_target_root,
-                    rel,
-                    int(meta["size"]),
-                    str(meta["sha256"]),
-                    prev_stat,
-                )
-                if cur_stat is None:
-                    raise SecurityBoundaryError(
-                        "TARGET_DRIFT_DETECTED",
-                        f"NAS 目标文件 {rel} 已缺失或内容被修改，请重新生成增量计划补传",
-                        int(HTTPStatus.CONFLICT),
-                    )
-                verified_nas_stats[rel] = cur_stat
+            with self._heavy_io_sem:
+                norm_nas_target, host_target_root = self.sandbox.ensure_host_dir(nas_target_path)
+                self._ensure_no_target_conflict_against(norm_nas_target, host_target_root, other_targets)
+                self._reconcile_interrupted_commit(job_id, host_target_root)
 
-            # 1. Stream-verify completeness, symlinks & SHA-256 in bounded 64 KiB buffers BEFORE mutating NAS target
-            tombs_doc = self._normalize_tombstones_doc(self._tombstones.get(job_id))
-            file_tombs: dict[str, dict[str, Any]] = dict(tombs_doc["files"])
-            dir_tombs: dict[str, list[int]] = dict(tombs_doc["dirs"])
-            next_gen = int(sess.get("commitGeneration") or (int(job.get("manifestGeneration", 0)) + 1))
-            delete_plan: dict[str, dict[str, Any]] = (
-                dict(sess["deletePlan"]) if isinstance(sess.get("deletePlan"), dict) else {}
-            )
-            dir_delete_plan: dict[str, dict[str, Any]] = (
-                dict(sess["dirDeletePlan"]) if isinstance(sess.get("dirDeletePlan"), dict) else {}
-            )
-            archived_deletes: dict[str, dict[str, Any]] = sess.setdefault("archivedDeletes", {})
-            archived_dir_deletes: dict[str, list[int]] = sess.setdefault("archivedDirDeletes", {})
-            published_files: dict[str, list[int]] = sess.setdefault("publishedFiles", {})
-
-            for del_rel in sess["deletedPaths"]:
-                self._preflight_verify_no_symlinks(host_target_root, del_rel)
-
-            if not sess.get("commitStarted"):
-                delete_plan = {}
-                for del_rel in sorted(
-                    sess["deletedPaths"],
-                    key=lambda p: (-len(PurePosixPath(p).parts), p),
-                ):
-                    src_meta = committed_prev.get(del_rel)
-                    existing_file = self._locate_existing_regular_file_no_symlink(host_target_root, del_rel)
-                    src_size = _safe_int(src_meta.get("size"), None) if isinstance(src_meta, dict) else None
-                    src_sha = src_meta.get("sha256") if isinstance(src_meta, dict) else None
-                    if existing_file is None or src_size is None or not isinstance(src_sha, str) or not src_sha:
-                        delete_plan[del_rel] = {"noop": True}
-                        continue
-                    verified_src = self._verify_target_regular_file(
-                        host_target_root,
-                        del_rel,
-                        src_size,
-                        src_sha,
-                        src_meta.get("nasStat"),
-                    )
-                    src_triple = self._lstat_file_triple(existing_file)
-                    if verified_src is None or src_triple is None:
-                        delete_plan[del_rel] = {"noop": True}
-                        continue
-                    prev_entry = file_tombs.get(del_rel)
-                    prev_owned_rel = str(prev_entry["path"]) if isinstance(prev_entry, dict) else ""
-                    prev_owned_stat = prev_entry.get("stat") if isinstance(prev_entry, dict) else None
-                    default_name = self._bounded_tombstone_name(existing_file.name, ".del")
-                    default_cand = existing_file.with_name(default_name)
-                    default_rel = default_cand.relative_to(host_target_root).as_posix()
-                    if default_cand.is_symlink():
-                        del_target = existing_file.with_name(
-                            self._bounded_tombstone_name(
-                                existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
-                            )
-                        )
-                        while del_target.exists() or del_target.is_symlink():
-                            del_target = existing_file.with_name(
-                                self._bounded_tombstone_name(
-                                    existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
-                                )
-                            )
-                    elif not default_cand.exists() or (
-                        prev_owned_rel == default_rel
-                        and self._lstat_matches_file_tombstone(default_cand, prev_owned_stat)
-                    ):
-                        del_target = default_cand
-                    else:
-                        del_target = existing_file.with_name(
-                            self._bounded_tombstone_name(
-                                existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
-                            )
-                        )
-                        while del_target.exists() or del_target.is_symlink():
-                            del_target = existing_file.with_name(
-                                self._bounded_tombstone_name(
-                                    existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
-                                )
-                            )
-                    delete_plan[del_rel] = {
-                        "noop": False,
-                        "sourceStat": src_triple,
-                        "sourceSize": src_size,
-                        "sourceSha256": src_sha,
-                        "targetRel": del_target.relative_to(host_target_root).as_posix(),
-                        "prevOwnedRel": prev_owned_rel,
-                        "prevOwnedStat": prev_owned_stat,
-                    }
-
-            archivable_deleted_set: set[str] = set()
-            for del_rel in sess["deletedPaths"]:
-                dplan = delete_plan.get(del_rel)
-                if not isinstance(dplan, dict) or dplan.get("noop") or del_rel in archived_deletes:
-                    continue
-                existing_file = self._locate_existing_regular_file_no_symlink(host_target_root, del_rel)
-                if self._lstat_file_triple(existing_file) == dplan.get("sourceStat"):
-                    archivable_deleted_set.add(del_rel)
-
-            self._ensure_no_foreign_path_type_conflict(
-                host_target_root,
-                upload_paths=effective_upload_paths,
-                deleted_set=archivable_deleted_set,
-                committed_manifest=committed_prev,
-                file_tombstones=file_tombs,
-                dir_tombstones=dir_tombs,
-            )
-            staged_plan: list[tuple[str, Path | None, int, str, bool]] = []
-            for rel in effective_upload_paths:
-                expected = effective_target_manifest[rel]
-                expected_size = int(expected["size"])
-                expected_sha = str(expected["sha256"])
-                part_key = hashlib.sha256(rel.encode("utf-8")).hexdigest()
-                part_cand = (staging_dir / f"{part_key}.part") if staging_dir is not None else None
-                was_published = bool(
-                    sess.get("commitStarted")
-                    and ((rel in published_files) or part_cand is None or not part_cand.exists())
-                )
-                if was_published:
-                    already_stat = self._verify_target_regular_file(
-                        host_target_root,
-                        rel,
-                        expected_size,
-                        expected_sha,
-                        None,
-                    )
-                    if already_stat is not None:
-                        published_files[rel] = already_stat
-                        verified_nas_stats[rel] = already_stat
-                        staged_plan.append((rel, None, expected_size, expected_sha, True))
-                        continue
-                if int(sess["uploadedOffsets"].get(rel, -1)) != expected_size:
-                    raise SecurityBoundaryError(
-                        "INCOMPLETE_UPLOAD",
-                        f"文件 {rel} 尚未传输完毕，无法确认完成",
-                        int(HTTPStatus.CONFLICT),
-                    )
-                self._preflight_verify_no_symlinks(host_target_root, rel)
-                if expected_size == 0:
-                    if part_cand is not None:
-                        self._write_zero_byte_part_file(part_cand)
-                        part_file: Path | None = part_cand
-                    else:
-                        part_file = None
-                    actual_sha = hashlib.sha256(b"").hexdigest()
-                else:
-                    if part_cand is None:
+                with self._lock:
+                    job = self._find_job_locked(job_id)
+                    self._verify_job_ownership_locked(job, auth_device_id)
+                    if job.get("status") == "paused":
                         raise SecurityBoundaryError(
-                            "INCOMPLETE_UPLOAD",
-                            f"文件 {rel} 分片暂存文件缺失，无法提交",
+                            "JOB_PAUSED",
+                            "备份任务已暂停，请先恢复任务后再提交增量同步",
                             int(HTTPStatus.CONFLICT),
                         )
-                    part_file = part_cand
-                    actual_sha = self._stream_verify_part_file(part_file, expected_size)
-                if actual_sha != expected_sha:
-                    raise SecurityBoundaryError(
-                        "CHECKSUM_MISMATCH",
-                        f"文件 {rel} 的 SHA-256 完整性校验未通过",
-                        int(HTTPStatus.BAD_REQUEST),
-                    )
-                staged_plan.append((rel, part_file, expected_size, expected_sha, False))
-
-            if not sess.get("commitStarted"):
-                dir_delete_plan = {}
-                for rel, _, _, _, already_published in staged_plan:
-                    if not already_published:
-                        d_plan = self._plan_dir_tombstone(host_target_root, rel, next_gen)
-                        if d_plan is not None:
-                            dir_delete_plan[rel] = d_plan
-                excluded_sorted = sorted(active_excludes)
-                commit_doc = {
-                    "commitStarted": True,
-                    "commitGeneration": next_gen,
-                    "excludedRelPaths": excluded_sorted,
-                    "deletePlan": delete_plan,
-                    "dirDeletePlan": dir_delete_plan,
-                    "archivedDeletes": archived_deletes,
-                    "archivedDirDeletes": archived_dir_deletes,
-                    "publishedFiles": published_files,
-                }
-                self._write_commit_journal_json(self._session_commit_file(session_id), commit_doc)
-                sess["commitStarted"] = True
-                sess["commitGeneration"] = next_gen
-                sess["excludedRelPaths"] = excluded_sorted
-                sess["deletePlan"] = delete_plan
-                sess["dirDeletePlan"] = dir_delete_plan
-
-            # Use the established NAS account/group policy only for freshly
-            # written files; do not recursively chown users' existing trees.
-            # 2. Mark PC-deleted files on NAS as non-overwriting `.del` tombstones FIRST so File -> Dir transitions free parent paths
-            working_manifest: dict[str, dict[str, Any]] | None = None
-            mutated_on_nas = False
-            try:
-                for del_rel in sorted(
-                    sess["deletedPaths"],
-                    key=lambda p: (-len(PurePosixPath(p).parts), p),
-                ):
-                    if working_manifest is None:
-                        working_manifest = dict(committed_prev)
-                    dplan = delete_plan.get(del_rel)
-                    if not isinstance(dplan, dict) or dplan.get("noop") or del_rel in archived_deletes:
-                        working_manifest.pop(del_rel, None)
-                        continue
-                    existing_file = self._locate_existing_regular_file_no_symlink(host_target_root, del_rel)
-                    if existing_file is None:
-                        working_manifest.pop(del_rel, None)
-                        continue
-                    if self._lstat_file_triple(existing_file) != dplan.get("sourceStat"):
-                        continue
-                    target_rel = str(dplan["targetRel"])
-                    prev_owned_rel = str(dplan.get("prevOwnedRel") or "")
-                    prev_owned_stat = dplan.get("prevOwnedStat")
-                    del_target = self._verify_safe_subpath(host_target_root, target_rel)
-                    if (del_target.exists() or del_target.is_symlink()) and not (
-                        prev_owned_rel == target_rel
-                        and self._lstat_matches_file_tombstone(del_target, prev_owned_stat)
-                    ):
-                        del_target = existing_file.with_name(
-                            self._bounded_tombstone_name(
-                                existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
-                            )
+                    sess_live = self._sessions.get(session_id)
+                    if not isinstance(sess_live, dict) or sess_live.get("jobId") != job_id:
+                        raise SecurityBoundaryError(
+                            "SESSION_NOT_FOUND",
+                            "未找到待提交的增量备份会话",
+                            int(HTTPStatus.NOT_FOUND),
                         )
-                        while del_target.exists() or del_target.is_symlink():
+                    if (
+                        int(sess_live.get("baseGeneration", 0)) != base_generation
+                        or int(job.get("manifestGeneration", 0)) != base_generation
+                        or (job.get("activeSessionId") and job.get("activeSessionId") != session_id)
+                    ):
+                        raise SecurityBoundaryError(
+                            "STALE_BACKUP_SESSION",
+                            "待提交的备份会话所基于的历史清单版本已过期，拒绝覆盖最新清单",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                    committed_prev = self._manifests.get(job_id) or {}
+                    tombs_doc = self._normalize_tombstones_doc(self._tombstones.get(job_id))
+                    dirty_parts_snapshot = sorted(
+                        list(self._session_dirty_parts.get(session_id) or ()), key=str
+                    )
+                    sess_work: dict[str, Any] = {
+                        "commitStarted": bool(sess_live.get("commitStarted", False)),
+                        "commitGeneration": sess_live.get("commitGeneration"),
+                        "excludedRelPaths": list(sess_live.get("excludedRelPaths") or []),
+                        "deletePlan": dict(sess_live["deletePlan"])
+                        if isinstance(sess_live.get("deletePlan"), dict)
+                        else {},
+                        "dirDeletePlan": dict(sess_live["dirDeletePlan"])
+                        if isinstance(sess_live.get("dirDeletePlan"), dict)
+                        else {},
+                        "archivedDeletes": dict(sess_live.get("archivedDeletes") or {}),
+                        "archivedDirDeletes": dict(sess_live.get("archivedDirDeletes") or {}),
+                        "publishedFiles": dict(sess_live.get("publishedFiles") or {}),
+                        "zeroPublishIntents": dict(sess_live.get("zeroPublishIntents") or {}),
+                        "uploadedOffsets": dict(sess_live.get("uploadedOffsets") or {}),
+                        "deletedPaths": list(sess_live.get("deletedPaths") or []),
+                        "mode": sess_live.get("mode", "full"),
+                        "totalBytes": int(sess_live.get("totalBytes") or 0),
+                    }
+                    next_gen = int(sess_work.get("commitGeneration") or (base_generation + 1))
+
+                owner_ids = self.sandbox.data_owner_ids() if os.name == "posix" and os.geteuid() == 0 else None
+                staging_dir = self._locate_existing_session_staging_dir(host_target_root, session_id)
+                if (
+                    staging_dir is None
+                    and not sess_work.get("commitStarted")
+                    and any(int(effective_target_manifest[rel]["size"]) == 0 for rel in effective_upload_paths)
+                ):
+                    staging_dir = self._target_session_staging_dir(host_target_root, session_id)
+                if dirty_parts_snapshot:
+                    synced_dirty = self._fsync_part_paths(dirty_parts_snapshot)
+                    with self._lock:
+                        self._discard_dirty_parts_locked(session_id, synced_dirty)
+
+                # 1a. Re-verify all skipped `unchanged` entries still exist on NAS with verified content & stat identity!
+                verified_nas_stats: dict[str, list[int]] = {}
+                upload_set = set(effective_upload_paths)
+                for rel, meta in effective_target_manifest.items():
+                    if rel in upload_set:
+                        continue
+                    prev_entry = committed_prev.get(rel)
+                    prev_stat = (
+                        prev_entry.get("nasStat")
+                        if isinstance(prev_entry, dict)
+                        and _safe_int(prev_entry.get("size"), -1) == int(meta["size"])
+                        and str(prev_entry.get("sha256") or "") == str(meta["sha256"])
+                        else None
+                    )
+                    cur_stat = self._verify_target_regular_file(
+                        host_target_root,
+                        rel,
+                        int(meta["size"]),
+                        str(meta["sha256"]),
+                        prev_stat,
+                    )
+                    if cur_stat is None:
+                        raise SecurityBoundaryError(
+                            "TARGET_DRIFT_DETECTED",
+                            f"NAS 目标文件 {rel} 已缺失或内容被修改，请重新生成增量计划补传",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                    verified_nas_stats[rel] = cur_stat
+
+                # 1. Stream-verify completeness, symlinks & SHA-256 in bounded 64 KiB buffers BEFORE mutating NAS target
+                file_tombs: dict[str, dict[str, Any]] = dict(tombs_doc["files"])
+                dir_tombs: dict[str, list[int]] = dict(tombs_doc["dirs"])
+                delete_plan: dict[str, dict[str, Any]] = sess_work["deletePlan"]
+                dir_delete_plan: dict[str, dict[str, Any]] = sess_work["dirDeletePlan"]
+                archived_deletes: dict[str, dict[str, Any]] = sess_work["archivedDeletes"]
+                archived_dir_deletes: dict[str, list[int]] = sess_work["archivedDirDeletes"]
+                published_files: dict[str, list[int]] = sess_work["publishedFiles"]
+
+                for del_rel in sess_work["deletedPaths"]:
+                    self._preflight_verify_no_symlinks(host_target_root, del_rel)
+
+                if not sess_work.get("commitStarted"):
+                    delete_plan = {}
+                    for del_rel in sorted(
+                        sess_work["deletedPaths"],
+                        key=lambda p: (-len(PurePosixPath(p).parts), p),
+                    ):
+                        src_meta = committed_prev.get(del_rel)
+                        existing_file = self._locate_existing_regular_file_no_symlink(host_target_root, del_rel)
+                        src_size = _safe_int(src_meta.get("size"), None) if isinstance(src_meta, dict) else None
+                        src_sha = src_meta.get("sha256") if isinstance(src_meta, dict) else None
+                        if existing_file is None or src_size is None or not isinstance(src_sha, str) or not src_sha:
+                            delete_plan[del_rel] = {"noop": True}
+                            continue
+                        verified_src = self._verify_target_regular_file(
+                            host_target_root,
+                            del_rel,
+                            src_size,
+                            src_sha,
+                            src_meta.get("nasStat"),
+                        )
+                        src_triple = self._lstat_file_triple(existing_file)
+                        if verified_src is None or src_triple is None:
+                            delete_plan[del_rel] = {"noop": True}
+                            continue
+                        prev_entry = file_tombs.get(del_rel)
+                        prev_owned_rel = str(prev_entry["path"]) if isinstance(prev_entry, dict) else ""
+                        prev_owned_stat = prev_entry.get("stat") if isinstance(prev_entry, dict) else None
+                        default_name = self._bounded_tombstone_name(existing_file.name, ".del")
+                        default_cand = existing_file.with_name(default_name)
+                        default_rel = default_cand.relative_to(host_target_root).as_posix()
+                        if default_cand.is_symlink():
                             del_target = existing_file.with_name(
                                 self._bounded_tombstone_name(
                                     existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
                                 )
                             )
-                        dplan["targetRel"] = del_target.relative_to(host_target_root).as_posix()
-                        delete_plan[del_rel] = dplan
-                        sess["deletePlan"] = delete_plan
-                        self._write_commit_journal_json(
-                            self._session_commit_file(session_id),
-                            self._extract_session_commit_doc(sess),
-                        )
-                    os.replace(existing_file, del_target)
-                    mutated_on_nas = True
-                    working_manifest.pop(del_rel, None)
-                    tomb_st = os.lstat(del_target)
-                    allocated_rel = del_target.relative_to(host_target_root).as_posix()
-                    if prev_owned_rel and prev_owned_rel != allocated_rel:
-                        old_owned = self._locate_existing_regular_file_no_symlink(
-                            host_target_root, prev_owned_rel
-                        )
-                        if old_owned is not None and self._lstat_matches_file_tombstone(
-                            old_owned, prev_owned_stat
+                            while del_target.exists() or del_target.is_symlink():
+                                del_target = existing_file.with_name(
+                                    self._bounded_tombstone_name(
+                                        existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
+                                    )
+                                )
+                        elif not default_cand.exists() or (
+                            prev_owned_rel == default_rel
+                            and self._lstat_matches_file_tombstone(default_cand, prev_owned_stat)
                         ):
-                            old_owned.unlink(missing_ok=True)
-                    tomb_record = {
-                        "path": allocated_rel,
-                        "stat": [int(tomb_st.st_size), int(tomb_st.st_mtime_ns), int(tomb_st.st_ino)],
-                    }
-                    file_tombs[del_rel] = tomb_record
-                    archived_deletes[del_rel] = tomb_record
-
-                # 3. Tombstone Dir -> File transitions (`<dir>.dir.del`) and atomically write verified `.part` files
-                for rel, part_file, expected_size, expected_sha, already_published in staged_plan:
-                    if not already_published:
-                        if working_manifest is None:
-                            working_manifest = dict(committed_prev)
-                        planned_dir_entry = dir_delete_plan.get(rel)
-                        preferred_dir_tomb = (
-                            str(planned_dir_entry["targetRel"])
-                            if isinstance(planned_dir_entry, dict) and isinstance(planned_dir_entry.get("targetRel"), str)
-                            else None
-                        )
-
-                        def _persist_fallback_dir_tomb(
-                            new_tomb_rel: str,
-                            src_stat: list[int],
-                            target_key: str = rel,
-                        ) -> None:
-                            dir_delete_plan[target_key] = {
-                                "sourceStat": src_stat,
-                                "targetRel": new_tomb_rel,
-                            }
-                            sess["dirDeletePlan"] = dir_delete_plan
-                            self._write_commit_journal_json(
-                                self._session_commit_file(session_id),
-                                self._extract_session_commit_doc(sess),
+                            del_target = default_cand
+                        else:
+                            del_target = existing_file.with_name(
+                                self._bounded_tombstone_name(
+                                    existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
+                                )
                             )
+                            while del_target.exists() or del_target.is_symlink():
+                                del_target = existing_file.with_name(
+                                    self._bounded_tombstone_name(
+                                        existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
+                                    )
+                                )
+                        delete_plan[del_rel] = {
+                            "noop": False,
+                            "sourceStat": src_triple,
+                            "sourceSize": src_size,
+                            "sourceSha256": src_sha,
+                            "targetRel": del_target.relative_to(host_target_root).as_posix(),
+                            "prevOwnedRel": prev_owned_rel,
+                            "prevOwnedStat": prev_owned_stat,
+                        }
 
-                        archived_dir = self._tombstone_directory_for_file_transition(
+                archivable_deleted_set: set[str] = set()
+                for del_rel in sess_work["deletedPaths"]:
+                    dplan = delete_plan.get(del_rel)
+                    if not isinstance(dplan, dict) or dplan.get("noop") or del_rel in archived_deletes:
+                        continue
+                    existing_file = self._locate_existing_regular_file_no_symlink(host_target_root, del_rel)
+                    if self._lstat_file_triple(existing_file) == dplan.get("sourceStat"):
+                        archivable_deleted_set.add(del_rel)
+
+                self._ensure_no_foreign_path_type_conflict(
+                    host_target_root,
+                    upload_paths=effective_upload_paths,
+                    deleted_set=archivable_deleted_set,
+                    committed_manifest=committed_prev,
+                    file_tombstones=file_tombs,
+                    dir_tombstones=dir_tombs,
+                )
+                staged_plan: list[tuple[str, Path | None, int, str, bool]] = []
+                for rel in effective_upload_paths:
+                    expected = effective_target_manifest[rel]
+                    expected_size = int(expected["size"])
+                    expected_sha = str(expected["sha256"])
+                    part_key = hashlib.sha256(rel.encode("utf-8")).hexdigest()
+                    part_cand = (staging_dir / f"{part_key}.part") if staging_dir is not None else None
+                    was_published = bool(
+                        sess_work.get("commitStarted")
+                        and ((rel in published_files) or part_cand is None or not part_cand.exists())
+                    )
+                    if was_published:
+                        already_stat = self._verify_target_regular_file(
                             host_target_root,
                             rel,
-                            next_gen,
-                            preferred_target_rel=preferred_dir_tomb,
-                            before_rename=_persist_fallback_dir_tomb,
+                            expected_size,
+                            expected_sha,
+                            None,
                         )
-                        if archived_dir is not None:
-                            mutated_on_nas = True
-                            dir_tomb_rel, dir_tomb_stat = archived_dir
-                            if isinstance(planned_dir_entry, dict):
-                                planned_dir_entry["targetRel"] = dir_tomb_rel
-                            prefix = f"{rel}/"
-                            for child in [k for k in working_manifest if k.startswith(prefix)]:
-                                working_manifest.pop(child)
-                            for child_key in [k for k in file_tombs if k.startswith(prefix)]:
-                                file_tombs.pop(child_key, None)
-                            for child_dir_key in [k for k in dir_tombs if k.startswith(prefix)]:
-                                dir_tombs.pop(child_dir_key, None)
-                            dir_tombs[dir_tomb_rel] = dir_tomb_stat
-                            archived_dir_deletes[dir_tomb_rel] = dir_tomb_stat
-                        dest_file = self._verify_safe_subpath(host_target_root, rel, owner_ids)
-                        promoted_same_fs = False
+                        if already_stat is not None:
+                            published_files[rel] = already_stat
+                            verified_nas_stats[rel] = already_stat
+                            staged_plan.append((rel, None, expected_size, expected_sha, True))
+                            continue
+                    if int(sess_work["uploadedOffsets"].get(rel, -1)) != expected_size:
+                        raise SecurityBoundaryError(
+                            "INCOMPLETE_UPLOAD",
+                            f"文件 {rel} 尚未传输完毕，无法确认完成",
+                            int(HTTPStatus.CONFLICT),
+                        )
+                    self._preflight_verify_no_symlinks(host_target_root, rel)
+                    if expected_size == 0:
+                        if part_cand is not None:
+                            self._write_zero_byte_part_file(part_cand)
+                            part_file: Path | None = part_cand
+                        else:
+                            part_file = None
+                        actual_sha = hashlib.sha256(b"").hexdigest()
+                    else:
+                        if part_cand is None:
+                            raise SecurityBoundaryError(
+                                "INCOMPLETE_UPLOAD",
+                                f"文件 {rel} 分片暂存文件缺失，无法提交",
+                                int(HTTPStatus.CONFLICT),
+                            )
+                        part_file = part_cand
+                        actual_sha = self._stream_verify_part_file(part_file, expected_size)
+                    if actual_sha != expected_sha:
+                        raise SecurityBoundaryError(
+                            "CHECKSUM_MISMATCH",
+                            f"文件 {rel} 的 SHA-256 完整性校验未通过",
+                            int(HTTPStatus.BAD_REQUEST),
+                        )
+                    staged_plan.append((rel, part_file, expected_size, expected_sha, False))
+
+                if not sess_work.get("commitStarted"):
+                    dir_delete_plan = {}
+                    for rel, _, _, _, already_published in staged_plan:
+                        if not already_published:
+                            d_plan = self._plan_dir_tombstone(host_target_root, rel, next_gen)
+                            if d_plan is not None:
+                                dir_delete_plan[rel] = d_plan
+                    excluded_sorted = sorted(active_excludes)
+                    commit_doc = {
+                        "commitStarted": True,
+                        "commitGeneration": next_gen,
+                        "excludedRelPaths": excluded_sorted,
+                        "deletePlan": delete_plan,
+                        "dirDeletePlan": dir_delete_plan,
+                        "archivedDeletes": archived_deletes,
+                        "archivedDirDeletes": archived_dir_deletes,
+                        "publishedFiles": published_files,
+                    }
+                    with self._lock:
+                        job = self._find_job_locked(job_id)
+                        self._verify_job_ownership_locked(job, auth_device_id)
+                        if job.get("status") == "paused":
+                            raise SecurityBoundaryError(
+                                "JOB_PAUSED",
+                                "备份任务已暂停，请先恢复任务后再提交增量同步",
+                                int(HTTPStatus.CONFLICT),
+                            )
+                        sess_live = self._sessions.get(session_id)
+                        if not isinstance(sess_live, dict) or sess_live.get("jobId") != job_id:
+                            raise SecurityBoundaryError(
+                                "SESSION_NOT_FOUND",
+                                "未找到待提交的增量备份会话",
+                                int(HTTPStatus.NOT_FOUND),
+                            )
                         if (
-                            "_stream_atomic_replace" not in self.__dict__
-                            and part_file is not None
+                            int(sess_live.get("baseGeneration", 0)) != base_generation
+                            or int(job.get("manifestGeneration", 0)) != base_generation
+                            or (job.get("activeSessionId") and job.get("activeSessionId") != session_id)
                         ):
-                            part_st = os.lstat(part_file)
-                            if (
-                                stat.S_ISREG(part_st.st_mode)
-                                and not stat.S_ISLNK(part_st.st_mode)
-                                and int(part_st.st_size) == expected_size
-                                and (os.name == "nt" or part_st.st_nlink == 1)
-                            ):
-                                if dest_file.is_symlink():
-                                    raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接")
-                                part_fd = os.open(part_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                                try:
-                                    if not os.path.samestat(part_st, os.fstat(part_fd)):
-                                        raise SecurityBoundaryError("TARGET_DRIFT_DETECTED", "暂存分片已变化，请重试")
-                                    if owner_ids is not None:
-                                        os.fchown(part_fd, *owner_ids)
-                                    if os.name != "nt":
-                                        os.fchmod(part_fd, 0o644)
-                                finally:
-                                    os.close(part_fd)
-                                if os.name == "nt":
-                                    os.chmod(part_file, 0o644)
-                                try:
-                                    os.replace(part_file, dest_file)
-                                    promoted_same_fs = True
-                                except OSError as exc:
-                                    if exc.errno != errno.EXDEV:
-                                        raise
-                                    promoted_same_fs = False
-                        if not promoted_same_fs:
-                            copy_options = {"owner_ids": owner_ids} if owner_ids is not None else {}
-                            if expected_size == 0:
-                                def record_zero_intent(file_stat):
-                                    sess.setdefault("zeroPublishIntents", {})[rel] = [
-                                        file_stat.st_dev, file_stat.st_ino, file_stat.st_mtime_ns,
-                                    ]
-                                    self._write_commit_journal_json(
-                                        self._session_commit_file(session_id), self._extract_session_commit_doc(sess))
-                                copy_options["before_publish"] = record_zero_intent
-                            self._stream_atomic_replace(part_file, dest_file, expected_size, expected_sha, **copy_options)
-                        mutated_on_nas = True
-                        dest_st = os.lstat(dest_file)
-                        stat_vec = [
-                            int(dest_st.st_ino),
-                            int(dest_st.st_mtime_ns),
-                            int(getattr(dest_st, "st_ctime_ns", dest_st.st_mtime_ns)),
-                        ]
-                        published_files[rel] = stat_vec
-                        verified_nas_stats[rel] = stat_vec
-                        working_manifest[rel] = {
-                            "size": expected_size,
-                            "sha256": expected_sha,
-                            "nasStat": stat_vec,
-                        }
-                    # Only remove the exact `.del` tombstone whose recorded stat identity matches THIS job!
-                    owned_tomb_entry = file_tombs.pop(rel, None)
-                    if isinstance(owned_tomb_entry, dict) and isinstance(owned_tomb_entry.get("path"), str):
-                        mutated_on_nas = True
-                        stale_del = self._locate_existing_regular_file_no_symlink(
-                            host_target_root, str(owned_tomb_entry["path"])
-                        )
-                        if stale_del is not None and self._lstat_matches_file_tombstone(
-                            stale_del, owned_tomb_entry.get("stat")
-                        ):
-                            stale_del.unlink(missing_ok=True)
-            except Exception:
-                if mutated_on_nas:
-                    if working_manifest is None:
-                        working_manifest = dict(committed_prev)
-                    partial_tombs = {"files": file_tombs, "dirs": dir_tombs}
-                    commit_doc = self._extract_session_commit_doc(sess)
-                    try:
+                            raise SecurityBoundaryError(
+                                "STALE_BACKUP_SESSION",
+                                "待提交的备份会话所基于的历史清单版本已过期，拒绝覆盖最新清单",
+                                int(HTTPStatus.CONFLICT),
+                            )
                         self._write_commit_journal_json(self._session_commit_file(session_id), commit_doc)
-                    except (OSError, SecurityBoundaryError):
-                        pass
-                    try:
-                        self._write_bounded_json(self._tombstones_file(job_id), partial_tombs)
-                        self._tombstones[job_id] = partial_tombs
-                    except (OSError, SecurityBoundaryError):
-                        pass
-                    try:
-                        self._write_manifest_snapshot_locked(job_id, working_manifest)
-                        self._manifests[job_id] = working_manifest
-                    except (OSError, SecurityBoundaryError):
-                        pass
-                raise
-            updated_tombs_doc = {"files": file_tombs, "dirs": dir_tombs}
-            tombs_changed = updated_tombs_doc != tombs_doc
-            if tombs_changed:
+                        sess_live["commitStarted"] = True
+                        sess_live["commitGeneration"] = next_gen
+                        sess_live["excludedRelPaths"] = excluded_sorted
+                        sess_live["deletePlan"] = delete_plan
+                        sess_live["dirDeletePlan"] = dir_delete_plan
+                    sess_work["commitStarted"] = True
+                    sess_work["commitGeneration"] = next_gen
+                    sess_work["excludedRelPaths"] = excluded_sorted
+                    sess_work["deletePlan"] = delete_plan
+                    sess_work["dirDeletePlan"] = dir_delete_plan
+
+                def _sync_live_commit_journal() -> None:
+                    doc = self._extract_session_commit_doc(sess_work)
+                    with self._lock:
+                        live = self._sessions.get(session_id)
+                        if isinstance(live, dict) and live.get("jobId") == job_id:
+                            for ck, cv in doc.items():
+                                live[ck] = cv
+                    self._write_commit_journal_json(self._session_commit_file(session_id), doc)
+
+                # Use the established NAS account/group policy only for freshly
+                # written files; do not recursively chown users' existing trees.
+                # 2. Mark PC-deleted files on NAS as non-overwriting `.del` tombstones FIRST so File -> Dir transitions free parent paths
+                working_manifest: dict[str, dict[str, Any]] | None = None
+                mutated_on_nas = False
                 try:
-                    self._write_bounded_json(self._tombstones_file(job_id), updated_tombs_doc)
+                    for del_rel in sorted(
+                        sess_work["deletedPaths"],
+                        key=lambda p: (-len(PurePosixPath(p).parts), p),
+                    ):
+                        if working_manifest is None:
+                            working_manifest = dict(committed_prev)
+                        dplan = delete_plan.get(del_rel)
+                        if not isinstance(dplan, dict) or dplan.get("noop") or del_rel in archived_deletes:
+                            working_manifest.pop(del_rel, None)
+                            continue
+                        existing_file = self._locate_existing_regular_file_no_symlink(host_target_root, del_rel)
+                        if existing_file is None:
+                            working_manifest.pop(del_rel, None)
+                            continue
+                        if self._lstat_file_triple(existing_file) != dplan.get("sourceStat"):
+                            continue
+                        target_rel = str(dplan["targetRel"])
+                        prev_owned_rel = str(dplan.get("prevOwnedRel") or "")
+                        prev_owned_stat = dplan.get("prevOwnedStat")
+                        del_target = self._verify_safe_subpath(host_target_root, target_rel)
+                        if (del_target.exists() or del_target.is_symlink()) and not (
+                            prev_owned_rel == target_rel
+                            and self._lstat_matches_file_tombstone(del_target, prev_owned_stat)
+                        ):
+                            del_target = existing_file.with_name(
+                                self._bounded_tombstone_name(
+                                    existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
+                                )
+                            )
+                            while del_target.exists() or del_target.is_symlink():
+                                del_target = existing_file.with_name(
+                                    self._bounded_tombstone_name(
+                                        existing_file.name, f".{next_gen}.{secrets.token_hex(4)}.del"
+                                    )
+                                )
+                            dplan["targetRel"] = del_target.relative_to(host_target_root).as_posix()
+                            delete_plan[del_rel] = dplan
+                            sess_work["deletePlan"] = delete_plan
+                            _sync_live_commit_journal()
+                        os.replace(existing_file, del_target)
+                        mutated_on_nas = True
+                        working_manifest.pop(del_rel, None)
+                        tomb_st = os.lstat(del_target)
+                        allocated_rel = del_target.relative_to(host_target_root).as_posix()
+                        if prev_owned_rel and prev_owned_rel != allocated_rel:
+                            old_owned = self._locate_existing_regular_file_no_symlink(
+                                host_target_root, prev_owned_rel
+                            )
+                            if old_owned is not None and self._lstat_matches_file_tombstone(
+                                old_owned, prev_owned_stat
+                            ):
+                                old_owned.unlink(missing_ok=True)
+                        tomb_record = {
+                            "path": allocated_rel,
+                            "stat": [int(tomb_st.st_size), int(tomb_st.st_mtime_ns), int(tomb_st.st_ino)],
+                        }
+                        file_tombs[del_rel] = tomb_record
+                        archived_deletes[del_rel] = tomb_record
+
+                    # 3. Tombstone Dir -> File transitions (`<dir>.dir.del`) and atomically write verified `.part` files
+                    for rel, part_file, expected_size, expected_sha, already_published in staged_plan:
+                        if not already_published:
+                            if working_manifest is None:
+                                working_manifest = dict(committed_prev)
+                            planned_dir_entry = dir_delete_plan.get(rel)
+                            preferred_dir_tomb = (
+                                str(planned_dir_entry["targetRel"])
+                                if isinstance(planned_dir_entry, dict) and isinstance(planned_dir_entry.get("targetRel"), str)
+                                else None
+                            )
+
+                            def _persist_fallback_dir_tomb(
+                                new_tomb_rel: str,
+                                src_stat: list[int],
+                                target_key: str = rel,
+                            ) -> None:
+                                dir_delete_plan[target_key] = {
+                                    "sourceStat": src_stat,
+                                    "targetRel": new_tomb_rel,
+                                }
+                                sess_work["dirDeletePlan"] = dir_delete_plan
+                                _sync_live_commit_journal()
+
+                            archived_dir = self._tombstone_directory_for_file_transition(
+                                host_target_root,
+                                rel,
+                                next_gen,
+                                preferred_target_rel=preferred_dir_tomb,
+                                before_rename=_persist_fallback_dir_tomb,
+                            )
+                            if archived_dir is not None:
+                                mutated_on_nas = True
+                                dir_tomb_rel, dir_tomb_stat = archived_dir
+                                if isinstance(planned_dir_entry, dict):
+                                    planned_dir_entry["targetRel"] = dir_tomb_rel
+                                prefix = f"{rel}/"
+                                for child in [k for k in working_manifest if k.startswith(prefix)]:
+                                    working_manifest.pop(child)
+                                for child_key in [k for k in file_tombs if k.startswith(prefix)]:
+                                    file_tombs.pop(child_key, None)
+                                for child_dir_key in [k for k in dir_tombs if k.startswith(prefix)]:
+                                    dir_tombs.pop(child_dir_key, None)
+                                dir_tombs[dir_tomb_rel] = dir_tomb_stat
+                                archived_dir_deletes[dir_tomb_rel] = dir_tomb_stat
+                            dest_file = self._verify_safe_subpath(host_target_root, rel, owner_ids)
+                            promoted_same_fs = False
+                            if (
+                                "_stream_atomic_replace" not in self.__dict__
+                                and part_file is not None
+                            ):
+                                part_st = os.lstat(part_file)
+                                if (
+                                    stat.S_ISREG(part_st.st_mode)
+                                    and not stat.S_ISLNK(part_st.st_mode)
+                                    and int(part_st.st_size) == expected_size
+                                    and (os.name == "nt" or part_st.st_nlink == 1)
+                                ):
+                                    if dest_file.is_symlink():
+                                        raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝覆盖符号链接")
+                                    part_fd = os.open(part_file, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                                    try:
+                                        if not os.path.samestat(part_st, os.fstat(part_fd)):
+                                            raise SecurityBoundaryError("TARGET_DRIFT_DETECTED", "暂存分片已变化，请重试")
+                                        if owner_ids is not None:
+                                            os.fchown(part_fd, *owner_ids)
+                                        if os.name != "nt":
+                                            os.fchmod(part_fd, 0o644)
+                                    finally:
+                                        os.close(part_fd)
+                                    if os.name == "nt":
+                                        os.chmod(part_file, 0o644)
+                                    try:
+                                        os.replace(part_file, dest_file)
+                                        promoted_same_fs = True
+                                    except OSError as exc:
+                                        if exc.errno != errno.EXDEV:
+                                            raise
+                                        promoted_same_fs = False
+                            if not promoted_same_fs:
+                                copy_options = {"owner_ids": owner_ids} if owner_ids is not None else {}
+                                if expected_size == 0:
+                                    def record_zero_intent(file_stat, rel_key: str = rel):
+                                        sess_work.setdefault("zeroPublishIntents", {})[rel_key] = [
+                                            file_stat.st_dev, file_stat.st_ino, file_stat.st_mtime_ns,
+                                        ]
+                                        _sync_live_commit_journal()
+                                    copy_options["before_publish"] = record_zero_intent
+                                self._stream_atomic_replace(part_file, dest_file, expected_size, expected_sha, **copy_options)
+                            mutated_on_nas = True
+                            dest_st = os.lstat(dest_file)
+                            stat_vec = [
+                                int(dest_st.st_ino),
+                                int(dest_st.st_mtime_ns),
+                                int(getattr(dest_st, "st_ctime_ns", dest_st.st_mtime_ns)),
+                            ]
+                            published_files[rel] = stat_vec
+                            verified_nas_stats[rel] = stat_vec
+                            working_manifest[rel] = {
+                                "size": expected_size,
+                                "sha256": expected_sha,
+                                "nasStat": stat_vec,
+                            }
+                        # Only remove the exact `.del` tombstone whose recorded stat identity matches THIS job!
+                        owned_tomb_entry = file_tombs.pop(rel, None)
+                        if isinstance(owned_tomb_entry, dict) and isinstance(owned_tomb_entry.get("path"), str):
+                            mutated_on_nas = True
+                            stale_del = self._locate_existing_regular_file_no_symlink(
+                                host_target_root, str(owned_tomb_entry["path"])
+                            )
+                            if stale_del is not None and self._lstat_matches_file_tombstone(
+                                stale_del, owned_tomb_entry.get("stat")
+                            ):
+                                stale_del.unlink(missing_ok=True)
+                except Exception:
+                    if mutated_on_nas:
+                        if working_manifest is None:
+                            working_manifest = dict(committed_prev)
+                        partial_tombs = {"files": file_tombs, "dirs": dir_tombs}
+                        try:
+                            _sync_live_commit_journal()
+                        except (OSError, SecurityBoundaryError):
+                            pass
+                        try:
+                            self._write_bounded_json(self._tombstones_file(job_id), partial_tombs)
+                            self._tombstones[job_id] = partial_tombs
+                        except (OSError, SecurityBoundaryError):
+                            pass
+                        try:
+                            self._write_manifest_snapshot_locked(job_id, working_manifest)
+                            self._manifests[job_id] = working_manifest
+                        except (OSError, SecurityBoundaryError):
+                            pass
+                    raise
+
+                updated_tombs_doc = {"files": file_tombs, "dirs": dir_tombs}
+                try:
+                    if updated_tombs_doc != tombs_doc:
+                        self._write_bounded_json(self._tombstones_file(job_id), updated_tombs_doc)
+                    self._persist_commit_manifest(
+                        job_id, committed_prev, effective_target_manifest, verified_nas_stats,
+                        upload_set, batch=sess_work.get("mode", "full") == "batch",
+                    )
                 except (OSError, SecurityBoundaryError):
                     self._tombstones[job_id] = updated_tombs_doc
                     try:
-                        self._write_commit_journal_json(
-                            self._session_commit_file(session_id),
-                            self._extract_session_commit_doc(sess),
-                        )
+                        _sync_live_commit_journal()
                     except (OSError, SecurityBoundaryError):
                         pass
                     raise
+
+            with self._lock:
+                job = self._find_job_locked(job_id)
+                self._verify_job_ownership_locked(job, auth_device_id)
+                if int(job.get("manifestGeneration", 0)) != base_generation or (
+                    job.get("activeSessionId") and job.get("activeSessionId") != session_id
+                ):
+                    raise SecurityBoundaryError(
+                        "STALE_BACKUP_SESSION",
+                        "待提交的备份会话所基于的历史清单版本已过期，拒绝覆盖最新清单",
+                        int(HTTPStatus.CONFLICT),
+                    )
                 self._tombstones[job_id] = updated_tombs_doc
 
-            # 4. Persist per-job committed manifest, finalize Type B `serverConfirmedCompleted = True`, then clean session/staging parts
-            is_batch_mode = sess.get("mode", "full") == "batch"
-            if is_batch_mode:
-                delta_remove: list[str] = []
-                if effective_upload_paths:
-                    for child in committed_prev:
-                        idx = child.find("/")
-                        while idx != -1:
-                            if child[:idx] in upload_set:
-                                delta_remove.append(child)
-                                break
-                            idx = child.find("/", idx + 1)
-                delta_set: dict[str, dict[str, Any]] = {}
-                for rel, meta in effective_target_manifest.items():
-                    entry = {"size": int(meta["size"]), "sha256": str(meta["sha256"])}
-                    if rel in verified_nas_stats:
-                        entry["nasStat"] = verified_nas_stats[rel]
-                    if committed_prev.get(rel) != entry:
-                        delta_set[rel] = entry
-                if delta_set or delta_remove:
-                    projected_count, projected_manifest_bytes = self._project_manifest_encoded_meta_locked(
-                        job_id, committed_prev, delta_set, delta_remove
-                    )
-                    if projected_manifest_bytes > self.MAX_STATE_JSON_BYTES:
-                        try:
-                            self._write_commit_journal_json(
-                                self._session_commit_file(session_id),
-                                self._extract_session_commit_doc(sess),
-                            )
-                        except (OSError, SecurityBoundaryError):
-                            pass
-                        raise SecurityBoundaryError(
-                            "MANIFEST_TOO_LARGE",
-                            "备份元数据序列化体积超出安全持久化上限",
-                            int(HTTPStatus.BAD_REQUEST),
-                        )
-                    delta_record: dict[str, Any] = {
-                        "v": 1,
-                        "baseSha256": self._manifest_base_hash_locked(job_id),
-                    }
-                    if delta_set:
-                        delta_record["set"] = delta_set
-                    if delta_remove:
-                        delta_record["remove"] = delta_remove
-                    encoded_delta = (
-                        json.dumps(delta_record, ensure_ascii=False, separators=(",", ":")) + "\n"
-                    ).encode("utf-8")
-                    cur_delta_bytes = self._manifest_delta_bytes.get(job_id, 0)
-                    cur_delta_entries = self._manifest_delta_entries.get(job_id, 0)
-                    added_entries = len(delta_set) + len(delta_remove)
-                    should_compact = (
-                        (cur_delta_bytes + len(encoded_delta)) > self.MANIFEST_DELTA_MAX_BYTES
-                        or (cur_delta_entries + added_entries) > self.MANIFEST_DELTA_MAX_ENTRIES
-                    )
-                    if should_compact:
-                        target_manifest = dict(committed_prev)
-                        for rem in delta_remove:
-                            target_manifest.pop(rem, None)
-                        target_manifest.update(delta_set)
-                        try:
-                            self._write_manifest_snapshot_locked(job_id, target_manifest)
-                        except (OSError, SecurityBoundaryError):
-                            try:
-                                self._write_commit_journal_json(
-                                    self._session_commit_file(session_id),
-                                    self._extract_session_commit_doc(sess),
-                                )
-                            except (OSError, SecurityBoundaryError):
-                                pass
-                            raise
-                        self._manifests[job_id] = target_manifest
-                        self._manifest_encoded_meta[job_id] = (projected_count, projected_manifest_bytes)
-                    else:
-                        try:
-                            new_delta_size = self._append_manifest_delta_bytes(
-                                self._manifest_delta_file(job_id), encoded_delta
-                            )
-                        except (OSError, SecurityBoundaryError):
-                            try:
-                                self._write_commit_journal_json(
-                                    self._session_commit_file(session_id),
-                                    self._extract_session_commit_doc(sess),
-                                )
-                            except (OSError, SecurityBoundaryError):
-                                pass
-                            raise
-                        live_manifest = self._manifests.setdefault(job_id, {})
-                        for rem in delta_remove:
-                            live_manifest.pop(rem, None)
-                        live_manifest.update(delta_set)
-                        self._manifest_encoded_meta[job_id] = (projected_count, projected_manifest_bytes)
-                        self._manifest_delta_bytes[job_id] = new_delta_size
-                        self._manifest_delta_entries[job_id] = cur_delta_entries + added_entries
-            else:
-                target_manifest: dict[str, dict[str, Any]] = {}
-                for rel, meta in effective_target_manifest.items():
-                    entry = {"size": int(meta["size"]), "sha256": str(meta["sha256"])}
-                    if rel in verified_nas_stats:
-                        entry["nasStat"] = verified_nas_stats[rel]
-                    target_manifest[rel] = entry
-                try:
-                    self._write_manifest_snapshot_locked(job_id, target_manifest)
-                except (OSError, SecurityBoundaryError):
-                    try:
-                        self._write_commit_journal_json(
-                            self._session_commit_file(session_id),
-                            self._extract_session_commit_doc(sess),
-                        )
-                    except (OSError, SecurityBoundaryError):
-                        pass
-                    raise
-                self._manifests[job_id] = target_manifest
+                prev_job = dict(job)
+                new_generation = int(job.get("manifestGeneration", 0)) + 1
+                job["manifestGeneration"] = new_generation
+                job["activeSessionId"] = None
+                job["lastCommittedSessionId"] = session_id
+                job["lastCommittedGeneration"] = new_generation
+                job["lastCommittedRunId"] = self._live_job_overlay.get(job_id, {}).get("runId") or job.get("runId")
 
-            prev_job = dict(job)
-            new_generation = int(job.get("manifestGeneration", 0)) + 1
-            job["manifestGeneration"] = new_generation
-            job["activeSessionId"] = None
-            job["lastCommittedSessionId"] = session_id
-            job["lastCommittedGeneration"] = new_generation
-            job["lastCommittedRunId"] = self._live_job_overlay.get(job_id, {}).get("runId") or job.get("runId")
-
-            total = (
-                sum(int(effective_target_manifest[p]["size"]) for p in effective_upload_paths)
-                if active_excludes
-                else int(sess["totalBytes"])
-            )
-            job["percent"] = 100
-            job["serverConfirmedCompleted"] = not active_excludes
-            job["status"] = "completed_with_warnings" if active_excludes else "completed"
-            job["phase"] = job["status"]
-            job["transferredBytesText"] = f"{format_bytes_human(total)} / {format_bytes_human(total)}"
-            job["lastSyncAt"] = (
-                f"本批已提交，{len(active_excludes)} 个文件未备份"
-                if active_excludes else "刚刚完成 · 增量落盘与 SHA-256 校验通过"
-            )
-            try:
-                self._persist_locked()
-            except Exception:
-                job.clear()
-                job.update(prev_job)
-                raise
-            pending_before = list(self._state.get("pendingStagingCleanup") or [])
-            self._remove_session_artifacts_locked(session_id)
-            if list(self._state.get("pendingStagingCleanup") or []) != pending_before:
+                total = (
+                    sum(int(effective_target_manifest[p]["size"]) for p in effective_upload_paths)
+                    if active_excludes
+                    else int(sess_work["totalBytes"])
+                )
+                job["percent"] = 100
+                job["serverConfirmedCompleted"] = not active_excludes
+                job["status"] = "completed_with_warnings" if active_excludes else "completed"
+                job["phase"] = job["status"]
+                job["transferredBytesText"] = f"{format_bytes_human(total)} / {format_bytes_human(total)}"
+                job["lastSyncAt"] = (
+                    f"本批已提交，{len(active_excludes)} 个文件未备份"
+                    if active_excludes else "刚刚完成 · 增量落盘与 SHA-256 校验通过"
+                )
                 try:
                     self._persist_locked()
-                except (OSError, SecurityBoundaryError):
-                    pass
+                except Exception:
+                    job.clear()
+                    job.update(prev_job)
+                    raise
+                resolved_tp = self._detach_session_mem_locked(session_id)
+                job_view = self._public_job_view(job)
+
+            self._finish_session_artifact_cleanup(session_id, resolved_tp)
             _pcb_log(
                 logging.WARNING if active_excludes else logging.INFO,
                 "pcbackup_commit_ok",
@@ -4040,8 +4475,94 @@ class PcBackupBackend:
             return {
                 "ok": True,
                 "manifestGeneration": new_generation,
-                "job": self._public_job_view(job),
+                "job": job_view,
             }
+
+    def _persist_commit_manifest(
+        self,
+        job_id: str,
+        committed_prev: dict[str, dict[str, Any]],
+        effective_target_manifest: dict[str, dict[str, Any]],
+        verified_nas_stats: dict[str, list[int]],
+        upload_set: set[str],
+        *,
+        batch: bool,
+    ) -> None:
+        """Persist the job's snapshot or delta before publishing it; caller holds the job lock."""
+        if batch:
+            delta_remove: list[str] = []
+            if upload_set:
+                for child in committed_prev:
+                    idx = child.find("/")
+                    while idx != -1:
+                        if child[:idx] in upload_set:
+                            delta_remove.append(child)
+                            break
+                        idx = child.find("/", idx + 1)
+            delta_set: dict[str, dict[str, Any]] = {}
+            for rel, meta in effective_target_manifest.items():
+                entry = {"size": int(meta["size"]), "sha256": str(meta["sha256"])}
+                if rel in verified_nas_stats:
+                    entry["nasStat"] = verified_nas_stats[rel]
+                if committed_prev.get(rel) != entry:
+                    delta_set[rel] = entry
+            if delta_set or delta_remove:
+                projected_count, projected_manifest_bytes = self._project_manifest_encoded_meta_locked(
+                    job_id, committed_prev, delta_set, delta_remove
+                )
+                if projected_manifest_bytes > self.MAX_STATE_JSON_BYTES:
+                    raise SecurityBoundaryError(
+                        "MANIFEST_TOO_LARGE",
+                        "备份元数据序列化体积超出安全持久化上限",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                delta_record: dict[str, Any] = {
+                    "v": 1,
+                    "baseSha256": self._manifest_base_hash_locked(job_id),
+                }
+                if delta_set:
+                    delta_record["set"] = delta_set
+                if delta_remove:
+                    delta_record["remove"] = delta_remove
+                encoded_delta = (
+                    json.dumps(delta_record, ensure_ascii=False, separators=(",", ":")) + "\n"
+                ).encode("utf-8")
+                cur_delta_bytes = self._manifest_delta_bytes.get(job_id, 0)
+                cur_delta_entries = self._manifest_delta_entries.get(job_id, 0)
+                added_entries = len(delta_set) + len(delta_remove)
+                should_compact = (
+                    (cur_delta_bytes + len(encoded_delta)) > self.MANIFEST_DELTA_MAX_BYTES
+                    or (cur_delta_entries + added_entries) > self.MANIFEST_DELTA_MAX_ENTRIES
+                )
+                if should_compact:
+                    target_manifest = dict(committed_prev)
+                    for rem in delta_remove:
+                        target_manifest.pop(rem, None)
+                    target_manifest.update(delta_set)
+                    self._write_manifest_snapshot_locked(job_id, target_manifest)
+                    self._manifests[job_id] = target_manifest
+                    self._manifest_encoded_meta[job_id] = (projected_count, projected_manifest_bytes)
+                else:
+                    new_delta_size = self._append_manifest_delta_bytes(
+                        self._manifest_delta_file(job_id), encoded_delta
+                    )
+                    live_manifest = self._manifests.setdefault(job_id, {})
+                    for rem in delta_remove:
+                        live_manifest.pop(rem, None)
+                    live_manifest.update(delta_set)
+                    self._manifest_encoded_meta[job_id] = (projected_count, projected_manifest_bytes)
+                    self._manifest_delta_bytes[job_id] = new_delta_size
+                    self._manifest_delta_entries[job_id] = cur_delta_entries + added_entries
+        else:
+            target_manifest: dict[str, dict[str, Any]] = {}
+            for rel, meta in effective_target_manifest.items():
+                entry = {"size": int(meta["size"]), "sha256": str(meta["sha256"])}
+                if rel in verified_nas_stats:
+                    entry["nasStat"] = verified_nas_stats[rel]
+                target_manifest[rel] = entry
+            self._write_manifest_snapshot_locked(job_id, target_manifest)
+            self._manifests[job_id] = target_manifest
+
 
     def report_job_state(
         self,
@@ -4059,120 +4580,121 @@ class PcBackupBackend:
     ) -> dict[str, Any]:
         if phase not in VALID_JOB_PHASES:
             raise SecurityBoundaryError("INVALID_PHASE", "不支持的任务阶段状态", int(HTTPStatus.BAD_REQUEST))
-        with self._lock:
-            job = self._find_job_locked(job_id)
-            self._verify_job_ownership_locked(job, auth_device_id)
-            prev_job = copy.deepcopy(job)
-            boundary_persist = False
-            nas_paused = job.get("status") == "paused"
-            if nas_paused and phase not in ("paused", "queued"):
-                raise SecurityBoundaryError("JOB_PAUSED", "任务已在 NAS 暂停", int(HTTPStatus.CONFLICT))
+        with self._job_lock(job_id):
+            with self._lock:
+                job = self._find_job_locked(job_id)
+                self._verify_job_ownership_locked(job, auth_device_id)
+                prev_job = copy.deepcopy(job)
+                boundary_persist = False
+                nas_paused = job.get("status") == "paused"
+                if nas_paused and phase not in ("paused", "queued"):
+                    raise SecurityBoundaryError("JOB_PAUSED", "任务已在 NAS 暂停", int(HTTPStatus.CONFLICT))
 
-            eff_phase = phase
-            cleaned_summary: dict[str, Any] | None = None
-            if report_summary is not None:
-                if not isinstance(report_summary, dict):
-                    raise SecurityBoundaryError("INVALID_REPORT", "reportSummary 必须为对象", int(HTTPStatus.BAD_REQUEST))
-                backed_up = max(0, _safe_int(report_summary.get("backedUp"), 0) or 0)
-                unchanged = max(0, _safe_int(report_summary.get("unchanged"), 0) or 0)
-                filtered = max(0, _safe_int(report_summary.get("filtered"), 0) or 0)
-                skipped = max(0, _safe_int(report_summary.get("skipped"), 0) or 0)
-                failed = max(0, _safe_int(report_summary.get("failed"), 0) or 0)
-                raw_issues = report_summary.get("issues") if isinstance(report_summary.get("issues"), list) else []
-                clean_issues: list[dict[str, str]] = []
-                for issue in raw_issues[:50]:
-                    if not isinstance(issue, dict):
-                        continue
-                    clean_issues.append(
-                        {
-                            "path": str(issue.get("path") or "")[:256],
-                            "kind": str(issue.get("kind") or "error")[:32],
-                            "reason": str(issue.get("reason") or "")[:200],
-                        }
-                    )
-                cleaned_summary = {
-                    "backedUp": backed_up,
-                    "unchanged": unchanged,
-                    "filtered": filtered,
-                    "skipped": skipped,
-                    "failed": failed,
-                    "issues": clean_issues,
-                }
-                if eff_phase in ("completed", "completed_with_warnings") and failed > 0:
-                    eff_phase = "completed_with_warnings" if (backed_up > 0 or unchanged > 0) else "failed"
-                elif eff_phase == "completed" and skipped > 0:
-                    eff_phase = "completed_with_warnings"
-
-            updates: dict[str, Any] = {"phase": eff_phase}
-            if run_id is not None and SAFE_STATE_ID_RE.fullmatch(str(run_id).strip()):
-                updates["runId"] = str(run_id).strip()
-            if local_paused is not None:
-                if bool(job.get("localPaused", False)) != bool(local_paused):
-                    boundary_persist = True
-                updates["localPaused"] = bool(local_paused)
-            if percent is not None:
-                updates["percent"] = max(0, min(100, int(percent)))
-            if isinstance(transferred_bytes_text, str) and transferred_bytes_text.strip():
-                updates["transferredBytesText"] = transferred_bytes_text.strip()[:80]
-            if isinstance(last_sync_at, str) and last_sync_at.strip():
-                clean_msg = "".join(c for c in last_sync_at.strip() if ord(c) >= 32 and ord(c) != 127)[:180]
-                if clean_msg:
-                    updates["lastSyncAt"] = clean_msg
-            if cleaned_summary is not None:
-                updates["reportSummary"] = cleaned_summary
-                updates["addedFiles"] = cleaned_summary["backedUp"]
-                updates["unchangedFiles"] = cleaned_summary["unchanged"]
-
-            if eff_phase == "completed" and (
-                not job.get("serverConfirmedCompleted")
-                or job.get("activeSessionId")
-                or run_id != job.get("lastCommittedRunId")
-            ):
-                raise SecurityBoundaryError(
-                    "COMMIT_REQUIRED", "NAS 尚未确认本次备份提交", int(HTTPStatus.CONFLICT)
-                )
-            if nas_paused:
-                updates = {"phase": "paused"}
-                if local_paused is not None:
-                    updates["localPaused"] = local_paused
-                boundary_persist = True
-            elif eff_phase in ("completed", "completed_with_warnings", "failed"):
-                boundary_persist = True
-                updates["status"] = eff_phase
-                if eff_phase != "completed":
-                    updates["serverConfirmedCompleted"] = False
-            elif eff_phase == "paused":
-                boundary_persist = True
-                # Local pause updates phase="paused" + localPaused without altering NAS-side pause status.
-            elif eff_phase == "queued":
-                boundary_persist = True
-                if job.get("status") != "paused":
-                    updates["status"] = "completed" if job.get("serverConfirmedCompleted") else "queued"
-            elif eff_phase == "confirming":
-                boundary_persist = True
-                if job.get("status") != "paused":
-                    updates["status"] = "confirming"
-            elif job.get("status") != "paused":
-                updates["status"] = "transferring"
-                if eff_phase == "scanning":
-                    boundary_persist = True
-                    updates["serverConfirmedCompleted"] = False
-
-            if isinstance(command_ack, dict):
-                cmd_id = str(command_ack.get("id") or "").strip()
-                cmd_status = str(command_ack.get("status") or "").strip()
-                pending_cmd = job.get("pendingCommand")
-                if (
-                    isinstance(pending_cmd, dict)
-                    and pending_cmd.get("id") == cmd_id
-                    and cmd_status in ("acknowledged", "running", "completed", "rejected")
-                ):
-                    boundary_persist = True
-                    updates["pendingCommand"] = {
-                        **pending_cmd,
-                        "status": cmd_status,
-                        "updatedAt": int(self.wall_clock()),
+                eff_phase = phase
+                cleaned_summary: dict[str, Any] | None = None
+                if report_summary is not None:
+                    if not isinstance(report_summary, dict):
+                        raise SecurityBoundaryError("INVALID_REPORT", "reportSummary 必须为对象", int(HTTPStatus.BAD_REQUEST))
+                    backed_up = max(0, _safe_int(report_summary.get("backedUp"), 0) or 0)
+                    unchanged = max(0, _safe_int(report_summary.get("unchanged"), 0) or 0)
+                    filtered = max(0, _safe_int(report_summary.get("filtered"), 0) or 0)
+                    skipped = max(0, _safe_int(report_summary.get("skipped"), 0) or 0)
+                    failed = max(0, _safe_int(report_summary.get("failed"), 0) or 0)
+                    raw_issues = report_summary.get("issues") if isinstance(report_summary.get("issues"), list) else []
+                    clean_issues: list[dict[str, str]] = []
+                    for issue in raw_issues[:50]:
+                        if not isinstance(issue, dict):
+                            continue
+                        clean_issues.append(
+                            {
+                                "path": str(issue.get("path") or "")[:256],
+                                "kind": str(issue.get("kind") or "error")[:32],
+                                "reason": str(issue.get("reason") or "")[:200],
+                            }
+                        )
+                    cleaned_summary = {
+                        "backedUp": backed_up,
+                        "unchanged": unchanged,
+                        "filtered": filtered,
+                        "skipped": skipped,
+                        "failed": failed,
+                        "issues": clean_issues,
                     }
+                    if eff_phase in ("completed", "completed_with_warnings") and failed > 0:
+                        eff_phase = "completed_with_warnings" if (backed_up > 0 or unchanged > 0) else "failed"
+                    elif eff_phase == "completed" and skipped > 0:
+                        eff_phase = "completed_with_warnings"
+
+                updates: dict[str, Any] = {"phase": eff_phase}
+                if run_id is not None and SAFE_STATE_ID_RE.fullmatch(str(run_id).strip()):
+                    updates["runId"] = str(run_id).strip()
+                if local_paused is not None:
+                    if bool(job.get("localPaused", False)) != bool(local_paused):
+                        boundary_persist = True
+                    updates["localPaused"] = bool(local_paused)
+                if percent is not None:
+                    updates["percent"] = max(0, min(100, int(percent)))
+                if isinstance(transferred_bytes_text, str) and transferred_bytes_text.strip():
+                    updates["transferredBytesText"] = transferred_bytes_text.strip()[:80]
+                if isinstance(last_sync_at, str) and last_sync_at.strip():
+                    clean_msg = "".join(c for c in last_sync_at.strip() if ord(c) >= 32 and ord(c) != 127)[:180]
+                    if clean_msg:
+                        updates["lastSyncAt"] = clean_msg
+                if cleaned_summary is not None:
+                    updates["reportSummary"] = cleaned_summary
+                    updates["addedFiles"] = cleaned_summary["backedUp"]
+                    updates["unchangedFiles"] = cleaned_summary["unchanged"]
+
+                if eff_phase == "completed" and (
+                    not job.get("serverConfirmedCompleted")
+                    or job.get("activeSessionId")
+                    or run_id != job.get("lastCommittedRunId")
+                ):
+                    raise SecurityBoundaryError(
+                        "COMMIT_REQUIRED", "NAS 尚未确认本次备份提交", int(HTTPStatus.CONFLICT)
+                    )
+                if nas_paused:
+                    updates = {"phase": "paused"}
+                    if local_paused is not None:
+                        updates["localPaused"] = local_paused
+                    boundary_persist = True
+                elif eff_phase in ("completed", "completed_with_warnings", "failed"):
+                    boundary_persist = True
+                    updates["status"] = eff_phase
+                    if eff_phase != "completed":
+                        updates["serverConfirmedCompleted"] = False
+                elif eff_phase == "paused":
+                    boundary_persist = True
+                    # Local pause updates phase="paused" + localPaused without altering NAS-side pause status.
+                elif eff_phase == "queued":
+                    boundary_persist = True
+                    if job.get("status") != "paused":
+                        updates["status"] = "completed" if job.get("serverConfirmedCompleted") else "queued"
+                elif eff_phase == "confirming":
+                    boundary_persist = True
+                    if job.get("status") != "paused":
+                        updates["status"] = "confirming"
+                elif job.get("status") != "paused":
+                    updates["status"] = "transferring"
+                    if eff_phase == "scanning":
+                        boundary_persist = True
+                        updates["serverConfirmedCompleted"] = False
+
+                if isinstance(command_ack, dict):
+                    cmd_id = str(command_ack.get("id") or "").strip()
+                    cmd_status = str(command_ack.get("status") or "").strip()
+                    pending_cmd = job.get("pendingCommand")
+                    if (
+                        isinstance(pending_cmd, dict)
+                        and pending_cmd.get("id") == cmd_id
+                        and cmd_status in ("acknowledged", "running", "completed", "rejected")
+                    ):
+                        boundary_persist = True
+                        updates["pendingCommand"] = {
+                            **pending_cmd,
+                            "status": cmd_status,
+                            "updatedAt": int(self.wall_clock()),
+                        }
 
             if not nas_paused and eff_phase in ("completed", "completed_with_warnings", "failed"):
                 try:
@@ -4180,61 +4702,100 @@ class PcBackupBackend:
                 except (OSError, SecurityBoundaryError):
                     if eff_phase != "failed":
                         raise
-            if boundary_persist:
-                job.update(updates)
-                self._live_job_overlay.pop(job_id, None)
-                try:
-                    self._persist_locked()
-                except Exception:
-                    job.clear()
-                    job.update(prev_job)
-                    raise
-            else:
-                overlay = self._live_job_overlay.setdefault(job_id, {})
-                overlay.update(updates)
-            if eff_phase in ("completed_with_warnings", "failed"):
-                _pcb_log(
-                    logging.ERROR if eff_phase == "failed" else logging.WARNING,
-                    "pcbackup_job_terminal",
-                    job_id=job_id,
-                    status=eff_phase,
-                    persist=True,
-                )
-            return {"ok": True, "job": self._public_job_view(job)}
+
+            with self._lock:
+                if boundary_persist:
+                    job.update(updates)
+                    self._live_job_overlay.pop(job_id, None)
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        job.clear()
+                        job.update(prev_job)
+                        raise
+                else:
+                    overlay = self._live_job_overlay.setdefault(job_id, {})
+                    overlay.update(updates)
+                if eff_phase in ("completed_with_warnings", "failed"):
+                    _pcb_log(
+                        logging.ERROR if eff_phase == "failed" else logging.WARNING,
+                        "pcbackup_job_terminal",
+                        job_id=job_id,
+                        status=eff_phase,
+                        persist=True,
+                    )
+                return {"ok": True, "job": self._public_job_view(job)}
 
     def mutate_job(self, *, job_id: str, action: str) -> dict[str, Any]:
         if action not in ("pause", "resume", "delete", "trigger", "full_verify"):
             raise SecurityBoundaryError("INVALID_ACTION", "不支持的任务操作", int(HTTPStatus.BAD_REQUEST))
-        with self._lock:
-            job = self._find_job_locked(job_id)
-            if action == "delete":
-                prev_jobs = list(self._state["jobs"])
-                prev_pending = list(self._state.get("pendingStagingCleanup") or [])
-                job_sids = [s for s, sdoc in self._sessions.items() if sdoc.get("jobId") == job_id]
-                self._state["jobs"] = [j for j in prev_jobs if j["id"] != job_id]
-                self._live_job_overlay.pop(job_id, None)
-                try:
-                    self._persist_locked()
-                except Exception:
-                    self._state["jobs"] = prev_jobs
-                    raise
-                deleted_target = str(job.get("nasTargetPath") or "")
-                for sid in job_sids:
-                    self._remove_session_artifacts_locked(sid, nas_target_path=deleted_target)
-                self._manifests.pop(job_id, None)
-                self._manifest_base_hash.pop(job_id, None)
-                self._manifest_encoded_meta.pop(job_id, None)
-                self._tombstones.pop(job_id, None)
+        if action == "delete":
+            with self._job_lock(job_id):
+                detached_sids: list[tuple[str, str | None]] = []
+                with self._lock:
+                    job = self._find_job_locked(job_id)
+                    prev_jobs = list(self._state["jobs"])
+                    job_sids = [s for s, sdoc in self._sessions.items() if sdoc.get("jobId") == job_id]
+                    self._state["jobs"] = [j for j in prev_jobs if j["id"] != job_id]
+                    self._live_job_overlay.pop(job_id, None)
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        self._state["jobs"] = prev_jobs
+                        raise
+                    deleted_target = str(job.get("nasTargetPath") or "")
+                    for sid in job_sids:
+                        resolved_tp = self._detach_session_mem_locked(sid, nas_target_path=deleted_target)
+                        detached_sids.append((sid, resolved_tp))
+                    self._manifests.pop(job_id, None)
+                    self._manifest_base_hash.pop(job_id, None)
+                    self._manifest_encoded_meta.pop(job_id, None)
+                    self._tombstones.pop(job_id, None)
+                for sid, resolved_tp in detached_sids:
+                    self._finish_session_artifact_cleanup(sid, resolved_tp, remove_empty_parent=False)
                 if SAFE_STATE_ID_RE.fullmatch(job_id):
                     self._manifest_file(job_id).unlink(missing_ok=True)
                     self._tombstones_file(job_id).unlink(missing_ok=True)
-                self._unlink_manifest_delta_locked(job_id)
-                if list(self._state.get("pendingStagingCleanup") or []) != prev_pending:
+                    self._unlink_manifest_delta_locked(job_id)
+                return {"ok": True, "deletedJobId": job_id}
+
+        if action == "pause":
+            with self._job_lock(job_id):
+                with self._lock:
+                    self._find_job_locked(job_id)
+                    job_dirty_sessions: list[tuple[str, list[Path]]] = [
+                        (sid, sorted(list(self._session_dirty_parts.get(sid) or ()), key=str))
+                        for sid, sdoc in self._sessions.items()
+                        if sdoc.get("jobId") == job_id
+                    ]
+                synced_by_sid: list[tuple[str, list[Path]]] = []
+                for sid, dirty_parts in job_dirty_sessions:
+                    if dirty_parts:
+                        synced_by_sid.append((sid, self._fsync_part_paths(dirty_parts)))
+                with self._lock:
+                    job = self._find_job_locked(job_id)
+                    prev_job = copy.deepcopy(job)
+                    for sid, synced_parts in synced_by_sid:
+                        self._discard_dirty_parts_locked(sid, synced_parts)
+                    for sid, sdoc in self._sessions.items():
+                        if sdoc.get("jobId") == job_id:
+                            self._write_bounded_json(self._session_offsets_file(sid), sdoc["uploadedOffsets"])
+                            transferred = sum(int(v) for v in sdoc["uploadedOffsets"].values())
+                            self._session_flush_meta[sid] = (transferred, float(self.wall_clock()))
+                    job["status"] = "paused"
+                    job["phase"] = "paused"
+                    job["lastSyncAt"] = "已在 NAS 端暂停 · 保留分片断点"
+                    self._live_job_overlay.pop(job_id, None)
                     try:
                         self._persist_locked()
-                    except (OSError, SecurityBoundaryError):
-                        pass
-                return {"ok": True, "deletedJobId": job_id}
+                    except Exception:
+                        job.clear()
+                        job.update(prev_job)
+                        raise
+                    return {"ok": True, "job": self._public_job_view(job)}
+
+        with self._job_lock(job_id), self._lock:
+            job = self._find_job_locked(job_id)
             prev_job = copy.deepcopy(job)
             if action in ("trigger", "full_verify"):
                 if job.get("status") == "paused":
@@ -4263,17 +4824,6 @@ class PcBackupBackend:
                     if action == "full_verify"
                     else "已下发立即备份指令 · 等待桌面伴侣确认"
                 )
-            elif action == "pause":
-                for sid, sdoc in self._sessions.items():
-                    if sdoc.get("jobId") == job_id:
-                        self._fsync_dirty_session_parts_locked(sid)
-                        self._write_bounded_json(self._session_offsets_file(sid), sdoc["uploadedOffsets"])
-                        transferred = sum(int(v) for v in sdoc["uploadedOffsets"].values())
-                        self._session_flush_meta[sid] = (transferred, float(self.wall_clock()))
-                job["status"] = "paused"
-                job["phase"] = "paused"
-                job["lastSyncAt"] = "已在 NAS 端暂停 · 保留分片断点"
-                self._live_job_overlay.pop(job_id, None)
             else:
                 active_sid = job.get("activeSessionId")
                 active_sess = self._sessions.get(str(active_sid)) if active_sid else None
