@@ -19,7 +19,7 @@
 }
 
 .hg-ups-monitor-summary:focus-visible {
-  outline: 2px solid var(--accent-primary);
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
   outline-offset: 4px;
 }
 
@@ -124,7 +124,6 @@
 
 .hg-input.hg-ups-monitor-input:focus {
   border-color: var(--accent-primary);
-  box-shadow: var(--focus-ring);
 }
 
 @media (max-width: 480px) {

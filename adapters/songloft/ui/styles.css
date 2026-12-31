@@ -27,7 +27,7 @@
   --picker-trigger-surface: var(--surface-glass-3-fallback);
   --picker-control-border: #718096;
   --border-hairline: rgba(15, 23, 42, 0.08);
-  --border-control: rgba(15, 23, 42, 0.28);
+  --border-control: rgba(15, 23, 42, 0.50);
   --border-specular: rgba(255, 255, 255, 0.78);
   --shadow-card: 0 8px 24px -6px rgba(15, 23, 42, 0.06), 0 2px 6px -1px rgba(15, 23, 42, 0.04);
   --shadow-modal: 0 24px 48px -12px rgba(15, 23, 42, 0.18), 0 4px 12px -2px rgba(15, 23, 42, 0.08);
@@ -87,7 +87,7 @@
   --btn-glass-bg-fallback: #F7F9FC;
   --btn-glass-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, rgba(15, 23, 42, 0.025) 100%);
   --btn-glass-sheen-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.34) 0%, rgba(15, 23, 42, 0.015) 100%);
-  --btn-glass-border: rgba(15, 23, 42, 0.10);
+  --btn-glass-border: var(--border-control);
   --btn-glass-border-hover: rgba(22, 100, 255, 0.24);
   --btn-glass-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.72),
@@ -173,6 +173,9 @@
   --official-abnormal-dot: #DC2626;
 
   --svg-duotone-opacity: 0.16;
+  --focus-outline-color: #1664FF;
+  --focus-outline-width: 2px;
+  --focus-outline-offset: 2px;
   --focus-ring: 0 0 0 3px rgba(22, 100, 255, 0.28);
 }
 
@@ -195,7 +198,7 @@
   --picker-trigger-surface: var(--surface-glass-3-fallback);
   --picker-control-border: #7184A0;
   --border-hairline: rgba(255, 255, 255, 0.09);
-  --border-control: rgba(248, 250, 252, 0.34);
+  --border-control: rgba(248, 250, 252, 0.42);
   --border-specular: rgba(255, 255, 255, 0.12);
   --shadow-card: 0 10px 28px -8px rgba(0, 0, 0, 0.42), 0 2px 6px -1px rgba(0, 0, 0, 0.28);
   --shadow-modal: 0 28px 56px -12px rgba(0, 0, 0, 0.68), 0 4px 16px -2px rgba(0, 0, 0, 0.45);
@@ -255,7 +258,7 @@
   --btn-glass-bg-fallback: #222C40;
   --btn-glass-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.06) 0%, rgba(0, 0, 0, 0.05) 100%);
   --btn-glass-sheen-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.09) 0%, rgba(0, 0, 0, 0.04) 100%);
-  --btn-glass-border: rgba(255, 255, 255, 0.11);
+  --btn-glass-border: var(--border-control);
   --btn-glass-border-hover: rgba(147, 197, 253, 0.26);
   --btn-glass-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.10),
@@ -339,6 +342,9 @@
   --official-abnormal-dot: #FCA5A5;
 
   --svg-duotone-opacity: 0.22;
+  --focus-outline-color: #60A5FA;
+  --focus-outline-width: 2px;
+  --focus-outline-offset: 2px;
   --focus-ring: 0 0 0 3px rgba(59, 130, 246, 0.36);
 }
 
@@ -635,8 +641,8 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-theme-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: -2px;
 }
 
 .hg-theme-btn.is-active {
@@ -836,7 +842,7 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-official-count-btn:focus-visible {
-  outline: 2px solid var(--accent-primary);
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
   outline-offset: 1px;
 }
 
@@ -1025,8 +1031,8 @@ input[type="number"]::-webkit-outer-spin-button {
 
 .hg-segmented-item:focus-visible,
 .hg-segmented-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: -2px;
 }
 
 .hg-segmented-item.is-selected,
@@ -1084,7 +1090,7 @@ input[type="number"]::-webkit-outer-spin-button {
   padding: 0 34px 0 36px;
   border-radius: 11px;
   background: var(--surface-recessed);
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--border-control);
   box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.06);
   color: var(--text-primary);
   font-size: 13.5px;
@@ -1105,9 +1111,7 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-search-input:focus {
-  outline: none;
   border-color: var(--accent-primary);
-  box-shadow: var(--focus-ring);
 }
 
 .hg-search-clear {
@@ -1378,10 +1382,13 @@ input[type="number"]::-webkit-outer-spin-button {
   cursor: pointer;
 }
 
-.hg-card-menu-item:hover:not(:disabled),
-.hg-card-menu-item:focus-visible:not(:disabled) {
-  outline: none;
+.hg-card-menu-item:hover:not(:disabled) {
   background: var(--surface-recessed);
+}
+
+.hg-card-menu-item:focus-visible:not(:disabled) {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: -2px;
 }
 
 .hg-card-menu-item:disabled {
@@ -1595,11 +1602,6 @@ input[type="number"]::-webkit-outer-spin-button {
   box-shadow: var(--btn-glass-shadow-hover);
 }
 
-.hg-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring), var(--btn-glass-shadow);
-}
-
 .hg-btn:active:not(:disabled, [aria-disabled="true"]) {
   transform: translateY(0.5px) scale(0.985);
   box-shadow: var(--btn-glass-shadow-active);
@@ -1635,11 +1637,6 @@ input[type="number"]::-webkit-outer-spin-button {
   box-shadow: var(--btn-primary-shadow-hover);
 }
 
-.hg-btn.hg-btn-primary:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring), var(--btn-primary-shadow);
-}
-
 /* Secondary Accent (Inline Version Upgrade) */
 .hg-btn.hg-btn-accent {
   background-color: var(--btn-accent-bg-color);
@@ -1652,11 +1649,6 @@ input[type="number"]::-webkit-outer-spin-button {
 .hg-btn.hg-btn-accent:hover:not(:disabled) {
   background-color: var(--btn-accent-bg-hover-color);
   box-shadow: var(--btn-accent-shadow-hover);
-}
-
-.hg-btn.hg-btn-accent:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring), var(--btn-accent-shadow);
 }
 
 .hg-btn-inline-version {
@@ -1703,11 +1695,6 @@ input[type="number"]::-webkit-outer-spin-button {
 .hg-btn.hg-btn-ghost:active:not(:disabled) {
   transform: scale(0.98);
   box-shadow: var(--btn-glass-shadow-active);
-}
-
-.hg-btn.hg-btn-ghost:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
 }
 
 /* Subtle Danger vs Solid Crimson in Confirmation Modal */
@@ -1763,12 +1750,6 @@ input[type="number"]::-webkit-outer-spin-button {
   background-color: var(--btn-danger-bg-hover-color);
   border-color: rgba(254, 202, 202, 0.42);
   box-shadow: var(--btn-danger-shadow-hover);
-}
-
-.hg-btn.hg-btn-danger-solid:focus-visible,
-.hg-btn.hg-btn-danger:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring), var(--btn-danger-shadow);
 }
 
 @keyframes hg-spin-anim {
@@ -1863,7 +1844,7 @@ input[type="number"]::-webkit-outer-spin-button {
   height: 34px;
   padding: 0;
   border-radius: 9px;
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--border-control);
   background: var(--surface-recessed);
   color: var(--text-secondary);
   display: inline-flex;
@@ -1877,11 +1858,6 @@ input[type="number"]::-webkit-outer-spin-button {
   background: var(--btn-glass-bg-hover-color);
   color: var(--text-primary);
   border-color: var(--btn-glass-border-hover);
-}
-
-.hg-modal-close-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
 }
 
 .hg-modal-close-btn:disabled {
@@ -2177,15 +2153,13 @@ input[type="number"]::-webkit-outer-spin-button {
   padding: 0 12px;
   border-radius: 10px;
   background: var(--surface-recessed);
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--border-control);
   color: var(--text-primary);
   font-size: 14px;
 }
 
 .hg-text-input:focus {
-  outline: none;
   border-color: var(--accent-primary);
-  box-shadow: var(--focus-ring);
 }
 
 /* ============================================================================
@@ -2666,7 +2640,7 @@ input[type="number"]::-webkit-outer-spin-button {
   inset: 0;
   border-radius: 999px;
   background: rgba(148, 163, 184, 0.45);
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--border-control);
   box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.14);
   transition: background-color 200ms ease, border-color 200ms ease;
 }
@@ -2703,7 +2677,8 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-ups-checkbox:focus-visible + .hg-ups-slider {
-  box-shadow: var(--focus-ring);
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: var(--focus-outline-offset, 2px);
 }
 
 .hg-ups-checkbox:disabled + .hg-ups-slider {
@@ -2827,8 +2802,6 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-chart-svg:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
   border-radius: 8px;
 }
 
@@ -3640,9 +3613,8 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-picker-trigger:focus-visible {
-  outline: 2px solid var(--accent-primary);
-  outline-offset: 2px;
-  box-shadow: var(--focus-ring);
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: var(--focus-outline-offset, 2px);
 }
 
 .hg-picker-trigger:disabled,
@@ -3756,9 +3728,8 @@ input[type="number"]::-webkit-outer-spin-button {
 .hg-picker-popover[role="listbox"]:focus-visible .hg-picker-option.is-highlighted,
 .hg-sheet-dualline-list[role="listbox"]:focus-visible .hg-sheet-dualline-item.is-selected,
 .hg-picker-option:focus-visible {
-  outline: 2px solid var(--accent-primary);
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
   outline-offset: -2px;
-  box-shadow: var(--focus-ring);
 }
 
 .hg-picker-option {
@@ -4182,7 +4153,7 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-wheel-column:focus-visible {
-  outline: 2px solid var(--accent-primary);
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
   outline-offset: -2px;
   border-radius: 10px;
 }
@@ -4268,9 +4239,8 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-sheet-dualline-item:focus-visible {
-  outline: 2px solid var(--accent-primary);
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
   outline-offset: -2px;
-  box-shadow: var(--focus-ring);
 }
 
 .hg-sheet-dualline-item.is-selected {
@@ -4337,7 +4307,7 @@ input[type="number"]::-webkit-outer-spin-button {
   width: 34px;
   height: 34px;
   border-radius: 9px;
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--border-control);
   background: var(--surface-recessed);
   color: var(--text-secondary);
   display: inline-flex;
@@ -4390,11 +4360,6 @@ input[type="number"]::-webkit-outer-spin-button {
   color: var(--text-primary);
 }
 
-.hg-folder-crumb:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
-
 .hg-folder-crumb.is-current {
   background: var(--surface-recessed);
   border-color: var(--border-hairline);
@@ -4431,10 +4396,6 @@ input[type="number"]::-webkit-outer-spin-button {
   box-shadow: none;
   transform: none;
   cursor: default;
-}
-
-.hg-btn.hg-folder-copy-btn.is-copied:focus-visible {
-  box-shadow: var(--focus-ring);
 }
 
 .hg-btn.hg-folder-copy-btn.is-copied > svg {
@@ -4476,8 +4437,8 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-folder-tree-item:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: -2px;
 }
 
 .hg-folder-tree-item:disabled {
@@ -4530,16 +4491,14 @@ input[type="number"]::-webkit-outer-spin-button {
   height: 38px;
   padding: 0 12px;
   border-radius: 10px;
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--border-control);
   background: var(--surface-recessed);
   color: var(--text-primary);
   font-size: 13.5px;
 }
 
 .hg-input:focus {
-  outline: none;
   border-color: var(--accent-primary);
-  box-shadow: var(--focus-ring);
 }
 
 .hg-input:disabled {
@@ -4569,7 +4528,7 @@ input[type="number"]::-webkit-outer-spin-button {
   height: 38px;
   box-sizing: border-box;
   border-radius: 10px;
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--border-control);
   background: var(--surface-recessed);
   overflow: hidden;
   transition: border-color 160ms ease, box-shadow 160ms ease;
@@ -4577,7 +4536,6 @@ input[type="number"]::-webkit-outer-spin-button {
 
 .hg-number-field:focus-within {
   border-color: var(--accent-primary);
-  box-shadow: var(--focus-ring);
 }
 
 .hg-number-field.is-disabled,
@@ -4600,8 +4558,9 @@ input[type="number"]::-webkit-outer-spin-button {
   font-variant-numeric: tabular-nums;
 }
 
-.hg-number-input:focus {
-  outline: none;
+.hg-number-input:focus-visible {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: -2px;
 }
 
 .hg-number-input:disabled {
@@ -4654,6 +4613,11 @@ input[type="number"]::-webkit-outer-spin-button {
   color: var(--accent-primary);
 }
 
+.hg-number-step:focus-visible {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: -2px;
+}
+
 .hg-number-step:disabled {
   opacity: 0.4;
   cursor: not-allowed;
@@ -4669,7 +4633,7 @@ input[type="number"]::-webkit-outer-spin-button {
   margin: 0;
   padding: 9px 12px;
   border-radius: 10px;
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--border-control);
   background: var(--surface-recessed);
   color: var(--text-primary);
   font-size: 13.5px;
@@ -4684,9 +4648,7 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-textarea:focus {
-  outline: none;
   border-color: var(--accent-primary);
-  box-shadow: var(--focus-ring);
 }
 
 .hg-textarea:disabled {
@@ -4744,7 +4706,8 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-check-input:focus-visible + .hg-check-box {
-  box-shadow: var(--focus-ring);
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: var(--focus-outline-offset, 2px);
 }
 
 .hg-check-label.is-disabled,
@@ -4792,7 +4755,8 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .hg-check-input:focus-visible + .hg-radio-box {
-  box-shadow: var(--focus-ring);
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: var(--focus-outline-offset, 2px);
 }
 
 .hg-completed-path-list {
@@ -5074,18 +5038,13 @@ input[type="number"]::-webkit-outer-spin-button {
   width: 28px;
   height: 28px;
   border-radius: 7px;
-  border: 1px solid var(--border-hairline);
+  border: 1px solid var(--border-control);
   background: var(--surface-glass-2);
   color: var(--text-primary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
-}
-
-.hg-stepper-btn:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
 }
 
 .hg-stepper-btn:disabled {
@@ -5231,9 +5190,10 @@ html {
   user-select: text;
 }
 
+:root :where(:focus-visible),
 :host :where(:focus-visible) {
-  outline: 2px solid var(--accent-primary, #1664FF);
-  outline-offset: 2px;
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: var(--focus-outline-offset, 2px);
 }
 
 /* Keep legacy .m5c-workbench-mount selector alongside .plugin-workbench-mount for pre-upgrade bundles. */

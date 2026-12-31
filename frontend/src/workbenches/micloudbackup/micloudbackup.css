@@ -725,11 +725,6 @@
   border-radius: 6px;
 }
 
-.mcb-run-item-msg-toggle:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
-}
-
 .mcb-run-item-msg-action {
   font-size: 11.5px;
   font-weight: 600;
