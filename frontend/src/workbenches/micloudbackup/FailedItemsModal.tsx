@@ -11,9 +11,19 @@ import {
   type MiCloudRebuildDecision,
 } from './types';
 
+function escapeSelectorValue(value: string): string {
+  return typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(value)
+    : value.replace(/["\\]/g, '\\$&');
+}
+
 export function restoreFailedModalFallbackFocus(
   scope: (HTMLElement & { getRootNode?: () => Node }) | null,
   taskId: string,
+  options?: {
+    runId?: string | null;
+    triggerElementId?: string | null;
+  },
 ): boolean {
   if (!scope) return false;
   const root = scope.getRootNode?.() as (Document | ShadowRoot | Node) | undefined;
@@ -27,6 +37,20 @@ export function restoreFailedModalFallbackFocus(
       : false;
   if (hasOpenTransientModalLayer() || rootHasDialog || docHasDialog) {
     return false;
+  }
+  if (options?.runId) {
+    const escapedRunId = escapeSelectorValue(options.runId);
+    const originButton = options.triggerElementId
+      ? scope.querySelector<HTMLElement>(`#${escapeSelectorValue(options.triggerElementId)}:not(:disabled)`)
+      : null;
+    const locateTaskButton = scope.querySelector<HTMLElement>(
+      `[data-testid="mcb-run-locate-btn-${escapedRunId}"]:not(:disabled)`,
+    );
+    const runTarget = originButton ?? locateTaskButton;
+    if (runTarget) {
+      focusIfLost(runTarget);
+      return true;
+    }
   }
   const card = scope.querySelector<HTMLElement>(`[data-testid="mcb-task-card-${taskId}"]`);
   if (!card) return false;

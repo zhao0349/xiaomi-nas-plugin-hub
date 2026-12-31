@@ -155,7 +155,9 @@ export function MiCloudBackupWorkbench() {
   const [failedTaskId, setFailedTaskId] = useState<string | null>(null);
   const [failedModalSource, setFailedModalSource] = useState<'tasks' | 'runs'>('tasks');
   const [failedModalTriggerId, setFailedModalTriggerId] = useState<string | undefined>(undefined);
+  const [failedModalRunId, setFailedModalRunId] = useState<string | null>(null);
   const [verifyTaskId, setVerifyTaskId] = useState<string | null>(null);
+  const [verifySourceRunId, setVerifySourceRunId] = useState<string | null>(null);
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [locateSeq, setLocateSeq] = useState(0);
   const [tasksSnapshotStale, setTasksSnapshotStale] = useState(false);
@@ -487,9 +489,10 @@ export function MiCloudBackupWorkbench() {
   };
 
   const openFailedModal = useCallback(
-    (taskId: string, source: 'tasks' | 'runs', triggerElementId?: string) => {
+    (taskId: string, source: 'tasks' | 'runs', triggerElementId?: string, runId?: string | null) => {
       setFailedModalSource(source);
       setFailedModalTriggerId(triggerElementId);
+      setFailedModalRunId(source === 'runs' ? (runId ?? null) : null);
       setFailedTaskId(taskId);
     },
     [],
@@ -579,16 +582,22 @@ export function MiCloudBackupWorkbench() {
       );
     }
     const verifyDisabled = task.blockedCode === 'REBUILD_REVIEW_REQUIRED' || Boolean(task.rebuildPending);
+    const verifyBtnId = `mcb-run-verify-btn-${run.runId}`;
     const failedBtnId = `mcb-run-failed-btn-${run.runId}`;
+    const locateBtnId = `mcb-run-locate-btn-${run.runId}`;
     return (
       <div className="mcb-run-actions">
         {actionState.primaryAction === 'verify' ? (
           <button
             type="button"
+            id={verifyBtnId}
             className="hg-btn hg-btn-sm hg-btn-primary"
             disabled={verifyDisabled}
-            onClick={() => setVerifyTaskId(run.taskId)}
-            data-testid={`mcb-run-verify-btn-${run.runId}`}
+            onClick={() => {
+              setVerifySourceRunId(run.runId);
+              setVerifyTaskId(run.taskId);
+            }}
+            data-testid={verifyBtnId}
           >
             查看最近校验
           </button>
@@ -597,7 +606,7 @@ export function MiCloudBackupWorkbench() {
             type="button"
             id={failedBtnId}
             className="hg-btn hg-btn-sm hg-btn-primary"
-            onClick={() => openFailedModal(task.id, 'runs', failedBtnId)}
+            onClick={() => openFailedModal(task.id, 'runs', failedBtnId, run.runId)}
             data-testid={failedBtnId}
           >
             查看当前失败项
@@ -626,9 +635,10 @@ export function MiCloudBackupWorkbench() {
         ) : null}
         <button
           type="button"
+          id={locateBtnId}
           className="hg-btn hg-btn-sm"
           onClick={() => locateTask(task.id)}
-          data-testid={`mcb-run-locate-btn-${run.runId}`}
+          data-testid={locateBtnId}
         >
           定位任务
         </button>
@@ -975,7 +985,10 @@ export function MiCloudBackupWorkbench() {
                           type="button"
                           className="hg-btn hg-btn-sm"
                           disabled={legacyRebuild || task.rebuildPending}
-                          onClick={() => setVerifyTaskId(task.id)}
+                          onClick={() => {
+                            setVerifySourceRunId(null);
+                            setVerifyTaskId(task.id);
+                          }}
                           id={`mcb-verify-btn-${task.id}`}
                           data-testid={`mcb-verify-btn-${task.id}`}
                         >
@@ -1539,13 +1552,24 @@ export function MiCloudBackupWorkbench() {
       <VerifyModal
         task={verifyTask}
         latestVerifyRunMarker={verifyTask ? computeLatestVerifyRunMarker(recentRuns, verifyTask.id) : ''}
-        onClose={() => setVerifyTaskId(null)}
-        onOpenFailedItems={(targetTask) => {
+        triggerElementId={verifySourceRunId ? `mcb-run-verify-btn-${verifySourceRunId}` : undefined}
+        onClose={() => {
           setVerifyTaskId(null);
+          setVerifySourceRunId(null);
+        }}
+        onOpenFailedItems={(targetTask) => {
+          const sourceRunId = tab === 'runs' ? verifySourceRunId : null;
+          setVerifyTaskId(null);
+          setVerifySourceRunId(null);
           openFailedModal(
             targetTask.id,
             tab === 'runs' ? 'runs' : 'tasks',
-            tab === 'runs' ? undefined : `mcb-failed-btn-${targetTask.id}`,
+            sourceRunId
+              ? `mcb-run-verify-btn-${sourceRunId}`
+              : tab === 'runs'
+                ? undefined
+                : `mcb-failed-btn-${targetTask.id}`,
+            sourceRunId,
           );
         }}
         onActionSubmitted={(msg) => {
@@ -1560,21 +1584,40 @@ export function MiCloudBackupWorkbench() {
           const targetId = failedTask.id;
           setFailedTaskId(null);
           setFailedModalSource('tasks');
+          setFailedModalRunId(null);
           locateTask(targetId);
         } : undefined}
         onClose={() => {
+          const closedTaskId = failedTask.id;
+          const closedRunId = failedModalSource === 'runs' ? failedModalRunId : null;
+          const closedTriggerId = failedModalTriggerId;
           setFailedTaskId(null);
           setFailedModalSource('tasks');
+          setFailedModalRunId(null);
+          if (closedRunId && typeof window !== 'undefined' && typeof document !== 'undefined') {
+            window.requestAnimationFrame(() => {
+              restoreFailedModalFallbackFocus(workbenchRef.current, closedTaskId, {
+                runId: closedRunId,
+                triggerElementId: closedTriggerId,
+              });
+            });
+          }
         }}
         onSubmitted={(message) => {
           const submittedTaskId = failedTask.id;
+          const submittedRunId = failedModalSource === 'runs' ? failedModalRunId : null;
+          const submittedTriggerId = failedModalTriggerId;
           setFailedTaskId(null);
           setFailedModalSource('tasks');
+          setFailedModalRunId(null);
           toast(message);
           void refreshState(true).finally(() => {
             if (typeof window === 'undefined' || typeof document === 'undefined') return;
             window.requestAnimationFrame(() => {
-              restoreFailedModalFallbackFocus(workbenchRef.current, submittedTaskId);
+              restoreFailedModalFallbackFocus(workbenchRef.current, submittedTaskId, {
+                runId: submittedRunId,
+                triggerElementId: submittedTriggerId,
+              });
             });
           });
         }} />}
