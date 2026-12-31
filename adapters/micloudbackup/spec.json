@@ -15,8 +15,13 @@
     "ui": "ui"
   },
   "vendorModules": [
-    "hub/log_utils.py", "hub/security.py", "hub/notification_reporter.py",
-    "hub/services/xiaomi_auth.py", "hub/services/xiaomi_crypto.py", "hub/services/xiaomi_e2ee.py"
+    "hub/log_utils.py",
+    "hub/http_delivery.py",
+    "hub/security.py",
+    "hub/notification_reporter.py",
+    "hub/services/xiaomi_auth.py",
+    "hub/services/xiaomi_crypto.py",
+    "hub/services/xiaomi_e2ee.py"
   ],
   "ui": "ui",
   "serviceTemplate": "xmhub-micloudbackup.service",
@@ -24,7 +29,9 @@
   "nginxTemplate": "xmhub-micloudbackup.conf",
   "nginx": "xmhub-micloudbackup.conf",
   "healthPath": "/healthz",
-  "entry": {"type": "unix-http"},
+  "entry": {
+    "type": "unix-http"
+  },
   "extension": {
     "author": "Xiaomi NAS Plugin Hub",
     "source": "https://github.com/zhao0349/xiaomi-nas-plugin-hub",
@@ -38,10 +45,26 @@
       "title": "小米云备份",
       "desc": "将小米账号的七类云数据备份到 NAS",
       "type": "url",
-      "permission": ["admin"],
-      "dev_type": [1, 2, 3, 4],
+      "permission": [
+        "admin"
+      ],
+      "dev_type": [
+        1,
+        2,
+        3,
+        4
+      ],
       "sortid": 11007
     },
-    "info": {"tags": ["cloud", "backup"], "publisher": "community", "ext": {"admin": true}}
+    "info": {
+      "tags": [
+        "cloud",
+        "backup"
+      ],
+      "publisher": "community",
+      "ext": {
+        "admin": true
+      }
+    }
   }
 }

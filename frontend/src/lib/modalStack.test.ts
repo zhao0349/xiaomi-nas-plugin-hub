@@ -10,11 +10,14 @@ import {
   tabbableControls,
   nextModalTabStop,
   trapModalTabKey,
+  isFocusLost,
+  resolveModalFocusFallback,
 } from './modalStack';
 import {
   resolvePoppedTriggerId,
   focusElementWithoutScroll,
 } from '../components/ModalStack';
+import { focusIfUninterrupted } from '../components/useModalKeyboardFocus';
 
 test('ModalStack pushes nested modals and pops only the topmost layer on Escape/backdrop', () => {
   let state = createModalStackState<{ pkgId: string }>();
@@ -101,6 +104,209 @@ test('focusElementWithoutScroll always passes preventScroll and never falls back
   assert.equal(legacyOk, false);
   assert.deepEqual(legacyCalls, [{ preventScroll: true }]);
   assert.equal(focusElementWithoutScroll(null), false);
+});
+
+const DOC_POS_PRECEDING = 2;
+const DOC_POS_FOLLOWING = 4;
+
+interface MockControl {
+  id: string;
+  tabIndex: number;
+  disabled: boolean;
+  isConnected: boolean;
+  order: number;
+  matches: (selector: string) => boolean;
+  closest: (selector: string) => null;
+  getClientRects: () => Array<{ width: number }>;
+  compareDocumentPosition: (other: MockControl) => number;
+}
+
+function makeMockDialog(specs: Array<{ id: string; disabled?: boolean; connected?: boolean }>) {
+  const controls: MockControl[] = specs.map((spec, index) => ({
+    id: spec.id,
+    tabIndex: 0,
+    disabled: Boolean(spec.disabled),
+    isConnected: spec.connected ?? true,
+    order: index,
+    matches(selector: string) {
+      return selector === ':disabled' && this.disabled;
+    },
+    closest() {
+      return null;
+    },
+    getClientRects() {
+      return [{ width: 40 }];
+    },
+    compareDocumentPosition(other: MockControl) {
+      if (other.order > this.order) return DOC_POS_FOLLOWING;
+      if (other.order < this.order) return DOC_POS_PRECEDING;
+      return 0;
+    },
+  }));
+
+  const container = {
+    id: 'dialog',
+    tabIndex: -1,
+    isConnected: true,
+    querySelectorAll() {
+      return controls.filter((c) => c.isConnected);
+    },
+    contains(node: unknown) {
+      return node === container || controls.some((c) => c === node && c.isConnected);
+    },
+  };
+
+  return { container: container as unknown as HTMLElement, controls };
+}
+
+test('nextModalTabStop moves cleanly from dialog fallback focus to first or last control', () => {
+  const prevNode = globalThis.Node;
+  (globalThis as unknown as { Node: { DOCUMENT_POSITION_PRECEDING: number; DOCUMENT_POSITION_FOLLOWING: number } }).Node = {
+    DOCUMENT_POSITION_PRECEDING: DOC_POS_PRECEDING,
+    DOCUMENT_POSITION_FOLLOWING: DOC_POS_FOLLOWING,
+  };
+  try {
+    const { container, controls } = makeMockDialog([
+      { id: 'first' },
+      { id: 'middle', disabled: true },
+      { id: 'last' },
+    ]);
+    assert.equal(nextModalTabStop(container, container, false), controls[0] as unknown as HTMLElement);
+    assert.equal(nextModalTabStop(container, container, true), controls[2] as unknown as HTMLElement);
+
+    // When all controls are disabled, nextModalTabStop returns container so focus stays on container.
+    controls[0].disabled = true;
+    controls[2].disabled = true;
+    assert.equal(nextModalTabStop(container, container, false), container);
+    assert.equal(nextModalTabStop(container, container, true), container);
+  } finally {
+    if (prevNode === undefined) {
+      delete (globalThis as unknown as { Node?: unknown }).Node;
+    } else {
+      globalThis.Node = prevNode;
+    }
+  }
+});
+
+test('resolveModalFocusFallback selects nearest enabled control or falls back to dialog container', () => {
+  const prevNode = globalThis.Node;
+  (globalThis as unknown as { Node: { DOCUMENT_POSITION_PRECEDING: number; DOCUMENT_POSITION_FOLLOWING: number } }).Node = {
+    DOCUMENT_POSITION_PRECEDING: DOC_POS_PRECEDING,
+    DOCUMENT_POSITION_FOLLOWING: DOC_POS_FOLLOWING,
+  };
+  try {
+    // 1. Disabled control -> nearest following enabled control
+    const case1 = makeMockDialog([{ id: 'a' }, { id: 'b', disabled: true }, { id: 'c' }]);
+    assert.equal(
+      resolveModalFocusFallback(case1.container, case1.controls[1] as unknown as HTMLElement, 1),
+      case1.controls[2] as unknown as HTMLElement,
+    );
+
+    // 2. Last control disabled -> nearest preceding enabled control
+    const case2 = makeMockDialog([{ id: 'a' }, { id: 'b' }, { id: 'c', disabled: true }]);
+    assert.equal(
+      resolveModalFocusFallback(case2.container, case2.controls[2] as unknown as HTMLElement, 2),
+      case2.controls[1] as unknown as HTMLElement,
+    );
+
+    // 3. Unmounted control -> clamped lastFocusedIndex
+    const case3 = makeMockDialog([{ id: 'a' }, { id: 'b', connected: false }, { id: 'c' }]);
+    assert.equal(
+      resolveModalFocusFallback(case3.container, case3.controls[1] as unknown as HTMLElement, 1),
+      case3.controls[2] as unknown as HTMLElement,
+    );
+
+    // 4. All controls disabled -> dialog container
+    const case4 = makeMockDialog([{ id: 'a', disabled: true }, { id: 'b', disabled: true }]);
+    assert.equal(
+      resolveModalFocusFallback(case4.container, case4.controls[0] as unknown as HTMLElement, 0),
+      case4.container,
+    );
+  } finally {
+    if (prevNode === undefined) {
+      delete (globalThis as unknown as { Node?: unknown }).Node;
+    } else {
+      globalThis.Node = prevNode;
+    }
+  }
+});
+
+test('isFocusLost detects body, documentElement, null, disconnected node, and ShadowRoot host', () => {
+  const body = { tagName: 'BODY', isConnected: true };
+  const docEl = { tagName: 'HTML', isConnected: true };
+  const btn = { tagName: 'BUTTON', isConnected: true };
+  const detachedBtn = { tagName: 'BUTTON', isConnected: false };
+
+  const makeDoc = (activeElement: unknown) =>
+    ({ body, documentElement: docEl, activeElement }) as unknown as Document;
+
+  assert.equal(isFocusLost(makeDoc(null), makeDoc(null)), true);
+  assert.equal(isFocusLost(makeDoc(body), makeDoc(body)), true);
+  assert.equal(isFocusLost(makeDoc(docEl), makeDoc(docEl)), true);
+  assert.equal(isFocusLost(makeDoc(detachedBtn), makeDoc(detachedBtn)), true);
+  assert.equal(isFocusLost(makeDoc(btn), makeDoc(btn)), false);
+});
+
+test('focusIfUninterrupted hands off when focus is lost, on origin, or stranded, but respects user focus move', () => {
+  const body = { tagName: 'BODY' };
+  const docEl = { tagName: 'HTML' };
+  const doc: { body: unknown; documentElement: unknown; activeElement: unknown } = {
+    body,
+    documentElement: docEl,
+    activeElement: body,
+  };
+
+  const makeEl = (id: string, disabled = false) => {
+    const focusCalls: Array<FocusOptions | undefined> = [];
+    const el = {
+      id,
+      isConnected: true,
+      disabled,
+      focusCalls,
+      ownerDocument: doc,
+      getRootNode: () => doc,
+      matches(selector: string) {
+        return selector === ':disabled' && this.disabled;
+      },
+      getClientRects() {
+        return [{ width: 40 }];
+      },
+      focus(opts?: FocusOptions) {
+        focusCalls.push(opts);
+        doc.activeElement = el;
+      },
+    };
+    return el;
+  };
+
+  const originBtn = makeEl('push-btn');
+  const closeBtn = makeEl('close-btn');
+  const codeInput = makeEl('code-input');
+
+  // 1. Focus lost to body -> hands off to codeInput
+  doc.activeElement = body;
+  assert.equal(focusIfUninterrupted(codeInput as unknown as HTMLElement, originBtn as unknown as HTMLElement), true);
+  assert.equal(doc.activeElement, codeInput);
+  assert.deepEqual(codeInput.focusCalls, [{ preventScroll: true }]);
+
+  // 2. Focus still on originBtn -> hands off to codeInput
+  doc.activeElement = originBtn;
+  assert.equal(focusIfUninterrupted(codeInput as unknown as HTMLElement, originBtn as unknown as HTMLElement), true);
+  assert.equal(doc.activeElement, codeInput);
+  assert.equal(codeInput.focusCalls.length, 2);
+
+  // 3. User deliberately moved focus to closeBtn -> does NOT steal focus
+  doc.activeElement = closeBtn;
+  assert.equal(focusIfUninterrupted(codeInput as unknown as HTMLElement, originBtn as unknown as HTMLElement), false);
+  assert.equal(doc.activeElement, closeBtn);
+  assert.equal(codeInput.focusCalls.length, 2);
+
+  // 4. Active element became disabled -> hands off to codeInput
+  closeBtn.disabled = true;
+  doc.activeElement = closeBtn;
+  assert.equal(focusIfUninterrupted(codeInput as unknown as HTMLElement, originBtn as unknown as HTMLElement), true);
+  assert.equal(doc.activeElement, codeInput);
+  assert.equal(codeInput.focusCalls.length, 3);
 });
 
 interface FakeElementOptions {
@@ -288,21 +494,83 @@ test('trapModalTabKey prevents default only at boundaries in both Document and S
     assert.equal(trapModalTabKey(container, makeEvent('Tab', false, { ctrlKey: true })), false);
     assert.equal(prevented, 0);
 
-    // Forward Tab on last control prevents default and focuses first with preventScroll.
+    // Forward Tab on last control prevents default and focuses first without preventScroll so it scrolls into view.
     assert.equal(trapModalTabKey(container, makeEvent('Tab', false)), true);
     assert.equal(prevented, 1);
-    assert.deepEqual(first.focusCalls, [{ preventScroll: true }]);
+    assert.deepEqual(first.focusCalls, [undefined]);
 
-    // Shift+Tab on first control prevents default and focuses last with preventScroll.
+    // Shift+Tab on first control prevents default and focuses last without preventScroll so it scrolls into view.
     rootState.activeElement = first;
     assert.equal(trapModalTabKey(container, makeEvent('Tab', true)), true);
     assert.equal(prevented, 2);
-    assert.deepEqual(last.focusCalls, [{ preventScroll: true }]);
+    assert.deepEqual(last.focusCalls, [undefined]);
 
-    // Empty container prevents default and focuses container with preventScroll.
+    // Empty container prevents default and focuses container without preventScroll.
     const emptyContainer = makeFakeContainer([], [], { activeElement: null, isShadow });
     assert.equal(trapModalTabKey(emptyContainer, makeEvent('Tab', false)), true);
     assert.equal(prevented, 3);
-    assert.deepEqual(emptyContainer.focusCalls, [{ preventScroll: true }]);
+    assert.deepEqual(emptyContainer.focusCalls, [undefined]);
   }
+});
+
+test('trapModalTabKey reverse wrap from first control in a long scrollable list focuses last item and scrolls it into view', () => {
+  const listViewportHeight = 385;
+  const itemHeight = 90;
+  let scrollTop = 0;
+  const controls: Array<ReturnType<typeof makeFakeElement> & { top: number; bottom: number }> = [];
+
+  const clearAll = Object.assign(makeFakeElement({ id: 'clear-all', order: 0 }), {
+    top: 0,
+    bottom: 32,
+  });
+  controls.push(clearAll);
+
+  for (let i = 0; i < 16; i += 1) {
+    const top = i * itemHeight;
+    const bottom = top + itemHeight;
+    const btn = Object.assign(makeFakeElement({ id: `dismiss-${i}`, order: i + 1 }), {
+      top,
+      bottom,
+    });
+    const baseFocus = btn.focus;
+    btn.focus = (options?: FocusOptions) => {
+      baseFocus(options);
+      rootState.activeElement = btn;
+      // Simulate browser focus scrolling into view unless preventScroll: true is passed
+      if (!options?.preventScroll) {
+        if (bottom > scrollTop + listViewportHeight) {
+          scrollTop = bottom - listViewportHeight;
+        } else if (top < scrollTop) {
+          scrollTop = top;
+        }
+      }
+    };
+    controls.push(btn);
+  }
+
+  const rootState: { activeElement: unknown; isShadow: boolean } = {
+    activeElement: clearAll,
+    isShadow: false,
+  };
+  const container = makeFakeContainer(controls, controls, rootState);
+  let prevented = 0;
+
+  const handled = trapModalTabKey(container, {
+    key: 'Tab',
+    shiftKey: true,
+    preventDefault() {
+      prevented += 1;
+    },
+  });
+
+  const lastBtn = controls[controls.length - 1];
+  assert.equal(handled, true);
+  assert.equal(prevented, 1);
+  assert.equal(rootState.activeElement, lastBtn);
+  assert.deepEqual(lastBtn.focusCalls, [undefined]);
+  assert.ok(scrollTop > 0, `expected scrollable list to scroll, got scrollTop=${scrollTop}`);
+  assert.ok(
+    lastBtn.top >= scrollTop && lastBtn.bottom <= scrollTop + listViewportHeight,
+    `expected last item [${lastBtn.top}, ${lastBtn.bottom}] to be within visible viewport [${scrollTop}, ${scrollTop + listViewportHeight}]`,
+  );
 });

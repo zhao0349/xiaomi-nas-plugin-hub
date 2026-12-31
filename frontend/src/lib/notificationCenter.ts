@@ -89,6 +89,43 @@ export function isNotificationActive(
   return item.status === 'queued' || item.status === 'running';
 }
 
+const TRANSITION_STATUS_LABELS: Partial<Record<NotificationStatus, string>> = {
+  succeeded: '已完成',
+  failed: '已失败',
+  interrupted: '重启中断',
+};
+
+/**
+ * Formats a concise screen-reader announcement for meaningful notification status transitions
+ * (e.g. entering succeeded / failed / interrupted) while ignoring routine progress ticks.
+ */
+export function formatNotificationTransitionAnnouncement(
+  prev: readonly NotificationItem[],
+  next: readonly NotificationItem[],
+): string | null {
+  const prevById = new Map<string, NotificationStatus>();
+  for (const item of prev) {
+    prevById.set(item.id, item.status);
+  }
+  const messages: string[] = [];
+  for (const item of next) {
+    const prevStatus = prevById.get(item.id);
+    if (prevStatus === item.status) {
+      continue;
+    }
+    const label = TRANSITION_STATUS_LABELS[item.status];
+    if (!label) {
+      continue;
+    }
+    const detail =
+      item.status === 'failed' || item.status === 'interrupted'
+        ? item.error || item.detail
+        : '';
+    messages.push(detail ? `${item.title}：${label}，${detail}` : `${item.title}：${label}`);
+  }
+  return messages.length > 0 ? messages.join('；') : null;
+}
+
 export function sanitizeNotificationLinkAction(raw: unknown): NotificationLinkAction | null {
   if (!raw || typeof raw !== 'object') {
     return null;
@@ -500,6 +537,7 @@ export interface NotificationSyncControllerOptions {
   ownerLabel: string;
   client: NotificationSyncClient;
   onNotificationsChange: (items: NotificationItem[]) => void;
+  onAnnounce?: (message: string) => void;
   onToast?: (message: string) => void;
   onBroadcast?: (event: Omit<NotificationBroadcastEvent, 'sourceTabId' | 'ts'>) => void;
 }
@@ -509,6 +547,8 @@ export class NotificationSyncController {
   private ownerLabel: string;
   private suspended = false;
   private notifications: NotificationItem[] = [];
+  private baselineInitialized = false;
+  private baselineNotifications: NotificationItem[] = [];
   private syncSeq = 0;
   private activeTokenSeq = 0;
   private readonly publishedActiveOwners = new Map<string, string>();
@@ -536,8 +576,14 @@ export class NotificationSyncController {
     return this.publishedActiveOwners;
   }
 
+  resetAnnouncementBaseline(): void {
+    this.baselineInitialized = false;
+    this.baselineNotifications = [];
+  }
+
   clearNotifications(): void {
     this.syncSeq += 1;
+    this.resetAnnouncementBaseline();
     if (this.notifications.length > 0) {
       this.notifications = [];
       this.opts.onNotificationsChange([]);
@@ -555,12 +601,37 @@ export class NotificationSyncController {
     this.syncSeq += 1;
     const filtered = this.notifications.filter((item) => !idSet.has(item.id));
     if (filtered.length !== this.notifications.length) {
-      this.commitNotifications(filtered);
+      this.commitNotifications(filtered, 'optimistic');
     }
   }
 
-  private commitNotifications(next: NotificationItem[]): void {
+  private commitNotifications(
+    next: NotificationItem[],
+    mode: 'sync' | 'optimistic' | 'rollback' = 'sync',
+  ): void {
     this.notifications = next;
+    if (mode === 'sync') {
+      if (!this.baselineInitialized) {
+        this.baselineInitialized = true;
+        this.baselineNotifications = next;
+      } else {
+        const message = formatNotificationTransitionAnnouncement(this.baselineNotifications, next);
+        this.baselineNotifications = next;
+        if (message) {
+          this.opts.onAnnounce?.(message);
+        }
+      }
+    } else if (mode === 'optimistic') {
+      if (this.baselineInitialized) {
+        const message = formatNotificationTransitionAnnouncement(this.baselineNotifications, next);
+        this.baselineNotifications = next;
+        if (message) {
+          this.opts.onAnnounce?.(message);
+        }
+      }
+    } else if (this.baselineInitialized) {
+      this.baselineNotifications = next;
+    }
     this.opts.onNotificationsChange(next);
   }
 
@@ -574,7 +645,7 @@ export class NotificationSyncController {
       return;
     }
     if (res.ok && res.notifications) {
-      this.commitNotifications(res.notifications);
+      this.commitNotifications(res.notifications, 'sync');
     }
   }
 
@@ -612,7 +683,7 @@ export class NotificationSyncController {
         finishedAtMs: isActive ? null : nowMs,
       });
       if (optimistic) {
-        this.commitNotifications(mergeNotificationItem(this.notifications, optimistic));
+        this.commitNotifications(mergeNotificationItem(this.notifications, optimistic), 'optimistic');
       }
     }
 
@@ -636,7 +707,10 @@ export class NotificationSyncController {
       if (isActive || wasActive) {
         if (!wasActive && reqSeq === this.syncSeq) {
           this.syncSeq += 1;
-          this.commitNotifications(this.notifications.filter((item) => item.id !== input.id));
+          this.commitNotifications(
+            this.notifications.filter((item) => item.id !== input.id),
+            'rollback',
+          );
         }
         void this.refresh();
       }
@@ -644,7 +718,7 @@ export class NotificationSyncController {
     }
     if (res.notifications) {
       if (reqSeq === this.syncSeq) {
-        this.commitNotifications(res.notifications);
+        this.commitNotifications(res.notifications, 'sync');
       } else {
         void this.refresh();
       }
@@ -659,12 +733,15 @@ export class NotificationSyncController {
     this.activeTokens.delete(id);
     this.locallyDismissedIds.delete(id);
     const reqSeq = ++this.syncSeq;
-    this.commitNotifications(this.notifications.filter((item) => item.id !== id));
+    this.commitNotifications(
+      this.notifications.filter((item) => item.id !== id),
+      'optimistic',
+    );
 
     const res = await this.opts.client.remove(id, this.ownerPluginId);
     if (res.ok && res.notifications) {
       if (reqSeq === this.syncSeq) {
-        this.commitNotifications(res.notifications);
+        this.commitNotifications(res.notifications, 'sync');
       } else {
         void this.refresh();
       }
@@ -679,14 +756,17 @@ export class NotificationSyncController {
     }
     this.locallyDismissedIds.add(id);
     const reqSeq = ++this.syncSeq;
-    this.commitNotifications(this.notifications.filter((item) => item.id !== id));
+    this.commitNotifications(
+      this.notifications.filter((item) => item.id !== id),
+      'optimistic',
+    );
 
     const res = await this.opts.client.dismiss({ id });
     if (!res.ok) {
       this.locallyDismissedIds.delete(id);
       this.syncSeq += 1;
       if (target) {
-        this.commitNotifications(mergeNotificationItem(this.notifications, target));
+        this.commitNotifications(mergeNotificationItem(this.notifications, target), 'rollback');
       }
       this.opts.onToast?.(
         res.error || (res.conflict ? '进行中的通知暂不可清除' : '清除通知失败，请稍后重试'),
@@ -696,7 +776,7 @@ export class NotificationSyncController {
     }
     if (res.notifications) {
       if (reqSeq === this.syncSeq) {
-        this.commitNotifications(res.notifications);
+        this.commitNotifications(res.notifications, 'sync');
       } else {
         void this.refresh();
       }
@@ -716,7 +796,10 @@ export class NotificationSyncController {
       this.locallyDismissedIds.add(id);
     }
     const reqSeq = ++this.syncSeq;
-    this.commitNotifications(this.notifications.filter((item) => !clearableSet.has(item.id)));
+    this.commitNotifications(
+      this.notifications.filter((item) => !clearableSet.has(item.id)),
+      'optimistic',
+    );
 
     const res = await this.opts.client.dismiss({ clearFinished: true });
     if (!res.ok) {
@@ -731,14 +814,14 @@ export class NotificationSyncController {
           restored = mergeNotificationItem(restored, item);
         }
       }
-      this.commitNotifications(restored);
+      this.commitNotifications(restored, 'rollback');
       this.opts.onToast?.(res.error || '清空已结束通知失败，请稍后重试');
       await this.refresh();
       return 0;
     }
     if (res.notifications) {
       if (reqSeq === this.syncSeq) {
-        this.commitNotifications(res.notifications);
+        this.commitNotifications(res.notifications, 'sync');
       } else {
         void this.refresh();
       }

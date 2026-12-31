@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import {
   formatNotificationRelativeTime,
   isNotificationActive,
@@ -7,6 +7,7 @@ import {
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { useNotificationCenter } from './NotificationCenterProvider';
 import { ProgressBar } from './ProgressBar';
+import { useModalKeyboardFocus } from './useModalKeyboardFocus';
 
 const STATUS_BADGE_MAP: Record<
   NotificationItem['status'],
@@ -41,6 +42,8 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
   } = useNotificationCenter();
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const panelId = `hg-notification-panel-${useId()}`;
   const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [clearingAll, setClearingAll] = useState<boolean>(false);
@@ -59,6 +62,15 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
     };
   }, [panelOpen]);
 
+  useModalKeyboardFocus({
+    layerId: 'notification-center-popover',
+    layerKind: 'popover',
+    isOpen: panelOpen,
+    dialogRef: panelRef,
+    triggerRef,
+    onCancel: () => setPanelOpen(false),
+  });
+
   useEffect(() => {
     if (!panelOpen) {
       setConfirmCancelId(null);
@@ -75,17 +87,9 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
         setPanelOpen(false);
       }
     };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setPanelOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
     ownerDoc.addEventListener('pointerdown', handlePointerDown, true);
-    ownerDoc.addEventListener('keydown', handleKeyDown, true);
     return () => {
       ownerDoc.removeEventListener('pointerdown', handlePointerDown, true);
-      ownerDoc.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [panelOpen, setPanelOpen]);
 
@@ -112,6 +116,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
         }`}
         aria-haspopup="dialog"
         aria-expanded={panelOpen}
+        aria-controls={panelOpen ? panelId : undefined}
         aria-label={summary.totalCount > 0 ? `通知中心（${summary.totalCount} 条通知）` : '通知中心'}
         data-testid="hg-notification-bell-btn"
         onClick={handleToggle}
@@ -137,9 +142,12 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
 
       {panelOpen ? (
         <div
+          ref={panelRef}
+          id={panelId}
           className="hg-notif-popover"
           role="dialog"
           aria-label="通知中心"
+          tabIndex={-1}
           data-testid="hg-notification-panel"
         >
           <div className="hg-notif-popover-head">
@@ -208,8 +216,6 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
                   <div
                     key={item.id}
                     className={`hg-op-progress-card hg-notif-item is-${item.status}`}
-                    role="status"
-                    aria-live="polite"
                     data-testid={item.testId || `notification-item-${item.id}`}
                     data-notification-id={item.id}
                     data-operation-status={item.status}
