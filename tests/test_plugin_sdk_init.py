@@ -74,6 +74,33 @@ class PluginSdkInitTests(unittest.TestCase):
                 dv_manifest = json.loads(bundle.read("manifest.json"))
                 self.assertEqual((dv_manifest["dataVersion"], dv_manifest["minDataVersion"]), (2, 1))
 
+    def test_media_requires_new_hub_and_bundles_player_with_callback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = root / "sdk.pyz"
+            build(sdk)
+            cli = [sys.executable, "-X", "utf8", str(sdk)]
+            project = root / "gallery"
+            subprocess.run([*cli, "init", str(project), "--template", "media", "--id", "gallery",
+                            "--plugin-id", "59016", "--port", "19886", "--author", "Example",
+                            "--source", "https://github.com/example/gallery"],
+                           check=True, capture_output=True)
+            meta = project / "plugin.json"
+            data = json.loads(meta.read_text(encoding="utf-8"))
+            self.assertEqual(data["media"], "media.file.v1")
+            subprocess.run([*cli, "keygen", "--private", str(root / "key.pem"),
+                            "--public", str(root / "pub.pem")], check=True, capture_output=True)
+            pack = [*cli, "pack", str(project), "--key", str(root / "key.pem"), "--out", str(root / "out")]
+            subprocess.run(pack, check=True, capture_output=True)
+            with zipfile.ZipFile(root / "out/gallery-0.1.0.mihub") as asset:
+                with zipfile.ZipFile(io.BytesIO(asset.read("package.zip"))) as bundle:
+                    self.assertEqual(json.loads(bundle.read("manifest.json"))["media"], "media.file.v1")
+                    self.assertIn("runtime/backend/app.py", bundle.namelist())
+                    self.assertEqual(bundle.read("runtime/ui/xmhub-media.js"), bundle.read("ui/xmhub-media.js"))
+            data["minHubVersion"] = "1.6.1"
+            meta.write_text(json.dumps(data), encoding="utf-8")
+            self.assertNotEqual(subprocess.run(pack, capture_output=True).returncode, 0)
+
     def test_runtime_logs_auth_rejection_and_wsgi_errors_to_stderr_without_hub_files(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

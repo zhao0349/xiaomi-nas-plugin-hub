@@ -49,6 +49,7 @@ def package_entry(manifest: dict, *, tag: str, asset_size: int, bundle_sha256: s
         },
         **({"firstPartySocketBridge": manifest["firstPartySocketBridge"]} if "firstPartySocketBridge" in manifest else {}),
         **({"entry": manifest["entry"], "extension": manifest["extension"]} if "entry" in manifest else {}),
+        **({"media": manifest["media"]} if "media" in manifest else {}),
         **({"dataVersion": manifest["dataVersion"]} if "dataVersion" in manifest else {}),
         **({"minDataVersion": manifest["minDataVersion"]} if "minDataVersion" in manifest else {}),
         **({"autoUpdate": False} if manifest.get("autoUpdate") is False else {}),

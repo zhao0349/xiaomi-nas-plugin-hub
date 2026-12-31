@@ -30,7 +30,7 @@ def project_manifest(project):
                                   "permission": ["admin"], "dev_type": [1, 2, 3, 4], "sortid": meta["pluginId"]},
                      "info": {"publisher": meta["author"], "desc": meta["summary"], "ext": {"admin": True}}},
     })
-    for key in ("dataVersion", "minDataVersion"):
+    for key in ("dataVersion", "minDataVersion", "media"):
         if key in meta:
             manifest[key] = meta[key]
     for key in ("autoUpdate", "suppressUpdate"):
@@ -120,6 +120,14 @@ def pack(project, out, key):
         shutil.copyfile(project / "LICENSE", runtime / "LICENSE")
         shutil.copyfile(project / "icon.png", stage / "icon")
         sdk = resources.files("plugin_sdk")
+        if "media" in m:
+            if not (runtime / "backend/app.py").is_file():
+                raise ValueError("media.file.v1 requires backend/app.py")
+            helper = runtime / "ui/xmhub-media.js"
+            if helper.exists():
+                raise ValueError("xmhub-media.js is reserved for the media SDK")
+            helper.write_bytes(sdk.joinpath("media.js").read_bytes())
+            shutil.copyfile(helper, stage / "ui/xmhub-media.js")
         (runtime / "sdk_http.py").write_bytes(sdk.joinpath("runtime.py").read_bytes())
         for name in ("LICENSE", "COPYING.md"):
             notice = sdk.joinpath(name)
@@ -182,7 +190,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     init = commands.add_parser("init", help="Create a static or WSGI starter in a new or empty directory")
     init.add_argument("project", type=Path)
-    init.add_argument("--template", choices=("static", "wsgi"), default="static")
+    init.add_argument("--template", choices=("static", "wsgi", "media"), default="static")
     init.add_argument("--id", required=True, help="Stable plugin ID")
     init.add_argument("--name", help="Display name (defaults to the plugin ID)")
     init.add_argument("--plugin-id", type=int, required=True, help="Numeric firmware ID unused on your NAS")

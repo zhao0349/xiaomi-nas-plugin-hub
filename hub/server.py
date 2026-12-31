@@ -48,6 +48,7 @@ from .developer_mode import DeveloperModeStore
 from .distribution import PluginDistribution
 from .download_bridge import build_download_bridge_capabilities, stage_export_file
 from .installer import HubError, HubInstaller
+from .extension_media import ExtensionMedia
 from .manifest import MAX_PACKAGE_BYTES, PLUGIN_ID_RE
 from .notifications import (
     DEFAULT_INTERNAL_NOTIFICATION_SOCKET,
@@ -461,6 +462,7 @@ class HubWebServer(ThreadingHTTPServer):
         logger: logging.Logger | None = None,
     ) -> None:
         self.installer = installer
+        self.extension_media = ExtensionMedia()
         self.pool_mount = (
             shared_security_from.pool_mount
             if shared_security_from is not None
@@ -837,6 +839,7 @@ class HubWebServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         try:
+            self.extension_media.reader.close()
             if getattr(self, "_owns_update_center", False) and getattr(self, "update_center", None) is not None:
                 self.update_center.stop()
             if getattr(self, "_owns_notification_center", False) and getattr(self, "notification_center", None) is not None:
@@ -1461,6 +1464,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         path_parts = req_path.split("/", 3)
         app_id = path_parts[2] if len(path_parts) > 2 else ""
         subpath = ("/" + path_parts[3]) if len(path_parts) > 3 and path_parts[3] else "/"
+        if self._is_lan_panel() and subpath.startswith("/_hub/media/"):
+            self.hub_server.extension_media.handle(self)
+            return
         if app_id == "nvr" and subpath.startswith("/media/"):
             self._serve_lan_nvr_media(subpath)
             return
@@ -1999,6 +2005,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 pass
 
     def do_HEAD(self) -> None:
+        if self.path in ("/__xmhub_sdk_control", "/__xmhub_sdk_file"):
+            self.hub_server.extension_media.handle(self)
+            return
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
@@ -2101,6 +2110,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_IMPLEMENTED, "Unsupported method ('OPTIONS')")
 
     def do_GET(self) -> None:
+        if self.path in ("/__xmhub_sdk_control", "/__xmhub_sdk_file"):
+            self.hub_server.extension_media.handle(self)
+            return
         if self.path == UPS_MONITOR_SAMPLE_PATH:
             self._serve_ups_monitor_sample()
             return
@@ -2553,6 +2565,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def do_POST(self) -> None:
+        if self.path in ("/__xmhub_sdk_control", "/__xmhub_sdk_file"):
+            self.hub_server.extension_media.handle(self)
+            return
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
             self._drain_small_request_body()
             self._send_json(
@@ -3364,6 +3379,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             )
             try:
                 if sess["channel"] == "app_proxy":
+                    self.hub_server.extension_media.logout()
                     revoke_native_media(self.hub_server.installer.state_dir / "nvr.json")
                 self.hub_server.revocation_store.revoke(
                     str(sess["token"]),

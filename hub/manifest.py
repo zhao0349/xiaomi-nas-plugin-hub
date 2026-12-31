@@ -54,6 +54,7 @@ REQUIRED_MANIFEST_KEYS = {
 OPTIONAL_MANIFEST_KEYS = {
     "requirements",
     "firstPartySocketBridge",
+    "media",
     "category",
     "summary",
     "entry",
@@ -325,6 +326,12 @@ def validate_manifest(data: Any, *, for_install: bool = False) -> dict[str, Any]
                 raise SignatureError("Invalid extension minHubVersion") from exc
         if not SEMVER_RE.fullmatch(extension["minHubVersion"]) or extension["architecture"] not in ("any", "linux-arm64"):
             raise SignatureError("Invalid extension compatibility fields")
+
+    if "media" in data:
+        if data["media"] != "media.file.v1" or "extension" not in data:
+            raise SignatureError("Only external plugins can declare media.file.v1")
+        if compare_semver(data["extension"]["minHubVersion"], "1.6.2") < 0:
+            raise SignatureError("media.file.v1 requires extension.minHubVersion >= 1.6.2")
 
     _validate_data_version_fields(data, context="manifest")
     _validate_update_policy_fields(data, context="manifest")

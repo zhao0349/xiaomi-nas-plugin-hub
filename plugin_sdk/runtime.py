@@ -189,7 +189,7 @@ def _evaluate_defer_update(defer_update, *, plugin_id: str = "plugin"):
     return bool(raw), ""
 
 
-def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=None):
+def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=None, resolve_media=None):
     prefix = "/plugin/" + owner + "/" + plugin_id + "/"
     activity_lock = threading.Lock()
     last_user_activity_at = [None]
@@ -227,6 +227,26 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
                 path=_safe_ext_route(path),
             )
             return response(start, "403 Forbidden", b"Forbidden")
+        # Deliberately outside the public /plugin/<owner>/<id>/ namespace.
+        if path == "/_xmhub/resolve" and method == "POST" and callable(resolve_media):
+            try:
+                length = int(environ.get("CONTENT_LENGTH") or "0")
+                if not 0 < length <= 128:
+                    raise ValueError
+                asset = environ["wsgi.input"].read(length).decode("ascii")
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", asset):
+                    raise ValueError
+                value = resolve_media(owner, asset)
+                if not isinstance(value, dict) or set(value) != {"path", "version"}:
+                    raise ValueError
+                encoded = json.dumps(value, ensure_ascii=False).encode("utf-8")
+                if len(encoded) > 4096:
+                    raise ValueError
+            except Exception:
+                return response(start, "403 Forbidden", b"Forbidden")
+            with activity_lock:
+                last_user_activity_at[0] = time.time()
+            return response(start, "200 OK", encoded, "application/json")
         if not path.startswith(prefix):
             return response(start, "404 Not Found", b"Not found")
         route = path[len(prefix):]
@@ -324,6 +344,7 @@ def main():
     if not token:
         raise ValueError("Missing plugin gateway token")
     backend = None
+    resolve_media = None
     defer_update = None
     backend_begin_shutdown = None
     backend_shutdown = None
@@ -331,6 +352,7 @@ def main():
         sys.path.insert(0, str(program / "backend"))
         backend_mod = importlib.import_module("app")
         backend = backend_mod.application
+        resolve_media = getattr(backend_mod, "resolve_media", None)
         defer_update = getattr(backend_mod, "defer_update", None)
         backend_begin_shutdown = getattr(backend_mod, "begin_shutdown", None)
         backend_shutdown = getattr(backend_mod, "shutdown", None)
@@ -360,6 +382,7 @@ def main():
             program / "ui",
             backend,
             defer_update=defer_update,
+            resolve_media=resolve_media,
         )
         if stopping:
             return

@@ -1,0 +1,28 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: GPL-3.0-only -->
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="plugin-base-path" content="__COMMUNITY_BASE_PATH__">
+  <title>__PROJECT_NAME__</title>
+  <style>
+    :root { color-scheme: light dark; font: 100%/1.6 system-ui, sans-serif }
+    main { max-width: 50rem; margin: 4vh auto; padding: 0 1rem }
+    video { width: 100%; background: black; aspect-ratio: 16/9 }
+    button { padding: .5rem 1rem; margin-right: .5rem; font: inherit }
+  </style>
+  <script src="./xmhub-media.js" defer></script>
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1>__PROJECT_NAME__</h1>
+    <video playsinline controls preload="metadata"></video>
+    <p>将合成测试片 sample.mp4 放在机主选择的目录中，首次使用请在局域网面板授权。</p>
+    <a hidden target="_blank" rel="noopener">管理原片目录授权</a>
+    <p><button id="open">准备原片</button><button id="close" disabled>关闭原片</button></p>
+    <output role="status"></output>
+  </main>
+</body>
+</html>
