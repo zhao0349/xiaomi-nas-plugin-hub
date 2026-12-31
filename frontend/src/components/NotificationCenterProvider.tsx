@@ -15,7 +15,6 @@ import {
   TOAST_AUTO_DISMISS_MS,
   bindGlobalToastHandler,
   createNotificationBroadcastChannel,
-  formatNotificationTransitionAnnouncement,
   isNotificationActive,
   summarizeNotifications,
   type GlobalToastHost,
@@ -115,7 +114,6 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
   const [liveAnnouncement, setLiveAnnouncement] = useState<string>('');
   const liveAnnouncementRef = useRef<string>('');
   const liveAnnounceTimerRef = useRef<number | null>(null);
-  const prevNotificationsRef = useRef<NotificationItem[] | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const broadcastRef = useRef<ReturnType<typeof createNotificationBroadcastChannel>>(null);
   const mountedRef = useRef<boolean>(true);
@@ -218,6 +216,11 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
           setNotifications(items);
         }
       },
+      onAnnounce: (msg) => {
+        if (mountedRef.current) {
+          announce(msg);
+        }
+      },
       onToast: (msg) => {
         if (mountedRef.current) {
           toast(msg);
@@ -268,6 +271,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       controller.clearNotifications();
       return;
     }
+    controller.resetAnnouncementBaseline();
     void refresh();
   }, [assetBase, controller, hubBasePrefix, pollSuspended, refresh]);
 
@@ -380,22 +384,6 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
   }, [refresh, toast]);
 
   const summary = useMemo(() => summarizeNotifications(notifications), [notifications]);
-
-  useEffect(() => {
-    if (pollSuspended) {
-      prevNotificationsRef.current = null;
-      return;
-    }
-    const prev = prevNotificationsRef.current;
-    prevNotificationsRef.current = notifications;
-    if (prev === null) {
-      return;
-    }
-    const transitionMessage = formatNotificationTransitionAnnouncement(prev, notifications);
-    if (transitionMessage) {
-      announce(transitionMessage);
-    }
-  }, [announce, notifications, pollSuspended]);
 
   const value = useMemo<NotificationCenterContextValue>(
     () => ({

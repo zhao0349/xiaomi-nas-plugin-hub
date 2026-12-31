@@ -414,3 +414,80 @@ test('formatNotificationTransitionAnnouncement announces terminal transitions wi
     '备份任务：已失败，网络超时；批量更新：重启中断，Hub 重启',
   );
 });
+
+test('NotificationSyncController establishes baseline on first successful sync before announcing transitions', async () => {
+  const histOk = makeItem({ id: 'hist-1', title: '历史任务 1', status: 'succeeded', updatedAtMs: 100 });
+  const histFail = makeItem({
+    id: 'hist-2',
+    title: '历史任务 2',
+    status: 'failed',
+    error: '历史失败原因',
+    updatedAtMs: 200,
+  });
+  const newTerminal = makeItem({ id: 'new-1', title: '新即时完成', status: 'succeeded', updatedAtMs: 300 });
+  const activeTask = makeItem({ id: 'live-1', title: '安装插件 B', status: 'running', updatedAtMs: 400 });
+  const activeDone = makeItem({ id: 'live-1', title: '安装插件 B', status: 'succeeded', updatedAtMs: 500 });
+
+  let fetchOk = false;
+  let serverList: NotificationItem[] = [histOk, histFail];
+  let dismissOk = false;
+  const announcements: string[] = [];
+
+  const client: NotificationSyncClient = {
+    fetchList: async () => (fetchOk ? { ok: true, notifications: serverList } : { ok: false, notifications: null }),
+    upsert: async () => ({ ok: true, notifications: serverList }),
+    heartbeat: async () => ({ ok: true, alive: true }),
+    remove: async () => ({ ok: true, notifications: serverList }),
+    dismiss: async () => (dismissOk ? { ok: true, notifications: serverList } : { ok: false, error: '失败' }),
+  };
+
+  const ctrl = new NotificationSyncController({
+    ownerPluginId: 'hub',
+    ownerLabel: '插件中心',
+    client,
+    onNotificationsChange: () => {},
+    onAnnounce: (msg) => announcements.push(msg),
+  });
+
+  // 1. Failed initial sync does not establish baseline; first successful sync with historical items stays silent
+  await ctrl.refresh();
+  assert.deepEqual(announcements, []);
+  fetchOk = true;
+  await ctrl.refresh();
+  assert.deepEqual(announcements, []);
+
+  // 2. Subsequent newly-arriving terminal event and active->terminal transition are announced
+  serverList = [histOk, histFail, newTerminal, activeTask];
+  await ctrl.refresh();
+  assert.deepEqual(announcements, ['新即时完成：已完成']);
+
+  serverList = [histOk, histFail, newTerminal, activeDone];
+  await ctrl.refresh();
+  assert.deepEqual(announcements, ['新即时完成：已完成', '安装插件 B：已完成']);
+
+  // 3. Failed dismiss rollback must not re-announce rolled-back historical failed item
+  const ok = await ctrl.dismiss('hist-2');
+  assert.equal(ok, false);
+  assert.deepEqual(announcements, ['新即时完成：已完成', '安装插件 B：已完成']);
+
+  // 4. Suspend/clear and resume only re-establishes baseline without repeating historical items
+  ctrl.clearNotifications();
+  await ctrl.refresh();
+  assert.deepEqual(announcements, ['新即时完成：已完成', '安装插件 B：已完成']);
+
+  // 5. Endpoint switch baseline reset with successful empty list establishes empty baseline,
+  //    then a newly-arriving terminal event is announced
+  ctrl.resetAnnouncementBaseline();
+  serverList = [];
+  await ctrl.refresh();
+  assert.deepEqual(announcements, ['新即时完成：已完成', '安装插件 B：已完成']);
+
+  const afterEmpty = makeItem({ id: 'after-empty', title: '空列表后新任务', status: 'failed', error: '超时' });
+  serverList = [afterEmpty];
+  await ctrl.refresh();
+  assert.deepEqual(announcements, [
+    '新即时完成：已完成',
+    '安装插件 B：已完成',
+    '空列表后新任务：已失败，超时',
+  ]);
+});

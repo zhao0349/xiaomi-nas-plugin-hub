@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef } from 'react';
 import { getVisibleFocusableElements } from '../lib/focusable';
-import { nextModalTabStop } from '../lib/modalStack';
+import { resolveModalTabWrapTarget } from '../lib/modalStack';
 import {
   isTopTransientModalLayer,
   pushTransientModalLayer,
@@ -187,12 +187,10 @@ export function useModalKeyboardFocus({
         const activeEl =
           ((currentRoot && 'activeElement' in currentRoot ? currentRoot.activeElement : null) ??
             document.activeElement) as HTMLElement | null;
-        const next = nextModalTabStop(dialogRef.current, activeEl, event.shiftKey);
-        event.preventDefault();
-        if (next) {
-          next.focus({ preventScroll: true });
-        } else {
-          dialogRef.current.focus({ preventScroll: true });
+        const wrapTarget = resolveModalTabWrapTarget(dialogRef.current, activeEl, event.shiftKey);
+        if (wrapTarget) {
+          event.preventDefault();
+          wrapTarget.focus();
         }
       }
     };

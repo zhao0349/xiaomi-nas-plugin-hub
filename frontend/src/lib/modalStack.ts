@@ -117,3 +117,40 @@ export function nextModalTabStop(
   }
   return controls[cycleFocusIndex(currentIndex, controls.length, shiftKey)];
 }
+
+/**
+ * Resolves a manual focus wrap target ONLY when Tab / Shift+Tab would escape the container
+ * (first/last boundary, outside focus, tabindex=-1 without an in-direction neighbor, or empty container).
+ * Returns `null` for internal Tab navigation so the native browser handles focus movement and scrolling.
+ */
+export function resolveModalTabWrapTarget(
+  container: HTMLElement,
+  activeEl: HTMLElement | null,
+  shiftKey: boolean,
+): HTMLElement | null {
+  const controls = tabbableControls(container);
+  if (controls.length === 0) {
+    return container;
+  }
+  if (!activeEl || !container.contains(activeEl)) {
+    return shiftKey ? controls[controls.length - 1] : controls[0];
+  }
+  const currentIndex = controls.indexOf(activeEl);
+  if (currentIndex >= 0) {
+    if (!shiftKey && currentIndex === controls.length - 1) {
+      return controls[0];
+    }
+    if (shiftKey && currentIndex === 0) {
+      return controls[controls.length - 1];
+    }
+    return null;
+  }
+  const direction = shiftKey ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING;
+  const hasNeighborInDirection = controls.some((el) =>
+    Boolean(activeEl.compareDocumentPosition(el) & direction),
+  );
+  if (!hasNeighborInDirection) {
+    return shiftKey ? controls[controls.length - 1] : controls[0];
+  }
+  return null;
+}

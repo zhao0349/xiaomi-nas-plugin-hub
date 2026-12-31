@@ -7,6 +7,7 @@ import {
   closeModalById,
   getTopModal,
   cycleFocusIndex,
+  resolveModalTabWrapTarget,
 } from './modalStack';
 import {
   resolvePoppedTriggerId,
@@ -98,4 +99,86 @@ test('focusElementWithoutScroll always passes preventScroll and never falls back
   assert.equal(legacyOk, false);
   assert.deepEqual(legacyCalls, [{ preventScroll: true }]);
   assert.equal(focusElementWithoutScroll(null), false);
+});
+
+test('resolveModalTabWrapTarget delegates internal Tab to browser and wraps only at boundaries', () => {
+  const prevNode = globalThis.Node;
+  (globalThis as unknown as { Node: { DOCUMENT_POSITION_PRECEDING: number; DOCUMENT_POSITION_FOLLOWING: number } }).Node = {
+    DOCUMENT_POSITION_PRECEDING: 2,
+    DOCUMENT_POSITION_FOLLOWING: 4,
+  };
+
+  try {
+    const makeControl = (id: string, order: number) =>
+      ({
+        id,
+        tagName: 'BUTTON',
+        tabIndex: 0,
+        isConnected: true,
+        hidden: false,
+        disabled: false,
+        style: {},
+        parentElement: null,
+        getAttribute: () => null,
+        hasAttribute: () => false,
+        getClientRects: () => [],
+        compareDocumentPosition(other: { _order: number }) {
+          return other._order > order ? 4 : other._order < order ? 2 : 0;
+        },
+        _order: order,
+      }) as unknown as HTMLElement & { _order: number };
+
+    const first = makeControl('first', 1);
+    const middle = makeControl('middle', 2);
+    const last = makeControl('last', 3);
+    const outside = makeControl('outside', 99);
+    const controls = [first, middle, last];
+
+    const container = {
+      id: 'dialog',
+      isConnected: true,
+      getClientRects: () => [],
+      querySelectorAll: () => controls,
+      contains(node: HTMLElement | null) {
+        return node === (container as unknown as HTMLElement) || controls.includes(node as never);
+      },
+      compareDocumentPosition(other: { _order: number }) {
+        return other._order > 0 ? 4 : 0;
+      },
+      _order: 0,
+    } as unknown as HTMLElement;
+
+    // Internal Tab/Shift+Tab returns null so native browser handles focus & scrolling
+    assert.equal(resolveModalTabWrapTarget(container, first, false), null);
+    assert.equal(resolveModalTabWrapTarget(container, middle, false), null);
+    assert.equal(resolveModalTabWrapTarget(container, middle, true), null);
+    assert.equal(resolveModalTabWrapTarget(container, last, true), null);
+
+    // Boundary Tab/Shift+Tab wraps between last and first
+    assert.equal(resolveModalTabWrapTarget(container, last, false), first);
+    assert.equal(resolveModalTabWrapTarget(container, first, true), last);
+
+    // Outside focus wraps into container
+    assert.equal(resolveModalTabWrapTarget(container, outside, false), first);
+    assert.equal(resolveModalTabWrapTarget(container, outside, true), last);
+
+    // Container itself (tabindex=-1): Tab lets native move into first, Shift+Tab wraps to last
+    assert.equal(resolveModalTabWrapTarget(container, container, false), null);
+    assert.equal(resolveModalTabWrapTarget(container, container, true), last);
+
+    // Empty container falls back to container itself
+    const emptyContainer = {
+      ...container,
+      querySelectorAll: () => [],
+      contains: (node: HTMLElement | null) => node === (emptyContainer as unknown as HTMLElement),
+    } as unknown as HTMLElement;
+    assert.equal(resolveModalTabWrapTarget(emptyContainer, emptyContainer, false), emptyContainer);
+    assert.equal(resolveModalTabWrapTarget(emptyContainer, emptyContainer, true), emptyContainer);
+  } finally {
+    if (prevNode === undefined) {
+      delete (globalThis as unknown as { Node?: unknown }).Node;
+    } else {
+      globalThis.Node = prevNode;
+    }
+  }
 });
