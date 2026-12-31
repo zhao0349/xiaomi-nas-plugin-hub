@@ -21,9 +21,23 @@ import { SongloftWorkbench } from './frontend/src/workbenches/SongloftWorkbench'
 import { setInlineWorkbenchRuntimeContext } from './frontend/src/lib/workbenchClient';
 import { DiagnosticsModal } from './frontend/src/components/DiagnosticsModal';
 import { newDiagnosticsQuery } from './frontend/src/lib/diagnosticsClient';
-import css from './frontend/src/index.css';
+// The production stylesheet includes the shared controls and the cloud backup filter overrides.
+import css from './adapters/micloudbackup/ui/styles.css';
 const root = location.pathname.endsWith('shadow.html') ? document.body.attachShadow({mode:'open'}) : document.body;
 root.appendChild(document.createElement('style')).textContent = css;
+// Record popup and anchor navigation locally, including clicks inside the ShadowRoot.
+window.authNavigation = [];
+window.open = url => {
+  window.authNavigation.push(['popup', url]);
+  return {location:{replace:target=>window.authNavigation.push(['navigate', target])}, close(){}};
+};
+window.addEventListener('click', event => {
+  const link = event.composedPath().find(node=>node instanceof HTMLAnchorElement);
+  if (link && /^https?:/.test(link.protocol)) {
+    event.preventDefault();
+    window.authNavigation.push(['tab', link.href]);
+  }
+}, true);
 function Wheel({allDisabled}) {
   const [value, set] = useState('A'), [changes, record] = useState('');
   return <section><WheelGroup><WheelColumn ariaLabel={allDisabled ? 'disabled' : 'wheel'}
@@ -97,12 +111,13 @@ createRoot(root.appendChild(document.createElement('main'))).render(<App/>);
 """
 
 
-def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path) -> None:
+def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path, fixture_url: str) -> None:
     """Exercise production components in a standalone DOM and managed-plugin ShadowRoot."""
     fixture_dir.mkdir()
     for filename in ('document.html', 'shadow.html'):
         (fixture_dir / filename).write_text(
             '<meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+            '<meta name="plugin-base-path" content=""><link rel="icon" href="data:,">'
             '<body><script src="fixture.js"></script>', encoding='utf-8')
 
     with (fixture_dir / 'fixture.js').open('wb') as bundle:
@@ -140,6 +155,11 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
     def check_focus(selector):
         wait(f'!!{select(selector)} && r.activeElement === {select(selector)}')
 
+    def click_tab(group, label):
+        tabs = select(f'[role=tablist][aria-label="{group}"]')
+        js(f'[...{tabs}.querySelectorAll("[role=tab]")].find(t=>'
+           f't.querySelector(".hg-segmented-label").textContent.trim() === {json.dumps(label)}).click()')
+
     def press(key, shift=False):
         code = {'Tab': 9, 'ArrowRight': 39, 'ArrowDown': 40, 'Escape': 27, 'Enter': 13, 'End': 35, ' ': 32}[key]
         for kind in ('keyDown', 'keyUp'):
@@ -150,7 +170,7 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
             cdp.call('Input.dispatchKeyEvent', event)
 
     for filename in ('document.html', 'shadow.html'):
-        cdp.call('Page.navigate', {'url': (fixture_dir / filename).as_uri()})
+        cdp.call('Page.navigate', {'url': f'{fixture_url}/{filename}'})
         trigger = '[data-testid="nvr-mode-demo-trigger"]'
         wait(f'location.pathname.endsWith({json.dumps(filename)}) && !!{select(trigger)} && '
              f'Boolean(document.body.shadowRoot) === {str(filename == "shadow.html").lower()}')
@@ -180,6 +200,16 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         check_focus('.hg-folder-tree-list')
         press('Tab')
         check_focus(child)
+        # Both clipboard paths fail. Tab should still advance normally from the copy button.
+        js("""(Object.defineProperty(navigator,'clipboard',{configurable:true,value:null}),
+               document.execCommand=()=>false, true)""")
+        press('Tab', shift=True)
+        check_focus('[data-testid=folder-browser-copy-btn]')
+        press('Enter')
+        wait("q('[data-testid=folder-browser-dialog]')?.textContent.includes('请手动复制路径')")
+        check_focus('[data-testid=folder-browser-copy-btn]')
+        press('Tab')
+        check_focus(child)
         press('Enter')
         wait("!!q('[data-testid=folder-browser-empty-list]')")
         check_focus('.hg-folder-tree-list')
@@ -191,6 +221,26 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         press('Escape')
         wait("!q('.hg-folder-tree-list')")
         check_focus('#open-folder')
+
+        # Deny the asynchronous write only after the user has moved on.
+        # A closed dialog must not attempt a late copy, even if it could succeed.
+        press('Enter')
+        wait(f'!!{select(folder)}')
+        js("""(Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+              writeText:()=>new Promise((_,reject)=>{window.denyCopy=()=>reject(new Error('denied'))})
+            }}), document.execCommand=()=>{window.fallbackCopies++;return false}, true)""")
+        for key, target, attempts in (('Tab', folder, 1), ('Escape', '#open-folder', 0)):
+            focus('[data-testid=folder-browser-copy-btn]')
+            js('(window.denyCopy=null, window.fallbackCopies=0)')
+            press('Enter')
+            wait("typeof window.denyCopy === 'function'")
+            press(key)
+            check_focus(target)
+            js('new Promise(done=>{window.denyCopy();requestAnimationFrame(()=>done(true))})')
+            if key == 'Tab':
+                wait("q('[data-testid=folder-browser-dialog]')?.textContent.includes('请手动复制路径')")
+            check_focus(target)
+            assert js('window.fallbackCopies') == attempts, f'unexpected number of fallback copies after {key}'
 
         # Closing and moving to another control can happen before the next frame.
         # A delayed focus retry must not undo the second action.
@@ -282,7 +332,9 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         check_focus('#open-diag')
 
         # NvrFullscreenStage window fullscreen shares the boundary-only Tab helper:
-        # includes <summary>, skips tabIndex=-1 / [inert] / [aria-hidden="true"], and wraps at edges.
+        # native interior Tab visits <summary> and skips tabIndex=-1 / collapsed <details> / [inert]
+        # (aria-hidden alone does not remove an element from native Tab order; real hidden bars use inert),
+        # while boundary calculation excludes trailing [aria-hidden="true"] descendants so edges wrap cleanly.
         js("Object.defineProperty(document,'fullscreenEnabled',{configurable:true,get:()=>false})")
         focus('#nvr-fs-trigger')
         press('Enter')
@@ -340,7 +392,7 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         'width': 1000, 'height': 840, 'deviceScaleFactor': 1, 'mobile': False,
     })
     for filename in ('document.html', 'shadow.html'):
-        cdp.call('Page.navigate', {'url': (fixture_dir / filename).as_uri()})
+        cdp.call('Page.navigate', {'url': f'{fixture_url}/{filename}'})
         wait(f'location.pathname.endsWith({json.dumps(filename)}) && !!q("#long")')
         focus('#long')
         press('Enter')
@@ -374,6 +426,7 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         # Delayed service responses exercise the actual controls while they are busy.
         js("""(window.rebuildStarts=0, window.fetch=async (path,init)=>{
           const respond=data=>Response.json({ok:true,...data});
+          const fail=(error,errorCode,status=503)=>Response.json({ok:false,error,errorCode},{status});
           if (path.includes('recording-mode') || path.endsWith('runs/settings'))
             return new Promise(done=>{window.answer=data=>done(respond(data));});
           if(path.endsWith('/local/state')) return respond({running:true,libraryPath:''});
@@ -382,13 +435,34 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
           if(path.endsWith('/cloud/settings')) return respond({serverUrl:'',suggestedUrls:[]});
           if(path.endsWith('/accounts')) {
             window.slAccountsFetches = (window.slAccountsFetches || 0) + 1;
+            if (window.failAccountRead) return fail('账号刷新失败');
             return respond({accounts:window.slAccounts || []});
           }
+          if(path.endsWith('/auth/logout')) {
+            window.logoutCalls++;
+            if (window.logoutOutcome==='error') return fail('退出失败');
+            const {accountId}=JSON.parse(init.body);
+            window.slAccounts=window.slAccounts.filter(a=>a.id!==accountId);
+            return window.logoutOutcome==='missing' ? fail('已经退出','ACCOUNT_NOT_FOUND',404)
+              : respond({accountId,loggedOut:true});
+          }
+          if(path.endsWith('/library/playlists')) return respond({playlists:[]});
+          if(path.endsWith('/local/devices')) return respond({devices:[{id:'one',name:'DLNA 1'},{id:'two',name:'DLNA 2'}]});
+          if(path.endsWith('/devices')) {
+            if (window.failDeviceRead) return fail('音箱刷新失败');
+            return respond({devices:window.slAccounts.map(a=>({id:'shared',accountId:a.id,name:'Speaker '+a.id}))});
+          }
+          if(path.includes('/player?')) {
+            window.playerTargets.push(new URL(path,location.href).searchParams.get('accountId'));
+            return respond({state:'idle'});
+          }
           if(path.endsWith('/auth/qrcode')) {
-            const qr=respond({accountId:'sample',loginUrl:'https://account.xiaomi.com/'});
+            window.slQrStarts = (window.slQrStarts || 0) + 1;
+            const qr=respond({accountId:'sample',loginUrl:'https://account.xiaomi.com/pass/serviceLogin?sid=mijia'});
             return window.delayQr ? new Promise(done=>{window.finishQr=()=>done(qr)}) : qr;
           }
           if(path.endsWith('/auth/poll')) {
+            if (window.slPollHold) return new Promise(done=>{window.releaseSlPoll=val=>done(respond(val))});
             if (window.slPollFail) return Response.json({ok:false,error:'轮询失败'}, {status:500});
             return respond({state:'expired',message:'二维码已过期'});
           }
@@ -413,7 +487,9 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
           }
           if(path.includes('/tasks/rebuild-report?taskId=t&runId=report')) return new Response(window.reportBody || '/demo/files/仅本地.txt', {
             headers:{'Content-Type':'text/plain; charset=utf-8'}});
-          if(path.endsWith('/state')) return respond({accounts:[{accountId:'a',nickname:'Test'}],tasks:[],recentRuns:[
+          if(path.endsWith('/accounts/login-qr/start')) return respond({flowId:'fixture',loginUrl:'https://account.xiaomi.com/pass/serviceLogin?sid=mijia'});
+          if(path.includes('/accounts/login-qr/status?')) return fail('会话已失效','QR_FLOW_NOT_FOUND',404);
+          if(path.endsWith('/state')) return respond({accounts:[{accountId:'a',nickname:'Test'},{accountId:'b',nickname:'Other'}],tasks:[],recentRuns:[
             {runId:'report', taskId:'t', accountId:'a', taskName:'Test', status:'succeeded', triggerType:'rebuild',
              message:'', localOnlyReportPath:'/demo/_history/report.txt', startedAt:1, finishedAt:2,
              downloadedCount:0, skippedCount:0, failedCount:0, bytesTransferred:0}],
@@ -429,6 +505,8 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
           return respond({albums:[]});
         }, true)""")
         # Pointer/assistive activation need not focus the launcher before opening.
+        js("""(window.__MICRO_APP_ENVIRONMENT__=true, localStorage.removeItem('xmhub-songloft-mode'),
+               localStorage.removeItem('xmhub-songloft-speaker'), localStorage.setItem('xmhub-songloft-local-speaker','two'))""")
         focus('#open-songloft')
         press('Enter')
         cloud_toggle = 'button[aria-controls=sl-cloud-options]'
@@ -437,12 +515,30 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         wait("!!q('#sl-bind-account-btn')")
         js("q('#sl-bind-account-btn').click()")
         check_focus('[data-testid=sl-login-dialog] .hg-modal-close-btn')
-        wait("!!q('[data-testid=sl-copy-auth-link]') && q('[data-testid=sl-login-dialog] [role=tablist]')?.querySelectorAll('[role=tab]').length === 3")
-        wait("q('[data-testid=sl-login-error]')?.textContent.includes('二维码已过期')")
+        wait("q('[data-testid=sl-login-dialog] [role=tablist]')?.querySelectorAll('[role=tab]').length === 4 && !q('[data-testid=sl-copy-auth-link]')")
+        wait("q('[data-testid=sl-login-error]')?.textContent.includes('二维码已过期') && "
+             "q('[data-testid=sl-login-error]').textContent.includes('刷新二维码')")
         press('Escape')
         wait("!q('[data-testid=sl-login-dialog]')")
         check_focus('#sl-bind-account-btn')
         wait("!q('.sl-form [role=alert]')")
+
+        # The desktop host opens a tab and expands the fallback.
+        js("void Object.assign(window, {delayQr:false, slQrStarts:0, slPollHold:true, releaseSlPoll:null})")
+        js("q('#sl-bind-account-btn').click()")
+        wait("!!q('[data-testid=sl-login-dialog]') && window.slQrStarts === 1")
+        click_tab('登录方式', '跳转登录')
+        wait("!!q('[data-testid=sl-redirect-panel]') && !q('[data-testid=sl-redirect-fallback]') && !!q('[data-testid=sl-open-auth-link]') && window.slQrStarts === 1")
+        js("q('[data-testid=sl-open-auth-link]').click()")
+        wait("window.slQrStarts === 2 && q('[data-testid=sl-redirect-fallback]')?.open && q('[data-testid=sl-redirect-panel]')?.textContent.includes('等待授权中')")
+        wait("window.authNavigation.length === 1 && window.authNavigation[0][0] === 'tab'")
+        wait("!!q('[data-testid=sl-auth-link-code]') && !!q('[data-testid=sl-open-auth-tab]') && !!q('[data-testid=sl-copy-auth-link]')")
+        wait("typeof window.releaseSlPoll === 'function'")
+        js("window.releaseSlPoll({state:'error',errorCode:'QR_HTTP_403',message:'小米账号服务拒绝了本次授权（HTTP 403）'})")
+        wait("!q('[data-testid=sl-redirect-fallback]') && !q('[data-testid=sl-auth-link-code]') && !q('[data-testid=sl-copy-auth-link]') && q('[data-testid=sl-login-error]')?.textContent.includes('HTTP 403')")
+        press('Escape')
+        wait("!q('[data-testid=sl-login-dialog]')")
+        js("void Object.assign(window, {slPollHold:false, releaseSlPoll:null})")
 
         js("window.delayQr=true")  # Cancel before the QR request returns.
         js("q('#sl-bind-account-btn').click()")
@@ -456,7 +552,7 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         js("void Object.assign(window, {delayQr:false, slAccounts:[], slAccountsFetches:0})")
         js("q('#sl-bind-account-btn').click()")
         wait("!!q('[data-testid=sl-login-dialog]')")
-        js("[...q('[data-testid=sl-login-dialog]').querySelectorAll('[role=tab]')][1].click()")
+        click_tab('登录方式', '账号密码')
         wait("!!q('[data-testid=sl-pw-account-input]')")
         js("""(()=>{
           const set=(sel,v)=>{const el=q(sel); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,v); el.dispatchEvent(new Event('input',{bubbles:true}));};
@@ -476,7 +572,7 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         js("void Object.assign(window, {slAccounts:[], slPollFail:true, delayCancel:true, releaseLateCancel:null})")
         js("q('#sl-bind-account-btn').click()")
         wait("typeof window.releaseLateCancel==='function'")
-        js("[...q('[data-testid=sl-login-dialog]').querySelectorAll('[role=tab]')][2].click()")
+        click_tab('登录方式', '导入登录凭据')
         wait("!!q('[data-testid=sl-import-uid-input]')")
         js("""(()=>{
           const set=(sel,v)=>{const el=q(sel); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,v); el.dispatchEvent(new Event('input',{bubbles:true}));};
@@ -495,7 +591,7 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
             js("void Object.assign(window, {slAccounts:[], slAccountsFetches:0, delayImport:true, finishInFlightImport:null})")
             js("q('#sl-bind-account-btn').click()")
             wait("!!q('[data-testid=sl-login-dialog]')")
-            js("[...q('[data-testid=sl-login-dialog]').querySelectorAll('[role=tab]')][2].click()")
+            click_tab('登录方式', '导入登录凭据')
             wait("!!q('[data-testid=sl-import-uid-input]')")
             js("""(()=>{
               const set=(sel,v)=>{const el=q(sel); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,v); el.dispatchEvent(new Event('input',{bubbles:true}));};
@@ -516,6 +612,97 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
             js("window.finishInFlightImport()")
             wait("window.slAccountsFetches>=1 && q('#sl-cloud-options:not([hidden])')?.innerText.includes('InFlight Bound')")
         js("void Object.assign(window, {delayImport:false, finishInFlightImport:null})")
+
+        # Remount the account form with LAN detection. Its popup fallback starts closed.
+        js(f'{select(cloud_toggle)}.click()')
+        wait("!q('#sl-bind-account-btn')")
+        js("void Object.assign(window,{__MICRO_APP_ENVIRONMENT__:false,authNavigation:[]})")
+        js(f'{select(cloud_toggle)}.click()')
+        wait("!!q('#sl-bind-account-btn')")
+        js("q('#sl-bind-account-btn').click()")
+        wait("!!q('[data-testid=sl-login-dialog]')")
+        click_tab('登录方式', '跳转登录')
+        wait("!!q('[data-testid=sl-open-auth-link]')")
+        js("q('[data-testid=sl-open-auth-link]').click()")
+        wait("q('[data-testid=sl-redirect-fallback]')?.open === false && "
+             "window.authNavigation.map(([kind])=>kind).join() === 'popup,navigate'")
+        wait("!q('[data-testid=sl-redirect-fallback]') && q('[data-testid=sl-login-error]')?.textContent.includes('打开小米授权窗口')")
+        press('Escape')
+        check_focus('#sl-bind-account-btn')
+
+        # Two accounts deliberately share a device id. Only the selected account's
+        # logout should clear the saved cloud choice, even on failed list reads.
+        speaker = '.sl-output-selector .hg-picker-trigger'
+        confirm_logout = '[data-testid=sl-confirm-logout-btn]'
+        saved = "localStorage.getItem('xmhub-songloft-speaker')"
+        js("""(window.allAccounts=['a','b'].map(id=>({id,name:'Account '+id,loggedIn:true})),
+               window.slAccounts=window.allAccounts,window.playerTargets=[],window.logoutCalls=0,
+               q('.sl-toolbar > button').click())""")
+        wait("!!q('#sl-logout-account-b')")
+        click_tab('点歌台页面', '小米云播放')
+        wait(f'{select(speaker)}?.textContent.includes("Speaker a")')
+        for target, outcome, fail_reads in (('a', 'ok', True), ('b', 'ok', False), ('b', 'missing', True)):
+            focus(speaker)
+            press('Enter')
+            wait("r.activeElement?.getAttribute('role') === 'listbox' && r.activeElement.textContent.includes('Speaker b')")
+            press('End')
+            press('Enter')
+            wait(f"{saved} === JSON.stringify(['b','shared']) && {select(speaker)}.textContent.includes('Speaker b')")
+            if outcome == 'missing':
+                click_tab('点歌台页面', 'DLNA播放')
+                wait(f'{select(speaker)}?.textContent.includes("DLNA 2")')
+            click_tab('点歌台页面', '设置')
+            wait(f'!!{select(cloud_toggle)}')
+            js(f'{select(cloud_toggle)}.click()')
+            logout = f'#sl-logout-account-{target}'
+            wait(f'!!{select(logout)}')
+            focus(logout)
+            press('Enter')
+            wait(f'!!{select(confirm_logout)}')
+            if target == 'a':
+                press('Escape')
+                check_focus(logout)
+                wait('window.logoutCalls === 0')
+                press('Enter')
+                wait(f'!!{select(confirm_logout)}')
+            if target == 'b' and outcome == 'ok':
+                js("window.logoutOutcome='error'")
+                focus(confirm_logout)
+                press('Enter')
+                wait("!!q('[data-testid=sl-logout-error]') && !q('[data-testid=sl-confirm-logout-btn]').disabled")
+                wait(f"{saved} === JSON.stringify(['b','shared']) && !!{select(logout)}")
+            js(f'void Object.assign(window,{{logoutOutcome:"{outcome}",playerTargets:[],'
+               f'failAccountRead:{json.dumps(fail_reads)},failDeviceRead:{json.dumps(fail_reads)}}})')
+            focus(confirm_logout)
+            press('Enter')
+            check_focus('#sl-bind-account-btn')
+            other = 'a' if target == 'b' else 'b'
+            wait(f'!{select(logout)} && !!q("#sl-logout-account-{other}") && !{select(confirm_logout)}')
+            if fail_reads:
+                wait("q('#sl-cloud-options [role=alert]')?.textContent.includes('账号刷新失败')")
+                js(f'{select(cloud_toggle)}.click()')
+                wait("!q('#sl-bind-account-btn')")
+                js(f'{select(cloud_toggle)}.click()')
+                wait("q('#sl-cloud-options [role=alert]')?.textContent.includes('账号刷新失败')")
+                wait(f'!{select(logout)} && !!q("#sl-logout-account-{other}")')
+            wait(f"{saved} === " + ("null" if target == 'b' else "JSON.stringify(['b','shared'])"))
+            click_tab('点歌台页面', '小米云播放')
+            if fail_reads:
+                wait("q('.sl-player [role=alert]')?.textContent.includes('音箱刷新失败')")
+            wait(f'{select(speaker)}?.textContent.includes("Speaker {other}") && window.playerTargets.includes("{other}")')
+            assert not js(f'window.playerTargets.includes("{target}")'), 'queried a logged-out speaker'
+            # A later successful read includes the bound-again account, but must not reselect it.
+            js("""(window.failAccountRead=false,window.failDeviceRead=false,window.slAccounts=window.allAccounts,
+                   q('.sl-toolbar > button').click())""")
+            focus(speaker)
+            press('Enter')
+            wait("r.activeElement?.getAttribute('role') === 'listbox' && r.activeElement.querySelectorAll('[role=option]').length === 2")
+            press('Escape')
+            check_focus(speaker)
+            wait(f'{select(speaker)}.textContent.includes("Speaker {other}")')
+        click_tab('点歌台页面', 'DLNA播放')
+        wait(f'{select(speaker)}?.textContent.includes("DLNA 2") && localStorage.getItem("xmhub-songloft-local-speaker")==="two"')
+        js("window.__MICRO_APP_ENVIRONMENT__=true")
 
         for control, move_away in (('[data-testid=nvr-mode-demo-option-continuous]', True),
                                    ('.nvr-motion-sensitivity [role=radio][aria-checked=true]', False)):
@@ -540,13 +727,30 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         js('q("#open-backup").click()')
         add = '[data-testid=mcb-add-task-btn]'
         wait(f'{select(add)}?.getAttribute("aria-label")==="新建备份任务"')
-        js('q("[aria-label=小米云备份视图]").querySelectorAll("button")[2].click()')
+        # A filtered account keeps the accent border when expanded or keyboard-focused.
+        account_filter = '[data-testid=mcb-account-filter-trigger]'
+        focus(account_filter)
+        press('Enter')
+        wait("!!q('[data-testid=mcb-account-filter-option-a]')")
+        js("q('[data-testid=mcb-account-filter-option-a]').click()")
+        wait("!!q('.mcb-account-picker.is-filtered')")
+        accent_border = (f'getComputedStyle({select(account_filter)}).borderTopColor === '
+                         'getComputedStyle(q(".mcb-account-picker-icon")).color')
+        for theme in ('dark', 'light'):
+            js(f'(r.host || document.documentElement).dataset.theme="{theme}"')
+            focus(account_filter)
+            press('Enter')
+            wait(f'{select(account_filter)}.matches(".is-open") && {accent_border}')
+            press('Escape')
+            check_focus(account_filter)
+            wait(f'{select(account_filter)}.matches(":focus-visible:not(.is-open)") && {accent_border}')
+        click_tab('小米云备份视图', '运行记录')
         limit = '[data-testid=mcb-runs-limit-picker-trigger]'
         wait(f'!!{select(limit)}')
-        # file: fixtures model the desktop app, where an anchor click is not a download receipt.
+        # In the desktop app an anchor click is not a download receipt.
         report = '[data-testid=mcb-rebuild-report-report]'
         wait(f'{select(report)}?.textContent === "查看清单"')
-        js("""(Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+        js("""(document.execCommand=()=>false, Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
           writeText:async text=>{window.reportCopied=text;throw new Error('clipboard unavailable');}}}),true)""")
         js(f'{select(report)}.click()')
         area = 'textarea[aria-label="仅本地存在文件路径"]'
@@ -578,7 +782,7 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         js('window.answer({runHistoryLimit:100,recentRuns:[],deletedCount:0})')
         wait(f'{select(limit)}.textContent.includes("100")')
         check_focus(limit)
-        js('q("[aria-label=小米云备份视图]").querySelector("button").click()')
+        click_tab('小米云备份视图', '备份任务')
         js(f'{select(add)}.click()')
         save = '[data-testid=mcb-task-save-btn]'
         wait(f'!!{select(save)} && !{select(save)}.disabled')
@@ -619,4 +823,28 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         wait(f'!!{select(dialog)} && window.rebuildStarts === 1')
         js('window.answer({taskId:"fixture",queued:true})')
         wait(f'!{select(dialog)} && !q("[data-testid=mcb-task-dialog]") && window.rebuildStarts === 1')
+
+        # On a phone the first click only prepares a link. Expiry must offer that same action again.
+        js("q('#open-songloft').click()")
+        wait("!q('.mcb-workbench')")
+        cdp.call('Emulation.setDeviceMetricsOverride', {'width':375, 'height':812, 'deviceScaleFactor':1, 'mobile':True})
+        js("""(window.__MICRO_APP_ENVIRONMENT__=false, window.authNavigation=[],
+               document.querySelector('meta[name=plugin-base-path]').content='/plugin/u10001/xmhubmicloudbackup',
+               q('#open-backup').click())""")
+        wait("!!q('[aria-label=小米云备份视图]')")
+        click_tab('小米云备份视图', '小米账号')
+        wait("!!q('[data-testid=mcb-add-account-btn]')")
+        js("q('[data-testid=mcb-add-account-btn]').click()")
+        wait("!!q('[data-testid=mcb-login-dialog]')")
+        click_tab('登录方式', '跳转登录')
+        action = '[data-testid=mcb-open-auth-link]'
+        wait(f'{select(action)}?.textContent === "获取授权链接" && !q("[data-testid=mcb-open-auth-tab]")')
+        js(f'{select(action)}.click()')
+        wait("q('[data-testid=mcb-redirect-fallback]')?.open && window.authNavigation.length === 0")
+        js("q('[data-testid=mcb-open-auth-tab]').click()")
+        wait("window.authNavigation.length === 1 && window.authNavigation[0][0] === 'tab'")
+        wait("!q('[data-testid=mcb-redirect-fallback]') && q('[data-testid=mcb-login-error]')?.textContent.includes('获取授权链接')")
+        wait(f'{select(action)}.textContent === "获取授权链接" && !{select(action)}.disabled')
+        press('Escape')
+        cdp.call('Emulation.setDeviceMetricsOverride', {'width':1000, 'height':840, 'deviceScaleFactor':1, 'mobile':False})
     print('Picker keyboard and wheel regressions passed (document + ShadowRoot).')
