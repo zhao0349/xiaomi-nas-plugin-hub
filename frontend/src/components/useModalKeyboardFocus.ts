@@ -26,6 +26,10 @@ export function isTransientModalLayerTop(layerId: string): boolean {
   return isTopTransientModalLayer(activeTransientModalStack, layerId);
 }
 
+export function hasOpenTransientModalLayer(): boolean {
+  return activeTransientModalStack.length > 0;
+}
+
 // A user can focus the next control before the closing modal's animation frame.
 // Only retry restoration if removing the modal actually left focus nowhere.
 export function focusIfLost(target: HTMLElement | null) {
