@@ -115,6 +115,18 @@ class ThreadedWSGIServer(socketserver.ThreadingMixIn, WSGIServer):
     timeout = 0.2
     stopping = False
 
+    def set_app(self, application):
+        if application is None:
+            super().set_app(None)
+            return
+
+        def multithreaded_app(environ, start_response):
+            # wsgiref.simple_server.WSGIRequestHandler hardcodes multithread=False.
+            environ["wsgi.multithread"] = True
+            return application(environ, start_response)
+
+        super().set_app(multithreaded_app)
+
     def verify_request(self, request, client_address):
         return not self.stopping
 

@@ -60,7 +60,11 @@ def application(environ, start_response):
         start_response("200 OK", [("Content-Type", "text/plain"), ("Content-Length", str(len(body)))])
         return [body]
     if path == "/api/ping":
-        body = json.dumps({"ok": True, "user": environ.get("REMOTE_USER")}).encode("utf-8")
+        body = json.dumps({
+            "ok": True,
+            "user": environ.get("REMOTE_USER"),
+            "multithread": environ.get("wsgi.multithread"),
+        }).encode("utf-8")
         start_response("200 OK", [("Content-Type", "application/json"), ("Content-Length", str(len(body)))])
         return [body]
     body = b"not found"
@@ -194,7 +198,15 @@ class PluginSdkPreviewTests(unittest.TestCase):
                     host, "POST", "/api/ping", headers={"Origin": f"http://{host}"}
                 )
                 self.assertEqual(good_post_status, 200)
-                self.assertEqual(json.loads(good_post_body.decode("utf-8")), {"ok": True, "user": "u10001"})
+                self.assertEqual(
+                    json.loads(good_post_body.decode("utf-8")),
+                    {"ok": True, "user": "u10001", "multithread": True},
+                )
+                get_api_status, get_api_body = self._request(host, "GET", "/api/ping")
+                self.assertEqual(get_api_status, 200)
+                get_api_payload = json.loads(get_api_body.decode("utf-8"))
+                self.assertEqual(get_api_payload, {"ok": True, "user": "u10001", "multithread": True})
+                self.assertIs(get_api_payload["multithread"], True)
 
                 # 3. GET / and GET /api/... update lastUserActivityAt and reflect cleared defer_update().
                 ui_status, _ = self._request(host, "GET", "/")
