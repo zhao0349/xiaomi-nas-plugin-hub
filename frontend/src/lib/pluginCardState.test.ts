@@ -8,6 +8,8 @@ import {
   buildPluginMetadataRows,
   buildPluginMutationPayload,
   derivePluginCardModel,
+  executePluginInfoRefresh,
+  executePluginServiceControl,
   filterCatalogPackages,
   formatCleanDataSuccessToast,
   formatHubOperationSuccessToast,
@@ -17,8 +19,10 @@ import {
   formatUninstallSuccessToast,
   getResidualCleanOptions,
   getUninstallCleanOptions,
+  normalizeServiceStatus,
   partitionOfficialApps,
   type CatalogPackage,
+  type PluginInfoDetail,
 } from './pluginCardState';
 
 const samplePackages: CatalogPackage[] = [
@@ -602,4 +606,190 @@ test('derivePluginCardModel maps active, inactive, failed, and transitional serv
     ),
     '已重启「Docker 控制台」服务',
   );
+});
+
+test('failed service control best-effort refreshes catalog and open plugin info while preserving operation error', async () => {
+  const pkg = { ...samplePackages[0], serviceStatus: 'active' };
+  let catalogPkg: CatalogPackage = { ...pkg };
+  let modalDetail: PluginInfoDetail | null = {
+    id: pkg.id,
+    name: pkg.name,
+    version: pkg.version,
+    installedVersion: pkg.installedVersion,
+    category: pkg.category,
+    categoryLabel: pkg.categoryLabel,
+    summary: pkg.summary,
+    icon: pkg.icon,
+    status: pkg.status,
+    statusLabel: pkg.statusLabel,
+    managed: true,
+    channel: 'stable',
+    installedAt: 1700000000,
+    installSource: '官方源',
+    signatureVerified: true,
+    port: pkg.port,
+    service: 'xmhub-devicemanager.service',
+    serviceStatus: 'active',
+    unixSocket: null,
+    nativeProjected: false,
+    nativeProjectionAvailable: true,
+    nativeProjectionKey: null,
+    nativeProjectionUrl: null,
+    installDir: '/data/plugin/devicemanager/src',
+    dataDirs: [],
+    externalUserDataNote: '',
+    canClearCache: false,
+    storage: null,
+  };
+  let serviceError: { pluginId: string; message: string } | null = null;
+  let busy: string | null = null;
+  const toasts: string[] = [];
+  const catalogModes: Array<'refresh' | 'silent'> = [];
+  const infoRefreshIds: string[] = [];
+  const infoRequestRef: { current: AbortController | null } = { current: null };
+  let infoLoading = false;
+  let infoError: string | null = null;
+
+  await executePluginServiceControl({
+    pkg,
+    action: 'restart',
+    sendRequest: async () => ({
+      status: 500,
+      ok: false,
+      body: { ok: false, error: '重启服务失败，请稍后重试' },
+    }),
+    extractActiveOperation: () => null,
+    clearServiceError: (id) => {
+      if (serviceError?.pluginId === id) serviceError = null;
+    },
+    setBusy: (_id, act) => {
+      busy = act;
+    },
+    clearBusy: () => {
+      busy = null;
+    },
+    onAuthExpired: () => {
+      throw new Error('unexpected auth expiry');
+    },
+    recordIncomingOperation: () => {},
+    recordPendingOperationMeta: () => {},
+    applyServiceStatusToDetail: () => {},
+    refreshCatalog: (mode) => {
+      catalogModes.push(mode);
+      catalogPkg = { ...catalogPkg, serviceStatus: 'failed' };
+    },
+    refreshOpenPluginInfo: (id) => {
+      infoRefreshIds.push(id);
+      void executePluginInfoRefresh({
+        pkgId: id,
+        showLoading: false,
+        requestRef: infoRequestRef,
+        fetchInfo: async () => ({
+          status: 200,
+          ok: true,
+          body: { ok: true, plugin: { ...modalDetail!, serviceStatus: 'failed' } },
+        }),
+        setLoading: (v) => {
+          infoLoading = v;
+        },
+        setDetail: (d) => {
+          modalDetail = d;
+        },
+        setError: (e) => {
+          infoError = e;
+        },
+        onAuthExpired: () => {},
+      });
+    },
+    setServiceError: (pluginId, message) => {
+      serviceError = { pluginId, message };
+    },
+    showToast: (msg) => {
+      toasts.push(msg);
+    },
+  });
+
+  // Allow microtasks from best-effort info refresh to settle
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(busy, null);
+  assert.deepEqual(catalogModes, ['silent']);
+  assert.deepEqual(infoRefreshIds, [pkg.id]);
+  assert.equal(derivePluginCardModel(catalogPkg).badgeLabel, '运行异常');
+  assert.equal(modalDetail?.serviceStatus, 'failed');
+  assert.equal(normalizeServiceStatus(modalDetail?.serviceStatus), 'failed');
+  assert.equal(infoLoading, false);
+  assert.equal(infoError, null);
+  assert.deepEqual(serviceError, { pluginId: pkg.id, message: '重启服务失败，请稍后重试' });
+  assert.deepEqual(toasts, ['重启服务失败，请稍后重试']);
+});
+
+test('silent plugin info refresh superseding initial loading request still clears loading on 503', async () => {
+  const requestRef: { current: AbortController | null } = { current: null };
+  let loading = false;
+  let detail: PluginInfoDetail | null = null;
+  let error: string | null = null;
+
+  let resolveFirst!: (resp: { status: number; ok: boolean; body: null }) => void;
+  let firstSignal!: AbortSignal;
+  const firstFetchPromise = executePluginInfoRefresh({
+    pkgId: 'devicemanager',
+    showLoading: true,
+    requestRef,
+    fetchInfo: (_id, signal) => {
+      firstSignal = signal;
+      return new Promise((resolve) => {
+        resolveFirst = resolve;
+      });
+    },
+    setLoading: (v) => {
+      loading = v;
+    },
+    setDetail: (d) => {
+      detail = d;
+    },
+    setError: (e) => {
+      error = e;
+    },
+    onAuthExpired: () => {},
+  });
+
+  assert.equal(loading, true);
+  assert.equal(detail, null);
+
+  // Background 202 operation finishes and triggers silent refresh (showLoading: false), aborting request #1
+  let resolveSecond!: (resp: { status: number; ok: boolean; body: { ok: false; error: string } }) => void;
+  const secondFetchPromise = executePluginInfoRefresh({
+    pkgId: 'devicemanager',
+    showLoading: false,
+    requestRef,
+    fetchInfo: () =>
+      new Promise((resolve) => {
+        resolveSecond = resolve;
+      }),
+    setLoading: (v) => {
+      loading = v;
+    },
+    setDetail: (d) => {
+      detail = d;
+    },
+    setError: (e) => {
+      error = e;
+    },
+    onAuthExpired: () => {},
+  });
+
+  assert.equal(firstSignal.aborted, true);
+  // Resolving aborted request #1 must not clear loading while request #2 is still in flight
+  resolveFirst({ status: 200, ok: true, body: null });
+  await firstFetchPromise;
+  assert.equal(loading, true);
+  assert.equal(error, null);
+
+  // Request #2 fails with 503; loading must be cleared so modal displays error instead of infinite spinner
+  resolveSecond({ status: 503, ok: false, body: { ok: false, error: '服务暂时不可用' } });
+  await secondFetchPromise;
+  assert.equal(loading, false);
+  assert.equal(detail, null);
+  assert.equal(error, '服务暂时不可用');
 });

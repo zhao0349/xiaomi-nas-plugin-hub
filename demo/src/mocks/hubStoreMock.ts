@@ -965,9 +965,7 @@ export class HubStoreMock implements DemoEndpointHandler {
         ? 'external'
         : pkg.status === 'not_installed'
           ? 'not_installed'
-          : pkg.status === 'entry_missing'
-            ? '部署文件缺失（待修复）'
-            : (this.serviceStatusByPlugin.get(pkg.id) ?? 'active'),
+          : this.getManagedServiceStatus(pkg.id),
       unixSocket:
         isManagedInstalled && (pkg.id === 'songloft' || pkg.id === 'webdav')
           ? `/run/xmhub/${pkg.id}.sock`
@@ -986,6 +984,10 @@ export class HubStoreMock implements DemoEndpointHandler {
       canClearCache: isManagedInstalled && !cacheCleared,
       storage,
     };
+  }
+
+  private getManagedServiceStatus(pkgId: string): string {
+    return this.serviceStatusByPlugin.get(pkgId) ?? 'active';
   }
 
   private compareSemver(a: string, b: string): number {
@@ -1661,7 +1663,7 @@ export class HubStoreMock implements DemoEndpointHandler {
             if (next.managed && next.installedVersion) {
               return {
                 ...next,
-                serviceStatus: this.serviceStatusByPlugin.get(next.id) ?? 'active',
+                serviceStatus: this.getManagedServiceStatus(next.id),
               };
             }
             return next;

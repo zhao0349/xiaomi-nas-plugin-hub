@@ -21,6 +21,8 @@ import {
   assertNever,
   buildPluginMutationPayload,
   describeServiceStatus,
+  executePluginInfoRefresh,
+  executePluginServiceControl,
   filterCatalogPackages,
   formatCleanDataSuccessToast,
   formatHubOperationSuccessToast,
@@ -314,7 +316,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   }, [registerAuthCleanup, setModalState]);
 
   const fetchCatalog = useCallback(
-    async (mode: 'load' | 'refresh' | 'background' = 'load', overrideSessionToken?: string) => {
+    async (mode: 'load' | 'refresh' | 'background' | 'silent' = 'load', overrideSessionToken?: string) => {
       const reqSeq = ++catalogSeqRef.current;
       catalogAbortRef.current?.abort();
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -325,7 +327,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       } else if (mode === 'load') {
         setLoading(true);
       }
-      if (mode !== 'background') setErrorMessage(null);
+      if (mode !== 'background' && mode !== 'silent') setErrorMessage(null);
 
       try {
         const headers: Record<string, string> = {};
@@ -381,8 +383,8 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           return;
         }
         const msg = err instanceof Error ? err.message : '加载插件目录失败';
-        if (mode !== 'background') setErrorMessage(msg);
-        if (mode !== 'load') showToast(msg);
+        if (mode !== 'background' && mode !== 'silent') setErrorMessage(msg);
+        if (mode !== 'load' && mode !== 'silent') showToast(msg);
       } finally {
         if (catalogAbortRef.current === controller) {
           catalogAbortRef.current = null;
@@ -1225,43 +1227,29 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
 
   const refreshPluginInfo = useCallback(
     async (pkgId: string, showLoading: boolean) => {
-      pluginInfoRequest.current?.abort();
-      const request = new AbortController();
-      pluginInfoRequest.current = request;
-      if (showLoading) {
-        setPluginInfoLoading(true);
-      }
-      try {
-        const resp = await fetch(hubUrl(`api/plugin/info?id=${encodeURIComponent(pkgId)}`), {
-          method: 'GET',
-          signal: request.signal,
-          credentials: 'same-origin',
-          headers: buildAuthedHeaders(false, false),
-        });
-        const body = (await resp.json().catch(() => null)) as {
-          ok?: boolean;
-          plugin?: PluginInfoDetail;
-          error?: string;
-        } | null;
-        if (request.signal.aborted) return;
-        if (resp.status === 401) {
-          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
-          clearAuthSession(authMsg);
-          setPluginInfoError(authMsg);
-          return;
-        }
-        if (!resp.ok || !body?.ok || !body.plugin) {
-          throw new Error(body?.error || '获取插件详细信息失败');
-        }
-        setPluginInfoDetail(body.plugin);
-        setPluginInfoError(null);
-      } catch (err) {
-        if (!request.signal.aborted) {
-          setPluginInfoError(err instanceof Error ? err.message : '加载插件详细信息失败');
-        }
-      } finally {
-        if (!request.signal.aborted && showLoading) setPluginInfoLoading(false);
-      }
+      await executePluginInfoRefresh({
+        pkgId,
+        showLoading,
+        requestRef: pluginInfoRequest,
+        fetchInfo: async (id, signal) => {
+          const resp = await fetch(hubUrl(`api/plugin/info?id=${encodeURIComponent(id)}`), {
+            method: 'GET',
+            signal,
+            credentials: 'same-origin',
+            headers: buildAuthedHeaders(false, false),
+          });
+          const body = (await resp.json().catch(() => null)) as {
+            ok?: boolean;
+            plugin?: PluginInfoDetail;
+            error?: string;
+          } | null;
+          return { status: resp.status, ok: resp.ok, body };
+        },
+        setLoading: setPluginInfoLoading,
+        setDetail: setPluginInfoDetail,
+        setError: setPluginInfoError,
+        onAuthExpired: clearAuthSession,
+      });
     },
     [buildAuthedHeaders, clearAuthSession, hubUrl],
   );
@@ -1291,61 +1279,53 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
 
   const handleControlPluginService = useCallback(
     async (pkg: CatalogPackage, action: PluginServiceAction) => {
-      const actionVerb = action === 'start' ? '启动' : action === 'stop' ? '停止' : '重启';
-      setPluginServiceError((prev) => (prev?.pluginId === pkg.id ? null : prev));
-      setBusyByPluginId((prev) => ({ ...prev, [pkg.id]: action }));
-      try {
-        const resp = await fetch(hubUrl(`api/plugin/${action}`), {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: buildAuthedHeaders(true, true),
-          body: JSON.stringify({ id: pkg.id, waitTimeoutSec: 3.0 }),
-        });
-        const body = (await resp.json().catch(() => null)) as Record<string, unknown> & {
-          ok?: boolean;
-          accepted?: boolean;
-          serviceStatus?: string;
-          error?: string;
-        } | null;
-        if (resp.status === 401) {
-          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
-          clearAuthSession(authMsg);
-          showToast(authMsg);
-          return;
-        }
-        if (!resp.ok || !body?.ok) {
-          const conflictOp = extractActiveOperationFromPayload(body);
-          if (conflictOp) {
-            recordIncomingHubOperation(conflictOp);
+      await executePluginServiceControl({
+        pkg,
+        action,
+        sendRequest: async (id, act) => {
+          const resp = await fetch(hubUrl(`api/plugin/${act}`), {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: buildAuthedHeaders(true, true),
+            body: JSON.stringify({ id, waitTimeoutSec: 3.0 }),
+          });
+          const body = (await resp.json().catch(() => null)) as (Record<string, unknown> & {
+            ok?: boolean;
+            accepted?: boolean;
+            serviceStatus?: string;
+            error?: string;
+          }) | null;
+          return { status: resp.status, ok: resp.ok, body };
+        },
+        extractActiveOperation: extractActiveOperationFromPayload,
+        clearServiceError: (id) => {
+          setPluginServiceError((prev) => (prev?.pluginId === id ? null : prev));
+        },
+        setBusy: (id, act) => {
+          setBusyByPluginId((prev) => ({ ...prev, [id]: act }));
+        },
+        clearBusy: clearPluginBusy,
+        onAuthExpired: clearAuthSession,
+        recordIncomingOperation: recordIncomingHubOperation,
+        recordPendingOperationMeta: (operationId, pluginName) => {
+          pendingHubOpMetaRef.current.set(operationId, { pluginName });
+        },
+        applyServiceStatusToDetail: (id, serviceStatus) => {
+          setPluginInfoDetail((prev) => (prev && prev.id === id ? { ...prev, serviceStatus } : prev));
+        },
+        refreshCatalog: (mode) => {
+          void fetchCatalog(mode);
+        },
+        refreshOpenPluginInfo: (id) => {
+          if (pluginInfoOpenIdRef.current === id) {
+            void refreshPluginInfo(id, false);
           }
-          throw new Error(body?.error || `${actionVerb}「${pkg.name}」服务失败`);
-        }
-        if (resp.status === 202 || body.accepted) {
-          const acceptedOp = extractActiveOperationFromPayload(body);
-          if (acceptedOp) {
-            pendingHubOpMetaRef.current.set(acceptedOp.operationId, { pluginName: pkg.name });
-            recordIncomingHubOperation(acceptedOp);
-          }
-          showToast(`正在${actionVerb}「${pkg.name}」服务…`);
-          return;
-        }
-        if (typeof body.serviceStatus === 'string') {
-          setPluginInfoDetail((prev) =>
-            prev && prev.id === pkg.id ? { ...prev, serviceStatus: body.serviceStatus! } : prev,
-          );
-        }
-        void fetchCatalog('refresh');
-        if (pluginInfoOpenIdRef.current === pkg.id) {
-          void refreshPluginInfo(pkg.id, false);
-        }
-        showToast(`已${actionVerb}「${pkg.name}」服务`);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : `${actionVerb}「${pkg.name}」服务失败`;
-        setPluginServiceError({ pluginId: pkg.id, message: msg });
-        showToast(msg);
-      } finally {
-        clearPluginBusy(pkg.id);
-      }
+        },
+        setServiceError: (id, message) => {
+          setPluginServiceError({ pluginId: id, message });
+        },
+        showToast,
+      });
     },
     [
       buildAuthedHeaders,

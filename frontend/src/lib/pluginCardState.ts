@@ -721,3 +721,147 @@ export function buildPluginMetadataRows(
   }
   return { fields: [], sourceUrl: null };
 }
+
+export interface PluginInfoRefreshResponse {
+  status: number;
+  ok: boolean;
+  body: {
+    ok?: boolean;
+    plugin?: PluginInfoDetail;
+    error?: string;
+  } | null;
+}
+
+export async function executePluginInfoRefresh(params: {
+  pkgId: string;
+  showLoading: boolean;
+  requestRef: { current: AbortController | null };
+  fetchInfo: (pkgId: string, signal: AbortSignal) => Promise<PluginInfoRefreshResponse>;
+  setLoading: (loading: boolean) => void;
+  setDetail: (detail: PluginInfoDetail) => void;
+  setError: (error: string | null) => void;
+  onAuthExpired: (msg: string) => void;
+}): Promise<void> {
+  const { pkgId, showLoading, requestRef, fetchInfo, setLoading, setDetail, setError, onAuthExpired } = params;
+  requestRef.current?.abort();
+  const request = new AbortController();
+  requestRef.current = request;
+  if (showLoading) {
+    setLoading(true);
+  }
+  try {
+    const { status, ok, body } = await fetchInfo(pkgId, request.signal);
+    if (requestRef.current !== request || request.signal.aborted) return;
+    if (status === 401) {
+      const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
+      onAuthExpired(authMsg);
+      setError(authMsg);
+      return;
+    }
+    if (!ok || !body?.ok || !body.plugin) {
+      throw new Error(body?.error || '获取插件详细信息失败');
+    }
+    setDetail(body.plugin);
+    setError(null);
+  } catch (err) {
+    if (requestRef.current === request && !request.signal.aborted) {
+      setError(err instanceof Error ? err.message : '加载插件详细信息失败');
+    }
+  } finally {
+    if (requestRef.current === request && !request.signal.aborted) {
+      setLoading(false);
+    }
+  }
+}
+
+export interface PluginServiceControlResponse {
+  status: number;
+  ok: boolean;
+  body:
+    | (Record<string, unknown> & {
+        ok?: boolean;
+        accepted?: boolean;
+        serviceStatus?: string;
+        error?: string;
+      })
+    | null;
+}
+
+export async function executePluginServiceControl<TOp extends { operationId: string }>(params: {
+  pkg: Pick<CatalogPackage, 'id' | 'name'>;
+  action: PluginServiceAction;
+  sendRequest: (pkgId: string, action: PluginServiceAction) => Promise<PluginServiceControlResponse>;
+  extractActiveOperation: (body: Record<string, unknown> | null) => TOp | null;
+  clearServiceError: (pkgId: string) => void;
+  setBusy: (pkgId: string, action: PluginServiceAction) => void;
+  clearBusy: (pkgId: string) => void;
+  onAuthExpired: (msg: string) => void;
+  recordIncomingOperation: (op: TOp) => void;
+  recordPendingOperationMeta: (operationId: string, pluginName: string) => void;
+  applyServiceStatusToDetail: (pkgId: string, serviceStatus: string) => void;
+  refreshCatalog: (mode: 'refresh' | 'silent') => void;
+  refreshOpenPluginInfo: (pkgId: string) => void;
+  setServiceError: (pkgId: string, message: string) => void;
+  showToast: (msg: string) => void;
+}): Promise<void> {
+  const {
+    pkg,
+    action,
+    sendRequest,
+    extractActiveOperation,
+    clearServiceError,
+    setBusy,
+    clearBusy,
+    onAuthExpired,
+    recordIncomingOperation,
+    recordPendingOperationMeta,
+    applyServiceStatusToDetail,
+    refreshCatalog,
+    refreshOpenPluginInfo,
+    setServiceError,
+    showToast,
+  } = params;
+  const actionVerb = action === 'start' ? '启动' : action === 'stop' ? '停止' : '重启';
+  clearServiceError(pkg.id);
+  setBusy(pkg.id, action);
+  try {
+    const { status, ok, body } = await sendRequest(pkg.id, action);
+    if (status === 401) {
+      const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
+      onAuthExpired(authMsg);
+      showToast(authMsg);
+      return;
+    }
+    if (!ok || !body?.ok) {
+      const conflictOp = extractActiveOperation(body);
+      if (conflictOp) {
+        recordIncomingOperation(conflictOp);
+      }
+      throw new Error(body?.error || `${actionVerb}「${pkg.name}」服务失败`);
+    }
+    if (status === 202 || body.accepted) {
+      const acceptedOp = extractActiveOperation(body);
+      if (acceptedOp) {
+        recordPendingOperationMeta(acceptedOp.operationId, pkg.name);
+        recordIncomingOperation(acceptedOp);
+      }
+      showToast(`正在${actionVerb}「${pkg.name}」服务…`);
+      return;
+    }
+    if (typeof body.serviceStatus === 'string') {
+      applyServiceStatusToDetail(pkg.id, body.serviceStatus);
+    }
+    refreshCatalog('refresh');
+    refreshOpenPluginInfo(pkg.id);
+    showToast(`已${actionVerb}「${pkg.name}」服务`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : `${actionVerb}「${pkg.name}」服务失败`;
+    setServiceError(pkg.id, msg);
+    showToast(msg);
+    refreshCatalog('silent');
+    refreshOpenPluginInfo(pkg.id);
+  } finally {
+    clearBusy(pkg.id);
+  }
+}
+
