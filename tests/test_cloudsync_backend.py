@@ -1837,6 +1837,324 @@ class CloudSyncBackendTest(unittest.TestCase):
             red_srv.shutdown(); red_srv.server_close()
             sec_srv.shutdown(); sec_srv.server_close()
 
+    def test_save_upload_state_single_pass_json_and_no_per_file_shard_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fac = lambda k: root / f"{k}.upload-session.json"
+            guard = TransferIoGuard()
+
+            # Regression: save_upload_state must encode JSON exactly once per call
+            real_dumps = cs_mod.json.dumps
+            dumps_calls = 0
+
+            def counting_dumps(*args: Any, **kwargs: Any) -> str:
+                nonlocal dumps_calls
+                dumps_calls += 1
+                return real_dumps(*args, **kwargs)
+
+            with mock.patch.object(cs_mod.json, "dumps", side_effect=counting_dumps):
+                self.assertTrue(guard.save_upload_state("single-pass", {"a": 1, "b": "ok"}, upload_state_factory=fac))
+            self.assertEqual(dumps_calls, 1)
+
+            # Regression: record_completed must not rewrite shard files or deepcopy partial_files per file
+            led_dir = root / "no-rewrite"
+            led_dir.mkdir()
+            lfac = lambda k: led_dir / f"{k}.upload-session.json"
+            completed: dict[str, dict[str, Any]] = {}
+            partials: dict[str, dict[str, Any]] = {"in-flight.bin": {"fileId": "f0", "size": 128, "sha1": "0" * 40}}
+            ledger = cs_mod._ShardedTransferLedger(
+                direction="download",
+                guard=guard,
+                upload_state_factory=lfac,
+                completed_files=completed,
+                partial_files=partials,
+            )
+            shard_saves = 0
+            real_save = guard.save_upload_state
+
+            def spy_save(session_key: str, payload: dict[str, Any], *, upload_state_factory: Any) -> bool:
+                nonlocal shard_saves
+                if session_key.startswith("__transfer_ledger_s"):
+                    shard_saves += 1
+                return real_save(session_key, payload, upload_state_factory=upload_state_factory)
+
+            deepcopy_calls = 0
+            real_deepcopy = cs_mod.copy.deepcopy
+
+            def spy_deepcopy(obj: Any, *args: Any, **kwargs: Any) -> Any:
+                nonlocal deepcopy_calls
+                deepcopy_calls += 1
+                return real_deepcopy(obj, *args, **kwargs)
+
+            with (
+                mock.patch.object(guard, "save_upload_state", side_effect=spy_save),
+                mock.patch.object(cs_mod.copy, "deepcopy", side_effect=spy_deepcopy),
+            ):
+                for i in range(200):
+                    self.assertTrue(
+                        ledger.record_completed(
+                            f"dir/file_{i:04d}.jpg",
+                            {"size": 1024, "sha1": "A" * 40},
+                        )
+                    )
+                self.assertTrue(ledger.flush())
+
+            self.assertEqual(shard_saves, 0, "record_completed must buffer and journal instead of rewriting shards per file")
+            self.assertEqual(deepcopy_calls, 0, "record_completed must not call copy.deepcopy(partial_files) per file")
+            replayed = guard.read_transfer_ledger(upload_state_factory=lfac)
+            self.assertEqual(len(replayed["completedFiles"]), 200)
+            self.assertEqual(replayed["completedFiles"]["dir/file_0199.jpg"]["size"], 1024)
+
+    def test_ledger_journal_replay_truncated_tail_and_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            guard = TransferIoGuard()
+
+            with self.subTest("v2_snapshot_plus_set_del_and_truncated_trailing_line"):
+                v2_dir = root / "v2-replay"
+                v2_dir.mkdir()
+                fac = lambda k: v2_dir / f"{k}.upload-session.json"
+                base = {
+                    "keep.jpg": {"size": 10, "sha1": "1" * 40},
+                    "remove.jpg": {"size": 20, "sha1": "2" * 40},
+                    "update.jpg": {"size": 30, "sha1": "3" * 40},
+                }
+                self.assertTrue(
+                    guard.save_transfer_ledger(
+                        {"direction": "upload", "completedFiles": base, "partialFiles": []},
+                        upload_state_factory=fac,
+                    )
+                )
+                completed = {k: dict(v) for k, v in base.items()}
+                ledger = cs_mod._ShardedTransferLedger(
+                    direction="upload",
+                    guard=guard,
+                    upload_state_factory=fac,
+                    completed_files=completed,
+                    partial_files=set(),
+                )
+                self.assertTrue(ledger.remove_completed("remove.jpg"))
+                self.assertTrue(ledger.record_completed("update.jpg", {"size": 35, "sha1": "4" * 40}))
+                self.assertTrue(ledger.record_completed("added.jpg", {"size": 40, "sha1": "5" * 40}))
+                self.assertTrue(ledger.flush())
+
+                journal_path = fac(cs_mod.TRANSFER_LEDGER_JOURNAL_KEY)
+                self.assertTrue(journal_path.is_file())
+                if os.name != "nt":
+                    self.assertEqual(stat.S_IMODE(journal_path.stat().st_mode), 0o600)
+
+                # Simulate an unclean shutdown leaving a truncated trailing JSON line
+                with open(journal_path, "ab") as jfh:
+                    jfh.write(b'{"ops":[["set","partial_crash.jpg",{"size":99')
+
+                loaded = guard.read_transfer_ledger(upload_state_factory=fac)
+                self.assertEqual(loaded["version"], 2)
+                self.assertEqual(
+                    loaded["completedFiles"],
+                    {
+                        "keep.jpg": {"size": 10, "sha1": "1" * 40},
+                        "update.jpg": {"size": 35, "sha1": "4" * 40},
+                        "added.jpg": {"size": 40, "sha1": "5" * 40},
+                    },
+                )
+
+                # clear_transfer_ledger must remove header, journal, and all shard files
+                guard.clear_transfer_ledger(upload_state_factory=fac)
+                self.assertFalse(journal_path.exists())
+                self.assertEqual(list(v2_dir.glob("*.upload-session.json")), [])
+
+            with self.subTest("v1_snapshot_plus_journal_replay"):
+                v1_dir = root / "v1-replay"
+                v1_dir.mkdir()
+                fac1 = lambda k: v1_dir / f"{k}.upload-session.json"
+                v1_doc = {
+                    "direction": "upload",
+                    "completedFiles": {
+                        "old.jpg": {"size": 11, "sha1": "A" * 40},
+                        "drop.jpg": {"size": 12, "sha1": "B" * 40},
+                    },
+                    "partialFiles": [],
+                }
+                self.assertTrue(guard.save_upload_state("__transfer_ledger__", v1_doc, upload_state_factory=fac1))
+                journal_bytes = (
+                    json.dumps({"op": "del", "k": "drop.jpg"}) + "\n"
+                    + json.dumps({"op": "set", "k": "new.jpg", "v": {"size": 13, "sha1": "C" * 40}}) + "\n"
+                ).encode("utf-8")
+                self.assertIsNotNone(
+                    guard.append_upload_state_bytes(
+                        cs_mod.TRANSFER_LEDGER_JOURNAL_KEY,
+                        journal_bytes,
+                        upload_state_factory=fac1,
+                    )
+                )
+                loaded_v1 = guard.read_transfer_ledger(upload_state_factory=fac1)
+                self.assertEqual(loaded_v1["version"], 1)
+                self.assertEqual(
+                    loaded_v1["completedFiles"],
+                    {
+                        "old.jpg": {"size": 11, "sha1": "A" * 40},
+                        "new.jpg": {"size": 13, "sha1": "C" * 40},
+                    },
+                )
+
+    def test_ledger_journal_compaction_crash_safety_and_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            with self.subTest("compaction_bounds_journal_and_survives_crash_before_truncation"):
+                c_dir = root / "compact-crash"
+                c_dir.mkdir()
+                fac = lambda k: c_dir / f"{k}.upload-session.json"
+                guard = TransferIoGuard()
+                completed: dict[str, dict[str, Any]] = {}
+                ledger = cs_mod._ShardedTransferLedger(
+                    direction="upload",
+                    guard=guard,
+                    upload_state_factory=fac,
+                    completed_files=completed,
+                    partial_files=set(),
+                    journal_flush_entries=10,
+                    compact_max_entries=25,
+                    compact_max_bytes=64 * 1024,
+                )
+                journal_path = fac(cs_mod.TRANSFER_LEDGER_JOURNAL_KEY)
+
+                # Record 20 entries: flushed to journal (2 batches), not yet compacted
+                for i in range(20):
+                    self.assertTrue(ledger.record_completed(f"f_{i:03d}.bin", {"size": 100 + i, "sha1": "D" * 40}))
+                self.assertTrue(journal_path.is_file())
+                self.assertLess(journal_path.stat().st_size, 64 * 1024)
+
+                # Simulate crash right before journal truncation during compaction
+                real_clear = guard.clear_upload_state
+                cleared_journal = False
+
+                def crash_on_journal_clear(session_key: str, *, upload_state_factory: Any) -> None:
+                    nonlocal cleared_journal
+                    if session_key == cs_mod.TRANSFER_LEDGER_JOURNAL_KEY:
+                        cleared_journal = True
+                        raise OSError("simulated power loss before journal truncation")
+                    real_clear(session_key, upload_state_factory=upload_state_factory)
+
+                with mock.patch.object(guard, "clear_upload_state", side_effect=crash_on_journal_clear):
+                    with self.assertRaises(OSError):
+                        for i in range(20, 30):
+                            ledger.record_completed(f"f_{i:03d}.bin", {"size": 100 + i, "sha1": "D" * 40})
+                self.assertTrue(cleared_journal)
+                # Both updated shards and un-truncated journal exist on disk; replay must preserve all 30 entries
+                self.assertTrue(journal_path.is_file())
+                recovered = guard.read_transfer_ledger(upload_state_factory=fac)
+                self.assertEqual(len(recovered["completedFiles"]), 30)
+                for i in range(30):
+                    self.assertEqual(recovered["completedFiles"][f"f_{i:03d}.bin"]["size"], 100 + i)
+
+                # Resume from recovered state and finish compaction cleanly
+                resumed = cs_mod._ShardedTransferLedger(
+                    direction="upload",
+                    guard=guard,
+                    upload_state_factory=fac,
+                    completed_files=dict(recovered["completedFiles"]),
+                    partial_files=set(),
+                    journal_flush_entries=10,
+                    compact_max_entries=25,
+                    compact_max_bytes=64 * 1024,
+                )
+                self.assertTrue(resumed.compact())
+                self.assertFalse(journal_path.exists())
+                after_compact = guard.read_transfer_ledger(upload_state_factory=fac)
+                self.assertEqual(after_compact["completedFiles"], recovered["completedFiles"])
+
+            with self.subTest("enforces_max_state_bytes_file_too_large"):
+                cap_dir = root / "cap-dir"
+                cap_dir.mkdir()
+                sfac = lambda k: cap_dir / f"{k}.json"
+                small_guard = TransferIoGuard(max_state_bytes=4096)
+                with self.assertRaises(SecurityBoundaryError) as ctx_big:
+                    small_guard.append_upload_state_bytes(
+                        cs_mod.TRANSFER_LEDGER_JOURNAL_KEY,
+                        b"x" * 4097,
+                        upload_state_factory=sfac,
+                    )
+                self.assertEqual(ctx_big.exception.code, "FILE_TOO_LARGE")
+
+    def test_ledger_journal_10k_benchmark_write_reduction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fac = lambda k: root / f"{k}.upload-session.json"
+            guard = TransferIoGuard()
+            completed: dict[str, dict[str, Any]] = {}
+            ledger = cs_mod._ShardedTransferLedger(
+                direction="upload",
+                guard=guard,
+                upload_state_factory=fac,
+                completed_files=completed,
+                partial_files=set(),
+            )
+
+            total_written_bytes = 0
+            real_atomic_write = cs_mod.atomic_write_private_bytes
+            real_append = cs_mod._append_bounded_private_bytes
+            real_dumps = cs_mod.json.dumps
+            dumps_calls = 0
+
+            def spy_atomic_write(path: Path, payload: bytes, mode: int = 0o600) -> None:
+                nonlocal total_written_bytes
+                total_written_bytes += len(payload)
+                real_atomic_write(path, payload, mode=mode)
+
+            def spy_append(path: Path, payload: bytes, *, max_bytes: int, mode: int = 0o600) -> int:
+                nonlocal total_written_bytes
+                total_written_bytes += len(payload)
+                return real_append(path, payload, max_bytes=max_bytes, mode=mode)
+
+            def spy_dumps(*args: Any, **kwargs: Any) -> str:
+                nonlocal dumps_calls
+                dumps_calls += 1
+                return real_dumps(*args, **kwargs)
+
+            n_files = 10_000
+            sha1_val = "E" * 40
+            # Compute baseline quadratic write volume (rewriting the full shard JSON on every file)
+            shard_counts = [0] * cs_mod.TRANSFER_LEDGER_SHARD_COUNT
+            baseline_quadratic_bytes = 0
+            sample_entry_bytes = len(
+                json.dumps(
+                    {"DCIM/2026-12/Album_000/IMG_000000.JPG": {"size": 4096, "sha1": sha1_val, "parentDirId": "cid-123"}},
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            )
+
+            with (
+                mock.patch.object(cs_mod, "atomic_write_private_bytes", side_effect=spy_atomic_write),
+                mock.patch.object(cs_mod, "_append_bounded_private_bytes", side_effect=spy_append),
+                mock.patch.object(cs_mod.json, "dumps", side_effect=spy_dumps),
+            ):
+                for i in range(n_files):
+                    rel = f"DCIM/2026-12/Album_{i // 100:03d}/IMG_{i:06d}.JPG"
+                    s_idx = cs_mod._ledger_shard_index(rel)
+                    shard_counts[s_idx] += 1
+                    baseline_quadratic_bytes += shard_counts[s_idx] * sample_entry_bytes
+                    self.assertTrue(
+                        ledger.record_completed(
+                            rel,
+                            {"size": 4096, "sha1": sha1_val, "parentDirId": "cid-123"},
+                        )
+                    )
+                self.assertTrue(ledger.flush())
+
+            reduction_ratio = 1.0 - (total_written_bytes / max(1, baseline_quadratic_bytes))
+            self.assertGreater(
+                reduction_ratio,
+                0.90,
+                f"Expected >90% disk write reduction, got {reduction_ratio:.2%} ({total_written_bytes} vs {baseline_quadratic_bytes})",
+            )
+            # Linear batch writes: ~157 journal batches + a few compactions << 2 * n_files (20,000)
+            self.assertLess(dumps_calls, n_files // 10, f"Expected linear batch json.dumps calls, got {dumps_calls}")
+
+            replayed = guard.read_transfer_ledger(upload_state_factory=fac)
+            self.assertEqual(len(replayed["completedFiles"]), n_files)
+            self.assertEqual(replayed["completedFiles"]["DCIM/2026-12/Album_099/IMG_009999.JPG"]["size"], 4096)
+
 
 if __name__ == "__main__":
     unittest.main()
