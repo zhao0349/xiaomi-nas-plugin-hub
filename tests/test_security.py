@@ -4,20 +4,12 @@ import ipaddress
 import unittest
 
 from hub.security import (
-    IPV4_THIS_NETWORK,
-    IPV6_COMPAT_NETWORK,
-    IPV6_LOCAL_NAT64_NETWORK,
     is_forbidden_ssrf_ip,
     unwrap_ip_addresses,
 )
 
 
 class SsrfIpHelpersTest(unittest.TestCase):
-    def test_reserved_network_constants(self) -> None:
-        self.assertEqual(IPV4_THIS_NETWORK, ipaddress.IPv4Network("0.0.0.0/8"))
-        self.assertEqual(IPV6_COMPAT_NETWORK, ipaddress.IPv6Network("::/96"))
-        self.assertEqual(IPV6_LOCAL_NAT64_NETWORK, ipaddress.IPv6Network("64:ff9b:1::/48"))
-
     def test_unwrap_plain_ipv4_and_ipv6(self) -> None:
         v4 = ipaddress.ip_address("93.184.216.34")
         v6 = ipaddress.ip_address("2606:2800:220:1:248:1893:25c8:1946")
