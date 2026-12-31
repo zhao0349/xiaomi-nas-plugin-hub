@@ -3367,6 +3367,15 @@ test('MiCloudBackup rebuild immediately creates a queued task, reports progress,
     .notifications.some((item: { detail?: string }) => item.detail?.includes(run.localOnlyReportPath));
   assert.ok(await hasReportNotice());
 
+  // A later successful run does not erase older conflicts or count them as new failures.
+  assert.equal((await post('tasks/run', { taskId })).status, 200);
+  const latest = (await (await router.handleFetch(base + 'runs?taskId=' + taskId)).json()).runs[0];
+  assert.equal(latest.status, 'succeeded');
+  assert.equal(latest.failedCount, 0);
+  const pending = (await state()).tasks.find((item: { id: string }) => item.id === taskId);
+  assert.equal(pending.failedCount, rows.length);
+  assert.equal(pending.lastRunStatus, latest.status);
+
   // Choosing cloud for an item with no reliable digest must not remove it;
   // default + per-item override supports mixed decisions.
   assert.equal((await post('tasks/resolve-conflicts', { taskId, defaultAction: 'keep_cloud' })).status, 400);
