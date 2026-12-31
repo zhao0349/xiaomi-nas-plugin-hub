@@ -1,0 +1,474 @@
+"""Tests for the declarative manifest contract, v1.6.1 compatibility, and third-party security boundaries."""
+
+from __future__ import annotations
+
+import copy
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from hub import diagnostics as diag_mod
+from hub import diagnostics_v2 as diag_v2
+from hub import log_utils
+from hub import native_entry
+from hub.installer import HubInstaller
+from hub.manifest import (
+    LEGACY_V16_MANIFEST_FALLBACKS,
+    RESERVED_FIRST_PARTY_PROJECTION_IDS,
+    RESERVED_FIRST_PARTY_PROJECTION_KEYS,
+    RESERVED_FIRST_PARTY_SOCKETS,
+    RESERVED_FIRST_PARTY_UNITS,
+    resolve_manifest_bridge,
+    resolve_manifest_diagnostics,
+    resolve_manifest_lan_routing,
+    resolve_manifest_lifecycle,
+    resolve_manifest_logging,
+    validate_manifest,
+)
+from hub.signing import SignatureError
+from scripts import verify_release
+from tests._helpers import REPO_ROOT, build_sample_catalog
+
+FIRST_PARTY_IDS = tuple(LEGACY_V16_MANIFEST_FALLBACKS.keys())
+
+
+def _base_extension_manifest(plugin_id: str = "thirdpartyapp", plugin_num: int = 20001) -> dict:
+    return {
+        "schemaVersion": 1,
+        "id": plugin_id,
+        "name": "Third Party App",
+        "version": "1.0.0",
+        "pluginId": plugin_num,
+        "port": 19001,
+        "paths": {
+            "releaseRoot": f"/data/plugin/{plugin_id}",
+            "uiKey": plugin_id,
+            "iconName": f"{plugin_id}.icon",
+        },
+        "service": f"xmhub-{plugin_id}.service",
+        "nginx": f"xmhub-{plugin_id}.conf",
+        "healthPath": "/healthz",
+        "entry": {"type": "unix-http"},
+        "extension": {
+            "author": "Community Author",
+            "source": "https://example.com/thirdpartyapp",
+            "license": "MIT",
+            "minHubVersion": "1.6.0",
+            "architecture": "any",
+        },
+        "registry": {"frontend": {"desc": "Third party extension"}, "info": {}},
+    }
+
+
+def _base_first_party_manifest(plugin_id: str = "newfirstparty", plugin_num: int = 12001) -> dict:
+    return {
+        "schemaVersion": 1,
+        "id": plugin_id,
+        "name": "New First Party",
+        "version": "1.0.0",
+        "pluginId": plugin_num,
+        "port": 18201,
+        "paths": {
+            "releaseRoot": f"/data/plugin/{plugin_id}",
+            "uiKey": plugin_id,
+            "iconName": f"{plugin_id}.icon",
+        },
+        "service": f"xiaomi-{plugin_id}.service",
+        "nginx": f"xiaomi-{plugin_id}.conf",
+        "healthPath": "/healthz",
+        "firstPartySocketBridge": True,
+        "registry": {"frontend": {"desc": "Declarative first party"}, "info": {}},
+    }
+
+
+def _spec_to_manifest(spec: dict) -> dict:
+    manifest = {
+        "schemaVersion": 1,
+        "id": spec["id"],
+        "name": spec["name"],
+        "version": spec["version"],
+        "pluginId": spec["pluginId"],
+        "port": spec["port"],
+        "paths": {
+            "releaseRoot": spec["releaseRoot"],
+            "uiKey": spec["uiKey"],
+            "iconName": spec["iconName"],
+        },
+        "service": spec["service"],
+        "nginx": spec["nginx"],
+        "healthPath": spec["healthPath"],
+        "registry": spec["registry"],
+    }
+    for key in (
+        "firstPartySocketBridge",
+        "category",
+        "summary",
+        "entry",
+        "extension",
+        "dataVersion",
+        "minDataVersion",
+        "bridge",
+        "lanRouting",
+        "lifecycle",
+        "diagnostics",
+        "logging",
+    ):
+        if key in spec:
+            manifest[key] = copy.deepcopy(spec[key])
+    return manifest
+
+
+class DeclarativeManifestContractTest(unittest.TestCase):
+    def test_all_eleven_first_party_specs_declare_valid_metadata_matching_v16_contract(self) -> None:
+        self.assertEqual(len(FIRST_PARTY_IDS), 11)
+        for pid in FIRST_PARTY_IDS:
+            with self.subTest(plugin_id=pid):
+                spec_path = REPO_ROOT / "adapters" / pid / "spec.json"
+                spec = json.loads(spec_path.read_text(encoding="utf-8"))
+                for required_section in ("bridge", "lifecycle", "diagnostics", "logging"):
+                    self.assertIn(required_section, spec, f"{pid} missing {required_section}")
+                declarative_manifest = validate_manifest(_spec_to_manifest(spec), for_install=True)
+
+                # Strip declarative sections to simulate an already-installed v1.6.1 manifest.
+                legacy_manifest = copy.deepcopy(declarative_manifest)
+                for key in ("bridge", "lanRouting", "lifecycle", "diagnostics", "logging"):
+                    legacy_manifest.pop(key, None)
+                validate_manifest(legacy_manifest, for_install=False)
+
+                self.assertEqual(
+                    resolve_manifest_bridge(declarative_manifest, app_id=pid),
+                    resolve_manifest_bridge(legacy_manifest, app_id=pid),
+                )
+                self.assertEqual(
+                    resolve_manifest_lan_routing(declarative_manifest, app_id=pid),
+                    resolve_manifest_lan_routing(legacy_manifest, app_id=pid),
+                )
+                self.assertEqual(
+                    resolve_manifest_lifecycle(declarative_manifest, plugin_id=pid),
+                    resolve_manifest_lifecycle(legacy_manifest, plugin_id=pid),
+                )
+                self.assertEqual(
+                    resolve_manifest_diagnostics(declarative_manifest, plugin_id=pid),
+                    resolve_manifest_diagnostics(legacy_manifest, plugin_id=pid),
+                )
+                self.assertEqual(
+                    resolve_manifest_logging(declarative_manifest, plugin_id=pid),
+                    resolve_manifest_logging(legacy_manifest, plugin_id=pid),
+                )
+
+    def test_hub_server_has_no_hardcoded_plugin_routing_branches(self) -> None:
+        server_src = (REPO_ROOT / "hub/server.py").read_text(encoding="utf-8")
+        for forbidden in ('app_id == "nvr"', 'app_id == "devicemanager"', 'app_id == "pcbackup"'):
+            self.assertNotIn(forbidden, server_src)
+
+    def test_log_utils_stays_stdlib_only_and_dynamic(self) -> None:
+        self.assertEqual(
+            set(log_utils.HUB_CORE_LOG_FILENAMES.keys()),
+            {"hub", "hub-deploy", "hub-restore", "boot-restore", "hub-update"},
+        )
+        self.assertEqual(log_utils.persistent_log_filename("nvr"), "nvr.log")
+        self.assertEqual(log_utils.persistent_log_filename("new-plugin"), "new-plugin.log")
+        self.assertIsNone(log_utils.persistent_log_filename("../escape"))
+        self.assertIsNone(log_utils.persistent_log_filename("BAD_ID"))
+        # Verify hub/log_utils.py can still be imported completely standalone (as vendored into plugins).
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                (
+                    "import importlib.util, sys; "
+                    f"spec = importlib.util.spec_from_file_location('standalone_log_utils', {str(REPO_ROOT / 'hub/log_utils.py')!r}); "
+                    "mod = importlib.util.module_from_spec(spec); "
+                    "spec.loader.exec_module(mod); "
+                    "assert mod.persistent_log_filename('demo') == 'demo.log'; "
+                    "assert 'hub.manifest' not in sys.modules"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_new_declarative_first_party_manifest_works_without_static_table_entries(self) -> None:
+        manifest = _base_first_party_manifest("sensorhub", 12010)
+        manifest["bridge"] = {
+            "socketPath": "/run/xiaomi-sensorhub/http.sock",
+            "sessionHeader": "X-Sensorhub-Session",
+            "sessionCookie": "xiaomi_sensorhub_session",
+            "projectionKey": "xmhubsensorhub",
+            "projectionId": 12010,
+            "routeMaxBodyBytes": {"/api/upload": 4 * 1024 * 1024},
+            "routeTimeouts": {"/api/long-task": 120},
+            "extraQueryKeys": ["sensorId", "window"],
+        }
+        manifest["lanRouting"] = {
+            "httpsRequiredPaths": ["/api/pairing"],
+            "internalSocketBridges": [
+                {
+                    "publicPath": "/api/sensor/sample",
+                    "upstreamPath": "/internal/sensor/sample",
+                    "method": "GET",
+                    "keyHeader": "X-Sensor-Key",
+                    "keyFormat": "timestamp-hex64",
+                    "errorCode": "SENSOR_TICKET_INVALID",
+                    "allowedOrigins": ["null", "file://"],
+                    "timeoutSeconds": 5,
+                    "requireHttps": True,
+                }
+            ],
+        }
+        manifest["lifecycle"] = {
+            "bootRestoreBefore": True,
+            "cleanTargets": {
+                "config": ["/data/backup/plugins/sensorhub/state"],
+                "all": ["/data/backup/plugins/sensorhub/cache"],
+            },
+            "watermarkResetScope": "config",
+        }
+        manifest["diagnostics"] = {
+            "unit": "xiaomi-sensorhub.service",
+            "persistentLog": True,
+        }
+        manifest["logging"] = {"persistent": True}
+
+        validated = validate_manifest(manifest, for_install=True)
+        self.assertNotIn("sensorhub", LEGACY_V16_MANIFEST_FALLBACKS)
+        self.assertEqual(native_entry.plugin_socket_path("sensorhub", validated), "/run/xiaomi-sensorhub/http.sock")
+        self.assertEqual(native_entry.plugin_projection_key("sensorhub", validated), "xmhubsensorhub")
+        bridge_cfg = resolve_manifest_bridge(validated, app_id="sensorhub")
+        self.assertEqual(bridge_cfg["projectionId"], 12010)
+        self.assertEqual(
+            native_entry._sanitize_forwarded_query(
+                "sensorId=42&window=60&token=secret", app_id="sensorhub", bridge_cfg=bridge_cfg
+            ),
+            "sensorId=42&window=60",
+        )
+
+        # Verify diagnostics v1 & v2 accept the declarative unit and persistent log.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "data/plugin/plugin-hub/state"
+            logs_dir = root / "data/plugin/plugin-hub/logs"
+            state_dir.mkdir(parents=True)
+            logs_dir.mkdir(parents=True)
+            (state_dir / "sensorhub.json").write_text(
+                json.dumps({
+                    "managed": True,
+                    "userId": "u10001",
+                    "signatureStatus": "official",
+                    "manifest": validated,
+                }),
+                encoding="utf-8",
+            )
+            (logs_dir / "sensorhub.log").write_text(
+                "2026-06-01T12:00:00Z [INFO] [sensorhub] event=ready ok=true\n",
+                encoding="utf-8",
+            )
+            report = diag_mod.collect_diagnostics(
+                root=root,
+                plugin_id="sensorhub",
+                include_logs=True,
+                service_inspector=lambda u: {"activeState": "active", "unit": u},
+                log_runner=lambda u, _w, _t: subprocess.CompletedProcess([], 0, "", ""),
+            )
+            pkg = report["plugins"]["packages"][0]
+            self.assertEqual(pkg["serviceStatus"]["activeState"], "active")
+            self.assertNotIn("allowed", pkg["serviceStatus"])
+            self.assertEqual(report["logs"]["unitsQueried"], ["xiaomi-sensorhub.service"])
+            self.assertEqual(report["logs"]["persistentFilesRead"], ["sensorhub.log"])
+
+            targets, persistent = diag_v2._source_meta(
+                {"logs": {"omittedUnits": []}},
+                {"sensorhub": ({"signatureStatus": "official"}, validated)},
+                "plugins",
+            )
+            self.assertEqual(targets, {"sensorhub": "xiaomi-sensorhub.service"})
+            self.assertEqual(persistent, {"sensorhub": "sensorhub.log"})
+
+    def test_verify_release_forbidden_names_include_declarative_adapter_entries(self) -> None:
+        for expected in (
+            "webdav-secrets.json",
+            "webdav-frpc.token",
+            "nvr-secrets.json",
+            "mibee-nvr.yaml",
+            "nvr.db",
+            "qbittorrent-webui-credentials.json",
+            "songloft.db",
+            "cloudsync-state.json",
+            "micloudbackup-state.json",
+            "micloudbackup-secrets.json",
+            "micloudbackup.db",
+        ):
+            self.assertIn(expected, verify_release.FORBIDDEN_NAMES)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec_file = root / "adapters/custompkg/spec.json"
+            spec_file.parent.mkdir(parents=True)
+            spec_file.write_text(
+                json.dumps({"id": "custompkg", "verification": {"forbiddenRuntimeFiles": ["custom-secret.db"]}}),
+                encoding="utf-8",
+            )
+            (root / "custom-secret.db").write_text("leaked", encoding="utf-8")
+            _, issues = verify_release._scan_source(root)
+            self.assertIn(("custom-secret.db", "forbidden file name"), issues)
+
+    def test_legacy_and_declarative_uninstall_cleanup_preserve_v161_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            catalog, key, _ = build_sample_catalog(root / "source", plugin_id="demoapp")
+            installer = HubInstaller(catalog, key, user_id="10001", root=root / "nas", execute_system=False)
+
+            # Simulate an installed legacy v1.6.1 nvr manifest (no lifecycle/logging keys).
+            nvr_spec = json.loads((REPO_ROOT / "adapters/nvr/spec.json").read_text(encoding="utf-8"))
+            legacy_nvr = _spec_to_manifest(nvr_spec)
+            for key_name in ("bridge", "lanRouting", "lifecycle", "diagnostics", "logging"):
+                legacy_nvr.pop(key_name, None)
+
+            self.assertEqual(
+                resolve_manifest_lifecycle(legacy_nvr, plugin_id="nvr")["uninstallStateSuffixes"],
+                (".media-epoch",),
+            )
+            self.assertEqual(
+                resolve_manifest_lifecycle(legacy_nvr, plugin_id="nvr")["projectionEpochKey"],
+                "nvrProjectionEpoch",
+            )
+            self.assertTrue(resolve_manifest_logging(legacy_nvr, plugin_id="nvr")["persistent"])
+
+            # Verify dynamic boot-restore unit ordering includes a declarative bootRestoreBefore plugin.
+            new_manifest = _base_first_party_manifest("sensorhub", 12010)
+            new_manifest["lifecycle"] = {"bootRestoreBefore": True}
+            installer.state_dir.mkdir(parents=True, exist_ok=True)
+            (installer.state_dir / "sensorhub.json").write_text(
+                json.dumps({"managed": True, "userId": "u10001", "manifest": new_manifest}),
+                encoding="utf-8",
+            )
+            installer._deploy_hub_restore_runtime("op-test")
+            restore_unit = (installer.root / "etc/systemd/system/xiaomi-plugin-hub-restore.service").read_text(encoding="utf-8")
+            self.assertIn("xiaomi-sensorhub.service", restore_unit)
+
+    def test_untrusted_extension_cannot_claim_reserved_resources_or_privileged_policies(self) -> None:
+        # 1. Valid minimal extension manifest passes.
+        valid_ext = _base_extension_manifest()
+        validate_manifest(valid_ext, for_install=True)
+
+        # 2. Cannot claim reserved first-party socket paths or foreign socket namespaces.
+        for bad_socket in (next(iter(RESERVED_FIRST_PARTY_SOCKETS)), "/run/xmhub-other/http.sock"):
+            m = _base_extension_manifest()
+            m["bridge"] = {"socketPath": bad_socket}
+            with self.subTest(bad_socket=bad_socket), self.assertRaises(SignatureError):
+                validate_manifest(m, for_install=True)
+
+        # 3. Cannot claim reserved or arbitrary systemd units at install time.
+        for bad_unit in (next(iter(RESERVED_FIRST_PARTY_UNITS)), "sshd.service", "xmhub-other.service"):
+            m = _base_extension_manifest()
+            m["service"] = bad_unit
+            with self.subTest(bad_unit=bad_unit), self.assertRaises(SignatureError):
+                validate_manifest(m, for_install=True)
+
+        # 4. Cannot declare legacy session headers/cookies, TLS header injection, or companion routes.
+        for field, value in (
+            ("sessionHeader", "X-Nvr-Session"),
+            ("sessionCookie", "xiaomi_nvr_session"),
+            ("injectEntryHeaders", {"entry": "X-Foo-Entry"}),
+            ("injectLanTlsHeaders", True),
+            ("partitionedSecureCookies", True),
+            ("companionRoutes", ["POST /api/companion/exchange"]),
+            ("companionAnonymousRoutes", ["POST /api/companion/exchange"]),
+        ):
+            m = _base_extension_manifest()
+            m["bridge"] = {field: value}
+            with self.subTest(bridge_field=field), self.assertRaises(SignatureError):
+                validate_manifest(m, for_install=True)
+
+        # 5. Cannot declare privileged lanRouting policies.
+        for lan_cfg in (
+            {"httpsRequiredPaths": ["/api/pairing"]},
+            {"mediaRelay": {"pathPrefix": "/media/", "queryKeys": ["quality"]}},
+            {
+                "internalSocketBridges": [{
+                    "publicPath": "/api/ups-monitor/sample",
+                    "upstreamPath": "/internal/ups-monitor/sample",
+                    "method": "GET",
+                    "keyHeader": "X-UPS-Monitor-Key",
+                    "keyFormat": "timestamp-hex64",
+                    "errorCode": "UPS_TICKET_INVALID",
+                    "allowedOrigins": ["null"],
+                    "timeoutSeconds": 4,
+                    "requireHttps": True,
+                }]
+            },
+        ):
+            m = _base_extension_manifest()
+            m["lanRouting"] = lan_cfg
+            with self.subTest(lan_cfg=list(lan_cfg)), self.assertRaises(SignatureError):
+                validate_manifest(m, for_install=True)
+
+        # 6. Cannot claim reserved projection keys or IDs.
+        m_key = _base_extension_manifest()
+        m_key["bridge"] = {"projectionKey": RESERVED_FIRST_PARTY_PROJECTION_KEYS["nvr"]}
+        with self.assertRaises(SignatureError):
+            validate_manifest(m_key, for_install=True)
+
+        m_id = _base_extension_manifest()
+        m_id["bridge"] = {"projectionId": RESERVED_FIRST_PARTY_PROJECTION_IDS["nvr"]}
+        with self.assertRaises(SignatureError):
+            validate_manifest(m_id, for_install=True)
+
+        # 7. Cannot declare host or cross-plugin cleanTargets or privileged lifecycle hooks.
+        for bad_path in (
+            "/etc/systemd/system",
+            "/data/plugin/plugin-hub",
+            "/data/backup/plugins/nvr/state",
+            "/data/backup/plugins/thirdpartyapp/../nvr/state",
+        ):
+            m = _base_extension_manifest()
+            m["lifecycle"] = {"cleanTargets": {"config": [bad_path]}}
+            with self.subTest(bad_path=bad_path), self.assertRaises(SignatureError):
+                validate_manifest(m, for_install=True)
+
+        for lc_field, lc_val in (
+            ("engineContainer", "xiaomi-hub-motrix"),
+            ("uninstallStateSuffixes", [".media-epoch"]),
+            ("projectionEpochKey", "nvrProjectionEpoch"),
+        ):
+            m = _base_extension_manifest()
+            m["lifecycle"] = {lc_field: lc_val}
+            with self.subTest(lc_field=lc_field), self.assertRaises(SignatureError):
+                validate_manifest(m, for_install=True)
+
+        # 8. Cannot claim non-owned log filenames or diagnostic units.
+        m_log = _base_extension_manifest()
+        m_log["logging"] = {"persistent": True, "filename": "nvr.log"}
+        with self.assertRaises(SignatureError):
+            validate_manifest(m_log, for_install=True)
+
+        m_diag = _base_extension_manifest()
+        m_diag["diagnostics"] = {"unit": "xiaomi-nvr.service", "persistentLog": True}
+        with self.assertRaises(SignatureError):
+            validate_manifest(m_diag, for_install=True)
+
+        # 9. Untrusted third-party extensions never get host-owned persistent logs even if declared.
+        m_untrusted = _base_extension_manifest()
+        m_untrusted["diagnostics"] = {"unit": "xmhub-thirdpartyapp.service", "persistentLog": True}
+        m_untrusted["logging"] = {"persistent": True}
+        validate_manifest(m_untrusted, for_install=True)
+        self.assertFalse(
+            resolve_manifest_diagnostics(
+                m_untrusted, plugin_id="thirdpartyapp", signature_status="thirdParty"
+            )["persistentLog"]
+        )
+        self.assertFalse(
+            resolve_manifest_logging(
+                m_untrusted, plugin_id="thirdpartyapp", signature_status="unsigned"
+            )["persistent"]
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

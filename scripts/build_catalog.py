@@ -232,7 +232,7 @@ def build_plugin_bundle(
                     f"spec.json firstPartySocketBridge for {spec['id']!r} must be a JSON boolean"
                 )
             manifest["firstPartySocketBridge"] = spec["firstPartySocketBridge"]
-        for key in ("dataVersion", "minDataVersion"):
+        for key in ("dataVersion", "minDataVersion", "bridge", "lanRouting", "lifecycle", "diagnostics", "logging"):
             if key in spec:
                 manifest[key] = spec[key]
         for key in ("autoUpdate", "suppressUpdate"):
