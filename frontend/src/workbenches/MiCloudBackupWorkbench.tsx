@@ -383,7 +383,6 @@ export function MiCloudBackupWorkbench() {
         recentRuns: MiCloudRunRecord[];
       }>('runs/settings', { limit: nextLimit });
       const applied = normalizeRunHistoryLimit(resp.runHistoryLimit);
-      const ctrl = beginRefresh();
       const nextRuns = Array.isArray(resp.recentRuns) ? resp.recentRuns : null;
       const missingTasks = nextRuns ? hasUnmatchedRunTaskIds(nextRuns, tasksRef.current) : false;
       if (missingTasks) {
@@ -403,17 +402,22 @@ export function MiCloudBackupWorkbench() {
           ? `已改为保留最近 ${applied} 条，并清理 ${resp.deletedCount} 条较早记录`
           : `已改为保留最近 ${applied} 条运行记录`,
       );
-      try {
-        const next = await mcbGet<MiCloudStateResponse>('state', ctrl.signal);
-        if (!ctrl.signal.aborted) {
-          setState(next);
-          setTasksSnapshotStale(false);
+      if (nextRuns && nextRuns.length > 0) {
+        const ctrl = beginRefresh();
+        try {
+          const next = await mcbGet<MiCloudStateResponse>('state', ctrl.signal);
+          if (!ctrl.signal.aborted) {
+            setState(next);
+            setTasksSnapshotStale(false);
+          }
+        } catch {
+          // Keep the updated runs/limit already applied above; if unmatched task IDs
+          // exist, tasksSnapshotStale stays true so they show "任务信息待刷新".
+        } finally {
+          finishRefresh(ctrl);
         }
-      } catch {
-        // Keep the updated runs/limit already applied above; if unmatched task IDs
-        // exist, tasksSnapshotStale stays true so they show "任务信息待刷新".
-      } finally {
-        finishRefresh(ctrl);
+      } else {
+        setTasksSnapshotStale(false);
       }
     } catch (e) {
       toast(e instanceof Error ? e.message : '更新运行记录保留条数失败');
