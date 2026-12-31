@@ -1723,15 +1723,15 @@ export interface PcBackupRetentionPolicy {
 }
 
 export const DEFAULT_PCBACKUP_RETENTION_POLICY: PcBackupRetentionPolicy = {
-  mode: 'count',
+  mode: 'off',
   maxVersions: 10,
   retentionDays: 30,
 };
 
 export const PCBACKUP_RETENTION_MODE_OPTIONS: readonly AdaptivePickerOption<PcBackupRetentionMode>[] = [
+  { value: 'off', label: '关闭历史版本', description: '默认关闭；仅保留最新镜像，不额外归档修改前版本（停用时不会清理已有历史）' },
   { value: 'count', label: '按版本数量保留', description: '每个文件保留最近 N 个历史版本' },
   { value: 'days', label: '按保留天数保留', description: '自动保留最近 N 天内的所有历史版本' },
-  { value: 'off', label: '关闭历史版本', description: '仅保留最新镜像与删除墓碑，不额外归档修改前版本' },
 ];
 
 export function formatPcBackupRetentionLabel(policy?: PcBackupRetentionPolicy | null): string {

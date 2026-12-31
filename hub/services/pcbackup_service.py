@@ -2687,6 +2687,7 @@ class PcBackupBackend:
                 ver_bytes, ver_count = self._compute_versions_totals(self._versions.get(job_id) or {})
                 job_now["versionArchiveBytes"] = ver_bytes
                 job_now["versionArchiveCount"] = ver_count
+                self._persist_locked()
         if tombs_dirty:
             self._write_bounded_json(self._tombstones_file(job_id), updated_tombs)
             self._tombstones[job_id] = updated_tombs

@@ -581,6 +581,9 @@ export class PcBackupMock implements DemoEndpointHandler {
           mtime: nowSec,
           content: restoredContent,
         };
+        if (job.retentionPolicy?.mode === 'count') {
+          rec.versions = rec.versions.slice(0, Math.max(1, job.retentionPolicy.maxVersions));
+        }
         this.recomputeArchiveStats(job.id);
       }
       const updated = this.jobs.find((j) => j.id === job.id)!;
@@ -599,7 +602,6 @@ export class PcBackupMock implements DemoEndpointHandler {
       const targetId = body.jobId ?? body.id;
       if (body.action === 'delete') {
         this.jobs = this.jobs.filter((j) => j.id !== targetId);
-        if (targetId) delete this.jobFiles[targetId];
       } else {
         this.jobs = this.jobs.map((j) => {
           if (j.id !== targetId) return j;

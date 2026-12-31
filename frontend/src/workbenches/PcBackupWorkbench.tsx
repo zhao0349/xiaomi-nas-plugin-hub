@@ -157,7 +157,7 @@ export const PcBackupWorkbench: React.FC = () => {
 
   // Retention edit modal state
   const [retentionEditJob, setRetentionEditJob] = useState<PcBackupJobItem | null>(null);
-  const [editRetentionMode, setEditRetentionMode] = useState<PcBackupRetentionMode>('count');
+  const [editRetentionMode, setEditRetentionMode] = useState<PcBackupRetentionMode>('off');
   const [editRetentionMaxVersions, setEditRetentionMaxVersions] = useState<number>(10);
   const [editRetentionDays, setEditRetentionDays] = useState<number>(30);
   const [retentionModalBusy, setRetentionModalBusy] = useState<boolean>(false);
@@ -1322,7 +1322,7 @@ export const PcBackupWorkbench: React.FC = () => {
           ) : (
             <div style={{ minWidth: 0, display: 'flex', alignItems: 'flex-end' }}>
               <div className="hg-modal-info-box" style={{ width: '100%', padding: '8px 10px' }}>
-                关闭后仅保留最新镜像文件，不额外归档修改前历史版本。
+                默认关闭，仅保留最新镜像文件，不额外归档修改前历史版本；需要时可切换为按版本数量或按天数保留。
               </div>
             </div>
           )}
