@@ -407,6 +407,59 @@
   min-width: 0;
 }
 
+.mcb-failed-callout {
+  margin-top: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 11px 14px;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.mcb-failed-callout-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1 1 280px;
+  min-width: 0;
+}
+
+.mcb-failed-callout-icon {
+  width: 17px;
+  height: 17px;
+  flex: 0 0 auto;
+  margin-top: 1px;
+  color: var(--status-danger-icon, #dc2626);
+}
+
+.mcb-failed-callout-text {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mcb-failed-callout-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+@media (max-width: 640px) {
+  .mcb-failed-callout {
+    align-items: stretch;
+  }
+
+  .mcb-failed-callout-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}
+
 .mcb-account-body {
   display: flex;
   flex-direction: column;
