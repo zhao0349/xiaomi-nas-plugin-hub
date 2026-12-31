@@ -133,6 +133,49 @@ class FrontendBuildGateTest(unittest.TestCase):
                 f"{rel} is out of sync with frontend/src; run 'npm run build'",
             )
 
+    def test_frontend_unit_test_discovery_covers_all_test_files(self) -> None:
+        package_json = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
+        test_unit_script = package_json.get("scripts", {}).get("test:unit", "")
+        self.assertEqual(
+            test_unit_script,
+            "node frontend/scripts/run-unit-tests.mjs",
+            "package.json scripts.test:unit must invoke the dynamic discovery runner",
+        )
+        self.assertNotIn(
+            ".test.ts",
+            test_unit_script,
+            "package.json scripts.test:unit must not hardcode *.test.ts paths",
+        )
+
+        runner_script = REPO_ROOT / "frontend" / "scripts" / "run-unit-tests.mjs"
+        self.assertTrue(runner_script.is_file(), f"Missing frontend unit test runner: {runner_script}")
+
+        env = _build_node_env()
+        node_bin = shutil.which("node", path=env.get("PATH"))
+        self.assertIsNotNone(node_bin, "node must be available in CI/test environment")
+
+        proc = subprocess.run(
+            [node_bin, str(runner_script.relative_to(REPO_ROOT).as_posix()), "--list"],
+            cwd=REPO_ROOT,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        discovered = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        expected = sorted(
+            path.relative_to(REPO_ROOT).as_posix()
+            for path in (REPO_ROOT / "frontend" / "src").rglob("*.test.ts")
+        )
+        self.assertTrue(expected, "Expected at least one frontend/src/**/*.test.ts file")
+        self.assertEqual(
+            discovered,
+            expected,
+            "frontend/scripts/run-unit-tests.mjs --list must discover every frontend/src/**/*.test.ts file",
+        )
+
     def test_form_controls_use_shared_primitives(self) -> None:
         """Native select/number/textarea/checkbox/radio break HyperGlass appearance (docs/UI_UX_DESIGN.md §2.3, §2.5)."""
         src = REPO_ROOT / "frontend" / "src"
