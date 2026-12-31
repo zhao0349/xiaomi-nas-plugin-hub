@@ -1,13 +1,37 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
-import { HyperGlassTextarea } from '../../components/HyperGlassTextarea';
-import { SegmentedControl } from '../../components/SegmentedControl';
-import { acceptLoginEnter, XiaomiAccountLoginModal, XiaomiLoginQrPanel, XiaomiLoginCaptchaField } from '../../components/XiaomiAccountLoginModal';
+import {
+  acceptLoginEnter,
+  closeReservedXiaomiAuthPopup,
+  getXiaomiQrPresentation,
+  isQrBackedXiaomiLoginTab,
+  navigateReservedXiaomiAuthPopup,
+  openXiaomiAuthPopup,
+  openXiaomiAuthTab,
+  preserveTwofaCodeAfterSelect as sharedPreserveTwofaCodeAfterSelect,
+  reserveXiaomiAuthPopup,
+  twofaChannelShortLabel as sharedTwofaChannelShortLabel,
+  twofaResendDeadline as sharedTwofaResendDeadline,
+  XIAOMI_AUTH_URL_RE,
+  XIAOMI_LOGIN_TABS,
+  xiaomiLoginExpiredMessage,
+  XiaomiAccountLoginModal,
+  XiaomiLoginFooterPrimaryActions,
+  XiaomiLoginImportPanel,
+  XiaomiLoginPasswordPanel,
+  XiaomiLoginQrPanel,
+  XiaomiLoginRedirectPanel,
+  type PopupWindowHandle,
+  type XiaomiLoginTab,
+  type XiaomiTwofaChannel,
+  type XiaomiTwofaChannelOption,
+} from '../../components/XiaomiAccountLoginModal';
+import { detectFrontendHostChannel, type FrontendHostChannel } from '../../lib/navigation';
 import { mcbGet, mcbPost, MiCloudApiError } from './client';
 import type { MiCloudAccountSummary } from './types';
 
-type LoginTab = 'qr' | 'password' | 'import';
+type LoginTab = XiaomiLoginTab;
 
 /** One in-flight credential request; aborted/older requests cannot publish UI state. */
 export class LoginRequestGate {
@@ -40,6 +64,7 @@ interface QrStartResp {
   flowId: string;
   status: string;
   qrDataUrl: string;
+  loginUrl?: string;
   timeoutSec: number;
 }
 
@@ -59,7 +84,7 @@ export async function pollQrLoginStatus(flowId: string, get = mcbGet, signal?: A
     return await get<QrStatusResp>(`accounts/login-qr/status?flowId=${encodeURIComponent(flowId)}`, signal);
   } catch (error) {
     if (error instanceof MiCloudApiError && error.code === 'QR_FLOW_NOT_FOUND') {
-      return { flowId, status: 'expired', error: '扫码会话已失效，请刷新二维码。', account: null };
+      return { flowId, status: 'expired', error: null, account: null };
     }
     return null; // Keep polling on a transient network failure.
   }
@@ -78,28 +103,9 @@ export function passwordAttemptRecovery(
   return stage === 'captcha' ? 'refresh' : 'check-account';
 }
 
-export type TwofaChannel = 'device_push' | 'device_code' | 'phone' | 'email';
-
-export interface TwofaChannelOption {
-  channel: TwofaChannel;
-  label: string;
-  maskedTarget?: string;
-  devices?: string[];
-}
-
-export function twofaChannelShortLabel(channel: TwofaChannel): string {
-  switch (channel) {
-    case 'device_push':
-    case 'device_code':
-      return '小米设备';
-    case 'phone':
-      return '手机短信';
-    case 'email':
-      return '邮箱';
-    default:
-      return channel;
-  }
-}
+export type TwofaChannel = XiaomiTwofaChannel;
+export type TwofaChannelOption = XiaomiTwofaChannelOption;
+export const twofaChannelShortLabel = sharedTwofaChannelShortLabel;
 
 export interface TwofaStatusResp {
   flowId: string;
@@ -166,75 +172,15 @@ interface PasswordStartResp {
   account?: MiCloudAccountSummary;
 }
 
-// Keep the entered code only when the same login flow confirms that the
-// previously sent channel is still available after a failed send.
-export function preserveTwofaCodeAfterSelect(
-  resp: Pick<PasswordStartResp, 'challengeSent' | 'channel' | 'sendError'>,
-  sentChannel: TwofaChannel | null,
-): boolean {
-  return sentChannel !== null && resp.challengeSent === true && Boolean(resp.sendError) && resp.channel === sentChannel;
-}
-
-// Absolute deadline: inactive tabs may throttle timers. An absent/invalid
-// hint must not disable sending, and it never disables entering a code.
-export function twofaResendDeadline(seconds: number | undefined, now: number): number {
-  return seconds !== undefined && Number.isInteger(seconds) && seconds > 0 && seconds <= 86400
-    ? now + seconds * 1000 : 0;
-}
-
-export interface TwofaCodeFieldProps {
-  value: string;
-  busy: boolean;
-  waitSec: number;
-  onChange: (value: string) => void;
-  onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void;
-  onResend: () => void;
-}
-
-export function TwofaCodeField({
-  value,
-  busy,
-  waitSec,
-  onChange,
-  onKeyDown,
-  onResend,
-}: TwofaCodeFieldProps) {
-  const twofaInputId = useId();
-  return (
-    <div className="mcb-field">
-      <label htmlFor={twofaInputId} className="mcb-field-label">二次验证码</label>
-      <div className="mcb-twofa-code-row">
-        <input
-          id={twofaInputId}
-          type="text"
-          className="hg-input mcb-code-input mcb-grow"
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          onKeyDown={onKeyDown}
-          disabled={busy}
-          placeholder="请输入验证码"
-          autoComplete="one-time-code"
-          data-testid="mcb-2fa-input"
-        />
-        <button
-          type="button"
-          className="hg-btn"
-          onClick={onResend}
-          disabled={busy || waitSec > 0}
-          data-testid="mcb-2fa-resend-btn"
-        >
-          {waitSec > 0 ? `${waitSec} 秒后可重发` : '重新发送'}
-        </button>
-      </div>
-    </div>
-  );
-}
+export const preserveTwofaCodeAfterSelect = sharedPreserveTwofaCodeAfterSelect;
+export const twofaResendDeadline = sharedTwofaResendDeadline;
 
 export interface AccountLoginModalProps {
   isOpen: boolean;
   reloginAccount: MiCloudAccountSummary | null;
   onClose: () => void;
   onSuccess: (account: MiCloudAccountSummary) => void;
+  hostChannel?: FrontendHostChannel;
 }
 
 export function AccountLoginModal({
@@ -242,7 +188,9 @@ export function AccountLoginModal({
   reloginAccount,
   onClose,
   onSuccess,
+  hostChannel,
 }: AccountLoginModalProps) {
+  const channel = useMemo(() => hostChannel ?? detectFrontendHostChannel(), [hostChannel]);
   const [tab, setTab] = useState<LoginTab>('qr');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -253,13 +201,15 @@ export function AccountLoginModal({
     setErrorSeq((s) => s + 1);
   }, []);
 
-  // QR state
+  // QR / Redirect state
   const [qrFlowId, setQrFlowId] = useState('');
   const [qrDataUrl, setQrDataUrl] = useState('');
+  const [redirectUrl, setRedirectUrl] = useState('');
   const [qrStatus, setQrStatus] = useState<string>('');
   const cancelQrPollRef = useRef<(() => void) | null>(null);
   const activeFlowRef = useRef<string>('');
   const qrReqSeqRef = useRef(0);
+  const reservedPopupRef = useRef<PopupWindowHandle | null>(null);
 
   // Password state
   const [accountInput, setAccountInput] = useState('');
@@ -304,6 +254,8 @@ export function AccountLoginModal({
     qrReqSeqRef.current += 1;
     cancelQrPollRef.current?.();
     cancelQrPollRef.current = null;
+    closeReservedXiaomiAuthPopup(reservedPopupRef.current);
+    reservedPopupRef.current = null;
     const fid = activeFlowRef.current;
     activeFlowRef.current = '';
     if (cancelRemote && fid) {
@@ -396,6 +348,7 @@ export function AccountLoginModal({
     setBusy(false);
     setQrFlowId('');
     setQrDataUrl('');
+    setRedirectUrl('');
     setQrStatus('');
     setAccountInput('');
     setPasswordInput('');
@@ -421,49 +374,97 @@ export function AccountLoginModal({
     setTab('qr');
   }, [isOpen, reloginAccount?.accountId, resetAll]);
 
-  const startQr = useCallback(async () => {
+  const startQr = useCallback(async (mode: 'qr' | 'redirect' = 'qr', popup: PopupWindowHandle | null = null) => {
     stopQrPolling(true);
+    reservedPopupRef.current = popup;
     const seq = qrReqSeqRef.current;
     setError('');
     setBusy(true);
+    setQrFlowId('');
+    setQrDataUrl('');
+    setRedirectUrl('');
     setQrStatus('loading');
     try {
       const resp = await mcbPost<QrStartResp>('accounts/login-qr/start', {
         reloginAccountId: reloginAccount?.accountId,
       });
       if (qrReqSeqRef.current !== seq) {
+        closeReservedXiaomiAuthPopup(popup);
         void mcbPost('accounts/login-qr/cancel', { flowId: resp.flowId }).catch(() => {});
         return;
       }
+      const loginUrl = XIAOMI_AUTH_URL_RE.test(resp.loginUrl || '') ? String(resp.loginUrl) : '';
+      if (mode === 'redirect') {
+        if (!loginUrl) {
+          closeReservedXiaomiAuthPopup(popup);
+          reservedPopupRef.current = null;
+          setQrStatus('error');
+          showError('未能获取有效的小米官方授权链接，请重试。');
+          void mcbPost('accounts/login-qr/cancel', { flowId: resp.flowId }).catch(() => {});
+          return;
+        }
+        if (popup) {
+          navigateReservedXiaomiAuthPopup(popup, loginUrl);
+          reservedPopupRef.current = null;
+        } else if (channel === 'desktop_micro_app') {
+          openXiaomiAuthTab(loginUrl);
+        }
+        setRedirectUrl(loginUrl);
+      } else {
+        setQrDataUrl(resp.qrDataUrl || '');
+      }
       setQrFlowId(resp.flowId);
       activeFlowRef.current = resp.flowId;
-      setQrDataUrl(resp.qrDataUrl || '');
       setQrStatus('waiting');
       cancelQrPollRef.current = startLoginStatusPolling((signal) => pollQrLoginStatus(resp.flowId, mcbGet, signal), (st) => {
         if (activeFlowRef.current !== resp.flowId || qrReqSeqRef.current !== seq) return;
         setQrStatus(st.status);
         if (st.status === 'completed' && st.account) {
           stopQrPolling(false);
+          setRedirectUrl('');
           onSuccess(st.account);
         } else if (st.status === 'expired' || st.status === 'error' || st.status === 'cancelled') {
           stopQrPolling(false);
-          showError(st.error || '扫码登录未完成，请刷新二维码。');
+          setQrFlowId('');
+          setQrDataUrl('');
+          setRedirectUrl('');
+          showError(st.status === 'expired' ? xiaomiLoginExpiredMessage(mode, channel)
+            : st.error || (mode === 'redirect' ? '授权登录未完成，请重试。' : '扫码登录未完成，请刷新二维码。'));
         }
       });
     } catch (e) {
-      if (qrReqSeqRef.current !== seq) return;
+      if (qrReqSeqRef.current !== seq) {
+        closeReservedXiaomiAuthPopup(popup);
+        return;
+      }
+      closeReservedXiaomiAuthPopup(popup);
+      reservedPopupRef.current = null;
+      setRedirectUrl('');
       setQrStatus('error');
-      showError(e instanceof Error ? e.message : '获取二维码失败');
+      showError(e instanceof Error ? e.message : (mode === 'redirect' ? '获取授权链接失败' : '获取二维码失败'));
     } finally {
       if (qrReqSeqRef.current === seq) {
         setBusy(false);
       }
     }
-  }, [onSuccess, reloginAccount?.accountId, showError, stopQrPolling]);
+  }, [channel, onSuccess, reloginAccount?.accountId, showError, stopQrPolling]);
+
+  const handleRedirectOpen = useCallback(() => {
+    if (redirectUrl && (qrStatus === 'waiting' || qrStatus === 'scanned')) {
+      if (channel === 'desktop_micro_app') {
+        openXiaomiAuthTab(redirectUrl);
+      } else {
+        openXiaomiAuthPopup(redirectUrl);
+      }
+      return;
+    }
+    const popup = channel === 'lan_browser' ? reserveXiaomiAuthPopup() : null;
+    void startQr('redirect', popup);
+  }, [channel, qrStatus, redirectUrl, startQr]);
 
   useEffect(() => {
     if (isOpen && tab === 'qr' && !qrFlowId && !qrStatus) {
-      void startQr();
+      void startQr('qr');
     }
   }, [isOpen, tab, qrFlowId, qrStatus, startQr]);
 
@@ -473,9 +474,11 @@ export function AccountLoginModal({
     credentialRequests.current.cancel();
     setBusy(false);
     if (tab === 'password') clearPasswordChallenge();
-    if (nextTab !== 'qr') {
+    if (isQrBackedXiaomiLoginTab(tab) || isQrBackedXiaomiLoginTab(nextTab)) {
       stopQrPolling(true);
       setQrFlowId('');
+      setQrDataUrl('');
+      setRedirectUrl('');
       setQrStatus('');
     }
     setError('');
@@ -726,72 +729,33 @@ export function AccountLoginModal({
   };
 
   const visibleQrImage = activeQrImage(qrStatus, qrDataUrl);
+  const qrView = getXiaomiQrPresentation(qrStatus, '已确认，正在获取小米云服务授权…');
+  const activeRedirectUrl = (qrStatus === 'waiting' || qrStatus === 'scanned') ? redirectUrl : '';
   const actions = (
-    tab === 'qr' ? (
-      <button
-        type="button"
-        className="hg-btn hg-btn-primary"
-        onClick={() => void startQr()}
-        disabled={busy}
-        data-testid="mcb-qr-refresh-btn"
-      >
-        刷新二维码
-      </button>
-    ) : tab === 'password' ? (
-      twofaChannel && !twofaSent ? (
-        <button
-          type="button"
-          className="hg-btn hg-btn-primary"
-          onClick={() => void handleTwofaSelect(twofaChannel)}
-          disabled={busy}
-          data-testid="mcb-2fa-send-btn"
-        >
-          {twofaChannel === 'device_push'
-            ? (busy ? '推送中…' : '推送登录确认')
-            : (busy ? '发送中…' : '发送验证码')}
-        </button>
-      ) : twofaChannel === 'device_push' ? (
-        <button
-          type="button"
-          className="hg-btn hg-btn-primary"
-          onClick={() => void handleTwofaSelect('device_push')}
-          disabled={busy || waitSec > 0}
-          data-testid="mcb-2fa-resend-btn"
-        >
-          {waitSec > 0 ? `${waitSec} 秒后可重推` : busy ? '推送中…' : '重新推送'}
-        </button>
-      ) : twofaChannel ? (
-        <button
-          type="button"
-          className="hg-btn hg-btn-primary"
-          onClick={() => void handleTwofaVerify()}
-          disabled={twofaSubmitDisabled}
-          data-testid="mcb-2fa-submit-btn"
-        >
-          {busy ? '验证中…' : '提交验证码'}
-        </button>
-      ) : (
-        <button
-          type="button"
-          className="hg-btn hg-btn-primary"
-          onClick={() => void handlePasswordSubmit()}
-          disabled={passwordSubmitDisabled}
-          data-testid="mcb-pw-submit-btn"
-        >
-          {captchaRefreshing ? '刷新中…' : busy ? '登录中…' : '登录'}
-        </button>
-      )
-    ) : (
-      <button
-        type="button"
-        className="hg-btn hg-btn-primary"
-        onClick={() => void handleImportSubmit()}
-        disabled={busy || (!curlText.trim() && (!manualUid.trim() || !manualPassToken.trim()))}
-        data-testid="mcb-import-submit-btn"
-      >
-        {busy ? '校验并保存…' : '验证并导入'}
-      </button>
-    )
+    <XiaomiLoginFooterPrimaryActions
+      tab={tab}
+      hostChannel={channel}
+      redirectReady={Boolean(activeRedirectUrl)}
+      testIdPrefix="mcb"
+      qrBusy={busy}
+      redirectBusy={busy && tab === 'redirect'}
+      credBusy={busy}
+      captchaRefreshing={captchaRefreshing}
+      twofaChannel={twofaChannel}
+      twofaSent={twofaSent}
+      waitSec={waitSec}
+      passwordSubmitDisabled={passwordSubmitDisabled}
+      twofaSubmitDisabled={twofaSubmitDisabled}
+      importSubmitDisabled={busy || (!curlText.trim() && (!manualUid.trim() || !manualPassToken.trim()))}
+      importLabel="验证并导入"
+      importBusyLabel="校验并保存…"
+      onQrRefresh={() => void startQr('qr')}
+      onRedirectOpen={handleRedirectOpen}
+      onTwofaSelect={(ch) => void handleTwofaSelect(ch)}
+      onTwofaVerify={() => void handleTwofaVerify()}
+      onPasswordSubmit={() => void handlePasswordSubmit()}
+      onImportSubmit={() => void handleImportSubmit()}
+    />
   );
 
   return (
@@ -806,11 +770,7 @@ export function AccountLoginModal({
       errorTestId="mcb-login-error"
       error={error}
       errorSequence={errorSeq}
-      tabs={[
-        { id: 'qr', label: '扫码登录' },
-        { id: 'password', label: '账号密码' },
-        { id: 'import', label: '导入登录凭据' },
-      ]}
+      tabs={XIAOMI_LOGIN_TABS}
       tab={tab}
       onTabChange={handleTabChange}
       actions={actions}
@@ -818,189 +778,84 @@ export function AccountLoginModal({
       {tab === 'qr' ? (
         <XiaomiLoginQrPanel
           image={visibleQrImage}
-          placeholder={qrStatus === 'loading' ? '正在获取登录二维码…' : '暂未获取到二维码'}
-          statusMessage={({
-            waiting: '请使用小米手机「扫一扫」或「设置 → 小米账号」扫码确认',
-            scanned: '已扫码，请在手机上点击「确认登录」',
-            expired: '二维码已过期，请点击下方「刷新二维码」',
-            error: '未能完成扫码登录，请刷新二维码或改用其他方式',
-            loading: '正在连接小米登录服务…',
-          } as Record<string, string>)[qrStatus] ?? ''}
+          placeholder={qrView.placeholder}
+          statusBadge={qrView.badge}
+          statusMessage={qrView.hint}
+        />
+      ) : null}
+
+      {tab === 'redirect' ? (
+        <XiaomiLoginRedirectPanel
+          loginUrl={activeRedirectUrl}
+          flowKey={qrFlowId}
+          statusBadge={qrStatus === 'scanned' ? '已扫码，待确认' : '等待授权中'}
+          completionVerb="登录"
+          testIdPrefix="mcb"
+          hostChannel={channel}
         />
       ) : null}
 
       {tab === 'password' ? (
-        twofaChannel ? (
-          <div className="mcb-form-stack">
-            {twofaOptions.length > 1 ? (
-              <SegmentedControl
-                options={twofaOptions.map((opt) => ({
-                  id: opt.channel,
-                  label: twofaChannelShortLabel(opt.channel),
-                }))}
-                value={twofaChannel}
-                onChange={(next) => {
-                  if (busy || next === twofaChannel) return;
-                  const chosen = twofaOptions.find((opt) => opt.channel === next);
-                  if (!chosen) return;
-                  // Browsing another method does not replace a server challenge.
-                  // Retain the current channel's code until a send changes it.
-                  displayTwofaOption(chosen);
-                  setNow(Date.now());
-                  setError('');
-                }}
-                ariaLabel="安全验证方式"
-              />
-            ) : null}
-            {!twofaSent ? (
-              <p className="hg-modal-info-box">
-                {twofaChannel === 'device_push'
-                  ? `点击下方「推送登录确认」后，将向您其他已登录的小米设备${twofaDevices.length > 0 ? `（${twofaDevices.join('、')}）` : ''}弹出登录确认请求。`
-                  : twofaChannel === 'device_code'
-                    ? `点击下方「发送验证码」后，将向您其他已登录的小米设备${twofaDevices.length > 0 ? `（${twofaDevices.join('、')}）` : ''}推送 6 位验证码。`
-                    : `点击下方「发送验证码」后，将向已绑定${twofaChannel === 'phone' ? '手机' : '邮箱'}（${twofaTarget || '已绑定目标'}）发送二次验证码。`}
-              </p>
-            ) : twofaChannel === 'device_push' ? (
-              <>
-                <p className="hg-modal-info-box">
-                  该账号已开启安全验证，已向您其他已登录小米账号的设备
-                  {twofaDevices.length > 0 ? `（${twofaDevices.join('、')}）` : ''}
-                  发送登录确认弹窗，请在设备上点击「允许」。
-                </p>
-                <p className="mcb-field-hint" role="status">
-                  {twofaPushStatus === 'waiting' && '正在等待设备确认…确认后将继续登录。'}
-                  {twofaPushStatus === 'expired' && '等待确认已超时或失效，请点击下方「重新推送」或切换其他验证方式。'}
-                  {twofaPushStatus === 'error' && '未能完成设备推送或确认，请点击「重新推送」或切换其他验证方式。'}
-                  {!twofaPushStatus && '如未收到弹窗，请点击下方「重新推送」或切换其他验证方式。'}
-                </p>
-              </>
-            ) : (
-              <>
-                <p className="hg-modal-info-box">
-                  {twofaChannel === 'device_code'
-                    ? `该账号已开启安全验证，已向您其他已登录的小米设备${twofaDevices.length > 0 ? `（${twofaDevices.join('、')}）` : ''}推送 6 位验证码。`
-                    : `该账号已开启安全验证，验证码已发送至${twofaChannel === 'phone' ? '手机' : '邮箱'}（${twofaTarget || '已绑定目标'}）。`}
-                </p>
-                <TwofaCodeField
-                  value={twofaCode}
-                  busy={busy}
-                  waitSec={waitSec}
-                  onChange={setTwofaCode}
-                  onKeyDown={handleCredentialKeyDown}
-                  onResend={() => void handleTwofaSelect(twofaChannel)}
-                />
-              </>
-            )}
-          </div>
-        ) : (
-          <div className="mcb-form-stack">
-            <label className="mcb-field">
-              <span className="mcb-field-label">小米账号</span>
-              <input
-                type="text"
-                className="hg-input"
-                value={accountInput}
-                onChange={(e) => {
-                  if (e.target.value !== accountInput && pwFlowId) {
-                    clearPasswordChallenge();
-                    setError('');
-                  }
-                  setAccountInput(e.target.value);
-                }}
-                onKeyDown={handleCredentialKeyDown}
-                disabled={busy}
-                placeholder="手机号 / 邮箱 / 小米 ID"
-                autoComplete="username"
-                data-testid="mcb-pw-account-input"
-              />
-            </label>
-            <label className="mcb-field">
-              <span className="mcb-field-label">密码</span>
-              <input
-                type="password"
-                className="hg-input"
-                value={passwordInput}
-                onChange={(e) => {
-                  if (e.target.value !== passwordInput && pwFlowId) {
-                    clearPasswordChallenge();
-                    setError('');
-                  }
-                  setPasswordInput(e.target.value);
-                }}
-                onKeyDown={handleCredentialKeyDown}
-                disabled={busy}
-                placeholder="输入小米账号密码"
-                autoComplete="current-password"
-                data-testid="mcb-pw-password-input"
-              />
-            </label>
-            {pwFlowId ? (
-              <XiaomiLoginCaptchaField
-                image={captchaUrl}
-                code={captchaCode}
-                busy={busy}
-                refreshing={captchaRefreshing}
-                onRefresh={() => void handleCaptchaRefresh()}
-                onCodeChange={setCaptchaCode}
-                onKeyDown={handleCredentialKeyDown}
-                refreshTestId="mcb-captcha-refresh-btn"
-                inputTestId="mcb-captcha-input"
-              />
-            ) : null}
-            <p className="mcb-field-hint">
-              密码仅用于向小米官方接口计算哈希并换取会话令牌，NAS 不会保存明文密码。
-            </p>
-          </div>
-        )
+        <XiaomiLoginPasswordPanel
+          testIdPrefix="mcb"
+          busy={busy}
+          passwordHint="密码仅用于向小米官方接口计算哈希并换取会话令牌，NAS 不会保存明文密码。"
+          accountInput={accountInput}
+          passwordInput={passwordInput}
+          pwFlowId={pwFlowId}
+          captchaUrl={captchaUrl}
+          captchaCode={captchaCode}
+          captchaRefreshing={captchaRefreshing}
+          onAccountChange={(value) => {
+            if (value !== accountInput && pwFlowId) {
+              clearPasswordChallenge();
+              setError('');
+            }
+            setAccountInput(value);
+          }}
+          onPasswordChange={(value) => {
+            if (value !== passwordInput && pwFlowId) {
+              clearPasswordChallenge();
+              setError('');
+            }
+            setPasswordInput(value);
+          }}
+          onCaptchaCodeChange={setCaptchaCode}
+          onCaptchaRefresh={() => void handleCaptchaRefresh()}
+          onKeyDown={handleCredentialKeyDown}
+          twofaChannel={twofaChannel}
+          twofaTarget={twofaTarget}
+          twofaDevices={twofaDevices}
+          twofaOptions={twofaOptions}
+          twofaSent={twofaSent}
+          twofaPushStatus={twofaPushStatus}
+          twofaCode={twofaCode}
+          waitSec={waitSec}
+          completionVerb="登录"
+          onTwofaOptionBrowse={(chosen) => {
+            displayTwofaOption(chosen);
+            setNow(Date.now());
+            setError('');
+          }}
+          onTwofaCodeChange={setTwofaCode}
+          onTwofaResend={(ch) => void handleTwofaSelect(ch)}
+        />
       ) : null}
 
       {tab === 'import' ? (
-        <div className="mcb-form-stack">
-          <label className="mcb-field">
-            <span className="mcb-field-label">粘贴 DevTools cURL（可选，推荐）</span>
-            <HyperGlassTextarea
-              rows={4}
-              variant="code"
-              value={curlText}
-              onChange={(e) => setCurlText(e.target.value)}
-              placeholder="在浏览器登录 i.mi.com 后，复制任意请求的 cURL (bash/cmd/PowerShell) 粘贴到这里"
-              data-testid="mcb-import-curl-input"
-            />
-          </label>
-          <p className="mcb-field-hint">或手动填写 userId 与 passToken（兼容只导出部分 Cookie 的场景）：</p>
-          <div className="mcb-field-row">
-            <label className="mcb-field mcb-grow">
-              <span className="mcb-field-label">userId</span>
-              <input
-                type="text"
-                className="hg-input"
-                value={manualUid}
-                onChange={(e) => setManualUid(e.target.value)}
-                placeholder="数字 ID"
-              />
-            </label>
-            <label className="mcb-field mcb-grow">
-              <span className="mcb-field-label">deviceId（可选）</span>
-              <input
-                type="text"
-                className="hg-input"
-                value={manualDeviceId}
-                onChange={(e) => setManualDeviceId(e.target.value)}
-                placeholder="留空自动生成"
-              />
-            </label>
-          </div>
-          <label className="mcb-field">
-            <span className="mcb-field-label">passToken</span>
-            <input
-              type="password"
-              className="hg-input"
-              value={manualPassToken}
-              onChange={(e) => setManualPassToken(e.target.value)}
-              placeholder="粘贴 passToken"
-            />
-          </label>
-        </div>
+        <XiaomiLoginImportPanel
+          testIdPrefix="mcb"
+          curlPlaceholder="在浏览器登录 i.mi.com 后，复制任意请求的 cURL (bash/cmd/PowerShell) 粘贴到这里"
+          manualHint="或手动填写 userId 与 passToken（兼容只导出部分 Cookie 的场景）："
+          curlText={curlText}
+          manualUid={manualUid}
+          manualPassToken={manualPassToken}
+          manualDeviceId={manualDeviceId}
+          onCurlChange={setCurlText}
+          onUidChange={setManualUid}
+          onDeviceIdChange={setManualDeviceId}
+          onPassTokenChange={setManualPassToken}
+        />
       ) : null}
     </XiaomiAccountLoginModal>
   );

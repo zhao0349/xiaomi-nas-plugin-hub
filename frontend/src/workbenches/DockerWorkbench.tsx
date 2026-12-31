@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from '../lib/clipboard';
 import { mergeOperationDetails, mergeOverviewOperations } from '../lib/dockerOperationState';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
@@ -1319,49 +1320,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       setStatusNotice(`当前没有可复制的${label}，请先刷新状态`);
       return;
     }
-    let copied = false;
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(cleanCmd);
-        copied = true;
-      }
-    } catch {
-      copied = false;
-    }
-    if (!copied && typeof document !== 'undefined' && document.body) {
-      const rootNode = hostPrivBannerRef.current?.getRootNode?.() as
-        | (Document | ShadowRoot)
-        | undefined;
-      const prevFocused =
-        ((rootNode && 'activeElement' in rootNode ? rootNode.activeElement : null) ??
-          document.activeElement) as HTMLElement | null;
-      const textarea = document.createElement('textarea');
-      textarea.value = cleanCmd;
-      textarea.setAttribute('readonly', '');
-      textarea.style.position = 'fixed';
-      textarea.style.top = '-9999px';
-      textarea.style.left = '-9999px';
-      textarea.style.opacity = '0';
-      try {
-        document.body.appendChild(textarea);
-        textarea.select();
-        textarea.setSelectionRange?.(0, cleanCmd.length);
-        copied = typeof document.execCommand === 'function' && document.execCommand('copy');
-      } catch {
-        copied = false;
-      } finally {
-        if (textarea.parentNode) {
-          textarea.parentNode.removeChild(textarea);
-        }
-        if (prevFocused && prevFocused.isConnected && typeof prevFocused.focus === 'function') {
-          try {
-            prevFocused.focus({ preventScroll: true });
-          } catch {
-            // Ignore focus restoration errors
-          }
-        }
-      }
-    }
+    const copied = await copyTextToClipboard(cleanCmd, { focusAnchor: hostPrivBannerRef.current });
     if (copied) {
       setStatusNotice(`已复制${label}到剪贴板，请在 root SSH 终端执行`);
       return;
