@@ -142,11 +142,49 @@ export function BatchManageTasksModal({
   const activeRunRef = useRef<symbol | null>(null);
   const metricsRef = useRef<MiCloudBatchToolbarMetrics | null>(null);
   const [toolbarMode, setToolbarMode] = useState<MiCloudBatchToolbarMode>('full');
+  const selectAllBtnRef = useRef<HTMLButtonElement | null>(null);
+  const clearAllBtnRef = useRef<HTMLButtonElement | null>(null);
+  const runBtnRef = useRef<HTMLButtonElement | null>(null);
+  const verifyBtnRef = useRef<HTMLButtonElement | null>(null);
+  const deleteBtnRef = useRef<HTMLButtonElement | null>(null);
+  const verifyCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const deleteCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const errorDismissBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pendingFocusRef = useRef<
+    | null
+    | 'select-all'
+    | 'clear-all'
+    | 'run'
+    | 'verify-btn'
+    | 'delete-btn'
+    | 'verify-panel'
+    | 'delete-panel'
+    | 'error-dismiss'
+    | 'dialog'
+  >(null);
+  const [focusSeq, setFocusSeq] = useState(0);
+
+  const requestFocus = (
+    target:
+      | 'select-all'
+      | 'clear-all'
+      | 'run'
+      | 'verify-btn'
+      | 'delete-btn'
+      | 'verify-panel'
+      | 'delete-panel'
+      | 'error-dismiss'
+      | 'dialog',
+  ) => {
+    pendingFocusRef.current = target;
+    setFocusSeq((s) => s + 1);
+  };
 
   useLayoutEffect(() => () => { activeRunRef.current = null; }, [isOpen]);
 
   useEffect(() => {
     if (isOpen) {
+      pendingFocusRef.current = null;
       setRawSelectedIds([]);
       setPendingPanel(null);
       setBusy(false);
@@ -267,6 +305,84 @@ export function BatchManageTasksModal({
   const allSelected = tasks.length > 0 && selectedIds.length === tasks.length;
   const hasSelection = selectedIds.length > 0;
 
+  useLayoutEffect(() => {
+    if (!isOpen) {
+      pendingFocusRef.current = null;
+      return;
+    }
+    const target = pendingFocusRef.current;
+    if (!target) {
+      return;
+    }
+    if (busy && target !== 'dialog') {
+      return;
+    }
+    const dialogEl = toolbarEl?.closest<HTMLElement>('[role="dialog"]') ?? null;
+    const isUsable = (el: HTMLButtonElement | null): el is HTMLButtonElement =>
+      Boolean(el && el.isConnected && !el.disabled);
+
+    let focusTarget: HTMLElement | null = null;
+    switch (target) {
+      case 'select-all':
+        focusTarget = isUsable(selectAllBtnRef.current)
+          ? selectAllBtnRef.current
+          : isUsable(clearAllBtnRef.current)
+            ? clearAllBtnRef.current
+            : dialogEl;
+        break;
+      case 'clear-all':
+        focusTarget = isUsable(clearAllBtnRef.current)
+          ? clearAllBtnRef.current
+          : isUsable(selectAllBtnRef.current)
+            ? selectAllBtnRef.current
+            : dialogEl;
+        break;
+      case 'run':
+        focusTarget = isUsable(runBtnRef.current)
+          ? runBtnRef.current
+          : isUsable(selectAllBtnRef.current)
+            ? selectAllBtnRef.current
+            : dialogEl;
+        break;
+      case 'verify-btn':
+        focusTarget = isUsable(verifyBtnRef.current)
+          ? verifyBtnRef.current
+          : isUsable(selectAllBtnRef.current)
+            ? selectAllBtnRef.current
+            : dialogEl;
+        break;
+      case 'delete-btn':
+        focusTarget = isUsable(deleteBtnRef.current)
+          ? deleteBtnRef.current
+          : isUsable(selectAllBtnRef.current)
+            ? selectAllBtnRef.current
+            : dialogEl;
+        break;
+      case 'verify-panel':
+        focusTarget = isUsable(verifyCancelBtnRef.current) ? verifyCancelBtnRef.current : null;
+        break;
+      case 'delete-panel':
+        focusTarget = isUsable(deleteCancelBtnRef.current) ? deleteCancelBtnRef.current : null;
+        break;
+      case 'error-dismiss':
+        focusTarget = isUsable(errorDismissBtnRef.current) ? errorDismissBtnRef.current : null;
+        break;
+      case 'dialog':
+        focusTarget = dialogEl;
+        break;
+    }
+
+    if (!focusTarget) {
+      return;
+    }
+    pendingFocusRef.current = null;
+    const root = focusTarget.getRootNode?.() as Document | ShadowRoot | undefined;
+    const activeEl = (root && 'activeElement' in root ? root.activeElement : null) ?? document.activeElement;
+    if (activeEl !== focusTarget) {
+      focusTarget.focus({ preventScroll: true });
+    }
+  }, [isOpen, focusSeq, busy, pendingPanel, batchErrors.length, hasSelection, allSelected, tasks.length, toolbarEl]);
+
   const handleToggleOne = (taskId: string) => {
     if (busy) return;
     setRawSelectedIds((prev) => toggleTaskSelection(pruneTaskSelection(taskIds, prev), taskId));
@@ -284,6 +400,7 @@ export function BatchManageTasksModal({
     setBusy(true);
     setPendingPanel(null);
     setBatchErrors([]);
+    requestFocus('dialog');
 
     let succeeded = 0;
     let skippedActive = 0;
@@ -359,10 +476,13 @@ export function BatchManageTasksModal({
     if (failures.length > 0) {
       setBatchErrors(failures);
       setRawSelectedIds(failures.map((f) => f.taskId));
+      requestFocus('error-dismiss');
     } else {
       setRawSelectedIds([]);
       if (action === 'delete' && remaining?.length === 0) {
         onClose();
+      } else {
+        requestFocus('select-all');
       }
     }
   };
@@ -388,24 +508,32 @@ export function BatchManageTasksModal({
         >
           <div ref={leftGroupRef} className="mcb-batch-select-group">
             <button
+              ref={selectAllBtnRef}
               type="button"
               className="hg-btn mcb-batch-btn"
               disabled={busy || tasks.length === 0 || allSelected}
               aria-label="全选"
               title="全选"
-              onClick={() => setRawSelectedIds(taskIds)}
+              onClick={() => {
+                setRawSelectedIds(taskIds);
+                requestFocus('clear-all');
+              }}
               data-testid="mcb-batch-select-all"
             >
               <SelectAllIcon />
               <span className="mcb-batch-btn-label">全选</span>
             </button>
             <button
+              ref={clearAllBtnRef}
               type="button"
               className="hg-btn mcb-batch-btn"
               disabled={busy || !hasSelection}
               aria-label="取消全选"
               title="取消全选"
-              onClick={() => setRawSelectedIds([])}
+              onClick={() => {
+                setRawSelectedIds([]);
+                requestFocus('select-all');
+              }}
               data-testid="mcb-batch-clear-all"
             >
               <DeselectAllIcon />
@@ -427,6 +555,7 @@ export function BatchManageTasksModal({
 
           <div ref={rightGroupRef} className="mcb-batch-action-group">
             <button
+              ref={runBtnRef}
               type="button"
               className="hg-btn hg-btn-primary mcb-batch-btn"
               disabled={busy || !hasSelection}
@@ -439,26 +568,40 @@ export function BatchManageTasksModal({
               <span className="mcb-batch-btn-label">立即备份</span>
             </button>
             <button
+              ref={verifyBtnRef}
               type="button"
               className="hg-btn mcb-batch-btn"
               disabled={busy || !hasSelection}
               aria-label="校验"
               title="校验"
               aria-expanded={pendingPanel === 'verify'}
-              onClick={() => setPendingPanel((prev) => (prev === 'verify' ? null : 'verify'))}
+              onClick={() => {
+                const next = pendingPanel === 'verify' ? null : 'verify';
+                setPendingPanel(next);
+                if (next === 'verify') {
+                  requestFocus('verify-panel');
+                }
+              }}
               data-testid="mcb-batch-verify"
             >
               <HyperGlassIcon name="shield-check" size={15} className="mcb-batch-btn-icon" />
               <span className="mcb-batch-btn-label">校验</span>
             </button>
             <button
+              ref={deleteBtnRef}
               type="button"
               className="hg-btn hg-btn-danger-subtle mcb-batch-btn"
               disabled={busy || !hasSelection}
               aria-label="删除"
               title="删除"
               aria-expanded={pendingPanel === 'delete'}
-              onClick={() => setPendingPanel((prev) => (prev === 'delete' ? null : 'delete'))}
+              onClick={() => {
+                const next = pendingPanel === 'delete' ? null : 'delete';
+                setPendingPanel(next);
+                if (next === 'delete') {
+                  requestFocus('delete-panel');
+                }
+              }}
               data-testid="mcb-batch-delete"
             >
               <HyperGlassIcon name="trash-uninstall" size={15} className="mcb-batch-btn-icon" />
@@ -474,10 +617,14 @@ export function BatchManageTasksModal({
             </p>
             <div className="mcb-batch-inline-panel-actions">
               <button
+                ref={verifyCancelBtnRef}
                 type="button"
                 className="hg-btn hg-btn-sm"
                 disabled={busy}
-                onClick={() => setPendingPanel(null)}
+                onClick={() => {
+                  setPendingPanel(null);
+                  requestFocus('verify-btn');
+                }}
               >
                 取消
               </button>
@@ -510,10 +657,14 @@ export function BatchManageTasksModal({
             </p>
             <div className="mcb-batch-inline-panel-actions">
               <button
+                ref={deleteCancelBtnRef}
                 type="button"
                 className="hg-btn hg-btn-sm"
                 disabled={busy}
-                onClick={() => setPendingPanel(null)}
+                onClick={() => {
+                  setPendingPanel(null);
+                  requestFocus('delete-btn');
+                }}
               >
                 取消
               </button>
@@ -541,9 +692,13 @@ export function BatchManageTasksModal({
             <div className="mcb-batch-error-header">
               <strong>部分任务操作失败（已保留勾选方便重试）</strong>
               <button
+                ref={errorDismissBtnRef}
                 type="button"
                 className="hg-btn hg-btn-sm"
-                onClick={() => setBatchErrors([])}
+                onClick={() => {
+                  setBatchErrors([]);
+                  requestFocus(hasSelection ? 'run' : 'select-all');
+                }}
               >
                 知道了
               </button>
