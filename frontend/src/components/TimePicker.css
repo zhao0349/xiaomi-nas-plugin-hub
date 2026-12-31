@@ -14,9 +14,9 @@
 .hg-time-field:focus-within { border-color: var(--accent-primary); }
 .hg-time-field[data-disabled] { opacity: .55; }
 .hg-time-field input {
-  box-sizing: content-box;
-  width: 2ch;
-  min-width: 0;
+  box-sizing: border-box;
+  width: max(24px, calc(2ch + 8px));
+  min-width: 24px;
   height: 32px;
   padding: 0 2px;
   margin: 0;

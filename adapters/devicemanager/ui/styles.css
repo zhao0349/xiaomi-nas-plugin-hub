@@ -794,9 +794,9 @@ input[type="number"]::-webkit-outer-spin-button {
   display: inline-flex;
   align-items: center;
   box-sizing: border-box;
-  height: 26px;
+  min-height: 30px;
   gap: 6px;
-  padding: 0 4px 0 10px;
+  padding: 2px 3px 2px 10px;
   border-radius: 999px;
   background-color: var(--official-normal-pill-bg);
   background-image: none;
@@ -822,8 +822,8 @@ input[type="number"]::-webkit-outer-spin-button {
   align-items: center;
   justify-content: center;
   box-sizing: border-box;
-  height: 18px;
-  min-width: 22px;
+  min-width: 24px;
+  min-height: 24px;
   padding: 0 6px;
   border-radius: 999px;
   border: none;
@@ -856,7 +856,7 @@ input[type="number"]::-webkit-outer-spin-button {
   display: inline-flex;
   align-items: center;
   box-sizing: border-box;
-  height: 26px;
+  min-height: 30px;
   gap: 6px;
   padding: 0 10px;
   border-radius: 999px;
@@ -3402,11 +3402,11 @@ input[type="number"]::-webkit-outer-spin-button {
 
   .hg-official-normal-pill,
   .hg-official-abnormal-pill {
-    height: 28px;
+    min-height: 32px;
   }
 
   .hg-official-count-btn {
-    height: 20px;
+    min-height: 24px;
     min-width: 24px;
     padding: 0 7px;
   }
