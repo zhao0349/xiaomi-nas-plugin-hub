@@ -840,7 +840,7 @@ export const WebdavWorkbench: React.FC = () => {
                         title: '删除远程连接',
                         subtitle: [conn.name, meta.url].filter(Boolean).join(' · '),
                         warning:
-                          '删除后将立即移除该远程连接的地址与已保存凭据，依赖此连接的传输任务将无法继续同步；已经写入小米 NAS 存储池的历史文件会完整保留，不会被删除。',
+                          '删除后将立即移除该远程连接的地址与已保存凭据；若仍有传输任务引用此连接，须先清理关联任务后才能删除。已经写入小米 NAS 存储池的历史文件会完整保留，不会被删除。',
                         confirmLabel: '确认删除连接',
                         busyLabel: '正在删除连接…',
                         triggerElementId: `webdav-delete-conn-${conn.id}`,

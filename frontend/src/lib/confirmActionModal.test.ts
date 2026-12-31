@@ -115,7 +115,7 @@ test('all nine destructive triggers across five workbenches use ConfirmActionMod
         'docker-confirm-uninstall-compose-modal',
       ],
       triggerIds: [
-        'docker-image-remove-btn-${img.id}',
+        'docker-image-remove-btn-${imageRowKey}',
         'docker-compose-engine-uninstall-btn',
       ],
     },

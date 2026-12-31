@@ -3586,9 +3586,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     : '当前暂无本地 Docker 镜像。'}
                 </div>
               ) : null}
-              {sortedImages.map((img) => (
+              {sortedImages.map((img) => {
+                const imageRowKey = `${encodeURIComponent(img.repository)}:${encodeURIComponent(img.tag)}:${encodeURIComponent(img.id)}`;
+                return (
                 <div
-                  key={img.id}
+                  key={imageRowKey}
                   className="hg-dm-docker-row"
                   data-testid={`docker-image-row-${img.repository}`}
                 >
@@ -3619,7 +3621,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   </div>
                   {!img.inUse ? (
                     <button
-                      id={`docker-image-remove-btn-${img.id}`}
+                      id={`docker-image-remove-btn-${imageRowKey}`}
                       type="button"
                       className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                       disabled={mutationBusy}
@@ -3634,7 +3636,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                             '删除后将从本机 Docker 镜像库移除该未使用镜像，后续如需再次创建容器需要重新拉取；既有容器与持久化数据卷不受影响。',
                           confirmLabel: '确认删除镜像',
                           busyLabel: '正在删除镜像…',
-                          triggerElementId: `docker-image-remove-btn-${img.id}`,
+                          triggerElementId: `docker-image-remove-btn-${imageRowKey}`,
                           onConfirm: () => handleRemoveImage(img),
                         });
                       }}
@@ -3644,7 +3646,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                     </button>
                   ) : null}
                 </div>
-              ))}
+                );
+              })}
             </div>
           </div>
         ) : null}
