@@ -4576,4 +4576,3 @@ with tempfile.TemporaryDirectory() as tmp:
   const formatted2 = formatCloudSyncHistoryTimestamp(page2.entries[0].timestamp);
   assert.match(formatted2, /^2026\//);
 });
-
