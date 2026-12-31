@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { monitorSampleUrl } from '../components/UpsMonitorConnection';
+import { InteractiveChart } from '../components/InteractiveChart.tsx';
 import {
   acceptChannelResponse,
   canStartChannelPoll,
@@ -373,6 +374,89 @@ describe('InteractiveChart Geometry, Gaps, Non-Finite Guards & Pinned Point', ()
       computeChartPopoverLayout({ dotX: 590, dotY: 150, chartWidth: 600, chartHeight: 230 }),
       { leftPx: 430, topPx: 74, placement: 'above' },
     );
+  });
+
+  it('scales chart gap threshold for 30-minute intervals while still breaking on outages and null readings', () => {
+    const t0 = 1700000000000;
+    const stepMs = 1_800_000; // 30 minutes
+    const scaledMaxGapMs = Math.max(180_000, 1800 * 1000 * 2.5); // 4_500_000 ms (75 minutes)
+
+    const continuous30m: HistoryPoint[] = Array.from({ length: 48 }, (_, idx) => ({
+      at: t0 + idx * stepMs,
+      cpuPercent: 20 + (idx % 10) * 3,
+      memoryPercent: 50,
+      storagePercent: 60,
+      maxTempCelsius: 42,
+      networkBps: 1024,
+      diskIoBps: 2048,
+    }));
+
+    const geom30m = deriveChartGeometry(continuous30m, 'cpuPercent', 760, 230, scaledMaxGapMs);
+    assert.equal(geom30m.plottedPoints.length, 48);
+    assert.equal(geom30m.segments.length, 1);
+    assert.equal(geom30m.segments[0].length, 48);
+    assert.equal((geom30m.linePath.match(/M /g) ?? []).length, 1);
+    assert.equal((geom30m.linePath.match(/L /g) ?? []).length, 47);
+
+    // Outage exceeding scaledMaxGapMs (90 minutes > 75 minutes) and null reading both break segments
+    const withOutageAndNull: HistoryPoint[] = [
+      { at: t0, cpuPercent: 25, memoryPercent: 50, storagePercent: 60, maxTempCelsius: 42, networkBps: 1024, diskIoBps: 2048 },
+      { at: t0 + stepMs, cpuPercent: 30, memoryPercent: 50, storagePercent: 60, maxTempCelsius: 42, networkBps: 1024, diskIoBps: 2048 },
+      // 90-minute outage gap (> 75-minute threshold) isolates the next point before a null reading
+      { at: t0 + stepMs + 5_400_000, cpuPercent: 45, memoryPercent: 50, storagePercent: 60, maxTempCelsius: 42, networkBps: 1024, diskIoBps: 2048 },
+      // Null metric reading splits the following points into a third segment
+      { at: t0 + stepMs * 2 + 5_400_000, cpuPercent: null, memoryPercent: 50, storagePercent: 60, maxTempCelsius: 42, networkBps: 1024, diskIoBps: 2048 },
+      { at: t0 + stepMs * 3 + 5_400_000, cpuPercent: 35, memoryPercent: 50, storagePercent: 60, maxTempCelsius: 42, networkBps: 1024, diskIoBps: 2048 },
+      { at: t0 + stepMs * 4 + 5_400_000, cpuPercent: 40, memoryPercent: 50, storagePercent: 60, maxTempCelsius: 42, networkBps: 1024, diskIoBps: 2048 },
+    ];
+
+    const outageGeom = deriveChartGeometry(withOutageAndNull, 'cpuPercent', 760, 230, scaledMaxGapMs);
+    assert.equal(outageGeom.plottedPoints.length, 5);
+    assert.deepEqual(outageGeom.segments.map((seg) => seg.length), [2, 1, 2]);
+    assert.equal((outageGeom.linePath.match(/M /g) ?? []).length, 3);
+
+    // InteractiveChart renders 30-minute samples as one continuous curve with 0 isolated dots
+    const continuousHtml = renderToStaticMarkup(
+      React.createElement(InteractiveChart, {
+        points: continuous30m,
+        activeMetric: 'cpuPercent',
+        onMetricChange: () => {},
+        intervalSec: 1800,
+      }),
+    );
+    assert.equal((continuousHtml.match(/<circle[^>]*r="3"/g) ?? []).length, 0);
+
+    // InteractiveChart preserves single-point dot rendering when an outage/null isolates one reading
+    const outageHtml = renderToStaticMarkup(
+      React.createElement(InteractiveChart, {
+        points: withOutageAndNull,
+        activeMetric: 'cpuPercent',
+        onMetricChange: () => {},
+        intervalSec: 1800,
+      }),
+    );
+    assert.equal((outageHtml.match(/<circle[^>]*r="3"/g) ?? []).length, 1);
+
+    // Invalid intervalSec values (0, negative, NaN, Infinity) fall back to 180_000 ms
+    const fiveMinApart: HistoryPoint[] = [
+      { at: t0, cpuPercent: 20, memoryPercent: 50, storagePercent: 60, maxTempCelsius: 42, networkBps: 1024, diskIoBps: 2048 },
+      { at: t0 + 300_000, cpuPercent: 30, memoryPercent: 50, storagePercent: 60, maxTempCelsius: 42, networkBps: 1024, diskIoBps: 2048 },
+    ];
+    for (const invalidInterval of [0, -60, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const fallbackHtml = renderToStaticMarkup(
+        React.createElement(InteractiveChart, {
+          points: fiveMinApart,
+          activeMetric: 'cpuPercent',
+          onMetricChange: () => {},
+          intervalSec: invalidInterval,
+        }),
+      );
+      assert.equal(
+        (fallbackHtml.match(/<circle[^>]*r="3"/g) ?? []).length,
+        2,
+        `Expected fallback maxGapMs (180s) to split 5-minute gap for intervalSec=${String(invalidInterval)}`,
+      );
+    }
   });
 });
 
