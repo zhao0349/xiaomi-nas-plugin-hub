@@ -495,7 +495,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
   return (
     <div className="nvr-recordings-root" data-testid="nvr-recordings-view">
     <section ref={playerPanel} tabIndex={-1} aria-label="原片回放" className="hg-dm-panel hg-nvr-stage-card">
-      <div className="hg-nvr-stage-header"><h3 className="hg-dm-panel-title">原片回放</h3>
+      <div className="hg-nvr-stage-header"><h2 className="hg-dm-panel-title">原片回放</h2>
         {cameras.length > 1 ? (
           <AdaptivePicker label="摄像机" sheetTitle="选择摄像机" variant="dual-line"
             options={cameras.map(c => ({ value: c.id, label: c.name }))} value={selectedCameraId}
@@ -614,7 +614,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
         <p className="hg-field-hint">{selected.audioKnown === false ? '原片音轨尚未识别。' : '部分浏览器无法播放原片的 G.711 音轨。'}如需兼容音频，可点击上方「下载当前原片」或在下方列表中选择 AAC 兼容版。</p>}
     </section>
     <section className="hg-dm-panel nvr-export-panel">
-      <h3 className="hg-dm-panel-title">按时间范围导出</h3>
+      <h2 className="hg-dm-panel-title">按时间范围导出</h2>
       <p className="hg-field-hint">NAS 当地时间，单次最长 10 分钟。日期与下方录像列表同步。原片保持不变，导出范围会显示关键帧边界和录像空档；大量原片可直接从录像库复制。</p>
       <div className="nvr-export-controls">
         <div role="group" aria-label="导出日期"><RecordingFilters dateOnly value={filter}
@@ -638,7 +638,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
       {exportValidationError ? <div className="hg-nvr-banner is-error" role="alert">{exportValidationError}</div> : null}
     </section>
     <section className="hg-dm-panel">
-      <div className="hg-nvr-stage-header"><h3 className="hg-dm-panel-title">当日原始录像</h3>
+      <div className="hg-nvr-stage-header"><h2 className="hg-dm-panel-title">当日原始录像</h2>
         <BulkDeleteRecordings key={selectedCameraId} cameraId={selectedCameraId} cameraName={cameras.find(c => c.id === selectedCameraId)?.name || selectedCameraId}
           filter={filter} missingCleanup={missingCleanup}
           ctx={runtimeCtx}

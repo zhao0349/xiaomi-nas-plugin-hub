@@ -33,6 +33,7 @@ import {
   useToast,
 } from './components/NotificationCenterProvider';
 import { ProgressBar } from './components/ProgressBar';
+import { SkipLink } from './components/SkipLink';
 import { UpsMonitorConnection } from './components/UpsMonitorConnection';
 import { ThemeProvider, useTheme } from './components/ThemeProvider';
 import { useDesktopScrollViewport } from './components/useDesktopScrollViewport';
@@ -1306,6 +1307,7 @@ export const DeviceManagerWorkbench: React.FC<{
 
   const shellContent = (
     <>
+      <SkipLink />
       {/* Top Bar */}
       <header className="hg-topbar">
         <div className="hg-topbar-inner">
@@ -1353,7 +1355,7 @@ export const DeviceManagerWorkbench: React.FC<{
         </div>
       </header>
 
-      <main className="hg-main hg-dm-main">
+      <main id="main-content" tabIndex={-1} className="hg-main hg-dm-main">
         {(liveError || detailsError) && (
           <div id="channelErrorBanner" className="hg-modal-danger-box" role="alert">
             <span>{liveError || detailsError}{liveError && upsSample?.available && !upsStale ? ' · UPS 仍在更新' : ''}</span>
