@@ -16,7 +16,8 @@ import sys
 from html.parser import HTMLParser
 from http.cookies import CookieError, SimpleCookie
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO, Mapping, NamedTuple
+from typing import Any, BinaryIO, NamedTuple
+from collections.abc import Mapping
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
 
 from .log_utils import HUB_OWN_LOG_SERVICES, SERVICE_LOG_FILENAMES, cleanup_service_logs

@@ -14,7 +14,8 @@ import zipfile
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterable, Iterator
+from typing import Any, BinaryIO
+from collections.abc import Callable, Iterable, Iterator
 from urllib.parse import parse_qs, urlencode
 
 from . import diagnostics as legacy

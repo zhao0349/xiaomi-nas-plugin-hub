@@ -19,7 +19,8 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from . import log_utils
 from .docker_mount_guard import check_and_correct_docker_mount

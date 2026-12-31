@@ -12,7 +12,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from hub.services.xiaomi_auth import (
     ACCOUNT_BASE,

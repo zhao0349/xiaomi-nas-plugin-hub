@@ -28,7 +28,8 @@ import time
 import urllib.parse
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from ..security import (
     DEFAULT_CSP,

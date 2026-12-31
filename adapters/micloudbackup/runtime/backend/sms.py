@@ -16,7 +16,8 @@ import json
 import threading
 import time
 import urllib.parse
-from typing import Any, Callable, Iterator
+from typing import Any
+from collections.abc import Callable, Iterator
 
 from auth import MiCloudClient, MiCloudError
 from hub.services.xiaomi_e2ee import decrypt_e2ee_text

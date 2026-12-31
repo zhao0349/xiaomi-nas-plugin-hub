@@ -18,7 +18,8 @@ from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Sequence
+from typing import Any, BinaryIO
+from collections.abc import Callable, Sequence
 from urllib.parse import urlsplit
 
 from .installer import HubError, HubInstaller
