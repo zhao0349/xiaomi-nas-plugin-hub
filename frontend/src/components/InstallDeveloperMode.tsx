@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { copyTextToClipboard } from '../lib/clipboard';
 import {
   HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
   HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
@@ -669,49 +670,7 @@ export function useInstallDeveloperMode(request: Request) {
       toast('当前没有可复制的 SSH 授权命令，请先刷新状态。');
       return;
     }
-    let copied = false;
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(cleanCmd);
-        copied = true;
-      }
-    } catch {
-      copied = false;
-    }
-    if (!copied && typeof document !== 'undefined' && document.body) {
-      const rootNode = bannerRef.current?.getRootNode?.() as
-        | (Document | ShadowRoot)
-        | undefined;
-      const prevFocused =
-        ((rootNode && 'activeElement' in rootNode ? rootNode.activeElement : null) ??
-          document.activeElement) as HTMLElement | null;
-      const textarea = document.createElement('textarea');
-      textarea.value = cleanCmd;
-      textarea.setAttribute('readonly', '');
-      textarea.style.position = 'fixed';
-      textarea.style.top = '-9999px';
-      textarea.style.left = '-9999px';
-      textarea.style.opacity = '0';
-      try {
-        document.body.appendChild(textarea);
-        textarea.select();
-        textarea.setSelectionRange?.(0, cleanCmd.length);
-        copied = typeof document.execCommand === 'function' && document.execCommand('copy');
-      } catch {
-        copied = false;
-      } finally {
-        if (textarea.parentNode) {
-          textarea.parentNode.removeChild(textarea);
-        }
-        if (prevFocused && prevFocused.isConnected && typeof prevFocused.focus === 'function') {
-          try {
-            prevFocused.focus({ preventScroll: true });
-          } catch {
-            // Ignore focus restoration errors
-          }
-        }
-      }
-    }
+    const copied = await copyTextToClipboard(cleanCmd, { focusAnchor: bannerRef.current });
     if (copied) {
       toast('已复制 SSH 授权命令，请在 root SSH 终端执行。');
       return;

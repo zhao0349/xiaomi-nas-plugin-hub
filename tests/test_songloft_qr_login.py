@@ -180,7 +180,7 @@ class SongloftQrLoginTest(unittest.TestCase):
 
         def handler(url, **kwargs):
             if "/pass/serviceLogin?" in url:
-                self.assertIn("sid=mijia", url)
+                self.assertIn("sid=i.mi.com", url)
                 return _mi_json({"code": 70016, "_sign": "sig", "qs": "qs", "callback": "https://account.xiaomi.com/cb"})
             if "/pass/serviceLoginAuth2" in url:
                 body = (kwargs["data"] or b"").decode("utf-8")
@@ -250,6 +250,113 @@ class SongloftQrLoginTest(unittest.TestCase):
 
         too_big_st, _ = self.post("import", curlText="a" * 70000)
         self.assertEqual(too_big_st, 413)
+
+    def test_password_twofa_stops_before_mijia_sts_redirect(self):
+        pt_secret = "secret-pt-mijia-2fa"
+        seen_urls = []
+
+        def handler(url, **kwargs):
+            seen_urls.append(url)
+            if "sts.api.mijia.tech" in url:
+                self.fail(f"must not follow non-account callback: {url}")
+            if "/pass/serviceLogin?" in url:
+                self.assertIn("sid=i.mi.com", url)
+                return _mi_json({
+                    "code": 70016,
+                    "sid": "i.mi.com",
+                    "_sign": "sig",
+                    "qs": "qs",
+                    "callback": "https://sts.api.mijia.tech/mijia/sts",
+                })
+            if "/pass/serviceLoginAuth2?" in url or url.endswith("/pass/serviceLoginAuth2"):
+                return _mi_json({
+                    "code": 0,
+                    "notificationUrl": "https://account.xiaomi.com/fe/service/identity/authStart?context=ctx2",
+                })
+            if "/identity/list" in url:
+                return _mi_json({"code": 2, "flag": 4, "options": [4]})
+            if "/identity/auth/verifyPhone" in url and kwargs.get("method") == "POST":
+                return _mi_json({
+                    "code": 0,
+                    "location": "https://account.xiaomi.com/pass/serviceLoginAuth2/end?ticket=ok",
+                })
+            if "/identity/auth/verifyPhone?" in url:
+                return _mi_json({"code": 0, "maskedPhone": "138****0000"})
+            if "/identity/auth/sendPhoneTicket" in url:
+                return _mi_json({"code": 0})
+            if "/pass/serviceLoginAuth2/end" in url:
+                return 302, {
+                    "Location": "https://sts.api.mijia.tech/mijia/sts?ticket=ok",
+                    "Set-Cookie": [f"passToken={pt_secret}; Path=/pass", "userId=654321; Path=/pass"],
+                }, b""
+            return _mi_json({"code": 0, "data": {}})
+
+        self.http_handler = handler
+        miot_calls = []
+        self.api.miot = lambda path, data=None, **_kwargs: (miot_calls.append((path, data)) or {
+            "success": True, "state": "success", "account_id": "654321",
+        })
+
+        st, start = self.post("password/start", account="demo@example.com", password="demo-password")
+        self.assertEqual(st, 200)
+        self.assertEqual(start["status"], "twofa_required")
+        st, done = self.post("password/verify", flowId=start["flowId"], code="123456")
+        self.assertEqual(st, 200)
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(done["account"]["id"], "654321")
+        self.assertEqual(miot_calls, [(
+            "/auth/token",
+            {
+                "account_id": "654321",
+                "user_id": "654321",
+                "pass_token": pt_secret,
+                "c_user_id": "",
+                "device_id": miot_calls[0][1]["device_id"],
+            },
+        )])
+        self.assertTrue(any("/pass/serviceLoginAuth2/end" in u for u in seen_urls))
+        self.assertFalse(any("sts.api.mijia.tech" in u for u in seen_urls))
+
+    def test_auth_logout_deletes_miot_account_and_handles_missing_and_invalid(self):
+        miot_calls = []
+
+        def fake_miot(path, data=None, *, method=None):
+            miot_calls.append((method, path, data))
+            if "account_id=gone-1" in path:
+                raise fixture.ApiError("该小米账号已退出或不存在，请刷新后重试", 404, code="ACCOUNT_NOT_FOUND")
+            return {"success": True, "data": {"message": "account deleted"}}
+
+        self.api._active_cloud_targets[("10001", "spk-1")] = 1.0
+        self.api._active_cloud_targets[("20002", "spk-2")] = 1.0
+        self.api.miot = fake_miot
+
+        st, body = self.post("logout", accountId="10001")
+        self.assertEqual(st, 200)
+        self.assertEqual(body, {"ok": True, "accountId": "10001", "loggedOut": True})
+        self.assertEqual(miot_calls[0], ("DELETE", "/account?account_id=10001", None))
+        self.assertNotIn(("10001", "spk-1"), self.api._active_cloud_targets)
+        self.assertIn(("20002", "spk-2"), self.api._active_cloud_targets)
+
+        st_bad, _ = self.post("logout", accountId="../bad")
+        self.assertEqual(st_bad, 400)
+
+        st_missing, body_missing = self.post("logout", accountId="gone-1")
+        self.assertEqual(st_missing, 404)
+        self.assertEqual(body_missing["errorCode"], "ACCOUNT_NOT_FOUND")
+
+        # Verify real miot() forwards method="DELETE" and maps "account not found".
+        del self.api.miot
+        call_records = []
+
+        def fake_call(path, *, method="GET", data=None, image=False, timeout=40):
+            call_records.append((method, path, data))
+            return {"success": False, "error": "Account not found"}
+
+        self.api.call = fake_call
+        st_real, body_real = self.post("logout", accountId="10001")
+        self.assertEqual(st_real, 404)
+        self.assertEqual(body_real["errorCode"], "ACCOUNT_NOT_FOUND")
+        self.assertEqual(call_records, [("DELETE", "/jsplugin/miot/account?account_id=10001", None)])
 
     def test_miot_qr_protocol(self):
         subprocess.run([fixture._find_node(), str(Path(__file__).with_suffix(".cjs"))], check=True)

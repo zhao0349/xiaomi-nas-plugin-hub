@@ -445,13 +445,36 @@ export class SongloftMock implements DemoEndpointHandler {
       if (!this.accounts.some((a) => a.id === id)) this.accounts.push(acct);
       return okJson({ account: acct });
     }
+    if (p === '/api/auth/logout' && req.method === 'POST') {
+      const accountId = String(req.bodyJson<{ accountId?: string }>().accountId || '').trim();
+      if (!accountId) {
+        return errorResponse('缺少必要参数 accountId', 400);
+      }
+      const exists = this.accounts.some((a) => a.id === accountId);
+      if (!exists) {
+        return errorResponse('该小米账号已退出或不存在，请刷新后重试', 404, {
+          errorCode: 'ACCOUNT_NOT_FOUND',
+        });
+      }
+      this.accounts = this.accounts.filter((a) => a.id !== accountId);
+      if (this.cloudPlayback.accountId === accountId) {
+        this.cloudPlayback.state = 'stopped';
+        this.cloudPlayback.position = 0;
+        this.cloudPlayback.accountId = undefined;
+      }
+      return okJson({ accountId, loggedOut: true });
+    }
     if (p === '/api/devices' && req.method === 'GET') {
-      return okJson({
-        devices: [
-          { id: 'xiaoai-pro-living', accountId: 'mi-10001', name: 'Xiaomi Sound Pro · 客厅' },
-          { id: 'xiaoai-study', accountId: 'mi-10001', name: '小爱音箱 Play 增强版 · 书房' },
-        ],
-      });
+      const loggedIn = this.accounts.filter((a) => a.loggedIn);
+      const devices = loggedIn.flatMap((a) =>
+        a.id === 'mi-10001'
+          ? [
+              { id: 'xiaoai-pro-living', accountId: a.id, name: 'Xiaomi Sound Pro · 客厅' },
+              { id: 'xiaoai-study', accountId: a.id, name: '小爱音箱 Play 增强版 · 书房' },
+            ]
+          : [{ id: `xiaoai-${a.id}`, accountId: a.id, name: 'Xiaomi Sound Pro · 客厅' }],
+      );
+      return okJson({ devices });
     }
     if (p === '/api/local/devices' && req.method === 'GET') {
       return okJson({
