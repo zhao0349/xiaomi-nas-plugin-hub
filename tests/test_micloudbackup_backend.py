@@ -6996,7 +6996,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     ).fetchone()
                     ver = int(reopened._conn.execute("PRAGMA user_version").fetchone()[0])
                 self.assertEqual(str(row["parent_id"]), "d_ws")
-                self.assertEqual(ver, 1)
+                self.assertEqual(ver, 2)
 
                 state["token"] = "tok_ws_2"
                 state["changes"] = [fnode("d_ws", "0", "NewWS")]
@@ -7005,6 +7005,197 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 self.assertFalse((target3 / "OldWS" / "child.txt").exists())
                 self.assertEqual((target3 / "NewWS" / "child.txt").read_bytes(), b"ws-child")
                 self.assertEqual(reopened.get_synced_item(tid3, "f_ws")["relPath"], "NewWS/child.txt")
+            finally:
+                svc.close()
+
+    def test_drive_legacy_shared_path_migration_via_repair_retry_and_upgrade(self) -> None:
+        """Legacy shared-path migration marks reconcile via repair, retry_failed, and pre-initialized DB upgrade."""
+        blobs: dict[str, bytes] = {}
+        id_to_sha: dict[str, str] = {}
+
+        def reg_file(fid: str, pid: str, name: str, data: bytes) -> dict[str, Any]:
+            sha = hashlib.sha1(data).hexdigest()
+            blobs[sha] = data
+            id_to_sha[fid] = sha
+            return {
+                "id": fid, "parentId": pid, "type": "file", "name": name,
+                "status": "normal", "privacyStatus": "NORMAL",
+                "size": len(data), "sha1": sha, "modifyTime": 1_700_000_000_000,
+            }
+
+        def fnode(fid: str, pid: str, name: str) -> dict[str, Any]:
+            return {
+                "id": fid, "parentId": pid, "type": "folder", "name": name,
+                "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1_700_000_000_000,
+            }
+
+        d_docs = fnode("d_docs", "0", "Docs")
+        f_note_a = reg_file("f_note_a", "d_docs", "note.txt", b"note-a-bytes")
+        f_note_b = reg_file("f_note_b", "d_docs", "Note.txt", b"note-b-bytes")
+        f_other = reg_file("f_other", "0", "other.txt", b"other-bytes")
+        f_fail = reg_file("f_fail", "0", "failed.txt", b"failed-bytes")
+
+        class _MigrationClient:
+            def send_auto_renewal(self) -> bool:
+                return True
+
+            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                if "/drive/v2/user/records/sync" in path:
+                    return 200, {"code": 0, "data": {
+                        "hasMore": False,
+                        "syncToken": "tok_legacy",
+                        "list": [],
+                    }}
+                if "/drive/v2/user/files/download" in path:
+                    unquoted = urllib.parse.unquote(path)
+                    for fid, sha in id_to_sha.items():
+                        if f'"{fid}"' in unquoted:
+                            return 200, {"code": 0, "data": {"downLoads": [{"kss": {
+                                "secure_key": "",
+                                "blocks": [{"sha1": sha, "urls": [f"https://example.invalid/{sha}"]}],
+                            }}]}}
+                return 404, {"code": 404}
+
+            def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                return io.BytesIO(blobs[url.rsplit("/", 1)[-1]])
+
+        def seed_legacy_shared_task(
+            svc: service.MiCloudBackupService,
+            pool: Path,
+            aid: str,
+            name: str,
+            extra_nodes: list[dict[str, Any]],
+        ) -> tuple[str, Path]:
+            target = pool / "u100" / "data" / name
+            tid = svc.save_task({
+                "name": name, "accountId": aid, "taskType": "drive",
+                "targetDir": f"/nas/pool0/u100/data/{name}",
+                "driveScope": "all", "driveSyncMode": "smart", "schedule": "manual",
+            })["task"]["id"]
+            svc._tasks[tid].pop("targetDirPendingEmptyCheck", None)
+            (target / "Docs").mkdir(parents=True, exist_ok=True)
+            (target / "Docs" / "note.txt").write_bytes(b"note-a-bytes")
+            book = svc._get_ledger(aid)
+            book.upsert_drive_nodes(tid, [d_docs, f_note_a, f_note_b, *extra_nodes])
+            book.set_cursor(tid, service.DRIVE_SYNC_CURSOR_KEY, "tok_legacy")
+            for fid, fname, raw in (
+                ("f_note_a", "note.txt", b"note-a-bytes"),
+                ("f_note_b", "Note.txt", b"note-b-bytes"),
+            ):
+                sha = hashlib.sha1(raw).hexdigest()
+                book.record_synced_item(
+                    task_id=tid, item_id=fid, album_id="d_docs", is_shared=False,
+                    file_name=fname, rel_path="Docs/note.txt", size_bytes=len(raw),
+                    sha1=sha, disk_sha1=sha, media_type="file", mime_type="", date_taken_ms=0,
+                )
+            return tid, target
+
+        def assert_split_and_fast_path(
+            svc: service.MiCloudBackupService,
+            book: service.AccountLedger,
+            tid: str,
+            target: Path,
+        ) -> None:
+            # First empty-delta normal sync splits the shared Docs/note.txt records.
+            svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+            self.assertTrue(svc.run_next_job_sync())
+            row_a = book.get_synced_item(tid, "f_note_a")
+            row_b = book.get_synced_item(tid, "f_note_b")
+            self.assertIsNotNone(row_a)
+            self.assertIsNotNone(row_b)
+            self.assertNotEqual(row_a["relPath"].lower(), row_b["relPath"].lower())
+            self.assertEqual((target / row_a["relPath"]).read_bytes(), b"note-a-bytes")
+            self.assertEqual((target / row_b["relPath"]).read_bytes(), b"note-b-bytes")
+            self.assertEqual(book.get_drive_local_reconcile_token(tid), "")
+
+            # Subsequent empty-delta normal sync must hit the O(1) fast path.
+            sql_log: list[str] = []
+            book._conn.set_trace_callback(sql_log.append)
+            try:
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+            finally:
+                book._conn.set_trace_callback(None)
+            self.assertFalse([s for s in sql_log if "FROM synced_items" in s], sql_log)
+            self.assertFalse([s for s in sql_log if "FROM drive_nodes" in s], sql_log)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state", sandbox,
+                client_factory=lambda *_a: _MigrationClient(),
+                start_scheduler=False, start_realtime=False,
+            )
+            try:
+                aid = "acct_mig"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "mig", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
+                book = svc._get_ledger(aid)
+
+                # --- Order A: repair unrelated file first, then empty-delta normal sync ---
+                tid_rep, target_rep = seed_legacy_shared_task(svc, pool, aid, "mig_repair", [f_other])
+                other_sha = hashlib.sha1(b"other-bytes").hexdigest()
+                book.record_synced_item(
+                    task_id=tid_rep, item_id="f_other", album_id="0", is_shared=False,
+                    file_name="other.txt", rel_path="other.txt", size_bytes=len(b"other-bytes"),
+                    sha1=other_sha, disk_sha1=other_sha, media_type="file", mime_type="", date_taken_ms=0,
+                )
+                self.assertFalse(book.has_drive_path_segments(tid_rep))
+
+                svc.enqueue_repair(tid_rep, [{"itemId": "f_other", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((target_rep / "other.txt").read_bytes(), b"other-bytes")
+                self.assertTrue(book.has_drive_path_segments(tid_rep))
+                self.assertTrue(bool(book.get_drive_local_reconcile_token(tid_rep)))
+
+                assert_split_and_fast_path(svc, book, tid_rep, target_rep)
+
+                # --- Order B: retry_failed unrelated ordinary file first, then empty-delta normal sync ---
+                tid_ret, target_ret = seed_legacy_shared_task(svc, pool, aid, "mig_retry", [f_fail])
+                book.record_failed_item(
+                    task_id=tid_ret, item_id="f_fail", album_id="0", is_shared=False,
+                    file_name="failed.txt", error_code="HTTP_502", error_message="temporary",
+                    attempts=1, item_json=json.dumps(f_fail),
+                )
+                self.assertFalse(book.has_drive_path_segments(tid_ret))
+
+                svc.enqueue_task(tid_ret, mode="retry_failed", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((target_ret / "failed.txt").read_bytes(), b"failed-bytes")
+                self.assertEqual(book.count_failed(tid_ret), 0)
+                self.assertTrue(book.has_drive_path_segments(tid_ret))
+                self.assertTrue(bool(book.get_drive_local_reconcile_token(tid_ret)))
+
+                assert_split_and_fast_path(svc, book, tid_ret, target_ret)
+
+                # --- Order C: pre-upgrade DB with already-initialized segments & unsplit shared paths ---
+                tid_upg, target_upg = seed_legacy_shared_task(svc, pool, aid, "mig_preinit", [])
+                # Initialize segments without reconcile mark and set user_version = 1 to simulate pre-fix DB.
+                book.reserve_drive_path_segments(
+                    tid_upg,
+                    [
+                        ("0", "d_docs", "docs", "Docs"),
+                        ("d_docs", "f_note_a", "note.txt", "note.txt"),
+                        ("d_docs", "f_note_b", "note.txt", "Note (f_note_b).txt"),
+                    ],
+                )
+                with book._lock:
+                    book._conn.execute("PRAGMA user_version = 1")
+                    book._conn.commit()
+                self.assertEqual(book.get_drive_local_reconcile_token(tid_upg), "")
+                book.close()
+                svc._ledgers.pop(aid, None)
+
+                reopened = svc._get_ledger(aid)
+                with reopened._lock:
+                    ver = int(reopened._conn.execute("PRAGMA user_version").fetchone()[0])
+                self.assertEqual(ver, 2)
+                self.assertTrue(bool(reopened.get_drive_local_reconcile_token(tid_upg)))
+
+                assert_split_and_fast_path(svc, reopened, tid_upg, target_upg)
             finally:
                 svc.close()
 

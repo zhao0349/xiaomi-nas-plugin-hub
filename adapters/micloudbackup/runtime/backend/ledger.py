@@ -6,6 +6,7 @@ system libsqlite3 `/dev/shm` shared-memory redirection quirk.
 
 from __future__ import annotations
 
+import collections
 import json
 import os
 import re
@@ -352,6 +353,24 @@ class AccountLedger:
                     """
                 )
                 cur.execute("PRAGMA user_version = 1")
+            if user_version < 2:
+                seg_rows = cur.execute(
+                    "SELECT s.task_id, s.rel_path FROM synced_items s "
+                    "WHERE EXISTS (SELECT 1 FROM drive_path_segments d WHERE d.task_id = s.task_id)"
+                ).fetchall()
+                paths_by_task: dict[str, list[tuple[str, ...]]] = collections.defaultdict(list)
+                for row in seg_rows:
+                    rel = str(row[1] or "")
+                    if rel:
+                        paths_by_task[str(row[0])].append(
+                            tuple(drive_smb_name_key(part) for part in rel.split("/"))
+                        )
+                for tid, keys in paths_by_task.items():
+                    counts = collections.Counter(keys)
+                    dir_keys = {key[:depth] for key in counts for depth in range(1, len(key))}
+                    if any(c > 1 for c in counts.values()) or bool(counts.keys() & dir_keys):
+                        self._mark_drive_local_reconcile_locked(tid)
+                cur.execute("PRAGMA user_version = 2")
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_synced_items_item_id ON synced_items(item_id)"
             )
@@ -1173,12 +1192,21 @@ class AccountLedger:
         with self._lock:
             return self._drive_path_segments_locked(task_id, parent_ids=parent_ids)
 
-    def reserve_drive_path_segments(self, task_id: str, rows: Iterable[tuple[str, str, str, str]]) -> None:
+    def reserve_drive_path_segments(
+        self,
+        task_id: str,
+        rows: Iterable[tuple[str, str, str, str]],
+        *,
+        mark_local_reconcile: bool = False,
+    ) -> None:
         row_list = list(rows)
-        if not row_list:
+        if not row_list and not mark_local_reconcile:
             return
         with self._lock, self._conn:
-            self._reserve_drive_path_segments_locked(task_id, row_list)
+            if row_list:
+                self._reserve_drive_path_segments_locked(task_id, row_list)
+            if mark_local_reconcile:
+                self._mark_drive_local_reconcile_locked(task_id)
 
     def _reserve_drive_path_segments_locked(self, task_id: str, rows: Iterable[tuple[str, str, str, str]]) -> None:
         row_list = list(rows)

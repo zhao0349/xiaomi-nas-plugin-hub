@@ -220,13 +220,25 @@ def _shared_drive_paths(rows: list[dict[str, Any]]) -> set[tuple[str, ...]]:
     return {key for key, count in counts.items() if count > 1}
 
 
+def _has_legacy_shared_paths(rows: list[dict[str, Any]]) -> bool:
+    if _shared_drive_paths(rows):
+        return True
+    keys = {_drive_rel_key(str(row["relPath"])) for row in rows if row.get("relPath")}
+    dir_keys = {key[:depth] for key in keys for depth in range(1, len(key))}
+    return bool(keys & dir_keys)
+
+
 def _drive_segment_map(ledger: AccountLedger, task_id: str, nodes: list[dict[str, Any]],
                        legacy_rows: list[dict[str, Any]]) -> dict[str, str]:
+    existing = ledger.list_drive_path_segments(task_id)
     segments, new_rows = allocate_drive_path_segments(
-        nodes, ledger.list_drive_path_segments(task_id), legacy_rows,
+        nodes, existing, legacy_rows,
     )
     if new_rows:
-        ledger.reserve_drive_path_segments(task_id, new_rows)
+        mark_reconcile = (not existing) and _has_legacy_shared_paths(legacy_rows)
+        ledger.reserve_drive_path_segments(
+            task_id, new_rows, mark_local_reconcile=mark_reconcile,
+        )
     return segments
 
 
@@ -7724,13 +7736,9 @@ class MiCloudBackupService:
                             if old_rows:
                                 old_nodes = ledger.list_drive_nodes(task_id)
                                 if old_nodes:
-                                    # Mark local reconciliation required before writing legacy
-                                    # path segments so shared legacy paths are reconciled at
-                                    # least once (even if this run is interrupted) before
-                                    # zero-change early return is enabled.
-                                    reconcile_token = ledger.mark_drive_local_reconcile(task_id)
                                     _drive_segment_map(ledger, task_id, old_nodes, old_rows)
                                     has_segments = ledger.has_drive_path_segments(task_id)
+                                    reconcile_token = ledger.get_drive_local_reconcile_token(task_id)
                         needs_local_reconcile = bool(reconcile_token)
                         rebuilt = ledger.get_rebuild_committed(task_id)
                         try:
