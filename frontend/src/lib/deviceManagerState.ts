@@ -1437,7 +1437,7 @@ export interface SmartTestHistoryItem {
   model: string;
   testType: 'short' | 'long';
   source: 'manual' | 'scheduled';
-  status: 'passed' | 'failed' | 'aborted';
+  status: 'passed' | 'failed' | 'aborted' | 'unknown';
   startedAtMs: number;
   finishedAtMs: number;
   detail: string;

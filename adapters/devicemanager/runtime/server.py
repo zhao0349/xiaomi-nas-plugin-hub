@@ -783,19 +783,40 @@ def _extract_ata_attr(smart_payload: dict[str, Any], attr_id: int) -> int | None
     return None
 
 
-def _is_smart_standby(rc: int, stdout: str, smart_payload: dict[str, Any]) -> bool:
-    power_mode = str(smart_payload.get("power_mode") or "").lower()
-    if "standby" in power_mode or "sleep" in power_mode:
-        return True
+def _parse_smart_power_state(rc: int, smart_payload: dict[str, Any]) -> str:
+    """Classify drive power state strictly from semantic smartctl JSON fields.
+
+    Returns one of: 'standby', 'active', or 'unknown'.
+    Never scans raw serialized stdout or command metadata (e.g. smartctl.argv).
+    """
+    _ = rc
+    if not isinstance(smart_payload, dict) or not smart_payload:
+        return "unknown"
+    raw_power_mode = smart_payload.get("power_mode")
+    if isinstance(raw_power_mode, str):
+        pm = raw_power_mode.strip().lower()
+        if pm:
+            if "standby" in pm or "sleep" in pm:
+                return "standby"
+            if "active" in pm or "idle" in pm:
+                return "active"
+            return "unknown"
     messages = _as_dict(smart_payload.get("smartctl")).get("messages")
     if isinstance(messages, list):
         for msg in messages:
-            text = str(msg.get("string") if isinstance(msg, dict) else msg).lower()
+            text = str(msg.get("string") if isinstance(msg, dict) else msg).strip().lower()
+            if not text:
+                continue
             if "standby" in text or "sleep" in text:
-                return True
-    if "standby" in stdout.lower() and not _as_dict(smart_payload.get("smart_status")):
-        return True
-    return False
+                return "standby"
+            if "active" in text or "idle" in text:
+                return "active"
+    return "unknown"
+
+
+def _is_smart_standby(rc: int, stdout: str, smart_payload: dict[str, Any]) -> bool:
+    _ = stdout
+    return _parse_smart_power_state(rc, smart_payload) == "standby"
 
 
 class UpsMonitor:
@@ -1307,11 +1328,16 @@ class UpsMonitorPairing:
 
 
 class StandbyConfirmRequiredError(Exception):
-    """Raised when an on-demand SMART self-test targets a standby drive without confirmWake=True."""
+    """Raised when an on-demand SMART self-test targets a standby or unknown-power-state drive without confirmWake=True."""
 
-    def __init__(self, device: str) -> None:
+    def __init__(self, device: str, power_state: str = "standby") -> None:
         self.device = device
-        super().__init__(f"硬盘 {device} 当前处于休眠状态，请确认唤醒后再启动 SMART 自检")
+        self.power_state = power_state if power_state in ("standby", "unknown") else "standby"
+        if self.power_state == "unknown":
+            msg = f"硬盘 {device} 当前电源状态未知（可能处于休眠态），请确认后继续启动 SMART 自检"
+        else:
+            msg = f"硬盘 {device} 当前处于休眠状态，请确认唤醒后再启动 SMART 自检"
+        super().__init__(msg)
 
 
 class SmartTestConflictError(Exception):
@@ -1438,6 +1464,8 @@ def _parse_smart_selftest_progress(
     started_at_ms: int,
     now_ms: int,
     estimated_duration_sec: int,
+    *,
+    read_failed: bool = False,
 ) -> dict[str, Any]:
     """Parse ATA or NVMe self-test execution progress and completion status from smartctl -j output."""
     # Check ATA self-test status first
@@ -1525,8 +1553,8 @@ def _parse_smart_selftest_progress(
         "running": False,
         "progressPercent": 100,
         "remainingSec": 0,
-        "status": "passed",
-        "detail": "自检已完成",
+        "status": "unknown",
+        "detail": "无法读取自检结果（结果未确认）" if read_failed else "未识别到设备自检结果（结果未确认）",
     }
 
 
@@ -1638,7 +1666,7 @@ class SmartSelfTestManager:
             }
         return disks
 
-    def _probe_drive_standby(self, disk_name: str) -> bool:
+    def _probe_drive_power_state(self, disk_name: str) -> str:
         rc, out, _err = self.cmd_runner(
             [self.smartctl_bin, "-n", "standby,0", "-i", "-j", f"/dev/{disk_name}"],
             8.0,
@@ -1649,7 +1677,7 @@ class SmartSelfTestManager:
             payload = {}
         if not isinstance(payload, dict):
             payload = {}
-        return _is_smart_standby(rc, out, payload)
+        return _parse_smart_power_state(rc, payload)
 
     def _notify_test(
         self,
@@ -1701,8 +1729,8 @@ class SmartSelfTestManager:
                 if device_path in self._active_tests:
                     raise SmartTestConflictError(device_path)
 
-            standby = self._probe_drive_standby(disk_name)
-            if standby:
+            power_state = self._probe_drive_power_state(disk_name)
+            if power_state != "active":
                 if source == "scheduled":
                     with self._state_lock:
                         skip_standby = bool(self._schedule.get("skipStandby", True))
@@ -1710,13 +1738,19 @@ class SmartSelfTestManager:
                         _dm_log(
                             self.logger,
                             logging.INFO,
-                            "smart_scheduled_test_skipped_standby",
+                            "smart_scheduled_test_skipped_non_active",
                             device=device_path,
                             test_type=test_type,
+                            power_state=power_state,
                         )
-                        return {"skipped": True, "reason": "standby", "device": device_path}
+                        return {
+                            "skipped": True,
+                            "reason": power_state,
+                            "powerState": power_state,
+                            "device": device_path,
+                        }
                 elif not confirm_wake:
-                    raise StandbyConfirmRequiredError(device_path)
+                    raise StandbyConfirmRequiredError(device_path, power_state=power_state)
 
             rc, out, err = self.cmd_runner([self.smartctl_bin, "-t", test_type, device_path], 10.0)
             if rc != 0:
@@ -1843,6 +1877,7 @@ class SmartSelfTestManager:
                 int(item["startedAtMs"]),
                 now_ms,
                 int(item.get("estimatedDurationSec") or 120),
+                read_failed=(rc != 0),
             )
             if parsed["running"]:
                 with self._state_lock:
@@ -1881,7 +1916,7 @@ class SmartSelfTestManager:
                     "succeeded"
                     if terminal_status == "passed"
                     else "interrupted"
-                    if terminal_status == "aborted"
+                    if terminal_status in ("aborted", "unknown")
                     else "failed"
                 )
                 self._notify_test(
@@ -2303,12 +2338,41 @@ class HardwareAlertManager:
                         ))
 
             # 3. Drive rules (temperature, bad sectors, SMART health)
-            if isinstance(drives_snapshot, dict) and drives_snapshot.get("available"):
+            drives_fresh = (
+                isinstance(drives_snapshot, dict)
+                and bool(drives_snapshot.get("available"))
+                and drives_snapshot.get("stale") is not True
+            )
+            if drives_fresh:
+                cached_at_ms = drives_snapshot.get("cachedAtMs")
+                raw_ttl_sec = drives_snapshot.get("ttlSec")
+                max_age_ms = (
+                    float(raw_ttl_sec) * 1000.0
+                    if isinstance(raw_ttl_sec, (int, float))
+                    and not isinstance(raw_ttl_sec, bool)
+                    and math.isfinite(float(raw_ttl_sec))
+                    and float(raw_ttl_sec) > 0
+                    else 300_000.0
+                )
+                if (
+                    isinstance(cached_at_ms, (int, float))
+                    and not isinstance(cached_at_ms, bool)
+                    and math.isfinite(float(cached_at_ms))
+                    and (now_ms - float(cached_at_ms)) > max_age_ms
+                ):
+                    drives_fresh = False
+
+            if drives_fresh:
                 dt_rule = rules["driveTemp"]
                 bs_rule = rules["badSectors"]
                 sh_rule = rules["smartHealth"]
                 for drv in drives_snapshot.get("items") or []:
-                    if not isinstance(drv, dict) or drv.get("standby"):
+                    if (
+                        not isinstance(drv, dict)
+                        or drv.get("standby")
+                        or drv.get("powerState") in ("standby", "unknown")
+                        or drv.get("smartAvailable") is False
+                    ):
                         continue
                     device = str(drv.get("device") or "")
                     if not device:
@@ -2443,17 +2507,13 @@ class HardwareAlertManager:
                     }
                     state_dirty = True
 
-            # Preserve active alerts for rules whose input snapshot wasn't provided in this tick
+            # Preserve active alerts only for live-snapshot rules when live_snapshot was omitted.
+            # Stale/unavailable drive snapshots or standby/unknown drives are never kept as current facts.
             for old_key, old_alert in self._active_alerts.items():
                 if old_key not in seen_keys:
-                    # Only keep if rule is still enabled and input snapshot was omitted
                     rk = old_alert.get("rule")
                     if rk in rules and rules[rk].get("enabled"):
-                        if rk in ("driveTemp", "badSectors", "smartHealth") and not (
-                            isinstance(drives_snapshot, dict) and drives_snapshot.get("available")
-                        ):
-                            next_active[old_key] = old_alert
-                        elif rk in ("sensorTemp", "storageUsage") and live_snapshot is None:
+                        if rk in ("sensorTemp", "storageUsage") and live_snapshot is None:
                             next_active[old_key] = old_alert
 
             self._active_alerts = next_active
@@ -2621,8 +2681,23 @@ class DeviceMonitorBackend:
                 pass
 
     def get_cached_drives(self) -> dict[str, Any] | None:
+        now_bt = self.clock()
         with self._drive_lock:
-            return copy_snapshot(self._drive_cache) if self._drive_cache is not None else None
+            if (
+                self._drive_cache is not None
+                and self._drive_cache_clock is not None
+                and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
+            ):
+                return copy_snapshot(self._drive_cache)
+            return None
+
+    def run_diagnostics_tick(self) -> None:
+        """Poll active SMART self-tests, evaluate schedules, and run alert rules with non-waking drive cache."""
+        self.smart_tests.poll_active_tests()
+        self.smart_tests.tick_schedule()
+        snap = self.get_live_snapshot()
+        drives_snap = self.collect_drives(force=False)
+        self.alerts.evaluate(snap, drives_snap)
 
     def _load_history(self) -> list[dict[str, Any]]:
         if self.max_history_points <= 0:
@@ -2941,7 +3016,8 @@ class DeviceMonitorBackend:
                 if not isinstance(smart, dict):
                     smart = {}
 
-                standby = _is_smart_standby(s_rc, s_out, smart)
+                power_state = _parse_smart_power_state(s_rc, smart)
+                standby = power_state == "standby"
                 if not standby and s_rc not in (0, 2) and not smart:
                     _dm_log(self.logger, logging.WARNING, "drive_probe_failed", cmd="smartctl", device=name, rc=s_rc)
                 raw_cap = _as_dict(smart.get("user_capacity")).get("bytes")
@@ -2992,6 +3068,11 @@ class DeviceMonitorBackend:
                 else:
                     poh_hours = None
 
+                effective_power_state = (
+                    "standby"
+                    if standby
+                    else ("active" if (power_state == "active" or smart_avail) else "unknown")
+                )
                 items.append(
                     {
                         "device": f"/dev/{name}",
@@ -3000,6 +3081,7 @@ class DeviceMonitorBackend:
                         "capacityBytes": cap_bytes,
                         "rotationRate": rot_rate,
                         "standby": standby,
+                        "powerState": effective_power_state,
                         "smartAvailable": smart_avail,
                         "smartPassed": smart_passed,
                         "temperatureCelsius": temp_c,
@@ -4552,7 +4634,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                     {
                         "ok": False,
                         "errorCode": "STANDBY_CONFIRM_REQUIRED",
-                        "standby": True,
+                        "standby": exc.power_state == "standby",
+                        "powerState": exc.power_state,
                         "device": exc.device,
                         "error": str(exc),
                     },
@@ -4628,10 +4711,7 @@ def start_background_workers(
     def diagnostics_loop() -> None:
         while not stop_event.is_set():
             try:
-                backend.smart_tests.poll_active_tests()
-                backend.smart_tests.tick_schedule()
-                snap = backend.get_live_snapshot()
-                backend.alerts.evaluate(snap, backend.get_cached_drives())
+                backend.run_diagnostics_tick()
             except Exception as exc:
                 _dm_log(
                     backend.logger,

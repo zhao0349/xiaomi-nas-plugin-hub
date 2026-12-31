@@ -979,6 +979,7 @@ export const DeviceManagerWorkbench: React.FC<{
   const [pendingWakeConfirm, setPendingWakeConfirm] = useState<{
     device: string;
     action: 'short' | 'long';
+    powerState?: 'standby' | 'unknown';
   } | null>(null);
   const [schedulerOpen, setSchedulerOpen] = useState<boolean>(false);
   const [scheduleDraft, setScheduleDraft] = useState<SmartScheduleConfig>(() =>
@@ -1112,7 +1113,7 @@ export const DeviceManagerWorkbench: React.FC<{
   const handleSmartTestAction = useCallback(
     async (device: string, action: 'short' | 'long' | 'abort', options?: { confirmWake?: boolean; isStandby?: boolean }) => {
       if (action !== 'abort' && options?.isStandby && !options?.confirmWake) {
-        setPendingWakeConfirm({ device, action });
+        setPendingWakeConfirm({ device, action, powerState: 'standby' });
         return;
       }
       setSmartActionBusy((prev) => ({ ...prev, [device]: true }));
@@ -1123,8 +1124,16 @@ export const DeviceManagerWorkbench: React.FC<{
           ...(action !== 'abort' ? { confirmWake: Boolean(options?.confirmWake) } : {}),
         });
         if (res.status === 409 && res.body?.errorCode === 'STANDBY_CONFIRM_REQUIRED' && action !== 'abort') {
-          setPendingWakeConfirm({ device, action });
-          showToast(String(res.body?.error || '目标硬盘处于休眠状态，请确认唤醒后继续'));
+          const ps = res.body?.powerState === 'unknown' ? 'unknown' : 'standby';
+          setPendingWakeConfirm({ device, action, powerState: ps });
+          showToast(
+            String(
+              res.body?.error ||
+                (ps === 'unknown'
+                  ? '目标硬盘电源状态未知，请确认后继续'
+                  : '目标硬盘处于休眠状态，请确认唤醒后继续'),
+            ),
+          );
           return;
         }
         if (!res.ok || res.body?.ok !== true) {
@@ -1815,7 +1824,9 @@ export const DeviceManagerWorkbench: React.FC<{
                   {wakeConfirm && (
                     <div className="hg-dm-wake-confirm" role="alert">
                       <span>
-                        硬盘 {drv.device} 当前处于休眠态。启动{wakeConfirm.action === 'short' ? '快速' : '扩展'}自检将唤醒磁盘，是否确认继续？
+                        {wakeConfirm.powerState === 'unknown'
+                          ? `硬盘 ${drv.device} 当前电源状态未知（可能处于休眠态）。启动${wakeConfirm.action === 'short' ? '快速' : '扩展'}自检可能唤醒磁盘，是否确认继续？`
+                          : `硬盘 ${drv.device} 当前处于休眠态。启动${wakeConfirm.action === 'short' ? '快速' : '扩展'}自检将唤醒磁盘，是否确认继续？`}
                       </span>
                       <div className="hg-dm-wake-confirm-actions">
                         <button
@@ -1829,7 +1840,7 @@ export const DeviceManagerWorkbench: React.FC<{
                             })
                           }
                         >
-                          确认唤醒并开始自检
+                          {wakeConfirm.powerState === 'unknown' ? '确认继续并开始自检' : '确认唤醒并开始自检'}
                         </button>
                         <button
                           type="button"
@@ -1891,7 +1902,9 @@ export const DeviceManagerWorkbench: React.FC<{
                               ? '通过'
                               : item.status === 'aborted'
                                 ? '已中止'
-                                : '异常'}
+                                : item.status === 'unknown'
+                                  ? '结果未知'
+                                  : '异常'}
                           </span>
                           <span>{formatWallClockTime(item.finishedAtMs, false)}</span>
                         </div>

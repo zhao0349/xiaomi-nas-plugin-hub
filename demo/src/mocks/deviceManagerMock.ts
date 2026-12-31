@@ -427,7 +427,7 @@ export class DeviceManagerMock implements DemoEndpointHandler {
       }
       if (device === '/dev/sdb' && !body.confirmWake) {
         return jsonResponse(
-          { ok: false, errorCode: 'STANDBY_CONFIRM_REQUIRED', standby: true, device, error: `硬盘 ${device} 当前处于休眠状态，请确认唤醒后再启动 SMART 自检` },
+          { ok: false, errorCode: 'STANDBY_CONFIRM_REQUIRED', standby: true, powerState: 'standby', device, error: `硬盘 ${device} 当前处于休眠状态，请确认唤醒后再启动 SMART 自检` },
           409,
         );
       }

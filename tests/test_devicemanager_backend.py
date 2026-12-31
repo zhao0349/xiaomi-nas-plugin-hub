@@ -1457,6 +1457,238 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 server.server_close()
                 backend.close()
 
+    def test_smart_power_state_parsing_and_unknown_guard(self) -> None:
+        # Pure parsing synthetic regressions:
+        # 1. Explicit active/idle with 'standby' inside smartctl.argv metadata must NOT be misclassified as standby
+        active_with_argv = {
+            "smartctl": {"argv": ["smartctl", "-n", "standby,0", "-i", "-j", "/dev/sda"]},
+            "power_mode": "ACTIVE or IDLE",
+        }
+        active_raw = json.dumps(active_with_argv)
+        self.assertEqual(dm._parse_smart_power_state(0, active_with_argv), "active")
+        self.assertFalse(dm._is_smart_standby(0, active_raw, active_with_argv))
+
+        # 2. Explicit standby
+        standby_payload = {
+            "smartctl": {"argv": ["smartctl", "-n", "standby,0", "-i", "-j", "/dev/sdb"]},
+            "power_mode": "STANDBY",
+        }
+        self.assertEqual(dm._parse_smart_power_state(2, standby_payload), "standby")
+        self.assertTrue(dm._is_smart_standby(2, json.dumps(standby_payload), standby_payload))
+
+        # 3. Empty or unrecognized power_mode (even with 'standby' in argv) -> unknown
+        unknown_empty: dict[str, Any] = {}
+        unknown_weird = {
+            "smartctl": {"argv": ["smartctl", "-n", "standby,0", "-i", "-j", "/dev/sdc"]},
+            "power_mode": "UNRECOGNIZED_STATE",
+        }
+        self.assertEqual(dm._parse_smart_power_state(1, unknown_empty), "unknown")
+        self.assertFalse(dm._is_smart_standby(1, "", unknown_empty))
+        self.assertEqual(dm._parse_smart_power_state(0, unknown_weird), "unknown")
+        self.assertFalse(dm._is_smart_standby(0, json.dumps(unknown_weird), unknown_weird))
+
+        # End-to-end SmartSelfTestManager guard across active / standby / unknown
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            base_ts = 1700000000.0
+            now_dt = dm.datetime.fromtimestamp(base_ts)
+            launched: list[tuple[str, str]] = []
+            lsblk_json = json.dumps({
+                "blockdevices": [
+                    {"name": "sda", "type": "disk", "model": "ActiveDisk", "tran": "sata"},
+                    {"name": "sdb", "type": "disk", "model": "StandbyDisk", "tran": "sata"},
+                    {"name": "sdc", "type": "disk", "model": "UnknownDisk", "tran": "sata"},
+                ]
+            })
+
+            def _runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+                if cmd[0] == "lsblk":
+                    return (0, lsblk_json, "")
+                if "-n" in cmd and "standby,0" in cmd:
+                    dev = cmd[-1]
+                    if dev == "/dev/sda":
+                        return (0, active_raw, "")
+                    if dev == "/dev/sdb":
+                        return (2, json.dumps(standby_payload), "")
+                    return (0, json.dumps(unknown_weird), "")
+                if "-t" in cmd:
+                    launched.append((cmd[-1], cmd[cmd.index("-t") + 1]))
+                    return (0, "Testing has begun.\n", "")
+                return (1, "", "unsupported")
+
+            mgr = dm.SmartSelfTestManager(state_dir, cmd_runner=_runner, wall_clock=lambda: base_ts)
+            # Default install policy: quick/extended disabled, skipStandby enabled
+            default_sched = mgr.status()["schedule"]
+            self.assertFalse(default_sched["quick"]["enabled"])
+            self.assertFalse(default_sched["extended"]["enabled"])
+            self.assertTrue(default_sched["skipStandby"])
+
+            mgr.update_schedule({
+                "skipStandby": True,
+                "devices": [],
+                "quick": {
+                    "enabled": True,
+                    "frequency": "daily",
+                    "dayOfWeek": now_dt.weekday(),
+                    "dayOfMonth": 1,
+                    "hour": now_dt.hour,
+                    "minute": now_dt.minute,
+                },
+                "extended": default_sched["extended"],
+            })
+            results = mgr.tick_schedule()
+            # Only active /dev/sda (with 'standby' in argv) is launched; standby sdb and unknown sdc are skipped
+            self.assertEqual(launched, [("/dev/sda", "short")])
+            skipped_reasons = {r["device"]: r["reason"] for r in results if r.get("skipped")}
+            self.assertEqual(skipped_reasons, {"/dev/sdb": "standby", "/dev/sdc": "unknown"})
+
+            # Manual run on unknown-state /dev/sdc requires explicit confirmation
+            with self.assertRaises(dm.StandbyConfirmRequiredError) as ctx_unknown:
+                mgr.start_test("sdc", "short", confirm_wake=False)
+            self.assertEqual(ctx_unknown.exception.power_state, "unknown")
+            self.assertEqual(launched, [("/dev/sda", "short")])
+
+            # Explicit confirmWake=True allows manual launch on unknown-state drive
+            started_sdc = mgr.start_test("sdc", "short", confirm_wake=True)
+            self.assertEqual(started_sdc["test"]["device"], "/dev/sdc")
+            self.assertEqual(launched[-1], ("/dev/sdc", "short"))
+
+    def test_smart_selftest_unconfirmed_result_never_marked_passed(self) -> None:
+        cases = [
+            ("read_error", (1, "", "smartctl read failed")),
+            ("empty_output", (0, "", "")),
+            ("unrecognized_json", (0, json.dumps({"smartctl": {"argv": ["smartctl", "-l", "selftest"]}}), "")),
+        ]
+        for label, poll_reply in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                state_dir = Path(tmp) / "state"
+                now = [1700000000.0]
+                notifications: list[dict[str, Any]] = []
+
+                class _FakeNotifier:
+                    def upsert(self, task_id: str, **kwargs: Any) -> None:
+                        notifications.append({"task_id": task_id, **kwargs})
+
+                lsblk_json = json.dumps({
+                    "blockdevices": [{"name": "sda", "type": "disk", "model": "WDC", "tran": "sata"}]
+                })
+
+                def _runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+                    if cmd[0] == "lsblk":
+                        return (0, lsblk_json, "")
+                    if "-l" in cmd and "selftest" in cmd:
+                        return poll_reply
+                    if "-n" in cmd and "standby,0" in cmd:
+                        return (0, json.dumps({"power_mode": "ACTIVE or IDLE"}), "")
+                    if "-t" in cmd:
+                        return (0, "Testing has begun.\n", "")
+                    return (1, "", "unsupported")
+
+                mgr = dm.SmartSelfTestManager(
+                    state_dir,
+                    cmd_runner=_runner,
+                    wall_clock=lambda: now[0],
+                    notifier=_FakeNotifier(),
+                )
+                mgr.start_test("sda", "short")
+                # Advance past estimated 120s duration
+                now[0] += 300.0
+                mgr.poll_active_tests()
+                st = mgr.status()
+                self.assertEqual(st["active"], {})
+                self.assertEqual(len(st["history"]), 1)
+                self.assertEqual(st["history"][0]["status"], "unknown")
+                self.assertNotEqual(st["history"][0]["status"], "passed")
+                self.assertNotIn("succeeded", [n.get("status") for n in notifications])
+                self.assertEqual(notifications[-1]["status"], "interrupted")
+
+    def test_background_drive_alerts_without_details_and_stale_sample_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeClock(boottime=1000.0, walltime=1700000000.0)
+            smart_calls: list[list[str]] = []
+            notifications: list[dict[str, Any]] = []
+
+            class _FakeNotifier:
+                def upsert(self, task_id: str, **kwargs: Any) -> None:
+                    notifications.append({"task_id": task_id, **kwargs})
+
+            lsblk_json = json.dumps({
+                "blockdevices": [
+                    {"name": "sda", "type": "disk", "size": 4000787030016, "model": "HotActive", "serial": "A1", "rota": True},
+                    {"name": "sdb", "type": "disk", "size": 4000787030016, "model": "Sleeping", "serial": "B2", "rota": True},
+                    {"name": "sdc", "type": "disk", "size": 4000787030016, "model": "UnknownState", "serial": "C3", "rota": True},
+                ]
+            })
+
+            def _runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+                if cmd[0] == "lsblk":
+                    return (0, lsblk_json, "")
+                if "smartctl" in cmd[0]:
+                    smart_calls.append(list(cmd))
+                    dev = cmd[-1]
+                    if dev == "/dev/sda":
+                        return (0, json.dumps({
+                            "power_mode": "ACTIVE or IDLE",
+                            "temperature": {"current": 61},
+                            "smart_status": {"passed": True},
+                        }), "")
+                    if dev == "/dev/sdb":
+                        return (2, json.dumps({"power_mode": "STANDBY"}), "")
+                    return (1, "", "probe failed")
+                return (1, "", "unsupported")
+
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                pool_mount=root / "pool0",
+                cmd_runner=_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                drive_ttl_sec=300,
+                notification_reporter=_FakeNotifier(),
+            )
+            try:
+                # Never call get_details(): background diagnostics tick still probes non-waking drives and alerts
+                backend.run_diagnostics_tick()
+                self.assertEqual(len(smart_calls), 3)
+                for call in smart_calls:
+                    self.assertIn("standby,0", call)
+                active_keys = {a["key"] for a in backend.alerts.status()["activeAlerts"]}
+                self.assertEqual(active_keys, {"driveTemp:/dev/sda"})
+
+                # Second tick within TTL reuses cached drives without issuing new smartctl commands
+                clock.advance(60.0)
+                backend.run_diagnostics_tick()
+                self.assertEqual(len(smart_calls), 3)
+
+                # Once drive cache exceeds TTL, get_cached_drives() returns None
+                clock.advance(300.0)
+                self.assertIsNone(backend.get_cached_drives())
+
+                # Stale hot drive snapshot (cachedAtMs older than ttlSec) must NOT re-alert after cooldown
+                # and must clear stale active drive alerts rather than treating them as current facts
+                stale_drives = {
+                    "available": True,
+                    "cachedAtMs": int((clock.wall() - 900.0) * 1000),
+                    "ttlSec": 300,
+                    "items": [{
+                        "device": "/dev/sda",
+                        "standby": False,
+                        "powerState": "active",
+                        "smartAvailable": True,
+                        "temperatureCelsius": 65.0,
+                        "smartPassed": True,
+                    }],
+                }
+                clock.advance(1000.0)
+                prev_notifs = len(notifications)
+                emitted_stale = backend.alerts.evaluate(None, stale_drives)
+                self.assertEqual(emitted_stale, [])
+                self.assertEqual(len(notifications), prev_notifs)
+                self.assertEqual(backend.alerts.status()["activeAlerts"], [])
+            finally:
+                backend.close()
+
 
 if __name__ == "__main__":
     unittest.main()
