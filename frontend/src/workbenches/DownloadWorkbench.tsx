@@ -10,6 +10,7 @@ import { useNotificationCenter } from '../components/NotificationCenterProvider'
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { validateDownloadUri } from '../utils/formValidators';
 import {
   OPERATION_POLL_INTERVAL_MS,
   extractActiveOperationFromPayload,
@@ -108,6 +109,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [uploadLimitMib, setUploadLimitMib] = useState<number>(isQb ? 20 : 30);
   const [newTaskModalOpen, setNewTaskModalOpen] = useState<boolean>(false);
   const [newTaskError, setNewTaskError] = useState<string | null>(null);
+  const [downloadUrlInvalid, setDownloadUrlInvalid] = useState<boolean>(false);
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
   const [magnetOrUrl, setMagnetOrUrl] = useState<string>('');
   const [savePath, setSavePath] = useState<string>('');
@@ -914,10 +916,13 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     }
     setNewTaskError(null);
     const trimmed = magnetOrUrl.trim();
-    if (!trimmed) {
-      setNewTaskError('请先输入下载链接。');
+    const uriCheck = validateDownloadUri(trimmed);
+    if (!uriCheck.valid) {
+      setDownloadUrlInvalid(true);
+      setNewTaskError(uriCheck.message);
       return;
     }
+    setDownloadUrlInvalid(false);
     const safeName = inferDownloadTaskName(trimmed, tasks.length + 1);
     if (!savePath.trim()) {
       setNewTaskError('请先选择 NAS 落盘保存目录。');
@@ -986,6 +991,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               className="hg-btn hg-btn-primary"
               onClick={() => {
                 setNewTaskError(null);
+                setDownloadUrlInvalid(false);
                 setNewTaskModalOpen(true);
               }}
               data-testid="download-open-new-task-btn"
@@ -1498,8 +1504,11 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                   : '输入 HTTP / HTTPS 下载链接或 magnet:? 磁力链接'
               }
               value={magnetOrUrl}
+              aria-invalid={downloadUrlInvalid ? true : undefined}
+              aria-describedby={downloadUrlInvalid && newTaskError ? 'download-new-task-error' : undefined}
               onChange={(e) => {
                 setMagnetOrUrl(e.target.value);
+                setDownloadUrlInvalid(false);
                 setNewTaskError(null);
               }}
               data-testid="download-url-input"
@@ -1532,7 +1541,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             </div>
           </div>
           {newTaskError ? (
-            <div role="alert" className="hg-modal-danger-box">{newTaskError}</div>
+            <div id="download-new-task-error" role="alert" className="hg-modal-danger-box">{newTaskError}</div>
           ) : null}
         </div>
       </HyperGlassModal>
