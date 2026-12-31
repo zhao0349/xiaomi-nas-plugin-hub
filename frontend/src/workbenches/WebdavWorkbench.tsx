@@ -8,7 +8,10 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { useToast } from '../components/NotificationCenterProvider';
-import { SegmentedControl } from '../components/SegmentedControl';
+import {
+  SegmentedControl,
+  SegmentedTabPanel,
+} from '../components/SegmentedControl';
 import {
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
@@ -706,6 +709,8 @@ export const WebdavWorkbench: React.FC = () => {
   return (
     <div className="hg-workbench-stack" data-testid="webdav-workbench">
       <SegmentedControl
+        role="tablist"
+        idPrefix="webdav-workbench"
         ariaLabel="WebDAV 工作台"
         value={page}
         onChange={(nextPage) => {
@@ -718,9 +723,20 @@ export const WebdavWorkbench: React.FC = () => {
           { id: 'remote', label: '远程访问' },
         ]}
       />
-      {page === 'share' && <WebdavSharePanel />}
-      {page === 'remote' && <WebdavRemotePanel />}
-      {page === 'transfer' && <>
+      <SegmentedTabPanel idPrefix="webdav-workbench" optionId="share" hidden={page !== 'share'}>
+        {page === 'share' ? <WebdavSharePanel /> : null}
+      </SegmentedTabPanel>
+      <SegmentedTabPanel idPrefix="webdav-workbench" optionId="remote" hidden={page !== 'remote'}>
+        {page === 'remote' ? <WebdavRemotePanel /> : null}
+      </SegmentedTabPanel>
+      <SegmentedTabPanel
+        idPrefix="webdav-workbench"
+        optionId="transfer"
+        className="hg-workbench-stack"
+        hidden={page !== 'transfer'}
+      >
+        {page === 'transfer' ? (
+          <>
       {actionError ? (
         <div className="hg-modal-danger-box" role="alert" data-testid="webdav-action-error">
           {actionError}
@@ -900,8 +916,9 @@ export const WebdavWorkbench: React.FC = () => {
           ))}
         </div>
       </section>
-
-      </>}
+          </>
+        ) : null}
+      </SegmentedTabPanel>
 
       {/* Parent Modal: WebDAV Backup Task Modal (§3.3 Nested Modal & Connection Reset Contract) */}
       <HyperGlassModal
