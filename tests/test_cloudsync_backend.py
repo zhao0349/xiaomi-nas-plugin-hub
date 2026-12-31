@@ -1066,6 +1066,9 @@ class CloudSyncBackendTest(unittest.TestCase):
                                 _send_json_resp(self, 200, {"file_id": "fld-r", "type": "folder"})
                             else:
                                 _send_json_resp(self, 200, {"file_id": "fid-r", "rapid_upload": True})
+                        elif self.path == "/adrive/v1.0/openFile/get" and body["file_id"] == "fid-r":
+                            _send_json_resp(self, 200, {"file_id": "fid-r", "type": "file", "name": "doc.txt",
+                                "size": len(b"refresh-payload"), "content_hash": hashlib.sha1(b"refresh-payload").hexdigest()})
                         else:
                             _send_json_resp(self, 404, {})
 
@@ -1466,6 +1469,9 @@ class CloudSyncBackendTest(unittest.TestCase):
                         up_names.append(fn); up_blobs[fn] = blob
                         lg_by_p.setdefault(up_p[uid], []).append({"file_id": str(body["file_id"]), "parent_file_id": up_p[uid], "name": fn, "type": "file", "size": len(blob), "content_hash_name": "sha1", "content_hash": hashlib.sha1(blob).hexdigest()})
                         _send_json_resp(self, 200, {"file_id": body["file_id"], "name": fn})
+                    elif self.path == "/adrive/v1.0/openFile/get":
+                        entry = next(f for files in lg_by_p.values() for f in files if f["file_id"] == body["file_id"])
+                        _send_json_resp(self, 200, entry)
                     else:
                         _send_json_resp(self, 404, {})
 

@@ -354,6 +354,9 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
             ({"file_id": "different"}, False),
             ({"file_id": "candidate", "size": len(content) + 1}, False),
             ({"file_id": "candidate", "content_hash": "f" * 40}, False),
+            ({"file_id": "candidate", "content_hash": sha1, "content_hash_name": "crc64"}, False),
+            ({"file_id": "candidate", "content_hash": sha1, "name": "one.bin", "file_name": "other"}, False),
+            ({"file_id": "candidate", "content_hash": sha1, "name": "one (1).bin"}, True),
             ({"file_id": "candidate", "size": len(content), "content_hash": sha1}, True),
         ]:
             with self.subTest(receipt=receipt), tempfile.TemporaryDirectory() as temp:
@@ -388,6 +391,9 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     if succeeds:
                         self.assertTrue(adapter.execute_upload(**params)["completed"])
                         self.assertFalse(factory("ali-up-one.bin").exists())
+                        manifest = guard.read_committed_upload_manifest(
+                            cloud_path="/folder", target_root_id="alipan:drive:folder", upload_state_factory=factory)
+                        self.assertEqual(manifest["one.bin"].get("remoteName"), receipt.get("name"))
                     else:
                         with self.assertRaises(cloud.CloudProviderError) as ctx:
                             adapter.execute_upload(**params)
@@ -472,248 +478,226 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
         self.assertEqual(cloud._validate_safe_remote_entry_name(" example.part ")," example.part ")
 
     def test_115_upload_confirmation_requires_matching_name_and_non_empty_sha1(self):
-        content = b"contract-payload-v1"
-        digest = hashlib.sha1(content).hexdigest().upper()
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            source = root / "source"
-            source.mkdir()
-            (source / "contract.pdf").write_bytes(content)
-            (source / "empty.txt").write_bytes(b"")
-            state = root / "state"
-            state.mkdir()
-            factory = lambda key: state / (key + ".json")
-            guard = cloud.TransferIoGuard()
-            adapter = cloud.Open115TransferAdapter(
-                api_base="https://example.invalid",
-                timeout_sec=2,
-                part_bytes=65536,
-                map_http_error=cloud.RealHttpCloudProviderGateway._map_http_error,
-            )
-
-            remote_items: list[dict[str, object]] = []
-            init_calls: list[str] = []
-            next_id = 0
-
-            def fake_request_115(method, path, _token, *, form=None, **_kwargs):
-                nonlocal next_id
-                self.assertEqual((method, path), ("POST", "/open/upload/init"))
-                assert isinstance(form, dict)
-                next_id += 1
-                fid = f"fid-{next_id}"
-                fname = str(form["file_name"])
-                fsize = int(form["file_size"])
-                fsha1 = str(form["fileid"]).upper()
-                init_calls.append(fname)
-                remote_items.append(
-                    {
-                        "fc": "1",
-                        "fid": fid,
-                        "fn": fname,
-                        "fs": fsize,
-                        "sha1": "" if fsize == 0 else fsha1,
-                    }
-                )
-                return {}, {"status": 2, "file_id": fid}
-
-            params = dict(
-                access_token="fixture",
-                host_nas_dir=source,
-                cloud_path="/Docs",
-                resume_offset_bytes=0,
-                progress_callback=lambda *_: True,
-                upload_state_factory=factory,
-                io_guard=guard,
-            )
-            manifest_args = dict(
-                cloud_path="/Docs",
-                target_root_id="115:cid-root",
-                upload_state_factory=factory,
-            )
-
-            with (
-                patch.object(adapter, "_resolve_folder_cid", return_value="cid-root"),
-                patch.object(adapter, "_list_children", side_effect=lambda *_a, **_k: list(remote_items)),
-                patch.object(adapter, "_request_115", side_effect=fake_request_115),
-            ):
-                # 1. Initial upload records remoteFileId for both files.
-                self.assertTrue(adapter.execute_upload(**params)["completed"])
-                self.assertEqual(init_calls, ["contract.pdf", "empty.txt"])
-                manifest = guard.read_committed_upload_manifest(**manifest_args)
-                self.assertEqual(manifest["contract.pdf"]["remoteFileId"], "fid-1")
-                self.assertEqual(manifest["empty.txt"]["remoteFileId"], "fid-2")
-
-                # 2. Unchanged files skip upload (including 0-byte file with omitted remote sha1).
-                init_calls.clear()
-                self.assertTrue(adapter.execute_upload(**params)["completed"])
-                self.assertEqual(init_calls, [])
-
-                # 3. Remote rename keeping the same file ID invalidates stale ledger and re-uploads.
-                remote_items[0]["fn"] = "archived_contract.pdf"
-                init_calls.clear()
-                self.assertTrue(adapter.execute_upload(**params)["completed"])
-                self.assertEqual(init_calls, ["contract.pdf"])
-                manifest = guard.read_committed_upload_manifest(**manifest_args)
-                self.assertEqual(manifest["contract.pdf"]["remoteFileId"], "fid-3")
-                self.assertEqual(manifest["empty.txt"]["remoteFileId"], "fid-2")
-
-                # 4. Non-empty remote entry with empty sha1 in by_fid branch does not skip on size alone.
-                for item in remote_items:
-                    if item["fid"] == "fid-3":
-                        item["sha1"] = ""
-                init_calls.clear()
-                self.assertTrue(adapter.execute_upload(**params)["completed"])
-                self.assertEqual(init_calls, ["contract.pdf"])
-                manifest = guard.read_committed_upload_manifest(**manifest_args)
-                self.assertEqual(manifest["contract.pdf"]["remoteFileId"], "fid-4")
-
-                # 5. by_name branch rejects empty sha1 for non-empty files while confirming 0-byte files.
-                manifest_without_fids = {
-                    k: {mk: mv for mk, mv in v.items() if mk != "remoteFileId"}
-                    for k, v in manifest.items()
-                }
-                self.assertTrue(guard.save_committed_upload_manifest(manifest_without_fids, **manifest_args))
-                remote_items[:] = [
-                    {"fc": "1", "fid": "fid-4", "fn": "contract.pdf", "fs": len(content), "sha1": ""},
-                    {"fc": "1", "fid": "fid-2", "fn": "empty.txt", "fs": 0, "sha1": ""},
-                ]
-                init_calls.clear()
-                self.assertTrue(adapter.execute_upload(**params)["completed"])
-                self.assertEqual(init_calls, ["contract.pdf"])
-                manifest = guard.read_committed_upload_manifest(**manifest_args)
-                self.assertEqual(manifest["contract.pdf"]["remoteFileId"], "fid-5")
-                self.assertEqual(manifest["contract.pdf"]["sha1"], digest)
+        self._exercise_incremental_upload(aliyun=False)
 
     def test_aliyundrive_upload_confirmation_requires_matching_name_and_non_empty_sha1(self):
-        content = b"contract-payload-v1"
-        digest = hashlib.sha1(content).hexdigest().upper()
-        with tempfile.TemporaryDirectory() as temp:
-            root = Path(temp)
-            source = root / "source"
+        self._exercise_incremental_upload(aliyun=True)
+
+    def _exercise_incremental_upload(self, *, aliyun):
+        files = {"report.txt": b"new data", "zero.txt": b""}
+        assigned = "report (1).txt" if aliyun else "report.txt"
+        digest = hashlib.sha1(files["report.txt"]).hexdigest()
+        with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as mocks:
+            source, state = Path(temp) / "source", Path(temp) / "state"
             source.mkdir()
-            (source / "contract.pdf").write_bytes(content)
-            (source / "empty.txt").write_bytes(b"")
-            state = root / "state"
             state.mkdir()
+            for name, data in files.items():
+                (source / name).write_bytes(data)
             factory = lambda key: state / (key + ".json")
             guard = cloud.TransferIoGuard()
-            adapter = cloud.AliyunDriveOpenTransferAdapter(
-                api_base="https://example.invalid",
-                timeout_sec=2,
-                part_bytes=65536,
-                map_http_error=cloud.RealHttpCloudProviderGateway._map_http_error,
-            )
-
-            remote_items: list[dict[str, object]] = []
-            create_calls: list[str] = []
+            adapter_type = cloud.AliyunDriveOpenTransferAdapter if aliyun else cloud.Open115TransferAdapter
+            adapter = adapter_type(api_base="https://example.invalid", timeout_sec=2, part_bytes=65536,
+                                   map_http_error=cloud.RealHttpCloudProviderGateway._map_http_error)
+            scope = dict(cloud_path="/", target_root_id="alipan:drive:root" if aliyun else "115:0",
+                         upload_state_factory=factory)
+            created = []
+            remote = []
             next_id = 0
 
-            def fake_post_alipan(route, _token, body, **_kwargs):
+            def create(name):
                 nonlocal next_id
-                if route.endswith("/openFile/list"):
-                    return {"items": list(remote_items), "next_marker": ""}
-                self.assertTrue(route.endswith("/openFile/create"))
                 next_id += 1
-                fid = f"ali-{next_id}"
-                fname = str(body["name"])
-                fsize = int(body["size"])
-                fsha1 = str(body["content_hash"]).upper()
-                create_calls.append(fname)
-                remote_items.append(
-                    {
-                        "type": "file",
-                        "file_id": fid,
-                        "name": fname,
-                        "size": fsize,
-                        "content_hash_name": "sha1",
-                        "content_hash": "" if fsize == 0 else fsha1,
-                    }
-                )
-                return {
-                    "file_id": fid,
-                    "rapid_upload": True,
-                    "content_hash_name": "sha1",
-                    "content_hash": fsha1,
-                }
+                created.append(name)
+                return f"new-{next_id}"
 
-            params = dict(
-                access_token="fixture",
-                host_nas_dir=source,
-                cloud_path="/Docs",
-                resume_offset_bytes=0,
-                progress_callback=lambda *_: True,
-                upload_state_factory=factory,
-                io_guard=guard,
-            )
-            manifest_args = dict(
-                cloud_path="/Docs",
-                target_root_id="alipan:drive-1:folder-root",
-                upload_state_factory=factory,
-            )
+            def post(route, _token, body, **_kw):
+                if route.endswith("/openFile/list"):
+                    return {"items": remote}
+                self.assertTrue(route.endswith("/openFile/create"))
+                self.assertEqual(body["check_name_mode"], "auto_rename")
+                name = body["name"]
+                return {"file_id": create(name), "rapid_upload": True, "size": len(files[name]),
+                        "file_name": assigned if name == "report.txt" else name,
+                        "content_hash": hashlib.sha1(files[name]).hexdigest()}
+
+            def request(method, route, _token, *, form):
+                self.assertEqual((method, route), ("POST", "/open/upload/init"))
+                self.assertEqual(form["fileid"], hashlib.sha1(files[form["file_name"]]).hexdigest().upper())
+                return {}, {"status": 2, "file_id": create(form["file_name"])}
+
+            if aliyun:
+                mocks.enter_context(patch.object(adapter, "get_default_drive_id", return_value="drive"))
+                mocks.enter_context(patch.object(adapter, "_post_alipan", side_effect=post))
+                name_key, id_key, hash_key, size_key = "name", "file_id", "content_hash", "size"
+                kind = {"type": "file"}
+            else:
+                mocks.enter_context(patch.object(adapter, "_list_children", return_value=remote))
+                mocks.enter_context(patch.object(adapter, "_request_115", side_effect=request))
+                name_key, id_key, hash_key, size_key = "fn", "fid", "sha1", "fs"
+                kind = {"fc": "1"}
+
+            def run(expected):
+                created.clear()
+                result = adapter.execute_upload(
+                    access_token="fixture", host_nas_dir=source, cloud_path="/", resume_offset_bytes=0,
+                    progress_callback=lambda *_: True, upload_state_factory=factory,
+                )
+                self.assertTrue(result["completed"])
+                self.assertEqual(created, expected)
+                return guard.read_committed_upload_manifest(**scope)
+
+            initial = run(["report.txt", "zero.txt"])
+            self.assertEqual(initial["report.txt"].get("remoteName", "report.txt"), assigned)
+            self.assertEqual(initial["report.txt"]["sha1"], digest.upper())
+            self.assertEqual(initial["zero.txt"]["remoteFileId"], "new-2")
+            report = {**kind, id_key: "new-1", name_key: assigned, size_key: len(files["report.txt"]), hash_key: digest}
+            zero = {**kind, id_key: "new-2", name_key: "zero.txt", size_key: 0}
+            remote[:] = [report, zero]
+            self.assertEqual(run([]), initial)
+
+            # A same-name decoy must not hide a rename of the recorded ID.
+            remote[:] = [{**report, name_key: "moved.txt"}, {**report, id_key: "decoy"}, zero]
+            renamed = run(["report.txt"])
+            self.assertEqual(renamed["report.txt"]["remoteFileId"], "new-3")
+            self.assertEqual(renamed["zero.txt"], initial["zero.txt"])
+            for has_id in (True, False):
+                with self.subTest(has_id=has_id):
+                    saved = {key: dict(value) for key, value in initial.items()}
+                    if not has_id:
+                        for value in saved.values():
+                            value.pop("remoteFileId")
+                    remote[:] = [report, zero]
+                    self.assertTrue(guard.save_committed_upload_manifest(saved, **scope))
+                    self.assertEqual(run([]), saved)
+                    for change in ({hash_key: ""}, {hash_key: "f" * 40}, {size_key: 0}):
+                        with self.subTest(change=change):
+                            self.assertTrue(guard.save_committed_upload_manifest(saved, **scope))
+                            remote[:] = [{**report, **change}, {**zero, hash_key: "f" * 40}]
+                            updated = run(["report.txt", "zero.txt"])
+                            self.assertEqual(updated["report.txt"]["remoteFileId"], f"new-{next_id - 1}")
+                            self.assertEqual(updated["zero.txt"]["remoteFileId"], f"new-{next_id}")
+            if aliyun:
+                # A legacy record has no proof that a different name was assigned at upload.
+                initial["report.txt"].pop("remoteName")
+                self.assertTrue(guard.save_committed_upload_manifest(initial, **scope))
+                remote[:] = [report, zero]
+                run(["report.txt"])
+
+    def test_aliyundrive_missing_rapid_hash_requires_matching_metadata_before_commit(self):
+        data = b"candidate"
+        receipt = {"file_id": "candidate", "rapid_upload": True}
+        meta = {"file_id": "candidate", "name": "item (1)", "type": "file", "size": len(data),
+                "content_hash": hashlib.sha1(data).hexdigest()}
+        for changes in ({}, {"file_id": "other"}, {"parent_file_id": "other"}, {"drive_id": "other"},
+                        {"type": "folder"}, {"size": len(data) + 1}, {"content_hash": ""}, {"status": "uploading"}):
+            with self.subTest(changes=changes), tempfile.TemporaryDirectory() as temp:
+                source = Path(temp) / "source"
+                source.mkdir()
+                (source / "item").write_bytes(data)
+                factory = lambda key: Path(temp) / (key + ".json")
+                scope = dict(cloud_path="/", target_root_id="alipan:drive:root", upload_state_factory=factory)
+                adapter = cloud.AliyunDriveOpenTransferAdapter(
+                    api_base="https://example.invalid", timeout_sec=2, part_bytes=65536,
+                    map_http_error=cloud.RealHttpCloudProviderGateway._map_http_error)
+                result = []
+
+                def post(route, _token, body, **_kw):
+                    if route.endswith("/openFile/create"):
+                        return receipt
+                    self.assertTrue(route.endswith("/openFile/get"))
+                    self.assertEqual(body["file_id"], "candidate")
+                    return {**meta, **changes}
+
+                params = dict(access_token="fixture", host_nas_dir=source, cloud_path="/", resume_offset_bytes=0,
+                              progress_callback=lambda *p: result.append(p) or True, upload_state_factory=factory)
+                with (
+                    patch.object(adapter, "get_default_drive_id", return_value="drive"),
+                    patch.object(adapter, "_post_alipan", side_effect=post) as calls,
+                ):
+                    if changes:
+                        with self.assertRaises(cloud.CloudProviderError):
+                            adapter.execute_upload(**params)
+                    else:
+                        self.assertTrue(adapter.execute_upload(**params)["completed"])
+                self.assertEqual(calls.call_count, 2)
+                self.assertEqual(result[-1][2], not changes)
+                manifest = cloud.TransferIoGuard().read_committed_upload_manifest(**scope)
+                if changes:
+                    self.assertEqual(manifest, {})
+                else:
+                    self.assertEqual(manifest["item"]["remoteName"], "item (1)")
+
+    def test_aliyundrive_assigned_name_survives_part_resume_and_journal_replay(self):
+        chunk = b"A" * cloud.TRANSFER_CHUNK_BYTES
+        data = chunk + b"end"
+        assigned = "photo (1).bin"
+        receipt = {"file_id": "uploaded", "size": len(data), "content_hash": hashlib.sha1(data).hexdigest()}
+        with tempfile.TemporaryDirectory() as temp:
+            source, state = Path(temp) / "source", Path(temp) / "state"
+            source.mkdir()
+            state.mkdir()
+            (source / "photo.bin").write_bytes(data)
+            factory = lambda key: state / (key + ".json")
+            guard = cloud.TransferIoGuard()
+            api = "http://127.0.0.1:12345"
+            adapter = cloud.AliyunDriveOpenTransferAdapter(api_base=api, timeout_sec=2,
+                part_bytes=len(chunk), map_http_error=cloud.RealHttpCloudProviderGateway._map_http_error)
+            created, parts = [], []
+
+            def post(route, _token, body, **_kw):
+                if route.endswith("/openFile/create"):
+                    created.append(body["check_name_mode"])
+                    return {"file_id": "uploaded", "upload_id": "session", "file_name": assigned,
+                            "part_info_list": [{"part_number": 1, "upload_url": api + "/first"}]}
+                if route.endswith("/openFile/getUploadUrl"):
+                    part = body["part_info_list"][0]["part_number"]
+                    self.assertIn(part, (1, 2))
+                    return {"part_info_list": [{"upload_url": f"{api}/part/{part}"}]}
+                if route.endswith("/openFile/complete"):
+                    self.assertEqual((body["file_id"], body["upload_id"]), ("uploaded", "session"))
+                    return receipt  # The completion response omits the assigned name.
+                self.assertTrue(route.endswith("/openFile/list"))
+                return {"items": [{**receipt, "type": "file", "name": assigned}]}
+
+            def put(req, **_kw):
+                parts.append(req.data.read())
+                return io.BytesIO()
+
+            def run(progress):
+                return adapter.execute_upload(access_token="fixture", host_nas_dir=source, cloud_path="/",
+                    resume_offset_bytes=0, progress_callback=progress, upload_state_factory=factory)
 
             with (
-                patch.object(adapter, "get_default_drive_id", return_value="drive-1"),
-                patch.object(adapter, "_resolve_folder_id", return_value="folder-root"),
-                patch.object(adapter, "_post_alipan", side_effect=fake_post_alipan),
+                patch.object(adapter, "get_default_drive_id", return_value="drive"),
+                patch.object(adapter, "_post_alipan", side_effect=post),
+                patch.object(cloud, "_urlopen_transfer", side_effect=put),
             ):
-                # 1. Initial upload records remoteFileId for both files.
-                self.assertTrue(adapter.execute_upload(**params)["completed"])
-                self.assertEqual(create_calls, ["contract.pdf", "empty.txt"])
-                manifest = guard.read_committed_upload_manifest(**manifest_args)
-                self.assertEqual(manifest["contract.pdf"]["remoteFileId"], "ali-1")
-                self.assertEqual(manifest["empty.txt"]["remoteFileId"], "ali-2")
-
-                # 2. Unchanged files skip upload (including 0-byte file with omitted remote sha1).
-                create_calls.clear()
-                self.assertTrue(adapter.execute_upload(**params)["completed"])
-                self.assertEqual(create_calls, [])
-
-                # 3. Remote rename keeping the same file ID invalidates stale ledger and re-uploads.
-                remote_items[0]["name"] = "archived_contract.pdf"
-                create_calls.clear()
-                self.assertTrue(adapter.execute_upload(**params)["completed"])
-                self.assertEqual(create_calls, ["contract.pdf"])
-                manifest = guard.read_committed_upload_manifest(**manifest_args)
-                self.assertEqual(manifest["contract.pdf"]["remoteFileId"], "ali-3")
-                self.assertEqual(manifest["empty.txt"]["remoteFileId"], "ali-2")
-
-                # 4. Non-empty remote entry with empty sha1 in by_fid branch does not skip on size alone.
-                for item in remote_items:
-                    if item["file_id"] == "ali-3":
-                        item["content_hash"] = ""
-                create_calls.clear()
-                self.assertTrue(adapter.execute_upload(**params)["completed"])
-                self.assertEqual(create_calls, ["contract.pdf"])
-                manifest = guard.read_committed_upload_manifest(**manifest_args)
-                self.assertEqual(manifest["contract.pdf"]["remoteFileId"], "ali-4")
-
-                # 5. by_name branch rejects empty sha1 for non-empty files while confirming 0-byte files.
-                manifest_without_fids = {
-                    k: {mk: mv for mk, mv in v.items() if mk != "remoteFileId"}
-                    for k, v in manifest.items()
-                }
-                self.assertTrue(guard.save_committed_upload_manifest(manifest_without_fids, **manifest_args))
-                remote_items[:] = [
-                    {
-                        "type": "file",
-                        "file_id": "ali-4",
-                        "name": "contract.pdf",
-                        "size": len(content),
-                        "content_hash_name": "sha1",
-                        "content_hash": "",
-                    },
-                    {
-                        "type": "file",
-                        "file_id": "ali-2",
-                        "name": "empty.txt",
-                        "size": 0,
-                        "content_hash_name": "sha1",
-                        "content_hash": "",
-                    },
-                ]
-                create_calls.clear()
-                self.assertTrue(adapter.execute_upload(**params)["completed"])
-                self.assertEqual(create_calls, ["contract.pdf"])
-                manifest = guard.read_committed_upload_manifest(**manifest_args)
-                self.assertEqual(manifest["contract.pdf"]["remoteFileId"], "ali-5")
-                self.assertEqual(manifest["contract.pdf"]["sha1"], digest)
+                scope = dict(cloud_path="/", target_root_id="alipan:drive:root", upload_state_factory=factory)
+                prior = {"photo.bin": {"size": 3, "sha1": hashlib.sha1(b"old").hexdigest(),
+                                       "driveId": "drive", "parentDirId": "root", "remoteFileId": "original"}}
+                self.assertTrue(guard.save_committed_upload_manifest(prior, **scope))
+                # Session write succeeded, but its path did not reach the partial-files header.
+                with patch.object(cloud._ShardedTransferLedger, "flush_header_if_changed", side_effect=OSError("full")):
+                    with self.assertRaises(OSError):
+                        run(lambda *_: True)
+                session = factory("ali-up-photo.bin")
+                self.assertEqual(json.loads(session.read_bytes())["remoteName"], assigned)
+                self.assertTrue(run(lambda _, offset, __: offset < len(chunk))["aborted"])
+                saved = json.loads(session.read_bytes())
+                self.assertEqual((saved["completedParts"], saved["remoteName"]), ([1], assigned))
+                with patch.dict(receipt, name="unrelated.bin"), self.assertRaises(cloud.CloudProviderError):
+                    run(lambda *_: True)
+                self.assertEqual(json.loads(session.read_bytes())["completedParts"], [1, 2])
+                with patch.object(cloud.TransferIoGuard, "append_upload_state_bytes", side_effect=OSError("full")):
+                    with self.assertRaises(OSError):
+                        run(lambda *_: True)
+                self.assertTrue(session.exists())
+                self.assertEqual(guard.read_committed_upload_manifest(**scope), prior)
+                self.assertTrue(run(lambda pct, *_: pct != 100)["aborted"])
+                self.assertFalse(session.exists())
+                ledger = guard.read_transfer_ledger(upload_state_factory=factory)
+                self.assertEqual(ledger["completedFiles"]["photo.bin"]["remoteName"], assigned)
+                self.assertTrue(run(lambda *_: True)["completed"])
+                manifest = guard.read_committed_upload_manifest(**scope)
+                self.assertEqual(manifest["photo.bin"]["remoteName"], assigned)
+                self.assertEqual((created, parts), (["auto_rename"], [chunk, b"end"]))
