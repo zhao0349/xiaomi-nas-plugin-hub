@@ -6784,6 +6784,230 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             finally:
                 svc.close()
 
+    def test_drive_incremental_reconcile_edge_cases(self) -> None:
+        """Verify cleared failures, sparse folder deletes, legacy shared-path migration, and legacy padded parent_id."""
+        blobs: dict[str, bytes] = {}
+        id_to_sha: dict[str, str] = {}
+
+        def reg_file(fid: str, pid: str, name: str, data: bytes) -> dict[str, Any]:
+            sha = hashlib.sha1(data).hexdigest()
+            blobs[sha] = data
+            id_to_sha[fid] = sha
+            return {
+                "id": fid, "parentId": pid, "type": "file", "name": name,
+                "status": "normal", "privacyStatus": "NORMAL",
+                "size": len(data), "sha1": sha, "modifyTime": 1_700_000_000_000,
+            }
+
+        def fnode(fid: str, pid: str, name: str, status: str = "normal") -> dict[str, Any]:
+            return {
+                "id": fid, "parentId": pid, "type": "folder", "name": name,
+                "status": status, "privacyStatus": "NORMAL", "modifyTime": 1_700_000_000_000,
+            }
+
+        f_ok = reg_file("f_ok", "0", "ok.txt", b"ok-content")
+        f_fail = reg_file("f_fail", "0", "retry_me.txt", b"retry-content")
+        f_sub = reg_file("f_sub", "d_sub", "nested.txt", b"nested-content")
+        f_up = reg_file("f_up", "0", "Report.txt", b"upper-report")
+        f_lo = reg_file("f_lo", "0", "report.txt", b"lower-report")
+        f_ws = reg_file("f_ws", "d_ws", "child.txt", b"ws-child")
+
+        state: dict[str, Any] = {
+            "token": "tok_1",
+            "changes": [
+                f_ok,
+                f_fail,
+                fnode("d_sparse", "0", "SparseDir"),
+                fnode("d_sub", "d_sparse", "SubDir"),
+                f_sub,
+            ],
+            "fail_ids": {"f_fail"},
+        }
+
+        class _EdgeClient:
+            def send_auto_renewal(self) -> bool:
+                return True
+
+            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                if "/drive/v2/user/records/sync" in path:
+                    return 200, {"code": 0, "data": {
+                        "hasMore": False,
+                        "syncToken": state["token"],
+                        "list": list(state["changes"]),
+                    }}
+                if "/drive/v2/user/files/download" in path:
+                    unquoted = urllib.parse.unquote(path)
+                    for fid in state["fail_ids"]:
+                        if f'"{fid}"' in unquoted:
+                            return 502, {"code": 502, "description": "temporary"}
+                    for fid, sha in id_to_sha.items():
+                        if f'"{fid}"' in unquoted:
+                            return 200, {"code": 0, "data": {"downLoads": [{"kss": {
+                                "secure_key": "",
+                                "blocks": [{"sha1": sha, "urls": [f"https://example.invalid/{sha}"]}],
+                            }}]}}
+                return 404, {"code": 404}
+
+            def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                return io.BytesIO(blobs[url.rsplit("/", 1)[-1]])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u100" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state", sandbox,
+                client_factory=lambda *_a: _EdgeClient(),
+                start_scheduler=False, start_realtime=False,
+            )
+            try:
+                aid = "acct_edge"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "edge", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
+
+                # --- Case 1: Clearing ordinary failed items reconciles on next empty-delta sync ---
+                target1 = pool / "u100" / "data" / "edge_drv_1"
+                tid1 = svc.save_task({
+                    "name": "edge1", "accountId": aid, "taskType": "drive",
+                    "targetDir": "/nas/pool0/u100/data/edge_drv_1",
+                    "driveScope": "all", "driveSyncMode": "smart", "schedule": "manual",
+                })["task"]["id"]
+
+                svc.enqueue_task(tid1, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                book = svc._get_ledger(aid)
+                self.assertEqual(book.count_failed(tid1), 1)
+                self.assertIsNone(book.get_synced_item(tid1, "f_fail"))
+                self.assertFalse((target1 / "retry_me.txt").exists())
+
+                # User clears failed list; cloud cursor must remain untouched.
+                cleared = svc.clear_failed_items(tid1)
+                self.assertEqual(cleared["cleared"], 1)
+                self.assertEqual(book.count_failed(tid1), 0)
+                self.assertEqual(book.get_cursor(tid1, service.DRIVE_SYNC_CURSOR_KEY), "tok_1")
+
+                # Download recovers; cloud has zero changes.
+                state["fail_ids"].clear()
+                state["changes"] = []
+                svc.enqueue_task(tid1, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                run = book.list_runs(task_id=tid1, limit=1)[0]
+                self.assertEqual(run["status"], "succeeded")
+                self.assertEqual(run["downloadedCount"], 1)
+                self.assertEqual((target1 / "retry_me.txt").read_bytes(), b"retry-content")
+                self.assertIsNotNone(book.get_synced_item(tid1, "f_fail"))
+
+                # Next empty-delta sync must hit the O(1) fast path again.
+                sql_log: list[str] = []
+                book._conn.set_trace_callback(sql_log.append)
+                try:
+                    svc.enqueue_task(tid1, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                finally:
+                    book._conn.set_trace_callback(None)
+                self.assertFalse([s for s in sql_log if "FROM synced_items" in s], sql_log)
+                self.assertFalse([s for s in sql_log if "FROM drive_nodes" in s], sql_log)
+
+                # --- Case 2: Sparse folder delete missing `type` marks descendants cloud_deleted ---
+                self.assertEqual((target1 / "SparseDir" / "SubDir" / "nested.txt").read_bytes(), b"nested-content")
+                self.assertFalse(book.get_synced_item(tid1, "f_sub")["cloudDeleted"])
+                state["token"] = "tok_2"
+                state["changes"] = [{"id": "d_sparse", "status": "deleted"}]  # sparse record without `type`
+                svc.enqueue_task(tid1, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue(book.get_synced_item(tid1, "f_sub")["cloudDeleted"])
+                self.assertEqual((target1 / "SparseDir" / "SubDir" / "nested.txt").read_bytes(), b"nested-content")
+
+                # --- Case 3: Legacy ledger with unmigrated shared paths splits both files before early return ---
+                target2 = pool / "u100" / "data" / "edge_drv_2"
+                tid2 = svc.save_task({
+                    "name": "edge2", "accountId": aid, "taskType": "drive",
+                    "targetDir": "/nas/pool0/u100/data/edge_drv_2",
+                    "driveScope": "all", "driveSyncMode": "smart", "schedule": "manual",
+                })["task"]["id"]
+                svc._tasks[tid2].pop("targetDirPendingEmptyCheck", None)
+                target2.mkdir(parents=True, exist_ok=True)
+                (target2 / "Report.txt").write_bytes(b"upper-report")
+                book.upsert_drive_nodes(tid2, [f_up, f_lo])
+                book.set_cursor(tid2, service.DRIVE_SYNC_CURSOR_KEY, "tok_legacy")
+                for fid, fname, raw in (("f_up", "Report.txt", b"upper-report"), ("f_lo", "report.txt", b"lower-report")):
+                    sha = hashlib.sha1(raw).hexdigest()
+                    book.record_synced_item(
+                        task_id=tid2, item_id=fid, album_id="0", is_shared=False,
+                        file_name=fname, rel_path="Report.txt", size_bytes=len(raw),
+                        sha1=sha, disk_sha1=sha, media_type="file", mime_type="", date_taken_ms=0,
+                    )
+                self.assertFalse(book.has_drive_path_segments(tid2))
+
+                state["token"] = "tok_legacy"
+                state["changes"] = []
+                svc.enqueue_task(tid2, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                up_row = book.get_synced_item(tid2, "f_up")
+                lo_row = book.get_synced_item(tid2, "f_lo")
+                self.assertIsNotNone(up_row)
+                self.assertIsNotNone(lo_row)
+                self.assertNotEqual(up_row["relPath"].lower(), lo_row["relPath"].lower())
+                self.assertEqual((target2 / up_row["relPath"]).read_bytes(), b"upper-report")
+                self.assertEqual((target2 / lo_row["relPath"]).read_bytes(), b"lower-report")
+
+                # Subsequent empty-delta sync hits fast path.
+                sql_log.clear()
+                book._conn.set_trace_callback(sql_log.append)
+                try:
+                    svc.enqueue_task(tid2, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                finally:
+                    book._conn.set_trace_callback(None)
+                self.assertFalse([s for s in sql_log if "FROM synced_items" in s], sql_log)
+                self.assertFalse([s for s in sql_log if "FROM drive_nodes" in s], sql_log)
+
+                # --- Case 4: Legacy padded parent_id normalized once on schema open, then folder rename moves child ---
+                target3 = pool / "u100" / "data" / "edge_drv_3"
+                tid3 = svc.save_task({
+                    "name": "edge3", "accountId": aid, "taskType": "drive",
+                    "targetDir": "/nas/pool0/u100/data/edge_drv_3",
+                    "driveScope": "all", "driveSyncMode": "smart", "schedule": "manual",
+                })["task"]["id"]
+                state["token"] = "tok_ws_1"
+                state["changes"] = [fnode("d_ws", "0", "OldWS"), f_ws]
+                svc.enqueue_task(tid3, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((target3 / "OldWS" / "child.txt").read_bytes(), b"ws-child")
+
+                # Simulate pre-migration legacy DB with whitespace-padded parent_id and user_version = 0
+                with book._lock:
+                    book._conn.execute(
+                        "UPDATE drive_nodes SET parent_id = ' d_ws ' WHERE task_id = ? AND node_id = 'f_ws'",
+                        (tid3,),
+                    )
+                    book._conn.execute("PRAGMA user_version = 0")
+                    book._conn.commit()
+                book.close()
+                svc._ledgers.pop(aid, None)
+
+                # Reopening ledger performs one-time normalization without per-query TRIM.
+                reopened = svc._get_ledger(aid)
+                with reopened._lock:
+                    row = reopened._conn.execute(
+                        "SELECT parent_id FROM drive_nodes WHERE task_id = ? AND node_id = 'f_ws'",
+                        (tid3,),
+                    ).fetchone()
+                    ver = int(reopened._conn.execute("PRAGMA user_version").fetchone()[0])
+                self.assertEqual(str(row["parent_id"]), "d_ws")
+                self.assertEqual(ver, 1)
+
+                state["token"] = "tok_ws_2"
+                state["changes"] = [fnode("d_ws", "0", "NewWS")]
+                svc.enqueue_task(tid3, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertFalse((target3 / "OldWS" / "child.txt").exists())
+                self.assertEqual((target3 / "NewWS" / "child.txt").read_bytes(), b"ws-child")
+                self.assertEqual(reopened.get_synced_item(tid3, "f_ws")["relPath"], "NewWS/child.txt")
+            finally:
+                svc.close()
+
     def _make_text_e2ee_payload(self, plaintext: str, app_key_bytes: bytes, app_key_ver: int = 100) -> tuple[str, dict[str, Any]]:
         import zlib
 

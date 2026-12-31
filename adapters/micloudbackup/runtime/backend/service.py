@@ -7716,6 +7716,7 @@ class MiCloudBackupService:
                         cur_token = ledger.get_cursor(task_id, DRIVE_SYNC_CURSOR_KEY)
                         if cur_token == "0":
                             cur_token = ""
+                        reconcile_token = ledger.get_drive_local_reconcile_token(task_id)
                         has_segments = ledger.has_drive_path_segments(task_id)
                         old_rows: list[dict[str, Any]] | None = None
                         if not has_segments:
@@ -7723,8 +7724,14 @@ class MiCloudBackupService:
                             if old_rows:
                                 old_nodes = ledger.list_drive_nodes(task_id)
                                 if old_nodes:
+                                    # Mark local reconciliation required before writing legacy
+                                    # path segments so shared legacy paths are reconciled at
+                                    # least once (even if this run is interrupted) before
+                                    # zero-change early return is enabled.
+                                    reconcile_token = ledger.mark_drive_local_reconcile(task_id)
                                     _drive_segment_map(ledger, task_id, old_nodes, old_rows)
                                     has_segments = ledger.has_drive_path_segments(task_id)
+                        needs_local_reconcile = bool(reconcile_token)
                         rebuilt = ledger.get_rebuild_committed(task_id)
                         try:
                             changes, next_token, truncated = sync_drive_records_ex(
@@ -7743,7 +7750,14 @@ class MiCloudBackupService:
                                 raise exc
                             cur_token = ""
 
-                        if cur_token and not truncated and not changes and has_segments and ledger.count_failed(task_id) == 0:
+                        if (
+                            cur_token
+                            and not truncated
+                            and not changes
+                            and has_segments
+                            and not needs_local_reconcile
+                            and ledger.count_failed(task_id) == 0
+                        ):
                             if not cancel_event.is_set() and next_token != cur_token:
                                 ledger.set_cursor(task_id, DRIVE_SYNC_CURSOR_KEY, next_token)
                             self._update_progress(
@@ -7764,7 +7778,17 @@ class MiCloudBackupService:
                             eligible_files: list[tuple[dict[str, Any], tuple[str, ...], str]] = []
                             has_rebuild_choices = ledger.has_rebuild_choices(task_id)
 
-                            if cur_token and has_segments:
+                            if cur_token and has_segments and not needs_local_reconcile:
+                                changed_ids = {
+                                    str(n.get("id") or "").strip()
+                                    for n in changes
+                                    if isinstance(n, dict) and str(n.get("id") or "").strip()
+                                }
+                                pre_folder_ids = {
+                                    str(n["id"])
+                                    for n in ledger.get_drive_nodes_by_ids(task_id, changed_ids)
+                                    if n.get("type") == "folder"
+                                } if changed_ids else set()
                                 if changes:
                                     ledger.upsert_drive_nodes(task_id, changes)
                                 synced_paths = ledger.list_synced_item_paths(task_id)
@@ -7774,15 +7798,10 @@ class MiCloudBackupService:
                                 shared_previous_paths = {k for k, iids in path_owners.items() if len(iids) > 1}
                                 shared_item_ids = {iid for iids in path_owners.values() if len(iids) > 1 for iid in iids}
 
-                                changed_ids = {
-                                    str(n.get("id") or "").strip()
-                                    for n in changes
-                                    if isinstance(n, dict) and str(n.get("id") or "").strip()
-                                }
                                 node_map: dict[str, dict[str, Any]] = {
                                     str(n["id"]): n for n in ledger.get_drive_nodes_by_ids(task_id, changed_ids)
                                 }
-                                changed_folder_ids = {
+                                changed_folder_ids = pre_folder_ids | {
                                     nid for nid, n in node_map.items() if n.get("type") == "folder"
                                 }
                                 if changed_folder_ids:
@@ -7950,6 +7969,8 @@ class MiCloudBackupService:
                                 )
                             if not cancel_event.is_set() and (not cur_token or next_token != cur_token):
                                 ledger.set_cursor(task_id, DRIVE_SYNC_CURSOR_KEY, next_token)
+                            if not cancel_event.is_set() and not truncated and reconcile_token:
+                                ledger.consume_drive_local_reconcile(task_id, reconcile_token)
                             if stats["failed"] > 0:
                                 status = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"
                                 label = "备份失败" if status == "failed" else "备份完成（部分失败）"

@@ -19,6 +19,7 @@ from typing import Any, Callable, Collection, Iterable
 from paths import drive_smb_name_key
 
 MAX_RUNS_RETAINED = 200
+DRIVE_LOCAL_RECONCILE_KEY = "__drive_local_reconcile__"
 _SHA1_RE = re.compile(r"[0-9a-fA-F]{40}\Z")
 REBUILD_CONFLICT_CODES = frozenset({"REBUILD_CONFLICT", "REBUILD_TYPE_CONFLICT", "REBUILD_UNKNOWN_DIGEST"})
 _REBUILD_CONFLICT_ACTIONS = ("keep_cloud", "keep_local", "keep_both")
@@ -337,6 +338,20 @@ class AccountLedger:
             rcols = {str(r[1]) for r in cur.execute("PRAGMA table_info(sync_runs)").fetchall()}
             if "local_only_report" not in rcols:
                 cur.execute("ALTER TABLE sync_runs ADD COLUMN local_only_report TEXT NOT NULL DEFAULT ''")
+            user_version = int(cur.execute("PRAGMA user_version").fetchone()[0] or 0)
+            if user_version < 1:
+                cur.execute(
+                    """
+                    UPDATE drive_nodes
+                    SET parent_id = CASE
+                        WHEN TRIM(parent_id, ' ' || char(9) || char(10) || char(13)) = '' THEN '0'
+                        ELSE TRIM(parent_id, ' ' || char(9) || char(10) || char(13))
+                    END
+                    WHERE parent_id != TRIM(parent_id, ' ' || char(9) || char(10) || char(13))
+                       OR parent_id = ''
+                    """
+                )
+                cur.execute("PRAGMA user_version = 1")
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_synced_items_item_id ON synced_items(item_id)"
             )
@@ -381,6 +396,38 @@ class AccountLedger:
         with self._lock:
             self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
             self._conn.commit()
+
+    def _mark_drive_local_reconcile_locked(self, task_id: str) -> str:
+        row = self._conn.execute(
+            "SELECT sync_tag FROM task_cursors WHERE task_id = ? AND album_id = ?",
+            (task_id, DRIVE_LOCAL_RECONCILE_KEY),
+        ).fetchone()
+        cur_val = int(row["sync_tag"]) if (row and str(row["sync_tag"]).isdigit()) else 0
+        next_val = str(cur_val + 1)
+        self._set_cursor_locked(task_id, DRIVE_LOCAL_RECONCILE_KEY, next_val)
+        return next_val
+
+    def get_drive_local_reconcile_token(self, task_id: str) -> str:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT sync_tag FROM task_cursors WHERE task_id = ? AND album_id = ?",
+                (task_id, DRIVE_LOCAL_RECONCILE_KEY),
+            ).fetchone()
+            val = str(row["sync_tag"]) if row else ""
+            return "" if val in ("", "0") else val
+
+    def mark_drive_local_reconcile(self, task_id: str) -> str:
+        with self._lock, self._conn:
+            return self._mark_drive_local_reconcile_locked(task_id)
+
+    def consume_drive_local_reconcile(self, task_id: str, token: str) -> None:
+        if not token:
+            return
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM task_cursors WHERE task_id = ? AND album_id = ? AND sync_tag = ?",
+                (task_id, DRIVE_LOCAL_RECONCILE_KEY, str(token)),
+            )
 
     def is_item_synced(self, task_id: str, item_id: str) -> bool:
         with self._lock:
@@ -805,8 +852,14 @@ class AccountLedger:
             cur = self._conn.execute("""DELETE FROM failed_items WHERE task_id = ? AND NOT EXISTS (
                 SELECT 1 FROM rebuild_choices c WHERE c.task_id=failed_items.task_id
                     AND c.item_id=failed_items.item_id AND c.action='pending_conflict')""", (task_id,))
+            removed = int(cur.rowcount or 0)
+            if removed > 0 and self._conn.execute(
+                "SELECT 1 FROM drive_nodes WHERE task_id = ? LIMIT 1",
+                (task_id,),
+            ).fetchone() is not None:
+                self._mark_drive_local_reconcile_locked(task_id)
             self._conn.commit()
-            return int(cur.rowcount or 0)
+            return removed
 
     def get_verify_probe_cursor(self, task_id: str) -> str:
         with self._lock:
@@ -926,11 +979,13 @@ class AccountLedger:
             nid = str(n.get("id") or "").strip()
             if not nid:
                 continue
+            raw_parent = n.get("parentId")
+            parent_id = str(raw_parent if raw_parent is not None else "0").strip() or "0"
             rows_to_write.append(
                 (
                     task_id,
                     nid,
-                    str(n.get("parentId") if n.get("parentId") is not None else "0"),
+                    parent_id,
                     str(n.get("type") or "file").lower(),
                     str(n.get("name") or ""),
                     str(n.get("status") or "normal").lower(),
