@@ -183,6 +183,37 @@ export interface PluginInfoDetail {
   storage: PluginStorageInfo | null;
 }
 
+export type PluginServiceAction = 'start' | 'stop' | 'restart';
+
+export interface ServiceStatusDescriptor {
+  state: 'active' | 'inactive' | 'failed' | 'activating' | 'deactivating';
+  label: string;
+  tone: BadgeTone;
+}
+
+export function normalizeServiceStatus(raw?: string | null): string {
+  return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+}
+
+export function describeServiceStatus(raw?: string | null): ServiceStatusDescriptor | null {
+  const status = normalizeServiceStatus(raw);
+  switch (status) {
+    case 'active':
+    case 'reloading':
+      return { state: 'active', label: '运行中', tone: 'ok' };
+    case 'activating':
+      return { state: 'activating', label: '启动中', tone: 'warn' };
+    case 'deactivating':
+      return { state: 'deactivating', label: '停止中', tone: 'warn' };
+    case 'inactive':
+      return { state: 'inactive', label: '已停止', tone: 'standby' };
+    case 'failed':
+      return { state: 'failed', label: '运行异常', tone: 'danger' };
+    default:
+      return null;
+  }
+}
+
 export interface CatalogPackage {
   extension?: ExtensionMetadata | null;
   id: string;
@@ -200,6 +231,7 @@ export interface CatalogPackage {
   status: PluginLifecycleStatus;
   statusLabel: string;
   managed: boolean;
+  serviceStatus?: string | null;
   port: number | string;
   summary: string;
   icon: string;
@@ -264,6 +296,7 @@ export interface PluginCardViewModel {
   id: string;
   badgeLabel: string;
   badgeTone: BadgeTone;
+  serviceBadge: ServiceStatusDescriptor | null;
   versionLineText: string;
   versionInlineAction: VersionInlineAction;
   footer: FooterActionConfig;
@@ -291,6 +324,7 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
         id: pkg.id,
         badgeLabel: pkg.statusLabel || (retainedOnly ? '已卸载 · 保留数据' : '未安装'),
         badgeTone: retainedOnly ? 'standby' : 'neutral',
+        serviceBadge: null,
         versionLineText: retainedOnly
           ? pkg.residualData?.highestVersion
             ? `留存数据来源 ${pkg.residualData.highestVersion}`
@@ -307,11 +341,13 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
       };
     }
 
-    case 'installed':
+    case 'installed': {
+      const svc = describeServiceStatus(pkg.serviceStatus);
       return {
         id: pkg.id,
-        badgeLabel: pkg.statusLabel || '已安装',
-        badgeTone: 'ok',
+        badgeLabel: svc ? svc.label : pkg.statusLabel || '已安装',
+        badgeTone: svc ? svc.tone : 'ok',
+        serviceBadge: null,
         versionLineText: `当前 ${pkg.installedVersion ?? pkg.version} · 端口 ${pkg.port}`,
         versionInlineAction: { kind: 'none' },
         footer: {
@@ -322,12 +358,15 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
           uninstallLabel: '卸载',
         },
       };
+    }
 
-    case 'update_available':
+    case 'update_available': {
+      const svc = describeServiceStatus(pkg.serviceStatus);
       return {
         id: pkg.id,
         badgeLabel: pkg.statusLabel || '有新版可升级',
         badgeTone: 'warn',
+        serviceBadge: svc,
         versionLineText: `当前 ${pkg.installedVersion ?? '旧版'} → ${pkg.version} · 端口 ${pkg.port}`,
         versionInlineAction: {
           kind: 'upgrade',
@@ -342,12 +381,14 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
           uninstallLabel: '卸载',
         },
       };
+    }
 
     case 'external':
       return {
         id: pkg.id,
         badgeLabel: pkg.statusLabel || '外部安装',
         badgeTone: 'standby',
+        serviceBadge: null,
         versionLineText: `检测到版本 ${pkg.installedVersion ?? pkg.version} · 端口 ${pkg.port}`,
         versionInlineAction: { kind: 'none' },
         footer: {
@@ -359,10 +400,12 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
 
     case 'entry_missing': {
       const missingReason = pkg.statusLabel || '入口已移除';
+      const svc = describeServiceStatus(pkg.serviceStatus);
       return {
         id: pkg.id,
         badgeLabel: missingReason,
         badgeTone: 'warn',
+        serviceBadge: svc,
         versionLineText: `当前 ${pkg.installedVersion ?? pkg.version} · ${missingReason}`,
         versionInlineAction: pkg.marketPackageAvailable === false ? { kind: 'none' } : {
           kind: 'redeploy',
@@ -601,6 +644,18 @@ export function formatHubOperationSuccessToast(
   }
   if (op.kind === 'plugin_install' && opts?.pluginName?.trim()) {
     return `${opts.pluginName.trim()} 已部署完成`;
+  }
+  if (op.kind === 'plugin_start') {
+    const name = opts?.pluginName?.trim() || op.target;
+    return `已启动「${name}」服务`;
+  }
+  if (op.kind === 'plugin_stop') {
+    const name = opts?.pluginName?.trim() || op.target;
+    return `已停止「${name}」服务`;
+  }
+  if (op.kind === 'plugin_restart') {
+    const name = opts?.pluginName?.trim() || op.target;
+    return `已重启「${name}」服务`;
   }
   return `${op.title} 已完成`;
 }

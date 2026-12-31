@@ -2,13 +2,22 @@ import { useMenuKeyboard } from '../lib/useMenuKeyboard';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   derivePluginCardModel,
+  normalizeServiceStatus,
   type CatalogPackage,
+  type PluginServiceAction,
 } from '../lib/pluginCardState';
 import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
 import { PluginInstallButton } from './PluginInstallButton';
 import type { OperationSnapshot } from '../lib/operationState';
 
-export type PluginCardBusyAction = 'install' | 'uninstall' | 'clean_data' | 'projection' | 'cache' | null;
+export type PluginCardBusyAction =
+  | 'install'
+  | 'uninstall'
+  | 'clean_data'
+  | 'projection'
+  | 'cache'
+  | PluginServiceAction
+  | null;
 
 export interface PluginCardProps {
   pkg: CatalogPackage;
@@ -20,6 +29,7 @@ export interface PluginCardProps {
   onInstallOrUpdate: (pkg: CatalogPackage) => void;
   onRequestUninstall: (pkg: CatalogPackage, triggerId: string) => void;
   onRequestCleanData?: (pkg: CatalogPackage, triggerId: string) => void;
+  onControlService?: (pkg: CatalogPackage, action: PluginServiceAction) => void;
   onToggleProjection: (pkg: CatalogPackage, nextEnabled: boolean) => void;
   onCheckUpdate?: (pkg: CatalogPackage, triggerId: string) => void;
   onSetUpdateIgnore?: (pkg: CatalogPackage, mode: 'none' | 'version' | 'all') => void;
@@ -64,6 +74,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
   onInstallOrUpdate,
   onRequestUninstall,
   onRequestCleanData,
+  onControlService,
   onToggleProjection,
   onCheckUpdate,
   onSetUpdateIgnore,
@@ -81,9 +92,25 @@ export const PluginCard: React.FC<PluginCardProps> = ({
   const isInstalling = busyAction === 'install';
   const isUninstalling = busyAction === 'uninstall';
   const isCleaningData = busyAction === 'clean_data';
-  const isMenuBusy = busyAction === 'projection' || busyAction === 'cache';
+  const isServiceBusy = busyAction === 'start' || busyAction === 'stop' || busyAction === 'restart';
+  const isMenuBusy = busyAction === 'projection' || busyAction === 'cache' || isServiceBusy;
   const isAnyBusy = busyAction !== null;
   const lifecycleLocked = isAnyBusy || hostLifecycleBusy;
+  const normalizedSvcStatus = normalizeServiceStatus(pkg.serviceStatus);
+  const canControlService = Boolean(
+    pkg.managed && pkg.installedVersion && vm.footer.layout === 'managed-active' && onControlService,
+  );
+  const showStartMenuItem =
+    canControlService &&
+    normalizedSvcStatus !== 'active' &&
+    normalizedSvcStatus !== 'reloading' &&
+    normalizedSvcStatus !== 'activating';
+  const showStopMenuItem =
+    canControlService &&
+    normalizedSvcStatus !== 'inactive' &&
+    normalizedSvcStatus !== 'failed' &&
+    normalizedSvcStatus !== 'deactivating';
+  const showRestartMenuItem = canControlService;
   const menuTriggerId = `hg-card-menu-trigger-${pkg.id}`;
   const infoBtnId = `hg-plugin-info-trigger-${pkg.id}`;
   const uninstallBtnId = `hg-uninstall-trigger-${pkg.id}`;
@@ -121,6 +148,63 @@ export const PluginCard: React.FC<PluginCardProps> = ({
           onKeyDown={menuKeys.onMenuKeyDown}
           aria-label={`${pkg.name} 操作菜单`}
         >
+          {canControlService && (
+            <>
+              {showStartMenuItem && (
+                <button
+                  id={`hg-service-start-${pkg.id}`}
+                  type="button"
+                  role="menuitem"
+                  tabIndex={-1}
+                  className="hg-card-menu-item"
+                  disabled={lifecycleLocked}
+                  onClick={() => {
+                    menuKeys.close();
+                    onControlService?.(pkg, 'start');
+                  }}
+                >
+                  <HyperGlassIcon name="play" size={15} />
+                  <span>启动服务</span>
+                </button>
+              )}
+              {showRestartMenuItem && (
+                <button
+                  id={`hg-service-restart-${pkg.id}`}
+                  type="button"
+                  role="menuitem"
+                  tabIndex={-1}
+                  className="hg-card-menu-item"
+                  disabled={lifecycleLocked}
+                  onClick={() => {
+                    menuKeys.close();
+                    onControlService?.(pkg, 'restart');
+                  }}
+                >
+                  <HyperGlassIcon name="refresh" size={15} />
+                  <span>重启服务</span>
+                </button>
+              )}
+              {showStopMenuItem && (
+                <button
+                  id={`hg-service-stop-${pkg.id}`}
+                  type="button"
+                  role="menuitem"
+                  tabIndex={-1}
+                  className="hg-card-menu-item"
+                  disabled={lifecycleLocked}
+                  onClick={() => {
+                    menuKeys.close();
+                    onControlService?.(pkg, 'stop');
+                  }}
+                >
+                  <HyperGlassIcon name="stop-square" size={15} />
+                  <span>停止服务</span>
+                </button>
+              )}
+              <div className="hg-card-menu-divider" role="separator" />
+            </>
+          )}
+
           {opts.showPin && (
             <button
               id={`hg-projection-toggle-${pkg.id}`}
@@ -326,9 +410,22 @@ export const PluginCard: React.FC<PluginCardProps> = ({
         <div className="hg-plugin-head-meta">
           <div className="hg-plugin-title-row">
             <h3 className="hg-plugin-title">{pkg.name}</h3>
-            <span className={`hg-status-label hg-tone-${vm.badgeTone}`}>
-              {vm.badgeLabel}
-            </span>
+            <div className="hg-status-badges">
+              {vm.serviceBadge && (
+                <span
+                  className={`hg-status-label hg-tone-${vm.serviceBadge.tone}`}
+                  data-service-status={vm.serviceBadge.state}
+                >
+                  {vm.serviceBadge.label}
+                </span>
+              )}
+              <span
+                className={`hg-status-label hg-tone-${vm.badgeTone}`}
+                data-service-status={!vm.serviceBadge && pkg.managed ? normalizedSvcStatus || undefined : undefined}
+              >
+                {vm.badgeLabel}
+              </span>
+            </div>
           </div>
 
           <div className="hg-plugin-kicker">

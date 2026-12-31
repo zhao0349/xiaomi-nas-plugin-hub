@@ -528,3 +528,78 @@ test('buildPluginMetadataRows shows factual author/license/source metadata witho
 
   assert.deepEqual(buildPluginMetadataRows(null, false), { fields: [], sourceUrl: null });
 });
+
+test('derivePluginCardModel maps active, inactive, failed, and transitional serviceStatus while preserving upgrade indicators', () => {
+  const baseInstalled = samplePackages[0];
+  const runningVm = derivePluginCardModel({ ...baseInstalled, serviceStatus: 'active' });
+  assert.equal(runningVm.badgeLabel, '运行中');
+  assert.equal(runningVm.badgeTone, 'ok');
+  assert.equal(runningVm.serviceBadge, null);
+
+  const stoppedVm = derivePluginCardModel({ ...baseInstalled, serviceStatus: 'inactive' });
+  assert.equal(stoppedVm.badgeLabel, '已停止');
+  assert.equal(stoppedVm.badgeTone, 'standby');
+  assert.equal(stoppedVm.serviceBadge, null);
+
+  const failedVm = derivePluginCardModel({ ...baseInstalled, serviceStatus: 'failed' });
+  assert.equal(failedVm.badgeLabel, '运行异常');
+  assert.equal(failedVm.badgeTone, 'danger');
+  assert.equal(failedVm.serviceBadge, null);
+
+  const unknownVm = derivePluginCardModel({ ...baseInstalled, serviceStatus: 'unknown' });
+  assert.equal(unknownVm.badgeLabel, '已安装');
+  assert.equal(unknownVm.badgeTone, 'ok');
+
+  // update_available preserves upgrade badge and inline upgrade action alongside live serviceBadge
+  const updateStoppedVm = derivePluginCardModel({ ...samplePackages[1], serviceStatus: 'inactive' });
+  assert.equal(updateStoppedVm.badgeLabel, '可升级');
+  assert.equal(updateStoppedVm.badgeTone, 'warn');
+  assert.equal(updateStoppedVm.versionInlineAction.kind, 'upgrade');
+  assert.deepEqual(updateStoppedVm.serviceBadge, { state: 'inactive', label: '已停止', tone: 'standby' });
+
+  const updateFailedVm = derivePluginCardModel({ ...samplePackages[1], serviceStatus: 'failed' });
+  assert.equal(updateFailedVm.badgeTone, 'warn');
+  assert.deepEqual(updateFailedVm.serviceBadge, { state: 'failed', label: '运行异常', tone: 'danger' });
+
+  // PluginCard renders both badges for update_available + serviceStatus and keeps external read-only
+  const html = renderToStaticMarkup(
+    React.createElement(PluginCard, {
+      pkg: { ...samplePackages[1], serviceStatus: 'failed' },
+      iconUrl: '',
+      busyAction: null,
+      onCancelDownload: async () => {},
+      onInstallOrUpdate: () => {},
+      onRequestUninstall: () => {},
+      onControlService: () => {},
+      onToggleProjection: () => {},
+      onOpenInfo: () => {},
+      onOpenPlugin: () => {},
+      onShowSignature: () => {},
+    }),
+  );
+  assert.match(html, /运行异常/);
+  assert.match(html, /可升级/);
+
+  // Service operation success toasts
+  assert.equal(
+    formatHubOperationSuccessToast(
+      { kind: 'plugin_start', target: 'dockerctl', title: '启动插件 dockerctl' },
+      { pluginName: 'Docker 控制台' },
+    ),
+    '已启动「Docker 控制台」服务',
+  );
+  assert.equal(
+    formatHubOperationSuccessToast(
+      { kind: 'plugin_stop', target: 'dockerctl', title: '停止插件 dockerctl' },
+      { pluginName: 'Docker 控制台' },
+    ),
+    '已停止「Docker 控制台」服务',
+  );
+  assert.equal(
+    formatHubOperationSuccessToast(
+      { kind: 'plugin_restart', target: 'dockerctl', title: '重启插件 dockerctl' },
+      { pluginName: 'Docker 控制台' },
+    ),
+    '已重启「Docker 控制台」服务',
+  );
+});

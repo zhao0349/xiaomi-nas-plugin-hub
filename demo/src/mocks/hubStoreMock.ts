@@ -589,6 +589,7 @@ export class HubStoreMock implements DemoEndpointHandler {
   private packages: CatalogPackage[] = [];
   private officialApps: OfficialAppItem[] = [];
   private cacheClearedByPlugin = new Set<string>();
+  private serviceStatusByPlugin = new Map<string, string>();
   private logSettings: LogSettings = { level: 'INFO', maxFileMiB: 1 };
   private hubVersion = '1.6.1';
   private hubLatestVersion = '1.6.2';
@@ -700,6 +701,7 @@ export class HubStoreMock implements DemoEndpointHandler {
       { id: 'mi-dlna', name: '媒体服务 (DLNA)', status: 'stopped', healthy: false, installed: true, version: '1.9.4', system: true },
     ];
     this.cacheClearedByPlugin.clear();
+    this.serviceStatusByPlugin.clear();
     if (this.batchTimer !== null) {
       clearTimeout(this.batchTimer);
       this.batchTimer = null;
@@ -965,7 +967,7 @@ export class HubStoreMock implements DemoEndpointHandler {
           ? 'not_installed'
           : pkg.status === 'entry_missing'
             ? '部署文件缺失（待修复）'
-            : 'running (active)',
+            : (this.serviceStatusByPlugin.get(pkg.id) ?? 'active'),
       unixSocket:
         isManagedInstalled && (pkg.id === 'songloft' || pkg.id === 'webdav')
           ? `/run/xmhub/${pkg.id}.sock`
@@ -1654,7 +1656,16 @@ export class HubStoreMock implements DemoEndpointHandler {
         ok: true,
         catalog: {
           categories: CATEGORIES,
-          packages: this.packages.map((pkg) => this.applyIgnoreToPackage(pkg)),
+          packages: this.packages.map((pkg) => {
+            const next = this.applyIgnoreToPackage(pkg);
+            if (next.managed && next.installedVersion) {
+              return {
+                ...next,
+                serviceStatus: this.serviceStatusByPlugin.get(next.id) ?? 'active',
+              };
+            }
+            return next;
+          }),
           officialApps: this.officialApps,
         },
         operations: [],
@@ -1951,6 +1962,26 @@ export class HubStoreMock implements DemoEndpointHandler {
       const pkg = this.packages.find((x) => x.id === id);
       if (!pkg) return errorResponse('未找到插件元信息', 404);
       return jsonResponse({ ok: true, plugin: this.buildPluginInfo(pkg) });
+    }
+    if ((p === '/api/plugin/start' || p === '/api/plugin/stop' || p === '/api/plugin/restart') && req.method === 'POST') {
+      const action = p.slice('/api/plugin/'.length) as 'start' | 'stop' | 'restart';
+      const body = req.bodyJson<{ id?: string }>();
+      const pkg = this.packages.find((x) => x.id === body.id);
+      if (!pkg) return errorResponse('未找到目标插件', 404, { errorCode: 'PLUGIN_NOT_FOUND' });
+      if (!pkg.managed || pkg.status === 'not_installed' || pkg.status === 'external') {
+        return errorResponse(`插件 ${pkg.id} 未由社区插件中心托管安装，无法执行服务控制。`, 400, {
+          errorCode: 'PLUGIN_NOT_MANAGED',
+        });
+      }
+      const nextStatus = action === 'stop' ? 'inactive' : 'active';
+      this.serviceStatusByPlugin.set(pkg.id, nextStatus);
+      return jsonResponse({
+        ok: true,
+        id: pkg.id,
+        action,
+        service: `xmhub-${pkg.id}.service`,
+        serviceStatus: nextStatus,
+      });
     }
     if (p === '/api/plugin/clear-cache' && req.method === 'POST') {
       const body = req.bodyJson<{ id?: string }>();
