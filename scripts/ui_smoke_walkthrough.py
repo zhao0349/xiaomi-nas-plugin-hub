@@ -298,7 +298,20 @@ AUDIT_PROBE_JS = r"""
   const contrastRatio = (c1, c2) => (Math.max(lum(c1), lum(c2)) + 0.05) / (Math.min(lum(c1), lum(c2)) + 0.05);
   const effectiveBg = (el) => {
     const layers = []; let cur = el;
-    while (cur && cur.nodeType === 1) { const bg = parseRgba(getComputedStyle(cur).backgroundColor); if (bg[3] > 0) layers.push(bg); if (bg[3] >= 0.999) break; cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null; }
+    const segItem = el.closest && el.closest('.hg-segmented-item.is-selected, .hg-segmented-item.is-active, .hg-segmented-btn.is-selected, .hg-segmented-btn.is-active');
+    const segGroup = segItem && segItem.closest('.hg-segmented.has-sliding-thumb, .hg-segmented-group.has-sliding-thumb');
+    const thumb = segGroup && segGroup.querySelector(':scope > .hg-sliding-thumb');
+    const thumbBg = thumb ? parseRgba(getComputedStyle(thumb).backgroundColor) : null;
+    while (cur && cur.nodeType === 1) {
+      const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+      if (bg[3] > 0) layers.push(bg);
+      if (bg[3] >= 0.999) break;
+      if (cur === segItem && thumbBg && thumbBg[3] > 0) {
+        layers.push(thumbBg);
+        if (thumbBg[3] >= 0.999) break;
+      }
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
     const rootBg = parseRgba(getComputedStyle((el.ownerDocument && el.ownerDocument.body) || document.body).backgroundColor);
     let acc = rootBg[3] > 0 ? rootBg : [242,245,249,1];
     for (let i = layers.length - 1; i >= 0; i--) acc = blend(layers[i], acc);
@@ -328,7 +341,7 @@ AUDIT_PROBE_JS = r"""
       if (el.tagName === 'BUTTON' && getComputedStyle(el).overflowX === 'hidden' && el.scrollWidth > el.clientWidth + 2) clippedButtons.push({ text: el.textContent?.trim().slice(0, 40) });
     }
     for (const dlg of root.querySelectorAll('[role="dialog"]')) { if (isVisible(dlg) && dlg.getAttribute('aria-modal') !== 'true') unlabeledControls.push({ tag: 'dialog-missing-aria-modal' }); }
-    for (const sel of ['.hg-brand-title', '.hg-plugin-title', '.hg-plugin-summary', '.hg-status-label', '.hg-dm-card-label', '.hg-dm-card-sub', '.hg-dm-status-pill', '.hg-field-label', '.hg-btn', '.hg-official-normal-label', '.hg-official-count-btn', '.hg-official-abnormal-pill']) {
+    for (const sel of ['.hg-brand-title', '.hg-plugin-title', '.hg-plugin-summary', '.hg-status-label', '.hg-dm-card-label', '.hg-dm-card-sub', '.hg-dm-status-pill', '.hg-field-label', '.hg-btn', '.hg-official-normal-label', '.hg-official-count-btn', '.hg-official-abnormal-pill', '.hg-segmented-item.is-selected .hg-segmented-count', '.hg-chart-readout-val', '.hg-nvr-cal-day.is-selected', '.hg-nvr-dates-rail button[aria-pressed=true]']) {
       const n = root.querySelector(sel); if (!n || !isVisible(n)) continue;
       const bg = effectiveBg(n), fg = blend(parseRgba(getComputedStyle(n).color), bg), fs = parseFloat(getComputedStyle(n).fontSize || '14');
       const ratio = Number(contrastRatio(fg, bg).toFixed(2)), minRatio = fs >= 18 ? 3.0 : 4.5;
