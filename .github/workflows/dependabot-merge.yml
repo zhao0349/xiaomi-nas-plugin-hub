@@ -1,4 +1,4 @@
-name: Merge Windows Dependabot updates
+name: Auto-merge Dependabot updates
 
 on:
   workflow_run:
@@ -13,12 +13,17 @@ jobs:
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
-      startsWith(github.event.workflow_run.head_branch, 'dependabot/pip/companion/pcbackup/') &&
+      (
+        startsWith(github.event.workflow_run.head_branch, 'dependabot/pip/companion/pcbackup/') ||
+        startsWith(github.event.workflow_run.head_branch, 'dependabot/npm_and_yarn/') ||
+        startsWith(github.event.workflow_run.head_branch, 'dependabot/github_actions/')
+      ) &&
       github.event.workflow_run.pull_requests[0].number != null
     concurrency:
-      group: merge-windows-dependabot-main
+      group: merge-dependabot-main
       queue: max
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       pull-requests: write
@@ -34,15 +39,179 @@ jobs:
       - name: Merge the tested dependency update
         shell: bash
         run: |
-          pr=$(gh pr view "$PR_NUMBER" --json author,baseRefName,files,headRefOid,isCrossRepository,state)
-          if ! jq -e --arg sha "$TESTED_SHA" '
-            .state == "OPEN" and .author.login == "app/dependabot" and
-            .baseRefName == "main" and .isCrossRepository == false and .headRefOid == $sha and
-            [.files[].path] == ["companion/pcbackup/requirements-build.txt"]
-          ' <<< "$pr" >/dev/null; then
-            echo "PR is no longer eligible for automatic merge."
+          set -euo pipefail
+
+          pr=$(gh pr view "$PR_NUMBER" --json author,baseRefName,body,files,headRefName,headRefOid,isCrossRepository,state,title)
+
+          if ! PR_JSON="$pr" python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          pr = json.loads(os.environ["PR_JSON"])
+          tested_sha = os.environ["TESTED_SHA"]
+
+          def reject(reason: str) -> None:
+              print(f"Skipping automatic merge: {reason}")
+              sys.exit(1)
+
+          if pr.get("state") != "OPEN":
+              reject(f"PR state is {pr.get('state')!r}, expected 'OPEN'.")
+          if (pr.get("author") or {}).get("login") != "app/dependabot":
+              reject(f"PR author is {(pr.get('author') or {}).get('login')!r}, expected 'app/dependabot'.")
+          if pr.get("baseRefName") != "main":
+              reject(f"Base branch is {pr.get('baseRefName')!r}, expected 'main'.")
+          if pr.get("isCrossRepository") is not False:
+              reject("Cross-repository PRs are not eligible for automatic merge.")
+          if pr.get("headRefOid") != tested_sha:
+              reject("PR head SHA does not match the tested workflow_run commit.")
+
+          branch = pr.get("headRefName") or ""
+          files = [f["path"] for f in (pr.get("files") or []) if "path" in f]
+          if not files:
+              reject("PR has no changed files.")
+
+          SAFE_NPM_FILES = {
+              "package.json",
+              "package-lock.json",
+          }
+          SAFE_ACTION_WORKFLOW_FILES = {
+              ".github/workflows/ci.yml",
+              ".github/workflows/codeql.yml",
+              ".github/workflows/dependency-review.yml",
+              ".github/workflows/deploy-demo-pages.yml",
+              ".github/workflows/mirror-cnb.yml",
+              ".github/workflows/update-catalog-mirrors.yml",
+          }
+
+          SEMVER_RE = re.compile(r"^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?$")
+          SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+          TITLE_BUMP_RE = re.compile(
+              r"^Bump\s+\S+\s+from\s+(\S+)\s+to\s+(\S+)(?:\s+in\s+the\s+.+\s+group)?$",
+              re.IGNORECASE,
+          )
+          CHANGE_ARROW_RE = re.compile(r"`([^`]+)`\s*->\s*`([^`]+)`")
+
+          def is_minor_or_patch_semver(old_ver: str, new_ver: str) -> bool:
+              m_old = SEMVER_RE.match(old_ver.strip())
+              m_new = SEMVER_RE.match(new_ver.strip())
+              if not m_old or not m_new:
+                  return False
+              old_major = int(m_old.group(1))
+              new_major = int(m_new.group(1))
+              if old_major != new_major:
+                  return False
+              if m_old.group(2) is None or m_new.group(2) is None:
+                  return False
+              old_minor = int(m_old.group(2))
+              new_minor = int(m_new.group(2))
+              old_patch = int(m_old.group(3) or 0)
+              new_patch = int(m_new.group(3) or 0)
+              if old_major == 0 and old_minor != new_minor:
+                  return False
+              return (new_minor, new_patch) > (old_minor, old_patch)
+
+          def verify_minor_or_patch_update(title: str, body: str) -> None:
+              table_rows = []
+              in_table = False
+              for raw_line in (body or "").splitlines():
+                  line = raw_line.strip()
+                  if re.match(r"^\|\s*Package\s*\|\s*Update\s*\|\s*Change\s*\|$", line, re.IGNORECASE):
+                      in_table = True
+                      continue
+                  if in_table:
+                      if not line.startswith("|"):
+                          break
+                      cells = [c.strip() for c in line.strip("|").split("|")]
+                      if len(cells) >= 3 and all(re.fullmatch(r":?-+:?", c) for c in cells[:3]):
+                          continue
+                      if len(cells) < 3:
+                          reject(f"Malformed Dependabot summary table row: {line!r}")
+                      table_rows.append((cells[0], cells[1].lower(), cells[2]))
+
+              title_match = TITLE_BUMP_RE.match((title or "").strip())
+
+              if not table_rows and not title_match:
+                  reject(f"Unable to verify update type from PR title {title!r} or summary table.")
+
+              if title_match:
+                  old_ver, new_ver = title_match.group(1), title_match.group(2)
+                  if not is_minor_or_patch_semver(old_ver, new_ver):
+                      reject(f"Title version transition {old_ver!r} -> {new_ver!r} is not a verified minor/patch bump.")
+
+              for pkg, update_type, change in table_rows:
+                  if update_type not in {"patch", "minor"}:
+                      reject(f"Update type {update_type!r} for {pkg!r} is not in allowlist ('patch', 'minor').")
+                  change_match = CHANGE_ARROW_RE.search(change)
+                  if not change_match:
+                      reject(f"Unable to parse version change {change!r} for {pkg!r}.")
+                  old_ref, new_ref = change_match.group(1).strip(), change_match.group(2).strip()
+                  if SHA_RE.fullmatch(old_ref) and SHA_RE.fullmatch(new_ref):
+                      continue
+                  if not is_minor_or_patch_semver(old_ref, new_ref):
+                      reject(f"Table version transition {old_ref!r} -> {new_ref!r} for {pkg!r} is not a verified minor/patch bump.")
+
+          if branch.startswith("dependabot/pip/companion/pcbackup/"):
+              if files != ["companion/pcbackup/requirements-build.txt"]:
+                  reject(f"Unexpected files for pip PR: {files!r}")
+              print("Eligible pip Dependabot PR verified.")
+          elif branch.startswith("dependabot/npm_and_yarn/"):
+              disallowed = [f for f in files if f not in SAFE_NPM_FILES]
+              if disallowed:
+                  reject(f"Disallowed files for npm PR: {disallowed!r}")
+              verify_minor_or_patch_update(pr.get("title") or "", pr.get("body") or "")
+              print("Eligible npm minor/patch Dependabot PR verified.")
+          elif branch.startswith("dependabot/github_actions/"):
+              disallowed = [f for f in files if f not in SAFE_ACTION_WORKFLOW_FILES]
+              if disallowed:
+                  reject(f"Disallowed files for github-actions PR: {disallowed!r}")
+              verify_minor_or_patch_update(pr.get("title") or "", pr.get("body") or "")
+              print("Eligible github-actions minor/patch Dependabot PR verified.")
+          else:
+              reject(f"Branch {branch!r} is outside the auto-merge allowlist.")
+          PY
+          then
             exit 0
           fi
 
           gh pr checks "$PR_NUMBER" --watch --fail-fast --interval 15
+
+          checks_json=$(gh pr view "$PR_NUMBER" --json statusCheckRollup)
+          CHECKS_JSON="$checks_json" python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          rollup = json.loads(os.environ["CHECKS_JSON"]).get("statusCheckRollup") or []
+          required_checks = {
+              "Classify changes and check documentation",
+              "Dependency review",
+          }
+          passed_required = set()
+
+          for item in rollup:
+              typename = item.get("__typename")
+              if typename == "CheckRun":
+                  name = item.get("name") or ""
+                  status = (item.get("status") or "").upper()
+                  conclusion = (item.get("conclusion") or "").upper()
+                  if status != "COMPLETED":
+                      sys.exit(f"CheckRun {name!r} is not completed (status={status!r}).")
+                  if conclusion not in {"SUCCESS", "SKIPPED", "NEUTRAL"}:
+                      sys.exit(f"CheckRun {name!r} did not succeed (conclusion={conclusion!r}).")
+                  if name in required_checks and conclusion == "SUCCESS":
+                      passed_required.add(name)
+              elif typename == "StatusContext":
+                  context = item.get("context") or ""
+                  state = (item.get("state") or "").upper()
+                  if state != "SUCCESS":
+                      sys.exit(f"StatusContext {context!r} is not SUCCESS (state={state!r}).")
+
+          missing = sorted(required_checks - passed_required)
+          if missing:
+              sys.exit(f"Missing required passing checks: {missing!r}")
+          print("All required checks passed:", sorted(passed_required))
+          PY
+
           gh pr merge "$PR_NUMBER" --merge --match-head-commit "$TESTED_SHA"
