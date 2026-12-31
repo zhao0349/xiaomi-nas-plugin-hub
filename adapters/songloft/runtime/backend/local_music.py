@@ -108,7 +108,7 @@ class LocalMusic:
             if player is None:
                 player = self.players[device.id] = LocalPlayer(device, self._media_url)
         if player.device != device:
-            with player.lock:
+            with player._state_lock:
                 player.device = device
         return player
 
