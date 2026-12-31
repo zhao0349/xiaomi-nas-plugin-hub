@@ -472,4 +472,17 @@ test('ToastBanner maps tones to semantic classes, icons, and ARIA live-region ro
   assert.ok(errorHtml.includes('role="alert"'));
   assert.ok(errorHtml.includes('aria-live="assertive"'));
   assert.ok(errorHtml.includes('M10.3 4.2L2.8 17.2')); // alert-triangle
+
+  // Idle (message: null) does not publish a live-region role or aria-live
+  const idleHtml = renderToStaticMarkup(
+    React.createElement(ToastBanner, {
+      message: null,
+      toastKey: 4,
+      tone: 'warn',
+      onDismiss: () => {},
+    }),
+  );
+  assert.ok(!idleHtml.includes('role="alert"'));
+  assert.ok(!idleHtml.includes('role="status"'));
+  assert.ok(!idleHtml.includes('aria-live='));
 });

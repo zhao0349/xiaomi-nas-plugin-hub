@@ -92,8 +92,9 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
           isEntering ? ' visible is-entering' : isExiting ? ' visible is-exiting' : ''
         }`}
         hidden={isHidden}
-        role={isAlert ? 'alert' : 'status'}
-        aria-live={isAlert ? 'assertive' : 'polite'}
+        aria-hidden={isExiting ? true : undefined}
+        role={isEntering ? (isAlert ? 'alert' : 'status') : undefined}
+        aria-live={isEntering ? (isAlert ? 'assertive' : 'polite') : undefined}
         data-tone={activeTone}
         data-testid="hg-toast-banner"
         onClick={() => {
