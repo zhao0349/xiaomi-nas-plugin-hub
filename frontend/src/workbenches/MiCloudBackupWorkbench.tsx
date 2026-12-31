@@ -5,6 +5,11 @@ import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
 import {
+  WorkbenchErrorState,
+  resolveWorkbenchViewState,
+  type WorkbenchLoadStatus,
+} from '../components/WorkbenchErrorState';
+import {
   SegmentedControl,
   SegmentedTabPanel,
   segmentedPanelId,
@@ -108,7 +113,8 @@ export function MiCloudBackupWorkbench() {
   const workbenchRef = useRef<HTMLDivElement | null>(null);
   const [tab, setTab] = useState<MainTab>('tasks');
   const [state, setState] = useState<MiCloudStateResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loadStatus, setLoadStatus] = useState<WorkbenchLoadStatus>('loading');
+  const [stateRefreshing, setStateRefreshing] = useState(false);
   const [error, setError] = useState('');
   const toast = useToast();
   const [accountFilter, setAccountFilter] = useState('all');
@@ -180,6 +186,7 @@ export function MiCloudBackupWorkbench() {
 
   // Full and partial reads publish to the same state; a later request owns it.
   const abortRef = useRef<AbortController | null>(null);
+  const stateRefreshCtrlRef = useRef<AbortController | null>(null);
   const tabRefreshAbortRef = useRef<AbortController | null>(null);
 
   const beginRefresh = useCallback(() => {
@@ -195,22 +202,30 @@ export function MiCloudBackupWorkbench() {
 
   const refreshState = useCallback(async (quiet = false): Promise<MiCloudStateResponse | null> => {
     const ctrl = beginRefresh();
-    if (!quiet) setError('');
+    if (!quiet) {
+      stateRefreshCtrlRef.current = ctrl;
+      setStateRefreshing(true);
+    }
     try {
       const resp = await mcbGet<MiCloudStateResponse>('state', ctrl.signal);
       if (!ctrl.signal.aborted) {
         setState(resp);
         setTasksSnapshotStale(false);
-        setLoading(false);
+        setError('');
+        setLoadStatus('ready');
         return resp;
       }
     } catch (e) {
       if (!ctrl.signal.aborted) {
         setError(e instanceof Error ? e.message : '无法读取小米云备份状态');
-        setLoading(false);
+        setLoadStatus('error');
       }
     } finally {
       finishRefresh(ctrl);
+      if (stateRefreshCtrlRef.current === ctrl) {
+        stateRefreshCtrlRef.current = null;
+        setStateRefreshing(false);
+      }
     }
     return null;
   }, [beginRefresh, finishRefresh]);
@@ -257,6 +272,10 @@ export function MiCloudBackupWorkbench() {
           setTasksSnapshotStale(false);
         }
       }
+      if (!ctrl.signal.aborted) {
+        setError('');
+        setLoadStatus('ready');
+      }
     } catch (e) {
       if (!ctrl.signal.aborted) {
         const fallback =
@@ -265,7 +284,10 @@ export function MiCloudBackupWorkbench() {
             : tab === 'accounts'
               ? '刷新小米账号失败'
               : '刷新运行记录失败';
-        toast(e instanceof Error ? e.message : fallback);
+        const errMsg = e instanceof Error ? e.message : fallback;
+        setError(errMsg);
+        setLoadStatus('error');
+        toast(errMsg);
       }
     } finally {
       finishRefresh(ctrl);
@@ -761,27 +783,71 @@ export function MiCloudBackupWorkbench() {
         </div>
       </div>
 
-      {error ? <p role="alert" className="hg-modal-danger-box">{error}</p> : null}
-
-      {loading && !state ? (
-        <>
-          <section
-            className="mcb-card mcb-empty"
-            aria-busy="true"
-            role="tabpanel"
-            id={segmentedPanelId('mcb-main', tab)}
-            aria-labelledby={segmentedTabId('mcb-main', tab)}
-          >
-            <p>正在读取小米云备份状态…</p>
-          </section>
-          {(['tasks', 'accounts', 'runs'] as const)
-            .filter((id) => id !== tab)
-            .map((id) => (
-              <SegmentedTabPanel key={id} idPrefix="mcb-main" optionId={id} hidden />
-            ))}
-        </>
-      ) : (
-        <>
+      {(() => {
+        const viewState = resolveWorkbenchViewState(
+          loadStatus,
+          Boolean(state),
+          error,
+          '后端接口暂时不可用，请稍后重试。',
+        );
+        if (viewState.kind === 'loading') {
+          return (
+            <>
+              <section
+                className="mcb-card mcb-empty"
+                aria-busy="true"
+                role="tabpanel"
+                id={segmentedPanelId('mcb-main', tab)}
+                aria-labelledby={segmentedTabId('mcb-main', tab)}
+              >
+                <p>正在读取小米云备份状态…</p>
+              </section>
+              {(['tasks', 'accounts', 'runs'] as const)
+                .filter((id) => id !== tab)
+                .map((id) => (
+                  <SegmentedTabPanel key={id} idPrefix="mcb-main" optionId={id} hidden />
+                ))}
+            </>
+          );
+        }
+        if (viewState.kind === 'error-panel') {
+          return (
+            <>
+              <div
+                role="tabpanel"
+                id={segmentedPanelId('mcb-main', tab)}
+                aria-labelledby={segmentedTabId('mcb-main', tab)}
+              >
+                <WorkbenchErrorState
+                  variant="panel"
+                  title="无法读取小米云备份状态"
+                  message={viewState.message}
+                  onRetry={() => void refreshState(false)}
+                  retrying={stateRefreshing || tabRefreshing}
+                  testId="mcb-error-state"
+                  retryTestId="mcb-error-retry-btn"
+                />
+              </div>
+              {(['tasks', 'accounts', 'runs'] as const)
+                .filter((id) => id !== tab)
+                .map((id) => (
+                  <SegmentedTabPanel key={id} idPrefix="mcb-main" optionId={id} hidden />
+                ))}
+            </>
+          );
+        }
+        return (
+          <>
+            {viewState.inlineError ? (
+              <WorkbenchErrorState
+                variant="inline"
+                message={viewState.inlineError}
+                onRetry={() => void refreshState(false)}
+                retrying={stateRefreshing || tabRefreshing}
+                testId="mcb-error-banner"
+                retryTestId="mcb-error-retry-btn"
+              />
+            ) : null}
         <section
           className="mcb-section"
           role="tabpanel"
@@ -1552,7 +1618,8 @@ export function MiCloudBackupWorkbench() {
           ) : null}
         </section>
         </>
-      )}
+        );
+      })()}
 
       <AccountLoginModal
         isOpen={loginModalOpen}

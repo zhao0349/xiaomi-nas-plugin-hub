@@ -9,6 +9,10 @@ import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useNotificationCenter } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
+import {
+  WorkbenchErrorState,
+  type WorkbenchLoadStatus,
+} from '../components/WorkbenchErrorState';
 import { copyTextToClipboard } from '../lib/clipboard';
 import {
   OPERATION_POLL_INTERVAL_MS,
@@ -93,6 +97,28 @@ interface LiveDownloadActionPayload {
   error?: string;
 }
 
+export function resolveDownloadEngineHeaderText(
+  engineSnapshot: DownloadManagedEngineSnapshot | null,
+  engineError: string | null,
+  loadError: string | null,
+): string {
+  if (!engineSnapshot) {
+    return engineError || loadError
+      ? '受管下载引擎 · 探测失败'
+      : '受管下载引擎 · 正在探测本地容器与网络环境';
+  }
+  if (engineSnapshot.managedEngine.status === 'external_conflict') {
+    return `受管下载引擎 · 检测到外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`;
+  }
+  if (engineSnapshot.managedEngine.running) {
+    return `受管下载引擎 · 运行中（${engineSnapshot.managedEngine.loopbackBind}）`;
+  }
+  if (engineSnapshot.managedEngine.exists) {
+    return `受管下载引擎 · 已安装但已停止（${engineSnapshot.managedEngine.containerName}）`;
+  }
+  return '受管下载引擎 · 尚未部署受管容器';
+}
+
 export interface DownloadWorkbenchProps {
   providerId: 'qbittorrent' | 'motrix';
 }
@@ -142,6 +168,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     [toast],
   );
   const [liveLoaded, setLiveLoaded] = useState<boolean>(false);
+  const [loadStatus, setLoadStatus] = useState<WorkbenchLoadStatus>('loading');
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [engineError, setEngineError] = useState<string | null>(null);
   const [poolReady, setPoolReady] = useState<boolean>(false);
   const [nasDirectories, setNasDirectories] = useState<readonly string[]>(EMPTY_NAS_DIRECTORIES);
   const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
@@ -222,9 +251,14 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       }
       if (!res.ok || !res.data || res.data.ok !== true) {
         request.abort();
-        setNotice(res.error ?? `读取${isQb ? ' qBittorrent' : ' Motrix'} 状态失败。`);
+        const errMsg = res.error ?? `读取${isQb ? ' qBittorrent' : ' Motrix'} 状态失败。`;
+        setLoadError(errMsg);
+        setEngineError(errMsg);
+        setLoadStatus('error');
+        setNotice(errMsg);
         return false;
       }
+      setLoadError(null);
       const payload = res.data;
       const dirs = Array.isArray(payload.directories)
         ? payload.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
@@ -257,12 +291,20 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         const normalizedEng = normalizeDownloadEngineStatusPayload(engRes.data, providerId);
         if (normalizedEng) {
           setEngineSnapshot(normalizedEng);
+          setEngineError(null);
+          setLoadStatus('ready');
           setEngineImageInput((prev) =>
             prev.trim()
               ? prev
               : normalizedEng.managedEngine.image || normalizedEng.managedEngine.defaultImage,
           );
+        } else {
+          setEngineError('受管下载引擎状态返回格式异常。');
+          setLoadStatus('error');
         }
+      } else {
+        setEngineError(engRes.error ?? '探测受管下载引擎状态失败。');
+        setLoadStatus('error');
       }
       return true;
     } finally {
@@ -288,6 +330,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setSavePath('');
     setNotice(null);
     setLiveLoaded(false);
+    setLoadStatus('loading');
+    setLoadError(null);
+    setEngineError(null);
     setPoolReady(false);
     setNasDirectories(EMPTY_NAS_DIRECTORIES);
     setDirLoadError(null);
@@ -955,7 +1000,22 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   };
 
   return (
-    <div className="hg-workbench-stack" data-testid={`download-workbench-${providerId}`}>
+    <div
+      className="hg-workbench-stack"
+      data-testid={`download-workbench-${providerId}`}
+      data-load-status={loadStatus}
+    >
+      {(loadError || engineError) ? (
+        <WorkbenchErrorState
+          variant="inline"
+          message={loadError || engineError || `读取${isQb ? ' qBittorrent' : ' Motrix'} 状态失败。`}
+          onRetry={() => void fetchLiveStatus()}
+          retrying={loadingStatus}
+          testId={`download-error-banner-${providerId}`}
+          retryTestId={`download-error-retry-${providerId}`}
+        />
+      ) : null}
+
       {/* Top Overview & Global Speed Stepper Controls */}
       <section className="hg-dm-panel">
         <div className="hg-dm-panel-head">
@@ -1011,15 +1071,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           <div className="hg-wb-toolbar">
             <div>
               <h3 className="hg-dm-panel-title">
-                {!engineSnapshot
-                  ? '受管下载引擎 · 正在探测本地容器与网络环境'
-                  : engineSnapshot.managedEngine.status === 'external_conflict'
-                    ? `受管下载引擎 · 检测到外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`
-                    : engineSnapshot.managedEngine.running
-                      ? `受管下载引擎 · 运行中（${engineSnapshot.managedEngine.loopbackBind}）`
-                      : engineSnapshot.managedEngine.exists
-                        ? `受管下载引擎 · 已安装但已停止（${engineSnapshot.managedEngine.containerName}）`
-                        : '受管下载引擎 · 尚未部署受管容器'}
+                {resolveDownloadEngineHeaderText(engineSnapshot, engineError, loadError)}
               </h3>
               {engineSnapshot ? (
                 <div
