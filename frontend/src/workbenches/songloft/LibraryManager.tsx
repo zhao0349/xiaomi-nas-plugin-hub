@@ -4,7 +4,10 @@ import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { HyperGlassRadio } from '../../components/HyperGlassRadio';
-import { SegmentedControl } from '../../components/SegmentedControl';
+import {
+  SegmentedControl,
+  SegmentedTabPanel,
+} from '../../components/SegmentedControl';
 import { post, read, useAction, useRead } from './client';
 import { ReorderList, type Move } from './ReorderList';
 import './library-manager.css';
@@ -151,7 +154,7 @@ function LibraryDialog({ kind, list, libraryId, revision, removeIds, onClose, on
       {needsName && <label className="sl-form sl-field">歌单名称<input className="hg-input" value={name} placeholder="输入歌单名称"
         disabled={busy} onChange={e => setName(e.target.value)} /></label>}
       {adding && <>
-        <SegmentedControl ariaLabel="添加歌曲的方式" options={modeOptions} value={addMode}
+        <SegmentedControl role="tablist" idPrefix="sl-library-add" ariaLabel="添加歌曲的方式" options={modeOptions} value={addMode}
           onChange={id => {
             if (busy) return;
             const nextMode = id as AddMode;
@@ -160,38 +163,40 @@ function LibraryDialog({ kind, list, libraryId, revision, removeIds, onClose, on
               tracks.search('');
             }
           }} />
-        {addMode === 'pick' && <>
-          <TrackSearch tracks={tracks} disabled={busy} />
-          <p role="status">已选 {chosen.length} 首</p>
-          {tracks.error && <p className="hg-modal-danger-box" role="alert">{tracks.error}</p>}
-          {tracks.data ? tracks.data.songs.length ? <ul className="sl-tracks sl-select-tracks">{tracks.data.songs.map(track => <li key={track.id}>
-            <HyperGlassCheckbox
-              checked={chosen.includes(track.id)}
-              disabled={busy}
-              onChange={() => setChosen(ids => toggleId(ids, track.id))}
-              label={<TrackTitle track={track} />}
-            />
-          </li>)}</ul> : <p>{tracks.query ? '没有找到匹配的歌曲。' : restoring ? '已扫描的歌曲均已在曲库中。' : '曲库中还没有歌曲。'}</p>
-            : !tracks.error && <p role="status">正在读取歌曲…</p>}
-          <Pages tracks={tracks} disabled={busy} />
-        </>}
-        {addMode === 'source' && <>
-          {sources.error && <p className="hg-modal-danger-box" role="alert">{sources.error}</p>}
-          {sources.data ? sources.data.sources.length ? <fieldset className="sl-source-options" disabled={busy}>
-            <legend>选择一个音乐源，加入其中全部歌曲</legend>
-            {sources.data.sources.map(path => (
-              <HyperGlassRadio
-                key={path}
-                name="sl-source"
-                value={path}
-                checked={source === path}
+        <SegmentedTabPanel idPrefix="sl-library-add" optionId={addMode}>
+          {addMode === 'pick' && <>
+            <TrackSearch tracks={tracks} disabled={busy} />
+            <p role="status">已选 {chosen.length} 首</p>
+            {tracks.error && <p className="hg-modal-danger-box" role="alert">{tracks.error}</p>}
+            {tracks.data ? tracks.data.songs.length ? <ul className="sl-tracks sl-select-tracks">{tracks.data.songs.map(track => <li key={track.id}>
+              <HyperGlassCheckbox
+                checked={chosen.includes(track.id)}
                 disabled={busy}
-                onChange={() => setSource(path)}
-                label={path}
+                onChange={() => setChosen(ids => toggleId(ids, track.id))}
+                label={<TrackTitle track={track} />}
               />
-            ))}
-          </fieldset> : <p>尚未添加音乐源，请先在设置中选择音乐目录。</p> : !sources.error && <p role="status">正在读取音乐源…</p>}
-        </>}
+            </li>)}</ul> : <p>{tracks.query ? '没有找到匹配的歌曲。' : restoring ? '已扫描的歌曲均已在曲库中。' : '曲库中还没有歌曲。'}</p>
+              : !tracks.error && <p role="status">正在读取歌曲…</p>}
+            <Pages tracks={tracks} disabled={busy} />
+          </>}
+          {addMode === 'source' && <>
+            {sources.error && <p className="hg-modal-danger-box" role="alert">{sources.error}</p>}
+            {sources.data ? sources.data.sources.length ? <fieldset className="sl-source-options" disabled={busy}>
+              <legend>选择一个音乐源，加入其中全部歌曲</legend>
+              {sources.data.sources.map(path => (
+                <HyperGlassRadio
+                  key={path}
+                  name="sl-source"
+                  value={path}
+                  checked={source === path}
+                  disabled={busy}
+                  onChange={() => setSource(path)}
+                  label={path}
+                />
+              ))}
+            </fieldset> : <p>尚未添加音乐源，请先在设置中选择音乐目录。</p> : !sources.error && <p role="status">正在读取音乐源…</p>}
+          </>}
+        </SegmentedTabPanel>
       </>}
       {kind === 'delete' && <p>删除歌单“{list.name}”？曲库中的歌曲和 NAS 上的文件会保留。</p>}
       {kind === 'remove' && <p>从“{list.name}”移除选中的 {removeIds.length} 首歌曲？

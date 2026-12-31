@@ -1,6 +1,10 @@
 import type { KeyboardEvent, ReactNode } from 'react';
 import { HyperGlassModal } from './HyperGlassModal';
-import { SegmentedControl, type SegmentedOption } from './SegmentedControl';
+import {
+  SegmentedControl,
+  SegmentedTabPanel,
+  type SegmentedOption,
+} from './SegmentedControl';
 
 interface XiaomiAccountLoginModalProps {
   isOpen: boolean;
@@ -57,10 +61,23 @@ export function XiaomiAccountLoginModal({
       )}
     >
       <div className="xiaomi-login-form">
-        {tabs.length > 1 && (
-          <SegmentedControl options={tabs} value={tab} onChange={onTabChange} ariaLabel="登录方式" />
+        {tabs.length > 1 ? (
+          <>
+            <SegmentedControl
+              role="tablist"
+              idPrefix={modalId}
+              options={tabs}
+              value={tab}
+              onChange={onTabChange}
+              ariaLabel="登录方式"
+            />
+            <SegmentedTabPanel idPrefix={modalId} optionId={tab}>
+              {children}
+            </SegmentedTabPanel>
+          </>
+        ) : (
+          children
         )}
-        {children}
       </div>
     </HyperGlassModal>
   );

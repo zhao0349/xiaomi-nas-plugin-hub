@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { SegmentedControl } from '../components/SegmentedControl';
+import {
+  SegmentedControl,
+  SegmentedTabPanel,
+  segmentedPanelId,
+  segmentedTabId,
+} from '../components/SegmentedControl';
 import { SongloftSettings } from './songloft/Settings';
 import { SongloftLibrary } from './songloft/Library';
 import { createSongloftReads, SongloftReads, useRead, type EngineState } from './songloft/client';
@@ -47,21 +52,35 @@ function SongloftPages() {
 
   return <div className="sl-workbench">
     <div className="sl-toolbar">
-      <SegmentedControl options={[
+      <SegmentedControl role="tablist" idPrefix="sl-page" options={[
         { id: 'cloud', label: '小米云播放' }, { id: 'local', label: 'DLNA播放' }, { id: 'settings', label: '设置' },
       ]} value={selected} onChange={id => navigate(id as Page)} ariaLabel="点歌台页面" />
       <button type="button" className="hg-btn hg-btn-sm" onClick={() => { refresh(); refreshDevices(); }}>刷新</button>
     </div>
     {error && <p role="alert" className="hg-modal-danger-box">{error}</p>}
-    {(musicVisible || (state?.running && lastMusicRevision.current !== null)) && <div className="sl-music-pages" hidden={!musicVisible}>
+    {(musicVisible || (state?.running && lastMusicRevision.current !== null)) && <SegmentedTabPanel
+      idPrefix="sl-page"
+      optionId={mode}
+      className="sl-music-pages"
+      hidden={!musicVisible}
+    >
       <SongloftLibrary local={mode === 'local'} visible={musicVisible} revision={musicVisible ? revision : lastMusicRevision.current!}
         deviceRevision={deviceRevision} refresh={refresh} openSettings={() => navigate('settings', true)}
         switchMode={targetMode => navigate(targetMode)} />
-    </div>}
-    {!state ? !musicVisible && !error && <section className="sl-card sl-loading" aria-busy="true"><p role="status">正在读取点歌台状态…</p></section>
-      : selected === 'settings' ? <SongloftSettings state={state} mode={mode} accountSetup={accountSetup} revision={revision}
-          refresh={refresh} refreshDevices={refreshDevices} openMusic={() => navigate(mode)} />
-      : !state.running && <section className="sl-card"><h2>音乐引擎已停止</h2>
+    </SegmentedTabPanel>}
+    {!state ? !musicVisible && (error
+      ? <SegmentedTabPanel idPrefix="sl-page" optionId={selected} />
+      : <section className="sl-card sl-loading" aria-busy="true" role="tabpanel"
+          id={segmentedPanelId('sl-page', selected)} aria-labelledby={segmentedTabId('sl-page', selected)}>
+          <p role="status">正在读取点歌台状态…</p>
+        </section>)
+      : selected === 'settings' ? <SegmentedTabPanel idPrefix="sl-page" optionId="settings">
+          <SongloftSettings state={state} mode={mode} accountSetup={accountSetup} revision={revision}
+            refresh={refresh} refreshDevices={refreshDevices} openMusic={() => navigate(mode)} />
+        </SegmentedTabPanel>
+      : !state.running && <section className="sl-card" role="tabpanel"
+          id={segmentedPanelId('sl-page', selected)} aria-labelledby={segmentedTabId('sl-page', selected)}>
+          <h2>音乐引擎已停止</h2>
           <p>在设置中启动音乐引擎，即可打开曲库和歌单。</p>
           <button type="button" className="hg-btn hg-btn-primary" onClick={() => navigate('settings')}>去设置</button>
         </section>}

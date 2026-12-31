@@ -4,7 +4,11 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
-import { SegmentedControl } from '../components/SegmentedControl';
+import {
+  SegmentedControl,
+  segmentedPanelId,
+  segmentedTabId,
+} from '../components/SegmentedControl';
 import { AccountLoginModal, E2eeUnlockModal } from './micloudbackup/AccountModals';
 import { BatchManageTasksModal } from './micloudbackup/BatchManageTasksModal';
 import { mcbGet, mcbPost } from './micloudbackup/client';
@@ -472,6 +476,8 @@ export function MiCloudBackupWorkbench() {
     <div className="mcb-workbench" data-testid="mcb-workbench">
       <div className="mcb-toolbar">
         <SegmentedControl
+          role="tablist"
+          idPrefix="mcb-main"
           options={[
             { id: 'tasks', label: '备份任务', count: tasks.length },
             { id: 'accounts', label: '小米账号', count: accounts.length },
@@ -569,13 +575,25 @@ export function MiCloudBackupWorkbench() {
       {error ? <p role="alert" className="hg-modal-danger-box">{error}</p> : null}
 
       {loading && !state ? (
-        <section className="mcb-card mcb-empty" aria-busy="true">
+        <section
+          className="mcb-card mcb-empty"
+          aria-busy="true"
+          role="tabpanel"
+          id={segmentedPanelId('mcb-main', tab)}
+          aria-labelledby={segmentedTabId('mcb-main', tab)}
+        >
           <p>正在读取小米云备份状态…</p>
         </section>
       ) : null}
 
       {!loading && tab === 'tasks' ? (
-        <section className="mcb-section" data-testid="mcb-tasks-section">
+        <section
+          className="mcb-section"
+          role="tabpanel"
+          id={segmentedPanelId('mcb-main', 'tasks')}
+          aria-labelledby={segmentedTabId('mcb-main', 'tasks')}
+          data-testid="mcb-tasks-section"
+        >
           {tasks.length > 0 || accountFilterState.showPicker ? (
             <div className="mcb-filter-bar">
               {tasks.length > 0 ? (
@@ -988,7 +1006,13 @@ export function MiCloudBackupWorkbench() {
       ) : null}
 
       {!loading && tab === 'accounts' ? (
-        <section className="mcb-section" data-testid="mcb-accounts-section">
+        <section
+          className="mcb-section"
+          role="tabpanel"
+          id={segmentedPanelId('mcb-main', 'accounts')}
+          aria-labelledby={segmentedTabId('mcb-main', 'accounts')}
+          data-testid="mcb-accounts-section"
+        >
           {accounts.length === 0 ? (
             <div className="mcb-card mcb-empty">
               <h3>尚未连接小米账号</h3>
@@ -1114,7 +1138,13 @@ export function MiCloudBackupWorkbench() {
       ) : null}
 
       {!loading && tab === 'runs' ? (
-        <section className="mcb-section" data-testid="mcb-runs-section">
+        <section
+          className="mcb-section"
+          role="tabpanel"
+          id={segmentedPanelId('mcb-main', 'runs')}
+          aria-labelledby={segmentedTabId('mcb-main', 'runs')}
+          data-testid="mcb-runs-section"
+        >
           <div className="mcb-filter-bar">
             <SegmentedControl
               options={[
