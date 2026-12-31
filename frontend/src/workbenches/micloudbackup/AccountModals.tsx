@@ -15,6 +15,7 @@ import {
   twofaResendDeadline as sharedTwofaResendDeadline,
   XIAOMI_AUTH_URL_RE,
   XIAOMI_LOGIN_TABS,
+  xiaomiLoginExpiredMessage,
   XiaomiAccountLoginModal,
   XiaomiLoginFooterPrimaryActions,
   XiaomiLoginImportPanel,
@@ -83,7 +84,7 @@ export async function pollQrLoginStatus(flowId: string, get = mcbGet, signal?: A
     return await get<QrStatusResp>(`accounts/login-qr/status?flowId=${encodeURIComponent(flowId)}`, signal);
   } catch (error) {
     if (error instanceof MiCloudApiError && error.code === 'QR_FLOW_NOT_FOUND') {
-      return { flowId, status: 'expired', error: '扫码会话已失效，请刷新二维码。', account: null };
+      return { flowId, status: 'expired', error: null, account: null };
     }
     return null; // Keep polling on a transient network failure.
   }
@@ -427,7 +428,8 @@ export function AccountLoginModal({
           setQrFlowId('');
           setQrDataUrl('');
           setRedirectUrl('');
-          showError(st.error || (mode === 'redirect' ? '授权登录未完成，请重新打开授权窗口。' : '扫码登录未完成，请刷新二维码。'));
+          showError(st.status === 'expired' ? xiaomiLoginExpiredMessage(mode, channel)
+            : st.error || (mode === 'redirect' ? '授权登录未完成，请重试。' : '扫码登录未完成，请刷新二维码。'));
         }
       });
     } catch (e) {
@@ -732,6 +734,8 @@ export function AccountLoginModal({
   const actions = (
     <XiaomiLoginFooterPrimaryActions
       tab={tab}
+      hostChannel={channel}
+      redirectReady={Boolean(activeRedirectUrl)}
       testIdPrefix="mcb"
       qrBusy={busy}
       redirectBusy={busy && tab === 'redirect'}

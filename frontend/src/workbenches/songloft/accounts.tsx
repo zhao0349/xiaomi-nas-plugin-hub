@@ -15,6 +15,7 @@ import {
   twofaResendDeadline,
   XIAOMI_AUTH_URL_RE,
   XIAOMI_LOGIN_TABS,
+  xiaomiLoginExpiredMessage,
   XiaomiAccountLoginModal,
   XiaomiLoginFooterPrimaryActions,
   XiaomiLoginImportPanel,
@@ -28,7 +29,7 @@ import {
 } from '../../components/XiaomiAccountLoginModal';
 import { detectFrontendHostChannel, type FrontendHostChannel } from '../../lib/navigation';
 import { encodeQrMatrix } from '../../lib/qrSvg';
-import { post, read, SongloftApiError, useRead } from './client';
+import { post, read, SongloftApiError, useRead, type SongloftAccountList } from './client';
 import { BindingAttempt } from './bindingAttempt';
 
 interface Login { accountId: string; loginUrl: string; qrUrl: string }
@@ -181,11 +182,17 @@ export function SongloftLoginCode({
 }
 
 export function SongloftAccounts({
-  revision, onRefresh, hostChannel,
-}: { revision: number; onRefresh: () => void; hostChannel?: FrontendHostChannel }) {
-  const { data, error: readError } = useRead<{ accounts: { id: string; name: string; loggedIn: boolean }[] }>('accounts', revision);
+  revision, onRefresh, onLogout, hostChannel,
+}: {
+  revision: number;
+  onRefresh: () => void;
+  onLogout: (accountId: string) => void;
+  hostChannel?: FrontendHostChannel;
+}) {
+  const { data, error: readError } = useRead<SongloftAccountList>('accounts', revision);
   const channel = useMemo(() => hostChannel ?? detectFrontendHostChannel(), [hostChannel]);
   const toast = useToast();
+  const bindButtonRef = useRef<HTMLButtonElement>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [logoutTarget, setLogoutTarget] = useState<{ id: string; name: string } | null>(null);
   const [logoutBusy, setLogoutBusy] = useState(false);
@@ -395,7 +402,8 @@ export function SongloftAccounts({
           onRefresh();
           setQrStatus(result.state === 'expired' ? 'expired' : 'error');
           setProgress('');
-          setPollError(result.message || '扫码未完成，请重新绑定。');
+          setPollError(result.state === 'expired' ? xiaomiLoginExpiredMessage(tab, channel)
+            : result.message || (tab === 'redirect' ? '授权未完成，请重试。' : '扫码未完成，请重新绑定。'));
           setErrorSequence(seq => seq + 1);
         }
       } catch (e) {
@@ -850,7 +858,7 @@ export function SongloftAccounts({
   const triggerLabel = cancelling
     ? '正在核对…'
     : (qrBusy && modalOpen && isQrBackedXiaomiLoginTab(tab))
-      ? '正在获取二维码…'
+      ? (tab === 'redirect' ? '正在获取授权链接…' : '正在获取二维码…')
       : accounts.length ? '绑定其他账号' : '绑定小米账号';
 
   const qrView = getXiaomiQrPresentation(qrStatus, '已确认，正在获取音箱服务授权…');
@@ -860,6 +868,8 @@ export function SongloftAccounts({
   const actions = (
     <XiaomiLoginFooterPrimaryActions
       tab={tab}
+      hostChannel={channel}
+      redirectReady={Boolean(activeRedirectUrl)}
       testIdPrefix="sl"
       qrBusy={qrBusy || cancelling}
       redirectBusy={(qrBusy || cancelling) && tab === 'redirect'}
@@ -887,35 +897,23 @@ export function SongloftAccounts({
     const target = logoutTarget;
     setLogoutBusy(true);
     setLogoutError('');
+    let message = '已退出小米账号。';
     try {
       await post<{ accountId: string; loggedOut: boolean }>('auth/logout', { accountId: target.id });
-      try {
-        const saved = localStorage.getItem('xmhub-songloft-speaker');
-        if (saved) {
-          const parsed = JSON.parse(saved) as unknown;
-          if (Array.isArray(parsed) && parsed[0] === target.id) {
-            localStorage.removeItem('xmhub-songloft-speaker');
-          }
-        }
-      } catch { /* Storage is optional. */ }
-      setLogoutTarget(null);
-      setLogoutError('');
-      setProgress('已退出小米账号。');
-      toast('已退出小米账号。');
-      onRefresh();
     } catch (e) {
-      if (e instanceof SongloftApiError && e.code === 'ACCOUNT_NOT_FOUND') {
-        setLogoutTarget(null);
-        setLogoutError('');
-        setProgress('该小米账号已退出。');
-        toast('该小米账号已退出。');
-        onRefresh();
+      if (!(e instanceof SongloftApiError && e.code === 'ACCOUNT_NOT_FOUND')) {
+        setLogoutError(e instanceof Error ? e.message : '退出登录失败，请稍后重试');
         return;
       }
-      setLogoutError(e instanceof Error ? e.message : '退出登录失败，请稍后重试');
+      message = '该小米账号已退出。';
     } finally {
       setLogoutBusy(false);
     }
+    onLogout(target.id);
+    setLogoutTarget(null);
+    setProgress(message);
+    toast(message);
+    onRefresh();
   };
 
   return <div className="sl-form">
@@ -948,7 +946,7 @@ export function SongloftAccounts({
     {!modalOpen && progress && <p role="status">{progress}</p>}
     {readError && <p role="alert" className="hg-modal-danger-box">{readError}</p>}
     <div className="sl-row">
-      <button className="hg-btn" type="button" aria-disabled={qrBusy || cancelling || modalOpen || logoutBusy}
+      <button ref={bindButtonRef} className="hg-btn" type="button" aria-disabled={qrBusy || cancelling || modalOpen || logoutBusy}
         id="sl-bind-account-btn" data-testid="sl-bind-account-btn" onClick={() => { if (!modalOpen && !logoutBusy) startLogin(); }}>
         {triggerLabel}
       </button>
@@ -957,6 +955,7 @@ export function SongloftAccounts({
       isOpen={Boolean(logoutTarget)}
       modalId="sl-logout-confirm"
       triggerElementId={logoutTarget ? `sl-logout-account-${logoutTarget.id}` : undefined}
+      triggerRef={bindButtonRef}
       title="退出小米账号"
       closeDisabled={logoutBusy}
       onClose={() => {

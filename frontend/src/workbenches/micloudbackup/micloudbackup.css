@@ -918,7 +918,7 @@
   color: var(--accent-primary);
 }
 
-.mcb-account-picker.is-filtered .hg-picker-trigger {
+.mcb-account-picker.is-filtered .hg-picker-trigger:not(.is-open):not(:focus-visible) {
   border-color: var(--btn-glass-border-hover);
 }
 

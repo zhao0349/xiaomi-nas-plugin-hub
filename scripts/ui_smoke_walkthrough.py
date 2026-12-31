@@ -8,6 +8,7 @@ import http.client
 import importlib.util
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,8 @@ import time
 import urllib.parse
 import urllib.request
 import zipfile
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from functools import partial
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
@@ -331,7 +333,7 @@ AUDIT_PROBE_JS = r"""
       const style = getComputedStyle(rp), parentBg = effectiveBg(rp.parentElement), fill = effectiveBg(rp);
       innerChecks.restartPickerContrast = {
         raised: lum(fill) > lum(parentBg),
-        hasSubtleBorder: parseRgba(style.borderTopColor).a > 0,
+        hasSubtleBorder: parseRgba(style.borderTopColor)[3] > 0,
         hasElevation: style.boxShadow !== 'none'
       };
     }
@@ -769,7 +771,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         nvr_srv = NvrHTTPServer(("127.0.0.1", 0), engine=nvr_engine, media=nvr_media, install_state=installer.state_dir / "nvr.json", ui_dir=REPO_ROOT / "adapters" / "nvr" / "ui", **kw_proxy)
         gw_srv = AppGatewayServer(hub_port=hub_app.server_port, plugin_ports={"devicemanager": dm_srv.server_port, "dockerctl": dk_srv.server_port, "pcbackup": pcb_srv.server_port, "webdav": wd_srv.server_port, "qbittorrent": qb_srv.server_port, "motrix": mx_srv.server_port, "115sync": c115_srv.server_port, "aliyundrivesync": ali_srv.server_port, "nvr": nvr_srv.server_port}, proxy_token=proxy_tok)
 
-        servers = [hub_app, hub_lan, dm_srv, dk_srv, pcb_srv, wd_srv, qb_srv, mx_srv, c115_srv, ali_srv, nvr_srv, gw_srv]
+        # Give synthetic pages a real, isolated storage origin. Only serve the fixture files.
+        fixtures = root / "ui-fixtures"
+        for name in ("tests/webapp_shell_copy.html", "hub/web/styles.css", "hub/web/webapp-shell.css", "hub/web/webapp-shell.js"):
+            (fixtures / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO_ROOT / name, fixtures / name)
+        fixture_srv = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(fixtures)))
+        fixture_origin = f"http://127.0.0.1:{fixture_srv.server_port}"
+        servers = [hub_app, hub_lan, dm_srv, dk_srv, pcb_srv, wd_srv, qb_srv, mx_srv, c115_srv, ali_srv, nvr_srv, gw_srv, fixture_srv]
         for s in servers:
             threading.Thread(target=s.serve_forever, daemon=True).start()
 
@@ -804,7 +813,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         try:
             cdp = CDPClient(ws_url)
             cdp.call("Page.enable"); cdp.call("Runtime.enable"); cdp.call("DOM.enable")
-            check_picker_interactions(cdp, REPO_ROOT, root / "picker-interactions")
+            check_picker_interactions(cdp, REPO_ROOT, fixtures / "picker", fixture_origin + "/picker")
             gw_p, lan_p, cur_w = gw_srv.server_port, hub_lan.server_port, 1280
 
             def set_env(w: int, h: int, dpr: float, mob: bool, theme: str) -> None:
@@ -945,7 +954,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             app_url = lambda pid: f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/apps/{pid}/index.html"
 
-            nav((REPO_ROOT / "tests/webapp_shell_copy.html").as_uri(), "[data-copy-result]")
+            nav(f"{fixture_origin}/tests/webapp_shell_copy.html", "[data-copy-result]")
             copy_result = cdp.eval_js("document.documentElement.dataset.copyResult")
             if copy_result != "passed":
                 raise AssertionError(f"Web app desktop copy fallback: {copy_result}")

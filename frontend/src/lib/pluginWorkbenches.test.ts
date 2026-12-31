@@ -3527,7 +3527,7 @@ test('MiCloud QR images are only scannable while polling a live flow', async () 
   });
   assert.equal(missing?.status, 'expired');
   assert.equal(missing?.flowId, 'gone');
-  assert.match(missing?.error || '', /刷新二维码/);
+  assert.equal(missing?.error, null, 'the active login tab supplies the retry instruction');
   assert.equal(await pollQrLoginStatus('live', async () => {
     throw new MiCloudApiError('网络中断', 'NETWORK_ERROR', 0);
   }), null);
@@ -3665,7 +3665,7 @@ test('only a changed recorded custom Compose digest reopens a confirmed challeng
 
 test('Songloft QR authorization stays in account settings until opened and aligns with shared 4-tab modal', () => {
   const noop = () => {};
-  const settings = renderToStaticMarkup(React.createElement(SongloftAccounts, { revision: 0, onRefresh: noop }));
+  const settings = renderToStaticMarkup(React.createElement(SongloftAccounts, { revision: 0, onRefresh: noop, onLogout: noop }));
   assert.match(settings, /data-testid="sl-bind-account-btn"[^>]*>绑定小米账号/);
   assert.doesNotMatch(settings, /sl-login-dialog|sl-open-auth-link|sl-copy-auth-link|sl-account-list/);
   const boundCache = new Map([
@@ -3675,7 +3675,7 @@ test('Songloft QR authorization stays in account settings until opened and align
     React.createElement(
       SongloftReads.Provider,
       { value: boundCache },
-      React.createElement(SongloftAccounts, { revision: 0, onRefresh: noop }),
+      React.createElement(SongloftAccounts, { revision: 0, onRefresh: noop, onLogout: noop }),
     ),
   );
   assert.match(boundSettings, /data-testid="sl-account-list"/);

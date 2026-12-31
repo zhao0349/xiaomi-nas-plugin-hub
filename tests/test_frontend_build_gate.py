@@ -30,6 +30,21 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _comma_pseudo_lines(css: str) -> list[int]:
+    """Track functional selectors across newlines and nested parentheses."""
+    stack: list[int | None] = []
+    lines = set()
+    for token in re.finditer(r"""/\*.*?\*/|"[^"]*"|'[^']*'|:(?:not|is|where|has)\(|[(),]""", css, re.I | re.S):
+        value = token[0]
+        if value.endswith("("):
+            stack.append(token.start() if value.startswith(":") else None)
+        elif value == ")" and stack:
+            stack.pop()
+        elif value == "," and stack and stack[-1] is not None:
+            lines.add(css.count("\n", 0, stack[-1]) + 1)
+    return sorted(lines)
+
+
 def _build_node_env() -> dict[str, str]:
     env = dict(os.environ)
     nvmrc = (REPO_ROOT / ".nvmrc").read_text(encoding="utf-8").strip()
@@ -166,19 +181,25 @@ class FrontendBuildGateTest(unittest.TestCase):
     def test_css_avoids_micro_app_comma_pseudo_selectors(self) -> None:
         """@micro-zoe/micro-app's CSS scoper splits selectors on commas, corrupting :not(a, b) specificity."""
         src = REPO_ROOT / "frontend" / "src"
-        pattern = re.compile(r":(?:not|is|where|has)\([^()]*,")
         violations = []
         for path in sorted(src.rglob("*.css")):
             rel = path.relative_to(src).as_posix()
-            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if pattern.search(line):
-                    violations.append(f"frontend/src/{rel}:{lineno}: {line.strip()}")
+            css = path.read_text(encoding="utf-8")
+            lines = css.splitlines()
+            for lineno in _comma_pseudo_lines(css):
+                violations.append(f"frontend/src/{rel}:{lineno}: {lines[lineno - 1].strip()}")
         self.assertEqual(
             violations,
             [],
             "Comma-separated functional pseudo-classes break micro-app CSS scoping:\n"
             + "\n".join(violations),
         )
+
+    def test_css_gate_distinguishes_nested_lists_from_chained_selectors(self) -> None:
+        self.assertEqual(_comma_pseudo_lines(".a:not(\n :disabled,\n [aria-disabled]) {}"), [1])
+        self.assertEqual(_comma_pseudo_lines(".a:has(:not(:disabled), .b) {}"), [1])
+        self.assertEqual(_comma_pseudo_lines(".a:is(:where(.b,\n.c)) {}"), [1])
+        self.assertEqual(_comma_pseudo_lines("/* :not(a, b) */ .a:not(.x):not(:focus-visible), .b {}"), [])
 
     def test_plugin_workbenches_independent_closures_isolation_and_csp_html(self) -> None:
         required_by_plugin = {

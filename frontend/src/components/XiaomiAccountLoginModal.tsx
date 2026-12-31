@@ -38,6 +38,16 @@ export function isQrBackedXiaomiLoginTab(tab: XiaomiLoginTab): boolean {
   return tab === 'qr' || tab === 'redirect';
 }
 
+function redirectActionLabel(channel: FrontendHostChannel, linkReady: boolean): string {
+  return channel === 'mobile_app_webview' && !linkReady ? '获取授权链接' : '打开小米授权窗口';
+}
+
+export function xiaomiLoginExpiredMessage(tab: XiaomiLoginTab, channel: FrontendHostChannel): string {
+  return tab === 'redirect'
+    ? `授权链接已过期，请点击下方「${redirectActionLabel(channel, false)}」重试。`
+    : '二维码已过期，请点击下方「刷新二维码」。';
+}
+
 export function twofaChannelShortLabel(channel: XiaomiTwofaChannel): string {
   switch (channel) {
     case 'device_push':
@@ -99,8 +109,8 @@ export function getXiaomiQrPresentation(status: string, confirmingHint = '已确
     case 'expired':
       return {
         badge: '',
-        placeholder: '暂未获取到二维码',
-        hint: '二维码已过期，请点击下方「刷新二维码」',
+        placeholder: '等待重新扫码',
+        hint: '', // The modal alert already names the action to retry.
       };
     case 'error':
       return {
@@ -402,7 +412,8 @@ export function XiaomiLoginRedirectPanel({
 }: XiaomiLoginRedirectPanelProps) {
   const toast = useToast();
   const validUrl = XIAOMI_AUTH_URL_RE.test(loginUrl) ? loginUrl : '';
-  const defaultExpanded = hostChannel === 'desktop_micro_app' || hostChannel === 'mobile_app_webview';
+  const mobile = hostChannel === 'mobile_app_webview';
+  const defaultExpanded = hostChannel === 'desktop_micro_app' || mobile;
   const [detailsOpen, setDetailsOpen] = useState(defaultExpanded);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'fallback'>('idle');
   const codeRef = useRef<HTMLElement>(null);
@@ -431,7 +442,11 @@ export function XiaomiLoginRedirectPanel({
   return (
     <div className="xiaomi-login-stack xiaomi-login-redirect" data-testid={`${testIdPrefix}-redirect-panel`}>
       <p className="hg-modal-info-box xiaomi-login-info-box">
-        点击下方按钮后，将弹出独立的小米账号官方授权窗口；请在窗口中登录并确认授权，完成后本页面会自动完成{completionVerb}。
+        {mobile ? (
+          <>{validUrl ? '请点击「在新标签页打开」' : '请先点击下方「获取授权链接」，再手动打开链接'}，登录小米账号并确认授权。本页面会自动完成{completionVerb}。</>
+        ) : (
+          <>点击下方按钮后，将弹出独立的小米账号官方授权窗口。请在窗口中登录并确认授权，完成后本页面会自动完成{completionVerb}。</>
+        )}
       </p>
       {validUrl ? (
         <>
@@ -446,7 +461,7 @@ export function XiaomiLoginRedirectPanel({
             data-testid={`${testIdPrefix}-redirect-fallback`}
           >
             <summary className="xiaomi-login-fallback-summary">
-              <span>没有弹出窗口？点击查看解决方案</span>
+              <span>{mobile ? '授权链接与打开方式' : '没有弹出窗口？点击查看解决方案'}</span>
               <span className="xiaomi-login-fallback-chevron" aria-hidden="true">▾</span>
             </summary>
             <div className="xiaomi-login-fallback-body">
@@ -460,7 +475,7 @@ export function XiaomiLoginRedirectPanel({
                     检测到当前环境为桌面端APP，已自动以新标签页形式拉起。若未弹出窗口，可再次点击下方按钮尝试拉起，或手动复制授权链接到浏览器中访问。
                   </p>
                 </div>
-              ) : hostChannel === 'mobile_app_webview' ? (
+              ) : mobile ? (
                 <div
                   className="hg-modal-warn-box xiaomi-login-warn-box"
                   role="note"
@@ -834,6 +849,8 @@ export function XiaomiLoginImportPanel({
 
 export interface XiaomiLoginFooterActionsProps {
   tab: XiaomiLoginTab;
+  hostChannel: FrontendHostChannel;
+  redirectReady: boolean;
   testIdPrefix: string;
   qrBusy: boolean;
   redirectBusy: boolean;
@@ -857,6 +874,8 @@ export interface XiaomiLoginFooterActionsProps {
 
 export function XiaomiLoginFooterPrimaryActions({
   tab,
+  hostChannel,
+  redirectReady,
   testIdPrefix,
   qrBusy,
   redirectBusy,
@@ -899,7 +918,7 @@ export function XiaomiLoginFooterPrimaryActions({
         disabled={redirectBusy}
         data-testid={`${testIdPrefix}-open-auth-link`}
       >
-        {redirectBusy ? '正在获取授权链接…' : '打开小米授权窗口'}
+        {redirectBusy ? '正在获取授权链接…' : redirectActionLabel(hostChannel, redirectReady)}
       </button>
     );
   }
