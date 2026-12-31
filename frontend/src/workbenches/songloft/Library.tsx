@@ -3,12 +3,42 @@ import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { LibraryManager, type Playlists } from './LibraryManager';
 import { TransportControls, type OtherPlayback, type PlayMode } from './TransportControls';
-import { readCover, useRead } from './client';
+import { readCover, useRead, type SongloftDeviceList } from './client';
 import { usePlayback } from './usePlayback';
 
-interface Device { id: string; accountId?: string; name: string }
+type Device = SongloftDeviceList['devices'][number];
 
 const deviceKey = (device: Device) => device.accountId ? JSON.stringify([device.accountId, device.id]) : device.id;
+const speakerStorage = { cloud: 'xmhub-songloft-speaker', local: 'xmhub-songloft-local-speaker' };
+
+function belongsToAccount(key: string | null, accountId: string) {
+  if (!key) return false;
+  try {
+    const parts: unknown = JSON.parse(key);
+    return Array.isArray(parts) && parts[0] === accountId;
+  } catch { return false; }
+}
+
+export function useSongloftSpeakers() {
+  const [speakers, setSpeakers] = useState(() => {
+    try { return { cloud: localStorage.getItem(speakerStorage.cloud), local: localStorage.getItem(speakerStorage.local) }; }
+    catch { return { cloud: null, local: null }; }
+  });
+  const select = (mode: 'cloud' | 'local', key: string) => {
+    setSpeakers(prev => ({ ...prev, [mode]: key }));
+    try { localStorage.setItem(speakerStorage[mode], key); } catch { /* Storage is optional. */ }
+  };
+  const removeAccount = (accountId: string) => {
+    setSpeakers(prev => belongsToAccount(prev.cloud, accountId) ? { ...prev, cloud: null } : prev);
+    try {
+      if (belongsToAccount(localStorage.getItem(speakerStorage.cloud), accountId)) {
+        localStorage.removeItem(speakerStorage.cloud);
+      }
+    } catch { /* Storage is optional. */ }
+  };
+  return { ...speakers, select, removeAccount };
+}
+
 const playbackLabels: Record<string, string> = { playing: '正在播放', paused: '已暂停', stopped: '已停止', idle: '待播放', buffering: '正在缓冲' };
 const otherModeSummary = (other: OtherPlayback) =>
   `该音箱当前正通过${other.mode === 'cloud' ? '小米云' : ' DLNA '}播放${other.songTitle ? `《${other.songTitle}》` : ''}`;
@@ -31,22 +61,17 @@ function AlbumCover({ songId }: { songId?: number }) {
     : <div className="sl-artwork sl-disc" aria-hidden="true"><span /></div>;
 }
 
-export function SongloftLibrary({ local, visible, revision, deviceRevision, openSettings, refresh, switchMode }: {
-  local: boolean; visible: boolean; revision: number; deviceRevision: number;
+export function SongloftLibrary({ local, visible, revision, deviceRevision, speakers, openSettings, refresh, switchMode }: {
+  local: boolean; visible: boolean; revision: number; deviceRevision: number; speakers: ReturnType<typeof useSongloftSpeakers>;
   openSettings: () => void; refresh: () => void; switchMode: (mode: 'cloud' | 'local') => void;
 }) {
   const prefix = local ? 'local/' : '';
   const output = local ? 'local' : 'cloud';
-  const savedSpeaker = local ? 'xmhub-songloft-local-speaker' : 'xmhub-songloft-speaker';
-  const [speakers, setSpeakers] = useState(() => {
-    try { return { cloud: localStorage.getItem('xmhub-songloft-speaker'), local: localStorage.getItem('xmhub-songloft-local-speaker') }; }
-    catch { return { cloud: '', local: '' }; }
-  });
   const [playlistId, setPlaylistId] = useState<number | null>(null);
   const [choices, setChoices] = useState<{ cloud: PlayMode; local: PlayMode }>({ cloud: 'order', local: 'order' });
   const setChoice = (choice: PlayMode) => setChoices(previous => ({ ...previous, [output]: choice }));
   const [discoveries, setDiscoveries] = useState(0);
-  const devices = useRead<{ devices: Device[] }>(visible ? prefix + 'devices' + (local && discoveries ? '?refresh=1' : '') : null, deviceRevision + (local ? discoveries : 0));
+  const devices = useRead<SongloftDeviceList>(visible ? prefix + 'devices' + (local && discoveries ? '?refresh=1' : '') : null, deviceRevision + (local ? discoveries : 0));
   const lists = useRead<Playlists>('library/playlists', revision);
   const selectedList = lists.data?.playlists.find(list => list.id === playlistId) || lists.data?.playlists.find(list => list.isLibrary);
   const available = devices.data?.devices || [];
@@ -61,12 +86,7 @@ export function SongloftLibrary({ local, visible, revision, deviceRevision, open
     const nextKey = targetOther.mode === 'cloud' && targetOther.accountId && targetOther.deviceId
       ? JSON.stringify([targetOther.accountId, targetOther.deviceId])
       : targetOther.mode === 'local' && targetOther.deviceId ? targetOther.deviceId : '';
-    if (nextKey) {
-      setSpeakers(prev => ({ ...prev, [targetOther.mode]: nextKey }));
-      try {
-        localStorage.setItem(targetOther.mode === 'local' ? 'xmhub-songloft-local-speaker' : 'xmhub-songloft-speaker', nextKey);
-      } catch { /* Storage is optional. */ }
-    }
+    if (nextKey) speakers.select(targetOther.mode, nextKey);
     switchMode(targetOther.mode);
   };
   const active = playing?.state === 'playing' || playing?.state === 'paused';
@@ -96,9 +116,7 @@ export function SongloftLibrary({ local, visible, revision, deviceRevision, open
           onChange={value => {
             const matched = available.find(d => deviceKey(d) === value);
             if (!matched) return;
-            const nextKey = deviceKey(matched);
-            setSpeakers(prev => ({ ...prev, [output]: nextKey }));
-            try { localStorage.setItem(savedSpeaker, nextKey); } catch { /* Storage is optional. */ }
+            speakers.select(output, deviceKey(matched));
           }} />}
       </div>
       {local && <button className="hg-btn hg-btn-sm" disabled={!devices.data && !devices.error} onClick={() => setDiscoveries(n => n + 1)}>重新查找音箱</button>}</div>
