@@ -134,4 +134,3 @@ test('CloudSync App ID verify, live isolation, dual-level logout recovery, and e
   assert.equal(getCloudExceptionPresentation('aliyundrivesync', 'network_unreachable', 'Cloud').primaryButtonLabel, '↻ 重试');
   assert.equal(resolveTaskProgressPresentation(40, false, 'error').tone, 'danger');
 });
-

@@ -407,4 +407,3 @@ test('normalizeDownloadEngineStatusPayload parses idleIoHardening with legacy fa
   assert.equal(legacy.managedEngine.idleIoHardening.applied, false);
   assert.equal(legacy.managedEngine.idleIoHardening.needsRedeploy, false);
 });
-

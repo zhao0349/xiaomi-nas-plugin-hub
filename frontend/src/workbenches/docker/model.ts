@@ -1121,4 +1121,3 @@ export interface DockerLiveSnapshotSeed {
 export type DockerTopologyRemoveTarget =
   | { kind: 'volume'; volume: DockerVolumeItem }
   | { kind: 'network'; network: DockerNetworkItem };
-
