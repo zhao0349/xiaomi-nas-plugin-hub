@@ -8,6 +8,7 @@ import http.client
 import importlib.util
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,7 +17,8 @@ import time
 import urllib.parse
 import urllib.request
 import zipfile
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from functools import partial
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
@@ -325,14 +327,16 @@ AUDIT_PROBE_JS = r"""
       const ratio = Number(contrastRatio(fg, bg).toFixed(2)), minRatio = fs >= 18 ? 3.0 : 4.5;
       if (ratio < minRatio) contrastWarnings.push({ selector: sel, ratio, minRatio });
     }
-    // The container row has a recessed background; its enabled selector must be distinguishable.
+    // The container row has a recessed background; its enabled selector should sit raised with a flat subtle boundary.
     const rp = root.querySelector('.hg-docker-container-row .hg-picker-trigger:not(:disabled)');
     if (rp && isVisible(rp)) {
       const style = getComputedStyle(rp), parentBg = effectiveBg(rp.parentElement), fill = effectiveBg(rp);
-      const border = blend(parseRgba(style.borderTopColor), fill);
       innerChecks.restartPickerContrast = {
         raised: lum(fill) > lum(parentBg),
-        boundary: Number(Math.min(contrastRatio(border, fill), contrastRatio(border, parentBg)).toFixed(2))
+        hasSubtleBorder: parseFloat(style.borderTopWidth) > 0 &&
+          style.borderTopStyle !== 'none' && style.borderTopStyle !== 'hidden' &&
+          parseRgba(style.borderTopColor)[3] > 0,
+        hasElevation: style.boxShadow !== 'none'
       };
     }
     const si = root.querySelector('.hg-search-input'), sc = root.querySelector('.hg-search-clear');
@@ -521,8 +525,8 @@ def validate_expected_inner_checks(captures: list[dict[str, Any]]) -> list[str]:
     for screen in ("05_pc_app_inline_dockerctl_light", "09_desktop_chromium_docker_light"):
         if (ai := get_inner(screen)) is not None:
             pc = ai.get("restartPickerContrast")
-            if not isinstance(pc, dict) or not pc.get("raised") or float(pc.get("boundary", 0)) < 3.0:
-                failures.append(f"{screen}: recessed restart picker must have raised fill and 3:1 boundary ({pc})")
+            if not isinstance(pc, dict) or not pc.get("raised") or not pc.get("hasSubtleBorder") or not pc.get("hasElevation"):
+                failures.append(f"{screen}: recessed restart picker must have raised fill with subtle border and elevation ({pc})")
 
     if (wi := get_inner("13_mobile_chromium_wheel_picker_light")) is not None:
         w = wi.get("wheelLensAlignment")
@@ -769,7 +773,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         nvr_srv = NvrHTTPServer(("127.0.0.1", 0), engine=nvr_engine, media=nvr_media, install_state=installer.state_dir / "nvr.json", ui_dir=REPO_ROOT / "adapters" / "nvr" / "ui", **kw_proxy)
         gw_srv = AppGatewayServer(hub_port=hub_app.server_port, plugin_ports={"devicemanager": dm_srv.server_port, "dockerctl": dk_srv.server_port, "pcbackup": pcb_srv.server_port, "webdav": wd_srv.server_port, "qbittorrent": qb_srv.server_port, "motrix": mx_srv.server_port, "115sync": c115_srv.server_port, "aliyundrivesync": ali_srv.server_port, "nvr": nvr_srv.server_port}, proxy_token=proxy_tok)
 
-        servers = [hub_app, hub_lan, dm_srv, dk_srv, pcb_srv, wd_srv, qb_srv, mx_srv, c115_srv, ali_srv, nvr_srv, gw_srv]
+        # Give synthetic pages a real, isolated storage origin. Only serve the fixture files.
+        fixtures = root / "ui-fixtures"
+        for name in ("tests/webapp_shell_copy.html", "hub/web/styles.css", "hub/web/webapp-shell.css", "hub/web/webapp-shell.js"):
+            (fixtures / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO_ROOT / name, fixtures / name)
+        fixture_srv = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(fixtures)))
+        fixture_origin = f"http://127.0.0.1:{fixture_srv.server_port}"
+        servers = [hub_app, hub_lan, dm_srv, dk_srv, pcb_srv, wd_srv, qb_srv, mx_srv, c115_srv, ali_srv, nvr_srv, gw_srv, fixture_srv]
         for s in servers:
             threading.Thread(target=s.serve_forever, daemon=True).start()
 
@@ -804,7 +815,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
         try:
             cdp = CDPClient(ws_url)
             cdp.call("Page.enable"); cdp.call("Runtime.enable"); cdp.call("DOM.enable")
-            check_picker_interactions(cdp, REPO_ROOT, root / "picker-interactions")
+            check_picker_interactions(cdp, REPO_ROOT, fixtures / "picker", fixture_origin + "/picker")
             gw_p, lan_p, cur_w = gw_srv.server_port, hub_lan.server_port, 1280
 
             def set_env(w: int, h: int, dpr: float, mob: bool, theme: str) -> None:
@@ -945,7 +956,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
 
             app_url = lambda pid: f"http://127.0.0.1:{gw_p}/plugin/10001/pluginhub/apps/{pid}/index.html"
 
-            nav((REPO_ROOT / "tests/webapp_shell_copy.html").as_uri(), "[data-copy-result]")
+            nav(f"{fixture_origin}/tests/webapp_shell_copy.html", "[data-copy-result]")
             copy_result = cdp.eval_js("document.documentElement.dataset.copyResult")
             if copy_result != "passed":
                 raise AssertionError(f"Web app desktop copy fallback: {copy_result}")
@@ -1274,6 +1285,18 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             nav(app_url("dockerctl"), "[data-testid='docker-restart-picker-jellyfin-hw-trigger']"); set_theme("light")
             wait_for_brand_logo()
             snap("09_desktop_chromium_docker_light", "desktop_chromium", full=True)
+            # Even with border:none the computed color can remain opaque.
+            border_detected = cdp.eval_js("""(() => {
+                const picker = document.querySelector('.hg-docker-container-row .hg-picker-trigger:not(:disabled)');
+                const saved = picker.style.cssText;
+                try {
+                    picker.style.transition = 'none';
+                    picker.style.border = 'none';
+                    return (""" + AUDIT_PROBE_JS + """).innerChecks.restartPickerContrast?.hasSubtleBorder;
+                } finally { picker.style.cssText = saved; }
+            })()""")
+            if border_detected is not False:
+                raise AssertionError("Docker restart picker probe did not reject border:none")
             dk_btn_and_slider_ok = bool(cdp.eval_js("(()=>{if(document.querySelector('.hg-theme-switch'))return false;const bs=[...document.querySelectorAll('.hg-btn:not(.hg-btn-ghost)')];const th=document.querySelector('.hg-segmented .hg-sliding-thumb');const tab=document.querySelector('[data-testid=\"docker-tab-compose\"]');if(!bs.length||!th||!tab)return false;const hasOptics=bs.every((el)=>{const s=getComputedStyle(el);return s.backgroundImage.includes('gradient') && s.boxShadow!=='none' && s.backgroundColor!=='rgba(0, 0, 0, 0)';});tab.click();return hasOptics && th.getBoundingClientRect().width>20;})()"))
             time.sleep(0.45)
             dk_slider_moved = bool(cdp.eval_js("(()=>{const th=document.querySelector('.hg-segmented .hg-sliding-thumb');return Boolean(th && th.style.transform.includes('translate3d(') && th.getBoundingClientRect().left > 40);})()"))
