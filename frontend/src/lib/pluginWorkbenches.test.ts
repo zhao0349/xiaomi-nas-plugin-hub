@@ -1520,6 +1520,9 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   const qr = encodeQrMatrix('https://qrcodeapi.115.com/api/1.0/web/1.0/token?uid=demo-2026');
   assert.ok(qr && qr.length >= 21);
   assert.equal(createHash('sha256').update(qr.map((r) => r.map(Number).join('')).join('\n')).digest('hex'), '41b8151336da64146ec72b1c1c4b2f0fb2199caad3b828f9d1cbcf32a2c365ef');
+  const utf8Qr = encodeQrMatrix('小米NAS-登录二维码');
+  assert.ok(utf8Qr && utf8Qr.length >= 21 && utf8Qr.every((row) => row.length === utf8Qr.length));
+  assert.equal(encodeQrMatrix('中'.repeat(72)), null);
 
   // CSS / ShadowRoot isolation / Hub bundling / port matching
   const curDir = path.dirname(fileURLToPath(import.meta.url));
