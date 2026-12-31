@@ -15,6 +15,8 @@ class LocalPlayer:
         self.lock = threading.RLock()
         self._state_lock = threading.RLock()
         self._generation = 0
+        self._close_gen = 0
+        self._in_flight = 0
         self.thread = None
         self.state = "stopped"
         self.error = ""
@@ -46,31 +48,24 @@ class LocalPlayer:
                     "positionSampleAgeMs": max(0, time.time_ns() // 1000000 - sampled) if sampled is not None else None,
                     "song": {k: song[k] for k in ("id", "title", "artist")} if song else None}
 
-    def _start_track(self, expected_gen=None):
-        with self._state_lock:
-            if expected_gen is not None and self._generation != expected_gen:
-                return False
-            gen = self._generation
-            device = self.device
-            song = self.tracks[self.index]
-            self.resume_position = None
-            self.sampled_at_ms = None
+    def _start_device(self, device, song):
         uri = self.media_url(device, song)
         mime = song.get("media_mime") or mimetypes.guess_type(song["file_path"])[0] or "application/octet-stream"
         device.set_uri(uri, song["title"], mime)
         device.play()
-        with self._state_lock:
-            if self._generation != gen:
-                return False
-            self.uri = uri
-            self.state = "playing"
-            self.error = ""
-            self.observed = False
-            self.pause_requested = False
-            self.position = 0
-            self.duration = song["duration"]
-            self.since = time.monotonic()
-            return True
+        return uri
+
+    def _commit_started(self, song, uri):
+        self.uri = uri
+        self.state = "playing"
+        self.error = ""
+        self.observed = False
+        self.pause_requested = False
+        self.resume_position = None
+        self.sampled_at_ms = None
+        self.position = 0
+        self.duration = song["duration"]
+        self.since = time.monotonic()
 
     def _fail(self, message):
         self.resume_position = None
@@ -87,90 +82,116 @@ class LocalPlayer:
 
     def play(self, playlist, tracks, index, *, playlist_id=None, mode=None):
         with self.lock:
+            song = tracks[index]
             with self._state_lock:
+                self._in_flight += 1
                 self._generation += 1
-                gen = self._generation
-                self.playlist, self.tracks, self.index = playlist, tracks, index
-                self.playlist_id = playlist_id
-                if mode:
-                    self.mode = mode
-                self.random_played.clear()
+                close_gen = self._close_gen
+                device = self.device
             try:
-                started = self._start_track(expected_gen=gen)
+                uri = self._start_device(device, song)
             except Exception:
                 with self._state_lock:
-                    if self._generation == gen:
+                    if self._close_gen == close_gen:
+                        self.playlist, self.tracks, self.index = playlist, tracks, index
+                        self.playlist_id = playlist_id
+                        if mode:
+                            self.mode = mode
+                        self.random_played.clear()
+                        self.sampled_at_ms = None
+                        self.position = 0
+                        self.duration = song["duration"]
                         self._fail("音箱未能开始播放，请检查音箱状态和文件格式")
                 raise
-            with self._state_lock:
-                if started and self._generation == gen and self.thread is None:
-                    self.thread = threading.Thread(target=self._monitor, name="songloft-dlna-queue", daemon=True)
-                    self.thread.start()
+            else:
+                with self._state_lock:
+                    if self._close_gen == close_gen:
+                        self.playlist, self.tracks, self.index = playlist, tracks, index
+                        self.playlist_id = playlist_id
+                        if mode:
+                            self.mode = mode
+                        self.random_played.clear()
+                        self._commit_started(song, uri)
+                        if self.thread is None:
+                            self.thread = threading.Thread(target=self._monitor, name="songloft-dlna-queue", daemon=True)
+                            self.thread.start()
+            finally:
+                with self._state_lock:
+                    self._in_flight -= 1
+                    self._generation += 1
 
     def toggle(self):
         with self.lock:
             with self._state_lock:
-                self.sampled_at_ms = None
                 state = self.state
                 if state not in ("playing", "paused"):
                     raise DlnaError("请先在该音箱上播放一首歌")
+                self._in_flight += 1
                 self._generation += 1
-                gen = self._generation
+                close_gen = self._close_gen
                 device = self.device
                 expected_uri = self.uri
                 resume_position = self.resume_position
                 pause_requested = self.pause_requested
-            if state == "playing":
-                device.pause()
-                with self._state_lock:
-                    if self._generation != gen:
-                        return
-                    self.state = "paused"
-                    self.pause_requested = True
-                    self.since = time.monotonic()
-            else:
-                status = device.state()
-                with self._state_lock:
-                    if self._generation != gen:
-                        return
-                if self._another_stream(status, expected_uri):
-                    err = "音箱正在播放其他内容，请重新点歌"
+            try:
+                if state == "playing":
+                    device.pause()
                     with self._state_lock:
-                        if self._generation == gen:
-                            self._fail(err)
-                    raise DlnaError(err)
-                new_position = None
-                clear_resume = False
-                if resume_position is not None:
-                    # Seek can start a paused L06A. Issue it only on explicit resume.
-                    target = resume_position
-                    device.seek(target)
-                    device.play()
-                    new_position = target
-                    clear_resume = True
-                elif pause_requested and status["state"] == "STOPPED" and (status["position"] or 0) > 0:
-                    # L06A reports PLAYING after Play, but the stream remains at
-                    # the paused offset until an explicit REL_TIME seek resumes it.
-                    try:
-                        device.play()
-                        device.seek(status["position"])
-                    except DlnaError:
-                        device.pause()
-                        raise
-                    new_position = status["position"]
+                        if self._close_gen != close_gen:
+                            return
+                        self.sampled_at_ms = None
+                        self.state = "paused"
+                        self.pause_requested = True
+                        self.since = time.monotonic()
                 else:
-                    device.play()
+                    status = device.state()
+                    with self._state_lock:
+                        if self._close_gen != close_gen:
+                            return
+                    if self._another_stream(status, expected_uri):
+                        err = "音箱正在播放其他内容，请重新点歌"
+                        with self._state_lock:
+                            if self._close_gen == close_gen:
+                                self.sampled_at_ms = None
+                                self._fail(err)
+                        raise DlnaError(err)
+                    new_position = None
+                    clear_resume = False
+                    if resume_position is not None:
+                        # Seek can start a paused L06A. Issue it only on explicit resume.
+                        target = resume_position
+                        device.seek(target)
+                        device.play()
+                        new_position = target
+                        clear_resume = True
+                    elif pause_requested and status["state"] == "STOPPED" and (status["position"] or 0) > 0:
+                        # L06A reports PLAYING after Play, but the stream remains at
+                        # the paused offset until an explicit REL_TIME seek resumes it.
+                        try:
+                            device.play()
+                            device.seek(status["position"])
+                        except DlnaError:
+                            device.pause()
+                            raise
+                        new_position = status["position"]
+                    else:
+                        device.play()
+                    with self._state_lock:
+                        if self._close_gen != close_gen:
+                            return
+                        self.sampled_at_ms = None
+                        if new_position is not None:
+                            self.position = new_position
+                        if clear_resume:
+                            self.resume_position = None
+                        self.since = time.monotonic()
+                        self.observed = False
+                        self.state = "playing"
+                        self.pause_requested = False
+            finally:
                 with self._state_lock:
-                    if self._generation != gen:
-                        return
-                    if new_position is not None:
-                        self.position = new_position
-                    if clear_resume:
-                        self.resume_position = None
-                    self.since = time.monotonic()
-                    self.observed = False
-                    self.state = "playing"
-                    self.pause_requested = False
+                    self._in_flight -= 1
+                    self._generation += 1
 
     def set_mode(self, mode):
         with self._state_lock:
@@ -178,34 +199,33 @@ class LocalPlayer:
             self.random_played.clear()
 
     def seek(self, position):
-        with self._state_lock:
-            if self.state not in ("playing", "paused") or not self.duration:
-                raise DlnaError("当前歌曲无法调整进度")
-            position = min(position, max(0, int(self.duration) - 3))
-            self.sampled_at_ms = None
-            if self.state == "paused":
-                self._generation += 1
-                self.resume_position = position
-                return position
         with self.lock:
             with self._state_lock:
                 if self.state not in ("playing", "paused") or not self.duration:
                     raise DlnaError("当前歌曲无法调整进度")
                 position = min(position, max(0, int(self.duration) - 3))
-                self.sampled_at_ms = None
-                self._generation += 1
                 if self.state == "paused":
+                    self.sampled_at_ms = None
+                    self._generation += 1
                     self.resume_position = position
                     return position
-                gen = self._generation
+                self._in_flight += 1
+                self._generation += 1
+                close_gen = self._close_gen
                 device = self.device
-            device.seek(position)
-            with self._state_lock:
-                if self._generation != gen:
-                    return
-                self.position = position
-                self.since = time.monotonic()
-                self.observed = False
+            try:
+                device.seek(position)
+                with self._state_lock:
+                    if self._close_gen != close_gen:
+                        return
+                    self.sampled_at_ms = None
+                    self.position = position
+                    self.since = time.monotonic()
+                    self.observed = False
+            finally:
+                with self._state_lock:
+                    self._in_flight -= 1
+                    self._generation += 1
 
     def _advance(self, stop_if_last, direction=1, manual=False, expected_gen=None):
         with self.lock:
@@ -213,12 +233,13 @@ class LocalPlayer:
                 if expected_gen is not None and self._generation != expected_gen:
                     return
                 count = len(self.tracks)
+                next_random_played = set(self.random_played)
                 if self.mode == "random" and direction > 0:
-                    self.random_played.add(self.index)
-                    remaining = [i for i in range(count) if i not in self.random_played]
+                    next_random_played.add(self.index)
+                    remaining = [i for i in range(count) if i not in next_random_played]
                     if not remaining:
-                        self.random_played = {self.index} if count > 1 else set()
-                        remaining = [i for i in range(count) if i not in self.random_played]
+                        next_random_played = {self.index} if count > 1 else set()
+                        remaining = [i for i in range(count) if i not in next_random_played]
                     index = random.choice(remaining)
                 elif self.mode == "single" and not manual:
                     index = self.index
@@ -228,26 +249,42 @@ class LocalPlayer:
                     index = self.index + direction
                 if index < 0:
                     raise DlnaError("已经是歌单的第一首")
+                self._in_flight += 1
                 self._generation += 1
-                gen = self._generation
+                close_gen = self._close_gen
                 device = self.device
-                if index != count:
-                    self.index = index
-            if index == count:
-                if stop_if_last:
-                    device.stop()
-                with self._state_lock:
-                    if self._generation == gen:
-                        self.state = "stopped"
-                        self.resume_position = None
-                return
+                song = self.tracks[index] if index != count else None
             try:
-                self._start_track(expected_gen=gen)
-            except Exception:
+                if index == count:
+                    if stop_if_last:
+                        device.stop()
+                    with self._state_lock:
+                        if self._close_gen == close_gen:
+                            self.state = "stopped"
+                            self.resume_position = None
+                            self.sampled_at_ms = None
+                    return
+                try:
+                    uri = self._start_device(device, song)
+                except Exception:
+                    with self._state_lock:
+                        if self._close_gen == close_gen:
+                            self.index = index
+                            self.random_played = next_random_played
+                            self.sampled_at_ms = None
+                            self.position = 0
+                            self.duration = song["duration"]
+                            self._fail("音箱未能播放下一首，请检查连接和文件格式")
+                    raise
                 with self._state_lock:
-                    if self._generation == gen:
-                        self._fail("音箱未能播放下一首，请检查连接和文件格式")
-                raise
+                    if self._close_gen == close_gen:
+                        self.index = index
+                        self.random_played = next_random_played
+                        self._commit_started(song, uri)
+            finally:
+                with self._state_lock:
+                    self._in_flight -= 1
+                    self._generation += 1
 
     def step(self, direction):
         with self.lock:
@@ -258,14 +295,14 @@ class LocalPlayer:
 
     def _observe(self):
         with self._state_lock:
-            if self.state not in ("playing", "paused") or not self.tracks:
+            if self._in_flight or self.state not in ("playing", "paused") or not self.tracks:
                 return
             gen = self._generation
             device = self.device
         status = device.state()
         advance_stop_if_last = None
         with self._state_lock:
-            if self._generation != gen or self.state not in ("playing", "paused") or not self.tracks:
+            if self._in_flight or self._generation != gen or self.state not in ("playing", "paused") or not self.tracks:
                 return
             reported = status["state"]
             # A different controller took over the renderer. Leave its playback alone.
@@ -336,13 +373,15 @@ class LocalPlayer:
                 if self.state not in ("playing", "paused"):
                     self.thread = None
                     return
+                if self._in_flight:
+                    continue
                 gen = self._generation
             try:
                 self._observe()
                 failures = 0
             except (OSError, DlnaError) as exc:
                 with self._state_lock:
-                    if self._generation != gen:
+                    if self._in_flight or self._generation != gen:
                         failures = 0
                         continue
                     failures += 1
@@ -350,13 +389,14 @@ class LocalPlayer:
                         self._fail(str(exc))
             except Exception:
                 with self._state_lock:
-                    if self._generation != gen:
+                    if self._in_flight or self._generation != gen:
                         failures = 0
                         continue
                     self._fail("读取本地队列或生成下一首的播放地址失败，请重新播放")
 
     def close(self):
         with self._state_lock:
+            self._close_gen += 1
             self._generation += 1
             self.resume_position = None
             self.state = "stopped"

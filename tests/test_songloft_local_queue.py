@@ -1160,3 +1160,201 @@ class LocalQueueTest(unittest.TestCase):
         api.library.get("/api/library/playlists", {})
         self.assertEqual(calls.count(("GET", "/settings/music-path")), 2)
         self.assertEqual(calls.count(("PUT", "/settings/music-path")), 1)
+
+    def test_local_player_track_switch_publishes_atomically_and_ignores_late_prev_track_observe(self):
+        tracks = [
+            {"id": 1, "title": "Song A", "artist": "Artist", "duration": 200, "file_path": "/a.mp3"},
+            {"id": 2, "title": "Song B", "artist": "Artist", "duration": 120, "file_path": "/b.mp3"},
+        ]
+        synth = {"state": "STOPPED", "uri": "", "position": 0, "duration": 0}
+        observe_entered = threading.Event()
+        release_observe = threading.Event()
+        set_uri_entered = threading.Event()
+        release_set_uri = threading.Event()
+        block_next_set_uri = [False]
+        block_next_state = [False]
+
+        device = Mock()
+
+        def fake_set_uri(uri, _title, _mime):
+            if block_next_set_uri[0]:
+                set_uri_entered.set()
+                release_set_uri.wait(2.0)
+            synth["uri"] = uri
+            synth["position"] = 0
+            synth["duration"] = 200 if uri.endswith("/1") else 120
+
+        def fake_play():
+            synth["state"] = "PLAYING"
+
+        def fake_state():
+            if block_next_state[0]:
+                block_next_state[0] = False
+                observe_entered.set()
+                release_observe.wait(2.0)
+                return {"state": "PLAYING", "position": 15, "duration": 200, "uri": "http://nas/1"}
+            return dict(synth)
+
+        device.set_uri.side_effect = fake_set_uri
+        device.play.side_effect = fake_play
+        device.state.side_effect = fake_state
+
+        player = LocalPlayer(device, lambda _, song: f"http://nas/{song['id']}")
+        real_thread_start = threading.Thread.start
+        with patch("local_player.threading.Thread.start"):
+            player.play("demo", tracks, 0)
+            with player._state_lock:
+                player.observed = True
+                player.position = 15
+
+            # Start an _observe() poll of Song A before clicking Next -> Song B.
+            block_next_state[0] = True
+            late_observe = threading.Thread(target=player._observe, daemon=True)
+            real_thread_start(late_observe)
+            self.assertTrue(observe_entered.wait(2.0))
+
+            # Click Next (A -> B) while set_uri is slow.
+            block_next_set_uri[0] = True
+            step_errors = []
+
+            def run_step():
+                try:
+                    player.step(1)
+                except Exception as exc:
+                    step_errors.append(exc)
+
+            step_thread = threading.Thread(target=run_step, daemon=True)
+            real_thread_start(step_thread)
+            self.assertTrue(set_uri_entered.wait(2.0))
+
+            # Snapshot during in-flight switch must remain fast and consistent (Song A + A's duration).
+            t0 = time.perf_counter()
+            mid_snap = player.snapshot()
+            self.assertLess(time.perf_counter() - t0, 0.05)
+            self.assertEqual(mid_snap["song"]["id"], 1)
+            self.assertEqual(mid_snap["duration"], 200)
+            self.assertEqual(mid_snap["state"], "playing")
+
+            # An _observe() triggered while switch is in flight must skip polling.
+            state_calls_before = device.state.call_count
+            player._observe()
+            self.assertEqual(device.state.call_count, state_calls_before)
+
+            # Finish switching to Song B; snapshot atomically publishes Song B + B's duration.
+            release_set_uri.set()
+            step_thread.join(2.0)
+            self.assertFalse(step_thread.is_alive())
+            self.assertEqual(step_errors, [])
+            settled = player.snapshot()
+            self.assertEqual(settled["state"], "playing")
+            self.assertEqual(settled["song"]["id"], 2)
+            self.assertEqual(settled["duration"], 120)
+            self.assertEqual(settled["position"], 0)
+
+            # Now let the late Song A _observe() return; it must NOT mark Song B as stopped.
+            release_observe.set()
+            late_observe.join(2.0)
+            self.assertFalse(late_observe.is_alive())
+            after_late = player.snapshot()
+            self.assertEqual(after_late["state"], "playing")
+            self.assertEqual(after_late["song"]["id"], 2)
+            self.assertEqual(after_late["duration"], 120)
+            self.assertEqual(synth["state"], "PLAYING")
+            self.assertEqual(synth["uri"], "http://nas/2")
+
+    def test_local_player_seek_during_slow_resume_waits_and_seeks_playing_device(self):
+        tracks = [
+            {"id": 1, "title": "Song A", "artist": "Artist", "duration": 200, "file_path": "/a.mp3"},
+        ]
+        synth = {"state": "STOPPED", "uri": "", "position": 0, "duration": 200}
+        resume_entered = threading.Event()
+        release_resume = threading.Event()
+        block_next_play = [False]
+
+        device = Mock()
+
+        def fake_set_uri(uri, _title, _mime):
+            synth["uri"] = uri
+            synth["position"] = 0
+
+        def fake_play():
+            if block_next_play[0]:
+                block_next_play[0] = False
+                resume_entered.set()
+                release_resume.wait(2.0)
+            synth["state"] = "PLAYING"
+
+        def fake_pause():
+            synth["state"] = "PAUSED_PLAYBACK"
+
+        def fake_seek(pos):
+            synth["position"] = pos
+
+        def fake_state():
+            return dict(synth)
+
+        device.set_uri.side_effect = fake_set_uri
+        device.play.side_effect = fake_play
+        device.pause.side_effect = fake_pause
+        device.seek.side_effect = fake_seek
+        device.state.side_effect = fake_state
+
+        player = LocalPlayer(device, lambda _, song: f"http://nas/{song['id']}")
+        real_thread_start = threading.Thread.start
+        with patch("local_player.threading.Thread.start"):
+            player.play("demo", tracks, 0)
+            player.toggle()  # Pause at 0s.
+            self.assertEqual(player.snapshot()["state"], "paused")
+
+            # Start slow resume from paused.
+            block_next_play[0] = True
+            resume_errors = []
+
+            def run_resume():
+                try:
+                    player.toggle()
+                except Exception as exc:
+                    resume_errors.append(exc)
+
+            resume_thread = threading.Thread(target=run_resume, daemon=True)
+            real_thread_start(resume_thread)
+            self.assertTrue(resume_entered.wait(2.0))
+
+            # Reading snapshot while resume is in flight must stay non-blocking.
+            t0 = time.perf_counter()
+            self.assertEqual(player.snapshot()["state"], "paused")
+            self.assertLess(time.perf_counter() - t0, 0.05)
+
+            # Drag seek to 40s while resume is still in flight.
+            seek_result = []
+            seek_errors = []
+
+            def run_seek():
+                try:
+                    seek_result.append(player.seek(40))
+                except Exception as exc:
+                    seek_errors.append(exc)
+
+            seek_thread = threading.Thread(target=run_seek, daemon=True)
+            real_thread_start(seek_thread)
+            time.sleep(0.05)
+            # Seek must wait for resume instead of recording paused seekPending=True.
+            self.assertTrue(seek_thread.is_alive())
+            self.assertFalse(player.snapshot()["seekPending"])
+
+            # Complete resume; seek then runs against the playing speaker.
+            release_resume.set()
+            resume_thread.join(2.0)
+            seek_thread.join(2.0)
+            self.assertFalse(resume_thread.is_alive())
+            self.assertFalse(seek_thread.is_alive())
+            self.assertEqual(resume_errors, [])
+            self.assertEqual(seek_errors, [])
+            self.assertEqual(seek_result, [None])
+
+            snap = player.snapshot()
+            self.assertEqual(snap["state"], "playing")
+            self.assertEqual(snap["position"], 40)
+            self.assertFalse(snap["seekPending"])
+            self.assertEqual(synth["state"], "PLAYING")
+            self.assertEqual(synth["position"], 40)
