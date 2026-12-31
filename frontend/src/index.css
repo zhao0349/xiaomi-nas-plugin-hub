@@ -90,7 +90,7 @@
   --btn-glass-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.24) 0%, rgba(15, 23, 42, 0.025) 100%);
   --btn-glass-sheen-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.34) 0%, rgba(15, 23, 42, 0.015) 100%);
   --btn-glass-border: var(--border-control);
-  --btn-glass-border-hover: rgba(22, 100, 255, 0.24);
+  --btn-glass-border-hover: rgba(22, 100, 255, 0.78);
   --btn-glass-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.72),
     0 1px 2px rgba(15, 23, 42, 0.05),
@@ -263,7 +263,7 @@
   --btn-glass-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.06) 0%, rgba(0, 0, 0, 0.05) 100%);
   --btn-glass-sheen-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.09) 0%, rgba(0, 0, 0, 0.04) 100%);
   --btn-glass-border: var(--border-control);
-  --btn-glass-border-hover: rgba(147, 197, 253, 0.26);
+  --btn-glass-border-hover: rgba(147, 197, 253, 0.56);
   --btn-glass-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.10),
     0 1px 2px rgba(0, 0, 0, 0.22),
@@ -2696,6 +2696,21 @@ input[type="number"]::-webkit-outer-spin-button {
   cursor: not-allowed;
 }
 
+@media (forced-colors: active) {
+  .hg-ups-slider::before {
+    box-sizing: border-box;
+    border: 2px solid ButtonText;
+  }
+
+  .hg-ups-checkbox:checked + .hg-ups-slider {
+    border-color: Highlight;
+  }
+
+  .hg-ups-checkbox:checked + .hg-ups-slider::before {
+    border: 11px solid Highlight;
+  }
+}
+
 /* ============================================================================
  * InteractiveChart in High-Contrast Recessed Well (§4.1 & §7.2)
  * ============================================================================ */
@@ -4774,6 +4789,17 @@ input[type="number"]::-webkit-outer-spin-button {
 .hg-check-input:focus-visible + .hg-radio-box {
   outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
   outline-offset: var(--focus-outline-offset, 2px);
+}
+
+@media (forced-colors: active) {
+  .hg-radio-dot {
+    box-sizing: border-box;
+    border: 4px solid Highlight;
+  }
+
+  .hg-check-input:checked + .hg-radio-box {
+    border-color: Highlight;
+  }
 }
 
 .hg-completed-path-list {
