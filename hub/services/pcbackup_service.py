@@ -64,6 +64,7 @@ MAX_PAIRINGS = 16
 MAX_DEVICES = 32
 MAX_AUTHORIZED_SOURCES = 64
 DEVICE_ONLINE_WINDOW_SEC = 90
+COMMAND_IDLE_TTL_SEC = 600
 SESSION_MAX_AGE_SEC = 7 * 24 * 3600
 
 PCBACKUP_COMPANION_ALLOWED_ROUTES: frozenset[tuple[str, str]] = frozenset({
@@ -220,6 +221,7 @@ class PcBackupBackend:
         free_space_reader: Callable[[Path], tuple[int, int] | None] | None = None,
         min_free_reserve_bytes: int | None = None,
         max_concurrent_heavy_io: int = MAX_CONCURRENT_HEAVY_IO,
+        command_idle_ttl_sec: int = COMMAND_IDLE_TTL_SEC,
     ) -> None:
         self.state_dir = ensure_private_dir(state_dir, mode=0o700)
         self.manifests_dir = ensure_private_dir(self.state_dir / "manifests", mode=0o700)
@@ -235,6 +237,7 @@ class PcBackupBackend:
             min_free_reserve_bytes=min_free_reserve_bytes,
         )
         self.wall_clock = wall_clock
+        self.command_idle_ttl_sec = max(1, int(command_idle_ttl_sec))
         self._lock = threading.RLock()
         self._job_locks_guard = threading.Lock()
         self._job_locks: dict[str, list[Any]] = {}
@@ -1127,7 +1130,123 @@ class PcBackupBackend:
             "manifestGeneration": _safe_int(merged.get("manifestGeneration", 0), 0) or 0,
         }
 
+    def _command_is_expired_locked(
+        self,
+        job: dict[str, Any],
+        *,
+        now_ts: float,
+        last_transfer_at: float | None,
+    ) -> tuple[bool, dict[str, Any] | None, dict[str, Any]]:
+        jid = str(job["id"])
+        overlay = self._live_job_overlay.get(jid)
+        merged = {**job, **overlay} if overlay else job
+        pending_cmd = merged.get("pendingCommand")
+        if not isinstance(pending_cmd, dict) or pending_cmd.get("status") not in ("dispatched", "running"):
+            return False, None, merged
+        cmd_ts = _safe_int(pending_cmd.get("updatedAt"), None)
+        if cmd_ts is None:
+            cmd_ts = _safe_int(pending_cmd.get("requestedAt"), 0) or 0
+        last_activity = float(cmd_ts)
+        if last_transfer_at is not None and last_transfer_at > last_activity:
+            last_activity = last_transfer_at
+        return (now_ts - last_activity) > self.command_idle_ttl_sec, pending_cmd, merged
+
+    def _reconcile_stale_commands(self, *, device_id: str | None = None) -> None:
+        with self._transfer_guard_lock:
+            active_calls = self._active_transfer_calls
+            last_transfer_at = self._last_transfer_activity_at
+        if active_calls > 0:
+            return
+        now_ts = float(self.wall_clock())
+        candidate_ids: list[str] = []
+        with self._lock:
+            for job in self._state.get("jobs") or []:
+                if not isinstance(job, dict):
+                    continue
+                if device_id is not None and job.get("deviceId") != device_id:
+                    continue
+                expired, _, _ = self._command_is_expired_locked(
+                    job, now_ts=now_ts, last_transfer_at=last_transfer_at
+                )
+                if expired:
+                    candidate_ids.append(str(job["id"]))
+        if not candidate_ids:
+            return
+
+        for jid in sorted(set(candidate_ids)):
+            with self._job_lock(jid):
+                with self._transfer_guard_lock:
+                    active_calls = self._active_transfer_calls
+                    last_transfer_at = self._last_transfer_activity_at
+                if active_calls > 0:
+                    return
+                cleanup_item: tuple[str, str | None] | None = None
+                with self._lock:
+                    job = next((j for j in self._state.get("jobs") or [] if j.get("id") == jid), None)
+                    if job is None:
+                        continue
+                    now_inner = float(self.wall_clock())
+                    expired, pending_cmd, merged = self._command_is_expired_locked(
+                        job, now_ts=now_inner, last_transfer_at=last_transfer_at
+                    )
+                    if not expired or pending_cmd is None:
+                        continue
+                    prev_job = copy.deepcopy(job)
+                    eff_status = str(merged.get("status") or "")
+                    stalled_non_terminal = eff_status not in (
+                        "completed",
+                        "completed_with_warnings",
+                        "failed",
+                        "paused",
+                    )
+                    job["pendingCommand"] = {
+                        **pending_cmd,
+                        "status": "rejected",
+                        "updatedAt": int(now_inner),
+                    }
+                    detach_sid: str | None = None
+                    if stalled_non_terminal:
+                        job["status"] = "failed"
+                        job["phase"] = "failed"
+                        job["serverConfirmedCompleted"] = False
+                        job["lastSyncAt"] = "备份指令超时未响应，已自动标记失败"
+                        active_sid = str(job.get("activeSessionId") or "")
+                        if active_sid:
+                            sess = self._sessions.get(active_sid)
+                            if (
+                                isinstance(sess, dict)
+                                and sess.get("jobId") == jid
+                                and not sess.get("commitStarted")
+                            ):
+                                job["activeSessionId"] = None
+                                detach_sid = active_sid
+                    else:
+                        job["lastSyncAt"] = "备份指令超时未响应，已自动取消"
+                    self._live_job_overlay.pop(jid, None)
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        job.clear()
+                        job.update(prev_job)
+                        raise
+                    if detach_sid is not None:
+                        resolved_tp = self._detach_session_mem_locked(
+                            detach_sid, nas_target_path=str(job.get("nasTargetPath") or "")
+                        )
+                        cleanup_item = (detach_sid, resolved_tp)
+                    _pcb_log(
+                        logging.WARNING,
+                        "pcbackup_command_expired",
+                        job_id=jid,
+                        command_id=str(pending_cmd.get("id") or ""),
+                        stalled=stalled_non_terminal,
+                        persist=True,
+                    )
+                if cleanup_item is not None:
+                    self._finish_session_artifact_cleanup(cleanup_item[0], cleanup_item[1])
+
     def list_jobs(self) -> list[dict[str, Any]]:
+        self._reconcile_stale_commands()
         if self._orphan_cleanup_lock.acquire(blocking=False):
             try:
                 cleaned_pending = self._reclaim_orphan_staging_unlocked()
@@ -1156,6 +1275,7 @@ class PcBackupBackend:
             return [self._public_job_view(j) for j in self._state["jobs"]]
 
     def list_jobs_for_device(self, device_id: str) -> list[dict[str, Any]]:
+        self._reconcile_stale_commands(device_id=device_id)
         with self._lock:
             return [
                 self._public_job_view(j)
@@ -4700,6 +4820,26 @@ class PcBackupBackend:
                             "status": cmd_status,
                             "updatedAt": int(self.wall_clock()),
                         }
+                elif not nas_paused and eff_phase not in (
+                    "completed",
+                    "completed_with_warnings",
+                    "failed",
+                    "paused",
+                ):
+                    overlay = self._live_job_overlay.get(job_id)
+                    pending_cmd = (
+                        overlay.get("pendingCommand")
+                        if isinstance(overlay, dict) and "pendingCommand" in overlay
+                        else job.get("pendingCommand")
+                    )
+                    if isinstance(pending_cmd, dict) and pending_cmd.get("status") in (
+                        "dispatched",
+                        "running",
+                    ):
+                        updates["pendingCommand"] = {
+                            **pending_cmd,
+                            "updatedAt": int(self.wall_clock()),
+                        }
 
             if not nas_paused and eff_phase in ("completed", "completed_with_warnings", "failed"):
                 try:
@@ -4708,7 +4848,20 @@ class PcBackupBackend:
                     if eff_phase != "failed":
                         raise
 
+            failed_session_cleanup: tuple[str, str | None] | None = None
             with self._lock:
+                detach_sid: str | None = None
+                if not nas_paused and eff_phase == "failed":
+                    active_sid = str(job.get("activeSessionId") or "")
+                    if active_sid:
+                        sess = self._sessions.get(active_sid)
+                        if (
+                            isinstance(sess, dict)
+                            and sess.get("jobId") == job_id
+                            and not sess.get("commitStarted")
+                        ):
+                            updates["activeSessionId"] = None
+                            detach_sid = active_sid
                 if boundary_persist:
                     job.update(updates)
                     self._live_job_overlay.pop(job_id, None)
@@ -4718,6 +4871,11 @@ class PcBackupBackend:
                         job.clear()
                         job.update(prev_job)
                         raise
+                    if detach_sid is not None:
+                        resolved_tp = self._detach_session_mem_locked(
+                            detach_sid, nas_target_path=str(job.get("nasTargetPath") or "")
+                        )
+                        failed_session_cleanup = (detach_sid, resolved_tp)
                 else:
                     overlay = self._live_job_overlay.setdefault(job_id, {})
                     overlay.update(updates)
@@ -4729,7 +4887,12 @@ class PcBackupBackend:
                         status=eff_phase,
                         persist=True,
                     )
-                return {"ok": True, "job": self._public_job_view(job)}
+                result = {"ok": True, "job": self._public_job_view(job)}
+            if failed_session_cleanup is not None:
+                self._finish_session_artifact_cleanup(
+                    failed_session_cleanup[0], failed_session_cleanup[1]
+                )
+            return result
 
     def mutate_job(self, *, job_id: str, action: str) -> dict[str, Any]:
         if action not in ("pause", "resume", "delete", "trigger", "full_verify"):

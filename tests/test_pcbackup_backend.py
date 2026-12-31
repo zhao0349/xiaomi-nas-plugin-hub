@@ -3188,6 +3188,219 @@ class PcBackupBackendTest(unittest.TestCase):
             # Normal commit cleanup still removes the now-empty staging parent directory.
             self.assertFalse(stg_root.exists())
 
+    def test_failed_report_cleans_uncommitted_session_and_preserves_commit_started(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u10001" / "data").mkdir(parents=True)
+            b = PcBackupBackend(
+                state_dir=root / "state",
+                pool_mount=pool,
+                owner_id="u10001",
+                require_pool_ready=True,
+                require_pool_mount=False,
+            )
+            dev_id = self._pair_test_device(
+                b,
+                label="PC-Clean",
+                source_id="src-c",
+                source_path=r"C:\Docs",
+            )
+            target_logical = "/nas/pool0/u10001/data/FailedCleanup"
+            jid = b.create_job(
+                device_id=dev_id,
+                source_id="src-c",
+                nas_target_path=target_logical,
+                schedule="manual",
+            )["id"]
+            host_target = pool / "u10001" / "data" / "FailedCleanup"
+            stg_root = host_target / ".xiaomi-pcbackup-staging"
+
+            # 1) Uncommitted session (commitStarted=False) is cleared and staging reclaimed on phase="failed".
+            payload = b"uncommitted-staging-data"
+            sha = hashlib.sha256(payload).hexdigest()
+            plan = b.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "a.bin", "size": len(payload), "sha256": sha}],
+                mode="batch",
+                run_id="run-fail-1",
+                auth_device_id=dev_id,
+            )
+            sid = plan["sessionId"]
+            b.upload_chunk(
+                job_id=jid,
+                session_id=sid,
+                rel_path="a.bin",
+                offset=0,
+                chunk_bytes=payload,
+                chunk_sha256=sha,
+                file_sha256=sha,
+                auth_device_id=dev_id,
+            )
+            self.assertTrue((stg_root / sid).is_dir())
+            self.assertTrue(b._session_plan_file(sid).is_file())
+
+            b.report_job_state(
+                job_id=jid,
+                auth_device_id=dev_id,
+                phase="failed",
+                last_sync_at="批量上传失败",
+                run_id="run-fail-1",
+            )
+            job_raw = b._find_job_locked(jid)
+            self.assertIsNone(job_raw.get("activeSessionId"))
+            self.assertNotIn(sid, b._sessions)
+            self.assertFalse((stg_root / sid).exists())
+            self.assertFalse(b._session_plan_file(sid).exists())
+            self.assertIsNone(b.get_resumable_session(job_id=jid, auth_device_id=dev_id)["session"])
+
+            # 2) Session with commitStarted=True MUST NOT be cleared or purged on phase="failed".
+            plan2 = b.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "b.bin", "size": len(payload), "sha256": sha}],
+                mode="batch",
+                run_id="run-fail-2",
+                auth_device_id=dev_id,
+            )
+            sid2 = plan2["sessionId"]
+            b.upload_chunk(
+                job_id=jid,
+                session_id=sid2,
+                rel_path="b.bin",
+                offset=0,
+                chunk_bytes=payload,
+                chunk_sha256=sha,
+                file_sha256=sha,
+                auth_device_id=dev_id,
+            )
+            with b._lock:
+                b._sessions[sid2]["commitStarted"] = True
+                b._write_commit_journal_json(b._session_commit_file(sid2), {"commitStarted": True})
+            self.assertTrue(b._session_commit_file(sid2).is_file())
+
+            b.report_job_state(
+                job_id=jid,
+                auth_device_id=dev_id,
+                phase="failed",
+                last_sync_at="提交阶段断连",
+                run_id="run-fail-2",
+            )
+            self.assertEqual(b._find_job_locked(jid).get("activeSessionId"), sid2)
+            self.assertIn(sid2, b._sessions)
+            self.assertTrue(b._session_commit_file(sid2).is_file())
+            self.assertTrue((stg_root / sid2).is_dir())
+
+    def test_stale_pending_command_ttl_reconciliation_and_keepalive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u10001" / "data").mkdir(parents=True)
+            now = [10_000.0]
+            b = PcBackupBackend(
+                state_dir=root / "state",
+                pool_mount=pool,
+                owner_id="u10001",
+                wall_clock=lambda: now[0],
+                require_pool_ready=True,
+                require_pool_mount=False,
+                command_idle_ttl_sec=60,
+            )
+            dev_id = self._pair_test_device(
+                b,
+                label="PC-Ttl",
+                source_id="src-t",
+                source_path=r"C:\Docs",
+            )
+            jid = b.create_job(
+                device_id=dev_id,
+                source_id="src-t",
+                nas_target_path="/nas/pool0/u10001/data/TtlSync",
+                schedule="manual",
+            )["id"]
+            host_target = pool / "u10001" / "data" / "TtlSync"
+            stg_root = host_target / ".xiaomi-pcbackup-staging"
+
+            # 1) Dispatched command expires after idle TTL when no transfer is active.
+            trig = b.mutate_job(job_id=jid, action="trigger")["job"]
+            self.assertEqual(trig["pendingCommand"]["status"], "dispatched")
+
+            now[0] += 30.0
+            mid_jobs = b.list_jobs()
+            self.assertEqual(mid_jobs[0]["pendingCommand"]["status"], "dispatched")
+
+            now[0] += 31.0  # total 61s > 60s TTL
+            expired_jobs = b.list_jobs_for_device(dev_id)
+            self.assertEqual(expired_jobs[0]["pendingCommand"]["status"], "rejected")
+            self.assertEqual(expired_jobs[0]["status"], "failed")
+            self.assertEqual(expired_jobs[0]["phase"], "failed")
+
+            # 2) Progress heartbeats (updatedAt) and active transfer activity keep running command alive.
+            trig2 = b.mutate_job(job_id=jid, action="trigger")["job"]
+            cmd2_id = trig2["pendingCommand"]["id"]
+            b.report_job_state(
+                job_id=jid,
+                auth_device_id=dev_id,
+                phase="scanning",
+                command_ack={"id": cmd2_id, "status": "running"},
+                run_id="run-ttl-2",
+            )
+            payload = b"ttl-keepalive-data"
+            sha = hashlib.sha256(payload).hexdigest()
+            plan = b.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "k.bin", "size": len(payload), "sha256": sha}],
+                mode="batch",
+                run_id="run-ttl-2",
+                auth_device_id=dev_id,
+            )
+            sid = plan["sessionId"]
+            b.upload_chunk(
+                job_id=jid,
+                session_id=sid,
+                rel_path="k.bin",
+                offset=0,
+                chunk_bytes=payload,
+                chunk_sha256=sha,
+                file_sha256=sha,
+                auth_device_id=dev_id,
+            )
+
+            # Advance 45s and send a progress heartbeat without command_ack -> refreshes updatedAt.
+            now[0] += 45.0
+            b.report_job_state(
+                job_id=jid,
+                auth_device_id=dev_id,
+                phase="transferring",
+                percent=50,
+                run_id="run-ttl-2",
+            )
+            # Advance another 45s (90s since start, 45s since heartbeat) -> still alive!
+            now[0] += 45.0
+            alive_jobs = b.list_jobs()
+            self.assertEqual(alive_jobs[0]["pendingCommand"]["status"], "running")
+            self.assertEqual(alive_jobs[0]["status"], "transferring")
+
+            # Active transfer call prevents expiration even past TTL.
+            now[0] += 30.0  # 75s since heartbeat > 60s TTL
+            with b._transfer_guard_lock:
+                b._active_transfer_calls = 1
+            try:
+                still_alive = b.list_jobs()
+                self.assertEqual(still_alive[0]["pendingCommand"]["status"], "running")
+            finally:
+                with b._transfer_guard_lock:
+                    b._active_transfer_calls = 0
+
+            # Once active transfer ends and idle TTL is exceeded, reconcile rejects command,
+            # marks stalled job failed, and releases uncommitted session + staging.
+            reconciled = b.list_jobs()
+            self.assertEqual(reconciled[0]["pendingCommand"]["status"], "rejected")
+            self.assertEqual(reconciled[0]["status"], "failed")
+            self.assertEqual(reconciled[0]["phase"], "failed")
+            self.assertIsNone(b._find_job_locked(jid).get("activeSessionId"))
+            self.assertNotIn(sid, b._sessions)
+            self.assertFalse((stg_root / sid).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

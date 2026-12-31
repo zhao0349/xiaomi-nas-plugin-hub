@@ -1017,6 +1017,141 @@ class PcBackupCompanionTest(unittest.TestCase):
                 finally:
                     ctrl.close()
 
+    def test_nas_api_errors_report_failure_record_history_and_stop_retry_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with start_live_tls_nas(work) as nas:
+                auth = nas["admin_login"]()
+                pair_doc = nas["admin_post"]("/api/companion/pairings", {"nasUrl": nas["hub_base"], "label": "ErrPC"}, auth)
+                src = work / "pc-err"
+                src.mkdir(parents=True)
+                (src / "conflict.txt").write_text("payload", encoding="utf-8")
+
+                ctrl = CompanionController(
+                    data_dir=work / "comp-err",
+                    chunk_size_bytes=8192,
+                    batch_file_limit=10,
+                    retry_delays=(0.01,),
+                )
+                try:
+                    snap = ctrl.pair_with_bundle(pair_doc["pairingBundle"], device_name="WinErr")
+                    sid = ctrl.authorize_directory(src, label="Docs")["sourceId"]
+                    ctrl.refresh_from_nas()
+                    target_logical = "/nas/pool0/u10001/data/ErrSync"
+                    jid = nas["admin_post"](
+                        "/api/jobs",
+                        {"deviceId": snap["deviceId"], "sourceId": sid, "nasTargetPath": target_logical, "schedule": "manual"},
+                        auth,
+                    )["job"]["id"]
+
+                    # Initial successful sync establishes baseline run count = 1.
+                    first = ctrl.run_sync_cycle(target_job_id=jid, force=True)
+                    self.assertEqual(first[0]["phase"], "completed")
+                    self.assertEqual(len(ctrl.cache_db.list_runs(job_id=jid, limit=20)), 1)
+
+                    # 1) Permanent 4xx (PATH_TYPE_CONFLICT) on triggered job reports failed,
+                    # rejects pendingCommand, records local history, and does not re-run on next poll.
+                    nas_dir = nas["pool_mount"] / "u10001" / "data" / "ErrSync"
+                    (nas_dir / "conflict.txt").unlink()
+                    (nas_dir / "conflict.txt").mkdir()
+                    (src / "conflict.txt").write_text("payload-updated", encoding="utf-8")
+
+                    nas["admin_post"]("/api/jobs/action", {"jobId": jid, "action": "trigger"}, auth)
+                    cycle1 = ctrl.run_sync_cycle(force=False)
+                    self.assertEqual(len(cycle1), 1)
+                    self.assertEqual(cycle1[0]["phase"], "failed")
+                    self.assertEqual(cycle1[0]["errorCode"], "PATH_TYPE_CONFLICT")
+
+                    nas_job = next(j for j in nas["backend"].list_jobs() if j["id"] == jid)
+                    self.assertEqual(nas_job["status"], "failed")
+                    self.assertEqual(nas_job["phase"], "failed")
+                    self.assertEqual(nas_job["pendingCommand"]["status"], "rejected")
+                    self.assertEqual(nas_job["reportSummary"]["failed"], 1)
+
+                    runs = ctrl.cache_db.list_runs(job_id=jid, limit=20)
+                    self.assertEqual(len(runs), 2)
+                    failed_runs = [r for r in runs if r["phase"] == "failed"]
+                    self.assertEqual(len(failed_runs), 1)
+                    self.assertIn("PATH_TYPE_CONFLICT", failed_runs[0]["summary"]["issues"][0]["reason"])
+
+                    # Next scheduled poll with force=False must NOT re-execute the rejected command.
+                    cycle2 = ctrl.run_sync_cycle(force=False)
+                    self.assertEqual(cycle2, [])
+
+                    # Restore NAS path before testing 5xx and secondary report failure.
+                    (nas_dir / "conflict.txt").rmdir()
+
+                    # 2) Retry-exhausted 5xx reports failure and rejects pendingCommand.
+                    nas["admin_post"]("/api/jobs/action", {"jobId": jid, "action": "trigger"}, auth)
+                    with mock.patch.object(
+                        PinnedNasClient,
+                        "plan_batch",
+                        side_effect=NasApiError(status=500, error_code="INTERNAL_ERROR", message="NAS 临时异常"),
+                    ):
+                        res_5xx = ctrl.run_sync_cycle(force=False)
+                    self.assertEqual(len(res_5xx), 1)
+                    self.assertEqual(res_5xx[0]["phase"], "failed")
+                    self.assertEqual(res_5xx[0]["errorCode"], "INTERNAL_ERROR")
+                    nas_job_5xx = next(j for j in nas["backend"].list_jobs() if j["id"] == jid)
+                    self.assertEqual(nas_job_5xx["status"], "failed")
+                    self.assertEqual(nas_job_5xx["pendingCommand"]["status"], "rejected")
+                    self.assertEqual(len(ctrl.cache_db.list_runs(job_id=jid, limit=20)), 3)
+                    self.assertEqual(ctrl.run_sync_cycle(force=False), [])
+
+                    # 3) Secondary failure while reporting terminal error must not mask original error or skip cache_db.
+                    orig_report = PinnedNasClient.report_job_state
+
+                    def _fail_on_failed_report(self_c: PinnedNasClient, **kw: Any) -> dict[str, Any]:
+                        if kw.get("phase") == "failed":
+                            raise OSError("network dropped during error report")
+                        return orig_report(self_c, **kw)
+
+                    with mock.patch.object(
+                        PinnedNasClient,
+                        "plan_batch",
+                        side_effect=NasApiError(status=507, error_code="INSUFFICIENT_STORAGE", message="磁盘空间不足"),
+                    ):
+                        with mock.patch.object(PinnedNasClient, "report_job_state", _fail_on_failed_report):
+                            res_sec = ctrl.run_sync_cycle(target_job_id=jid, force=True)
+                    self.assertEqual(res_sec[0]["phase"], "failed")
+                    self.assertEqual(res_sec[0]["errorCode"], "INSUFFICIENT_STORAGE")
+                    self.assertEqual(len(ctrl.cache_db.list_runs(job_id=jid, limit=20)), 4)
+
+                    # 4) JOB_PAUSED skips report_job_state(phase="failed") while recording locally.
+                    report_phases: list[str] = []
+
+                    def _spy_report(self_c: PinnedNasClient, **kw: Any) -> dict[str, Any]:
+                        report_phases.append(str(kw.get("phase") or ""))
+                        return orig_report(self_c, **kw)
+
+                    with mock.patch.object(
+                        PinnedNasClient,
+                        "plan_batch",
+                        side_effect=NasApiError(status=409, error_code="JOB_PAUSED", message="任务已在 NAS 暂停"),
+                    ):
+                        with mock.patch.object(PinnedNasClient, "report_job_state", _spy_report):
+                            res_paused = ctrl.run_sync_cycle(target_job_id=jid, force=True)
+                    self.assertEqual(res_paused[0]["errorCode"], "JOB_PAUSED")
+                    self.assertNotIn("failed", report_phases)
+                    self.assertEqual(len(ctrl.cache_db.list_runs(job_id=jid, limit=20)), 5)
+
+                    # 5) DEVICE_REVOKED (401) sets connection_state="revoked", records local failure, skips report_job_state.
+                    report_phases.clear()
+                    job_snap = next(j for j in nas["backend"].list_jobs() if j["id"] == jid)
+                    with mock.patch.object(
+                        PinnedNasClient,
+                        "plan_batch",
+                        side_effect=NasApiError(status=401, error_code="DEVICE_REVOKED", message="设备已吊销"),
+                    ):
+                        with mock.patch.object(PinnedNasClient, "report_job_state", _spy_report):
+                            res_rev = ctrl.sync_single_job(job_snap)
+                    self.assertEqual(res_rev["errorCode"], "DEVICE_REVOKED")
+                    self.assertNotIn("failed", report_phases)
+                    self.assertEqual(ctrl.get_snapshot()["connectionState"], "revoked")
+                    self.assertEqual(len(ctrl.cache_db.list_runs(job_id=jid, limit=20)), 6)
+                finally:
+                    ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()
