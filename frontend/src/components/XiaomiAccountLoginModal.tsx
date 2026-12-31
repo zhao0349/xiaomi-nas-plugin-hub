@@ -3,7 +3,11 @@ import type { KeyboardEvent, ReactNode } from 'react';
 import { HyperGlassModal } from './HyperGlassModal';
 import { HyperGlassTextarea } from './HyperGlassTextarea';
 import { useToast } from './NotificationCenterProvider';
-import { SegmentedControl, type SegmentedOption } from './SegmentedControl';
+import {
+  SegmentedControl,
+  SegmentedTabPanel,
+  type SegmentedOption,
+} from './SegmentedControl';
 import type { FrontendHostChannel } from '../lib/navigation';
 import {
   copyTextToClipboard,
@@ -347,10 +351,33 @@ export function XiaomiAccountLoginModal({
       )}
     >
       <div className="xiaomi-login-form">
-        {tabs.length > 1 && (
-          <SegmentedControl options={tabs} value={tab} onChange={onTabChange} ariaLabel="登录方式" />
+        {tabs.length > 1 ? (
+          <>
+            <SegmentedControl
+              role="tablist"
+              idPrefix={modalId}
+              options={tabs}
+              value={tab}
+              onChange={onTabChange}
+              ariaLabel="登录方式"
+            />
+            {tabs.map((item) => {
+              const isActive = item.id === tab;
+              return (
+                <SegmentedTabPanel
+                  key={item.id}
+                  idPrefix={modalId}
+                  optionId={item.id}
+                  hidden={!isActive}
+                >
+                  {isActive ? children : null}
+                </SegmentedTabPanel>
+              );
+            })}
+          </>
+        ) : (
+          children
         )}
-        {children}
       </div>
     </HyperGlassModal>
   );

@@ -8,7 +8,10 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { useToast } from '../components/NotificationCenterProvider';
-import { SegmentedControl } from '../components/SegmentedControl';
+import {
+  SegmentedControl,
+  SegmentedTabPanel,
+} from '../components/SegmentedControl';
 import {
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
@@ -706,6 +709,8 @@ export const WebdavWorkbench: React.FC = () => {
   return (
     <div className="hg-workbench-stack" data-testid="webdav-workbench">
       <SegmentedControl
+        role="tablist"
+        idPrefix="webdav-workbench"
         ariaLabel="WebDAV 工作台"
         value={page}
         onChange={(nextPage) => {
@@ -718,9 +723,20 @@ export const WebdavWorkbench: React.FC = () => {
           { id: 'remote', label: '远程访问' },
         ]}
       />
-      {page === 'share' && <WebdavSharePanel />}
-      {page === 'remote' && <WebdavRemotePanel />}
-      {page === 'transfer' && <>
+      <SegmentedTabPanel idPrefix="webdav-workbench" optionId="share" hidden={page !== 'share'}>
+        {page === 'share' ? <WebdavSharePanel /> : null}
+      </SegmentedTabPanel>
+      <SegmentedTabPanel idPrefix="webdav-workbench" optionId="remote" hidden={page !== 'remote'}>
+        {page === 'remote' ? <WebdavRemotePanel /> : null}
+      </SegmentedTabPanel>
+      <SegmentedTabPanel
+        idPrefix="webdav-workbench"
+        optionId="transfer"
+        className="hg-workbench-stack"
+        hidden={page !== 'transfer'}
+      >
+        {page === 'transfer' ? (
+          <>
       {actionError ? (
         <div className="hg-modal-danger-box" role="alert" data-testid="webdav-action-error">
           {actionError}
@@ -733,7 +749,7 @@ export const WebdavWorkbench: React.FC = () => {
               <HyperGlassIcon name="webdav-lock" size={18} />
             </span>
             <div>
-              <h3 className="hg-dm-panel-title">网盘与 WebDAV 传输</h3>
+              <h2 className="hg-dm-panel-title">网盘与 WebDAV 传输</h2>
             </div>
           </div>
 
@@ -780,7 +796,7 @@ export const WebdavWorkbench: React.FC = () => {
       {availableConnections.length > 0 ? (
         <section className="hg-dm-panel">
           <div className="hg-dm-panel-head">
-            <h3 className="hg-dm-panel-title">远程连接</h3>
+            <h2 className="hg-dm-panel-title">远程连接</h2>
             <span className="hg-dm-status-pill hg-pill-system">{availableConnections.length} 个节点</span>
           </div>
           <div className="hg-dm-docker-list">
@@ -837,7 +853,7 @@ export const WebdavWorkbench: React.FC = () => {
       {/* Saved WebDAV Tasks */}
       <section className="hg-dm-panel">
         <div className="hg-dm-panel-head">
-          <h3 className="hg-dm-panel-title">传输任务</h3>
+          <h2 className="hg-dm-panel-title">传输任务</h2>
           <span className="hg-dm-status-pill hg-pill-ok">{savedTasks.length} 个任务</span>
         </div>
 
@@ -900,8 +916,9 @@ export const WebdavWorkbench: React.FC = () => {
           ))}
         </div>
       </section>
-
-      </>}
+          </>
+        ) : null}
+      </SegmentedTabPanel>
 
       {/* Parent Modal: WebDAV Backup Task Modal (§3.3 Nested Modal & Connection Reset Contract) */}
       <HyperGlassModal
