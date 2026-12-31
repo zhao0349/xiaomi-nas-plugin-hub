@@ -54,10 +54,12 @@ function FailedRow({ item }: { item: MiCloudFailedItem }) {
   </>;
 }
 
-export function FailedItemsModal({ task, onClose, onSubmitted }: {
+export function FailedItemsModal({ task, onClose, onSubmitted, onLocateTask, triggerElementId }: {
   task: MiCloudTaskSummary;
   onClose: () => void;
   onSubmitted: (message: string) => void;
+  onLocateTask?: () => void;
+  triggerElementId?: string;
 }) {
   const [offset, setOffset] = useState(0);
   const [knownConflicts, setKnownConflicts] = useState<Map<string, MiCloudFailedItem>>(() => new Map());
@@ -141,12 +143,23 @@ export function FailedItemsModal({ task, onClose, onSubmitted }: {
     <HyperGlassModal
       isOpen modalId="mcb-failed-modal" closeDisabled={busy}
       title={`失败文件列表：${task.name}`} onClose={onClose}
-      triggerElementId={`mcb-failed-btn-${task.id}`}
+      triggerElementId={triggerElementId ?? `mcb-failed-btn-${task.id}`}
       footer={(
         <div className="mcb-modal-footer-stack">
           {error && <div key={errorSeq} role="alert" className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
             data-testid="mcb-failed-modal-error"><p className="mcb-footer-alert-text">{error}</p></div>}
           <div className="mcb-modal-footer-actions">
+            {onLocateTask ? (
+              <button
+                type="button"
+                className="hg-btn"
+                disabled={busy}
+                onClick={onLocateTask}
+                data-testid="mcb-failed-locate-task-btn"
+              >
+                返回原任务
+              </button>
+            ) : null}
             {ordinaryCount > 0 && <>
               <button type="button" className="hg-btn" disabled={disabled}
                 onClick={() => void submit('tasks/clear-failed', { taskId: task.id }, '已清空普通失败项列表')}>

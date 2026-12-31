@@ -11,6 +11,7 @@ import { mcbGet, mcbPost } from './micloudbackup/client';
 import { useRebuildReport } from './micloudbackup/RebuildReportAction';
 import { FailedItemsModal } from './micloudbackup/FailedItemsModal';
 import { computeTaskOverlaps, formatOverlapLabelPreview } from './micloudbackup/overlap';
+import { computeLocateTaskFilterUpdates, resolveRunRowActionState } from './micloudbackup/runRecovery';
 import { TaskModal } from './micloudbackup/TaskModal';
 import { computeLatestVerifyRunMarker, VerifyModal } from './micloudbackup/VerifyModal';
 import {
@@ -146,7 +147,14 @@ export function MiCloudBackupWorkbench() {
 
   // Failed items & verify modals
   const [failedTaskId, setFailedTaskId] = useState<string | null>(null);
+  const [failedModalSource, setFailedModalSource] = useState<'tasks' | 'runs'>('tasks');
+  const [failedModalTriggerId, setFailedModalTriggerId] = useState<string | undefined>(undefined);
   const [verifyTaskId, setVerifyTaskId] = useState<string | null>(null);
+  const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
+  const [locateSeq, setLocateSeq] = useState(0);
+  const workbenchRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollTaskIdRef = useRef<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
   const [modalBusy, setModalBusy] = useState(false);
   const [modalError, setModalError] = useState('');
   const [modalErrorSeq, setModalErrorSeq] = useState(0);
@@ -300,10 +308,14 @@ export function MiCloudBackupWorkbench() {
     () => new Map(accounts.map((a) => [a.accountId, a])),
     [accounts],
   );
-  const failedTask = tasks.find(task => task.id === failedTaskId);
+  const taskById = useMemo(
+    () => new Map(tasks.map((t) => [t.id, t])),
+    [tasks],
+  );
+  const failedTask = failedTaskId ? taskById.get(failedTaskId) : undefined;
   const verifyTask = useMemo(
-    () => (verifyTaskId ? tasks.find((t) => t.id === verifyTaskId) ?? null : null),
-    [verifyTaskId, tasks],
+    () => (verifyTaskId ? taskById.get(verifyTaskId) ?? null : null),
+    [verifyTaskId, taskById],
   );
 
   const accountFilterState = useMemo(
@@ -458,6 +470,145 @@ export function MiCloudBackupWorkbench() {
     }
   };
 
+  const openFailedModal = useCallback(
+    (taskId: string, source: 'tasks' | 'runs', triggerElementId?: string) => {
+      setFailedModalSource(source);
+      setFailedModalTriggerId(triggerElementId);
+      setFailedTaskId(taskId);
+    },
+    [],
+  );
+
+  const locateTask = useCallback(
+    (taskId: string) => {
+      const target = taskById.get(taskId);
+      if (!target) return;
+      const updates = computeLocateTaskFilterUpdates(target, {
+        effectiveAccountId: accountFilterState.effectiveAccountId,
+        accountCount: accounts.length,
+        taskTypeFilter,
+      });
+      if (updates.clearAccountFilter) {
+        setAccountFilter('all');
+      }
+      if (updates.clearTaskTypeFilter) {
+        setTaskTypeFilter('all');
+      }
+      pendingScrollTaskIdRef.current = taskId;
+      setTab('tasks');
+      setHighlightedTaskId(taskId);
+      setLocateSeq((s) => s + 1);
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      highlightTimerRef.current = window.setTimeout(() => {
+        highlightTimerRef.current = null;
+        setHighlightedTaskId((curr) => (curr === taskId ? null : curr));
+      }, 2400);
+    },
+    [accountFilterState.effectiveAccountId, accounts.length, taskById, taskTypeFilter],
+  );
+
+  useEffect(() => () => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab !== 'tasks') return;
+    const targetId = pendingScrollTaskIdRef.current;
+    if (!targetId) return;
+    const root = workbenchRef.current ?? document;
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(targetId)
+        : targetId.replace(/["\\]/g, '\\$&');
+    const card = root.querySelector(`[data-testid="mcb-task-card-${escaped}"]`);
+    if (!card) return;
+    pendingScrollTaskIdRef.current = null;
+    const reducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (typeof (card as HTMLElement).scrollIntoView === 'function') {
+      (card as HTMLElement).scrollIntoView({
+        behavior: reducedMotion ? 'auto' : 'smooth',
+        block: 'center',
+      });
+    }
+  }, [tab, locateSeq, filteredTasks]);
+
+  const renderRunActions = (run: MiCloudRunRecord) => {
+    const task = taskById.get(run.taskId);
+    const acct = accountById.get(run.accountId);
+    const actionState = resolveRunRowActionState(run, task, acct);
+    if (!actionState.taskExists || !task) {
+      return (
+        <span className="mcb-run-deleted" data-testid={`mcb-run-deleted-${run.runId}`}>
+          任务已删除
+        </span>
+      );
+    }
+    const verifyDisabled = task.blockedCode === 'REBUILD_REVIEW_REQUIRED' || Boolean(task.rebuildPending);
+    const failedBtnId = `mcb-run-failed-btn-${run.runId}`;
+    return (
+      <div className="mcb-run-actions">
+        {actionState.primaryAction === 'verify' ? (
+          <button
+            type="button"
+            className="hg-btn hg-btn-sm hg-btn-primary"
+            disabled={verifyDisabled}
+            onClick={() => setVerifyTaskId(run.taskId)}
+            data-testid={`mcb-run-verify-btn-${run.runId}`}
+          >
+            查看校验
+          </button>
+        ) : actionState.primaryAction === 'failed_items' ? (
+          <button
+            type="button"
+            id={failedBtnId}
+            className="hg-btn hg-btn-sm hg-btn-primary"
+            onClick={() => openFailedModal(task.id, 'runs', failedBtnId)}
+            data-testid={failedBtnId}
+          >
+            查看失败项
+          </button>
+        ) : actionState.primaryAction === 'relogin' && acct ? (
+          <button
+            type="button"
+            className="hg-btn hg-btn-sm hg-btn-primary"
+            onClick={() => {
+              setReloginAccount(acct);
+              setLoginModalOpen(true);
+            }}
+            data-testid={`mcb-run-relogin-btn-${run.runId}`}
+          >
+            重新登录
+          </button>
+        ) : actionState.primaryAction === 'unlock_e2ee' && acct ? (
+          <button
+            type="button"
+            className="hg-btn hg-btn-sm hg-btn-primary"
+            onClick={() => setE2eeAccount(acct)}
+            data-testid={`mcb-run-e2ee-btn-${run.runId}`}
+          >
+            解锁密钥
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="hg-btn hg-btn-sm"
+          onClick={() => locateTask(task.id)}
+          data-testid={`mcb-run-locate-btn-${run.runId}`}
+        >
+          定位任务
+        </button>
+      </div>
+    );
+  };
+
   const handleTaskAction = async (path: string, task: MiCloudTaskSummary, successMsg: string) => {
     try {
       await mcbPost(path, { taskId: task.id });
@@ -469,7 +620,7 @@ export function MiCloudBackupWorkbench() {
   };
 
   return (
-    <div className="mcb-workbench" data-testid="mcb-workbench">
+    <div className="mcb-workbench" data-testid="mcb-workbench" ref={workbenchRef}>
       <div className="mcb-toolbar">
         <SegmentedControl
           options={[
@@ -692,7 +843,11 @@ export function MiCloudBackupWorkbench() {
                             ? 'mcb-badge-calllog'
                             : 'mcb-badge-primary';
                 return (
-                  <article key={task.id} className="mcb-card" data-testid={`mcb-task-card-${task.id}`}>
+                  <article
+                    key={task.id}
+                    className={`mcb-card${highlightedTaskId === task.id ? ' mcb-card-highlight' : ''}`}
+                    data-testid={`mcb-task-card-${task.id}`}
+                  >
                     <div className="mcb-card-header">
                       <div className="mcb-card-title-wrap">
                         <div className="mcb-card-title-row">
@@ -799,7 +954,7 @@ export function MiCloudBackupWorkbench() {
                           <button
                             type="button"
                             className="hg-btn hg-btn-sm"
-                            onClick={() => setFailedTaskId(task.id)}
+                            onClick={() => openFailedModal(task.id, 'tasks', `mcb-failed-btn-${task.id}`)}
                             id={`mcb-failed-btn-${task.id}`}
                             data-testid={`mcb-failed-btn-${task.id}`}
                           >
@@ -1169,17 +1324,32 @@ export function MiCloudBackupWorkbench() {
                         <th className="mcb-runs-col-counts">新增 / 跳过 / 失败</th>
                         <th className="mcb-runs-col-bytes">流量</th>
                         <th className="mcb-runs-col-msg">说明</th>
+                        <th className="mcb-runs-col-actions">操作</th>
                       </tr>
                     </thead>
                     <tbody>
                       {filteredRuns.map((run) => {
                         const meta = runStatusMeta(run.status);
+                        const runTask = taskById.get(run.taskId);
                         return (
                           <tr key={run.runId}>
                             <td className="mcb-runs-col-status">
                               <span className={`mcb-badge mcb-badge-${meta.tone}`}>{meta.label}</span>
                             </td>
-                            <td className="mcb-runs-col-task">{run.taskName}</td>
+                            <td className="mcb-runs-col-task">
+                              {runTask ? (
+                                <button
+                                  type="button"
+                                  className="mcb-link-btn"
+                                  onClick={() => locateTask(runTask.id)}
+                                  data-testid={`mcb-run-task-link-${run.runId}`}
+                                >
+                                  {run.taskName}
+                                </button>
+                              ) : (
+                                run.taskName
+                              )}
+                            </td>
                             <td className="mcb-runs-col-trigger">{triggerLabel(run.triggerType)}</td>
                             <td className="mcb-runs-col-time hg-tabular-nums">{formatTimestamp(run.startedAt)}</td>
                             <td className="mcb-runs-col-counts hg-tabular-nums">
@@ -1192,6 +1362,7 @@ export function MiCloudBackupWorkbench() {
                             </td>
                             <td className="mcb-runs-col-bytes hg-tabular-nums">{formatBytes(run.bytesTransferred)}</td>
                             <td className="mcb-runs-col-msg">{run.message}{renderRebuildReport(run)}</td>
+                            <td className="mcb-runs-col-actions">{renderRunActions(run)}</td>
                           </tr>
                         );
                       })}
@@ -1215,6 +1386,7 @@ export function MiCloudBackupWorkbench() {
                       accounts.length > 1 && accountFilterState.effectiveAccountId === 'all';
                     const accountName = showAccountChip ? (accountById.get(run.accountId)?.nickname || '') : '';
                     const fullTime = formatTimestamp(run.startedAt);
+                    const runTask = taskById.get(run.taskId);
                     return (
                       <article
                         key={run.runId}
@@ -1223,9 +1395,21 @@ export function MiCloudBackupWorkbench() {
                       >
                         <div className="mcb-run-item-head">
                           <div className="mcb-run-item-title-group">
-                            <span className="mcb-run-item-title" title={run.taskName}>
-                              {run.taskName}
-                            </span>
+                            {runTask ? (
+                              <button
+                                type="button"
+                                className="mcb-link-btn mcb-run-item-title"
+                                title={run.taskName}
+                                onClick={() => locateTask(runTask.id)}
+                                data-testid={`mcb-run-task-link-${run.runId}`}
+                              >
+                                {run.taskName}
+                              </button>
+                            ) : (
+                              <span className="mcb-run-item-title" title={run.taskName}>
+                                {run.taskName}
+                              </span>
+                            )}
                             <span className={`mcb-badge mcb-badge-${meta.tone}`}>{meta.label}</span>
                           </div>
                           <time
@@ -1276,6 +1460,7 @@ export function MiCloudBackupWorkbench() {
                           )
                         ) : null}
                         {renderRebuildReport(run)}
+                        <div className="mcb-run-item-actions">{renderRunActions(run)}</div>
                       </article>
                     );
                   })}
@@ -1342,9 +1527,20 @@ export function MiCloudBackupWorkbench() {
       />
 
       {failedTask && <FailedItemsModal key={failedTask.id} task={failedTask}
-        onClose={() => setFailedTaskId(null)}
+        triggerElementId={failedModalTriggerId}
+        onLocateTask={failedModalSource === 'runs' ? () => {
+          const targetId = failedTask.id;
+          setFailedTaskId(null);
+          setFailedModalSource('tasks');
+          locateTask(targetId);
+        } : undefined}
+        onClose={() => {
+          setFailedTaskId(null);
+          setFailedModalSource('tasks');
+        }}
         onSubmitted={(message) => {
           setFailedTaskId(null);
+          setFailedModalSource('tasks');
           toast(message);
           void refreshState(true);
         }} />}
