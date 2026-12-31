@@ -2927,15 +2927,22 @@ class Open115TransferAdapter:
                         matched_by_id = dir_idx["by_fid"].get(saved_fid)
                         if (
                             isinstance(matched_by_id, dict)
+                            and matched_by_id["name"] == leaf_name
                             and matched_by_id["size"] == file_size
-                            and (not matched_by_id["sha1"] or matched_by_id["sha1"] == file_sha1)
+                            and (
+                                (file_size == 0 and not matched_by_id["sha1"])
+                                or (bool(matched_by_id["sha1"]) and matched_by_id["sha1"] == file_sha1)
+                            )
                         ):
                             remote_confirmed = True
                     else:
                         for r_item in dir_idx["by_name"].get(leaf_name, ()):
                             if (
                                 r_item["size"] == file_size
-                                and (not r_item["sha1"] or r_item["sha1"] == file_sha1)
+                                and (
+                                    (file_size == 0 and not r_item["sha1"])
+                                    or (bool(r_item["sha1"]) and r_item["sha1"] == file_sha1)
+                                )
                             ):
                                 remote_confirmed = True
                                 break
@@ -3906,20 +3913,33 @@ class AliyunDriveOpenTransferAdapter:
                         if not guard.is_live():
                             return {"aborted": True, "offsetBytes": global_cursor}
                     saved_fid = str(done_rec.get("remoteFileId") or "").strip()
+                    raw_remote_name = done_rec.get("remoteName")
+                    expected_remote_name = (
+                        raw_remote_name
+                        if isinstance(raw_remote_name, str) and raw_remote_name
+                        else rel_obj.name
+                    )
                     dir_idx = remote_dir_cache[parent_folder_id]
                     if saved_fid:
                         matched_by_id = dir_idx["by_fid"].get(saved_fid)
                         if (
                             isinstance(matched_by_id, dict)
+                            and matched_by_id["name"] == expected_remote_name
                             and matched_by_id["size"] == file_size
-                            and (not matched_by_id["sha1"] or matched_by_id["sha1"] == file_sha1)
+                            and (
+                                (file_size == 0 and not matched_by_id["sha1"])
+                                or (bool(matched_by_id["sha1"]) and matched_by_id["sha1"] == file_sha1)
+                            )
                         ):
                             remote_confirmed = True
                     else:
                         for r_item in dir_idx["by_name"].get(rel_obj.name, ()):
                             if (
                                 r_item["size"] == file_size
-                                and (not r_item["sha1"] or r_item["sha1"] == file_sha1)
+                                and (
+                                    (file_size == 0 and not r_item["sha1"])
+                                    or (bool(r_item["sha1"]) and r_item["sha1"] == file_sha1)
+                                )
                             ):
                                 remote_confirmed = True
                                 break
@@ -3980,10 +4000,14 @@ class AliyunDriveOpenTransferAdapter:
                     return {"aborted": True, "offsetBytes": init_offset}
 
                 part_urls: dict[int, str] = {}
+                created_remote_name = ""
                 if resuming_file:
                     assert isinstance(saved_sess, dict)
                     file_id = str(saved_sess["fileId"])
                     upload_id = str(saved_sess["uploadId"])
+                    raw_sess_name = saved_sess.get("remoteName")
+                    if isinstance(raw_sess_name, str) and raw_sess_name:
+                        created_remote_name = raw_sess_name
                 else:
                     create_res = self._post_alipan(
                         "/adrive/v1.0/openFile/create",
@@ -4004,9 +4028,15 @@ class AliyunDriveOpenTransferAdapter:
                     file_id = str(create_res.get("file_id") or "").strip()
                     if not file_id:
                         raise CloudProviderError("provider_error", "阿里云盘创建文件未返回 file_id")
+                    for name_key in ("file_name", "name"):
+                        raw_create_name = create_res.get(name_key)
+                        if isinstance(raw_create_name, str) and raw_create_name:
+                            created_remote_name = raw_create_name
+                            break
                     is_rapid = create_res.get("rapid_upload") is True
                     is_exist = create_res.get("exist") is True
                     if is_rapid or is_exist:
+                        rec_remote_name = created_remote_name
                         if is_rapid:
                             rapid_hash_name = str(create_res.get("content_hash_name") or "sha1").strip().lower()
                             rapid_hash = str(create_res.get("content_hash") or "").strip().upper()
@@ -4038,17 +4068,25 @@ class AliyunDriveOpenTransferAdapter:
                                     "provider_error",
                                     f"阿里云盘远端已存在同名条目且内容校验不一致: {rel_obj.name}",
                                 )
+                            for name_key in ("name", "file_name"):
+                                raw_meta_name = meta_doc.get(name_key)
+                                if isinstance(raw_meta_name, str) and raw_meta_name:
+                                    rec_remote_name = raw_meta_name
+                                    break
                         guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                         active_partials.discard(rel_posix)
+                        rapid_rec: dict[str, Any] = {
+                            "size": file_size,
+                            "sha1": file_sha1,
+                            "driveId": drive_id,
+                            "parentDirId": parent_folder_id,
+                            "remoteFileId": file_id,
+                        }
+                        if rec_remote_name and rec_remote_name != rel_obj.name:
+                            rapid_rec["remoteName"] = rec_remote_name
                         if not ali_up_ledger.record_completed(
                             rel_posix,
-                            {
-                                "size": file_size,
-                                "sha1": file_sha1,
-                                "driveId": drive_id,
-                                "parentDirId": parent_folder_id,
-                                "remoteFileId": file_id,
-                            },
+                            rapid_rec,
                         ):
                             return {"aborted": True, "offsetBytes": global_cursor}
                         global_cursor += file_size
@@ -4070,18 +4108,21 @@ class AliyunDriveOpenTransferAdapter:
                                 )
                             )
                     completed_parts = set()
+                    init_sess_doc: dict[str, Any] = {
+                        "driveId": drive_id,
+                        "parentFolderId": parent_folder_id,
+                        "fileId": file_id,
+                        "uploadId": upload_id,
+                        "sha1": file_sha1,
+                        "fileSize": file_size,
+                        "partBytes": part_bytes,
+                        "completedParts": [],
+                    }
+                    if created_remote_name and created_remote_name != rel_obj.name:
+                        init_sess_doc["remoteName"] = created_remote_name
                     if not guard.save_upload_state(
                         sess_key,
-                        {
-                            "driveId": drive_id,
-                            "parentFolderId": parent_folder_id,
-                            "fileId": file_id,
-                            "uploadId": upload_id,
-                            "sha1": file_sha1,
-                            "fileSize": file_size,
-                            "partBytes": part_bytes,
-                            "completedParts": [],
-                        },
+                        init_sess_doc,
                         upload_state_factory=upload_state_factory,
                     ):
                         return {"aborted": True, "offsetBytes": global_cursor}
@@ -4138,18 +4179,21 @@ class AliyunDriveOpenTransferAdapter:
                             ) from exc
 
                         completed_parts.add(part_num)
+                        part_sess_doc: dict[str, Any] = {
+                            "driveId": drive_id,
+                            "parentFolderId": parent_folder_id,
+                            "fileId": file_id,
+                            "uploadId": upload_id,
+                            "sha1": file_sha1,
+                            "fileSize": file_size,
+                            "partBytes": part_bytes,
+                            "completedParts": sorted(completed_parts),
+                        }
+                        if created_remote_name and created_remote_name != rel_obj.name:
+                            part_sess_doc["remoteName"] = created_remote_name
                         if not guard.save_upload_state(
                             sess_key,
-                            {
-                                "driveId": drive_id,
-                                "parentFolderId": parent_folder_id,
-                                "fileId": file_id,
-                                "uploadId": upload_id,
-                                "sha1": file_sha1,
-                                "fileSize": file_size,
-                                "partBytes": part_bytes,
-                                "completedParts": sorted(completed_parts),
-                            },
+                            part_sess_doc,
                             upload_state_factory=upload_state_factory,
                         ):
                             return {"aborted": True, "offsetBytes": global_cursor + part_offset}
@@ -4181,17 +4225,26 @@ class AliyunDriveOpenTransferAdapter:
                 if comp_hash and (str(comp_res.get("content_hash_name") or "sha1").strip().lower() != "sha1"
                                   or comp_hash != file_sha1):
                     raise CloudProviderError("provider_error", "阿里云盘合并完成回执 SHA-1 不一致")
+                comp_remote_name = created_remote_name
+                for name_key in ("name", "file_name"):
+                    raw_comp_name = comp_res.get(name_key)
+                    if isinstance(raw_comp_name, str) and raw_comp_name:
+                        comp_remote_name = raw_comp_name
+                        break
                 guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                 active_partials.discard(rel_posix)
+                comp_rec: dict[str, Any] = {
+                    "size": file_size,
+                    "sha1": file_sha1,
+                    "driveId": drive_id,
+                    "parentDirId": parent_folder_id,
+                    "remoteFileId": comp_fid,
+                }
+                if comp_remote_name and comp_remote_name != rel_obj.name:
+                    comp_rec["remoteName"] = comp_remote_name
                 if not ali_up_ledger.record_completed(
                     rel_posix,
-                    {
-                        "size": file_size,
-                        "sha1": file_sha1,
-                        "driveId": drive_id,
-                        "parentDirId": parent_folder_id,
-                        "remoteFileId": comp_fid,
-                    },
+                    comp_rec,
                 ):
                     return {"aborted": True, "offsetBytes": global_cursor}
                 global_cursor += file_size
