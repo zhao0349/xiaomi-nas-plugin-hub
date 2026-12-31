@@ -9,6 +9,7 @@ export interface HyperGlassModalProps {
   isOpen: boolean;
   modalId: string;
   title: React.ReactNode;
+  titleAs?: 'h2' | 'h3';
   subtitle?: React.ReactNode;
   ariaLabel?: string;
   size?: 'default' | 'wide';
@@ -38,6 +39,7 @@ export const HyperGlassModal: React.FC<HyperGlassModalProps> = ({
   isOpen,
   modalId,
   title,
+  titleAs = 'h2',
   subtitle,
   ariaLabel,
   size = 'default',
@@ -130,6 +132,8 @@ export const HyperGlassModal: React.FC<HyperGlassModalProps> = ({
     return anchorNode;
   }
 
+  const TitleTag = titleAs;
+
   const modalMarkup = (
     <div
       ref={backdropRef}
@@ -161,9 +165,9 @@ export const HyperGlassModal: React.FC<HyperGlassModalProps> = ({
       >
         <div className="hg-modal-header">
           <div className="hg-modal-header-copy">
-            <h3 id={titleId} className="hg-modal-title" data-testid={titleTestId}>
+            <TitleTag id={titleId} className="hg-modal-title" data-testid={titleTestId}>
               {title}
-            </h3>
+            </TitleTag>
             {subtitle ? <p className="hg-modal-subtitle">{subtitle}</p> : null}
           </div>
           <button

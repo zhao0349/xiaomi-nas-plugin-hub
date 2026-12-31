@@ -422,7 +422,9 @@ export function AccountLoginModal({
         return;
       }
       const selectorBtn = twofaOptions.length > 1
-        ? (twofaStackRef.current?.querySelector<HTMLElement>('[role="tablist"] [tabindex="0"]') ?? null)
+        ? (twofaStackRef.current?.querySelector<HTMLElement>(
+            '[role="radiogroup"] [tabindex="0"], [role="tablist"] [tabindex="0"]',
+          ) ?? null)
         : null;
       if (isEnabled(selectorBtn)) {
         focusTarget = selectorBtn;
