@@ -1747,6 +1747,271 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertTrue(rest["ok"])
             self.assertEqual((host_root / "item.bin").read_bytes(), b"payload-A")
 
+    def test_same_second_alternating_restores_with_max_versions_one_keep_latest_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir = root / "state"
+            frozen_clock = lambda: 1700000000.0
+            b = PcBackupBackend(
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                wall_clock=frozen_clock,
+            )
+            jid = b.create_job(
+                pc_name="SameSecPC",
+                source_path=r"D:\SameSec",
+                nas_target_path="/nas/pool0/u10001/data/SameSec",
+                retention_policy={"mode": "count", "maxVersions": 1},
+            )["id"]
+            host_root = pool_mount / "u10001" / "data" / "SameSec"
+
+            def _sync(data: bytes) -> None:
+                sha = hashlib.sha256(data).hexdigest()
+                plan = b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[{"relPath": "doc.txt", "size": len(data), "sha256": sha}],
+                    mode="batch",
+                )
+                sid = plan["sessionId"]
+                if "doc.txt" in plan["uploadPaths"]:
+                    b.upload_chunk(
+                        job_id=jid,
+                        session_id=sid,
+                        rel_path="doc.txt",
+                        offset=0,
+                        chunk_bytes=data,
+                        file_sha256=sha,
+                    )
+                b.commit_incremental_sync(job_id=jid, session_id=sid)
+
+            sha_a = hashlib.sha256(b"content-A").hexdigest()
+            sha_b = hashlib.sha256(b"content-B").hexdigest()
+            _sync(b"content-A")
+            _sync(b"content-B")
+
+            # Same-second alternating restores: A -> B -> A -> (restart) -> B
+            vers = b.list_file_versions(job_id=jid, rel_path="doc.txt")["versions"]
+            self.assertEqual(len(vers), 1)
+            self.assertEqual(vers[0]["sha256"], sha_a)
+
+            # 1. Restore A: current becomes A, sole history must be B
+            b.restore_file_version(job_id=jid, rel_path="doc.txt", version_id=vers[0]["versionId"], target_mode="original")
+            self.assertEqual((host_root / "doc.txt").read_bytes(), b"content-A")
+            vers = b.list_file_versions(job_id=jid, rel_path="doc.txt")["versions"]
+            self.assertEqual(len(vers), 1)
+            self.assertEqual(vers[0]["sha256"], sha_b)
+
+            # 2. Restore B in the exact same second: current becomes B, sole history must be A (not B!)
+            b.restore_file_version(job_id=jid, rel_path="doc.txt", version_id=vers[0]["versionId"], target_mode="original")
+            self.assertEqual((host_root / "doc.txt").read_bytes(), b"content-B")
+            vers = b.list_file_versions(job_id=jid, rel_path="doc.txt")["versions"]
+            self.assertEqual(len(vers), 1)
+            self.assertEqual(vers[0]["sha256"], sha_a)
+
+            # 3. Restore A again in the exact same second: current becomes A, sole history must be B
+            b.restore_file_version(job_id=jid, rel_path="doc.txt", version_id=vers[0]["versionId"], target_mode="original")
+            self.assertEqual((host_root / "doc.txt").read_bytes(), b"content-A")
+            vers = b.list_file_versions(job_id=jid, rel_path="doc.txt")["versions"]
+            self.assertEqual(len(vers), 1)
+            self.assertEqual(vers[0]["sha256"], sha_b)
+
+            # 4. Restart backend with the same frozen clock and restore B: current B, sole history A
+            b2 = PcBackupBackend(
+                state_dir=state_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                wall_clock=frozen_clock,
+            )
+            vers2 = b2.list_file_versions(job_id=jid, rel_path="doc.txt")["versions"]
+            self.assertEqual(len(vers2), 1)
+            self.assertEqual(vers2[0]["sha256"], sha_b)
+            b2.restore_file_version(job_id=jid, rel_path="doc.txt", version_id=vers2[0]["versionId"], target_mode="original")
+            self.assertEqual((host_root / "doc.txt").read_bytes(), b"content-B")
+            vers_after = b2.list_file_versions(job_id=jid, rel_path="doc.txt")["versions"]
+            self.assertEqual(len(vers_after), 1)
+            self.assertEqual(vers_after[0]["sha256"], sha_a)
+
+    def test_recreating_job_on_same_dir_preserves_deleted_job_index_and_blobs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir = root / "state"
+            b = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            target_logical = "/nas/pool0/u10001/data/SharedDir"
+            host_root = pool_mount / "u10001" / "data" / "SharedDir"
+
+            def _sync(backend: PcBackupBackend, jid: str, rel: str, data: bytes) -> None:
+                sha = hashlib.sha256(data).hexdigest()
+                plan = backend.plan_incremental_sync(
+                    job_id=jid,
+                    files=[{"relPath": rel, "size": len(data), "sha256": sha}],
+                    mode="batch",
+                )
+                sid = plan["sessionId"]
+                if rel in plan["uploadPaths"]:
+                    backend.upload_chunk(
+                        job_id=jid,
+                        session_id=sid,
+                        rel_path=rel,
+                        offset=0,
+                        chunk_bytes=data,
+                        file_sha256=sha,
+                    )
+                backend.commit_incremental_sync(job_id=jid, session_id=sid)
+
+            jid1 = b.create_job(
+                pc_name="OldPC",
+                source_path=r"D:\Old",
+                nas_target_path=target_logical,
+                retention_policy={"mode": "count", "maxVersions": 1},
+            )["id"]
+            _sync(b, jid1, "legacy/doc.txt", b"legacy-v1")
+            _sync(b, jid1, "legacy/doc.txt", b"legacy-v2")
+
+            versions_dir = host_root / ".xiaomi-pcbackup-versions"
+            job1_idx_file = versions_dir / f"index-{jid1}.json"
+            shared_idx_file = versions_dir / "index.json"
+            self.assertTrue(job1_idx_file.is_file())
+            self.assertTrue(shared_idx_file.is_file())
+            job1_idx_before = json.loads(job1_idx_file.read_text(encoding="utf-8"))
+            legacy_blob_name = job1_idx_before["files"]["legacy/doc.txt"][0]["blobName"]
+            legacy_blob_path = versions_dir / legacy_blob_name
+            self.assertEqual(legacy_blob_path.read_bytes(), b"legacy-v1")
+
+            # Delete job 1 and restart backend
+            b.mutate_job(job_id=jid1, action="delete")
+            b2 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+
+            # Create job 2 on the SAME directory and commit only another new file (job2 has files={})
+            jid2 = b2.create_job(
+                pc_name="NewPC",
+                source_path=r"D:\New",
+                nas_target_path=target_logical,
+                retention_policy={"mode": "count", "maxVersions": 1},
+            )["id"]
+            _sync(b2, jid2, "other.txt", b"other-v1")
+
+            # Job 1's independent index, shared index mapping, and .ver blob must all remain intact
+            self.assertTrue(job1_idx_file.is_file())
+            self.assertEqual(json.loads(job1_idx_file.read_text(encoding="utf-8")), job1_idx_before)
+            shared_after_new_file = json.loads(shared_idx_file.read_text(encoding="utf-8"))
+            self.assertIn(jid1, shared_after_new_file.get("jobs", {}))
+            self.assertIn("legacy/doc.txt", shared_after_new_file["jobs"][jid1]["files"])
+            self.assertIn("legacy/doc.txt", shared_after_new_file["files"])
+            self.assertTrue(legacy_blob_path.is_file())
+            self.assertEqual(legacy_blob_path.read_bytes(), b"legacy-v1")
+
+            # Even when job 2 archives & prunes its own versions, job 1's mapping & blob are untouched
+            _sync(b2, jid2, "other.txt", b"other-v2")
+            _sync(b2, jid2, "other.txt", b"other-v3")
+            job2_idx_file = versions_dir / f"index-{jid2}.json"
+            self.assertTrue(job2_idx_file.is_file())
+            self.assertEqual(json.loads(job1_idx_file.read_text(encoding="utf-8")), job1_idx_before)
+            shared_after_prune = json.loads(shared_idx_file.read_text(encoding="utf-8"))
+            self.assertIn(jid1, shared_after_prune["jobs"])
+            self.assertIn(jid2, shared_after_prune["jobs"])
+            self.assertIn("legacy/doc.txt", shared_after_prune["files"])
+            self.assertIn("other.txt", shared_after_prune["files"])
+            self.assertTrue(legacy_blob_path.is_file())
+            self.assertEqual(legacy_blob_path.read_bytes(), b"legacy-v1")
+
+    def test_in_place_restore_interrupted_on_manifest_oserror_recovers_pre_restore_on_restart(self) -> None:
+        for max_versions in (5, 1):
+            with self.subTest(max_versions=max_versions), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pool_mount = root / "nas" / "pool0"
+                (pool_mount / "u10001" / "data").mkdir(parents=True)
+                state_dir = root / "state"
+                b1 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+                jid = b1.create_job(
+                    pc_name="RestoreCrashPC",
+                    source_path=r"D:\RestoreCrash",
+                    nas_target_path="/nas/pool0/u10001/data/RestoreCrash",
+                    retention_policy={"mode": "count", "maxVersions": max_versions},
+                )["id"]
+                host_root = pool_mount / "u10001" / "data" / "RestoreCrash"
+
+                def _sync(data: bytes) -> None:
+                    sha = hashlib.sha256(data).hexdigest()
+                    plan = b1.plan_incremental_sync(
+                        job_id=jid,
+                        files=[{"relPath": "doc.txt", "size": len(data), "sha256": sha}],
+                        mode="batch",
+                    )
+                    sid = plan["sessionId"]
+                    if "doc.txt" in plan["uploadPaths"]:
+                        b1.upload_chunk(
+                            job_id=jid,
+                            session_id=sid,
+                            rel_path="doc.txt",
+                            offset=0,
+                            chunk_bytes=data,
+                            file_sha256=sha,
+                        )
+                    b1.commit_incremental_sync(job_id=jid, session_id=sid)
+
+                sha_a = hashlib.sha256(b"version-A").hexdigest()
+                sha_b = hashlib.sha256(b"version-B").hexdigest()
+                _sync(b"version-A")
+                _sync(b"version-B")
+
+                vers_before = b1.list_file_versions(job_id=jid, rel_path="doc.txt")["versions"]
+                self.assertEqual(len(vers_before), 1)
+                vid_a = vers_before[0]["versionId"]
+
+                # Simulate an OSError during _persist_commit_manifest right after atomic replace
+                orig_persist_manifest = b1._persist_commit_manifest
+
+                def _fail_once(*args, **kwargs):
+                    raise OSError("simulated manifest persist failure during in-place restore")
+
+                b1._persist_commit_manifest = _fail_once  # type: ignore[method-assign]
+                try:
+                    with self.assertRaises(OSError):
+                        b1.restore_file_version(
+                            job_id=jid,
+                            rel_path="doc.txt",
+                            version_id=vid_a,
+                            target_mode="original",
+                        )
+                finally:
+                    b1._persist_commit_manifest = orig_persist_manifest  # type: ignore[method-assign]
+
+                # On disk: file already replaced with A, intent persisted, B.ver exists
+                self.assertEqual((host_root / "doc.txt").read_bytes(), b"version-A")
+                self.assertTrue(b1._restore_intent_file(jid).is_file())
+
+                # Restart backend and retry the exact same in-place restore
+                b2 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+                retried = b2.restore_file_version(
+                    job_id=jid,
+                    rel_path="doc.txt",
+                    version_id=vid_a,
+                    target_mode="original",
+                )
+                self.assertTrue(retried["ok"])
+                self.assertEqual((host_root / "doc.txt").read_bytes(), b"version-A")
+                self.assertFalse(b2._restore_intent_file(jid).exists())
+
+                # B.ver must be properly recorded in history (newest), with no duplicate pre_restore of A
+                vers_after = b2.list_file_versions(job_id=jid, rel_path="doc.txt")
+                self.assertEqual(vers_after["current"]["sha256"], sha_a)
+                if max_versions == 1:
+                    self.assertEqual(len(vers_after["versions"]), 1)
+                    self.assertEqual(vers_after["versions"][0]["sha256"], sha_b)
+                    self.assertEqual(vers_after["versions"][0]["reason"], "pre_restore")
+                    self.assertEqual(retried["job"]["versionArchiveCount"], 1)
+                else:
+                    self.assertEqual(len(vers_after["versions"]), 2)
+                    self.assertEqual(vers_after["versions"][0]["sha256"], sha_b)
+                    self.assertEqual(vers_after["versions"][0]["reason"], "pre_restore")
+                    self.assertEqual(vers_after["versions"][1]["sha256"], sha_a)
+                    self.assertEqual(retried["job"]["versionArchiveCount"], 2)
+
     @staticmethod
     def _pair_test_device(
         backend: PcBackupBackend,
