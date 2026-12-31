@@ -406,12 +406,33 @@ class DiagnosticsV2Test(unittest.TestCase):
         self.assertEqual(response["diagnostics"]["scope"]["pluginIds"], ["dockerctl"])
         status, response, _ = json_request(opener, base+"/api/diagnostics/prepare-download", {"scope": "plugins", "pluginIds": ["dockerctl"]}, headers=headers)
         self.assertEqual(status, 200, response)
-        with opener(urllib.request.Request(base+"/"+response["browserDownloadUrl"], headers=headers), timeout=10) as dl:
-            self.assertEqual(dl.headers["Content-Type"], "application/zip")
-            with zipfile.ZipFile(io.BytesIO(dl.read())) as archive:
-                parsed = json.loads(archive.read("diagnostics.json"))
-                self.assertEqual(parsed["scope"]["pluginIds"], ["dockerctl"])
-                self.assertEqual(parsed["options"]["temporaryStorage"], "data_pool")
+        import errno
+        import os
+        from contextlib import contextmanager
+
+        real_build_zip = d.build_zip
+        real_fstat = os.fstat
+        unlinked_fds: set[int] = set()
+
+        @contextmanager
+        def tracking_build_zip(*args, **kwargs):
+            with real_build_zip(*args, **kwargs) as archive:
+                unlinked_fds.add(archive.fileno())
+                yield archive
+
+        def fuse_cfs_fstat(fd, *args, **kwargs):
+            if fd in unlinked_fds:
+                raise FileNotFoundError(errno.ENOENT, "No such file or directory")
+            return real_fstat(fd, *args, **kwargs)
+
+        with patch("hub.diagnostics_v2.build_zip", tracking_build_zip), patch("os.fstat", fuse_cfs_fstat):
+            with opener(urllib.request.Request(base+"/"+response["browserDownloadUrl"], headers=headers), timeout=10) as dl:
+                self.assertEqual(dl.headers["Content-Type"], "application/zip")
+                with zipfile.ZipFile(io.BytesIO(dl.read())) as archive:
+                    parsed = json.loads(archive.read("diagnostics.json"))
+                    self.assertEqual(parsed["scope"]["pluginIds"], ["dockerctl"])
+                    self.assertEqual(parsed["options"]["temporaryStorage"], "data_pool")
+        self.assertTrue(unlinked_fds)
         staging = fixture / "nas/pool0/.xiaomi-plugin-hub-staging/u10001/diagnostics"
         self.assertTrue(staging.is_dir())
         self.assertEqual(list(staging.iterdir()), [])

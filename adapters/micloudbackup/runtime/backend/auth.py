@@ -750,6 +750,7 @@ class MiCloudClient:
                 return {"ok": False, "kind": "auth_expired", "reason": "missing_passToken"}
 
             saw_network_error = False
+            fail_reason = "renew_failed"
 
             for mode in ("pc_silent", "api"):
                 renew_stage = "renew_pc" if mode == "pc_silent" else "renew_api"
@@ -796,6 +797,7 @@ class MiCloudClient:
 
                     new_ac = dict(ac)
                     new_cc: dict[str, str] = {}
+                    redirect_diag: dict[str, Any] = {}
                     if mode == "pc_silent" and old_trust:
                         new_cc["trust_device_auth_token"] = old_trust
                     renew_http, _final_url, hops = follow_redirects_collecting_cookies(
@@ -805,9 +807,16 @@ class MiCloudClient:
                         http_fn=self._http_fn,
                         allow_url_fn=self._allow_xiaomi_url,
                         timeout=25.0,
+                        diagnostics=redirect_diag,
                     )
                     have_cloud = bool(new_cc.get("serviceToken"))
                     renew_ok = 200 <= renew_http < 300 and have_cloud
+                    if not renew_ok:
+                        final_path = str(redirect_diag.get("finalPath") or "")
+                        if "/identity/" in final_path:
+                            fail_reason = "twofa_required"
+                        elif redirect_diag.get("passTokenExpired"):
+                            fail_reason = "pass_token_expired"
                     log_login_stage(diag_logger, mode=login_mode, stage=renew_stage, http=renew_http,
                                     cloud_credential_present=have_cloud, outcome="ok" if renew_ok else "failed")
                     # A cookie collected on an intermediate redirect is not sufficient
@@ -855,4 +864,4 @@ class MiCloudClient:
 
             self._last_renew_fail_at = time.monotonic()
             self._last_renew_fail_kind = "network_error" if saw_network_error else "auth_expired"
-            return {"ok": False, "kind": self._last_renew_fail_kind, "reason": "renew_failed"}
+            return {"ok": False, "kind": self._last_renew_fail_kind, "reason": fail_reason}
