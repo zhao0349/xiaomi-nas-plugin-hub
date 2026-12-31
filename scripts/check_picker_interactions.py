@@ -10,6 +10,7 @@ FIXTURE = """
 import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { NvrRecordingModePicker } from './frontend/src/workbenches/nvr/NvrRecordingMode';
+import { NvrFullscreenStage, useNvrFullscreen } from './frontend/src/workbenches/nvr/NvrFullscreenStage';
 import { WheelColumn, WheelGroup } from './frontend/src/components/WheelPicker';
 import { FolderBrowserModal } from './frontend/src/components/FolderBrowserModal';
 import { UpdateCenterDialog } from './frontend/src/components/UpdateCenterDialog';
@@ -97,12 +98,25 @@ function ModalFocusFixture() {
     <E2eeUnlockModal account={kind==='e2ee' ? account : null} onClose={()=>setKind('')} onUnlocked={()=>setKind('')}/>
   </>;
 }
+function NvrStageFixture() {
+  const controls = useNvrFullscreen();
+  return <NvrFullscreenStage controls={controls} paused={false} data-testid="nvr-fs-stage">
+    <button id="nvr-fs-trigger" data-nvr-fs-trigger="true" onClick={()=>controls.toggleFullscreen()}>Fullscreen</button>
+    <button id="nvr-fs-neg" tabIndex={-1}>Skip</button>
+    <details><summary id="nvr-fs-summary">Details</summary><button id="nvr-fs-hidden">Collapsed</button></details>
+    <div inert={true}><button id="nvr-fs-inert">Inert</button></div>
+    <button id="nvr-fs-last">Last</button>
+    <div aria-hidden="true"><button id="nvr-fs-aria-hidden">Hidden</button></div>
+  </NvrFullscreenStage>;
+}
 function App() {
   const [modal, setModal] = useState('');
+  const [diagQuery, setDiagQuery] = useState(()=>({...newDiagnosticsQuery(), scope:'all'}));
   return <>
     <ModalFocusFixture/>
     <button id="open-folder" onClick={()=>setModal('folder')}>Folder</button>
     <button id="open-stack" onClick={()=>setModal('stack')}>Stack</button>
+    <button id="open-diag" onClick={()=>setModal('diag')}>Diagnostics</button>
     <button id="updateCenterBtn" onClick={()=>setModal('updates')}>Updates</button>
     {modal==='updates' && <UpdateFixture onClose={()=>setModal('')}/>}
     <button id="open-backup" onClick={()=>{setInlineWorkbenchRuntimeContext('micloudbackup',
@@ -113,16 +127,21 @@ function App() {
     {modal==='songloft' && <SongloftWorkbench/>}
     <NvrRecordingModePicker ctx={{basePath:'/fixture'}} camera={{id:'demo',recordingMode:'motion',motionSensitivity:'medium'}}
       disabled={false} onUpdated={()=>{}}/>
+    <NvrStageFixture/>
     <Wheel allDisabled={false}/><Wheel allDisabled={true}/>
     <DesktopCases/>
     {modal==='folder' && <FolderBrowserModal modalId="folder" title="Folder" storageLabel="Test"
       directories={['/demo/Photos','/demo/Photos/Child']} initialPath="/demo" rootPath="/demo"
       triggerElementId="open-folder" onCancel={()=>setModal('')} onConfirm={()=>setModal('')}/>}
-    <ModalStackHost stack={modal==='stack' ? [{id:'stack',title:'Stack',triggerElementId:'open-stack'}]:[]}
+    <ModalStackHost stack={modal==='stack' ? [{id:'stack',title:'Stack',triggerElementId:'open-stack'}]
+      : modal==='diag' ? [{id:'diag',title:'Diagnostics',triggerElementId:'open-diag'}] : []}
       lastRestoredTriggerId={null} onPopTop={()=>setModal('')}
-      renderBody={()=> <><button id="before-anchor">Before</button><div tabIndex={-1} id="anchor">
-        <button id="after-anchor">After</button></div>
-        <details><summary id="paths">Paths</summary><button id="per-path">Override</button></details></>}
+      renderBody={({entry})=> entry.id==='diag'
+        ? <DiagnosticsModal query={diagQuery} loading={false} packages={[]} snapshot={null} error={null}
+            onQueryChange={setDiagQuery}/>
+        : <><button id="before-anchor">Before</button><div tabIndex={-1} id="anchor">
+            <button id="after-anchor">After</button></div>
+            <details><summary id="paths">Paths</summary><button id="per-path">Override</button></details></>}
       renderFooter={()=> <button id="footer">Done</button>}/>
   </>;
 }
@@ -323,6 +342,53 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         check_focus('.hg-modal-close-btn')
         press('Escape')
         wait("!q('#anchor')")
+
+        # Interior Tab inside <input type="datetime-local"> in DiagnosticsModal must advance
+        # native date/time segments rather than jumping immediately to the next input.
+        js("q('#open-diag').click()")
+        check_focus('.hg-modal-close-btn')
+        dt_from = '.hg-modal-dialog input[type="datetime-local"]'
+        wait(f'r.querySelectorAll({json.dumps(dt_from)}).length === 2')
+        js(f'r.querySelectorAll({json.dumps(dt_from)})[0].focus()')
+        wait(f'r.activeElement === r.querySelectorAll({json.dumps(dt_from)})[0]')
+        press('Tab')
+        wait(f'r.activeElement === r.querySelectorAll({json.dumps(dt_from)})[0]')
+        press('Tab', shift=True)
+        wait(f'r.activeElement === r.querySelectorAll({json.dumps(dt_from)})[0]')
+        for _ in range(10):
+            press('Tab')
+            if js(f'r.activeElement === r.querySelectorAll({json.dumps(dt_from)})[1]'):
+                break
+        wait(f'r.activeElement === r.querySelectorAll({json.dumps(dt_from)})[1]')
+        focus('#footer')
+        press('Tab')
+        check_focus('.hg-modal-close-btn')
+        press('Tab', shift=True)
+        check_focus('#footer')
+        press('Escape')
+        wait("!q('.hg-modal-dialog')")
+        check_focus('#open-diag')
+
+        # NvrFullscreenStage window fullscreen shares the boundary-only Tab helper:
+        # native interior Tab visits <summary> and skips tabIndex=-1 / collapsed <details> / [inert]
+        # (aria-hidden alone does not remove an element from native Tab order; real hidden bars use inert),
+        # while boundary calculation excludes trailing [aria-hidden="true"] descendants so edges wrap cleanly.
+        js("Object.defineProperty(document,'fullscreenEnabled',{configurable:true,get:()=>false})")
+        focus('#nvr-fs-trigger')
+        press('Enter')
+        wait("q('[data-testid=nvr-fs-stage]')?.classList.contains('is-nvr-fullscreen')")
+        focus('#nvr-fs-trigger')
+        press('Tab')
+        check_focus('#nvr-fs-summary')
+        press('Tab')
+        check_focus('#nvr-fs-last')
+        press('Tab')
+        check_focus('#nvr-fs-trigger')
+        press('Tab', shift=True)
+        check_focus('#nvr-fs-last')
+        press('Escape')
+        wait("!q('[data-testid=nvr-fs-stage]')?.classList.contains('is-nvr-fullscreen')")
+        check_focus('#nvr-fs-trigger')
 
         wheel = '[role=listbox][aria-label=wheel]'
         log = 'r.querySelectorAll("output")[0].textContent'

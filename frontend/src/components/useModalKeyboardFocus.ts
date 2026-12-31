@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useRef } from 'react';
 import {
   isFocusLost,
-  nextModalTabStop,
   resolveModalFocusFallback,
   tabbableControls,
+  trapModalTabKey,
 } from '../lib/modalStack';
 import {
   isTopTransientModalLayer,
@@ -132,6 +132,7 @@ export function useModalKeyboardFocus({
   const lastFocusedElementRef = useRef<HTMLElement | null>(null);
   const lastFocusedIndexRef = useRef(-1);
   const restoredDuringOpenRef = useRef(false);
+  const layerGenRef = useRef(0);
   const rootNodeRef = useRef<
     (Document & { getElementById?: (id: string) => HTMLElement | null })
     | (ShadowRoot & { getElementById?: (id: string) => HTMLElement | null })
@@ -154,8 +155,18 @@ export function useModalKeyboardFocus({
     if (!targetEl || !targetEl.isConnected || typeof targetEl.focus !== 'function') {
       return;
     }
+    const restoreGen = layerGenRef.current;
     targetEl.focus({ preventScroll: true });
-    window.requestAnimationFrame(() => focusIfLost(targetEl));
+    window.requestAnimationFrame(() => {
+      const currentTopId = activeTransientModalStack[activeTransientModalStack.length - 1];
+      const currentTopGen = currentTopId
+        ? (transientLayerGenerations.get(currentTopId) ?? Infinity)
+        : 0;
+      if (restoreGen > 0 && currentTopGen >= restoreGen) {
+        return;
+      }
+      focusIfLost(targetEl);
+    });
   }, [dialogRef, triggerElementId, triggerRef]);
 
   useEffect(() => {
@@ -177,6 +188,7 @@ export function useModalKeyboardFocus({
       ((initialRoot && 'activeElement' in initialRoot ? initialRoot.activeElement : null) ??
         document.activeElement) as HTMLElement | null;
     const myGen = ++nextTransientLayerGen;
+    layerGenRef.current = myGen;
     transientLayerGenerations.set(layerId, myGen);
     activeTransientModalStack = pushTransientModalLayer(activeTransientModalStack, layerId);
 
@@ -336,19 +348,7 @@ export function useModalKeyboardFocus({
       }
 
       if (event.key === 'Tab' && dialogRef.current) {
-        const currentRoot = dialogRef.current.getRootNode?.() as
-          | (Document | ShadowRoot)
-          | undefined;
-        const activeEl =
-          ((currentRoot && 'activeElement' in currentRoot ? currentRoot.activeElement : null) ??
-            document.activeElement) as HTMLElement | null;
-        const next = nextModalTabStop(dialogRef.current, activeEl, event.shiftKey);
-        event.preventDefault();
-        if (next) {
-          next.focus({ preventScroll: true });
-        } else if (activeEl !== dialogRef.current && typeof dialogRef.current.focus === 'function') {
-          dialogRef.current.focus({ preventScroll: true });
-        }
+        trapModalTabKey(dialogRef.current, event);
       }
     };
 
