@@ -4,6 +4,7 @@ import {
   registerTransientModalLayer,
 } from '../../components/useModalKeyboardFocus';
 import { acquireModalScrollLock, resolveScrollLockTarget } from '../../lib/modalScrollLock';
+import { trapModalTabKey } from '../../lib/modalStack';
 import {
   detectTouchMobileDevice,
   isIosGravityInverted,
@@ -21,8 +22,6 @@ import {
 
 export { NvrPlayIcon };
 
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 const GRAVITY_DEBOUNCE_MS = 250;
 const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
@@ -140,29 +139,7 @@ export function useNvrFullscreen() {
         return;
       }
       if (event.key === 'Tab') {
-        const focusables = Array.from(stage.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-          (el) => !el.closest('[inert], [aria-hidden="true"]'),
-        );
-        if (focusables.length === 0) {
-          event.preventDefault();
-          stage.focus({ preventScroll: true });
-          return;
-        }
-        const root = stage.getRootNode?.() as (Document | ShadowRoot) | null;
-        const active =
-          ((root && 'activeElement' in root ? root.activeElement : null) ??
-            stage.ownerDocument.activeElement) as HTMLElement | null;
-        const currentIndex = active ? focusables.indexOf(active) : -1;
-        if (currentIndex === -1) {
-          event.preventDefault();
-          focusables[event.shiftKey ? focusables.length - 1 : 0].focus({ preventScroll: true });
-          return;
-        }
-        const nextIndex = event.shiftKey
-          ? (currentIndex - 1 + focusables.length) % focusables.length
-          : (currentIndex + 1) % focusables.length;
-        event.preventDefault();
-        focusables[nextIndex].focus({ preventScroll: true });
+        trapModalTabKey(stage, event);
       }
     };
 
