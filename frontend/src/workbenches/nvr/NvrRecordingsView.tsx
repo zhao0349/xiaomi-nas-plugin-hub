@@ -713,10 +713,11 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
           </div>
         }
       >
-        <div className="hg-nvr-choice-list">
+        <div className="hg-nvr-choice-list" role="group" aria-label="选择录像下载格式">
           <button
             type="button"
             className={`hg-nvr-choice-card ${downloadMode === 'compat_aac' ? 'is-selected' : ''}`}
+            aria-pressed={downloadMode === 'compat_aac'}
             disabled={!capabilities.hasFfmpeg}
             onClick={() => setDownloadMode('compat_aac')}
           >
@@ -730,6 +731,7 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
           <button
             type="button"
             className={`hg-nvr-choice-card ${downloadMode === 'original' ? 'is-selected' : ''}`}
+            aria-pressed={downloadMode === 'original'}
             onClick={() => setDownloadMode('original')}
           >
             <strong>原始录像 MP4（最快）</strong>

@@ -271,6 +271,7 @@ export function formatRepairFeedbackMessage(params: {
 export interface VerifyModalProps {
   task: MiCloudTaskSummary | null;
   latestVerifyRunMarker?: string;
+  triggerElementId?: string;
   onClose: () => void;
   onOpenFailedItems?: (task: MiCloudTaskSummary) => void;
   onActionSubmitted: (msg: string) => void;
@@ -279,6 +280,7 @@ export interface VerifyModalProps {
 export function VerifyModal({
   task,
   latestVerifyRunMarker = '',
+  triggerElementId,
   onClose,
   onOpenFailedItems,
   onActionSubmitted,
@@ -534,7 +536,7 @@ export function VerifyModal({
       size="wide"
       title={`本地完整性校验：${task?.name || ''}`}
       subtitle="默认不自动覆盖本地已有文件；请核对本地与云端大小后手动确认补拉。"
-      triggerElementId={task ? `mcb-verify-btn-${task.id}` : undefined}
+      triggerElementId={triggerElementId ?? (task ? `mcb-verify-btn-${task.id}` : undefined)}
       onClose={onClose}
       dialogTestId="mcb-verify-dialog"
       footer={
