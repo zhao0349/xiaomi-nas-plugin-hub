@@ -2881,8 +2881,13 @@ main.hg-main:focus:not(:focus-visible) {
   color: var(--text-muted);
 }
 
+.hg-chart-slider:focus-visible,
 .hg-chart-svg:focus-visible {
   border-radius: 8px;
+}
+
+[role="tabpanel"][hidden] {
+  display: none !important;
 }
 
 .hg-chart-axis-text {
