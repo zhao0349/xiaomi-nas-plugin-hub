@@ -4337,11 +4337,12 @@ class MiCloudBackupService:
                                 final_path,
                                 _in_place_rel,
                                 cancel_event=cancel_event,
+                                keep_source=True,
                             )
 
                     before_commit_hook = _archive_before_commit
                     force_target = in_place_path
-                    repair_mode = "redownload"
+                    repair_mode = "overwrite"
                 else:
                     force_target = in_place_path
                     repair_mode = "overwrite"

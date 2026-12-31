@@ -5911,6 +5911,163 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 finally:
                     svc.close()
 
+    def test_drive_in_place_update_preserves_live_file_on_cancel_or_io_error_after_archive(self) -> None:
+        for sync_mode in ("smart", "append_only"):
+            for interrupt_kind in ("cancel", "io_error"):
+                with self.subTest(sync_mode=sync_mode, interrupt_kind=interrupt_kind), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    pool_mount = root / "pool0"
+                    data_dir = pool_mount / "u100" / "data"
+                    data_dir.mkdir(parents=True)
+                    state_dir = root / "state"
+                    sandbox = DataPoolSandbox(pool_mount, "u100", require_ready=True, require_mount=False)
+
+                    v1_bytes = b"drive-live-v1-" * 20
+                    v2_bytes = b"drive-live-v2-updated-" * 20
+                    v1_sha1 = hashlib.sha1(v1_bytes).hexdigest()
+                    v2_sha1 = hashlib.sha1(v2_bytes).hexdigest()
+                    phase = {"step": 1}
+                    file_blobs = {v1_sha1: v1_bytes, v2_sha1: v2_bytes}
+
+                    class _FakeDriveClient:
+                        def send_auto_renewal(self) -> bool:
+                            return True
+
+                        def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                            if "/drive/v2/user/records/sync" in path:
+                                if phase["step"] == 1:
+                                    return 200, {
+                                        "code": 0,
+                                        "data": {
+                                            "hasMore": False,
+                                            "syncToken": "tok_1",
+                                            "list": [
+                                                {"id": "d1", "parentId": "0", "type": "folder", "name": "工作", "status": "normal", "privacyStatus": "NORMAL"},
+                                                {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v1_bytes), "sha1": v1_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000000000},
+                                            ],
+                                        },
+                                    }
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "hasMore": False,
+                                        "syncToken": "tok_2",
+                                        "list": [
+                                            {"id": "f1", "parentId": "d1", "type": "file", "name": "doc.txt", "size": len(v2_bytes), "sha1": v2_sha1, "status": "normal", "privacyStatus": "NORMAL", "modifyTime": 1700000010000},
+                                        ],
+                                    },
+                                }
+                            if "/drive/v2/user/files/download" in path:
+                                cur_sha = v2_sha1 if phase["step"] >= 2 else v1_sha1
+                                return 200, {
+                                    "code": 0,
+                                    "data": {
+                                        "downLoads": [
+                                            {
+                                                "kss": {
+                                                    "secure_key": "",
+                                                    "blocks": [{"sha1": cur_sha, "urls": [f"https://example.invalid/{cur_sha}"]}],
+                                                }
+                                            }
+                                        ]
+                                    },
+                                }
+                            return 404, {"code": 404}
+
+                        def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                            import io
+
+                            key = url.rsplit("/", 1)[-1]
+                            return io.BytesIO(file_blobs[key])
+
+                    svc = service.MiCloudBackupService(
+                        state_dir,
+                        sandbox,
+                        client_factory=lambda _s, _cb: _FakeDriveClient(),  # type: ignore[arg-type,return-value]
+                        start_scheduler=False,
+                        start_realtime=False,
+                    )
+                    try:
+                        aid = "acct_drv"
+                        svc._accounts_meta[aid] = {"userId": "100", "nickname": "Test", "status": "ok"}
+                        svc._sessions[aid] = {"userId": "100", "deviceId": "dev1", "cloudCookies": {"serviceToken": "tok"}}
+                        target_logical = "/nas/pool0/u100/data/drv"
+                        saved = svc.save_task(
+                            {
+                                "name": f"云盘-{sync_mode}-{interrupt_kind}",
+                                "accountId": aid,
+                                "taskType": "drive",
+                                "targetDir": target_logical,
+                                "driveScope": "all",
+                                "driveSyncMode": sync_mode,
+                                "schedule": "manual",
+                            }
+                        )
+                        tid = saved["task"]["id"]
+
+                        # Step 1: initial sync writes v1
+                        svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                        self.assertTrue(svc.run_next_job_sync())
+                        live_path = data_dir / "drv" / "工作" / "doc.txt"
+                        hist_dir = data_dir / "drv" / paths.DRIVE_HISTORY_DIR_NAME
+                        self.assertEqual(live_path.read_bytes(), v1_bytes)
+                        self.assertFalse(hist_dir.exists())
+
+                        # Step 2: interrupt right after _archive_before_commit, before _publish_verified_file
+                        phase["step"] = 2
+                        orig_archive = service.archive_drive_file_to_history
+                        orig_publish = gallery._publish_verified_file
+                        hook_state = {"archived": False, "interrupted": False}
+
+                        def _archive_wrapper(*args: Any, **kwargs: Any) -> Path:
+                            dst = orig_archive(*args, **kwargs)
+                            hook_state["archived"] = True
+                            if interrupt_kind == "cancel" and not hook_state["interrupted"]:
+                                hook_state["interrupted"] = True
+                                ce = kwargs.get("cancel_event")
+                                if ce is not None:
+                                    ce.set()
+                            return dst
+
+                        def _publish_wrapper(source: Path, target: Path, *args: Any, **kwargs: Any) -> None:
+                            if interrupt_kind == "io_error" and target == live_path and hook_state["archived"]:
+                                hook_state["interrupted"] = True
+                                raise OSError(errno.EIO, "simulated publish I/O error")
+                            orig_publish(source, target, *args, **kwargs)
+
+                        with (
+                            mock.patch.object(service, "archive_drive_file_to_history", side_effect=_archive_wrapper),
+                            mock.patch.object(gallery, "_publish_verified_file", side_effect=_publish_wrapper),
+                        ):
+                            svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                            self.assertTrue(svc.run_next_job_sync())
+
+                        self.assertTrue(hook_state["archived"])
+                        self.assertTrue(hook_state["interrupted"])
+                        # Live file must still exist with v1 bytes, consistent with ledger
+                        self.assertTrue(live_path.is_file())
+                        self.assertEqual(live_path.read_bytes(), v1_bytes)
+                        hist_files = sorted(hist_dir.rglob("*.txt"))
+                        self.assertGreaterEqual(len(hist_files), 1)
+                        self.assertTrue(all(p.read_bytes() == v1_bytes for p in hist_files))
+                        row = svc._get_ledger(aid).get_synced_item(tid, "f1")
+                        self.assertIsNotNone(row)
+                        self.assertEqual(row.get("sha1"), v1_sha1)
+
+                        # Step 3: retry succeeds and atomically replaces live file with v2
+                        svc._get_ledger(aid).set_cursor(tid, "__drive_sync__", "tok_1")
+                        svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                        self.assertTrue(svc.run_next_job_sync())
+                        self.assertEqual(live_path.read_bytes(), v2_bytes)
+                        row_after = svc._get_ledger(aid).get_synced_item(tid, "f1")
+                        self.assertIsNotNone(row_after)
+                        self.assertEqual(row_after.get("sha1"), v2_sha1)
+                        hist_files_after = sorted(hist_dir.rglob("*.txt"))
+                        self.assertGreater(len(hist_files_after), len(hist_files))
+                        self.assertTrue(all(p.read_bytes() == v1_bytes for p in hist_files_after))
+                    finally:
+                        svc.close()
+
     def test_drive_service_scope_filter_verify_cloud_deleted_and_repair(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
