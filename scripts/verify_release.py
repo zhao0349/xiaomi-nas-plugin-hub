@@ -492,9 +492,9 @@ def verify_release_catalog(
                     bundled_patch = stage / "runtime/licenses/source" / profile["patch"]
                     if not bundled_patch.is_file() or sha256_digest(bundled_patch) != profile["patchSha256"]:
                         raise VerificationError("Missing or inconsistent MiBee NVR corresponding source patch")
-                    if not (stage / "runtime/_vendor/hub/services/nvr_preparations.py").is_file():
+                    if not (stage / "runtime/backend/nvr_preparations.py").is_file():
                         raise VerificationError("Missing NVR range preparation runtime")
-                    if not (stage / "runtime/_vendor/hub/services/nvr_sqlite.py").is_file():
+                    if not (stage / "runtime/backend/nvr_sqlite.py").is_file():
                         raise VerificationError("Missing NVR SQLite bridge runtime")
                 elif not allow_missing_mibee_nvr:
                     raise VerificationError("Missing pinned MiBee NVR binary in release bundle")

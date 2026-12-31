@@ -28,6 +28,7 @@
   "runtime": {
     "licenses": "licenses",
     "runtime/server.py": "server.py",
+    "runtime/backend": "backend",
     "ui": "ui"
   },
   "vendorModules": [
@@ -37,18 +38,7 @@
     "hub/download_bridge.py",
     "hub/notification_reporter.py",
     "hub/operations.py",
-    "hub/nvr_transport.py",
-    "hub/services/nvr_sqlite.py",
-    "hub/services/nvr_engine.py",
-    "hub/services/nvr_recording_rules.py",
-    "hub/services/nvr_renditions.py",
-    "hub/services/nvr_media.py",
-    "hub/services/nvr_mp4.py",
-    "hub/services/nvr_history.py",
-    "hub/services/nvr_missing_cleanup.py",
-    "hub/services/nvr_media_process.py",
-    "hub/services/nvr_preparations.py",
-    "hub/services/nvr_service.py"
+    "hub/nvr_transport.py"
   ],
   "ui": "ui",
   "serviceTemplate": "xiaomi-nvr.service",

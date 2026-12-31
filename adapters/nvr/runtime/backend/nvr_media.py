@@ -22,14 +22,14 @@ import threading
 from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .. import nvr_transport
-from ..security import SecurityBoundaryError
+from hub import nvr_transport
+from hub.security import SecurityBoundaryError
 from .nvr_mp4 import inspect_mp4, media_identity
 from .nvr_renditions import Renditions, open_regular
 from .nvr_sqlite import open_local_sqlite
 
 try:
-    from .. import log_utils as _log_utils
+    from hub import log_utils as _log_utils
 except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
     _log_utils = None
 

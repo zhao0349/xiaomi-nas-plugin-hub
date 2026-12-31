@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from hub.security import DataPoolSandbox
 from hub.nvr_transport import revoke_native_media
-from hub.services.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
+from adapters.nvr.runtime.backend.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
 from tests._helpers import start_test_server
 from tests.test_nvr_media import SAMPLE_MP4
 
@@ -138,7 +138,7 @@ class NvrGatewayTest(unittest.TestCase):
         # Directory-only clients preserve the newly configured fields.
         self.post("/api/storage/config", storage)
         # Offline source. Failure to find ffprobe still permits a saved camera.
-        with patch("hub.services.nvr_engine.FFPROBE", str(self.db.parent / "missing-probe")):
+        with patch("adapters.nvr.runtime.backend.nvr_engine.FFPROBE", str(self.db.parent / "missing-probe")):
             camera, _ = self.post("/api/cameras/save", {"name": "Fixture", "mainUrl": "rtsp://192.0.2.2/main",
                                                          "mainUsername": "fixture", "mainPassword": "probe-private"})
         cam = camera["camera"]["id"]
@@ -299,7 +299,7 @@ class NvrGatewayTest(unittest.TestCase):
         self.assertEqual((st_bad, body_bad["errorCode"]), (400, "INVALID_PNG"))
 
         # Oversized body (>8 MiB) rejected
-        with patch("hub.services.nvr_service.MAX_SNAPSHOT_PNG_BYTES", 64):
+        with patch("adapters.nvr.runtime.backend.nvr_service.MAX_SNAPSHOT_PNG_BYTES", 64):
             st_big, body_big = post_raw(
                 endpoint,
                 minimal_png + (b"\x00" * 64),

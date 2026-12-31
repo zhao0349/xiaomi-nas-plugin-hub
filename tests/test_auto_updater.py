@@ -37,7 +37,7 @@ from hub.server import HubRequestHandler, HubWebServer
 from hub.services.cloudsync_service import CloudSyncBackend
 from adapters.dockerctl.runtime.backend.dockerctl_service import DockerCtlBackend
 from hub.services.download_service import DownloadBackend
-from hub.services.nvr_service import NvrHTTPServer
+from adapters.nvr.runtime.backend.nvr_service import NvrHTTPServer
 from adapters.pcbackup.runtime.backend.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from adapters.webdav.runtime.backend.webdav_service import WebdavBackend
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached

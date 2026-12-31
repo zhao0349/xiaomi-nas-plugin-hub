@@ -39,7 +39,7 @@ from hub.server import COOKIE_NAME, HubWebServer
 from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
 from adapters.dockerctl.runtime.backend.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
-from hub.services.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
+from adapters.nvr.runtime.backend.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
 from adapters.pcbackup.runtime.backend.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from adapters.webdav.runtime.backend.webdav_service import WebdavBackend, WebdavHTTPServer
 from hub.signing import ensure_signing_key, pack_deterministic_zip, sha256_digest, sign_detached

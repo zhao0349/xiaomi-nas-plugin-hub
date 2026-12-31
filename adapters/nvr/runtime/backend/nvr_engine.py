@@ -33,7 +33,7 @@ from .nvr_recording_rules import changed_rules, native_schedule
 from .nvr_sqlite import NvrSqliteBridgePool, open_nvr_sqlite
 
 try:
-    from .. import log_utils as _log_utils
+    from hub import log_utils as _log_utils
 except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
     _log_utils = None
 

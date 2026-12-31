@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Any
 
-from ..security import resolve_data_owner_identity
+from hub.security import resolve_data_owner_identity
 
 
 _ETC_GMT_RE = re.compile(r"^Etc/GMT([+-])(0|[1-9]|1[0-4])$")

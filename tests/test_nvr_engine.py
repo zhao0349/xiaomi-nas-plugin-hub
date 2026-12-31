@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 from hub import log_utils, security
 from hub.security import DataPoolSandbox, SecurityBoundaryError
-from hub.services import nvr_engine
+from adapters.nvr.runtime.backend import nvr_engine
 
 
 class NvrEngineTest(unittest.TestCase):

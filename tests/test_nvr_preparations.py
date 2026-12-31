@@ -19,8 +19,8 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from hub.security import SecurityBoundaryError
-from hub.services.nvr_media import PLAYLIST_FETCH_WORKERS, NvrMedia, inspect_original
-from hub.services.nvr_renditions import VOD_IDLE
+from adapters.nvr.runtime.backend.nvr_media import PLAYLIST_FETCH_WORKERS, NvrMedia, inspect_original
+from adapters.nvr.runtime.backend.nvr_renditions import VOD_IDLE
 from tests._helpers import start_test_server
 from tests.test_nvr_media import RecordingIndex, Response, SAMPLE_MP4
 
@@ -259,7 +259,7 @@ class NvrPreparationTests(unittest.TestCase):
             self.media.serve(handler, f"/media/prepared/{ref}/0/f0-9.m4s", {})
             relay.assert_called_once_with(handler, "/api/cameras/cam/playback/clip0/f0-9.m4s")
         with patch("time.monotonic", return_value=now + VOD_IDLE + 5), \
-                patch("hub.services.nvr_renditions.CACHE_LIMIT", total):
+                patch("adapters.nvr.runtime.backend.nvr_renditions.CACHE_LIMIT", total):
             with self.assertRaises(SecurityBoundaryError) as error:
                 renditions._reserve(cache, 1)
             self.assertEqual(error.exception.code, "NVR_CACHE_LIMIT")
@@ -268,7 +268,7 @@ class NvrPreparationTests(unittest.TestCase):
             self.assertEqual(response.status, 200)
             self.assertGreater(len(response.wfile.getvalue()), 0)
         with patch("time.monotonic", return_value=now + 2 * VOD_IDLE + 10), \
-                patch("hub.services.nvr_renditions.CACHE_LIMIT", total):
+                patch("adapters.nvr.runtime.backend.nvr_renditions.CACHE_LIMIT", total):
             renditions._reserve(cache, 1)
             self.assertFalse(any(cache.iterdir()))
 
@@ -691,7 +691,7 @@ class NvrPreparationFastPathTests(unittest.TestCase):
                         serial_media,
                         "_connection",
                         side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=5),
-                    ), patch("hub.services.nvr_media.PLAYLIST_FETCH_WORKERS", 1):
+                    ), patch("adapters.nvr.runtime.backend.nvr_media.PLAYLIST_FETCH_WORKERS", 1):
                         serial = serial_media.preparations.prepare(req)
                         if serial["state"] != "ready":
                             deadline = time.monotonic() + 10.0
@@ -790,7 +790,7 @@ class NvrPreparationFastPathTests(unittest.TestCase):
                 f'#EXTINF:2.000000,\n{prefix}f0-19.m4s\n#EXT-X-ENDLIST\n'
             )
 
-        with patch("hub.services.nvr_media.inspect_original", side_effect=fake_inspect), \
+        with patch("adapters.nvr.runtime.backend.nvr_media.inspect_original", side_effect=fake_inspect), \
                 patch.object(self.media, "_fetch_playlist", side_effect=fake_fetch):
             result = self.media.preparations.prepare({
                 "cameraId": "cam",
@@ -806,7 +806,7 @@ class NvrPreparationFastPathTests(unittest.TestCase):
             self.assertEqual(set(fetched_ids), {"clip000", "clip001", "clip002", "clip003", "clip004"})
 
     def test_preparation_fails_fast_and_preserves_precheck_error_order(self):
-        from hub.services.nvr_media import PLAYLIST_FETCH_WORKERS
+        from adapters.nvr.runtime.backend.nvr_media import PLAYLIST_FETCH_WORKERS
 
         self.engine.db.execute("DELETE FROM recordings")
         truncated = self.source.parent / "truncated_prep.mp4"
@@ -906,7 +906,7 @@ class NvrPreparationFastPathTests(unittest.TestCase):
                 upstream.shutdown()
 
     def test_concurrent_vod_and_preparation_share_plugin_concurrency_limit(self):
-        from hub.services.nvr_media import PLAYLIST_FETCH_WORKERS
+        from adapters.nvr.runtime.backend.nvr_media import PLAYLIST_FETCH_WORKERS
 
         self.engine.db.execute("DELETE FROM recordings")
         count = 24
@@ -1029,7 +1029,7 @@ class NvrPreparationFastPathTests(unittest.TestCase):
                 upstream.shutdown()
 
     def test_cancelling_queued_preparation_unblocks_cached_preparation_while_vod_holds_workers(self):
-        from hub.services.nvr_media import PLAYLIST_FETCH_WORKERS
+        from adapters.nvr.runtime.backend.nvr_media import PLAYLIST_FETCH_WORKERS
 
         self.engine.db.execute("DELETE FROM recordings")
         for idx in range(8):
@@ -1127,7 +1127,7 @@ class NvrPreparationFastPathTests(unittest.TestCase):
                         "_connection",
                         side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=15),
                     ),
-                    patch("hub.services.nvr_media.inspect_original", side_effect=fake_inspect),
+                    patch("adapters.nvr.runtime.backend.nvr_media.inspect_original", side_effect=fake_inspect),
                     patch.object(self.media, "_vod_mode", side_effect=fake_vod_mode),
                     patch.object(self.media.renditions, "vod", return_value=cached_dir),
                 ):
@@ -1183,7 +1183,7 @@ class NvrPreparationFastPathTests(unittest.TestCase):
                 upstream.shutdown()
 
     def test_overlapping_recordings_discard_unused_futures_promptly(self):
-        from hub.services.nvr_media import PLAYLIST_FETCH_WORKERS
+        from adapters.nvr.runtime.backend.nvr_media import PLAYLIST_FETCH_WORKERS
 
         self.engine.db.execute("DELETE FROM recordings")
         pairs = 32
@@ -1382,13 +1382,13 @@ class NvrPreparationFastPathTests(unittest.TestCase):
             start_test_server(upstream)
             try:
                 with (
-                    patch("hub.services.nvr_preparations.VOD_LIMIT", 3 * 1024 * 1024),
+                    patch("adapters.nvr.runtime.backend.nvr_preparations.VOD_LIMIT", 3 * 1024 * 1024),
                     patch.object(
                         self.media,
                         "_connection",
                         side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=15),
                     ),
-                    patch("hub.services.nvr_media.inspect_original", side_effect=fake_inspect),
+                    patch("adapters.nvr.runtime.backend.nvr_media.inspect_original", side_effect=fake_inspect),
                     patch.object(self.media, "_vod_mode", side_effect=fake_vod_mode),
                     patch.object(self.media.renditions, "vod", return_value=cached_dir),
                 ):

@@ -8,12 +8,12 @@ import secrets
 import sqlite3
 import threading
 
-from ..notification_reporter import HubNotificationReporter
-from ..security import SecurityBoundaryError, atomic_write_private_json, read_private_json
+from hub.notification_reporter import HubNotificationReporter
+from hub.security import SecurityBoundaryError, atomic_write_private_json, read_private_json
 from .nvr_history import RecordingHistory
 
 try:
-    from .. import log_utils as _log_utils
+    from hub import log_utils as _log_utils
 except ImportError:  # pragma: no cover - isolated tests without hub.log_utils
     _log_utils = None
 
