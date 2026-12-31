@@ -295,7 +295,10 @@ class DownloadWorkbenchLoadErrorsTest(unittest.TestCase):
                         proxy.faults.clear()
                         proxy.faults["/api/engine/status"] = 500
                         navigate(url)
-                        wait_until("Boolean(document.querySelector('[data-testid=\"download-engine-load-error\"]'))")
+                        wait_until(
+                            "Boolean(document.querySelector('[data-testid=\"download-engine-load-error\"]')) "
+                            "&& !document.querySelector('[data-testid=\"download-engine-retry-btn\"]')?.disabled",
+                        )
                         engine_state = cdp.eval_js(
                             """(() => {
                                 const panel = document.querySelector('[data-testid="download-managed-engine-panel"]');
@@ -328,19 +331,20 @@ class DownloadWorkbenchLoadErrorsTest(unittest.TestCase):
                             "&& Boolean(document.querySelector('[data-testid=\"download-idle-io-chip\"]'))",
                         )
 
-                        # 2) /api/status?filter=all returns HTTP 500 -> both panels show persistent role="alert" banners with Retry
-                        proxy.faults["/api/status"] = 500
+                        # 2) Mixed failure: /api/engine/status returns 200 while /api/status returns 503
+                        # -> task list shows 503 alert + Retry, while engine panel preserves the 200 snapshot without error
+                        proxy.faults.clear()
+                        proxy.faults["/api/status"] = 503
                         navigate(url)
                         wait_until(
                             "Boolean(document.querySelector('[data-testid=\"download-status-load-error\"]')) "
-                            "&& Boolean(document.querySelector('[data-testid=\"download-engine-load-error\"]'))",
+                            "&& Boolean(document.querySelector('[data-testid=\"download-idle-io-chip\"]')) "
+                            "&& !document.querySelector('[data-testid=\"download-status-retry-btn\"]')?.disabled",
                         )
-                        status_fail_state = cdp.eval_js(
+                        mixed_status_fail = cdp.eval_js(
                             """(() => {
                                 const statusAlert = document.querySelector('[data-testid="download-status-load-error"]');
                                 const statusBtn = document.querySelector('[data-testid="download-status-retry-btn"]');
-                                const engineAlert = document.querySelector('[data-testid="download-engine-load-error"]');
-                                const engineBtn = document.querySelector('[data-testid="download-engine-retry-btn"]');
                                 const panel = document.querySelector('[data-testid="download-managed-engine-panel"]');
                                 return {
                                     heading: panel?.querySelector('h4')?.textContent?.trim() || '',
@@ -348,24 +352,23 @@ class DownloadWorkbenchLoadErrorsTest(unittest.TestCase):
                                     statusText: statusAlert?.textContent?.trim() || '',
                                     statusBtnText: statusBtn?.textContent?.trim() || '',
                                     statusBtnDisabled: Boolean(statusBtn?.disabled),
-                                    engineRole: engineAlert?.getAttribute('role') || '',
-                                    engineBtnText: engineBtn?.textContent?.trim() || '',
-                                    engineBtnDisabled: Boolean(engineBtn?.disabled),
+                                    hasEngineError: Boolean(document.querySelector('[data-testid="download-engine-load-error"]')),
+                                    hasEngineChip: Boolean(document.querySelector('[data-testid="download-idle-io-chip"]')),
                                     hasEmptyBox: Boolean(document.querySelector('[data-testid="download-live-empty-state"]')),
                                 };
                             })()""",
                         )
-                        self.assertEqual(status_fail_state["heading"], "受管下载引擎 · 状态探测失败")
-                        self.assertEqual(status_fail_state["statusRole"], "alert")
-                        self.assertIn("500", status_fail_state["statusText"])
-                        self.assertEqual(status_fail_state["statusBtnText"], "重新加载")
-                        self.assertFalse(status_fail_state["statusBtnDisabled"])
-                        self.assertEqual(status_fail_state["engineRole"], "alert")
-                        self.assertEqual(status_fail_state["engineBtnText"], "重试探测")
-                        self.assertFalse(status_fail_state["engineBtnDisabled"])
-                        self.assertFalse(status_fail_state["hasEmptyBox"])
+                        self.assertNotIn("状态探测失败", mixed_status_fail["heading"])
+                        self.assertNotIn("正在探测", mixed_status_fail["heading"])
+                        self.assertEqual(mixed_status_fail["statusRole"], "alert")
+                        self.assertIn("503", mixed_status_fail["statusText"])
+                        self.assertEqual(mixed_status_fail["statusBtnText"], "重新加载")
+                        self.assertFalse(mixed_status_fail["statusBtnDisabled"])
+                        self.assertFalse(mixed_status_fail["hasEngineError"])
+                        self.assertTrue(mixed_status_fail["hasEngineChip"])
+                        self.assertFalse(mixed_status_fail["hasEmptyBox"])
 
-                        # Clear fault and click 重新加载 -> both banners clear and tasks + speed limit + engine snapshot restore
+                        # Clear fault and click 重新加载 -> status banner clears and tasks + speed limit restore
                         proxy.faults.clear()
                         cdp.eval_js("document.querySelector('[data-testid=\"download-status-retry-btn\"]').click()")
                         wait_until(
@@ -379,10 +382,68 @@ class DownloadWorkbenchLoadErrorsTest(unittest.TestCase):
                         )
                         self.assertEqual(limit_text, expected_limit)
 
-                        # 3) Manual refresh failure after earlier load keeps existing task cards and engine snapshot visible
-                        proxy.faults["/api/status"] = 500
+                        # 3) Dual failure: both /api/status (503) and /api/engine/status (500) fail
+                        # -> each panel independently reports its own HTTP error with Retry controls
+                        proxy.faults.clear()
+                        proxy.faults["/api/status"] = 503
+                        proxy.faults["/api/engine/status"] = 500
+                        navigate(url)
+                        wait_until(
+                            "Boolean(document.querySelector('[data-testid=\"download-status-load-error\"]')) "
+                            "&& Boolean(document.querySelector('[data-testid=\"download-engine-load-error\"]')) "
+                            "&& !document.querySelector('[data-testid=\"download-status-retry-btn\"]')?.disabled "
+                            "&& !document.querySelector('[data-testid=\"download-engine-retry-btn\"]')?.disabled",
+                        )
+                        both_fail_state = cdp.eval_js(
+                            """(() => {
+                                const statusAlert = document.querySelector('[data-testid="download-status-load-error"]');
+                                const statusBtn = document.querySelector('[data-testid="download-status-retry-btn"]');
+                                const engineAlert = document.querySelector('[data-testid="download-engine-load-error"]');
+                                const engineBtn = document.querySelector('[data-testid="download-engine-retry-btn"]');
+                                const panel = document.querySelector('[data-testid="download-managed-engine-panel"]');
+                                return {
+                                    heading: panel?.querySelector('h4')?.textContent?.trim() || '',
+                                    statusRole: statusAlert?.getAttribute('role') || '',
+                                    statusText: statusAlert?.textContent?.trim() || '',
+                                    statusBtnText: statusBtn?.textContent?.trim() || '',
+                                    statusBtnDisabled: Boolean(statusBtn?.disabled),
+                                    engineRole: engineAlert?.getAttribute('role') || '',
+                                    engineText: engineAlert?.textContent?.trim() || '',
+                                    engineBtnText: engineBtn?.textContent?.trim() || '',
+                                    engineBtnDisabled: Boolean(engineBtn?.disabled),
+                                    hasEmptyBox: Boolean(document.querySelector('[data-testid="download-live-empty-state"]')),
+                                };
+                            })()""",
+                        )
+                        self.assertEqual(both_fail_state["heading"], "受管下载引擎 · 状态探测失败")
+                        self.assertEqual(both_fail_state["statusRole"], "alert")
+                        self.assertIn("503", both_fail_state["statusText"])
+                        self.assertEqual(both_fail_state["statusBtnText"], "重新加载")
+                        self.assertFalse(both_fail_state["statusBtnDisabled"])
+                        self.assertEqual(both_fail_state["engineRole"], "alert")
+                        self.assertIn("500", both_fail_state["engineText"])
+                        self.assertNotIn("503", both_fail_state["engineText"])
+                        self.assertEqual(both_fail_state["engineBtnText"], "重试探测")
+                        self.assertFalse(both_fail_state["engineBtnDisabled"])
+                        self.assertFalse(both_fail_state["hasEmptyBox"])
+
+                        # Clear faults and click 重新加载 -> both banners clear and tasks + engine snapshot restore
+                        proxy.faults.clear()
+                        cdp.eval_js("document.querySelector('[data-testid=\"download-status-retry-btn\"]').click()")
+                        wait_until(
+                            "!document.querySelector('[data-testid=\"download-status-load-error\"]') "
+                            "&& !document.querySelector('[data-testid=\"download-engine-load-error\"]') "
+                            "&& document.querySelectorAll('[data-testid^=\"download-task-card-\"]').length >= 1 "
+                            "&& Boolean(document.querySelector('[data-testid=\"download-idle-io-chip\"]'))",
+                        )
+
+                        # 4) Manual refresh failure after earlier load keeps existing task cards and engine snapshot visible
+                        proxy.faults["/api/status"] = 503
                         cdp.eval_js("document.querySelector('[data-testid=\"download-refresh-btn\"]').click()")
-                        wait_until("Boolean(document.querySelector('[data-testid=\"download-status-load-error\"]'))")
+                        wait_until(
+                            "Boolean(document.querySelector('[data-testid=\"download-status-load-error\"]')) "
+                            "&& !document.querySelector('[data-testid=\"download-status-retry-btn\"]')?.disabled",
+                        )
                         refresh_fail_state = cdp.eval_js(
                             """(() => ({
                                 taskCards: document.querySelectorAll('[data-testid^="download-task-card-"]').length,

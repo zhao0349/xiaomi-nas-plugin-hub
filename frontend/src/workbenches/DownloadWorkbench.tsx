@@ -238,6 +238,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         }
         setOperations(nextOps);
       };
+      const isStale = () =>
+        request.signal.aborted || !mountedRef.current || statusRequestRef.current !== request;
       const statusPromise = workbenchApiGet<LiveDownloadStatusPayload>(ctx, '/api/status?filter=all', {
         signal: request.signal,
       });
@@ -245,72 +247,66 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         timeoutMs: 8000,
         signal: request.signal,
       });
-      const res = await statusPromise;
-      if (request.signal.aborted || !mountedRef.current) {
-        request.abort();
-        return false;
-      }
-      if (!res.ok || !res.data || res.data.ok !== true) {
-        request.abort();
-        const statusErr = formatDownloadLoadError(
-          `读取 ${providerLabel} 任务列表失败`,
-          res.error,
-          '请检查后端服务后重试。',
-        );
-        setStatusLoadError(statusErr);
-        if (!engineSnapshotRef.current) {
-          setEngineLoadError(
-            formatDownloadLoadError(
-              '无法探测本地容器与网络环境',
-              res.error,
-              '请检查插件服务后重试。',
-            ),
+      const handleStatus = async (): Promise<boolean> => {
+        const res = await statusPromise;
+        if (isStale()) {
+          return false;
+        }
+        if (!res.ok || !res.data || res.data.ok !== true) {
+          const statusErr = formatDownloadLoadError(
+            `读取 ${providerLabel} 任务列表失败`,
+            res.error,
+            '请检查后端服务后重试。',
           );
+          setStatusLoadError(statusErr);
+          setNotice(statusErr);
+          return false;
         }
-        setNotice(statusErr);
-        return false;
-      }
-      const payload = res.data;
-      const dirs = Array.isArray(payload.directories)
-        ? payload.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
-        : [];
-      if (taskChange === taskChangeRef.current) {
-        setTasks(Array.isArray(payload.tasks) ? payload.tasks : []);
-        setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
-        if (typeof payload.speedLimits?.downloadLimitMib === 'number') {
-          setDownloadLimitMib(payload.speedLimits.downloadLimitMib);
-        }
-        if (typeof payload.speedLimits?.uploadLimitMib === 'number') {
-          setUploadLimitMib(payload.speedLimits.uploadLimitMib);
-        }
-      }
-      setPoolReady(Boolean(payload.poolReady));
-      setNasDirectories(dirs);
-      setSavePath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
-      setLiveLoaded(true);
-      setStatusLoadError(null);
-      if (taskChange === taskChangeRef.current) {
-        applyOperations(payload.operations);
-      }
-      const engRes = await enginePromise;
-      if (request.signal.aborted || !mountedRef.current) {
-        return false;
-      }
-      if (engRes.ok && engRes.data) {
+        const payload = res.data;
+        const dirs = Array.isArray(payload.directories)
+          ? payload.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+          : [];
         if (taskChange === taskChangeRef.current) {
-          applyOperations(engRes.data.operations);
+          setTasks(Array.isArray(payload.tasks) ? payload.tasks : []);
+          setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
+          if (typeof payload.speedLimits?.downloadLimitMib === 'number') {
+            setDownloadLimitMib(payload.speedLimits.downloadLimitMib);
+          }
+          if (typeof payload.speedLimits?.uploadLimitMib === 'number') {
+            setUploadLimitMib(payload.speedLimits.uploadLimitMib);
+          }
         }
-        const normalizedEng = normalizeDownloadEngineStatusPayload(engRes.data, providerId);
-        if (normalizedEng) {
-          engineSnapshotRef.current = normalizedEng;
-          setEngineSnapshot(normalizedEng);
-          setEngineLoadError(null);
-          setEngineImageInput((prev) =>
-            prev.trim()
-              ? prev
-              : normalizedEng.managedEngine.image || normalizedEng.managedEngine.defaultImage,
-          );
-        } else {
+        setPoolReady(Boolean(payload.poolReady));
+        setNasDirectories(dirs);
+        setSavePath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
+        setLiveLoaded(true);
+        setStatusLoadError(null);
+        if (taskChange === taskChangeRef.current) {
+          applyOperations(payload.operations);
+        }
+        return true;
+      };
+      const handleEngine = async (): Promise<boolean> => {
+        const engRes = await enginePromise;
+        if (isStale()) {
+          return false;
+        }
+        if (engRes.ok && engRes.data) {
+          if (taskChange === taskChangeRef.current) {
+            applyOperations(engRes.data.operations);
+          }
+          const normalizedEng = normalizeDownloadEngineStatusPayload(engRes.data, providerId);
+          if (normalizedEng) {
+            engineSnapshotRef.current = normalizedEng;
+            setEngineSnapshot(normalizedEng);
+            setEngineLoadError(null);
+            setEngineImageInput((prev) =>
+              prev.trim()
+                ? prev
+                : normalizedEng.managedEngine.image || normalizedEng.managedEngine.defaultImage,
+            );
+            return true;
+          }
           setEngineLoadError(
             formatDownloadLoadError(
               '无法探测本地容器与网络环境',
@@ -318,8 +314,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               '请检查插件服务后重试。',
             ),
           );
+          return false;
         }
-      } else {
         setEngineLoadError(
           formatDownloadLoadError(
             '无法探测本地容器与网络环境',
@@ -327,8 +323,38 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             '请检查插件服务后重试。',
           ),
         );
+        return false;
+      };
+      const [statusSettled, engineSettled] = await Promise.allSettled([
+        handleStatus(),
+        handleEngine(),
+      ]);
+      if (isStale()) {
+        return false;
       }
-      return true;
+      if (statusSettled.status === 'rejected') {
+        const errMsg =
+          statusSettled.reason instanceof Error ? statusSettled.reason.message : undefined;
+        const statusErr = formatDownloadLoadError(
+          `读取 ${providerLabel} 任务列表失败`,
+          errMsg,
+          '请检查后端服务后重试。',
+        );
+        setStatusLoadError(statusErr);
+        setNotice(statusErr);
+      }
+      if (engineSettled.status === 'rejected') {
+        const errMsg =
+          engineSettled.reason instanceof Error ? engineSettled.reason.message : undefined;
+        setEngineLoadError(
+          formatDownloadLoadError(
+            '无法探测本地容器与网络环境',
+            errMsg,
+            '请检查插件服务后重试。',
+          ),
+        );
+      }
+      return statusSettled.status === 'fulfilled' && statusSettled.value;
     } finally {
       if (statusRequestRef.current === request) {
         statusRequestRef.current = null;
