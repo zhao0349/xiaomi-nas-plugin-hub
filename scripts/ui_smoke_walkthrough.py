@@ -38,7 +38,7 @@ from hub.security import DataPoolSandbox
 from hub.server import COOKIE_NAME, HubWebServer
 from shared.plugin_families.cloudsync.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
 from adapters.dockerctl.runtime.backend.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
-from hub.services.download_service import DownloadBackend, DownloadHTTPServer
+from shared.plugin_families.download.download_service import DownloadBackend, DownloadHTTPServer
 from adapters.nvr.runtime.backend.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
 from adapters.pcbackup.runtime.backend.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from adapters.webdav.runtime.backend.webdav_service import WebdavBackend, WebdavHTTPServer

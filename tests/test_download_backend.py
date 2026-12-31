@@ -22,11 +22,11 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-import hub.services.download_service as dl_mod
+import shared.plugin_families.download.download_service as dl_mod
 from hub.notification_reporter import HubNotificationReporter
 from hub.notifications import InternalNotificationServer, NotificationCenter
 from hub.security import SecurityBoundaryError, atomic_write_private_bytes, atomic_write_private_json
-from hub.services.download_service import (
+from shared.plugin_families.download.download_service import (
     MANAGED_CONTAINER_LABEL_KEY,
     MANAGED_PROVIDER_LABEL_KEY,
     MAX_CANCELLED_PENDING_ENTRIES,
@@ -1217,7 +1217,7 @@ class DownloadBackendTest(unittest.TestCase):
 
                 with self.subTest("unknown_owner_fail_closed_and_unmanaged_container_protected"):
                     for b_inst in (qb, mx):
-                        with mock.patch("hub.services.download_service.os.name", "posix"), mock.patch.object(dl_mod, "resolve_data_owner_ids", return_value=None):
+                        with mock.patch("shared.plugin_families.download.download_service.os.name", "posix"), mock.patch.object(dl_mod, "resolve_data_owner_ids", return_value=None):
                             with self.assertRaises(SecurityBoundaryError) as ctx_ow:
                                 b_inst.deploy_managed_engine()
                             self.assertEqual(ctx_ow.exception.code, "DATA_POOL_OWNER_UNKNOWN")

@@ -62,9 +62,9 @@ from adapters.dockerctl.runtime.backend.dockerctl_service import DockerCtlBacken
 from adapters.webdav.runtime.backend import webdav_service
 from adapters.webdav.runtime.backend.webdav_service import WebdavBackend, WebdavHTTPServer
 from shared.plugin_families.cloudsync import cloudsync_service
-from hub.services import download_service
+from shared.plugin_families.download import download_service
 from shared.plugin_families.cloudsync.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
-from hub.services.download_service import DownloadBackend, DownloadHTTPServer
+from shared.plugin_families.download.download_service import DownloadBackend, DownloadHTTPServer
 from adapters.pcbackup.runtime.backend.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from hub.version import HUB_VERSION
 from tests._helpers import (

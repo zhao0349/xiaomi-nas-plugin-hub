@@ -36,7 +36,7 @@ from hub.security import ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandle
 from hub.server import HubRequestHandler, HubWebServer
 from shared.plugin_families.cloudsync.cloudsync_service import CloudSyncBackend
 from adapters.dockerctl.runtime.backend.dockerctl_service import DockerCtlBackend
-from hub.services.download_service import DownloadBackend
+from shared.plugin_families.download.download_service import DownloadBackend
 from adapters.nvr.runtime.backend.nvr_service import NvrHTTPServer
 from adapters.pcbackup.runtime.backend.pcbackup_service import PcBackupBackend, PcBackupHTTPServer
 from adapters.webdav.runtime.backend.webdav_service import WebdavBackend

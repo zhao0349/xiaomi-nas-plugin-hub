@@ -16,8 +16,8 @@ from hub.download_bridge import sanitize_export_filename
 from hub.security import SecurityBoundaryError
 from adapters.dockerctl.runtime.backend import dockerctl_service as docker
 from shared.plugin_families.cloudsync import cloudsync_service as cloud
-from hub.services import download_service as download
-from hub.services.download_service import _container_path_to_host_path
+from shared.plugin_families.download import download_service as download
+from shared.plugin_families.download.download_service import _container_path_to_host_path
 from hub.root_approval import RootApprovalStore
 
 
