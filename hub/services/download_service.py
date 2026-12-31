@@ -18,6 +18,7 @@ import base64
 import copy
 import hashlib
 import http.cookiejar
+import inspect
 import ipaddress
 import json
 import logging
@@ -506,6 +507,7 @@ class DownloadEngineDriver(Protocol):
     def apply_action(self, engine_gid: str, action: str) -> None: ...
     def apply_speed_limits(self, download_mib: int, upload_mib: int) -> None: ...
     def query_task_completion(self, engine_gid: str) -> dict[str, Any]: ...
+    def query_tasks_batch(self, engine_gids: list[str]) -> dict[str, dict[str, Any]]: ...
 
 
 def _extract_btih_hex(uri: str) -> str | None:
@@ -927,9 +929,10 @@ class MotrixServerRpcDriver:
         source_uri: str | None = None,
         host_save_dir: Path | None = None,
         exclude_task_ids: set[str] | None = None,
+        prefetched_tasks: list[dict[str, Any]] | None = None,
     ) -> tuple[str, list[str]]:
         excluded = set(exclude_task_ids or ())
-        listed = self._list_engine_tasks()
+        listed = prefetched_tasks if prefetched_tasks is not None else self._list_engine_tasks()
         if not listed:
             return engine_gid, []
 
@@ -1285,6 +1288,87 @@ class MotrixServerRpcDriver:
         if info_hash:
             result_doc["infoHash"] = info_hash
         return result_doc
+
+    def _build_lightweight_task_state(self, item: dict[str, Any]) -> dict[str, Any]:
+        status_str = str(item.get("status") or "").strip().lower()
+        total_bytes = max(0, _safe_int(item.get("totalBytes"), 0))
+        downloaded_bytes = max(0, _safe_int(item.get("downloadedBytes"), 0))
+        raw_save_dir = item.get("saveDir")
+        save_dir_raw = raw_save_dir if isinstance(raw_save_dir, str) and raw_save_dir.strip() else ""
+        save_dir = (
+            _container_path_to_host_path(save_dir_raw, self.host_data_root, self.container_download_root)
+            if save_dir_raw
+            else ""
+        )
+        raw_disk_path = item.get("diskPath")
+        disk_path_raw = raw_disk_path if isinstance(raw_disk_path, str) and raw_disk_path.strip() else ""
+        disk_path = (
+            _container_path_to_host_path(disk_path_raw, self.host_data_root, self.container_download_root)
+            if disk_path_raw
+            else ""
+        )
+        info_hash = str(item.get("infoHash") or "").strip().lower()
+        result_doc: dict[str, Any] = {
+            "engineCompleted": False,
+            "status": status_str,
+            "totalBytes": total_bytes,
+            "downloadedBytes": downloaded_bytes,
+            "downloadSpeed": max(0, _safe_int(item.get("downloadSpeed"), 0)),
+            "uploadSpeed": max(0, _safe_int(item.get("uploadSpeed"), 0)),
+            "files": [],
+        }
+        if save_dir:
+            result_doc["saveDir"] = save_dir
+        if disk_path:
+            result_doc["diskPath"] = disk_path
+        if info_hash:
+            result_doc["infoHash"] = info_hash
+        return result_doc
+
+    def query_tasks_batch(
+        self,
+        engine_gids: list[str],
+        *,
+        prefetched_tasks: list[dict[str, Any]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        if not engine_gids:
+            return {}
+        listed = prefetched_tasks if prefetched_tasks is not None else self._list_engine_tasks()
+        by_id: dict[str, dict[str, Any]] = {}
+        for item in listed:
+            if isinstance(item, dict):
+                tid = str(item.get("id") or "").strip()
+                if tid:
+                    by_id[tid] = item
+        results: dict[str, dict[str, Any]] = {}
+        seen: set[str] = set()
+        for raw_gid in engine_gids:
+            gid = str(raw_gid or "").strip()
+            if not gid or gid in seen:
+                continue
+            seen.add(gid)
+            item = by_id.get(gid)
+            if item is None:
+                # Absent from listTasks: lazily query detail for fallback recovery or missing detection
+                try:
+                    results[gid] = self.query_task_completion(gid)
+                except Exception as exc:
+                    if _is_engine_unreachable_exc(exc):
+                        raise
+                    continue
+                continue
+            status_str = str(item.get("status") or "").strip().lower()
+            if status_str == "completed":
+                # Completion candidate: lazily fetch detail + file manifest for Type B verification
+                try:
+                    results[gid] = self.query_task_completion(gid)
+                except Exception as exc:
+                    if _is_engine_unreachable_exc(exc):
+                        raise
+                    continue
+            else:
+                results[gid] = self._build_lightweight_task_state(item)
+        return results
 
 
 PENDING_TAG_PREFIX = "pending-tag:"
@@ -1651,21 +1735,13 @@ class QbittorrentWebApiDriver:
             {"limit": int(upload_mib) * 1024 * 1024},
         )
 
-    def query_task_completion(self, engine_gid: str) -> dict[str, Any]:
-        if not engine_gid:
-            return {"engineCompleted": False, "files": []}
-        resolved_gid = self.resolve_pending_gid(engine_gid)
-        if resolved_gid.startswith(PENDING_TAG_PREFIX):
-            return {"engineCompleted": False, "status": "fetching_metadata", "files": []}
-        engine_gid = resolved_gid
-        _, raw_info = self._request(
-            "GET",
-            f"/api/v2/torrents/info?hashes={urllib.parse.quote(engine_gid)}",
-        )
-        items = self._parse_json_response(raw_info, "[]")
-        if not isinstance(items, list) or not items or not isinstance(items[0], dict):
-            return {"engineCompleted": False, "files": [], "engineMissing": bool(raw_info.strip()) and items == []}
-        t_info = items[0]
+    def _build_qb_task_state(
+        self,
+        engine_gid: str,
+        t_info: dict[str, Any],
+        *,
+        fetch_files: bool,
+    ) -> dict[str, Any]:
         progress = _safe_finite_float(t_info.get("progress"), 0.0, lo=0.0, hi=1.0)
         amount_left = _safe_int(t_info.get("amount_left"), -1)
         total_size = max(0, _safe_int(t_info.get("size") or t_info.get("total_size"), 0))
@@ -1677,33 +1753,34 @@ class QbittorrentWebApiDriver:
             else ""
         )
 
-        _, raw_files = self._request(
-            "GET",
-            f"/api/v2/torrents/files?hash={urllib.parse.quote(engine_gid)}",
-        )
-        f_items = self._parse_json_response(raw_files, "[]")
         files_out: list[dict[str, Any]] = []
         unselected_paths: list[str] = []
-        if isinstance(f_items, list):
-            for f_entry in f_items:
-                if isinstance(f_entry, dict) and f_entry.get("name"):
-                    rel_name = str(f_entry["name"]).lstrip("/")
-                    full_p = str(Path(save_root) / rel_name) if save_root else rel_name
-                    raw_prio = f_entry.get("priority")
-                    if not isinstance(raw_prio, bool) and _safe_int(raw_prio, -1) == 0:
-                        unselected_paths.append(full_p)
-                        continue
-                    f_sz = _safe_int(f_entry.get("size"), -1)
-                    f_prog = _safe_finite_float(f_entry.get("progress"), -1.0)
-                    files_out.append(
-                        {
-                            "path": full_p,
-                            "relPath": rel_name,
-                            "size": f_sz,
-                            "progress": f_prog,
-                            "completedBytes": int(round(f_prog * f_sz)) if 0 <= f_prog <= 1 and f_sz >= 0 else -1,
-                        }
-                    )
+        if fetch_files:
+            _, raw_files = self._request(
+                "GET",
+                f"/api/v2/torrents/files?hash={urllib.parse.quote(engine_gid)}",
+            )
+            f_items = self._parse_json_response(raw_files, "[]")
+            if isinstance(f_items, list):
+                for f_entry in f_items:
+                    if isinstance(f_entry, dict) and f_entry.get("name"):
+                        rel_name = str(f_entry["name"]).lstrip("/")
+                        full_p = str(Path(save_root) / rel_name) if save_root else rel_name
+                        raw_prio = f_entry.get("priority")
+                        if not isinstance(raw_prio, bool) and _safe_int(raw_prio, -1) == 0:
+                            unselected_paths.append(full_p)
+                            continue
+                        f_sz = _safe_int(f_entry.get("size"), -1)
+                        f_prog = _safe_finite_float(f_entry.get("progress"), -1.0)
+                        files_out.append(
+                            {
+                                "path": full_p,
+                                "relPath": rel_name,
+                                "size": f_sz,
+                                "progress": f_prog,
+                                "completedBytes": int(round(f_prog * f_sz)) if 0 <= f_prog <= 1 and f_sz >= 0 else -1,
+                            }
+                        )
         all_files_done = bool(files_out) and all(
             f["size"] >= 0 and f.get("progress", 0.0) >= 1.0 for f in files_out
         )
@@ -1718,7 +1795,8 @@ class QbittorrentWebApiDriver:
         qb_result: dict[str, Any] = {
             "resolvedGid": engine_gid,
             "engineCompleted": (
-                engine_status.lower() not in ENGINE_TASK_ERRORS
+                fetch_files
+                and engine_status.lower() not in ENGINE_TASK_ERRORS
                 and progress >= 1.0
                 and amount_left == 0
                 and effective_total > 0
@@ -1737,6 +1815,99 @@ class QbittorrentWebApiDriver:
         if re.fullmatch(r"[0-9a-fA-F]{40}", engine_gid):
             qb_result["infoHash"] = engine_gid.lower()
         return qb_result
+
+    def query_task_completion(self, engine_gid: str) -> dict[str, Any]:
+        if not engine_gid:
+            return {"engineCompleted": False, "files": []}
+        resolved_gid = self.resolve_pending_gid(engine_gid)
+        if resolved_gid.startswith(PENDING_TAG_PREFIX):
+            return {"engineCompleted": False, "status": "fetching_metadata", "files": []}
+        engine_gid = resolved_gid
+        _, raw_info = self._request(
+            "GET",
+            f"/api/v2/torrents/info?hashes={urllib.parse.quote(engine_gid)}",
+        )
+        items = self._parse_json_response(raw_info, "[]")
+        if not isinstance(items, list) or not items or not isinstance(items[0], dict):
+            return {"engineCompleted": False, "files": [], "engineMissing": bool(raw_info.strip()) and items == []}
+        return self._build_qb_task_state(engine_gid, items[0], fetch_files=True)
+
+    def query_tasks_batch(self, engine_gids: list[str]) -> dict[str, dict[str, Any]]:
+        if not engine_gids:
+            return {}
+        results: dict[str, dict[str, Any]] = {}
+        concrete_gids: list[str] = []
+        seen_concrete: set[str] = set()
+        original_to_resolved: dict[str, str] = {}
+        for raw_gid in engine_gids:
+            gid = str(raw_gid or "").strip()
+            if not gid or gid in original_to_resolved:
+                continue
+            if gid.startswith(PENDING_TAG_PREFIX):
+                resolved_gid = self.resolve_pending_gid(gid)
+                if resolved_gid.startswith(PENDING_TAG_PREFIX):
+                    results[gid] = {"engineCompleted": False, "status": "fetching_metadata", "files": []}
+                    continue
+                original_to_resolved[gid] = resolved_gid
+            else:
+                resolved_gid = gid
+                original_to_resolved[gid] = resolved_gid
+            low = resolved_gid.lower()
+            if low not in seen_concrete:
+                seen_concrete.add(low)
+                concrete_gids.append(resolved_gid)
+
+        if not concrete_gids:
+            return results
+
+        # Chunk at 100 hashes to keep URL query lengths well within HTTP server limits.
+        chunk_size = 100
+        by_hash: dict[str, dict[str, Any]] = {}
+        valid_list_by_hash: dict[str, bool] = {}
+        for start in range(0, len(concrete_gids), chunk_size):
+            chunk = concrete_gids[start : start + chunk_size]
+            hashes_param = urllib.parse.quote("|".join(chunk), safe="|")
+            _, raw_info = self._request("GET", f"/api/v2/torrents/info?hashes={hashes_param}")
+            items = self._parse_json_response(raw_info, "[]")
+            is_valid_list = isinstance(items, list) and bool(raw_info.strip())
+            for c_gid in chunk:
+                valid_list_by_hash[c_gid.lower()] = is_valid_list
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        h_val = str(item.get("hash") or "").strip().lower()
+                        if h_val:
+                            by_hash[h_val] = item
+
+        for orig_gid, resolved_gid in original_to_resolved.items():
+            low = resolved_gid.lower()
+            t_info = by_hash.get(low)
+            if t_info is None:
+                results[orig_gid] = {
+                    "engineCompleted": False,
+                    "files": [],
+                    "engineMissing": bool(valid_list_by_hash.get(low, False)),
+                }
+                continue
+            progress = _safe_finite_float(t_info.get("progress"), 0.0, lo=0.0, hi=1.0)
+            amount_left = _safe_int(t_info.get("amount_left"), -1)
+            engine_status = str(t_info.get("state") or "").strip()
+            is_completion_candidate = (
+                engine_status.lower() not in ENGINE_TASK_ERRORS
+                and progress >= 1.0
+                and amount_left == 0
+            )
+            try:
+                results[orig_gid] = self._build_qb_task_state(
+                    resolved_gid,
+                    t_info,
+                    fetch_files=is_completion_candidate,
+                )
+            except Exception as exc:
+                if _is_engine_unreachable_exc(exc):
+                    raise
+                continue
+        return results
 
 
 def build_default_download_driver(
@@ -2272,6 +2443,8 @@ class DownloadBackend:
             host_data_root=self.sandbox.data_root,
         )
         self._lock = threading.RLock()
+        self._mutation_gen = 0
+        self._task_mutation_gen: dict[str, int] = {}
         self._stop_event = threading.Event()
         self._wake_reconciler = threading.Event()
         self._reconcile_poll_sec = max(0.02, float(reconcile_poll_sec))
@@ -3315,95 +3488,328 @@ class DownloadBackend:
             self._state["cancelledPending"] = remaining
         return dirty
 
-    def _reconcile_live_tasks_locked(self, *, poll_cancelled: bool = True) -> None:
+    def _bump_task_mutation_locked(self, task_id: str | None = None, *, deleted: bool = False) -> None:
+        self._mutation_gen += 1
+        if task_id:
+            if deleted:
+                self._task_mutation_gen.pop(task_id, None)
+            else:
+                self._task_mutation_gen[task_id] = self._mutation_gen
+
+    @staticmethod
+    def _accepts_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+                return True
+        return False
+
+    def _capture_reconcile_snapshot_locked(self) -> dict[str, Any]:
+        tasks = self._state.get("tasks") or []
+        all_gids_by_task_id: dict[str, str] = {}
+        incomplete_tasks: list[dict[str, Any]] = []
+        for t in tasks:
+            tid = str(t.get("id") or "")
+            gid = str(t.get("engineGid") or "")
+            if tid:
+                all_gids_by_task_id[tid] = gid
+            if t.get("serverConfirmedCompleted"):
+                continue
+            if not gid:
+                continue
+            incomplete_tasks.append(
+                {
+                    "id": tid,
+                    "engineGid": gid,
+                    "sourceUri": str(t.get("sourceUri") or ""),
+                    "savePath": str(t.get("savePath") or ""),
+                    "taskGen": self._task_mutation_gen.get(tid, 0),
+                }
+            )
+        return {
+            "tasks": incomplete_tasks,
+            "allGidsByTaskId": all_gids_by_task_id,
+        }
+
+    def _fetch_reconcile_snapshot(
+        self,
+        snapshot: dict[str, Any],
+        *,
+        fetch_engine_list: bool = True,
+    ) -> dict[str, Any]:
+        incomplete_tasks: list[dict[str, Any]] = snapshot["tasks"]
+        all_gids_by_task_id: dict[str, str] = dict(snapshot["allGidsByTaskId"])
+        resolved_pending_gids: dict[str, str] = {}
+        duplicate_pending_task_ids: set[str] = set()
+        followed_gid_updates: dict[str, str] = {}
+        engine_states_by_task_id: dict[str, dict[str, Any]] = {}
+        prefetched_engine_tasks: list[dict[str, Any]] | None = None
+        list_failed = False
+        engine_unreachable = False
+
+        # Step 1: Resolve any pending-tag GIDs outside self._lock
+        resolver = getattr(self.driver, "resolve_pending_gid", None)
+        if callable(resolver):
+            seen_resolved_gids: set[str] = {
+                g
+                for g in all_gids_by_task_id.values()
+                if g and not g.startswith(PENDING_TAG_PREFIX)
+            }
+            for snap in reversed(incomplete_tasks):
+                gid = snap["engineGid"]
+                if not gid.startswith(PENDING_TAG_PREFIX):
+                    continue
+                tid = snap["id"]
+                try:
+                    resolved_gid = str(resolver(gid) or "")
+                except Exception as exc:
+                    if _is_engine_unreachable_exc(exc):
+                        engine_unreachable = True
+                        break
+                    resolved_gid = gid
+                if resolved_gid and resolved_gid != gid:
+                    resolved_pending_gids[tid] = resolved_gid
+                    if resolved_gid in seen_resolved_gids:
+                        duplicate_pending_task_ids.add(tid)
+                    else:
+                        seen_resolved_gids.add(resolved_gid)
+                        all_gids_by_task_id[tid] = resolved_gid
+
+        # Step 2: Fetch engine task list once if driver supports list_engine_tasks (e.g. Motrix)
+        list_tasks_fn = getattr(self.driver, "list_engine_tasks", None)
+        if fetch_engine_list and callable(list_tasks_fn) and not engine_unreachable:
+            try:
+                raw_listed = list_tasks_fn()
+            except Exception as exc:
+                list_failed = True
+                if _is_engine_unreachable_exc(exc):
+                    engine_unreachable = True
+            else:
+                prefetched_engine_tasks = raw_listed if isinstance(raw_listed, list) else []
+
+        # Step 3: Resolve BT followed tasks using prefetched engine list (zero extra listTasks RPCs)
+        resolve_followed = getattr(self.driver, "resolve_followed_task", None)
+        resolve_accepts_prefetched = (
+            callable(resolve_followed) and self._accepts_kwarg(resolve_followed, "prefetched_tasks")
+        )
+        active_entries: list[tuple[dict[str, Any], str, str | None]] = []
+        for snap in incomplete_tasks:
+            tid = snap["id"]
+            if tid in duplicate_pending_task_ids:
+                continue
+            gid = resolved_pending_gids.get(tid, snap["engineGid"])
+            if not gid or gid.startswith(PENDING_TAG_PREFIX):
+                continue
+            task_btih = _extract_btih_hex(snap["sourceUri"])
+            other_gids = {
+                g
+                for otid, g in all_gids_by_task_id.items()
+                if otid != tid and g
+            }
+            if callable(resolve_followed) and task_btih and not engine_unreachable:
+                try:
+                    rf_kwargs: dict[str, Any] = {
+                        "info_hash": task_btih,
+                        "exclude_task_ids": other_gids,
+                    }
+                    if resolve_accepts_prefetched and prefetched_engine_tasks is not None:
+                        rf_kwargs["prefetched_tasks"] = prefetched_engine_tasks
+                    new_gid, superseded = resolve_followed(gid, **rf_kwargs)
+                except Exception as exc:
+                    if _is_engine_unreachable_exc(exc):
+                        engine_unreachable = True
+                        break
+                else:
+                    if new_gid and new_gid != gid:
+                        followed_gid_updates[tid] = new_gid
+                        all_gids_by_task_id[tid] = new_gid
+                        gid = new_gid
+                    for sup_id in superseded:
+                        if sup_id and sup_id != gid and sup_id not in other_gids:
+                            try:
+                                self.driver.apply_action(sup_id, "delete")
+                            except Exception:
+                                pass
+            active_entries.append((snap, gid, task_btih))
+
+        # Step 4: Batch query active tasks (or fall back to per-task query_task_completion for custom drivers)
+        batch_fn = getattr(self.driver, "query_tasks_batch", None)
+        batch_accepts_prefetched = (
+            callable(batch_fn) and self._accepts_kwarg(batch_fn, "prefetched_tasks")
+        )
+        if active_entries and not engine_unreachable:
+            if callable(batch_fn):
+                active_gids = [gid for _, gid, _ in active_entries]
+                try:
+                    b_kwargs: dict[str, Any] = {}
+                    if batch_accepts_prefetched and prefetched_engine_tasks is not None:
+                        b_kwargs["prefetched_tasks"] = prefetched_engine_tasks
+                    batch_results = batch_fn(active_gids, **b_kwargs)
+                except Exception as exc:
+                    if _is_engine_unreachable_exc(exc):
+                        engine_unreachable = True
+                    batch_results = {}
+                if isinstance(batch_results, dict):
+                    for snap, gid, _ in active_entries:
+                        state = batch_results.get(gid)
+                        if isinstance(state, dict):
+                            engine_states_by_task_id[snap["id"]] = state
+            else:
+                for snap, gid, _ in active_entries:
+                    try:
+                        state = self.driver.query_task_completion(gid)
+                    except Exception as exc:
+                        if _is_engine_unreachable_exc(exc):
+                            engine_unreachable = True
+                            break
+                        continue
+                    if isinstance(state, dict):
+                        engine_states_by_task_id[snap["id"]] = state
+
+        # Step 5: Fallback followed-task resolution for non-BT tasks absent from engine
+        if callable(resolve_followed) and not engine_unreachable:
+            for snap, gid, task_btih in active_entries:
+                if task_btih:
+                    continue
+                tid = snap["id"]
+                engine_state = engine_states_by_task_id.get(tid)
+                if not isinstance(engine_state, dict) or (
+                    engine_state.get("status")
+                    or engine_state.get("files")
+                    or engine_state.get("engineCompleted")
+                ):
+                    continue
+                try:
+                    _, host_save_dir = self.sandbox.normalize_logical_and_host_path(snap["savePath"])
+                except Exception:
+                    host_save_dir = None
+                other_gids = {
+                    g
+                    for otid, g in all_gids_by_task_id.items()
+                    if otid != tid and g
+                }
+                try:
+                    rf_kwargs = {
+                        "source_uri": snap["sourceUri"],
+                        "host_save_dir": host_save_dir,
+                        "exclude_task_ids": other_gids,
+                    }
+                    if resolve_accepts_prefetched and prefetched_engine_tasks is not None:
+                        rf_kwargs["prefetched_tasks"] = prefetched_engine_tasks
+                    new_gid, _ = resolve_followed(gid, **rf_kwargs)
+                except Exception as exc:
+                    if _is_engine_unreachable_exc(exc):
+                        engine_unreachable = True
+                        break
+                    continue
+                if new_gid and new_gid != gid:
+                    followed_gid_updates[tid] = new_gid
+                    all_gids_by_task_id[tid] = new_gid
+                    try:
+                        if callable(batch_fn):
+                            b_kwargs = {}
+                            if batch_accepts_prefetched and prefetched_engine_tasks is not None:
+                                b_kwargs["prefetched_tasks"] = prefetched_engine_tasks
+                            re_batch = batch_fn([new_gid], **b_kwargs)
+                            re_state = re_batch.get(new_gid) if isinstance(re_batch, dict) else None
+                        else:
+                            re_state = self.driver.query_task_completion(new_gid)
+                    except Exception as exc:
+                        if _is_engine_unreachable_exc(exc):
+                            engine_unreachable = True
+                            break
+                        continue
+                    if isinstance(re_state, dict):
+                        engine_states_by_task_id[tid] = re_state
+
+        return {
+            "resolvedPendingGids": resolved_pending_gids,
+            "followedGidUpdates": followed_gid_updates,
+            "engineStates": engine_states_by_task_id,
+            "prefetchedTasks": prefetched_engine_tasks,
+            "listFailed": list_failed,
+        }
+
+    def _merge_reconcile_snapshot_locked(
+        self,
+        snapshot: dict[str, Any],
+        fetched: dict[str, Any],
+        *,
+        poll_cancelled: bool = True,
+    ) -> None:
         prev_state = copy.deepcopy(self._state)
         newly_verified_ids: list[str] = []
         cleanup_ids: set[str] = set()
         try:
-            dirty = self._resolve_active_pending_tasks_locked(cleanup_ids=cleanup_ids)
+            dirty = False
+            resolved_pending_gids: dict[str, str] = fetched["resolvedPendingGids"]
+            if resolved_pending_gids:
+                snap_by_id = {s["id"]: s for s in snapshot["tasks"]}
+                seen_resolved_gids: set[str] = {
+                    str(t.get("engineGid") or "")
+                    for t in self._state["tasks"]
+                    if str(t.get("engineGid") or "") and not str(t.get("engineGid") or "").startswith(PENDING_TAG_PREFIX)
+                }
+                deduped_rev: list[dict[str, Any]] = []
+                tasks_list = self._state["tasks"]
+                for idx in range(len(tasks_list) - 1, -1, -1):
+                    task = tasks_list[idx]
+                    tid = str(task.get("id") or "")
+                    resolved_gid = resolved_pending_gids.get(tid)
+                    snap = snap_by_id.get(tid)
+                    if (
+                        resolved_gid
+                        and snap is not None
+                        and not task.get("serverConfirmedCompleted")
+                        and self._task_mutation_gen.get(tid, 0) == snap["taskGen"]
+                        and str(task.get("engineGid") or "") == snap["engineGid"]
+                    ):
+                        if resolved_gid in seen_resolved_gids:
+                            if tid:
+                                cleanup_ids.add(tid)
+                            dirty = True
+                            continue
+                        task["engineGid"] = resolved_gid
+                        seen_resolved_gids.add(resolved_gid)
+                        dirty = True
+                    deduped_rev.append(task)
+                if dirty:
+                    deduped_rev.reverse()
+                    self._state["tasks"] = deduped_rev
+
             if self._reconcile_cancelled_pending_locked(poll_unresolved=poll_cancelled, cleanup_ids=cleanup_ids):
                 dirty = True
             if self._reconcile_pending_file_cleanup_locked(cleanup_ids=cleanup_ids):
                 dirty = True
-            resolve_followed = getattr(self.driver, "resolve_followed_task", None)
-            for task in self._state["tasks"]:
+
+            tasks_by_id = {str(t.get("id") or ""): t for t in self._state["tasks"]}
+            followed_gid_updates: dict[str, str] = fetched["followedGidUpdates"]
+            engine_states_by_task_id: dict[str, dict[str, Any]] = fetched["engineStates"]
+
+            for snap in snapshot["tasks"]:
+                tid = snap["id"]
+                task = tasks_by_id.get(tid)
+                if task is None:
+                    # Task was concurrently deleted or deduplicated while fetch was in flight.
+                    continue
+                if self._task_mutation_gen.get(tid, 0) != snap["taskGen"]:
+                    # Concurrent mutation (pause/resume/verify/progress) supersedes this in-flight snapshot.
+                    continue
                 if task.get("serverConfirmedCompleted"):
                     continue
-                gid = str(task.get("engineGid") or "")
-                if not gid or gid.startswith(PENDING_TAG_PREFIX):
-                    continue
-                task_btih = _extract_btih_hex(str(task.get("sourceUri") or ""))
-                other_gids = {
-                    str(t.get("engineGid") or "")
-                    for t in self._state["tasks"]
-                    if t is not task and str(t.get("engineGid") or "")
-                }
-                if callable(resolve_followed) and task_btih:
-                    try:
-                        new_gid, superseded = resolve_followed(
-                            gid,
-                            info_hash=task_btih,
-                            exclude_task_ids=other_gids,
-                        )
-                    except Exception as exc:
-                        if _is_engine_unreachable_exc(exc):
-                            break
-                    else:
-                        if new_gid and new_gid != gid:
-                            task["engineGid"] = new_gid
-                            gid = new_gid
-                            dirty = True
-                        for sup_id in superseded:
-                            if sup_id and sup_id != gid and sup_id not in other_gids:
-                                try:
-                                    self.driver.apply_action(sup_id, "delete")
-                                except Exception:
-                                    pass
-                try:
-                    engine_state = self.driver.query_task_completion(gid)
-                except Exception as exc:
-                    if _is_engine_unreachable_exc(exc):
-                        break
-                    continue
-                if (
-                    isinstance(engine_state, dict)
-                    and not (
-                        engine_state.get("status")
-                        or engine_state.get("files")
-                        or engine_state.get("engineCompleted")
-                    )
-                    and callable(resolve_followed)
-                    and not task_btih
-                ):
-                    try:
-                        _, host_save_dir = self.sandbox.normalize_logical_and_host_path(
-                            str(task.get("savePath") or "")
-                        )
-                    except Exception:
-                        host_save_dir = None
-                    try:
-                        new_gid, _ = resolve_followed(
-                            gid,
-                            source_uri=str(task.get("sourceUri") or ""),
-                            host_save_dir=host_save_dir,
-                            exclude_task_ids=other_gids,
-                        )
-                    except Exception as exc:
-                        if _is_engine_unreachable_exc(exc):
-                            break
-                    else:
-                        if new_gid and new_gid != gid:
-                            task["engineGid"] = new_gid
-                            gid = new_gid
-                            dirty = True
-                            try:
-                                engine_state = self.driver.query_task_completion(gid)
-                            except Exception as exc:
-                                if _is_engine_unreachable_exc(exc):
-                                    break
-                                continue
+
+                followed_gid = followed_gid_updates.get(tid)
+                if followed_gid and followed_gid != str(task.get("engineGid") or ""):
+                    task["engineGid"] = followed_gid
+                    dirty = True
+
+                engine_state = engine_states_by_task_id.get(tid)
                 if not isinstance(engine_state, dict):
                     continue
+                gid = str(task.get("engineGid") or "")
                 task_prev = copy.deepcopy(task)
                 try:
                     if engine_state.get("engineMissing") is True:
@@ -3534,18 +3940,35 @@ class DownloadBackend:
             raise
         self._purge_task_artifacts_locked(cleanup_ids)
 
+    def _reconcile_live_tasks_locked(self, *, poll_cancelled: bool = True) -> list[dict[str, Any]] | None:
+        snapshot = self._capture_reconcile_snapshot_locked()
+        fetched = self._fetch_reconcile_snapshot(snapshot, fetch_engine_list=bool(snapshot["tasks"]))
+        self._merge_reconcile_snapshot_locked(snapshot, fetched, poll_cancelled=poll_cancelled)
+        return fetched["prefetchedTasks"]
+
     def get_status(self, task_filter: str = "all") -> dict[str, Any]:
         if task_filter not in VALID_FILTERS:
             raise SecurityBoundaryError("INVALID_FILTER", "无效的任务状态过滤条件", int(HTTPStatus.BAD_REQUEST))
         with self._lock:
-            self._reconcile_live_tasks_locked()
+            snapshot = self._capture_reconcile_snapshot_locked()
+        # Execute all engine network I/O outside self._lock so concurrent mutations never stall.
+        fetched = self._fetch_reconcile_snapshot(snapshot, fetch_engine_list=True)
+        with self._lock:
+            self._merge_reconcile_snapshot_locked(snapshot, fetched, poll_cancelled=True)
             all_views = [self._public_task_view(t) for t in self._state["tasks"]]
             filtered = (
                 all_views
                 if task_filter == "all"
                 else [t for t in all_views if t["category"] == task_filter]
             )
-            orphan_tasks = self._detect_orphan_engine_tasks_locked(raise_on_error=False)
+            orphan_tasks = (
+                []
+                if fetched["listFailed"]
+                else self._detect_orphan_engine_tasks_locked(
+                    raise_on_error=False,
+                    prefetched_tasks=fetched["prefetchedTasks"],
+                )
+            )
             return {
                 "ok": True,
                 "providerId": self.provider_id,
@@ -3946,6 +4369,7 @@ class DownloadBackend:
                     self._save_task_snapshot_locked(task_id, preexisting_entries, snapshot_complete)
                     self._state["tasks"].insert(0, task)
                     self._persist_locked()
+                    self._bump_task_mutation_locked(task_id)
                 except Exception:
                     self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
                     self._delete_task_artifacts_locked(task_id)
@@ -4012,6 +4436,7 @@ class DownloadBackend:
                 task["etaText"] = "传输中"
             try:
                 self._persist_locked()
+                self._bump_task_mutation_locked(task_id)
             except Exception:
                 task.clear()
                 task.update(prev_task)
@@ -4489,16 +4914,24 @@ class DownloadBackend:
                         pass
         return sibling_protected_paths, has_overlapping_unknown_sibling
 
-    def _detect_orphan_engine_tasks_locked(self, *, raise_on_error: bool = False) -> list[dict[str, Any]]:
-        list_tasks = getattr(self.driver, "list_engine_tasks", None)
-        if not callable(list_tasks):
-            return []
-        try:
-            listed = list_tasks()
-        except Exception:
-            if raise_on_error:
-                raise
-            return []
+    def _detect_orphan_engine_tasks_locked(
+        self,
+        *,
+        raise_on_error: bool = False,
+        prefetched_tasks: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        if prefetched_tasks is not None:
+            listed = prefetched_tasks
+        else:
+            list_tasks = getattr(self.driver, "list_engine_tasks", None)
+            if not callable(list_tasks):
+                return []
+            try:
+                listed = list_tasks()
+            except Exception:
+                if raise_on_error:
+                    raise
+                return []
         if not isinstance(listed, list):
             return []
 
@@ -4806,6 +5239,7 @@ class DownloadBackend:
                             try:
                                 self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
                                 self._persist_locked()
+                                self._bump_task_mutation_locked(task_id, deleted=True)
                             except Exception:
                                 self._state = dup_prev
                                 raise
@@ -4821,6 +5255,7 @@ class DownloadBackend:
                         try:
                             task["engineGid"] = resolved_gid
                             self._persist_locked()
+                            self._bump_task_mutation_locked(task_id)
                         except Exception:
                             self._state = gid_prev
                             raise
@@ -4845,6 +5280,7 @@ class DownloadBackend:
                         try:
                             task["engineGid"] = new_gid
                             self._persist_locked()
+                            self._bump_task_mutation_locked(task_id)
                         except Exception:
                             self._state = gid_prev
                             raise
@@ -4872,6 +5308,7 @@ class DownloadBackend:
                     task["uploadSpeedText"] = "0 B/s"
                     task["etaText"] = "已手动暂停"
                     self._persist_locked()
+                    self._bump_task_mutation_locked(task_id)
                 except Exception:
                     self._state = prev_state
                     raise
@@ -4886,6 +5323,7 @@ class DownloadBackend:
                         task["status"] = "confirming" if int(task.get("percent", 0)) >= 100 else "transferring"
                         task["etaText"] = "已恢复传输队列"
                     self._persist_locked()
+                    self._bump_task_mutation_locked(task_id)
                 except Exception:
                     self._state = prev_state
                     raise
@@ -4899,6 +5337,7 @@ class DownloadBackend:
                 try:
                     self._verify_and_finalize_task_locked(task, engine_state)
                     self._persist_locked()
+                    self._bump_task_mutation_locked(task_id)
                 except Exception:
                     task.clear()
                     task.update(prev_task)
@@ -4926,6 +5365,7 @@ class DownloadBackend:
                 try:
                     self._state["tasks"] = other_active_tasks
                     self._persist_locked()
+                    self._bump_task_mutation_locked(task_id, deleted=True)
                 except Exception:
                     self._state = dup_del_prev
                     raise
@@ -4983,6 +5423,7 @@ class DownloadBackend:
                     self._state["cancelledPending"] = [*cancelled_list, cancel_entry]
                     self._state["tasks"] = other_active_tasks
                     self._persist_locked()
+                    self._bump_task_mutation_locked(task_id, deleted=True)
                 except Exception:
                     self._state = del_prev
                     if wrote_cleanup_manifest:
@@ -5108,6 +5549,7 @@ class DownloadBackend:
                 else:
                     self._reconcile_cancelled_pending_locked(poll_unresolved=False, cleanup_ids=del_cleanup_ids)
                 self._persist_locked()
+                self._bump_task_mutation_locked(task_id, deleted=True)
             except Exception:
                 self._state = del_prev
                 if not had_cm_before:
@@ -5155,8 +5597,11 @@ class DownloadBackend:
 
     def clear_orphan_tasks(self, *, delete_temp_files: bool = False) -> dict[str, Any]:
         with self._lock:
-            self._reconcile_live_tasks_locked()
-            orphans = self._detect_orphan_engine_tasks_locked(raise_on_error=True)
+            prefetched_tasks = self._reconcile_live_tasks_locked()
+            orphans = self._detect_orphan_engine_tasks_locked(
+                raise_on_error=True,
+                prefetched_tasks=prefetched_tasks,
+            )
             if not orphans:
                 return {
                     "ok": True,
