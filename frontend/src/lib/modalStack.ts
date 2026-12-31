@@ -1,3 +1,5 @@
+import { getVisibleFocusableElements } from './focusable';
+
 export interface ModalStackEntry<TPayload = unknown> {
   id: string;
   title: string;
@@ -98,13 +100,10 @@ const DOCUMENT_POSITION_PRECEDING = 2;
 const DOCUMENT_POSITION_FOLLOWING = 4;
 
 export function tabbableControls(container: HTMLElement): HTMLElement[] {
-  const candidates = container.querySelectorAll<HTMLElement>('button, [href], input, select, textarea, summary, [tabindex]');
-  // Chromium can report layout rectangles for controls inside closed details.
-  // Only the summary (and its children) remains reachable in that case.
-  return Array.from(candidates).filter(element =>
-    element.tabIndex >= 0 && !element.matches(':disabled') &&
-    !element.closest('[inert], [aria-hidden="true"]') &&
-    !element.closest('details:not([open]) > :not(summary)') && element.getClientRects().length > 0,
+  return getVisibleFocusableElements(container).filter(
+    (element) =>
+      typeof element.closest !== 'function' ||
+      !element.closest('[inert], [aria-hidden="true"]'),
   );
 }
 
@@ -123,7 +122,7 @@ export function nextModalTabStop(
   if (controls.length === 0) {
     return container;
   }
-  if (!activeEl || !container.contains(activeEl)) {
+  if (!activeEl || activeEl === container || !container.contains(activeEl)) {
     return controls[shiftKey ? controls.length - 1 : 0];
   }
   const currentIndex = controls.indexOf(activeEl);
@@ -174,6 +173,58 @@ export function trapModalTabKey(
     return false;
   }
   event.preventDefault();
-  target.focus({ preventScroll: true });
+  target.focus();
   return true;
+}
+
+/** Returns true when keyboard focus has dropped out to document.body,
+ * document.documentElement, a ShadowRoot host, a disconnected node, or null. */
+export function isFocusLost(
+  root: Document | ShadowRoot | null | undefined,
+  doc: Document,
+): boolean {
+  const active = (root && 'activeElement' in root ? root.activeElement : null) ?? doc.activeElement;
+  if (!active || active === doc.body || active === doc.documentElement) {
+    return true;
+  }
+  if ('isConnected' in active && active.isConnected === false) {
+    return true;
+  }
+  if (typeof ShadowRoot !== 'undefined' && root instanceof ShadowRoot && active === root.host) {
+    return true;
+  }
+  return false;
+}
+
+/** Choose the nearest enabled tabbable control inside container when a focused
+ * descendant is disabled or unmounted, falling back to container (tabIndex=-1). */
+export function resolveModalFocusFallback(
+  container: HTMLElement,
+  lastFocusedEl: HTMLElement | null,
+  lastFocusedIndex: number,
+): HTMLElement {
+  const controls = tabbableControls(container);
+  if (controls.length === 0) {
+    return container;
+  }
+  if (lastFocusedEl && lastFocusedEl.isConnected && container.contains(lastFocusedEl)) {
+    if (controls.includes(lastFocusedEl)) {
+      return lastFocusedEl;
+    }
+    const following = controls.find(
+      (el) => Boolean(lastFocusedEl.compareDocumentPosition(el) & DOCUMENT_POSITION_FOLLOWING),
+    );
+    if (following) {
+      return following;
+    }
+    for (let i = controls.length - 1; i >= 0; i -= 1) {
+      if (lastFocusedEl.compareDocumentPosition(controls[i]) & DOCUMENT_POSITION_PRECEDING) {
+        return controls[i];
+      }
+    }
+  }
+  if (lastFocusedIndex >= 0) {
+    return controls[Math.min(lastFocusedIndex, controls.length - 1)];
+  }
+  return controls[0];
 }
