@@ -456,6 +456,22 @@ class PcBackupBackendTest(unittest.TestCase):
             b1_r = PcBackupBackend(state_dir=st_a, pool_mount=pool_mount, owner_id="u10001")
             self.assertTrue(b1_r.commit_incremental_sync(job_id=ja, session_id=pa)["job"]["serverConfirmedCompleted"])
 
+            # A retry acknowledged before restart must keep ownership of the archived files.
+            sid = b1_r.plan_incremental_sync(job_id=ja, files=[])["sessionId"]
+            def fail_tombstone_write(path, data):
+                if path == b1_r._tombstones_file(ja):
+                    raise OSError(errno.ENOSPC, "tombstones full")
+                return PcBackupBackend._write_bounded_json(path, data)
+
+            with mock.patch.object(b1_r, "_write_bounded_json", side_effect=fail_tombstone_write):
+                with self.assertRaises(OSError):
+                    b1_r.commit_incremental_sync(job_id=ja, session_id=sid)
+            self.assertEqual(b1_r.commit_incremental_sync(job_id=ja, session_id=sid)["manifestGeneration"], 2)
+            restarted = PcBackupBackend(state_dir=st_a, pool_mount=pool_mount, owner_id="u10001")
+            for name, expected in (("a.txt", ba), ("b.txt", bb)):
+                archive = restarted._tombstones[ja]["files"][name]["path"]
+                self.assertEqual((pool_mount / "u10001/data/E1" / archive).read_bytes(), expected)
+
     def test_equal_length_128kib_update_retries_past_eio(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

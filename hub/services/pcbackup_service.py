@@ -4406,12 +4406,12 @@ class PcBackupBackend:
                 try:
                     if updated_tombs_doc != tombs_doc:
                         self._write_bounded_json(self._tombstones_file(job_id), updated_tombs_doc)
+                        self._tombstones[job_id] = updated_tombs_doc
                     self._persist_commit_manifest(
                         job_id, committed_prev, effective_target_manifest, verified_nas_stats,
                         upload_set, batch=sess_work.get("mode", "full") == "batch",
                     )
                 except (OSError, SecurityBoundaryError):
-                    self._tombstones[job_id] = updated_tombs_doc
                     try:
                         _sync_live_commit_journal()
                     except (OSError, SecurityBoundaryError):
@@ -4429,8 +4429,6 @@ class PcBackupBackend:
                         "待提交的备份会话所基于的历史清单版本已过期，拒绝覆盖最新清单",
                         int(HTTPStatus.CONFLICT),
                     )
-                self._tombstones[job_id] = updated_tombs_doc
-
                 prev_job = dict(job)
                 new_generation = int(job.get("manifestGeneration", 0)) + 1
                 job["manifestGeneration"] = new_generation
