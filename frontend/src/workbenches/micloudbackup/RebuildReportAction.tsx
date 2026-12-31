@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../../components/HyperGlassTextarea';
 import { useToast } from '../../components/NotificationCenterProvider';
+import { copyTextToClipboard } from '../../lib/clipboard';
 import { triggerBrowserBlobDownload } from '../../lib/nasDownload';
 import { detectFrontendHostChannel } from '../../lib/navigation';
 import { mcbFetchRebuildReport } from './client';
@@ -73,10 +74,10 @@ export function useRebuildReport(historyOpen: boolean) {
 
   async function copy() {
     if (!report) return;
-    try {
-      await navigator.clipboard.writeText(report.text);
+    const copied = await copyTextToClipboard(report.text, { focusAnchor: field.current });
+    if (copied) {
       setCopyStatus(report.truncated ? '已复制预览中的路径。' : '清单已复制。');
-    } catch {
+    } else {
       field.current?.focus();
       field.current?.select();
       setCopyStatus('已选中显示的路径，请使用系统复制。');
