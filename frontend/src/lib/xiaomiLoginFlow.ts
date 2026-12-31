@@ -152,6 +152,8 @@ const DEFAULT_RECOVERY_MESSAGES: XiaomiCredentialRecoveryMessages = {
   checkAccount: '（登录结果未知，请先关闭窗口查看账号列表，确认未登录后再登录。）',
 };
 
+export type XiaomiCredentialFocusTarget = 'captcha' | 'twofa-enter' | 'twofa-sent';
+
 export interface UseXiaomiCredentialLoginOptions<TAccount> {
   isOpen: boolean;
   endpoints: XiaomiCredentialLoginEndpoints;
@@ -170,6 +172,10 @@ export interface UseXiaomiCredentialLoginOptions<TAccount> {
   /** Called when a non-aborted binding request settles after the local request gate was cancelled. */
   onSettledAfterCancel?: () => void;
   recoveryMessages?: Partial<XiaomiCredentialRecoveryMessages>;
+  /** Optional getter to capture the active element before an async login step begins. */
+  getFocusOrigin?: () => HTMLElement | null;
+  /** Optional callback to hand off focus after a captcha or 2FA step transition. */
+  onFocusRequest?: (target: XiaomiCredentialFocusTarget, origin: HTMLElement | null) => void;
 }
 
 export function useXiaomiCredentialLogin<TAccount>(options: UseXiaomiCredentialLoginOptions<TAccount>) {
@@ -394,6 +400,7 @@ export function useXiaomiCredentialLogin<TAccount>(options: UseXiaomiCredentialL
     if (!accountInput.trim() || !passwordInput || (pwFlowId && (!captchaUrl || !captchaCode.trim()))) return;
     const request = credentialRequests.current.begin();
     if (!request) return;
+    const originEl = optionsRef.current.getFocusOrigin?.() ?? null;
     optionsRef.current.onClearError();
     setBusyState(true);
     let settledWhileActive = false;
@@ -424,8 +431,12 @@ export function useXiaomiCredentialLogin<TAccount>(options: UseXiaomiCredentialL
         setPwFlowId(resp.flowId);
         setCaptchaUrl(resp.captchaDataUrl || '');
         setCaptchaCode('');
+        if (resp.captchaDataUrl) {
+          optionsRef.current.onFocusRequest?.('captcha', originEl);
+        }
       } else if (resp.status === 'twofa_required' && resp.flowId) {
         applyTwofaResp(resp);
+        optionsRef.current.onFocusRequest?.('twofa-enter', originEl);
       } else {
         optionsRef.current.onUncertainOutcome?.();
         clearPasswordChallenge();
@@ -450,6 +461,7 @@ export function useXiaomiCredentialLogin<TAccount>(options: UseXiaomiCredentialL
     if (!pwFlowId || (channel === sentChannel && resendDeadline > Date.now())) return;
     const request = credentialRequests.current.begin();
     if (!request) return;
+    const originEl = optionsRef.current.getFocusOrigin?.() ?? null;
     stopPushPolling();
     optionsRef.current.onClearError();
     setBusyState(true);
@@ -467,6 +479,7 @@ export function useXiaomiCredentialLogin<TAccount>(options: UseXiaomiCredentialL
         // A rejected send may restore the previously confirmed channel even
         // when the user asked to switch. Trust the returned channel, not the request.
         applyTwofaResp(resp, preserveTwofaCodeAfterSelect(resp, sentChannel));
+        optionsRef.current.onFocusRequest?.('twofa-sent', originEl);
       } else {
         clearPasswordChallenge();
         optionsRef.current.onError('切换验证方式响应不完整，请重新提交账号密码登录。');
@@ -501,6 +514,7 @@ export function useXiaomiCredentialLogin<TAccount>(options: UseXiaomiCredentialL
     if (!pwFlowId || twofaChannel) return;
     const request = credentialRequests.current.begin();
     if (!request) return;
+    const originEl = optionsRef.current.getFocusOrigin?.() ?? null;
     optionsRef.current.onClearError();
     setBusyState(true);
     setCaptchaRefreshing(true);
@@ -520,6 +534,7 @@ export function useXiaomiCredentialLogin<TAccount>(options: UseXiaomiCredentialL
       setPwFlowId(resp.flowId);
       setCaptchaUrl(resp.captchaDataUrl);
       setCaptchaCode('');
+      optionsRef.current.onFocusRequest?.('captcha', originEl);
     } catch (e) {
       if (!credentialRequests.current.isCurrent(request)) return;
       if (handlePasswordError(e, '验证码刷新失败，请重试')) return;

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import { focusIfUninterrupted, getActiveElementInRoot } from '../../components/useModalKeyboardFocus';
 import {
   closeReservedXiaomiAuthPopup,
   getXiaomiQrPresentation,
@@ -33,6 +34,7 @@ import {
   startSerialPolling,
   useXiaomiCredentialLogin,
   type TwofaStatusResp as SharedTwofaStatusResp,
+  type XiaomiCredentialFocusTarget,
   type XiaomiCredentialLoginEndpoints,
 } from '../../lib/xiaomiLoginFlow';
 import { mcbGet, mcbPost, MiCloudApiError } from './client';
@@ -144,6 +146,25 @@ export function AccountLoginModal({
   const qrReqSeqRef = useRef(0);
   const reservedPopupRef = useRef<PopupWindowHandle | null>(null);
 
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const captchaInputRef = useRef<HTMLInputElement | null>(null);
+  const twofaStackRef = useRef<HTMLDivElement | null>(null);
+  const twofaSendBtnRef = useRef<HTMLButtonElement | null>(null);
+  const twofaResendBtnRef = useRef<HTMLButtonElement | null>(null);
+  const twofaInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingFocusRef = useRef<null | XiaomiCredentialFocusTarget>(null);
+  const pendingFocusOriginRef = useRef<HTMLElement | null>(null);
+  const [focusSeq, setFocusSeq] = useState(0);
+
+  const requestFocus = useCallback((
+    target: XiaomiCredentialFocusTarget,
+    origin: HTMLElement | null = null,
+  ) => {
+    pendingFocusRef.current = target;
+    pendingFocusOriginRef.current = origin;
+    setFocusSeq((s) => s + 1);
+  }, []);
+
   const cred = useXiaomiCredentialLogin<MiCloudAccountSummary>({
     isOpen,
     endpoints: MICLOUD_CREDENTIAL_ENDPOINTS,
@@ -155,6 +176,8 @@ export function AccountLoginModal({
     onClearError: clearError,
     busy,
     onBusyChange: setBusy,
+    getFocusOrigin: () => getActiveElementInRoot(cancelBtnRef.current),
+    onFocusRequest: requestFocus,
   });
 
   const stopQrPolling = useCallback((cancelRemote: boolean) => {
@@ -171,6 +194,8 @@ export function AccountLoginModal({
   }, []);
 
   const resetAll = useCallback(() => {
+    pendingFocusRef.current = null;
+    pendingFocusOriginRef.current = null;
     stopQrPolling(true);
     cred.resetForms();
     setQrFlowId('');
@@ -193,6 +218,75 @@ export function AccountLoginModal({
     if (!isOpen) return;
     setTab('qr');
   }, [isOpen, reloginAccount?.accountId, resetAll]);
+
+  useLayoutEffect(() => {
+    if (!isOpen || tab !== 'password' || busy) {
+      return;
+    }
+    const target = pendingFocusRef.current;
+    if (!target) {
+      return;
+    }
+
+    const isEnabled = (el: HTMLElement | null): el is HTMLElement =>
+      Boolean(el && el.isConnected && !('disabled' in el && (el as HTMLButtonElement | HTMLInputElement).disabled));
+
+    let focusTarget: HTMLElement | null = null;
+    if (target === 'captcha') {
+      if (!cred.pwFlowId || cred.twofaChannel) {
+        pendingFocusRef.current = null;
+        return;
+      }
+      if (cred.captchaUrl && isEnabled(captchaInputRef.current)) {
+        focusTarget = captchaInputRef.current;
+      }
+    } else if (target === 'twofa-enter') {
+      if (!cred.twofaChannel) {
+        pendingFocusRef.current = null;
+        return;
+      }
+      const selectorBtn = cred.twofaOptions.length > 1
+        ? (twofaStackRef.current?.querySelector<HTMLElement>(
+            '[role="radiogroup"] [tabindex="0"], [role="tablist"] [tabindex="0"]',
+          ) ?? null)
+        : null;
+      if (isEnabled(selectorBtn)) {
+        focusTarget = selectorBtn;
+      } else if (!cred.twofaSent && isEnabled(twofaSendBtnRef.current)) {
+        focusTarget = twofaSendBtnRef.current;
+      } else if (cred.twofaSent && cred.twofaChannel !== 'device_push' && isEnabled(twofaInputRef.current)) {
+        focusTarget = twofaInputRef.current;
+      } else if (cred.twofaSent && cred.twofaChannel === 'device_push' && cred.waitSec === 0 && isEnabled(twofaResendBtnRef.current)) {
+        focusTarget = twofaResendBtnRef.current;
+      } else if (isEnabled(cancelBtnRef.current)) {
+        focusTarget = cancelBtnRef.current;
+      }
+    } else if (target === 'twofa-sent') {
+      if (!cred.twofaChannel) {
+        pendingFocusRef.current = null;
+        return;
+      }
+      if (cred.twofaSent && cred.twofaChannel !== 'device_push' && isEnabled(twofaInputRef.current)) {
+        focusTarget = twofaInputRef.current;
+      } else if (cred.twofaSent && cred.twofaChannel === 'device_push') {
+        focusTarget = cred.waitSec > 0
+          ? (isEnabled(cancelBtnRef.current) ? cancelBtnRef.current : null)
+          : (isEnabled(twofaResendBtnRef.current) ? twofaResendBtnRef.current : isEnabled(cancelBtnRef.current) ? cancelBtnRef.current : null);
+      } else if (!cred.twofaSent && isEnabled(twofaSendBtnRef.current)) {
+        focusTarget = twofaSendBtnRef.current;
+      } else if (isEnabled(cancelBtnRef.current)) {
+        focusTarget = cancelBtnRef.current;
+      }
+    }
+
+    if (!focusTarget) {
+      return;
+    }
+    const originEl = pendingFocusOriginRef.current;
+    pendingFocusRef.current = null;
+    pendingFocusOriginRef.current = null;
+    focusIfUninterrupted(focusTarget, originEl);
+  }, [isOpen, focusSeq, busy, tab, cred.pwFlowId, cred.captchaUrl, cred.twofaChannel, cred.twofaSent, cred.twofaOptions.length, cred.waitSec]);
 
   const startQr = useCallback(async (mode: 'qr' | 'redirect' = 'qr', popup: PopupWindowHandle | null = null) => {
     stopQrPolling(true);
@@ -291,6 +385,8 @@ export function AccountLoginModal({
   const handleTabChange = (next: string) => {
     const nextTab = next as LoginTab;
     if (nextTab === tab) return;
+    pendingFocusRef.current = null;
+    pendingFocusOriginRef.current = null;
     cred.cancelRequests(true);
     if (tab === 'password') cred.clearPasswordChallenge();
     if (isQrBackedXiaomiLoginTab(tab) || isQrBackedXiaomiLoginTab(nextTab)) {
@@ -339,6 +435,8 @@ export function AccountLoginModal({
       onTwofaVerify={() => void cred.handleTwofaVerify()}
       onPasswordSubmit={() => void cred.handlePasswordSubmit()}
       onImportSubmit={() => void cred.handleImportSubmit()}
+      twofaSendBtnRef={twofaSendBtnRef}
+      twofaResendBtnRef={twofaResendBtnRef}
     />
   );
 
@@ -350,6 +448,7 @@ export function AccountLoginModal({
       subtitle="凭据仅存储在 NAS 本地 0600 文件中，支持多账号独立隔离。"
       onClose={handleClose}
       cancelDisabled={busy && tab === 'qr'}
+      cancelButtonRef={cancelBtnRef}
       dialogTestId="mcb-login-dialog"
       errorTestId="mcb-login-error"
       error={error}
@@ -407,6 +506,9 @@ export function AccountLoginModal({
           onTwofaOptionBrowse={cred.handleTwofaOptionBrowse}
           onTwofaCodeChange={cred.setTwofaCode}
           onTwofaResend={(ch) => void cred.handleTwofaSelect(ch)}
+          captchaInputRef={captchaInputRef}
+          twofaStackRef={twofaStackRef}
+          twofaInputRef={twofaInputRef}
         />
       ) : null}
 
@@ -441,6 +543,10 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [errorSeq, setErrorSeq] = useState(0);
+  const codeInputRef = useRef<HTMLInputElement | null>(null);
+  const pendingFocusCodeRef = useRef(false);
+  const pendingFocusOriginRef = useRef<HTMLElement | null>(null);
+  const [focusSeq, setFocusSeq] = useState(0);
 
   const showError = useCallback((msg: string) => {
     setError(msg);
@@ -448,19 +554,38 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
   }, []);
 
   useEffect(() => {
+    pendingFocusCodeRef.current = false;
+    pendingFocusOriginRef.current = null;
     setCode('');
     setPushed(false);
     setError('');
     setBusy(false);
   }, [account?.accountId]);
 
+  useLayoutEffect(() => {
+    if (!account || busy || !pendingFocusCodeRef.current) {
+      return;
+    }
+    const inputEl = codeInputRef.current;
+    if (inputEl && inputEl.isConnected && !inputEl.disabled) {
+      const originEl = pendingFocusOriginRef.current;
+      pendingFocusCodeRef.current = false;
+      pendingFocusOriginRef.current = null;
+      focusIfUninterrupted(inputEl, originEl);
+    }
+  }, [account, busy, focusSeq]);
+
   const handlePush = async () => {
     if (!account) return;
+    const originEl = getActiveElementInRoot(codeInputRef.current);
     setError('');
     setBusy(true);
     try {
       await mcbPost('accounts/e2ee/push', { accountId: account.accountId });
       setPushed(true);
+      pendingFocusCodeRef.current = true;
+      pendingFocusOriginRef.current = originEl;
+      setFocusSeq((s) => s + 1);
     } catch (e) {
       showError(e instanceof Error ? e.message : '推送验证码失败，请重试');
     } finally {
@@ -541,6 +666,7 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
         <label className="mcb-field">
           <span className="mcb-field-label">第 2 步：输入 6 位数字验证码</span>
           <input
+            ref={codeInputRef}
             type="text"
             inputMode="numeric"
             maxLength={6}
