@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { HyperGlassIcon } from './HyperGlassIcon';
-import { tabbableControls, trapModalTabKey, type ModalStackEntry } from '../lib/modalStack';
+import { getVisibleFocusableElements } from '../lib/focusable';
+import { trapModalTabKey, type ModalStackEntry } from '../lib/modalStack';
 import { acquireModalScrollLock, resolveScrollLockTarget } from '../lib/modalScrollLock';
 import { isTransientModalLayerTop, registerTransientModalLayer } from './useModalKeyboardFocus';
 
@@ -149,7 +150,7 @@ export function ModalStackHost<TPayload = unknown>({
     if (activeEl && dialogNode.contains(activeEl)) {
       return;
     }
-    const focusables = tabbableControls(dialogNode);
+    const focusables = getVisibleFocusableElements(dialogNode);
     if (focusables.length > 0) {
       // Focus the primary cancel or close button initially for safe keyboard operation
       const preferred =

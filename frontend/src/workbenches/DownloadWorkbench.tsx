@@ -7,6 +7,7 @@ import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useNotificationCenter } from '../components/NotificationCenterProvider';
+import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { copyTextToClipboard } from '../lib/clipboard';
 import {
@@ -39,6 +40,7 @@ import {
   resolveDownloadTaskCardModel,
   stepSpeedLimitValue,
 } from '../lib/pluginWorkbenches';
+import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
@@ -450,117 +452,44 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const hasActiveTasks = hasActiveDownloadTasks(tasks);
 
   // Lightweight background polling while live tasks are actively transferring/confirming/queued
-  useEffect(() => {
-    if (!hasActiveTasks || mutationBusy || loadingStatus || typeof window === 'undefined') {
-      return;
-    }
-    const ctx = resolveWorkbenchRuntimeContext(providerId);
-    if (!ctx) {
-      return;
-    }
-    let cancelled = false;
-    let timerId: number | null = null;
-    let activeController: AbortController | null = null;
-    let refreshOnVisible = false;
-
-    const clearScheduled = () => {
-      if (timerId !== null) {
-        window.clearTimeout(timerId);
-        timerId = null;
-      }
-    };
-
-    const scheduleNext = () => {
-      clearScheduled();
-      if (cancelled || (typeof document !== 'undefined' && document.hidden)) {
+  const ctx = typeof window === 'undefined' ? null : resolveWorkbenchRuntimeContext(providerId);
+  const pollDownloadTasks = useCallback(
+    async (signal: AbortSignal) => {
+      const runtimeCtx = resolveWorkbenchRuntimeContext(providerId);
+      if (!runtimeCtx) {
         return;
       }
-      timerId = window.setTimeout(() => {
-        void pollTasksOnce();
-      }, DOWNLOAD_TASK_POLL_INTERVAL_MS);
-    };
+      const res = await workbenchApiGet<LiveDownloadStatusPayload>(
+        runtimeCtx,
+        '/api/status?filter=all',
+        { timeoutMs: 8000, signal },
+      );
+      if (signal.aborted) {
+        return;
+      }
+      if (res.ok && res.data && res.data.ok === true) {
+        const payload = res.data;
+        const nextTasks = Array.isArray(payload.tasks) ? payload.tasks : [];
+        setTasks(nextTasks);
+        setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
+        setPoolReady(Boolean(payload.poolReady));
+        setLiveLoaded(true);
+        return hasActiveDownloadTasks(nextTasks);
+      }
+      return true;
+    },
+    [providerId],
+  );
 
-    const pollTasksOnce = async () => {
-      clearScheduled();
-      if (cancelled || activeController || (typeof document !== 'undefined' && document.hidden)) {
-        return;
-      }
-      if (statusRequestRef.current) {
-        scheduleNext();
-        return;
-      }
-      const controller = new AbortController();
-      activeController = controller;
+  useVisibilityPolling({
+    enabled: hasActiveTasks && !mutationBusy && !loadingStatus && Boolean(ctx),
+    intervalMs: DOWNLOAD_TASK_POLL_INTERVAL_MS,
+    poll: pollDownloadTasks,
+    shouldSkip: () => Boolean(statusRequestRef.current),
+    onControllerChange: (controller) => {
       taskPollRef.current = controller;
-      let shouldContinue = true;
-      try {
-        const res = await workbenchApiGet<LiveDownloadStatusPayload>(
-          ctx,
-          '/api/status?filter=all',
-          { timeoutMs: 8000, signal: controller.signal },
-        );
-        if (cancelled || controller.signal.aborted) {
-          return;
-        }
-        if (res.ok && res.data && res.data.ok === true) {
-          const payload = res.data;
-          const nextTasks = Array.isArray(payload.tasks) ? payload.tasks : [];
-          setTasks(nextTasks);
-          setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
-          setPoolReady(Boolean(payload.poolReady));
-          setLiveLoaded(true);
-          shouldContinue = hasActiveDownloadTasks(nextTasks);
-        }
-      } finally {
-        if (activeController === controller) {
-          activeController = null;
-        }
-        if (taskPollRef.current === controller) {
-          taskPollRef.current = null;
-        }
-        if (!cancelled && shouldContinue) {
-          if (refreshOnVisible) {
-            refreshOnVisible = false;
-            void pollTasksOnce();
-          } else {
-            scheduleNext();
-          }
-        }
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (cancelled || typeof document === 'undefined') {
-        return;
-      }
-      if (document.hidden) {
-        clearScheduled();
-        activeController?.abort();
-        return;
-      }
-      if (activeController) {
-        refreshOnVisible = true;
-      } else {
-        void pollTasksOnce();
-      }
-    };
-
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', handleVisibilityChange);
-    }
-    if (typeof document === 'undefined' || !document.hidden) {
-      scheduleNext();
-    }
-
-    return () => {
-      cancelled = true;
-      clearScheduled();
-      activeController?.abort();
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', handleVisibilityChange);
-      }
-    };
-  }, [hasActiveTasks, loadingStatus, mutationBusy, providerId]);
+    },
+  });
 
   const activeEngineOp = useMemo(
     () => findConflictingOperation(operations, { kinds: ['engine_deploy'] }),
@@ -1035,9 +964,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               <HyperGlassIcon name="plugin-download" size={18} />
             </span>
             <div>
-              <h3 className="hg-dm-panel-title">
+              <h2 className="hg-dm-panel-title">
                 {isQb ? 'qBittorrent 极速下载工作台' : 'Motrix 多协议下载工作台'}
-              </h3>
+              </h2>
             </div>
           </div>
 
@@ -1081,7 +1010,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         >
           <div className="hg-wb-toolbar">
             <div>
-              <h4 className="hg-dm-panel-title">
+              <h3 className="hg-dm-panel-title">
                 {!engineSnapshot
                   ? '受管下载引擎 · 正在探测本地容器与网络环境'
                   : engineSnapshot.managedEngine.status === 'external_conflict'
@@ -1091,7 +1020,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                       : engineSnapshot.managedEngine.exists
                         ? `受管下载引擎 · 已安装但已停止（${engineSnapshot.managedEngine.containerName}）`
                         : '受管下载引擎 · 尚未部署受管容器'}
-              </h4>
+              </h3>
               {engineSnapshot ? (
                 <div
                   className="hg-status-strip hg-tabular-nums"
@@ -1152,6 +1081,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               <button
                 type="button"
                 className="hg-btn"
+                aria-expanded={engineConfigExpanded}
+                aria-controls={`download-engine-image-form-${providerId}`}
                 disabled={Boolean(activeEngineOp) || mutationBusy}
                 onClick={() => setEngineConfigExpanded((prev) => !prev)}
                 data-testid="download-engine-config-toggle"
@@ -1223,7 +1154,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             </p>
           ) : null}
           {engineConfigExpanded ? (
-            <div className="hg-workbench-stack" style={{ marginTop: 10 }} data-testid="download-engine-image-form">
+            <div id={`download-engine-image-form-${providerId}`} className="hg-workbench-stack" style={{ marginTop: 10 }} data-testid="download-engine-image-form">
               <div>
                 <label className="hg-field-label" htmlFor={`download-engine-image-${providerId}`}>
                   容器镜像引用（支持官方推荐 ARM64 镜像或自定义镜像名）
@@ -1495,21 +1426,26 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                   </div>
                 </div>
 
-                <div className="hg-progress-track">
-                  <div
-                    className={`hg-progress-fill ${
+                <ProgressBar
+                  trackOnly
+                  ariaLabel={`${task.name} 下载进度`}
+                  fillTestId={`download-progress-fill-${task.id}`}
+                  model={{
+                    kind: 'task',
+                    fillPercent: model.widthPercent,
+                    tone:
                       model.percentTone === 'success'
-                        ? 'hg-progress-tone-ok'
+                        ? 'ok'
                         : model.percentTone === 'warning'
-                          ? 'hg-progress-tone-warn'
+                          ? 'warn'
                           : model.percentTone === 'danger'
-                            ? 'hg-progress-tone-danger'
-                            : 'hg-progress-tone-primary'
-                    }`}
-                    style={{ width: `${model.widthPercent}%` }}
-                    data-testid={`download-progress-fill-${task.id}`}
-                  />
-                </div>
+                            ? 'danger'
+                            : 'primary',
+                    valueLabel: model.percentText,
+                    statusLabel: null,
+                    captionLabel: null,
+                  }}
+                />
               </div>
             );
           })}

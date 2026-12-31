@@ -6,6 +6,7 @@ import {
 } from '../lib/pluginCardState';
 import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
 import { PluginInstallButton } from './PluginInstallButton';
+import { SrOnly } from './SrOnly';
 import type { OperationSnapshot } from '../lib/operationState';
 
 export type PluginCardBusyAction = 'install' | 'uninstall' | 'clean_data' | 'projection' | 'cache' | null;
@@ -325,7 +326,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
 
         <div className="hg-plugin-head-meta">
           <div className="hg-plugin-title-row">
-            <h3 className="hg-plugin-title">{pkg.name}</h3>
+            <h2 className="hg-plugin-title">{pkg.name}</h2>
             <span className={`hg-status-label hg-tone-${vm.badgeTone}`}>
               {vm.badgeLabel}
             </span>
@@ -399,14 +400,10 @@ export const PluginCard: React.FC<PluginCardProps> = ({
               type="button"
               className="hg-btn hg-btn-primary hg-btn-open-main"
               disabled={!vm.footer.canOpen || isAnyBusy}
-              aria-label={
-                vm.footer.canOpen
-                  ? `打开 ${pkg.name}`
-                  : `${pkg.name} 入口不可用`
-              }
               onClick={() => onOpenPlugin(pkg)}
             >
               <span>{vm.footer.openLabel}</span>
+              <SrOnly>{`：${pkg.name}`}</SrOnly>
               {vm.footer.canOpen && (
                 <HyperGlassIcon name="open-external" size={15} />
               )}
@@ -431,10 +428,10 @@ export const PluginCard: React.FC<PluginCardProps> = ({
                   type="button"
                   className="hg-btn hg-btn-glass"
                   disabled={isAnyBusy}
-                  aria-label={`打开外部已安装插件 ${pkg.name}`}
                   onClick={() => onOpenPlugin(pkg)}
                 >
                   <span>{vm.footer.openLabel}</span>
+                  <SrOnly>{`：外部已安装插件 ${pkg.name}`}</SrOnly>
                   <HyperGlassIcon name="open-external" size={15} />
                 </button>
               )}
@@ -443,11 +440,11 @@ export const PluginCard: React.FC<PluginCardProps> = ({
                 type="button"
                 className="hg-btn hg-btn-glass hg-btn-sm"
                 disabled={isAnyBusy}
-                aria-label={`查看 ${pkg.name} 插件信息`}
                 onClick={() => onOpenInfo(pkg, infoBtnId)}
               >
                 <HyperGlassIcon name="info-circle" size={14} />
                 <span>插件信息</span>
+                <SrOnly>{`：${pkg.name}`}</SrOnly>
               </button>
             </div>
             <span className="hg-external-notice">
