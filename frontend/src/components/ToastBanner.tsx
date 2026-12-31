@@ -1,23 +1,35 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { HyperGlassIcon } from './HyperGlassIcon';
+import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
+import type { ToastTone } from '../lib/notificationCenter';
+
+export type { ToastTone };
 
 export interface ToastBannerProps {
   id?: string;
   message: string | null;
   toastKey: number;
+  tone?: ToastTone;
   onDismiss: () => void;
 }
 
 const EXIT_DURATION_MS = 200;
 
+const TONE_ICON_MAP: Record<ToastTone, HyperGlassIconName> = {
+  info: 'info-circle',
+  success: 'check-circle',
+  warn: 'alert-triangle',
+  error: 'alert-triangle',
+};
+
 export const ToastBanner: React.FC<ToastBannerProps> = ({
   id,
   message,
   toastKey,
+  tone = 'info',
   onDismiss,
 }) => {
-  const [exitingText, setExitingText] = useState<string | null>(null);
-  const lastMessageRef = useRef<string | null>(null);
+  const [exiting, setExiting] = useState<{ text: string; tone: ToastTone } | null>(null);
+  const lastToastRef = useRef<{ text: string; tone: ToastTone } | null>(null);
   const exitTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -27,15 +39,15 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
     }
 
     if (message) {
-      lastMessageRef.current = message;
-      setExitingText(null);
+      lastToastRef.current = { text: message, tone };
+      setExiting(null);
       return;
     }
 
-    const departing = lastMessageRef.current;
-    lastMessageRef.current = null;
+    const departing = lastToastRef.current;
+    lastToastRef.current = null;
     if (!departing) {
-      setExitingText(null);
+      setExiting(null);
       return;
     }
 
@@ -44,16 +56,16 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (reduceMotion || typeof window === 'undefined') {
-      setExitingText(null);
+      setExiting(null);
       return;
     }
 
-    setExitingText(departing);
+    setExiting(departing);
     exitTimerRef.current = window.setTimeout(() => {
       exitTimerRef.current = null;
-      setExitingText(null);
+      setExiting(null);
     }, EXIT_DURATION_MS);
-  }, [message, toastKey]);
+  }, [message, toastKey, tone]);
 
   useEffect(
     () => () => {
@@ -65,21 +77,24 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
   );
 
   const isEntering = Boolean(message);
-  const activeText = message || exitingText;
-  const isExiting = !isEntering && Boolean(exitingText);
+  const activeText = message || exiting?.text || null;
+  const activeTone: ToastTone = isEntering ? tone : exiting?.tone ?? tone;
+  const isExiting = !isEntering && Boolean(exiting);
   const isHidden = !activeText;
+  const isAlert = activeTone === 'error' || activeTone === 'warn';
 
   return (
     <div className="hg-toast-host" hidden={isHidden}>
       <div
         key={isEntering ? toastKey : isExiting ? `exit-${toastKey}` : 'idle'}
         id={id}
-        className={`hg-toast-banner toast-banner${
+        className={`hg-toast-banner toast-banner hg-toast-tone-${activeTone}${
           isEntering ? ' visible is-entering' : isExiting ? ' visible is-exiting' : ''
         }`}
         hidden={isHidden}
-        role="status"
-        aria-live="polite"
+        role={isAlert ? 'alert' : 'status'}
+        aria-live={isAlert ? 'assertive' : 'polite'}
+        data-tone={activeTone}
         data-testid="hg-toast-banner"
         onClick={() => {
           if (isEntering) {
@@ -87,7 +102,7 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
           }
         }}
       >
-        <HyperGlassIcon name="shield-check" size={18} />
+        <HyperGlassIcon name={TONE_ICON_MAP[activeTone]} size={18} className="hg-toast-icon" />
         <span className="hg-toast-text">{activeText ?? ''}</span>
       </div>
     </div>

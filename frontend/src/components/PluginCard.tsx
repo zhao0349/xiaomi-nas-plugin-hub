@@ -7,6 +7,7 @@ import {
 import { HyperGlassIcon, type HyperGlassIconName } from './HyperGlassIcon';
 import { PluginInstallButton } from './PluginInstallButton';
 import type { OperationSnapshot } from '../lib/operationState';
+import type { ToastOptions, ToastTone } from '../lib/notificationCenter';
 
 export type PluginCardBusyAction = 'install' | 'uninstall' | 'clean_data' | 'projection' | 'cache' | null;
 
@@ -26,13 +27,19 @@ export interface PluginCardProps {
   onOpenDiagnostics?: (pkg: CatalogPackage, triggerId: string) => void;
   onOpenInfo: (pkg: CatalogPackage, triggerId: string) => void;
   onOpenPlugin: (pkg: CatalogPackage) => void;
-  onShowSignature: (message: string) => void;
+  onShowSignature: (message: string, options?: ToastOptions) => void;
 }
 
 const signatureLabels = {
   official: '已验签·来自原作者一方分发',
   thirdParty: '三方签名·来自其他作者，原作者不对其做任何担保',
   unsigned: '无签名·无法验证其来源与完整性，仅建议临时测试使用',
+};
+
+export const signatureToastTones: Record<keyof typeof signatureLabels, ToastTone> = {
+  official: 'success',
+  thirdParty: 'warn',
+  unsigned: 'error',
 };
 
 function categoryFallbackIcon(category: string): HyperGlassIconName {
@@ -298,7 +305,7 @@ export const PluginCard: React.FC<PluginCardProps> = ({
             {signature && (
               <button type="button" className="hg-signature-badge" data-signature={signature}
                 title={signatureLabels[signature]} aria-label={signatureLabels[signature]}
-                onClick={() => onShowSignature(signatureLabels[signature])}>
+                onClick={() => onShowSignature(signatureLabels[signature], { tone: signatureToastTones[signature] })}>
                 {signature === 'official' ? <HyperGlassIcon name="shield-check" size={20} /> : (
                   <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true" fill="none"
                     stroke="currentColor" strokeWidth="1.75" strokeLinejoin="round" strokeLinecap="round">
