@@ -17,7 +17,6 @@ import {
   deriveSmartDriveModel,
   deriveUpsPanelModel,
   findNearestPointByX,
-  getLatestHistoryTimestamp,
   invalidateChannelInFlight,
   issueChannelRequest,
   mapClientXToChartX,
@@ -824,8 +823,7 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
 
     // Initial full snapshot
     const initial = mergeHistoryPoints([], [p1, p2], { incremental: false, maxPoints: 3 });
-    assert.deepEqual(initial.map((p) => p.at), [60_000, 120_000]);
-    assert.equal(getLatestHistoryTimestamp(initial), 120_000);
+    assert.deepEqual(initial, [p1, p2]);
 
     // Zero-delta incremental poll preserves exact array reference
     const sameRefEmpty = mergeHistoryPoints(initial, [], { incremental: true, maxPoints: 3 });
@@ -839,20 +837,39 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
     );
     assert.strictEqual(sameRefFull, initial);
 
+    // Same-millisecond metric overwrite on full fallback replaces buffer with updated metric
+    const p2Updated = mkPoint(120_000, 99);
+    const sameMsOverwrite = mergeHistoryPoints(initial, [p1, p2Updated], {
+      incremental: false,
+      maxPoints: 3,
+    });
+    assert.notStrictEqual(sameMsOverwrite, initial);
+    assert.deepEqual(sameMsOverwrite, [p1, p2Updated]);
+
     // Incremental append + maxPoints trimming
     const afterP3 = mergeHistoryPoints(initial, [p3], { incremental: true, maxPoints: 3 });
     assert.notStrictEqual(afterP3, initial);
-    assert.deepEqual(afterP3.map((p) => p.at), [60_000, 120_000, 180_000]);
+    assert.deepEqual(afterP3, [p1, p2, p3]);
 
     const afterP4 = mergeHistoryPoints(afterP3, [p4], { incremental: true, maxPoints: 3 });
-    assert.deepEqual(afterP4.map((p) => p.at), [120_000, 180_000, 240_000]);
+    assert.deepEqual(afterP4, [p2, p3, p4]);
 
-    // Full-snapshot reset (e.g. clock rollback or server history reset) replaces buffer
-    const reset = mergeHistoryPoints(afterP4, [p1], { incremental: false, maxPoints: 3 });
-    assert.deepEqual(reset.map((p) => p.at), [60_000]);
+    // Clock rollback: full fallback followed by incremental append preserves exact server order
+    const pBack = mkPoint(50_000, 15);
+    const pAfterBack = mkPoint(110_000, 25);
+    const rolledBack = mergeHistoryPoints(afterP4, [p2, p3, pBack], {
+      incremental: false,
+      maxPoints: 3,
+    });
+    assert.deepEqual(rolledBack, [p2, p3, pBack]);
+    const appendedAfterRollback = mergeHistoryPoints(rolledBack, [pAfterBack], {
+      incremental: true,
+      maxPoints: 3,
+    });
+    assert.deepEqual(appendedAfterRollback, [p3, pBack, pAfterBack]);
   });
 
-  it('tracks historySince cursor across periodic polls and omits it on initial load and refreshAll', async () => {
+  it('tracks server historyCursor across periodic polls, clock rollback, and refreshAll', async () => {
     const mkPoint = (at: number, cpu: number): HistoryPoint => ({
       at,
       cpuPercent: cpu,
@@ -867,14 +884,22 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
     const p1 = mkPoint(1_700_000_060_000, 11);
     const p2 = mkPoint(1_700_000_120_000, 22);
     const p3 = mkPoint(1_700_000_180_000, 33);
+    const pRollback = mkPoint(1_700_000_010_000, 44);
+    const pPostRollback = mkPoint(1_700_000_070_000, 55);
 
     const detailsUrls: string[] = [];
     const responses: Array<DetailsSnapshotPayload> = [
-      { ok: true, sampledAtMs: p1.at, history: { intervalSec: 60, maxPoints: 2, points: [p1] } },
-      { ok: true, sampledAtMs: p1.at + 15_000, history: { intervalSec: 60, maxPoints: 2, incremental: true, points: [] } },
-      { ok: true, sampledAtMs: p2.at, history: { intervalSec: 60, maxPoints: 2, incremental: true, points: [p2] } },
-      { ok: true, sampledAtMs: p3.at, history: { intervalSec: 60, maxPoints: 2, incremental: true, points: [p3] } },
-      { ok: true, sampledAtMs: p3.at + 5_000, history: { intervalSec: 60, maxPoints: 2, points: [p2, p3] } },
+      { ok: true, sampledAtMs: p1.at, history: { intervalSec: 60, maxPoints: 2, cursor: 'a1b2c3d4e5f6:1', points: [p1] } },
+      { ok: true, sampledAtMs: p1.at + 15_000, history: { intervalSec: 60, maxPoints: 2, cursor: 'a1b2c3d4e5f6:1', incremental: true, points: [] } },
+      { ok: true, sampledAtMs: p2.at, history: { intervalSec: 60, maxPoints: 2, cursor: 'a1b2c3d4e5f6:2', incremental: true, points: [p2] } },
+      { ok: true, sampledAtMs: p3.at, history: { intervalSec: 60, maxPoints: 2, cursor: 'a1b2c3d4e5f6:3', incremental: true, points: [p3] } },
+      // Clock rollback replaces tail -> server falls back once with updated cursor
+      { ok: true, sampledAtMs: pRollback.at, history: { intervalSec: 60, maxPoints: 2, cursor: 'a1b2c3d4e5f6:4', incremental: false, points: [p2, pRollback] } },
+      // Next poll uses updated server cursor (not max timestamp) -> incremental empty + incremental append
+      { ok: true, sampledAtMs: pRollback.at + 15_000, history: { intervalSec: 60, maxPoints: 2, cursor: 'a1b2c3d4e5f6:4', incremental: true, points: [] } },
+      { ok: true, sampledAtMs: pPostRollback.at, history: { intervalSec: 60, maxPoints: 2, cursor: 'a1b2c3d4e5f6:5', incremental: true, points: [pPostRollback] } },
+      // Manual refreshAll() omits historyCursor and preserves array reference when full payload matches
+      { ok: true, sampledAtMs: pPostRollback.at + 5_000, history: { intervalSec: 60, maxPoints: 2, cursor: 'a1b2c3d4e5f6:5', points: [pRollback, pPostRollback] } },
     ];
     let respIdx = 0;
     const emitted: DetailsSnapshotPayload[] = [];
@@ -898,30 +923,45 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
     });
 
     try {
-      // 1. Initial load omits historySince
+      // 1. Initial load omits historyCursor
       assert.equal(await ctrl.fetchDetails(), true);
       assert.equal(detailsUrls[0], '/apps/devicemanager/api/details');
-      assert.deepEqual(emitted[0].history?.points.map((p) => p.at), [p1.at]);
+      assert.deepEqual(emitted[0].history?.points, [p1]);
 
-      // 2. Periodic poll passes historySince=<p1.at>; 0-point delta keeps exact array reference
+      // 2. Periodic poll passes historyCursor; 0-point delta keeps exact array reference
       assert.equal(await ctrl.fetchDetails(), true);
-      assert.equal(detailsUrls[1], `/apps/devicemanager/api/details?historySince=${p1.at}`);
+      assert.equal(detailsUrls[1], '/apps/devicemanager/api/details?historyCursor=a1b2c3d4e5f6%3A1');
       assert.strictEqual(emitted[1].history?.points, emitted[0].history?.points);
 
       // 3. Periodic poll receives p2; merges into [p1, p2]
       assert.equal(await ctrl.fetchDetails(), true);
-      assert.equal(detailsUrls[2], `/apps/devicemanager/api/details?historySince=${p1.at}`);
-      assert.deepEqual(emitted[2].history?.points.map((p) => p.at), [p1.at, p2.at]);
+      assert.equal(detailsUrls[2], '/apps/devicemanager/api/details?historyCursor=a1b2c3d4e5f6%3A1');
+      assert.deepEqual(emitted[2].history?.points, [p1, p2]);
 
-      // 4. Next poll advances cursor to p2.at, merges p3 and trims to maxPoints=2 -> [p2, p3]
+      // 4. Next poll advances cursor to :2, merges p3 and trims to maxPoints=2 -> [p2, p3]
       assert.equal(await ctrl.fetchDetails(), true);
-      assert.equal(detailsUrls[3], `/apps/devicemanager/api/details?historySince=${p2.at}`);
-      assert.deepEqual(emitted[3].history?.points.map((p) => p.at), [p2.at, p3.at]);
+      assert.equal(detailsUrls[3], '/apps/devicemanager/api/details?historyCursor=a1b2c3d4e5f6%3A2');
+      assert.deepEqual(emitted[3].history?.points, [p2, p3]);
 
-      // 5. Manual refreshAll() omits historySince and preserves array reference when full payload matches
+      // 5. Clock rollback fallback replaces buffer with [p2, pRollback] and advances cursor to :4
+      assert.equal(await ctrl.fetchDetails(), true);
+      assert.equal(detailsUrls[4], '/apps/devicemanager/api/details?historyCursor=a1b2c3d4e5f6%3A3');
+      assert.deepEqual(emitted[4].history?.points, [p2, pRollback]);
+
+      // 6. Idle poll after clock rollback sends cursor :4 and preserves exact array reference
+      assert.equal(await ctrl.fetchDetails(), true);
+      assert.equal(detailsUrls[5], '/apps/devicemanager/api/details?historyCursor=a1b2c3d4e5f6%3A4');
+      assert.strictEqual(emitted[5].history?.points, emitted[4].history?.points);
+
+      // 7. Incremental append after clock rollback preserves server order [pRollback, pPostRollback]
+      assert.equal(await ctrl.fetchDetails(), true);
+      assert.equal(detailsUrls[6], '/apps/devicemanager/api/details?historyCursor=a1b2c3d4e5f6%3A4');
+      assert.deepEqual(emitted[6].history?.points, [pRollback, pPostRollback]);
+
+      // 8. Manual refreshAll() omits historyCursor and preserves array reference when full payload matches
       await ctrl.refreshAll();
-      assert.equal(detailsUrls[4], '/apps/devicemanager/api/details');
-      assert.strictEqual(emitted[4].history?.points, emitted[3].history?.points);
+      assert.equal(detailsUrls[7], '/apps/devicemanager/api/details');
+      assert.strictEqual(emitted[7].history?.points, emitted[6].history?.points);
     } finally {
       ctrl.stop();
     }

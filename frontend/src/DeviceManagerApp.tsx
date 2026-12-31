@@ -14,7 +14,6 @@ import {
   formatRateBps,
   formatUptimeZh,
   formatWallClockTime,
-  getLatestHistoryTimestamp,
   invalidateChannelInFlight,
   issueChannelRequest,
   mergeHistoryPoints,
@@ -142,6 +141,7 @@ export interface DetailsSnapshotPayload {
   history?: {
     intervalSec: number;
     maxPoints: number;
+    cursor?: string | null;
     incremental?: boolean;
     points: HistoryPoint[];
   };
@@ -474,7 +474,7 @@ export function createDeviceManagerRuntimeController(
   let watchRetry: unknown = null;
   let watchMode = '';
   let acceptedHistoryPoints: HistoryPoint[] = [];
-  let latestHistoryAt: number | null = null;
+  let historyCursor: string | null = null;
 
   const setPolicySync = (next: UpsPolicySyncState) => {
     if (policySyncState === next) {
@@ -694,8 +694,8 @@ export function createDeviceManagerRuntimeController(
     fullHistory?: boolean;
   }): Promise<boolean> => {
     const relPath =
-      !options?.fullHistory && latestHistoryAt !== null
-        ? `api/details?historySince=${latestHistoryAt}`
+      !options?.fullHistory && historyCursor
+        ? `api/details?historyCursor=${encodeURIComponent(historyCursor)}`
         : 'api/details';
     return runChannelGet<DetailsSnapshotPayload & { error?: string }>(
       'details',
@@ -709,7 +709,10 @@ export function createDeviceManagerRuntimeController(
             maxPoints: body.history.maxPoints,
           });
           acceptedHistoryPoints = mergedPoints;
-          latestHistoryAt = getLatestHistoryTimestamp(mergedPoints);
+          historyCursor =
+            typeof body.history.cursor === 'string' && body.history.cursor.trim().length > 0
+              ? body.history.cursor.trim()
+              : null;
           env.onDetailsUpdate({
             ...body,
             history: {

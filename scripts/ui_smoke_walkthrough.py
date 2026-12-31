@@ -174,21 +174,15 @@ class MockDeviceMonitorBackend:
             "ups": ups,
         }
 
-    def get_details(self, history_since: int | None = None) -> dict[str, Any]:
+    def get_details(self, history_cursor: str | None = None) -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
-        if history_since is None:
-            history: dict[str, Any] = {"intervalSec": 60, "maxPoints": 1440, "points": self.points}
+        cursor = f"000000000000:{len(self.points)}"
+        if history_cursor is None:
+            history: dict[str, Any] = {"intervalSec": 60, "maxPoints": 1440, "cursor": cursor, "points": self.points}
+        elif history_cursor == cursor:
+            history = {"intervalSec": 60, "maxPoints": 1440, "cursor": cursor, "incremental": True, "points": []}
         else:
-            latest_at = self.points[-1]["at"] if self.points else None
-            if latest_at is None or history_since > latest_at:
-                history = {"intervalSec": 60, "maxPoints": 1440, "incremental": False, "points": self.points}
-            else:
-                history = {
-                    "intervalSec": 60,
-                    "maxPoints": 1440,
-                    "incremental": True,
-                    "points": [pt for pt in self.points if pt["at"] > history_since],
-                }
+            history = {"intervalSec": 60, "maxPoints": 1440, "cursor": cursor, "incremental": False, "points": self.points}
         return {
             "ok": True, "sampledAtMs": now_ms, "history": history,
             "drives": {"available": True, "cachedAtMs": now_ms - 18_000, "ttlSec": 300, "standbyProtected": True, "items": [

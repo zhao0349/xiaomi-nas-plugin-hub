@@ -1358,6 +1358,10 @@ class DeviceMonitorBackend:
 
         self._history_lock = threading.Lock()
         self._history: list[dict[str, Any]] = self._load_history()
+        self._history_epoch: str = ""
+        self._history_seq: int = 0
+        self._history_meta: list[tuple[int, tuple[Any, ...]]] = []
+        self._reset_history_meta_locked()
 
         self.ups = UpsMonitor(
             state_dir=state_dir,
@@ -1388,6 +1392,21 @@ class DeviceMonitorBackend:
             _atomic_write_json(self.history_file, self._history, mode=0o600)
         except OSError:
             pass
+
+    def _reset_history_meta_locked(self) -> None:
+        self._history_epoch = secrets.token_hex(6)
+        self._history_meta = []
+        self._history_seq = 0
+        for item in self._history:
+            self._history_seq += 1
+            self._history_meta.append((self._history_seq, _history_point_fingerprint(item)))
+
+    def _sync_history_meta_locked(self) -> None:
+        if len(self._history) != len(self._history_meta):
+            self._reset_history_meta_locked()
+
+    def _current_history_cursor_locked(self) -> str:
+        return f"{self._history_epoch}:{self._history_seq}"
 
     def _read_uptime_sec(self) -> int | None:
         raw = _read_text(self.proc_root / "uptime")
@@ -1581,8 +1600,10 @@ class DeviceMonitorBackend:
         }
         window_ms = int(self.history_interval_sec * 900)
         with self._history_lock:
+            self._sync_history_meta_locked()
             if self.max_history_points <= 0:
                 self._history.clear()
+                self._reset_history_meta_locked()
                 self._save_history_locked()
                 return point
             last_at: int | None = None
@@ -1590,52 +1611,75 @@ class DeviceMonitorBackend:
                 raw_last_at = self._history[-1].get("at", 0)
                 if isinstance(raw_last_at, (int, float)) and not isinstance(raw_last_at, bool) and math.isfinite(float(raw_last_at)):
                     last_at = int(raw_last_at)
+            self._history_seq += 1
+            fp = _history_point_fingerprint(point)
             if last_at is not None and (point["at"] - last_at) < window_ms:
                 self._history[-1] = point
+                self._history_meta[-1] = (self._history_seq, fp)
             else:
                 self._history.append(point)
-            del self._history[: -self.max_history_points]
+                self._history_meta.append((self._history_seq, fp))
+            if len(self._history) > self.max_history_points:
+                del self._history[: -self.max_history_points]
+                del self._history_meta[: -self.max_history_points]
             self._save_history_locked()
         return point
 
-    def get_history(self, since_ms: int | None = None) -> dict[str, Any]:
+    def get_history(self, cursor: str | None = None) -> dict[str, Any]:
         with self._history_lock:
-            if since_ms is None:
+            self._sync_history_meta_locked()
+            if cursor is None:
                 # Older samples keep their original readings, including unknown byte counts and RPM.
-                points = [{"storageUsedBytes": None, "maxFanRpm": None, **item} for item in self._history]
+                points = [_normalize_history_point(item) for item in self._history]
                 return {
                     "intervalSec": self.history_interval_sec,
                     "maxPoints": self.max_history_points,
+                    "cursor": self._current_history_cursor_locked(),
                     "points": points,
                 }
 
-            latest_at: int | None = None
-            for item in reversed(self._history):
-                at_ms = _history_point_at_ms(item)
-                if at_ms is not None:
-                    latest_at = at_ms
-                    break
+            match = HISTORY_CURSOR_RE.fullmatch(cursor)
+            if match and match.group(1) == self._history_epoch:
+                cursor_seq = int(match.group(2))
+                if cursor_seq == 0:
+                    if not self._history and self._history_seq == 0:
+                        return {
+                            "intervalSec": self.history_interval_sec,
+                            "maxPoints": self.max_history_points,
+                            "cursor": self._current_history_cursor_locked(),
+                            "incremental": True,
+                            "points": [],
+                        }
+                else:
+                    matched_idx: int | None = None
+                    for idx in range(len(self._history_meta) - 1, -1, -1):
+                        entry_seq, entry_fp = self._history_meta[idx]
+                        if entry_seq == cursor_seq:
+                            if _history_point_fingerprint(self._history[idx]) == entry_fp:
+                                matched_idx = idx
+                            else:
+                                self._reset_history_meta_locked()
+                            break
+                        if entry_seq < cursor_seq:
+                            break
+                    if matched_idx is not None:
+                        points = [_normalize_history_point(item) for item in self._history[matched_idx + 1 :]]
+                        return {
+                            "intervalSec": self.history_interval_sec,
+                            "maxPoints": self.max_history_points,
+                            "cursor": self._current_history_cursor_locked(),
+                            "incremental": True,
+                            "points": points,
+                        }
 
-            if latest_at is None or since_ms > latest_at:
-                points = [{"storageUsedBytes": None, "maxFanRpm": None, **item} for item in self._history]
-                return {
-                    "intervalSec": self.history_interval_sec,
-                    "maxPoints": self.max_history_points,
-                    "incremental": False,
-                    "points": points,
-                }
-
-            points = [
-                {"storageUsedBytes": None, "maxFanRpm": None, **item}
-                for item in self._history
-                if (at_ms := _history_point_at_ms(item)) is not None and at_ms > since_ms
-            ]
-        return {
-            "intervalSec": self.history_interval_sec,
-            "maxPoints": self.max_history_points,
-            "incremental": True,
-            "points": points,
-        }
+            points = [_normalize_history_point(item) for item in self._history]
+            return {
+                "intervalSec": self.history_interval_sec,
+                "maxPoints": self.max_history_points,
+                "cursor": self._current_history_cursor_locked(),
+                "incremental": False,
+                "points": points,
+            }
 
     def collect_drives(self, force: bool = False) -> dict[str, Any]:
         if not force:
@@ -1966,21 +2010,36 @@ class DeviceMonitorBackend:
                 self._docker_payload_clock = finish_bt
             return payload
 
-    def get_details(self, history_since: int | None = None) -> dict[str, Any]:
+    def get_details(self, history_cursor: str | None = None) -> dict[str, Any]:
         return {
             "ok": True,
             "sampledAtMs": int(self.wall_clock() * 1000),
             "drives": self.collect_drives(),
             "docker": self.collect_docker(),
-            "history": self.get_history(since_ms=history_since),
+            "history": self.get_history(cursor=history_cursor),
         }
 
 
-def _history_point_at_ms(item: dict[str, Any]) -> int | None:
-    raw_at = item.get("at")
-    if isinstance(raw_at, (int, float)) and not isinstance(raw_at, bool) and math.isfinite(float(raw_at)):
-        return int(raw_at)
-    return None
+HISTORY_CURSOR_RE = re.compile(r"^([0-9a-f]{12}):([0-9]{1,12})$")
+_HISTORY_FINGERPRINT_KEYS = (
+    "at",
+    "cpuPercent",
+    "memoryPercent",
+    "storagePercent",
+    "storageUsedBytes",
+    "maxTempCelsius",
+    "maxFanRpm",
+    "networkBps",
+    "diskIoBps",
+)
+
+
+def _normalize_history_point(item: dict[str, Any]) -> dict[str, Any]:
+    return {"storageUsedBytes": None, "maxFanRpm": None, **item}
+
+
+def _history_point_fingerprint(item: dict[str, Any]) -> tuple[Any, ...]:
+    return tuple(item.get(key) for key in _HISTORY_FINGERPRINT_KEYS)
 
 
 def copy_snapshot(obj: dict[str, Any]) -> dict[str, Any]:
@@ -3119,18 +3178,18 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             if sub_path == "/api/details":
                 if not self._require_auth(mutate=False):
                     return
-                since_values = parse_qs(parsed_raw.query, keep_blank_values=True).get("historySince", [])
-                history_since: int | None = None
-                if since_values:
-                    raw_since = since_values[0] if len(since_values) == 1 else ""
-                    if len(since_values) != 1 or not raw_since.isascii() or not raw_since.isdigit():
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "无效的 historySince 参数"})
+                cursor_values = parse_qs(parsed_raw.query, keep_blank_values=True).get("historyCursor", [])
+                history_cursor: str | None = None
+                if cursor_values:
+                    raw_cursor = cursor_values[0] if len(cursor_values) == 1 else ""
+                    if len(cursor_values) != 1 or not HISTORY_CURSOR_RE.fullmatch(raw_cursor):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "无效的 historyCursor 参数"})
                         return
-                    history_since = int(raw_since)
+                    history_cursor = raw_cursor
                 details = (
                     self.dm_server.backend.get_details()
-                    if history_since is None
-                    else self.dm_server.backend.get_details(history_since=history_since)
+                    if history_cursor is None
+                    else self.dm_server.backend.get_details(history_cursor=history_cursor)
                 )
                 self._send_json(HTTPStatus.OK, details)
                 return
