@@ -7,6 +7,7 @@ import {
   NotificationToastHost,
 } from '../components/NotificationCenterProvider';
 import { ThemeProvider } from '../components/ThemeProvider';
+import { SkipLink } from '../components/SkipLink';
 import { useDesktopScrollViewport } from '../components/useDesktopScrollViewport';
 import { detectFrontendHostChannel, formatHostChannelLabel } from '../lib/navigation';
 import type { StandaloneWorkbenchPluginId } from '../lib/pluginWorkbenches';
@@ -111,6 +112,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
 
   const shellContent = (
     <>
+      <SkipLink />
       <header className="hg-topbar">
         <div className="hg-topbar-inner">
           <div className="hg-brand-zone">
@@ -141,7 +143,7 @@ export const WorkbenchShell: React.FC<WorkbenchShellProps> = ({
         </div>
       </header>
 
-      <main className="hg-main">
+      <main id="main-content" tabIndex={-1} className="hg-main">
         <div className="hg-status-strip" role="status" data-testid="workbench-status-strip">
           <span className="hg-status-chip hg-tabular-nums">受管端口：{meta.port}</span>
           <span className="hg-status-chip">通道：{formatHostChannelLabel(hostChannel)}</span>
