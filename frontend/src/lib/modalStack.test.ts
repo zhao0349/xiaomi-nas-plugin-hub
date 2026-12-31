@@ -231,10 +231,11 @@ test('resolveModalFocusFallback selects nearest enabled control or falls back to
   }
 });
 
-test('isFocusLost detects body, documentElement, null, and ShadowRoot host', () => {
-  const body = { tagName: 'BODY' };
-  const docEl = { tagName: 'HTML' };
-  const btn = { tagName: 'BUTTON' };
+test('isFocusLost detects body, documentElement, null, disconnected node, and ShadowRoot host', () => {
+  const body = { tagName: 'BODY', isConnected: true };
+  const docEl = { tagName: 'HTML', isConnected: true };
+  const btn = { tagName: 'BUTTON', isConnected: true };
+  const detachedBtn = { tagName: 'BUTTON', isConnected: false };
 
   const makeDoc = (activeElement: unknown) =>
     ({ body, documentElement: docEl, activeElement }) as unknown as Document;
@@ -242,6 +243,7 @@ test('isFocusLost detects body, documentElement, null, and ShadowRoot host', () 
   assert.equal(isFocusLost(makeDoc(null), makeDoc(null)), true);
   assert.equal(isFocusLost(makeDoc(body), makeDoc(body)), true);
   assert.equal(isFocusLost(makeDoc(docEl), makeDoc(docEl)), true);
+  assert.equal(isFocusLost(makeDoc(detachedBtn), makeDoc(detachedBtn)), true);
   assert.equal(isFocusLost(makeDoc(btn), makeDoc(btn)), false);
 });
 
@@ -492,21 +494,83 @@ test('trapModalTabKey prevents default only at boundaries in both Document and S
     assert.equal(trapModalTabKey(container, makeEvent('Tab', false, { ctrlKey: true })), false);
     assert.equal(prevented, 0);
 
-    // Forward Tab on last control prevents default and focuses first with preventScroll.
+    // Forward Tab on last control prevents default and focuses first without preventScroll so it scrolls into view.
     assert.equal(trapModalTabKey(container, makeEvent('Tab', false)), true);
     assert.equal(prevented, 1);
-    assert.deepEqual(first.focusCalls, [{ preventScroll: true }]);
+    assert.deepEqual(first.focusCalls, [undefined]);
 
-    // Shift+Tab on first control prevents default and focuses last with preventScroll.
+    // Shift+Tab on first control prevents default and focuses last without preventScroll so it scrolls into view.
     rootState.activeElement = first;
     assert.equal(trapModalTabKey(container, makeEvent('Tab', true)), true);
     assert.equal(prevented, 2);
-    assert.deepEqual(last.focusCalls, [{ preventScroll: true }]);
+    assert.deepEqual(last.focusCalls, [undefined]);
 
-    // Empty container prevents default and focuses container with preventScroll.
+    // Empty container prevents default and focuses container without preventScroll.
     const emptyContainer = makeFakeContainer([], [], { activeElement: null, isShadow });
     assert.equal(trapModalTabKey(emptyContainer, makeEvent('Tab', false)), true);
     assert.equal(prevented, 3);
-    assert.deepEqual(emptyContainer.focusCalls, [{ preventScroll: true }]);
+    assert.deepEqual(emptyContainer.focusCalls, [undefined]);
   }
+});
+
+test('trapModalTabKey reverse wrap from first control in a long scrollable list focuses last item and scrolls it into view', () => {
+  const listViewportHeight = 385;
+  const itemHeight = 90;
+  let scrollTop = 0;
+  const controls: Array<ReturnType<typeof makeFakeElement> & { top: number; bottom: number }> = [];
+
+  const clearAll = Object.assign(makeFakeElement({ id: 'clear-all', order: 0 }), {
+    top: 0,
+    bottom: 32,
+  });
+  controls.push(clearAll);
+
+  for (let i = 0; i < 16; i += 1) {
+    const top = i * itemHeight;
+    const bottom = top + itemHeight;
+    const btn = Object.assign(makeFakeElement({ id: `dismiss-${i}`, order: i + 1 }), {
+      top,
+      bottom,
+    });
+    const baseFocus = btn.focus;
+    btn.focus = (options?: FocusOptions) => {
+      baseFocus(options);
+      rootState.activeElement = btn;
+      // Simulate browser focus scrolling into view unless preventScroll: true is passed
+      if (!options?.preventScroll) {
+        if (bottom > scrollTop + listViewportHeight) {
+          scrollTop = bottom - listViewportHeight;
+        } else if (top < scrollTop) {
+          scrollTop = top;
+        }
+      }
+    };
+    controls.push(btn);
+  }
+
+  const rootState: { activeElement: unknown; isShadow: boolean } = {
+    activeElement: clearAll,
+    isShadow: false,
+  };
+  const container = makeFakeContainer(controls, controls, rootState);
+  let prevented = 0;
+
+  const handled = trapModalTabKey(container, {
+    key: 'Tab',
+    shiftKey: true,
+    preventDefault() {
+      prevented += 1;
+    },
+  });
+
+  const lastBtn = controls[controls.length - 1];
+  assert.equal(handled, true);
+  assert.equal(prevented, 1);
+  assert.equal(rootState.activeElement, lastBtn);
+  assert.deepEqual(lastBtn.focusCalls, [undefined]);
+  assert.ok(scrollTop > 0, `expected scrollable list to scroll, got scrollTop=${scrollTop}`);
+  assert.ok(
+    lastBtn.top >= scrollTop && lastBtn.bottom <= scrollTop + listViewportHeight,
+    `expected last item [${lastBtn.top}, ${lastBtn.bottom}] to be within visible viewport [${scrollTop}, ${scrollTop + listViewportHeight}]`,
+  );
 });
