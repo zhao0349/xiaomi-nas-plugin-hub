@@ -1868,12 +1868,13 @@ export class MiCloudBackupMock implements DemoEndpointHandler {
       const body = req.bodyJson<{ taskId?: string }>();
       const failures = this.failedByTask.get(body.taskId ?? '') ?? [];
       const conflicts = failures.filter(item => item.isRebuildConflict);
+      const cleared = failures.length - conflicts.length;
       if (body.taskId) {
         this.failedByTask.set(body.taskId, conflicts);
         const task = this.tasks.find((t) => t.id === body.taskId);
         if (task) task.failedCount = conflicts.length;
       }
-      return jsonResponse({ ok: true, cleared: failures.length - conflicts.length });
+      return jsonResponse({ ok: true, cleared });
     }
 
     if (m === 'GET' && p === '/api/runs') {
