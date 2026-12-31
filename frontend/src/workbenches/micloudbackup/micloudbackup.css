@@ -1,5 +1,41 @@
 @import "../../components/XiaomiAccountLoginModal.css";
 
+:root,
+:root[data-theme="light"],
+:host,
+:host([data-theme="light"]),
+.dm-shell[data-theme="light"] {
+  --mcb-badge-recorder-text: #115E59;
+  --mcb-badge-recorder-bg: rgba(13, 148, 136, 0.13);
+  --mcb-badge-drive-text: #3730A3;
+  --mcb-badge-drive-bg: rgba(99, 102, 241, 0.13);
+  --mcb-badge-note-text: #92400E;
+  --mcb-badge-note-bg: rgba(245, 158, 11, 0.14);
+  --mcb-badge-contact-text: #075985;
+  --mcb-badge-contact-bg: rgba(14, 165, 233, 0.13);
+  --mcb-badge-sms-text: #065F46;
+  --mcb-badge-sms-bg: rgba(16, 185, 129, 0.13);
+  --mcb-badge-calllog-text: #6B21A8;
+  --mcb-badge-calllog-bg: rgba(168, 85, 247, 0.13);
+}
+
+:root[data-theme="dark"],
+:host([data-theme="dark"]),
+.dm-shell[data-theme="dark"] {
+  --mcb-badge-recorder-text: #5EEAD4;
+  --mcb-badge-recorder-bg: rgba(45, 212, 191, 0.16);
+  --mcb-badge-drive-text: #A5B4FC;
+  --mcb-badge-drive-bg: rgba(129, 140, 248, 0.16);
+  --mcb-badge-note-text: #FCD34D;
+  --mcb-badge-note-bg: rgba(251, 191, 36, 0.16);
+  --mcb-badge-contact-text: #7DD3FC;
+  --mcb-badge-contact-bg: rgba(56, 189, 248, 0.16);
+  --mcb-badge-sms-text: #6EE7B7;
+  --mcb-badge-sms-bg: rgba(52, 211, 153, 0.16);
+  --mcb-badge-calllog-text: #D8B4FE;
+  --mcb-badge-calllog-bg: rgba(192, 132, 252, 0.16);
+}
+
 .mcb-form-stack {
   display: flex;
   flex-direction: column;
@@ -224,43 +260,43 @@
 }
 
 .mcb-badge-success {
-  background: rgba(16, 185, 129, 0.14);
-  color: #059669;
+  background: var(--status-ok-bg);
+  color: var(--status-ok-text);
 }
 
 .mcb-badge-primary {
-  background: rgba(37, 99, 235, 0.14);
-  color: #2563eb;
+  background: var(--status-system-bg);
+  color: var(--status-system-text);
 }
 
 .mcb-badge-recorder {
-  background: rgba(13, 148, 136, 0.15);
-  color: #0f766e;
+  background: var(--mcb-badge-recorder-bg);
+  color: var(--mcb-badge-recorder-text);
 }
 
 .mcb-badge-drive {
-  background: rgba(99, 102, 241, 0.15);
-  color: #4f46e5;
+  background: var(--mcb-badge-drive-bg);
+  color: var(--mcb-badge-drive-text);
 }
 
 .mcb-badge-note {
-  background: rgba(245, 158, 11, 0.16);
-  color: #b45309;
+  background: var(--mcb-badge-note-bg);
+  color: var(--mcb-badge-note-text);
 }
 
 .mcb-badge-contact {
-  background: rgba(14, 165, 233, 0.15);
-  color: #0369a1;
+  background: var(--mcb-badge-contact-bg);
+  color: var(--mcb-badge-contact-text);
 }
 
 .mcb-badge-sms {
-  background: rgba(16, 185, 129, 0.15);
-  color: #047857;
+  background: var(--mcb-badge-sms-bg);
+  color: var(--mcb-badge-sms-text);
 }
 
 .mcb-badge-calllog {
-  background: rgba(168, 85, 247, 0.15);
-  color: #7e22ce;
+  background: var(--mcb-badge-calllog-bg);
+  color: var(--mcb-badge-calllog-text);
 }
 
 .mcb-type-cards {
@@ -349,13 +385,13 @@
 }
 
 .mcb-badge-warning {
-  background: rgba(245, 158, 11, 0.16);
-  color: #b45309;
+  background: var(--status-warn-bg);
+  color: var(--status-warn-text);
 }
 
 .mcb-badge-danger {
-  background: rgba(239, 68, 68, 0.14);
-  color: #dc2626;
+  background: var(--status-danger-bg);
+  color: var(--status-danger-text);
 }
 
 .mcb-meta-list {
@@ -463,7 +499,7 @@
 
 .mcb-field-error {
   font-size: 12px;
-  color: #dc2626;
+  color: var(--status-danger-text);
   margin: 0;
 }
 

@@ -52,6 +52,7 @@
   );
   --hg-notif-glow-opacity: 0.58;
   --status-system-text: #0B4FD4;
+  --status-system-bg: rgba(22, 100, 255, 0.12);
 
   /* Calibrated Light Mode Status Tokens (Icon/Dot vs Deepened Label Text >= 6.1:1) */
   --status-ok-icon: #059669;
@@ -219,7 +220,8 @@
     #3B82F6 360deg
   );
   --hg-notif-glow-opacity: 0.72;
-  --status-system-text: #60A5FA;
+  --status-system-text: #93C5FD;
+  --status-system-bg: rgba(59, 130, 246, 0.16);
 
   /* Calibrated Dark Mode Status Tokens (vs #141B29 composite base) */
   --status-ok-icon: #34D399;
@@ -246,7 +248,7 @@
     0 2px 10px -2px rgba(0, 0, 0, 0.28);
 
   --status-danger-icon: #F87171;
-  --status-danger-text: #F87171;
+  --status-danger-text: #FCA5A5;
   --status-danger-bg: rgba(248, 113, 113, 0.16);
 
   /* Restrained Obsidian Flat-First Light-Skeuomorphic Tokens (Dark) */
