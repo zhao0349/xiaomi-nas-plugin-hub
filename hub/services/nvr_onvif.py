@@ -247,10 +247,10 @@ def _xml_escape(text: str) -> str:
 def _parse_onvif_scopes(scopes_text: str) -> dict[str, str]:
     meta: dict[str, str] = {}
     for token in scopes_text.split():
-        lowered = token.lower()
-        if not lowered.startswith("onvif://www.onvif.org/"):
+        parsed = urlsplit(token)
+        if parsed.scheme.lower() != "onvif" or (parsed.hostname or "").lower() != "www.onvif.org":
             continue
-        remainder = token[len("onvif://www.onvif.org/"):]
+        remainder = parsed.path.lstrip("/")
         if "/" not in remainder:
             continue
         kind, raw_val = remainder.split("/", 1)
@@ -366,7 +366,6 @@ def discover_ws_discovery(*, timeout_sec: float = DEFAULT_DISCOVERY_TIMEOUT_SEC)
         return []
     try:
         sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
-        sock.bind(("", 0))
         sock.settimeout(min(0.4, timeout_sec))
         try:
             sock.sendto(probe, (WS_DISCOVERY_MCAST_ADDR, WS_DISCOVERY_PORT))
@@ -393,6 +392,17 @@ def discover_ws_discovery(*, timeout_sec: float = DEFAULT_DISCOVERY_TIMEOUT_SEC)
     return sorted(found.values(), key=lambda d: (ipaddress.IPv4Address(d["ip"]), d["port"]))
 
 
+def _onvif_protocol_digest(algorithm: str, data: bytes) -> bytes:
+    """Compute a wire-protocol digest mandated by ONVIF WS-Security (SHA-1) or RFC 2617/7616 HTTP Digest.
+
+    These digests are ephemeral challenge-response tokens required by LAN IP cameras and are never used for password storage.
+    """
+    alg = algorithm.lower().replace("-", "")
+    if alg not in ("sha1", "md5", "sha256"):
+        raise ValueError(f"Unsupported ONVIF protocol digest algorithm: {algorithm}")
+    return hashlib.new(alg, data).digest()
+
+
 def build_wsse_header(username: str, password: str, *, now_utc: datetime | None = None,
                       raw_nonce: bytes | None = None) -> str:
     """Build ONVIF WS-Security UsernameToken PasswordDigest SOAP header."""
@@ -401,7 +411,7 @@ def build_wsse_header(username: str, password: str, *, now_utc: datetime | None 
     nonce_bytes = raw_nonce if raw_nonce is not None else secrets.token_bytes(16)
     created_dt = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
     created = created_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-    digest_bytes = hashlib.sha1(nonce_bytes + created.encode("utf-8") + password.encode("utf-8")).digest()
+    digest_bytes = _onvif_protocol_digest("sha1", nonce_bytes + created.encode("utf-8") + password.encode("utf-8"))
     password_digest = base64.b64encode(digest_bytes).decode("ascii")
     nonce_b64 = base64.b64encode(nonce_bytes).decode("ascii")
     return (
@@ -469,13 +479,10 @@ def build_http_digest_authorization(
     realm = challenge["realm"]
     nonce = challenge["nonce"]
     algorithm = challenge.get("algorithm", "MD5").upper()
-    if algorithm in ("SHA-256", "SHA256"):
-        hasher = hashlib.sha256
-    else:
-        hasher = hashlib.md5
+    digest_alg = "sha256" if algorithm in ("SHA-256", "SHA256") else "md5"
 
     def h(data: str) -> str:
-        return hasher(data.encode("utf-8")).hexdigest()
+        return _onvif_protocol_digest(digest_alg, data.encode("utf-8")).hex()
 
     ha1 = h(f"{username}:{realm}:{password}")
     ha2 = h(f"{method}:{uri}")
