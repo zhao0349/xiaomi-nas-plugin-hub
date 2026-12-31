@@ -21,6 +21,7 @@ import { SongloftWorkbench } from './frontend/src/workbenches/SongloftWorkbench'
 import { setInlineWorkbenchRuntimeContext } from './frontend/src/lib/workbenchClient';
 import { DiagnosticsModal } from './frontend/src/components/DiagnosticsModal';
 import { newDiagnosticsQuery } from './frontend/src/lib/diagnosticsClient';
+import { WorkbenchShell } from './frontend/src/workbenches/WorkbenchShell';
 // The production stylesheet includes the shared controls and the cloud backup filter overrides.
 import css from './adapters/micloudbackup/ui/styles.css';
 const root = location.pathname.endsWith('shadow.html') ? document.body.attachShadow({mode:'open'}) : document.body;
@@ -75,7 +76,25 @@ function NvrStageFixture() {
 function App() {
   const [modal, setModal] = useState('');
   const [diagQuery, setDiagQuery] = useState(()=>({...newDiagnosticsQuery(), scope:'all'}));
+  if (modal === 'workbench-shell') {
+    return (
+      <WorkbenchShell
+        meta={{ pluginId: 'qbittorrent', label: 'qBittorrent 下载器', icon: 'download', port: 9304 }}
+        themeTarget={root instanceof ShadowRoot ? root : null}
+      >
+        <section className="hg-card">
+          <h2>下载任务列表</h2>
+          {Array.from({ length: 30 }, (_, i) => (
+            <div key={i} data-testid={`synthetic-task-${i}`} style={{ minHeight: 72, padding: '12px 0' }}>
+              Synthetic Task #{i + 1}
+            </div>
+          ))}
+        </section>
+      </WorkbenchShell>
+    );
+  }
   return <>
+    <button id="open-workbench-shell" onClick={()=>setModal('workbench-shell')}>WorkbenchShell</button>
     <button id="open-folder" onClick={()=>setModal('folder')}>Folder</button>
     <button id="open-stack" onClick={()=>setModal('stack')}>Stack</button>
     <button id="open-diag" onClick={()=>setModal('diag')}>Diagnostics</button>
@@ -846,5 +865,53 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         wait("!q('[data-testid=mcb-redirect-fallback]') && q('[data-testid=mcb-login-error]')?.textContent.includes('获取授权链接')")
         wait(f'{select(action)}.textContent === "获取授权链接" && !{select(action)}.disabled')
         press('Escape')
+        cdp.call('Emulation.setDeviceMetricsOverride', {'width':1280, 'height':700, 'deviceScaleFactor':1, 'mobile':False})
+        # Desktop WorkbenchShell long-list SkipLink regression (Document + ShadowRoot):
+        # activating SkipLink via Enter must focus main#main-content without obscuring the
+        # first status strip ("受管端口 / 通道") behind the sticky .hg-topbar, both from top
+        # and after scrolling down the independent .hg-desktop-scrollport container.
+        js("(window.__MICRO_APP_ENVIRONMENT__=true, q('#open-workbench-shell').click())")
+        wait("!!q('[data-testid=standalone-workbench-qbittorrent] > .hg-desktop-scrollport[data-hg-scroll-container=true]')")
+        wait("(()=>{const sc=q('.hg-desktop-scrollport');return !!sc && sc.scrollHeight > sc.clientHeight + 200;})()")
+        focus('.hg-skip-link')
+        press('Enter')
+        check_focus('main#main-content')
+        wait("""(()=>{
+          const sc=q('.hg-desktop-scrollport'), topbar=q('.hg-topbar'), strip=q('[data-testid=workbench-status-strip]');
+          if(!sc||!topbar||!strip)return false;
+          const sr=strip.getBoundingClientRect(), tr=topbar.getBoundingClientRect(), cr=sc.getBoundingClientRect();
+          return sr.height > 10 && sr.top >= tr.bottom - 1 && sr.bottom <= cr.bottom + 1;
+        })()""")
+        # Scroll deep into the long list, then activate SkipLink again: scrollport must return
+        # so the status strip is visible below the sticky topbar rather than hidden under it.
+        js("(()=>{const sc=q('.hg-desktop-scrollport');sc.scrollTop=480;return sc.scrollTop >= 400;})()")
+        focus('.hg-skip-link')
+        press('Enter')
+        check_focus('main#main-content')
+        wait("""(()=>{
+          const sc=q('.hg-desktop-scrollport'), topbar=q('.hg-topbar'), strip=q('[data-testid=workbench-status-strip]');
+          if(!sc||!topbar||!strip)return false;
+          const sr=strip.getBoundingClientRect(), tr=topbar.getBoundingClientRect(), cr=sc.getBoundingClientRect();
+          return sr.height > 10 && sr.top >= tr.bottom - 1 && sr.bottom <= cr.bottom + 1;
+        })()""")
+        # Verify SkipLink uses a WCAG AA (>=4.5:1) background token in both light and dark themes.
+        wait("""(()=>{
+          const host = r instanceof ShadowRoot ? r.host : document.documentElement;
+          const link = q('.hg-skip-link');
+          if(!host||!link)return false;
+          const parseRgb = s => (s.match(/\\d+/g)||[]).slice(0,3).map(Number);
+          const lum = ([R,G,B]) => [R,G,B].map(v=>{v/=255;return v<=0.03928?v/12.92:((v+0.055)/1.055)**2.4;})
+            .reduce((a,v,i)=>a+v*[0.2126,0.7152,0.0722][i],0);
+          const ratio = (a,b) => {const la=lum(a),lb=lum(b);return (Math.max(la,lb)+0.05)/(Math.min(la,lb)+0.05);};
+          const prev = host.getAttribute('data-theme');
+          host.setAttribute('data-theme','light');
+          const csL = getComputedStyle(link);
+          const rL = ratio(parseRgb(csL.color), parseRgb(csL.backgroundColor));
+          host.setAttribute('data-theme','dark');
+          const csD = getComputedStyle(link);
+          const rD = ratio(parseRgb(csD.color), parseRgb(csD.backgroundColor));
+          if(prev===null) host.removeAttribute('data-theme'); else host.setAttribute('data-theme', prev);
+          return rL >= 4.5 && rD >= 4.5;
+        })()""")
         cdp.call('Emulation.setDeviceMetricsOverride', {'width':1000, 'height':840, 'deviceScaleFactor':1, 'mobile':False})
     print('Picker keyboard and wheel regressions passed (document + ShadowRoot).')

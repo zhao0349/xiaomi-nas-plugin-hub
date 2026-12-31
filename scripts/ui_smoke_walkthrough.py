@@ -375,7 +375,13 @@ AUDIT_PROBE_JS = r"""
       const dot = op.querySelector('.hg-official-dot'), lbl = op.querySelector('.hg-official-normal-label'), btn = op.querySelector('.hg-official-count-btn');
       const deltas = [dot, lbl, btn].filter((n) => n && isBoxRendered(n)).map((n) => { const nr = n.getBoundingClientRect(); return Math.abs((nr.top + nr.height / 2) - pMid); });
       const bCs = btn ? getComputedStyle(btn) : null;
-      innerChecks.officialPillAlignment = { symmetricPadding: bCs ? Math.abs(parseFloat(bCs.paddingTop || '0') - parseFloat(bCs.paddingBottom || '0')) <= 0.1 : false, maxDeltaY: deltas.length ? Number(Math.max(...deltas).toFixed(2)) : 0 };
+      const bRect = btn && isBoxRendered(btn) ? btn.getBoundingClientRect() : null;
+      innerChecks.officialPillAlignment = {
+        symmetricPadding: bCs ? Math.abs(parseFloat(bCs.paddingTop || '0') - parseFloat(bCs.paddingBottom || '0')) <= 0.1 : false,
+        maxDeltaY: deltas.length ? Number(Math.max(...deltas).toFixed(2)) : 0,
+        countBtnWidth: bRect ? Number(bRect.width.toFixed(2)) : 0,
+        countBtnHeight: bRect ? Number(bRect.height.toFixed(2)) : 0,
+      };
     }
     const strips = [...root.querySelectorAll('.hg-status-strip')].filter((el) => isBoxRendered(el));
     if (strips.length > 0) {
@@ -494,13 +500,18 @@ def validate_expected_inner_checks(captures: list[dict[str, Any]]) -> list[str]:
         elif not sc.get("withinHorizontalBounds") or not sc.get("withinVerticalBounds") or float(sc.get("centerDeltaY", 999)) > 4.0:
             failures.append(f"01_pc_app_hub_light: invalid searchClearInside ({sc})")
 
-    for hub_screen in ("01_pc_app_hub_light", "01a_pc_app_hub_official_alert_light"):
+    for hub_screen in ("01_pc_app_hub_light", "01a_pc_app_hub_official_alert_light", "06_mobile_app_360_hub_light"):
         if (hi := get_inner(hub_screen)) is None:
             continue
         op = hi.get("officialPillAlignment")
         if not isinstance(op, dict):
             failures.append(f"{hub_screen}: missing officialPillAlignment probe")
-        elif not op.get("symmetricPadding") or float(op.get("maxDeltaY", 999)) > 2.0:
+        elif (
+            not op.get("symmetricPadding")
+            or float(op.get("maxDeltaY", 999)) > 2.0
+            or float(op.get("countBtnWidth", 0)) < 24.0
+            or float(op.get("countBtnHeight", 0)) < 24.0
+        ):
             failures.append(f"{hub_screen}: invalid officialPillAlignment ({op})")
 
     for dm in ("03_pc_app_shadow_dm_normal_light", "04_pc_app_shadow_dm_ups_emergency_dark", "04a_pc_app_shadow_dm_high_usage_light", "07_mobile_app_390_dm_ups_dark"):
@@ -671,15 +682,13 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 return 0, json.dumps({"ID": "99aa", "Names": "miot_central", "Image": "mi:2.4", "State": "running", "Status": "Up", "Ports": "host"}) + "\n" + json.dumps({"ID": "1122", "Names": "jellyfin-hw", "Image": "jellyfin:10", "State": "running", "Status": "Up", "Ports": "8096"}) + "\n", ""
             if v == "stats":
                 return 0, json.dumps({"Name": "miot_central", "CPUPerc": "0.8%", "MemUsage": "84MiB / 3.7GiB"}) + "\n", ""
-            if v == "inspect":
-                return 0, "99aa|always\n1122|unless-stopped\n", ""
             if v == "container" and sub == "inspect":
                 mounts = [{"Type": "volume", "Name": "jellyfin_config"}]
                 if cache_attached.is_set():
                     mounts.append({"Type": "volume", "Name": "unused_cache"})
                 return 0, "\n".join([
-                    json.dumps({"id": "99aa", "mounts": [{"Type": "volume", "Name": "miot_data"}], "networks": {"miot_internal": {"NetworkID": miot_nid}}}),
-                    json.dumps({"id": "1122", "mounts": mounts, "networks": {"bridge": {"NetworkID": bridge_nid}}}),
+                    json.dumps({"id": "99aa", "restartPolicy": "always", "mounts": [{"Type": "volume", "Name": "miot_data"}], "networks": {"miot_internal": {"NetworkID": miot_nid}}}),
+                    json.dumps({"id": "1122", "restartPolicy": "unless-stopped", "mounts": mounts, "networks": {"bridge": {"NetworkID": bridge_nid}}}),
                 ]) + "\n", ""
             if v == "volume":
                 with dk_lock:
@@ -1546,6 +1555,14 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             if nvr_engine.recording_root() != library:
                 raise AssertionError("NVR saved a different library than the selected folder")
 
+            cdp.eval_js("document.querySelector('[data-testid=\"nvr-tab-recordings\"]')?.click()")
+            nvr_recordings_ok = wait_u("Boolean(document.querySelector('[data-testid=\"nvr-recordings-view\"]'))", 5.0)
+            nvr_time_inputs_ok = bool(nvr_recordings_ok and cdp.eval_js("""(() => {
+              const inputs = [...document.querySelectorAll('[data-testid="nvr-recordings-view"] .hg-time-field input')]
+                .filter((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+              return inputs.length >= 6 && inputs.every((el) => { const r = el.getBoundingClientRect(); return r.width >= 24 && r.height >= 24; });
+            })()"""))
+
             set_env(390, 844, 3.0, True, "light")
             nav(app_url("nvr"), "[data-testid='nvr-workbench']"); set_theme("light")
             cdp.eval_js("document.querySelector('[data-testid=\"nvr-tab-playback\"]')?.click()")
@@ -1559,6 +1576,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 and nvr_cam_modal_closed
                 and nvr_folder_open
                 and nvr_folder_closed
+                and nvr_time_inputs_ok
                 and nvr_playback_ok
                 and nvr_cameras_ok
             )
