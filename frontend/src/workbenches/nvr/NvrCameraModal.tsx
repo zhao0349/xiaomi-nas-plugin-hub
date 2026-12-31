@@ -6,8 +6,11 @@ import {
   buildProbeCameraRequestBody,
   buildSaveCameraRequestBody,
   formatStreamProbeSummary,
+  mergePendingBatchOutcomes,
   resolveBatchDeviceCredentials,
   resolveRtspEditPasswordPolicy,
+  selectPendingBatchDevices,
+  type NvrBatchDeviceOutcome,
   type NvrCameraDraft,
   type NvrCameraItem,
   type NvrCameraProbed,
@@ -29,11 +32,6 @@ export interface NvrCameraModalProps {
 }
 
 type ModalMode = 'discover' | 'manual';
-
-interface BatchDeviceOutcome {
-  status: 'pending' | 'saved' | 'error';
-  message?: string;
-}
 
 function makeInitialDraft(cam: NvrCameraItem | null): NvrCameraDraft {
   if (!cam) {
@@ -88,8 +86,8 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // ONVIF discovery & Profile S resolution state
-  const [discovering, setDiscovering] = useState(false);
-  const [resolving, setResolving] = useState(false);
+  const [activeDiscoverMode, setActiveDiscoverMode] = useState<'lan' | 'range' | null>(null);
+  const [activeResolveMode, setActiveResolveMode] = useState<'single' | 'batch' | null>(null);
   const [hasScanned, setHasScanned] = useState(false);
   const [lastScanMode, setLastScanMode] = useState<'lan' | 'range' | null>(null);
   const [lastScannedHosts, setLastScannedHosts] = useState(0);
@@ -101,8 +99,11 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
   const [expandedCredIds, setExpandedCredIds] = useState<string[]>([]);
   const [discoverError, setDiscoverError] = useState<string | null>(null);
   const [resolvedSummary, setResolvedSummary] = useState<string | null>(null);
-  const [batchOutcomes, setBatchOutcomes] = useState<Record<string, BatchDeviceOutcome>>({});
+  const [batchOutcomes, setBatchOutcomes] = useState<Record<string, NvrBatchDeviceOutcome>>({});
   const ipRangeInputRef = useRef<HTMLInputElement>(null);
+
+  const discovering = activeDiscoverMode !== null;
+  const resolving = activeResolveMode !== null;
 
   useEffect(() => {
     if (isOpen) {
@@ -112,8 +113,8 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
       setErrorMsg(null);
       setProbing(false);
       setSaving(false);
-      setDiscovering(false);
-      setResolving(false);
+      setActiveDiscoverMode(null);
+      setActiveResolveMode(null);
       setHasScanned(false);
       setLastScanMode(null);
       setLastScannedHosts(0);
@@ -130,9 +131,15 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
   }, [isOpen, editingCamera]);
 
   const selectedDevices = useMemo(
-    () => devices.filter((dev) => selectedIds.includes(dev.id)),
-    [devices, selectedIds],
+    () => selectPendingBatchDevices(devices, selectedIds, batchOutcomes),
+    [devices, selectedIds, batchOutcomes],
   );
+  const hasBatchOutcomes = useMemo(
+    () => Object.keys(batchOutcomes).length > 0,
+    [batchOutcomes],
+  );
+  const useBatchAction =
+    selectedDevices.length > 1 || (selectedDevices.length > 0 && hasBatchOutcomes);
 
   const mainPolicy = useMemo(
     () =>
@@ -161,6 +168,9 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
   );
 
   const toggleSelectDevice = (deviceId: string, checked: boolean) => {
+    if (checked && batchOutcomes[deviceId]?.status === 'saved') {
+      return;
+    }
     setSelectedIds((prev) => {
       if (checked) {
         return prev.includes(deviceId) ? prev : [...prev, deviceId];
@@ -186,7 +196,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
       ipRangeInputRef.current?.focus();
       return;
     }
-    setDiscovering(true);
+    setActiveDiscoverMode(scanMode);
     try {
       const payload: Record<string, unknown> = { mode: scanMode };
       if (scanMode === 'range') {
@@ -208,11 +218,12 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
       setLastScanMode(scanMode);
       setLastScannedHosts(res.data.scannedHosts ?? 0);
       setBatchOutcomes({});
+      setExpandedCredIds([]);
       // Auto-select the first newly discovered (not already added) camera for quick single-click flow.
       const firstNew = found.find((d) => !d.alreadyAdded);
       setSelectedIds(firstNew ? [firstNew.id] : []);
     } finally {
-      setDiscovering(false);
+      setActiveDiscoverMode(null);
     }
   };
 
@@ -232,7 +243,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
       setDiscoverError('填写密码时必须同时填写 ONVIF 用户名');
       return;
     }
-    setResolving(true);
+    setActiveResolveMode('single');
     try {
       const payload: Record<string, unknown> = { xaddr: target.xaddr };
       if (creds.username) payload.username = creds.username;
@@ -257,13 +268,14 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
       );
       setMode('manual');
     } finally {
-      setResolving(false);
+      setActiveResolveMode(null);
     }
   };
 
   const handleBatchAdd = async () => {
     setDiscoverError(null);
-    if (selectedDevices.length === 0) {
+    const targets = selectedDevices;
+    if (targets.length === 0) {
       setDiscoverError('请先勾选需要批量添加的 ONVIF 摄像机');
       return;
     }
@@ -271,19 +283,16 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
       setDiscoverError('未获取到 NVR 服务上下文，无法批量添加');
       return;
     }
-    setResolving(true);
-    const initialOutcomes: Record<string, BatchDeviceOutcome> = {};
-    for (const dev of selectedDevices) {
-      initialOutcomes[dev.id] = { status: 'pending' };
-    }
-    setBatchOutcomes(initialOutcomes);
+    setActiveResolveMode('batch');
+    setBatchOutcomes((prev) => mergePendingBatchOutcomes(prev, targets));
 
     let savedCount = 0;
     let failedCount = 0;
     const savedHostSet = new Set<string>();
+    const savedCamerasById = new Map<string, NvrCameraItem>();
 
     try {
-      for (const dev of selectedDevices) {
+      for (const dev of targets) {
         const creds = resolveBatchDeviceCredentials(dev.id, sharedCreds, perDeviceCreds);
         if (creds.password && !creds.username) {
           failedCount += 1;
@@ -326,31 +335,44 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
           }));
           continue;
         }
+        const savedCamera = saveRes.data.camera;
         savedCount += 1;
         savedHostSet.add(dev.ip);
-        onSaved(saveRes.data.camera);
+        savedCamerasById.set(dev.id, savedCamera);
+        onSaved(savedCamera);
+        setSelectedIds((prev) => prev.filter((id) => id !== dev.id));
+        setExpandedCredIds((prev) => prev.filter((id) => id !== dev.id));
         setBatchOutcomes((prev) => ({
           ...prev,
-          [dev.id]: { status: 'saved', message: `已添加为「${saveRes.data!.camera!.name}」` },
+          [dev.id]: { status: 'saved', message: `已添加为「${savedCamera.name}」` },
         }));
       }
 
       if (savedHostSet.size > 0) {
         setDevices((prev) =>
-          prev.map((d) =>
-            savedHostSet.has(d.ip) ? { ...d, alreadyAdded: true } : d,
-          ),
+          prev.map((d) => {
+            const savedCamera = savedCamerasById.get(d.id);
+            if (savedCamera) {
+              return {
+                ...d,
+                alreadyAdded: true,
+                existingCameraId: savedCamera.id,
+                existingCameraName: savedCamera.name,
+              };
+            }
+            return savedHostSet.has(d.ip) ? { ...d, alreadyAdded: true } : d;
+          }),
         );
       }
       if (failedCount === 0 && savedCount > 0) {
         onClose();
       } else if (failedCount > 0) {
         setDiscoverError(
-          `批量添加完成：成功 ${savedCount} 台，失败 ${failedCount} 台。请检查失败设备的凭据或状态后重试。`,
+          `批量添加完成：成功 ${savedCount} 台，失败 ${failedCount} 台。已自动取消勾选成功项，请检查失败设备的凭据或状态后重试。`,
         );
       }
     } finally {
-      setResolving(false);
+      setActiveResolveMode(null);
     }
   };
 
@@ -467,7 +489,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                 >
                   取消
                 </button>
-                {selectedDevices.length > 1 ? (
+                {useBatchAction ? (
                   <button
                     type="button"
                     className="hg-btn hg-btn-primary"
@@ -475,7 +497,11 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                     disabled={busy}
                     data-testid="nvr-onvif-batch-add-btn"
                   >
-                    {resolving ? '正在批量添加…' : `批量解析并添加（${selectedDevices.length} 台）`}
+                    {activeResolveMode === 'batch'
+                      ? '正在批量添加…'
+                      : hasBatchOutcomes
+                        ? `重试失败项（${selectedDevices.length} 台）`
+                        : `批量解析并添加（${selectedDevices.length} 台）`}
                   </button>
                 ) : (
                   <button
@@ -485,7 +511,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                     disabled={busy || selectedDevices.length === 0}
                     data-testid="nvr-onvif-resolve-btn"
                   >
-                    {resolving ? '正在解析码流…' : '解析 ONVIF 码流并填入'}
+                    {activeResolveMode === 'single' ? '正在解析码流…' : '解析 ONVIF 码流并填入'}
                   </button>
                 )}
               </div>
@@ -571,7 +597,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                   disabled={busy}
                   data-testid="nvr-onvif-lan-scan-btn"
                 >
-                  {discovering && lastScanMode !== 'range' ? '正在扫描局域网…' : '扫描局域网（ONVIF）'}
+                  {activeDiscoverMode === 'lan' ? '正在扫描局域网…' : '扫描局域网（ONVIF）'}
                 </button>
                 <div className="hg-nvr-discover-range">
                   <input
@@ -592,7 +618,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                     disabled={busy}
                     data-testid="nvr-onvif-range-scan-btn"
                   >
-                    {discovering && lastScanMode === 'range' ? '扫描中…' : '扫描 IP 段'}
+                    {activeDiscoverMode === 'range' ? '扫描中…' : '扫描 IP 段'}
                   </button>
                 </div>
               </div>
@@ -614,10 +640,17 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                 </div>
                 <div className="hg-nvr-device-list" data-testid="nvr-onvif-device-list">
                   {devices.map((dev) => {
-                    const checked = selectedIds.includes(dev.id);
                     const outcome = batchOutcomes[dev.id];
+                    const isSavedInBatch = outcome?.status === 'saved';
+                    const checked = !isSavedInBatch && selectedIds.includes(dev.id);
                     const credsExpanded = expandedCredIds.includes(dev.id);
                     const customCreds = perDeviceCreds[dev.id] ?? { username: '', password: '' };
+                    const displayTitle = dev.name || `ONVIF ${dev.ip}`;
+                    const showPerDeviceCreds =
+                      checked &&
+                      (selectedDevices.length > 1 ||
+                        hasBatchOutcomes ||
+                        Boolean(customCreds.username || customCreds.password));
                     const subtitleParts = [
                       dev.manufacturer,
                       dev.model && dev.model !== dev.name ? dev.model : '',
@@ -635,15 +668,17 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                               id={`nvr-onvif-dev-${dev.ip}-${dev.port}`}
                               checked={checked}
                               onChange={(nextChecked) => toggleSelectDevice(dev.id, nextChecked)}
-                              label=""
-                              disabled={busy}
+                              className="hg-nvr-device-check"
+                              label={
+                                <span className="hg-nvr-device-info">
+                                  <span className="hg-nvr-device-title">{displayTitle}</span>
+                                  <span className="hg-nvr-device-meta hg-tabular-nums">
+                                    {subtitleParts.join(' · ')}
+                                  </span>
+                                </span>
+                              }
+                              disabled={busy || isSavedInBatch}
                             />
-                            <div className="hg-nvr-device-info">
-                              <span className="hg-nvr-device-title">{dev.name || `ONVIF ${dev.ip}`}</span>
-                              <span className="hg-nvr-device-meta hg-tabular-nums">
-                                {subtitleParts.join(' · ')}
-                              </span>
-                            </div>
                           </div>
                           <div className="hg-nvr-device-badges">
                             <span className="hg-nvr-device-badge">
@@ -663,7 +698,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                             {outcome?.status === 'error' ? (
                               <span className="hg-nvr-device-badge is-error">{outcome.message || '失败'}</span>
                             ) : null}
-                            {selectedDevices.length > 1 && checked ? (
+                            {showPerDeviceCreds ? (
                               <button
                                 type="button"
                                 className="hg-btn hg-btn-sm"
@@ -676,7 +711,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                           </div>
                         </div>
 
-                        {selectedDevices.length > 1 && checked && credsExpanded ? (
+                        {showPerDeviceCreds && credsExpanded ? (
                           <div className="hg-nvr-per-device-creds hg-wb-grid-2">
                             <div>
                               <label className="hg-field-label" htmlFor={`nvr-onvif-user-${dev.ip}`}>

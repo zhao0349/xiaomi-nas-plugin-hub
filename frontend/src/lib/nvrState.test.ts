@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   NVR_LIVE_QUALITY_STORAGE_KEY,
+  applyBatchDeviceOutcome,
   applyLiveAudioModeSelection,
   applyLiveTransportModeSelection,
   applyOnvifResolveToDraft,
@@ -9,7 +10,9 @@ import {
   buildNvrWebSocketUrl,
   buildProbeCameraRequestBody,
   buildSaveCameraRequestBody,
+  mergePendingBatchOutcomes,
   resolveBatchDeviceCredentials,
+  selectPendingBatchDevices,
   findNextSegmentAfter,
   formatClockTime,
   isNvrQualityMode,
@@ -1785,4 +1788,77 @@ test('resolveBatchDeviceCredentials prefers per-device overrides and falls back 
     username: 'operator',
     password: 'custom-pass',
   });
+});
+
+test('batch partial failure preserves saved outcomes, removes succeeded items, and retries only failed items', () => {
+  const devices = [
+    {
+      id: 'dev-a',
+      ip: '192.168.31.125',
+      port: 80,
+      xaddr: 'http://192.168.31.125/onvif/device_service',
+      name: 'Cam A',
+      manufacturer: 'BrandA',
+      model: 'ModelA',
+      hardware: 'ModelA',
+      source: 'ws-discovery',
+      alreadyAdded: false,
+      existingCameraId: null,
+      existingCameraName: null,
+    },
+    {
+      id: 'dev-b',
+      ip: '192.168.31.126',
+      port: 8000,
+      xaddr: 'http://192.168.31.126:8000/onvif/device_service',
+      name: 'Cam B',
+      manufacturer: 'BrandB',
+      model: 'ModelB',
+      hardware: 'ModelB',
+      source: 'ws-discovery',
+      alreadyAdded: false,
+      existingCameraId: null,
+      existingCameraName: null,
+    },
+  ];
+
+  // Attempt 1: both A and B are selected.
+  let selectedIds = ['dev-a', 'dev-b'];
+  let outcomes = mergePendingBatchOutcomes({}, selectPendingBatchDevices(devices, selectedIds, {}));
+  assert.equal(outcomes['dev-a']?.status, 'pending');
+  assert.equal(outcomes['dev-b']?.status, 'pending');
+
+  // A succeeds -> removed from selectedIds, outcome preserved.
+  const afterA = applyBatchDeviceOutcome(selectedIds, outcomes, 'dev-a', {
+    status: 'saved',
+    message: '已添加为「Cam A」',
+  });
+  selectedIds = afterA.selectedIds;
+  outcomes = afterA.outcomes;
+
+  // B fails -> stays in selectedIds with error outcome.
+  const afterB = applyBatchDeviceOutcome(selectedIds, outcomes, 'dev-b', {
+    status: 'error',
+    message: '认证失败',
+  });
+  selectedIds = afterB.selectedIds;
+  outcomes = afterB.outcomes;
+
+  assert.deepEqual(selectedIds, ['dev-b']);
+  assert.equal(outcomes['dev-a']?.status, 'saved');
+  assert.equal(outcomes['dev-b']?.status, 'error');
+
+  // Attempt 2 (retry): pending set contains ONLY B, and merging pending preserves A's saved outcome.
+  const retryTargets = selectPendingBatchDevices(devices, selectedIds, outcomes);
+  assert.deepEqual(retryTargets.map((d) => d.id), ['dev-b']);
+  const retryOutcomes = mergePendingBatchOutcomes(outcomes, retryTargets);
+  assert.equal(retryOutcomes['dev-a']?.status, 'saved');
+  assert.equal(retryOutcomes['dev-a']?.message, '已添加为「Cam A」');
+  assert.equal(retryOutcomes['dev-b']?.status, 'pending');
+
+  // Even if dev-a were still in selectedIds, selectPendingBatchDevices excludes saved items.
+  assert.deepEqual(
+    selectPendingBatchDevices(devices, ['dev-a', 'dev-b'], outcomes).map((d) => d.id),
+    ['dev-b'],
+  );
 });

@@ -420,6 +420,53 @@ export function resolveBatchDeviceCredentials(
   };
 }
 
+export interface NvrBatchDeviceOutcome {
+  status: 'pending' | 'saved' | 'error';
+  message?: string;
+}
+
+export function selectPendingBatchDevices(
+  devices: readonly NvrDiscoveredCamera[],
+  selectedIds: readonly string[],
+  outcomes: Readonly<Record<string, NvrBatchDeviceOutcome>>,
+): NvrDiscoveredCamera[] {
+  return devices.filter(
+    (dev) => selectedIds.includes(dev.id) && outcomes[dev.id]?.status !== 'saved',
+  );
+}
+
+export function mergePendingBatchOutcomes(
+  prevOutcomes: Readonly<Record<string, NvrBatchDeviceOutcome>>,
+  pendingDevices: readonly Pick<NvrDiscoveredCamera, 'id'>[],
+): Record<string, NvrBatchDeviceOutcome> {
+  const next: Record<string, NvrBatchDeviceOutcome> = { ...prevOutcomes };
+  for (const dev of pendingDevices) {
+    next[dev.id] = { status: 'pending' };
+  }
+  return next;
+}
+
+export function applyBatchDeviceOutcome(
+  selectedIds: readonly string[],
+  outcomes: Readonly<Record<string, NvrBatchDeviceOutcome>>,
+  deviceId: string,
+  outcome: NvrBatchDeviceOutcome,
+): {
+  selectedIds: string[];
+  outcomes: Record<string, NvrBatchDeviceOutcome>;
+} {
+  return {
+    selectedIds:
+      outcome.status === 'saved'
+        ? selectedIds.filter((id) => id !== deviceId)
+        : [...selectedIds],
+    outcomes: {
+      ...outcomes,
+      [deviceId]: outcome,
+    },
+  };
+}
+
 function cleanSafeRelativeMediaPath(rawPath: string): string {
   const trimmed = String(rawPath || '').trim();
   if (

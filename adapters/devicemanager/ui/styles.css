@@ -6138,6 +6138,11 @@ html {
   flex: 1 1 220px;
 }
 
+.hg-nvr-device-check {
+  width: 100%;
+  min-width: 0;
+}
+
 .hg-nvr-device-info {
   display: flex;
   flex-direction: column;
