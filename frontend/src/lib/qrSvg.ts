@@ -87,17 +87,7 @@ function rsRemainder(data: Uint8Array, ecCount: number): Uint8Array {
   return work.slice(data.length);
 }
 
-function encodeUtf8Bytes(text: string): Uint8Array {
-  if (typeof TextEncoder !== 'undefined') {
-    return new TextEncoder().encode(text);
-  }
-  const encoded = unescape(encodeURIComponent(text));
-  const out = new Uint8Array(encoded.length);
-  for (let i = 0; i < encoded.length; i++) {
-    out[i] = encoded.charCodeAt(i);
-  }
-  return out;
-}
+const UTF8_ENCODER = new TextEncoder();
 
 function chooseVersion(byteLen: number): number | null {
   for (let v = 1; v <= 10; v++) {
@@ -455,7 +445,7 @@ export function encodeQrMatrix(text: string): boolean[][] | null {
   if (!text) {
     return null;
   }
-  const bytes = encodeUtf8Bytes(text);
+  const bytes = UTF8_ENCODER.encode(text);
   const version = chooseVersion(bytes.length);
   if (version === null) {
     return null;
