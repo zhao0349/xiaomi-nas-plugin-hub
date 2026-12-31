@@ -147,17 +147,62 @@ class RefactorGateTest(unittest.TestCase):
         self._write("package-lock.json", self._lines(3000, prefix="{} // "))
         self._write("scripts/nvr-motion-eval/vibe/vibe.c", self._lines(1500, prefix="// "))
         self._write("adapters/webdav/licenses/NOTICE.txt", self._lines(2000, prefix="notice "))
+        self._write("adapters/songloft/licenses/MIOT-THIRD-PARTY-NOTICES.txt", self._lines(2000, prefix="notice "))
+        self._write("adapters/nvr/licenses/GO-DEPENDENCIES.txt", self._lines(2000, prefix="dep "))
+        self._write("adapters/songloft/licenses/LICENSE.Songloft", self._lines(1200, prefix="lic "))
+        self._write("companion/pcbackup/licenses/CPython-incorporated.rst", self._lines(1200, prefix="rst "))
+        self._write("scripts/nvr-motion-eval/licenses/annotation-AGPL-3.0.txt", self._lines(1200, prefix="agpl "))
         excluded_ok = self._commit("excluded generated")
         self.assertEqual(gate.evaluate_refs(self.repo, base, excluded_ok), [])
 
-        # Hand-authored files under hub/web and adapters/*/ui are still enforced.
+        # Hand-authored files under hub/web, adapters/*/ui, and maintained docs under licenses/ are enforced.
         self._write("hub/web/app.js", self._lines(1001, prefix="// "))
         self._write("adapters/dockerctl/ui/custom.js", self._lines(1001, prefix="// "))
-        handwritten_bad = self._commit("handwritten ui")
+        self._write("adapters/songloft/licenses/BUILD.md", self._lines(501, prefix="doc "))
+        handwritten_bad = self._commit("handwritten ui and build doc")
         errors = gate.evaluate_refs(self.repo, excluded_ok, handwritten_bad)
-        self.assertEqual(len(errors), 2)
+        self.assertEqual(len(errors), 3)
         self.assertTrue(any("hub/web/app.js" in e for e in errors))
         self.assertTrue(any("adapters/dockerctl/ui/custom.js" in e for e in errors))
+        self.assertTrue(any("adapters/songloft/licenses/BUILD.md" in e and "limit 500" in e for e in errors))
+
+    def test_first_parent_chain_preserves_tightened_intermediate_baseline(self) -> None:
+        self._write("hub/big.py", self._lines(1200))
+        base = self._commit("base 1200")
+
+        # Commit 1 shrinks below default 1000-line limit, permanently tightening the baseline.
+        self._write("hub/big.py", self._lines(950))
+        c1 = self._commit("shrink to 950")
+
+        # Commit 2 grows back to 1100 in the same push batch.
+        self._write("hub/big.py", self._lines(1100))
+        c2 = self._commit("regrow to 1100")
+
+        # Endpoint-only comparison misses the tightened intermediate baseline, while first-parent chain catches it.
+        self.assertEqual(gate.evaluate_refs(self.repo, base, c2), [])
+        chain_errors = gate.evaluate_first_parent_chain(self.repo, base, c2)
+        self.assertEqual(len(chain_errors), 1)
+        self.assertIn("hub/big.py", chain_errors[0])
+        self.assertIn("lines 950 -> 1100 (allowed <= 1000)", chain_errors[0])
+
+        # Monotonically shrinking multi-commit push passes first-parent chain check.
+        _git(self.repo, "checkout", "-B", "monotonic-ok", base)
+        self._write("hub/big.py", self._lines(1050))
+        self._commit("shrink to 1050")
+        self._write("hub/big.py", self._lines(950))
+        ok_tip = self._commit("shrink to 950")
+        self.assertEqual(gate.evaluate_first_parent_chain(self.repo, base, ok_tip), [])
+
+        # Merge commit on first-parent chain compares against its first parent only.
+        _git(self.repo, "checkout", "-B", "side", ok_tip)
+        self._write("hub/side.py", self._lines(1100))
+        self._commit("side temporary oversized")
+        self._write("hub/side.py", self._lines(200))
+        side_tip = self._commit("side cleaned up")
+        _git(self.repo, "checkout", "monotonic-ok")
+        _git(self.repo, "merge", "--no-ff", side_tip, "-m", "merge side")
+        merged_tip = _git(self.repo, "rev-parse", "HEAD")
+        self.assertEqual(gate.evaluate_first_parent_chain(self.repo, base, merged_tip), [])
 
     def test_hub_services_new_file_and_import_boundary_ratchet(self) -> None:
         self._write("hub/__init__.py", "")

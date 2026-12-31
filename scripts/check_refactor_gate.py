@@ -26,13 +26,14 @@ EXACT_EXCLUDED_PATHS = frozenset({
     "hub/web/assets/react.LICENSE.txt",
     "hub/web/styles.css",
     "adapters/nvr/ui/assets/mpegts.js.LICENSE.txt",
+    "companion/pcbackup/licenses/CPython-incorporated.rst",
+    "scripts/nvr-motion-eval/licenses/annotation-AGPL-3.0.txt",
     "package-lock.json",
     "upstreams.lock.json",
 })
 
 EXCLUDED_PREFIXES = (
     "scripts/nvr-motion-eval/vibe/",
-    "scripts/nvr-motion-eval/licenses/",
 )
 
 VITE_PLUGIN_UI_RE = re.compile(
@@ -46,7 +47,14 @@ VITE_PLUGIN_UI_RE = re.compile(
     r")$"
 )
 
-LICENSE_DIR_RE = re.compile(r"^(?:adapters|companion)/[^/]+/licenses/")
+LICENSE_FILE_RE = re.compile(
+    r"^(?:adapters|companion)/[^/]+/licenses/"
+    r"(?:"
+    r"(?:LICENSE|NOTICE|COPYING)(?:[._-][^/]*)?"
+    r"|[^/]+[-_](?:LICENSE|NOTICES?|COPYING|DEPENDENCIES)(?:\.[^/]+)?"
+    r")$",
+    re.IGNORECASE,
+)
 TEST_NAME_RE = re.compile(r"(?:^test_.*\.py$|\.(?:test|spec)\.[^.]+$)")
 WILDCARD_CHARS = ("*", "?", "[")
 
@@ -150,7 +158,7 @@ def is_excluded_path(path: str) -> bool:
         return True
     if path.startswith(EXCLUDED_PREFIXES):
         return True
-    if LICENSE_DIR_RE.match(path):
+    if LICENSE_FILE_RE.match(path):
         return True
     match = VITE_PLUGIN_UI_RE.match(path)
     if match:
@@ -601,6 +609,67 @@ def evaluate_refs(repo: Path, base_ref: str, cand_ref: str) -> list[str]:
     return errors
 
 
+def _rev_parse(repo: Path, ref: str) -> str:
+    return _run_git(repo, ["rev-parse", f"{ref}^{{commit}}"]).decode("ascii").strip()
+
+
+def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
+    proc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", ancestor, descendant],
+        cwd=repo,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
+def _first_parent_pairs(repo: Path, base_ref: str, cand_ref: str) -> list[tuple[str, str]]:
+    base_sha = _rev_parse(repo, base_ref)
+    cand_sha = _rev_parse(repo, cand_ref)
+    if base_sha == cand_sha:
+        return []
+    if not _is_ancestor(repo, base_sha, cand_sha):
+        return [(base_ref, cand_ref)]
+
+    raw = _run_git(repo, ["rev-list", "--first-parent", "--reverse", f"{base_sha}..{cand_sha}"])
+    commits = [line.strip() for line in raw.decode("ascii").splitlines() if line.strip()]
+    if not commits:
+        return []
+
+    first_parent_raw = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{commits[0]}^1"],
+        cwd=repo,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if first_parent_raw.returncode != 0 or first_parent_raw.stdout.decode("ascii").strip() != base_sha:
+        return [(base_ref, cand_ref)]
+
+    pairs: list[tuple[str, str]] = []
+    prev = base_sha
+    for commit in commits:
+        pairs.append((prev, commit))
+        prev = commit
+    return pairs
+
+
+def evaluate_first_parent_chain(repo: Path, base_ref: str, cand_ref: str) -> list[str]:
+    pairs = _first_parent_pairs(repo, base_ref, cand_ref)
+    if not pairs:
+        return []
+    if len(pairs) == 1:
+        return evaluate_refs(repo, pairs[0][0], pairs[0][1])
+
+    errors: list[str] = []
+    for prev_ref, next_ref in pairs:
+        step_errors = evaluate_refs(repo, prev_ref, next_ref)
+        prefix = f"[{prev_ref[:7]}..{next_ref[:7]}] "
+        errors.extend(f"{prefix}{err}" for err in step_errors)
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Check monotonic file-size limits and static import boundaries between two git refs."
@@ -608,10 +677,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", type=Path, default=REPO_ROOT, help="Path to git repository root.")
     parser.add_argument("--base", required=True, help="Baseline git ref (target base SHA or parent commit).")
     parser.add_argument("--candidate", default="HEAD", help="Candidate git ref (default: HEAD).")
+    parser.add_argument(
+        "--first-parent-chain",
+        action="store_true",
+        help="Evaluate each consecutive commit pair along the first-parent chain from --base to --candidate.",
+    )
     args = parser.parse_args(argv)
 
     try:
-        errors = evaluate_refs(args.repo.resolve(), args.base, args.candidate)
+        repo = args.repo.resolve()
+        if args.first_parent_chain:
+            errors = evaluate_first_parent_chain(repo, args.base, args.candidate)
+        else:
+            errors = evaluate_refs(repo, args.base, args.candidate)
     except Exception as exc:
         print(f"Refactor gate error: {exc}", file=sys.stderr)
         return 2
@@ -622,7 +700,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print(f"Refactor gate passed ({args.base} -> {args.candidate}).")
+    mode = " (first-parent chain)" if args.first_parent_chain else ""
+    print(f"Refactor gate passed ({args.base} -> {args.candidate}){mode}.")
     return 0
 
 

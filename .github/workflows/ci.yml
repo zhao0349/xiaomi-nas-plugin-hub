@@ -215,6 +215,7 @@ jobs:
       - name: Check file-size and import-boundary ratchet
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
           BEFORE: ${{ github.event.before }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -231,7 +232,11 @@ jobs:
             echo "Skipping refactor gate: no parent/base commit available."
             exit 0
           fi
-          python3 scripts/check_refactor_gate.py --base "$base" --candidate HEAD
+          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == "refs/heads/refactor" ]]; then
+            python3 scripts/check_refactor_gate.py --base "$base" --candidate HEAD --first-parent-chain
+          else
+            python3 scripts/check_refactor_gate.py --base "$base" --candidate HEAD
+          fi
 
       - name: Scan documentation changes with the release privacy rules
         if: steps.scope.outputs.docs_only == 'true'
