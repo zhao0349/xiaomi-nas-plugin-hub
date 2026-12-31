@@ -4,6 +4,8 @@ import {
   acceptChannelResponse,
   canStartChannelPoll,
   completeChannelRequest,
+  createDefaultAlertRules,
+  createDefaultSmartSchedule,
   createPollingSequenceTracker,
   deriveDockerContainerModel,
   deriveDockerHeaderLabel,
@@ -12,19 +14,30 @@ import {
   deriveUpsPanelModel,
   formatBytes,
   formatRateBps,
+  formatRemainingDurationZh,
   formatUptimeZh,
   formatWallClockTime,
   invalidateChannelInFlight,
   issueChannelRequest,
   shouldReportChannelError,
+  type AlertRulesConfig,
+  type AlertsPayload,
+  type AlertSummaryPayload,
   type DockerContainerItem,
   type HistoryMetricKey,
   type HistoryPoint,
   type PollingSequenceState,
   type SmartDriveItem,
+  type SmartScheduleConfig,
+  type SmartScheduleFrequency,
+  type SmartTestsPayload,
+  type SmartTestSummaryPayload,
   type UpsSnapshot,
 } from './lib/deviceManagerState';
+import { AdaptivePicker } from './components/AdaptivePicker';
+import { HyperGlassCheckbox } from './components/HyperGlassCheckbox';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
+import { HyperGlassNumberInput } from './components/HyperGlassNumberInput';
 import { InteractiveChart } from './components/InteractiveChart';
 import { NotificationBell } from './components/NotificationBell';
 import {
@@ -110,6 +123,8 @@ export interface LiveSnapshotPayload {
     };
   };
   ups?: UpsSnapshot;
+  alertSummary?: AlertSummaryPayload;
+  smartTestSummary?: SmartTestSummaryPayload;
 }
 
 export interface DetailsSnapshotPayload {
@@ -142,6 +157,8 @@ export interface DetailsSnapshotPayload {
     maxPoints: number;
     points: HistoryPoint[];
   };
+  smartTests?: SmartTestsPayload;
+  alerts?: AlertsPayload;
 }
 
 export type UpsPolicySyncState = 'idle' | 'submitting' | 'reconciling' | 'unconfirmed';
@@ -958,6 +975,23 @@ export const DeviceManagerWorkbench: React.FC<{
   const [pageHidden, setPageHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? Boolean(document.hidden) : false,
   );
+  const [smartActionBusy, setSmartActionBusy] = useState<Record<string, boolean>>({});
+  const [pendingWakeConfirm, setPendingWakeConfirm] = useState<{
+    device: string;
+    action: 'short' | 'long';
+  } | null>(null);
+  const [schedulerOpen, setSchedulerOpen] = useState<boolean>(false);
+  const [scheduleDraft, setScheduleDraft] = useState<SmartScheduleConfig>(() =>
+    createDefaultSmartSchedule(),
+  );
+  const [scheduleDirty, setScheduleDirty] = useState<boolean>(false);
+  const [scheduleSaving, setScheduleSaving] = useState<boolean>(false);
+  const [alertRulesOpen, setAlertRulesOpen] = useState<boolean>(false);
+  const [alertDraft, setAlertDraft] = useState<AlertRulesConfig>(() =>
+    createDefaultAlertRules(),
+  );
+  const [alertDirty, setAlertDirty] = useState<boolean>(false);
+  const [alertSaving, setAlertSaving] = useState<boolean>(false);
 
   const controllerRef = useRef<DeviceManagerRuntimeController | null>(null);
   const showToast = useToast();
@@ -1036,6 +1070,135 @@ export const DeviceManagerWorkbench: React.FC<{
     },
     [upsMutating],
   );
+
+  // Sync draft configs from server details unless user has unsaved local edits
+  useEffect(() => {
+    if (details?.smartTests?.schedule && !scheduleDirty) {
+      setScheduleDraft(details.smartTests.schedule);
+    }
+  }, [details?.smartTests?.schedule, scheduleDirty]);
+
+  useEffect(() => {
+    if (details?.alerts?.rules && !alertDirty) {
+      setAlertDraft(details.alerts.rules);
+    }
+  }, [details?.alerts?.rules, alertDirty]);
+
+  const postAuthenticatedJson = useCallback(
+    async (relPath: string, payload: unknown): Promise<{ status: number; ok: boolean; body: Record<string, unknown> | null }> => {
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      };
+      if (sessionToken) {
+        headers['X-DeviceManager-Session'] = sessionToken;
+      }
+      if (csrfToken) {
+        headers['X-CSRF-Token'] = csrfToken;
+      }
+      const resp = await fetch(buildApiUrl(basePath, relPath, context?.assetBase), {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers,
+        body: JSON.stringify(payload),
+      });
+      const body = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+      return { status: resp.status, ok: resp.ok, body };
+    },
+    [basePath, context?.assetBase, csrfToken, sessionToken],
+  );
+
+  const handleSmartTestAction = useCallback(
+    async (device: string, action: 'short' | 'long' | 'abort', options?: { confirmWake?: boolean; isStandby?: boolean }) => {
+      if (action !== 'abort' && options?.isStandby && !options?.confirmWake) {
+        setPendingWakeConfirm({ device, action });
+        return;
+      }
+      setSmartActionBusy((prev) => ({ ...prev, [device]: true }));
+      try {
+        const res = await postAuthenticatedJson('api/smart/test', {
+          device,
+          action,
+          ...(action !== 'abort' ? { confirmWake: Boolean(options?.confirmWake) } : {}),
+        });
+        if (res.status === 409 && res.body?.errorCode === 'STANDBY_CONFIRM_REQUIRED' && action !== 'abort') {
+          setPendingWakeConfirm({ device, action });
+          showToast(String(res.body?.error || '目标硬盘处于休眠状态，请确认唤醒后继续'));
+          return;
+        }
+        if (!res.ok || res.body?.ok !== true) {
+          throw new Error(String(res.body?.error || `SMART 自检操作失败 (${res.status})`));
+        }
+        setPendingWakeConfirm((prev) => (prev?.device === device ? null : prev));
+        if (res.body?.smartTests) {
+          const nextSmartTests = res.body.smartTests as SmartTestsPayload;
+          setDetails((prev) => (prev ? { ...prev, smartTests: nextSmartTests } : prev));
+        }
+        showToast(
+          action === 'abort'
+            ? `已中止 ${device} 的 SMART 自检`
+            : `已启动 ${device} SMART ${action === 'short' ? '快速' : '扩展'}自检`,
+        );
+        void controllerRef.current?.fetchDetails({ force: true });
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'SMART 自检操作失败');
+      } finally {
+        setSmartActionBusy((prev) => ({ ...prev, [device]: false }));
+      }
+    },
+    [postAuthenticatedJson, showToast],
+  );
+
+  const handleSaveSchedule = useCallback(async () => {
+    setScheduleSaving(true);
+    try {
+      const res = await postAuthenticatedJson('api/smart/schedule', {
+        quick: scheduleDraft.quick,
+        extended: scheduleDraft.extended,
+        skipStandby: scheduleDraft.skipStandby,
+        devices: scheduleDraft.devices,
+      });
+      if (!res.ok || res.body?.ok !== true) {
+        throw new Error(String(res.body?.error || `保存定时自检计划失败 (${res.status})`));
+      }
+      setScheduleDirty(false);
+      if (res.body?.smartTests) {
+        const nextSmartTests = res.body.smartTests as SmartTestsPayload;
+        setDetails((prev) => (prev ? { ...prev, smartTests: nextSmartTests } : prev));
+      }
+      showToast('已保存 SMART 定时自检计划');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '保存定时自检计划失败');
+    } finally {
+      setScheduleSaving(false);
+    }
+  }, [postAuthenticatedJson, scheduleDraft, showToast]);
+
+  const handleSaveAlertRules = useCallback(async () => {
+    setAlertSaving(true);
+    try {
+      const res = await postAuthenticatedJson('api/alerts/rules', alertDraft);
+      if (!res.ok || res.body?.ok !== true) {
+        throw new Error(String(res.body?.error || `保存告警规则失败 (${res.status})`));
+      }
+      setAlertDirty(false);
+      if (res.body?.alerts) {
+        const nextAlerts = res.body.alerts as AlertsPayload;
+        setDetails((prev) => (prev ? { ...prev, alerts: nextAlerts } : prev));
+      }
+      showToast('已保存硬件告警规则');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '保存告警规则失败');
+    } finally {
+      setAlertSaving(false);
+    }
+  }, [alertDraft, postAuthenticatedJson, showToast]);
+
+  const activeSmartTests = details?.smartTests?.active ?? {};
+  const smartTestHistory = details?.smartTests?.history ?? [];
+  const activeAlerts = live?.alertSummary?.activeAlerts ?? details?.alerts?.activeAlerts ?? [];
+  const recentAlertEvents = details?.alerts?.recentEvents ?? [];
 
   const [, refreshUpsClock] = useState(0);
   const { ups: upsSample, sampledAtMs: upsSampleAt, stale: upsStale, expiresAt } =
@@ -1540,9 +1703,20 @@ export const DeviceManagerWorkbench: React.FC<{
                 <h2 className="hg-dm-panel-title">物理硬盘与 SMART 健康（休眠保护）</h2>
               </div>
             </div>
-            <span id="drivesMeta" className="hg-dm-cache-tag tabular-nums">
-              {drivesHeaderLabel}
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span id="drivesMeta" className="hg-dm-cache-tag tabular-nums">
+                {drivesHeaderLabel}
+              </span>
+              <button
+                type="button"
+                id="smartSchedulerToggle"
+                className="hg-dm-btn-sm"
+                aria-expanded={schedulerOpen}
+                onClick={() => setSchedulerOpen((v) => !v)}
+              >
+                {schedulerOpen ? '收起定时计划' : '定时自检计划'}
+              </button>
+            </div>
           </div>
 
           <div id="drivesList" className="hg-dm-drives-grid">
@@ -1555,7 +1729,13 @@ export const DeviceManagerWorkbench: React.FC<{
                     : '暂无匹配的物理磁盘'}
               </div>
             ) : (
-              driveModels.map((drv) => (
+              driveModels.map((drv) => {
+                const activeTest = activeSmartTests[drv.device];
+                const driveHistory = smartTestHistory.filter((h) => h.device === drv.device).slice(0, 3);
+                const isBusy = Boolean(smartActionBusy[drv.device]);
+                const wakeConfirm =
+                  pendingWakeConfirm && pendingWakeConfirm.device === drv.device ? pendingWakeConfirm : null;
+                return (
                 <article
                   key={drv.device}
                   className={`hg-dm-drive-card${drv.standby ? ' is-standby' : ''}`}
@@ -1612,10 +1792,272 @@ export const DeviceManagerWorkbench: React.FC<{
                       </div>
                     </div>
                   )}
+
+                  {activeTest && (
+                    <div className="hg-dm-test-progress">
+                      <div className="hg-dm-test-progress-head tabular-nums">
+                        <strong>
+                          正在执行 {activeTest.testType === 'short' ? '快速自检' : '扩展自检'}（{activeTest.progressPercent}%）
+                        </strong>
+                        <span>预计剩余 {formatRemainingDurationZh(activeTest.remainingSec)}</span>
+                      </div>
+                      <ProgressBar
+                        ariaLabel={`${drv.device} SMART 自检进度`}
+                        spec={{
+                          kind: 'task',
+                          percent: activeTest.progressPercent,
+                          phase: 'running',
+                        }}
+                      />
+                    </div>
+                  )}
+
+                  {wakeConfirm && (
+                    <div className="hg-dm-wake-confirm" role="alert">
+                      <span>
+                        硬盘 {drv.device} 当前处于休眠态。启动{wakeConfirm.action === 'short' ? '快速' : '扩展'}自检将唤醒磁盘，是否确认继续？
+                      </span>
+                      <div className="hg-dm-wake-confirm-actions">
+                        <button
+                          type="button"
+                          className="hg-dm-btn-sm is-primary"
+                          disabled={isBusy}
+                          onClick={() =>
+                            void handleSmartTestAction(drv.device, wakeConfirm.action, {
+                              confirmWake: true,
+                              isStandby: drv.standby,
+                            })
+                          }
+                        >
+                          确认唤醒并开始自检
+                        </button>
+                        <button
+                          type="button"
+                          className="hg-dm-btn-sm"
+                          disabled={isBusy}
+                          onClick={() => setPendingWakeConfirm(null)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="hg-dm-drive-actions">
+                    {activeTest ? (
+                      <button
+                        type="button"
+                        className="hg-dm-btn-sm is-danger"
+                        disabled={isBusy}
+                        onClick={() => void handleSmartTestAction(drv.device, 'abort')}
+                      >
+                        中止自检
+                      </button>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="hg-dm-btn-sm"
+                          disabled={isBusy}
+                          onClick={() =>
+                            void handleSmartTestAction(drv.device, 'short', { isStandby: drv.standby })
+                          }
+                        >
+                          快速自检
+                        </button>
+                        <button
+                          type="button"
+                          className="hg-dm-btn-sm"
+                          disabled={isBusy}
+                          onClick={() =>
+                            void handleSmartTestAction(drv.device, 'long', { isStandby: drv.standby })
+                          }
+                        >
+                          扩展自检
+                        </button>
+                      </>
+                    )}
+                  </div>
+
+                  {driveHistory.length > 0 && (
+                    <div className="hg-dm-test-history tabular-nums">
+                      <strong>近期自检记录</strong>
+                      {driveHistory.map((item) => (
+                        <div key={item.id} className="hg-dm-test-history-row">
+                          <span>
+                            {item.testType === 'short' ? '快速' : '扩展'} ·{' '}
+                            {item.source === 'scheduled' ? '定时' : '手动'} ·{' '}
+                            {item.status === 'passed'
+                              ? '通过'
+                              : item.status === 'aborted'
+                                ? '已中止'
+                                : '异常'}
+                          </span>
+                          <span>{formatWallClockTime(item.finishedAtMs, false)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </article>
-              ))
+                );
+              })
             )}
           </div>
+
+          {schedulerOpen && (
+            <div id="smartSchedulerPanel" className="hg-dm-subpanel" aria-label="SMART 定时自检计划">
+              <div className="hg-dm-subpanel-head">
+                <strong>SMART 定时自检计划</strong>
+                <HyperGlassCheckbox
+                  id="smartSkipStandby"
+                  checked={scheduleDraft.skipStandby}
+                  label="跳过休眠硬盘（不主动唤醒待机磁盘）"
+                  onChange={(checked) => {
+                    setScheduleDirty(true);
+                    setScheduleDraft((prev) => ({ ...prev, skipStandby: checked }));
+                  }}
+                />
+              </div>
+              <div className="hg-dm-config-grid">
+                {(
+                  [
+                    { key: 'quick', label: '快速自检（Quick Test）' },
+                    { key: 'extended', label: '扩展自检（Extended Test）' },
+                  ] as const
+                ).map(({ key, label }) => {
+                  const cfg = scheduleDraft[key];
+                  return (
+                    <div key={key} className="hg-dm-config-card">
+                      <div className="hg-dm-config-row">
+                        <HyperGlassCheckbox
+                          id={`sched-${key}-enabled`}
+                          checked={cfg.enabled}
+                          label={<strong>{label}</strong>}
+                          onChange={(checked) => {
+                            setScheduleDirty(true);
+                            setScheduleDraft((prev) => ({
+                              ...prev,
+                              [key]: { ...prev[key], enabled: checked },
+                            }));
+                          }}
+                        />
+                      </div>
+                      <div className="hg-dm-config-row">
+                        <label htmlFor={`sched-${key}-freq`}>周期</label>
+                        <AdaptivePicker<SmartScheduleFrequency>
+                          id={`sched-${key}-freq`}
+                          ariaLabel={`${label}周期`}
+                          sheetTitle={`选择${label}周期`}
+                          variant="dual-line"
+                          options={[
+                            { value: 'daily', label: '每日' },
+                            { value: 'weekly', label: '每周' },
+                            { value: 'monthly', label: '每月' },
+                          ]}
+                          value={cfg.frequency}
+                          onChange={(nextVal) => {
+                            setScheduleDirty(true);
+                            setScheduleDraft((prev) => ({
+                              ...prev,
+                              [key]: { ...prev[key], frequency: nextVal },
+                            }));
+                          }}
+                        />
+                      </div>
+                      {cfg.frequency === 'weekly' && (
+                        <div className="hg-dm-config-row">
+                          <label htmlFor={`sched-${key}-dow`}>星期</label>
+                          <AdaptivePicker<string>
+                            id={`sched-${key}-dow`}
+                            ariaLabel={`${label}星期`}
+                            sheetTitle={`选择${label}星期`}
+                            variant="dual-line"
+                            options={['周一', '周二', '周三', '周四', '周五', '周六', '周日'].map(
+                              (name, idx) => ({ value: String(idx), label: name }),
+                            )}
+                            value={String(cfg.dayOfWeek)}
+                            onChange={(nextVal) => {
+                              setScheduleDirty(true);
+                              setScheduleDraft((prev) => ({
+                                ...prev,
+                                [key]: { ...prev[key], dayOfWeek: Number(nextVal) },
+                              }));
+                            }}
+                          />
+                        </div>
+                      )}
+                      {cfg.frequency === 'monthly' && (
+                        <div className="hg-dm-config-row">
+                          <label htmlFor={`sched-${key}-dom`}>每月日期</label>
+                          <HyperGlassNumberInput
+                            id={`sched-${key}-dom`}
+                            aria-label={`${label}每月日期`}
+                            min={1}
+                            max={28}
+                            value={cfg.dayOfMonth}
+                            onChange={(raw) => {
+                              setScheduleDirty(true);
+                              setScheduleDraft((prev) => ({
+                                ...prev,
+                                [key]: { ...prev[key], dayOfMonth: Math.max(1, Math.min(28, Number(raw) || 1)) },
+                              }));
+                            }}
+                          />
+                        </div>
+                      )}
+                      <div className="hg-dm-config-row">
+                        <label htmlFor={`sched-${key}-hour`}>执行时间（时:分）</label>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <HyperGlassNumberInput
+                            id={`sched-${key}-hour`}
+                            aria-label={`${label}小时`}
+                            min={0}
+                            max={23}
+                            stepper={false}
+                            value={cfg.hour}
+                            onChange={(raw) => {
+                              setScheduleDirty(true);
+                              setScheduleDraft((prev) => ({
+                                ...prev,
+                                [key]: { ...prev[key], hour: Math.max(0, Math.min(23, Number(raw) || 0)) },
+                              }));
+                            }}
+                          />
+                          <span>:</span>
+                          <HyperGlassNumberInput
+                            id={`sched-${key}-min`}
+                            aria-label={`${label}分钟`}
+                            min={0}
+                            max={59}
+                            stepper={false}
+                            value={cfg.minute}
+                            onChange={(raw) => {
+                              setScheduleDirty(true);
+                              setScheduleDraft((prev) => ({
+                                ...prev,
+                                [key]: { ...prev[key], minute: Math.max(0, Math.min(59, Number(raw) || 0)) },
+                              }));
+                            }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="hg-dm-drive-actions">
+                <button
+                  type="button"
+                  id="saveSmartScheduleBtn"
+                  className="hg-dm-btn-sm is-primary"
+                  disabled={scheduleSaving}
+                  onClick={() => void handleSaveSchedule()}
+                >
+                  {scheduleSaving ? '正在保存…' : '保存定时计划'}
+                </button>
+              </div>
+            </div>
+          )}
         </section>
 
         {/* Hardware Temperatures & Cooling Fans */}
@@ -1692,6 +2134,203 @@ export const DeviceManagerWorkbench: React.FC<{
               </div>
             </div>
           </div>
+        </section>
+
+        {/* Hardware Alert Rules & Proactive Notifications */}
+        <section className="hg-dm-panel" aria-label="硬件告警规则与主动通知">
+          <div className="hg-dm-panel-head">
+            <div className="hg-dm-panel-title-wrap">
+              <span className="hg-dm-section-icon" aria-hidden="true">
+                <HyperGlassIcon name="thermometer" size={18} />
+              </span>
+              <div>
+                <h2 className="hg-dm-panel-title">硬件告警规则与 Hub 通知</h2>
+              </div>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <span id="alertStatusMeta" className="hg-dm-cache-tag tabular-nums">
+                {activeAlerts.length > 0 ? `当前 ${activeAlerts.length} 项活跃告警` : '所有监控阈值正常'}
+              </span>
+              <button
+                type="button"
+                id="alertRulesToggle"
+                className="hg-dm-btn-sm"
+                aria-expanded={alertRulesOpen}
+                onClick={() => setAlertRulesOpen((v) => !v)}
+              >
+                {alertRulesOpen ? '收起告警规则' : '配置告警规则'}
+              </button>
+            </div>
+          </div>
+
+          {activeAlerts.length > 0 && (
+            <div className="hg-dm-alert-banners" role="alert">
+              {activeAlerts.map((al) => (
+                <div
+                  key={al.key}
+                  className={`hg-dm-alert-banner ${al.severity === 'critical' ? 'is-critical' : 'is-warning'}`}
+                >
+                  <strong>{al.title}</strong>
+                  <span className="tabular-nums">{al.detail}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {alertRulesOpen && (
+            <div id="alertRulesPanel" className="hg-dm-subpanel" style={{ marginTop: 0 }}>
+              <div className="hg-dm-config-grid">
+                {(
+                  [
+                    { key: 'driveTemp', label: '硬盘温度 (°C)', min: 20, max: 100 },
+                    { key: 'sensorTemp', label: '系统温度传感器 (°C)', min: 30, max: 120 },
+                    { key: 'badSectors', label: '坏道扇区总数', min: 1, max: 100000 },
+                    { key: 'storageUsage', label: '/nas/pool0 存储占用 (%)', min: 10, max: 100 },
+                  ] as const
+                ).map(({ key, label, min, max }) => {
+                  const r = alertDraft.rules[key];
+                  return (
+                    <div key={key} className="hg-dm-config-card">
+                      <div className="hg-dm-config-row">
+                        <HyperGlassCheckbox
+                          id={`alert-${key}-en`}
+                          checked={r.enabled}
+                          label={<strong>{label}</strong>}
+                          onChange={(checked) => {
+                            setAlertDirty(true);
+                            setAlertDraft((prev) => ({
+                              ...prev,
+                              rules: { ...prev.rules, [key]: { ...prev.rules[key], enabled: checked } },
+                            }));
+                          }}
+                        />
+                      </div>
+                      <div className="hg-dm-config-row">
+                        <label htmlFor={`alert-${key}-warn`}>警告阈值</label>
+                        <HyperGlassNumberInput
+                          id={`alert-${key}-warn`}
+                          aria-label={`${label}警告阈值`}
+                          min={min}
+                          max={max}
+                          value={r.warn}
+                          onChange={(raw) => {
+                            setAlertDirty(true);
+                            setAlertDraft((prev) => ({
+                              ...prev,
+                              rules: { ...prev.rules, [key]: { ...prev.rules[key], warn: Number(raw) } },
+                            }));
+                          }}
+                        />
+                      </div>
+                      <div className="hg-dm-config-row">
+                        <label htmlFor={`alert-${key}-crit`}>严重阈值</label>
+                        <HyperGlassNumberInput
+                          id={`alert-${key}-crit`}
+                          aria-label={`${label}严重阈值`}
+                          min={min}
+                          max={max}
+                          value={r.critical}
+                          onChange={(raw) => {
+                            setAlertDirty(true);
+                            setAlertDraft((prev) => ({
+                              ...prev,
+                              rules: { ...prev.rules, [key]: { ...prev.rules[key], critical: Number(raw) } },
+                            }));
+                          }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="hg-dm-config-card">
+                <div className="hg-dm-config-row">
+                  <HyperGlassCheckbox
+                    id="alert-smartHealth-en"
+                    checked={alertDraft.rules.smartHealth.enabled}
+                    label={<strong>SMART 整体健康检测失败即刻告警</strong>}
+                    onChange={(checked) => {
+                      setAlertDirty(true);
+                      setAlertDraft((prev) => ({
+                        ...prev,
+                        rules: { ...prev.rules, smartHealth: { enabled: checked } },
+                      }));
+                    }}
+                  />
+                </div>
+                <div className="hg-dm-config-row">
+                  <label htmlFor="alert-cooldown-sec">同规则告警冷却窗口（秒，60–86400）</label>
+                  <HyperGlassNumberInput
+                    id="alert-cooldown-sec"
+                    aria-label="同规则告警冷却窗口"
+                    min={60}
+                    max={86400}
+                    value={alertDraft.cooldownSec}
+                    onChange={(raw) => {
+                      setAlertDirty(true);
+                      setAlertDraft((prev) => ({ ...prev, cooldownSec: Math.round(Number(raw) || 60) }));
+                    }}
+                  />
+                </div>
+                <div className="hg-dm-config-row">
+                  <HyperGlassCheckbox
+                    id="alert-webhook-en"
+                    checked={alertDraft.webhook.enabled}
+                    label="启用外部 Webhook 通知（仅支持 HTTP/HTTPS）"
+                    onChange={(checked) => {
+                      setAlertDirty(true);
+                      setAlertDraft((prev) => ({
+                        ...prev,
+                        webhook: { ...prev.webhook, enabled: checked },
+                      }));
+                    }}
+                  />
+                </div>
+                <div className="hg-dm-config-row">
+                  <label htmlFor="alert-webhook-url">Webhook 地址</label>
+                  <input
+                    id="alert-webhook-url"
+                    type="url"
+                    placeholder="https://example.com/webhook"
+                    className="hg-dm-input hg-dm-input-url"
+                    value={alertDraft.webhook.url}
+                    onChange={(e) => {
+                      setAlertDirty(true);
+                      setAlertDraft((prev) => ({
+                        ...prev,
+                        webhook: { ...prev.webhook, url: e.target.value },
+                      }));
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="hg-dm-drive-actions">
+                <button
+                  type="button"
+                  id="saveAlertRulesBtn"
+                  className="hg-dm-btn-sm is-primary"
+                  disabled={alertSaving}
+                  onClick={() => void handleSaveAlertRules()}
+                >
+                  {alertSaving ? '正在保存…' : '保存告警规则'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {recentAlertEvents.length > 0 && (
+            <div className="hg-dm-test-history tabular-nums" style={{ marginTop: 10 }}>
+              <strong>近期告警记录</strong>
+              {recentAlertEvents.slice(0, 5).map((ev) => (
+                <div key={ev.id} className="hg-dm-test-history-row">
+                  <span>{ev.title} — {ev.detail}</span>
+                  <span>{formatWallClockTime(ev.timestampMs, true)}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
 
         {/* Docker Container Status & Resource Overview */}

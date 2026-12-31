@@ -11,10 +11,13 @@
 | 方法与路径 | 输入 | 成功响应与行为 |
 | --- | --- | --- |
 | GET `/healthz` | 无 | `ok, service, version`。可匿名探活 |
-| GET `/api/live` | 无 | `ok, sampledAtMs, updatedAt, hostname, platform, kernel, uptimeSec, cpu, memory, storage, network, diskIo, sensors, ups` |
-| GET `/api/details` | 无 | `ok, sampledAtMs, drives, docker, history`。慢速数据有各自的缓存时间 |
+| GET `/api/live` | 无 | `ok, sampledAtMs, updatedAt, hostname, platform, kernel, uptimeSec, cpu, memory, storage, network, diskIo, sensors, ups, alertSummary, smartTestSummary` |
+| GET `/api/details` | 无 | `ok, sampledAtMs, drives, docker, history, smartTests, alerts`。慢速数据有各自的缓存时间 |
 | GET `/api/ups/watch` | 可选查询 `mode=ADAPTER`、`UPS`、`DISABLE` 或 `UNKNOWN` | `ok, sampledAtMs, ups`。首次省略立即返回。传入上次模式时，供电变化、关机请求状态变化、电池供电新样本，或等待约 15 秒后返回 |
 | POST `/api/ups/policy` | `{enabled: boolean, clientSeq?, clientId?}` | `{ok:true, applied:true, ups}`。同一客户端提交的序号小于或等于已接收值时返回 409，响应带最新 `ups` 与 `applied:false` |
+| POST `/api/smart/test` | `{device, action: "short"\|"long"\|"abort", confirmWake?}` | 启动或中止指定物理盘 SMART 自检，返回 `{ok:true, smartTests}`。目标盘处于休眠态且未传 `confirmWake:true` 时返回 409 `STANDBY_CONFIRM_REQUIRED` |
+| POST `/api/smart/schedule` | `{quick, extended, skipStandby, devices?}` | 更新并持久化定时 SMART 自检计划，返回 `{ok:true, schedule}` |
+| POST `/api/alerts/rules` | `{cooldownSec, webhook, rules}` | 更新并持久化硬件告警规则与可选 HTTP/HTTPS Webhook，返回 `{ok:true, alerts}` |
 | GET `/api/ups/pairing` | 从已登录的 LAN 管理面板调用 | `{ok:true, paired:false}` 或 `{ok:true, paired:true, origin, clientId}` |
 | POST `/api/ups/pairing` | LAN 面板提交 `{"action":"authorize","clientId":"<配对标识>"}` 或 `{"action":"revoke"}` | 返回更新后的配对状态。授权绑定当前客户端，改绑或撤销会使旧只读票据失效 |
 | GET `/api/ups/monitor-ticket` | 官方客户端入口，查询 `clientId` | 已配对时返回 `ok, origin, key, expiresAt`。`expiresAt` 为 Unix 秒，票据有效期 15 分钟 |
