@@ -15,6 +15,162 @@
   box-shadow: 0 4px 18px rgba(15, 23, 42, 0.1);
 }
 
+.xiaomi-login-qr-hint {
+  text-align: center;
+}
+
+.xiaomi-login-status-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  white-space: nowrap;
+  background: rgba(22, 100, 255, 0.12);
+  color: var(--status-system-text, var(--accent-primary, #1664ff));
+  border: 1px solid rgba(22, 100, 255, 0.24);
+}
+
+.xiaomi-login-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.xiaomi-login-info-box {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+.xiaomi-login-warn-box {
+  margin-top: 0;
+  margin-bottom: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  line-height: 1.55;
+}
+
+.xiaomi-login-warn-box p {
+  margin: 0;
+}
+
+.xiaomi-login-redirect-status {
+  display: flex;
+  justify-content: center;
+  padding-top: 2px;
+}
+
+.xiaomi-login-fallback-details {
+  display: block;
+  min-width: 0;
+}
+
+.xiaomi-login-fallback-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 2px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary, #475569);
+  cursor: pointer;
+  list-style: none;
+  border-radius: 8px;
+}
+
+.xiaomi-login-fallback-summary::-webkit-details-marker {
+  display: none;
+}
+
+.xiaomi-login-fallback-summary:hover {
+  color: var(--text-primary, #0f172a);
+}
+
+.xiaomi-login-fallback-summary:focus-visible {
+  outline: 2px solid var(--accent-primary, #1664ff);
+  outline-offset: 2px;
+}
+
+.xiaomi-login-fallback-chevron {
+  display: inline-block;
+  font-size: 12px;
+  color: var(--text-muted, #64748b);
+  transition: transform 0.15s ease;
+}
+
+.xiaomi-login-fallback-details[open] .xiaomi-login-fallback-chevron {
+  transform: rotate(180deg);
+}
+
+.xiaomi-login-fallback-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding-top: 6px;
+}
+
+.xiaomi-login-url-box {
+  margin-top: 0;
+  margin-bottom: 0;
+  padding: 10px 12px;
+}
+
+.xiaomi-login-url-code {
+  display: block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-primary, #0f172a);
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  -webkit-user-select: all;
+  user-select: all;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.xiaomi-login-fallback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+}
+
+.xiaomi-login-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.xiaomi-login-twofa-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.xiaomi-login-grow {
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.xiaomi-login-code-input {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.08em;
+}
+
 .xiaomi-login-captcha-row {
   display: grid;
   grid-template-columns: min(42%, 144px) minmax(0, 1fr);
@@ -56,6 +212,11 @@
   min-width: 0;
 }
 
+.xiaomi-login-stack .hg-input {
+  width: 100%;
+  min-width: 0;
+}
+
 .xiaomi-login-label {
   font-size: 12px;
   font-weight: 600;
@@ -66,6 +227,7 @@
   font-size: 12px;
   color: var(--text-muted, #64748b);
   margin: 0;
+  line-height: 1.5;
 }
 
 .xiaomi-login-footer {

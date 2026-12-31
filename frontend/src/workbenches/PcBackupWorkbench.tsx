@@ -6,6 +6,7 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { useToast } from '../components/NotificationCenterProvider';
+import { copyTextToClipboard } from '../lib/clipboard';
 import {
   resolveWorkbenchRuntimeContext,
   workbenchApiGet,
@@ -549,14 +550,12 @@ export const PcBackupWorkbench: React.FC = () => {
     if (!pairingBundleResult?.pairingBundle || performance.now() / 1000 >= pairingBundleResult.deadlineSec) {
       return;
     }
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(pairingBundleResult.pairingBundle);
-        toast('已复制配对串，请在 Windows 伴侣中粘贴并连接。');
-        return;
-      }
-    } catch {
-      // fallback hint below
+    const copied = await copyTextToClipboard(pairingBundleResult.pairingBundle, {
+      focusAnchor: pairingTextareaRef.current,
+    });
+    if (copied) {
+      toast('已复制配对串，请在 Windows 伴侣中粘贴并连接。');
+      return;
     }
     pairingTextareaRef.current?.focus();
     pairingTextareaRef.current?.select();

@@ -648,6 +648,39 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
         r_cd = c_net.silent_renew(force=False)
         self.assertEqual(r_cd["reason"], "cooldown")
 
+        # Distinguish expired passToken vs 2FA interception.
+        def expired_http(url: str, **_kw: Any):
+            if "api/user/login" in url:
+                return 200, email.message.Message(), b'{"code":0,"data":{"loginUrl":"https://account.xiaomi.com/pass/serviceLogin?sid=i.mi.com"}}'
+            h = email.message.Message()
+            h.add_header("Set-Cookie", "passToken=EXPIRED; Path=/pass")
+            return 200, h, b"{}"
+
+        c_exp = auth.MiCloudClient(
+            {"userId": "123456", "accountCookies": {"userId": "123456", "passToken": "stale_pt"}, "cloudCookies": {}},
+            http_fn=expired_http,
+        )
+        r_exp = c_exp.silent_renew(force=True)
+        self.assertFalse(r_exp["ok"])
+        self.assertEqual(r_exp["reason"], "pass_token_expired")
+
+        def twofa_http(url: str, **_kw: Any):
+            if "api/user/login" in url:
+                return 200, email.message.Message(), b'{"code":0,"data":{"loginUrl":"https://account.xiaomi.com/pass/serviceLogin?sid=i.mi.com"}}'
+            if "serviceLogin" in url:
+                h = email.message.Message()
+                h.add_header("Location", "https://account.xiaomi.com/fe/service/identity/authStart?context=1")
+                return 302, h, b""
+            return 200, email.message.Message(), b""
+
+        c_2fa = auth.MiCloudClient(
+            {"userId": "123456", "accountCookies": {"userId": "123456", "passToken": "pt"}, "cloudCookies": {}},
+            http_fn=twofa_http,
+        )
+        r_2fa = c_2fa.silent_renew(force=True)
+        self.assertFalse(r_2fa["ok"])
+        self.assertEqual(r_2fa["reason"], "twofa_required")
+
     def test_private_album_two_stage_validation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

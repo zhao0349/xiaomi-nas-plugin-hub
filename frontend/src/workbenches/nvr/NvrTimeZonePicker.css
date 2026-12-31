@@ -8,6 +8,8 @@
   box-sizing: border-box;
   justify-content: space-between;
   gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
   text-align: start;
 }
 .nvr-zone-trigger-label {
@@ -77,5 +79,6 @@
   .nvr-zone-trigger {
     min-height: 44px;
     height: 44px;
+    font-size: 16px;
   }
 }
