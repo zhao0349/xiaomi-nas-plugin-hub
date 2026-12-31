@@ -9,11 +9,28 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+from plugin_sdk import cli as sdk_cli
 from plugin_sdk import runtime as sdk_runtime
 from scripts.build_plugin_sdk import build
 
 
 class PluginSdkInitTests(unittest.TestCase):
+    def test_standalone_cli_reports_version(self):
+        expected = (Path(__file__).resolve().parents[1] / "plugin_sdk/VERSION").read_text(encoding="utf-8").strip()
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            sdk = root / "xmhub-plugin.pyz"
+            build(sdk)
+            cli = [sys.executable, "-X", "utf8", str(sdk)]
+            for flag in ("--version", "-V", "version"):
+                with self.subTest(flag=flag):
+                    result = subprocess.run([*cli, flag], cwd=root, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
+                    self.assertEqual(result.stderr, "")
+        with patch.object(sdk_cli.resources, "files", side_effect=OSError("missing")):
+            self.assertEqual(sdk_cli.sdk_version(), "unknown")
+
     def test_standalone_templates_build_and_protect_existing_sources(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
