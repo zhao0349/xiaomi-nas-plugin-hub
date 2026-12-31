@@ -468,6 +468,7 @@ input[type="number"]::-webkit-outer-spin-button {
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
+  scroll-padding-top: 128px;
 }
 
 .hg-status-strip {
@@ -490,6 +491,58 @@ input[type="number"]::-webkit-outer-spin-button {
   gap: 6px;
   min-width: 0;
   line-height: 1.4;
+}
+
+.hg-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.hg-skip-link {
+  position: fixed;
+  top: 10px;
+  left: 12px;
+  z-index: 100;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+  border-radius: 10px;
+  background: var(--accent-primary-hover);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-decoration: none;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.24);
+}
+
+.hg-skip-link:focus,
+.hg-skip-link:focus-visible {
+  width: auto;
+  height: auto;
+  margin: 0;
+  padding: 8px 14px;
+  overflow: visible;
+  clip: auto;
+  white-space: normal;
+  outline: 2px solid #ffffff;
+  outline-offset: 2px;
+}
+
+main.hg-main:focus:not(:focus-visible) {
+  outline: none;
 }
 
 .hg-topbar {
@@ -2891,8 +2944,13 @@ input[type="number"]::-webkit-outer-spin-button {
   color: var(--text-muted);
 }
 
+.hg-chart-slider:focus-visible,
 .hg-chart-svg:focus-visible {
   border-radius: 8px;
+}
+
+[role="tabpanel"][hidden] {
+  display: none !important;
 }
 
 .hg-chart-axis-text {

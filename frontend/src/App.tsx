@@ -44,6 +44,7 @@ import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HyperGlassRadio } from './components/HyperGlassRadio';
 import { HubAboutDialog } from './components/HubAboutDialog';
 import { HyperGlassModal } from './components/HyperGlassModal';
+import { SkipLink } from './components/SkipLink';
 import { UpdateCenterDialog } from './components/UpdateCenterDialog';
 import { CustomInstallDialog } from './components/CustomInstallDialog';
 import { extractAutoUpdateStatusPayload, type AutoUpdateConfig } from './lib/autoUpdateState';
@@ -2033,6 +2034,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
 
   const shellContent = (
     <>
+      <SkipLink />
       {/* Sticky Top Bar */}
       <header className="hg-topbar">
         <div className="hg-topbar-inner">
@@ -2249,7 +2251,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         </div>
       </header>
 
-      <main className="hg-main">
+      <main id="main-content" tabIndex={-1} className="hg-main">
         {/* Official App Read-Only Status Monitor (§7.1) */}
         {marketVisible && (
           <>
