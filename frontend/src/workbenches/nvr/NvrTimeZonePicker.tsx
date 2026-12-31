@@ -58,12 +58,6 @@ export function NvrTimeZonePicker({ value, onChange, ctx }: {
     }
   }, [isMobile]);
 
-  useLayoutEffect(() => {
-    if (!isMobile && desktopOpen) {
-      searchInput.current?.focus({ preventScroll: true });
-    }
-  }, [desktopOpen, isMobile]);
-
   const closeDesktop = useCallback((restoreFocus = true) => {
     setDesktopOpen(false);
     if (restoreFocus) {
@@ -84,6 +78,12 @@ export function NvrTimeZonePicker({ value, onChange, ctx }: {
     onEscapeDismiss: () => closeDesktop(true),
     onOffscreenDismiss: () => setDesktopOpen(false),
   });
+
+  useLayoutEffect(() => {
+    if (desktopOpen && !isMobile && portalTarget) {
+      searchInput.current?.focus({ preventScroll: true });
+    }
+  }, [desktopOpen, isMobile, portalTarget]);
 
   useEffect(() => {
     if (!ctx) return;
