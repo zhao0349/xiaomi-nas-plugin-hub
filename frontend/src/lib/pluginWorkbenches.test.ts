@@ -2579,6 +2579,22 @@ test('MiCloudBackup task overlap detection distinguishes same vs different desti
   assert.deepEqual(overlapAll[0].diffDestLabels, ['相机']);
 });
 
+test('MiCloud task cards keep the run status separate from outstanding failures', async () => {
+  const { TaskRunStatus } = await import('../workbenches/micloudbackup/TaskRunStatus');
+  const render = (lastRunStatus: string, failedCount: number, runtimeState: MiCloudTaskSummary['runtimeState'] = 'idle') =>
+    renderToStaticMarkup(React.createElement(TaskRunStatus, {
+      task: { id: 'task', lastRunStatus, failedCount, runtimeState }, onInspect: () => {},
+    }));
+  for (const [status, label] of [['succeeded', '上次运行成功'], ['e2ee_required', '需解锁 E2EE'],
+    ['interrupted', '运行中断'], ['cancelled', '已停止']]) {
+    const html = render(status, 3);
+    assert.ok(html.includes(label));
+    assert.match(html, /<button[^>]+>查看失败项（3 项待处理）<\/button>/);
+  }
+  assert.match(render('succeeded', 1, 'running'), /运行中/);
+  assert.doesNotMatch(render('succeeded', 0), /待处理|<button/);
+});
+
 test('MiCloudBackup VerifyModal reload trigger and enqueue notices', () => {
   const summaryA = {
     taskId: 'task_1',
