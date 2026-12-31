@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - isolated unit tests
     _mcb_log_utils = None  # type: ignore[assignment]
 
 from auth import MiCloudError, log_login_stage
-from hub.services.xiaomi_e2ee import E2eeError
+from xiaomi_e2ee import E2eeError
 from service import MiCloudBackupService
 
 MAX_POST_BODY_BYTES = 65536

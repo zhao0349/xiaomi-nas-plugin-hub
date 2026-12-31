@@ -29,8 +29,6 @@ from unittest import mock
 import importlib.util
 
 from hub.services import xiaomi_auth
-from hub.services import xiaomi_crypto as crypto_openssl
-from hub.services import xiaomi_e2ee as e2ee
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BACKEND_DIR = REPO_ROOT / "adapters" / "micloudbackup" / "runtime" / "backend"
@@ -38,7 +36,7 @@ BACKEND_DIR = REPO_ROOT / "adapters" / "micloudbackup" / "runtime" / "backend"
 
 def _load_mcb_modules() -> tuple[Any, ...]:
     """Load micloudbackup flat modules without colliding with sibling plugin `app` modules in sys.modules."""
-    names = ("auth", "exif", "paths", "xmp", "audio_meta", "ledger", "gallery", "recorder", "mipush", "service", "app")
+    names = ("xiaomi_crypto", "xiaomi_e2ee", "auth", "exif", "paths", "xmp", "audio_meta", "ledger", "gallery", "recorder", "mipush", "service", "app")
     saved_path = list(sys.path)
     saved_mods = {name: sys.modules.get(name) for name in names}
     try:
@@ -64,7 +62,7 @@ def _load_mcb_modules() -> tuple[Any, ...]:
                 sys.modules[name] = prev
 
 
-auth, exif, paths, xmp, audio_meta, ledger, gallery, recorder, mipush, service, mcb_app = _load_mcb_modules()
+crypto_openssl, e2ee, auth, exif, paths, xmp, audio_meta, ledger, gallery, recorder, mipush, service, mcb_app = _load_mcb_modules()
 from hub.security import DataPoolSandbox, SecurityBoundaryError  # noqa: E402
 
 

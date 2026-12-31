@@ -86,7 +86,7 @@ from drive import (
     resolve_drive_tree_rel_path,
     sync_drive_records_ex,
 )
-from hub.services.xiaomi_e2ee import E2eeClient, E2eeError
+from xiaomi_e2ee import E2eeClient, E2eeError
 from gallery import (
     item_matches_media_filter as _item_matches_media_filter,
     safe_date_taken_ms as _safe_date_taken_ms,

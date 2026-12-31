@@ -16,7 +16,7 @@ import struct
 import zlib
 from typing import Any
 
-from .xiaomi_crypto import (
+from xiaomi_crypto import (
     CryptoError,
     aes_256_gcm_decrypt,
     aes_256_gcm_encrypt,
