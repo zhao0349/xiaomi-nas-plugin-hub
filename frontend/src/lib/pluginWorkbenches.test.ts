@@ -68,9 +68,15 @@ import {
 } from '../workbenches/micloudbackup/overlap.ts';
 import {
   computeLatestVerifyRunMarker,
+  formatRepairFeedbackMessage,
   formatVerifyEnqueueNotice,
+  getVerifyActionConsequence,
+  getVerifyCauseGuidance,
+  getVerifyRemainingAnomalyCount,
   getVerifySummaryFingerprint,
   resolveRepairActionCopy,
+  resolveVerifyEmptySummary,
+  sanitizeVerifyErrorMessage,
   shouldReloadVerifyReport,
 } from '../workbenches/micloudbackup/VerifyModal.tsx';
 import {
@@ -2757,6 +2763,174 @@ test('MiCloudBackup VerifyModal reload trigger and enqueue notices', () => {
   const repairOnlyCopy = resolveRepairActionCopy({ redownload: 1, overwrite: 1, copy: 1, forget: 0, total: 3 });
   assert.equal(repairOnlyCopy.submitLabel, '开始补拉所选项 (3)');
   assert.equal(repairOnlyCopy.queuedNotice, '已将 3 项异常文件加入补拉队列');
+
+  // Status cause guidance and dynamic action consequences
+  assert.match(getVerifyCauseGuidance({ status: 'missing', suspectedCorrupted: false }), /未找到/);
+  assert.match(getVerifyCauseGuidance({ status: 'size_mismatch', suspectedCorrupted: true }), /损坏/);
+  assert.match(getVerifyCauseGuidance({ status: 'size_mismatch', suspectedCorrupted: false }), /大小/);
+  assert.match(getVerifyCauseGuidance({ status: 'sha1_mismatch', suspectedCorrupted: false }), /内容/);
+  assert.match(getVerifyCauseGuidance({ status: 'unreadable', suspectedCorrupted: false }), /无法读取/);
+  assert.match(
+    getVerifyCauseGuidance({ status: 'size_mismatch', suspectedCorrupted: false, cloudDeleted: true }),
+    /云端已删除/,
+  );
+
+  assert.match(
+    getVerifyActionConsequence({ status: 'size_mismatch', suspectedCorrupted: false }, 'skip'),
+    /保留本地文件/,
+  );
+  assert.match(
+    getVerifyActionConsequence({ status: 'size_mismatch', suspectedCorrupted: false }, 'overwrite'),
+    /替换本地文件/,
+  );
+  assert.match(
+    getVerifyActionConsequence({ status: 'size_mismatch', suspectedCorrupted: false }, 'copy'),
+    /保存为副本/,
+  );
+  assert.match(
+    getVerifyActionConsequence({ status: 'missing', suspectedCorrupted: false }, 'redownload'),
+    /重新下载/,
+  );
+  assert.match(
+    getVerifyActionConsequence({ status: 'size_mismatch', suspectedCorrupted: false, cloudDeleted: true }, 'forget'),
+    /同步账本/,
+  );
+
+  // Raw error code sanitization: only strip known delete/download-failure prefixes; never rewrite filenames
+  assert.equal(
+    sanitizeVerifyErrorMessage('云端录音已删除（50202），无法补拉；本地文件已保留', {
+      status: 'size_mismatch',
+      cloudDeleted: true,
+    }),
+    '',
+  );
+  assert.equal(
+    sanitizeVerifyErrorMessage('云端录音已删除（50202），无法补拉；本地文件已保留'),
+    '云端录音已删除，无法补拉；本地文件已保留',
+  );
+  assert.equal(
+    sanitizeVerifyErrorMessage('云端文件已删除（50050），无法补拉；本地文件已保留'),
+    '云端文件已删除，无法补拉；本地文件已保留',
+  );
+  assert.equal(
+    sanitizeVerifyErrorMessage('下载失败（50301），请稍后重试'),
+    '下载失败，请稍后重试',
+  );
+  const copyNumericFileMsg = '已将云端版本另存为副本 IMG_50202_cloud_attR4.png，但原附件仍异常';
+  assert.equal(
+    sanitizeVerifyErrorMessage(copyNumericFileMsg, { status: 'sha1_mismatch', cloudDeleted: false }),
+    copyNumericFileMsg,
+  );
+  const copyParensFileMsg = '已将云端版本另存为副本 票据（2025）_cloud_attR4.png，但原附件仍异常';
+  assert.equal(
+    sanitizeVerifyErrorMessage(copyParensFileMsg, { status: 'sha1_mismatch', cloudDeleted: false }),
+    copyParensFileMsg,
+  );
+
+  // Inline repair feedback formatting: only reports queued count, never predicts final resolution
+  const queuedRepairFeedback = formatRepairFeedbackMessage({
+    taskName: '主力相册每日备份',
+    submittedCount: 1,
+    allForget: false,
+    resp: { queued: true },
+  });
+  assert.match(queuedRepairFeedback, /1 项/);
+  assert.match(queuedRepairFeedback, /补拉队列/);
+  assert.doesNotMatch(queuedRepairFeedback, /无剩余|通过校验/);
+
+  const queuedForgetFeedback = formatRepairFeedbackMessage({
+    taskName: '录音机备份',
+    submittedCount: 2,
+    allForget: true,
+    resp: { queued: true },
+  });
+  assert.match(queuedForgetFeedback, /2 项/);
+  assert.match(queuedForgetFeedback, /清理队列/);
+  assert.doesNotMatch(queuedForgetFeedback, /无剩余/);
+
+  const queuedMixedFeedback = formatRepairFeedbackMessage({
+    taskName: '主力相册每日备份',
+    submittedCount: 3,
+    allForget: false,
+    mixedActions: true,
+    resp: { queued: true },
+  });
+  assert.match(queuedMixedFeedback, /3 项/);
+  assert.match(queuedMixedFeedback, /处理队列/);
+
+  const busyFeedback = formatRepairFeedbackMessage({
+    taskName: '主力相册每日备份',
+    submittedCount: 2,
+    allForget: false,
+    resp: { queued: false, alreadyRunning: true },
+  });
+  assert.equal(busyFeedback, '「主力相册每日备份」正在执行中，请等待当前操作完成');
+
+  // Aggregate anomaly count & empty/truncated summary resolution
+  assert.equal(getVerifyRemainingAnomalyCount(null), 0);
+  assert.equal(
+    getVerifyRemainingAnomalyCount({ missingCount: 1, mismatchCount: 2, unreadableCount: 1 }),
+    4,
+  );
+
+  const truncatedRemaining = resolveVerifyEmptySummary(
+    {
+      totalChecked: 2001,
+      missingCount: 1,
+      mismatchCount: 0,
+      unreadableCount: 0,
+      truncated: true,
+    },
+    1,
+  );
+  assert.equal(truncatedRemaining.tone, 'warn');
+  assert.match(truncatedRemaining.text, /仍有 1 项异常/);
+  assert.match(truncatedRemaining.text, /重新校验/);
+  assert.doesNotMatch(truncatedRemaining.text, /通过校验|无异常/);
+
+  const nonTruncatedRemaining = resolveVerifyEmptySummary(
+    {
+      totalChecked: 10,
+      missingCount: 0,
+      mismatchCount: 0,
+      unreadableCount: 2,
+      truncated: false,
+    },
+    0,
+  );
+  assert.equal(nonTruncatedRemaining.tone, 'warn');
+  assert.match(nonTruncatedRemaining.text, /仍有 2 项异常/);
+  assert.match(nonTruncatedRemaining.text, /重新校验/);
+  assert.doesNotMatch(nonTruncatedRemaining.text, /通过校验|无异常/);
+
+  const cleanWithPendingFailed = resolveVerifyEmptySummary(
+    {
+      totalChecked: 120,
+      missingCount: 0,
+      mismatchCount: 0,
+      unreadableCount: 0,
+      truncated: false,
+    },
+    1,
+  );
+  assert.equal(cleanWithPendingFailed.tone, 'info');
+  assert.match(cleanWithPendingFailed.text, /已同步部分均通过校验/);
+  assert.match(cleanWithPendingFailed.text, /查看任务失败项 \(1\)/);
+
+  const allClean = resolveVerifyEmptySummary(
+    {
+      totalChecked: 120,
+      missingCount: 0,
+      mismatchCount: 0,
+      unreadableCount: 0,
+      prunedDeletedCount: 2,
+      truncated: false,
+    },
+    0,
+  );
+  assert.equal(allClean.tone, 'info');
+  assert.match(allClean.text, /全部完好无异常/);
+  assert.match(allClean.text, /已清理 2 条/);
 });
 
 test('MiCloudBackup realtime trigger label and account status badges', () => {
