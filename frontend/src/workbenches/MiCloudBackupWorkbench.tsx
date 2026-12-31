@@ -11,7 +11,11 @@ import { mcbGet, mcbPost } from './micloudbackup/client';
 import { useRebuildReport } from './micloudbackup/RebuildReportAction';
 import { FailedItemsModal } from './micloudbackup/FailedItemsModal';
 import { computeTaskOverlaps, formatOverlapLabelPreview } from './micloudbackup/overlap';
-import { computeLocateTaskFilterUpdates, resolveRunRowActionState } from './micloudbackup/runRecovery';
+import {
+  computeLocateTaskFilterUpdates,
+  hasUnmatchedRunTaskIds,
+  resolveRunRowActionState,
+} from './micloudbackup/runRecovery';
 import { TaskModal } from './micloudbackup/TaskModal';
 import { computeLatestVerifyRunMarker, VerifyModal } from './micloudbackup/VerifyModal';
 import {
@@ -152,6 +156,8 @@ export function MiCloudBackupWorkbench() {
   const [verifyTaskId, setVerifyTaskId] = useState<string | null>(null);
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
   const [locateSeq, setLocateSeq] = useState(0);
+  const [tasksSnapshotStale, setTasksSnapshotStale] = useState(false);
+  const tasksRef = useRef<MiCloudTaskSummary[]>([]);
   const workbenchRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollTaskIdRef = useRef<string | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
@@ -186,6 +192,7 @@ export function MiCloudBackupWorkbench() {
       const resp = await mcbGet<MiCloudStateResponse>('state', ctrl.signal);
       if (!ctrl.signal.aborted) {
         setState(resp);
+        setTasksSnapshotStale(false);
         setLoading(false);
         return resp;
       }
@@ -215,6 +222,7 @@ export function MiCloudBackupWorkbench() {
         tasks: resp.tasks,
       } : prev,
     );
+    setTasksSnapshotStale(false);
     return resp.tasks;
   }, []);
 
@@ -240,6 +248,10 @@ export function MiCloudBackupWorkbench() {
           runHistoryLimit?: MiCloudRunHistoryLimit;
         }>('runs', ctrl.signal);
         if (!ctrl.signal.aborted) {
+          const missingTasks = hasUnmatchedRunTaskIds(resp.runs, tasksRef.current);
+          if (missingTasks) {
+            setTasksSnapshotStale(true);
+          }
           setState((prev) =>
             prev
               ? {
@@ -252,6 +264,14 @@ export function MiCloudBackupWorkbench() {
                 }
               : prev,
           );
+          if (missingTasks) {
+            try {
+              await refreshTasksOnly(ctrl.signal);
+            } catch {
+              // Keep tasksSnapshotStale=true so unmatched rows display "任务信息待刷新"
+              // rather than asserting "任务已删除" based on a stale snapshot.
+            }
+          }
         }
       }
     } catch (e) {
@@ -303,6 +323,7 @@ export function MiCloudBackupWorkbench() {
 
   const accounts = state?.accounts ?? [];
   const tasks = state?.tasks ?? [];
+  tasksRef.current = tasks;
   const recentRuns = state?.recentRuns ?? [];
   const accountById = useMemo(
     () => new Map(accounts.map((a) => [a.accountId, a])),
@@ -389,15 +410,23 @@ export function MiCloudBackupWorkbench() {
       const stale = abortRef.current;
       abortRef.current = null;
       stale?.abort();
+      const nextRuns = Array.isArray(resp.recentRuns) ? resp.recentRuns : null;
+      const missingTasks = nextRuns ? hasUnmatchedRunTaskIds(nextRuns, tasksRef.current) : false;
+      if (missingTasks) {
+        setTasksSnapshotStale(true);
+      }
       setState((prev) =>
         prev
           ? {
               ...prev,
               runHistoryLimit: applied,
-              recentRuns: Array.isArray(resp.recentRuns) ? resp.recentRuns : prev.recentRuns,
+              recentRuns: nextRuns ?? prev.recentRuns,
             }
           : prev,
       );
+      if (missingTasks) {
+        void refreshState(true);
+      }
       toast(
         resp.deletedCount > 0
           ? `已改为保留最近 ${applied} 条，并清理 ${resp.deletedCount} 条较早记录`
@@ -532,11 +561,15 @@ export function MiCloudBackupWorkbench() {
       typeof window !== 'undefined' &&
       typeof window.matchMedia === 'function' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (typeof (card as HTMLElement).scrollIntoView === 'function') {
-      (card as HTMLElement).scrollIntoView({
+    const cardEl = card as HTMLElement;
+    if (typeof cardEl.scrollIntoView === 'function') {
+      cardEl.scrollIntoView({
         behavior: reducedMotion ? 'auto' : 'smooth',
         block: 'center',
       });
+    }
+    if (typeof cardEl.focus === 'function') {
+      cardEl.focus({ preventScroll: true });
     }
   }, [tab, locateSeq, filteredTasks]);
 
@@ -545,6 +578,13 @@ export function MiCloudBackupWorkbench() {
     const acct = accountById.get(run.accountId);
     const actionState = resolveRunRowActionState(run, task, acct);
     if (!actionState.taskExists || !task) {
+      if (tasksSnapshotStale) {
+        return (
+          <span className="mcb-run-deleted" data-testid={`mcb-run-stale-${run.runId}`}>
+            任务信息待刷新
+          </span>
+        );
+      }
       return (
         <span className="mcb-run-deleted" data-testid={`mcb-run-deleted-${run.runId}`}>
           任务已删除
@@ -563,7 +603,7 @@ export function MiCloudBackupWorkbench() {
             onClick={() => setVerifyTaskId(run.taskId)}
             data-testid={`mcb-run-verify-btn-${run.runId}`}
           >
-            查看校验
+            查看最近校验
           </button>
         ) : actionState.primaryAction === 'failed_items' ? (
           <button
@@ -573,7 +613,7 @@ export function MiCloudBackupWorkbench() {
             onClick={() => openFailedModal(task.id, 'runs', failedBtnId)}
             data-testid={failedBtnId}
           >
-            查看失败项
+            查看当前失败项
           </button>
         ) : actionState.primaryAction === 'relogin' && acct ? (
           <button
@@ -845,6 +885,7 @@ export function MiCloudBackupWorkbench() {
                 return (
                   <article
                     key={task.id}
+                    tabIndex={-1}
                     className={`mcb-card${highlightedTaskId === task.id ? ' mcb-card-highlight' : ''}`}
                     data-testid={`mcb-task-card-${task.id}`}
                   >

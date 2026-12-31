@@ -1475,6 +1475,15 @@
   }
 }
 
+.mcb-card:focus {
+  outline: none;
+}
+
+.mcb-card:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
 .mcb-card-highlight {
   border-color: var(--accent-primary, #1664ff);
   box-shadow: 0 0 0 2px rgba(22, 100, 255, 0.18);
