@@ -124,6 +124,8 @@ python ../xmhub-plugin.pyz pack . --key ../source-keys/private.pem --out dist
 python ../xmhub-plugin.pyz catalog dist/garden-search-0.1.0.mihub --key ../source-keys/private.pem --out source-index
 ```
 
+`keygen`、`pack --key`、`catalog --key`、`publish --key` 等 SDK 签名命令与[获取 SDK](#获取-sdk) 中的下载脚本共用相同的 OpenSSL 备用查找路径与权限校验规则：优先使用 `PATH` 中的 `openssl`；找不到时 Windows 会检查默认安装目录下的 Git for Windows（含 UCRT64）与 OpenSSL-Win64，macOS 会优先查找 Homebrew 的 OpenSSL 3，Linux 和 macOS 上仅接受归当前用户或 root 所有、可执行且组和其他用户均无写权限的普通文件。若系统提示找不到可信的 `openssl`，请检查安装位置和文件权限，或将可信的 OpenSSL 目录加入 `PATH`。
+
 运行 `catalog` 时需传入当前希望上架的全部安装包列表，工具会直接从这些实际附件解析条目并校验签名；输出目录必须事先为空，生成内容包括 `catalog.json`、`catalog.json.sig`、`source-public.pem` 与 `icons/<id>.png`（同一份清单内插件 ID 不得重复）。请先上传新包附件并确认匿名下载可达，再公开更新对应的签名清单和图标：
 
 - **基于 GitHub 托管软件源**：将 `catalog` 生成的输出文件放进自己仓库的 `catalog` 分支根目录，各版本的包则以 `<id>-<version>.mihub` 命名上传到对应的 `plugin-<id>-v<version>` Release；机主添加订阅时，填入 `https://raw.githubusercontent.com/<owner>/<repo>/catalog/catalog.json` 即可。

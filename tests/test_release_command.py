@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+from hub import signing
 from hub.signing import SignatureError, ensure_signing_key, find_openssl, sha256_digest, sign_detached
 from scripts import actions_release, build_plugin_sdk as sdk, download_plugin_sdk, publish_signed_release as workflow
 from scripts.build_pcbackup_companion import package_and_sign_companion_dir
@@ -65,6 +66,112 @@ class ReleaseCommandTest(unittest.TestCase):
                 target.symlink_to(moved)
                 with self.assertRaisesRegex(ValueError, "备用 OpenSSL"):
                     selected.checked_path()
+
+    def test_signing_openssl_discovery_parity_with_sdk_downloader(self):
+        self.assertEqual(signing.OPENSSL_CANDIDATES, download_plugin_sdk.OPENSSL_CANDIDATES)
+
+        signing_src = (REPO_ROOT / "hub" / "signing.py").read_text(encoding="utf-8")
+        downloader_src = (REPO_ROOT / "scripts" / "download_plugin_sdk.py").read_text(encoding="utf-8")
+        signing_code = compile(signing_src, str(REPO_ROOT / "hub" / "signing.py"), "exec")
+        downloader_code = compile(downloader_src, str(REPO_ROOT / "scripts" / "download_plugin_sdk.py"), "exec")
+
+        candidates_by_platform = {}
+        for os_name, platform in (("nt", "win32"), ("posix", "darwin"), ("posix", "linux")):
+            with (self.subTest(os_name=os_name, platform=platform),
+                  patch.object(os, "name", os_name),
+                  patch.object(sys, "platform", platform)):
+                signing_ns: dict[str, object] = {"__name__": "_parity_signing"}
+                downloader_ns: dict[str, object] = {"__name__": "_parity_downloader"}
+                exec(signing_code, signing_ns)
+                exec(downloader_code, downloader_ns)
+                self.assertEqual(signing_ns["OPENSSL_CANDIDATES"], downloader_ns["OPENSSL_CANDIDATES"])
+                candidates_by_platform[platform] = signing_ns["OPENSSL_CANDIDATES"]
+
+        win_candidates = candidates_by_platform["win32"]
+        self.assertIn(r"C:\Program Files\Git\ucrt64\bin\openssl.exe", win_candidates)
+
+        mac_candidates = candidates_by_platform["darwin"]
+        self.assertLess(
+            mac_candidates.index("/opt/homebrew/opt/openssl@3/bin/openssl"),
+            mac_candidates.index("/usr/bin/openssl"),
+        )
+
+        # Verify fallback selection under empty PATH for Windows Git UCRT64 and macOS Homebrew OpenSSL 3.
+        with patch.dict(os.environ, PATH=""):
+            ucrt64 = r"C:\Program Files\Git\ucrt64\bin\openssl.exe"
+
+            def resolve_ucrt64(path_self, strict=False):
+                if str(path_self) == ucrt64:
+                    return path_self
+                raise FileNotFoundError(str(path_self))
+
+            with (patch.object(signing, "OPENSSL_CANDIDATES", win_candidates),
+                  patch.object(Path, "resolve", resolve_ucrt64),
+                  patch.object(signing, "_fallback_identity", return_value=(1, 2))):
+                self.assertEqual(signing.find_openssl(), ucrt64)
+
+            homebrew = "/opt/homebrew/opt/openssl@3/bin/openssl"
+            system_ssl = "/usr/bin/openssl"
+
+            def resolve_mac(path_self, strict=False):
+                if str(path_self) in (homebrew, system_ssl):
+                    return path_self
+                raise FileNotFoundError(str(path_self))
+
+            with (patch.object(signing, "OPENSSL_CANDIDATES", mac_candidates),
+                  patch.object(Path, "resolve", resolve_mac),
+                  patch.object(signing, "_fallback_identity", return_value=(1, 3))):
+                self.assertEqual(signing.find_openssl(), homebrew)
+
+        # Verify identical acceptance/rejection rules between hub.signing and scripts/download_plugin_sdk.
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, PATH=""):
+            work = Path(tmp)
+            for candidates in ((), (str(work), str(work / "missing"))):
+                with (self.subTest(candidates=candidates),
+                      patch.object(signing, "OPENSSL_CANDIDATES", candidates),
+                      patch.object(download_plugin_sdk, "OPENSSL_CANDIDATES", candidates)):
+                    with self.assertRaisesRegex(SignatureError, r"installation location.*permissions.*PATH"):
+                        signing.find_openssl()
+                    with self.assertRaisesRegex(ValueError, "找不到 openssl"):
+                        download_plugin_sdk._find_openssl()
+
+            if os.name != "posix":
+                return
+
+            target = work / "tool"
+            target.touch()
+            link = work / "openssl"
+            link.symlink_to(target)
+            with (patch.object(signing, "OPENSSL_CANDIDATES", (str(link),)),
+                  patch.object(download_plugin_sdk, "OPENSSL_CANDIDATES", (str(link),))):
+                for mode in (0o644, 0o775, 0o757):
+                    target.chmod(mode)
+                    with self.subTest(mode=oct(mode)):
+                        with self.assertRaisesRegex(SignatureError, r"installation location.*permissions.*PATH"):
+                            signing.find_openssl()
+                        with self.assertRaisesRegex(ValueError, "找不到 openssl"):
+                            download_plugin_sdk._find_openssl()
+
+                target.chmod(0o755)
+                expected_resolved = str(target.resolve())
+                self.assertEqual(signing.find_openssl(), expected_resolved)
+                self.assertEqual(download_plugin_sdk._find_openssl().checked_path(), expected_resolved)
+
+                with patch.dict(os.environ, PATH=str(work)):
+                    self.assertEqual(signing.find_openssl(), str(link))
+                    self.assertEqual(download_plugin_sdk._find_openssl().checked_path(), str(link))
+
+                with patch.object(Path, "lstat") as stat_target, patch.object(os, "getuid", return_value=1000):
+                    stat_target.return_value.st_mode = 0o100755
+                    stat_target.return_value.st_uid = 0
+                    self.assertEqual(signing.find_openssl(), expected_resolved)
+                    self.assertEqual(download_plugin_sdk._find_openssl().checked_path(), expected_resolved)
+
+                    stat_target.return_value.st_uid = 1001
+                    with self.assertRaisesRegex(SignatureError, r"installation location.*permissions.*PATH"):
+                        signing.find_openssl()
+                    with self.assertRaisesRegex(ValueError, "找不到 openssl"):
+                        download_plugin_sdk._find_openssl()
 
     def test_download_sdk_supports_standalone_two_asset_and_legacy_fallback(self):
         with tempfile.TemporaryDirectory() as temp:
