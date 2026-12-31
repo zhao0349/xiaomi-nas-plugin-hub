@@ -693,6 +693,7 @@ export function createDeviceManagerRuntimeController(
     force?: boolean;
     fullHistory?: boolean;
   }): Promise<boolean> => {
+    const pointsAtRequest = acceptedHistoryPoints;
     const relPath =
       !options?.fullHistory && historyCursor
         ? `api/details?historyCursor=${encodeURIComponent(historyCursor)}`
@@ -704,10 +705,15 @@ export function createDeviceManagerRuntimeController(
       '详情采样请求失败',
       (body) => {
         if (body.history) {
-          const mergedPoints = mergeHistoryPoints(acceptedHistoryPoints, body.history.points, {
-            incremental: body.history.incremental === true,
-            maxPoints: body.history.maxPoints,
-          });
+          const incremental = body.history.incremental === true;
+          const mergedPoints = mergeHistoryPoints(
+            incremental ? pointsAtRequest : acceptedHistoryPoints,
+            body.history.points,
+            {
+              incremental,
+              maxPoints: body.history.maxPoints,
+            },
+          );
           acceptedHistoryPoints = mergedPoints;
           historyCursor =
             typeof body.history.cursor === 'string' && body.history.cursor.trim().length > 0

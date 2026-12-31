@@ -972,4 +972,142 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
       Symbol.for('react.memo'),
     );
   });
+
+  it('merges concurrent incremental responses sharing an old cursor against request-time snapshot without duplicating points', async () => {
+    const mkPoint = (at: number, cpu: number): HistoryPoint => ({
+      at,
+      cpuPercent: cpu,
+      memoryPercent: 40,
+      storagePercent: 50,
+      storageUsedBytes: 1024,
+      maxTempCelsius: 42,
+      maxFanRpm: 1100,
+      networkBps: 500,
+      diskIoBps: 600,
+    });
+    const p60 = mkPoint(60_000, 10);
+    const p120 = mkPoint(120_000, 20);
+    const p180 = mkPoint(180_000, 30);
+
+    type DeferredResponse = {
+      resolve: (value: Response) => void;
+      reject: (reason?: unknown) => void;
+    };
+    const pendingDetails: Array<{ url: string; deferred: DeferredResponse }> = [];
+    const emitted: DetailsSnapshotPayload[] = [];
+    let detailsCall = 0;
+
+    const ctrl = createDeviceManagerRuntimeController({
+      basePath: '/apps/devicemanager',
+      sessionToken: 'sess',
+      csrfToken: 'csrf',
+      setIntervalImpl: () => 1,
+      clearIntervalImpl: () => {},
+      fetchImpl: ((url: string) => {
+        if (!url.includes('api/details')) {
+          return Promise.resolve(fakeRes({ ok: true, sampledAtMs: p60.at }));
+        }
+        detailsCall += 1;
+        if (detailsCall === 1) {
+          // Initial full snapshot: [60000]
+          return Promise.resolve(
+            fakeRes({
+              ok: true,
+              sampledAtMs: p60.at,
+              history: { intervalSec: 60, maxPoints: 10, cursor: 'a1b2c3d4e5f6:1', points: [p60] },
+            }),
+          );
+        }
+        if (detailsCall === 3) {
+          // Manual refreshAll() (B) fails quickly
+          return Promise.resolve(
+            fakeRes({ ok: false, error: 'temporary full refresh error' }, false, 503),
+          );
+        }
+        return new Promise<Response>((resolve, reject) => {
+          pendingDetails.push({ url, deferred: { resolve, reject } });
+        });
+      }) as typeof fetch,
+      onLiveUpdate: () => {},
+      onDetailsUpdate: (d) => emitted.push(d),
+      onToast: () => {},
+    });
+
+    try {
+      // Initial load: [60000], cursor = :1
+      assert.equal(await ctrl.fetchDetails(), true);
+      assert.deepEqual(emitted[0].history?.points, [p60]);
+
+      // A starts with cursor :1 and stays in-flight
+      const reqA = ctrl.fetchDetails();
+      assert.equal(pendingDetails.length, 1);
+      assert.equal(pendingDetails[0].url, '/apps/devicemanager/api/details?historyCursor=a1b2c3d4e5f6%3A1');
+
+      // B (manual refreshAll) fires without cursor and fails quickly, freeing inFlightSeq
+      await ctrl.refreshAll();
+
+      // C starts while A is still in-flight, using the same stale cursor :1
+      const reqC = ctrl.fetchDetails();
+      assert.equal(pendingDetails.length, 2);
+      assert.equal(pendingDetails[1].url, '/apps/devicemanager/api/details?historyCursor=a1b2c3d4e5f6%3A1');
+
+      // A resolves first with incremental [120000] (cursor :2)
+      pendingDetails[0].deferred.resolve(
+        fakeRes({
+          ok: true,
+          sampledAtMs: p120.at,
+          history: {
+            intervalSec: 60,
+            maxPoints: 10,
+            cursor: 'a1b2c3d4e5f6:2',
+            incremental: true,
+            points: [p120],
+          },
+        }),
+      );
+      assert.equal(await reqA, true);
+      assert.deepEqual(emitted[1].history?.points, [p60, p120]);
+
+      // C resolves second with incremental [120000] relative to stale cursor :1 (cursor :2)
+      pendingDetails[1].deferred.resolve(
+        fakeRes({
+          ok: true,
+          sampledAtMs: p120.at + 1_000,
+          history: {
+            intervalSec: 60,
+            maxPoints: 10,
+            cursor: 'a1b2c3d4e5f6:2',
+            incremental: true,
+            points: [p120],
+          },
+        }),
+      );
+      assert.equal(await reqC, true);
+      // Must remain [60000, 120000] — exact point-by-point parity with full snapshot, no duplicate 120000
+      assert.deepEqual(emitted[2].history?.points, [p60, p120]);
+
+      // Next poll D uses cursor :2 and receives [180000] (cursor :3)
+      const reqD = ctrl.fetchDetails();
+      assert.equal(pendingDetails.length, 3);
+      assert.equal(pendingDetails[2].url, '/apps/devicemanager/api/details?historyCursor=a1b2c3d4e5f6%3A2');
+      pendingDetails[2].deferred.resolve(
+        fakeRes({
+          ok: true,
+          sampledAtMs: p180.at,
+          history: {
+            intervalSec: 60,
+            maxPoints: 10,
+            cursor: 'a1b2c3d4e5f6:3',
+            incremental: true,
+            points: [p180],
+          },
+        }),
+      );
+      assert.equal(await reqD, true);
+      // Must match the 3-point full snapshot [60000, 120000, 180000]
+      assert.deepEqual(emitted[3].history?.points, [p60, p120, p180]);
+    } finally {
+      ctrl.stop();
+    }
+  });
 });
