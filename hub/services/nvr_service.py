@@ -355,6 +355,8 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
                                         "deviceTimeZone"}, engine.configure_storage),
                 "/api/storage/legacy-shm/clear": (set(), lambda _p: engine.clear_legacy_shm()),
                 "/api/engine/action": ({"action"}, lambda p: engine.action(p.get("action"))),
+                "/api/cameras/discover": ({"mode", "ipRange", "ports", "timeoutSec"}, engine.discover_cameras),
+                "/api/cameras/onvif-resolve": ({"xaddr", "username", "password"}, engine.resolve_onvif_camera),
                 "/api/cameras/probe": (SOURCE_FIELDS | {"cameraId"}, engine.probe_camera),
                 "/api/cameras/save": (SAVE_FIELDS, engine.save_camera),
                 "/api/cameras/recording-mode": ({"cameraId", "recordingMode", "motionSensitivity"},

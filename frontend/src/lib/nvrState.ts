@@ -326,6 +326,100 @@ export interface NvrRtspPasswordPolicy {
   hintText: string;
 }
 
+export interface NvrDiscoveredCamera {
+  id: string;
+  ip: string;
+  port: number;
+  xaddr: string;
+  name: string;
+  manufacturer: string;
+  model: string;
+  hardware: string;
+  source: 'ws-discovery' | 'ip-scan' | string;
+  alreadyAdded: boolean;
+  existingCameraId: string | null;
+  existingCameraName: string | null;
+}
+
+export interface NvrDiscoverResponse {
+  mode: 'lan' | 'range' | 'auto';
+  scannedHosts: number;
+  devices: NvrDiscoveredCamera[];
+}
+
+export interface NvrOnvifProfileSummary {
+  token: string;
+  name: string;
+  videoCodec: string | null;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  role: 'main' | 'sub' | null;
+}
+
+export interface NvrOnvifResolveResponse {
+  device: {
+    ip: string;
+    port: number;
+    xaddr: string;
+    manufacturer: string;
+    model: string;
+    firmwareVersion: string;
+    serialNumber: string;
+    suggestedName: string;
+  };
+  mainUrl: string;
+  subUrl: string;
+  profiles: NvrOnvifProfileSummary[];
+}
+
+export interface NvrOnvifCredentials {
+  username: string;
+  password: string;
+}
+
+export function applyOnvifResolveToDraft(
+  draft: NvrCameraDraft,
+  resolved: NvrOnvifResolveResponse,
+  credentials: NvrOnvifCredentials,
+): NvrCameraDraft {
+  const username = credentials.username.trim();
+  const password = credentials.password;
+  const hasSub = Boolean(resolved.subUrl && resolved.subUrl.trim());
+  const nextName = draft.name.trim() || resolved.device.suggestedName || `ONVIF ${resolved.device.ip}`;
+  return {
+    ...draft,
+    name: nextName.slice(0, 60),
+    mainUrl: resolved.mainUrl.trim(),
+    mainUrlDirty: true,
+    mainUsername: username,
+    mainPassword: password,
+    subUrl: hasSub ? resolved.subUrl.trim() : '',
+    subUrlDirty: hasSub,
+    subCleared: !hasSub,
+    subUsername: hasSub ? username : '',
+    subPassword: hasSub ? password : '',
+  };
+}
+
+export function resolveBatchDeviceCredentials(
+  deviceId: string,
+  shared: NvrOnvifCredentials,
+  overrides: Record<string, NvrOnvifCredentials>,
+): NvrOnvifCredentials {
+  const custom = overrides[deviceId];
+  if (custom && (custom.username.trim() || custom.password)) {
+    return {
+      username: custom.username.trim(),
+      password: custom.password,
+    };
+  }
+  return {
+    username: shared.username.trim(),
+    password: shared.password,
+  };
+}
+
 function cleanSafeRelativeMediaPath(rawPath: string): string {
   const trimmed = String(rawPath || '').trim();
   if (

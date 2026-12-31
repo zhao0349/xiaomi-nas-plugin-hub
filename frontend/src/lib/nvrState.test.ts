@@ -4,10 +4,12 @@ import {
   NVR_LIVE_QUALITY_STORAGE_KEY,
   applyLiveAudioModeSelection,
   applyLiveTransportModeSelection,
+  applyOnvifResolveToDraft,
   buildNvrPageNumbers,
   buildNvrWebSocketUrl,
   buildProbeCameraRequestBody,
   buildSaveCameraRequestBody,
+  resolveBatchDeviceCredentials,
   findNextSegmentAfter,
   formatClockTime,
   isNvrQualityMode,
@@ -1718,4 +1720,69 @@ test('NVR live quality persistence and hints handle auto/main/sub, missing sub-s
     qualityPref: 'auto',
   });
   assert.match(mainOnlyAutoHints.qualityHint || '', /未配置子码流.*高清主码流/);
+});
+
+test('applyOnvifResolveToDraft prefills main/sub RTSP URLs, credentials, and suggested name', () => {
+  const emptyDraft: NvrCameraDraft = {
+    name: '',
+    mainUrl: '',
+    mainUrlDirty: true,
+    mainUsername: '',
+    mainPassword: '',
+    subUrl: '',
+    subUrlDirty: false,
+    subCleared: false,
+    subUsername: '',
+    subPassword: '',
+    enabled: true,
+    recordingEnabled: true,
+    audioEnabled: true,
+  };
+  const resolved = {
+    device: {
+      ip: '192.168.31.126',
+      port: 8000,
+      xaddr: 'http://192.168.31.126:8000/onvif/device_service',
+      manufacturer: 'TP-LINK',
+      model: 'IPC44AW',
+      firmwareVersion: '1.0',
+      serialNumber: 'SN1',
+      suggestedName: 'TP-LINK IPC44AW',
+    },
+    mainUrl: 'rtsp://192.168.31.126:554/stream1',
+    subUrl: 'rtsp://192.168.31.126:554/stream2',
+    profiles: [],
+  };
+  const next = applyOnvifResolveToDraft(emptyDraft, resolved, { username: ' admin ', password: 'secret' });
+  assert.equal(next.name, 'TP-LINK IPC44AW');
+  assert.equal(next.mainUrl, 'rtsp://192.168.31.126:554/stream1');
+  assert.equal(next.subUrl, 'rtsp://192.168.31.126:554/stream2');
+  assert.equal(next.mainUsername, 'admin');
+  assert.equal(next.mainPassword, 'secret');
+  assert.equal(next.subUsername, 'admin');
+  assert.equal(next.subPassword, 'secret');
+  assert.equal(next.subCleared, false);
+
+  const probeBody = buildProbeCameraRequestBody(next, null);
+  assert.equal(probeBody.mainUrl, 'rtsp://192.168.31.126:554/stream1');
+  assert.equal(probeBody.subUrl, 'rtsp://192.168.31.126:554/stream2');
+  const saveBody = buildSaveCameraRequestBody(next, null);
+  assert.equal(saveBody.name, 'TP-LINK IPC44AW');
+  assert.equal(saveBody.mainUsername, 'admin');
+  assert.equal(saveBody.mainPassword, 'secret');
+});
+
+test('resolveBatchDeviceCredentials prefers per-device overrides and falls back to shared credentials', () => {
+  const shared = { username: ' admin ', password: 'shared-pass' };
+  const overrides = {
+    'cam-b': { username: ' operator ', password: 'custom-pass' },
+  };
+  assert.deepEqual(resolveBatchDeviceCredentials('cam-a', shared, overrides), {
+    username: 'admin',
+    password: 'shared-pass',
+  });
+  assert.deepEqual(resolveBatchDeviceCredentials('cam-b', shared, overrides), {
+    username: 'operator',
+    password: 'custom-pass',
+  });
 });

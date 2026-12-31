@@ -3572,3 +3572,62 @@ test('MiCloudBackup clear-failed clears ordinary failed items while preserving h
   assert.equal(task1.lastRunStatus, originalLastRunStatus);
   assert.equal(task1.lastRunMessage, originalLastRunMessage);
 });
+
+test('NVR demo mock supports ONVIF LAN discovery, bounded RFC1918 range validation, and Profile S resolution', async () => {
+  const router = new DemoBackendRouter();
+  const base = '/demo/nvr/api/cameras/';
+
+  // LAN auto-discovery marks already-added camera 192.168.31.120.
+  const lanRes = await router.handleFetch(base + 'discover', {
+    method: 'POST',
+    bodyText: JSON.stringify({ mode: 'lan' }),
+  });
+  assert.equal(lanRes.status, 200);
+  const lanData = await lanRes.json();
+  assert.equal(lanData.ok, true);
+  assert.ok(Array.isArray(lanData.devices) && lanData.devices.length >= 2);
+  const existingCam = lanData.devices.find((d: { ip: string }) => d.ip === '192.168.31.120');
+  const newCam = lanData.devices.find((d: { ip: string }) => d.ip === '192.168.31.126');
+  assert.equal(existingCam?.alreadyAdded, true);
+  assert.equal(newCam?.alreadyAdded, false);
+
+  // Invalid, public, loopback, and oversized IP ranges return 400 or 403.
+  assert.equal(
+    (await router.handleFetch(base + 'discover', { method: 'POST', bodyText: JSON.stringify({ mode: 'range', ipRange: '8.8.8.0/28' }) })).status,
+    403,
+  );
+  assert.equal(
+    (await router.handleFetch(base + 'discover', { method: 'POST', bodyText: JSON.stringify({ mode: 'range', ipRange: '127.0.0.1-127.0.0.5' }) })).status,
+    403,
+  );
+  assert.equal(
+    (await router.handleFetch(base + 'discover', { method: 'POST', bodyText: JSON.stringify({ mode: 'range', ipRange: '192.168.0.0/22' }) })).status,
+    400,
+  );
+
+  // Valid RFC1918 range succeeds.
+  const rangeRes = await router.handleFetch(base + 'discover', {
+    method: 'POST',
+    bodyText: JSON.stringify({ mode: 'range', ipRange: '192.168.31.120-130' }),
+  });
+  assert.equal(rangeRes.status, 200);
+  assert.equal((await rangeRes.json()).scannedHosts, 11);
+
+  // Auth failure returns 401 ONVIF_AUTH_FAILED.
+  const authFailRes = await router.handleFetch(base + 'onvif-resolve', {
+    method: 'POST',
+    bodyText: JSON.stringify({ xaddr: newCam.xaddr, username: 'admin', password: 'wrong' }),
+  });
+  assert.equal(authFailRes.status, 401);
+  assert.equal((await authFailRes.json()).errorCode, 'ONVIF_AUTH_FAILED');
+
+  // Valid resolve returns clean main and sub RTSP URLs.
+  const resolveRes = await router.handleFetch(base + 'onvif-resolve', {
+    method: 'POST',
+    bodyText: JSON.stringify({ xaddr: newCam.xaddr, username: 'admin', password: 'secret' }),
+  });
+  assert.equal(resolveRes.status, 200);
+  const resolved = await resolveRes.json();
+  assert.equal(resolved.mainUrl, 'rtsp://192.168.31.126:554/stream1');
+  assert.equal(resolved.subUrl, 'rtsp://192.168.31.126:554/stream2');
+});
