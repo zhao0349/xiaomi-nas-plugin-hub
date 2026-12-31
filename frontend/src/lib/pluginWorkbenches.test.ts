@@ -1843,7 +1843,13 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     path.resolve(curDir, '../workbenches/nvr/NvrFullscreenStage.tsx'),
     'utf8',
   );
-  assert.ok(nvrStageSrc.includes("!el.closest('[inert], [aria-hidden=\"true\"]')"));
+  assert.ok(!nvrStageSrc.includes('FOCUSABLE_SELECTOR'));
+  assert.ok(nvrStageSrc.includes('trapModalTabKey(stage, event)'));
+  const modalStackSrc = fs.readFileSync(
+    path.resolve(curDir, './modalStack.ts'),
+    'utf8',
+  );
+  assert.ok(modalStackSrc.includes("!element.closest('[inert], [aria-hidden=\"true\"]')"));
 
   const fakeShell = {} as Element;
   const fakeBody = {} as HTMLElement;
@@ -4296,6 +4302,155 @@ test('restoreFailedModalFallbackFocus resolves task card inside ShadowRoot when 
     assert.equal(restoreFailedModalFallbackFocus(scope, 'task_demo_1'), true);
     assert.equal(runBtnFocused, 2);
     assert.equal(shadowRoot.activeElement, otherCardButton);
+  } finally {
+    if (prevShadowRoot === undefined) {
+      delete (globalThis as Record<string, unknown>).ShadowRoot;
+    } else {
+      (globalThis as Record<string, unknown>).ShadowRoot = prevShadowRoot;
+    }
+    if (prevDocument === undefined) {
+      delete (globalThis as Record<string, unknown>).document;
+    } else {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  }
+});
+
+test('restoreFailedModalFallbackFocus restores Runs origin button or same-row locate button when task card is unmounted', async () => {
+  const { restoreFailedModalFallbackFocus } = await import('../workbenches/micloudbackup/FailedItemsModal');
+  const { registerTransientModalLayer } = await import('../components/useModalKeyboardFocus');
+
+  class FakeShadowRoot {
+    host: Record<string, unknown>;
+    activeElement: unknown = null;
+    hasDialog = false;
+    constructor(host: Record<string, unknown>) {
+      this.host = host;
+    }
+    querySelector(selector: string) {
+      return this.hasDialog && selector === '[role="dialog"][aria-modal="true"]' ? { role: 'dialog' } : null;
+    }
+  }
+
+  const prevShadowRoot = (globalThis as Record<string, unknown>).ShadowRoot;
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+  (globalThis as Record<string, unknown>).ShadowRoot = FakeShadowRoot;
+
+  try {
+    const body = { tagName: 'BODY' };
+    const host = { tagName: 'MCB-HOST' };
+    const fakeDoc: {
+      body: typeof body;
+      documentElement: Record<string, unknown>;
+      activeElement: unknown;
+      querySelector: (selector: string) => unknown;
+    } = {
+      body,
+      documentElement: { tagName: 'HTML' },
+      activeElement: body,
+      querySelector: () => null,
+    };
+    (globalThis as Record<string, unknown>).document = fakeDoc;
+
+    const shadowRoot = new FakeShadowRoot(host);
+    let verifyOriginFocused = 0;
+    let locateBtnFocused = 0;
+    const verifyOriginBtn = {
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => shadowRoot,
+      focus: () => {
+        verifyOriginFocused += 1;
+        shadowRoot.activeElement = verifyOriginBtn;
+        fakeDoc.activeElement = host;
+      },
+    };
+    const locateBtn = {
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => shadowRoot,
+      focus: () => {
+        locateBtnFocused += 1;
+        shadowRoot.activeElement = locateBtn;
+        fakeDoc.activeElement = host;
+      },
+    };
+
+    let originMounted = true;
+    const scope = {
+      getRootNode: () => shadowRoot,
+      querySelector: (selector: string) => {
+        if (originMounted && selector === '#mcb-run-verify-btn-run_demo_2:not(:disabled)') {
+          return verifyOriginBtn;
+        }
+        if (selector === '[data-testid="mcb-run-locate-btn-run_demo_2"]:not(:disabled)') {
+          return locateBtn;
+        }
+        if (selector === '[data-testid="mcb-run-locate-btn-run_demo_1"]:not(:disabled)') {
+          return locateBtn;
+        }
+        return null;
+      },
+    } as unknown as HTMLElement;
+
+    // 1. Runs -> Verify -> Failed -> Close while origin verify button is still mounted -> focuses origin button
+    shadowRoot.activeElement = null;
+    fakeDoc.activeElement = body;
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_2',
+        triggerElementId: 'mcb-run-verify-btn-run_demo_2',
+      }),
+      true,
+    );
+    assert.equal(verifyOriginFocused, 1);
+    assert.equal(locateBtnFocused, 0);
+    assert.equal(shadowRoot.activeElement, verifyOriginBtn);
+
+    // 2. Runs -> Failed -> Confirm Clear unmounts #mcb-run-failed-btn-run_demo_1 -> falls back to same-row locate button
+    originMounted = false;
+    shadowRoot.activeElement = host;
+    fakeDoc.activeElement = host;
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_1',
+        triggerElementId: 'mcb-run-failed-btn-run_demo_1',
+      }),
+      true,
+    );
+    assert.equal(locateBtnFocused, 1);
+    assert.equal(shadowRoot.activeElement, locateBtn);
+
+    // 3. Another modal opened before refresh settles -> must NOT steal focus
+    shadowRoot.activeElement = null;
+    fakeDoc.activeElement = body;
+    const unregister = registerTransientModalLayer('mcb-verify-modal');
+    try {
+      assert.equal(
+        restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+          runId: 'run_demo_1',
+          triggerElementId: 'mcb-run-failed-btn-run_demo_1',
+        }),
+        false,
+      );
+      assert.equal(locateBtnFocused, 1);
+    } finally {
+      unregister();
+    }
+
+    // 4. User already focused another control -> focusIfLost preserves user focus
+    const userFocusedBtn = { id: 'mcb-run-locate-btn-run_demo_3' };
+    shadowRoot.activeElement = userFocusedBtn;
+    fakeDoc.activeElement = host;
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_1',
+        triggerElementId: 'mcb-run-failed-btn-run_demo_1',
+      }),
+      true,
+    );
+    assert.equal(locateBtnFocused, 1);
+    assert.equal(shadowRoot.activeElement, userFocusedBtn);
   } finally {
     if (prevShadowRoot === undefined) {
       delete (globalThis as Record<string, unknown>).ShadowRoot;

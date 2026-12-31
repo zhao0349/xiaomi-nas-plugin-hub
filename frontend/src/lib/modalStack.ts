@@ -94,30 +94,86 @@ export function cycleFocusIndex(
   return currentIndex === totalFocusable - 1 ? 0 : currentIndex + 1;
 }
 
+const DOCUMENT_POSITION_PRECEDING = 2;
+const DOCUMENT_POSITION_FOLLOWING = 4;
+
 export function tabbableControls(container: HTMLElement): HTMLElement[] {
   const candidates = container.querySelectorAll<HTMLElement>('button, [href], input, select, textarea, summary, [tabindex]');
   // Chromium can report layout rectangles for controls inside closed details.
   // Only the summary (and its children) remains reachable in that case.
   return Array.from(candidates).filter(element =>
     element.tabIndex >= 0 && !element.matches(':disabled') &&
+    !element.closest('[inert], [aria-hidden="true"]') &&
     !element.closest('details:not([open]) > :not(summary)') && element.getClientRects().length > 0,
   );
 }
 
-/** Follow DOM order even if a widget moved focus to an in-dialog tabindex=-1
- * element (for example, a directory list whose focused child was replaced). */
+/**
+ * Returns a focus target only when a Tab / Shift+Tab press crosses a modal
+ * focus boundary, or `null` when native sequential navigation should proceed
+ * (preserving browser sub-segment navigation inside composite inputs such as
+ * `<input type="datetime-local">`).
+ */
 export function nextModalTabStop(
   container: HTMLElement,
   activeEl: HTMLElement | null,
   shiftKey: boolean,
-): HTMLElement | undefined {
+): HTMLElement | null {
   const controls = tabbableControls(container);
-  const currentIndex = activeEl ? controls.indexOf(activeEl) : -1;
-  if (currentIndex < 0 && activeEl && container.contains(activeEl)) {
-    const direction = shiftKey ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING;
-    const ordered = shiftKey ? [...controls].reverse() : controls;
-    const neighbor = ordered.find(el => activeEl.compareDocumentPosition(el) & direction);
-    if (neighbor) return neighbor;
+  if (controls.length === 0) {
+    return container;
   }
-  return controls[cycleFocusIndex(currentIndex, controls.length, shiftKey)];
+  if (!activeEl || !container.contains(activeEl)) {
+    return controls[shiftKey ? controls.length - 1 : 0];
+  }
+  const currentIndex = controls.indexOf(activeEl);
+  if (currentIndex >= 0) {
+    if (shiftKey && currentIndex === 0) {
+      return controls[controls.length - 1];
+    }
+    if (!shiftKey && currentIndex === controls.length - 1) {
+      return controls[0];
+    }
+    return null;
+  }
+  const direction = shiftKey ? DOCUMENT_POSITION_PRECEDING : DOCUMENT_POSITION_FOLLOWING;
+  const hasNeighbor = controls.some(el => Boolean(activeEl.compareDocumentPosition(el) & direction));
+  if (hasNeighbor) {
+    return null;
+  }
+  return controls[shiftKey ? controls.length - 1 : 0];
+}
+
+function resolveActiveElement(container: HTMLElement): HTMLElement | null {
+  const root = container.getRootNode?.() as (Document | ShadowRoot) | null | undefined;
+  const active =
+    (root && 'activeElement' in root ? root.activeElement : null) ??
+    container.ownerDocument?.activeElement ??
+    (typeof document !== 'undefined' ? document.activeElement : null);
+  return active as HTMLElement | null;
+}
+
+/**
+ * Shared boundary-only Tab trap for modal dialogs and window fullscreen overlays.
+ * Leaves interior Tab / Shift+Tab presses unhandled so native browser navigation
+ * works inside composite controls and ShadowRoot/Document trees.
+ */
+export function trapModalTabKey(
+  container: HTMLElement,
+  event: Pick<KeyboardEvent, 'key' | 'shiftKey' | 'preventDefault'> & {
+    altKey?: boolean;
+    ctrlKey?: boolean;
+    metaKey?: boolean;
+  },
+): boolean {
+  if (event.key !== 'Tab' || event.altKey || event.ctrlKey || event.metaKey) {
+    return false;
+  }
+  const target = nextModalTabStop(container, resolveActiveElement(container), event.shiftKey);
+  if (!target) {
+    return false;
+  }
+  event.preventDefault();
+  target.focus({ preventScroll: true });
+  return true;
 }
