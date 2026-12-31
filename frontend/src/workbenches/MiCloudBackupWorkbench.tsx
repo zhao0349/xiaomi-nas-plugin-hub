@@ -974,6 +974,7 @@ export function MiCloudBackupWorkbench() {
                           className="hg-btn hg-btn-sm"
                           disabled={legacyRebuild || task.rebuildPending}
                           onClick={() => setVerifyTaskId(task.id)}
+                          id={`mcb-verify-btn-${task.id}`}
                           data-testid={`mcb-verify-btn-${task.id}`}
                         >
                           {verifyAnomaly > 0 ? `校验 (${verifyAnomaly})` : '校验'}
@@ -1537,6 +1538,14 @@ export function MiCloudBackupWorkbench() {
         task={verifyTask}
         latestVerifyRunMarker={verifyTask ? computeLatestVerifyRunMarker(recentRuns, verifyTask.id) : ''}
         onClose={() => setVerifyTaskId(null)}
+        onOpenFailedItems={(targetTask) => {
+          setVerifyTaskId(null);
+          openFailedModal(
+            targetTask.id,
+            tab === 'runs' ? 'runs' : 'tasks',
+            tab === 'runs' ? undefined : `mcb-failed-btn-${targetTask.id}`,
+          );
+        }}
         onActionSubmitted={(msg) => {
           toast(msg);
           void refreshState(true);
