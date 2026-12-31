@@ -1,6 +1,8 @@
 """Finite history preparation: real decoded media and shared work ownership."""
 
 from datetime import datetime, timedelta, timezone
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -17,8 +19,9 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from hub.security import SecurityBoundaryError
-from hub.services.nvr_media import NvrMedia, inspect_original
+from hub.services.nvr_media import PLAYLIST_FETCH_WORKERS, NvrMedia, inspect_original
 from hub.services.nvr_renditions import VOD_IDLE
+from tests._helpers import start_test_server
 from tests.test_nvr_media import RecordingIndex, Response, SAMPLE_MP4
 
 
@@ -581,3 +584,223 @@ class NvrPreparationFastPathTests(unittest.TestCase):
             finally:
                 release.set()
                 manager.close()
+
+    def _wait_ready(self, ref, timeout=10.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            res = self.media.preparations.status(ref)
+            if res["state"] in ("ready", "failed", "cancelled"):
+                return res
+            time.sleep(0.01)
+        self.fail("Preparation did not complete in time")
+
+    def test_parallel_keepalive_preparation_matches_serial_output_and_reuses_sockets(self):
+        self.engine.db.execute("DELETE FROM recordings")
+        count = 32
+        for idx in range(count):
+            # Include a 2-second gap at idx == 10 and a 0.05s overlap at idx == 20.
+            offset = idx * 2.0 + (2.0 if idx >= 10 else 0.0) - (0.05 if idx >= 20 else 0.0)
+            start = self.start + timedelta(seconds=offset)
+            end = start + timedelta(seconds=2)
+            self.engine.add(
+                f"clip{idx:03}",
+                self.source,
+                start=start.strftime("%Y-%m-%d %H:%M:%S.%f").rstrip("0").rstrip("."),
+                end=end.strftime("%Y-%m-%d %H:%M:%S.%f").rstrip("0").rstrip("."),
+            )
+
+        metrics_lock = threading.Lock()
+        accepted_connections = 0
+        request_count = 0
+        active_requests = 0
+        max_active = 0
+
+        class CountingKeepAliveServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+
+            def get_request(self):
+                nonlocal accepted_connections
+                sock, addr = super().get_request()
+                with metrics_lock:
+                    accepted_connections += 1
+                return sock, addr
+
+        class Upstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                nonlocal request_count, active_requests, max_active
+                with metrics_lock:
+                    request_count += 1
+                    active_requests += 1
+                    if active_requests > max_active:
+                        max_active = active_requests
+                try:
+                    time.sleep(0.004)
+                    query = parse_qs(urlsplit(self.path).query)
+                    rid = query["recordingId"][0]
+                    prefix = f"/api/cameras/cam/playback/{rid}/"
+                    body = (
+                        f'#EXTM3U\n#EXT-X-MAP:URI="{prefix}init.mp4"\n'
+                        f'#EXTINF:1.000000,\n{prefix}f0-9.m4s\n'
+                        f'#EXTINF:1.000000,\n{prefix}f10-19.m4s\n#EXT-X-ENDLIST\n'
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                finally:
+                    with metrics_lock:
+                        active_requests -= 1
+
+        req = {
+            "cameraId": "cam",
+            "from": "2026-01-01T00:00:00Z",
+            "to": "2026-01-01T00:02:00Z",
+        }
+        with CountingKeepAliveServer(("127.0.0.1", 0), Upstream) as upstream:
+            start_test_server(upstream)
+            try:
+                with patch.object(
+                    self.media,
+                    "_connection",
+                    side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=5),
+                ):
+                    parallel = self.media.preparations.prepare(req)
+                    if parallel["state"] != "ready":
+                        parallel = self._wait_ready(parallel["jobId"])
+                    self.assertEqual(parallel["state"], "ready", parallel)
+                    self.assertEqual(request_count, count)
+                    self.assertLessEqual(accepted_connections, PLAYLIST_FETCH_WORKERS)
+                    self.assertGreaterEqual(max_active, 2)
+                    self.assertLessEqual(max_active, PLAYLIST_FETCH_WORKERS)
+                    self.assertEqual(self.media._active_playlist_connections, set())
+
+                    parallel_m3u8 = Response()
+                    self.media.serve(parallel_m3u8, f"/media/prepared/{parallel['jobId']}/index.m3u8", {})
+
+                    # Compare against a fresh NvrMedia running serially (1 worker).
+                    serial_media = NvrMedia(self.engine, self.engine.sandbox)
+                    self.addCleanup(serial_media.close)
+                    with patch.object(
+                        serial_media,
+                        "_connection",
+                        side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=5),
+                    ), patch("hub.services.nvr_media.PLAYLIST_FETCH_WORKERS", 1):
+                        serial = serial_media.preparations.prepare(req)
+                        if serial["state"] != "ready":
+                            deadline = time.monotonic() + 10.0
+                            while time.monotonic() < deadline:
+                                serial = serial_media.preparations.status(serial["jobId"])
+                                if serial["state"] in ("ready", "failed", "cancelled"):
+                                    break
+                                time.sleep(0.01)
+                        self.assertEqual(serial["state"], "ready", serial)
+                        serial_m3u8 = Response()
+                        serial_media.serve(serial_m3u8, f"/media/prepared/{serial['jobId']}/index.m3u8", {})
+
+                    for field in ("actualRange", "entries", "gaps", "overlaps", "durationSeconds"):
+                        self.assertEqual(parallel[field], serial[field])
+                    self.assertEqual(parallel_m3u8.wfile.getvalue(), serial_m3u8.wfile.getvalue())
+            finally:
+                upstream.shutdown()
+
+    def test_cancelling_in_progress_preparation_stops_pending_playlist_fetches(self):
+        self.engine.db.execute("DELETE FROM recordings")
+        for idx in range(48):
+            start = self.start + timedelta(seconds=idx * 2)
+            end = start + timedelta(seconds=2)
+            self.engine.add(
+                f"clip{idx:03}",
+                self.source,
+                start=start.strftime("%Y-%m-%d %H:%M:%S"),
+                end=end.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+
+        started = threading.Event()
+        release = threading.Event()
+        fetched_ids = []
+        fetch_lock = threading.Lock()
+
+        def slow_fetch(path):
+            rid = parse_qs(urlsplit(path).query)["recordingId"][0]
+            with fetch_lock:
+                fetched_ids.append(rid)
+            started.set()
+            release.wait(5)
+            prefix = f"/api/cameras/cam/playback/{rid}/"
+            return (
+                f'#EXTM3U\n#EXT-X-MAP:URI="{prefix}init.mp4"\n'
+                f'#EXTINF:2.000000,\n{prefix}f0-19.m4s\n#EXT-X-ENDLIST\n'
+            )
+
+        manager = self.media.preparations
+        with patch.object(self.media, "_fetch_playlist", side_effect=slow_fetch):
+            try:
+                job_resp = manager.prepare({
+                    "cameraId": "cam",
+                    "from": "2026-01-01T00:00:00Z",
+                    "to": "2026-01-01T00:02:00Z",
+                })
+                ref = job_resp["jobId"]
+                job = manager.refs[ref]
+                self.assertTrue(started.wait(2))
+                cancelled = manager.cancel(ref)
+                self.assertEqual(cancelled["state"], "cancelled")
+                release.set()
+                self.assertTrue(job.done.wait(3))
+                self.assertEqual(job.state, "cancelled")
+                self.assertLessEqual(len(fetched_ids), 16)
+            finally:
+                release.set()
+
+    def test_continuous_preparation_stops_early_on_audio_layout_change(self):
+        self.engine.db.execute("DELETE FROM recordings")
+        for idx in range(32):
+            start = self.start + timedelta(seconds=idx * 2)
+            end = start + timedelta(seconds=2)
+            clip_path = self.source.parent / f"seg{idx:03}.mp4"
+            clip_path.write_bytes(SAMPLE_MP4)
+            self.engine.add(
+                f"clip{idx:03}",
+                clip_path,
+                start=start.strftime("%Y-%m-%d %H:%M:%S"),
+                end=end.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+
+        fetched_ids = []
+        fetch_lock = threading.Lock()
+
+        def fake_inspect(path, info):
+            idx = int(path.stem[3:])
+            return ("aac" if idx >= 4 else None, 48000 if idx >= 4 else None, 1 if idx >= 4 else None)
+
+        def fake_fetch(path):
+            rid = parse_qs(urlsplit(path).query)["recordingId"][0]
+            with fetch_lock:
+                fetched_ids.append(rid)
+            prefix = f"/api/cameras/cam/playback/{rid}/"
+            return (
+                f'#EXTM3U\n#EXT-X-MAP:URI="{prefix}init.mp4"\n'
+                f'#EXTINF:2.000000,\n{prefix}f0-19.m4s\n#EXT-X-ENDLIST\n'
+            )
+
+        with patch("hub.services.nvr_media.inspect_original", side_effect=fake_inspect), \
+                patch.object(self.media, "_fetch_playlist", side_effect=fake_fetch):
+            result = self.media.preparations.prepare({
+                "cameraId": "cam",
+                "from": "2026-01-01T00:00:00Z",
+                "to": "2026-01-01T00:02:00Z",
+                "continuous": True,
+            })
+            if result["state"] != "ready":
+                result = self._wait_ready(result["jobId"])
+            self.assertEqual(result["state"], "ready", result)
+            self.assertEqual([e["recordingId"] for e in result["entries"]], ["clip000", "clip001", "clip002", "clip003"])
+            self.assertEqual(result["resumeFrom"], "2026-01-01T00:00:08Z")
+            self.assertEqual(set(fetched_ids), {"clip000", "clip001", "clip002", "clip003", "clip004"})
