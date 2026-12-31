@@ -954,3 +954,95 @@ class NvrMediaTests(unittest.TestCase):
         self.media.close()
         self.assertEqual(closed_flags, [True])
         self.assertEqual(self.media._active_playlist_connections, set())
+
+    def test_vod_playlist_fails_fast_on_first_item_503_and_preserves_error_order(self):
+        import time
+
+        self.engine.db.execute("DELETE FROM recordings")
+        base = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+        truncated = self.src.parent / "truncated.mp4"
+        truncated.write_bytes(b"not-a-valid-mp4")
+        count = 16
+        for idx in range(count):
+            start = base + timedelta(seconds=idx * 2)
+            end = start + timedelta(seconds=2)
+            self.engine.add(
+                f"clip{idx:03}",
+                self.src,
+                start=start.strftime("%Y-%m-%d %H:%M:%S"),
+                end=end.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+
+        metrics_lock = threading.Lock()
+        request_ids = []
+        fail_first = {"value": True}
+        slow_delay = {"value": 0.035}
+
+        class SlowAfterFirstUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                query = parse_qs(urlsplit(self.path).query)
+                rid = query["recordingId"][0]
+                with metrics_lock:
+                    request_ids.append(rid)
+                if rid == "clip000" and fail_first["value"]:
+                    self.send_response(503)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if slow_delay["value"] > 0:
+                    time.sleep(slow_delay["value"])
+                prefix = f"/api/cameras/cam/playback/{rid}/"
+                body = (
+                    f'#EXTM3U\n#EXT-X-MAP:URI="{prefix}init.mp4"\n'
+                    f'#EXTINF:2.000000,\n{prefix}f0-19.m4s\n#EXT-X-ENDLIST\n'
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), SlowAfterFirstUpstream) as upstream:
+            start_test_server(upstream)
+            try:
+                query = {"from": "2026-01-01T00:00:00Z", "to": "2026-01-01T00:01:00Z"}
+                with patch.object(
+                    self.media,
+                    "_connection",
+                    side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=5),
+                ):
+                    started_at = time.monotonic()
+                    with self.assertRaises(SecurityBoundaryError) as err:
+                        self.media.serve(Response(), "/media/vod/cam/playlist.m3u8", query)
+                    elapsed = time.monotonic() - started_at
+                    self.assertEqual((err.exception.code, err.exception.status), ("NVR_PLAYLIST_UNAVAILABLE", 503))
+                    # Must stop submitting past the initial small sliding window and avoid waiting for 16 items.
+                    with metrics_lock:
+                        sent = list(request_ids)
+                    self.assertLessEqual(len(sent), PLAYLIST_FETCH_WORKERS)
+                    self.assertLess(elapsed, 0.12)
+
+                    # Pre-check error ordering: clip001 is corrupted locally while clip000 returns 503.
+                    # Must surface clip000's 503 first, and only raise clip001's pre-check error if clip000 succeeds.
+                    self.engine.db.execute(
+                        "UPDATE recordings SET file_path = ?, file_size = ? WHERE id = ?",
+                        (str(truncated), truncated.stat().st_size, "clip001"),
+                    )
+                    self.engine.db.commit()
+                    slow_delay["value"] = 0.0
+                    with self.assertRaises(SecurityBoundaryError) as order_err:
+                        self.media.serve(Response(), "/media/vod/cam/playlist.m3u8", query)
+                    self.assertEqual((order_err.exception.code, order_err.exception.status), ("NVR_PLAYLIST_UNAVAILABLE", 503))
+
+                    fail_first["value"] = False
+                    with self.assertRaises(SecurityBoundaryError) as local_err:
+                        self.media.serve(Response(), "/media/vod/cam/playlist.m3u8", query)
+                    self.assertNotEqual(local_err.exception.code, "NVR_PLAYLIST_UNAVAILABLE")
+            finally:
+                upstream.shutdown()

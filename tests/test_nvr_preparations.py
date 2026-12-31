@@ -804,3 +804,226 @@ class NvrPreparationFastPathTests(unittest.TestCase):
             self.assertEqual([e["recordingId"] for e in result["entries"]], ["clip000", "clip001", "clip002", "clip003"])
             self.assertEqual(result["resumeFrom"], "2026-01-01T00:00:08Z")
             self.assertEqual(set(fetched_ids), {"clip000", "clip001", "clip002", "clip003", "clip004"})
+
+    def test_preparation_fails_fast_and_preserves_precheck_error_order(self):
+        from hub.services.nvr_media import PLAYLIST_FETCH_WORKERS
+
+        self.engine.db.execute("DELETE FROM recordings")
+        truncated = self.source.parent / "truncated_prep.mp4"
+        truncated.write_bytes(b"not-a-valid-mp4")
+        count = 16
+        for idx in range(count):
+            start = self.start + timedelta(seconds=idx * 2)
+            end = start + timedelta(seconds=2)
+            self.engine.add(
+                f"clip{idx:03}",
+                self.source,
+                start=start.strftime("%Y-%m-%d %H:%M:%S"),
+                end=end.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+
+        metrics_lock = threading.Lock()
+        request_ids = []
+        fail_first = {"value": True}
+        slow_delay = {"value": 0.035}
+
+        class SlowAfterFirstUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                query = parse_qs(urlsplit(self.path).query)
+                rid = query["recordingId"][0]
+                with metrics_lock:
+                    request_ids.append(rid)
+                if rid == "clip000" and fail_first["value"]:
+                    self.send_response(503)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if slow_delay["value"] > 0:
+                    time.sleep(slow_delay["value"])
+                prefix = f"/api/cameras/cam/playback/{rid}/"
+                body = (
+                    f'#EXTM3U\n#EXT-X-MAP:URI="{prefix}init.mp4"\n'
+                    f'#EXTINF:2.000000,\n{prefix}f0-19.m4s\n#EXT-X-ENDLIST\n'
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), SlowAfterFirstUpstream) as upstream:
+            start_test_server(upstream)
+            try:
+                body = {
+                    "cameraId": "cam",
+                    "from": "2026-01-01T00:00:00Z",
+                    "to": "2026-01-01T00:01:00Z",
+                }
+                with patch.object(
+                    self.media,
+                    "_connection",
+                    side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=5),
+                ):
+                    started_at = time.monotonic()
+                    res = self.media.preparations.prepare(body)
+                    if res["state"] not in ("ready", "failed", "cancelled"):
+                        res = self._wait_ready(res["jobId"])
+                    elapsed = time.monotonic() - started_at
+                    self.assertEqual(res["state"], "failed", res)
+                    self.assertEqual(res["error"]["code"], "NVR_PLAYLIST_UNAVAILABLE")
+                    with metrics_lock:
+                        sent = list(request_ids)
+                    self.assertLessEqual(len(sent), PLAYLIST_FETCH_WORKERS)
+                    self.assertLess(elapsed, 0.12)
+
+                    # Now make clip001 corrupt locally while clip000 still returns 503.
+                    self.engine.db.execute(
+                        "UPDATE recordings SET file_path = ?, file_size = ? WHERE id = ?",
+                        (str(truncated), truncated.stat().st_size, "clip001"),
+                    )
+                    self.engine.db.commit()
+                    slow_delay["value"] = 0.0
+                    res_order = self.media.preparations.prepare(body)
+                    if res_order["state"] not in ("ready", "failed", "cancelled"):
+                        res_order = self._wait_ready(res_order["jobId"])
+                    self.assertEqual(res_order["state"], "failed", res_order)
+                    self.assertEqual(res_order["error"]["code"], "NVR_PLAYLIST_UNAVAILABLE")
+
+                    # Once clip000 succeeds, clip001's local recording error must be returned.
+                    fail_first["value"] = False
+                    res_local = self.media.preparations.prepare(body)
+                    if res_local["state"] not in ("ready", "failed", "cancelled"):
+                        res_local = self._wait_ready(res_local["jobId"])
+                    self.assertEqual(res_local["state"], "failed", res_local)
+                    self.assertNotEqual(res_local["error"]["code"], "NVR_PLAYLIST_UNAVAILABLE")
+            finally:
+                upstream.shutdown()
+
+    def test_concurrent_vod_and_preparation_share_plugin_concurrency_limit(self):
+        from hub.services.nvr_media import PLAYLIST_FETCH_WORKERS
+
+        self.engine.db.execute("DELETE FROM recordings")
+        count = 24
+        for idx in range(count):
+            start = self.start + timedelta(seconds=idx * 2)
+            end = start + timedelta(seconds=2)
+            self.engine.add(
+                f"clip{idx:03}",
+                self.source,
+                start=start.strftime("%Y-%m-%d %H:%M:%S"),
+                end=end.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+
+        metrics_lock = threading.Lock()
+        accepted_connections = 0
+        active_requests = 0
+        max_active_requests = 0
+        total_requests = 0
+
+        class SharedLimitServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+
+            def get_request(self):
+                nonlocal accepted_connections
+                sock, addr = super().get_request()
+                with metrics_lock:
+                    accepted_connections += 1
+                return sock, addr
+
+        class Upstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                nonlocal active_requests, max_active_requests, total_requests
+                with metrics_lock:
+                    total_requests += 1
+                    active_requests += 1
+                    if active_requests > max_active_requests:
+                        max_active_requests = active_requests
+                try:
+                    time.sleep(0.01)
+                    query = parse_qs(urlsplit(self.path).query)
+                    rid = query["recordingId"][0]
+                    prefix = f"/api/cameras/cam/playback/{rid}/"
+                    body = (
+                        f'#EXTM3U\n#EXT-X-MAP:URI="{prefix}init.mp4"\n'
+                        f'#EXTINF:2.000000,\n{prefix}f0-19.m4s\n#EXT-X-ENDLIST\n'
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                finally:
+                    with metrics_lock:
+                        active_requests -= 1
+
+        with SharedLimitServer(("127.0.0.1", 0), Upstream) as upstream:
+            start_test_server(upstream)
+            try:
+                query = {"from": "2026-01-01T00:00:00Z", "to": "2026-01-01T00:01:00Z"}
+                prep_body = {
+                    "cameraId": "cam",
+                    "from": "2026-01-01T00:00:00Z",
+                    "to": "2026-01-01T00:01:00Z",
+                }
+                outcomes = {}
+                errors = []
+                start_barrier = threading.Barrier(3)
+
+                def run_vod(name):
+                    try:
+                        start_barrier.wait(timeout=5)
+                        res = Response()
+                        self.media.serve(res, "/media/vod/cam/playlist.m3u8", query)
+                        outcomes[name] = res
+                    except Exception as exc:
+                        errors.append(exc)
+
+                def run_prep():
+                    try:
+                        start_barrier.wait(timeout=5)
+                        res = self.media.preparations.prepare(prep_body)
+                        if res["state"] != "ready":
+                            res = self._wait_ready(res["jobId"])
+                        outcomes["prep"] = res
+                    except Exception as exc:
+                        errors.append(exc)
+
+                with patch.object(
+                    self.media,
+                    "_connection",
+                    side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=5),
+                ):
+                    threads = [
+                        threading.Thread(target=run_vod, args=("vod1",)),
+                        threading.Thread(target=run_vod, args=("vod2",)),
+                        threading.Thread(target=run_prep),
+                    ]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=15)
+                        self.assertFalse(t.is_alive())
+
+                self.assertEqual(errors, [])
+                self.assertEqual(outcomes["vod1"].status, 200)
+                self.assertEqual(outcomes["vod2"].status, 200)
+                self.assertEqual(outcomes["prep"]["state"], "ready", outcomes["prep"])
+                self.assertEqual(len(outcomes["prep"]["entries"]), count)
+                self.assertEqual(total_requests, count * 3)
+                self.assertLessEqual(max_active_requests, PLAYLIST_FETCH_WORKERS)
+                self.assertLessEqual(accepted_connections, PLAYLIST_FETCH_WORKERS)
+                self.assertEqual(self.media._active_playlist_connections, set())
+            finally:
+                upstream.shutdown()
