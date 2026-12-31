@@ -723,13 +723,14 @@ export function VerifyModal({
 
                 <div className="mcb-table-wrap mcb-verify-table-wrap">
                   <table className="mcb-table mcb-verify-table" data-testid="mcb-verify-table">
+                    <caption className="hg-sr-only">备份文件校验结果</caption>
                     <thead>
                       <tr>
-                        <th>处理方式</th>
-                        <th>文件</th>
-                        <th>状态</th>
-                        <th>本地大小</th>
-                        <th>云端大小</th>
+                        <th scope="col">处理方式</th>
+                        <th scope="col">文件</th>
+                        <th scope="col">状态</th>
+                        <th scope="col">本地大小</th>
+                        <th scope="col">云端大小</th>
                       </tr>
                     </thead>
                     <tbody>
