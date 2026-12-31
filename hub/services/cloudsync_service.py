@@ -3746,21 +3746,6 @@ class AliyunDriveOpenTransferAdapter:
         )
         return upload_url
 
-    @staticmethod
-    def _verify_returned_filename(
-        payload: dict[str, Any],
-        expected_name: str,
-        *,
-        context: str,
-    ) -> None:
-        for field in ("file_name", "name"):
-            raw_name = payload.get(field)
-            if raw_name is not None and str(raw_name) != expected_name:
-                raise CloudProviderError(
-                    "provider_error",
-                    f"{context}返回文件名不一致: 期望 {expected_name!r}, 实际 {str(raw_name)!r}",
-                )
-
     def _list_remote_file_index(
         self, access_token: str, drive_id: str, folder_id: str
     ) -> dict[str, Any]:
@@ -3926,7 +3911,6 @@ class AliyunDriveOpenTransferAdapter:
                         matched_by_id = dir_idx["by_fid"].get(saved_fid)
                         if (
                             isinstance(matched_by_id, dict)
-                            and matched_by_id["name"] == rel_obj.name
                             and matched_by_id["size"] == file_size
                             and (not matched_by_id["sha1"] or matched_by_id["sha1"] == file_sha1)
                         ):
@@ -4001,86 +3985,28 @@ class AliyunDriveOpenTransferAdapter:
                     file_id = str(saved_sess["fileId"])
                     upload_id = str(saved_sess["uploadId"])
                 else:
-                    create_payload = {
-                        "drive_id": drive_id,
-                        "parent_file_id": parent_folder_id,
-                        "name": rel_obj.name,
-                        "type": "file",
-                        "check_name_mode": "refuse",
-                        "size": file_size,
-                        "content_hash": file_sha1.lower(),
-                        "content_hash_name": "sha1",
-                        "part_info_list": [{"part_number": i} for i in range(1, num_parts + 1)],
-                    }
                     create_res = self._post_alipan(
                         "/adrive/v1.0/openFile/create",
                         access_token,
-                        create_payload,
+                        {
+                            "drive_id": drive_id,
+                            "parent_file_id": parent_folder_id,
+                            "name": rel_obj.name,
+                            "type": "file",
+                            "check_name_mode": "auto_rename",
+                            "size": file_size,
+                            "content_hash": file_sha1.lower(),
+                            "content_hash_name": "sha1",
+                            "part_info_list": [{"part_number": i} for i in range(1, num_parts + 1)],
+                        },
                         required_keys=("file_id",),
                     )
                     file_id = str(create_res.get("file_id") or "").strip()
                     if not file_id:
                         raise CloudProviderError("provider_error", "阿里云盘创建文件未返回 file_id")
-                    self._verify_returned_filename(create_res, rel_obj.name, context="阿里云盘创建文件")
+                    is_rapid = create_res.get("rapid_upload") is True
                     is_exist = create_res.get("exist") is True
-                    reused_existing = False
-                    if is_exist:
-                        raw_create_type = create_res.get("type")
-                        if raw_create_type is not None and str(raw_create_type).strip() not in ("", "file"):
-                            raise CloudProviderError(
-                                "provider_error",
-                                f"阿里云盘远端已存在同名非文件条目: {rel_obj.name}",
-                            )
-                        meta_doc = create_res
-                        if "content_hash" not in meta_doc or "size" not in meta_doc:
-                            meta_doc = self._post_alipan(
-                                "/adrive/v1.0/openFile/get",
-                                access_token,
-                                {"drive_id": drive_id, "file_id": file_id},
-                                required_keys=("file_id",),
-                            )
-                            self._verify_returned_filename(
-                                meta_doc, rel_obj.name, context="阿里云盘查询同名文件"
-                            )
-                        meta_type = str(meta_doc.get("type") or "file").strip()
-                        if meta_type != "file":
-                            raise CloudProviderError(
-                                "provider_error",
-                                f"阿里云盘远端已存在同名非文件条目: {rel_obj.name}",
-                            )
-                        meta_size = _safe_int(meta_doc.get("size"), -1)
-                        meta_hash_name = str(meta_doc.get("content_hash_name") or "sha1").strip().lower()
-                        meta_hash = str(meta_doc.get("content_hash") or "").strip().upper()
-                        if meta_size == file_size and meta_hash_name == "sha1" and meta_hash == file_sha1:
-                            reused_existing = True
-                        else:
-                            self._post_alipan(
-                                "/adrive/v1.0/openFile/recyclebin/trash",
-                                access_token,
-                                {"drive_id": drive_id, "file_id": file_id},
-                                required_keys=(),
-                            )
-                            remote_dir_cache.pop(parent_folder_id, None)
-                            if not guard.is_live():
-                                return {"aborted": True, "offsetBytes": global_cursor}
-                            create_res = self._post_alipan(
-                                "/adrive/v1.0/openFile/create",
-                                access_token,
-                                create_payload,
-                                required_keys=("file_id",),
-                            )
-                            file_id = str(create_res.get("file_id") or "").strip()
-                            if not file_id:
-                                raise CloudProviderError("provider_error", "阿里云盘创建文件未返回 file_id")
-                            self._verify_returned_filename(create_res, rel_obj.name, context="阿里云盘创建文件")
-                            if create_res.get("exist") is True:
-                                raise CloudProviderError(
-                                    "provider_error",
-                                    f"阿里云盘移入回收站后远端仍存在同名条目: {rel_obj.name}",
-                                )
-
-                    is_rapid = (not reused_existing) and (create_res.get("rapid_upload") is True)
-                    if is_rapid or reused_existing:
+                    if is_rapid or is_exist:
                         if is_rapid:
                             rapid_hash_name = str(create_res.get("content_hash_name") or "sha1").strip().lower()
                             rapid_hash = str(create_res.get("content_hash") or "").strip().upper()
@@ -4088,6 +4014,29 @@ class AliyunDriveOpenTransferAdapter:
                                 raise CloudProviderError(
                                     "provider_error",
                                     f"阿里云盘秒传校验哈希不一致: {rel_obj.name}",
+                                )
+                        else:
+                            meta_doc = create_res
+                            if "content_hash" not in meta_doc or "size" not in meta_doc:
+                                meta_doc = self._post_alipan(
+                                    "/adrive/v1.0/openFile/get",
+                                    access_token,
+                                    {"drive_id": drive_id, "file_id": file_id},
+                                    required_keys=("file_id",),
+                                )
+                            meta_type = str(meta_doc.get("type") or "file").strip()
+                            meta_size = _safe_int(meta_doc.get("size"), -1)
+                            meta_hash_name = str(meta_doc.get("content_hash_name") or "sha1").strip().lower()
+                            meta_hash = str(meta_doc.get("content_hash") or "").strip().upper()
+                            if (
+                                meta_type != "file"
+                                or meta_size != file_size
+                                or meta_hash_name != "sha1"
+                                or meta_hash != file_sha1
+                            ):
+                                raise CloudProviderError(
+                                    "provider_error",
+                                    f"阿里云盘远端已存在同名条目且内容校验不一致: {rel_obj.name}",
                                 )
                         guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                         active_partials.discard(rel_posix)
@@ -4209,12 +4158,33 @@ class AliyunDriveOpenTransferAdapter:
                         if not progress_callback(min(99, pct_after), global_cursor + done_in_file, False):
                             return {"aborted": True, "offsetBytes": global_cursor + done_in_file}
 
-                    comp_res = self._post_alipan(
-                        "/adrive/v1.0/openFile/complete",
-                        access_token,
-                        {"drive_id": drive_id, "file_id": file_id, "upload_id": upload_id},
-                        required_keys=("file_id",),
-                    )
+                    try:
+                        comp_res = self._post_alipan(
+                            "/adrive/v1.0/openFile/complete",
+                            access_token,
+                            {"drive_id": drive_id, "file_id": file_id, "upload_id": upload_id},
+                            required_keys=("file_id",),
+                        )
+                    except CloudProviderError as exc:
+                        if not resuming_file or exc.reason != "not_found":
+                            raise
+                        # A previous complete may have succeeded before its response was lost.
+                        # Only a missing file as well as a missing upload invalidates this checkpoint.
+                        comp_res = self._post_alipan(
+                            "/adrive/v1.0/openFile/get",
+                            access_token,
+                            {"drive_id": drive_id, "file_id": file_id},
+                            required_keys=("file_id", "type", "size"),
+                        )
+                        if (
+                            comp_res.get("type") != "file"
+                            or comp_res.get("status", "available") != "available"
+                            or str(comp_res.get("drive_id", drive_id)) != drive_id
+                            or str(comp_res.get("parent_file_id", parent_folder_id)) != parent_folder_id
+                            or comp_res.get("size") is None
+                            or (file_size > 0 and not str(comp_res.get("content_hash") or "").strip())
+                        ):
+                            raise CloudProviderError("provider_error", "阿里云盘无法确认已合并的文件")
                 except CloudProviderError as exc:
                     if resuming_file and exc.reason == "not_found":
                         guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
@@ -4232,7 +4202,6 @@ class AliyunDriveOpenTransferAdapter:
                 if comp_hash and (str(comp_res.get("content_hash_name") or "sha1").strip().lower() != "sha1"
                                   or comp_hash != file_sha1):
                     raise CloudProviderError("provider_error", "阿里云盘合并完成回执 SHA-1 不一致")
-                self._verify_returned_filename(comp_res, rel_obj.name, context="阿里云盘合并完成回执")
                 guard.clear_upload_state(sess_key, upload_state_factory=upload_state_factory)
                 active_partials.discard(rel_posix)
                 if not ali_up_ledger.record_completed(

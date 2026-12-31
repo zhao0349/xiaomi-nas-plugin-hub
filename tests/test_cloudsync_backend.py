@@ -715,6 +715,9 @@ class CloudSyncBackendTest(unittest.TestCase):
                 "bad_item": {},
                 "remote_files": [],
                 "pending_up": {},
+                "file_creates": [],
+                "upload_puts": [],
+                "file_gets": [],
                 "cjk_items": [{"file_id": "fid-chunjie", "name": "春节.bin", "type": "file", "size": len(chunjie_b), "content_hash_name": "crc64", "content_hash": "123"}],
                 "pause_cj": True,
                 "mid_ent": threading.Event(),
@@ -732,6 +735,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     if self.path.startswith("/upload/"):
                         uid = self.path.rsplit("/", 1)[-1]
                         if uid in st["pending_up"]:
+                            st["upload_puts"].append(uid)
                             st["pending_up"][uid]["buf"].extend(data)
                     self.send_response(200); self.send_header("ETag", '"etag&<1>"'); self.send_header("Content-Length", "0"); self.end_headers()
 
@@ -837,23 +841,33 @@ class CloudSyncBackendTest(unittest.TestCase):
                     elif self.path == "/adrive/v1.0/openFile/create":
                         if body.get("type") == "folder":
                             _send_json_resp(self, 200, {"file_id": "dir-sync", "file_name": body.get("name")}); return
+                        st["file_creates"].append(body.get("check_name_mode"))
                         req_n = str(body.get("name") or "notes.txt")
-                        existing = next((f for f in st["remote_files"] if f["name"] == req_n), None)
-                        if existing is not None and body.get("check_name_mode") == "refuse":
-                            _send_json_resp(self, 200, {**existing, "file_name": existing["name"], "exist": True}); return
-                        st["fid_seq"] = st.get("fid_seq", 0) + 1
-                        fid = f"fid-{st['fid_seq']}"
+                        exist = {f["name"] for f in st["remote_files"]}
+                        act_n = req_n
+                        if act_n in exist and body.get("check_name_mode") == "auto_rename":
+                            stem, dot, ext = req_n.partition("."); n = 1
+                            while act_n in exist:
+                                act_n = f"{stem} ({n}){dot}{ext}"; n += 1
+                        fid = f"fid-{len(st['file_creates'])}"
                         uid = f"up-{fid}"
-                        st["pending_up"][uid] = {"file_id": fid, "name": req_n, "size": int(body.get("size") or 0), "sha1": str(body.get("content_hash") or "").upper(), "buf": bytearray()}
-                        _send_json_resp(self, 200, {"file_id": fid, "upload_id": uid, "file_name": req_n, "rapid_upload": False, "part_info_list": [{"part_number": 1, "upload_url": f"{st['url']}/upload/{uid}"}]})
-                    elif self.path == "/adrive/v1.0/openFile/recyclebin/trash":
-                        trash_fid = str(body.get("file_id") or "")
-                        st["remote_files"][:] = [f for f in st["remote_files"] if f["file_id"] != trash_fid]
-                        _send_json_resp(self, 200, {"file_id": trash_fid})
+                        st["pending_up"][uid] = {"file_id": fid, "name": act_n, "buf": bytearray()}
+                        _send_json_resp(self, 200, {"file_id": fid, "upload_id": uid, "file_name": act_n, "rapid_upload": False, "part_info_list": [{"part_number": 1, "upload_url": f"{st['url']}/upload/{uid}"}]})
                     elif self.path == "/adrive/v1.0/openFile/complete":
-                        meta = st["pending_up"].pop(str(body.get("upload_id") or ""))
-                        entry = {"file_id": meta["file_id"], "name": meta["name"], "type": "file", "size": meta["size"], "content_hash_name": "sha1", "content_hash": meta["sha1"]}
+                        meta = st["pending_up"].pop(str(body.get("upload_id") or ""), None)
+                        if meta is None:
+                            _send_json_resp(self, 404, {"code": "UploadIdNotExist"}); return
+                        data = bytes(meta["buf"])
+                        blobs[meta["file_id"]] = data
+                        entry = {"file_id": meta["file_id"], "name": meta["name"], "type": "file",
+                                 "size": len(data), "content_hash_name": "sha1", "content_hash": hashlib.sha1(data).hexdigest()}
                         st["remote_files"].append(entry)
+                        if st.pop("lose_complete", False):
+                            _send_json_resp(self, 503, {}); return
+                        _send_json_resp(self, 200, entry)
+                    elif self.path == "/adrive/v1.0/openFile/get":
+                        st["file_gets"].append(body["file_id"])
+                        entry = next(f for f in st["remote_files"] if f["file_id"] == body["file_id"])
                         _send_json_resp(self, 200, entry)
                     else:
                         _send_json_resp(self, 404, {"code": "NotFound"})
@@ -915,24 +929,42 @@ class CloudSyncBackendTest(unittest.TestCase):
                         st["mid_rel"].set()
                         bali.close()
 
-                with self.subTest("alipan_refuse_replace_and_file_id_dedup"):
+                with self.subTest("alipan_auto_rename_file_id_dedup"):
                     st["ali_mode"] = "autorename"
                     st_ar = root / "ali-ar-st"; st_ar.mkdir()
                     note_f = pool_mount / "u10001" / "data" / "AutoRenameDocs" / "notes.txt"
                     run_ar = lambda: gw.execute_resumable_sync(provider_id="aliyundrivesync", app_id="a", access_token="ali-t", direction="upload", host_nas_dir=note_f.parent, cloud_path="/Sync", resume_offset_bytes=0, partial_file_factory=lambda n: st_ar / n, progress_callback=lambda *_: True, upload_state_factory=lambda k: st_ar / f"{k}.json")
                     run_ar()
                     self.assertEqual([f["name"] for f in st["remote_files"]], ["notes.txt"])
-                    v2_bytes = b"v2-notes-updated"
-                    v2_sha1 = hashlib.sha1(v2_bytes).hexdigest().upper()
-                    note_f.write_bytes(v2_bytes); run_ar(); run_ar(); run_ar()
-                    self.assertEqual([f["name"] for f in st["remote_files"]], ["notes.txt"])
-                    self.assertEqual(st["remote_files"][0]["content_hash"], v2_sha1)
-                    self.assertEqual(st["remote_files"][0]["file_id"], "fid-2")
+                    note_f.write_bytes(b"v2-notes-updated")
+                    st["lose_complete"] = True
+                    with self.assertRaises(CloudProviderError) as lost:
+                        run_ar()
+                    self.assertEqual(lost.exception.reason, "network_error")
+                    session = st_ar / "ali-up-notes.txt.json"
+                    checkpoint = session.read_bytes()
+                    self.assertEqual(json.loads(checkpoint)["completedParts"], [1])
+                    self.assertEqual((blobs["fid-1"], blobs["fid-2"]), (b"v1-notes", note_f.read_bytes()))
+                    # The upload ID is now gone. Bad metadata must leave the checkpoint intact.
+                    invalid = ({"content_hash": "f" * 40}, {"content_hash": ""}, {"status": "uploading"},
+                               {"parent_file_id": "other"}, {"type": "folder"})
+                    for fields in invalid:
+                        with self.subTest(fields=fields), mock.patch.dict(st["remote_files"][1], fields):
+                            with self.assertRaises(CloudProviderError) as mismatch:
+                                run_ar()
+                            self.assertEqual(mismatch.exception.reason, "provider_error")
+                            self.assertEqual(session.read_bytes(), checkpoint)
+                    for _ in range(3):
+                        self.assertTrue(run_ar()["completed"])
+                    self.assertFalse(session.exists())
+                    self.assertEqual(st["file_gets"], ["fid-2"] * (len(invalid) + 1))
+                    self.assertEqual(st["file_creates"], ["auto_rename", "auto_rename"])
+                    self.assertEqual(st["upload_puts"], ["up-fid-1", "up-fid-2"])
+                    self.assertEqual([f["name"] for f in st["remote_files"]], ["notes.txt", "notes (1).txt"])
                     st["remote_files"][:] = [f for f in st["remote_files"] if f["file_id"] != "fid-2"]
                     run_ar()
-                    self.assertEqual([f["name"] for f in st["remote_files"]], ["notes.txt"])
-                    self.assertEqual(st["remote_files"][0]["content_hash"], v2_sha1)
-                    self.assertEqual(st["remote_files"][0]["file_id"], "fid-3")
+                    self.assertEqual([f["name"] for f in st["remote_files"]], ["notes.txt", "notes (1).txt"])
+                    self.assertEqual((blobs["fid-1"], blobs["fid-3"]), (b"v1-notes", note_f.read_bytes()))
 
                 with self.subTest("spaces_path_conflict_and_ledger_preservation"):
                     st["115_mode"], st["ali_mode"] = "spaces", "spaces"
