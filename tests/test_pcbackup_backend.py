@@ -2025,6 +2025,160 @@ class PcBackupBackendTest(unittest.TestCase):
             )
             self.assertEqual(p_verify["uploadPaths"], [])
 
+    def test_delta_journal_capacity_retry_same_session_and_restart_preserves_unconfirmed_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True, exist_ok=True)
+            state_dir = root / "state-cap-retry"
+            b = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            dev_id = self._pair_test_device(b, label="CapRetry-PC", source_id="src-cap-retry", source_path="D:\\CapRetry")
+            jid = b.create_job(
+                device_id=dev_id,
+                source_id="src-cap-retry",
+                nas_target_path="/nas/pool0/u10001/data/PC-Backup/CapRetry",
+                schedule="manual",
+            )["id"]
+
+            # Seed 40 real files via full commit
+            seed_files: list[dict[str, Any]] = []
+            seed_payload = b"0"
+            seed_sha = hashlib.sha256(seed_payload).hexdigest()
+            for i in range(40):
+                seed_files.append({"relPath": f"seed_{i:02d}.txt", "size": 1, "sha256": seed_sha})
+            p0 = b.plan_incremental_sync(
+                job_id=jid,
+                files=seed_files,
+                auth_device_id=dev_id,
+                mode="full",
+                run_id="run-cap-retry-0",
+            )
+            for item in seed_files:
+                b.upload_chunk(
+                    job_id=jid,
+                    session_id=p0["sessionId"],
+                    rel_path=item["relPath"],
+                    offset=0,
+                    chunk_bytes=seed_payload,
+                    file_sha256=seed_sha,
+                    auth_device_id=dev_id,
+                )
+            b.commit_incremental_sync(job_id=jid, session_id=p0["sessionId"], auth_device_id=dev_id)
+            base_bytes = b._manifest_file(jid).stat().st_size
+            self.assertEqual(len(b._manifests[jid]), 40)
+
+            # Proportionally scaled limit: allow 41st 1B file, reject 42nd 1B file
+            scaled_limit = base_bytes + 215
+            run_id = "run-cap-retry-1"
+            with mock.patch.object(PcBackupBackend, "MAX_STATE_JSON_BYTES", scaled_limit):
+                b.report_job_state(job_id=jid, auth_device_id=dev_id, phase="scanning", run_id=run_id)
+
+                # 41st file commits normally
+                d41 = b"1"
+                s41 = hashlib.sha256(d41).hexdigest()
+                p41 = b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[{"relPath": "f41.txt", "size": 1, "sha256": s41}],
+                    auth_device_id=dev_id,
+                    mode="batch",
+                    run_id=run_id,
+                )
+                b.upload_chunk(
+                    job_id=jid,
+                    session_id=p41["sessionId"],
+                    rel_path="f41.txt",
+                    offset=0,
+                    chunk_bytes=d41,
+                    file_sha256=s41,
+                    auth_device_id=dev_id,
+                )
+                b.commit_incremental_sync(job_id=jid, session_id=p41["sessionId"], auth_device_id=dev_id)
+                self.assertEqual(len(b._manifests[jid]), 41)
+
+                # 42nd file exceeds scaled_limit
+                d42 = b"2"
+                s42 = hashlib.sha256(d42).hexdigest()
+                p42 = b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[{"relPath": "f42.txt", "size": 1, "sha256": s42}],
+                    auth_device_id=dev_id,
+                    mode="batch",
+                    run_id=run_id,
+                )
+                b.upload_chunk(
+                    job_id=jid,
+                    session_id=p42["sessionId"],
+                    rel_path="f42.txt",
+                    offset=0,
+                    chunk_bytes=d42,
+                    file_sha256=s42,
+                    auth_device_id=dev_id,
+                )
+
+                # 1st commit fails with MANIFEST_TOO_LARGE
+                with self.assertRaises(SecurityBoundaryError) as ctx1:
+                    b.commit_incremental_sync(job_id=jid, session_id=p42["sessionId"], auth_device_id=dev_id)
+                self.assertEqual(ctx1.exception.code, "MANIFEST_TOO_LARGE")
+
+                # 2nd commit on the SAME session MUST ALSO fail with MANIFEST_TOO_LARGE (no silent ok/completed)
+                with self.assertRaises(SecurityBoundaryError) as ctx2:
+                    b.commit_incremental_sync(job_id=jid, session_id=p42["sessionId"], auth_device_id=dev_id)
+                self.assertEqual(ctx2.exception.code, "MANIFEST_TOO_LARGE")
+
+                # In-memory manifest stays at 41 items; session remains active & unconfirmed
+                self.assertEqual(len(b._manifests[jid]), 41)
+                self.assertNotIn("f42.txt", b._manifests[jid])
+                job_now = next(j for j in b._state["jobs"] if j["id"] == jid)
+                self.assertEqual(job_now["activeSessionId"], p42["sessionId"])
+                self.assertFalse(job_now["serverConfirmedCompleted"])
+                self.assertNotEqual(job_now["status"], "completed")
+
+                # Terminal report must fail with COMMIT_REQUIRED (matching main)
+                with self.assertRaises(SecurityBoundaryError) as ctx_term:
+                    b.report_job_state(
+                        job_id=jid,
+                        auth_device_id=dev_id,
+                        phase="completed",
+                        run_id=run_id,
+                    )
+                self.assertEqual(ctx_term.exception.code, "COMMIT_REQUIRED")
+
+                # Restart with same scaled limit: job stays unconfirmed, session preserved, retry still rejected
+                b_restarted = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+                job_restarted = next(j for j in b_restarted._state["jobs"] if j["id"] == jid)
+                self.assertEqual(job_restarted["activeSessionId"], p42["sessionId"])
+                self.assertFalse(job_restarted["serverConfirmedCompleted"])
+                self.assertNotEqual(job_restarted["status"], "completed")
+                self.assertEqual(len(b_restarted._manifests[jid]), 41)
+                self.assertNotIn("f42.txt", b_restarted._manifests[jid])
+
+                with self.assertRaises(SecurityBoundaryError) as ctx3:
+                    b_restarted.commit_incremental_sync(
+                        job_id=jid, session_id=p42["sessionId"], auth_device_id=dev_id
+                    )
+                self.assertEqual(ctx3.exception.code, "MANIFEST_TOO_LARGE")
+                self.assertEqual(len(b_restarted._manifests[jid]), 41)
+
+            # Once normal capacity is restored, retrying the preserved session succeeds cleanly
+            res_ok = b_restarted.commit_incremental_sync(
+                job_id=jid, session_id=p42["sessionId"], auth_device_id=dev_id
+            )
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(len(b_restarted._manifests[jid]), 42)
+            self.assertIn("f42.txt", b_restarted._manifests[jid])
+            p_next = b_restarted.plan_incremental_sync(
+                job_id=jid,
+                files=seed_files
+                + [
+                    {"relPath": "f41.txt", "size": 1, "sha256": s41},
+                    {"relPath": "f42.txt", "size": 1, "sha256": s42},
+                ],
+                auth_device_id=dev_id,
+                mode="batch",
+                run_id="run-cap-retry-2",
+            )
+            self.assertEqual(p_next["uploadPaths"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

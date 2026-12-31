@@ -2194,16 +2194,9 @@ class PcBackupBackend:
 
         if tombs_dirty:
             updated_tombs = {"files": file_tombs, "dirs": dir_tombs}
-            self._tombstones[job_id] = updated_tombs
             try:
                 self._write_bounded_json(self._tombstones_file(job_id), updated_tombs)
-            except (OSError, SecurityBoundaryError):
-                pass
-        if dirty:
-            self._manifests[job_id] = committed
-            self._manifest_encoded_meta.pop(job_id, None)
-            try:
-                self._write_manifest_snapshot_locked(job_id, committed)
+                self._tombstones[job_id] = updated_tombs
             except (OSError, SecurityBoundaryError):
                 pass
         if sess_dirty and SAFE_STATE_ID_RE.fullmatch(active_sid):
@@ -2214,6 +2207,9 @@ class PcBackupBackend:
                 )
             except (OSError, SecurityBoundaryError):
                 pass
+        if dirty:
+            self._write_manifest_snapshot_locked(job_id, committed)
+            self._manifests[job_id] = committed
 
     def _verify_job_ownership_locked(self, job: dict[str, Any], auth_device_id: str | None) -> None:
         if auth_device_id is None:
@@ -2261,11 +2257,11 @@ class PcBackupBackend:
             if self.sandbox.is_pool_ready():
                 try:
                     _, host_target_root = self.sandbox.ensure_host_dir(job["nasTargetPath"])
-                    self._reconcile_interrupted_commit_locked(job, host_target_root)
                 except SecurityBoundaryError:
                     host_target_root = None
             if host_target_root is None:
                 raise SecurityBoundaryError("DATA_POOL_NOT_READY", "备份目标暂不可用，请稍后重试", int(HTTPStatus.SERVICE_UNAVAILABLE))
+            self._reconcile_interrupted_commit_locked(job, host_target_root)
 
             staging_dir = (
                 self._locate_existing_session_staging_dir(host_target_root, active_sid)
@@ -3851,20 +3847,19 @@ class PcBackupBackend:
                     if working_manifest is None:
                         working_manifest = dict(committed_prev)
                     partial_tombs = {"files": file_tombs, "dirs": dir_tombs}
-                    self._manifests[job_id] = working_manifest
-                    self._manifest_encoded_meta.pop(job_id, None)
-                    self._tombstones[job_id] = partial_tombs
                     commit_doc = self._extract_session_commit_doc(sess)
-                    for write_fn, target_path, payload in (
-                        (self._write_commit_journal_json, self._session_commit_file(session_id), commit_doc),
-                        (self._write_bounded_json, self._tombstones_file(job_id), partial_tombs),
-                    ):
-                        try:
-                            write_fn(target_path, payload)
-                        except (OSError, SecurityBoundaryError):
-                            pass
+                    try:
+                        self._write_commit_journal_json(self._session_commit_file(session_id), commit_doc)
+                    except (OSError, SecurityBoundaryError):
+                        pass
+                    try:
+                        self._write_bounded_json(self._tombstones_file(job_id), partial_tombs)
+                        self._tombstones[job_id] = partial_tombs
+                    except (OSError, SecurityBoundaryError):
+                        pass
                     try:
                         self._write_manifest_snapshot_locked(job_id, working_manifest)
+                        self._manifests[job_id] = working_manifest
                     except (OSError, SecurityBoundaryError):
                         pass
                 raise
