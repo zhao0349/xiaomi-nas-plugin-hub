@@ -1962,6 +1962,35 @@ main.hg-main:focus:not(:focus-visible) {
   background: var(--surface-recessed);
 }
 
+.hg-modal-footer.has-footer-error {
+  flex-direction: column;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.hg-modal-footer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+}
+
+.hg-modal-footer-error {
+  margin-top: 0;
+  width: 100%;
+}
+
+.hg-modal-footer-error-text {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-height: 22vh;
+  max-height: 22dvh;
+  overflow-y: auto;
+}
+
 .hg-modal-info-box {
   --picker-trigger-surface: var(--surface-glass-3-fallback);
   --picker-control-border: var(--btn-glass-border);
@@ -3624,7 +3653,8 @@ main.hg-main:focus:not(:focus-visible) {
     padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
   }
 
-  .hg-modal-footer > .hg-btn {
+  .hg-modal-footer > .hg-btn,
+  .hg-modal-footer-actions > .hg-btn {
     max-width: 100%;
   }
 
@@ -5487,6 +5517,11 @@ html {
 
 .hg-field-hint.is-warn {
   color: var(--status-warn-text);
+  font-weight: 600;
+}
+
+.hg-field-hint.is-error {
+  color: var(--status-danger-text);
   font-weight: 600;
 }
 

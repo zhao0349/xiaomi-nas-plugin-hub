@@ -1,6 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
+import {
+  scheduleFocusFirstInvalidField,
+  useFormValidation,
+} from '../../lib/useFormValidation';
 import {
   buildProbeCameraRequestBody,
   buildSaveCameraRequestBody,
@@ -71,17 +75,20 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
   const [probing, setProbing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [probeResult, setProbeResult] = useState<NvrCameraProbed | null>(editingCamera?.probed ?? null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const formRef = useRef<HTMLDivElement | null>(null);
+  const errorId = useId();
+  const validation = useFormValidation<'name' | 'mainUrl' | 'mainPassword' | 'subPassword'>();
+  const { reset: resetValidation } = validation;
 
   useEffect(() => {
     if (isOpen) {
       setDraft(makeInitialDraft(editingCamera));
       setProbeResult(editingCamera?.probed ?? null);
-      setErrorMsg(null);
+      resetValidation();
       setProbing(false);
       setSaving(false);
     }
-  }, [isOpen, editingCamera]);
+  }, [isOpen, editingCamera, resetValidation]);
 
   const mainPolicy = useMemo(
     () =>
@@ -110,13 +117,15 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
   );
 
   const handleProbe = async () => {
-    setErrorMsg(null);
+    validation.setFieldErrors({}, null, false);
     if (!editingCamera && !draft.mainUrl.trim()) {
-      setErrorMsg('请先填写主码流 RTSP 地址后再探测');
+      const msg = '请先填写主码流 RTSP 地址后再探测';
+      validation.setFieldErrors({ mainUrl: msg }, msg, true);
+      scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
     if (!runtimeCtx) {
-      setErrorMsg('未获取到 NVR 服务上下文，无法发起探测');
+      validation.setFormError('未获取到 NVR 服务上下文，无法发起探测');
       return;
     }
     setProbing(true);
@@ -129,7 +138,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
         { timeoutMs: 25000 },
       );
       if (!res.ok || !res.data?.probed) {
-        setErrorMsg(res.error || 'RTSP 探测失败');
+        validation.setFormError(res.error || 'RTSP 探测失败');
         return;
       }
       setProbeResult(res.data.probed);
@@ -139,26 +148,34 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
   };
 
   const handleSave = async () => {
-    setErrorMsg(null);
+    validation.setFieldErrors({}, null, false);
     if (!draft.name.trim()) {
-      setErrorMsg('请输入摄像机名称');
+      const msg = '请输入摄像机名称';
+      validation.setFieldErrors({ name: msg }, msg, true);
+      scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
     if (!editingCamera && !draft.mainUrl.trim()) {
-      setErrorMsg('请输入主码流 RTSP 地址');
+      const msg = '请输入主码流 RTSP 地址';
+      validation.setFieldErrors({ mainUrl: msg }, msg, true);
+      scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
     if (mainPolicy.requiresPasswordReentry && !draft.mainPassword) {
-      setErrorMsg('已更改主码流地址，请重新输入主码流 RTSP 密码');
+      const msg = '已更改主码流地址，请重新输入主码流 RTSP 密码';
+      validation.setFieldErrors({ mainPassword: msg }, msg, true);
+      scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
     if (!draft.subCleared && subPolicy.requiresPasswordReentry && !draft.subPassword) {
-      setErrorMsg('已更改子码流地址，请重新输入子码流 RTSP 密码');
+      const msg = '已更改子码流地址，请重新输入子码流 RTSP 密码';
+      validation.setFieldErrors({ subPassword: msg }, msg, true);
+      scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
 
     if (!runtimeCtx) {
-      setErrorMsg('未获取到 NVR 服务上下文，无法保存');
+      validation.setFormError('未获取到 NVR 服务上下文，无法保存');
       return;
     }
     setSaving(true);
@@ -171,7 +188,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
         { timeoutMs: 60_000 },
       );
       if (!res.ok || !res.data?.camera) {
-        setErrorMsg(res.error || '保存摄像机失败');
+        validation.setFormError(res.error || '保存摄像机失败');
         return;
       }
       onSaved(res.data.camera);
@@ -193,6 +210,9 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
       closeDisabled={probing || saving}
       dialogTestId="nvr-camera-modal"
       onClose={onClose}
+      footerError={validation.formError}
+      footerErrorId={errorId}
+      footerErrorTestId="nvr-camera-modal-error"
       footer={({ onRequestClose }) => (
         <div className="hg-nvr-modal-footer">
           <button
@@ -226,13 +246,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
         </div>
       )}
     >
-      <div className="hg-nvr-form">
-        {errorMsg ? (
-          <div className="hg-nvr-banner is-error" role="alert">
-            {errorMsg}
-          </div>
-        ) : null}
-
+      <div ref={formRef} className="hg-nvr-form">
         <div className="hg-nvr-form-row">
           <label className="hg-field-label" htmlFor="nvr-cam-name">
             摄像机名称
@@ -244,7 +258,11 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
             placeholder="例如：大门口 / 车库 / 客厅"
             maxLength={60}
             value={draft.name}
-            onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
+            {...validation.getFieldAriaProps('name', { errorId })}
+            onChange={(e) => {
+              setDraft((prev) => ({ ...prev, name: e.target.value }));
+              validation.clearFieldError('name');
+            }}
             data-testid="nvr-cam-name-input"
           />
         </div>
@@ -265,9 +283,11 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                   : 'rtsp://192.168.31.120:554/Streaming/Channels/101'
               }
               value={draft.mainUrl}
-              onChange={(e) =>
-                setDraft((prev) => ({ ...prev, mainUrl: e.target.value, mainUrlDirty: true }))
-              }
+              {...validation.getFieldAriaProps('mainUrl', { errorId })}
+              onChange={(e) => {
+                setDraft((prev) => ({ ...prev, mainUrl: e.target.value, mainUrlDirty: true }));
+                validation.clearFieldError('mainUrl');
+              }}
               data-testid="nvr-cam-main-url-input"
             />
           </div>
@@ -282,7 +302,10 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                 className="hg-text-input"
                 placeholder={editingCamera?.hasMainCredentials ? '留空沿用已保存用户名' : 'admin'}
                 value={draft.mainUsername}
-                onChange={(e) => setDraft((prev) => ({ ...prev, mainUsername: e.target.value }))}
+                onChange={(e) => {
+                  setDraft((prev) => ({ ...prev, mainUsername: e.target.value }));
+                  validation.clearFieldError();
+                }}
               />
             </div>
             <div>
@@ -295,7 +318,11 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                 className="hg-text-input"
                 placeholder={editingCamera?.hasMainCredentials ? '留空沿用已保存密码' : '无密码留空'}
                 value={draft.mainPassword}
-                onChange={(e) => setDraft((prev) => ({ ...prev, mainPassword: e.target.value }))}
+                {...validation.getFieldAriaProps('mainPassword', { errorId })}
+                onChange={(e) => {
+                  setDraft((prev) => ({ ...prev, mainPassword: e.target.value }));
+                  validation.clearFieldError('mainPassword');
+                }}
               />
             </div>
           </div>
@@ -311,7 +338,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
               <button
                 type="button"
                 className="hg-btn hg-btn-sm"
-                onClick={() =>
+                onClick={() => {
                   setDraft((prev) => ({
                     ...prev,
                     subUrl: '',
@@ -319,8 +346,9 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                     subCleared: true,
                     subUsername: '',
                     subPassword: '',
-                  }))
-                }
+                  }));
+                  validation.clearFieldError('subPassword');
+                }}
               >
                 清除子码流
               </button>
@@ -340,14 +368,15 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                   : '可选：rtsp://192.168.31.120:554/Streaming/Channels/102'
               }
               value={draft.subUrl}
-              onChange={(e) =>
+              onChange={(e) => {
                 setDraft((prev) => ({
                   ...prev,
                   subUrl: e.target.value,
                   subUrlDirty: true,
                   subCleared: false,
-                }))
-              }
+                }));
+                validation.clearFieldError();
+              }}
             />
           </div>
           <div className="hg-wb-grid-2">
@@ -361,7 +390,10 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                 className="hg-text-input"
                 placeholder={editingCamera?.hasSubCredentials ? '留空沿用已保存用户名' : '留空则按需填写'}
                 value={draft.subUsername}
-                onChange={(e) => setDraft((prev) => ({ ...prev, subUsername: e.target.value }))}
+                onChange={(e) => {
+                  setDraft((prev) => ({ ...prev, subUsername: e.target.value }));
+                  validation.clearFieldError();
+                }}
               />
             </div>
             <div>
@@ -374,7 +406,11 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                 className="hg-text-input"
                 placeholder={editingCamera?.hasSubCredentials ? '留空沿用已保存密码' : '无密码留空'}
                 value={draft.subPassword}
-                onChange={(e) => setDraft((prev) => ({ ...prev, subPassword: e.target.value }))}
+                {...validation.getFieldAriaProps('subPassword', { errorId })}
+                onChange={(e) => {
+                  setDraft((prev) => ({ ...prev, subPassword: e.target.value }));
+                  validation.clearFieldError('subPassword');
+                }}
               />
             </div>
           </div>

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { usePickerPosition } from '../components/usePickerPosition';
 import { FolderBrowserModal } from '../components/FolderBrowserModal';
@@ -8,6 +8,10 @@ import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { ProgressBar } from '../components/ProgressBar';
 import { useToast } from '../components/NotificationCenterProvider';
 import { copyTextToClipboard } from '../lib/clipboard';
+import {
+  scheduleFocusFirstInvalidField,
+  useFormValidation,
+} from '../lib/useFormValidation';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {
   resolveWorkbenchRuntimeContext,
@@ -140,6 +144,12 @@ export const PcBackupWorkbench: React.FC = () => {
   } | null>(null);
   const [pairingBusy, setPairingBusy] = useState<boolean>(false);
   const [pairingModalError, setPairingModalError] = useState<string | null>(null);
+  const createJobPanelRef = useRef<HTMLElement | null>(null);
+  const createJobErrorId = useId();
+  const createJobValidation = useFormValidation<'device' | 'source' | 'nasTarget'>();
+  const pairingFormRef = useRef<HTMLDivElement | null>(null);
+  const pairingErrorId = useId();
+  const pairingValidation = useFormValidation<'nasUrl'>();
   const pairingTextareaRef = useRef<HTMLTextAreaElement>(null);
   const [nowSec, setNowSec] = useState<number>(() => performance.now() / 1000);
 
@@ -438,6 +448,14 @@ export const PcBackupWorkbench: React.FC = () => {
     if (pairingBusy) {
       return;
     }
+    pairingValidation.setFieldErrors({}, null, false);
+    if (!pairingNasUrl.trim()) {
+      const msg = `请填写电脑访问 NAS 的局域网 HTTPS 地址（例如 https://192.168.31.10:${lanTlsPort}）。`;
+      setPairingModalError(msg);
+      pairingValidation.setFieldErrors({ nasUrl: msg }, msg, true);
+      scheduleFocusFirstInvalidField(() => pairingFormRef.current);
+      return;
+    }
     const ctx = resolveWorkbenchRuntimeContext('pcbackup');
     if (!ctx) {
       setPairingModalError('当前未连接到 PC 备份服务端接口');
@@ -521,9 +539,25 @@ export const PcBackupWorkbench: React.FC = () => {
   };
 
   const handleCreateJob = async () => {
+    createJobValidation.setFieldErrors({}, null, false);
     const dev = selectedDeviceObj;
     const src = selectableSources.find((s) => s.sourceId === selectedSourceId);
-    if (!dev || !src || !nasTargetPath.trim()) {
+    if (!dev) {
+      const msg = '请先选择已配对的 Windows 电脑（若暂无设备请先完成配对）。';
+      createJobValidation.setFieldErrors({ device: msg }, msg, true);
+      scheduleFocusFirstInvalidField(() => createJobPanelRef.current);
+      return;
+    }
+    if (!src) {
+      const msg = '请先选择该电脑在本机已授权的目录。';
+      createJobValidation.setFieldErrors({ source: msg }, msg, true);
+      scheduleFocusFirstInvalidField(() => createJobPanelRef.current);
+      return;
+    }
+    if (!nasTargetPath.trim()) {
+      const msg = '请先选择小米 NAS 目标备份目录。';
+      createJobValidation.setFieldErrors({ nasTarget: msg }, msg, true);
+      scheduleFocusFirstInvalidField(() => createJobPanelRef.current);
       return;
     }
 
@@ -821,7 +855,7 @@ export const PcBackupWorkbench: React.FC = () => {
       </section>
 
       {/* Panel 2: Cross-Client Backup Job Creation Wizard */}
-      <section className="hg-dm-panel" data-testid="pcbackup-wizard-panel">
+      <section ref={createJobPanelRef} className="hg-dm-panel" data-testid="pcbackup-wizard-panel">
         <div className="hg-dm-panel-head" style={{ flexWrap: 'wrap', gap: 8 }}>
           <div className="hg-dm-panel-title-wrap">
             <span className="hg-dm-section-icon">
@@ -847,7 +881,11 @@ export const PcBackupWorkbench: React.FC = () => {
               value={selectedDeviceId}
               disabled={deviceOptions.length === 0}
               triggerLabel={deviceOptions.length === 0 ? '暂无可用已配对设备（请先完成配对）' : undefined}
-              onChange={setSelectedDeviceId}
+              {...createJobValidation.getFieldAriaProps('device', { errorId: createJobErrorId })}
+              onChange={(nextId) => {
+                setSelectedDeviceId(nextId);
+                createJobValidation.clearFieldError('device');
+              }}
               testId="pcbackup-device-select"
             />
           </div>
@@ -864,7 +902,11 @@ export const PcBackupWorkbench: React.FC = () => {
               value={selectedSourceId}
               disabled={sourceOptions.length === 0}
               triggerLabel={sourceOptions.length === 0 ? '该设备暂无本机已授权目录' : undefined}
-              onChange={setSelectedSourceId}
+              {...createJobValidation.getFieldAriaProps('source', { errorId: createJobErrorId })}
+              onChange={(nextId) => {
+                setSelectedSourceId(nextId);
+                createJobValidation.clearFieldError('source');
+              }}
               testId="pcbackup-source-select"
             />
           </div>
@@ -883,6 +925,7 @@ export const PcBackupWorkbench: React.FC = () => {
               style={{ flex: '1 1 0', minWidth: 0 }}
               value={nasTargetPath}
               placeholder="请点击右侧选择 NAS 目标备份目录"
+              {...createJobValidation.getFieldAriaProps('nasTarget', { errorId: createJobErrorId })}
             />
             <button
               id="pcbackup-choose-nas-btn"
@@ -924,7 +967,7 @@ export const PcBackupWorkbench: React.FC = () => {
           <button
             type="button"
             className="hg-btn hg-btn-primary"
-            disabled={!selectedDeviceId || !selectedSourceId || !nasTargetPath.trim() || mutationBusy}
+            disabled={mutationBusy}
             onClick={() => void handleCreateJob()}
             data-testid="pcbackup-create-job-btn"
           >
@@ -932,6 +975,16 @@ export const PcBackupWorkbench: React.FC = () => {
             <span>创建增量备份任务</span>
           </button>
         </div>
+        {createJobValidation.formError ? (
+          <p
+            id={createJobErrorId}
+            role="alert"
+            className="hg-field-hint is-error"
+            data-testid="pcbackup-create-job-error"
+          >
+            {createJobValidation.formError}
+          </p>
+        ) : null}
       </section>
 
       {/* Panel 3: Active Backup Jobs, Progress & Recovery Guidance */}
@@ -1149,7 +1202,13 @@ export const PcBackupWorkbench: React.FC = () => {
         triggerElementId="pcbackup-open-pairing-btn"
         backdropTestId="pcbackup-pairing-backdrop"
         dialogTestId="pcbackup-pairing-dialog"
-        onClose={handleClosePairingModal}
+        onClose={() => {
+          pairingValidation.reset();
+          handleClosePairingModal();
+        }}
+        footerError={pairingModalError}
+        footerErrorId={pairingErrorId}
+        footerErrorTestId="pcbackup-pairing-error"
         footer={({ onRequestClose }) => (
           <>
             <button type="button" className="hg-btn" disabled={pairingBusy} onClick={onRequestClose}>
@@ -1158,7 +1217,7 @@ export const PcBackupWorkbench: React.FC = () => {
             <button
               type="button"
               className="hg-btn hg-btn-primary"
-              disabled={pairingBusy || !pairingNasUrl.trim()}
+              disabled={pairingBusy}
               onClick={() => void handleGeneratePairing()}
               data-testid="pcbackup-generate-pairing-btn"
             >
@@ -1167,7 +1226,7 @@ export const PcBackupWorkbench: React.FC = () => {
           </>
         )}
       >
-        <div className="hg-workbench-stack">
+        <div ref={pairingFormRef} className="hg-workbench-stack">
           <div className="hg-plugin-info-list">
             <div className="hg-plugin-info-row" style={{ flexWrap: 'wrap' }}>
               <span>NAS 局域网 HTTPS 证书 SHA-256 指纹</span>
@@ -1191,9 +1250,11 @@ export const PcBackupWorkbench: React.FC = () => {
               className="hg-input hg-tabular-nums"
               value={pairingNasUrl}
               disabled={pairingBusy}
+              {...pairingValidation.getFieldAriaProps('nasUrl', { errorId: pairingErrorId })}
               onChange={(e) => {
                 setPairingNasUrl(e.target.value);
                 setPairingModalError(null);
+                pairingValidation.clearFieldError('nasUrl');
               }}
               placeholder={`例如 https://192.168.31.10:${lanTlsPort}`}
               data-testid="pcbackup-pairing-nas-url"
@@ -1218,16 +1279,6 @@ export const PcBackupWorkbench: React.FC = () => {
               data-testid="pcbackup-pairing-label"
             />
           </div>
-
-          {pairingModalError ? (
-            <div
-              className="hg-modal-danger-box"
-              role="alert"
-              data-testid="pcbackup-pairing-error"
-            >
-              {pairingModalError}
-            </div>
-          ) : null}
 
           {pairingBundleResult ? (
             <div className="hg-route-summary-box" data-testid="pcbackup-pairing-result">
@@ -1342,6 +1393,7 @@ export const PcBackupWorkbench: React.FC = () => {
           onCancel={() => setFolderModalOpen(false)}
           onConfirm={(selected) => {
             setNasTargetPath(selected);
+            createJobValidation.clearFieldError('nasTarget');
             setFolderModalOpen(false);
           }}
         />

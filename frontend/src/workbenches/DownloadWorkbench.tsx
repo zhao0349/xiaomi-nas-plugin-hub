@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
@@ -10,6 +10,10 @@ import { useNotificationCenter } from '../components/NotificationCenterProvider'
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { copyTextToClipboard } from '../lib/clipboard';
+import {
+  scheduleFocusFirstInvalidField,
+  useFormValidation,
+} from '../lib/useFormValidation';
 import {
   OPERATION_POLL_INTERVAL_MS,
   extractActiveOperationFromPayload,
@@ -108,6 +112,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [uploadLimitMib, setUploadLimitMib] = useState<number>(isQb ? 20 : 30);
   const [newTaskModalOpen, setNewTaskModalOpen] = useState<boolean>(false);
   const [newTaskError, setNewTaskError] = useState<string | null>(null);
+  const newTaskFormRef = useRef<HTMLDivElement | null>(null);
+  const newTaskErrorId = useId();
+  const newTaskValidation = useFormValidation<'url' | 'savePath'>();
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
   const [magnetOrUrl, setMagnetOrUrl] = useState<string>('');
   const [savePath, setSavePath] = useState<string>('');
@@ -913,14 +920,21 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       return;
     }
     setNewTaskError(null);
+    newTaskValidation.setFieldErrors({}, null, false);
     const trimmed = magnetOrUrl.trim();
     if (!trimmed) {
-      setNewTaskError('请先输入下载链接。');
+      const msg = '请先输入下载链接。';
+      setNewTaskError(msg);
+      newTaskValidation.setFieldErrors({ url: msg }, msg, true);
+      scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
       return;
     }
     const safeName = inferDownloadTaskName(trimmed, tasks.length + 1);
     if (!savePath.trim()) {
-      setNewTaskError('请先选择 NAS 落盘保存目录。');
+      const msg = '请先选择 NAS 落盘保存目录。';
+      setNewTaskError(msg);
+      newTaskValidation.setFieldErrors({ savePath: msg }, msg, true);
+      scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
@@ -1463,7 +1477,13 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         backdropTestId="download-new-task-modal"
         closeAriaLabel="关闭新建下载弹窗"
         closeTestId="download-new-task-close-btn"
-        onClose={handleCloseNewTaskModal}
+        onClose={() => {
+          newTaskValidation.reset();
+          handleCloseNewTaskModal();
+        }}
+        footerError={newTaskError}
+        footerErrorId={newTaskErrorId}
+        footerErrorTestId="download-new-task-error"
         footer={({ onRequestClose }) => (
           <>
             <button type="button" className="hg-btn" disabled={mutationBusy} onClick={onRequestClose}>
@@ -1481,7 +1501,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           </>
         )}
       >
-        <div className="hg-workbench-stack" style={{ gap: 14 }}>
+        <div ref={newTaskFormRef} className="hg-workbench-stack" style={{ gap: 14 }}>
           <div>
             <label className="hg-field-label" htmlFor="download-url-input">
               {isQb
@@ -1498,9 +1518,11 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                   : '输入 HTTP / HTTPS 下载链接或 magnet:? 磁力链接'
               }
               value={magnetOrUrl}
+              {...newTaskValidation.getFieldAriaProps('url', { errorId: newTaskErrorId })}
               onChange={(e) => {
                 setMagnetOrUrl(e.target.value);
                 setNewTaskError(null);
+                newTaskValidation.clearFieldError('url');
               }}
               data-testid="download-url-input"
             />
@@ -1517,6 +1539,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 readOnly
                 className="hg-input hg-tabular-nums"
                 value={savePath}
+                {...newTaskValidation.getFieldAriaProps('savePath', { errorId: newTaskErrorId })}
                 data-testid="download-save-path-input"
               />
               <button
@@ -1531,9 +1554,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               </button>
             </div>
           </div>
-          {newTaskError ? (
-            <div role="alert" className="hg-modal-danger-box">{newTaskError}</div>
-          ) : null}
         </div>
       </HyperGlassModal>
 
@@ -1557,6 +1577,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             invalidateDirBrowse();
             setSavePath(selected);
             setNewTaskError(null);
+            newTaskValidation.clearFieldError('savePath');
             setFolderModalOpen(false);
           }}
         />

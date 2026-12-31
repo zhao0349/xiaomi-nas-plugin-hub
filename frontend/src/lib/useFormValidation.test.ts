@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildFieldAriaProps,
+  clearFieldErrorState,
+  createFormValidationState,
+  focusFirstInvalidField,
+  resolveVisibleFieldError,
+  setFieldErrorState,
+  setValidationErrorsState,
+  submitFormState,
+  touchFieldState,
+} from './useFormValidation';
+
+test('untouched empty fields report no visible error until blur or submit', () => {
+  type Field = 'name' | 'port';
+  let state = createFormValidationState<Field>();
+
+  assert.equal(resolveVisibleFieldError(state, 'name', '请输入应用名称'), null);
+  assert.equal(resolveVisibleFieldError(state, 'port', '请输入端口'), null);
+
+  state = touchFieldState(state, 'name');
+  assert.equal(resolveVisibleFieldError(state, 'name', '请输入应用名称'), '请输入应用名称');
+  assert.equal(resolveVisibleFieldError(state, 'port', '请输入端口'), null);
+
+  state = submitFormState(state);
+  assert.equal(resolveVisibleFieldError(state, 'port', '请输入端口'), '请输入端口');
+});
+
+test('editing a field clears its stale fieldError and formError immediately', () => {
+  type Field = 'name' | 'url';
+  let state = createFormValidationState<Field>();
+
+  state = setValidationErrorsState(
+    state,
+    { name: '请输入摄像机名称', url: '请输入主码流地址' },
+    '请输入摄像机名称',
+  );
+  assert.equal(state.formError, '请输入摄像机名称');
+  assert.equal(resolveVisibleFieldError(state, 'name'), '请输入摄像机名称');
+
+  state = clearFieldErrorState(state, 'name');
+  assert.equal(state.formError, null);
+  assert.equal(resolveVisibleFieldError(state, 'name'), null);
+  assert.equal(resolveVisibleFieldError(state, 'url'), '请输入主码流地址');
+
+  state = setFieldErrorState(state, 'name', '名称重复', { formError: '名称重复' });
+  assert.equal(state.formError, '名称重复');
+  state = clearFieldErrorState(state, 'name', false);
+  assert.equal(state.fieldErrors.name, undefined);
+  assert.equal(state.formError, '名称重复');
+});
+
+test('buildFieldAriaProps binds aria-invalid and aria-describedby only when invalid', () => {
+  const validProps = buildFieldAriaProps({
+    invalid: false,
+    errorId: 'err-id',
+    hintIds: ['hint-id'],
+  });
+  assert.equal(validProps['aria-invalid'], undefined);
+  assert.equal(validProps['aria-describedby'], 'hint-id');
+
+  const validNoHint = buildFieldAriaProps({
+    invalid: false,
+    errorId: 'err-id',
+  });
+  assert.equal(validNoHint['aria-invalid'], undefined);
+  assert.equal(validNoHint['aria-describedby'], undefined);
+
+  const invalidProps = buildFieldAriaProps({
+    invalid: true,
+    errorId: 'err-id',
+    hintIds: ['hint-id', false, undefined, 'hint-id'],
+  });
+  assert.equal(invalidProps['aria-invalid'], true);
+  assert.equal(invalidProps['aria-describedby'], 'hint-id err-id');
+});
+
+test('focusFirstInvalidField skips disabled/hidden elements and focuses first visible invalid control', () => {
+  const focusedIds: string[] = [];
+  const makeMockEl = (opts: {
+    id: string;
+    disabled?: boolean;
+    hidden?: boolean;
+    isConnected?: boolean;
+  }) => {
+    const el = {
+      id: opts.id,
+      isConnected: opts.isConnected ?? true,
+      disabled: opts.disabled ?? false,
+      hidden: opts.hidden ?? false,
+      style: {},
+      parentElement: null,
+      hasAttribute: (name: string) => (name === 'hidden' ? Boolean(opts.hidden) : false),
+      matches: (sel: string) => (sel === ':disabled' ? Boolean(opts.disabled) : false),
+      closest: () => null,
+      focus: () => {
+        focusedIds.push(opts.id);
+      },
+      scrollIntoView: () => {},
+    };
+    return el as unknown as HTMLElement;
+  };
+
+  const disabledInvalid = makeMockEl({ id: 'disabled-field', disabled: true });
+  const hiddenInvalid = makeMockEl({ id: 'hidden-field', hidden: true });
+  const firstVisible = makeMockEl({ id: 'first-visible-invalid' });
+  const secondVisible = makeMockEl({ id: 'second-visible-invalid' });
+
+  const container = {
+    querySelectorAll: () => [disabledInvalid, hiddenInvalid, firstVisible, secondVisible],
+  } as unknown as ParentNode;
+
+  const focused = focusFirstInvalidField(container);
+  assert.equal(focused, firstVisible);
+  assert.deepEqual(focusedIds, ['first-visible-invalid']);
+  assert.equal(focusFirstInvalidField(null), null);
+});

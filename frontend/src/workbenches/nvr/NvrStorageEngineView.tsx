@@ -1,8 +1,12 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
 import { useToast } from '../../components/NotificationCenterProvider';
 import { ProgressBar } from '../../components/ProgressBar';
+import {
+  scheduleFocusFirstInvalidField,
+  useFormValidation,
+} from '../../lib/useFormValidation';
 import { mibeeNvrBinary } from '../../../../adapters/nvr/spec.json';
 import {
   formatDurationHms,
@@ -51,7 +55,9 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   const [deviceTimeZone, setDeviceTimeZone] = useState(savedZone);
   const [savingStorage, setSavingStorage] = useState(false);
   const [engineBusy, setEngineBusy] = useState<string | null>(null);
-  const [formError, setFormError] = useState<string | null>(null);
+  const formRef = useRef<HTMLFormElement | null>(null);
+  const validation = useFormValidation<'recordingDir' | 'retentionDays' | 'diskThreshold' | 'segmentSeconds'>();
+  const { clearFieldError } = validation;
   const toast = useToast();
 
   useEffect(() => {
@@ -60,6 +66,11 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   }, [state.storage.retentionDays, state.storage.diskThresholdPercent]);
   useEffect(() => { setSegmentSeconds(String(savedSeconds)); }, [savedSeconds]);
   useEffect(() => { setDeviceTimeZone(savedZone); }, [savedZone]);
+  useEffect(() => {
+    if (selectedRecordingDir.trim()) {
+      clearFieldError('recordingDir');
+    }
+  }, [selectedRecordingDir, clearFieldError]);
 
   const poolTotal = state.storage.poolTotalBytes ?? 0;
   const poolFree = state.storage.poolFreeBytes ?? 0;
@@ -77,34 +88,39 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
 
   const handleSaveStorage = async (e: React.FormEvent) => {
     e.preventDefault();
-    setFormError(null);
+    validation.setFieldErrors({}, null, false);
     const dir = selectedRecordingDir;
     const ret = Number(retentionDays);
     const thr = Number(diskThreshold);
     const seconds = Number(segmentSeconds);
     if (!dir.trim()) {
-      setFormError('请先选择专用录像目录');
+      const msg = '请先选择专用录像目录';
+      validation.setFieldErrors({ recordingDir: msg }, msg, true);
+      scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
     if (retentionInvalid) {
-      setFormError(retentionError);
+      validation.setFieldErrors({ retentionDays: retentionError }, retentionError, true);
+      scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
     if (thresholdInvalid) {
-      setFormError(thresholdError);
+      validation.setFieldErrors({ diskThreshold: thresholdError }, thresholdError, true);
+      scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
     if (segmentInvalid) {
-      setFormError(segmentError);
+      validation.setFieldErrors({ segmentSeconds: segmentError }, segmentError, true);
+      scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
     if (!deviceTimeZone) {
-      setFormError('请选择录像时区');
+      validation.setFormError('请选择录像时区');
       return;
     }
     const config = { recordingDir: dir, retentionDays: ret, diskThresholdPercent: thr, segmentSeconds: seconds, deviceTimeZone };
     if (!runtimeCtx) {
-      setFormError('未获取到服务端上下文');
+      validation.setFormError('未获取到服务端上下文');
       return;
     }
     setSavingStorage(true);
@@ -116,7 +132,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
         { timeoutMs: 60_000 },
       );
       if (!res.ok || !res.data?.storage) {
-        setFormError(res.error || '保存存储设置失败');
+        validation.setFormError(res.error || '保存存储设置失败');
         return;
       }
       onStorageSaved(res.data.storage);
@@ -127,9 +143,9 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   };
 
   const handleEngineAction = async (action: 'start' | 'restart' | 'stop') => {
-    setFormError(null);
+    validation.setFormError(null);
     if (!runtimeCtx) {
-      setFormError('未获取到服务端上下文');
+      validation.setFormError('未获取到服务端上下文');
       return;
     }
     setEngineBusy(action);
@@ -141,7 +157,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
         { timeoutMs: 60_000 },
       );
       if (!res.ok || !res.data?.engine) {
-        setFormError(res.error || '引擎操作失败');
+        validation.setFormError(res.error || '引擎操作失败');
         return;
       }
       onEngineUpdated(res.data.engine);
@@ -166,13 +182,13 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
 
   return (
     <div className="hg-nvr-storage-layout" data-testid="nvr-storage-engine-view">
-      {formError ? (
+      {validation.formError ? (
         <div id={formErrorId} className="hg-nvr-banner is-error" role="alert">
-          {formError}
+          {validation.formError}
         </div>
       ) : null}
       <div className="hg-wb-grid-2">
-        <form className="hg-dm-panel" noValidate onSubmit={(e) => void handleSaveStorage(e)}>
+        <form ref={formRef} className="hg-dm-panel" noValidate onSubmit={(e) => void handleSaveStorage(e)}>
           <div className="hg-dm-panel-head">
             <div className="hg-dm-panel-title-wrap">
               <span className="hg-dm-section-icon">
@@ -195,6 +211,7 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
                   className="hg-text-input hg-tabular-nums"
                   placeholder="尚未选择（须使用专用空目录或已有 NVR 库）"
                   value={selectedRecordingDir}
+                  {...validation.getFieldAriaProps('recordingDir', { errorId: formErrorId })}
                   data-testid="nvr-storage-dir-input"
                 />
                 <button
@@ -219,15 +236,20 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
                 </label>
                 <HyperGlassNumberInput
                   id="nvr-retention-days"
-                  aria-invalid={retentionInvalid || undefined}
-                  aria-describedby={retentionInvalid && formError === retentionError ? formErrorId : undefined}
+                  {...validation.getFieldAriaProps('retentionDays', {
+                    errorId: formErrorId,
+                    externalError: retentionInvalid ? retentionError : null,
+                  })}
                   required
                   stepperLabel="保留天数"
                   min={1}
                   max={3650}
                   unit="天"
                   value={retentionDays}
-                  onChange={setRetentionDays}
+                  onChange={(nextVal) => {
+                    setRetentionDays(nextVal);
+                    validation.clearFieldError('retentionDays');
+                  }}
                 />
               </div>
               <div>
@@ -236,15 +258,20 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
                 </label>
                 <HyperGlassNumberInput
                   id="nvr-disk-threshold"
-                  aria-invalid={thresholdInvalid || undefined}
-                  aria-describedby={thresholdInvalid && formError === thresholdError ? formErrorId : undefined}
+                  {...validation.getFieldAriaProps('diskThreshold', {
+                    errorId: formErrorId,
+                    externalError: thresholdInvalid ? thresholdError : null,
+                  })}
                   required
                   stepperLabel="容量上限"
                   min={50}
                   max={99}
                   unit="%"
                   value={diskThreshold}
-                  onChange={setDiskThreshold}
+                  onChange={(nextVal) => {
+                    setDiskThreshold(nextVal);
+                    validation.clearFieldError('diskThreshold');
+                  }}
                 />
               </div>
             </div>
@@ -253,11 +280,19 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
               <div>
                 <label className="hg-field-label" htmlFor="nvr-segment-seconds">原片目标时长（30–600 秒）</label>
                 <HyperGlassNumberInput id="nvr-segment-seconds" stepperLabel="原片时长" min={30} max={600} step={1} unit="秒"
-                  aria-invalid={segmentInvalid || undefined}
-                  aria-describedby={segmentInvalid && formError === segmentError ? formErrorId : undefined}
-                  required value={segmentSeconds} onChange={setSegmentSeconds} />
+                  {...validation.getFieldAriaProps('segmentSeconds', {
+                    errorId: formErrorId,
+                    externalError: segmentInvalid ? segmentError : null,
+                  })}
+                  required value={segmentSeconds} onChange={(nextVal) => {
+                    setSegmentSeconds(nextVal);
+                    validation.clearFieldError('segmentSeconds');
+                  }} />
               </div>
-              <NvrTimeZonePicker value={deviceTimeZone} onChange={setDeviceTimeZone} ctx={runtimeCtx} />
+              <NvrTimeZonePicker value={deviceTimeZone} onChange={(nextZone) => {
+                setDeviceTimeZone(nextZone);
+                validation.clearFieldError();
+              }} ctx={runtimeCtx} />
             </div>
             {poolTotal > 0 ? (
               <div>

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import {
   FolderBrowserModal,
@@ -39,6 +39,10 @@ import {
   type WebdavSchedule,
 } from '../lib/pluginWorkbenches';
 import { encodeQrMatrix } from '../lib/qrSvg';
+import {
+  scheduleFocusFirstInvalidField,
+  useFormValidation,
+} from '../lib/useFormValidation';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
 import {
   resolveWorkbenchRuntimeContext,
@@ -138,6 +142,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [newTaskCloudPath, setNewTaskCloudPath] = useState<string>('');
   const [newTaskSchedule, setNewTaskSchedule] = useState<WebdavSchedule>('6h');
   const [newTaskError, setNewTaskError] = useState<string | null>(null);
+  const newTaskFormRef = useRef<HTMLDivElement | null>(null);
+  const newTaskErrorId = useId();
+  const newTaskValidation = useFormValidation<'name' | 'nasPath' | 'cloudPath'>();
   const [logoutActionError, setLogoutActionError] = useState<string | null>(null);
   const [folderPickerOpen, setFolderPickerOpen] = useState<boolean>(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -768,6 +775,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       return;
     }
     setNewTaskError(null);
+    newTaskValidation.reset();
     setNewTaskModalOpen(false);
   };
 
@@ -776,16 +784,30 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       return;
     }
     setNewTaskError(null);
+    newTaskValidation.setFieldErrors({}, null, false);
     if (!state.activeAccount) {
       setNewTaskError('请先连接云盘账号后再创建同步任务。');
       return;
     }
     if (!newTaskName.trim()) {
-      setNewTaskError('请填写同步任务名称。');
+      const msg = '请填写同步任务名称。';
+      setNewTaskError(msg);
+      newTaskValidation.setFieldErrors({ name: msg }, msg, true);
+      scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
       return;
     }
     if (!newTaskNasPath.trim() || !newTaskCloudPath.trim()) {
-      setNewTaskError('请完整填写 NAS 目录与网盘远端目录。');
+      const msg = '请完整填写 NAS 目录与网盘远端目录。';
+      setNewTaskError(msg);
+      newTaskValidation.setFieldErrors(
+        {
+          ...(!newTaskNasPath.trim() ? { nasPath: msg } : {}),
+          ...(!newTaskCloudPath.trim() ? { cloudPath: msg } : {}),
+        },
+        msg,
+        true,
+      );
+      scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
@@ -1656,6 +1678,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         closeAriaLabel="关闭新建同步任务弹窗"
         closeButtonAutoFocus
         onClose={handleCloseNewTaskModal}
+        footerError={newTaskError}
+        footerErrorId={newTaskErrorId}
+        footerErrorTestId="cloudsync-new-task-error"
         footer={({ onRequestClose }) => (
           <>
             <button type="button" className="hg-btn" disabled={mutationBusy} onClick={onRequestClose}>
@@ -1673,7 +1698,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
           </>
         )}
       >
-        <div className="hg-workbench-stack" style={{ gap: 14 }}>
+        <div ref={newTaskFormRef} className="hg-workbench-stack" style={{ gap: 14 }}>
               <div>
                 <label className="hg-field-label" htmlFor="cloudsync-new-task-name">
                   任务名称
@@ -1684,9 +1709,11 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   className="hg-input"
                   disabled={mutationBusy}
                   value={newTaskName}
+                  {...newTaskValidation.getFieldAriaProps('name', { errorId: newTaskErrorId })}
                   onChange={(e) => {
                     setNewTaskName(e.target.value);
                     setNewTaskError(null);
+                    newTaskValidation.clearFieldError('name');
                   }}
                   data-testid="cloudsync-new-task-name-input"
                 />
@@ -1726,6 +1753,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     readOnly
                     className="hg-input hg-tabular-nums"
                     value={newTaskNasPath}
+                    {...newTaskValidation.getFieldAriaProps('nasPath', { errorId: newTaskErrorId })}
                   />
                   <button
                     id="cloudsync-choose-nas-btn"
@@ -1752,9 +1780,11 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                     className="hg-input hg-tabular-nums"
                     disabled={mutationBusy}
                     value={newTaskCloudPath}
+                    {...newTaskValidation.getFieldAriaProps('cloudPath', { errorId: newTaskErrorId })}
                     onChange={(e) => {
                       setNewTaskCloudPath(e.target.value);
                       setNewTaskError(null);
+                      newTaskValidation.clearFieldError('cloudPath');
                     }}
                   />
                 </div>
@@ -1773,16 +1803,6 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 }}
                 testId="cloudsync-schedule-picker"
               />
-
-              {newTaskError ? (
-                <div
-                  className="hg-modal-danger-box"
-                  role="alert"
-                  data-testid="cloudsync-new-task-error"
-                >
-                  {newTaskError}
-                </div>
-              ) : null}
         </div>
       </HyperGlassModal>
 
@@ -1806,6 +1826,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
             invalidatePendingDirBrowse();
             setNewTaskNasPath(selected);
             setNewTaskError(null);
+            newTaskValidation.clearFieldError('nasPath');
             setFolderPickerOpen(false);
           }}
         />
