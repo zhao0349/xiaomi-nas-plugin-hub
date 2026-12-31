@@ -39,6 +39,7 @@ import {
   type DownloadTaskSortBy,
   type DownloadTaskSortDirection,
   type DownloadTorrentSubmissionItem,
+  type UnconfirmedDownloadSubmitItem,
   createInitialDownloadSpeedStatus,
   computeSettledDownloadUris,
   executeBatchDownloadSubmission,
@@ -53,10 +54,12 @@ import {
   inferDownloadTaskName,
   isDownloadTransportUncertain,
   mergeDownloadSpeedStatusSnapshot,
+  mergeUnconfirmedDownloadItems,
   normalizeDownloadEngineStatusPayload,
   normalizeDownloadOrphanTasks,
   parseBatchDownloadUris,
   reconcileUnconfirmedDownloadItemsAfterRefresh,
+  recordConfirmedTaskIdsOnUnconfirmedItems,
   removeSettledDownloadUrisFromInput,
   resolveDownloadDeleteModalModel,
   resolveDownloadTaskCardModel,
@@ -167,7 +170,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [scheduleModalError, setScheduleModalError] = useState<string | null>(null);
   const [newTaskModalOpen, setNewTaskModalOpen] = useState<boolean>(false);
   const [newTaskError, setNewTaskError] = useState<string | null>(null);
-  const [unconfirmedSubmitItems, setUnconfirmedSubmitItems] = useState<string[]>([]);
+  const [unconfirmedSubmitItems, setUnconfirmedSubmitItems] = useState<UnconfirmedDownloadSubmitItem[]>([]);
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
   const [magnetOrUrl, setMagnetOrUrl] = useState<string>('');
   const [selectedTorrents, setSelectedTorrents] = useState<DownloadTorrentSubmissionItem<File>[]>([]);
@@ -398,7 +401,6 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       return;
     }
     setNewTaskError(null);
-    setUnconfirmedSubmitItems([]);
     setNewTaskModalOpen(false);
   };
 
@@ -1259,9 +1261,10 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       return;
     }
     setNewTaskError(null);
-    setUnconfirmedSubmitItems([]);
     const uris = parseBatchDownloadUris(magnetOrUrl);
     const torrentSnapshot = [...selectedTorrents];
+    const existingUnconfirmedCount = unconfirmedSubmitItems.length;
+    const knownTaskIds = new Set(tasks.map((item) => item.id));
     if (uris.length === 0 && torrentSnapshot.length === 0) {
       setNewTaskError('请输入至少一条下载链接，或选择本地 .torrent 种子文件。');
       return;
@@ -1296,7 +1299,17 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         if (!res.ok || !res.data || res.data.ok !== true) {
           if (isDownloadTransportUncertain(res)) {
             setMagnetOrUrl((prev) => removeSettledDownloadUrisFromInput(prev, [singleUri]));
-            setUnconfirmedSubmitItems([singleUri]);
+            setUnconfirmedSubmitItems((prev) =>
+              mergeUnconfirmedDownloadItems(prev, [
+                {
+                  kind: 'uri',
+                  label: singleUri,
+                  sourceUri: singleUri,
+                  savePath,
+                  existingTaskIds: [...knownTaskIds],
+                },
+              ]),
+            );
             setNewTaskError(null);
           } else {
             setNewTaskError(res.error ?? '添加下载任务失败。');
@@ -1304,14 +1317,22 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           return;
         }
         setNewTaskError(null);
-        setUnconfirmedSubmitItems([]);
-        setNewTaskModalOpen(false);
         setMagnetOrUrl((prev) => removeSettledDownloadUrisFromInput(prev, [singleUri]));
         const created = res.data.task;
         if (created) {
           setTasks((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+          setUnconfirmedSubmitItems((prev) =>
+            recordConfirmedTaskIdsOnUnconfirmedItems(prev, [created.id]),
+          );
         }
-        setNotice(`已添加下载任务「${res.data.task?.name ?? safeName}」至 ${savePath}`);
+        if (existingUnconfirmedCount === 0) {
+          setNewTaskModalOpen(false);
+          setNotice(`已添加下载任务「${res.data.task?.name ?? safeName}」至 ${savePath}`);
+        } else {
+          setNotice(
+            `已添加下载任务「${res.data.task?.name ?? safeName}」至 ${savePath}，另有 ${existingUnconfirmedCount} 项待核实，请刷新核实或放弃提示`,
+          );
+        }
         return;
       }
 
@@ -1352,7 +1373,13 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         onConfirmedTasks: (chunkTasks) => {
           if (!mountedRef.current || chunkTasks.length === 0) return;
           const chunkIds = new Set(chunkTasks.map((item) => item.id));
+          for (const id of chunkIds) {
+            knownTaskIds.add(id);
+          }
           setTasks((prev) => [...chunkTasks, ...prev.filter((item) => !chunkIds.has(item.id))]);
+          setUnconfirmedSubmitItems((prev) =>
+            recordConfirmedTaskIdsOnUnconfirmedItems(prev, [...chunkIds]),
+          );
         },
         onRemainingState: ({ retryUris, retryTorrentIds }) => {
           if (!mountedRef.current) return;
@@ -1362,13 +1389,38 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       if (!mountedRef.current) return;
 
       applySettledDelta(result.retryUris, result.retryTorrentIds);
-      setUnconfirmedSubmitItems(result.unconfirmedLabels);
+      const torrentNameById = new Map(torrentSnapshot.map((item) => [item.id, item.name]));
+      const existingIdsForUnconfirmed = [...knownTaskIds];
+      const newUnconfirmedItems: UnconfirmedDownloadSubmitItem[] = [
+        ...result.unconfirmedUris.map((uri) => ({
+          kind: 'uri' as const,
+          label: uri,
+          sourceUri: uri,
+          savePath,
+          existingTaskIds: existingIdsForUnconfirmed,
+        })),
+        ...result.unconfirmedTorrentIds.map((id) => ({
+          kind: 'torrent' as const,
+          label: torrentNameById.get(id) ?? id,
+          savePath,
+          existingTaskIds: existingIdsForUnconfirmed,
+        })),
+      ];
+      if (newUnconfirmedItems.length > 0) {
+        setUnconfirmedSubmitItems((prev) => mergeUnconfirmedDownloadItems(prev, newUnconfirmedItems));
+      }
+      const totalUnconfirmedCount = existingUnconfirmedCount + newUnconfirmedItems.length;
 
       if (result.failedCount === 0 && result.unconfirmedCount === 0) {
         setNewTaskError(null);
-        setUnconfirmedSubmitItems([]);
-        setNewTaskModalOpen(false);
-        setNotice(`已成功添加 ${result.createdTasks.length} 个下载任务至 ${savePath}`);
+        if (totalUnconfirmedCount === 0) {
+          setNewTaskModalOpen(false);
+          setNotice(`已成功添加 ${result.createdTasks.length} 个下载任务至 ${savePath}`);
+        } else {
+          setNotice(
+            `已成功添加 ${result.createdTasks.length} 个下载任务至 ${savePath}，另有 ${totalUnconfirmedCount} 项待核实，请刷新核实或放弃提示`,
+          );
+        }
       } else {
         const firstErr = result.errorMessages[0] ?? '部分任务创建失败';
         if (result.failedCount > 0) {
@@ -1380,11 +1432,11 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         } else {
           setNewTaskError(null);
         }
-        if (result.createdTasks.length > 0 || result.unconfirmedCount > 0) {
+        if (result.createdTasks.length > 0 || totalUnconfirmedCount > 0) {
           const parts: string[] = [];
           if (result.createdTasks.length > 0) parts.push(`已确认添加 ${result.createdTasks.length} 个`);
           if (result.failedCount > 0) parts.push(`${result.failedCount} 项失败`);
-          if (result.unconfirmedCount > 0) parts.push(`${result.unconfirmedCount} 项待核实`);
+          if (totalUnconfirmedCount > 0) parts.push(`${totalUnconfirmedCount} 项待核实`);
           setNotice(`${parts.join('，')}，请核对后决定是否重试`);
         }
       }
@@ -2188,7 +2240,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 以下 {unconfirmedSubmitItems.length} 项因连接超时或中断处于待核实状态（下载引擎可能已接单，请先刷新任务列表核实后再决定是否重提）：
               </div>
               <div style={{ fontSize: 12, wordBreak: 'break-all', marginBottom: 8 }}>
-                {unconfirmedSubmitItems.slice(0, 5).join('、')}
+                {unconfirmedSubmitItems.slice(0, 5).map((item) => item.label).join('、')}
                 {unconfirmedSubmitItems.length > 5 ? ` 等 ${unconfirmedSubmitItems.length} 项` : ''}
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>

@@ -171,6 +171,7 @@ import {
   isTopTransientModalLayer,
   mergeDirectoryOptions,
   mergeDownloadSpeedStatusSnapshot,
+  mergeUnconfirmedDownloadItems,
   normalizeDockerComposeEnginePayload,
   normalizeDockerHostPrivilegeChallenge,
   normalizeDockerHostPrivilegePayload,
@@ -184,7 +185,9 @@ import {
   parseDownloadSizeBytes,
   computeSettledDownloadUris,
   reconcileUnconfirmedDownloadItemsAfterRefresh,
+  recordConfirmedTaskIdsOnUnconfirmedItems,
   removeSettledDownloadUrisFromInput,
+  type UnconfirmedDownloadSubmitItem,
   scheduleWindowsToHourGrid,
   searchDownloadTasks,
   sortDownloadTasks,
@@ -4855,31 +4858,206 @@ test('download speed schedule poll merge updates activeSpeedMode and distinguish
 });
 
 test('download unconfirmed items stay intact when verification refresh fails and only clear confirmed items on success', () => {
-  const pending = [
-    'https://example.org/part-4.iso',
-    'https://example.org/part-5.iso',
-    'https://example.org/part-6.iso',
+  const targetDir = '/nas/pool0/u10001/data/Downloads';
+  const pending: UnconfirmedDownloadSubmitItem[] = [
+    { kind: 'uri', label: 'https://example.org/part-4.iso', sourceUri: 'https://example.org/part-4.iso', savePath: targetDir, existingTaskIds: ['t-1', 't-2', 't-3'] },
+    { kind: 'uri', label: 'https://example.org/part-5.iso', sourceUri: 'https://example.org/part-5.iso', savePath: targetDir, existingTaskIds: ['t-1', 't-2', 't-3'] },
+    { kind: 'uri', label: 'https://example.org/part-6.iso', sourceUri: 'https://example.org/part-6.iso', savePath: targetDir, existingTaskIds: ['t-1', 't-2', 't-3'] },
   ];
 
   // GET /api/status disconnects -> all 3 pending items must remain intact
   const afterFailedRefresh = reconcileUnconfirmedDownloadItemsAfterRefresh(pending, false, []);
   assert.deepEqual(afterFailedRefresh, pending);
 
-  // Subsequent GET succeeds with only part-4 confirmed in engine task list -> keep part-5 & part-6 until verified or dismissed
+  // Subsequent GET succeeds with only part-4 confirmed as a new task in targetDir -> keep part-5 & part-6 until verified or dismissed
   const afterPartialRefresh = reconcileUnconfirmedDownloadItemsAfterRefresh(afterFailedRefresh, true, [
-    { sourceUri: 'https://example.org/part-4.iso' },
+    { id: 't-4', sourceUri: 'https://example.org/part-4.iso', savePath: targetDir },
   ]);
-  assert.deepEqual(afterPartialRefresh, [
-    'https://example.org/part-5.iso',
-    'https://example.org/part-6.iso',
-  ]);
+  assert.deepEqual(
+    afterPartialRefresh.map((item) => item.label),
+    [
+      'https://example.org/part-5.iso',
+      'https://example.org/part-6.iso',
+    ],
+  );
 
-  // Once all remaining items appear in refreshed list -> cleared
+  // Once all remaining items appear as new tasks in targetDir -> cleared
   const afterFullRefresh = reconcileUnconfirmedDownloadItemsAfterRefresh(afterPartialRefresh, true, [
-    { sourceUri: 'https://example.org/part-5.iso' },
-    { sourceUri: 'https://example.org/part-6.iso' },
+    { id: 't-5', sourceUri: 'https://example.org/part-5.iso', savePath: targetDir },
+    { id: 't-6', sourceUri: 'https://example.org/part-6.iso', savePath: targetDir },
   ]);
   assert.deepEqual(afterFullRefresh, []);
+});
+
+test('download submitting remaining 7th URI alone after partial timeout preserves prior 4-6 unconfirmed items', async () => {
+  const targetDir = '/nas/pool0/u10001/data/Downloads';
+  const uris = Array.from({ length: 7 }, (_, i) => `https://example.org/part-${i + 1}.iso`);
+  let currentInput = uris.join('\n');
+  let prevRetryUris = [...uris];
+  const knownTaskIds = new Set<string>(['existing-0']);
+  let unconfirmed: UnconfirmedDownloadSubmitItem[] = [];
+
+  // Step 1: Submit 7 URIs -> 1-3 succeed, 4-6 time out (unconfirmed), 7 remains in draft input
+  let chunkCalls = 0;
+  const firstBatch = await executeBatchDownloadSubmission({
+    uris,
+    torrents: [],
+    uriChunkSize: 3,
+    readTorrent: async () => '',
+    sendTorrentBatch: async () => ({ ok: true, status: 200, data: { ok: true }, error: null }),
+    sendUriBatch: async (chunk) => {
+      chunkCalls += 1;
+      if (chunkCalls === 1) {
+        return {
+          ok: true,
+          status: 200,
+          error: null,
+          data: {
+            ok: true,
+            tasks: chunk.map((u, i) => ({
+              id: `t-${i + 1}`,
+              name: u,
+              sourceUri: u,
+              sizeText: '1 MiB',
+              downloadSpeedText: '1 MiB/s',
+              uploadSpeedText: '0 B/s',
+              etaText: '1m',
+              percent: 0,
+              serverConfirmedCompleted: false,
+              status: 'transferring' as const,
+              category: 'downloading' as const,
+              savePath: targetDir,
+              peersText: '1',
+            })),
+            results: chunk.map((u, i) => ({ index: i, sourceUri: u, ok: true })),
+          },
+        };
+      }
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        error: '请求超时',
+        timedOut: true,
+        networkError: true,
+      };
+    },
+    onConfirmedTasks: (chunkTasks) => {
+      for (const t of chunkTasks) knownTaskIds.add(t.id);
+    },
+    onRemainingState: ({ retryUris }) => {
+      const settled = computeSettledDownloadUris(prevRetryUris, retryUris);
+      prevRetryUris = [...retryUris];
+      currentInput = removeSettledDownloadUrisFromInput(currentInput, settled);
+    },
+  });
+
+  const existingIdsSnapshot = [...knownTaskIds];
+  unconfirmed = mergeUnconfirmedDownloadItems(
+    unconfirmed,
+    firstBatch.unconfirmedUris.map((uri) => ({
+      kind: 'uri' as const,
+      label: uri,
+      sourceUri: uri,
+      savePath: targetDir,
+      existingTaskIds: existingIdsSnapshot,
+    })),
+  );
+  assert.equal(currentInput, uris[6]);
+  assert.deepEqual(
+    unconfirmed.map((item) => item.label),
+    uris.slice(3, 6),
+  );
+
+  // Step 2: Refresh fails -> 4-6 stay intact
+  unconfirmed = reconcileUnconfirmedDownloadItemsAfterRefresh(unconfirmed, false, []);
+  assert.deepEqual(
+    unconfirmed.map((item) => item.label),
+    uris.slice(3, 6),
+  );
+
+  // Step 3: Remaining 7th URI is submitted alone and succeeds (creating t-7)
+  const remainingSingleUri = parseBatchDownloadUris(currentInput)[0];
+  assert.equal(remainingSingleUri, uris[6]);
+  currentInput = removeSettledDownloadUrisFromInput(currentInput, [remainingSingleUri]);
+  unconfirmed = recordConfirmedTaskIdsOnUnconfirmedItems(unconfirmed, ['t-7']);
+
+  // Draft input is now empty, while prior 4-6 unconfirmed items remain intact (never wiped by 7th success)
+  assert.equal(currentInput, '');
+  assert.deepEqual(
+    unconfirmed.map((item) => item.label),
+    uris.slice(3, 6),
+  );
+  assert.ok(unconfirmed.every((item) => item.existingTaskIds.includes('t-7')));
+
+  // Step 4: Even if another later single URI also disconnects, it merges with 4-6 instead of overwriting them
+  unconfirmed = mergeUnconfirmedDownloadItems(unconfirmed, [
+    {
+      kind: 'uri',
+      label: 'https://example.org/part-8.iso',
+      sourceUri: 'https://example.org/part-8.iso',
+      savePath: targetDir,
+      existingTaskIds: [...existingIdsSnapshot, 't-7'],
+    },
+  ]);
+  assert.equal(unconfirmed.length, 4);
+  assert.deepEqual(
+    unconfirmed.map((item) => item.label),
+    [...uris.slice(3, 6), 'https://example.org/part-8.iso'],
+  );
+});
+
+test('download refresh returning only historical same-URL task does not clear unconfirmed item and matches one-to-one', () => {
+  const sameUrl = 'https://example.org/release.iso';
+  const oldArchiveDir = '/nas/pool0/u10001/data/archive';
+  const newDownloadsDir = '/nas/pool0/u10001/data/Downloads';
+
+  // Motrix already has archive/release.iso (id: old-1); user submits same URL to Downloads and POST disconnects
+  const pending: UnconfirmedDownloadSubmitItem[] = [
+    {
+      kind: 'uri',
+      label: sameUrl,
+      sourceUri: sameUrl,
+      savePath: newDownloadsDir,
+      existingTaskIds: ['old-1'],
+    },
+  ];
+
+  // Refresh returns only the old task in archive/ -> must NOT clear the unconfirmed item
+  const afterOldOnly = reconcileUnconfirmedDownloadItemsAfterRefresh(pending, true, [
+    { id: 'old-1', sourceUri: sameUrl, savePath: oldArchiveDir },
+  ]);
+  assert.equal(afterOldOnly.length, 1);
+
+  // Even if the historical task ID already existed in the same Downloads directory -> still must NOT clear
+  const afterSameDirOldId = reconcileUnconfirmedDownloadItemsAfterRefresh(pending, true, [
+    { id: 'old-1', sourceUri: sameUrl, savePath: newDownloadsDir },
+  ]);
+  assert.equal(afterSameDirOldId.length, 1);
+
+  // Even if a brand-new task ID has the same URL but a different directory -> still must NOT clear
+  const afterWrongDirNewId = reconcileUnconfirmedDownloadItemsAfterRefresh(pending, true, [
+    { id: 'new-other-dir', sourceUri: sameUrl, savePath: oldArchiveDir },
+  ]);
+  assert.equal(afterWrongDirNewId.length, 1);
+
+  // One new record in the matching Downloads directory clears at most one pending item (one-to-one)
+  const twoPendingSameUrl: UnconfirmedDownloadSubmitItem[] = [
+    pending[0],
+    {
+      kind: 'uri',
+      label: sameUrl,
+      sourceUri: sameUrl,
+      savePath: newDownloadsDir,
+      existingTaskIds: ['old-1'],
+    },
+  ];
+  const afterOneNewMatch = reconcileUnconfirmedDownloadItemsAfterRefresh(twoPendingSameUrl, true, [
+    { id: 'old-1', sourceUri: sameUrl, savePath: oldArchiveDir },
+    { id: 'new-1', sourceUri: sameUrl, savePath: `${newDownloadsDir}/` },
+  ]);
+  assert.equal(afterOneNewMatch.length, 1);
+  assert.equal(afterOneNewMatch[0].label, sameUrl);
 });
 
 test('download delayed 2-URI submission removes only submitted snapshot items and preserves a newly typed 3rd draft URI', async () => {

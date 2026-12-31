@@ -2689,21 +2689,84 @@ export async function executeBatchDownloadSubmission<TFile = unknown>(
   };
 }
 
+export interface UnconfirmedDownloadSubmitItem {
+  kind: 'uri' | 'torrent';
+  label: string;
+  sourceUri?: string;
+  savePath: string;
+  existingTaskIds: readonly string[];
+}
+
+function normalizeDownloadPathForMatch(path: string | undefined): string {
+  const trimmed = typeof path === 'string' ? path.trim() : '';
+  if (!trimmed) return '';
+  return trimmed.replace(/\/+$/, '') || '/';
+}
+
+export function mergeUnconfirmedDownloadItems(
+  existing: readonly UnconfirmedDownloadSubmitItem[],
+  incoming: readonly UnconfirmedDownloadSubmitItem[],
+): UnconfirmedDownloadSubmitItem[] {
+  if (incoming.length === 0) {
+    return [...existing];
+  }
+  return [...existing, ...incoming];
+}
+
+export function recordConfirmedTaskIdsOnUnconfirmedItems(
+  pendingItems: readonly UnconfirmedDownloadSubmitItem[],
+  confirmedTaskIds: readonly string[],
+): UnconfirmedDownloadSubmitItem[] {
+  if (pendingItems.length === 0 || confirmedTaskIds.length === 0) {
+    return [...pendingItems];
+  }
+  return pendingItems.map((item) => {
+    const merged = new Set(item.existingTaskIds);
+    for (const id of confirmedTaskIds) {
+      if (id) merged.add(id);
+    }
+    return {
+      ...item,
+      existingTaskIds: [...merged],
+    };
+  });
+}
+
 export function reconcileUnconfirmedDownloadItemsAfterRefresh(
-  pendingItems: readonly string[],
+  pendingItems: readonly UnconfirmedDownloadSubmitItem[],
   refreshOk: boolean,
-  refreshedTasks: readonly Pick<DownloadTaskItem, 'sourceUri'>[],
-): string[] {
+  refreshedTasks: readonly Pick<DownloadTaskItem, 'id' | 'sourceUri' | 'savePath'>[],
+): UnconfirmedDownloadSubmitItem[] {
   if (!refreshOk || pendingItems.length === 0) {
     return [...pendingItems];
   }
-  const confirmedUris = new Set<string>();
-  for (const task of refreshedTasks) {
-    if (typeof task.sourceUri === 'string' && task.sourceUri.trim().length > 0) {
-      confirmedUris.add(task.sourceUri.trim());
+  const consumedTaskIds = new Set<string>();
+  const remaining: UnconfirmedDownloadSubmitItem[] = [];
+  for (const item of pendingItems) {
+    if (item.kind !== 'uri') {
+      remaining.push(item);
+      continue;
+    }
+    const itemUri = (item.sourceUri ?? item.label).trim();
+    const expectedSavePath = normalizeDownloadPathForMatch(item.savePath);
+    if (!itemUri || !expectedSavePath) {
+      remaining.push(item);
+      continue;
+    }
+    const excludedIds = new Set(item.existingTaskIds);
+    const matchedTask = refreshedTasks.find((task) => {
+      if (typeof task.id !== 'string' || !task.id.trim()) return false;
+      if (consumedTaskIds.has(task.id) || excludedIds.has(task.id)) return false;
+      if (typeof task.sourceUri !== 'string' || task.sourceUri.trim() !== itemUri) return false;
+      return normalizeDownloadPathForMatch(task.savePath) === expectedSavePath;
+    });
+    if (matchedTask) {
+      consumedTaskIds.add(matchedTask.id);
+    } else {
+      remaining.push(item);
     }
   }
-  return pendingItems.filter((item) => !confirmedUris.has(item.trim()));
+  return remaining;
 }
 
 export function computeSettledDownloadUris(
