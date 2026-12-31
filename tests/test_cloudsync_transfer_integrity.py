@@ -12,12 +12,135 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from hub.deploy import _deploy_lock
 from hub.security import SecurityBoundaryError
 from hub.services import cloudsync_service as cloud
 from tests.test_cloudsync_backend import StubCloudGateway, _connect_stub
 
 
 class CloudSyncTransferIntegrityTest(unittest.TestCase):
+    def test_ledger_checkpoint_across_snapshot_only_read_and_reupgrade(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pool = root / "pool"
+            (pool / "u10001/data/upload").mkdir(parents=True)
+            gateway = StubCloudGateway()
+            args = dict(
+                provider_id="115sync", state_dir=root / "state", pool_mount=pool,
+                gateway=gateway, start_workers=False,
+            )
+            first = {"a": {"size": 3}}
+            both = {**first, "b": {"size": 5}}
+
+            def interrupted(**kw):
+                guard, factory = kw["io_guard"], kw["upload_state_factory"]
+                guard.save_transfer_ledger(
+                    {"direction": "upload", "completedFiles": first, "partialFiles": ["c"]},
+                    upload_state_factory=factory,
+                )
+                ledger = cloud._ShardedTransferLedger(
+                    direction="upload", guard=guard, upload_state_factory=factory,
+                    completed_files=dict(first), partial_files={"c"},
+                )
+                with guard.bind_transfer_ledger(ledger):
+                    ledger.record_completed("b", both["b"])
+                    ledger.flush()
+                    kw["progress_callback"](80, 8, False)
+                    raise OSError("synthetic interruption")
+
+            gateway.execute_resumable_sync = interrupted
+            with contextlib.closing(cloud.CloudSyncBackend(**args)) as backend:
+                _connect_stub(backend, gateway, account_id="demo")
+                task = backend.create_task(
+                    name="Upload", direction="upload", schedule="manual",
+                    nas_path="/nas/pool0/u10001/data/upload", cloud_path="/Album",
+                )
+                tid = task["id"]
+                work = backend._account_work_dir("demo")
+                backend.mutate_task(task_id=tid, action="run_now")
+                backend._execute_transfer_job(*backend._job_queue.pop(0))
+
+            def path(key):
+                return work / "partials" / f"{tid}-{key}.upload-session.json"
+
+            def legacy_snapshot():
+                # The old reader knows only the header and its explicitly listed shards.
+                header = json.loads(path("__transfer_ledger__").read_bytes())
+                self.assertEqual((header["version"], header["partialFiles"]), (2, ["c"]))
+                files = {}
+                for index in header["shards"]:
+                    shard = json.loads(path(f"__transfer_ledger_s{index:02x}__").read_bytes())
+                    files.update(shard["completedFiles"])
+                return files
+
+            checkpoint = (work / "checkpoints.json").read_bytes()
+            self.assertEqual(json.loads(checkpoint)[tid]["offsetBytes"], 8)
+            self.assertEqual(legacy_snapshot(), first)
+            self.assertTrue(path("__ledger_journal__").is_file())
+            with contextlib.closing(cloud.CloudSyncBackend(**args)) as reopened:
+                self.assertEqual(reopened.get_status()["tasks"][0]["checkpointOffsetBytes"], 8)
+            guard = cloud.TransferIoGuard()
+            replay = guard.read_transfer_ledger(upload_state_factory=path)
+            self.assertEqual(replay["completedFiles"], both)
+            self.assertEqual(replay["partialFiles"], ["c"])
+            ledger = cloud._ShardedTransferLedger(
+                direction="upload", guard=guard, upload_state_factory=path,
+                completed_files=replay["completedFiles"], partial_files=set(replay["partialFiles"]),
+            )
+            self.assertTrue(ledger.compact())
+            self.assertFalse(path("__ledger_journal__").exists())
+            self.assertEqual(legacy_snapshot(), both)
+            self.assertEqual(cloud.TransferIoGuard().read_transfer_ledger(upload_state_factory=path), replay)
+
+            # A snapshot-only writer can now replace a receipt without a stale 'set' undoing it.
+            shard = path(f"__transfer_ledger_s{cloud._ledger_shard_index('b'):02x}__")
+            doc = json.loads(shard.read_bytes())
+            doc["completedFiles"]["b"]["remoteFileId"] = "replacement"
+            shard.write_text(json.dumps(doc), encoding="utf-8")
+            upgraded = cloud.TransferIoGuard().read_transfer_ledger(upload_state_factory=path)
+            self.assertEqual(upgraded["completedFiles"], legacy_snapshot())
+            self.assertEqual((work / "checkpoints.json").read_bytes(), checkpoint)
+
+    @unittest.skipUnless(os.name == "posix", "Hub deploys with flock on the NAS")
+    def test_candidate_service_waits_for_hub_commit_before_starting_transfers(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+        serve_forever = cloud.CloudSyncHTTPServer.serve_forever
+        for rollback in (True, False):
+            with (
+                self.subTest(rollback=rollback),
+                tempfile.TemporaryDirectory() as temp,
+                contextlib.ExitStack() as install,
+            ):
+                root = Path(temp)
+                lock = root / cloud._HUB_DEPLOY_LOCK.relative_to("/")
+                install.enter_context(_deploy_lock(root))
+
+                def serve(server):
+                    if server.health_only:
+                        return serve_forever(server, poll_interval=0.01)
+                    backend = server.backend
+                    server.service_actions()
+                    self.assertIsNone(backend._worker_thread)
+                    self.assertIsNone(backend._scheduler_thread)
+                    if rollback:
+                        return  # Hub stops the candidate before releasing its lock.
+                    install.close()
+                    server.service_actions()
+                    self.assertTrue(backend._worker_thread.is_alive())
+                    self.assertTrue(backend._scheduler_thread.is_alive())
+                    with patch.object(cloud, "_hub_deploy_in_progress") as probe:
+                        server.service_actions()
+                        probe.assert_not_called()
+
+                with (
+                    patch.object(cloud, "_HUB_DEPLOY_LOCK", lock),
+                    patch.object(cloud.CloudSyncHTTPServer, "serve_forever", serve),
+                ):
+                    cloud.run_cloudsync_cli("115sync", 0, "", [
+                        "--state-dir", str(root / "state"), "--pool-mount", str(root / "pool"),
+                        "--unix-socket", str(root / "sync.sock"), "--socket-group", "", "--port", "0",
+                    ])
+
     def test_production_legacy_manifest_is_migrated_without_probe_artifacts(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

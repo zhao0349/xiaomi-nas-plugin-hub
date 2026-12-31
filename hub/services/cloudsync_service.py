@@ -8575,6 +8575,26 @@ class CloudSyncBackend:
                 self._evict_gateway_qr_meta(evict_qr_token)
 
 
+# CloudSync is vendored without hub.deploy. Probe the installer's existing lock
+# only at service startup, while the previous plugin may still be restored.
+_HUB_DEPLOY_LOCK = Path("/run/lock/xiaomi-plugin-hub-deploy.lock")
+
+
+def _hub_deploy_in_progress() -> bool:
+    if os.name != "posix":
+        return False
+    import fcntl
+
+    try:
+        with _open_regular_file_rb(_HUB_DEPLOY_LOCK) as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
 class CloudSyncHTTPServer(ZeroTrustPluginHTTPServer):
     """Zero-trust HTTP/Unix-socket server for 115sync or aliyundrivesync."""
 
@@ -8594,8 +8614,10 @@ class CloudSyncHTTPServer(ZeroTrustPluginHTTPServer):
         require_account_header: bool = False,
         health_only: bool = False,
         default_dedicated_socket: str | Path | None = None,
+        defer_workers: bool = False,
     ) -> None:
         self.backend = backend
+        self._defer_workers = defer_workers
         pid = backend.provider_id
         hdr_name = "X-115sync-Session" if pid == "115sync" else "X-Aliyundrivesync-Session"
         super().__init__(
@@ -8620,6 +8642,14 @@ class CloudSyncHTTPServer(ZeroTrustPluginHTTPServer):
             default_dedicated_socket=default_dedicated_socket,
             update_readiness_provider=(None if health_only else backend.update_readiness),
         )
+
+    def service_actions(self) -> None:
+        super().service_actions()
+        # Hub probes health before committing an install. Keep serving the probe,
+        # but don't let a due task write a journal that a rollback cannot read.
+        if self._defer_workers and not _hub_deploy_in_progress():
+            self.backend.start_background_workers()
+            self._defer_workers = False
 
 
 class CloudSyncRequestHandler(ZeroTrustPluginRequestHandler):
@@ -8983,6 +9013,7 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
         optional_native_access=(args.native_access_file is None and bool(_raw_na)),
     )
 
+    defer_workers = not args.dev and _hub_deploy_in_progress()
     backend = CloudSyncBackend(
         provider_id=provider_id,
         state_dir=args.state_dir,
@@ -8990,6 +9021,7 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
         owner_id=owner_uid,
         require_pool_ready=True,
         require_pool_mount=not args.dev,
+        start_workers=not defer_workers,
     )
 
     try:
@@ -9013,6 +9045,7 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
                         socket_group=args.socket_group,
                         require_account_header=bool(admin_users is not None),
                         default_dedicated_socket=default_socket,
+                        defer_workers=defer_workers,
                     )
                     health_srv = CloudSyncHTTPServer(
                         (args.host, args.port),
@@ -9066,6 +9099,7 @@ def run_cloudsync_cli(provider_id: str, default_port: int, default_socket: str, 
                     trusted_proxy=bool(args.dev),
                     proxy_token=None,
                     cgi_proxy_token=None,
+                    defer_workers=defer_workers,
                 )
                 register_active_server(srv)
                 if not stop_requested.is_set() or dispatched_box[0]:
