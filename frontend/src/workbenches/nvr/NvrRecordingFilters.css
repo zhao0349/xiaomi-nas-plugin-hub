@@ -68,13 +68,16 @@
 }
 
 .nvr-wheel-trigger {
+  width: auto;
   display: inline-flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
   min-height: 44px;
   min-width: 64px;
-  padding-inline: 10px;
+  padding: 0 10px;
+  font-size: 16px;
+  font-weight: 600;
 }
 
 .nvr-wheel-chevron {
