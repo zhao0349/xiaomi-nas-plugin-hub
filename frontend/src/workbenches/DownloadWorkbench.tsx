@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AdaptivePicker } from '../components/AdaptivePicker';
 import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
@@ -6,6 +7,7 @@ import {
 import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { useNotificationCenter } from '../components/NotificationCenterProvider';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { copyTextToClipboard } from '../lib/clipboard';
@@ -20,23 +22,33 @@ import {
 } from '../lib/operationState';
 import {
   DOWNLOAD_FILTER_OPTIONS,
+  DOWNLOAD_SORT_OPTIONS,
   DOWNLOAD_TASK_POLL_INTERVAL_MS,
   EMPTY_NAS_DIRECTORIES,
+  MAX_DOWNLOAD_BATCH_ITEMS,
   type DownloadManagedEngineSnapshot,
   type DownloadOrphanTaskItem,
+  type DownloadSpeedMode,
+  type DownloadSpeedSchedule,
   type DownloadTaskFilter,
   type DownloadTaskItem,
-  filterDownloadTasks,
+  type DownloadTaskSortBy,
+  type DownloadTaskSortDirection,
+  filterAndSortDownloadTasks,
   formatBackendUnavailableMessage,
   formatDownloadDeleteNotice,
   formatDownloadOrphanClearNotice,
   formatDownloadOrphanSummary,
   hasActiveDownloadTasks,
+  hourGridToScheduleWindows,
   inferDownloadTaskName,
   normalizeDownloadEngineStatusPayload,
   normalizeDownloadOrphanTasks,
+  normalizeDownloadSpeedSchedule,
+  parseBatchDownloadUris,
   resolveDownloadDeleteModalModel,
   resolveDownloadTaskCardModel,
+  scheduleWindowsToHourGrid,
   stepSpeedLimitValue,
 } from '../lib/pluginWorkbenches';
 import {
@@ -53,11 +65,69 @@ interface LiveDownloadStatusPayload {
     downloadLimitMib?: number;
     uploadLimitMib?: number;
   };
+  speedSchedule?: DownloadSpeedSchedule;
+  activeSpeedMode?: DownloadSpeedMode;
+  effectiveSpeedLimits?: {
+    downloadLimitMib?: number;
+    uploadLimitMib?: number;
+  };
   tasks?: DownloadTaskItem[];
   orphanTasks?: DownloadOrphanTaskItem[];
   directories?: string[];
   operations?: unknown[];
   error?: string;
+}
+
+interface LiveDownloadBatchItemResult {
+  index?: number;
+  sourceUri?: string;
+  filename?: string;
+  ok?: boolean;
+  task?: DownloadTaskItem;
+  error?: string;
+  errorCode?: string;
+}
+
+interface LiveDownloadBatchPayload {
+  ok?: boolean;
+  createdCount?: number;
+  failedCount?: number;
+  tasks?: DownloadTaskItem[];
+  results?: LiveDownloadBatchItemResult[];
+  error?: string;
+}
+
+interface LiveDownloadBulkActionPayload {
+  ok?: boolean;
+  action?: string;
+  succeededCount?: number;
+  failedCount?: number;
+  tasks?: DownloadTaskItem[];
+  error?: string;
+}
+
+interface LiveDownloadSchedulePayload {
+  ok?: boolean;
+  speedSchedule?: DownloadSpeedSchedule;
+  activeSpeedMode?: DownloadSpeedMode;
+  effectiveSpeedLimits?: {
+    downloadLimitMib?: number;
+    uploadLimitMib?: number;
+  };
+  error?: string;
+}
+
+const WEEKDAY_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'] as const;
+
+async function readFileAsBase64(file: File): Promise<string> {
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
 }
 
 interface LiveDownloadOrphanClearPayload {
@@ -100,14 +170,31 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 }) => {
   const isQb = providerId === 'qbittorrent';
   const [filter, setFilter] = useState<DownloadTaskFilter>('all');
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [sortBy, setSortBy] = useState<DownloadTaskSortBy>('default');
+  const [sortDirection, setSortDirection] = useState<DownloadTaskSortDirection>('asc');
   const [tasks, setTasks] = useState<DownloadTaskItem[]>([]);
   const [orphanTasks, setOrphanTasks] = useState<DownloadOrphanTaskItem[]>([]);
   const [downloadLimitMib, setDownloadLimitMib] = useState<number>(isQb ? 80 : 120);
   const [uploadLimitMib, setUploadLimitMib] = useState<number>(isQb ? 20 : 30);
+  const [speedSchedule, setSpeedSchedule] = useState<DownloadSpeedSchedule>(() =>
+    normalizeDownloadSpeedSchedule(null, isQb ? 80 : 120, isQb ? 20 : 30),
+  );
+  const [activeSpeedMode, setActiveSpeedMode] = useState<DownloadSpeedMode>('default');
+  const [scheduleModalOpen, setScheduleModalOpen] = useState<boolean>(false);
+  const [scheduleDraftEnabled, setScheduleDraftEnabled] = useState<boolean>(false);
+  const [scheduleDraftAltDl, setScheduleDraftAltDl] = useState<number>(isQb ? 40 : 60);
+  const [scheduleDraftAltUl, setScheduleDraftAltUl] = useState<number>(isQb ? 10 : 15);
+  const [scheduleDraftGrid, setScheduleDraftGrid] = useState<boolean[][]>(() =>
+    scheduleWindowsToHourGrid([]),
+  );
+  const [scheduleModalError, setScheduleModalError] = useState<string | null>(null);
   const [newTaskModalOpen, setNewTaskModalOpen] = useState<boolean>(false);
   const [newTaskError, setNewTaskError] = useState<string | null>(null);
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
   const [magnetOrUrl, setMagnetOrUrl] = useState<string>('');
+  const [selectedTorrents, setSelectedTorrents] = useState<File[]>([]);
+  const torrentFileInputRef = useRef<HTMLInputElement | null>(null);
   const [savePath, setSavePath] = useState<string>('');
   const { refresh: refreshNotifications, summary: notifSummary, toast } = useNotificationCenter();
   const notifActiveCountRef = useRef<number>(notifSummary.activeCount);
@@ -236,6 +323,18 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         if (typeof payload.speedLimits?.uploadLimitMib === 'number') {
           setUploadLimitMib(payload.speedLimits.uploadLimitMib);
         }
+        if (payload.speedSchedule) {
+          setSpeedSchedule(
+            normalizeDownloadSpeedSchedule(
+              payload.speedSchedule,
+              payload.speedLimits?.downloadLimitMib ?? (isQb ? 80 : 120),
+              payload.speedLimits?.uploadLimitMib ?? (isQb ? 20 : 30),
+            ),
+          );
+        }
+        if (payload.activeSpeedMode === 'alternative' || payload.activeSpeedMode === 'default') {
+          setActiveSpeedMode(payload.activeSpeedMode);
+        }
       }
       setPoolReady(Boolean(payload.poolReady));
       setNasDirectories(dirs);
@@ -275,14 +374,22 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
   useEffect(() => {
     setFilter('all');
+    setSearchQuery('');
+    setSortBy('default');
+    setSortDirection('asc');
     setTasks([]);
     setOrphanTasks([]);
     setDownloadLimitMib(isQb ? 80 : 120);
     setUploadLimitMib(isQb ? 20 : 30);
+    setSpeedSchedule(normalizeDownloadSpeedSchedule(null, isQb ? 80 : 120, isQb ? 20 : 30));
+    setActiveSpeedMode('default');
+    setScheduleModalOpen(false);
+    setScheduleModalError(null);
     setNewTaskModalOpen(false);
     setNewTaskError(null);
     setFolderModalOpen(false);
     setMagnetOrUrl('');
+    setSelectedTorrents([]);
     setSavePath('');
     setNotice(null);
     setLiveLoaded(false);
@@ -790,7 +897,148 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     return { ok: true, path: createdPath, directories: merged };
   };
 
-  const visibleTasks = filterDownloadTasks(tasks, filter);
+  const visibleTasks = useMemo(
+    () =>
+      filterAndSortDownloadTasks(tasks, {
+        filter,
+        searchQuery,
+        sortBy,
+        sortDirection,
+      }),
+    [tasks, filter, searchQuery, sortBy, sortDirection],
+  );
+
+  const pausableVisibleIds = useMemo(
+    () =>
+      visibleTasks
+        .filter((task) => resolveDownloadTaskCardModel(task, providerId).primaryToggleAction === 'pause')
+        .map((task) => task.id),
+    [visibleTasks, providerId],
+  );
+
+  const resumableVisibleIds = useMemo(
+    () =>
+      visibleTasks
+        .filter((task) => resolveDownloadTaskCardModel(task, providerId).primaryToggleAction === 'resume')
+        .map((task) => task.id),
+    [visibleTasks, providerId],
+  );
+
+  const handleBulkTaskAction = async (action: 'pause' | 'resume') => {
+    if (mutationBusy) return;
+    const targetIds = (action === 'pause' ? pausableVisibleIds : resumableVisibleIds).slice(
+      0,
+      MAX_DOWNLOAD_BATCH_ITEMS,
+    );
+    if (targetIds.length === 0) {
+      setNotice(action === 'pause' ? '当前列表中没有可暂停的任务。' : '当前列表中没有可继续的任务。');
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      setNotice('缺少下载后端会话上下文，无法执行批量操作。');
+      return;
+    }
+    beginMutation();
+    try {
+      const res = await workbenchApiPost<LiveDownloadBulkActionPayload>(ctx, '/api/tasks/bulk-action', {
+        taskIds: targetIds,
+        action,
+      });
+      if (!mountedRef.current) return;
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        setNotice(res.error ?? `批量${action === 'pause' ? '暂停' : '继续'}失败。`);
+        return;
+      }
+      const updatedList = Array.isArray(res.data.tasks) ? res.data.tasks : [];
+      if (updatedList.length > 0) {
+        const byId = new Map(updatedList.map((item) => [item.id, item]));
+        setTasks((prev) => prev.map((item) => byId.get(item.id) ?? item));
+      }
+      const okCount = res.data.succeededCount ?? updatedList.length;
+      const failCount = res.data.failedCount ?? 0;
+      const verb = action === 'pause' ? '暂停' : '继续';
+      setNotice(
+        failCount > 0
+          ? `批量${verb}完成：成功 ${okCount} 个，失败 ${failCount} 个`
+          : `已批量${verb} ${okCount} 个下载任务`,
+      );
+    } finally {
+      if (mountedRef.current) {
+        setMutationBusy(false);
+      }
+    }
+  };
+
+  const handleOpenScheduleModal = () => {
+    setScheduleDraftEnabled(speedSchedule.enabled);
+    setScheduleDraftAltDl(speedSchedule.altDownloadLimitMib);
+    setScheduleDraftAltUl(speedSchedule.altUploadLimitMib);
+    setScheduleDraftGrid(scheduleWindowsToHourGrid(speedSchedule.windows));
+    setScheduleModalError(null);
+    setScheduleModalOpen(true);
+  };
+
+  const handleToggleScheduleCell = (dayIdx: number, hourIdx: number) => {
+    setScheduleDraftGrid((prev) =>
+      prev.map((row, d) => (d === dayIdx ? row.map((cell, h) => (h === hourIdx ? !cell : cell)) : row)),
+    );
+  };
+
+  const handleApplySchedulePreset = (preset: 'weekday_night' | 'daily_night' | 'all_day' | 'clear') => {
+    const next = Array.from({ length: 7 }, (_, d) =>
+      Array.from({ length: 24 }, (_, h) => {
+        if (preset === 'clear') return false;
+        if (preset === 'all_day') return true;
+        if (preset === 'daily_night') return h < 8;
+        return d < 5 && h < 8;
+      }),
+    );
+    setScheduleDraftGrid(next);
+  };
+
+  const handleSaveSchedule = async () => {
+    if (mutationBusy) return;
+    const ctx = resolveWorkbenchRuntimeContext(providerId);
+    if (!ctx) {
+      setScheduleModalError('缺少下载后端会话上下文，无法保存定时限速计划。');
+      return;
+    }
+    const windows = hourGridToScheduleWindows(scheduleDraftGrid);
+    beginMutation();
+    setScheduleModalError(null);
+    try {
+      const res = await workbenchApiPost<LiveDownloadSchedulePayload>(ctx, '/api/limits/schedule', {
+        enabled: scheduleDraftEnabled,
+        altDownloadLimitMib: scheduleDraftAltDl,
+        altUploadLimitMib: scheduleDraftAltUl,
+        windows,
+      });
+      if (!mountedRef.current) return;
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        setScheduleModalError(res.error ?? '保存每周限速计划失败。');
+        return;
+      }
+      if (res.data.speedSchedule) {
+        setSpeedSchedule(
+          normalizeDownloadSpeedSchedule(res.data.speedSchedule, downloadLimitMib, uploadLimitMib),
+        );
+      }
+      if (res.data.activeSpeedMode === 'alternative' || res.data.activeSpeedMode === 'default') {
+        setActiveSpeedMode(res.data.activeSpeedMode);
+      }
+      setScheduleModalOpen(false);
+      setNotice(
+        scheduleDraftEnabled
+          ? `已启用每周定时限速（备用 ${scheduleDraftAltDl} / ${scheduleDraftAltUl} MiB/s）`
+          : '已关闭每周定时限速，恢复默认限速',
+      );
+    } finally {
+      if (mountedRef.current) {
+        setMutationBusy(false);
+      }
+    }
+  };
 
   const handleStepDownloadLimit = async (delta: number) => {
     if (!liveLoaded) {
@@ -979,17 +1227,52 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     }
   };
 
+  const handleSelectTorrentFiles = (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const incoming = Array.from(fileList);
+    setNewTaskError(null);
+    setSelectedTorrents((prev) => {
+      const merged = [...prev];
+      const existingKeys = new Set(prev.map((f) => `${f.name}:${f.size}`));
+      for (const file of incoming) {
+        if (!file.name.toLowerCase().endsWith('.torrent')) {
+          setNewTaskError(`仅支持选择 .torrent 种子文件，已忽略「${file.name}」。`);
+          continue;
+        }
+        const key = `${file.name}:${file.size}`;
+        if (existingKeys.has(key)) continue;
+        if (merged.length >= MAX_DOWNLOAD_BATCH_ITEMS) {
+          setNewTaskError(`单次最多支持上传 ${MAX_DOWNLOAD_BATCH_ITEMS} 个 .torrent 种子文件。`);
+          break;
+        }
+        existingKeys.add(key);
+        merged.push(file);
+      }
+      return merged;
+    });
+    if (torrentFileInputRef.current) {
+      torrentFileInputRef.current.value = '';
+    }
+  };
+
   const handleAddDownloadTask = async () => {
     if (mutationBusy) {
       return;
     }
     setNewTaskError(null);
-    const trimmed = magnetOrUrl.trim();
-    if (!trimmed) {
-      setNewTaskError('请先输入下载链接。');
+    const uris = parseBatchDownloadUris(magnetOrUrl);
+    if (uris.length === 0 && selectedTorrents.length === 0) {
+      setNewTaskError('请输入至少一条下载链接，或选择本地 .torrent 种子文件。');
       return;
     }
-    const safeName = inferDownloadTaskName(trimmed, tasks.length + 1);
+    if (uris.length > MAX_DOWNLOAD_BATCH_ITEMS) {
+      setNewTaskError(`单次最多支持批量添加 ${MAX_DOWNLOAD_BATCH_ITEMS} 条下载链接（当前 ${uris.length} 条）。`);
+      return;
+    }
+    if (selectedTorrents.length > MAX_DOWNLOAD_BATCH_ITEMS) {
+      setNewTaskError(`单次最多支持上传 ${MAX_DOWNLOAD_BATCH_ITEMS} 个 .torrent 种子文件。`);
+      return;
+    }
     if (!savePath.trim()) {
       setNewTaskError('请先选择 NAS 落盘保存目录。');
       return;
@@ -1001,23 +1284,110 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     }
     beginMutation();
     try {
-      const res = await workbenchApiPost<LiveDownloadActionPayload>(ctx, '/api/tasks', {
-        sourceUri: trimmed,
-        savePath,
-      });
-      if (!mountedRef.current) return;
-      if (!res.ok || !res.data || res.data.ok !== true) {
-        setNewTaskError(res.error ?? '添加下载任务失败。');
+      const createdTasks: DownloadTaskItem[] = [];
+      const failedUris: string[] = [];
+      const failedTorrentNames: string[] = [];
+      const errorMessages: string[] = [];
+
+      if (uris.length === 1 && selectedTorrents.length === 0) {
+        const singleUri = uris[0];
+        const safeName = inferDownloadTaskName(singleUri, tasks.length + 1);
+        const res = await workbenchApiPost<LiveDownloadActionPayload>(ctx, '/api/tasks', {
+          sourceUri: singleUri,
+          savePath,
+        });
+        if (!mountedRef.current) return;
+        if (!res.ok || !res.data || res.data.ok !== true) {
+          setNewTaskError(res.error ?? '添加下载任务失败。');
+          return;
+        }
+        setNewTaskError(null);
+        setNewTaskModalOpen(false);
+        setMagnetOrUrl('');
+        const created = res.data.task;
+        if (created) {
+          setTasks((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+        }
+        setNotice(`已添加下载任务「${res.data.task?.name ?? safeName}」至 ${savePath}`);
         return;
       }
-      setNewTaskError(null);
-      setNewTaskModalOpen(false);
-      setMagnetOrUrl('');
-      const created = res.data.task;
-      if (created) {
-        setTasks((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+
+      if (uris.length > 0) {
+        const batchRes = await workbenchApiPost<LiveDownloadBatchPayload>(ctx, '/api/tasks/batch', {
+          sourceUris: uris,
+          savePath,
+        });
+        if (!mountedRef.current) return;
+        if (!batchRes.ok || !batchRes.data || batchRes.data.ok !== true) {
+          failedUris.push(...uris);
+          errorMessages.push(batchRes.error ?? '批量添加下载链接失败。');
+        } else {
+          if (Array.isArray(batchRes.data.tasks)) {
+            createdTasks.push(...batchRes.data.tasks);
+          }
+          for (const item of batchRes.data.results ?? []) {
+            if (item && item.ok === false) {
+              if (item.sourceUri) failedUris.push(item.sourceUri);
+              if (item.error) errorMessages.push(item.error);
+            }
+          }
+        }
       }
-      setNotice(`已添加下载任务「${res.data.task?.name ?? safeName}」至 ${savePath}`);
+
+      if (selectedTorrents.length > 0) {
+        const encodedTorrents = await Promise.all(
+          selectedTorrents.map(async (file) => ({
+            filename: file.name,
+            contentBase64: await readFileAsBase64(file),
+          })),
+        );
+        if (!mountedRef.current) return;
+        const torrentRes = await workbenchApiPost<LiveDownloadBatchPayload>(ctx, '/api/tasks/torrent', {
+          torrents: encodedTorrents,
+          savePath,
+        });
+        if (!mountedRef.current) return;
+        if (!torrentRes.ok || !torrentRes.data || torrentRes.data.ok !== true) {
+          failedTorrentNames.push(...selectedTorrents.map((f) => f.name));
+          errorMessages.push(torrentRes.error ?? '上传 .torrent 种子文件失败。');
+        } else {
+          if (Array.isArray(torrentRes.data.tasks)) {
+            createdTasks.push(...torrentRes.data.tasks);
+          }
+          for (const item of torrentRes.data.results ?? []) {
+            if (item && item.ok === false) {
+              if (item.filename) failedTorrentNames.push(item.filename);
+              if (item.error) errorMessages.push(item.error);
+            }
+          }
+        }
+      }
+
+      if (createdTasks.length > 0) {
+        const createdIds = new Set(createdTasks.map((item) => item.id));
+        setTasks((prev) => [...createdTasks, ...prev.filter((item) => !createdIds.has(item.id))]);
+      }
+
+      const totalFailed = failedUris.length + failedTorrentNames.length;
+      if (totalFailed === 0) {
+        setNewTaskError(null);
+        setNewTaskModalOpen(false);
+        setMagnetOrUrl('');
+        setSelectedTorrents([]);
+        setNotice(`已成功添加 ${createdTasks.length} 个下载任务至 ${savePath}`);
+      } else {
+        setMagnetOrUrl(failedUris.join('\n'));
+        setSelectedTorrents((prev) => prev.filter((f) => failedTorrentNames.includes(f.name)));
+        const firstErr = errorMessages[0] ?? '部分任务创建失败';
+        setNewTaskError(
+          createdTasks.length > 0
+            ? `已成功添加 ${createdTasks.length} 个任务，另有 ${totalFailed} 项失败：${firstErr}`
+            : firstErr,
+        );
+        if (createdTasks.length > 0) {
+          setNotice(`已添加 ${createdTasks.length} 个下载任务，${totalFailed} 项失败请核对`);
+        }
+      }
     } finally {
       if (mountedRef.current) {
         setMutationBusy(false);
@@ -1330,6 +1700,83 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           </div>
         </div>
 
+        {/* Search, Sort, Bulk Pause/Resume, and Weekly Speed Schedule Controls */}
+        <div
+          className="hg-wb-toolbar"
+          style={{ marginBottom: 14, gap: 10, alignItems: 'center', flexWrap: 'wrap' }}
+          data-testid="download-secondary-toolbar"
+        >
+          <input
+            type="search"
+            className="hg-input"
+            aria-label="搜索下载任务"
+            placeholder="搜索任务名称、链接或保存路径…"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            style={{ flex: '1 1 200px', minWidth: 0, maxWidth: 340 }}
+            data-testid="download-search-input"
+          />
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+            <div style={{ minWidth: 120 }}>
+              <AdaptivePicker
+                sheetTitle="任务排序方式"
+                ariaLabel="任务排序方式"
+                variant="wheel"
+                options={DOWNLOAD_SORT_OPTIONS}
+                value={sortBy}
+                onChange={(nextSort) => setSortBy(nextSort)}
+                testId="download-sort-picker"
+              />
+            </div>
+            <button
+              type="button"
+              className="hg-btn hg-btn-sm"
+              aria-label={sortDirection === 'asc' ? '切换为降序' : '切换为升序'}
+              onClick={() => setSortDirection((prev) => (prev === 'asc' ? 'desc' : 'asc'))}
+              data-testid="download-sort-dir-btn"
+            >
+              {sortDirection === 'asc' ? '升序 ↑' : '降序 ↓'}
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-sm"
+              disabled={mutationBusy || pausableVisibleIds.length === 0}
+              onClick={() => void handleBulkTaskAction('pause')}
+              data-testid="download-bulk-pause-btn"
+            >
+              全部暂停
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-sm"
+              disabled={mutationBusy || resumableVisibleIds.length === 0}
+              onClick={() => void handleBulkTaskAction('resume')}
+              data-testid="download-bulk-resume-btn"
+            >
+              全部继续
+            </button>
+            <button
+              id="download-schedule-open-btn"
+              type="button"
+              className={
+                speedSchedule.enabled && activeSpeedMode === 'alternative'
+                  ? 'hg-btn hg-btn-sm hg-btn-primary'
+                  : 'hg-btn hg-btn-sm'
+              }
+              disabled={mutationBusy}
+              onClick={handleOpenScheduleModal}
+              data-testid="download-schedule-open-btn"
+            >
+              {speedSchedule.enabled
+                ? activeSpeedMode === 'alternative'
+                  ? `定时限速 · 备用生效 (${speedSchedule.altDownloadLimitMib}/${speedSchedule.altUploadLimitMib}M)`
+                  : '定时限速 · 已开启'
+                : '定时限速'}
+            </button>
+          </div>
+        </div>
+
         {orphanTasks.length > 0 ? (
           <div
             className="hg-modal-info-box"
@@ -1547,19 +1994,29 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       >
         <div className="hg-workbench-stack" style={{ gap: 14 }}>
           <div>
-            <label className="hg-field-label" htmlFor="download-url-input">
-              {isQb
-                ? '下载链接（magnet:? 磁力链接或 HTTP / HTTPS 种子文件地址）'
-                : '下载链接（magnet:? 磁力链接或 HTTP / HTTPS 文件直链）'}
-            </label>
-            <input
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <label className="hg-field-label" htmlFor="download-url-input" style={{ marginBottom: 0 }}>
+                {isQb
+                  ? '下载链接（每行一条，最多 50 条；支持 magnet:? 磁力链接或 HTTP / HTTPS 种子地址）'
+                  : '下载链接（每行一条，最多 50 条；支持 magnet:? 磁力链接或 HTTP / HTTPS 文件直链）'}
+              </label>
+              <span
+                className="hg-tabular-nums"
+                style={{ fontSize: 12, color: 'var(--text-secondary)', whiteSpace: 'nowrap' }}
+                data-testid="download-url-count"
+              >
+                {parseBatchDownloadUris(magnetOrUrl).length} / {MAX_DOWNLOAD_BATCH_ITEMS}
+              </span>
+            </div>
+            <HyperGlassTextarea
               id="download-url-input"
-              type="text"
-              className="hg-input hg-tabular-nums"
+              rows={4}
+              className="hg-tabular-nums"
+              style={{ marginTop: 6 }}
               placeholder={
                 isQb
-                  ? '例如 https://example.org/image.torrent，种子地址可无 .torrent 后缀'
-                  : '输入 HTTP / HTTPS 下载链接或 magnet:? 磁力链接'
+                  ? '每行输入一条链接，例如：\nmagnet:?xt=urn:btih:...\nhttps://example.org/image.torrent'
+                  : '每行输入一条 HTTP / HTTPS 下载链接或 magnet:? 磁力链接'
               }
               value={magnetOrUrl}
               onChange={(e) => {
@@ -1568,6 +2025,104 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               }}
               data-testid="download-url-input"
             />
+          </div>
+
+          <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+              <span className="hg-field-label" style={{ marginBottom: 0 }}>
+                本地 .torrent 种子文件（可选，最多 {MAX_DOWNLOAD_BATCH_ITEMS} 个）
+              </span>
+              <span
+                className="hg-tabular-nums"
+                style={{ fontSize: 12, color: 'var(--text-secondary)' }}
+                data-testid="download-torrent-count"
+              >
+                {selectedTorrents.length} / {MAX_DOWNLOAD_BATCH_ITEMS}
+              </span>
+            </div>
+            <input
+              ref={torrentFileInputRef}
+              type="file"
+              accept=".torrent,application/x-bittorrent"
+              multiple
+              style={{ display: 'none' }}
+              onChange={(e) => handleSelectTorrentFiles(e.target.files)}
+              data-testid="download-torrent-file-input"
+            />
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 6, alignItems: 'center' }}>
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm"
+                disabled={mutationBusy || selectedTorrents.length >= MAX_DOWNLOAD_BATCH_ITEMS}
+                onClick={() => torrentFileInputRef.current?.click()}
+                data-testid="download-pick-torrent-btn"
+              >
+                选择 .torrent 文件…
+              </button>
+              {selectedTorrents.length > 0 ? (
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-sm"
+                  disabled={mutationBusy}
+                  onClick={() => setSelectedTorrents([])}
+                  data-testid="download-clear-torrents-btn"
+                >
+                  清空已选 ({selectedTorrents.length})
+                </button>
+              ) : null}
+            </div>
+            {selectedTorrents.length > 0 ? (
+              <div
+                style={{
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  gap: 6,
+                  marginTop: 8,
+                  maxHeight: 110,
+                  overflowY: 'auto',
+                }}
+                data-testid="download-selected-torrents-list"
+              >
+                {selectedTorrents.map((file, idx) => (
+                  <span
+                    key={`${file.name}-${file.size}-${idx}`}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      padding: '3px 8px',
+                      borderRadius: 999,
+                      fontSize: 12,
+                      background: 'var(--surface-muted, rgba(128,128,128,0.14))',
+                      maxWidth: '100%',
+                    }}
+                  >
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 220 }}>
+                      {file.name}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label={`移除 ${file.name}`}
+                      disabled={mutationBusy}
+                      onClick={() =>
+                        setSelectedTorrents((prev) => prev.filter((_, itemIdx) => itemIdx !== idx))
+                      }
+                      style={{
+                        border: 'none',
+                        background: 'transparent',
+                        color: 'inherit',
+                        cursor: 'pointer',
+                        padding: 0,
+                        lineHeight: 1,
+                        fontSize: 13,
+                      }}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : null}
           </div>
 
           <div>
@@ -1625,6 +2180,214 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           }}
         />
       ) : null}
+
+      {/* Weekly Alternative Speed Schedule Modal */}
+      <HyperGlassModal
+        isOpen={scheduleModalOpen}
+        modalId={`download-schedule-modal-${providerId}`}
+        title="每周备用限速计划"
+        closeDisabled={mutationBusy}
+        triggerElementId="download-schedule-open-btn"
+        backdropTestId="download-schedule-modal"
+        closeAriaLabel="关闭每周限速计划弹窗"
+        closeTestId="download-schedule-close-btn"
+        onClose={() => {
+          if (!mutationBusy) {
+            setScheduleModalOpen(false);
+            setScheduleModalError(null);
+          }
+        }}
+        footer={({ onRequestClose }) => (
+          <>
+            <button type="button" className="hg-btn" disabled={mutationBusy} onClick={onRequestClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-primary"
+              disabled={mutationBusy}
+              onClick={() => void handleSaveSchedule()}
+              data-testid="download-schedule-save-btn"
+            >
+              {mutationBusy ? '正在保存…' : '保存计划'}
+            </button>
+          </>
+        )}
+      >
+        <div className="hg-workbench-stack" style={{ gap: 14 }}>
+          <HyperGlassCheckbox
+            checked={scheduleDraftEnabled}
+            onChange={(next) => setScheduleDraftEnabled(next)}
+            disabled={mutationBusy}
+            testId="download-schedule-enabled-checkbox"
+            label="启用每周备用限速时段（高亮时段应用下方备用限速，其余时段使用默认全局限速）"
+          />
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
+            <div className="hg-stepper-box" data-testid="download-schedule-alt-dl-stepper">
+              <span style={{ fontSize: 12, color: 'var(--text-secondary)', fontWeight: 600 }}>
+                备用下载限速
+              </span>
+              <button
+                type="button"
+                className="hg-stepper-btn"
+                aria-label="降低备用下载限速"
+                disabled={mutationBusy}
+                onClick={() => setScheduleDraftAltDl((v) => stepSpeedLimitValue(v, -5, 5, 500))}
+              >
+                −
+              </button>
+              <span className="hg-stepper-val" data-testid="download-schedule-alt-dl-val">
+                {scheduleDraftAltDl} MiB/s
+              </span>
+              <button
+                type="button"
+                className="hg-stepper-btn"
+                aria-label="提高备用下载限速"
+                disabled={mutationBusy}
+                onClick={() => setScheduleDraftAltDl((v) => stepSpeedLimitValue(v, 5, 5, 500))}
+              >
+                +
+              </button>
+            </div>
+
+            <div className="hg-stepper-box" data-testid="download-schedule-alt-ul-stepper">
+              <span style={{ fontSize: 12, color: 'var(--text-secondary)', fontWeight: 600 }}>
+                备用上传限速
+              </span>
+              <button
+                type="button"
+                className="hg-stepper-btn"
+                aria-label="降低备用上传限速"
+                disabled={mutationBusy}
+                onClick={() => setScheduleDraftAltUl((v) => stepSpeedLimitValue(v, -2, 1, 200))}
+              >
+                −
+              </button>
+              <span className="hg-stepper-val" data-testid="download-schedule-alt-ul-val">
+                {scheduleDraftAltUl} MiB/s
+              </span>
+              <button
+                type="button"
+                className="hg-stepper-btn"
+                aria-label="提高备用上传限速"
+                disabled={mutationBusy}
+                onClick={() => setScheduleDraftAltUl((v) => stepSpeedLimitValue(v, 2, 1, 200))}
+              >
+                +
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+            <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>快速模板：</span>
+            <button
+              type="button"
+              className="hg-btn hg-btn-sm"
+              disabled={mutationBusy}
+              onClick={() => handleApplySchedulePreset('weekday_night')}
+              data-testid="download-schedule-preset-weekday-night"
+            >
+              工作日夜间 (00-08)
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-sm"
+              disabled={mutationBusy}
+              onClick={() => handleApplySchedulePreset('daily_night')}
+              data-testid="download-schedule-preset-daily-night"
+            >
+              每日夜间 (00-08)
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-sm"
+              disabled={mutationBusy}
+              onClick={() => handleApplySchedulePreset('all_day')}
+            >
+              全周备用
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-sm"
+              disabled={mutationBusy}
+              onClick={() => handleApplySchedulePreset('clear')}
+            >
+              清空
+            </button>
+          </div>
+
+          <div style={{ overflowX: 'auto', maxWidth: '100%' }} data-testid="download-schedule-grid">
+            <div style={{ minWidth: 460 }}>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: '42px repeat(24, minmax(16px, 1fr))',
+                  gap: 2,
+                  alignItems: 'center',
+                  marginBottom: 4,
+                  fontSize: 10,
+                  color: 'var(--text-secondary)',
+                  textAlign: 'center',
+                }}
+              >
+                <span />
+                {Array.from({ length: 24 }, (_, h) => (
+                  <span key={h} className="hg-tabular-nums">
+                    {h % 2 === 0 ? String(h).padStart(2, '0') : ''}
+                  </span>
+                ))}
+              </div>
+              {WEEKDAY_LABELS.map((dayLabel, dayIdx) => (
+                <div
+                  key={dayLabel}
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: '42px repeat(24, minmax(16px, 1fr))',
+                    gap: 2,
+                    alignItems: 'center',
+                    marginBottom: 3,
+                  }}
+                >
+                  <span style={{ fontSize: 12, color: 'var(--text-secondary)', fontWeight: 500 }}>
+                    {dayLabel}
+                  </span>
+                  {Array.from({ length: 24 }, (_, hourIdx) => {
+                    const active = Boolean(scheduleDraftGrid[dayIdx]?.[hourIdx]);
+                    return (
+                      <button
+                        key={hourIdx}
+                        type="button"
+                        aria-label={`${dayLabel} ${String(hourIdx).padStart(2, '0')}:00`}
+                        aria-pressed={active}
+                        disabled={mutationBusy}
+                        onClick={() => handleToggleScheduleCell(dayIdx, hourIdx)}
+                        data-testid={`download-schedule-cell-${dayIdx}-${hourIdx}`}
+                        style={{
+                          height: 20,
+                          borderRadius: 4,
+                          border: active
+                            ? '1px solid var(--accent-primary, #3b82f6)'
+                            : '1px solid var(--border-subtle, rgba(128,128,128,0.28))',
+                          background: active
+                            ? 'var(--accent-primary, #3b82f6)'
+                            : 'var(--surface-muted, rgba(128,128,128,0.12))',
+                          cursor: mutationBusy ? 'not-allowed' : 'pointer',
+                          padding: 0,
+                        }}
+                      />
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {scheduleModalError ? (
+            <div role="alert" className="hg-modal-danger-box">{scheduleModalError}</div>
+          ) : null}
+        </div>
+      </HyperGlassModal>
 
       {/* UAC Double-Confirmation Modal for Opt-In docker0 Bridge NAT */}
       <HyperGlassModal

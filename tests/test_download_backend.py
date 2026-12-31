@@ -115,6 +115,7 @@ def _fake_container_command(argv, containers):
 class StubDownloadDriver:
     def __init__(self) -> None:
         self.added: list[tuple[str, Path, str]] = []
+        self.added_torrents: list[tuple[bytes, str, Path, str]] = []
         self.actions: list[tuple[str, str]] = []
         self.limits: list[tuple[int, int]] = []
         self.tasks_by_gid: dict[str, tuple[Path, str]] = {}
@@ -123,6 +124,12 @@ class StubDownloadDriver:
     def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str:
         self.added.append((uri, host_save_dir, task_name))
         gid = f"gid-{len(self.added)}"
+        self.tasks_by_gid[gid] = (host_save_dir, task_name)
+        return gid
+
+    def add_torrent(self, torrent_bytes: bytes, filename: str, host_save_dir: Path, task_name: str) -> str:
+        self.added_torrents.append((torrent_bytes, filename, host_save_dir, task_name))
+        gid = f"tgid-{len(self.added_torrents)}"
         self.tasks_by_gid[gid] = (host_save_dir, task_name)
         return gid
 
@@ -2730,6 +2737,345 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertTrue(rep.flush(timeout=2.0))
             failed = {i["id"]: i for i in center.list_visible()}
             self.assertEqual(failed[f"qbittorrent:op:{fail_op_id}"]["status"], "failed")
+
+    @staticmethod
+    def _make_valid_torrent(name: str = "ubuntu-24.04.iso") -> bytes:
+        ann = b"http://tracker.test/ann"
+        name_b = name.encode("utf-8")
+        info_dict = (
+            b"d6:lengthi1024e4:name"
+            + str(len(name_b)).encode("ascii")
+            + b":"
+            + name_b
+            + b"12:piece lengthi16384e6:pieces20:"
+            + (b"A" * 20)
+            + b"e"
+        )
+        return b"d8:announce" + str(len(ann)).encode("ascii") + b":" + ann + b"4:info" + info_dict + b"e"
+
+    def test_batch_uri_and_bulk_actions_and_partial_failures(self) -> None:
+        for provider_id in ("qbittorrent", "motrix"):
+            with self.subTest(provider=provider_id), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pool_mount = root / "nas" / "pool0"
+                pool_mount.mkdir(parents=True, exist_ok=True)
+                driver = StubDownloadDriver()
+                backend = DownloadBackend(
+                    provider_id=provider_id,
+                    state_dir=root / "dl-st",
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    driver=driver,
+                )
+                ui_dir = root / "dl-ui"
+                ui_dir.mkdir(parents=True)
+                (ui_dir / "index.html").write_text(
+                    '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                    encoding="utf-8",
+                )
+                srv = DownloadHTTPServer(
+                    ("127.0.0.1", 0),
+                    backend=backend,
+                    ui_dir=ui_dir,
+                    user_id="u10001",
+                    trusted_proxy=True,
+                )
+                start_test_server(srv)
+                try:
+                    base, _, post_h = _bootstrap_http_tokens(srv.server_address[1], provider_id)
+                    save_path = "/nas/pool0/u10001/data/Downloads"
+
+                    # Reject > 50 URIs
+                    too_many = [
+                        f"magnet:?xt=urn:btih:{i:040x}&dn=file-{i}.iso" for i in range(51)
+                    ]
+                    st_over, body_over = _http_req(
+                        f"{base}/api/tasks/batch",
+                        post_h,
+                        {"sourceUris": too_many, "savePath": save_path},
+                    )
+                    self.assertEqual(st_over, 400)
+                    self.assertEqual(body_over["errorCode"], "BATCH_LIMIT_EXCEEDED")
+
+                    # Partial failure: 2 valid magnets + 1 SSRF internal URI
+                    for gid in ("gid-1", "gid-2"):
+                        driver.completion_by_gid[gid] = {
+                            "engineCompleted": False,
+                            "status": "active",
+                            "totalBytes": 1000,
+                            "downloadedBytes": 100,
+                        }
+                    st_batch, body_batch = _http_req(
+                        f"{base}/api/tasks/batch",
+                        post_h,
+                        {
+                            "sourceUris": [
+                                "magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=alpha.iso",
+                                "http://127.0.0.1:8080/internal-secret",
+                                "magnet:?xt=urn:btih:2222222222222222222222222222222222222222&dn=beta.iso",
+                            ],
+                            "savePath": save_path,
+                        },
+                    )
+                    self.assertEqual(st_batch, 200)
+                    self.assertEqual(body_batch["createdCount"], 2)
+                    self.assertEqual(body_batch["failedCount"], 1)
+                    self.assertEqual(len(body_batch["tasks"]), 2)
+                    self.assertFalse(body_batch["results"][1]["ok"])
+                    self.assertEqual(body_batch["results"][1]["errorCode"], "SSRF_INTERNAL_ADDRESS_DENIED")
+
+                    task_ids = [t["id"] for t in body_batch["tasks"]]
+                    # Bulk pause with one invalid ID -> partial success
+                    st_pause, body_pause = _http_req(
+                        f"{base}/api/tasks/bulk-action",
+                        post_h,
+                        {"taskIds": [*task_ids, "nonexistent-task"], "action": "pause"},
+                    )
+                    self.assertEqual(st_pause, 200)
+                    self.assertEqual(body_pause["succeededCount"], 2)
+                    self.assertEqual(body_pause["failedCount"], 1)
+                    self.assertTrue(all(t["status"] == "paused" for t in body_pause["tasks"]))
+
+                    # Bulk resume
+                    for gid in list(driver.tasks_by_gid):
+                        driver.completion_by_gid[gid]["status"] = "active"
+                    st_resume, body_resume = _http_req(
+                        f"{base}/api/tasks/bulk-action",
+                        post_h,
+                        {"taskIds": task_ids, "action": "resume"},
+                    )
+                    self.assertEqual(st_resume, 200)
+                    self.assertEqual(body_resume["succeededCount"], 2)
+                    self.assertEqual(body_resume["failedCount"], 0)
+                    self.assertTrue(all(t["status"] == "transferring" for t in body_resume["tasks"]))
+
+                    # Reject unsupported bulk action
+                    st_bad, _ = _http_req(
+                        f"{base}/api/tasks/bulk-action",
+                        post_h,
+                        {"taskIds": task_ids, "action": "delete"},
+                    )
+                    self.assertEqual(st_bad, 400)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    backend.close()
+
+    def test_torrent_upload_validation_and_drivers(self) -> None:
+        torrent_a = self._make_valid_torrent("debian-12.iso")
+        torrent_b = self._make_valid_torrent("alpine-3.20.iso")
+
+        # 1. Verify QbittorrentWebApiDriver multipart upload to /api/v2/torrents/add
+        qb_received: list[tuple[str, str, bytes]] = []
+
+        class _QbHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                cl = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(cl)
+                qb_received.append((self.path, self.headers.get("Content-Type", ""), body))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"Ok.")
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        qb_srv = ThreadingHTTPServer(("127.0.0.1", 0), _QbHandler)
+        start_test_server(qb_srv)
+        try:
+            qb_drv = QbittorrentWebApiDriver(
+                api_url=f"http://127.0.0.1:{qb_srv.server_address[1]}",
+                poll_attempts=1,
+                poll_interval_sec=0.0,
+            )
+            info_hash, embedded = dl_mod._parse_torrent_metadata(torrent_a)
+            self.assertIsNotNone(info_hash)
+            self.assertEqual(embedded, "debian-12.iso")
+            gid = qb_drv.add_torrent(
+                torrent_a,
+                "debian-12.torrent",
+                Path("/tmp/dl"),
+                "debian-12.iso",
+                correlation_tag="xmhub-testtag",
+                info_hash=info_hash,
+            )
+            self.assertEqual(gid, info_hash)
+            self.assertEqual(len(qb_received), 1)
+            path, ctype, raw = qb_received[0]
+            self.assertEqual(path, "/api/v2/torrents/add")
+            self.assertIn("multipart/form-data; boundary=", ctype)
+            self.assertIn(b'name="torrents"; filename="debian-12.torrent"', raw)
+            self.assertIn(torrent_a, raw)
+            self.assertIn(b'name="tags"\r\n\r\nxmhub-testtag', raw)
+        finally:
+            qb_srv.shutdown()
+            qb_srv.server_close()
+
+        # 2. Verify MotrixServerRpcDriver base64 BT payload creation
+        mx_received: list[dict[str, Any]] = []
+
+        class _MxHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                cl = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(cl).decode("utf-8"))
+                mx_received.append(payload)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"outcome": "created", "taskId": "mx-bt-1"}).encode("utf-8"))
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        mx_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MxHandler)
+        start_test_server(mx_srv)
+        try:
+            mx_drv = MotrixServerRpcDriver(api_url=f"http://127.0.0.1:{mx_srv.server_address[1]}")
+            gid = mx_drv.add_torrent(torrent_b, "alpine.torrent", Path("/tmp/dl"), "alpine-3.20.iso")
+            self.assertEqual(gid, "mx-bt-1")
+            self.assertEqual(len(mx_received), 1)
+            req_arg = mx_received[0]["args"][0]
+            self.assertEqual(req_arg["type"], "bt")
+            self.assertEqual(req_arg["payload"]["kind"], "torrent")
+            self.assertEqual(base64.b64decode(req_arg["payload"]["torrentBase64"]), torrent_b)
+        finally:
+            mx_srv.shutdown()
+            mx_srv.server_close()
+
+        # 3. End-to-end HTTP /api/tasks/torrent validation & partial failure
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
+            driver = StubDownloadDriver()
+            backend = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-st",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=driver,
+            )
+            ui_dir = root / "dl-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            srv = DownloadHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            start_test_server(srv)
+            try:
+                base, _, post_h = _bootstrap_http_tokens(srv.server_address[1], "qbittorrent")
+                st, body = _http_req(
+                    f"{base}/api/tasks/torrent",
+                    post_h,
+                    {
+                        "savePath": "/nas/pool0/u10001/data/Downloads",
+                        "torrents": [
+                            {"filename": "debian-12.torrent", "contentBase64": base64.b64encode(torrent_a).decode("ascii")},
+                            {"filename": "corrupt.torrent", "contentBase64": base64.b64encode(b"not-bencode").decode("ascii")},
+                            {"filename": "dup-debian.torrent", "contentBase64": base64.b64encode(torrent_a).decode("ascii")},
+                        ],
+                    },
+                )
+                self.assertEqual(st, 200)
+                self.assertEqual(body["createdCount"], 1)
+                self.assertEqual(body["failedCount"], 2)
+                self.assertEqual(body["tasks"][0]["name"], "debian-12.iso")
+                self.assertEqual(body["results"][1]["errorCode"], "INVALID_TORRENT_FILE")
+                self.assertEqual(body["results"][2]["errorCode"], "DUPLICATE_DOWNLOAD_TASK")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                backend.close()
+
+    def test_weekly_speed_schedule_transitions_and_restart_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
+            # Pick two deterministic local timestamps on Monday 02:00 and Monday 14:00
+            mon_alt_ts = time.mktime((2026, 1, 5, 2, 0, 0, 0, 0, -1))  # Monday 02:00 local
+            mon_def_ts = time.mktime((2026, 1, 5, 14, 0, 0, 0, 0, -1))  # Monday 14:00 local
+            self.assertEqual(time.localtime(mon_alt_ts).tm_wday, 0)
+            self.assertEqual(time.localtime(mon_alt_ts).tm_hour, 2)
+            self.assertEqual(time.localtime(mon_def_ts).tm_hour, 14)
+
+            now_box = [mon_def_ts]
+            driver = StubDownloadDriver()
+            backend = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-st",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=driver,
+                wall_clock=lambda: now_box[0],
+                start_reconciler=True,
+                reconcile_poll_sec=0.03,
+            )
+            try:
+                # Out-of-bounds limits are rejected
+                with self.assertRaises(SecurityBoundaryError) as ctx_low:
+                    backend.update_speed_schedule(
+                        enabled=True,
+                        alt_download_limit_mib=2,
+                        alt_upload_limit_mib=5,
+                        windows=[{"day": 0, "startHour": 0, "endHour": 8}],
+                    )
+                self.assertEqual(ctx_low.exception.code, "LIMIT_OUT_OF_RANGE")
+
+                # Enable schedule while currently outside window (14:00) -> stays default (80, 20)
+                res = backend.update_speed_schedule(
+                    enabled=True,
+                    alt_download_limit_mib=25,
+                    alt_upload_limit_mib=6,
+                    windows=[{"day": 0, "startHour": 0, "endHour": 8}],
+                )
+                self.assertEqual(res["activeSpeedMode"], "default")
+                self.assertEqual(driver.limits[-1], (80, 20))
+
+                # Advance clock into alternative window (Monday 02:00) -> reconciler applies (25, 6)
+                now_box[0] = mon_alt_ts
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and (25, 6) not in driver.limits:
+                    time.sleep(0.03)
+                self.assertEqual(driver.limits[-1], (25, 6))
+                status_alt = backend.get_status()
+                self.assertEqual(status_alt["activeSpeedMode"], "alternative")
+                self.assertEqual(status_alt["effectiveSpeedLimits"], {"downloadLimitMib": 25, "uploadLimitMib": 6})
+
+                # Advance clock back out of window (Monday 14:00) -> reconciler restores (80, 20)
+                now_box[0] = mon_def_ts
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and driver.limits[-1] != (80, 20):
+                    time.sleep(0.03)
+                self.assertEqual(driver.limits[-1], (80, 20))
+            finally:
+                backend.close()
+
+            # Simulate service restart during alternative window (Monday 02:00) -> immediately reapplies (25, 6)
+            driver_restarted = StubDownloadDriver()
+            restarted = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-st",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=driver_restarted,
+                wall_clock=lambda: mon_alt_ts,
+                start_reconciler=False,
+            )
+            try:
+                self.assertEqual(driver_restarted.limits, [(25, 6)])
+                st_restart = restarted.get_status()
+                self.assertTrue(st_restart["speedSchedule"]["enabled"])
+                self.assertEqual(st_restart["activeSpeedMode"], "alternative")
+            finally:
+                restarted.close()
 
 
 if __name__ == "__main__":

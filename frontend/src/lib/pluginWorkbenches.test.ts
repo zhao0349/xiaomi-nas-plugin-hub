@@ -148,6 +148,7 @@ import {
   executeCloudLogoutRecoveryAction,
   executeCloudLogoutSuccess,
   extractWebdavUrlOrigin,
+  filterAndSortDownloadTasks,
   filterDownloadTasks,
   formatBackendUnavailableMessage,
   formatDownloadDeleteNotice,
@@ -160,6 +161,7 @@ import {
   getSelectableDevices,
   getSelectableSourcesForDevice,
   hasActiveDownloadTasks,
+  hourGridToScheduleWindows,
   inferDownloadTaskName,
   isHostPrivilegeChallengeInvalidatedError,
   isProtectedDockerContainer,
@@ -173,6 +175,12 @@ import {
   normalizeDockerVolumesPayload,
   normalizeDownloadEngineStatusPayload,
   normalizeDownloadOrphanTasks,
+  normalizeDownloadSpeedSchedule,
+  parseBatchDownloadUris,
+  parseDownloadSizeBytes,
+  scheduleWindowsToHourGrid,
+  searchDownloadTasks,
+  sortDownloadTasks,
   openChangeAppIdFlow,
   openCloudLogoutModal,
   openMobilePickerDraft,
@@ -4435,4 +4443,111 @@ test('FailedItemsModal renders disabled danger-subtle clear and primary retry bu
   assert.match(html, /class="hg-btn hg-btn-danger-subtle"[^>]*disabled=""[^>]*data-testid="mcb-clear-failed-btn"/);
   assert.match(html, /class="hg-btn hg-btn-primary"[^>]*disabled=""[^>]*data-testid="mcb-retry-failed-btn"/);
   assert.doesNotMatch(html, /mcb-clear-failed-confirm/);
+});
+
+test('download batch URI parser, search, sort, and speed schedule helpers', () => {
+  const parsed = parseBatchDownloadUris('  https://example.org/a.iso \r\n\n magnet:?xt=urn:btih:abc \n   ');
+  assert.deepEqual(parsed, ['https://example.org/a.iso', 'magnet:?xt=urn:btih:abc']);
+
+  const sampleTasks = [
+    {
+      id: 't1',
+      name: 'Ubuntu 24.04 ARM64',
+      sourceUri: 'magnet:?xt=urn:btih:1111',
+      sizeText: '2.5 GiB',
+      downloadSpeedText: '10 MiB/s',
+      uploadSpeedText: '1 MiB/s',
+      etaText: '1m',
+      percent: 40,
+      serverConfirmedCompleted: false,
+      status: 'transferring' as const,
+      category: 'downloading' as const,
+      savePath: '/nas/pool0/u10001/data/Downloads/ISOs',
+      peersText: '10',
+    },
+    {
+      id: 't2',
+      name: 'Alpine Linux',
+      sourceUri: 'https://alpinelinux.org/alpine.iso',
+      sizeText: '512 MiB',
+      downloadSpeedText: '0 B/s',
+      uploadSpeedText: '0 B/s',
+      etaText: '已完成',
+      percent: 100,
+      serverConfirmedCompleted: true,
+      status: 'completed' as const,
+      category: 'completed' as const,
+      savePath: '/nas/pool0/u10001/data/Downloads',
+      peersText: '0',
+    },
+    {
+      id: 't3',
+      name: 'Debian Bookworm',
+      sourceUri: 'https://debian.org/debian.iso',
+      sizeText: '1.2 GiB',
+      totalBytes: 1288490189,
+      downloadSpeedText: '0 B/s',
+      uploadSpeedText: '0 B/s',
+      etaText: '已暂停',
+      percent: 75,
+      serverConfirmedCompleted: false,
+      status: 'paused' as const,
+      category: 'stopped' as const,
+      savePath: '/nas/pool0/u10001/data/Media',
+      peersText: '0',
+    },
+  ];
+
+  // Search by name, URI, and savePath
+  assert.deepEqual(searchDownloadTasks(sampleTasks, 'alpine').map((t) => t.id), ['t2']);
+  assert.deepEqual(searchDownloadTasks(sampleTasks, 'btih:1111').map((t) => t.id), ['t1']);
+  assert.deepEqual(searchDownloadTasks(sampleTasks, 'media').map((t) => t.id), ['t3']);
+
+  // Sort by name, progress, size, status
+  assert.deepEqual(sortDownloadTasks(sampleTasks, 'name', 'asc').map((t) => t.id), ['t2', 't3', 't1']);
+  assert.deepEqual(sortDownloadTasks(sampleTasks, 'progress', 'desc').map((t) => t.id), ['t2', 't3', 't1']);
+  assert.deepEqual(sortDownloadTasks(sampleTasks, 'size', 'asc').map((t) => t.id), ['t2', 't3', 't1']);
+  assert.deepEqual(sortDownloadTasks(sampleTasks, 'status', 'asc').map((t) => t.id), ['t1', 't3', 't2']);
+  assert.ok(parseDownloadSizeBytes(sampleTasks[0]) > parseDownloadSizeBytes(sampleTasks[2]));
+
+  // Combined filter + search + sort
+  assert.deepEqual(
+    filterAndSortDownloadTasks(sampleTasks, {
+      filter: 'all',
+      searchQuery: 'Downloads',
+      sortBy: 'progress',
+      sortDirection: 'asc',
+    }).map((t) => t.id),
+    ['t1', 't2'],
+  );
+
+  // Speed schedule normalization & grid round-trip
+  const normalized = normalizeDownloadSpeedSchedule(
+    {
+      enabled: true,
+      altDownloadLimitMib: 999,
+      altUploadLimitMib: 0,
+      windows: [
+        { day: 0, startHour: 0, endHour: 8 },
+        { day: 9, startHour: 0, endHour: 8 },
+        { day: 1, startHour: 10, endHour: 10 },
+      ],
+    },
+    80,
+    20,
+  );
+  assert.equal(normalized.enabled, true);
+  assert.equal(normalized.altDownloadLimitMib, 500);
+  assert.equal(normalized.altUploadLimitMib, 1);
+  assert.deepEqual(normalized.windows, [{ day: 0, startHour: 0, endHour: 8 }]);
+
+  const grid = scheduleWindowsToHourGrid([
+    { day: 0, startHour: 0, endHour: 4 },
+    { day: 0, startHour: 4, endHour: 8 },
+    { day: 6, startHour: 22, endHour: 24 },
+  ]);
+  assert.deepEqual(hourGridToScheduleWindows(grid), [
+    { day: 0, startHour: 0, endHour: 8 },
+    { day: 6, startHour: 22, endHour: 24 },
+  ]);
 });

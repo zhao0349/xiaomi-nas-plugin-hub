@@ -2175,6 +2175,33 @@ export function hasActiveDownloadTasks(tasks: readonly Pick<DownloadTaskItem, 's
   );
 }
 
+export const MAX_DOWNLOAD_BATCH_ITEMS = 50;
+
+export type DownloadTaskSortBy = 'default' | 'name' | 'progress' | 'size' | 'status';
+export type DownloadTaskSortDirection = 'asc' | 'desc';
+export type DownloadSpeedMode = 'default' | 'alternative';
+
+export interface DownloadSpeedScheduleWindow {
+  day: number;
+  startHour: number;
+  endHour: number;
+}
+
+export interface DownloadSpeedSchedule {
+  enabled: boolean;
+  altDownloadLimitMib: number;
+  altUploadLimitMib: number;
+  windows: DownloadSpeedScheduleWindow[];
+}
+
+export const DOWNLOAD_SORT_OPTIONS: readonly AdaptivePickerOption<DownloadTaskSortBy>[] = [
+  { value: 'default', label: '默认排序' },
+  { value: 'name', label: '按名称' },
+  { value: 'progress', label: '按进度' },
+  { value: 'size', label: '按大小' },
+  { value: 'status', label: '按状态' },
+] as const;
+
 export function filterDownloadTasks(
   tasks: readonly DownloadTaskItem[],
   filter: DownloadTaskFilter,
@@ -2183,6 +2210,197 @@ export function filterDownloadTasks(
     return [...tasks];
   }
   return tasks.filter((task) => task.category === filter);
+}
+
+export function parseBatchDownloadUris(rawText: string): string[] {
+  return String(rawText ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+export function parseDownloadSizeBytes(
+  task: Pick<DownloadTaskItem, 'totalBytes' | 'sizeText'>,
+): number {
+  if (typeof task.totalBytes === 'number' && Number.isFinite(task.totalBytes) && task.totalBytes > 0) {
+    return task.totalBytes;
+  }
+  const raw = String(task.sizeText ?? '').trim();
+  const match = /^([0-9]+(?:\.[0-9]+)?)\s*(B|KiB|KB|MiB|MB|GiB|GB|TiB|TB)$/i.exec(raw);
+  if (!match) {
+    return 0;
+  }
+  const val = Number(match[1]);
+  if (!Number.isFinite(val) || val < 0) {
+    return 0;
+  }
+  const unit = match[2].toLowerCase();
+  const mult: Record<string, number> = {
+    b: 1,
+    kb: 1000,
+    kib: 1024,
+    mb: 1000 ** 2,
+    mib: 1024 ** 2,
+    gb: 1000 ** 3,
+    gib: 1024 ** 3,
+    tb: 1000 ** 4,
+    tib: 1024 ** 4,
+  };
+  return Math.round(val * (mult[unit] ?? 1));
+}
+
+export function searchDownloadTasks(
+  tasks: readonly DownloadTaskItem[],
+  query: string,
+): DownloadTaskItem[] {
+  const needle = String(query ?? '').trim().toLowerCase();
+  if (!needle) {
+    return [...tasks];
+  }
+  return tasks.filter((task) => {
+    const name = String(task.name ?? '').toLowerCase();
+    const uri = String(task.sourceUri ?? '').toLowerCase();
+    const savePath = String(task.savePath ?? '').toLowerCase();
+    return name.includes(needle) || uri.includes(needle) || savePath.includes(needle);
+  });
+}
+
+const DOWNLOAD_STATUS_SORT_RANK: Record<string, number> = {
+  transferring: 0,
+  confirming: 1,
+  queued: 2,
+  paused: 3,
+  error: 4,
+  completed: 5,
+};
+
+export function sortDownloadTasks(
+  tasks: readonly DownloadTaskItem[],
+  sortBy: DownloadTaskSortBy,
+  direction: DownloadTaskSortDirection = 'asc',
+): DownloadTaskItem[] {
+  if (sortBy === 'default') {
+    return direction === 'desc' ? [...tasks].reverse() : [...tasks];
+  }
+  const factor = direction === 'desc' ? -1 : 1;
+  return tasks
+    .map((task, idx) => ({ task, idx }))
+    .sort((a, b) => {
+      let cmp = 0;
+      if (sortBy === 'name') {
+        cmp = String(a.task.name ?? '').localeCompare(String(b.task.name ?? ''), 'zh-CN', {
+          numeric: true,
+          sensitivity: 'base',
+        });
+      } else if (sortBy === 'progress') {
+        const pa = a.task.serverConfirmedCompleted ? 100 : Math.max(0, Math.min(100, Number(a.task.percent) || 0));
+        const pb = b.task.serverConfirmedCompleted ? 100 : Math.max(0, Math.min(100, Number(b.task.percent) || 0));
+        cmp = pa - pb;
+      } else if (sortBy === 'size') {
+        cmp = parseDownloadSizeBytes(a.task) - parseDownloadSizeBytes(b.task);
+      } else if (sortBy === 'status') {
+        const ra = a.task.serverConfirmedCompleted ? 5 : (DOWNLOAD_STATUS_SORT_RANK[a.task.status] ?? 99);
+        const rb = b.task.serverConfirmedCompleted ? 5 : (DOWNLOAD_STATUS_SORT_RANK[b.task.status] ?? 99);
+        cmp = ra - rb;
+      }
+      if (cmp !== 0) {
+        return cmp * factor;
+      }
+      return a.idx - b.idx;
+    })
+    .map((entry) => entry.task);
+}
+
+export function filterAndSortDownloadTasks(
+  tasks: readonly DownloadTaskItem[],
+  options: {
+    filter: DownloadTaskFilter;
+    searchQuery?: string;
+    sortBy?: DownloadTaskSortBy;
+    sortDirection?: DownloadTaskSortDirection;
+  },
+): DownloadTaskItem[] {
+  const byCategory = filterDownloadTasks(tasks, options.filter);
+  const bySearch = searchDownloadTasks(byCategory, options.searchQuery ?? '');
+  return sortDownloadTasks(bySearch, options.sortBy ?? 'default', options.sortDirection ?? 'asc');
+}
+
+export function normalizeDownloadSpeedSchedule(
+  raw: unknown,
+  fallbackDownloadMib: number,
+  fallbackUploadMib: number,
+): DownloadSpeedSchedule {
+  const defaultAltDl = Math.max(5, Math.min(500, Math.floor(fallbackDownloadMib / 2)));
+  const defaultAltUl = Math.max(1, Math.min(200, Math.max(1, Math.floor(fallbackUploadMib / 2))));
+  if (!raw || typeof raw !== 'object') {
+    return {
+      enabled: false,
+      altDownloadLimitMib: defaultAltDl,
+      altUploadLimitMib: defaultAltUl,
+      windows: [],
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawAltDl = typeof obj.altDownloadLimitMib === 'number' && Number.isFinite(obj.altDownloadLimitMib)
+    ? Math.round(obj.altDownloadLimitMib)
+    : defaultAltDl;
+  const rawAltUl = typeof obj.altUploadLimitMib === 'number' && Number.isFinite(obj.altUploadLimitMib)
+    ? Math.round(obj.altUploadLimitMib)
+    : defaultAltUl;
+  const windows: DownloadSpeedScheduleWindow[] = [];
+  if (Array.isArray(obj.windows)) {
+    for (const item of obj.windows) {
+      if (!item || typeof item !== 'object') continue;
+      const w = item as Record<string, unknown>;
+      const day = typeof w.day === 'number' ? Math.trunc(w.day) : -1;
+      const startHour = typeof w.startHour === 'number' ? Math.trunc(w.startHour) : -1;
+      const endHour = typeof w.endHour === 'number' ? Math.trunc(w.endHour) : -1;
+      if (day >= 0 && day <= 6 && startHour >= 0 && startHour <= 23 && endHour >= 1 && endHour <= 24 && startHour < endHour) {
+        windows.push({ day, startHour, endHour });
+      }
+    }
+  }
+  return {
+    enabled: Boolean(obj.enabled),
+    altDownloadLimitMib: Math.max(5, Math.min(500, rawAltDl)),
+    altUploadLimitMib: Math.max(1, Math.min(200, rawAltUl)),
+    windows,
+  };
+}
+
+export function scheduleWindowsToHourGrid(
+  windows: readonly DownloadSpeedScheduleWindow[],
+): boolean[][] {
+  const grid = Array.from({ length: 7 }, () => Array<boolean>(24).fill(false));
+  for (const w of windows) {
+    if (w.day < 0 || w.day > 6) continue;
+    const start = Math.max(0, Math.min(23, Math.trunc(w.startHour)));
+    const end = Math.max(start, Math.min(24, Math.trunc(w.endHour)));
+    for (let h = start; h < end; h += 1) {
+      grid[w.day][h] = true;
+    }
+  }
+  return grid;
+}
+
+export function hourGridToScheduleWindows(
+  grid: readonly (readonly boolean[])[],
+): DownloadSpeedScheduleWindow[] {
+  const windows: DownloadSpeedScheduleWindow[] = [];
+  for (let day = 0; day < 7; day += 1) {
+    const row = grid[day] ?? [];
+    let start: number | null = null;
+    for (let h = 0; h <= 24; h += 1) {
+      const active = h < 24 && Boolean(row[h]);
+      if (active && start === null) {
+        start = h;
+      } else if (!active && start !== null) {
+        windows.push({ day, startHour: start, endHour: h });
+        start = null;
+      }
+    }
+  }
+  return windows;
 }
 
 export function stepSpeedLimitValue(
