@@ -231,7 +231,14 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
   </section>;
 }
 
-function CloudSettings({ revision, refresh, refreshDevices }: { revision: number; refresh: () => void; refreshDevices: () => void }) {
+interface CloudSettingsProps {
+  revision: number;
+  refresh: () => void;
+  refreshDevices: () => void;
+  onLogout: (accountId: string) => void;
+}
+
+function CloudSettings({ revision, refresh, refreshDevices, onLogout }: CloudSettingsProps) {
   const address = useRead<{ serverUrl: string; suggestedUrls: string[] }>('cloud/settings', revision);
   const savedUrl = address.data?.serverUrl || address.data?.suggestedUrls?.[0] || '';
   const [serverUrl, setServerUrl] = useState(savedUrl);
@@ -239,7 +246,7 @@ function CloudSettings({ revision, refresh, refreshDevices }: { revision: number
   const { busy, error, run } = useAction();
   useEffect(() => setServerUrl(savedUrl), [savedUrl]);
   return <>
-    <SongloftAccounts revision={revision} onRefresh={() => { refresh(); refreshDevices(); }} />
+    <SongloftAccounts revision={revision} onLogout={onLogout} onRefresh={() => { refresh(); refreshDevices(); }} />
     <div className="sl-form"><h3>NAS 播放地址</h3>
       <p>小米云向音箱发送播放指令，音箱通过这个局域网地址读取 NAS 上的歌曲。</p>
       {address.data && <form className="sl-form" onSubmit={e => {
@@ -263,8 +270,8 @@ function CloudSettings({ revision, refresh, refreshDevices }: { revision: number
   </>;
 }
 
-export function SongloftSettings({ state, mode, accountSetup, revision, refresh, refreshDevices, openMusic }: {
-  state: EngineState; mode: 'cloud' | 'local'; accountSetup: boolean; revision: number; refresh: () => void; refreshDevices: () => void; openMusic: () => void;
+export function SongloftSettings({ state, mode, accountSetup, revision, refresh, refreshDevices, onLogout, openMusic }: CloudSettingsProps & {
+  state: EngineState; mode: 'cloud' | 'local'; accountSetup: boolean; openMusic: () => void;
 }) {
   const [cloudOpen, setCloudOpen] = useState(accountSetup);
   const cloudSection = useRef<HTMLElement>(null);
@@ -285,7 +292,7 @@ export function SongloftSettings({ state, mode, accountSetup, revision, refresh,
       <div className="sl-heading"><div><h2>小米云播放设置</h2><p>小米账号与 NAS 播放地址</p></div>
         <button className="hg-btn" type="button" aria-controls="sl-cloud-options" aria-expanded={cloudOpen}
           onClick={() => setCloudOpen(!cloudOpen)}>{cloudOpen ? '收起' : '展开'}</button></div>
-      <div id="sl-cloud-options" className="sl-form" hidden={!cloudOpen}>{cloudOpen && <CloudSettings revision={revision} refresh={refresh} refreshDevices={refreshDevices} />}</div>
+      <div id="sl-cloud-options" className="sl-form" hidden={!cloudOpen}>{cloudOpen && <CloudSettings revision={revision} refresh={refresh} refreshDevices={refreshDevices} onLogout={onLogout} />}</div>
     </section>}
     <div><button type="button" className="hg-btn" onClick={openMusic}>{mode === 'local' ? '返回DLNA播放' : '返回小米云播放'}</button></div>
   </>;
