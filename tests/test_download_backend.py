@@ -3074,8 +3074,81 @@ class DownloadBackendTest(unittest.TestCase):
                 st_restart = restarted.get_status()
                 self.assertTrue(st_restart["speedSchedule"]["enabled"])
                 self.assertEqual(st_restart["activeSpeedMode"], "alternative")
+                self.assertEqual(st_restart["scheduledSpeedMode"], "alternative")
+                self.assertEqual(st_restart["speedScheduleSyncStatus"], "synced")
+                self.assertIsNone(st_restart["speedScheduleError"])
             finally:
                 restarted.close()
+
+    def test_speed_schedule_boundary_apply_failure_reports_target_vs_confirmed(self) -> None:
+        class FlakyLimitDriver(StubDownloadDriver):
+            def __init__(self) -> None:
+                super().__init__()
+                self.fail_next = False
+
+            def apply_speed_limits(self, download_limit_mib: int, upload_limit_mib: int) -> None:
+                if self.fail_next:
+                    raise SecurityBoundaryError("ENGINE_RPC_ERROR", "engine unreachable", 502)
+                super().apply_speed_limits(download_limit_mib, upload_limit_mib)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True, exist_ok=True)
+            mon_alt_ts = time.mktime((2026, 1, 5, 2, 0, 0, 0, 0, -1))
+            mon_def_ts = time.mktime((2026, 1, 5, 14, 0, 0, 0, 0, -1))
+            now_box = [mon_def_ts]
+            driver = FlakyLimitDriver()
+            backend = DownloadBackend(
+                provider_id="qbittorrent",
+                state_dir=root / "dl-st",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                driver=driver,
+                wall_clock=lambda: now_box[0],
+                start_reconciler=True,
+                reconcile_poll_sec=0.03,
+            )
+            try:
+                res = backend.update_speed_schedule(
+                    enabled=True,
+                    alt_download_limit_mib=25,
+                    alt_upload_limit_mib=6,
+                    windows=[{"day": 0, "startHour": 0, "endHour": 8}],
+                )
+                self.assertEqual(res["activeSpeedMode"], "default")
+                self.assertEqual(res["speedScheduleSyncStatus"], "synced")
+
+                # Cross boundary into alternative window while engine rejects limit update
+                driver.fail_next = True
+                now_box[0] = mon_alt_ts
+                deadline = time.monotonic() + 2.0
+                st_err = backend.get_status()
+                while time.monotonic() < deadline and st_err["speedScheduleSyncStatus"] != "error":
+                    time.sleep(0.03)
+                    st_err = backend.get_status()
+                self.assertEqual(st_err["speedScheduleSyncStatus"], "error")
+                self.assertIn("engine unreachable", st_err["speedScheduleError"] or "")
+                # Confirmed engine state remains default (80, 20), NOT falsely claiming alternative!
+                self.assertEqual(st_err["activeSpeedMode"], "default")
+                self.assertEqual(st_err["effectiveSpeedLimits"], {"downloadLimitMib": 80, "uploadLimitMib": 20})
+                # Planned target reflects the schedule window (25, 6)
+                self.assertEqual(st_err["scheduledSpeedMode"], "alternative")
+                self.assertEqual(st_err["scheduledSpeedLimits"], {"downloadLimitMib": 25, "uploadLimitMib": 6})
+
+                # Once engine recovers, reconciler applies alternative limits and clears error
+                driver.fail_next = False
+                deadline = time.monotonic() + 2.0
+                st_ok = backend.get_status()
+                while time.monotonic() < deadline and st_ok["speedScheduleSyncStatus"] != "synced":
+                    time.sleep(0.03)
+                    st_ok = backend.get_status()
+                self.assertEqual(st_ok["speedScheduleSyncStatus"], "synced")
+                self.assertIsNone(st_ok["speedScheduleError"])
+                self.assertEqual(st_ok["activeSpeedMode"], "alternative")
+                self.assertEqual(st_ok["effectiveSpeedLimits"], {"downloadLimitMib": 25, "uploadLimitMib": 6})
+            finally:
+                backend.close()
 
 
 if __name__ == "__main__":

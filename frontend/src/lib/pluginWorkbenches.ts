@@ -2176,10 +2176,18 @@ export function hasActiveDownloadTasks(tasks: readonly Pick<DownloadTaskItem, 's
 }
 
 export const MAX_DOWNLOAD_BATCH_ITEMS = 50;
+export const DOWNLOAD_URI_SUBMIT_CHUNK_SIZE = 3;
+export const DOWNLOAD_TORRENT_SUBMIT_CHUNK_SIZE = 2;
 
 export type DownloadTaskSortBy = 'default' | 'name' | 'progress' | 'size' | 'status';
 export type DownloadTaskSortDirection = 'asc' | 'desc';
 export type DownloadSpeedMode = 'default' | 'alternative';
+export type DownloadSpeedScheduleSyncStatus = 'synced' | 'pending' | 'error';
+
+export interface DownloadSpeedLimits {
+  downloadLimitMib: number;
+  uploadLimitMib: number;
+}
 
 export interface DownloadSpeedScheduleWindow {
   day: number;
@@ -2192,6 +2200,464 @@ export interface DownloadSpeedSchedule {
   altDownloadLimitMib: number;
   altUploadLimitMib: number;
   windows: DownloadSpeedScheduleWindow[];
+}
+
+export interface DownloadSpeedStatusSnapshot {
+  downloadLimitMib: number;
+  uploadLimitMib: number;
+  speedSchedule: DownloadSpeedSchedule;
+  activeSpeedMode: DownloadSpeedMode;
+  effectiveSpeedLimits: DownloadSpeedLimits;
+  scheduledSpeedMode: DownloadSpeedMode;
+  scheduledSpeedLimits: DownloadSpeedLimits;
+  speedScheduleSyncStatus: DownloadSpeedScheduleSyncStatus;
+  speedScheduleError: string | null;
+}
+
+export interface DownloadSpeedStatusPayloadLike {
+  speedLimits?: {
+    downloadLimitMib?: number;
+    uploadLimitMib?: number;
+  };
+  speedSchedule?: unknown;
+  activeSpeedMode?: unknown;
+  effectiveSpeedLimits?: {
+    downloadLimitMib?: number;
+    uploadLimitMib?: number;
+  };
+  scheduledSpeedMode?: unknown;
+  scheduledSpeedLimits?: {
+    downloadLimitMib?: number;
+    uploadLimitMib?: number;
+  };
+  speedScheduleSyncStatus?: unknown;
+  speedScheduleError?: unknown;
+}
+
+export function createInitialDownloadSpeedStatus(
+  defaultDownloadMib: number,
+  defaultUploadMib: number,
+): DownloadSpeedStatusSnapshot {
+  const defaultLimits = {
+    downloadLimitMib: defaultDownloadMib,
+    uploadLimitMib: defaultUploadMib,
+  };
+  return {
+    downloadLimitMib: defaultDownloadMib,
+    uploadLimitMib: defaultUploadMib,
+    speedSchedule: normalizeDownloadSpeedSchedule(null, defaultDownloadMib, defaultUploadMib),
+    activeSpeedMode: 'default',
+    effectiveSpeedLimits: { ...defaultLimits },
+    scheduledSpeedMode: 'default',
+    scheduledSpeedLimits: { ...defaultLimits },
+    speedScheduleSyncStatus: 'synced',
+    speedScheduleError: null,
+  };
+}
+
+export function mergeDownloadSpeedStatusSnapshot(
+  prev: DownloadSpeedStatusSnapshot,
+  payload: DownloadSpeedStatusPayloadLike | null | undefined,
+): DownloadSpeedStatusSnapshot {
+  if (!payload || typeof payload !== 'object') {
+    return prev;
+  }
+  const downloadLimitMib =
+    typeof payload.speedLimits?.downloadLimitMib === 'number' && Number.isFinite(payload.speedLimits.downloadLimitMib)
+      ? payload.speedLimits.downloadLimitMib
+      : prev.downloadLimitMib;
+  const uploadLimitMib =
+    typeof payload.speedLimits?.uploadLimitMib === 'number' && Number.isFinite(payload.speedLimits.uploadLimitMib)
+      ? payload.speedLimits.uploadLimitMib
+      : prev.uploadLimitMib;
+  const speedSchedule =
+    payload.speedSchedule !== undefined
+      ? normalizeDownloadSpeedSchedule(payload.speedSchedule, downloadLimitMib, uploadLimitMib)
+      : prev.speedSchedule;
+  const activeSpeedMode: DownloadSpeedMode =
+    payload.activeSpeedMode === 'alternative' || payload.activeSpeedMode === 'default'
+      ? payload.activeSpeedMode
+      : prev.activeSpeedMode;
+  const fallbackEffective: DownloadSpeedLimits =
+    activeSpeedMode === 'alternative' && speedSchedule.enabled
+      ? {
+          downloadLimitMib: speedSchedule.altDownloadLimitMib,
+          uploadLimitMib: speedSchedule.altUploadLimitMib,
+        }
+      : { downloadLimitMib, uploadLimitMib };
+  const effectiveSpeedLimits: DownloadSpeedLimits = {
+    downloadLimitMib:
+      typeof payload.effectiveSpeedLimits?.downloadLimitMib === 'number' &&
+      Number.isFinite(payload.effectiveSpeedLimits.downloadLimitMib)
+        ? payload.effectiveSpeedLimits.downloadLimitMib
+        : fallbackEffective.downloadLimitMib,
+    uploadLimitMib:
+      typeof payload.effectiveSpeedLimits?.uploadLimitMib === 'number' &&
+      Number.isFinite(payload.effectiveSpeedLimits.uploadLimitMib)
+        ? payload.effectiveSpeedLimits.uploadLimitMib
+        : fallbackEffective.uploadLimitMib,
+  };
+  const scheduledSpeedMode: DownloadSpeedMode =
+    payload.scheduledSpeedMode === 'alternative' || payload.scheduledSpeedMode === 'default'
+      ? payload.scheduledSpeedMode
+      : activeSpeedMode;
+  const scheduledSpeedLimits: DownloadSpeedLimits = {
+    downloadLimitMib:
+      typeof payload.scheduledSpeedLimits?.downloadLimitMib === 'number' &&
+      Number.isFinite(payload.scheduledSpeedLimits.downloadLimitMib)
+        ? payload.scheduledSpeedLimits.downloadLimitMib
+        : effectiveSpeedLimits.downloadLimitMib,
+    uploadLimitMib:
+      typeof payload.scheduledSpeedLimits?.uploadLimitMib === 'number' &&
+      Number.isFinite(payload.scheduledSpeedLimits.uploadLimitMib)
+        ? payload.scheduledSpeedLimits.uploadLimitMib
+        : effectiveSpeedLimits.uploadLimitMib,
+  };
+  const speedScheduleSyncStatus: DownloadSpeedScheduleSyncStatus =
+    payload.speedScheduleSyncStatus === 'synced' ||
+    payload.speedScheduleSyncStatus === 'pending' ||
+    payload.speedScheduleSyncStatus === 'error'
+      ? payload.speedScheduleSyncStatus
+      : 'synced';
+  const speedScheduleError =
+    typeof payload.speedScheduleError === 'string' && payload.speedScheduleError.trim().length > 0
+      ? payload.speedScheduleError.trim()
+      : null;
+
+  return {
+    downloadLimitMib,
+    uploadLimitMib,
+    speedSchedule,
+    activeSpeedMode,
+    effectiveSpeedLimits,
+    scheduledSpeedMode,
+    scheduledSpeedLimits,
+    speedScheduleSyncStatus,
+    speedScheduleError,
+  };
+}
+
+export function chunkDownloadBatch<T>(items: readonly T[], chunkSize: number): T[][] {
+  const safeSize = Math.max(1, Math.trunc(Number.isFinite(chunkSize) ? chunkSize : 1));
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += safeSize) {
+    chunks.push(items.slice(i, i + safeSize));
+  }
+  return chunks;
+}
+
+export interface DownloadTransportResponseLike<T = unknown> {
+  ok: boolean;
+  status: number;
+  data: T | null;
+  error: string | null;
+  timedOut?: boolean;
+  networkError?: boolean;
+}
+
+export function isDownloadTransportUncertain(res: DownloadTransportResponseLike<unknown>): boolean {
+  return !res.ok && (Boolean(res.timedOut) || Boolean(res.networkError) || res.status === 0 || res.status >= 502);
+}
+
+export interface DownloadBulkActionChunkPayload {
+  ok?: boolean;
+  succeededCount?: number;
+  failedCount?: number;
+  tasks?: DownloadTaskItem[];
+}
+
+export interface ExecuteBulkDownloadActionOptions {
+  taskIds: readonly string[];
+  chunkSize?: number;
+  sendBatch: (
+    chunkIds: string[],
+  ) => Promise<DownloadTransportResponseLike<DownloadBulkActionChunkPayload>>;
+  onChunkConfirmed?: (tasks: DownloadTaskItem[]) => void;
+}
+
+export interface ExecuteBulkDownloadActionResult {
+  updatedTasks: DownloadTaskItem[];
+  succeededCount: number;
+  failedCount: number;
+  unconfirmedCount: number;
+  unsubmittedCount: number;
+  firstError: string | null;
+}
+
+export async function executeBulkDownloadActionBatches(
+  options: ExecuteBulkDownloadActionOptions,
+): Promise<ExecuteBulkDownloadActionResult> {
+  const chunks = chunkDownloadBatch(options.taskIds, options.chunkSize ?? MAX_DOWNLOAD_BATCH_ITEMS);
+  const updatedTasks: DownloadTaskItem[] = [];
+  let succeededCount = 0;
+  let failedCount = 0;
+  let unconfirmedCount = 0;
+  let unsubmittedCount = 0;
+  let firstError: string | null = null;
+
+  for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx += 1) {
+    const chunk = chunks[chunkIdx];
+    const res = await options.sendBatch(chunk);
+    if (res.ok && res.data && res.data.ok === true) {
+      const tasks = Array.isArray(res.data.tasks) ? res.data.tasks : [];
+      if (tasks.length > 0) {
+        updatedTasks.push(...tasks);
+        options.onChunkConfirmed?.(tasks);
+      }
+      const chunkOk = typeof res.data.succeededCount === 'number' ? res.data.succeededCount : tasks.length;
+      const chunkFail =
+        typeof res.data.failedCount === 'number'
+          ? res.data.failedCount
+          : Math.max(0, chunk.length - chunkOk);
+      succeededCount += chunkOk;
+      failedCount += chunkFail;
+      continue;
+    }
+    if (isDownloadTransportUncertain(res)) {
+      unconfirmedCount += chunk.length;
+      for (let restIdx = chunkIdx + 1; restIdx < chunks.length; restIdx += 1) {
+        unsubmittedCount += chunks[restIdx].length;
+      }
+      if (!firstError) {
+        firstError = res.error ?? '网络中断或请求超时，部分任务操作状态待核实';
+      }
+      break;
+    }
+    failedCount += chunk.length;
+    if (!firstError) {
+      firstError = res.error ?? '批量操作失败';
+    }
+  }
+
+  return {
+    updatedTasks,
+    succeededCount,
+    failedCount,
+    unconfirmedCount,
+    unsubmittedCount,
+    firstError,
+  };
+}
+
+export interface DownloadBatchItemResultLike {
+  index?: number;
+  sourceUri?: string;
+  filename?: string;
+  ok?: boolean;
+  task?: DownloadTaskItem;
+  error?: string;
+  errorCode?: string;
+}
+
+export interface DownloadBatchCreatePayloadLike {
+  ok?: boolean;
+  createdCount?: number;
+  failedCount?: number;
+  tasks?: DownloadTaskItem[];
+  results?: DownloadBatchItemResultLike[];
+  error?: string;
+}
+
+export interface DownloadTorrentSubmissionItem<TFile = unknown> {
+  id: string;
+  name: string;
+  file: TFile;
+}
+
+export interface ExecuteBatchDownloadSubmissionOptions<TFile = unknown> {
+  uris: readonly string[];
+  torrents: readonly DownloadTorrentSubmissionItem<TFile>[];
+  uriChunkSize?: number;
+  torrentChunkSize?: number;
+  readTorrent: (item: DownloadTorrentSubmissionItem<TFile>) => Promise<string>;
+  sendUriBatch: (
+    chunkUris: string[],
+  ) => Promise<DownloadTransportResponseLike<DownloadBatchCreatePayloadLike>>;
+  sendTorrentBatch: (
+    chunkTorrents: Array<{ filename: string; contentBase64: string }>,
+  ) => Promise<DownloadTransportResponseLike<DownloadBatchCreatePayloadLike>>;
+  onConfirmedTasks?: (tasks: DownloadTaskItem[]) => void;
+  onRemainingState?: (state: { retryUris: string[]; retryTorrentIds: string[] }) => void;
+}
+
+export interface ExecuteBatchDownloadSubmissionResult {
+  createdTasks: DownloadTaskItem[];
+  retryUris: string[];
+  unconfirmedUris: string[];
+  retryTorrentIds: string[];
+  unconfirmedTorrentIds: string[];
+  unconfirmedLabels: string[];
+  failedCount: number;
+  unconfirmedCount: number;
+  errorMessages: string[];
+}
+
+export async function executeBatchDownloadSubmission<TFile = unknown>(
+  options: ExecuteBatchDownloadSubmissionOptions<TFile>,
+): Promise<ExecuteBatchDownloadSubmissionResult> {
+  const createdTasks: DownloadTaskItem[] = [];
+  const confirmedUriIndices = new Set<number>();
+  const unconfirmedUriIndices = new Set<number>();
+  const confirmedTorrentIds = new Set<string>();
+  const unconfirmedTorrentIds = new Set<string>();
+  const unconfirmedLabels: string[] = [];
+  const errorMessages: string[] = [];
+  let failedCount = 0;
+  let transportInterrupted = false;
+
+  const computeRemaining = () => ({
+    retryUris: options.uris.filter(
+      (_, idx) => !confirmedUriIndices.has(idx) && !unconfirmedUriIndices.has(idx),
+    ),
+    retryTorrentIds: options.torrents
+      .filter((item) => !confirmedTorrentIds.has(item.id) && !unconfirmedTorrentIds.has(item.id))
+      .map((item) => item.id),
+  });
+
+  const emitRemaining = () => {
+    options.onRemainingState?.(computeRemaining());
+  };
+
+  if (options.uris.length > 0) {
+    const indexedUris = options.uris.map((uri, idx) => ({ idx, uri }));
+    const uriChunks = chunkDownloadBatch(
+      indexedUris,
+      options.uriChunkSize ?? DOWNLOAD_URI_SUBMIT_CHUNK_SIZE,
+    );
+    for (const chunk of uriChunks) {
+      const batchRes = await options.sendUriBatch(chunk.map((entry) => entry.uri));
+      if (batchRes.ok && batchRes.data && batchRes.data.ok === true) {
+        const chunkTasks = Array.isArray(batchRes.data.tasks) ? batchRes.data.tasks : [];
+        if (chunkTasks.length > 0) {
+          createdTasks.push(...chunkTasks);
+          options.onConfirmedTasks?.(chunkTasks);
+        }
+        const results = Array.isArray(batchRes.data.results) ? batchRes.data.results : null;
+        if (results && results.length > 0) {
+          const handledIndices = new Set<number>();
+          for (const item of results) {
+            if (!item || typeof item.index !== 'number' || !chunk[item.index]) continue;
+            handledIndices.add(item.index);
+            if (item.ok === true) {
+              confirmedUriIndices.add(chunk[item.index].idx);
+            } else if (item.ok === false) {
+              failedCount += 1;
+              if (item.error) errorMessages.push(item.error);
+            }
+          }
+          for (let i = 0; i < chunk.length; i += 1) {
+            if (!handledIndices.has(i)) {
+              failedCount += 1;
+            }
+          }
+        } else {
+          for (const entry of chunk) {
+            confirmedUriIndices.add(entry.idx);
+          }
+        }
+        emitRemaining();
+        continue;
+      }
+      if (isDownloadTransportUncertain(batchRes)) {
+        for (const entry of chunk) {
+          unconfirmedUriIndices.add(entry.idx);
+          unconfirmedLabels.push(entry.uri);
+        }
+        errorMessages.push(batchRes.error ?? '网络中断或请求超时，部分下载链接状态待核实');
+        transportInterrupted = true;
+        emitRemaining();
+        break;
+      }
+      failedCount += chunk.length;
+      errorMessages.push(batchRes.error ?? '批量添加下载链接失败。');
+    }
+  }
+
+  if (!transportInterrupted && options.torrents.length > 0) {
+    const readableTorrents: Array<{ id: string; filename: string; contentBase64: string }> = [];
+    for (const item of options.torrents) {
+      try {
+        const contentBase64 = await options.readTorrent(item);
+        readableTorrents.push({ id: item.id, filename: item.name, contentBase64 });
+      } catch (err) {
+        failedCount += 1;
+        const reason = err instanceof Error && err.message ? err.message : '无法读取本地文件';
+        errorMessages.push(`读取种子文件「${item.name}」失败：${reason}`);
+      }
+    }
+
+    const torrentChunks = chunkDownloadBatch(
+      readableTorrents,
+      options.torrentChunkSize ?? DOWNLOAD_TORRENT_SUBMIT_CHUNK_SIZE,
+    );
+    for (const chunk of torrentChunks) {
+      const torrentRes = await options.sendTorrentBatch(
+        chunk.map((entry) => ({
+          filename: entry.filename,
+          contentBase64: entry.contentBase64,
+        })),
+      );
+      if (torrentRes.ok && torrentRes.data && torrentRes.data.ok === true) {
+        const chunkTasks = Array.isArray(torrentRes.data.tasks) ? torrentRes.data.tasks : [];
+        if (chunkTasks.length > 0) {
+          createdTasks.push(...chunkTasks);
+          options.onConfirmedTasks?.(chunkTasks);
+        }
+        const results = Array.isArray(torrentRes.data.results) ? torrentRes.data.results : null;
+        if (results && results.length > 0) {
+          const handledIndices = new Set<number>();
+          for (const item of results) {
+            if (!item || typeof item.index !== 'number' || !chunk[item.index]) continue;
+            handledIndices.add(item.index);
+            if (item.ok === true) {
+              confirmedTorrentIds.add(chunk[item.index].id);
+            } else if (item.ok === false) {
+              failedCount += 1;
+              if (item.error) errorMessages.push(item.error);
+            }
+          }
+          for (let i = 0; i < chunk.length; i += 1) {
+            if (!handledIndices.has(i)) {
+              failedCount += 1;
+            }
+          }
+        } else {
+          for (const entry of chunk) {
+            confirmedTorrentIds.add(entry.id);
+          }
+        }
+        emitRemaining();
+        continue;
+      }
+      if (isDownloadTransportUncertain(torrentRes)) {
+        for (const entry of chunk) {
+          unconfirmedTorrentIds.add(entry.id);
+          unconfirmedLabels.push(entry.filename);
+        }
+        errorMessages.push(torrentRes.error ?? '网络中断或请求超时，部分种子上传状态待核实');
+        transportInterrupted = true;
+        emitRemaining();
+        break;
+      }
+      failedCount += chunk.length;
+      errorMessages.push(torrentRes.error ?? '上传 .torrent 种子文件失败。');
+    }
+  }
+
+  const finalRemaining = computeRemaining();
+  return {
+    createdTasks,
+    retryUris: finalRemaining.retryUris,
+    unconfirmedUris: options.uris.filter((_, idx) => unconfirmedUriIndices.has(idx)),
+    retryTorrentIds: finalRemaining.retryTorrentIds,
+    unconfirmedTorrentIds: options.torrents
+      .filter((item) => unconfirmedTorrentIds.has(item.id))
+      .map((item) => item.id),
+    unconfirmedLabels,
+    failedCount,
+    unconfirmedCount: unconfirmedLabels.length,
+    errorMessages,
+  };
 }
 
 export const DOWNLOAD_SORT_OPTIONS: readonly AdaptivePickerOption<DownloadTaskSortBy>[] = [

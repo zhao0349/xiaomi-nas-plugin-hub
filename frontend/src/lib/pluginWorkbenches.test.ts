@@ -141,10 +141,13 @@ import {
   confirmMobilePickerDraft,
   connectCloudSyncAccount,
   createInitialCloudSyncState,
+  createInitialDownloadSpeedStatus,
   createInitialWebdavTaskForm,
   measureDesktopPopoverContainerCoords,
   resolveDesktopPopoverFixedContainer,
   DOCKER_RESTART_POLICY_OPTIONS,
+  executeBatchDownloadSubmission,
+  executeBulkDownloadActionBatches,
   executeCloudLogoutRecoveryAction,
   executeCloudLogoutSuccess,
   extractWebdavUrlOrigin,
@@ -167,6 +170,7 @@ import {
   isProtectedDockerContainer,
   isTopTransientModalLayer,
   mergeDirectoryOptions,
+  mergeDownloadSpeedStatusSnapshot,
   normalizeDockerComposeEnginePayload,
   normalizeDockerHostPrivilegeChallenge,
   normalizeDockerHostPrivilegePayload,
@@ -4550,4 +4554,278 @@ test('download batch URI parser, search, sort, and speed schedule helpers', () =
     { day: 0, startHour: 0, endHour: 8 },
     { day: 6, startHour: 22, endHour: 24 },
   ]);
+});
+
+test('download bulk action chunks 51 items without truncation and reports partial failures', async () => {
+  const ids = Array.from({ length: 51 }, (_, idx) => `qb-task-${idx + 1}`);
+  const sentChunks: string[][] = [];
+  const confirmedBatches: number[] = [];
+
+  const result = await executeBulkDownloadActionBatches({
+    taskIds: ids,
+    chunkSize: 50,
+    sendBatch: async (chunk) => {
+      sentChunks.push([...chunk]);
+      if (sentChunks.length === 1) {
+        return {
+          ok: true,
+          status: 200,
+          error: null,
+          data: {
+            ok: true,
+            succeededCount: 49,
+            failedCount: 1,
+            tasks: chunk.slice(0, 49).map((id) => ({
+              id,
+              name: id,
+              sourceUri: '',
+              sizeText: '1 MiB',
+              downloadSpeedText: '0 B/s',
+              uploadSpeedText: '0 B/s',
+              etaText: '已暂停',
+              percent: 10,
+              serverConfirmedCompleted: false,
+              status: 'paused' as const,
+              category: 'stopped' as const,
+              savePath: '/nas/pool0/u10001/data/Downloads',
+              peersText: '0',
+            })),
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        error: null,
+        data: {
+          ok: true,
+          succeededCount: 1,
+          failedCount: 0,
+          tasks: chunk.map((id) => ({
+            id,
+            name: id,
+            sourceUri: '',
+            sizeText: '1 MiB',
+            downloadSpeedText: '0 B/s',
+            uploadSpeedText: '0 B/s',
+            etaText: '已暂停',
+            percent: 10,
+            serverConfirmedCompleted: false,
+            status: 'paused' as const,
+            category: 'stopped' as const,
+            savePath: '/nas/pool0/u10001/data/Downloads',
+            peersText: '0',
+          })),
+        },
+      };
+    },
+    onChunkConfirmed: (tasks) => {
+      confirmedBatches.push(tasks.length);
+    },
+  });
+
+  assert.equal(sentChunks.length, 2);
+  assert.equal(sentChunks[0].length, 50);
+  assert.equal(sentChunks[1].length, 1);
+  assert.deepEqual(sentChunks[1], ['qb-task-51']);
+  assert.equal(result.succeededCount, 50);
+  assert.equal(result.failedCount, 1);
+  assert.equal(result.unconfirmedCount, 0);
+  assert.deepEqual(confirmedBatches, [49, 1]);
+});
+
+test('download batch submission matches same-filename torrents by index and isolates file read errors', async () => {
+  const mkTask = (id: string, name: string) => ({
+    id,
+    name,
+    sourceUri: '',
+    sizeText: '1 MiB',
+    downloadSpeedText: '1 MiB/s',
+    uploadSpeedText: '0 B/s',
+    etaText: '1m',
+    percent: 0,
+    serverConfirmedCompleted: false,
+    status: 'transferring' as const,
+    category: 'downloading' as const,
+    savePath: '/nas/pool0/u10001/data/Downloads',
+    peersText: '1',
+  });
+
+  // Case A: Two same-filename torrents where index 0 succeeds and index 1 fails -> only index 1 remains for retry
+  const dupRes = await executeBatchDownloadSubmission({
+    uris: [],
+    torrents: [
+      { id: 'tor-1', name: 'same.torrent', file: 'valid-bytes' },
+      { id: 'tor-2', name: 'same.torrent', file: 'broken-bytes' },
+    ],
+    torrentChunkSize: 2,
+    readTorrent: async (item) => Buffer.from(item.file).toString('base64'),
+    sendUriBatch: async () => ({ ok: true, status: 200, data: { ok: true }, error: null }),
+    sendTorrentBatch: async (chunk) => ({
+      ok: true,
+      status: 200,
+      error: null,
+      data: {
+        ok: true,
+        tasks: [mkTask('t-ok', chunk[0].filename)],
+        results: [
+          { index: 0, filename: chunk[0].filename, ok: true, task: mkTask('t-ok', chunk[0].filename) },
+          { index: 1, filename: chunk[1].filename, ok: false, error: '无效的 bencode' },
+        ],
+      },
+    }),
+  });
+  assert.equal(dupRes.createdTasks.length, 1);
+  assert.deepEqual(dupRes.retryTorrentIds, ['tor-2']);
+  assert.equal(dupRes.failedCount, 1);
+
+  // Case B: URIs succeed first, then a torrent fails local file read -> URIs are removed & confirmed, unreadable torrent stays with error
+  const remainingSnapshots: Array<{ retryUris: string[]; retryTorrentIds: string[] }> = [];
+  const confirmedTaskIds: string[] = [];
+  const readFailRes = await executeBatchDownloadSubmission({
+    uris: ['https://example.org/a.iso', 'https://example.org/b.iso'],
+    torrents: [
+      { id: 'tor-bad', name: 'unreadable.torrent', file: 'THROW' },
+      { id: 'tor-good', name: 'good.torrent', file: 'OK' },
+    ],
+    readTorrent: async (item) => {
+      if (item.file === 'THROW') throw new Error('permission denied');
+      return Buffer.from(item.file).toString('base64');
+    },
+    sendUriBatch: async (chunk) => ({
+      ok: true,
+      status: 200,
+      error: null,
+      data: {
+        ok: true,
+        tasks: chunk.map((u, i) => mkTask(`uri-${i}`, u)),
+        results: chunk.map((u, i) => ({ index: i, sourceUri: u, ok: true, task: mkTask(`uri-${i}`, u) })),
+      },
+    }),
+    sendTorrentBatch: async (chunk) => ({
+      ok: true,
+      status: 200,
+      error: null,
+      data: {
+        ok: true,
+        tasks: [mkTask('tor-good-task', chunk[0].filename)],
+        results: [{ index: 0, filename: chunk[0].filename, ok: true, task: mkTask('tor-good-task', chunk[0].filename) }],
+      },
+    }),
+    onConfirmedTasks: (tasks) => {
+      confirmedTaskIds.push(...tasks.map((t) => t.id));
+    },
+    onRemainingState: (snap) => {
+      remainingSnapshots.push(snap);
+    },
+  });
+  assert.deepEqual(readFailRes.retryUris, []);
+  assert.deepEqual(readFailRes.retryTorrentIds, ['tor-bad']);
+  assert.equal(readFailRes.failedCount, 1);
+  assert.ok(readFailRes.errorMessages.some((m) => m.includes('unreadable.torrent') && m.includes('permission denied')));
+  assert.deepEqual(confirmedTaskIds, ['uri-0', 'uri-1', 'tor-good-task']);
+  assert.deepEqual(remainingSnapshots[0].retryUris, []);
+});
+
+test('download 7-URI batch chunks cleanly and marks timed-out chunk as unconfirmed without discarding confirmed items', async () => {
+  const uris = Array.from({ length: 7 }, (_, i) => `https://example.org/file-${i + 1}.iso`);
+  const sentChunks: string[][] = [];
+
+  const res = await executeBatchDownloadSubmission({
+    uris,
+    torrents: [],
+    uriChunkSize: 3,
+    readTorrent: async () => '',
+    sendTorrentBatch: async () => ({ ok: true, status: 200, data: { ok: true }, error: null }),
+    sendUriBatch: async (chunk) => {
+      sentChunks.push([...chunk]);
+      if (sentChunks.length === 1) {
+        return {
+          ok: true,
+          status: 200,
+          error: null,
+          data: {
+            ok: true,
+            tasks: chunk.map((u, i) => ({
+              id: `t-${i + 1}`,
+              name: u,
+              sourceUri: u,
+              sizeText: '1 MiB',
+              downloadSpeedText: '1 MiB/s',
+              uploadSpeedText: '0 B/s',
+              etaText: '1m',
+              percent: 0,
+              serverConfirmedCompleted: false,
+              status: 'transferring' as const,
+              category: 'downloading' as const,
+              savePath: '/nas/pool0/u10001/data/Downloads',
+              peersText: '1',
+            })),
+            results: chunk.map((u, i) => ({ index: i, sourceUri: u, ok: true })),
+          },
+        };
+      }
+      // Second chunk hits 15s timeout
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        error: '请求超时，请检查 NAS 服务运行状态后重试',
+        timedOut: true,
+        networkError: true,
+      };
+    },
+  });
+
+  // Chunk 1 (3 items) confirmed, Chunk 2 (3 items) unconfirmed (pending verification), Chunk 3 (1 item) unsent -> kept for retry
+  assert.equal(sentChunks.length, 2);
+  assert.equal(sentChunks[0].length, 3);
+  assert.equal(sentChunks[1].length, 3);
+  assert.equal(res.createdTasks.length, 3);
+  assert.equal(res.failedCount, 0);
+  assert.deepEqual(res.unconfirmedUris, uris.slice(3, 6));
+  assert.deepEqual(res.retryUris, uris.slice(6));
+});
+
+test('download speed schedule poll merge updates activeSpeedMode and distinguishes target vs engine-confirmed limits', () => {
+  const initial = createInitialDownloadSpeedStatus(80, 20);
+  assert.equal(initial.activeSpeedMode, 'default');
+  assert.equal(initial.speedScheduleSyncStatus, 'synced');
+
+  // Boundary transition failed: engine still confirmed at 80/20 while target is alternative 25/6
+  const failedPoll = mergeDownloadSpeedStatusSnapshot(initial, {
+    speedLimits: { downloadLimitMib: 80, uploadLimitMib: 20 },
+    speedSchedule: {
+      enabled: true,
+      altDownloadLimitMib: 25,
+      altUploadLimitMib: 6,
+      windows: [{ day: 0, startHour: 0, endHour: 8 }],
+    },
+    activeSpeedMode: 'default',
+    effectiveSpeedLimits: { downloadLimitMib: 80, uploadLimitMib: 20 },
+    scheduledSpeedMode: 'alternative',
+    scheduledSpeedLimits: { downloadLimitMib: 25, uploadLimitMib: 6 },
+    speedScheduleSyncStatus: 'error',
+    speedScheduleError: 'engine unreachable',
+  });
+  assert.equal(failedPoll.activeSpeedMode, 'default');
+  assert.deepEqual(failedPoll.effectiveSpeedLimits, { downloadLimitMib: 80, uploadLimitMib: 20 });
+  assert.equal(failedPoll.scheduledSpeedMode, 'alternative');
+  assert.deepEqual(failedPoll.scheduledSpeedLimits, { downloadLimitMib: 25, uploadLimitMib: 6 });
+  assert.equal(failedPoll.speedScheduleSyncStatus, 'error');
+  assert.equal(failedPoll.speedScheduleError, 'engine unreachable');
+
+  // Next poll succeeds: activeSpeedMode switches to alternative and clears error
+  const recoveredPoll = mergeDownloadSpeedStatusSnapshot(failedPoll, {
+    activeSpeedMode: 'alternative',
+    effectiveSpeedLimits: { downloadLimitMib: 25, uploadLimitMib: 6 },
+    scheduledSpeedMode: 'alternative',
+    scheduledSpeedLimits: { downloadLimitMib: 25, uploadLimitMib: 6 },
+    speedScheduleSyncStatus: 'synced',
+    speedScheduleError: null,
+  });
+  assert.equal(recoveredPoll.activeSpeedMode, 'alternative');
+  assert.deepEqual(recoveredPoll.effectiveSpeedLimits, { downloadLimitMib: 25, uploadLimitMib: 6 });
+  assert.equal(recoveredPoll.speedScheduleSyncStatus, 'synced');
+  assert.equal(recoveredPoll.speedScheduleError, null);
 });

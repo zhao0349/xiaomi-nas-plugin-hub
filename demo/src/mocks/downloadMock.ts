@@ -243,6 +243,13 @@ export class DownloadMock implements DemoEndpointHandler {
           downloadLimitMib: eff.dl,
           uploadLimitMib: eff.ul,
         },
+        scheduledSpeedMode: eff.mode,
+        scheduledSpeedLimits: {
+          downloadLimitMib: eff.dl,
+          uploadLimitMib: eff.ul,
+        },
+        speedScheduleSyncStatus: 'synced',
+        speedScheduleError: null,
         tasks: this.tasks,
         orphanTasks: [],
         directories: this.directories,
@@ -338,6 +345,13 @@ export class DownloadMock implements DemoEndpointHandler {
           downloadLimitMib: eff.dl,
           uploadLimitMib: eff.ul,
         },
+        scheduledSpeedMode: eff.mode,
+        scheduledSpeedLimits: {
+          downloadLimitMib: eff.dl,
+          uploadLimitMib: eff.ul,
+        },
+        speedScheduleSyncStatus: 'synced',
+        speedScheduleError: null,
       });
     }
     if (p === '/api/tasks/batch' && req.method === 'POST') {

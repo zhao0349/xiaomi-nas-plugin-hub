@@ -24,16 +24,24 @@ import {
   DOWNLOAD_FILTER_OPTIONS,
   DOWNLOAD_SORT_OPTIONS,
   DOWNLOAD_TASK_POLL_INTERVAL_MS,
+  DOWNLOAD_TORRENT_SUBMIT_CHUNK_SIZE,
+  DOWNLOAD_URI_SUBMIT_CHUNK_SIZE,
   EMPTY_NAS_DIRECTORIES,
   MAX_DOWNLOAD_BATCH_ITEMS,
+  type DownloadBatchCreatePayloadLike,
+  type DownloadBulkActionChunkPayload,
   type DownloadManagedEngineSnapshot,
   type DownloadOrphanTaskItem,
-  type DownloadSpeedMode,
-  type DownloadSpeedSchedule,
+  type DownloadSpeedStatusPayloadLike,
+  type DownloadSpeedStatusSnapshot,
   type DownloadTaskFilter,
   type DownloadTaskItem,
   type DownloadTaskSortBy,
   type DownloadTaskSortDirection,
+  type DownloadTorrentSubmissionItem,
+  createInitialDownloadSpeedStatus,
+  executeBatchDownloadSubmission,
+  executeBulkDownloadActionBatches,
   filterAndSortDownloadTasks,
   formatBackendUnavailableMessage,
   formatDownloadDeleteNotice,
@@ -42,9 +50,10 @@ import {
   hasActiveDownloadTasks,
   hourGridToScheduleWindows,
   inferDownloadTaskName,
+  isDownloadTransportUncertain,
+  mergeDownloadSpeedStatusSnapshot,
   normalizeDownloadEngineStatusPayload,
   normalizeDownloadOrphanTasks,
-  normalizeDownloadSpeedSchedule,
   parseBatchDownloadUris,
   resolveDownloadDeleteModalModel,
   resolveDownloadTaskCardModel,
@@ -57,20 +66,10 @@ import {
   workbenchApiPost,
 } from '../lib/workbenchClient';
 
-interface LiveDownloadStatusPayload {
+interface LiveDownloadStatusPayload extends DownloadSpeedStatusPayloadLike {
   ok?: boolean;
   providerId?: string;
   poolReady?: boolean;
-  speedLimits?: {
-    downloadLimitMib?: number;
-    uploadLimitMib?: number;
-  };
-  speedSchedule?: DownloadSpeedSchedule;
-  activeSpeedMode?: DownloadSpeedMode;
-  effectiveSpeedLimits?: {
-    downloadLimitMib?: number;
-    uploadLimitMib?: number;
-  };
   tasks?: DownloadTaskItem[];
   orphanTasks?: DownloadOrphanTaskItem[];
   directories?: string[];
@@ -78,42 +77,8 @@ interface LiveDownloadStatusPayload {
   error?: string;
 }
 
-interface LiveDownloadBatchItemResult {
-  index?: number;
-  sourceUri?: string;
-  filename?: string;
+interface LiveDownloadSchedulePayload extends DownloadSpeedStatusPayloadLike {
   ok?: boolean;
-  task?: DownloadTaskItem;
-  error?: string;
-  errorCode?: string;
-}
-
-interface LiveDownloadBatchPayload {
-  ok?: boolean;
-  createdCount?: number;
-  failedCount?: number;
-  tasks?: DownloadTaskItem[];
-  results?: LiveDownloadBatchItemResult[];
-  error?: string;
-}
-
-interface LiveDownloadBulkActionPayload {
-  ok?: boolean;
-  action?: string;
-  succeededCount?: number;
-  failedCount?: number;
-  tasks?: DownloadTaskItem[];
-  error?: string;
-}
-
-interface LiveDownloadSchedulePayload {
-  ok?: boolean;
-  speedSchedule?: DownloadSpeedSchedule;
-  activeSpeedMode?: DownloadSpeedMode;
-  effectiveSpeedLimits?: {
-    downloadLimitMib?: number;
-    uploadLimitMib?: number;
-  };
   error?: string;
 }
 
@@ -175,12 +140,20 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [sortDirection, setSortDirection] = useState<DownloadTaskSortDirection>('asc');
   const [tasks, setTasks] = useState<DownloadTaskItem[]>([]);
   const [orphanTasks, setOrphanTasks] = useState<DownloadOrphanTaskItem[]>([]);
-  const [downloadLimitMib, setDownloadLimitMib] = useState<number>(isQb ? 80 : 120);
-  const [uploadLimitMib, setUploadLimitMib] = useState<number>(isQb ? 20 : 30);
-  const [speedSchedule, setSpeedSchedule] = useState<DownloadSpeedSchedule>(() =>
-    normalizeDownloadSpeedSchedule(null, isQb ? 80 : 120, isQb ? 20 : 30),
+  const [speedStatus, setSpeedStatus] = useState<DownloadSpeedStatusSnapshot>(() =>
+    createInitialDownloadSpeedStatus(isQb ? 80 : 120, isQb ? 20 : 30),
   );
-  const [activeSpeedMode, setActiveSpeedMode] = useState<DownloadSpeedMode>('default');
+  const {
+    downloadLimitMib,
+    uploadLimitMib,
+    speedSchedule,
+    activeSpeedMode,
+    effectiveSpeedLimits,
+    scheduledSpeedMode,
+    scheduledSpeedLimits,
+    speedScheduleSyncStatus,
+    speedScheduleError,
+  } = speedStatus;
   const [scheduleModalOpen, setScheduleModalOpen] = useState<boolean>(false);
   const [scheduleDraftEnabled, setScheduleDraftEnabled] = useState<boolean>(false);
   const [scheduleDraftAltDl, setScheduleDraftAltDl] = useState<number>(isQb ? 40 : 60);
@@ -191,9 +164,11 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [scheduleModalError, setScheduleModalError] = useState<string | null>(null);
   const [newTaskModalOpen, setNewTaskModalOpen] = useState<boolean>(false);
   const [newTaskError, setNewTaskError] = useState<string | null>(null);
+  const [unconfirmedSubmitItems, setUnconfirmedSubmitItems] = useState<string[]>([]);
   const [folderModalOpen, setFolderModalOpen] = useState<boolean>(false);
   const [magnetOrUrl, setMagnetOrUrl] = useState<string>('');
-  const [selectedTorrents, setSelectedTorrents] = useState<File[]>([]);
+  const [selectedTorrents, setSelectedTorrents] = useState<DownloadTorrentSubmissionItem<File>[]>([]);
+  const torrentSeqRef = useRef<number>(0);
   const torrentFileInputRef = useRef<HTMLInputElement | null>(null);
   const [savePath, setSavePath] = useState<string>('');
   const { refresh: refreshNotifications, summary: notifSummary, toast } = useNotificationCenter();
@@ -317,24 +292,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       if (taskChange === taskChangeRef.current) {
         setTasks(Array.isArray(payload.tasks) ? payload.tasks : []);
         setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
-        if (typeof payload.speedLimits?.downloadLimitMib === 'number') {
-          setDownloadLimitMib(payload.speedLimits.downloadLimitMib);
-        }
-        if (typeof payload.speedLimits?.uploadLimitMib === 'number') {
-          setUploadLimitMib(payload.speedLimits.uploadLimitMib);
-        }
-        if (payload.speedSchedule) {
-          setSpeedSchedule(
-            normalizeDownloadSpeedSchedule(
-              payload.speedSchedule,
-              payload.speedLimits?.downloadLimitMib ?? (isQb ? 80 : 120),
-              payload.speedLimits?.uploadLimitMib ?? (isQb ? 20 : 30),
-            ),
-          );
-        }
-        if (payload.activeSpeedMode === 'alternative' || payload.activeSpeedMode === 'default') {
-          setActiveSpeedMode(payload.activeSpeedMode);
-        }
+        setSpeedStatus((prev) => mergeDownloadSpeedStatusSnapshot(prev, payload));
       }
       setPoolReady(Boolean(payload.poolReady));
       setNasDirectories(dirs);
@@ -379,14 +337,12 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setSortDirection('asc');
     setTasks([]);
     setOrphanTasks([]);
-    setDownloadLimitMib(isQb ? 80 : 120);
-    setUploadLimitMib(isQb ? 20 : 30);
-    setSpeedSchedule(normalizeDownloadSpeedSchedule(null, isQb ? 80 : 120, isQb ? 20 : 30));
-    setActiveSpeedMode('default');
+    setSpeedStatus(createInitialDownloadSpeedStatus(isQb ? 80 : 120, isQb ? 20 : 30));
     setScheduleModalOpen(false);
     setScheduleModalError(null);
     setNewTaskModalOpen(false);
     setNewTaskError(null);
+    setUnconfirmedSubmitItems([]);
     setFolderModalOpen(false);
     setMagnetOrUrl('');
     setSelectedTorrents([]);
@@ -435,6 +391,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       return;
     }
     setNewTaskError(null);
+    setUnconfirmedSubmitItems([]);
     setNewTaskModalOpen(false);
   };
 
@@ -555,10 +512,11 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   }, [fetchLiveStatus, hasActiveOperations, isQb, providerId, refreshNotifications, scheduleNotificationRefresh]);
 
   const hasActiveTasks = hasActiveDownloadTasks(tasks);
+  const shouldPollStatus = hasActiveTasks || speedSchedule.enabled;
 
-  // Lightweight background polling while live tasks are actively transferring/confirming/queued
+  // Lightweight background polling while live tasks are active or weekly speed schedule is enabled
   useEffect(() => {
-    if (!hasActiveTasks || mutationBusy || loadingStatus || typeof window === 'undefined') {
+    if (!shouldPollStatus || mutationBusy || loadingStatus || typeof window === 'undefined') {
       return;
     }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
@@ -614,9 +572,14 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           const nextTasks = Array.isArray(payload.tasks) ? payload.tasks : [];
           setTasks(nextTasks);
           setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
+          setSpeedStatus((prev) => mergeDownloadSpeedStatusSnapshot(prev, payload));
           setPoolReady(Boolean(payload.poolReady));
           setLiveLoaded(true);
-          shouldContinue = hasActiveDownloadTasks(nextTasks);
+          const scheduleEnabled =
+            payload.speedSchedule && typeof payload.speedSchedule === 'object'
+              ? Boolean((payload.speedSchedule as { enabled?: unknown }).enabled)
+              : speedSchedule.enabled;
+          shouldContinue = hasActiveDownloadTasks(nextTasks) || scheduleEnabled;
         }
       } finally {
         if (activeController === controller) {
@@ -667,7 +630,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
     };
-  }, [hasActiveTasks, loadingStatus, mutationBusy, providerId]);
+  }, [loadingStatus, mutationBusy, providerId, shouldPollStatus, speedSchedule.enabled]);
 
   const activeEngineOp = useMemo(
     () => findConflictingOperation(operations, { kinds: ['engine_deploy'] }),
@@ -926,10 +889,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
   const handleBulkTaskAction = async (action: 'pause' | 'resume') => {
     if (mutationBusy) return;
-    const targetIds = (action === 'pause' ? pausableVisibleIds : resumableVisibleIds).slice(
-      0,
-      MAX_DOWNLOAD_BATCH_ITEMS,
-    );
+    const targetIds = [...(action === 'pause' ? pausableVisibleIds : resumableVisibleIds)];
     if (targetIds.length === 0) {
       setNotice(action === 'pause' ? '当前列表中没有可暂停的任务。' : '当前列表中没有可继续的任务。');
       return;
@@ -941,28 +901,37 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     }
     beginMutation();
     try {
-      const res = await workbenchApiPost<LiveDownloadBulkActionPayload>(ctx, '/api/tasks/bulk-action', {
+      const result = await executeBulkDownloadActionBatches({
         taskIds: targetIds,
-        action,
+        chunkSize: MAX_DOWNLOAD_BATCH_ITEMS,
+        sendBatch: (chunkIds) =>
+          workbenchApiPost<DownloadBulkActionChunkPayload>(ctx, '/api/tasks/bulk-action', {
+            taskIds: chunkIds,
+            action,
+          }),
+        onChunkConfirmed: (updatedChunk) => {
+          if (!mountedRef.current || updatedChunk.length === 0) return;
+          const byId = new Map(updatedChunk.map((item) => [item.id, item]));
+          setTasks((prev) => prev.map((item) => byId.get(item.id) ?? item));
+        },
       });
       if (!mountedRef.current) return;
-      if (!res.ok || !res.data || res.data.ok !== true) {
-        setNotice(res.error ?? `批量${action === 'pause' ? '暂停' : '继续'}失败。`);
-        return;
-      }
-      const updatedList = Array.isArray(res.data.tasks) ? res.data.tasks : [];
-      if (updatedList.length > 0) {
-        const byId = new Map(updatedList.map((item) => [item.id, item]));
-        setTasks((prev) => prev.map((item) => byId.get(item.id) ?? item));
-      }
-      const okCount = res.data.succeededCount ?? updatedList.length;
-      const failCount = res.data.failedCount ?? 0;
       const verb = action === 'pause' ? '暂停' : '继续';
-      setNotice(
-        failCount > 0
-          ? `批量${verb}完成：成功 ${okCount} 个，失败 ${failCount} 个`
-          : `已批量${verb} ${okCount} 个下载任务`,
-      );
+      if (result.unconfirmedCount > 0) {
+        const parts = [`已确认 ${result.succeededCount} 个`];
+        if (result.failedCount > 0) parts.push(`失败 ${result.failedCount} 个`);
+        parts.push(`${result.unconfirmedCount} 个待核实`);
+        if (result.unsubmittedCount > 0) parts.push(`${result.unsubmittedCount} 个未提交`);
+        setNotice(`批量${verb}连接中断：${parts.join('，')}，请刷新状态核实。`);
+      } else if (result.failedCount > 0) {
+        setNotice(
+          result.succeededCount > 0
+            ? `批量${verb}完成：成功 ${result.succeededCount} 个，失败 ${result.failedCount} 个`
+            : result.firstError ?? `批量${verb}失败（共 ${result.failedCount} 个）。`,
+        );
+      } else {
+        setNotice(`已批量${verb} ${result.succeededCount} 个下载任务`);
+      }
     } finally {
       if (mountedRef.current) {
         setMutationBusy(false);
@@ -1019,14 +988,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         setScheduleModalError(res.error ?? '保存每周限速计划失败。');
         return;
       }
-      if (res.data.speedSchedule) {
-        setSpeedSchedule(
-          normalizeDownloadSpeedSchedule(res.data.speedSchedule, downloadLimitMib, uploadLimitMib),
-        );
-      }
-      if (res.data.activeSpeedMode === 'alternative' || res.data.activeSpeedMode === 'default') {
-        setActiveSpeedMode(res.data.activeSpeedMode);
-      }
+      setSpeedStatus((prev) => mergeDownloadSpeedStatusSnapshot(prev, res.data));
       setScheduleModalOpen(false);
       setNotice(
         scheduleDraftEnabled
@@ -1061,7 +1023,11 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       return;
     }
     const confirmed = res.data.speedLimits?.downloadLimitMib ?? nextVal;
-    setDownloadLimitMib(confirmed);
+    setSpeedStatus((prev) =>
+      mergeDownloadSpeedStatusSnapshot(prev, {
+        speedLimits: { downloadLimitMib: confirmed, uploadLimitMib: prev.uploadLimitMib },
+      }),
+    );
     setNotice(`已将全局下载限速调整为 ${confirmed} MiB/s`);
   };
 
@@ -1086,7 +1052,11 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       return;
     }
     const confirmed = res.data.speedLimits?.uploadLimitMib ?? nextVal;
-    setUploadLimitMib(confirmed);
+    setSpeedStatus((prev) =>
+      mergeDownloadSpeedStatusSnapshot(prev, {
+        speedLimits: { downloadLimitMib: prev.downloadLimitMib, uploadLimitMib: confirmed },
+      }),
+    );
     setNotice(`已将全局上传限速调整为 ${confirmed} MiB/s`);
   };
 
@@ -1233,20 +1203,23 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setNewTaskError(null);
     setSelectedTorrents((prev) => {
       const merged = [...prev];
-      const existingKeys = new Set(prev.map((f) => `${f.name}:${f.size}`));
+      const existingKeys = new Set(
+        prev.map((item) => `${item.file.name}:${item.file.size}:${item.file.lastModified}`),
+      );
       for (const file of incoming) {
         if (!file.name.toLowerCase().endsWith('.torrent')) {
           setNewTaskError(`仅支持选择 .torrent 种子文件，已忽略「${file.name}」。`);
           continue;
         }
-        const key = `${file.name}:${file.size}`;
+        const key = `${file.name}:${file.size}:${file.lastModified}`;
         if (existingKeys.has(key)) continue;
         if (merged.length >= MAX_DOWNLOAD_BATCH_ITEMS) {
           setNewTaskError(`单次最多支持上传 ${MAX_DOWNLOAD_BATCH_ITEMS} 个 .torrent 种子文件。`);
           break;
         }
         existingKeys.add(key);
-        merged.push(file);
+        torrentSeqRef.current += 1;
+        merged.push({ id: `torrent-${torrentSeqRef.current}`, name: file.name, file });
       }
       return merged;
     });
@@ -1260,8 +1233,10 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       return;
     }
     setNewTaskError(null);
+    setUnconfirmedSubmitItems([]);
     const uris = parseBatchDownloadUris(magnetOrUrl);
-    if (uris.length === 0 && selectedTorrents.length === 0) {
+    const torrentSnapshot = [...selectedTorrents];
+    if (uris.length === 0 && torrentSnapshot.length === 0) {
       setNewTaskError('请输入至少一条下载链接，或选择本地 .torrent 种子文件。');
       return;
     }
@@ -1269,7 +1244,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       setNewTaskError(`单次最多支持批量添加 ${MAX_DOWNLOAD_BATCH_ITEMS} 条下载链接（当前 ${uris.length} 条）。`);
       return;
     }
-    if (selectedTorrents.length > MAX_DOWNLOAD_BATCH_ITEMS) {
+    if (torrentSnapshot.length > MAX_DOWNLOAD_BATCH_ITEMS) {
       setNewTaskError(`单次最多支持上传 ${MAX_DOWNLOAD_BATCH_ITEMS} 个 .torrent 种子文件。`);
       return;
     }
@@ -1284,12 +1259,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     }
     beginMutation();
     try {
-      const createdTasks: DownloadTaskItem[] = [];
-      const failedUris: string[] = [];
-      const failedTorrentNames: string[] = [];
-      const errorMessages: string[] = [];
-
-      if (uris.length === 1 && selectedTorrents.length === 0) {
+      if (uris.length === 1 && torrentSnapshot.length === 0) {
         const singleUri = uris[0];
         const safeName = inferDownloadTaskName(singleUri, tasks.length + 1);
         const res = await workbenchApiPost<LiveDownloadActionPayload>(ctx, '/api/tasks', {
@@ -1298,10 +1268,17 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         });
         if (!mountedRef.current) return;
         if (!res.ok || !res.data || res.data.ok !== true) {
-          setNewTaskError(res.error ?? '添加下载任务失败。');
+          if (isDownloadTransportUncertain(res)) {
+            setMagnetOrUrl('');
+            setUnconfirmedSubmitItems([singleUri]);
+            setNewTaskError(null);
+          } else {
+            setNewTaskError(res.error ?? '添加下载任务失败。');
+          }
           return;
         }
         setNewTaskError(null);
+        setUnconfirmedSubmitItems([]);
         setNewTaskModalOpen(false);
         setMagnetOrUrl('');
         const created = res.data.task;
@@ -1312,81 +1289,69 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         return;
       }
 
-      if (uris.length > 0) {
-        const batchRes = await workbenchApiPost<LiveDownloadBatchPayload>(ctx, '/api/tasks/batch', {
-          sourceUris: uris,
-          savePath,
-        });
-        if (!mountedRef.current) return;
-        if (!batchRes.ok || !batchRes.data || batchRes.data.ok !== true) {
-          failedUris.push(...uris);
-          errorMessages.push(batchRes.error ?? '批量添加下载链接失败。');
-        } else {
-          if (Array.isArray(batchRes.data.tasks)) {
-            createdTasks.push(...batchRes.data.tasks);
-          }
-          for (const item of batchRes.data.results ?? []) {
-            if (item && item.ok === false) {
-              if (item.sourceUri) failedUris.push(item.sourceUri);
-              if (item.error) errorMessages.push(item.error);
-            }
-          }
-        }
-      }
+      const result = await executeBatchDownloadSubmission({
+        uris,
+        torrents: torrentSnapshot,
+        uriChunkSize: DOWNLOAD_URI_SUBMIT_CHUNK_SIZE,
+        torrentChunkSize: DOWNLOAD_TORRENT_SUBMIT_CHUNK_SIZE,
+        readTorrent: (item) => readFileAsBase64(item.file),
+        sendUriBatch: (chunkUris) =>
+          workbenchApiPost<DownloadBatchCreatePayloadLike>(ctx, '/api/tasks/batch', {
+            sourceUris: chunkUris,
+            savePath,
+          }),
+        sendTorrentBatch: (chunkTorrents) =>
+          workbenchApiPost<DownloadBatchCreatePayloadLike>(ctx, '/api/tasks/torrent', {
+            torrents: chunkTorrents,
+            savePath,
+          }),
+        onConfirmedTasks: (chunkTasks) => {
+          if (!mountedRef.current || chunkTasks.length === 0) return;
+          const chunkIds = new Set(chunkTasks.map((item) => item.id));
+          setTasks((prev) => [...chunkTasks, ...prev.filter((item) => !chunkIds.has(item.id))]);
+        },
+        onRemainingState: ({ retryUris, retryTorrentIds }) => {
+          if (!mountedRef.current) return;
+          const keepIds = new Set(retryTorrentIds);
+          setMagnetOrUrl(retryUris.join('\n'));
+          setSelectedTorrents((prev) => prev.filter((item) => keepIds.has(item.id)));
+        },
+      });
+      if (!mountedRef.current) return;
 
-      if (selectedTorrents.length > 0) {
-        const encodedTorrents = await Promise.all(
-          selectedTorrents.map(async (file) => ({
-            filename: file.name,
-            contentBase64: await readFileAsBase64(file),
-          })),
-        );
-        if (!mountedRef.current) return;
-        const torrentRes = await workbenchApiPost<LiveDownloadBatchPayload>(ctx, '/api/tasks/torrent', {
-          torrents: encodedTorrents,
-          savePath,
-        });
-        if (!mountedRef.current) return;
-        if (!torrentRes.ok || !torrentRes.data || torrentRes.data.ok !== true) {
-          failedTorrentNames.push(...selectedTorrents.map((f) => f.name));
-          errorMessages.push(torrentRes.error ?? '上传 .torrent 种子文件失败。');
-        } else {
-          if (Array.isArray(torrentRes.data.tasks)) {
-            createdTasks.push(...torrentRes.data.tasks);
-          }
-          for (const item of torrentRes.data.results ?? []) {
-            if (item && item.ok === false) {
-              if (item.filename) failedTorrentNames.push(item.filename);
-              if (item.error) errorMessages.push(item.error);
-            }
-          }
-        }
-      }
+      const keepIds = new Set(result.retryTorrentIds);
+      setMagnetOrUrl(result.retryUris.join('\n'));
+      setSelectedTorrents((prev) => prev.filter((item) => keepIds.has(item.id)));
+      setUnconfirmedSubmitItems(result.unconfirmedLabels);
 
-      if (createdTasks.length > 0) {
-        const createdIds = new Set(createdTasks.map((item) => item.id));
-        setTasks((prev) => [...createdTasks, ...prev.filter((item) => !createdIds.has(item.id))]);
-      }
-
-      const totalFailed = failedUris.length + failedTorrentNames.length;
-      if (totalFailed === 0) {
+      if (result.failedCount === 0 && result.unconfirmedCount === 0) {
         setNewTaskError(null);
+        setUnconfirmedSubmitItems([]);
         setNewTaskModalOpen(false);
-        setMagnetOrUrl('');
-        setSelectedTorrents([]);
-        setNotice(`已成功添加 ${createdTasks.length} 个下载任务至 ${savePath}`);
+        setNotice(`已成功添加 ${result.createdTasks.length} 个下载任务至 ${savePath}`);
       } else {
-        setMagnetOrUrl(failedUris.join('\n'));
-        setSelectedTorrents((prev) => prev.filter((f) => failedTorrentNames.includes(f.name)));
-        const firstErr = errorMessages[0] ?? '部分任务创建失败';
-        setNewTaskError(
-          createdTasks.length > 0
-            ? `已成功添加 ${createdTasks.length} 个任务，另有 ${totalFailed} 项失败：${firstErr}`
-            : firstErr,
-        );
-        if (createdTasks.length > 0) {
-          setNotice(`已添加 ${createdTasks.length} 个下载任务，${totalFailed} 项失败请核对`);
+        const firstErr = result.errorMessages[0] ?? '部分任务创建失败';
+        if (result.failedCount > 0) {
+          setNewTaskError(
+            result.createdTasks.length > 0
+              ? `已确认添加 ${result.createdTasks.length} 个任务，另有 ${result.failedCount} 项失败：${firstErr}`
+              : firstErr,
+          );
+        } else {
+          setNewTaskError(null);
         }
+        if (result.createdTasks.length > 0 || result.unconfirmedCount > 0) {
+          const parts: string[] = [];
+          if (result.createdTasks.length > 0) parts.push(`已确认添加 ${result.createdTasks.length} 个`);
+          if (result.failedCount > 0) parts.push(`${result.failedCount} 项失败`);
+          if (result.unconfirmedCount > 0) parts.push(`${result.unconfirmedCount} 项待核实`);
+          setNotice(`${parts.join('，')}，请核对后决定是否重试`);
+        }
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        const msg = err instanceof Error && err.message ? err.message : '提交下载任务时发生异常，请核对后重试。';
+        setNewTaskError(msg);
       }
     } finally {
       if (mountedRef.current) {
@@ -1760,22 +1725,43 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               id="download-schedule-open-btn"
               type="button"
               className={
-                speedSchedule.enabled && activeSpeedMode === 'alternative'
-                  ? 'hg-btn hg-btn-sm hg-btn-primary'
-                  : 'hg-btn hg-btn-sm'
+                speedSchedule.enabled && speedScheduleSyncStatus === 'error'
+                  ? 'hg-btn hg-btn-sm hg-btn-danger'
+                  : speedSchedule.enabled && activeSpeedMode === 'alternative' && speedScheduleSyncStatus === 'synced'
+                    ? 'hg-btn hg-btn-sm hg-btn-primary'
+                    : 'hg-btn hg-btn-sm'
               }
               disabled={mutationBusy}
               onClick={handleOpenScheduleModal}
               data-testid="download-schedule-open-btn"
             >
-              {speedSchedule.enabled
-                ? activeSpeedMode === 'alternative'
-                  ? `定时限速 · 备用生效 (${speedSchedule.altDownloadLimitMib}/${speedSchedule.altUploadLimitMib}M)`
-                  : '定时限速 · 已开启'
-                : '定时限速'}
+              {!speedSchedule.enabled
+                ? '定时限速'
+                : speedScheduleSyncStatus === 'error'
+                  ? '定时限速 · 切换失败'
+                  : speedScheduleSyncStatus === 'pending'
+                    ? '定时限速 · 待同步'
+                    : activeSpeedMode === 'alternative'
+                      ? `定时限速 · 备用生效 (${effectiveSpeedLimits.downloadLimitMib}/${effectiveSpeedLimits.uploadLimitMib}M)`
+                      : '定时限速 · 已开启'}
             </button>
           </div>
         </div>
+
+        {speedSchedule.enabled && speedScheduleSyncStatus === 'error' ? (
+          <div
+            className="hg-modal-danger-box"
+            role="alert"
+            style={{ marginBottom: 12 }}
+            data-testid="download-schedule-error-banner"
+          >
+            定时限速切换未生效：计划目标为{scheduledSpeedMode === 'alternative' ? '备用限速' : '默认限速'}（
+            {scheduledSpeedLimits.downloadLimitMib}/{scheduledSpeedLimits.uploadLimitMib} MiB/s），当前引擎实际确认仍为
+            {activeSpeedMode === 'alternative' ? '备用限速' : '默认限速'}（
+            {effectiveSpeedLimits.downloadLimitMib}/{effectiveSpeedLimits.uploadLimitMib} MiB/s）。
+            {speedScheduleError ? `原因：${speedScheduleError}` : ''}
+          </div>
+        ) : null}
 
         {orphanTasks.length > 0 ? (
           <div
@@ -2083,9 +2069,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                 }}
                 data-testid="download-selected-torrents-list"
               >
-                {selectedTorrents.map((file, idx) => (
+                {selectedTorrents.map((item) => (
                   <span
-                    key={`${file.name}-${file.size}-${idx}`}
+                    key={item.id}
                     style={{
                       display: 'inline-flex',
                       alignItems: 'center',
@@ -2098,14 +2084,14 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
                     }}
                   >
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 220 }}>
-                      {file.name}
+                      {item.name}
                     </span>
                     <button
                       type="button"
-                      aria-label={`移除 ${file.name}`}
+                      aria-label={`移除 ${item.name}`}
                       disabled={mutationBusy}
                       onClick={() =>
-                        setSelectedTorrents((prev) => prev.filter((_, itemIdx) => itemIdx !== idx))
+                        setSelectedTorrents((prev) => prev.filter((entry) => entry.id !== item.id))
                       }
                       style={{
                         border: 'none',
@@ -2150,6 +2136,33 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               </button>
             </div>
           </div>
+          {unconfirmedSubmitItems.length > 0 ? (
+            <div
+              role="status"
+              className="hg-modal-info-box"
+              data-testid="download-unconfirmed-notice"
+            >
+              <div style={{ fontWeight: 600, marginBottom: 4 }}>
+                以下 {unconfirmedSubmitItems.length} 项因连接超时或中断处于待核实状态（下载引擎可能已接单，请先刷新任务列表核实后再决定是否重提）：
+              </div>
+              <div style={{ fontSize: 12, wordBreak: 'break-all', marginBottom: 8 }}>
+                {unconfirmedSubmitItems.slice(0, 5).join('、')}
+                {unconfirmedSubmitItems.length > 5 ? ` 等 ${unconfirmedSubmitItems.length} 项` : ''}
+              </div>
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm"
+                disabled={loadingStatus || mutationBusy}
+                onClick={() => {
+                  setUnconfirmedSubmitItems([]);
+                  void fetchLiveStatus();
+                }}
+                data-testid="download-unconfirmed-refresh-btn"
+              >
+                刷新任务列表核实
+              </button>
+            </div>
+          ) : null}
           {newTaskError ? (
             <div role="alert" className="hg-modal-danger-box">{newTaskError}</div>
           ) : null}
@@ -2220,7 +2233,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             onChange={(next) => setScheduleDraftEnabled(next)}
             disabled={mutationBusy}
             testId="download-schedule-enabled-checkbox"
-            label="启用每周备用限速时段（高亮时段应用下方备用限速，其余时段使用默认全局限速）"
+            label="启用每周备用限速时段（按 NAS 本地时间判定：高亮时段应用下方备用限速，其余时段使用默认全局限速）"
           />
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>

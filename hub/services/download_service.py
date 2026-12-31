@@ -2608,6 +2608,7 @@ class DownloadBackend:
         self._needs_persist_flush = False
         self._applied_speed_mode: str | None = None
         self._applied_speed_limits: tuple[int, int] | None = None
+        self._speed_schedule_apply_error: str | None = None
         self._state = self._load_state()
         dirty_init = bool(self._state.pop("_promotedPendingSubmissions", False))
         if self._state.pop("_migratedLegacyState", False):
@@ -3913,11 +3914,67 @@ class DownloadBackend:
         mode, eff_dl, eff_ul = self._evaluate_speed_schedule_locked()
         target_limits = (eff_dl, eff_ul)
         if not force and self._applied_speed_mode == mode and self._applied_speed_limits == target_limits:
+            self._speed_schedule_apply_error = None
             return False
-        self.driver.apply_speed_limits(eff_dl, eff_ul)
+        try:
+            self.driver.apply_speed_limits(eff_dl, eff_ul)
+        except Exception as exc:
+            self._speed_schedule_apply_error = (
+                exc.message
+                if isinstance(exc, SecurityBoundaryError) and exc.message
+                else (str(exc) or "定时限速下发下载引擎失败")
+            )
+            raise
         self._applied_speed_mode = mode
         self._applied_speed_limits = target_limits
+        self._speed_schedule_apply_error = None
         return True
+
+    def _speed_schedule_status_fields_locked(self) -> dict[str, Any]:
+        base_dl = int(self._state["downloadLimitMib"])
+        base_ul = int(self._state["uploadLimitMib"])
+        schedule = copy.deepcopy(
+            self._state.get("speedSchedule")
+            or _default_speed_schedule(base_dl, base_ul)
+        )
+        target_mode, target_dl, target_ul = self._evaluate_speed_schedule_locked()
+        enabled = bool(schedule.get("enabled"))
+        if enabled:
+            confirmed_mode = (
+                self._applied_speed_mode
+                if self._applied_speed_mode in ("default", "alternative")
+                else "default"
+            )
+            confirmed_dl, confirmed_ul = (
+                self._applied_speed_limits
+                if self._applied_speed_limits is not None
+                else (base_dl, base_ul)
+            )
+            if self._speed_schedule_apply_error:
+                sync_status = "error"
+            elif self._applied_speed_mode == target_mode and self._applied_speed_limits == (target_dl, target_ul):
+                sync_status = "synced"
+            else:
+                sync_status = "pending"
+        else:
+            confirmed_mode = "default"
+            confirmed_dl, confirmed_ul = (base_dl, base_ul)
+            sync_status = "error" if self._speed_schedule_apply_error else "synced"
+        return {
+            "speedSchedule": schedule,
+            "activeSpeedMode": confirmed_mode,
+            "effectiveSpeedLimits": {
+                "downloadLimitMib": confirmed_dl,
+                "uploadLimitMib": confirmed_ul,
+            },
+            "scheduledSpeedMode": target_mode,
+            "scheduledSpeedLimits": {
+                "downloadLimitMib": target_dl,
+                "uploadLimitMib": target_ul,
+            },
+            "speedScheduleSyncStatus": sync_status,
+            "speedScheduleError": self._speed_schedule_apply_error,
+        }
 
     def get_status(self, task_filter: str = "all") -> dict[str, Any]:
         if task_filter not in VALID_FILTERS:
@@ -3931,11 +3988,7 @@ class DownloadBackend:
                 else [t for t in all_views if t["category"] == task_filter]
             )
             orphan_tasks = self._detect_orphan_engine_tasks_locked(raise_on_error=False)
-            active_mode, eff_dl, eff_ul = self._evaluate_speed_schedule_locked()
-            schedule = copy.deepcopy(
-                self._state.get("speedSchedule")
-                or _default_speed_schedule(int(self._state["downloadLimitMib"]), int(self._state["uploadLimitMib"]))
-            )
+            schedule_fields = self._speed_schedule_status_fields_locked()
             return {
                 "ok": True,
                 "providerId": self.provider_id,
@@ -3944,12 +3997,7 @@ class DownloadBackend:
                     "downloadLimitMib": int(self._state["downloadLimitMib"]),
                     "uploadLimitMib": int(self._state["uploadLimitMib"]),
                 },
-                "speedSchedule": schedule,
-                "activeSpeedMode": active_mode,
-                "effectiveSpeedLimits": {
-                    "downloadLimitMib": eff_dl,
-                    "uploadLimitMib": eff_ul,
-                },
+                **schedule_fields,
                 "tasks": filtered,
                 "totalCount": len(all_views),
                 "orphanTasks": orphan_tasks,
@@ -3995,6 +4043,7 @@ class DownloadBackend:
                 self.driver.apply_speed_limits(next_dl, next_ul)
                 self._applied_speed_mode = "default"
                 self._applied_speed_limits = (next_dl, next_ul)
+                self._speed_schedule_apply_error = None
             self._state["downloadLimitMib"] = next_dl
             self._state["uploadLimitMib"] = next_ul
             try:
@@ -4029,6 +4078,7 @@ class DownloadBackend:
             prev_schedule = copy.deepcopy(self._state.get("speedSchedule"))
             prev_mode = self._applied_speed_mode
             prev_limits = self._applied_speed_limits
+            prev_error = self._speed_schedule_apply_error
             _, prev_eff_dl, prev_eff_ul = self._evaluate_speed_schedule_locked()
             self._state["speedSchedule"] = validated
             next_mode, next_eff_dl, next_eff_ul = self._evaluate_speed_schedule_locked()
@@ -4036,11 +4086,13 @@ class DownloadBackend:
                 self.driver.apply_speed_limits(next_eff_dl, next_eff_ul)
                 self._applied_speed_mode = next_mode
                 self._applied_speed_limits = (next_eff_dl, next_eff_ul)
+                self._speed_schedule_apply_error = None
                 self._persist_locked()
             except Exception:
                 self._state["speedSchedule"] = prev_schedule
                 self._applied_speed_mode = prev_mode
                 self._applied_speed_limits = prev_limits
+                self._speed_schedule_apply_error = prev_error
                 try:
                     self.driver.apply_speed_limits(prev_eff_dl, prev_eff_ul)
                 except Exception:
@@ -4048,14 +4100,7 @@ class DownloadBackend:
                 raise
             if validated["enabled"]:
                 self._wake_reconciler.set()
-            return {
-                "speedSchedule": copy.deepcopy(validated),
-                "activeSpeedMode": next_mode,
-                "effectiveSpeedLimits": {
-                    "downloadLimitMib": next_eff_dl,
-                    "uploadLimitMib": next_eff_ul,
-                },
-            }
+            return self._speed_schedule_status_fields_locked()
 
     def _enqueue_cancelled_pending_locked(
         self,

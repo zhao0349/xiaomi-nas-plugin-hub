@@ -10,13 +10,17 @@
 
 | 方法与路径 | 输入 | 成功结果 |
 | --- | --- | --- |
-| GET `/api/status` 或 GET `/api/tasks` | 查询 `filter=all\|downloading\|completed\|stopped`，默认 `all` | 同一份对象，含 `providerId, poolReady, speedLimits, tasks, totalCount, orphanTasks, directories, operations`。按 `category` 筛选 `tasks`，`totalCount` 始终是全部本地任务数；仅支持引擎任务列举的驱动会在存在未登记残留任务时返回非空 `orphanTasks`。 |
+| GET `/api/status` 或 GET `/api/tasks` | 查询 `filter=all\|downloading\|completed\|stopped`，默认 `all` | 同一份对象，含 `providerId, poolReady, speedLimits, speedSchedule, activeSpeedMode, effectiveSpeedLimits, scheduledSpeedMode, scheduledSpeedLimits, speedScheduleSyncStatus, speedScheduleError, tasks, totalCount, orphanTasks, directories, operations`。按 `category` 筛选 `tasks`，`totalCount` 始终是全部本地任务数；仅支持引擎任务列举的驱动会在存在未登记残留任务时返回非空 `orphanTasks`。`activeSpeedMode` 与 `effectiveSpeedLimits` 表示引擎当前已确认生效的模式与速率，`scheduledSpeedMode` 与 `scheduledSpeedLimits` 表示按当前 NAS 本地时间计算出的计划目标；跨时段下发失败时 `speedScheduleSyncStatus` 为 `error` 并附带 `speedScheduleError`，不会将未确认的目标速率宣称为已生效。 |
 | GET `/api/directories` | 可选查询 `parent`，默认机主数据根 | `directories: string[]`。可访问时包括当前父目录及其可选的直接子目录，目录项是完整逻辑路径。 |
 | POST `/api/directories/mkdir` | `{parentPath?, name}`，省略父目录使用机主数据根；`name` 为单级目录名 | `path, directories`，分别为创建的目录和刷新的父目录列表。 |
 | POST `/api/tasks` | `{sourceUri, savePath}`。插件支持的链接类型见各自文档 | `task`，其中 `id` 是后续动作使用的工作台任务 ID。 |
+| POST `/api/tasks/batch` | `{sourceUris: string[], savePath}`。单次 1–50 条链接，请求体上限 256 KiB | `createdCount, failedCount, tasks, results`。逐条执行链接校验与入队，单条失败不回滚其余已成功任务；`results` 每项包含 `index, sourceUri, ok` 及 `task` 或 `error, errorCode`。 |
+| POST `/api/tasks/torrent` | `{torrents: [{filename, contentBase64}], savePath}`。单次 1–50 个 `.torrent` 文件，单文件上限 2 MiB、总请求体上限 16 MiB | `createdCount, failedCount, tasks, results`。服务端对每个文件执行深度受限的 bencode 校验并提取 v1 `info_hash`；`results` 按输入顺序返回 `index, filename, ok` 及 `task` 或 `error, errorCode`，调用方应按 `index` 关联本地文件条目而非仅按文件名匹配。 |
 | POST `/api/tasks/action` | `{taskId, action, deleteWithFiles?, expectedCompleted?}`。动作支持 `pause, resume, verify_complete, delete`。删文件标志为布尔值，默认 `false` | 前三种返回 `task`。删除返回 `deletedTaskId`；取消或清理延后时附带 `deferredEngineCancel` 或 `deferredFileCleanup`。若请求删文件，但本次已确定只移除记录，则附带 `fileCleanupSkipped: true`，即使引擎取消仍在排队也不再清理文件。立即清理时若有文件无法核验而被保留，`unverifiedFilesKept` 给出数量。 |
+| POST `/api/tasks/bulk-action` | `{taskIds: string[], action}`。单次 1–50 个任务 ID，动作仅支持 `pause` 或 `resume` | `action, succeededCount, failedCount, tasks, results`。按去重后的 `taskIds` 逐项执行，单条失败不影响其余任务。 |
 | POST `/api/tasks/orphans/clear` | `{deleteTempFiles?}`。布尔值，默认 `false` | 返回 `clearedCount, cleanedFilesCount, tempCleanupSkipped, orphanTasks`。清除引擎中未登记的历史残留任务，并在传入 `deleteTempFiles: true` 且环境安全时一并清理未完成临时分片，同时保留已完成与原有文件。 |
-| POST `/api/limits` | `{downloadLimitMib?, uploadLimitMib?}`。整数 MiB/s，下载 5–500、上传 1–200。省略的方向沿用现值 | `speedLimits: {downloadLimitMib, uploadLimitMib}`。服务先将全局限速提交给引擎。 |
+| POST `/api/limits` | `{downloadLimitMib?, uploadLimitMib?}`。整数 MiB/s，下载 5–500、上传 1–200。省略的方向沿用现值 | `speedLimits: {downloadLimitMib, uploadLimitMib}`。服务保存默认全局限速；当前处于默认时段时立即提交给引擎，处于备用限速时段时仅保存默认值、不覆盖当前生效的备用限速。 |
+| POST `/api/limits/schedule` | `{enabled: boolean, altDownloadLimitMib, altUploadLimitMib, windows: [{day, startHour, endHour}]}`。备用下载 5–500、上传 1–200；`day` 为 `0`（周一）至 `6`（周日），`0 <= startHour < endHour <= 24`，最多 168 条时间窗 | `speedSchedule, activeSpeedMode, effectiveSpeedLimits, scheduledSpeedMode, scheduledSpeedLimits, speedScheduleSyncStatus, speedScheduleError`。**时间语义**：所有时间窗均按 **NAS 宿主机本地时间**（`time.localtime`）判定，与浏览器所在时区无关；启用后后台调谐器在跨整点时段边界时自动切换并下发引擎，服务重启后按当前 NAS 本地时间重新应用。 |
 
 任务字段包括 `id, name, sourceUri, savePath, status, category, engineStatus, percent, serverConfirmedCompleted, totalBytes, downloadedBytes, sizeText, downloadedSizeText, downloadSpeedText, uploadSpeedText, etaText, errorMessage, peersText`。进度是百分数，两个字节数字段以 B 计；`engineStatus` 是引擎报告的状态，可能为空。任务由当前插件登记，列表不用于枚举引擎中的任意外部任务。
 
@@ -53,7 +57,8 @@
 | 错误 | 处理 |
 | --- | --- |
 | 401 `UNAUTHORIZED`、403 `INVALID_CSRF_TOKEN / CROSS_ORIGIN_DENIED` | 通过原工作台入口重新取得当前插件会话。 |
-| `INVALID_FILTER / INVALID_FIELD_TYPE / INVALID_BOOLEAN / INVALID_LIMIT / LIMIT_OUT_OF_RANGE` | 检查查询值、JSON 类型和 MiB/s 范围。 |
+| `INVALID_FILTER / INVALID_FIELD_TYPE / INVALID_BOOLEAN / INVALID_LIMIT / LIMIT_OUT_OF_RANGE / INVALID_SPEED_SCHEDULE` | 检查查询值、JSON 类型、MiB/s 范围与每周限速时间窗格式。 |
+| `INVALID_BATCH_SIZE / BATCH_LIMIT_EXCEEDED / INVALID_TORRENT_FILE / TORRENT_TOO_LARGE` | 检查批量数量（1–50）、单文件 2 MiB 上限与 `.torrent` bencode 结构。 |
 | `INVALID_URI / INVALID_MAGNET_URI / UNSUPPORTED_DOWNLOAD_SCHEME / SSRF_INTERNAL_ADDRESS_DENIED / SSRF_INTERNAL_HOST_DENIED` | 检查链接类型、磁力标识和目标主机。 |
 | `INVALID_PATH / LOCAL_PC_PATH_ON_NAS / INVALID_SUBFOLDER_NAME / DATA_POOL_NOT_READY / DATA_POOL_OWNER_UNKNOWN` | 从目录选择器重新选择机主数据目录，必要时等待池挂载、恢复属主。 |
 | `TASK_NOT_FOUND / DUPLICATE_DOWNLOAD_TASK / TASK_ALREADY_COMPLETED / ENGINE_TASK_PENDING` | 刷新下载列表并使用当前任务 ID；等待元数据解析后再控制任务。 |
