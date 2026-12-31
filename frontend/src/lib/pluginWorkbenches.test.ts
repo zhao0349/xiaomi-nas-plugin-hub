@@ -1555,10 +1555,15 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   assert.match(indexCss, /\.hg-wheel-column\s*\{[^}]*scroll-snap-type:\s*y mandatory;/);
   const pickerTitleRule = indexCss.match(/\.hg-picker-sheet-title\s*\{[^}]*\}/)?.[0] ?? '';
   assert.match(pickerTitleRule, /white-space:\s*nowrap;/);
-  assert.ok(indexCss.includes('.hg-nvr-live-root'));
-  assert.ok(indexCss.includes('.hg-nvr-playback-root'));
-  assert.ok(indexCss.includes('.hg-nvr-cameras-root'));
-  assert.ok(indexCss.includes('.hg-nvr-storage-layout'));
+  const nvrWorkbenchCss = fs.readFileSync(
+    path.resolve(curDir, '../workbenches/nvr/NvrWorkbench.css'),
+    'utf8',
+  );
+  assert.ok(nvrWorkbenchCss.includes('.hg-nvr-live-root'));
+  assert.ok(nvrWorkbenchCss.includes('.hg-nvr-playback-root'));
+  assert.ok(nvrWorkbenchCss.includes('.hg-nvr-cameras-root'));
+  assert.ok(nvrWorkbenchCss.includes('.hg-nvr-storage-layout'));
+  assert.equal(indexCss.includes('.hg-nvr-'), false);
   assert.equal(indexCss.includes('.hg-checkbox-row'), false);
   const ultraNarrowBlock = indexCss.split('@media (max-width: 359px)')[1] ?? '';
   assert.match(ultraNarrowBlock, /\.hg-folder-action-bar \.hg-folder-btn-label,\s*\.hg-folder-create-btn \.hg-folder-btn-label\s*\{\s*display:\s*none;\s*\}/);

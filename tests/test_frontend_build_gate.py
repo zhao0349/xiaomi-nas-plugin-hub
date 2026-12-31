@@ -254,6 +254,72 @@ class FrontendBuildGateTest(unittest.TestCase):
             + "\n".join(violations),
         )
 
+    def test_plugin_css_isolation_and_minification(self) -> None:
+        """Plugin-specific and Hub-Store-only CSS must not leak across bundles, and emitted CSS must be minified."""
+        all_plugin_ids = ("devicemanager", *STANDALONE_WORKBENCH_PLUGIN_IDS)
+        bundle_css: dict[str, str] = {
+            "hub": (REPO_ROOT / "hub" / "web" / "styles.css").read_text(encoding="utf-8"),
+        }
+        for pid in all_plugin_ids:
+            bundle_css[pid] = (REPO_ROOT / "adapters" / pid / "ui" / "styles.css").read_text(encoding="utf-8")
+
+        # Every emitted styles.css must be minified and free of micro-app-breaking comma pseudo-selectors.
+        for owner, css in bundle_css.items():
+            with self.subTest(bundle=owner):
+                self.assertEqual(
+                    _comma_pseudo_lines(css),
+                    [],
+                    f"Emitted styles.css for {owner} contains comma-separated functional pseudo-classes",
+                )
+                self.assertNotIn("/* ===", css, f"Emitted styles.css for {owner} appears unminified")
+                non_empty_lines = [line for line in css.splitlines() if line.strip()]
+                self.assertLessEqual(
+                    len(non_empty_lines),
+                    20,
+                    f"Emitted styles.css for {owner} has {len(non_empty_lines)} lines; expected minified CSS",
+                )
+
+        # Prefix / marker ownership: each marker must exist in its owning bundle(s) and nowhere else.
+        ownership_rules: tuple[tuple[set[str], tuple[str, ...]], ...] = (
+            ({"dockerctl"}, (".hg-docker-", ".hg-docker-container-row", ".hg-docker-topology-card")),
+            ({"qbittorrent", "motrix"}, (".hg-dl-", ".hg-dl-task-card", ".hg-dl-status-badge")),
+            ({"nvr"}, (".hg-nvr-", ".hg-nvr-live-root", ".hg-nvr-playback-root")),
+            (
+                {"devicemanager"},
+                (
+                    ".hg-dm-drives-grid",
+                    ".hg-dm-sensor-columns",
+                    ".hg-dm-freshness-tag",
+                    ".hg-ups-panel",
+                    ".hg-chart-shell",
+                ),
+            ),
+            (
+                {"hub"},
+                (
+                    ".hg-plugin-grid",
+                    ".hg-plugin-card",
+                    ".hg-storage-accordion",
+                    ".managed-plugin-host",
+                ),
+            ),
+        )
+        for allowed_owners, markers in ownership_rules:
+            for owner, css in bundle_css.items():
+                for marker in markers:
+                    if owner in allowed_owners:
+                        self.assertIn(
+                            marker,
+                            css,
+                            f"Expected owning bundle {owner} styles.css to include {marker!r}",
+                        )
+                    else:
+                        self.assertNotIn(
+                            marker,
+                            css,
+                            f"Foreign CSS marker {marker!r} leaked into {owner} styles.css",
+                        )
+
     def test_css_gate_distinguishes_nested_lists_from_chained_selectors(self) -> None:
         self.assertEqual(_comma_pseudo_lines(".a:not(\n :disabled,\n [aria-disabled]) {}"), [1])
         self.assertEqual(_comma_pseudo_lines(".a:has(:not(:disabled), .b) {}"), [1])

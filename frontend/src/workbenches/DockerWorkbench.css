@@ -1,0 +1,177 @@
+/* Docker workbench styles. */
+
+.hg-pill-standby {
+  background: var(--status-standby-bg);
+  color: var(--status-standby-text);
+  border-color: var(--border-hairline);
+}
+
+.hg-docker-container-row {
+  display: grid;
+  grid-template-columns: minmax(260px, 1fr) 176px 268px;
+  align-items: start;
+  gap: 14px 20px;
+}
+
+.hg-docker-container-col-main {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.hg-docker-container-col-main .hg-dm-docker-main {
+  flex: 0 0 auto;
+}
+
+.hg-docker-container-col-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-self: start;
+  padding-top: 2px;
+  min-width: 0;
+}
+
+.hg-docker-container-col-policy {
+  width: 100%;
+  min-width: 0;
+}
+
+.hg-compose-editor-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hg-recessed-code {
+  width: 100%;
+  min-height: 200px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-primary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.6;
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+
+.hg-docker-topology-card {
+  gap: 12px;
+}
+
+.hg-docker-topology-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.hg-docker-topology-head .hg-dm-panel-title-wrap {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.hg-docker-topology-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.hg-docker-topology-item {
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-glass-2);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hg-docker-topology-item.is-system {
+  border-color: rgba(22, 100, 255, 0.28);
+}
+
+.hg-docker-topology-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.hg-docker-topology-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px 8px;
+  flex-wrap: wrap;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.hg-docker-topology-name {
+  max-width: 100%;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hg-docker-topology-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.hg-docker-topology-path {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hg-docker-topology-note {
+  word-break: break-word;
+  color: var(--text-secondary);
+}
+
+.hg-docker-topology-note.is-protected {
+  color: var(--status-system-text);
+  font-weight: 600;
+}
+
+@media (max-width: 960px) {
+  .hg-docker-container-row {
+    grid-template-columns: minmax(0, 1fr) 176px;
+  }
+
+  .hg-docker-container-col-policy {
+    grid-column: 1 / -1;
+    max-width: 340px;
+  }
+}
+
+@media (max-width: 640px) {
+  .hg-docker-container-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+
+  .hg-docker-container-col-policy {
+    max-width: none;
+  }
+}
