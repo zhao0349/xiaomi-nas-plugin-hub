@@ -1027,3 +1027,267 @@ class NvrPreparationFastPathTests(unittest.TestCase):
                 self.assertEqual(self.media._active_playlist_connections, set())
             finally:
                 upstream.shutdown()
+
+    def test_cancelling_queued_preparation_unblocks_cached_preparation_while_vod_holds_workers(self):
+        from hub.services.nvr_media import PLAYLIST_FETCH_WORKERS
+
+        self.engine.db.execute("DELETE FROM recordings")
+        for idx in range(8):
+            start = self.start + timedelta(seconds=idx * 2)
+            end = start + timedelta(seconds=2)
+            self.engine.add(
+                f"vod{idx:02}",
+                self.source,
+                start=start.strftime("%Y-%m-%d %H:%M:%S"),
+                end=end.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+        cached_source = self.source.parent / "cached_window.mp4"
+        cached_source.write_bytes(SAMPLE_MP4)
+        cached_start = self.start + timedelta(seconds=60)
+        cached_end = cached_start + timedelta(seconds=10)
+        self.engine.add(
+            "cached00",
+            cached_source,
+            start=cached_start.strftime("%Y-%m-%d %H:%M:%S"),
+            end=cached_end.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        cached_dir = self.root / "cached_rendition"
+        cached_dir.mkdir(parents=True, exist_ok=True)
+        (cached_dir / "init.mp4").write_bytes(b"init")
+        (cached_dir / "seg0.m4s").write_bytes(b"seg0")
+        (cached_dir / "index.m3u8").write_text(
+            '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:10.000000,\nseg0.m4s\n#EXT-X-ENDLIST\n',
+            encoding="utf-8",
+        )
+
+        gate_lock = threading.Lock()
+        blocked_vod_requests = 0
+        all_workers_occupied = threading.Event()
+        release_vod = threading.Event()
+
+        class BlockingVodUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                nonlocal blocked_vod_requests
+                query = parse_qs(urlsplit(self.path).query)
+                rid = query["recordingId"][0]
+                if rid in {"vod00", "vod01", "vod02", "vod03"}:
+                    with gate_lock:
+                        blocked_vod_requests += 1
+                        if blocked_vod_requests >= PLAYLIST_FETCH_WORKERS:
+                            all_workers_occupied.set()
+                    release_vod.wait(timeout=10)
+                prefix = f"/api/cameras/cam/playback/{rid}/"
+                body = (
+                    f'#EXTM3U\n#EXT-X-MAP:URI="{prefix}init.mp4"\n'
+                    f'#EXTINF:2.000000,\n{prefix}f0-19.m4s\n#EXT-X-ENDLIST\n'
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        orig_vod_mode = self.media._vod_mode
+
+        def fake_vod_mode(audio, codec):
+            if codec == "cached_codec":
+                return "aac"
+            return orig_vod_mode(audio, codec)
+
+        def fake_inspect(path, info=None):
+            if Path(path) == cached_source:
+                return ("cached_codec", 10.0, None)
+            return inspect_original(path, info)
+
+        vod_res = Response()
+        vod_errors = []
+
+        def run_vod():
+            try:
+                self.media.serve(
+                    vod_res,
+                    "/media/vod/cam/playlist.m3u8",
+                    {"from": "2026-01-01T00:00:00Z", "to": "2026-01-01T00:00:20Z"},
+                )
+            except Exception as exc:
+                vod_errors.append(exc)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), BlockingVodUpstream) as upstream:
+            start_test_server(upstream)
+            try:
+                with (
+                    patch.object(
+                        self.media,
+                        "_connection",
+                        side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=15),
+                    ),
+                    patch("hub.services.nvr_media.inspect_original", side_effect=fake_inspect),
+                    patch.object(self.media, "_vod_mode", side_effect=fake_vod_mode),
+                    patch.object(self.media.renditions, "vod", return_value=cached_dir),
+                ):
+                    vod_thread = threading.Thread(target=run_vod)
+                    vod_thread.start()
+                    self.assertTrue(all_workers_occupied.wait(timeout=5))
+
+                    prep_a = self.media.preparations.prepare({
+                        "cameraId": "cam",
+                        "from": "2026-01-01T00:00:00Z",
+                        "to": "2026-01-01T00:00:20Z",
+                    })
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        status_a = self.media.preparations.status(prep_a["jobId"])
+                        if status_a["state"] == "running":
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(status_a["state"], "running")
+
+                    cancel_res = self.media.preparations.cancel(prep_a["jobId"])
+                    self.assertEqual(cancel_res["state"], "cancelled")
+
+                    # While the unrelated VOD still holds all 4 playlist workers,
+                    # a cached-window preparation needing no HTTP must become ready promptly.
+                    prep_b = self.media.preparations.prepare({
+                        "cameraId": "cam",
+                        "from": "2026-01-01T00:01:00Z",
+                        "to": "2026-01-01T00:01:10Z",
+                    })
+                    if prep_b["state"] != "ready":
+                        deadline = time.monotonic() + 2.0
+                        while time.monotonic() < deadline:
+                            prep_b = self.media.preparations.status(prep_b["jobId"])
+                            if prep_b["state"] in ("ready", "failed", "cancelled"):
+                                break
+                            time.sleep(0.01)
+                    self.assertEqual(prep_b["state"], "ready", prep_b)
+                    self.assertEqual([e["recordingId"] for e in prep_b["entries"]], ["cached00"])
+                    self.assertTrue(vod_thread.is_alive())
+
+                    release_vod.set()
+                    vod_thread.join(timeout=10)
+                    self.assertFalse(vod_thread.is_alive())
+                    self.assertEqual(vod_errors, [])
+                    self.assertEqual(vod_res.status, 200)
+                    vod_text = vod_res.wfile.getvalue().decode("utf-8")
+                    for idx in range(8):
+                        self.assertIn(f"vod{idx:02}/init.mp4", vod_text)
+                    self.assertEqual(self.media._active_playlist_connections, set())
+            finally:
+                release_vod.set()
+                upstream.shutdown()
+
+    def test_overlapping_recordings_discard_unused_futures_promptly(self):
+        from hub.services.nvr_media import PLAYLIST_FETCH_WORKERS
+
+        self.engine.db.execute("DELETE FROM recordings")
+        pairs = 32
+        for idx in range(pairs):
+            start = self.start + timedelta(seconds=idx * 2)
+            end = start + timedelta(seconds=2)
+            for suffix in ("a", "b"):
+                self.engine.add(
+                    f"pair{idx:02}_{suffix}",
+                    self.source,
+                    start=start.strftime("%Y-%m-%d %H:%M:%S"),
+                    end=end.strftime("%Y-%m-%d %H:%M:%S"),
+                )
+
+        class OverlapUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                query = parse_qs(urlsplit(self.path).query)
+                rid = query["recordingId"][0]
+                prefix = f"/api/cameras/cam/playback/{rid}/"
+                body = (
+                    f'#EXTM3U\n#EXT-X-MAP:URI="{prefix}init.mp4"\n'
+                    f'#EXTINF:2.000000,\n{prefix}f0-19.m4s\n#EXT-X-ENDLIST\n'
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        orig_playlist_batch = self.media._playlist_batch
+        max_pending = 0
+        discard_calls = 0
+        pending_before_close = []
+
+        def tracked_batch(*args, **kwargs):
+            nonlocal max_pending, discard_calls
+            batch = orig_playlist_batch(*args, **kwargs)
+            orig_submit = batch.submit
+            orig_wait = batch.wait
+            orig_discard = batch.discard
+            orig_close = batch.close
+
+            def wrapped_submit(*s_args, **s_kwargs):
+                nonlocal max_pending
+                handle = orig_submit(*s_args, **s_kwargs)
+                max_pending = max(max_pending, len(batch._pending))
+                return handle
+
+            def wrapped_wait(*w_args, **w_kwargs):
+                nonlocal max_pending
+                res = orig_wait(*w_args, **w_kwargs)
+                max_pending = max(max_pending, len(batch._pending))
+                return res
+
+            def wrapped_discard(handle):
+                nonlocal max_pending, discard_calls
+                if handle is not None:
+                    discard_calls += 1
+                orig_discard(handle)
+                max_pending = max(max_pending, len(batch._pending))
+
+            def wrapped_close():
+                pending_before_close.append(len(batch._pending))
+                orig_close()
+
+            batch.submit = wrapped_submit
+            batch.wait = wrapped_wait
+            batch.discard = wrapped_discard
+            batch.close = wrapped_close
+            return batch
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), OverlapUpstream) as upstream:
+            start_test_server(upstream)
+            try:
+                with (
+                    patch.object(
+                        self.media,
+                        "_connection",
+                        side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=5),
+                    ),
+                    patch.object(self.media, "_playlist_batch", side_effect=tracked_batch),
+                ):
+                    res = self.media.preparations.prepare({
+                        "cameraId": "cam",
+                        "from": "2026-01-01T00:00:00Z",
+                        "to": "2026-01-01T00:02:00Z",
+                    })
+                    if res["state"] != "ready":
+                        res = self._wait_ready(res["jobId"])
+                self.assertEqual(res["state"], "ready", res)
+                self.assertEqual(len(res["entries"]), pairs)
+                self.assertEqual([e["recordingId"] for e in res["entries"]], [f"pair{idx:02}_a" for idx in range(pairs)])
+                self.assertGreater(discard_calls, 0)
+                self.assertLessEqual(max_pending, PLAYLIST_FETCH_WORKERS)
+                self.assertEqual(pending_before_close, [0])
+                deadline = time.monotonic() + 2.0
+                while self.media._active_playlist_connections and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(self.media._active_playlist_connections, set())
+            finally:
+                upstream.shutdown()

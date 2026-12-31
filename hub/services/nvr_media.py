@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import calendar
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import http.client
@@ -383,14 +383,32 @@ class _PlaylistBatchFetcher:
             result, error = self._run_one(cam, rec, item_cancel or cancel)
         else:
             self._pending.discard(handle)
-            if handle.cancelled():
+            try:
+                if cancel is None:
+                    result, error = handle.result()
+                else:
+                    while True:
+                        if cancel.is_set():
+                            handle.cancel()
+                            self.abort()
+                            raise SecurityBoundaryError("NVR_PREPARATION_CANCELLED", "录像准备已取消", 409)
+                        try:
+                            result, error = handle.result(timeout=0.05)
+                            break
+                        except TimeoutError:
+                            continue
+            except CancelledError:
                 result, error = None, SecurityBoundaryError("NVR_PREPARATION_CANCELLED", "录像准备已取消", 409)
-            else:
-                result, error = handle.result()
         if error is not None:
             self.abort()
             raise error
         return result
+
+    def discard(self, handle):
+        if handle is None or isinstance(handle, tuple):
+            return
+        self._pending.discard(handle)
+        handle.cancel()
 
     def fetch_one(self, cam, rec, *, cancel=None):
         result, error = self._run_one(cam, rec, cancel)

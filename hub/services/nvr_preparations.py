@@ -460,6 +460,7 @@ class Preparations:
                     wave_has_audio = window_has_audio
                     wave_has_entries = bool(entries)
                 if previous_end is not None and source_end <= previous_end:
+                    batch.discard(handle)
                     continue
                 can_full_cache = (
                     bool(vod_mode)
@@ -469,6 +470,7 @@ class Preparations:
                 )
                 directory = None
                 if can_full_cache:
+                    batch.discard(handle)
                     if job.continuous:
                         # hls.js needs a fresh MediaSource to switch between video
                         # alone and multiplexed audio/video. G.711 is rendered as AAC
