@@ -11,7 +11,7 @@ import unittest
 import urllib.parse
 from unittest import mock
 
-from hub.services import xiaomi_auth
+from shared import xiaomi_auth
 
 
 ACCOUNT = "https://account.xiaomi.com"

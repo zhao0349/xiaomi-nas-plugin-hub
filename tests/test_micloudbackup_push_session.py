@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 from urllib.parse import urlsplit
 
-from hub.services import xiaomi_auth
+from shared import xiaomi_auth
 from tests.test_micloudbackup_backend import auth
 from tests.test_micloudbackup_captcha_refresh import _headers, _json
 

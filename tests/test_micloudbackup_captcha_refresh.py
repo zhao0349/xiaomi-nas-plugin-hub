@@ -13,7 +13,7 @@ import urllib.parse
 from typing import Any
 from unittest import mock
 
-from hub.services import xiaomi_auth
+from shared import xiaomi_auth
 from tests.test_micloudbackup_backend import auth, mcb_app, service
 
 

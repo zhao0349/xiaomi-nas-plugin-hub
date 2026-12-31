@@ -10,7 +10,7 @@ import threading
 import time
 from urllib.parse import urlencode, urlsplit
 
-from hub.services.xiaomi_auth import (
+from shared.xiaomi_auth import (
     PasswordLoginManager,
     QrLoginManager,
     XiaomiAuthError,

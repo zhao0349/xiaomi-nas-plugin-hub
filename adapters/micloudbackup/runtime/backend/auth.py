@@ -14,7 +14,7 @@ import urllib.request
 import uuid
 from typing import Any, Callable
 
-from hub.services.xiaomi_auth import (
+from shared.xiaomi_auth import (
     ACCOUNT_BASE,
     DEFAULT_UA,
     MAX_CONCURRENT_FLOWS,

@@ -28,7 +28,7 @@ from unittest import mock
 
 import importlib.util
 
-from hub.services import xiaomi_auth
+from shared import xiaomi_auth
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BACKEND_DIR = REPO_ROOT / "adapters" / "micloudbackup" / "runtime" / "backend"

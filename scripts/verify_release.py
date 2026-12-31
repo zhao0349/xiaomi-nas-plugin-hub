@@ -448,7 +448,7 @@ def verify_release_catalog(
                     "sdk_http.py",
                     "backend/app.py",
                     "backend/auth.py",
-                    "_vendor/hub/services/xiaomi_auth.py",
+                    "_vendor/shared/xiaomi_auth.py",
                     "backend/xiaomi_crypto.py",
                     "backend/xiaomi_e2ee.py",
                     "backend/exif.py",
@@ -461,7 +461,7 @@ def verify_release_catalog(
                         raise VerificationError(f"MiCloudBackup runtime missing {name}")
             if pkg_id == "songloft":
                 for name in ("sdk_http.py", "backend/app.py", "backend/engine.py", "backend/songloft_api.py",
-                             "_vendor/hub/services/xiaomi_auth.py"):
+                             "_vendor/shared/xiaomi_auth.py"):
                     if not (stage / "runtime" / name).is_file():
                         raise VerificationError(f"Songloft runtime missing {name}")
                 assets = json.loads((source_root / "upstreams.lock.json").read_bytes())["releaseAssets"]

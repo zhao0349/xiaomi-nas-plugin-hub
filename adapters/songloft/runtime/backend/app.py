@@ -18,7 +18,7 @@ for _sl_cand in _sl_candidates:
             sys.path.insert(0, str(_sl_cand))
         break
 from hub.security import DataPoolSandbox, SecurityBoundaryError
-from hub.services.xiaomi_auth import XiaomiAuthError, log_login_stage
+from shared.xiaomi_auth import XiaomiAuthError, log_login_stage
 try:
     from hub import log_utils as _songloft_log_utils
 except ImportError:  # pragma: no cover - isolated backend test fallback
