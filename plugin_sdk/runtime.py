@@ -108,7 +108,7 @@ def _emit_ext_log(level_prefix: str, plugin_id: str, event: str, **fields: objec
         pass
 
 
-class UnixServer(socketserver.ThreadingMixIn, WSGIServer):
+class ThreadedWSGIServer(socketserver.ThreadingMixIn, WSGIServer):
     # Drain already accepted requests before Python runs backend atexit hooks.
     # systemd imposes the overall stop deadline if a request never finishes.
     daemon_threads = False
@@ -118,6 +118,8 @@ class UnixServer(socketserver.ThreadingMixIn, WSGIServer):
     def verify_request(self, request, client_address):
         return not self.stopping
 
+
+class UnixServer(ThreadedWSGIServer):
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = "localhost", 0
@@ -302,7 +304,28 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
     return application
 
 
-def main():
+def load_backend(root: Path):
+    backend_dir = root / "backend"
+    if not (backend_dir / "app.py").is_file():
+        return None, None, None, None
+    sys.path.insert(0, str(backend_dir))
+    backend_mod = importlib.import_module("app")
+    return (
+        backend_mod.application,
+        getattr(backend_mod, "defer_update", None),
+        getattr(backend_mod, "begin_shutdown", None),
+        getattr(backend_mod, "shutdown", None),
+    )
+
+
+def run_server(
+    plugin_id: str,
+    backend_root: Path,
+    server_factory,
+    *,
+    start_log_fields: dict[str, object] | None = None,
+    on_started=None,
+):
     stopping = False
     server = None
 
@@ -314,26 +337,16 @@ def main():
         if server is not None:
             server.stopping = True
 
-    signal.signal(signal.SIGTERM, request_stop)
-    signal.signal(signal.SIGINT, request_stop)
-    program = Path(__file__).resolve().parent
-    plugin_id = os.environ["XMHUB_PLUGIN_ID"]
-    root = Path(os.environ["XMHUB_PLUGIN_ROOT"])
-    socket_path = Path(os.environ["XMHUB_PLUGIN_SOCKET"])
-    token = (root / "gateway-proxy-token").read_text(encoding="ascii").strip()
-    if not token:
-        raise ValueError("Missing plugin gateway token")
-    backend = None
-    defer_update = None
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, request_stop)
+            except (OSError, ValueError):
+                pass
+
     backend_begin_shutdown = None
     backend_shutdown = None
-    if (program / "backend" / "app.py").is_file():
-        sys.path.insert(0, str(program / "backend"))
-        backend_mod = importlib.import_module("app")
-        backend = backend_mod.application
-        defer_update = getattr(backend_mod, "defer_update", None)
-        backend_begin_shutdown = getattr(backend_mod, "begin_shutdown", None)
-        backend_shutdown = getattr(backend_mod, "shutdown", None)
     began = False
     clean = True
 
@@ -353,29 +366,27 @@ def main():
 
     started = False
     try:
-        app = plugin_application(
-            plugin_id,
-            os.environ["NAS_USER_ID"],
-            token,
-            program / "ui",
-            backend,
-            defer_update=defer_update,
-        )
+        backend, defer_update, backend_begin_shutdown, backend_shutdown = load_backend(backend_root)
         if stopping:
             return
-        if socket_path.is_socket():
-            socket_path.unlink()
-        UnixServer.address_family = socket.AF_UNIX
-        with UnixServer(str(socket_path), Request) as server:
-            socket_path.chmod(0o600)
-            server.set_app(app)
-            _emit_ext_log("<6>", plugin_id, "service_started", unix_socket=True)
+        with server_factory(backend, defer_update) as server:
+            if stopping:
+                server.stopping = True
+                return
+            _emit_ext_log("<6>", plugin_id, "service_started", **(start_log_fields or {}))
             started = True
+            if on_started is not None:
+                on_started(server)
             try:
                 while not stopping:
                     server.handle_request()
+            except KeyboardInterrupt:
+                stopping = True
+                server.stopping = True
             finally:
                 begin_shutdown()
+    except KeyboardInterrupt:
+        stopping = True
     finally:
         begin_shutdown()  # Also handles stop during backend initialization.
         # Requests have drained. Close backend state before Python itself waits
@@ -389,6 +400,44 @@ def main():
                 _emit_ext_log("<3>", plugin_id, "backend_shutdown_failed", exc_type=type(exc).__name__)
         if started:
             _emit_ext_log("<6>" if clean else "<4>", plugin_id, "service_stopped", clean=False if not clean else None)
+
+
+def main():
+    program = Path(__file__).resolve().parent
+    plugin_id = os.environ["XMHUB_PLUGIN_ID"]
+    root = Path(os.environ["XMHUB_PLUGIN_ROOT"])
+    socket_path = Path(os.environ["XMHUB_PLUGIN_SOCKET"])
+    token = (root / "gateway-proxy-token").read_text(encoding="ascii").strip()
+    if not token:
+        raise ValueError("Missing plugin gateway token")
+
+    def create_server(backend, defer_update):
+        app = plugin_application(
+            plugin_id,
+            os.environ["NAS_USER_ID"],
+            token,
+            program / "ui",
+            backend,
+            defer_update=defer_update,
+        )
+        if socket_path.is_socket():
+            socket_path.unlink()
+        UnixServer.address_family = socket.AF_UNIX
+        srv = UnixServer(str(socket_path), Request)
+        try:
+            socket_path.chmod(0o600)
+            srv.set_app(app)
+        except BaseException:
+            srv.server_close()
+            raise
+        return srv
+
+    run_server(
+        plugin_id,
+        program,
+        create_server,
+        start_log_fields={"unix_socket": True},
+    )
 
 
 if __name__ == "__main__":
