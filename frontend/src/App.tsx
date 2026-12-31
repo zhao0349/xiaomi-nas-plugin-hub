@@ -2103,7 +2103,14 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                 );
               })()}
 
-              {marketVisible && <NotificationBell />}
+              {marketVisible && (
+                <NotificationBell
+                  onOpenUpdateCenter={() => {
+                    setUpdateCenterOpen(true);
+                    void fetchUpdates();
+                  }}
+                />
+              )}
 
               <div className="hg-topbar-menu-wrap" ref={hubMenuWrapRef} onBlur={hubMenuKeys.onBlur}>
                 <button

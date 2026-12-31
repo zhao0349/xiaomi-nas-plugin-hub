@@ -205,6 +205,45 @@ export function defaultSelectedTargets(pendingUpdates: ReadonlyArray<UnifiedUpda
     .map((entry) => entry.item.targetKey);
 }
 
+export function collectRetryableBatchTargets(
+  snapshot: UpdateCenterSnapshot | null | undefined,
+): string[] {
+  const batch = snapshot?.batch;
+  if (!snapshot || !batch || batch.items.length === 0) {
+    return [];
+  }
+  const { pendingUpdates } = partitionUpdateItems(snapshot);
+  const eligibleByKey = new Map<string, UnifiedUpdateEntry>();
+  for (const entry of pendingUpdates) {
+    if (entry.item.eligible && !entry.item.ignored) {
+      eligibleByKey.set(entry.item.targetKey, entry);
+    }
+  }
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  for (const item of batch.items) {
+    if (item.status !== 'failed' && item.status !== 'interrupted') {
+      continue;
+    }
+    if (seen.has(item.targetKey) || !eligibleByKey.has(item.targetKey)) {
+      continue;
+    }
+    seen.add(item.targetKey);
+    candidates.push(item.targetKey);
+  }
+  const includesHub = seen.has('hub');
+  return candidates.filter((key) => {
+    const entry = eligibleByKey.get(key);
+    if (!entry) {
+      return false;
+    }
+    if (entry.kind === 'plugin' && entry.item.requiresHubUpgrade && !includesHub) {
+      return false;
+    }
+    return true;
+  });
+}
+
 export function formatIgnoreRuleLabel(rule: UpdateIgnoreRule | null | undefined): string {
   if (!rule) {
     return '';

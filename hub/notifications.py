@@ -63,7 +63,9 @@ ACTIVE_NOTIFICATION_STATUSES = frozenset({"queued", "running"})
 TERMINAL_NOTIFICATION_STATUSES = frozenset({"succeeded", "failed", "interrupted"})
 VALID_NOTIFICATION_STATUSES = ACTIVE_NOTIFICATION_STATUSES | TERMINAL_NOTIFICATION_STATUSES
 VALID_PROGRESS_MODES = frozenset({"determinate", "indeterminate"})
-VALID_ACTION_KINDS = frozenset({"hub_cancel_download", "hub_cancel_batch_update"})
+ACTIVE_ACTION_KINDS = frozenset({"hub_cancel_download", "hub_cancel_batch_update"})
+RECOVERY_ACTION_KINDS = frozenset({"hub_open_update_center"})
+VALID_ACTION_KINDS = ACTIVE_ACTION_KINDS | RECOVERY_ACTION_KINDS
 
 _ID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,96}$")
 _OWNER_ID_RE = re.compile(r"^(?:hub|[a-z0-9][a-z0-9-]{0,63})$")
@@ -231,7 +233,9 @@ def _parse_notification_fields(
         at = _require_clean_str(raw.get("actionTarget"), "actionTarget", required=True, max_len=96)
         if not _ID_RE.fullmatch(at):
             raise NotificationValidationError("actionTarget 格式无效")
-        if status in ACTIVE_NOTIFICATION_STATUSES:
+        if (ak in ACTIVE_ACTION_KINDS and status in ACTIVE_NOTIFICATION_STATUSES) or (
+            ak in RECOVERY_ACTION_KINDS and status in ("failed", "interrupted")
+        ):
             action_kind = ak
             action_target = at
 

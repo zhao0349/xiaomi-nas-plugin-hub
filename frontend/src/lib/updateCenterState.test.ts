@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  collectRetryableBatchTargets,
   computeBatchOverallPercent,
   defaultSelectedTargets,
   formatBatchTerminalToast,
@@ -227,4 +228,83 @@ test('batch progress, summary text, and terminal toast', () => {
     }),
     '批量更新已取消：已完成 1 项，已取消 1 项',
   );
+});
+
+test('collectRetryableBatchTargets filters failed/interrupted eligible items and enforces requiresHubUpgrade', () => {
+  assert.deepEqual(collectRetryableBatchTargets(null), []);
+  assert.deepEqual(collectRetryableBatchTargets(makeSnapshot({ batch: null })), []);
+
+  const makeBatchItem = (
+    targetKey: string,
+    status: BatchUpdateSnapshot['items'][number]['status'],
+  ): BatchUpdateSnapshot['items'][number] => ({
+    targetKey,
+    targetType: targetKey === 'hub' ? 'hub' : 'plugin',
+    targetId: targetKey === 'hub' ? 'hub' : targetKey.replace('plugin:', ''),
+    name: targetKey,
+    sourceId: 'official',
+    sourceName: '内置第一方源',
+    fromVersion: '1.0.0',
+    toVersion: '1.1.0',
+    status,
+    stage: status,
+    detail: '',
+    percent: null,
+    progressMode: 'indeterminate',
+    error: status === 'failed' ? '网络超时' : null,
+  });
+
+  const baseBatch: BatchUpdateSnapshot = {
+    batchId: 'b-retry',
+    status: 'failed',
+    createdAt: 1,
+    updatedAt: 2,
+    finishedAt: 3,
+    cancelRequested: false,
+    currentTarget: null,
+    hubFromVersion: '1.5.0',
+    hubTargetVersion: '1.5.1',
+    items: [
+      makeBatchItem('hub', 'succeeded'),
+      makeBatchItem('plugin:nvr', 'failed'),
+      makeBatchItem('plugin:webdav', 'failed'), // ignored in makeSnapshot()
+      makeBatchItem('plugin:songloft', 'interrupted'), // up-to-date in makeSnapshot()
+    ],
+  };
+
+  // Only plugin:nvr is failed + pending + eligible
+  assert.deepEqual(collectRetryableBatchTargets(makeSnapshot({ batch: baseBatch })), ['plugin:nvr']);
+
+  // Exclude requiresHubUpgrade plugin when hub is NOT in the retry list
+  const snapRequiringHub = makeSnapshot({
+    plugins: makeSnapshot().plugins.map((p) =>
+      p.targetKey === 'plugin:nvr' ? { ...p, requiresHubUpgrade: true } : p,
+    ),
+    batch: baseBatch,
+  });
+  assert.deepEqual(collectRetryableBatchTargets(snapRequiringHub), []);
+
+  // Include requiresHubUpgrade plugin when hub IS in the retry list
+  const snapWithFailedHub = makeSnapshot({
+    plugins: makeSnapshot().plugins.map((p) =>
+      p.targetKey === 'plugin:nvr' ? { ...p, requiresHubUpgrade: true } : p,
+    ),
+    batch: {
+      ...baseBatch,
+      items: [
+        makeBatchItem('hub', 'interrupted'),
+        makeBatchItem('plugin:nvr', 'failed'),
+      ],
+    },
+  });
+  assert.deepEqual(collectRetryableBatchTargets(snapWithFailedHub), ['hub', 'plugin:nvr']);
+
+  // Exclude ineligible failed items
+  const snapIneligible = makeSnapshot({
+    plugins: makeSnapshot().plugins.map((p) =>
+      p.targetKey === 'plugin:nvr' ? { ...p, eligible: false } : p,
+    ),
+    batch: baseBatch,
+  });
+  assert.deepEqual(collectRetryableBatchTargets(snapIneligible), []);
 });

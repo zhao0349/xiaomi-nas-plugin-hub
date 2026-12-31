@@ -9,6 +9,7 @@ import {
   type AutoUpdateConfig,
 } from '../lib/autoUpdateState';
 import {
+  collectRetryableBatchTargets,
   computeBatchOverallPercent,
   defaultSelectedTargets,
   formatIgnoreRuleLabel,
@@ -158,6 +159,10 @@ export function UpdateCenterDialog({
 
   const batch = snapshot?.batch ?? null;
   const activeBatch = isBatchActive(batch);
+  const retryableTargets = useMemo(
+    () => collectRetryableBatchTargets(snapshot),
+    [snapshot],
+  );
   const selectedTargets = eligibleKeys.filter((k) => selectedKeys.has(k));
   const allSelected = eligibleKeys.length > 0 && selectedTargets.length === eligibleKeys.length;
   const someSelected = selectedTargets.length > 0 && !allSelected;
@@ -505,22 +510,63 @@ export function UpdateCenterDialog({
           )}
 
           <ul className="hg-uc-batch-items">
-            {batch.items.map((item) => (
-              <li key={item.targetKey} className="hg-uc-batch-item">
-                <span className="hg-uc-batch-item-name">
-                  <span>{item.name}</span>
-                  <small className="tabular-nums">
-                    {formatVersionTransition(item.fromVersion, item.toVersion)}
-                  </small>
-                </span>
-                <span className={`hg-uc-batch-item-status is-${item.status} tabular-nums`}>
-                  {item.status === 'running' && item.percent != null
-                    ? `${item.stage || '更新中'} ${Math.round(item.percent)}%`
-                    : item.stage || BATCH_STATUS_LABELS[item.status]}
-                </span>
-              </li>
-            ))}
+            {batch.items.map((item) => {
+              const showItemError =
+                (item.status === 'failed' || item.status === 'interrupted') &&
+                Boolean(item.error);
+              return (
+                <li
+                  key={item.targetKey}
+                  className={`hg-uc-batch-item${showItemError ? ' has-error' : ''}`}
+                >
+                  <div className="hg-uc-batch-item-main">
+                    <span className="hg-uc-batch-item-name">
+                      <span>{item.name}</span>
+                      <small className="tabular-nums">
+                        {formatVersionTransition(item.fromVersion, item.toVersion)}
+                      </small>
+                    </span>
+                    <span className={`hg-uc-batch-item-status is-${item.status} tabular-nums`}>
+                      {item.status === 'running' && item.percent != null
+                        ? `${item.stage || '更新中'} ${Math.round(item.percent)}%`
+                        : item.stage || BATCH_STATUS_LABELS[item.status]}
+                    </span>
+                  </div>
+                  {showItemError && (
+                    <div
+                      className="hg-uc-batch-item-error"
+                      data-testid={`hg-uc-batch-error-${item.targetKey}`}
+                    >
+                      {item.error}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
+
+          {!activeBatch && retryableTargets.length > 0 && (
+            <div className="hg-uc-batch-actions">
+              <button
+                type="button"
+                className="hg-btn hg-btn-primary hg-btn-sm"
+                data-testid="hg-uc-retry-failed-btn"
+                disabled={batchBusy || reconnectingHub}
+                onClick={() => triggerBatch(retryableTargets)}
+              >
+                <HyperGlassIcon
+                  name={batchBusy ? 'spinner' : 'refresh'}
+                  size={14}
+                  className={batchBusy ? 'hg-spin' : undefined}
+                />
+                <span>
+                  {retryableTargets.length > 1
+                    ? `重试失败项（${retryableTargets.length}）`
+                    : '重试失败项'}
+                </span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 
