@@ -164,6 +164,7 @@ def validate_backup_rel_path(raw_rel: Any) -> str:
 
 PCBACKUP_STAGING_DIRNAME = ".xiaomi-pcbackup-staging"
 PCBACKUP_VERSIONS_DIRNAME = ".xiaomi-pcbackup-versions"
+PCBACKUP_VERSIONS_INDEX_FILENAME = "index.json"
 RESERVED_PCBACKUP_STAGING_NAMES = frozenset({
     ".pcbackup-staging",
     PCBACKUP_STAGING_DIRNAME,
@@ -971,6 +972,8 @@ class PcBackupBackend:
         if isinstance(loaded, dict):
             for m_path in sorted(self.manifests_dir.iterdir()):
                 if m_path.is_symlink() or not m_path.is_file():
+                    continue
+                if m_path.name.endswith("-versions.json"):
                     continue
                 if m_path.name.endswith("-tombstones.json"):
                     m_jid = m_path.name[: -len("-tombstones.json")]
@@ -2428,6 +2431,9 @@ class PcBackupBackend:
                 "archivedDirDeletes": dict(active_sess_live.get("archivedDirDeletes"))
                 if isinstance(active_sess_live.get("archivedDirDeletes"), dict)
                 else {},
+                "archivedVersions": dict(active_sess_live.get("archivedVersions"))
+                if isinstance(active_sess_live.get("archivedVersions"), dict)
+                else {},
                 "publishedFiles": dict(active_sess_live.get("publishedFiles"))
                 if isinstance(active_sess_live.get("publishedFiles"), dict)
                 else {},
@@ -2639,8 +2645,32 @@ class PcBackupBackend:
                             if stale_tomb is not None:
                                 stale_tomb.unlink(missing_ok=True)
 
-        if not (tombs_dirty or dirty or sess_dirty):
+        versions_dirty = False
+        archived_versions_rec = active_sess.get("archivedVersions")
+        if isinstance(archived_versions_rec, dict) and archived_versions_rec:
+            reconciled_vers: dict[str, dict[str, Any]] = {}
+            existing_vers_map = self._versions.get(job_id) or {}
+            for v_rel, v_rec in archived_versions_rec.items():
+                if not isinstance(v_rel, str) or not isinstance(v_rec, dict):
+                    continue
+                if v_rel not in published_files and v_rel not in archived_deletes:
+                    continue
+                vid = str(v_rec.get("versionId") or "").strip()
+                if not SAFE_VERSION_ID_RE.fullmatch(vid):
+                    continue
+                if any(item.get("versionId") == vid for item in (existing_vers_map.get(v_rel) or [])):
+                    continue
+                if self._version_blob_exists(host_target_root, v_rec):
+                    reconciled_vers[v_rel] = v_rec
+            if reconciled_vers:
+                self._merge_archived_versions_locked(job_id, reconciled_vers)
+                versions_dirty = True
+
+        if not (tombs_dirty or dirty or sess_dirty or versions_dirty):
             return
+        owner_ids = self.sandbox.data_owner_ids() if os.name == "posix" and os.geteuid() == 0 else None
+        if versions_dirty:
+            self._persist_versions_index_locked(job_id, host_target_root, owner_ids=owner_ids)
         updated_tombs = {"files": file_tombs, "dirs": dir_tombs}
         commit_doc_out = self._extract_session_commit_doc(active_sess)
         with self._lock:
@@ -2653,6 +2683,10 @@ class PcBackupBackend:
             if sess_dirty:
                 for ck, cv in commit_doc_out.items():
                     live_sess[ck] = cv
+            if versions_dirty:
+                ver_bytes, ver_count = self._compute_versions_totals(self._versions.get(job_id) or {})
+                job_now["versionArchiveBytes"] = ver_bytes
+                job_now["versionArchiveCount"] = ver_count
         if tombs_dirty:
             self._write_bounded_json(self._tombstones_file(job_id), updated_tombs)
             self._tombstones[job_id] = updated_tombs
@@ -4400,7 +4434,9 @@ class PcBackupBackend:
                             delete_plan[del_rel] = dplan
                             sess_work["deletePlan"] = delete_plan
                             _sync_live_commit_journal()
-                        if versioning_active and del_rel not in archived_versions:
+                        if versioning_active and not self._version_blob_exists(
+                            host_target_root, archived_versions.get(del_rel)
+                        ):
                             ver_rec = self._archive_file_revision_locked(
                                 host_target_root,
                                 existing_file,
@@ -4412,6 +4448,8 @@ class PcBackupBackend:
                             )
                             if ver_rec is not None:
                                 archived_versions[del_rel] = ver_rec
+                                sess_work["archivedVersions"] = archived_versions
+                                _sync_live_commit_journal()
                         os.replace(existing_file, del_target)
                         mutated_on_nas = True
                         working_manifest.pop(del_rel, None)
@@ -4478,14 +4516,13 @@ class PcBackupBackend:
                                 dir_tombs[dir_tomb_rel] = dir_tomb_stat
                                 archived_dir_deletes[dir_tomb_rel] = dir_tomb_stat
                             dest_file = self._verify_safe_subpath(host_target_root, rel, owner_ids)
-                            if versioning_active and rel not in archived_versions:
+                            if versioning_active and not self._version_blob_exists(
+                                host_target_root, archived_versions.get(rel)
+                            ):
                                 prev_existing = self._locate_existing_regular_file_no_symlink(host_target_root, rel)
                                 if prev_existing is not None:
-                                    prev_meta = committed_prev.get(rel)
-                                    prev_sha = (
-                                        str(prev_meta.get("sha256") or "")
-                                        if isinstance(prev_meta, dict)
-                                        else ""
+                                    prev_sha = self._verified_existing_file_sha(
+                                        host_target_root, rel, committed_prev.get(rel)
                                     )
                                     ver_rec = self._archive_file_revision_locked(
                                         host_target_root,
@@ -4493,11 +4530,13 @@ class PcBackupBackend:
                                         rel_path=rel,
                                         generation=max(0, next_gen - 1),
                                         reason="modified",
-                                        expected_sha=prev_sha or None,
+                                        expected_sha=prev_sha,
                                         owner_ids=owner_ids,
                                     )
                                     if ver_rec is not None:
                                         archived_versions[rel] = ver_rec
+                                        sess_work["archivedVersions"] = archived_versions
+                                        _sync_live_commit_journal()
                             promoted_same_fs = False
                             if (
                                 "_stream_atomic_replace" not in self.__dict__
@@ -4604,7 +4643,7 @@ class PcBackupBackend:
                                 {"id": job_id, "retentionPolicy": retention_policy},
                                 host_target_root,
                             )
-                        self._write_bounded_json(self._versions_file(job_id), self._versions.get(job_id) or {})
+                        self._persist_versions_index_locked(job_id, host_target_root, owner_ids=owner_ids)
                 except (OSError, SecurityBoundaryError):
                     try:
                         _sync_live_commit_journal()
@@ -4952,7 +4991,6 @@ class PcBackupBackend:
                 if SAFE_STATE_ID_RE.fullmatch(job_id):
                     self._manifest_file(job_id).unlink(missing_ok=True)
                     self._tombstones_file(job_id).unlink(missing_ok=True)
-                    self._versions_file(job_id).unlink(missing_ok=True)
                     self._unlink_manifest_delta_locked(job_id)
                 return {"ok": True, "deletedJobId": job_id}
 
@@ -5148,6 +5186,79 @@ class PcBackupBackend:
                 pass
         return versions_root
 
+    def _version_blob_exists(self, host_target_root: Path, rec: Any) -> bool:
+        if not isinstance(rec, dict):
+            return False
+        blob_name = str(rec.get("blobName") or "").strip()
+        if not blob_name.endswith(".ver"):
+            return False
+        if not SAFE_VERSION_ID_RE.fullmatch(blob_name[:-4]):
+            return False
+        versions_dir = self._verify_existing_versions_dir(host_target_root)
+        if versions_dir is None:
+            return False
+        cand = versions_dir / blob_name
+        try:
+            st = os.lstat(cand)
+        except OSError:
+            return False
+        return (not stat.S_ISLNK(st.st_mode)) and stat.S_ISREG(st.st_mode)
+
+    def _verified_existing_file_sha(
+        self,
+        host_target_root: Path,
+        rel_path: str,
+        prev_meta: Any,
+    ) -> str | None:
+        if not isinstance(prev_meta, dict):
+            return None
+        prev_size = _safe_int(prev_meta.get("size"), None)
+        prev_sha = str(prev_meta.get("sha256") or "").strip().lower()
+        if prev_size is None or prev_size < 0 or not SHA256_HEX_RE.fullmatch(prev_sha):
+            return None
+        verified = self._verify_target_regular_file(
+            host_target_root,
+            rel_path,
+            prev_size,
+            prev_sha,
+            prev_meta.get("nasStat"),
+        )
+        return prev_sha if verified is not None else None
+
+    def _persist_versions_index_locked(
+        self,
+        job_id: str,
+        host_target_root: Path | None,
+        owner_ids: tuple[int, int] | None = None,
+    ) -> None:
+        versions_map = self._versions.get(job_id) or {}
+        self._write_bounded_json(self._versions_file(job_id), versions_map)
+        if host_target_root is None:
+            return
+        versions_dir = (
+            self._ensure_versions_dir(host_target_root, owner_ids=owner_ids)
+            if versions_map
+            else self._verify_existing_versions_dir(host_target_root)
+        )
+        if versions_dir is None:
+            return
+        readable_index = {
+            "schemaVersion": 1,
+            "jobId": job_id,
+            "files": versions_map,
+        }
+        index_path = versions_dir / PCBACKUP_VERSIONS_INDEX_FILENAME
+        self._write_bounded_json(index_path, readable_index)
+        if owner_ids is not None:
+            try:
+                fd = os.open(index_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    os.fchown(fd, *owner_ids)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+
     def _archive_file_revision_locked(
         self,
         host_target_root: Path,
@@ -5230,12 +5341,14 @@ class PcBackupBackend:
                     raise
                 os.close(wfd)
                 os.replace(tmp_blob, dest_blob)
-                if not sha_hex:
-                    sha_hex = hasher.hexdigest()
+                sha_hex = hasher.hexdigest()
             finally:
                 os.close(rfd)
-        elif not sha_hex:
-            sha_hex = self._stream_verify_part_file(dest_blob, size)
+        else:
+            dest_st = os.lstat(dest_blob)
+            size = int(dest_st.st_size)
+            if not sha_hex:
+                sha_hex = self._stream_verify_part_file(dest_blob, size)
 
         return {
             "versionId": version_id,
@@ -5341,12 +5454,15 @@ class PcBackupBackend:
                 try:
                     _, host_target_root = self.sandbox.normalize_logical_and_host_path(nas_target_path)
                     if host_target_root.exists() and not host_target_root.is_symlink() and host_target_root.is_dir():
+                        owner_ids = (
+                            self.sandbox.data_owner_ids() if os.name == "posix" and os.geteuid() == 0 else None
+                        )
                         pruned_count = self._prune_versions_locked(
                             {"id": job_id, "retentionPolicy": validated},
                             host_target_root,
                         )
                         if pruned_count > 0:
-                            self._write_bounded_json(self._versions_file(job_id), self._versions.get(job_id) or {})
+                            self._persist_versions_index_locked(job_id, host_target_root, owner_ids=owner_ids)
                 except SecurityBoundaryError:
                     pass
             with self._lock:
@@ -5696,132 +5812,152 @@ class PcBackupBackend:
                 nas_target_path = str(job["nasTargetPath"])
                 policy = normalize_retention_policy(job.get("retentionPolicy"))
                 cur_gen = _safe_int(job.get("manifestGeneration"), 0) or 0
-            self.sandbox.ensure_pool_ready()
-            norm_job_root, host_target_root = self.sandbox.ensure_host_dir(nas_target_path)
-            source_path, resolved_vid, expected_sha = self._resolve_source_file_locked(
-                job_id, host_target_root, norm_rel, version_id
-            )
-            if mode == "original" and resolved_vid == "current":
-                raise SecurityBoundaryError(
-                    "INVALID_RESTORE_TARGET",
-                    "当前版本已位于原备份路径，请选择历史版本或指定其他 NAS 恢复目录",
-                    int(HTTPStatus.BAD_REQUEST),
+                committed_prev = dict(self._manifests.get(job_id) or {})
+                tombs_doc = self._normalize_tombstones_doc(self._tombstones.get(job_id))
+            with self._heavy_io_sem:
+                self.sandbox.ensure_pool_ready()
+                norm_job_root, host_target_root = self.sandbox.ensure_host_dir(nas_target_path)
+                source_path, resolved_vid, expected_sha = self._resolve_source_file_locked(
+                    job_id, host_target_root, norm_rel, version_id
                 )
-            src_st = os.lstat(source_path)
-            if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISREG(src_st.st_mode):
-                raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝从符号链接或非常规文件恢复")
-            src_size = int(src_st.st_size)
-            self.sandbox.assert_pool_space_available(src_size)
-            actual_sha = self._stream_verify_part_file(source_path, src_size)
-            if expected_sha and actual_sha != expected_sha:
-                raise SecurityBoundaryError(
-                    "CHECKSUM_MISMATCH",
-                    "待恢复文件的 SHA-256 校验未通过",
-                    int(HTTPStatus.CONFLICT),
-                )
+                if mode == "original" and resolved_vid == "current":
+                    raise SecurityBoundaryError(
+                        "INVALID_RESTORE_TARGET",
+                        "当前版本已位于原备份路径，请选择历史版本或指定其他 NAS 恢复目录",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                src_st = os.lstat(source_path)
+                if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISREG(src_st.st_mode):
+                    raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝从符号链接或非常规文件恢复")
+                src_size = int(src_st.st_size)
+                self.sandbox.assert_pool_space_available(src_size)
+                actual_sha = self._stream_verify_part_file(source_path, src_size)
+                if expected_sha and actual_sha != expected_sha:
+                    raise SecurityBoundaryError(
+                        "CHECKSUM_MISMATCH",
+                        "待恢复文件的 SHA-256 校验未通过",
+                        int(HTTPStatus.CONFLICT),
+                    )
 
-            owner_ids = self.sandbox.data_owner_ids() if os.name == "posix" and os.geteuid() == 0 else None
-            if mode == "original":
-                dest_file = self._verify_safe_subpath(host_target_root, norm_rel, owner_ids)
-                versions_updated = False
-                if policy["mode"] != "off":
-                    prev_existing = self._locate_existing_regular_file_no_symlink(host_target_root, norm_rel)
-                    if prev_existing is not None:
-                        prev_meta = (self._manifests.get(job_id) or {}).get(norm_rel)
-                        prev_sha = str(prev_meta.get("sha256") or "") if isinstance(prev_meta, dict) else ""
-                        ver_rec = self._archive_file_revision_locked(
-                            host_target_root,
-                            prev_existing,
-                            rel_path=norm_rel,
-                            generation=cur_gen,
-                            reason="pre_restore",
-                            expected_sha=prev_sha or None,
+                owner_ids = self.sandbox.data_owner_ids() if os.name == "posix" and os.geteuid() == 0 else None
+                if mode == "original":
+                    dest_file = self._verify_safe_subpath(host_target_root, norm_rel, owner_ids)
+                    pre_restore_rec: dict[str, Any] | None = None
+                    if policy["mode"] != "off":
+                        prev_existing = self._locate_existing_regular_file_no_symlink(host_target_root, norm_rel)
+                        if prev_existing is not None:
+                            prev_sha = self._verified_existing_file_sha(
+                                host_target_root, norm_rel, committed_prev.get(norm_rel)
+                            )
+                            pre_restore_rec = self._archive_file_revision_locked(
+                                host_target_root,
+                                prev_existing,
+                                rel_path=norm_rel,
+                                generation=cur_gen,
+                                reason="pre_restore",
+                                expected_sha=prev_sha,
+                                owner_ids=owner_ids,
+                            )
+
+                    try:
+                        self._stream_atomic_replace(
+                            source_path,
+                            dest_file,
+                            src_size,
+                            actual_sha,
                             owner_ids=owner_ids,
+                            unlink_part=False,
                         )
-                        if ver_rec is not None:
-                            self._merge_archived_versions_locked(job_id, {norm_rel: ver_rec})
+                    except Exception:
+                        if pre_restore_rec is not None:
+                            self._unlink_version_blob_safe(
+                                self._verify_existing_versions_dir(host_target_root),
+                                str(pre_restore_rec.get("blobName") or ""),
+                            )
+                        raise
+
+                    dest_st = os.lstat(dest_file)
+                    stat_vec = [
+                        int(dest_st.st_ino),
+                        int(dest_st.st_mtime_ns),
+                        int(getattr(dest_st, "st_ctime_ns", dest_st.st_mtime_ns)),
+                    ]
+                    self._persist_commit_manifest(
+                        job_id,
+                        committed_prev,
+                        {norm_rel: {"size": src_size, "sha256": actual_sha}},
+                        {norm_rel: stat_vec},
+                        {norm_rel},
+                        batch=True,
+                    )
+                    owned_tomb = tombs_doc["files"].pop(norm_rel, None)
+                    if isinstance(owned_tomb, dict):
+                        if isinstance(owned_tomb.get("path"), str):
+                            stale_del = self._locate_existing_regular_file_no_symlink(
+                                host_target_root, str(owned_tomb["path"])
+                            )
+                            if stale_del is not None and self._lstat_matches_file_tombstone(
+                                stale_del, owned_tomb.get("stat")
+                            ):
+                                stale_del.unlink(missing_ok=True)
+                        self._tombstones[job_id] = tombs_doc
+                        self._write_bounded_json(self._tombstones_file(job_id), tombs_doc)
+
+                    versions_updated = False
+                    if pre_restore_rec is not None:
+                        self._merge_archived_versions_locked(job_id, {norm_rel: pre_restore_rec})
+                        if policy["mode"] != "off":
                             self._prune_versions_locked(
                                 {"id": job_id, "retentionPolicy": policy},
                                 host_target_root,
                             )
-                            self._write_bounded_json(self._versions_file(job_id), self._versions.get(job_id) or {})
-                            versions_updated = True
+                        self._persist_versions_index_locked(job_id, host_target_root, owner_ids=owner_ids)
+                        versions_updated = True
 
-                self._stream_atomic_replace(
-                    source_path,
-                    dest_file,
-                    src_size,
-                    actual_sha,
-                    owner_ids=owner_ids,
-                    unlink_part=False,
-                )
-                dest_st = os.lstat(dest_file)
-                stat_vec = [
-                    int(dest_st.st_ino),
-                    int(dest_st.st_mtime_ns),
-                    int(getattr(dest_st, "st_ctime_ns", dest_st.st_mtime_ns)),
-                ]
-                manifest = dict(self._manifests.get(job_id) or {})
-                manifest[norm_rel] = {"size": src_size, "sha256": actual_sha, "nasStat": stat_vec}
-                self._write_manifest_snapshot_locked(job_id, manifest)
-                self._manifests[job_id] = manifest
-                tombs_doc = self._normalize_tombstones_doc(self._tombstones.get(job_id))
-                owned_tomb = tombs_doc["files"].pop(norm_rel, None)
-                if isinstance(owned_tomb, dict):
-                    if isinstance(owned_tomb.get("path"), str):
-                        stale_del = self._locate_existing_regular_file_no_symlink(
-                            host_target_root, str(owned_tomb["path"])
+                    with self._lock:
+                        job = self._find_job_locked(job_id)
+                        if versions_updated:
+                            ver_bytes, ver_count = self._compute_versions_totals(self._versions.get(job_id) or {})
+                            job["versionArchiveBytes"] = ver_bytes
+                            job["versionArchiveCount"] = ver_count
+                            self._persist_locked()
+                        job_view = self._public_job_view(job)
+                    restored_logical = f"{norm_job_root}/{norm_rel}"
+                else:
+                    raw_target_dir = (target_dir or "").strip()
+                    if not raw_target_dir:
+                        raise SecurityBoundaryError(
+                            "TARGET_DIR_REQUIRED",
+                            "请选择有效的 NAS 恢复目标目录",
+                            int(HTTPStatus.BAD_REQUEST),
                         )
-                        if stale_del is not None and self._lstat_matches_file_tombstone(
-                            stale_del, owned_tomb.get("stat")
-                        ):
-                            stale_del.unlink(missing_ok=True)
-                    self._tombstones[job_id] = tombs_doc
-                    self._write_bounded_json(self._tombstones_file(job_id), tombs_doc)
-                with self._lock:
-                    job = self._find_job_locked(job_id)
-                    if versions_updated:
-                        ver_bytes, ver_count = self._compute_versions_totals(self._versions.get(job_id) or {})
-                        job["versionArchiveBytes"] = ver_bytes
-                        job["versionArchiveCount"] = ver_count
-                    self._persist_locked()
-                    job_view = self._public_job_view(job)
-                restored_logical = f"{norm_job_root}/{norm_rel}"
-            else:
-                raw_target_dir = (target_dir or "").strip()
-                if not raw_target_dir:
-                    raise SecurityBoundaryError(
-                        "TARGET_DIR_REQUIRED",
-                        "请选择有效的 NAS 恢复目标目录",
-                        int(HTTPStatus.BAD_REQUEST),
-                    )
-                norm_dest_dir, host_dest_dir = self.sandbox.ensure_host_dir(raw_target_dir)
-                dest_owner_ids = owner_ids
-                base_name = PurePosixPath(norm_rel).name
-                dest_name = base_name
-                cand = host_dest_dir / dest_name
-                if cand.exists() or cand.is_symlink():
-                    stem = Path(base_name).stem
-                    suffix = Path(base_name).suffix
-                    ts_tag = int(self.wall_clock())
-                    dest_name = f"{stem}.restored-{ts_tag}{suffix}"
+                    norm_dest_dir, host_dest_dir = self.sandbox.ensure_host_dir(raw_target_dir)
+                    dest_owner_ids = owner_ids
+                    base_name = PurePosixPath(norm_rel).name
+                    dest_name = base_name
                     cand = host_dest_dir / dest_name
-                    while cand.exists() or cand.is_symlink():
-                        dest_name = f"{stem}.restored-{ts_tag}-{secrets.token_hex(3)}{suffix}"
+                    if cand.exists() or cand.is_symlink():
+                        stem = Path(base_name).stem
+                        suffix = Path(base_name).suffix
+                        ts_tag = int(self.wall_clock())
+                        dest_name = f"{stem}.restored-{ts_tag}{suffix}"
                         cand = host_dest_dir / dest_name
-                dest_file = self._verify_safe_subpath(host_dest_dir, dest_name, dest_owner_ids)
-                self._stream_atomic_replace(
-                    source_path,
-                    dest_file,
-                    src_size,
-                    actual_sha,
-                    owner_ids=dest_owner_ids,
-                    unlink_part=False,
-                )
-                with self._lock:
-                    job = self._find_job_locked(job_id)
-                    job_view = self._public_job_view(job)
-                restored_logical = f"{norm_dest_dir}/{dest_name}"
+                        while cand.exists() or cand.is_symlink():
+                            dest_name = f"{stem}.restored-{ts_tag}-{secrets.token_hex(3)}{suffix}"
+                            cand = host_dest_dir / dest_name
+                    dest_file = self._verify_safe_subpath(host_dest_dir, dest_name, dest_owner_ids)
+                    self._stream_atomic_replace(
+                        source_path,
+                        dest_file,
+                        src_size,
+                        actual_sha,
+                        owner_ids=dest_owner_ids,
+                        unlink_part=False,
+                    )
+                    with self._lock:
+                        job = self._find_job_locked(job_id)
+                        job_view = self._public_job_view(job)
+                    restored_logical = f"{norm_dest_dir}/{dest_name}"
 
             return {
                 "ok": True,

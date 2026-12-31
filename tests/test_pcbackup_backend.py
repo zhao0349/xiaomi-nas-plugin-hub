@@ -1442,6 +1442,311 @@ class PcBackupBackendTest(unittest.TestCase):
             self.assertEqual(loaded["retentionPolicy"]["mode"], "off")
             self.assertEqual(loaded["versionArchiveCount"], 0)
 
+    def test_restore_in_place_with_max_versions_one_preserves_source_and_uses_delta(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir = root / "state"
+            b = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            jid = b.create_job(
+                pc_name="MaxOne",
+                source_path=r"D:\MaxOne",
+                nas_target_path="/nas/pool0/u10001/data/MaxOne",
+                retention_policy={"mode": "count", "maxVersions": 1},
+            )["id"]
+            host_root = pool_mount / "u10001" / "data" / "MaxOne"
+
+            def _sync_batch(rel: str, data: bytes) -> None:
+                sha = hashlib.sha256(data).hexdigest()
+                plan = b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[{"relPath": rel, "size": len(data), "sha256": sha}],
+                    mode="batch",
+                )
+                sid = plan["sessionId"]
+                if rel in plan["uploadPaths"]:
+                    b.upload_chunk(
+                        job_id=jid,
+                        session_id=sid,
+                        rel_path=rel,
+                        offset=0,
+                        chunk_bytes=data,
+                        file_sha256=sha,
+                    )
+                b.commit_incremental_sync(job_id=jid, session_id=sid)
+
+            _sync_batch("notes.txt", b"version-A")
+            _sync_batch("notes.txt", b"version-B")
+
+            vers_before = b.list_file_versions(job_id=jid, rel_path="notes.txt")
+            self.assertEqual(len(vers_before["versions"]), 1)
+            vid_a = vers_before["versions"][0]["versionId"]
+            self.assertEqual(vers_before["versions"][0]["sha256"], hashlib.sha256(b"version-A").hexdigest())
+
+            # 1) Simulated failure during publish must NOT lose source version A or leave orphan pre_restore blob
+            orig_replace = b._stream_atomic_replace
+
+            def _fail_replace(*args: Any, **kwargs: Any) -> None:
+                raise OSError("simulated publish failure")
+
+            b._stream_atomic_replace = _fail_replace  # type: ignore[method-assign]
+            try:
+                with self.assertRaises(OSError):
+                    b.restore_file_version(
+                        job_id=jid,
+                        rel_path="notes.txt",
+                        version_id=vid_a,
+                        target_mode="original",
+                    )
+            finally:
+                b._stream_atomic_replace = orig_replace  # type: ignore[method-assign]
+
+            vers_after_fail = b.list_file_versions(job_id=jid, rel_path="notes.txt")
+            self.assertEqual(len(vers_after_fail["versions"]), 1)
+            self.assertEqual(vers_after_fail["versions"][0]["versionId"], vid_a)
+            self.assertTrue(vers_after_fail["versions"][0]["available"])
+            ver_blobs_after_fail = list((host_root / ".xiaomi-pcbackup-versions").glob("*.ver"))
+            self.assertEqual(len(ver_blobs_after_fail), 1)
+            self.assertEqual((host_root / "notes.txt").read_bytes(), b"version-B")
+
+            # 2) Real in-place restore succeeds, archives B as pre_restore, prunes old A.ver AFTER publish,
+            #    and persists manifest via delta journal (not full snapshot bypass)
+            delta_path = b._manifest_delta_file(jid)
+            delta_before = delta_path.stat().st_size if delta_path.exists() else 0
+            res = b.restore_file_version(
+                job_id=jid,
+                rel_path="notes.txt",
+                version_id=vid_a,
+                target_mode="original",
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual((host_root / "notes.txt").read_bytes(), b"version-A")
+            self.assertEqual(res["job"]["versionArchiveCount"], 1)
+            self.assertGreater(delta_path.stat().st_size, delta_before)
+
+            vers_after = b.list_file_versions(job_id=jid, rel_path="notes.txt")
+            self.assertEqual(len(vers_after["versions"]), 1)
+            self.assertEqual(vers_after["versions"][0]["reason"], "pre_restore")
+            self.assertEqual(vers_after["versions"][0]["sha256"], hashlib.sha256(b"version-B").hexdigest())
+            self.assertTrue(vers_after["versions"][0]["available"])
+
+    def test_archive_records_actual_content_when_nas_file_modified_externally(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir = root / "state"
+            b = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            jid = b.create_job(
+                pc_name="DriftPC",
+                source_path=r"D:\Drift",
+                nas_target_path="/nas/pool0/u10001/data/Drift",
+                retention_policy={"mode": "count", "maxVersions": 5},
+            )["id"]
+            host_root = pool_mount / "u10001" / "data" / "Drift"
+
+            def _sync_batch(rel: str, data: bytes) -> None:
+                sha = hashlib.sha256(data).hexdigest()
+                plan = b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[{"relPath": rel, "size": len(data), "sha256": sha}],
+                    mode="batch",
+                )
+                sid = plan["sessionId"]
+                if rel in plan["uploadPaths"]:
+                    b.upload_chunk(
+                        job_id=jid,
+                        session_id=sid,
+                        rel_path=rel,
+                        offset=0,
+                        chunk_bytes=data,
+                        file_sha256=sha,
+                    )
+                b.commit_incremental_sync(job_id=jid, session_id=sid)
+
+            # Initial backup writes "111"
+            _sync_batch("doc.txt", b"111")
+            # User edits the file directly on NAS to "NAS"
+            (host_root / "doc.txt").write_bytes(b"NAS")
+            # PC commits "222"
+            _sync_batch("doc.txt", b"222")
+
+            vers = b.list_file_versions(job_id=jid, rel_path="doc.txt")["versions"]
+            self.assertEqual(len(vers), 1)
+            self.assertEqual(vers[0]["sha256"], hashlib.sha256(b"NAS").hexdigest())
+            self.assertEqual(vers[0]["size"], 3)
+
+            # Restoring the archived NAS-edited version succeeds without 409 CHECKSUM_MISMATCH
+            restored = b.restore_file_version(
+                job_id=jid,
+                rel_path="doc.txt",
+                version_id=vers[0]["versionId"],
+                target_mode="original",
+            )
+            self.assertTrue(restored["ok"])
+            self.assertEqual((host_root / "doc.txt").read_bytes(), b"NAS")
+
+    def test_delete_job_unbinds_only_and_off_retention_preserves_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir = root / "state"
+            b = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            jid = b.create_job(
+                pc_name="LifePC",
+                source_path=r"D:\Life",
+                nas_target_path="/nas/pool0/u10001/data/Life",
+                retention_policy={"mode": "count", "maxVersions": 5},
+            )["id"]
+            host_root = pool_mount / "u10001" / "data" / "Life"
+
+            def _sync_batch(rel: str, data: bytes) -> None:
+                sha = hashlib.sha256(data).hexdigest()
+                plan = b.plan_incremental_sync(
+                    job_id=jid,
+                    files=[{"relPath": rel, "size": len(data), "sha256": sha}],
+                    mode="batch",
+                )
+                sid = plan["sessionId"]
+                if rel in plan["uploadPaths"]:
+                    b.upload_chunk(
+                        job_id=jid,
+                        session_id=sid,
+                        rel_path=rel,
+                        offset=0,
+                        chunk_bytes=data,
+                        file_sha256=sha,
+                    )
+                b.commit_incremental_sync(job_id=jid, session_id=sid)
+
+            _sync_batch("sub/report.txt", b"v1-data")
+            _sync_batch("sub/report.txt", b"v2-data")
+
+            # Turning retention OFF must NOT purge existing archived versions
+            upd = b.update_job_retention(job_id=jid, retention_policy={"mode": "off"})
+            self.assertEqual(upd["prunedCount"], 0)
+            self.assertEqual(upd["job"]["versionArchiveCount"], 1)
+            # Subsequent commit while OFF does not archive new versions, but preserves existing history
+            _sync_batch("sub/report.txt", b"v3-data")
+            vers = b.list_file_versions(job_id=jid, rel_path="sub/report.txt")["versions"]
+            self.assertEqual(len(vers), 1)
+            self.assertEqual(vers[0]["sha256"], hashlib.sha256(b"v1-data").hexdigest())
+
+            # Deleting job only unbinds it; preserves active files, .ver blobs, readable index.json, and versions file
+            versions_state_file = b._versions_file(jid)
+            nas_index_file = host_root / ".xiaomi-pcbackup-versions" / "index.json"
+            self.assertTrue(versions_state_file.is_file())
+            self.assertTrue(nas_index_file.is_file())
+
+            b.mutate_job(job_id=jid, action="delete")
+            self.assertEqual(b.list_jobs(), [])
+            self.assertEqual((host_root / "sub" / "report.txt").read_bytes(), b"v3-data")
+            self.assertTrue(versions_state_file.is_file())
+            self.assertTrue(nas_index_file.is_file())
+            readable_idx = json.loads(nas_index_file.read_text(encoding="utf-8"))
+            self.assertIn("sub/report.txt", readable_idx["files"])
+            blob_name = readable_idx["files"]["sub/report.txt"][0]["blobName"]
+            self.assertEqual((host_root / ".xiaomi-pcbackup-versions" / blob_name).read_bytes(), b"v1-data")
+
+            # Restarting backend must NOT delete preserved versions mapping file
+            PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            self.assertTrue(versions_state_file.is_file())
+            self.assertTrue(nas_index_file.is_file())
+
+    def test_batch_commit_interrupted_after_publish_recovers_archived_version_on_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            state_dir = root / "state"
+            b1 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            jid = b1.create_job(
+                pc_name="CrashPC",
+                source_path=r"D:\Crash",
+                nas_target_path="/nas/pool0/u10001/data/Crash",
+                retention_policy={"mode": "count", "maxVersions": 5},
+            )["id"]
+            host_root = pool_mount / "u10001" / "data" / "Crash"
+
+            # Commit initial file A
+            sha_a = hashlib.sha256(b"payload-A").hexdigest()
+            p1 = b1.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "item.bin", "size": len(b"payload-A"), "sha256": sha_a}],
+                mode="batch",
+            )
+            b1.upload_chunk(
+                job_id=jid,
+                session_id=p1["sessionId"],
+                rel_path="item.bin",
+                offset=0,
+                chunk_bytes=b"payload-A",
+                file_sha256=sha_a,
+            )
+            b1.commit_incremental_sync(job_id=jid, session_id=p1["sessionId"])
+
+            # Plan & upload B, then simulate crash between NAS publish and metadata confirmation
+            sha_b = hashlib.sha256(b"payload-B").hexdigest()
+            p2 = b1.plan_incremental_sync(
+                job_id=jid,
+                files=[{"relPath": "item.bin", "size": len(b"payload-B"), "sha256": sha_b}],
+                mode="batch",
+            )
+            sid2 = p2["sessionId"]
+            b1.upload_chunk(
+                job_id=jid,
+                session_id=sid2,
+                rel_path="item.bin",
+                offset=0,
+                chunk_bytes=b"payload-B",
+                file_sha256=sha_b,
+            )
+
+            orig_persist_manifest = b1._persist_commit_manifest
+
+            def _crash_after_publish(*args: Any, **kwargs: Any) -> None:
+                raise OSError("simulated interruption between publish and metadata confirmation")
+
+            b1._persist_commit_manifest = _crash_after_publish  # type: ignore[method-assign]
+            try:
+                with self.assertRaises(OSError):
+                    b1.commit_incremental_sync(job_id=jid, session_id=sid2)
+            finally:
+                b1._persist_commit_manifest = orig_persist_manifest  # type: ignore[method-assign]
+
+            # File B is already published on NAS and A.ver is on disk
+            self.assertEqual((host_root / "item.bin").read_bytes(), b"payload-B")
+            ver_blobs_before = list((host_root / ".xiaomi-pcbackup-versions").glob("*.ver"))
+            self.assertEqual(len(ver_blobs_before), 1)
+
+            # Restart backend from disk and retry the SAME session
+            b2 = PcBackupBackend(state_dir=state_dir, pool_mount=pool_mount, owner_id="u10001")
+            commit_res = b2.commit_incremental_sync(job_id=jid, session_id=sid2)
+            self.assertTrue(commit_res["ok"])
+            self.assertEqual(commit_res["job"]["versionArchiveCount"], 1)
+            self.assertEqual(commit_res["job"]["versionArchiveBytes"], len(b"payload-A"))
+
+            vers = b2.list_file_versions(job_id=jid, rel_path="item.bin")["versions"]
+            self.assertEqual(len(vers), 1)
+            self.assertEqual(vers[0]["sha256"], sha_a)
+            self.assertTrue(vers[0]["available"])
+            # Must NOT duplicate the .ver blob
+            ver_blobs_after = list((host_root / ".xiaomi-pcbackup-versions").glob("*.ver"))
+            self.assertEqual(len(ver_blobs_after), 1)
+            self.assertEqual(ver_blobs_after[0].name, ver_blobs_before[0].name)
+
+            # And restoring A works cleanly
+            rest = b2.restore_file_version(
+                job_id=jid,
+                rel_path="item.bin",
+                version_id=vers[0]["versionId"],
+                target_mode="original",
+            )
+            self.assertTrue(rest["ok"])
+            self.assertEqual((host_root / "item.bin").read_bytes(), b"payload-A")
+
     @staticmethod
     def _pair_test_device(
         backend: PcBackupBackend,
