@@ -2,6 +2,7 @@ import { copyTextToClipboard } from '../lib/clipboard';
 import { mergeOperationDetails, mergeOverviewOperations } from '../lib/dockerOperationState';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
+import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
@@ -219,6 +220,7 @@ export interface DockerWorkbenchProps {
 export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   initialLiveSnapshot = null,
 }) => {
+  const confirmAction = useConfirmAction();
   const [activeTab, setActiveTab] = useState<'containers' | 'images' | 'compose' | 'volumes'>(
     'containers',
   );
@@ -2471,12 +2473,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
   };
 
-  const handleRemoveImage = async (img: DockerImageItem) => {
+  const handleRemoveImage = async (img: DockerImageItem): Promise<string | null> => {
     const ref = img.tag && img.tag !== '<none>' ? `${img.repository}:${img.tag}` : img.id;
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setStatusNotice(formatBackendUnavailableMessage(`删除镜像 ${ref}`));
-      return;
+      const errMsg = formatBackendUnavailableMessage(`删除镜像 ${ref}`);
+      setStatusNotice(errMsg);
+      return errMsg;
     }
     setMutationBusy(true);
     try {
@@ -2488,8 +2491,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         image: ref,
       });
       if (!res.ok) {
-        setStatusNotice(res.error || '删除镜像失败');
-        return;
+        const errMsg = res.error || '删除镜像失败';
+        setStatusNotice(errMsg);
+        return errMsg;
       }
       const nextImages = normalizeDockerImagesList(res.data?.images);
       if (nextImages) {
@@ -2499,6 +2503,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         await fetchLiveImages({ clearNoticeOnSuccess: false });
       }
       setStatusNotice(`已删除镜像：${ref}`);
+      return null;
     } finally {
       setMutationBusy(false);
     }
@@ -2749,12 +2754,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     });
   };
 
-  const handleUninstallComposeEngine = async () => {
+  const handleUninstallComposeEngine = async (): Promise<string | null> => {
     const actionLabel = '卸载受管 Compose 引擎';
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setStatusNotice(formatBackendUnavailableMessage(actionLabel));
-      return;
+      const errMsg = formatBackendUnavailableMessage(actionLabel);
+      setStatusNotice(errMsg);
+      return errMsg;
     }
     setMutationBusy(true);
     setStatusNotice('正在卸载受管 Compose 引擎二进制（既有编排栈与 YAML 将完整保留）…');
@@ -2765,8 +2771,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         {},
       );
       if (!res.ok || !res.data) {
-        setStatusNotice(res.error || '卸载受管 Compose 引擎失败');
-        return;
+        const errMsg = res.error || '卸载受管 Compose 引擎失败';
+        setStatusNotice(errMsg);
+        return errMsg;
       }
       const nextEng = res.data.composeEngine
         ? normalizeDockerComposeEnginePayload(res.data.composeEngine)
@@ -2778,6 +2785,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         await fetchLiveComposeEngine({ clearNoticeOnSuccess: false });
       }
       setStatusNotice(`已卸载受管 Compose 引擎（所有 Compose 编排栈与 YAML 定义均已保留）`);
+      return null;
     } finally {
       setMutationBusy(false);
     }
@@ -3611,10 +3619,25 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   </div>
                   {!img.inUse ? (
                     <button
+                      id={`docker-image-remove-btn-${img.id}`}
                       type="button"
-                      className="hg-btn hg-btn-sm hg-btn-danger"
+                      className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                       disabled={mutationBusy}
-                      onClick={() => void handleRemoveImage(img)}
+                      onClick={() => {
+                        const ref =
+                          img.tag && img.tag !== '<none>' ? `${img.repository}:${img.tag}` : img.id;
+                        confirmAction.requestConfirm({
+                          modalId: 'docker-confirm-remove-image-modal',
+                          title: '删除 Docker 镜像',
+                          subtitle: `${ref} · ${img.sizeText}`,
+                          warning:
+                            '删除后将从本机 Docker 镜像库移除该未使用镜像，后续如需再次创建容器需要重新拉取；既有容器与持久化数据卷不受影响。',
+                          confirmLabel: '确认删除镜像',
+                          busyLabel: '正在删除镜像…',
+                          triggerElementId: `docker-image-remove-btn-${img.id}`,
+                          onConfirm: () => handleRemoveImage(img),
+                        });
+                      }}
                       data-testid={`docker-image-remove-${img.repository}`}
                     >
                       删除镜像
@@ -3820,10 +3843,25 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   </button>
                   {composeEngine?.canUninstallManaged ? (
                     <button
+                      id="docker-compose-engine-uninstall-btn"
                       type="button"
-                      className="hg-btn hg-btn-danger"
+                      className="hg-btn hg-btn-danger-subtle"
                       disabled={Boolean(activeComposeEngineOp) || mutationBusy}
-                      onClick={() => void handleUninstallComposeEngine()}
+                      onClick={() => {
+                        confirmAction.requestConfirm({
+                          modalId: 'docker-confirm-uninstall-compose-modal',
+                          title: '卸载受管 Compose 引擎',
+                          subtitle: composeEngine.version
+                            ? `Docker Compose ${composeEngine.version}`
+                            : '受管 Docker Compose 引擎',
+                          warning:
+                            '卸载后将移除插件托管的 Docker Compose 引擎二进制，未安装系统级引擎前将无法执行编排栈部署与重建；既有编排栈配置、YAML 文件与运行中的容器会完整保留。',
+                          confirmLabel: '确认卸载引擎',
+                          busyLabel: '正在卸载引擎…',
+                          triggerElementId: 'docker-compose-engine-uninstall-btn',
+                          onConfirm: () => handleUninstallComposeEngine(),
+                        });
+                      }}
                       data-testid="docker-compose-engine-uninstall"
                     >
                       <HyperGlassIcon name="close" size={14} />
@@ -5208,6 +5246,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           </div>
         ) : null}
       </HyperGlassModal>
+
+      <ConfirmActionModal {...confirmAction.modalProps} />
     </div>
   );
 };

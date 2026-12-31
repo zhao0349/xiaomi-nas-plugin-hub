@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
@@ -99,6 +100,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   providerId,
 }) => {
   const isQb = providerId === 'qbittorrent';
+  const confirmAction = useConfirmAction();
   const [filter, setFilter] = useState<DownloadTaskFilter>('all');
   const [tasks, setTasks] = useState<DownloadTaskItem[]>([]);
   const [orphanTasks, setOrphanTasks] = useState<DownloadOrphanTaskItem[]>([]);
@@ -653,12 +655,13 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     }
   };
 
-  const handleUninstallManagedEngine = async () => {
+  const handleUninstallManagedEngine = async (): Promise<string | null> => {
     const actionLabel = `卸载受管 ${isQb ? 'qBittorrent' : 'Motrix'} 容器`;
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      setNotice(formatBackendUnavailableMessage(actionLabel));
-      return;
+      const errMsg = formatBackendUnavailableMessage(actionLabel);
+      setNotice(errMsg);
+      return errMsg;
     }
     beginMutation();
     setNotice('正在卸载受管下载引擎容器（已下载文件与配置目录将完整保留）…');
@@ -669,8 +672,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         {},
       );
       if (!res.ok || !res.data) {
-        setNotice(res.error || '卸载受管下载引擎失败');
-        return;
+        const errMsg = res.error || '卸载受管下载引擎失败';
+        setNotice(errMsg);
+        return errMsg;
       }
       if (res.data.engineStatus) {
         const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
@@ -680,6 +684,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       }
       await fetchLiveStatus();
       setNotice('已卸载受管下载引擎容器（全部已下载文件与引擎配置目录均已完整保留）');
+      return null;
     } finally {
       setMutationBusy(false);
     }
@@ -936,31 +941,37 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     );
   };
 
-  const handleClearOrphanTasks = async () => {
+  const handleClearOrphanTasks = async (): Promise<string | null> => {
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      setNotice('缺少下载后端会话上下文，无法清除引擎残留任务。');
-      return;
+      const errMsg = '缺少下载后端会话上下文，无法清除引擎残留任务。';
+      setNotice(errMsg);
+      return errMsg;
     }
     beginMutation();
-    const res = await workbenchApiPost<LiveDownloadOrphanClearPayload>(
-      ctx,
-      '/api/tasks/orphans/clear',
-      { deleteTempFiles: true },
-    );
-    setMutationBusy(false);
-    if (!res.ok || !res.data || res.data.ok !== true) {
-      setNotice(res.error ?? '清除下载引擎残留任务失败。');
-      return;
+    try {
+      const res = await workbenchApiPost<LiveDownloadOrphanClearPayload>(
+        ctx,
+        '/api/tasks/orphans/clear',
+        { deleteTempFiles: true },
+      );
+      if (!res.ok || !res.data || res.data.ok !== true) {
+        const errMsg = res.error ?? '清除下载引擎残留任务失败。';
+        setNotice(errMsg);
+        return errMsg;
+      }
+      setOrphanTasks(normalizeDownloadOrphanTasks(res.data.orphanTasks));
+      setNotice(
+        formatDownloadOrphanClearNotice({
+          clearedCount: res.data.clearedCount,
+          cleanedFilesCount: res.data.cleanedFilesCount,
+          tempCleanupSkipped: res.data.tempCleanupSkipped,
+        }),
+      );
+      return null;
+    } finally {
+      setMutationBusy(false);
     }
-    setOrphanTasks(normalizeDownloadOrphanTasks(res.data.orphanTasks));
-    setNotice(
-      formatDownloadOrphanClearNotice({
-        clearedCount: res.data.clearedCount,
-        cleanedFilesCount: res.data.cleanedFilesCount,
-        tempCleanupSkipped: res.data.tempCleanupSkipped,
-      }),
-    );
   };
 
   const handleCopyTaskLink = async (
@@ -1182,10 +1193,26 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               ) : null}
               {engineSnapshot?.managedEngine.canUninstall ? (
                 <button
+                  id={`download-engine-uninstall-btn-${providerId}`}
                   type="button"
-                  className="hg-btn hg-btn-danger"
+                  className="hg-btn hg-btn-danger-subtle"
                   disabled={Boolean(activeEngineOp) || mutationBusy}
-                  onClick={() => void handleUninstallManagedEngine()}
+                  onClick={() => {
+                    const engineLabel = isQb ? 'qBittorrent' : 'Motrix';
+                    confirmAction.requestConfirm({
+                      modalId: `download-confirm-uninstall-engine-modal-${providerId}`,
+                      title: `卸载受管 ${engineLabel} 容器`,
+                      subtitle:
+                        engineSnapshot.managedEngine.containerName ||
+                        `受管 ${engineLabel} 下载引擎`,
+                      warning:
+                        '卸载后将立即停止并移除受管下载引擎容器，正在进行的下载任务会中断；已经下载到小米 NAS 存储池的文件与引擎配置目录会完整保留，不会被删除。',
+                      confirmLabel: '确认卸载容器',
+                      busyLabel: '正在卸载容器…',
+                      triggerElementId: `download-engine-uninstall-btn-${providerId}`,
+                      onConfirm: () => handleUninstallManagedEngine(),
+                    });
+                  }}
                   data-testid="download-engine-uninstall-btn"
                 >
                   <span>卸载受管容器</span>
@@ -1349,10 +1376,23 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               {formatDownloadOrphanSummary(orphanTasks)}），可能仍在后台下载或于重启后恢复。
             </div>
             <button
+              id={`download-clear-orphans-btn-${providerId}`}
               type="button"
-              className="hg-btn hg-btn-sm hg-btn-danger"
+              className="hg-btn hg-btn-sm hg-btn-danger-subtle"
               disabled={mutationBusy}
-              onClick={() => void handleClearOrphanTasks()}
+              onClick={() => {
+                confirmAction.requestConfirm({
+                  modalId: `download-confirm-clear-orphans-modal-${providerId}`,
+                  title: '清除残留下载任务',
+                  subtitle: `共 ${orphanTasks.length} 个未登记残留任务`,
+                  warning:
+                    '清除后将从下载引擎移除这些未登记的残留任务，并删除对应的未完成临时文件；已登记的正常下载任务及已完成的文件不受影响。',
+                  confirmLabel: '确认清除残留任务',
+                  busyLabel: '正在清除…',
+                  triggerElementId: `download-clear-orphans-btn-${providerId}`,
+                  onConfirm: () => handleClearOrphanTasks(),
+                });
+              }}
               data-testid="download-clear-orphans-btn"
             >
               {mutationBusy ? '清除中…' : '一键清除残留任务'}
@@ -1742,6 +1782,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           </div>
         ) : null}
       </HyperGlassModal>
+
+      <ConfirmActionModal {...confirmAction.modalProps} />
     </div>
   );
 };
