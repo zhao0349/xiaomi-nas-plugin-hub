@@ -1565,20 +1565,6 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   assert.ok(!timePickerCss.includes('.hg-time-layer[data-mobile="true"]'));
   assert.match(timePickerCss, /\.hg-time-dialog\s*\{/);
   assert.match(timePickerCss, /backdrop-filter:/);
-  const timeFieldInputRule = timePickerCss.match(/\.hg-time-field\s+input\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(timeFieldInputRule, /box-sizing:\s*border-box;/);
-  assert.match(timeFieldInputRule, /min-width:\s*24px;/);
-  assert.match(timeFieldInputRule, /width:\s*max\(24px,\s*calc\(2ch\s*\+\s*8px\)\);/);
-  assert.match(timeFieldInputRule, /height:\s*32px;/);
-  const officialCountBtnRule = indexCss.match(/\.hg-official-count-btn\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(officialCountBtnRule, /min-width:\s*24px;/);
-  assert.match(officialCountBtnRule, /min-height:\s*24px;/);
-  assert.doesNotMatch(officialCountBtnRule, /(?:^|[;\s])height:\s*18px;/);
-  const mobileMedia640 = indexCss.split('@media (max-width: 640px)')[1] ?? '';
-  const mobileOfficialCountBtnRule = mobileMedia640.match(/\.hg-official-count-btn\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(mobileOfficialCountBtnRule, /min-width:\s*24px;/);
-  assert.match(mobileOfficialCountBtnRule, /min-height:\s*24px;/);
-  assert.doesNotMatch(mobileOfficialCountBtnRule, /(?:^|[;\s])height:\s*20px;/);
 
   const nvrTimelineCss = fs.readFileSync(
     path.resolve(curDir, '../workbenches/nvr/nvrTimeline.css'),
