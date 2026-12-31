@@ -3346,6 +3346,143 @@ class DockerCtlBackendTest(unittest.TestCase):
             self.assertLessEqual(max_concurrent[0], dockerctl_service.OVERVIEW_PROBE_WORKERS)
             self.assertLess(elapsed, delay_sec * 4.0)
 
+    def test_container_inspect_format_is_slim_and_within_output_limit(self) -> None:
+        fmt = dockerctl_service._CONTAINER_INSPECT_FORMAT
+        self.assertNotIn("{{json .State}}", fmt)
+        self.assertNotIn("{{json .Config.Labels}}", fmt)
+        for field in (".State.Status", ".State.Running", ".State.Paused", ".State.Restarting", ".State.Dead"):
+            self.assertIn(field, fmt)
+        for label_key in (
+            "com.docker.compose.project",
+            "com.xiaomi-nas-plugin-hub.managed",
+            "io.xiaomi.pluginhub.managed",
+        ):
+            self.assertIn(label_key, fmt)
+
+        # Exercise the real run_docker_command subprocess 512 KiB output cap with 30 containers
+        # carrying large Health.Log entries and large unrelated labels.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            fake_docker = root / "fake-docker"
+            fake_docker.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:1] == ['ps']:\n"
+                "    for i in range(30):\n"
+                "        print(json.dumps({'ID': f'{i+1:064x}', 'Names': f'svc-{i}', 'Image': 'nginx:1.25', 'State': 'running', 'Status': 'Up 1h', 'Ports': ''}))\n"
+                "elif args[:2] == ['container', 'inspect']:\n"
+                "    fmt_arg = args[args.index('--format') + 1] if '--format' in args else ''\n"
+                "    ids = args[args.index('--') + 1:]\n"
+                "    big_log = 'health-output ' * 300\n"
+                "    big_label = 'x' * 2048\n"
+                "    for idx, cid in enumerate(ids):\n"
+                "        if '{{json .State}}' in fmt_arg:\n"
+                "            state = {'Status': 'running', 'Running': True, 'Paused': False, 'Restarting': False, 'Dead': False, 'Health': {'Status': 'healthy', 'Log': [{'Output': big_log} for _ in range(5)]}}\n"
+                "        else:\n"
+                "            state = {'Status': 'running', 'Running': True, 'Paused': False, 'Restarting': False, 'Dead': False}\n"
+                "        if '{{json .Config.Labels}}' in fmt_arg:\n"
+                "            labels = {'com.docker.compose.project': 'stack', 'huge.label': big_label}\n"
+                "        else:\n"
+                "            labels = {'com.docker.compose.project': 'stack', 'com.xiaomi-nas-plugin-hub.managed': '', 'io.xiaomi.pluginhub.managed': ''}\n"
+                "        print(json.dumps({'id': cid, 'restartPolicy': 'unless-stopped', 'labels': labels, 'image': 'sha256:img1', 'mounts': [], 'networks': {}, 'state': state}))\n"
+                "elif args[:1] in (['stats'], ['images']):\n"
+                "    pass\n"
+                "elif args[:2] in (['volume', 'ls'], ['network', 'ls']):\n"
+                "    pass\n",
+                encoding="utf-8",
+            )
+            fake_docker.chmod(0o755)
+            dk = DockerCtlBackend(
+                docker_bin=str(fake_docker),
+                state_dir=root / "state",
+                compose_dir=root / "compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                native_compose_plugin_finder=lambda: None,
+                external_compose_which=lambda: None,
+                overview_cache_ttl_sec=0.0,
+            )
+            self.addCleanup(dk.close)
+            overview = dk.get_overview()
+            self.assertEqual(len(overview["containers"]), 30)
+            self.assertTrue(all(c["composeProject"] == "stack" for c in overview["containers"]))
+
+    def test_overview_container_inspect_failure_does_not_retry_within_same_pass(self) -> None:
+        cid = "c" * 64
+        for case_name, has_volume, inspect_behavior, expected_code in (
+            (
+                "timeout_with_volume",
+                True,
+                lambda: (_ for _ in ()).throw(SecurityBoundaryError("PULL_TIMEOUT", "inspect timeout", 504)),
+                "PULL_TIMEOUT",
+            ),
+            (
+                "timeout_without_volume",
+                False,
+                lambda: (_ for _ in ()).throw(SecurityBoundaryError("COMMAND_TIMEOUT", "inspect timeout", 504)),
+                None,
+            ),
+            (
+                "nonzero_rc_with_volume",
+                True,
+                lambda: (1, "", "Cannot connect to the Docker daemon"),
+                "DAEMON_UNAVAILABLE",
+            ),
+            (
+                "invalid_json_with_volume",
+                True,
+                lambda: (0, "{not-valid-json\n", ""),
+                "INVALID_DOCKER_INVENTORY",
+            ),
+        ):
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pool_mount = root / "pool0"
+                (pool_mount / "u10001" / "data").mkdir(parents=True)
+                inspect_calls: list[tuple[list[str], float]] = []
+
+                def runner(argv: list[str], timeout: float) -> tuple[int, str, str]:
+                    args = argv[1:]
+                    if args[:1] == ["ps"]:
+                        return 0, json.dumps({"ID": cid, "Names": "app1", "Image": "nginx:1.25", "State": "running", "Status": "Up", "Ports": ""}) + "\n", ""
+                    if args[:2] == ["container", "inspect"]:
+                        inspect_calls.append((args, timeout))
+                        return inspect_behavior()
+                    if args[:2] == ["volume", "ls"]:
+                        return 0, ("vol_a\n" if has_volume else ""), ""
+                    if args[:2] == ["volume", "inspect"]:
+                        return 0, json.dumps([{"Name": "vol_a", "Driver": "local", "Scope": "local"}]), ""
+                    if args[:2] == ["network", "ls"]:
+                        return 0, "", ""
+                    return 0, "", ""
+
+                dk = DockerCtlBackend(
+                    state_dir=root / "state",
+                    compose_dir=root / "compose",
+                    pool_mount=pool_mount,
+                    owner_id="u10001",
+                    cmd_runner=runner,
+                    native_compose_plugin_finder=lambda: None,
+                    external_compose_which=lambda: None,
+                    overview_cache_ttl_sec=0.0,
+                )
+                self.addCleanup(dk.close)
+
+                if expected_code is not None:
+                    with self.assertRaises(SecurityBoundaryError) as ctx:
+                        dk.get_overview()
+                    self.assertEqual(ctx.exception.code, expected_code)
+                else:
+                    overview = dk.get_overview()
+                    self.assertEqual(len(overview["containers"]), 1)
+                    self.assertEqual(overview["containers"][0]["restartPolicy"], "no")
+                    self.assertEqual(overview["volumes"], [])
+                # Must execute container inspect at most once per cold overview refresh.
+                self.assertEqual(len(inspect_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

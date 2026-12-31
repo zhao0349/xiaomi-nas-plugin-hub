@@ -43,6 +43,7 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
+from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterator, Mapping
@@ -132,12 +133,28 @@ COMPOSE_PROBE_CACHE_TTL_SEC = 30.0
 _CONTAINER_INSPECT_FORMAT = (
     '{"id":{{json .Id}},'
     '"restartPolicy":{{json .HostConfig.RestartPolicy.Name}},'
-    '"labels":{{json .Config.Labels}},'
+    '"labels":{{if and .Config .Config.Labels}}'
+    '{"com.docker.compose.project":{{json (index .Config.Labels "com.docker.compose.project")}},'
+    '"com.xiaomi-nas-plugin-hub.managed":{{json (index .Config.Labels "com.xiaomi-nas-plugin-hub.managed")}},'
+    '"io.xiaomi.pluginhub.managed":{{json (index .Config.Labels "io.xiaomi.pluginhub.managed")}}}'
+    '{{else}}{}{{end}},'
     '"image":{{json .Image}},'
     '"mounts":{{json .Mounts}},'
     '"networks":{{json .NetworkSettings.Networks}},'
-    '"state":{{json .State}}}'
+    '"state":{{if .State}}'
+    '{"Status":{{json .State.Status}},'
+    '"Running":{{json .State.Running}},'
+    '"Paused":{{json .State.Paused}},'
+    '"Restarting":{{json .State.Restarting}},'
+    '"Dead":{{json .State.Dead}}}'
+    '{{else}}null{{end}}}'
 )
+
+
+@dataclass(frozen=True)
+class _ContainerInspectResult:
+    items: dict[str, dict[str, Any]] | None = None
+    strict_error: SecurityBoundaryError | None = None
 _DOCKER_PS_STATES = frozenset({"created", "restarting", "running", "removing", "paused", "exited", "dead"})
 DEFAULT_COMPOSE_VERSION = "v2.40.3"
 DEFAULT_COMPOSE_ARM64_URL = (
@@ -3964,39 +3981,35 @@ class DockerCtlBackend:
                     continue
         return stats_by_name
 
-    def _inspect_containers_snapshot(
+    def _probe_containers_snapshot(
         self,
         container_ids: list[str],
         *,
-        strict: bool = False,
-    ) -> dict[str, dict[str, Any]] | None:
+        timeout_sec: float = 15.0,
+    ) -> _ContainerInspectResult:
         if not container_ids:
-            return {}
-        if strict:
-            raw = self._resource_cli(
-                "container", "inspect", "--format", _CONTAINER_INSPECT_FORMAT, "--", *container_ids
+            return _ContainerInspectResult(items={})
+        try:
+            rc_ins, raw, err_ins = self.cmd_runner(
+                [
+                    self.docker_bin,
+                    "container",
+                    "inspect",
+                    "--format",
+                    _CONTAINER_INSPECT_FORMAT,
+                    "--",
+                    *container_ids,
+                ],
+                timeout_sec,
             )
-        else:
-            try:
-                rc_ins, raw, _ = self.cmd_runner(
-                    [
-                        self.docker_bin,
-                        "container",
-                        "inspect",
-                        "--format",
-                        _CONTAINER_INSPECT_FORMAT,
-                        "--",
-                        *container_ids,
-                    ],
-                    10.0,
-                )
-            except SecurityBoundaryError as exc:
-                if exc.code not in ("PULL_TIMEOUT", "COMMAND_TIMEOUT"):
-                    raise
-                return None
-            if rc_ins != 0:
-                return None
+        except SecurityBoundaryError as exc:
+            if exc.code not in ("PULL_TIMEOUT", "COMMAND_TIMEOUT"):
+                raise
+            return _ContainerInspectResult(items=None, strict_error=exc)
+        if rc_ins != 0:
+            return _ContainerInspectResult(items=None, strict_error=classify_docker_cli_error(err_ins))
         inspected: dict[str, dict[str, Any]] = {}
+        parse_error: SecurityBoundaryError | None = None
         for line in raw.splitlines():
             if not line.strip():
                 continue
@@ -4008,20 +4021,33 @@ class DockerCtlBackend:
                 if not cid:
                     raise KeyError("id")
                 inspected[cid] = item
-            except (KeyError, TypeError, ValueError) as exc:
-                if strict:
-                    raise SecurityBoundaryError(
+            except (KeyError, TypeError, ValueError):
+                if parse_error is None:
+                    parse_error = SecurityBoundaryError(
                         "INVALID_DOCKER_INVENTORY", "Docker 返回的容器占用清单不完整", 502
-                    ) from exc
+                    )
                 continue
-        return inspected
+        return _ContainerInspectResult(items=inspected, strict_error=parse_error)
+
+    def _inspect_containers_snapshot(
+        self,
+        container_ids: list[str],
+        *,
+        strict: bool = False,
+    ) -> dict[str, dict[str, Any]] | None:
+        probe = self._probe_containers_snapshot(container_ids, timeout_sec=15.0 if strict else 10.0)
+        if strict:
+            if probe.strict_error is not None:
+                raise probe.strict_error
+            return probe.items or {}
+        return probe.items
 
     def list_containers(
         self,
         rows: list[dict[str, Any]] | None = None,
         *,
         stats_by_name: Mapping[str, tuple[float, str]] | None = None,
-        container_inspect: Mapping[str, dict[str, Any]] | None = None,
+        container_inspect: Mapping[str, dict[str, Any]] | _ContainerInspectResult | None = None,
     ) -> list[dict[str, Any]]:
         if rows is None:
             rows = self._container_rows()
@@ -4063,11 +4089,12 @@ class DockerCtlBackend:
             )
 
         if ids_to_inspect:
-            inspected = (
-                self._inspect_containers_snapshot(ids_to_inspect, strict=False)
-                if container_inspect is None
-                else container_inspect
-            )
+            if isinstance(container_inspect, _ContainerInspectResult):
+                inspected = container_inspect.items
+            elif container_inspect is None:
+                inspected = self._inspect_containers_snapshot(ids_to_inspect, strict=False)
+            else:
+                inspected = container_inspect
             if inspected:
                 for entry in raw_containers:
                     full_id = entry.get("fullId", "")
@@ -5062,7 +5089,7 @@ class DockerCtlBackend:
         self,
         *kinds: str,
         container_rows: list[dict[str, Any]] | None = None,
-        container_inspect: Mapping[str, dict[str, Any]] | None = None,
+        container_inspect: Mapping[str, dict[str, Any]] | _ContainerInspectResult | None = None,
         pre_inspected_inventory: Mapping[str, list[dict[str, Any]]] | None = None,
     ) -> dict[str, list[dict[str, Any]]]:
         inventory = {
@@ -5085,11 +5112,14 @@ class DockerCtlBackend:
         network_users: dict[str, set[str]] = {}
         protected_names: set[str] = set()
         if containers:
-            attachments = (
-                container_inspect
-                if container_inspect is not None
-                else self._inspect_containers_snapshot(list(containers), strict=True)
-            )
+            if isinstance(container_inspect, _ContainerInspectResult):
+                if container_inspect.strict_error is not None:
+                    raise container_inspect.strict_error
+                attachments = container_inspect.items
+            elif container_inspect is not None:
+                attachments = container_inspect
+            else:
+                attachments = self._inspect_containers_snapshot(list(containers), strict=True)
             try:
                 if attachments is None:
                     raise ValueError("missing container inspection snapshot")
@@ -5224,7 +5254,7 @@ class DockerCtlBackend:
         executor = self._get_overview_executor()
         f_stats = executor.submit(self._fetch_container_stats)
         f_inspect = (
-            executor.submit(self._inspect_containers_snapshot, container_ids, strict=False)
+            executor.submit(self._probe_containers_snapshot, container_ids, timeout_sec=15.0)
             if container_ids
             else None
         )
@@ -5245,7 +5275,7 @@ class DockerCtlBackend:
             raise first_error
 
         stats_by_name = f_stats.result()
-        container_inspect = f_inspect.result() if f_inspect is not None else {}
+        container_inspect = f_inspect.result() if f_inspect is not None else _ContainerInspectResult(items={})
         raw_images_out = f_images.result()
         volumes_raw = f_volumes.result()
         networks_raw = f_networks.result()
@@ -6307,7 +6337,7 @@ class DockerCtlBackend:
     def list_pending_container_upgrades(
         self,
         container_rows: list[dict[str, Any]] | None = None,
-        container_inspect: Mapping[str, dict[str, Any]] | None = None,
+        container_inspect: Mapping[str, dict[str, Any]] | _ContainerInspectResult | None = None,
     ) -> list[dict[str, Any]]:
         records = self._load_all_container_upgrade_txs()
         if not records:
@@ -6316,7 +6346,15 @@ class DockerCtlBackend:
             active_op_ids = {
                 oid for oid, op in self._operations.items() if op.get("status") in ACTIVE_OP_STATUSES
             }
+        # Only skip engine.inspect_container when ps actually returned rows; an empty ps
+        # list falls back to direct engine inspection so pending-upgrade recovery tests
+        # with empty CLI stubs (and edge cases with stale transactions) remain accurate.
         use_snapshot = bool(container_rows)
+        inspect_map = (
+            container_inspect.items
+            if isinstance(container_inspect, _ContainerInspectResult)
+            else container_inspect
+        )
         rows_by_id: dict[str, dict[str, Any]] = {}
         rows_by_name: dict[str, dict[str, Any]] = {}
         if use_snapshot and container_rows:
@@ -6349,7 +6387,7 @@ class DockerCtlBackend:
                 if not new_exists:
                     new_state = "unknown"
                 else:
-                    inspected_new = (container_inspect or {}).get(new_id) if new_id else None
+                    inspected_new = (inspect_map or {}).get(new_id) if new_id else None
                     if isinstance(inspected_new, dict) and isinstance(inspected_new.get("state"), dict):
                         new_state = _upgrade_state_name(inspected_new["state"])
                     else:
