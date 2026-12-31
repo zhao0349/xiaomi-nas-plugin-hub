@@ -1527,6 +1527,9 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   const qr = encodeQrMatrix('https://qrcodeapi.115.com/api/1.0/web/1.0/token?uid=demo-2026');
   assert.ok(qr && qr.length >= 21);
   assert.equal(createHash('sha256').update(qr.map((r) => r.map(Number).join('')).join('\n')).digest('hex'), '41b8151336da64146ec72b1c1c4b2f0fb2199caad3b828f9d1cbcf32a2c365ef');
+  const utf8Qr = encodeQrMatrix('小米NAS-登录二维码');
+  assert.ok(utf8Qr && utf8Qr.length >= 21 && utf8Qr.every((row) => row.length === utf8Qr.length));
+  assert.equal(encodeQrMatrix('中'.repeat(72)), null);
 
   // CSS / ShadowRoot isolation / Hub bundling / port matching
   const curDir = path.dirname(fileURLToPath(import.meta.url));
@@ -4167,6 +4170,152 @@ test('rebuild conflict choices submit only chosen items or a compact all-pending
     {taskId:'task',defaultAction:'keep_cloud',actions:[{itemId:'folder',action:'keep_local'}]});
   assert.deepEqual(buildConflictRequest('task', items, 2100, 'keep_local', new Map()),
     {taskId:'task',defaultAction:'keep_local',actions:[]});
+});
+
+test('labeled buttons use SrOnly context spans and count badges hide decorative text from AT', async () => {
+  const { SrOnly } = await import('../components/SrOnly');
+  const { CountBadge } = await import('../components/CountBadge');
+  const { PluginCard } = await import('../components/PluginCard');
+  const { WebAppSection } = await import('../components/WebAppSection');
+  const { OfficialAppsMonitor } = await import('../components/OfficialAppsMonitor');
+  const { NvrTimelineBar } = await import('../workbenches/nvr/NvrTimelineBar');
+
+  const indexCss = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../index.css'), 'utf8');
+  assert.match(indexCss, /\.hg-sr-only\s*\{[^}]*position:\s*absolute;/s);
+
+  assert.equal(renderToStaticMarkup(React.createElement(SrOnly, null, '：测试')), '<span class="hg-sr-only">：测试</span>');
+  assert.equal(renderToStaticMarkup(React.createElement(CountBadge, { text: '' })), '');
+  assert.equal(
+    renderToStaticMarkup(React.createElement(CountBadge, { text: '99+', tone: 'danger', testId: 'badge-test' })),
+    '<span class="hg-notif-badge is-danger hg-tabular-nums" aria-hidden="true" data-testid="badge-test">99+</span>',
+  );
+
+  const noop = () => undefined;
+  const noopAsync = async () => undefined;
+  const managedPkg = {
+    id: 'dockerctl',
+    name: 'Docker 控制台',
+    category: 'container',
+    description: 'desc',
+    version: '1.0.0',
+    installedVersion: '1.0.0',
+    status: 'installed',
+    managed: true,
+    entryUrl: '/api/plugins/dockerctl/',
+    projectedToOfficialMarket: false,
+  } as unknown as Parameters<typeof PluginCard>[0]['pkg'];
+  const cardHtml = renderToStaticMarkup(React.createElement(PluginCard, {
+    pkg: managedPkg,
+    iconUrl: './icon.png',
+    busyAction: null,
+    onCancelDownload: noopAsync,
+    onInstallOrUpdate: noop,
+    onRequestUninstall: noop,
+    onToggleProjection: noop,
+    onOpenPlugin: noop,
+    onOpenInfo: noop,
+    onShowSignature: noop,
+  }));
+  const openBtn = cardHtml.match(/<button[^>]*hg-btn-open-main[^>]*>.*?<\/button>/)?.[0] ?? '';
+  assert.doesNotMatch(openBtn, /\baria-label=/);
+  assert.ok(openBtn.includes('<span>打开插件</span><span class="hg-sr-only">：Docker 控制台</span>'));
+
+  const externalPkg = {
+    ...managedPkg,
+    id: 'extdemo',
+    name: '外部插件',
+    status: 'external',
+    managed: false,
+  } as unknown as Parameters<typeof PluginCard>[0]['pkg'];
+  const extHtml = renderToStaticMarkup(React.createElement(PluginCard, {
+    pkg: externalPkg,
+    iconUrl: './icon.png',
+    busyAction: null,
+    onCancelDownload: noopAsync,
+    onInstallOrUpdate: noop,
+    onRequestUninstall: noop,
+    onToggleProjection: noop,
+    onOpenPlugin: noop,
+    onOpenInfo: noop,
+    onShowSignature: noop,
+  }));
+  assert.doesNotMatch(extHtml, /aria-label="打开外部已安装插件/);
+  assert.doesNotMatch(extHtml, /aria-label="查看 外部插件 插件信息"/);
+  assert.ok(extHtml.includes('<span>打开插件</span><span class="hg-sr-only">：外部已安装插件 外部插件</span>'));
+  assert.ok(extHtml.includes('<span>插件信息</span><span class="hg-sr-only">：外部插件</span>'));
+
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = { location: { hostname: '192.0.2.10' } };
+  let webAppHtml = '';
+  try {
+    webAppHtml = renderToStaticMarkup(React.createElement(WebAppSection, {
+      apps: [{
+        key: 'jellyfin',
+        name: 'Jellyfin',
+        description: 'Media',
+        category: 'media',
+        openMode: 'lan_direct',
+        pinned: false,
+        target: { host: '127.0.0.1', port: 8096, scheme: 'http', entryPath: '/' },
+      } as unknown as Parameters<typeof WebAppSection>[0]['apps'][number]],
+      loading: false,
+      busyKey: null,
+      hostChannel: 'lan_browser',
+      hubUrl: (p: string) => p,
+      onAddCard: noop,
+      onEditCard: noop,
+      onTogglePin: noopAsync,
+      onDeleteCard: async () => true,
+    }));
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+  assert.doesNotMatch(webAppHtml, /aria-label="局域网直连打开/);
+  assert.ok(webAppHtml.includes('<span>局域网打开</span><span class="hg-sr-only">：Jellyfin</span>'));
+
+  const folderHtml = renderToStaticMarkup(React.createElement(FolderBrowserModal, {
+    modalId: 'a11y-copy',
+    title: '选择目录',
+    storageLabel: 'NAS',
+    directories: ['/nas/pool0/u10001/data'],
+    initialPath: '/nas/pool0/u10001/data',
+    onCancel: noop,
+    onConfirm: noop,
+  }));
+  const copyBtn = folderHtml.match(/<button[^>]*data-testid="folder-browser-copy-btn"[^>]*>.*?<\/button>/)?.[0] ?? '';
+  assert.match(copyBtn, /\baria-label="复制路径（当前目录）"/);
+  assert.ok(copyBtn.includes('<span class="hg-folder-btn-label">复制路径</span>'));
+  assert.doesNotMatch(copyBtn, /hg-sr-only/);
+
+  const monitorHtml = renderToStaticMarkup(React.createElement(OfficialAppsMonitor, {
+    apps: [
+      { id: 'xunlei', name: '迅雷下载', status: 'running' },
+      { id: 'baidunetdisk', name: '百度网盘', status: 'running' },
+    ],
+  }));
+  const triggerBtn = monitorHtml.match(/<button[^>]*data-testid="official-apps-normal-trigger"[^>]*>.*?<\/button>/)?.[0] ?? '';
+  assert.doesNotMatch(triggerBtn, /\baria-label=/);
+  assert.ok(triggerBtn.includes('<span data-testid="official-apps-normal-count">+2</span><span class="hg-sr-only"> 个正常运行中的应用，点击查看列表</span>'));
+
+  const timelineHtml = renderToStaticMarkup(React.createElement(NvrTimelineBar, {
+    timeMs: Date.parse('2026-04-21T10:00:00Z'),
+    selectedDate: '2026-04-21',
+    deviceToday: '2026-04-21',
+    recordedDays: ['2026-04-21'],
+    bounds: { firstStart: '2026-04-21T00:00:00Z', lastEnd: '2026-04-21T12:00:00Z' },
+    cacheKey: 'cam1',
+    loadCoverage: async () => [],
+    onSelectDate: noop,
+    onSeek: noop,
+    onLatest: noop,
+  }));
+  const dateBtn = timelineHtml.match(/<button[^>]*data-date="2026-04-21"[^>]*>.*?<\/button>/)?.[0] ?? '';
+  assert.doesNotMatch(dateBtn, /\baria-label=/);
+  assert.match(dateBtn, /<span>[^<]+<\/span><b>21<\/b><span class="hg-sr-only">（2026-04-21，有录像）<\/span>/);
 });
 
 test('SegmentedControl defaults to radiogroup and links tablist tabs to tabpanels with deterministic IDs', async () => {
