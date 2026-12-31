@@ -21,7 +21,6 @@ import {
   issueChannelRequest,
   mapClientXToChartX,
   reconcileActiveInspectionPoint,
-  reconcileSelectedPoint,
   shouldReportChannelError,
   type HistoryPoint,
 } from './deviceManagerState.ts';
@@ -310,7 +309,6 @@ describe('InteractiveChart Geometry, Gaps, Non-Finite Guards & Pinned Point', ()
     const g1 = deriveChartGeometry(pts.slice(0, 3), 'cpuPercent', 760, 240);
     assert.equal(g1.gridLines.length, 5);
     const g2 = deriveChartGeometry(pts.slice(0, 4), 'cpuPercent', 760, 240);
-    assert.equal(reconcileSelectedPoint(g2.plottedPoints, pts[1].at, null)?.value, 34.0);
     assert.equal(findNearestPointByX(g2.plottedPoints, g2.plottedPoints[1].x + 2)?.at, pts[1].at);
 
     const tempGeom = deriveChartGeometry(pts, 'maxTempCelsius', 760, 240);

@@ -65,15 +65,6 @@ export function closeModalById<TPayload = unknown>(
   };
 }
 
-export function getTopModal<TPayload = unknown>(
-  state: ModalStackState<TPayload>,
-): ModalStackEntry<TPayload> | null {
-  if (state.stack.length === 0) {
-    return null;
-  }
-  return state.stack[state.stack.length - 1];
-}
-
 /**
  * Pure helper for keyboard Tab / Shift+Tab focus ring wrapping inside the active top modal.
  */

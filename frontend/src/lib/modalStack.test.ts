@@ -5,7 +5,6 @@ import {
   pushModal,
   popTopModal,
   closeModalById,
-  getTopModal,
   cycleFocusIndex,
   tabbableControls,
   nextModalTabStop,
@@ -18,7 +17,7 @@ import {
 
 test('ModalStack pushes nested modals and pops only the topmost layer on Escape/backdrop', () => {
   let state = createModalStackState<{ pkgId: string }>();
-  assert.equal(getTopModal(state), null);
+  assert.equal(state.stack.length, 0);
 
   state = pushModal(state, {
     id: 'parent-form',
@@ -34,18 +33,17 @@ test('ModalStack pushes nested modals and pops only the topmost layer on Escape/
   });
 
   assert.equal(state.stack.length, 2);
-  assert.equal(getTopModal(state)?.id, 'child-dir-picker');
+  assert.equal(state.stack[state.stack.length - 1]?.id, 'child-dir-picker');
 
   // First Escape pops only child-dir-picker and records its triggerElementId
   state = popTopModal(state);
   assert.equal(state.stack.length, 1);
-  assert.equal(getTopModal(state)?.id, 'parent-form');
+  assert.equal(state.stack[state.stack.length - 1]?.id, 'parent-form');
   assert.equal(state.lastRestoredTriggerId, 'btn-pick-dir');
 
   // Second Escape pops parent-form and restores focus to btn-new-task
   state = popTopModal(state);
   assert.equal(state.stack.length, 0);
-  assert.equal(getTopModal(state), null);
   assert.equal(state.lastRestoredTriggerId, 'btn-new-task');
 });
 
