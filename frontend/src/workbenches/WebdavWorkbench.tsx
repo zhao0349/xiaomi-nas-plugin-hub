@@ -749,7 +749,7 @@ export const WebdavWorkbench: React.FC = () => {
               <HyperGlassIcon name="webdav-lock" size={18} />
             </span>
             <div>
-              <h3 className="hg-dm-panel-title">网盘与 WebDAV 传输</h3>
+              <h2 className="hg-dm-panel-title">网盘与 WebDAV 传输</h2>
             </div>
           </div>
 
@@ -796,7 +796,7 @@ export const WebdavWorkbench: React.FC = () => {
       {availableConnections.length > 0 ? (
         <section className="hg-dm-panel">
           <div className="hg-dm-panel-head">
-            <h3 className="hg-dm-panel-title">远程连接</h3>
+            <h2 className="hg-dm-panel-title">远程连接</h2>
             <span className="hg-dm-status-pill hg-pill-system">{availableConnections.length} 个节点</span>
           </div>
           <div className="hg-dm-docker-list">
@@ -853,7 +853,7 @@ export const WebdavWorkbench: React.FC = () => {
       {/* Saved WebDAV Tasks */}
       <section className="hg-dm-panel">
         <div className="hg-dm-panel-head">
-          <h3 className="hg-dm-panel-title">传输任务</h3>
+          <h2 className="hg-dm-panel-title">传输任务</h2>
           <span className="hg-dm-status-pill hg-pill-ok">{savedTasks.length} 个任务</span>
         </div>
 

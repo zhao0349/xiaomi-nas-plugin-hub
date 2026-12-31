@@ -24,7 +24,7 @@ const DEFAULT_CHART_WIDTH = 760;
 const DESKTOP_CHART_HEIGHT = 230;
 const MOBILE_CHART_HEIGHT = 195;
 
-export const InteractiveChart: React.FC<InteractiveChartProps> = ({
+const InteractiveChartBase: React.FC<InteractiveChartProps> = ({
   points,
   activeMetric,
   onMetricChange,
@@ -646,3 +646,6 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     </div>
   );
 };
+
+export const InteractiveChart = React.memo(InteractiveChartBase);
+InteractiveChart.displayName = 'InteractiveChart';

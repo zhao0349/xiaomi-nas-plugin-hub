@@ -445,7 +445,7 @@ export const NvrWorkbench: React.FC = () => {
                 <span className="hg-dm-section-icon">
                   <HyperGlassIcon name="camera-video" size={20} />
                 </span>
-                <h3 className="hg-dm-panel-title">初始化 NVR 监控与录像</h3>
+                <h2 className="hg-dm-panel-title">初始化 NVR 监控与录像</h2>
               </div>
             </div>
             <p className="hg-field-hint">
@@ -571,7 +571,7 @@ export const NvrWorkbench: React.FC = () => {
                           <HyperGlassIcon name="camera-video" size={18} />
                         </span>
                         <div>
-                          <h3 className="hg-dm-panel-title">{cam.name}</h3>
+                          <h2 className="hg-dm-panel-title">{cam.name}</h2>
                           <p className="hg-field-hint hg-tabular-nums">主码流：{cam.mainUrlMasked}</p>
                         </div>
                       </div>
