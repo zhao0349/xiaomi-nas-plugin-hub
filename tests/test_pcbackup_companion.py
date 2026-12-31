@@ -1017,6 +1017,108 @@ class PcBackupCompanionTest(unittest.TestCase):
                 finally:
                     ctrl.close()
 
+    def test_full_verify_propagates_to_nas_plan_and_repairs_corrupted_large_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with start_live_tls_nas(work) as nas:
+                auth = nas["admin_login"]()
+                pair_doc = nas["admin_post"](
+                    "/api/companion/pairings",
+                    {"nasUrl": nas["hub_base"], "label": "FullVerifyPC"},
+                    auth,
+                )
+                src = work / "pc-full-verify"
+                src.mkdir(parents=True)
+                original_bytes = secrets.token_bytes(128 * 1024)
+                (src / "archive.bin").write_bytes(original_bytes)
+
+                ctrl = CompanionController(
+                    data_dir=work / "comp-full-verify",
+                    chunk_size_bytes=32 * 1024,
+                    batch_file_limit=10,
+                    retry_delays=(0.02,),
+                )
+                try:
+                    snap = ctrl.pair_with_bundle(pair_doc["pairingBundle"], device_name="WinFullVerify")
+                    sid = ctrl.authorize_directory(src, label="Archive")["sourceId"]
+                    ctrl.refresh_from_nas()
+                    jid = nas["admin_post"](
+                        "/api/jobs",
+                        {
+                            "deviceId": snap["deviceId"],
+                            "sourceId": sid,
+                            "nasTargetPath": "/nas/pool0/u10001/data/FullVerifySync",
+                            "schedule": "6h",
+                        },
+                        auth,
+                    )["job"]["id"]
+
+                    res_init = ctrl.run_sync_cycle(target_job_id=jid, force=True)
+                    self.assertEqual(res_init[0]["phase"], "completed")
+                    self.assertEqual(res_init[0]["summary"]["backedUp"], 1)
+                    nas_file = nas["pool_mount"] / "u10001" / "data" / "FullVerifySync" / "archive.bin"
+                    self.assertEqual(nas_file.read_bytes(), original_bytes)
+
+                    # Simulate silent bitrot on a >64 KiB NAS file with preserved [st_ino, st_mtime_ns, st_ctime_ns].
+                    corrupted_bytes = bytes([b ^ 0xFF for b in original_bytes[:4096]]) + original_bytes[4096:]
+                    with nas_file.open("r+b") as fh:
+                        fh.write(corrupted_bytes)
+                    aged_ns = time.time_ns() - 5_000_000_000
+                    os.utime(nas_file, ns=(aged_ns, aged_ns))
+                    st_after = os.lstat(nas_file)
+                    nas["backend"]._manifests[jid]["archive.bin"]["nasStat"] = [
+                        int(st_after.st_ino),
+                        int(st_after.st_mtime_ns),
+                        int(getattr(st_after, "st_ctime_ns", st_after.st_mtime_ns)),
+                    ]
+
+                    plan_calls: list[tuple[dict[str, Any], float | None]] = []
+                    orig_req = PinnedNasClient._request_json
+
+                    def _spy_request_json(
+                        self_c: PinnedNasClient,
+                        method: str,
+                        subpath: str,
+                        *,
+                        payload: dict[str, Any] | None = None,
+                        include_bearer: bool = True,
+                        timeout: float | None = None,
+                    ) -> dict[str, Any]:
+                        if subpath == "/api/jobs/plan" and payload is not None:
+                            plan_calls.append((dict(payload), timeout))
+                        return orig_req(
+                            self_c,
+                            method,
+                            subpath,
+                            payload=payload,
+                            include_bearer=include_bearer,
+                            timeout=timeout,
+                        )
+
+                    with mock.patch.object(PinnedNasClient, "_request_json", _spy_request_json):
+                        res_normal = ctrl.run_sync_cycle(target_job_id=jid, force=True)
+                    self.assertEqual(res_normal[0]["phase"], "completed")
+                    self.assertEqual(res_normal[0]["summary"]["backedUp"], 0)
+                    self.assertEqual(res_normal[0]["summary"]["unchanged"], 1)
+                    self.assertEqual(len(plan_calls), 1)
+                    self.assertNotIn("fullVerify", plan_calls[0][0])
+                    self.assertEqual(plan_calls[0][1], 60.0)
+                    self.assertEqual(nas_file.read_bytes(), corrupted_bytes)
+
+                    plan_calls.clear()
+                    with mock.patch.object(PinnedNasClient, "_request_json", _spy_request_json):
+                        res_full = ctrl.run_sync_cycle(target_job_id=jid, full_verify=True, force=True)
+                    self.assertEqual(res_full[0]["phase"], "completed")
+                    self.assertEqual(res_full[0]["summary"]["backedUp"], 1)
+                    self.assertEqual(res_full[0]["summary"]["unchanged"], 0)
+                    self.assertEqual(res_full[0]["summary"]["failed"], 0)
+                    self.assertEqual(len(plan_calls), 1)
+                    self.assertIs(plan_calls[0][0].get("fullVerify"), True)
+                    self.assertGreater(plan_calls[0][1] or 0.0, 60.0)
+                    self.assertEqual(nas_file.read_bytes(), original_bytes)
+                finally:
+                    ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -224,17 +224,21 @@ class PinnedNasClient:
         job_id: str,
         files: list[dict[str, Any]],
         run_id: str,
+        full_verify: bool = False,
     ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "jobId": job_id,
+            "files": files,
+            "mode": "batch",
+            "runId": run_id,
+        }
+        if full_verify:
+            payload["fullVerify"] = True
         return self._request_json(
             "POST",
             "/api/jobs/plan",
-            payload={
-                "jobId": job_id,
-                "files": files,
-                "mode": "batch",
-                "runId": run_id,
-            },
-            timeout=60.0,
+            payload=payload,
+            timeout=300.0 if full_verify else 60.0,
         )
 
     def upload_chunk(
