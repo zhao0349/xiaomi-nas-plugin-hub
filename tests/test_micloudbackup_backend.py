@@ -3627,8 +3627,30 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertEqual((old_priv_dir / "secret.jpg").read_bytes(), p_priv)
                 self.assertEqual(norm_file.read_bytes(), p_norm)
 
-                # Scenario B: re-enable private album with a new folder name; historical p1 still restores to .OldSecret.
-                svc.save_task({
+                # Scenario B: re-enabling private album at the SAME path preserves historical p1 for repair,
+                # while switching to a NEW folder name resets private state and syncs into .NewSecret.
+                res_same = svc.save_task({
+                    "id": tid,
+                    "name": "私密变更补拉",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1"],
+                    "includePrivateAlbum": True,
+                    "privateAlbumConfirmed": True,
+                    "privateParentPath": "/nas/pool0/u10001/data/Mi",
+                    "privateFolderName": "OldSecret",
+                    "privateHideDot": True,
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })
+                self.assertFalse(res_same["cursorReset"])
+                (old_priv_dir / "secret.jpg").unlink()
+                old_priv_dir.rmdir()
+                svc.enqueue_repair(tid, [{"itemId": "p1", "action": "redownload"}])
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((old_priv_dir / "secret.jpg").read_bytes(), p_priv)
+
+                res_new = svc.save_task({
                     "id": tid,
                     "name": "私密变更补拉",
                     "accountId": aid,
@@ -3642,12 +3664,11 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     "dirPreset": "album_flat",
                     "schedule": "manual",
                 })
-                (old_priv_dir / "secret.jpg").unlink()
-                old_priv_dir.rmdir()
-                svc.enqueue_repair(tid, [{"itemId": "p1", "action": "redownload"}])
+                self.assertTrue(res_new["cursorReset"])
+                new_priv_dir = pool_mount / "u10001" / "data" / "Mi" / ".NewSecret"
+                svc.enqueue_task(tid)
                 self.assertTrue(svc.run_next_job_sync())
-                self.assertEqual((old_priv_dir / "secret.jpg").read_bytes(), p_priv)
-                self.assertFalse((pool_mount / "u10001" / "data" / "Mi" / ".NewSecret").exists())
+                self.assertEqual((new_priv_dir / "secret.jpg").read_bytes(), p_priv)
 
                 # Scenario C: tampered historical private rel_path fails individually without aborting valid normal item.
                 ledger = svc._get_ledger(aid)
@@ -3669,6 +3690,255 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 self.assertIn("p1", rep_c_by_id)
                 self.assertNotIn("n1", rep_c_by_id)
                 self.assertTrue(rep_c_by_id["p1"].get("error"))
+            finally:
+                svc.close()
+
+    def test_gallery_private_path_change_resets_private_cursor_and_ledger(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+
+            p_norm = b"normal-album-photo-v1"
+            p_priv = b"private-album-photo-v1"
+            media_store = {
+                "n1": {
+                    "item": {
+                        "id": "n1",
+                        "groupId": "1",
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "fileName": "norm.jpg",
+                        "size": len(p_norm),
+                        "sha1": hashlib.sha1(p_norm).hexdigest(),
+                        "dateTaken": 1700000000000,
+                    },
+                    "wire_blocks": [p_norm],
+                    "storage": {"kss": {"blocks": [{"sha1": hashlib.sha1(p_norm).hexdigest(), "urls": ["mock://n1/0"], "size": len(p_norm)}]}},
+                },
+                "p1": {
+                    "item": {
+                        "id": "p1",
+                        "groupId": "1000",
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "fileName": "secret.jpg",
+                        "size": len(p_priv),
+                        "sha1": hashlib.sha1(p_priv).hexdigest(),
+                        "dateTaken": 1700000000000,
+                    },
+                    "wire_blocks": [p_priv],
+                    "storage": {"kss": {"blocks": [{"sha1": hashlib.sha1(p_priv).hexdigest(), "urls": ["mock://p1/0"], "size": len(p_priv)}]}},
+                },
+            }
+
+            class _IncrementalFakeClient(_FakeMiCloudClient):
+                def get_json(self, path_and_query: str, *, timeout: float = 30.0, retry_auth: bool = True) -> tuple[int, dict[str, Any]]:
+                    parsed = urllib.parse.urlsplit(path_and_query)
+                    if parsed.path == "/gallery/allitems":
+                        q = urllib.parse.parse_qs(parsed.query)
+                        group_id = q.get("groupId", [""])[0]
+                        tag = q.get("tag", ["0"])[0]
+                        self.allitems_calls.append((group_id, tag))
+                        next_tag = "99" if group_id == "1" else "7"
+                        if tag == next_tag:
+                            return 200, {"code": 0, "data": {"content": [], "syncTag": next_tag, "lastPage": True}}
+                        items = [
+                            v["item"]
+                            for v in self._media_store.values()
+                            if str(v["item"].get("groupId") or "") == group_id
+                        ]
+                        return 200, {"code": 0, "data": {"content": items, "syncTag": next_tag, "lastPage": True}}
+                    return super().get_json(path_and_query, timeout=timeout, retry_auth=retry_auth)
+
+            clients: list[_IncrementalFakeClient] = []
+
+            def _factory(s: dict[str, Any], cb: Any) -> _IncrementalFakeClient:
+                c = _IncrementalFakeClient(s, cb, app_key_b64, media_store)
+                clients.append(c)
+                return c
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_factory,
+                start_scheduler=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
+                base_payload: dict[str, Any] = {
+                    "name": "私密路径切换",
+                    "accountId": aid,
+                    "taskType": "gallery",
+                    "targetDir": "/nas/pool0/u10001/data/Mi",
+                    "selectedAlbumIds": ["1"],
+                    "includePrivateAlbum": True,
+                    "privateAlbumConfirmed": True,
+                    "privateParentPath": "/nas/pool0/u10001/data/Mi",
+                    "privateFolderName": "VaultA",
+                    "privateHideDot": True,
+                    "dirPreset": "album_flat",
+                    "mediaFilter": "image",
+                    "schedule": "manual",
+                }
+                tid = svc.save_task(base_payload)["task"]["id"]
+                base_payload["id"] = tid
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+
+                ledger = svc._get_ledger(aid)
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "n1"))
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "Mi" / ".VaultA" / "secret.jpg").read_bytes(),
+                    p_priv,
+                )
+
+                # Seed one regular failed item and one private failed item to confirm only private rows clear.
+                ledger.record_failed_item(
+                    task_id=tid,
+                    item_id="n_fail",
+                    album_id="1",
+                    is_shared=False,
+                    file_name="n_fail.jpg",
+                    error_code="ERR",
+                    error_message="regular fail",
+                    attempts=1,
+                    item_json="{}",
+                )
+                ledger.record_failed_item(
+                    task_id=tid,
+                    item_id="p_fail",
+                    album_id=gallery.PRIVATE_ALBUM_ID,
+                    is_shared=False,
+                    file_name="p_fail.jpg",
+                    error_code="ERR",
+                    error_message="private fail",
+                    attempts=1,
+                    item_json="{}",
+                )
+
+                # 1. Change privateParentPath -> resets private cursor & ledger, preserves regular album, populates new dir.
+                res_parent = svc.save_task({
+                    **base_payload,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                })
+                self.assertTrue(res_parent["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "n1"))
+                self.assertIsNone(ledger.get_synced_item(tid, "p1"))
+                failed_ids = {it["itemId"] for it in svc.list_failed_items(tid)["items"]}
+                self.assertEqual(failed_ids, {"n_fail"})
+
+                clients[-1].allitems_calls.clear()
+                clients[-1].storage_calls.clear()
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertIn(("1", "99"), clients[-1].allitems_calls)
+                self.assertIn(("1000", "0"), clients[-1].allitems_calls)
+                self.assertEqual(clients[-1].storage_calls, ["p1"])
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "PrivateRoot" / ".VaultA" / "secret.jpg").read_bytes(),
+                    p_priv,
+                )
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+
+                # 2. Change privateFolderName -> resets private cursor & ledger, populates new folder.
+                res_folder = svc.save_task({
+                    **base_payload,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                    "privateFolderName": "VaultB",
+                })
+                self.assertTrue(res_folder["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
+                self.assertIsNone(ledger.get_synced_item(tid, "p1"))
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "PrivateRoot" / ".VaultB" / "secret.jpg").read_bytes(),
+                    p_priv,
+                )
+
+                # 3. Change privateHideDot (True -> False) -> resets private cursor & ledger, populates non-dot folder.
+                res_dot = svc.save_task({
+                    **base_payload,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                    "privateFolderName": "VaultB",
+                    "privateHideDot": False,
+                })
+                self.assertTrue(res_dot["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "99")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
+                self.assertIsNone(ledger.get_synced_item(tid, "p1"))
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "PrivateRoot" / "VaultB" / "secret.jpg").read_bytes(),
+                    p_priv,
+                )
+
+                # 4. Toggle includePrivateAlbum off and back on at the SAME path -> preserves private state.
+                res_off = svc.save_task({
+                    **base_payload,
+                    "includePrivateAlbum": False,
+                })
+                self.assertFalse(res_off["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+
+                res_same_on = svc.save_task({
+                    **base_payload,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                    "privateFolderName": "VaultB",
+                    "privateHideDot": False,
+                })
+                self.assertFalse(res_same_on["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+
+                # 5. Atomic rollback if config save fails during reset_private.
+                with mock.patch.object(svc, "_save_config_locked", side_effect=OSError("disk full")):
+                    with self.assertRaises(service.MiCloudError) as ctx_fail:
+                        svc.save_task({
+                            **base_payload,
+                            "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                            "privateFolderName": "VaultRollback",
+                            "privateHideDot": False,
+                        })
+                self.assertEqual(ctx_fail.exception.code, "TASK_TARGET_CONFIG_SAVE_FAILED")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "7")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "p1"))
+                self.assertEqual(
+                    svc._public_task_view(tid)["privateEffectivePath"],
+                    "/nas/pool0/u10001/data/PrivateRoot/VaultB",
+                )
+
+                # 6. Simultaneous filter_expands ("photo" -> "all") and priv_changed resets both cursors & private ledger.
+                res_both = svc.save_task({
+                    **base_payload,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivateRoot",
+                    "privateFolderName": "VaultC",
+                    "privateHideDot": False,
+                    "mediaFilter": "all",
+                })
+                self.assertTrue(res_both["cursorReset"])
+                self.assertEqual(ledger.get_cursor(tid, "1"), "0")
+                self.assertEqual(ledger.get_cursor(tid, gallery.PRIVATE_ALBUM_ID), "0")
+                self.assertIsNotNone(ledger.get_synced_item(tid, "n1"))
+                self.assertIsNone(ledger.get_synced_item(tid, "p1"))
+                svc.enqueue_task(tid)
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(
+                    (pool_mount / "u10001" / "data" / "PrivateRoot" / "VaultC" / "secret.jpg").read_bytes(),
+                    p_priv,
+                )
             finally:
                 svc.close()
 

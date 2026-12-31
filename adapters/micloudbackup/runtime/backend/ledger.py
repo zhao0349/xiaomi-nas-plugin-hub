@@ -1249,6 +1249,30 @@ class AccountLedger:
             if before_commit is not None:
                 before_commit()
 
+    def reset_task_album_state(
+        self,
+        task_id: str,
+        album_id: str,
+        *,
+        before_commit: Callable[[], None] | None = None,
+    ) -> None:
+        aid = str(album_id)
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM task_cursors WHERE task_id = ? AND album_id = ?",
+                (task_id, aid),
+            )
+            self._conn.execute(
+                "DELETE FROM synced_items WHERE task_id = ? AND album_id = ?",
+                (task_id, aid),
+            )
+            self._conn.execute(
+                "DELETE FROM failed_items WHERE task_id = ? AND album_id = ?",
+                (task_id, aid),
+            )
+            if before_commit is not None:
+                before_commit()
+
     def get_sms_thread_cache_meta(self, task_id: str) -> dict[str, tuple[str, bool, bool]]:
         """Return `{thread_id: (fingerprint, published, has_messages)}` without loading blobs."""
         with self._lock:
