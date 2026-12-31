@@ -1,0 +1,84 @@
+name: Publish Extension
+
+on:
+  workflow_call:
+    inputs:
+      sdk_version:
+        description: Released SDK version to download and verify (for example, 1.6.1)
+        required: true
+        type: string
+    secrets:
+      PLUGIN_SOURCE_SIGNING_KEY:
+        description: Long-term ECDSA P-256 private signing key for the plugin source
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-extension-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build, sign and publish extension
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Validate SDK version input
+        id: validate
+        shell: bash
+        env:
+          SDK_VERSION: ${{ inputs.sdk_version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SDK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::sdk_version must be a stable X.Y.Z release version (for example, 1.6.1)."
+            exit 1
+          fi
+          echo "sdk_tag=sdk-v$SDK_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout plugin repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout verified SDK downloader
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: zhao0349/xiaomi-nas-plugin-hub
+          ref: ${{ steps.validate.outputs.sdk_tag }}
+          path: .xmhub-tools
+          sparse-checkout: scripts/download_plugin_sdk.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Download signed SDK, build and publish extension
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SDK_VERSION: ${{ inputs.sdk_version }}
+          SIGNING_KEY: ${{ secrets.PLUGIN_SOURCE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -z "$SIGNING_KEY" ]]; then
+            echo "::error::PLUGIN_SOURCE_SIGNING_KEY secret is empty."
+            exit 1
+          fi
+          key=$(mktemp "$RUNNER_TEMP/extension.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          unset SIGNING_KEY
+          gh auth setup-git
+          python3 .xmhub-tools/scripts/download_plugin_sdk.py "$SDK_VERSION" --output "$RUNNER_TEMP/xmhub-plugin.pyz"
+          rm -rf .xmhub-tools
+          python3 "$RUNNER_TEMP/xmhub-plugin.pyz" publish . --key "$key"
