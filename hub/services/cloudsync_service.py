@@ -5389,11 +5389,11 @@ class CloudSyncBackend:
                     self._pausing_accounts.discard(pausing_acct)
 
     def close(self) -> None:
-        self._flush_active_ledger_unlocked()
         self._stop_event.set()
         self._wake_event.set()
         with self._lock:
             self._job_cond.notify_all()
+        self._flush_active_ledger_unlocked(allow_pausing=True)
         cur = threading.current_thread()
         for th in (self._worker_thread, self._scheduler_thread):
             if th is not None and th.is_alive() and th is not cur:
@@ -6792,9 +6792,11 @@ class CloudSyncBackend:
         task_id: str,
         run_seq: int,
     ) -> bool:
-        if self._stop_event.is_set():
-            return False
-        if account_id not in self._pausing_accounts and (account_id, task_id) not in self._pausing_tasks:
+        if (
+            not self._stop_event.is_set()
+            and account_id not in self._pausing_accounts
+            and (account_id, task_id) not in self._pausing_tasks
+        ):
             return False
         if worker_epoch != int(self._state["sessionEpoch"]) or self._state.get("activeAccountId") != account_id:
             return False
@@ -7939,6 +7941,20 @@ class CloudSyncBackend:
                             and int(cur_task.get("runSeq", 0)) == run_seq
                             and cur_task.get("status") == "transferring"
                         ):
+                            ledger_unflushed = (
+                                job_io_guard.has_unflushed_ledger_failure()
+                                or job_io_guard.has_pending_ledger_changes()
+                            )
+                            if ledger_unflushed:
+                                ckpts = cur_acct.get("checkpoints")
+                                prev_ckpt = ckpts.get(task_id) if isinstance(ckpts, dict) else None
+                                cur_offset, cur_pct = self._resolve_confirmed_checkpoint_locked(
+                                    account_id,
+                                    cur_task,
+                                    prev_ckpt if isinstance(prev_ckpt, dict) else None,
+                                )
+                                cur_task["checkpointOffsetBytes"] = cur_offset
+                                cur_task["percent"] = cur_pct
                             try:
                                 self._persist_locked()
                             except (OSError, SecurityBoundaryError):
