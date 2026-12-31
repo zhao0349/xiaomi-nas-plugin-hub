@@ -470,3 +470,426 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                 cloud._validate_safe_remote_entry_name(name)
             self.assertEqual(ctx.exception.code,"CLOUD_RESERVED_LOCAL_NAME")
         self.assertEqual(cloud._validate_safe_remote_entry_name(" example.part ")," example.part ")
+
+    def test_download_conflict_policy_validation_default_and_persistence(self):
+        import urllib.error
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pool = root / "pool0"
+            (pool / "u10001" / "data" / "Downloads").mkdir(parents=True)
+            gateway = StubCloudGateway()
+            backend = cloud.CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "state",
+                pool_mount=pool,
+                owner_id="u10001",
+                gateway=gateway,
+                start_workers=False,
+            )
+            try:
+                _connect_stub(backend, gateway, account_id="acct-policy")
+                # Default for download task when omitted is keep_both.
+                default_dl = backend.create_task(
+                    name="DefaultDL",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/Downloads",
+                    cloud_path="/CloudDocs",
+                    schedule="manual",
+                )
+                self.assertEqual(default_dl["conflictPolicy"], "keep_both")
+
+                for policy in ("keep_both", "skip", "overwrite"):
+                    created = backend.create_task(
+                        name=f"DL-{policy}",
+                        direction="download",
+                        nas_path="/nas/pool0/u10001/data/Downloads",
+                        cloud_path="/CloudDocs",
+                        schedule="6h",
+                        conflict_policy=policy,
+                    )
+                    self.assertEqual(created["conflictPolicy"], policy)
+
+                for bad_policy in ("invalid", "", "merge"):
+                    with self.assertRaises(SecurityBoundaryError) as ctx:
+                        backend.create_task(
+                            name="BadDL",
+                            direction="download",
+                            nas_path="/nas/pool0/u10001/data/Downloads",
+                            cloud_path="/CloudDocs",
+                            schedule="manual",
+                            conflict_policy=bad_policy,
+                        )
+                    self.assertEqual(ctx.exception.status, 400)
+                    self.assertEqual(ctx.exception.code, "INVALID_CONFLICT_POLICY")
+
+                # Existing persisted download task without conflictPolicy defaults to keep_both in task views.
+                acct = backend._state["accounts"]["acct-policy"]
+                acct["tasks"][0].pop("conflictPolicy", None)
+                views = backend.get_status()["tasks"]
+                self.assertEqual(views[0]["conflictPolicy"], "keep_both")
+
+                # HTTP POST /api/tasks contract: omitted -> keep_both; invalid -> HTTP 400.
+                from tests.test_cloudsync_backend import _http_client
+
+                ui_dir = root / "ui"
+                ui_dir.mkdir()
+                (ui_dir / "index.html").write_text("<html>__CSRF_TOKEN__ __SESSION_TOKEN__</html>", encoding="utf-8")
+                server = cloud.CloudSyncHTTPServer(
+                    ("127.0.0.1", 0),
+                    backend=backend,
+                    ui_dir=ui_dir,
+                    proxy_token="cs-proxy-tok",
+                )
+                import threading
+
+                t = threading.Thread(target=server.serve_forever, daemon=True)
+                t.start()
+                try:
+                    _base, _api_hdrs, post_json = _http_client(server, provider_id="115sync")
+                    epoch = int(backend.get_status()["sessionEpoch"])
+
+                    code_def, body = post_json(
+                        "/api/tasks",
+                        {
+                            "name": "HttpDefaultDL",
+                            "direction": "download",
+                            "nasPath": "/nas/pool0/u10001/data/Downloads",
+                            "cloudPath": "/CloudDocs",
+                            "schedule": "manual",
+                            "expectedAccountId": "acct-policy",
+                            "expectedSessionEpoch": epoch,
+                        },
+                    )
+                    self.assertEqual(code_def, 200)
+                    self.assertTrue(body["ok"])
+                    self.assertEqual(body["task"]["conflictPolicy"], "keep_both")
+
+                    code_bad, err_body = post_json(
+                        "/api/tasks",
+                        {
+                            "name": "HttpBadDL",
+                            "direction": "download",
+                            "nasPath": "/nas/pool0/u10001/data/Downloads",
+                            "cloudPath": "/CloudDocs",
+                            "schedule": "manual",
+                            "conflictPolicy": "bogus_mode",
+                            "expectedAccountId": "acct-policy",
+                            "expectedSessionEpoch": epoch,
+                        },
+                    )
+                    self.assertEqual(code_bad, 400)
+                    self.assertEqual(err_body.get("errorCode"), "INVALID_CONFLICT_POLICY")
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    t.join(timeout=3)
+            finally:
+                backend.close()
+
+    def test_download_conflict_policies_and_orphan_part_cleanup_both_adapters(self):
+        import http.server
+        import threading
+
+        cloud_bytes = b"older-cloud-notes-v1"
+        cloud_sha1 = hashlib.sha1(cloud_bytes).hexdigest()
+        local_edited = b"locally-edited-nas-notes-v2"
+        dl_hits: list[str] = []
+
+        class _TransferHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                dl_hits.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(cloud_bytes)))
+                self.end_headers()
+                self.wfile.write(cloud_bytes)
+
+            def log_message(self, _fmt: str, *_args) -> None:
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TransferHandler)
+        port = int(srv.server_address[1])
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        dl_url = f"http://127.0.0.1:{port}/download/notes.txt"
+        try:
+            for provider in ("115sync", "aliyundrivesync"):
+                with self.subTest(provider=provider), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    if provider == "115sync":
+                        adapter = cloud.Open115TransferAdapter(
+                            api_base=f"http://127.0.0.1:{port}",
+                            timeout_sec=5,
+                            part_bytes=65536,
+                            map_http_error=cloud.RealHttpCloudProviderGateway._map_http_error,
+                        )
+                    else:
+                        adapter = cloud.AliyunDriveOpenTransferAdapter(
+                            api_base=f"http://127.0.0.1:{port}",
+                            timeout_sec=5,
+                            part_bytes=65536,
+                            map_http_error=cloud.RealHttpCloudProviderGateway._map_http_error,
+                        )
+
+                    def run_adapter(
+                        dest_dir: Path,
+                        state_dir: Path,
+                        *,
+                        conflict_policy: str,
+                        guard: cloud.TransferIoGuard,
+                        part_factory,
+                    ) -> dict:
+                        state_factory = lambda k: state_dir / f"{k}.json"
+                        if provider == "115sync":
+                            with (
+                                patch.object(adapter, "_resolve_folder_cid", return_value="cid-root"),
+                                patch.object(
+                                    adapter,
+                                    "_list_children",
+                                    return_value=[
+                                        {
+                                            "fn": "notes.txt",
+                                            "fc": "1",
+                                            "fid": "fid-notes",
+                                            "pc": "pc-notes",
+                                            "fs": len(cloud_bytes),
+                                            "sha1": cloud_sha1,
+                                        }
+                                    ],
+                                ),
+                                patch.object(
+                                    adapter,
+                                    "_request_115",
+                                    return_value=({}, {"fid-notes": {"url": dl_url, "sha1": cloud_sha1}}),
+                                ),
+                            ):
+                                return adapter.execute_download(
+                                    access_token="tok",
+                                    host_nas_dir=dest_dir,
+                                    cloud_path="/Docs",
+                                    resume_offset_bytes=0,
+                                    partial_file_factory=part_factory,
+                                    progress_callback=lambda *_: True,
+                                    upload_state_factory=state_factory,
+                                    io_guard=guard,
+                                    conflict_policy=conflict_policy,
+                                )
+                        with (
+                            patch.object(adapter, "get_default_drive_id", return_value="drv-1"),
+                            patch.object(adapter, "_resolve_folder_id", return_value="fld-root"),
+                            patch.object(
+                                adapter,
+                                "_post_alipan",
+                                side_effect=lambda route, *_a, **_kw: (
+                                    {
+                                        "items": [
+                                            {
+                                                "name": "notes.txt",
+                                                "type": "file",
+                                                "file_id": "fid-notes",
+                                                "size": len(cloud_bytes),
+                                                "content_hash_name": "sha1",
+                                                "content_hash": cloud_sha1,
+                                            }
+                                        ]
+                                    }
+                                    if route.endswith("/openFile/list")
+                                    else {"url": dl_url}
+                                ),
+                            ),
+                        ):
+                            return adapter.execute_download(
+                                access_token="tok",
+                                host_nas_dir=dest_dir,
+                                cloud_path="/Docs",
+                                resume_offset_bytes=0,
+                                partial_file_factory=part_factory,
+                                progress_callback=lambda *_: True,
+                                upload_state_factory=state_factory,
+                                io_guard=guard,
+                                conflict_policy=conflict_policy,
+                            )
+
+                    # 1. keep_both + orphan .part cleanup (including already-missing .part tolerance)
+                    d_keep, s_keep = root / "keep_nas", root / "keep_state"
+                    d_keep.mkdir(); s_keep.mkdir()
+                    (d_keep / "notes.txt").write_bytes(local_edited)
+                    part_factory = lambda rel, dd=d_keep: dd / f".{hashlib.sha1(rel.encode()).hexdigest()[:12]}.part"
+                    orphan_rel = "deleted-remote-file.bin"
+                    missing_rel = "already-gone.bin"
+                    orphan_part = part_factory(orphan_rel)
+                    orphan_part.write_bytes(b"stale-partial-bytes")
+                    guard_keep = cloud.TransferIoGuard()
+                    guard_keep.save_transfer_ledger(
+                        {
+                            "direction": "download",
+                            "completedFiles": {},
+                            "partialFiles": {
+                                orphan_rel: {"fileId": "old-1", "size": 100, "sha1": ""},
+                                missing_rel: {"fileId": "old-2", "size": 50, "sha1": ""},
+                            },
+                        },
+                        upload_state_factory=lambda k: s_keep / f"{k}.json",
+                    )
+                    res_keep = run_adapter(
+                        d_keep, s_keep, conflict_policy="keep_both", guard=guard_keep, part_factory=part_factory
+                    )
+                    self.assertTrue(res_keep["completed"])
+                    self.assertEqual(res_keep.get("conflictCount"), 1)
+                    self.assertEqual((d_keep / "notes.txt").read_bytes(), local_edited)
+                    self.assertEqual((d_keep / "notes.conflict.txt").read_bytes(), cloud_bytes)
+                    self.assertFalse(orphan_part.exists())
+                    self.assertEqual(list(d_keep.glob("*.part")), [])
+
+                    # Second keep_both run produces collision-free notes.conflict-2.txt
+                    res_keep2 = run_adapter(
+                        d_keep, s_keep, conflict_policy="keep_both", guard=cloud.TransferIoGuard(), part_factory=part_factory
+                    )
+                    self.assertEqual(res_keep2.get("conflictCount"), 1)
+                    self.assertEqual((d_keep / "notes.conflict-2.txt").read_bytes(), cloud_bytes)
+
+                    # 2. skip leaves local file untouched, removes stale .part, and does not download
+                    d_skip, s_skip = root / "skip_nas", root / "skip_state"
+                    d_skip.mkdir(); s_skip.mkdir()
+                    (d_skip / "notes.txt").write_bytes(local_edited)
+                    skip_part_factory = lambda rel, dd=d_skip: dd / f".{hashlib.sha1(rel.encode()).hexdigest()[:12]}.part"
+                    stale_notes_part = skip_part_factory("notes.txt")
+                    stale_notes_part.write_bytes(b"unneeded-partial")
+                    hits_before_skip = len(dl_hits)
+                    res_skip = run_adapter(
+                        d_skip, s_skip, conflict_policy="skip", guard=cloud.TransferIoGuard(), part_factory=skip_part_factory
+                    )
+                    self.assertTrue(res_skip["completed"])
+                    self.assertEqual(res_skip.get("skippedCount"), 1)
+                    self.assertEqual(len(dl_hits), hits_before_skip)
+                    self.assertEqual((d_skip / "notes.txt").read_bytes(), local_edited)
+                    self.assertFalse(stale_notes_part.exists())
+
+                    # 3. overwrite atomically replaces local file after integrity verification
+                    d_ov, s_ov = root / "ov_nas", root / "ov_state"
+                    d_ov.mkdir(); s_ov.mkdir()
+                    (d_ov / "notes.txt").write_bytes(local_edited)
+                    ov_part_factory = lambda rel, dd=d_ov: dd / f".{hashlib.sha1(rel.encode()).hexdigest()[:12]}.part"
+                    res_ov = run_adapter(
+                        d_ov, s_ov, conflict_policy="overwrite", guard=cloud.TransferIoGuard(), part_factory=ov_part_factory
+                    )
+                    self.assertTrue(res_ov["completed"])
+                    self.assertNotIn("conflictCount", res_ov)
+                    self.assertEqual((d_ov / "notes.txt").read_bytes(), cloud_bytes)
+                    self.assertFalse((d_ov / "notes.conflict.txt").exists())
+                    self.assertEqual(list(d_ov.glob("*.part")), [])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            srv_thread.join(timeout=3)
+
+    def test_backend_job_orphan_partial_unrecords_partial_artifacts_and_reports_conflict_count(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pool = root / "pool0"
+            dl_dir = pool / "u10001" / "data" / "Downloads"
+            dl_dir.mkdir(parents=True)
+            (dl_dir / "notes.txt").write_bytes(b"local-version")
+            gateway = StubCloudGateway()
+            backend = cloud.CloudSyncBackend(
+                provider_id="115sync",
+                state_dir=root / "state",
+                pool_mount=pool,
+                owner_id="u10001",
+                gateway=gateway,
+                start_workers=False,
+            )
+            try:
+                _connect_stub(backend, gateway, account_id="acct-orphan")
+                task = backend.create_task(
+                    name="OrphanAndConflict",
+                    direction="download",
+                    nas_path="/nas/pool0/u10001/data/Downloads",
+                    cloud_path="/CloudDocs",
+                    schedule="manual",
+                )
+                tid = task["id"]
+                self.assertEqual(task["conflictPolicy"], "keep_both")
+
+                recorded_partials_after_discard: list[list[str]] = []
+
+                def execute(**kw):
+                    self.assertEqual(kw["conflict_policy"], "keep_both")
+                    guard = kw["io_guard"]
+                    part_factory = kw["partial_file_factory"]
+                    stale_part = part_factory("deleted.bin")
+                    stale_part.write_bytes(b"stale")
+                    self.assertTrue(guard.discard_partial_file(stale_part))
+                    self.assertFalse(stale_part.exists())
+                    acct = backend._state["accounts"]["acct-orphan"]
+                    t_rec = next(t for t in acct["tasks"] if t["id"] == tid)
+                    recorded_partials_after_discard.append(list(t_rec.get("partialArtifacts") or []))
+                    kw["progress_callback"](100, 12, True)
+                    return {"completed": True, "transferredBytes": 12, "conflictCount": 1}
+
+                gateway.execute_resumable_sync = execute
+                backend.mutate_task(task_id=tid, action="run_now")
+                backend._execute_transfer_job(*backend._job_queue.pop(0))
+
+                self.assertEqual(recorded_partials_after_discard, [[]])
+                updated = backend.get_status()["tasks"][0]
+                self.assertEqual(updated["status"], "completed")
+                self.assertIn("已保留冲突副本 1 个", updated["lastRunText"])
+            finally:
+                backend.close()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlink semantics")
+    def test_conflict_policy_and_orphan_cleanup_never_follow_symlinks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            outside = root / "outside.txt"
+            outside.write_bytes(b"sensitive-outside-target")
+
+            # 1. Pruned .part symlink is rejected without unlinking or touching target.
+            part_link = root / ".stale.part"
+            part_link.symlink_to(outside)
+            with self.assertRaises(SecurityBoundaryError) as ctx_unlink:
+                cloud._safe_unlink_regular_file(part_link)
+            self.assertEqual(ctx_unlink.exception.code, "SYMLINK_FORBIDDEN")
+            self.assertTrue(part_link.is_symlink())
+            self.assertEqual(outside.read_bytes(), b"sensitive-outside-target")
+
+            # 2. Destination symlink is rejected under all conflict policies.
+            dest_link = root / "notes.txt"
+            dest_link.symlink_to(outside)
+            part_file = root / "notes.part"
+            part_file.write_bytes(b"cloud-data")
+            digest = hashlib.sha1(b"cloud-data").hexdigest()
+            guard = cloud.TransferIoGuard()
+            for policy in ("keep_both", "skip", "overwrite"):
+                with self.assertRaises(SecurityBoundaryError) as ctx_dest:
+                    guard.verify_and_commit_part(
+                        part_file,
+                        dest_link,
+                        expected_size=len(b"cloud-data"),
+                        expected_sha1_lower=digest,
+                        conflict_policy=policy,
+                    )
+                self.assertEqual(ctx_dest.exception.code, "SYMLINK_FORBIDDEN")
+                self.assertEqual(outside.read_bytes(), b"sensitive-outside-target")
+
+            # 3. Conflict candidate symlink is never followed or overwritten; next candidate is used.
+            dest_link.unlink()
+            real_dest = root / "notes.txt"
+            real_dest.write_bytes(b"local-data")
+            conflict_link = root / "notes.conflict.txt"
+            conflict_link.symlink_to(outside)
+            self.assertTrue(
+                guard.verify_and_commit_part(
+                    part_file,
+                    real_dest,
+                    expected_size=len(b"cloud-data"),
+                    expected_sha1_lower=digest,
+                    conflict_policy="keep_both",
+                )
+            )
+            self.assertEqual(outside.read_bytes(), b"sensitive-outside-target")
+            self.assertTrue(conflict_link.is_symlink())
+            self.assertEqual(real_dest.read_bytes(), b"local-data")
+            self.assertEqual((root / "notes.conflict-2.txt").read_bytes(), b"cloud-data")

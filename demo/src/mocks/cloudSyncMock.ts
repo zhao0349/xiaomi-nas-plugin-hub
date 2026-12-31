@@ -1,4 +1,9 @@
-import type { CloudSyncAccountProfile, CloudSyncTask, CloudSyncViewPhase } from '../../../frontend/src/lib/pluginWorkbenches';
+import type {
+  CloudSyncAccountProfile,
+  CloudSyncConflictPolicy,
+  CloudSyncTask,
+  CloudSyncViewPhase,
+} from '../../../frontend/src/lib/pluginWorkbenches';
 import {
   errorResponse,
   jsonResponse,
@@ -79,6 +84,7 @@ export class CloudSyncMock implements DemoEndpointHandler {
             nasPath: '/nas/pool0/u10001/data/Media',
             cloudPath: '/115网盘/待看片库',
             schedule: '24h',
+            conflictPolicy: 'keep_both',
             percent: 74,
             serverConfirmedCompleted: false,
             status: 'transferring',
@@ -216,14 +222,31 @@ export class CloudSyncMock implements DemoEndpointHandler {
     }
     if (p === '/api/tasks' && req.method === 'POST') {
       const body = req.bodyJson<Record<string, unknown>>();
+      const direction = body.direction === 'download' ? 'download' : 'upload';
+      let conflictPolicy: CloudSyncConflictPolicy | undefined;
+      if (body.conflictPolicy !== undefined && body.conflictPolicy !== null) {
+        if (
+          body.conflictPolicy !== 'keep_both' &&
+          body.conflictPolicy !== 'skip' &&
+          body.conflictPolicy !== 'overwrite'
+        ) {
+          return errorResponse('冲突处理策略仅支持 keep_both、skip 或 overwrite', 400);
+        }
+        if (direction === 'download') {
+          conflictPolicy = body.conflictPolicy;
+        }
+      } else if (direction === 'download') {
+        conflictPolicy = 'keep_both';
+      }
       const task: CloudSyncTask = {
         id: `cs-${this.providerId}-${Date.now()}`,
         accountId: this.activeAccount?.accountId ?? 'demo-acct',
         name: String(body.name || '增量同步任务').trim(),
-        direction: body.direction === 'download' ? 'download' : 'upload',
+        direction,
         nasPath: String(body.nasPath || '/nas/pool0/u10001/data/Photos'),
         cloudPath: String(body.cloudPath || '/Backup'),
         schedule: (body.schedule as CloudSyncTask['schedule']) ?? '6h',
+        ...(conflictPolicy ? { conflictPolicy } : {}),
         percent: 0,
         serverConfirmedCompleted: false,
         status: 'transferring',

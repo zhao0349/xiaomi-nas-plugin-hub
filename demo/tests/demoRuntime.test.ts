@@ -2029,6 +2029,34 @@ test('WebDAV, PCBackup, and Songloft mocks align with real frontend API contract
     const csTasksBody = (await csTasksGet.json()) as { ok: boolean; tasks: unknown[] };
     assert.equal(csTasksBody.ok, true);
     assert.ok(Array.isArray(csTasksBody.tasks));
+
+    const csDefaultDl = await router.handleFetch(csUrl, {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        name: '下载默认冲突策略',
+        direction: 'download',
+        nasPath: '/nas/pool0/u10001/data/Documents',
+        cloudPath: '/Docs',
+        schedule: 'manual',
+      }),
+    });
+    assert.equal(csDefaultDl.status, 200);
+    const csDefaultDlBody = (await csDefaultDl.json()) as { ok: boolean; task: { conflictPolicy?: string } };
+    assert.equal(csDefaultDlBody.ok, true);
+    assert.equal(csDefaultDlBody.task.conflictPolicy, 'keep_both');
+
+    const csBadPolicy = await router.handleFetch(csUrl, {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        name: '非法冲突策略',
+        direction: 'download',
+        nasPath: '/nas/pool0/u10001/data/Documents',
+        cloudPath: '/Docs',
+        schedule: 'manual',
+        conflictPolicy: 'invalid_mode',
+      }),
+    });
+    assert.equal(csBadPolicy.status, 400);
   }
 
   // PCBackup nasTargetPath and scheduleLabel

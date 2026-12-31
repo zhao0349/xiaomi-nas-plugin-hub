@@ -12,8 +12,10 @@ import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
 import {
   CLOUD_SYNC_PROVIDERS,
+  CLOUDSYNC_CONFLICT_POLICY_OPTIONS,
   type CloudLogoutRecoveryActionType,
   type CloudSyncAccountProfile,
+  type CloudSyncConflictPolicy,
   type CloudSyncExceptionType,
   type CloudSyncLogoutFailureType,
   type CloudSyncProviderId,
@@ -28,6 +30,7 @@ import {
   getActiveAccountTasks,
   getCloudExceptionPresentation,
   getCloudLogoutModalPresentation,
+  getCloudSyncConflictPolicyOption,
   openChangeAppIdFlow,
   openCloudLogoutModal,
   resolveTaskProgressPresentation,
@@ -137,6 +140,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const [newTaskNasPath, setNewTaskNasPath] = useState<string>('');
   const [newTaskCloudPath, setNewTaskCloudPath] = useState<string>('');
   const [newTaskSchedule, setNewTaskSchedule] = useState<WebdavSchedule>('6h');
+  const [newTaskConflictPolicy, setNewTaskConflictPolicy] =
+    useState<CloudSyncConflictPolicy>('keep_both');
+  const [confirmOverwriteConflict, setConfirmOverwriteConflict] = useState<boolean>(false);
   const [newTaskError, setNewTaskError] = useState<string | null>(null);
   const [logoutActionError, setLogoutActionError] = useState<string | null>(null);
   const [folderPickerOpen, setFolderPickerOpen] = useState<boolean>(false);
@@ -768,6 +774,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       return;
     }
     setNewTaskError(null);
+    setConfirmOverwriteConflict(false);
     setNewTaskModalOpen(false);
   };
 
@@ -788,6 +795,14 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
       setNewTaskError('请完整填写 NAS 目录与网盘远端目录。');
       return;
     }
+    if (
+      newTaskDirection === 'download' &&
+      newTaskConflictPolicy === 'overwrite' &&
+      !confirmOverwriteConflict
+    ) {
+      setNewTaskError('选择覆盖本地前，请先勾选确认将替换 NAS 本地已有同名文件。');
+      return;
+    }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
       setNewTaskError(formatBackendUnavailableMessage(`创建${providerMeta.providerName}同步任务`));
@@ -801,6 +816,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         nasPath: newTaskNasPath.trim(),
         cloudPath: newTaskCloudPath.trim(),
         schedule: newTaskSchedule,
+        ...(newTaskDirection === 'download' ? { conflictPolicy: newTaskConflictPolicy } : {}),
         expectedAccountId: state.activeAccount.accountId,
         expectedSessionEpoch: sessionEpoch,
       });
@@ -810,6 +826,8 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         return;
       }
       setNewTaskError(null);
+      setNewTaskConflictPolicy('keep_both');
+      setConfirmOverwriteConflict(false);
       setNewTaskModalOpen(false);
       await fetchLiveTasks({ advanceStatusSeq: true });
       toast(`已创建同步任务「${newTaskName.trim()}」`);
@@ -1325,6 +1343,8 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                 className="hg-btn hg-btn-primary hg-btn-sm"
                 onClick={() => {
                   setNewTaskError(null);
+                  setNewTaskConflictPolicy('keep_both');
+                  setConfirmOverwriteConflict(false);
                   setNewTaskModalOpen(true);
                 }}
                 data-testid="cloudsync-open-new-task-btn"
@@ -1449,7 +1469,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                       <span className="hg-dm-drive-model hg-tabular-nums">
                         {task.direction === 'upload'
                           ? `NAS (${task.nasPath}) → ${providerMeta.providerName} (${task.cloudPath})`
-                          : `${providerMeta.providerName} (${task.cloudPath}) → NAS (${task.nasPath})`}
+                          : `${providerMeta.providerName} (${task.cloudPath}) → NAS (${task.nasPath}) · ${getCloudSyncConflictPolicyOption(task.conflictPolicy).shortLabel}`}
                       </span>
                     </div>
                     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
@@ -1699,7 +1719,11 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   ariaLabel="云盘同步方向"
                   value={newTaskDirection}
                   onChange={(nextId) => {
-                    setNewTaskDirection(nextId as WebdavDirection);
+                    const nextDir = nextId as WebdavDirection;
+                    setNewTaskDirection(nextDir);
+                    if (nextDir !== 'download') {
+                      setConfirmOverwriteConflict(false);
+                    }
                     setNewTaskError(null);
                   }}
                   options={[
@@ -1714,6 +1738,57 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   ]}
                 />
               </div>
+
+              {newTaskDirection === 'download' ? (
+                <div
+                  className="hg-workbench-stack"
+                  style={{ gap: 10 }}
+                  data-testid="cloudsync-conflict-policy-section"
+                >
+                  <div>
+                    <span className="hg-field-label">本地文件冲突策略</span>
+                    <SegmentedControl
+                      role="radiogroup"
+                      ariaLabel="下载文件冲突策略"
+                      value={newTaskConflictPolicy}
+                      onChange={(nextId) => {
+                        setNewTaskConflictPolicy(nextId as CloudSyncConflictPolicy);
+                        setConfirmOverwriteConflict(false);
+                        setNewTaskError(null);
+                      }}
+                      options={CLOUDSYNC_CONFLICT_POLICY_OPTIONS.map((opt) => ({
+                        id: opt.id,
+                        label: opt.label,
+                      }))}
+                    />
+                  </div>
+                  <div
+                    className={
+                      newTaskConflictPolicy === 'overwrite'
+                        ? 'hg-modal-danger-box'
+                        : 'hg-modal-info-box'
+                    }
+                    data-testid="cloudsync-conflict-policy-desc"
+                  >
+                    <p style={{ margin: 0 }}>
+                      {getCloudSyncConflictPolicyOption(newTaskConflictPolicy).description}
+                    </p>
+                  </div>
+                  {newTaskConflictPolicy === 'overwrite' ? (
+                    <HyperGlassCheckbox
+                      id={`cloudsync-confirm-overwrite-${providerId}`}
+                      checked={confirmOverwriteConflict}
+                      disabled={mutationBusy}
+                      onChange={(checked) => {
+                        setConfirmOverwriteConflict(checked);
+                        setNewTaskError(null);
+                      }}
+                      label="我已确认：覆盖策略会用云端文件替换 NAS 本地已有同名文件"
+                      testId="cloudsync-confirm-overwrite-checkbox"
+                    />
+                  ) : null}
+                </div>
+              ) : null}
 
               <div>
                 <label className="hg-field-label" htmlFor="cloudsync-new-task-nas-path">

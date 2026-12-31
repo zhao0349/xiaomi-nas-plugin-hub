@@ -1515,7 +1515,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                             gw.execute_resumable_sync(provider_id=prov, app_id="a", access_token="t", direction="download", host_nas_dir=dd, cloud_path="/R", resume_offset_bytes=0, partial_file_factory=lambda n, s=sd: s / f"{n}.p", progress_callback=lambda *_: True, upload_state_factory=lambda k, s=sd: s / f"{k}.j")
                         (dd / "a.bin").write_bytes(b"CORRUPT!")
                         fail_dl2[0] = False
-                        self.assertTrue(gw.execute_resumable_sync(provider_id=prov, app_id="a", access_token="t", direction="download", host_nas_dir=dd, cloud_path="/R", resume_offset_bytes=8, partial_file_factory=lambda n, s=sd: s / f"{n}.p", progress_callback=lambda *_: True, upload_state_factory=lambda k, s=sd: s / f"{k}.j")["completed"])
+                        self.assertTrue(gw.execute_resumable_sync(provider_id=prov, app_id="a", access_token="t", direction="download", host_nas_dir=dd, cloud_path="/R", resume_offset_bytes=8, partial_file_factory=lambda n, s=sd: s / f"{n}.p", progress_callback=lambda *_: True, upload_state_factory=lambda k, s=sd: s / f"{k}.j", conflict_policy="overwrite")["completed"])
                         self.assertEqual(((dd / "a.bin").read_bytes(), (dd / "b.bin").read_bytes()), (dl_f1, dl_f2))
             finally:
                 tail_rel.set(); srv.shutdown(); srv.server_close()
