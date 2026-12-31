@@ -36,7 +36,7 @@ from hub.notification_reporter import HubNotificationReporter
 from hub.registry import atomic_write_json
 from hub.security import DataPoolSandbox
 from hub.server import COOKIE_NAME, HubWebServer
-from hub.services.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
+from shared.plugin_families.cloudsync.cloudsync_service import CloudProviderError, CloudSyncBackend, CloudSyncHTTPServer
 from adapters.dockerctl.runtime.backend.dockerctl_service import DockerCtlBackend, DockerCtlHTTPServer
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from adapters.nvr.runtime.backend.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia

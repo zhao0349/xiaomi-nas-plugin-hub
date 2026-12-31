@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from hub.deploy import _deploy_lock
 from hub.security import SecurityBoundaryError
-from hub.services import cloudsync_service as cloud
+from shared.plugin_families.cloudsync import cloudsync_service as cloud
 from tests.test_cloudsync_backend import StubCloudGateway, _connect_stub
 
 

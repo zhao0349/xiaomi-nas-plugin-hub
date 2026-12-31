@@ -26,8 +26,8 @@ from typing import Any, Callable
 from unittest import mock
 
 from hub.security import SecurityBoundaryError, atomic_write_private_bytes
-from hub.services import cloudsync_service as cs_mod
-from hub.services.cloudsync_service import (
+from shared.plugin_families.cloudsync import cloudsync_service as cs_mod
+from shared.plugin_families.cloudsync.cloudsync_service import (
     AliyunDriveOpenTransferAdapter,
     CloudProviderError,
     CloudSyncBackend,
@@ -1154,7 +1154,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                     return {"aborted": False, "completedBytes": 1024, "remoteConfirmed": True}
 
             rgw = RotGw()
-            with mock.patch("hub.services.cloudsync_service._write_bounded_private_json", side_effect=lambda *a, **k: (_ for _ in ()).throw(OSError("full")) if fail_wr[0] else real_wb(*a, **k)):
+            with mock.patch("shared.plugin_families.cloudsync.cloudsync_service._write_bounded_private_json", side_effect=lambda *a, **k: (_ for _ in ()).throw(OSError("full")) if fail_wr[0] else real_wb(*a, **k)):
                 br = CloudSyncBackend(provider_id="115sync", state_dir=st_rot, pool_mount=pool_mount, owner_id="u10001", gateway=rgw, wall_clock=lambda: now_sec[0], start_workers=True, scheduler_poll_sec=60.0)
                 try:
                     _connect_stub(br, rgw, account_id="rot-a", access_token="acc-1", refresh_token="ref-1")
@@ -1195,9 +1195,9 @@ class CloudSyncBackendTest(unittest.TestCase):
             opened_f, closed_f = [], []
             o_open, o_close = os.open, os.close
             with (
-                mock.patch("hub.services.cloudsync_service.os.open", side_effect=lambda p, f, m=0o777: (fd := o_open(p, f, m), opened_f.append(fd), fd)[2]),
-                mock.patch("hub.services.cloudsync_service.os.close", side_effect=lambda fd: (closed_f.append(fd), o_close(fd))[1]),
-                mock.patch("hub.services.cloudsync_service.os.fstat", return_value=mock.Mock(st_mode=stat.S_IFIFO | 0o600)),
+                mock.patch("shared.plugin_families.cloudsync.cloudsync_service.os.open", side_effect=lambda p, f, m=0o777: (fd := o_open(p, f, m), opened_f.append(fd), fd)[2]),
+                mock.patch("shared.plugin_families.cloudsync.cloudsync_service.os.close", side_effect=lambda fd: (closed_f.append(fd), o_close(fd))[1]),
+                mock.patch("shared.plugin_families.cloudsync.cloudsync_service.os.fstat", return_value=mock.Mock(st_mode=stat.S_IFIFO | 0o600)),
             ):
                 with self.assertRaises(SecurityBoundaryError) as ctx_fifo:
                     with guard.open_part_writer(save_root / "c.part", save_root / "c.bin", save_root=save_root, rel_posix="c.bin"):
@@ -1722,7 +1722,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 def server_close(self) -> None:
                     return
 
-            with mock.patch.dict("os.environ", {"PORT": "  ", "STATIC_DIR": "", "NAS_USER_ID": "10001"}, clear=False), mock.patch("hub.services.cloudsync_service.CloudSyncHTTPServer", StopSrv):
+            with mock.patch.dict("os.environ", {"PORT": "  ", "STATIC_DIR": "", "NAS_USER_ID": "10001"}, clear=False), mock.patch("shared.plugin_families.cloudsync.cloudsync_service.CloudSyncHTTPServer", StopSrv):
                 rc = run_cloudsync_cli(provider_id="115sync", default_port=18121, default_socket=str(root / "115.sock"), argv=["--dev", "--state-dir", str(root / "cli-st"), "--pool-mount", str(pool_mount)])
             self.assertEqual((rc, captured_ui[0].as_posix()), (0, "/data/plugin/115-sync/current/ui"))
 
@@ -1731,7 +1731,7 @@ class CloudSyncBackendTest(unittest.TestCase):
             for bad_u in ("http://127.0.0.1/a", "http://127.0.0.1:2375/c", "https://localhost/a", "http://[::1]/a", "http://169.254.169.254/latest", "http://10.0.0.1/a", "http://192.168.1.1/a", "http://172.16.0.5/a", "http://[::ffff:127.0.0.1]/a", "http://[64:ff9b:1::7f00:1]/a", "http://[64:ff9b:1::a9fe:a9fe]/a", "http://0177.0.0.1/a", "http://2130706433/a", "https://user:pass@93.184.216.34/a"):
                 with self.assertRaises(CloudProviderError, msg=bad_u):
                     _validate_provider_transfer_url(bad_u, context="ssrf")
-            with mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.10.0.5", 443))]):
+            with mock.patch("shared.plugin_families.cloudsync.cloudsync_service.socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.10.0.5", 443))]):
                 with self.assertRaises(CloudProviderError):
                     _validate_provider_transfer_url("https://cdn.example.com/f", context="dns_ssrf")
 
@@ -1767,8 +1767,8 @@ class CloudSyncBackendTest(unittest.TestCase):
             pay_pin = b"pinned-ok"
             with (
                 tempfile.TemporaryDirectory() as tmp,
-                mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", side_effect=lambda h, p, *_a, **_k: (dns_hosts.append(h), [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34" if len(dns_hosts) == 1 else "127.0.0.1", p))])[1]),
-                mock.patch("hub.services.cloudsync_service.socket.socket", side_effect=lambda *_a, **_k: FakeSock(f"HTTP/1.1 200 OK\r\nContent-Length: {len(pay_pin)}\r\n\r\n".encode("ascii") + pay_pin, addrs, sent)),
+                mock.patch("shared.plugin_families.cloudsync.cloudsync_service.socket.getaddrinfo", side_effect=lambda h, p, *_a, **_k: (dns_hosts.append(h), [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34" if len(dns_hosts) == 1 else "127.0.0.1", p))])[1]),
+                mock.patch("shared.plugin_families.cloudsync.cloudsync_service.socket.socket", side_effect=lambda *_a, **_k: FakeSock(f"HTTP/1.1 200 OK\r\nContent-Length: {len(pay_pin)}\r\n\r\n".encode("ascii") + pay_pin, addrs, sent)),
             ):
                 dest = Path(tmp) / "p.bin"
                 self.assertIsNone(_stream_download_with_range_and_verify(dl_url="http://cdn.rebind.example/f", dl_headers={}, save_root=Path(tmp), rel_posix="p.bin", dest_file=dest, part_path=Path(tmp) / "p.part", expected_size=len(pay_pin), expected_sha1_lower=hashlib.sha1(pay_pin).hexdigest(), local_start=0, global_cursor=0, total_bytes=len(pay_pin), timeout_sec=2.0, progress_callback=lambda *_: True, map_http_error=RealHttpCloudProviderGateway._map_http_error))
@@ -1779,8 +1779,8 @@ class CloudSyncBackendTest(unittest.TestCase):
             rd_dns, rd_addrs, rd_sent = [], [], []
             sq = iter([b"HTTP/1.1 302 Found\r\nLocation: http://hop2.example/fin\r\nContent-Length: 0\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nhop2"])
             with (
-                mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", side_effect=lambda h, p, *_a, **_k: (rd_dns.append(h), [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34" if h == "hop1.example" else "93.184.216.35", p))])[1]),
-                mock.patch("hub.services.cloudsync_service.socket.socket", side_effect=lambda *_a, **_k: FakeSock(next(sq), rd_addrs, rd_sent)),
+                mock.patch("shared.plugin_families.cloudsync.cloudsync_service.socket.getaddrinfo", side_effect=lambda h, p, *_a, **_k: (rd_dns.append(h), [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34" if h == "hop1.example" else "93.184.216.35", p))])[1]),
+                mock.patch("shared.plugin_families.cloudsync.cloudsync_service.socket.socket", side_effect=lambda *_a, **_k: FakeSock(next(sq), rd_addrs, rd_sent)),
             ):
                 with _urlopen_transfer(urllib.request.Request("http://hop1.example/s"), timeout=2.0) as rh:
                     self.assertEqual(rh.read(), b"hop2")
@@ -1790,14 +1790,14 @@ class CloudSyncBackendTest(unittest.TestCase):
             px_addrs: list[Any] = []
             with (
                 mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:8888", "http_proxy": "http://127.0.0.1:8888"}),
-                mock.patch("hub.services.cloudsync_service.socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]),
-                mock.patch("hub.services.cloudsync_service.socket.socket", side_effect=lambda *_a, **_k: FakeSock(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", px_addrs, [])),
+                mock.patch("shared.plugin_families.cloudsync.cloudsync_service.socket.getaddrinfo", return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 80))]),
+                mock.patch("shared.plugin_families.cloudsync.cloudsync_service.socket.socket", side_effect=lambda *_a, **_k: FakeSock(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", px_addrs, [])),
             ):
                 with _urlopen_transfer(urllib.request.Request("http://direct.example/ok"), timeout=2.0, opener=_build_transfer_opener()) as rn:
                     self.assertEqual((rn.read(), px_addrs), (b"ok", [("93.184.216.34", 80)]))
 
             u_calls: list[str] = []
-            with mock.patch("hub.services.cloudsync_service.urllib.request.urlopen", side_effect=lambda r, **_k: u_calls.append(r.full_url)):
+            with mock.patch("shared.plugin_families.cloudsync.cloudsync_service.urllib.request.urlopen", side_effect=lambda r, **_k: u_calls.append(r.full_url)):
                 for bad_r in ("file:///etc/passwd", "http://127.0.0.1:9/s"):
                     with self.assertRaises(CloudProviderError):
                         _urlopen_transfer(urllib.request.Request(bad_r), timeout=2.0)

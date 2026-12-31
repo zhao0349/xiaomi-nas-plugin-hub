@@ -25,7 +25,7 @@ from unittest import mock
 from hub import native_entry
 from hub.security import DEFAULT_CSP, SecurityBoundaryError, atomic_write_private_json
 from adapters.pcbackup.runtime.backend import pcbackup_service
-from hub.services.cloudsync_service import _collect_local_regular_files
+from shared.plugin_families.cloudsync.cloudsync_service import _collect_local_regular_files
 from adapters.pcbackup.runtime.backend.pcbackup_service import (
     PcBackupBackend,
     PcBackupHTTPServer,

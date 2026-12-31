@@ -51,7 +51,7 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator, Protocol
 
-from ..security import (
+from hub.security import (
     DataPoolSandbox,
     SecurityBoundaryError,
     ZeroTrustPluginHTTPServer,
@@ -65,7 +65,7 @@ from ..security import (
 )
 
 try:
-    from .. import log_utils as _cs_log_utils
+    from hub import log_utils as _cs_log_utils
 except ImportError:  # pragma: no cover - isolated fallback
     _cs_log_utils = None  # type: ignore[assignment]
 

@@ -34,7 +34,7 @@ from hub.manifest import load_verified_catalog, validate_manifest
 from hub.operations import HubOperationCoordinator
 from hub.security import ZeroTrustPluginHTTPServer, ZeroTrustPluginRequestHandler
 from hub.server import HubRequestHandler, HubWebServer
-from hub.services.cloudsync_service import CloudSyncBackend
+from shared.plugin_families.cloudsync.cloudsync_service import CloudSyncBackend
 from adapters.dockerctl.runtime.backend.dockerctl_service import DockerCtlBackend
 from hub.services.download_service import DownloadBackend
 from adapters.nvr.runtime.backend.nvr_service import NvrHTTPServer
