@@ -205,15 +205,26 @@ export function defaultSelectedTargets(pendingUpdates: ReadonlyArray<UnifiedUpda
     .map((entry) => entry.item.targetKey);
 }
 
-export type FocusedBatchMatchStatus = 'none' | 'matched' | 'stale';
+export type FocusedBatchVerificationState = 'idle' | 'checking' | 'verified' | 'unverified';
+export type FocusedBatchMatchStatus = 'none' | 'checking' | 'unverified' | 'matched' | 'stale';
 
 export function resolveFocusedBatchStatus(
   snapshot: UpdateCenterSnapshot | null | undefined,
   focusedBatchId: string | null | undefined,
+  verificationState: FocusedBatchVerificationState = 'verified',
 ): FocusedBatchMatchStatus {
   const targetId = focusedBatchId?.trim();
-  if (!targetId || !snapshot) {
+  if (!targetId) {
     return 'none';
+  }
+  if (verificationState === 'checking') {
+    return 'checking';
+  }
+  if (verificationState === 'unverified') {
+    return 'unverified';
+  }
+  if (!snapshot) {
+    return verificationState === 'idle' ? 'unverified' : 'none';
   }
   const currentBatchId = snapshot.batch?.batchId?.trim() || '';
   return currentBatchId === targetId ? 'matched' : 'stale';

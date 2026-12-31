@@ -52,6 +52,7 @@ import {
   formatSingleCheckToast,
   isBatchActive,
   isHubDisconnectError,
+  type FocusedBatchVerificationState,
   type SingleCheckOutcome,
   type UnifiedUpdateEntry,
   type UpdateCenterSnapshot,
@@ -211,7 +212,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [aboutOpen, setAboutOpen] = useState(false);
   const [updateCenterOpen, setUpdateCenterOpen] = useState(false);
   const [updateCenterFocusBatchId, setUpdateCenterFocusBatchId] = useState<string | null>(null);
-  const [updateCenterFocusChecking, setUpdateCenterFocusChecking] = useState(false);
+  const [updateCenterFocusState, setUpdateCenterFocusState] = useState<FocusedBatchVerificationState>('idle');
   const focusBatchCheckSeqRef = useRef<number>(0);
   const [confirmCheckIgnored, setConfirmCheckIgnored] = useState<{
     targetKey: string;
@@ -300,7 +301,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       setUpdateCenterOpen(false);
       focusBatchCheckSeqRef.current += 1;
       setUpdateCenterFocusBatchId(null);
-      setUpdateCenterFocusChecking(false);
+      setUpdateCenterFocusState('idle');
       setConfirmCheckIgnored(null);
       setUpdateSnapshot(null);
       setReconnectingHub(false);
@@ -522,6 +523,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       setReconnectingHub(false);
       const snap = ingestUpdateSnapshot(body, false);
       if (snap) {
+        focusBatchCheckSeqRef.current += 1;
+        setUpdateCenterFocusState((prev) =>
+          prev === 'checking' || prev === 'unverified' ? 'verified' : prev,
+        );
         const prevStatus = prevBatchStatusRef.current;
         const nextStatus = snap.batch?.status ?? null;
         const wasActive = prevStatus === 'running' || prevStatus === 'waiting_hub_restart';
@@ -1597,7 +1602,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       const snap = ingestUpdateSnapshot(body);
       focusBatchCheckSeqRef.current += 1;
       setUpdateCenterFocusBatchId(null);
-      setUpdateCenterFocusChecking(false);
+      setUpdateCenterFocusState('idle');
       prevBatchStatusRef.current = snap?.batch?.status ?? null;
       void refreshNotifications();
       showToast(targets.includes('hub') ? '已启动批量更新，Hub 重启后将自动续跑' : `已开始批量更新（共 ${targets.length} 项）`);
@@ -2085,7 +2090,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                     onClick={() => {
                       focusBatchCheckSeqRef.current += 1;
                       setUpdateCenterFocusBatchId(null);
-                      setUpdateCenterFocusChecking(false);
+                      setUpdateCenterFocusState('idle');
                       setUpdateCenterOpen(true);
                       void fetchUpdates();
                     }}
@@ -2123,14 +2128,14 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                     setUpdateCenterFocusBatchId(normalizedBatchId);
                     setUpdateCenterOpen(true);
                     if (normalizedBatchId) {
-                      setUpdateCenterFocusChecking(true);
-                      void fetchUpdates().finally(() => {
+                      setUpdateCenterFocusState('checking');
+                      void fetchUpdates().then((snap) => {
                         if (focusBatchCheckSeqRef.current === checkSeq) {
-                          setUpdateCenterFocusChecking(false);
+                          setUpdateCenterFocusState(snap ? 'verified' : 'unverified');
                         }
                       });
                     } else {
-                      setUpdateCenterFocusChecking(false);
+                      setUpdateCenterFocusState('idle');
                       void fetchUpdates();
                     }
                   }}
@@ -2564,11 +2569,27 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           batchBusy={batchUpdateBusy}
           reconnectingHub={reconnectingHub}
           focusedBatchId={updateCenterFocusBatchId}
-          focusedBatchChecking={updateCenterFocusChecking}
+          focusedBatchState={updateCenterFocusState}
+          onRetryVerifyFocusedBatch={() => {
+            if (!updateCenterFocusBatchId) {
+              return;
+            }
+            const checkSeq = ++focusBatchCheckSeqRef.current;
+            setUpdateCenterFocusState('checking');
+            void fetchUpdates().then((snap) => {
+              if (focusBatchCheckSeqRef.current === checkSeq) {
+                setUpdateCenterFocusState(snap ? 'verified' : 'unverified');
+              }
+            });
+          }}
           onClearFocusedBatch={() => {
+            const shouldRefresh = updateCenterFocusState !== 'verified';
             focusBatchCheckSeqRef.current += 1;
             setUpdateCenterFocusBatchId(null);
-            setUpdateCenterFocusChecking(false);
+            setUpdateCenterFocusState('idle');
+            if (shouldRefresh) {
+              void fetchUpdates();
+            }
           }}
           coveredByNestedModal={Boolean(confirmCheckIgnored)}
           iconUrl={safeHubIconUrl}
@@ -2591,7 +2612,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
             focusBatchCheckSeqRef.current += 1;
             setUpdateCenterOpen(false);
             setUpdateCenterFocusBatchId(null);
-            setUpdateCenterFocusChecking(false);
+            setUpdateCenterFocusState('idle');
           }}
         />
       )}

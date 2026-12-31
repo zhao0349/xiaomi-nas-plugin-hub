@@ -338,4 +338,12 @@ test('resolveFocusedBatchStatus detects matched vs stale batch notifications', (
   assert.equal(resolveFocusedBatchStatus(snapWithB, '  batch-B  '), 'matched');
   assert.equal(resolveFocusedBatchStatus(snapWithB, 'batch-A'), 'stale');
   assert.equal(resolveFocusedBatchStatus(snapWithoutBatch, 'batch-A'), 'stale');
+
+  // Failed / in-flight verification must never match against a stale cached snapshot
+  const snapWithCachedA = makeSnapshot({ batch: { ...batchB, batchId: 'batch-A' } });
+  assert.equal(resolveFocusedBatchStatus(snapWithCachedA, 'batch-A', 'checking'), 'checking');
+  assert.equal(resolveFocusedBatchStatus(snapWithCachedA, 'batch-A', 'unverified'), 'unverified');
+  assert.equal(resolveFocusedBatchStatus(null, 'batch-A', 'unverified'), 'unverified');
+  assert.equal(resolveFocusedBatchStatus(snapWithCachedA, 'batch-A', 'verified'), 'matched');
+  assert.equal(resolveFocusedBatchStatus(snapWithB, 'batch-A', 'verified'), 'stale');
 });

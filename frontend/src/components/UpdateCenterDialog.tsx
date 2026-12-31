@@ -18,6 +18,7 @@ import {
   partitionUpdateItems,
   resolveFocusedBatchStatus,
   type BatchItemStatus,
+  type FocusedBatchVerificationState,
   type UnifiedUpdateEntry,
   type UpdateCenterSnapshot,
   type UpdateIgnoreMode,
@@ -36,7 +37,8 @@ interface Props {
   batchBusy: boolean;
   reconnectingHub: boolean;
   focusedBatchId?: string | null;
-  focusedBatchChecking?: boolean;
+  focusedBatchState?: FocusedBatchVerificationState;
+  onRetryVerifyFocusedBatch?: () => void;
   onClearFocusedBatch?: () => void;
   coveredByNestedModal?: boolean;
   iconUrl: (relPath: string) => string;
@@ -85,7 +87,8 @@ export function UpdateCenterDialog({
   batchBusy,
   reconnectingHub,
   focusedBatchId = null,
-  focusedBatchChecking = false,
+  focusedBatchState = 'idle',
+  onRetryVerifyFocusedBatch,
   onClearFocusedBatch,
   coveredByNestedModal = false,
   iconUrl,
@@ -167,15 +170,18 @@ export function UpdateCenterDialog({
   const batch = snapshot?.batch ?? null;
   const activeBatch = isBatchActive(batch);
   const focusedBatchStatus = useMemo(
-    () => resolveFocusedBatchStatus(snapshot, focusedBatchId),
-    [snapshot, focusedBatchId],
+    () => resolveFocusedBatchStatus(snapshot, focusedBatchId, focusedBatchState),
+    [snapshot, focusedBatchId, focusedBatchState],
   );
-  const isFocusedBatchVerifying = Boolean(focusedBatchId?.trim()) && Boolean(focusedBatchChecking);
-  const isFocusedBatchStale = !isFocusedBatchVerifying && focusedBatchStatus === 'stale';
-  const retryableTargets = useMemo(
-    () => collectRetryableBatchTargets(snapshot, focusedBatchId),
-    [snapshot, focusedBatchId],
-  );
+  const isFocusedBatchVerifying = focusedBatchStatus === 'checking';
+  const isFocusedBatchUnverified = focusedBatchStatus === 'unverified';
+  const isFocusedBatchStale = focusedBatchStatus === 'stale';
+  const retryableTargets = useMemo(() => {
+    if (isFocusedBatchVerifying || isFocusedBatchUnverified || isFocusedBatchStale) {
+      return [];
+    }
+    return collectRetryableBatchTargets(snapshot, focusedBatchId);
+  }, [snapshot, focusedBatchId, isFocusedBatchVerifying, isFocusedBatchUnverified, isFocusedBatchStale]);
   const selectedTargets = eligibleKeys.filter((k) => selectedKeys.has(k));
   const allSelected = eligibleKeys.length > 0 && selectedTargets.length === eligibleKeys.length;
   const someSelected = selectedTargets.length > 0 && !allSelected;
@@ -479,6 +485,44 @@ export function UpdateCenterDialog({
               <span>正在核对通知对应的更新批次状态…</span>
             </span>
           </div>
+        </div>
+      ) : isFocusedBatchUnverified ? (
+        <div
+          className="hg-uc-stale-batch-card"
+          role="status"
+          data-testid="hg-uc-unverified-batch-notice"
+        >
+          <div className="hg-uc-stale-batch-head">
+            <HyperGlassIcon name="alert-triangle" size={15} />
+            <span>无法核对通知对应的批量更新状态</span>
+          </div>
+          <div>
+            当前无法读取最新更新状态，为避免误操作过期批次，已禁用从此通知直接重试。请重新读取状态，或转到当前更新中心查看。
+          </div>
+          {(onRetryVerifyFocusedBatch || onClearFocusedBatch) && (
+            <div className="hg-uc-stale-batch-actions">
+              {onRetryVerifyFocusedBatch && (
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-primary hg-btn-sm"
+                  data-testid="hg-uc-retry-verify-batch-btn"
+                  onClick={onRetryVerifyFocusedBatch}
+                >
+                  重新读取
+                </button>
+              )}
+              {onClearFocusedBatch && (
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-glass hg-btn-sm"
+                  data-testid="hg-uc-view-current-update-center-btn"
+                  onClick={onClearFocusedBatch}
+                >
+                  转到当前更新中心
+                </button>
+              )}
+            </div>
+          )}
         </div>
       ) : isFocusedBatchStale ? (
         <div
