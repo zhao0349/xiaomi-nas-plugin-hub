@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useSlidingThumb } from '../lib/useSlidingThumb';
 import { AdaptivePicker } from './AdaptivePicker';
 import { HyperGlassIcon } from './HyperGlassIcon';
@@ -10,12 +10,19 @@ export interface SegmentedOption {
   testId?: string;
 }
 
-export interface SegmentedControlProps {
+export function segmentedTabId(idPrefix: string, optionId: string): string {
+  return `${idPrefix}-tab-${optionId}`;
+}
+
+export function segmentedPanelId(idPrefix: string, optionId: string): string {
+  return `${idPrefix}-panel-${optionId}`;
+}
+
+interface SegmentedControlBaseProps {
   options: ReadonlyArray<SegmentedOption>;
   value: string;
   onChange: (nextId: string) => void;
   ariaLabel: string;
-  role?: 'tablist' | 'radiogroup';
   className?: string;
   dataTestId?: string;
   /**
@@ -64,17 +71,59 @@ function prefersReducedMotion(): boolean {
   }
 }
 
+export type SegmentedControlProps =
+  | (SegmentedControlBaseProps & {
+      role?: 'radiogroup';
+      idPrefix?: string;
+    })
+  | (SegmentedControlBaseProps & {
+      role: 'tablist';
+      idPrefix: string;
+    });
+
+export interface SegmentedTabPanelProps {
+  idPrefix: string;
+  optionId: string;
+  className?: string;
+  hidden?: boolean;
+  dataTestId?: string;
+  children?: React.ReactNode;
+}
+
+export const SegmentedTabPanel: React.FC<SegmentedTabPanelProps> = ({
+  idPrefix,
+  optionId,
+  className,
+  hidden,
+  dataTestId,
+  children,
+}) => (
+  <div
+    role="tabpanel"
+    id={segmentedPanelId(idPrefix, optionId)}
+    aria-labelledby={segmentedTabId(idPrefix, optionId)}
+    className={className}
+    hidden={hidden}
+    data-testid={dataTestId}
+  >
+    {children}
+  </div>
+);
+
 export const SegmentedControl: React.FC<SegmentedControlProps> = ({
   options,
   value,
   onChange,
   ariaLabel,
-  role = 'tablist',
+  role = 'radiogroup',
+  idPrefix,
   className,
   dataTestId,
   mobileCollapseThreshold = 5,
   mobilePickerTitle,
 }) => {
+  const fallbackPrefix = useId().replace(/:/g, '');
+  const resolvedPrefix = idPrefix || fallbackPrefix;
   const isNarrowMobile = useNarrowMobileViewport();
   const collapseToPicker =
     isNarrowMobile && mobileCollapseThreshold > 0 && options.length > mobileCollapseThreshold;
@@ -291,8 +340,10 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
                 bindThumbItem(el);
               }}
               type="button"
+              id={isRadio ? undefined : segmentedTabId(resolvedPrefix, opt.id)}
               role={isRadio ? 'radio' : 'tab'}
               aria-selected={isRadio ? undefined : selected}
+              aria-controls={isRadio ? undefined : segmentedPanelId(resolvedPrefix, opt.id)}
               aria-checked={isRadio ? selected : undefined}
               tabIndex={selected || (activeIndex < 0 && idx === 0) ? 0 : -1}
               className={`hg-segmented-item${selected ? ' is-selected is-active' : ''}`}
