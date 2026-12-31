@@ -498,10 +498,9 @@ class Preparations:
                     actual_end = min(source_end, actual_start + timedelta(seconds=span))
                     bytes_planned += full_bytes
                 else:
-                    if handle is not None:
-                        prefix, playlist = batch.wait(handle, cancel=job.cancel)
-                    else:
-                        prefix, playlist = batch.fetch_one(job.camera, rec, cancel=job.cancel)
+                    if handle is None:
+                        handle = batch.submit(job.camera, rec, cancel=job.cancel)
+                    prefix, playlist = batch.wait(handle, cancel=job.cancel)
                     fragments = _fragments(playlist)
                     selected, unread = _select_fragments(
                         fragments, source_start, job.start, job.end, previous_end,

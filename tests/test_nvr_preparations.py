@@ -1291,3 +1291,141 @@ class NvrPreparationFastPathTests(unittest.TestCase):
                 self.assertEqual(self.media._active_playlist_connections, set())
             finally:
                 upstream.shutdown()
+
+    def test_cancelling_budget_fallback_preparation_unblocks_cached_preparation(self):
+        self.engine.db.execute("DELETE FROM recordings")
+        # Budget is 3 MiB:
+        # - clip00 (2s, 512 KiB): source_seconds < 8s so prefetch submits handle and does not
+        #   add to `planned`; consuming it adds 2 MiB to `bytes_planned`.
+        # - clip01 (10s, 512 KiB, vod_mode="aac"): prefetch sees planned(0) + 2 MiB <= 3 MiB
+        #   so `handle` is None; consuming it sees bytes_planned(2 MiB) + 2 MiB > 3 MiB and
+        #   falls back to native playlist fetch.
+        # - cached00 (10s, small file): fits in 3 MiB full-file cache and requires no HTTP.
+        padded_mp4 = SAMPLE_MP4 + (b"\x00" * (512 * 1024 - len(SAMPLE_MP4)))
+        clip00_path = self.source.parent / "fallback_clip00.mp4"
+        clip01_path = self.source.parent / "fallback_clip01.mp4"
+        cached_path = self.source.parent / "fallback_cached00.mp4"
+        clip00_path.write_bytes(padded_mp4)
+        clip01_path.write_bytes(padded_mp4)
+        cached_path.write_bytes(SAMPLE_MP4)
+
+        self.engine.add(
+            "clip00",
+            clip00_path,
+            start=self.start.strftime("%Y-%m-%d %H:%M:%S"),
+            end=(self.start + timedelta(seconds=2)).strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        self.engine.add(
+            "clip01",
+            clip01_path,
+            start=(self.start + timedelta(seconds=2)).strftime("%Y-%m-%d %H:%M:%S"),
+            end=(self.start + timedelta(seconds=12)).strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        cached_start = self.start + timedelta(seconds=60)
+        cached_end = cached_start + timedelta(seconds=10)
+        self.engine.add(
+            "cached00",
+            cached_path,
+            start=cached_start.strftime("%Y-%m-%d %H:%M:%S"),
+            end=cached_end.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+        cached_dir = self.root / "fallback_cached_rendition"
+        cached_dir.mkdir(parents=True, exist_ok=True)
+        (cached_dir / "init.mp4").write_bytes(b"init")
+        (cached_dir / "seg0.m4s").write_bytes(b"seg0")
+        (cached_dir / "index.m3u8").write_text(
+            '#EXTM3U\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:10.000000,\nseg0.m4s\n#EXT-X-ENDLIST\n',
+            encoding="utf-8",
+        )
+
+        fallback_started = threading.Event()
+        release_fallback = threading.Event()
+
+        class FallbackBlockingUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            disable_nagle_algorithm = True
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                query = parse_qs(urlsplit(self.path).query)
+                rid = query["recordingId"][0]
+                if rid == "clip01":
+                    fallback_started.set()
+                    release_fallback.wait(timeout=10)
+                prefix = f"/api/cameras/cam/playback/{rid}/"
+                duration = "10.000000" if rid == "clip01" else "2.000000"
+                body = (
+                    f'#EXTM3U\n#EXT-X-MAP:URI="{prefix}init.mp4"\n'
+                    f'#EXTINF:{duration},\n{prefix}f0-19.m4s\n#EXT-X-ENDLIST\n'
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        orig_vod_mode = self.media._vod_mode
+
+        def fake_vod_mode(audio, codec):
+            if codec == "cached_codec":
+                return "aac"
+            return orig_vod_mode(audio, codec)
+
+        def fake_inspect(path, info=None):
+            if Path(path) in (clip01_path, cached_path):
+                return ("cached_codec", 10.0, None)
+            return inspect_original(path, info)
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), FallbackBlockingUpstream) as upstream:
+            start_test_server(upstream)
+            try:
+                with (
+                    patch("hub.services.nvr_preparations.VOD_LIMIT", 3 * 1024 * 1024),
+                    patch.object(
+                        self.media,
+                        "_connection",
+                        side_effect=lambda: http.client.HTTPConnection(*upstream.server_address, timeout=15),
+                    ),
+                    patch("hub.services.nvr_media.inspect_original", side_effect=fake_inspect),
+                    patch.object(self.media, "_vod_mode", side_effect=fake_vod_mode),
+                    patch.object(self.media.renditions, "vod", return_value=cached_dir),
+                ):
+                    prep_a = self.media.preparations.prepare({
+                        "cameraId": "cam",
+                        "from": "2026-01-01T00:00:00Z",
+                        "to": "2026-01-01T00:00:12Z",
+                    })
+                    self.assertTrue(fallback_started.wait(timeout=5))
+
+                    cancel_res = self.media.preparations.cancel(prep_a["jobId"])
+                    self.assertEqual(cancel_res["state"], "cancelled")
+
+                    started_b = time.monotonic()
+                    prep_b = self.media.preparations.prepare({
+                        "cameraId": "cam",
+                        "from": "2026-01-01T00:01:00Z",
+                        "to": "2026-01-01T00:01:10Z",
+                    })
+                    if prep_b["state"] != "ready":
+                        deadline = time.monotonic() + 2.0
+                        while time.monotonic() < deadline:
+                            prep_b = self.media.preparations.status(prep_b["jobId"])
+                            if prep_b["state"] in ("ready", "failed", "cancelled"):
+                                break
+                            time.sleep(0.01)
+                    elapsed_b = time.monotonic() - started_b
+                    self.assertEqual(prep_b["state"], "ready", prep_b)
+                    self.assertEqual([e["recordingId"] for e in prep_b["entries"]], ["cached00"])
+                    self.assertFalse(release_fallback.is_set())
+                    self.assertLess(elapsed_b, 0.5)
+
+                    release_fallback.set()
+                    deadline = time.monotonic() + 2.0
+                    while self.media._active_playlist_connections and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertEqual(self.media._active_playlist_connections, set())
+            finally:
+                release_fallback.set()
+                upstream.shutdown()
