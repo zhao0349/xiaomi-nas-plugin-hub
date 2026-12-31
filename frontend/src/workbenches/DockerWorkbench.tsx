@@ -4124,6 +4124,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 <button
                   type="button"
                   className="hg-btn hg-btn-sm"
+                  aria-expanded={hostPrivPanelOpen}
+                  aria-controls="docker-host-privilege-panel-content"
                   onClick={() => setHostPrivPanelOpen((prev) => !prev)}
                   data-testid="docker-host-privilege-panel-toggle"
                 >
@@ -4131,7 +4133,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 </button>
               </div>
               {hostPrivPanelOpen ? (
-                <div className="hg-workbench-stack" style={{ marginTop: 10 }}>
+                <div id="docker-host-privilege-panel-content" className="hg-workbench-stack" style={{ marginTop: 10 }}>
                   <p style={{ margin: 0, fontSize: 13, color: 'var(--text-secondary)' }}>
                     开启后将允许在 Compose 中使用特权模式（privileged）、宿主机网络与命名空间、硬件设备直通、内核能力（cap_add）、数据池外目录挂载，以及自定义来源的 Compose 引擎。每次高权限部署前仍会弹出二次风险核对；/data/docker、/nas/pool0/*/bak 与 miot_central 系统核心容器始终禁止触碰。
                   </p>
@@ -4199,7 +4201,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             <div className="hg-modal-info-box" data-testid="docker-compose-engine-panel">
               <div className="hg-wb-toolbar">
                 <div>
-                  <h4 className="hg-dm-panel-title">
+                  <h2 className="hg-dm-panel-title">
                       {!liveSnapshotLoaded || !composeEngine
                         ? 'Compose 引擎 · 正在探测本地运行环境'
                         : composeEngine.source === 'native_plugin'
@@ -4212,7 +4214,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                                   composeEngine.managedTrusted === false
                                 ? 'Compose 引擎 · 受管二进制未通过可信摘要校验（已禁止执行）'
                                 : 'Compose 引擎 · 未安装'}
-                  </h4>
+                  </h2>
                   <div className="hg-field-hint">
                     {composeCustomOpen
                       ? '本次安装只使用下方指定的 HTTPS 地址。'
@@ -4359,7 +4361,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   <span className="hg-dm-section-icon">
                     <HyperGlassIcon name="compose-topology" size={17} />
                   </span>
-                  <h4 className="hg-dm-panel-title">已管理 Compose 编排栈</h4>
+                  <h2 className="hg-dm-panel-title">已管理 Compose 编排栈</h2>
                   <span className="hg-dm-status-pill hg-pill-system hg-tabular-nums">
                     {composeStacks.length} 个
                   </span>
@@ -4547,11 +4549,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             <div className="hg-modal-info-box hg-compose-editor-card">
               <div className="hg-wb-toolbar">
                 <div className="hg-dm-panel-title-wrap">
-                  <h4 className="hg-dm-panel-title">
+                  <h2 className="hg-dm-panel-title">
                     {composeStackName.trim()
                       ? `${composeStackName.trim()} · docker-compose.yml`
                       : 'Compose 编排配置 · docker-compose.yml'}
-                  </h4>
+                  </h2>
                   {composeDraftDirty ? (
                     <span
                       className="hg-dm-status-pill hg-pill-warn"
