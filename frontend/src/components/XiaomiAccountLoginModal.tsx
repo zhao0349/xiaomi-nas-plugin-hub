@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { HyperGlassModal } from './HyperGlassModal';
 import { HyperGlassTextarea } from './HyperGlassTextarea';
@@ -552,9 +552,13 @@ interface XiaomiLoginCaptchaFieldProps {
 export function XiaomiLoginCaptchaField({
   image, code, busy, refreshing, onRefresh, onCodeChange, onKeyDown, refreshTestId, inputTestId,
 }: XiaomiLoginCaptchaFieldProps) {
+  const captchaInputId = useId();
+  const refreshAriaLabel = image
+    ? undefined
+    : (refreshing ? '刷新中…正在获取图形验证码' : '点击重试获取图形验证码');
   return (
     <div className="xiaomi-login-field">
-      <span className="xiaomi-login-label">图形验证码</span>
+      <label htmlFor={captchaInputId} className="xiaomi-login-label">图形验证码</label>
       <div className="xiaomi-login-captcha-row">
         <button
           type="button"
@@ -562,14 +566,15 @@ export function XiaomiLoginCaptchaField({
           onClick={onRefresh}
           disabled={busy}
           title="点击刷新验证码"
-          aria-label={image ? '点击刷新验证码' : '点击重试获取图形验证码'}
+          aria-label={refreshAriaLabel}
           data-testid={refreshTestId}
         >
-          {image ? <img className="xiaomi-login-captcha-img" src={image} alt="" /> : (
+          {image ? <img className="xiaomi-login-captcha-img" src={image} alt="图形验证码图片，点击刷新" /> : (
             <span>{refreshing ? '刷新中…' : '点击重试'}</span>
           )}
         </button>
         <input
+          id={captchaInputId}
           type="text"
           className="hg-input"
           value={code}
@@ -644,6 +649,8 @@ export function XiaomiLoginPasswordPanel({
   onTwofaCodeChange,
   onTwofaResend,
 }: XiaomiLoginPasswordPanelProps) {
+  const twofaInputId = useId();
+
   if (twofaChannel) {
     return (
       <div className="xiaomi-login-stack">
@@ -692,10 +699,11 @@ export function XiaomiLoginPasswordPanel({
                 ? `该账号已开启安全验证，已向您其他已登录的小米设备${twofaDevices.length > 0 ? `（${twofaDevices.join('、')}）` : ''}推送 6 位验证码。`
                 : `该账号已开启安全验证，验证码已发送至${twofaChannel === 'phone' ? '手机' : '邮箱'}（${twofaTarget || '已绑定目标'}）。`}
             </p>
-            <label className="xiaomi-login-field">
-              <span className="xiaomi-login-label">二次验证码</span>
+            <div className="xiaomi-login-field">
+              <label htmlFor={twofaInputId} className="xiaomi-login-label">二次验证码</label>
               <div className="xiaomi-login-twofa-row">
                 <input
+                  id={twofaInputId}
                   type="text"
                   className="hg-input xiaomi-login-code-input xiaomi-login-grow"
                   value={twofaCode}
@@ -716,7 +724,7 @@ export function XiaomiLoginPasswordPanel({
                   {waitSec > 0 ? `${waitSec} 秒后可重发` : '重新发送'}
                 </button>
               </div>
-            </label>
+            </div>
           </>
         )}
       </div>
