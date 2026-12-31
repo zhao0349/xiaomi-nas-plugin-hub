@@ -321,10 +321,12 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
             return respond({accounts:window.slAccounts || []});
           }
           if(path.endsWith('/auth/qrcode')) {
-            const qr=respond({accountId:'sample',loginUrl:'https://account.xiaomi.com/'});
+            window.slQrStarts = (window.slQrStarts || 0) + 1;
+            const qr=respond({accountId:'sample',loginUrl:'https://account.xiaomi.com/pass/serviceLogin?sid=mijia'});
             return window.delayQr ? new Promise(done=>{window.finishQr=()=>done(qr)}) : qr;
           }
           if(path.endsWith('/auth/poll')) {
+            if (window.slPollHold) return new Promise(done=>{window.releaseSlPoll=val=>done(respond(val))});
             if (window.slPollFail) return Response.json({ok:false,error:'轮询失败'}, {status:500});
             return respond({state:'expired',message:'二维码已过期'});
           }
@@ -373,12 +375,29 @@ def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path
         wait("!!q('#sl-bind-account-btn')")
         js("q('#sl-bind-account-btn').click()")
         check_focus('[data-testid=sl-login-dialog] .hg-modal-close-btn')
-        wait("!!q('[data-testid=sl-copy-auth-link]') && q('[data-testid=sl-login-dialog] [role=tablist]')?.querySelectorAll('[role=tab]').length === 3")
+        wait("q('[data-testid=sl-login-dialog] [role=tablist]')?.querySelectorAll('[role=tab]').length === 4 && !q('[data-testid=sl-copy-auth-link]')")
         wait("q('[data-testid=sl-login-error]')?.textContent.includes('二维码已过期')")
         press('Escape')
         wait("!q('[data-testid=sl-login-dialog]')")
         check_focus('#sl-bind-account-btn')
         wait("!q('.sl-form [role=alert]')")
+
+        # Tab 3 (跳转登录): lazy link generation on click, collapsed fallback details, and full teardown on 403 error.
+        js("void Object.assign(window, {delayQr:false, slQrStarts:0, slPollHold:true, releaseSlPoll:null})")
+        js("q('#sl-bind-account-btn').click()")
+        wait("!!q('[data-testid=sl-login-dialog]') && window.slQrStarts === 1")
+        js("[...q('[data-testid=sl-login-dialog]').querySelectorAll('[role=tab]')][2].click()")
+        wait("!!q('[data-testid=sl-redirect-panel]') && !q('[data-testid=sl-redirect-fallback]') && !!q('[data-testid=sl-open-auth-link]') && window.slQrStarts === 1")
+        js("q('[data-testid=sl-open-auth-link]').click()")
+        wait("window.slQrStarts === 2 && !!q('[data-testid=sl-redirect-fallback]') && !q('[data-testid=sl-redirect-fallback]').open && q('[data-testid=sl-redirect-panel]')?.textContent.includes('等待授权中')")
+        js("void Object.assign(q('[data-testid=sl-redirect-fallback]'), {open:true})")
+        wait("!!q('[data-testid=sl-auth-link-code]') && !!q('[data-testid=sl-open-auth-tab]') && !!q('[data-testid=sl-copy-auth-link]')")
+        wait("typeof window.releaseSlPoll === 'function'")
+        js("window.releaseSlPoll({state:'error',errorCode:'QR_HTTP_403',message:'小米账号服务拒绝了本次授权（HTTP 403）'})")
+        wait("!q('[data-testid=sl-redirect-fallback]') && !q('[data-testid=sl-auth-link-code]') && !q('[data-testid=sl-copy-auth-link]') && q('[data-testid=sl-login-error]')?.textContent.includes('HTTP 403')")
+        press('Escape')
+        wait("!q('[data-testid=sl-login-dialog]')")
+        js("void Object.assign(window, {slPollHold:false, releaseSlPoll:null})")
 
         js("window.delayQr=true")  # Cancel before the QR request returns.
         js("q('#sl-bind-account-btn').click()")

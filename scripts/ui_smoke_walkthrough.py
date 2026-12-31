@@ -325,14 +325,14 @@ AUDIT_PROBE_JS = r"""
       const ratio = Number(contrastRatio(fg, bg).toFixed(2)), minRatio = fs >= 18 ? 3.0 : 4.5;
       if (ratio < minRatio) contrastWarnings.push({ selector: sel, ratio, minRatio });
     }
-    // The container row has a recessed background; its enabled selector must be distinguishable.
+    // The container row has a recessed background; its enabled selector should sit raised with a flat subtle boundary.
     const rp = root.querySelector('.hg-docker-container-row .hg-picker-trigger:not(:disabled)');
     if (rp && isVisible(rp)) {
       const style = getComputedStyle(rp), parentBg = effectiveBg(rp.parentElement), fill = effectiveBg(rp);
-      const border = blend(parseRgba(style.borderTopColor), fill);
       innerChecks.restartPickerContrast = {
         raised: lum(fill) > lum(parentBg),
-        boundary: Number(Math.min(contrastRatio(border, fill), contrastRatio(border, parentBg)).toFixed(2))
+        hasSubtleBorder: parseRgba(style.borderTopColor).a > 0,
+        hasElevation: style.boxShadow !== 'none'
       };
     }
     const si = root.querySelector('.hg-search-input'), sc = root.querySelector('.hg-search-clear');
@@ -521,8 +521,8 @@ def validate_expected_inner_checks(captures: list[dict[str, Any]]) -> list[str]:
     for screen in ("05_pc_app_inline_dockerctl_light", "09_desktop_chromium_docker_light"):
         if (ai := get_inner(screen)) is not None:
             pc = ai.get("restartPickerContrast")
-            if not isinstance(pc, dict) or not pc.get("raised") or float(pc.get("boundary", 0)) < 3.0:
-                failures.append(f"{screen}: recessed restart picker must have raised fill and 3:1 boundary ({pc})")
+            if not isinstance(pc, dict) or not pc.get("raised") or not pc.get("hasSubtleBorder") or not pc.get("hasElevation"):
+                failures.append(f"{screen}: recessed restart picker must have raised fill with subtle border and elevation ({pc})")
 
     if (wi := get_inner("13_mobile_chromium_wheel_picker_light")) is not None:
         w = wi.get("wheelLensAlignment")

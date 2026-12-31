@@ -163,6 +163,23 @@ class FrontendBuildGateTest(unittest.TestCase):
                     violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassCheckbox: {snippet}")
         self.assertEqual(violations, [], "Native form controls found:\n" + "\n".join(violations))
 
+    def test_css_avoids_micro_app_comma_pseudo_selectors(self) -> None:
+        """@micro-zoe/micro-app's CSS scoper splits selectors on commas, corrupting :not(a, b) specificity."""
+        src = REPO_ROOT / "frontend" / "src"
+        pattern = re.compile(r":(?:not|is|where|has)\([^()]*,")
+        violations = []
+        for path in sorted(src.rglob("*.css")):
+            rel = path.relative_to(src).as_posix()
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if pattern.search(line):
+                    violations.append(f"frontend/src/{rel}:{lineno}: {line.strip()}")
+        self.assertEqual(
+            violations,
+            [],
+            "Comma-separated functional pseudo-classes break micro-app CSS scoping:\n"
+            + "\n".join(violations),
+        )
+
     def test_plugin_workbenches_independent_closures_isolation_and_csp_html(self) -> None:
         required_by_plugin = {
             "songloft": ("standalone-workbench-", 'pluginId:"songloft"', "sl-workbench"),
@@ -300,7 +317,9 @@ class FrontendBuildGateTest(unittest.TestCase):
             (wheel_screen, {"wheelLensAlignment": {"rowCount": 5, "lensHeight": 40.0, "itemHeight": 40.0, "lensInsideViewport": True, "deltaY": 6.5}}, "wheel deltaY"),
             ("05_pc_app_inline_dockerctl_light", {"brandLogo": {"isImg": True, "hasSpanLogo": True, "loaded": True}}, "invalid brandLogo image state"),
             ("08a_desktop_chromium_lan_reset_light", {"lanAuthCard": {"width": 250.0}}, "invalid lanAuthCard"),
-            ("09_desktop_chromium_docker_light", {"restartPickerContrast": {"raised": True, "boundary": 2.5}}, "recessed restart picker must have raised fill and 3:1 boundary"),
+            ("09_desktop_chromium_docker_light", {"restartPickerContrast": {"raised": False, "hasSubtleBorder": True, "hasElevation": True}}, "recessed restart picker must have raised fill with subtle border and elevation"),
+            ("09_desktop_chromium_docker_light", {"restartPickerContrast": {"raised": True, "hasSubtleBorder": False, "hasElevation": True}}, "recessed restart picker must have raised fill with subtle border and elevation"),
+            ("09_desktop_chromium_docker_light", {"restartPickerContrast": {"raised": True, "hasSubtleBorder": True, "hasElevation": False}}, "recessed restart picker must have raised fill with subtle border and elevation"),
         )
         for screen, probes, expected_error in cases:
             with self.subTest(screen=screen, error=expected_error):

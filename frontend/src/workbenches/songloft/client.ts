@@ -88,7 +88,7 @@ export function createSongloftReads() { return new Map<string, CachedRead>(); }
 export const SongloftReads = createContext<ReturnType<typeof createSongloftReads> | null>(null);
 
 function cacheKey(path: string | null) {
-  if (path?.startsWith('library/songs?') || path === 'library/playlists' || path === 'library/sources' || path === 'devices') return path;
+  if (path?.startsWith('library/songs?') || path === 'library/playlists' || path === 'library/sources' || path === 'devices' || path === 'accounts') return path;
   if (path === 'local/devices' || path === 'local/devices?refresh=1') return 'local/devices';
   return null;
 }

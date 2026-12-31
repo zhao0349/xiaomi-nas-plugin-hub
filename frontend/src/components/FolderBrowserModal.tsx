@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { copyTextToClipboard } from '../lib/clipboard';
 import {
   deriveImmediateChildDirectories,
   getParentDirectoryPath,
@@ -198,43 +199,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
     if (!targetPath.trim() || pathCopied) {
       return;
     }
-    let copied = false;
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(targetPath);
-        copied = true;
-      }
-    } catch {
-      copied = false;
-    }
-    if (!copied && typeof document !== 'undefined') {
-      const rootNode = copyBtnRef.current?.getRootNode?.() as
-        | (Document | ShadowRoot)
-        | undefined;
-      const prevFocused =
-        ((rootNode && 'activeElement' in rootNode ? rootNode.activeElement : null) ??
-          document.activeElement) as HTMLElement | null;
-      const fallbackInput = document.createElement('textarea');
-      fallbackInput.value = targetPath;
-      fallbackInput.setAttribute('readonly', '');
-      fallbackInput.style.position = 'fixed';
-      fallbackInput.style.top = '-9999px';
-      fallbackInput.style.left = '-9999px';
-      try {
-        document.body.appendChild(fallbackInput);
-        fallbackInput.select();
-        copied = typeof document.execCommand === 'function' && document.execCommand('copy');
-      } catch {
-        copied = false;
-      } finally {
-        if (fallbackInput.parentNode) {
-          fallbackInput.parentNode.removeChild(fallbackInput);
-        }
-        if (prevFocused && prevFocused.isConnected && typeof prevFocused.focus === 'function') {
-          prevFocused.focus({ preventScroll: true });
-        }
-      }
-    }
+    const copied = await copyTextToClipboard(targetPath, { focusAnchor: copyBtnRef.current });
     if (!mountedRef.current || currentDirRef.current !== targetPath) {
       return;
     }
