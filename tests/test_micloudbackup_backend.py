@@ -6561,6 +6561,229 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             finally:
                 svc.close()
 
+    def test_drive_delta_scoped_incremental_sync_and_conditional_ledger_updates(self) -> None:
+        import drive
+
+        a1_bytes = b"branch-a-sub-file"
+        a1_sha = hashlib.sha1(a1_bytes).hexdigest()
+        b1_bytes = b"branch-b-file"
+        b1_sha = hashlib.sha1(b1_bytes).hexdigest()
+        root_bytes = b"root-unchanged-file"
+        root_sha = hashlib.sha1(root_bytes).hexdigest()
+        col_bytes = b"colliding-cloud-file"
+        col_sha = hashlib.sha1(col_bytes).hexdigest()
+        blobs = {a1_sha: a1_bytes, b1_sha: b1_bytes, root_sha: root_bytes, col_sha: col_bytes}
+
+        def fnode(nid: str, parent: str, name: str, *, status: str = "normal") -> dict[str, Any]:
+            return {"id": nid, "parentId": parent, "type": "folder", "name": name,
+                    "status": status, "privacyStatus": "NORMAL"}
+
+        def file_node(nid: str, parent: str, name: str, data: bytes, *, status: str = "normal") -> dict[str, Any]:
+            return {"id": nid, "parentId": parent, "type": "file", "name": name,
+                    "size": len(data), "sha1": hashlib.sha1(data).hexdigest(),
+                    "status": status, "privacyStatus": "NORMAL"}
+
+        state: dict[str, Any] = {
+            "token": "tok_1",
+            "changes": [
+                fnode("d_a", "0", "BranchA"),
+                fnode("d_sub", "d_a", "Sub"),
+                fnode("d_b", "0", "BranchB"),
+                file_node("f_a1", "d_sub", "a1.txt", a1_bytes),
+                file_node("f_b1", "d_b", "b1.txt", b1_bytes),
+                file_node("f_root", "0", "root.txt", root_bytes),
+            ],
+        }
+        id_to_sha = {"f_a1": a1_sha, "f_b1": b1_sha, "f_root": root_sha, "f_col": col_sha}
+
+        class _DeltaClient:
+            def send_auto_renewal(self) -> bool:
+                return True
+
+            def get_json(self, path: str, **_kw: Any) -> tuple[int, dict[str, Any]]:
+                if "/drive/v2/user/records/sync" in path:
+                    return 200, {"code": 0, "data": {
+                        "hasMore": False,
+                        "syncToken": state["token"],
+                        "list": list(state["changes"]),
+                    }}
+                if "/drive/v2/user/files/download" in path:
+                    unquoted = urllib.parse.unquote(path)
+                    for fid, sha in id_to_sha.items():
+                        if f'"{fid}"' in unquoted:
+                            return 200, {"code": 0, "data": {"downLoads": [{"kss": {
+                                "secure_key": "",
+                                "blocks": [{"sha1": sha, "urls": [f"https://example.invalid/{sha}"]}],
+                            }}]}}
+                return 404, {"code": 404}
+
+            def open_download_stream(self, url: str, **_kw: Any) -> Any:
+                return io.BytesIO(blobs[url.rsplit("/", 1)[-1]])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool = root / "pool0"
+            (pool / "u100" / "data").mkdir(parents=True)
+            target = pool / "u100" / "data" / "delta_drv"
+            sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
+            svc = service.MiCloudBackupService(
+                root / "state", sandbox,
+                client_factory=lambda *_a: _DeltaClient(),
+                start_scheduler=False, start_realtime=False,
+            )
+            try:
+                aid = "acct_delta"
+                svc._accounts_meta[aid] = {"userId": "100", "nickname": "delta", "status": "ok"}
+                svc._sessions[aid] = {"userId": "100", "deviceId": "dev", "cloudCookies": {"serviceToken": "tok"}}
+                tid = svc.save_task({
+                    "name": "delta",
+                    "accountId": aid,
+                    "taskType": "drive",
+                    "targetDir": "/nas/pool0/u100/data/delta_drv",
+                    "driveScope": "all",
+                    "driveSyncMode": "smart",
+                    "schedule": "manual",
+                })["task"]["id"]
+
+                # Initial full sync
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual((target / "BranchA" / "Sub" / "a1.txt").read_bytes(), a1_bytes)
+                self.assertEqual((target / "BranchB" / "b1.txt").read_bytes(), b1_bytes)
+                self.assertEqual((target / "root.txt").read_bytes(), root_bytes)
+
+                book = svc._get_ledger(aid)
+                self.assertEqual(book.journal_mode().lower(), "delete")
+
+                # 1. Conditional mark_items_cloud_deleted skips unchanged rows
+                changes_before = book._conn.total_changes
+                self.assertEqual(book.mark_items_cloud_deleted(tid, ["f_a1", "f_b1", "f_root"], deleted=False), 0)
+                self.assertEqual(book._conn.total_changes, changes_before)
+
+                # 2. Zero-change incremental sync fast path: 0 synced_items SELECT/UPDATE, 0 drive_nodes SELECT
+                state["changes"] = []
+                state["token"] = "tok_1"
+                sql_log: list[str] = []
+                book._conn.set_trace_callback(sql_log.append)
+                try:
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                finally:
+                    book._conn.set_trace_callback(None)
+                self.assertEqual(book.list_runs(task_id=tid, limit=1)[0]["status"], "succeeded")
+                self.assertFalse([s for s in sql_log if "UPDATE synced_items" in s], sql_log)
+                self.assertFalse([s for s in sql_log if "FROM synced_items" in s], sql_log)
+                self.assertFalse([s for s in sql_log if "FROM drive_nodes" in s], sql_log)
+                self.assertFalse([s for s in sql_log if "INSERT INTO task_cursors" in s], sql_log)
+
+                # Empty delta with advancing token updates cursor only
+                state["token"] = "tok_1b"
+                sql_log.clear()
+                book._conn.set_trace_callback(sql_log.append)
+                try:
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                finally:
+                    book._conn.set_trace_callback(None)
+                self.assertEqual(book.get_cursor(tid, drive.DRIVE_SYNC_CURSOR_KEY), "tok_1b")
+                self.assertFalse([s for s in sql_log if "UPDATE synced_items" in s], sql_log)
+                self.assertFalse([s for s in sql_log if "FROM synced_items" in s], sql_log)
+
+                # 3. Folder rename updates descendants only (untouched f_b1 / f_root not processed)
+                processed_ids: list[str] = []
+                orig_process = svc._process_single_drive_file
+
+                def _spy_process(*args: Any, **kwargs: Any) -> None:
+                    processed_ids.append(str(kwargs["item"]["id"]))
+                    orig_process(*args, **kwargs)
+
+                state["token"] = "tok_2"
+                state["changes"] = [fnode("d_a", "0", "BranchA_Renamed")]
+                with mock.patch.object(svc, "_process_single_drive_file", side_effect=_spy_process):
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(processed_ids, ["f_a1"])
+                self.assertFalse((target / "BranchA" / "Sub" / "a1.txt").exists())
+                self.assertEqual((target / "BranchA_Renamed" / "Sub" / "a1.txt").read_bytes(), a1_bytes)
+                self.assertEqual(book.get_synced_item(tid, "f_a1")["relPath"], "BranchA_Renamed/Sub/a1.txt")
+
+                # 4. Folder move updates descendants only
+                processed_ids.clear()
+                state["token"] = "tok_3"
+                state["changes"] = [fnode("d_sub", "d_b", "Sub")]
+                with mock.patch.object(svc, "_process_single_drive_file", side_effect=_spy_process):
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(processed_ids, ["f_a1"])
+                self.assertFalse((target / "BranchA_Renamed" / "Sub" / "a1.txt").exists())
+                self.assertEqual((target / "BranchB" / "Sub" / "a1.txt").read_bytes(), a1_bytes)
+
+                # 5. Folder delete marks all descendant files cloud_deleted=True without touching root.txt
+                state["token"] = "tok_4"
+                state["changes"] = [fnode("d_b", "0", "BranchB", status="deleted")]
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+                self.assertTrue(book.get_synced_item(tid, "f_b1")["cloudDeleted"])
+                self.assertTrue(book.get_synced_item(tid, "f_a1")["cloudDeleted"])
+                self.assertFalse(book.get_synced_item(tid, "f_root")["cloudDeleted"])
+
+                # 6. Folder restore clears cloud_deleted=False on all descendants
+                processed_ids.clear()
+                state["token"] = "tok_5"
+                state["changes"] = [fnode("d_b", "0", "BranchB", status="normal")]
+                with mock.patch.object(svc, "_process_single_drive_file", side_effect=_spy_process):
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                self.assertEqual(sorted(processed_ids), ["f_a1", "f_b1"])
+                self.assertFalse(book.get_synced_item(tid, "f_b1")["cloudDeleted"])
+                self.assertFalse(book.get_synced_item(tid, "f_a1")["cloudDeleted"])
+
+                # 7. Colliding filename fallback reservation queries only its parent_id rows
+                (target / "BranchB" / "collide.txt").write_bytes(b"unrelated-local")
+                state["token"] = "tok_6"
+                state["changes"] = [file_node("f_col", "d_b", "collide.txt", col_bytes)]
+                sql_log.clear()
+                book._conn.set_trace_callback(sql_log.append)
+                try:
+                    svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                    self.assertTrue(svc.run_next_job_sync())
+                finally:
+                    book._conn.set_trace_callback(None)
+                col_row = book.get_synced_item(tid, "f_col")
+                self.assertIsNotNone(col_row)
+                self.assertNotEqual(col_row["relPath"], "BranchB/collide.txt")
+                self.assertEqual((target / col_row["relPath"]).read_bytes(), col_bytes)
+                self.assertEqual((target / "BranchB" / "collide.txt").read_bytes(), b"unrelated-local")
+                seg_selects = [s for s in sql_log if "FROM drive_path_segments" in s and "LIMIT 1" not in s]
+                self.assertTrue(seg_selects)
+                for q in seg_selects:
+                    self.assertIn("parent_id IN", q, q)
+
+                # 8. Unchanged file with preloaded_synced_rows skips get_synced_item, find_known_disk_sha1s, and path normalization
+                preloaded = book.get_synced_items_by_ids(tid, ["f_root"])
+                stats = {"downloaded": 0, "skipped": 0, "failed": 0, "bytes": 0}
+                with mock.patch.object(book, "get_synced_item", side_effect=AssertionError("should not query synced_items")), \
+                     mock.patch.object(book, "find_known_disk_sha1s", side_effect=AssertionError("should not query known_disk_sha1s")), \
+                     mock.patch.object(sandbox, "normalize_logical_and_host_path", side_effect=AssertionError("should not normalize unchanged path")):
+                    svc._process_single_drive_file(
+                        task=svc._tasks[tid],
+                        client=_DeltaClient(),  # type: ignore[arg-type]
+                        ledger=book,
+                        micloud_keys={},
+                        item=file_node("f_root", "0", "root.txt", root_bytes),
+                        rel_segs=("root.txt",),
+                        top_folder_id="",
+                        cancel_event=threading.Event(),
+                        stats=stats,
+                        total_items=1,
+                        preloaded_synced_rows=preloaded,
+                        has_rebuild_choices=False,
+                    )
+                self.assertEqual(stats["skipped"], 1)
+                self.assertEqual(stats["downloaded"], 0)
+            finally:
+                svc.close()
+
     def _make_text_e2ee_payload(self, plaintext: str, app_key_bytes: bytes, app_key_ver: int = 100) -> tuple[str, dict[str, Any]]:
         import zlib
 

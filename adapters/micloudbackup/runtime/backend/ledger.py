@@ -14,7 +14,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Collection, Iterable
 
 from paths import drive_smb_name_key
 
@@ -340,6 +340,9 @@ class AccountLedger:
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_synced_items_item_id ON synced_items(item_id)"
             )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_drive_nodes_task_parent ON drive_nodes(task_id, parent_id)"
+            )
             self._conn.commit()
         try:
             if os.name == "posix":
@@ -530,8 +533,8 @@ class AccountLedger:
                 chunk = ids[i : i + 500]
                 placeholders = ",".join("?" for _ in chunk)
                 cur = self._conn.execute(
-                    f"UPDATE synced_items SET cloud_deleted = ? WHERE task_id = ? AND item_id IN ({placeholders})",
-                    [flag, task_id, *chunk],
+                    f"UPDATE synced_items SET cloud_deleted = ? WHERE task_id = ? AND cloud_deleted != ? AND item_id IN ({placeholders})",
+                    [flag, task_id, flag, *chunk],
                 )
                 total += int(cur.rowcount or 0)
             self._conn.commit()
@@ -611,6 +614,32 @@ class AccountLedger:
                 (task_id, str(item_id)),
             ).fetchone()
         return self._synced_row_to_dict(row) if row is not None else None
+
+    def get_synced_items_by_ids(self, task_id: str, item_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+        ids = sorted({str(iid or "").strip() for iid in item_ids if str(iid or "").strip()})
+        if not ids:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        with self._lock:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT * FROM synced_items WHERE task_id = ? AND item_id IN ({placeholders})",
+                    [task_id, *chunk],
+                ).fetchall()
+                for r in rows:
+                    row_dict = self._synced_row_to_dict(r)
+                    out[row_dict["itemId"]] = row_dict
+        return out
+
+    def list_synced_item_paths(self, task_id: str) -> list[tuple[str, str]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT item_id, rel_path FROM synced_items WHERE task_id = ?",
+                (task_id,),
+            ).fetchall()
+        return [(str(r["item_id"]), str(r["rel_path"])) for r in rows]
 
     def record_failed_item(
         self,
@@ -992,12 +1021,84 @@ class AccountLedger:
             ).fetchone()
         return self._drive_node_row_to_dict(row) if row is not None else None
 
-    def _drive_path_segments_locked(self, task_id: str) -> list[tuple[str, str, str, str]]:
-        rows = self._conn.execute(
-            "SELECT parent_id, node_id, base_key, segment FROM drive_path_segments WHERE task_id = ? "
-            "ORDER BY parent_id, node_id, base_key",
-            (task_id,),
-        ).fetchall()
+    def get_drive_nodes_by_ids(self, task_id: str, node_ids: Iterable[str]) -> list[dict[str, Any]]:
+        ids = sorted({str(nid or "").strip() for nid in node_ids if str(nid or "").strip()})
+        if not ids:
+            return []
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT * FROM drive_nodes WHERE task_id = ? AND node_id IN ({placeholders})",
+                    [task_id, *chunk],
+                ).fetchall()
+                out.extend(self._drive_node_row_to_dict(r) for r in rows)
+        return out
+
+    def list_drive_node_descendants(self, task_id: str, folder_ids: Iterable[str]) -> list[dict[str, Any]]:
+        frontier = sorted({str(fid or "").strip() for fid in folder_ids if str(fid or "").strip()})
+        if not frontier:
+            return []
+        visited_folders: set[str] = set(frontier)
+        seen_nodes: set[str] = set()
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            while frontier:
+                next_frontier: list[str] = []
+                for i in range(0, len(frontier), 500):
+                    chunk = frontier[i : i + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows = self._conn.execute(
+                        f"SELECT * FROM drive_nodes WHERE task_id = ? AND parent_id IN ({placeholders})",
+                        [task_id, *chunk],
+                    ).fetchall()
+                    for r in rows:
+                        node = self._drive_node_row_to_dict(r)
+                        nid = node["id"]
+                        if nid in seen_nodes:
+                            continue
+                        seen_nodes.add(nid)
+                        out.append(node)
+                        if node.get("type") == "folder" and nid not in visited_folders:
+                            visited_folders.add(nid)
+                            next_frontier.append(nid)
+                frontier = next_frontier
+        return out
+
+    def has_drive_path_segments(self, task_id: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM drive_path_segments WHERE task_id = ? LIMIT 1",
+                (task_id,),
+            ).fetchone() is not None
+
+    def _drive_path_segments_locked(
+        self, task_id: str, parent_ids: Collection[str] | None = None
+    ) -> list[tuple[str, str, str, str]]:
+        if parent_ids is None:
+            rows = self._conn.execute(
+                "SELECT parent_id, node_id, base_key, segment FROM drive_path_segments WHERE task_id = ? "
+                "ORDER BY parent_id, node_id, base_key",
+                (task_id,),
+            ).fetchall()
+        else:
+            pids = sorted({str(pid) for pid in parent_ids})
+            if not pids:
+                return []
+            rows = []
+            for i in range(0, len(pids), 500):
+                chunk = pids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows.extend(
+                    self._conn.execute(
+                        f"SELECT parent_id, node_id, base_key, segment FROM drive_path_segments "
+                        f"WHERE task_id = ? AND parent_id IN ({placeholders}) "
+                        f"ORDER BY parent_id, node_id, base_key",
+                        [task_id, *chunk],
+                    ).fetchall()
+                )
         occupied = {}
         result = []
         for row in rows:
@@ -1011,19 +1112,28 @@ class AccountLedger:
             result.append((parent, nid, base, segment))
         return result
 
-    def list_drive_path_segments(self, task_id: str) -> list[tuple[str, str, str, str]]:
+    def list_drive_path_segments(
+        self, task_id: str, *, parent_ids: Collection[str] | None = None
+    ) -> list[tuple[str, str, str, str]]:
         with self._lock:
-            return self._drive_path_segments_locked(task_id)
+            return self._drive_path_segments_locked(task_id, parent_ids=parent_ids)
 
     def reserve_drive_path_segments(self, task_id: str, rows: Iterable[tuple[str, str, str, str]]) -> None:
+        row_list = list(rows)
+        if not row_list:
+            return
         with self._lock, self._conn:
-            self._reserve_drive_path_segments_locked(task_id, rows)
+            self._reserve_drive_path_segments_locked(task_id, row_list)
 
     def _reserve_drive_path_segments_locked(self, task_id: str, rows: Iterable[tuple[str, str, str, str]]) -> None:
-        existing = self._drive_path_segments_locked(task_id)
+        row_list = list(rows)
+        if not row_list:
+            return
+        affected_parents = {parent for parent, _, _, _ in row_list}
+        existing = self._drive_path_segments_locked(task_id, parent_ids=affected_parents)
         occupied = {(parent, drive_smb_name_key(segment)): nid for parent, nid, _, segment in existing}
         valid_keys = {(parent, nid, base) for parent, nid, base, _ in existing}
-        for parent, nid, base, segment in rows:
+        for parent, nid, base, segment in row_list:
             slot = (parent, drive_smb_name_key(segment))
             if slot in occupied and occupied[slot] != nid:
                 raise ValueError("conflicting Drive sibling name reservation")
@@ -1618,6 +1728,13 @@ class AccountLedger:
                 WHERE c.task_id=? AND substr(c.item_id,1,8)='sidecar:' AND c.action IN ('keep_both','track_sidecar')
             """, (task_id,)).fetchall()
             return [dict(row, fileName=row["relPath"].rsplit("/", 1)[-1], generatedSidecar=True) for row in rows]
+
+    def has_rebuild_choices(self, task_id: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM rebuild_choices WHERE task_id = ? LIMIT 1",
+                (task_id,),
+            ).fetchone() is not None
 
     def has_private_rebuild_choices(self, task_id: str) -> bool:
         with self._lock:
