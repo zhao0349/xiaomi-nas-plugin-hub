@@ -11,7 +11,7 @@
 .hg-source-actions[hidden] { display: none; }
 .hg-source-confirm { left: 0; right: auto; width: min(288px, 100%); }
 .hg-sources form input { width: 100%; padding: 9px 12px; box-sizing: border-box; color: inherit; background: var(--surface-recessed); border: 1px solid var(--border-control); border-radius: 10px; font-size: 13.5px; }
-.hg-sources form input:focus { outline: none; border-color: var(--accent-primary); box-shadow: var(--focus-ring); }
+.hg-sources form input:focus { border-color: var(--accent-primary); }
 .hg-sources .hg-btn { justify-self: start; }
 .hg-source-issue { font-size: 13px; }
 @media (max-width: 639px) {
