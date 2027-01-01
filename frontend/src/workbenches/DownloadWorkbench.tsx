@@ -98,6 +98,66 @@ export interface DownloadWorkbenchProps {
   providerId: 'qbittorrent' | 'motrix';
 }
 
+export interface DownloadLiveStatusFetchHandlers<TStatus, TEngine> {
+  request: AbortController;
+  isCurrentRequest: () => boolean;
+  isMounted: () => boolean;
+  fetchStatus: (signal: AbortSignal) => Promise<TStatus>;
+  fetchEngine: (signal: AbortSignal) => Promise<TEngine>;
+  onStatusResolved: (res: TStatus) => boolean;
+  onTaskListSettled: () => void;
+  onEngineResolved: (res: TEngine) => void;
+  onAllSettled: () => void;
+}
+
+export async function runDownloadLiveStatusFetch<TStatus, TEngine>(
+  handlers: DownloadLiveStatusFetchHandlers<TStatus, TEngine>,
+): Promise<boolean> {
+  const {
+    request,
+    isCurrentRequest,
+    isMounted,
+    fetchStatus,
+    fetchEngine,
+    onStatusResolved,
+    onTaskListSettled,
+    onEngineResolved,
+    onAllSettled,
+  } = handlers;
+
+  try {
+    const statusPromise = fetchStatus(request.signal);
+    const enginePromise = fetchEngine(request.signal);
+
+    try {
+      const statusRes = await statusPromise;
+      if (request.signal.aborted || !isMounted()) {
+        request.abort();
+        return false;
+      }
+      if (!onStatusResolved(statusRes)) {
+        request.abort();
+        return false;
+      }
+    } finally {
+      if (isCurrentRequest() && isMounted()) {
+        onTaskListSettled();
+      }
+    }
+
+    const engineRes = await enginePromise;
+    if (request.signal.aborted || !isMounted()) {
+      return false;
+    }
+    onEngineResolved(engineRes);
+    return true;
+  } finally {
+    if (isCurrentRequest()) {
+      onAllSettled();
+    }
+  }
+}
+
 export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   providerId,
 }) => {
@@ -148,14 +208,18 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const [loadingStatus, setLoadingStatus] = useState<boolean>(
     () => typeof window !== 'undefined' && resolveWorkbenchRuntimeContext(providerId) !== null,
   );
+  const [loadingTaskList, setLoadingTaskList] = useState<boolean>(
+    () => typeof window !== 'undefined' && resolveWorkbenchRuntimeContext(providerId) !== null,
+  );
   const [trackedProviderId, setTrackedProviderId] = useState(providerId);
   if (trackedProviderId !== providerId) {
     setTrackedProviderId(providerId);
     setTasks([]);
     setLiveLoaded(false);
-    setLoadingStatus(
-      typeof window !== 'undefined' && resolveWorkbenchRuntimeContext(providerId) !== null,
-    );
+    const hasRuntimeCtx =
+      typeof window !== 'undefined' && resolveWorkbenchRuntimeContext(providerId) !== null;
+    setLoadingStatus(hasRuntimeCtx);
+    setLoadingTaskList(hasRuntimeCtx);
   }
   const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
@@ -207,84 +271,86 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     statusRequestRef.current = request;
     const taskChange = taskChangeRef.current;
     setLoadingStatus(true);
-    try {
-      const applyOperations = (rawOps: unknown) => {
-        if (!Array.isArray(rawOps)) {
-          return;
+    setLoadingTaskList(true);
+    const applyOperations = (rawOps: unknown) => {
+      if (!Array.isArray(rawOps)) {
+        return;
+      }
+      const nextOps = normalizeOperationList(rawOps);
+      for (const op of nextOps) {
+        if (isOperationActive(op)) {
+          sessionOpIdsRef.current.add(op.operationId);
         }
-        const nextOps = normalizeOperationList(rawOps);
-        for (const op of nextOps) {
-          if (isOperationActive(op)) {
-            sessionOpIdsRef.current.add(op.operationId);
+      }
+      setOperations(nextOps);
+    };
+    return runDownloadLiveStatusFetch({
+      request,
+      isCurrentRequest: () => statusRequestRef.current === request,
+      isMounted: () => mountedRef.current,
+      fetchStatus: (signal) =>
+        workbenchApiGet<LiveDownloadStatusPayload>(ctx, '/api/status?filter=all', {
+          signal,
+        }),
+      fetchEngine: (signal) =>
+        workbenchApiGet<Record<string, unknown>>(ctx, '/api/engine/status', {
+          timeoutMs: 8000,
+          signal,
+        }),
+      onStatusResolved: (res) => {
+        if (!res.ok || !res.data || res.data.ok !== true) {
+          setNotice(res.error ?? `读取${isQb ? ' qBittorrent' : ' Motrix'} 状态失败。`);
+          return false;
+        }
+        const payload = res.data;
+        const dirs = Array.isArray(payload.directories)
+          ? payload.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
+          : [];
+        if (taskChange === taskChangeRef.current) {
+          setTasks(Array.isArray(payload.tasks) ? payload.tasks : []);
+          setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
+          if (typeof payload.speedLimits?.downloadLimitMib === 'number') {
+            setDownloadLimitMib(payload.speedLimits.downloadLimitMib);
+          }
+          if (typeof payload.speedLimits?.uploadLimitMib === 'number') {
+            setUploadLimitMib(payload.speedLimits.uploadLimitMib);
           }
         }
-        setOperations(nextOps);
-      };
-      const statusPromise = workbenchApiGet<LiveDownloadStatusPayload>(ctx, '/api/status?filter=all', {
-        signal: request.signal,
-      });
-      const enginePromise = workbenchApiGet<Record<string, unknown>>(ctx, '/api/engine/status', {
-        timeoutMs: 8000,
-        signal: request.signal,
-      });
-      const res = await statusPromise;
-      if (request.signal.aborted || !mountedRef.current) {
-        request.abort();
-        return false;
-      }
-      if (!res.ok || !res.data || res.data.ok !== true) {
-        request.abort();
-        setNotice(res.error ?? `读取${isQb ? ' qBittorrent' : ' Motrix'} 状态失败。`);
-        return false;
-      }
-      const payload = res.data;
-      const dirs = Array.isArray(payload.directories)
-        ? payload.directories.filter((d): d is string => typeof d === 'string' && d.trim().length > 0)
-        : [];
-      if (taskChange === taskChangeRef.current) {
-        setTasks(Array.isArray(payload.tasks) ? payload.tasks : []);
-        setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
-        if (typeof payload.speedLimits?.downloadLimitMib === 'number') {
-          setDownloadLimitMib(payload.speedLimits.downloadLimitMib);
-        }
-        if (typeof payload.speedLimits?.uploadLimitMib === 'number') {
-          setUploadLimitMib(payload.speedLimits.uploadLimitMib);
-        }
-      }
-      setPoolReady(Boolean(payload.poolReady));
-      setNasDirectories(dirs);
-      setSavePath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
-      setLiveLoaded(true);
-      if (taskChange === taskChangeRef.current) {
-        applyOperations(payload.operations);
-      }
-      const engRes = await enginePromise;
-      if (request.signal.aborted || !mountedRef.current) {
-        return false;
-      }
-      if (engRes.ok && engRes.data) {
+        setPoolReady(Boolean(payload.poolReady));
+        setNasDirectories(dirs);
+        setSavePath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
+        setLiveLoaded(true);
         if (taskChange === taskChangeRef.current) {
-          applyOperations(engRes.data.operations);
+          applyOperations(payload.operations);
         }
-        const normalizedEng = normalizeDownloadEngineStatusPayload(engRes.data, providerId);
-        if (normalizedEng) {
-          setEngineSnapshot(normalizedEng);
-          setEngineImageInput((prev) =>
-            prev.trim()
-              ? prev
-              : normalizedEng.managedEngine.image || normalizedEng.managedEngine.defaultImage,
-          );
+        return true;
+      },
+      onTaskListSettled: () => {
+        setLoadingTaskList(false);
+      },
+      onEngineResolved: (engRes) => {
+        if (engRes.ok && engRes.data) {
+          if (taskChange === taskChangeRef.current) {
+            applyOperations(engRes.data.operations);
+          }
+          const normalizedEng = normalizeDownloadEngineStatusPayload(engRes.data, providerId);
+          if (normalizedEng) {
+            setEngineSnapshot(normalizedEng);
+            setEngineImageInput((prev) =>
+              prev.trim()
+                ? prev
+                : normalizedEng.managedEngine.image || normalizedEng.managedEngine.defaultImage,
+            );
+          }
         }
-      }
-      return true;
-    } finally {
-      if (statusRequestRef.current === request) {
+      },
+      onAllSettled: () => {
         statusRequestRef.current = null;
         if (mountedRef.current) {
           setLoadingStatus(false);
         }
-      }
-    }
+      },
+    });
   }, [isQb, providerId, setNotice]);
 
   useEffect(() => {
@@ -1306,7 +1372,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         {/* Task List with Type B Task Completion Progress Bars */}
         <div className="hg-dm-docker-list" data-testid="download-task-list">
           <WorkbenchListState
-            isLoading={loadingStatus}
+            isLoading={loadingTaskList}
             isLoaded={liveLoaded}
             isEmpty={visibleTasks.length === 0}
             loadingText="正在读取下载引擎任务列表…"
