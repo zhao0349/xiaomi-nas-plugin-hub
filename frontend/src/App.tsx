@@ -384,7 +384,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         }
         const msg = err instanceof Error ? err.message : '加载插件目录失败';
         if (mode !== 'background') setErrorMessage(msg);
-        if (mode !== 'load') showToast(msg);
+        if (mode !== 'load') showToast(msg, { tone: 'error' });
       } finally {
         if (catalogAbortRef.current === controller) {
           catalogAbortRef.current = null;
@@ -529,7 +529,16 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         const nowActive = isBatchActive(snap.batch);
         prevBatchStatusRef.current = nextStatus;
         if (wasActive && !nowActive && snap.batch) {
-          showToast(formatBatchTerminalToast(snap.batch));
+          const hasBatchFailure = snap.batch.items.some(
+            (it) => it.status === 'failed' || it.status === 'interrupted',
+          );
+          const hasBatchSkipped = snap.batch.items.some((it) => it.status === 'skipped');
+          const batchTone = hasBatchFailure
+            ? 'error'
+            : snap.batch.status === 'cancelled' || hasBatchSkipped
+              ? 'warn'
+              : 'success';
+          showToast(formatBatchTerminalToast(snap.batch), { tone: batchTone });
           void refreshNotifications();
           void fetchCatalog('refresh');
         }
@@ -600,7 +609,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
               errBody && typeof errBody.error === 'string' && errBody.error.trim()
                 ? errBody.error.trim()
                 : '';
-            showToast(serverErr || `密码状态检测失败 (${resp.status})`);
+            showToast(serverErr || `密码状态检测失败 (${resp.status})`, { tone: 'error' });
           }
           return;
         }
@@ -632,17 +641,18 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
               normalized.corrupted
                 ? normalized.error || '管理密码记录仍处于异常状态'
                 : '局域网管理密码配置已恢复正常',
+              { tone: normalized.corrupted ? 'error' : 'success' },
             );
           }
         } else if (manual) {
-          showToast('密码状态检测返回异常，请稍后重试');
+          showToast('密码状态检测返回异常，请稍后重试', { tone: 'error' });
         }
       } catch {
         if (controller?.signal.aborted || reqSeq !== authSecuritySeqRef.current) {
           return;
         }
         if (manual) {
-          showToast('密码状态检测失败，请检查网络连接后重试');
+          showToast('密码状态检测失败，请检查网络连接后重试', { tone: 'error' });
         }
       } finally {
         if (authSecurityAbortRef.current === controller) {
@@ -747,7 +757,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         throw new Error(body?.error || '重置密码失败');
       }
       acceptAndRefresh(body.sessionToken, body.csrfToken);
-      showToast('新密码已保存');
+      showToast('新密码已保存', { tone: 'success' });
       void fetchAuthSecurity({ overrideSessionToken: body.sessionToken });
       await fetchCatalog('refresh', body.sessionToken);
     } catch (err) {
@@ -801,7 +811,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       }
 
       acceptAndRefresh(body.sessionToken, body.csrfToken);
-      showToast('已通过局域网管理认证');
+      showToast('已通过局域网管理认证', { tone: 'success' });
       await fetchCatalog('load', body.sessionToken);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : '认证请求失败');

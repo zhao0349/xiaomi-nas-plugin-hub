@@ -1,4 +1,6 @@
 """Serve a packaged UI and optional WSGI application behind the Hub's per-plugin socket."""
+from __future__ import annotations
+
 import hmac
 import importlib
 import json
@@ -9,6 +11,7 @@ import re
 import signal
 import socket
 import socketserver
+import stat
 import sys
 import threading
 import time
@@ -22,6 +25,34 @@ _EXT_KV_RE = re.compile(
 )
 _EXT_QUERY_STOP_BEFORE = set(" \t\r\n\"'<>=")
 _EXT_QUERY_STOP_AFTER = set(" \t\r\n#\"'<>")
+
+
+def _load_http_delivery():
+    """Load shared hub/http_delivery.py from runtime/_vendor or the repo root in development."""
+    resolved = Path(__file__).resolve()
+    candidates = [resolved.parent / "_vendor"]
+    if len(resolved.parents) > 1:
+        candidates.append(resolved.parents[1])
+    for cand in candidates:
+        if (cand / "hub" / "http_delivery.py").is_file():
+            if str(cand) not in sys.path:
+                sys.path.insert(0, str(cand))
+            break
+    try:
+        from hub import http_delivery
+    except ImportError:
+        return None
+    return http_delivery
+
+
+_http_delivery = _load_http_delivery()
+
+
+class _CloseableBody(list):
+    """Lightweight WSGI body list exposing a no-op close() for callers expecting FileWrapper."""
+
+    def close(self):
+        return None
 
 
 def _redact_ext_queries(text: str) -> str:
@@ -108,16 +139,30 @@ def _emit_ext_log(level_prefix: str, plugin_id: str, event: str, **fields: objec
         pass
 
 
-class UnixServer(socketserver.ThreadingMixIn, WSGIServer):
+class ThreadedWSGIServer(socketserver.ThreadingMixIn, WSGIServer):
     # Drain already accepted requests before Python runs backend atexit hooks.
     # systemd imposes the overall stop deadline if a request never finishes.
     daemon_threads = False
     timeout = 0.2
     stopping = False
 
+    def set_app(self, application):
+        if application is None:
+            super().set_app(None)
+            return
+
+        def multithreaded_app(environ, start_response):
+            # wsgiref.simple_server.WSGIRequestHandler hardcodes multithread=False.
+            environ["wsgi.multithread"] = True
+            return application(environ, start_response)
+
+        super().set_app(multithreaded_app)
+
     def verify_request(self, request, client_address):
         return not self.stopping
 
+
+class UnixServer(ThreadedWSGIServer):
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = "localhost", 0
@@ -189,8 +234,85 @@ def _evaluate_defer_update(defer_update, *, plugin_id: str = "plugin"):
     return bool(raw), ""
 
 
+def _negotiate_wsgi_response(status_line, headers, result, accept_encoding):
+    if _http_delivery is None:
+        return headers, result
+    try:
+        status_code = int(str(status_line)[:3])
+    except ValueError:
+        return headers, result
+    if not all(isinstance(chunk, (bytes, bytearray, memoryview)) for chunk in result):
+        return headers, result
+    raw_body = b"".join(result)
+    content_type = ""
+    extra_headers = {}
+    vary_parts = []
+    has_content_encoding = False
+    for key, val in headers:
+        lower = key.lower()
+        if lower == "content-type" and not content_type:
+            content_type = val
+        elif lower == "vary":
+            vary_parts.append(val)
+        elif lower in ("set-cookie", "content-encoding"):
+            extra_headers[key] = val
+            if lower == "content-encoding":
+                has_content_encoding = True
+    if vary_parts:
+        extra_headers["Vary"] = ", ".join(vary_parts)
+    body_out, negotiated = _http_delivery.negotiate_payload_delivery(
+        status_code,
+        raw_body,
+        content_type,
+        extra_headers,
+        accept_encoding,
+    )
+    out_headers = list(headers)
+    negotiated_vary = None
+    negotiated_encoding = None
+    for key, val in negotiated.items():
+        lower = key.lower()
+        if lower == "vary":
+            negotiated_vary = val
+        elif lower == "content-encoding":
+            negotiated_encoding = val
+    if negotiated_vary is not None:
+        replaced_vary = False
+        updated_headers = []
+        for key, val in out_headers:
+            if key.lower() == "vary":
+                if not replaced_vary:
+                    updated_headers.append(("Vary", negotiated_vary))
+                    replaced_vary = True
+            else:
+                updated_headers.append((key, val))
+        if not replaced_vary:
+            updated_headers.append(("Vary", negotiated_vary))
+        out_headers = updated_headers
+    if negotiated_encoding is not None and not has_content_encoding:
+        out_headers.append(("Content-Encoding", negotiated_encoding))
+        replaced_len = False
+        updated_headers = []
+        for key, val in out_headers:
+            if key.lower() == "content-length":
+                if not replaced_len:
+                    updated_headers.append(("Content-Length", str(len(body_out))))
+                    replaced_len = True
+            else:
+                updated_headers.append((key, val))
+        if not replaced_len:
+            updated_headers.append(("Content-Length", str(len(body_out))))
+        out_headers = updated_headers
+        return out_headers, [body_out]
+    return out_headers, result
+
+
 def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=None):
     prefix = "/plugin/" + owner + "/" + plugin_id + "/"
+    ui_root = Path(ui).resolve()
+    ui_root_norm = os.path.normpath(str(ui_root))
+    ui_root_prefix = ui_root_norm if ui_root_norm.endswith(os.sep) else ui_root_norm + os.sep
+    static_cache = _http_delivery.StaticAssetCache() if _http_delivery is not None else None
     activity_lock = threading.Lock()
     last_user_activity_at = [None]
 
@@ -237,16 +359,41 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
             environ["SCRIPT_NAME"] = prefix.rstrip("/")
             environ["PATH_INFO"] = "/" + route
             environ["REMOTE_USER"] = owner
+            accept_encoding = environ.get("HTTP_ACCEPT_ENCODING")
             for name in tuple(environ):
-                if name.startswith("HTTP_") and name not in ("HTTP_ACCEPT", "HTTP_ACCEPT_LANGUAGE"):
+                if name.startswith("HTTP_") and name not in ("HTTP_ACCEPT", "HTTP_ACCEPT_LANGUAGE", "HTTP_ACCEPT_ENCODING"):
                     del environ[name]
             started = [False]
+            flushed = [False]
+            pending_start = [None]
+            real_write = [None]
             error_response_logged = False
+
+            def _flush_start(override_headers=None):
+                if flushed[0] or pending_start[0] is None:
+                    return real_write[0]
+                status_line, hdrs, exc_info = pending_start[0]
+                out_headers = hdrs if override_headers is None else override_headers
+                flushed[0] = True
+                writer = start(status_line, out_headers, exc_info) if exc_info is not None else start(status_line, out_headers)
+                real_write[0] = writer
+                return writer
+
+            def _deferred_write(data):
+                writer = _flush_start()
+                if writer is not None:
+                    return writer(data)
+                return None
 
             def _tracked_start(status_line, headers, exc_info=None):
                 nonlocal error_response_logged
                 started[0] = True
-                result = start(status_line, headers, exc_info) if exc_info is not None else start(status_line, headers)
+                if flushed[0]:
+                    result = start(status_line, headers, exc_info) if exc_info is not None else start(status_line, headers)
+                    real_write[0] = result
+                else:
+                    pending_start[0] = (status_line, list(headers), exc_info)
+                    result = _deferred_write
                 # A handled 5xx is not an exception. Record only its status (not the
                 # reason phrase, URL, headers, or body); the author owns business details.
                 status_code = status_line[:3]
@@ -263,8 +410,17 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
 
             try:
                 result = backend(environ, _tracked_start)
-                # Preserve normal single-block Content-Length handling for eager responses.
-                return result if type(result) in (list, tuple) else _GuardedStream(result, _record_stream_error)
+                # Preserve normal single-block Content-Length handling for eager responses
+                # and negotiate gzip without buffering streaming iterators.
+                if type(result) in (list, tuple):
+                    if not flushed[0] and pending_start[0] is not None:
+                        status_line, hdrs, _ = pending_start[0]
+                        if method != "HEAD":
+                            hdrs, result = _negotiate_wsgi_response(status_line, hdrs, result, accept_encoding)
+                        _flush_start(hdrs)
+                    return result
+                _flush_start()
+                return _GuardedStream(result, _record_stream_error)
             except Exception as exc:
                 if started[0]:
                     _record_stream_error(exc)
@@ -286,23 +442,158 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
                 )
         if method not in ("GET", "HEAD"):
             return response(start, "405 Method Not Allowed", b"Method not allowed")
-        file = (ui / (route or "index.html")).resolve()
-        if not file.is_relative_to(ui) or not file.is_file():
+        rel_route = route or "index.html"
+        if "\x00" in rel_route:
             return response(start, "404 Not Found", b"Not found")
-        suffix = file.suffix.lower()
-        if suffix == ".svg":
-            mime_type = "image/svg+xml"
-        elif suffix == ".png":
-            mime_type = "image/png"
+        joined_norm = os.path.normpath(os.path.join(ui_root_norm, rel_route))
+        if not joined_norm.startswith(ui_root_prefix):
+            return response(start, "404 Not Found", b"Not found")
+        try:
+            file = Path(joined_norm).resolve()
+            file_norm = os.path.normpath(str(file))
+            if not file_norm.startswith(ui_root_prefix):
+                return response(start, "404 Not Found", b"Not found")
+            st = file.stat()
+        except (OSError, ValueError):
+            return response(start, "404 Not Found", b"Not found")
+        if not stat.S_ISREG(st.st_mode):
+            return response(start, "404 Not Found", b"Not found")
+        override_ct = "image/png" if file.suffix.lower() == ".png" else None
+        if override_ct is not None:
+            mime_type = override_ct
+        elif _http_delivery is not None:
+            mime_type = _http_delivery.guess_static_mime(file)
         else:
-            mime_type = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
-        start("200 OK", [("Content-Type", mime_type), ("Content-Length", str(file.stat().st_size)),
-                         ("X-Content-Type-Options", "nosniff")])
-        return [] if method == "HEAD" else FileWrapper(file.open("rb"))
+            suffix = file.suffix.lower()
+            if suffix == ".svg":
+                mime_type = "image/svg+xml"
+            else:
+                mime_type = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+        mime_type = mime_type.replace("\r", "").replace("\n", "")
+        tried_cache = False
+        if static_cache is not None:
+            cache_file_limit = (
+                static_cache.max_bytes // 2
+                if _http_delivery.is_compressible_content_type(mime_type)
+                else static_cache.max_bytes
+            )
+            if st.st_size <= cache_file_limit:
+                tried_cache = True
+                asset = static_cache.get(
+                    file,
+                    content_type=override_ct,
+                    max_file_bytes=cache_file_limit,
+                )
+                if asset is not None:
+                    query_string = environ.get("QUERY_STRING", "")
+                    raw_path = f"{path}?{query_string}" if query_string else path
+                    cache_control = (
+                        _http_delivery.IMMUTABLE_CACHE_CONTROL
+                        if _http_delivery.version_query_matches(raw_path, asset.sha256_hex)
+                        else _http_delivery.REVALIDATE_CACHE_CONTROL
+                    )
+                    use_gzip = (
+                        asset.gzip_bytes is not None
+                        and asset.gzip_etag is not None
+                        and _http_delivery.accepts_gzip(environ.get("HTTP_ACCEPT_ENCODING"))
+                    )
+                    selected_etag = asset.gzip_etag if use_gzip else asset.etag
+                    if_none_match = environ.get("HTTP_IF_NONE_MATCH")
+                    if if_none_match and _http_delivery.etag_matches(if_none_match, selected_etag):
+                        start(
+                            "304 Not Modified",
+                            [
+                                ("Cache-Control", cache_control),
+                                ("ETag", selected_etag),
+                                ("Vary", "Accept-Encoding"),
+                                ("X-Content-Type-Options", "nosniff"),
+                            ],
+                        )
+                        return _CloseableBody()
+                    body = asset.gzip_bytes if use_gzip else asset.raw_bytes
+                    headers = [
+                        ("Content-Type", asset.content_type),
+                        ("Content-Length", str(len(body))),
+                        ("Cache-Control", cache_control),
+                        ("ETag", selected_etag),
+                        ("Vary", "Accept-Encoding"),
+                        ("X-Content-Type-Options", "nosniff"),
+                    ]
+                    if use_gzip:
+                        headers.append(("Content-Encoding", "gzip"))
+                    start("200 OK", headers)
+                    return _CloseableBody() if method == "HEAD" else _CloseableBody((body,))
+        cache_control = (
+            _http_delivery.REVALIDATE_CACHE_CONTROL
+            if _http_delivery is not None
+            else "private, no-cache"
+        )
+        if method == "HEAD":
+            head_st = st
+            if tried_cache:
+                try:
+                    head_st = file.stat()
+                except OSError:
+                    return response(start, "404 Not Found", b"Not found")
+                if not stat.S_ISREG(head_st.st_mode):
+                    return response(start, "404 Not Found", b"Not found")
+            start(
+                "200 OK",
+                [
+                    ("Content-Type", mime_type),
+                    ("Content-Length", str(head_st.st_size)),
+                    ("Cache-Control", cache_control),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
+            )
+            return _CloseableBody()
+        try:
+            fp = file.open("rb")
+        except OSError:
+            return response(start, "404 Not Found", b"Not found")
+        try:
+            file_st = os.fstat(fp.fileno())
+            if not stat.S_ISREG(file_st.st_mode):
+                fp.close()
+                return response(start, "404 Not Found", b"Not found")
+        except OSError:
+            fp.close()
+            return response(start, "404 Not Found", b"Not found")
+        start(
+            "200 OK",
+            [
+                ("Content-Type", mime_type),
+                ("Content-Length", str(file_st.st_size)),
+                ("Cache-Control", cache_control),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+        )
+        return FileWrapper(fp)
     return application
 
 
-def main():
+def load_backend(root: Path):
+    backend_dir = root / "backend"
+    if not (backend_dir / "app.py").is_file():
+        return None, None, None, None
+    sys.path.insert(0, str(backend_dir))
+    backend_mod = importlib.import_module("app")
+    return (
+        backend_mod.application,
+        getattr(backend_mod, "defer_update", None),
+        getattr(backend_mod, "begin_shutdown", None),
+        getattr(backend_mod, "shutdown", None),
+    )
+
+
+def run_server(
+    plugin_id: str,
+    backend_root: Path,
+    server_factory,
+    *,
+    start_log_fields: dict[str, object] | None = None,
+    on_started=None,
+):
     stopping = False
     server = None
 
@@ -314,26 +605,16 @@ def main():
         if server is not None:
             server.stopping = True
 
-    signal.signal(signal.SIGTERM, request_stop)
-    signal.signal(signal.SIGINT, request_stop)
-    program = Path(__file__).resolve().parent
-    plugin_id = os.environ["XMHUB_PLUGIN_ID"]
-    root = Path(os.environ["XMHUB_PLUGIN_ROOT"])
-    socket_path = Path(os.environ["XMHUB_PLUGIN_SOCKET"])
-    token = (root / "gateway-proxy-token").read_text(encoding="ascii").strip()
-    if not token:
-        raise ValueError("Missing plugin gateway token")
-    backend = None
-    defer_update = None
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, request_stop)
+            except (OSError, ValueError):
+                pass
+
     backend_begin_shutdown = None
     backend_shutdown = None
-    if (program / "backend" / "app.py").is_file():
-        sys.path.insert(0, str(program / "backend"))
-        backend_mod = importlib.import_module("app")
-        backend = backend_mod.application
-        defer_update = getattr(backend_mod, "defer_update", None)
-        backend_begin_shutdown = getattr(backend_mod, "begin_shutdown", None)
-        backend_shutdown = getattr(backend_mod, "shutdown", None)
     began = False
     clean = True
 
@@ -353,29 +634,24 @@ def main():
 
     started = False
     try:
-        app = plugin_application(
-            plugin_id,
-            os.environ["NAS_USER_ID"],
-            token,
-            program / "ui",
-            backend,
-            defer_update=defer_update,
-        )
+        backend, defer_update, backend_begin_shutdown, backend_shutdown = load_backend(backend_root)
         if stopping:
             return
-        if socket_path.is_socket():
-            socket_path.unlink()
-        UnixServer.address_family = socket.AF_UNIX
-        with UnixServer(str(socket_path), Request) as server:
-            socket_path.chmod(0o600)
-            server.set_app(app)
-            _emit_ext_log("<6>", plugin_id, "service_started", unix_socket=True)
-            started = True
+        with server_factory(backend, defer_update) as server:
             try:
+                if stopping:
+                    return
+                _emit_ext_log("<6>", plugin_id, "service_started", **(start_log_fields or {}))
+                started = True
+                if on_started is not None:
+                    on_started(server)
                 while not stopping:
                     server.handle_request()
             finally:
+                server.stopping = True
                 begin_shutdown()
+    except KeyboardInterrupt:
+        pass  # A platform without a usable signal handler still drains the server.
     finally:
         begin_shutdown()  # Also handles stop during backend initialization.
         # Requests have drained. Close backend state before Python itself waits
@@ -389,6 +665,44 @@ def main():
                 _emit_ext_log("<3>", plugin_id, "backend_shutdown_failed", exc_type=type(exc).__name__)
         if started:
             _emit_ext_log("<6>" if clean else "<4>", plugin_id, "service_stopped", clean=False if not clean else None)
+
+
+def main():
+    program = Path(__file__).resolve().parent
+    plugin_id = os.environ["XMHUB_PLUGIN_ID"]
+    root = Path(os.environ["XMHUB_PLUGIN_ROOT"])
+    socket_path = Path(os.environ["XMHUB_PLUGIN_SOCKET"])
+    token = (root / "gateway-proxy-token").read_text(encoding="ascii").strip()
+    if not token:
+        raise ValueError("Missing plugin gateway token")
+
+    def create_server(backend, defer_update):
+        app = plugin_application(
+            plugin_id,
+            os.environ["NAS_USER_ID"],
+            token,
+            program / "ui",
+            backend,
+            defer_update=defer_update,
+        )
+        if socket_path.is_socket():
+            socket_path.unlink()
+        UnixServer.address_family = socket.AF_UNIX
+        srv = UnixServer(str(socket_path), Request)
+        try:
+            socket_path.chmod(0o600)
+            srv.set_app(app)
+        except BaseException:
+            srv.server_close()
+            raise
+        return srv
+
+    run_server(
+        plugin_id,
+        program,
+        create_server,
+        start_log_fields={"unix_socket": True},
+    )
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { PluginCard } from '../components/PluginCard.tsx';
+import { PluginCard, signatureToastTones } from '../components/PluginCard.tsx';
 import { OfficialAppsMonitor } from '../components/OfficialAppsMonitor.tsx';
 import {
   buildPluginMetadataRows,
@@ -387,6 +387,11 @@ test('installed signature shields use the recorded signer and the corresponding 
     assert.ok(card.includes(`title="${notice}"`));
     assert.ok(card.includes(`aria-label="${notice}"`));
   }
+  assert.deepEqual(signatureToastTones, {
+    official: 'success',
+    thirdParty: 'warn',
+    unsigned: 'error',
+  });
   for (const pkg of [samplePackages[0], samplePackages[3], samplePackages[4]]) {
     assert.ok(!renderCard(pkg).includes('data-signature='));
   }

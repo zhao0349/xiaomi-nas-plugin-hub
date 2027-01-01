@@ -21,10 +21,10 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from hub.security import DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json, read_regular_file_bytes
 
@@ -59,14 +59,12 @@ from audio_meta import render_recorder_sidecar
 from xmp import render_xmp_sidecar
 from calllog import list_calllogs, merge_calllog_records, render_calllog_csv
 from contacts import (
-    build_phone_name_map,
     download_contact_avatar,
     extract_contact_avatars,
     fetch_contact_phone_map,
     fetch_contacts_initdata,
     fetch_contacts_vcard,
     inspect_contact_snapshots,
-    parse_vcard_contacts,
     prune_contact_snapshots,
     validate_vcard_export,
 )
@@ -106,10 +104,8 @@ from gallery import (
 )
 from ledger import AccountLedger, rebuild_scope
 from mipush import (
-    CONTACT_WATERMARK_NAME,
     DEFAULT_DEBOUNCE_SEC,
     NOTE_WATERMARK_NAME,
-    SMS_WATERMARK_NAME,
     TASK_TYPE_WATERMARKS,
     TODO_WATERMARK_NAME,
     WATERMARK_TO_TASK_TYPES,
@@ -3510,6 +3506,56 @@ class MiCloudBackupService:
         return rel, {"path_allowed": allowed, "force_target_path": host, "repair_mode": "overwrite",
                      "before_commit_hook": check_copy}
 
+    def _make_item_progress_emitter(
+        self,
+        stats: dict[str, int],
+        total_items: int | None,
+        allow_complete: bool,
+        *,
+        phase: str | None = None,
+        current_file: str | None = None,
+        file_total: int = 0,
+    ) -> Callable[..., None]:
+        default_phase = phase
+        default_current_file = current_file
+        default_file_total = file_total
+
+        def _emit(
+            *,
+            phase: str | None = None,
+            current_file: str | None = None,
+            bytes_val: int | None = None,
+            file_bytes: int = 0,
+            file_total: int | None = None,
+        ) -> None:
+            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
+            effective_phase = default_phase if phase is None else phase
+            effective_file = default_current_file if current_file is None else current_file
+            effective_file_total = default_file_total if file_total is None else file_total
+            payload: dict[str, Any] = {
+                "downloaded": stats["downloaded"],
+                "skipped": stats["skipped"],
+                "failed": stats["failed"],
+                "processed": processed_now,
+                "totalItems": total_items,
+                "percent": _compute_progress_percent(
+                    processed_now,
+                    total_items,
+                    current_file_bytes=file_bytes,
+                    current_file_total=effective_file_total,
+                    allow_complete=allow_complete,
+                ),
+            }
+            if effective_phase is not None:
+                payload["phase"] = effective_phase
+            if effective_file is not None:
+                payload["currentFile"] = effective_file
+            if bytes_val is not None:
+                payload["bytes"] = bytes_val
+            self._update_progress(**payload)
+
+        return _emit
+
     def _process_single_item(
         self,
         *,
@@ -3526,36 +3572,7 @@ class MiCloudBackupService:
         total_items: int | None = None,
         allow_complete: bool = True,
     ) -> None:
-        def _emit_item_progress(
-            *,
-            phase: str | None = None,
-            current_file: str | None = None,
-            bytes_val: int | None = None,
-            file_bytes: int = 0,
-            file_total: int = 0,
-        ) -> None:
-            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
-            payload: dict[str, Any] = {
-                "downloaded": stats["downloaded"],
-                "skipped": stats["skipped"],
-                "failed": stats["failed"],
-                "processed": processed_now,
-                "totalItems": total_items,
-                "percent": _compute_progress_percent(
-                    processed_now,
-                    total_items,
-                    current_file_bytes=file_bytes,
-                    current_file_total=file_total,
-                    allow_complete=allow_complete,
-                ),
-            }
-            if phase is not None:
-                payload["phase"] = phase
-            if current_file is not None:
-                payload["currentFile"] = current_file
-            if bytes_val is not None:
-                payload["bytes"] = bytes_val
-            self._update_progress(**payload)
+        _emit_item_progress = self._make_item_progress_emitter(stats, total_items, allow_complete)
 
         task_id = str(task["id"])
         item_id = str(item.get("id") or item.get("sharedGalleryId") or "").strip()
@@ -3807,36 +3824,7 @@ class MiCloudBackupService:
         total_items: int | None = None,
         allow_complete: bool = True,
     ) -> None:
-        def _emit_rec_progress(
-            *,
-            phase: str | None = None,
-            current_file: str | None = None,
-            bytes_val: int | None = None,
-            file_bytes: int = 0,
-            file_total: int = 0,
-        ) -> None:
-            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
-            payload: dict[str, Any] = {
-                "downloaded": stats["downloaded"],
-                "skipped": stats["skipped"],
-                "failed": stats["failed"],
-                "processed": processed_now,
-                "totalItems": total_items,
-                "percent": _compute_progress_percent(
-                    processed_now,
-                    total_items,
-                    current_file_bytes=file_bytes,
-                    current_file_total=file_total,
-                    allow_complete=allow_complete,
-                ),
-            }
-            if phase is not None:
-                payload["phase"] = phase
-            if current_file is not None:
-                payload["currentFile"] = current_file
-            if bytes_val is not None:
-                payload["bytes"] = bytes_val
-            self._update_progress(**payload)
+        _emit_rec_progress = self._make_item_progress_emitter(stats, total_items, allow_complete)
 
         task_id = str(task["id"])
         item_id = str(item.get("id") or "").strip()
@@ -4082,27 +4070,14 @@ class MiCloudBackupService:
         self._prepare_pending_root_for_write(task, target_logical, consume=False)
         parent_logical = target_logical.rsplit("/", 1)[0]
 
-        def _emit_drive_progress(file_bytes: int = 0, bytes_val: int | None = None) -> None:
-            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
-            kwargs: dict[str, Any] = {
-                "phase": "downloading",
-                "currentFile": rel_path_display,
-                "downloaded": stats["downloaded"],
-                "skipped": stats["skipped"],
-                "failed": stats["failed"],
-                "processed": processed_now,
-                "totalItems": total_items,
-                "percent": _compute_progress_percent(
-                    processed_now,
-                    total_items,
-                    current_file_bytes=file_bytes,
-                    current_file_total=size,
-                    allow_complete=allow_complete,
-                ),
-            }
-            if bytes_val is not None:
-                kwargs["bytes"] = bytes_val
-            self._update_progress(**kwargs)
+        _emit_drive_progress = self._make_item_progress_emitter(
+            stats,
+            total_items,
+            allow_complete,
+            phase="downloading",
+            current_file=rel_path_display,
+            file_total=size,
+        )
 
         def _regular_sha1_matches(path: Path, accepted: set[str]) -> bool:
             if not accepted or path.is_symlink() or not path.exists() or not path.is_file():
