@@ -12,6 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from hub.notification_reporter import HubNotificationReporter
 from hub.security import DataPoolSandbox
 from hub.nvr_transport import revoke_native_media
 from hub.services.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
@@ -26,9 +27,13 @@ class NvrGatewayTest(unittest.TestCase):
         root = Path(tmp.name)
         sandbox = DataPoolSandbox(root / "pool", "u10001", require_ready=True)
         sandbox.data_root.mkdir(parents=True)
-        engine = ManagedNvrEngine(root / "state", sandbox, root / "unused-binary")
-        media = NvrMedia(engine, sandbox)
+        engine_rep = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
+        self.addCleanup(engine_rep.close, 2.0)
+        engine = ManagedNvrEngine(root / "state", sandbox, root / "unused-binary", notification_reporter=engine_rep)
         self.addCleanup(engine.close)
+        media_rep = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
+        self.addCleanup(media_rep.close, 2.0)
+        media = NvrMedia(engine, sandbox, notification_reporter=media_rep)
         self.addCleanup(media.close)
         self.installed = root / "nvr.json"
         self.state = {"managed": True, "userId": "u10001", "nativeProjected": True,
@@ -39,8 +44,8 @@ class NvrGatewayTest(unittest.TestCase):
         self.server = NvrHTTPServer(("127.0.0.1", 0), engine=engine, media=media,
                                     install_state=self.installed, trusted_proxy=True, cgi_proxy_token="fixture-gateway",
                                     ui_dir=Path(__file__).resolve().parents[1] / "adapters/nvr/ui")
-        start_test_server(self.server)
         self.addCleanup(self.server.server_close)
+        start_test_server(self.server)
         self.addCleanup(self.server.shutdown)
         self.proxy = {"X-Xiaomi-Proxy-Token": "fixture-gateway", "X-Xiaomi-Authenticated-User": "u10001",
                       "X-Xiaomi-Nvr-Entry": "projection", "X-Xiaomi-Nvr-Prefix": self.public}
@@ -350,3 +355,108 @@ class NvrGatewayTest(unittest.TestCase):
         cleared, _ = self.post("/api/storage/legacy-shm/clear", {})
         self.assertEqual(cleared, {"ok": True, "cleared": 1, "legacyShm": {"count": 0, "files": []}})
         self.assertFalse((shm_dir / shm_name).exists())
+
+    def test_onvif_discover_and_resolve_enforce_csrf_ssrf_and_mark_existing_cameras(self):
+        missing_csrf = {**self.headers, "X-CSRF-Token": ""}
+        self.assertEqual(
+            self.request("POST", self.control + "/api/cameras/discover", missing_csrf, {"mode": "lan"})[0],
+            403,
+        )
+        self.assertEqual(
+            self.request(
+                "POST",
+                self.control + "/api/cameras/onvif-resolve",
+                missing_csrf,
+                {"xaddr": "http://192.168.31.120:80/onvif/device_service"},
+            )[0],
+            403,
+        )
+        # Unexpected field rejected with 400.
+        self.assertEqual(
+            self.request("POST", self.control + "/api/cameras/discover", self.headers, {"mode": "lan", "evil": 1})[0],
+            400,
+        )
+        # Public / loopback / oversized ranges rejected before scanning.
+        self.assertEqual(
+            self.request("POST", self.control + "/api/cameras/discover", self.headers, {"mode": "range", "ipRange": "8.8.8.0/28"})[0],
+            403,
+        )
+        self.assertEqual(
+            self.request("POST", self.control + "/api/cameras/discover", self.headers, {"mode": "range", "ipRange": "127.0.0.1-127.0.0.5"})[0],
+            403,
+        )
+        self.assertEqual(
+            self.request("POST", self.control + "/api/cameras/discover", self.headers, {"mode": "range", "ipRange": "192.168.0.0/22"})[0],
+            400,
+        )
+
+        # Save an existing camera at 192.168.31.120 and verify discover marks it alreadyAdded.
+        with patch("hub.services.nvr_engine.FFPROBE", str(self.db.parent / "missing-probe")):
+            saved, _ = self.post("/api/cameras/save", {"name": "门口", "mainUrl": "rtsp://192.168.31.120:554/main"})
+        saved_id = saved["camera"]["id"]
+
+        fake_devices = [
+            {
+                "id": "urn:uuid:cam-120",
+                "ip": "192.168.31.120",
+                "port": 80,
+                "xaddr": "http://192.168.31.120:80/onvif/device_service",
+                "name": "DoorCam",
+                "manufacturer": "Acme",
+                "model": "IPC-1",
+                "hardware": "IPC-1",
+                "source": "ws-discovery",
+            },
+            {
+                "id": "urn:uuid:cam-125",
+                "ip": "192.168.31.125",
+                "port": 8000,
+                "xaddr": "http://192.168.31.125:8000/onvif/device_service",
+                "name": "YardCam",
+                "manufacturer": "Acme",
+                "model": "IPC-2",
+                "hardware": "IPC-2",
+                "source": "ws-discovery",
+            },
+        ]
+        with patch("hub.services.nvr_onvif.discover_ws_discovery", return_value=fake_devices):
+            discovered, _ = self.post("/api/cameras/discover", {"mode": "lan"})
+        self.assertEqual(len(discovered["devices"]), 2)
+        by_ip = {d["ip"]: d for d in discovered["devices"]}
+        self.assertTrue(by_ip["192.168.31.120"]["alreadyAdded"])
+        self.assertEqual(by_ip["192.168.31.120"]["existingCameraId"], saved_id)
+        self.assertEqual(by_ip["192.168.31.120"]["existingCameraName"], "门口")
+        self.assertFalse(by_ip["192.168.31.125"]["alreadyAdded"])
+
+        # Resolve route delegates cleanly and rejects public xaddr with 403.
+        self.assertEqual(
+            self.request(
+                "POST",
+                self.control + "/api/cameras/onvif-resolve",
+                self.headers,
+                {"xaddr": "http://8.8.8.8:80/onvif/device_service"},
+            )[0],
+            403,
+        )
+        fake_resolved = {
+            "device": {
+                "ip": "192.168.31.125",
+                "port": 8000,
+                "xaddr": "http://192.168.31.125:8000/onvif/device_service",
+                "manufacturer": "Acme",
+                "model": "IPC-2",
+                "firmwareVersion": "1.0",
+                "serialNumber": "SN2",
+                "suggestedName": "Acme IPC-2",
+            },
+            "mainUrl": "rtsp://192.168.31.125:554/stream1",
+            "subUrl": "rtsp://192.168.31.125:554/stream2",
+            "profiles": [],
+        }
+        with patch("hub.services.nvr_onvif.resolve_onvif_camera", return_value=fake_resolved):
+            resolved, _ = self.post(
+                "/api/cameras/onvif-resolve",
+                {"xaddr": "http://192.168.31.125:8000/onvif/device_service", "username": "admin", "password": "secret"},
+            )
+        self.assertEqual(resolved["mainUrl"], "rtsp://192.168.31.125:554/stream1")
+        self.assertEqual(resolved["subUrl"], "rtsp://192.168.31.125:554/stream2")

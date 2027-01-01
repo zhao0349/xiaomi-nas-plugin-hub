@@ -42,6 +42,7 @@
     "hub/services/nvr_alerts.py",
     "hub/services/nvr_quota.py",
     "hub/services/nvr_engine.py",
+    "hub/services/nvr_onvif.py",
     "hub/services/nvr_recording_rules.py",
     "hub/services/nvr_renditions.py",
     "hub/services/nvr_media.py",
