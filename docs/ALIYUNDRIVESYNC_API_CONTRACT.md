@@ -21,6 +21,12 @@
 - 上传与下载前均会先查询账号的 `default_drive_id`：上传按路径定位或创建云端目录，并在新建文件时启用 `auto_rename` 应对重名（调用方应兼容供应商分配的新文件名），支持秒传、分片上传、远端合并确认以及已记录文件与实际云端条目的复核；
 - 下载会递归列举默认云盘下的目标目录，通过供应商签发直链执行按字节范围续传，在经大小与可用 SHA-1 校验无误后才发布到最终目标（当进度显示 `100` 且状态为 `confirming` 时，前端应继续等待后端确认）。
 
+### 上传回执与增量复核
+
+按开放平台的[文件上传说明](https://www.yuque.com/aliyundrive/zpfszx/ezlzok)，`create` 创建分片会话时须核对云盘和父目录，示例中的 `status` 可为 `null`。秒传或复用已有文件时，若回执缺少云盘、父目录或状态，插件会按原文件 ID 查询详情。`complete` 缺少云盘 ID 时也要补查，但允许省略父目录和状态。确认回执中明确返回的空值或冲突值不能作为成功依据。
+
+[文件详情](https://www.yuque.com/aliyundrive/zpfszx/gogo34oi2gy98w5d)和[文件列表](https://www.yuque.com/aliyundrive/zpfszx/zqkqp6)中的文件都须匹配目标云盘和父目录。两者均未承诺返回 `status`，若返回则须为 `available`。位置不明的列表项不能用于跳过上传。
+
 ## 部署
 
 服务单元为 `xiaomi-aliyundrive-sync.service`，程序入口位于 `/data/plugin/aliyundrive-sync/current`，默认状态目录位于 `/data/backup/plugins/aliyundrivesync/state`。正式业务流量统一经本机 Unix socket 提供，`127.0.0.1:18117` 仅作探活端口（该端口上的 `GET /healthz` 与 `GET /api/status` 只返回 `ok, service`，账号、二维码和任务详情均须经已认证工作台查询）。[插件配置](../adapters/aliyundrivesync/spec.json) · [服务单元](../adapters/aliyundrivesync/xiaomi-aliyundrive-sync.service)

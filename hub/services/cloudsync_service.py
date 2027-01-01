@@ -3763,19 +3763,19 @@ class AliyunDriveOpenTransferAdapter:
     def _confirmed_upload_record(
         self, access_token: str, receipt: dict[str, Any], *,
         drive_id: str, parent_id: str, file_id: str, local_name: str,
-        size: int, sha1: str, remote_name: str = "",
+        size: int, sha1: str, remote_name: str = "", from_create: bool = False,
     ) -> dict[str, Any]:
         """Never replace an existing object. Only fill missing evidence with a read by ID."""
-        existing = receipt.get("exist") is True
+        existing = from_create and receipt.get("exist") is True
         for queried in (False, True):
             if (
-                str(receipt.get("file_id") or "").strip() != file_id
+                receipt.get("file_id") != file_id
                 or receipt.get("type", "file") != "file"
-                or str(receipt.get("drive_id", drive_id)) != drive_id
-                or str(receipt.get("parent_file_id", parent_id)) != parent_id
+                or ("drive_id" in receipt and receipt["drive_id"] != drive_id)
+                or ("parent_file_id" in receipt and receipt["parent_file_id"] != parent_id)
             ):
                 raise CloudProviderError("provider_error", "阿里云盘上传回执文件或目录不一致")
-            if receipt.get("status", "available") != "available":
+            if "status" in receipt and receipt["status"] != "available":
                 raise CloudProviderError("provider_error", "阿里云盘文件尚未确认可用")
             remote_name = self._upload_name(receipt, remote_name)
             if existing and remote_name and remote_name != local_name:
@@ -3789,13 +3789,22 @@ class AliyunDriveOpenTransferAdapter:
                 raise CloudProviderError("provider_error", "阿里云盘上传回执 SHA-1 不一致")
             content_ok = bool(digest) or (size == 0 and remote_size is not None)
             identified = bool(remote_name) and receipt.get("type") == "file" and remote_size is not None
-            if content_ok and (not existing or identified):
+            # complete does not promise parent_file_id or status. get returns both
+            # location IDs, but like complete it need not include status.
+            if queried:
+                evidence = "drive_id" in receipt and "parent_file_id" in receipt and identified
+            elif from_create:
+                evidence = all(k in receipt for k in ("drive_id", "parent_file_id", "status"))
+            else:
+                evidence = "drive_id" in receipt
+            if content_ok and evidence and (not existing or identified):
                 break
             if queried:
                 raise CloudProviderError("provider_error", "阿里云盘上传回执缺少文件校验信息")
             receipt = self._post_alipan(
                 "/adrive/v1.0/openFile/get", access_token,
-                {"drive_id": drive_id, "file_id": file_id}, required_keys=("file_id",),
+                {"drive_id": drive_id, "file_id": file_id},
+                required_keys=("drive_id", "file_id", "parent_file_id", "type", "size"),
             )
         record = {
             "size": size, "sha1": sha1, "driveId": drive_id,
@@ -3833,9 +3842,9 @@ class AliyunDriveOpenTransferAdapter:
                 if not isinstance(item, dict) or str(item.get("type") or "").strip() != "file":
                     continue
                 if (
-                    item.get("status", "available") != "available"
-                    or str(item.get("drive_id", drive_id)) != drive_id
-                    or str(item.get("parent_file_id", folder_id)) != folder_id
+                    ("status" in item and item["status"] != "available")
+                    or item.get("drive_id") != drive_id
+                    or item.get("parent_file_id") != folder_id
                 ):
                     continue
                 fname = str(item.get("name") or "")
@@ -4065,7 +4074,7 @@ class AliyunDriveOpenTransferAdapter:
                     if create_res.get("exist") is True or create_res.get("rapid_upload") is True:
                         record = self._confirmed_upload_record(
                             access_token, create_res, drive_id=drive_id, parent_id=parent_folder_id,
-                            file_id=file_id, local_name=rel_obj.name, size=file_size, sha1=file_sha1,
+                            file_id=file_id, local_name=rel_obj.name, size=file_size, sha1=file_sha1, from_create=True,
                         )
                         if not ali_up_ledger.record_completed(rel_posix, record):
                             return {"aborted": True, "offsetBytes": global_cursor}
@@ -4079,6 +4088,9 @@ class AliyunDriveOpenTransferAdapter:
 
                     if create_res.get("type", "file") != "file":
                         raise CloudProviderError("provider_error", "阿里云盘创建的条目不是文件")
+                    # A new multipart session can have status: null before the first PUT.
+                    if create_res.get("drive_id") != drive_id or create_res.get("parent_file_id") != parent_folder_id:
+                        raise CloudProviderError("provider_error", "阿里云盘创建上传会话的云盘或目录不一致")
                     remote_name = self._upload_name(create_res)
                     upload_id = str(create_res.get("upload_id") or "").strip()
                     if not upload_id:

@@ -350,14 +350,18 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
     def test_aliyundrive_completion_receipt_must_match_before_clearing_session(self):
         content = b"candidate"
         sha1 = hashlib.sha1(content).hexdigest()
+        complete = {"file_id": "candidate", "drive_id": "drive", "size": len(content), "content_hash": sha1}
         for receipt, succeeds in [
             ({"file_id": "different"}, False),
             ({"file_id": "candidate", "size": len(content) + 1}, False),
             ({"file_id": "candidate", "content_hash": "f" * 40}, False),
             ({"file_id": "candidate", "content_hash": sha1, "content_hash_name": "crc64"}, False),
             ({"file_id": "candidate", "content_hash": sha1, "name": "one.bin", "file_name": "other"}, False),
-            ({"file_id": "candidate", "content_hash": sha1, "name": "one (1).bin"}, True),
-            ({"file_id": "candidate", "size": len(content), "content_hash": sha1}, True),
+            ({"file_id": "candidate", "drive_id": "drive", "content_hash": sha1, "name": "one (1).bin"}, True),
+            (complete, True),  # complete need not return status or parent_file_id.
+            ({"file_id": "candidate", "size": len(content), "content_hash": sha1, "name": "one (1).bin"}, True),
+            *[({**complete, field: value}, False)
+              for field in ("drive_id", "parent_file_id", "status") for value in (None, "", "other")],
         ]:
             with self.subTest(receipt=receipt), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
@@ -371,10 +375,15 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                 adapter = cloud.AliyunDriveOpenTransferAdapter(
                     api_base="https://example.invalid", timeout_sec=2, part_bytes=65536,
                     map_http_error=cloud.RealHttpCloudProviderGateway._map_http_error)
-                def post(route, *_args, **_kwargs):
+                queries = []
+                def post(route, _token, body, **_kwargs):
                     if route.endswith("/openFile/create"):
-                        return {"file_id": "candidate", "upload_id": "session",
+                        return {"file_id": "candidate", "upload_id": "session", "status": None,
+                                "drive_id": "drive", "parent_file_id": "folder",
                                 "part_info_list": [{"part_number": 1, "upload_url": "https://example.invalid/object"}]}
+                    if route.endswith("/openFile/get"):
+                        queries.append(body)
+                        return {**complete, "type": "file", "parent_file_id": "folder", "name": "one (1).bin"}
                     self.assertTrue(route.endswith("/openFile/complete"))
                     return receipt
                 def transfer(req, **_kw):
@@ -403,6 +412,8 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                         self.assertEqual(saved["completedParts"], [1])
                         ledger = guard.read_transfer_ledger(upload_state_factory=factory)
                         self.assertNotIn("one.bin", ledger["completedFiles"])
+                    expected = [{"drive_id": "drive", "file_id": "candidate"}] if succeeds and "drive_id" not in receipt else []
+                    self.assertEqual(queries, expected)
 
     def test_production_upload_read_participates_in_quiescence(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -517,6 +528,7 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                 self.assertEqual(body["check_name_mode"], "auto_rename")
                 name = body["name"]
                 return {"file_id": create(name), "rapid_upload": True, "size": len(files[name]),
+                        "drive_id": "drive", "parent_file_id": "root", "status": "available",
                         "file_name": assigned if name == "report.txt" else name,
                         "content_hash": hashlib.sha1(files[name]).hexdigest()}
 
@@ -529,7 +541,7 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                 mocks.enter_context(patch.object(adapter, "get_default_drive_id", return_value="drive"))
                 mocks.enter_context(patch.object(adapter, "_post_alipan", side_effect=post))
                 name_key, id_key, hash_key, size_key = "name", "file_id", "content_hash", "size"
-                kind = {"type": "file"}
+                kind = {"type": "file", "drive_id": "drive", "parent_file_id": "root"}
             else:
                 mocks.enter_context(patch.object(adapter, "_list_children", return_value=remote))
                 mocks.enter_context(patch.object(adapter, "_request_115", side_effect=request))
@@ -577,20 +589,41 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                             self.assertEqual(updated["report.txt"]["remoteFileId"], f"new-{next_id - 1}")
                             self.assertEqual(updated["zero.txt"]["remoteFileId"], f"new-{next_id}")
             if aliyun:
+                for field in ("drive_id", "parent_file_id"):
+                    with self.subTest(missing=field):
+                        self.assertTrue(guard.save_committed_upload_manifest(initial, **scope))
+                        remote[:] = [{k: v for k, v in report.items() if k != field}, zero]
+                        run(["report.txt"])
                 # A legacy record has no proof that a different name was assigned at upload.
                 initial["report.txt"].pop("remoteName")
                 self.assertTrue(guard.save_committed_upload_manifest(initial, **scope))
                 remote[:] = [report, zero]
                 run(["report.txt"])
 
-    def test_aliyundrive_missing_rapid_hash_requires_matching_metadata_before_commit(self):
+    def test_aliyundrive_create_requires_matching_location_and_verified_content(self):
         data = b"candidate"
-        receipt = {"file_id": "candidate", "rapid_upload": True}
-        meta = {"file_id": "candidate", "name": "item (1)", "type": "file", "size": len(data),
-                "content_hash": hashlib.sha1(data).hexdigest()}
-        for changes in ({}, {"file_id": "other"}, {"parent_file_id": "other"}, {"drive_id": "other"},
-                        {"type": "folder"}, {"size": len(data) + 1}, {"content_hash": ""}, {"status": "uploading"}):
-            with self.subTest(changes=changes), tempfile.TemporaryDirectory() as temp:
+        meta = {"file_id": "candidate", "drive_id": "drive", "parent_file_id": "root", "name": "item (1)",
+                "type": "file", "size": len(data), "content_hash": hashlib.sha1(data).hexdigest()}
+        rapid = {**meta, "rapid_upload": True, "status": "available"}
+        cases = [({k: v for k, v in rapid.items() if k != field}, meta, True)
+                 for field in ("content_hash", "status", "drive_id", "parent_file_id")]
+        sparse = {"file_id": "candidate", "rapid_upload": True}
+        cases.append((sparse, meta, True))
+        cases.append((sparse, {**meta, "status": "available"}, True))
+        for field in ("drive_id", "parent_file_id", "type", "size"):
+            cases.append((sparse, {k: v for k, v in meta.items() if k != field}, False))
+        for changes in ({"file_id": "other"}, {"type": "folder"}, {"size": len(data) + 1}, {"content_hash": ""}):
+            cases.append((sparse, {**meta, **changes}, False))
+        for field in ("drive_id", "parent_file_id", "status"):
+            for value in (None, "", "other"):
+                cases.append((sparse, {**meta, field: value}, False))
+                cases.append(({**rapid, field: value}, None, False))  # No get to hide a contradiction.
+        session = {"file_id": "candidate", "upload_id": "session", "drive_id": "drive", "parent_file_id": "root"}
+        for field in ("drive_id", "parent_file_id"):
+            cases.append(({k: v for k, v in session.items() if k != field}, None, False))
+            cases.append(({**session, field: "other"}, None, False))
+        for receipt, details, succeeds in cases:
+            with self.subTest(receipt=receipt, details=details), tempfile.TemporaryDirectory() as temp:
                 source = Path(temp) / "source"
                 source.mkdir()
                 (source / "item").write_bytes(data)
@@ -605,8 +638,9 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     if route.endswith("/openFile/create"):
                         return receipt
                     self.assertTrue(route.endswith("/openFile/get"))
-                    self.assertEqual(body["file_id"], "candidate")
-                    return {**meta, **changes}
+                    self.assertEqual(body, {"drive_id": "drive", "file_id": "candidate"})
+                    self.assertIsNotNone(details)
+                    return details
 
                 params = dict(access_token="fixture", host_nas_dir=source, cloud_path="/", resume_offset_bytes=0,
                               progress_callback=lambda *p: result.append(p) or True, upload_state_factory=factory)
@@ -614,15 +648,17 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     patch.object(adapter, "get_default_drive_id", return_value="drive"),
                     patch.object(adapter, "_post_alipan", side_effect=post) as calls,
                 ):
-                    if changes:
-                        with self.assertRaises(cloud.CloudProviderError):
+                    if not succeeds:
+                        with self.assertRaises(cloud.CloudProviderError) as ctx:
                             adapter.execute_upload(**params)
+                        self.assertEqual(ctx.exception.reason, "provider_error")
                     else:
                         self.assertTrue(adapter.execute_upload(**params)["completed"])
-                self.assertEqual(calls.call_count, 2)
-                self.assertEqual(result[-1][2], not changes)
+                self.assertEqual(calls.call_count, 1 if details is None else 2)
+                self.assertFalse(factory("ali-up-item").exists())
+                self.assertEqual(result[-1][2], succeeds)
                 manifest = cloud.TransferIoGuard().read_committed_upload_manifest(**scope)
-                if changes:
+                if not succeeds:
                     self.assertEqual(manifest, {})
                 else:
                     self.assertEqual(manifest["item"]["remoteName"], "item (1)")
@@ -631,7 +667,8 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
         chunk = b"A" * cloud.TRANSFER_CHUNK_BYTES
         data = chunk + b"end"
         assigned = "photo (1).bin"
-        receipt = {"file_id": "uploaded", "size": len(data), "content_hash": hashlib.sha1(data).hexdigest()}
+        receipt = {"file_id": "uploaded", "drive_id": "drive", "size": len(data),
+                   "content_hash": hashlib.sha1(data).hexdigest()}
         with tempfile.TemporaryDirectory() as temp:
             source, state = Path(temp) / "source", Path(temp) / "state"
             source.mkdir()
@@ -648,6 +685,7 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                 if route.endswith("/openFile/create"):
                     created.append(body["check_name_mode"])
                     return {"file_id": "uploaded", "upload_id": "session", "file_name": assigned,
+                            "drive_id": "drive", "parent_file_id": "root",
                             "part_info_list": [{"part_number": 1, "upload_url": api + "/first"}]}
                 if route.endswith("/openFile/getUploadUrl"):
                     part = body["part_info_list"][0]["part_number"]
@@ -657,7 +695,7 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     self.assertEqual((body["file_id"], body["upload_id"]), ("uploaded", "session"))
                     return receipt  # The completion response omits the assigned name.
                 self.assertTrue(route.endswith("/openFile/list"))
-                return {"items": [{**receipt, "type": "file", "name": assigned}]}
+                return {"items": [{**receipt, "type": "file", "name": assigned, "parent_file_id": "root"}]}
 
             def put(req, **_kw):
                 parts.append(req.data.read())
