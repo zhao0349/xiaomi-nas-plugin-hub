@@ -4174,13 +4174,15 @@ class AliyunDriveOpenTransferAdapter:
                             "/adrive/v1.0/openFile/get",
                             access_token,
                             {"drive_id": drive_id, "file_id": file_id},
-                            required_keys=("file_id", "type", "size"),
+                            required_keys=("drive_id", "file_id", "parent_file_id", "type", "size"),
                         )
+                        # get returns both location IDs, but does not promise a status field.
                         if (
-                            comp_res.get("type") != "file"
-                            or comp_res.get("status", "available") != "available"
-                            or str(comp_res.get("drive_id", drive_id)) != drive_id
-                            or str(comp_res.get("parent_file_id", parent_folder_id)) != parent_folder_id
+                            comp_res.get("file_id") != file_id
+                            or comp_res.get("drive_id") != drive_id
+                            or comp_res.get("parent_file_id") != parent_folder_id
+                            or comp_res.get("type") != "file"
+                            or ("status" in comp_res and comp_res["status"] != "available")
                             or comp_res.get("size") is None
                             or (file_size > 0 and not str(comp_res.get("content_hash") or "").strip())
                         ):

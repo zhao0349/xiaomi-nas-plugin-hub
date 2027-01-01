@@ -400,7 +400,8 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
 
     def test_aliyundrive_conflict_only_reuses_verified_existing_file(self):
         data = b"current"
-        good = {"file_id": "existing", "type": "file", "name": "report.txt",
+        good = {"file_id": "existing", "drive_id": "drive", "parent_file_id": "root",
+                "type": "file", "name": "report.txt",
                 "size": len(data), "content_hash": hashlib.sha1(data).hexdigest()}
         for changes in ({}, {"type": "folder"}, {"size": 1}, {"content_hash": "f" * 40},
                         {"content_hash": ""}, {"content_hash_name": "crc64"}):
