@@ -10716,6 +10716,223 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             finally:
                 svc.close()
 
+    def test_gallery_recheck_album_and_private_recovers_pruned_failures_incrementally(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount, "u10001", require_mount=False)
+            app_key_b64 = e2ee.b64u_encode(os.urandom(32))
+
+            def _make_entry(iid: str, group_id: str, fname: str) -> dict[str, Any]:
+                payload = f"payload-{iid}".encode("utf-8")
+                sha = hashlib.sha1(payload).hexdigest()
+                return {
+                    "item": {
+                        "id": iid,
+                        "groupId": group_id,
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "fileName": fname,
+                        "size": len(payload),
+                        "sha1": sha,
+                        "dateTaken": 1700000000000,
+                    },
+                    "wire_blocks": [payload],
+                    "storage": {"kss": {"blocks": [{"sha1": sha, "urls": [f"mock://{iid}/0"], "size": len(payload)}]}},
+                }
+
+            media_store = {
+                "p1_ok": _make_entry("p1_ok", "1", "cam.jpg"),
+                "p2_ok": _make_entry("p2_ok", "2", "shot_ok.jpg"),
+                "p2_fail": _make_entry("p2_fail", "2", "shot_fail.jpg"),
+                "priv_fail": _make_entry("priv_fail", "1000", "vault_fail.jpg"),
+            }
+            album_tags = {"1": "5", "2": "7", "1000": "9"}
+            gallery_requests: list[tuple[str, str]] = []
+            client_holder: dict[str, _FakeMiCloudClient] = {}
+
+            class _IncrementalGalleryClient(_FakeMiCloudClient):
+                def get_json(self, path_and_query: str, *, timeout: float = 30.0, retry_auth: bool = True) -> tuple[int, dict[str, Any]]:
+                    parsed = urllib.parse.urlsplit(path_and_query)
+                    q = urllib.parse.parse_qs(parsed.query)
+                    if parsed.path == "/gallery/user/album/list":
+                        if q.get("isShared", ["false"])[0] == "true":
+                            return 200, {"code": 0, "data": {"albums": [], "isLastPage": True}}
+                        return 200, {
+                            "code": 0,
+                            "data": {
+                                "albums": [
+                                    {"albumId": "1", "name": "相机", "mediaCount": 1},
+                                    {"albumId": "2", "name": "截图", "mediaCount": 2},
+                                    {"albumId": "1000", "name": "私密相册", "mediaCount": 1},
+                                ],
+                                "isLastPage": True,
+                            },
+                        }
+                    if parsed.path == "/gallery/allitems":
+                        alb_id = q.get("groupId", ["1"])[0]
+                        sync_tag = q.get("tag", ["0"])[0]
+                        gallery_requests.append((alb_id, sync_tag))
+                        next_tag = album_tags.get(alb_id, "1")
+                        if sync_tag != "0":
+                            # Incremental-only cloud stub: no new events after cursor advances.
+                            return 200, {"code": 0, "data": {"content": [], "syncTag": next_tag, "lastPage": True}}
+                        items = [
+                            v["item"]
+                            for v in self._media_store.values()
+                            if str(v["item"].get("groupId") or "") == alb_id
+                        ]
+                        return 200, {"code": 0, "data": {"content": items, "syncTag": next_tag, "lastPage": True}}
+                    return super().get_json(path_and_query, timeout=timeout, retry_auth=retry_auth)
+
+            def _factory(s: dict[str, Any], cb: Any):
+                c = _IncrementalGalleryClient(s, cb, app_key_b64, media_store)
+                c.fail_always.update({"p2_fail", "priv_fail"})
+                client_holder["c"] = c
+                return c
+
+            svc = service.MiCloudBackupService(
+                root / "state",
+                sandbox,
+                client_factory=_factory,
+                start_scheduler=False,
+                start_realtime=False,
+                retry_backoff_sec=0.0,
+            )
+            try:
+                aid = svc.import_credentials({"userId": "123456789", "passToken": "pt"})["account"]["accountId"]
+                tid = svc.save_task({
+                    "name": "g_recheck",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/MiGallery",
+                    "selectedAlbumIds": ["1", "2"],
+                    "includePrivateAlbum": True,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivRoot",
+                    "privateFolderName": "vault",
+                    "privateHideDot": False,
+                    "privateAlbumConfirmed": True,
+                    "mediaFilter": "all",
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })["task"]["id"]
+
+                # Step 1: Initial sync succeeds for p1_ok & p2_ok, fails for p2_fail & priv_fail,
+                # while cursors advance to 5 / 7 / 9.
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+
+                book = svc._get_ledger(aid)
+                self.assertEqual(book.get_cursor(tid, "1"), "5")
+                self.assertEqual(book.get_cursor(tid, "2"), "7")
+                self.assertEqual(book.get_cursor(tid, "1000"), "9")
+                self.assertEqual(
+                    {r["itemId"] for r in svc.list_failed_items(tid)["items"]},
+                    {"p2_fail", "priv_fail"},
+                )
+                p1_path = pool_mount / "u10001" / "data" / "MiGallery" / "相机" / "cam.jpg"
+                p2_ok_path = pool_mount / "u10001" / "data" / "MiGallery" / "屏幕截图" / "shot_ok.jpg"
+                p2_fail_path = pool_mount / "u10001" / "data" / "MiGallery" / "屏幕截图" / "shot_fail.jpg"
+                priv_fail_path = pool_mount / "u10001" / "data" / "PrivRoot" / "vault" / "vault_fail.jpg"
+                self.assertTrue(p1_path.is_file())
+                self.assertTrue(p2_ok_path.is_file())
+                self.assertFalse(p2_fail_path.exists())
+                self.assertFalse(priv_fail_path.exists())
+
+                # Step 2: Uncheck album "2" and disable private album.
+                # Failures are pruned and only excluded albums' cursors are invalidated; album "1" stays at 5.
+                svc.save_task({
+                    "id": tid,
+                    "name": "g_recheck",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/MiGallery",
+                    "selectedAlbumIds": ["1"],
+                    "includePrivateAlbum": False,
+                    "mediaFilter": "all",
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })
+                self.assertEqual(svc.list_failed_items(tid)["items"], [])
+                self.assertEqual(book.get_cursor(tid, "1"), "5")
+                self.assertEqual(book.get_cursor(tid, "2"), "0")
+                self.assertEqual(book.get_cursor(tid, "1000"), "0")
+                self.assertTrue(p2_ok_path.is_file(), "synced files must remain untouched")
+
+                # Step 3: Restore download condition, re-check album "2" and private album, and run normal sync.
+                c = client_holder["c"]
+                c.fail_always.clear()
+                c.storage_calls.clear()
+                gallery_requests.clear()
+
+                svc.save_task({
+                    "id": tid,
+                    "name": "g_recheck",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/MiGallery",
+                    "selectedAlbumIds": ["1", "2"],
+                    "includePrivateAlbum": True,
+                    "privateParentPath": "/nas/pool0/u10001/data/PrivRoot",
+                    "privateFolderName": "vault",
+                    "privateHideDot": False,
+                    "privateAlbumConfirmed": True,
+                    "mediaFilter": "all",
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })
+                svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                self.assertTrue(svc.run_next_job_sync())
+
+                # Unchanged album "1" stays incremental (tag=5), re-enabled "2" and "1000" enumerate from tag=0.
+                self.assertIn(("1", "5"), gallery_requests)
+                self.assertIn(("2", "0"), gallery_requests)
+                self.assertIn(("1000", "0"), gallery_requests)
+                self.assertNotIn(("1", "0"), gallery_requests)
+                # Previously failed items are recovered without re-downloading already-synced items.
+                self.assertEqual(set(c.storage_calls), {"p2_fail", "priv_fail"})
+                self.assertTrue(p2_fail_path.is_file())
+                self.assertEqual(p2_fail_path.read_bytes(), b"payload-p2_fail")
+                self.assertTrue(priv_fail_path.is_file())
+                self.assertEqual(priv_fail_path.read_bytes(), b"payload-priv_fail")
+                self.assertEqual(svc.list_failed_items(tid)["items"], [])
+                run = svc.list_runs(task_id=tid, limit=1)[0]
+                self.assertEqual(run["status"], "succeeded")
+                self.assertEqual(run["downloadedCount"], 2)
+                self.assertEqual(run["skippedCount"], 1)
+                self.assertEqual(run["failedCount"], 0)
+
+                # Step 4: Even when an unchecked album had no pruned failure (cursor stayed at "7"),
+                # re-checking it resets only that newly added album's cursor while preserving album "1".
+                svc.save_task({
+                    "id": tid,
+                    "name": "g_recheck",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/MiGallery",
+                    "selectedAlbumIds": ["1"],
+                    "includePrivateAlbum": False,
+                    "mediaFilter": "all",
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })
+                self.assertEqual(book.get_cursor(tid, "1"), "5")
+                self.assertEqual(book.get_cursor(tid, "2"), "7")
+
+                re_added = svc.save_task({
+                    "id": tid,
+                    "name": "g_recheck",
+                    "accountId": aid,
+                    "targetDir": "/nas/pool0/u10001/data/MiGallery",
+                    "selectedAlbumIds": ["1", "2"],
+                    "includePrivateAlbum": False,
+                    "mediaFilter": "all",
+                    "dirPreset": "album_flat",
+                    "schedule": "manual",
+                })
+                self.assertTrue(re_added["cursorReset"])
+                self.assertEqual(book.get_cursor(tid, "1"), "5")
+                self.assertEqual(book.get_cursor(tid, "2"), "0")
+            finally:
+                svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

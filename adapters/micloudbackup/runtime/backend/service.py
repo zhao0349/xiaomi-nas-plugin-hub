@@ -246,6 +246,18 @@ def _drive_top_folder_in_scope(task: dict[str, Any], top_fid: str) -> bool:
     return clean_top in selected_fids
 
 
+def _gallery_personal_scope_ids(task: dict[str, Any]) -> set[str]:
+    ids = {
+        str(aid).strip()
+        for aid in (task.get("selectedAlbumIds") or [])
+        if str(aid).strip()
+    }
+    ids.discard(PRIVATE_ALBUM_ID)
+    if bool(task.get("includePrivateAlbum", False)):
+        ids.add(PRIVATE_ALBUM_ID)
+    return ids
+
+
 def _failed_item_in_scope(
     task: dict[str, Any],
     row: dict[str, Any],
@@ -2294,6 +2306,22 @@ class MiCloudBackupService:
                 not is_new
                 and not target_changed
                 and not _start_rebuild
+                and task_type == "gallery"
+                and not filter_expands
+            ):
+                added_personal = sorted(
+                    _gallery_personal_scope_ids(next_task) - _gallery_personal_scope_ids(prev)
+                )
+                if added_personal:
+                    try:
+                        if self._get_ledger(account_id).reset_album_cursors(task_id, added_personal) > 0:
+                            cursor_reset = True
+                    except Exception:
+                        pass
+            if (
+                not is_new
+                and not target_changed
+                and not _start_rebuild
                 and task_type in ("gallery", "recorder", "drive")
                 and (scope_changed or (task_type == "gallery" and priv_changed))
             ):
@@ -2403,7 +2431,9 @@ class MiCloudBackupService:
             all_nodes = ledger.list_drive_nodes(task_id)
             node_map = {str(n["id"]): n for n in all_nodes}
             folder_map = {str(n["id"]): n for n in all_nodes if n.get("type") == "folder"}
-        pruned = 0
+        pruned_ids: list[str] = []
+        invalidate_albums: set[str] = set()
+        gallery_personal_scope = _gallery_personal_scope_ids(task) if task_type == "gallery" else set()
         for row in rows:
             if task_type == "drive":
                 item = node_map.get(str(row["itemId"]))
@@ -2420,9 +2450,18 @@ class MiCloudBackupService:
                     continue
                 in_scope = _failed_item_in_scope(task, row)
             if not in_scope:
-                ledger.remove_failed_item(task_id, str(row["itemId"]))
-                pruned += 1
-        return pruned
+                pruned_ids.append(str(row["itemId"]))
+                if task_type == "gallery" and not row.get("isShared"):
+                    alb_id = str(row.get("albumId") or "").strip()
+                    if alb_id and alb_id not in gallery_personal_scope:
+                        invalidate_albums.add(alb_id)
+        if not pruned_ids:
+            return 0
+        return ledger.prune_failed_items(
+            task_id,
+            pruned_ids,
+            invalidate_cursor_albums=sorted(invalidate_albums),
+        )
 
     def _persist_task_locked(
         self,
@@ -8230,6 +8269,7 @@ class MiCloudBackupService:
                             if str(r["itemId"]) not in handled_incomplete
                         ]
                         eligible_rows: list[tuple[dict[str, Any], dict[str, Any] | None, bool]] = []
+                        gallery_personal_scope = _gallery_personal_scope_ids(task)
                         for row in raw_failed_rows:
                             if cancel_event.is_set():
                                 raise TaskCancelledError("任务已停止")
@@ -8238,7 +8278,17 @@ class MiCloudBackupService:
                                 continue
                             parsed_item = _parse_failed_item_json(row.get("itemJson"))
                             if not _failed_item_in_scope(task, row, parsed_item=parsed_item):
-                                ledger.remove_failed_item(task_id, str(row["itemId"]))
+                                alb_id = str(row.get("albumId") or "").strip()
+                                inv_albums = (
+                                    [alb_id]
+                                    if (not row.get("isShared") and alb_id and alb_id not in gallery_personal_scope)
+                                    else []
+                                )
+                                ledger.prune_failed_items(
+                                    task_id,
+                                    [str(row["itemId"])],
+                                    invalidate_cursor_albums=inv_albums,
+                                )
                                 continue
                             eligible_rows.append((row, parsed_item, False))
                         total_items = len(eligible_rows) + len(handled_incomplete)

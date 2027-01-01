@@ -416,6 +416,22 @@ class AccountLedger:
             self._conn.execute("DELETE FROM task_cursors WHERE task_id = ?", (task_id,))
             self._conn.commit()
 
+    def reset_album_cursors(self, task_id: str, album_ids: Iterable[str]) -> int:
+        ids = sorted({str(a or "").strip() for a in album_ids if str(a or "").strip()})
+        if not ids:
+            return 0
+        removed = 0
+        with self._lock, self._conn:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"DELETE FROM task_cursors WHERE task_id = ? AND album_id IN ({placeholders})",
+                    [task_id, *chunk],
+                )
+                removed += int(cur.rowcount or 0)
+        return removed
+
     def _mark_drive_local_reconcile_locked(self, task_id: str) -> str:
         row = self._conn.execute(
             "SELECT sync_tag FROM task_cursors WHERE task_id = ? AND album_id = ?",
@@ -869,6 +885,45 @@ class AccountLedger:
                 (task_id, str(item_id)),
             )
             self._conn.commit()
+
+    def prune_failed_items(
+        self,
+        task_id: str,
+        item_ids: Iterable[str],
+        *,
+        invalidate_cursor_albums: Iterable[str] = (),
+    ) -> int:
+        ids = sorted({str(iid or "").strip() for iid in item_ids if str(iid or "").strip()})
+        albums = sorted({str(aid or "").strip() for aid in invalidate_cursor_albums if str(aid or "").strip()})
+        if not ids and not albums:
+            return 0
+        removed = 0
+        with self._lock, self._conn:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cur = self._conn.execute(
+                    f"""
+                    DELETE FROM failed_items
+                    WHERE task_id = ? AND item_id IN ({placeholders})
+                      AND NOT EXISTS (
+                          SELECT 1 FROM rebuild_choices c
+                          WHERE c.task_id = failed_items.task_id
+                            AND c.item_id = failed_items.item_id
+                            AND c.action = 'pending_conflict'
+                      )
+                    """,
+                    [task_id, *chunk],
+                )
+                removed += int(cur.rowcount or 0)
+            for i in range(0, len(albums), 500):
+                chunk = albums[i : i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                self._conn.execute(
+                    f"DELETE FROM task_cursors WHERE task_id = ? AND album_id IN ({placeholders})",
+                    [task_id, *chunk],
+                )
+        return removed
 
     def clear_failed_items(self, task_id: str) -> int:
         with self._lock:
