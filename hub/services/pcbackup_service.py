@@ -163,8 +163,114 @@ def validate_backup_rel_path(raw_rel: Any) -> str:
 
 
 PCBACKUP_STAGING_DIRNAME = ".xiaomi-pcbackup-staging"
-RESERVED_PCBACKUP_STAGING_NAMES = frozenset({".pcbackup-staging", PCBACKUP_STAGING_DIRNAME, ".xiaomi-plugin-hub-staging"})
+PCBACKUP_VERSIONS_DIRNAME = ".xiaomi-pcbackup-versions"
+PCBACKUP_VERSIONS_INDEX_FILENAME = "index.json"
+RESERVED_PCBACKUP_STAGING_NAMES = frozenset({
+    ".pcbackup-staging",
+    PCBACKUP_STAGING_DIRNAME,
+    PCBACKUP_VERSIONS_DIRNAME,
+    ".xiaomi-plugin-hub-staging",
+})
 SAFE_STATE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+SAFE_VERSION_ID_RE = re.compile(r"^v[0-9]{1,12}-[0-9]{1,16}-[0-9a-f]{12}$")
+
+VALID_RETENTION_MODES: frozenset[str] = frozenset({"off", "count", "days"})
+DEFAULT_RETENTION_MAX_VERSIONS = 10
+DEFAULT_RETENTION_DAYS = 30
+MAX_RETENTION_VERSIONS = 1000
+MAX_RETENTION_DAYS = 3650
+
+
+def normalize_retention_policy(raw: Any) -> dict[str, Any]:
+    """Normalize persisted or missing retentionPolicy into a safe backward-compatible dict."""
+    if not isinstance(raw, dict):
+        return {
+            "mode": "off",
+            "maxVersions": DEFAULT_RETENTION_MAX_VERSIONS,
+            "retentionDays": DEFAULT_RETENTION_DAYS,
+        }
+    mode = str(raw.get("mode") or "off").strip().lower()
+    if mode not in VALID_RETENTION_MODES:
+        mode = "off"
+    max_versions = _safe_int(raw.get("maxVersions"), DEFAULT_RETENTION_MAX_VERSIONS)
+    if max_versions is None or max_versions < 1:
+        max_versions = DEFAULT_RETENTION_MAX_VERSIONS
+    max_versions = min(MAX_RETENTION_VERSIONS, max_versions)
+    retention_days = _safe_int(raw.get("retentionDays"), DEFAULT_RETENTION_DAYS)
+    if retention_days is None or retention_days < 1:
+        retention_days = DEFAULT_RETENTION_DAYS
+    retention_days = min(MAX_RETENTION_DAYS, retention_days)
+    return {
+        "mode": mode,
+        "maxVersions": max_versions,
+        "retentionDays": retention_days,
+    }
+
+
+def validate_retention_policy(raw: Any) -> dict[str, Any]:
+    """Strictly validate user-supplied retentionPolicy payloads."""
+    if raw is None:
+        return normalize_retention_policy(None)
+    if not isinstance(raw, dict):
+        raise SecurityBoundaryError(
+            "INVALID_RETENTION_POLICY",
+            "保留策略必须为 JSON 对象",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    allowed = {"mode", "maxVersions", "retentionDays"}
+    unknown = set(raw.keys()) - allowed
+    if unknown:
+        raise SecurityBoundaryError(
+            "INVALID_RETENTION_POLICY",
+            f"保留策略包含不支持的字段: {', '.join(sorted(unknown))}",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    mode = raw.get("mode")
+    if not isinstance(mode, str) or mode.strip().lower() not in VALID_RETENTION_MODES:
+        raise SecurityBoundaryError(
+            "INVALID_RETENTION_POLICY",
+            "保留策略模式仅支持 off、count 或 days",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    mode_clean = mode.strip().lower()
+    max_versions_raw = raw.get("maxVersions", DEFAULT_RETENTION_MAX_VERSIONS)
+    if (
+        not isinstance(max_versions_raw, int)
+        or isinstance(max_versions_raw, bool)
+        or max_versions_raw < 1
+        or max_versions_raw > MAX_RETENTION_VERSIONS
+    ):
+        raise SecurityBoundaryError(
+            "INVALID_RETENTION_POLICY",
+            f"保留版本数量必须为 1 至 {MAX_RETENTION_VERSIONS} 之间的整数",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    retention_days_raw = raw.get("retentionDays", DEFAULT_RETENTION_DAYS)
+    if (
+        not isinstance(retention_days_raw, int)
+        or isinstance(retention_days_raw, bool)
+        or retention_days_raw < 1
+        or retention_days_raw > MAX_RETENTION_DAYS
+    ):
+        raise SecurityBoundaryError(
+            "INVALID_RETENTION_POLICY",
+            f"保留天数必须为 1 至 {MAX_RETENTION_DAYS} 之间的整数",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    return {
+        "mode": mode_clean,
+        "maxVersions": max_versions_raw,
+        "retentionDays": retention_days_raw,
+    }
+
+
+def format_retention_label(policy: dict[str, Any]) -> str:
+    norm = normalize_retention_policy(policy)
+    if norm["mode"] == "count":
+        return f"保留最近 {norm['maxVersions']} 个历史版本"
+    if norm["mode"] == "days":
+        return f"保留 {norm['retentionDays']} 天内历史版本"
+    return "未开启历史版本"
 
 
 def _tracked_transfer_call(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -203,6 +309,7 @@ class PcBackupBackend:
         "dirDeletePlan",
         "archivedDeletes",
         "archivedDirDeletes",
+        "archivedVersions",
         "publishedFiles",
         "zeroPublishIntents",
     )
@@ -246,6 +353,7 @@ class PcBackupBackend:
         self._manifest_base_hash: dict[str, str | None] = {}
         self._manifest_encoded_meta: dict[str, tuple[int, int]] = {}
         self._tombstones: dict[str, dict[str, Any]] = {}
+        self._versions: dict[str, dict[str, list[dict[str, Any]]]] = {}
         self._sessions: dict[str, dict[str, Any]] = {}
         self._session_flush_meta: dict[str, tuple[int, float]] = {}
         self._session_dirty_parts: dict[str, set[Path]] = {}
@@ -459,6 +567,11 @@ class PcBackupBackend:
             "archivedDirDeletes": (
                 dict(sess.get("archivedDirDeletes"))
                 if isinstance(sess.get("archivedDirDeletes"), dict)
+                else {}
+            ),
+            "archivedVersions": (
+                dict(sess.get("archivedVersions"))
+                if isinstance(sess.get("archivedVersions"), dict)
                 else {}
             ),
             "publishedFiles": (
@@ -748,6 +861,16 @@ class PcBackupBackend:
             raise SecurityBoundaryError("JOB_NOT_FOUND", "备份任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
         return self.manifests_dir / f"{job_id}-tombstones.json"
 
+    def _versions_file(self, job_id: str) -> Path:
+        if not SAFE_STATE_ID_RE.fullmatch(job_id):
+            raise SecurityBoundaryError("JOB_NOT_FOUND", "备份任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        return self.manifests_dir / f"{job_id}-versions.json"
+
+    def _restore_intent_file(self, job_id: str) -> Path:
+        if not SAFE_STATE_ID_RE.fullmatch(job_id):
+            raise SecurityBoundaryError("JOB_NOT_FOUND", "备份任务标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        return self.manifests_dir / f"{job_id}-restore.json"
+
     def _session_plan_file(self, session_id: str) -> Path:
         if not SAFE_STATE_ID_RE.fullmatch(session_id):
             raise SecurityBoundaryError("SESSION_NOT_FOUND", "同步会话标识格式非法", int(HTTPStatus.BAD_REQUEST))
@@ -784,6 +907,13 @@ class PcBackupBackend:
                     self._manifest_delta_bytes[jid] = delta_bytes
                 disk_tombs = self._read_bounded_json(self._tombstones_file(jid), default={})
                 self._tombstones[jid] = self._normalize_tombstones_doc(disk_tombs)
+                disk_vers = self._read_bounded_json(self._versions_file(jid), default={})
+                norm_vers = self._normalize_versions_doc(disk_vers)
+                self._versions[jid] = norm_vers
+                job_copy["retentionPolicy"] = normalize_retention_policy(job_copy.get("retentionPolicy"))
+                ver_bytes, ver_count = self._compute_versions_totals(norm_vers)
+                job_copy["versionArchiveBytes"] = ver_bytes
+                job_copy["versionArchiveCount"] = ver_count
                 jobs_out.append(job_copy)
 
         # Load active split sessions from `sessions/`
@@ -836,6 +966,8 @@ class PcBackupBackend:
         if isinstance(loaded, dict):
             for m_path in sorted(self.manifests_dir.iterdir()):
                 if m_path.is_symlink() or not m_path.is_file():
+                    continue
+                if m_path.name.endswith("-versions.json") or m_path.name.endswith("-restore.json"):
                     continue
                 if m_path.name.endswith("-tombstones.json"):
                     m_jid = m_path.name[: -len("-tombstones.json")]
@@ -1088,6 +1220,9 @@ class PcBackupBackend:
         devices = self._state.get("devices") if isinstance(self._state.get("devices"), dict) else {}
         dev_obj = devices.get(did) if isinstance(did, str) else None
         device_revoked = bool(isinstance(dev_obj, dict) and dev_obj.get("revoked"))
+        policy = normalize_retention_policy(merged.get("retentionPolicy"))
+        archive_bytes = max(0, _safe_int(merged.get("versionArchiveBytes", 0), 0) or 0)
+        archive_count = max(0, _safe_int(merged.get("versionArchiveCount", 0), 0) or 0)
         return {
             "id": jid,
             "deviceId": did,
@@ -1098,6 +1233,11 @@ class PcBackupBackend:
             "nasTargetPath": merged["nasTargetPath"],
             "schedule": merged.get("schedule", "6h"),
             "scheduleLabel": SCHEDULE_LABELS.get(merged.get("schedule"), merged["scheduleLabel"]),
+            "retentionPolicy": policy,
+            "retentionLabel": format_retention_label(policy),
+            "versionArchiveBytes": archive_bytes,
+            "versionArchiveBytesText": format_bytes_human(archive_bytes),
+            "versionArchiveCount": archive_count,
             "addedFiles": _safe_int(merged.get("addedFiles", 0), 0) or 0,
             "modifiedFiles": _safe_int(merged.get("modifiedFiles", 0), 0) or 0,
             "unchangedFiles": _safe_int(merged.get("unchangedFiles", 0), 0) or 0,
@@ -1547,6 +1687,7 @@ class PcBackupBackend:
         source_path: str | None = None,
         nas_target_path: str,
         schedule: str = "6h",
+        retention_policy: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if schedule not in SCHEDULE_LABELS:
             raise SecurityBoundaryError(
@@ -1554,6 +1695,7 @@ class PcBackupBackend:
                 "无效的备份调度周期",
                 int(HTTPStatus.BAD_REQUEST),
             )
+        validated_retention = validate_retention_policy(retention_policy)
 
         with self._lock:
             resolved_device_id: str | None = None
@@ -1645,6 +1787,9 @@ class PcBackupBackend:
                 "nasTargetPath": norm_nas_target,
                 "schedule": schedule,
                 "scheduleLabel": SCHEDULE_LABELS[schedule],
+                "retentionPolicy": validated_retention,
+                "versionArchiveBytes": 0,
+                "versionArchiveCount": 0,
                 "addedFiles": 0,
                 "modifiedFiles": 0,
                 "unchangedFiles": 0,
@@ -1666,6 +1811,7 @@ class PcBackupBackend:
             }
             self._manifests[job_id] = {}
             self._tombstones[job_id] = {}
+            self._versions[job_id] = {}
             self._state["jobs"].insert(0, job)
             try:
                 self._persist_locked()
@@ -1673,6 +1819,7 @@ class PcBackupBackend:
                 self._state["jobs"] = [j for j in self._state["jobs"] if j["id"] != job_id]
                 self._manifests.pop(job_id, None)
                 self._tombstones.pop(job_id, None)
+                self._versions.pop(job_id, None)
                 _rollback_target_dirs()
                 raise
             return self._public_job_view(job)
@@ -2252,6 +2399,7 @@ class PcBackupBackend:
 
         Caller MUST hold `self._job_lock(job_id)` and MUST NOT hold `self._lock`.
         """
+        self._reconcile_pending_restore(job_id, host_target_root)
         with self._lock:
             job = next((j for j in self._state["jobs"] if j["id"] == job_id), None)
             if job is None:
@@ -2279,6 +2427,9 @@ class PcBackupBackend:
                 else {},
                 "archivedDirDeletes": dict(active_sess_live.get("archivedDirDeletes"))
                 if isinstance(active_sess_live.get("archivedDirDeletes"), dict)
+                else {},
+                "archivedVersions": dict(active_sess_live.get("archivedVersions"))
+                if isinstance(active_sess_live.get("archivedVersions"), dict)
                 else {},
                 "publishedFiles": dict(active_sess_live.get("publishedFiles"))
                 if isinstance(active_sess_live.get("publishedFiles"), dict)
@@ -2491,8 +2642,32 @@ class PcBackupBackend:
                             if stale_tomb is not None:
                                 stale_tomb.unlink(missing_ok=True)
 
-        if not (tombs_dirty or dirty or sess_dirty):
+        versions_dirty = False
+        archived_versions_rec = active_sess.get("archivedVersions")
+        if isinstance(archived_versions_rec, dict) and archived_versions_rec:
+            reconciled_vers: dict[str, dict[str, Any]] = {}
+            existing_vers_map = self._versions.get(job_id) or {}
+            for v_rel, v_rec in archived_versions_rec.items():
+                if not isinstance(v_rel, str) or not isinstance(v_rec, dict):
+                    continue
+                if v_rel not in published_files and v_rel not in archived_deletes:
+                    continue
+                vid = str(v_rec.get("versionId") or "").strip()
+                if not SAFE_VERSION_ID_RE.fullmatch(vid):
+                    continue
+                if any(item.get("versionId") == vid for item in (existing_vers_map.get(v_rel) or [])):
+                    continue
+                if self._version_blob_exists(host_target_root, v_rec):
+                    reconciled_vers[v_rel] = v_rec
+            if reconciled_vers:
+                self._merge_archived_versions_locked(job_id, reconciled_vers)
+                versions_dirty = True
+
+        if not (tombs_dirty or dirty or sess_dirty or versions_dirty):
             return
+        owner_ids = self.sandbox.data_owner_ids() if os.name == "posix" and os.geteuid() == 0 else None
+        if versions_dirty:
+            self._persist_versions_index_locked(job_id, host_target_root, owner_ids=owner_ids)
         updated_tombs = {"files": file_tombs, "dirs": dir_tombs}
         commit_doc_out = self._extract_session_commit_doc(active_sess)
         with self._lock:
@@ -2505,6 +2680,11 @@ class PcBackupBackend:
             if sess_dirty:
                 for ck, cv in commit_doc_out.items():
                     live_sess[ck] = cv
+            if versions_dirty:
+                ver_bytes, ver_count = self._compute_versions_totals(self._versions.get(job_id) or {})
+                job_now["versionArchiveBytes"] = ver_bytes
+                job_now["versionArchiveCount"] = ver_count
+                self._persist_locked()
         if tombs_dirty:
             self._write_bounded_json(self._tombstones_file(job_id), updated_tombs)
             self._tombstones[job_id] = updated_tombs
@@ -3260,8 +3440,10 @@ class PcBackupBackend:
             if idx == len(parts) - 1 and stat.S_ISDIR(lst.st_mode):
                 for walk_root, dirnames, filenames in os.walk(curr, followlinks=False):
                     wpath = Path(walk_root)
-                    if wpath == root_dir and PCBACKUP_STAGING_DIRNAME in dirnames:
-                        dirnames.remove(PCBACKUP_STAGING_DIRNAME)
+                    if wpath == root_dir:
+                        for hidden_dir in (PCBACKUP_STAGING_DIRNAME, PCBACKUP_VERSIONS_DIRNAME):
+                            if hidden_dir in dirnames:
+                                dirnames.remove(hidden_dir)
                     for name in (*dirnames, *filenames):
                         entry_st = os.lstat(wpath / name)
                         if stat.S_ISLNK(entry_st.st_mode):
@@ -3407,7 +3589,7 @@ class PcBackupBackend:
                 wpath = Path(walk_root)
                 pruned_dirs: list[str] = []
                 for dname in dirnames:
-                    if wpath == root_dir and dname == PCBACKUP_STAGING_DIRNAME:
+                    if wpath == root_dir and dname in (PCBACKUP_STAGING_DIRNAME, PCBACKUP_VERSIONS_DIRNAME):
                         continue
                     d_full = wpath / dname
                     d_st = os.lstat(d_full)
@@ -3653,7 +3835,7 @@ class PcBackupBackend:
         dest_file: Path,
         expected_size: int,
         expected_sha256: str,
-        *, owner_ids=None, before_publish=None,
+        *, owner_ids=None, before_publish=None, unlink_part: bool = True,
     ) -> None:
         tmp_dest = dest_file.parent / f".pcbackup.{secrets.token_hex(12)}.tmp"
         wflags = (
@@ -3742,7 +3924,7 @@ class PcBackupBackend:
         except Exception:
             tmp_dest.unlink(missing_ok=True)
             raise
-        if part_file is not None:
+        if part_file is not None and unlink_part:
             try:
                 part_file.unlink(missing_ok=True)
             except OSError:
@@ -3918,6 +4100,8 @@ class PcBackupBackend:
                         )
                     committed_prev = self._manifests.get(job_id) or {}
                     tombs_doc = self._normalize_tombstones_doc(self._tombstones.get(job_id))
+                    retention_policy = normalize_retention_policy(job.get("retentionPolicy"))
+                    versioning_active = retention_policy["mode"] != "off"
                     dirty_parts_snapshot = sorted(
                         list(self._session_dirty_parts.get(session_id) or ()), key=str
                     )
@@ -3933,6 +4117,7 @@ class PcBackupBackend:
                         else {},
                         "archivedDeletes": dict(sess_live.get("archivedDeletes") or {}),
                         "archivedDirDeletes": dict(sess_live.get("archivedDirDeletes") or {}),
+                        "archivedVersions": dict(sess_live.get("archivedVersions") or {}),
                         "publishedFiles": dict(sess_live.get("publishedFiles") or {}),
                         "zeroPublishIntents": dict(sess_live.get("zeroPublishIntents") or {}),
                         "uploadedOffsets": dict(sess_live.get("uploadedOffsets") or {}),
@@ -3991,6 +4176,7 @@ class PcBackupBackend:
                 dir_delete_plan: dict[str, dict[str, Any]] = sess_work["dirDeletePlan"]
                 archived_deletes: dict[str, dict[str, Any]] = sess_work["archivedDeletes"]
                 archived_dir_deletes: dict[str, list[int]] = sess_work["archivedDirDeletes"]
+                archived_versions: dict[str, dict[str, Any]] = sess_work["archivedVersions"]
                 published_files: dict[str, list[int]] = sess_work["publishedFiles"]
 
                 for del_rel in sess_work["deletedPaths"]:
@@ -4153,6 +4339,7 @@ class PcBackupBackend:
                         "dirDeletePlan": dir_delete_plan,
                         "archivedDeletes": archived_deletes,
                         "archivedDirDeletes": archived_dir_deletes,
+                        "archivedVersions": archived_versions,
                         "publishedFiles": published_files,
                     }
                     with self._lock:
@@ -4247,6 +4434,23 @@ class PcBackupBackend:
                             delete_plan[del_rel] = dplan
                             sess_work["deletePlan"] = delete_plan
                             _sync_live_commit_journal()
+                        if versioning_active and not self._version_blob_exists(
+                            host_target_root, archived_versions.get(del_rel)
+                        ):
+                            ver_rec = self._archive_file_revision_locked(
+                                host_target_root,
+                                existing_file,
+                                rel_path=del_rel,
+                                generation=max(0, next_gen - 1),
+                                reason="deleted",
+                                expected_sha=str(dplan.get("sourceSha256") or "") or None,
+                                owner_ids=owner_ids,
+                                seq=self._next_version_seq_locked(job_id, del_rel, archived_versions),
+                            )
+                            if ver_rec is not None:
+                                archived_versions[del_rel] = ver_rec
+                                sess_work["archivedVersions"] = archived_versions
+                                _sync_live_commit_journal()
                         os.replace(existing_file, del_target)
                         mutated_on_nas = True
                         working_manifest.pop(del_rel, None)
@@ -4313,6 +4517,28 @@ class PcBackupBackend:
                                 dir_tombs[dir_tomb_rel] = dir_tomb_stat
                                 archived_dir_deletes[dir_tomb_rel] = dir_tomb_stat
                             dest_file = self._verify_safe_subpath(host_target_root, rel, owner_ids)
+                            if versioning_active and not self._version_blob_exists(
+                                host_target_root, archived_versions.get(rel)
+                            ):
+                                prev_existing = self._locate_existing_regular_file_no_symlink(host_target_root, rel)
+                                if prev_existing is not None:
+                                    prev_sha = self._verified_existing_file_sha(
+                                        host_target_root, rel, committed_prev.get(rel)
+                                    )
+                                    ver_rec = self._archive_file_revision_locked(
+                                        host_target_root,
+                                        prev_existing,
+                                        rel_path=rel,
+                                        generation=max(0, next_gen - 1),
+                                        reason="modified",
+                                        expected_sha=prev_sha,
+                                        owner_ids=owner_ids,
+                                        seq=self._next_version_seq_locked(job_id, rel, archived_versions),
+                                    )
+                                    if ver_rec is not None:
+                                        archived_versions[rel] = ver_rec
+                                        sess_work["archivedVersions"] = archived_versions
+                                        _sync_live_commit_journal()
                             promoted_same_fs = False
                             if (
                                 "_stream_atomic_replace" not in self.__dict__
@@ -4411,6 +4637,15 @@ class PcBackupBackend:
                         job_id, committed_prev, effective_target_manifest, verified_nas_stats,
                         upload_set, batch=sess_work.get("mode", "full") == "batch",
                     )
+                    # 4b. Merge newly archived revisions, apply retention pruning, and persist versions index
+                    if archived_versions or versioning_active:
+                        self._merge_archived_versions_locked(job_id, archived_versions)
+                        if versioning_active:
+                            self._prune_versions_locked(
+                                {"id": job_id, "retentionPolicy": retention_policy},
+                                host_target_root,
+                            )
+                        self._persist_versions_index_locked(job_id, host_target_root, owner_ids=owner_ids)
                 except (OSError, SecurityBoundaryError):
                     try:
                         _sync_live_commit_journal()
@@ -4430,6 +4665,9 @@ class PcBackupBackend:
                         int(HTTPStatus.CONFLICT),
                     )
                 prev_job = dict(job)
+                ver_bytes, ver_count = self._compute_versions_totals(self._versions.get(job_id) or {})
+                job["versionArchiveBytes"] = ver_bytes
+                job["versionArchiveCount"] = ver_count
                 new_generation = int(job.get("manifestGeneration", 0)) + 1
                 job["manifestGeneration"] = new_generation
                 job["activeSessionId"] = None
@@ -4729,6 +4967,19 @@ class PcBackupBackend:
             raise SecurityBoundaryError("INVALID_ACTION", "不支持的任务操作", int(HTTPStatus.BAD_REQUEST))
         if action == "delete":
             with self._job_lock(job_id):
+                with self._lock:
+                    job = self._find_job_locked(job_id)
+                    nas_target_path = str(job.get("nasTargetPath") or "")
+                intent_path = (
+                    self._restore_intent_file(job_id)
+                    if SAFE_STATE_ID_RE.fullmatch(job_id)
+                    else None
+                )
+                if intent_path is not None and intent_path.is_file() and not intent_path.is_symlink():
+                    self.sandbox.ensure_pool_ready()
+                    _, host_target_root = self.sandbox.normalize_logical_and_host_path(nas_target_path)
+                    if host_target_root.exists() and not host_target_root.is_symlink() and host_target_root.is_dir():
+                        self._reconcile_pending_restore(job_id, host_target_root)
                 detached_sids: list[tuple[str, str | None]] = []
                 with self._lock:
                     job = self._find_job_locked(job_id)
@@ -4749,6 +5000,7 @@ class PcBackupBackend:
                     self._manifest_base_hash.pop(job_id, None)
                     self._manifest_encoded_meta.pop(job_id, None)
                     self._tombstones.pop(job_id, None)
+                    self._versions.pop(job_id, None)
                 for sid, resolved_tp in detached_sids:
                     self._finish_session_artifact_cleanup(sid, resolved_tp, remove_empty_parent=False)
                 if SAFE_STATE_ID_RE.fullmatch(job_id):
@@ -4852,6 +5104,1185 @@ class PcBackupBackend:
                 job.update(prev_job)
                 raise
             return {"ok": True, "job": self._public_job_view(job)}
+
+    # =========================================================================
+    # Per-Job Version Archive, Retention Pruning & Web Restore Engine
+    # =========================================================================
+
+    @staticmethod
+    def _version_sort_key(rec: dict[str, Any]) -> tuple[int, int, int, str]:
+        return (
+            _safe_int(rec.get("seq"), 0) or 0,
+            _safe_int(rec.get("archivedAt"), 0) or 0,
+            _safe_int(rec.get("generation"), 0) or 0,
+            str(rec.get("versionId") or ""),
+        )
+
+    def _next_version_seq_locked(
+        self,
+        job_id: str,
+        rel_path: str,
+        extra_records: dict[str, dict[str, Any]] | None = None,
+    ) -> int:
+        max_seq = 0
+        for item in (self._versions.get(job_id) or {}).get(rel_path) or []:
+            if isinstance(item, dict):
+                s = _safe_int(item.get("seq"), 0) or 0
+                if s > max_seq:
+                    max_seq = s
+        if isinstance(extra_records, dict):
+            extra = extra_records.get(rel_path)
+            if isinstance(extra, dict):
+                s = _safe_int(extra.get("seq"), 0) or 0
+                if s > max_seq:
+                    max_seq = s
+        return max_seq + 1
+
+    @classmethod
+    def _normalize_versions_doc(cls, raw: Any) -> dict[str, list[dict[str, Any]]]:
+        if not isinstance(raw, dict):
+            return {}
+        files_map = raw.get("files") if isinstance(raw.get("files"), dict) else raw
+        out: dict[str, list[dict[str, Any]]] = {}
+        for rel, entries in files_map.items():
+            if not isinstance(rel, str) or not isinstance(entries, list):
+                continue
+            try:
+                norm_rel = validate_backup_rel_path(rel)
+            except SecurityBoundaryError:
+                continue
+            cleaned: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for item in entries:
+                if not isinstance(item, dict):
+                    continue
+                vid = str(item.get("versionId") or "").strip()
+                if not SAFE_VERSION_ID_RE.fullmatch(vid) or vid in seen_ids:
+                    continue
+                seen_ids.add(vid)
+                blob_name = str(item.get("blobName") or f"{vid}.ver").strip()
+                if blob_name != f"{vid}.ver":
+                    continue
+                size_val = max(0, _safe_int(item.get("size"), 0) or 0)
+                gen_val = max(0, _safe_int(item.get("generation"), 0) or 0)
+                ts_val = max(0, _safe_int(item.get("archivedAt"), 0) or 0)
+                seq_val = max(0, _safe_int(item.get("seq"), 0) or 0)
+                sha_val = str(item.get("sha256") or "").strip().lower()
+                if sha_val and not SHA256_HEX_RE.fullmatch(sha_val):
+                    sha_val = ""
+                reason = str(item.get("reason") or "modified").strip()
+                if reason not in ("modified", "deleted", "pre_restore"):
+                    reason = "modified"
+                cleaned.append({
+                    "versionId": vid,
+                    "relPath": norm_rel,
+                    "seq": seq_val,
+                    "generation": gen_val,
+                    "archivedAt": ts_val,
+                    "size": size_val,
+                    "sha256": sha_val,
+                    "reason": reason,
+                    "blobName": blob_name,
+                })
+            if cleaned:
+                cleaned.sort(key=cls._version_sort_key, reverse=True)
+                out[norm_rel] = cleaned
+        return out
+
+    @staticmethod
+    def _compute_versions_totals(versions_map: dict[str, list[dict[str, Any]]]) -> tuple[int, int]:
+        total_bytes = 0
+        total_count = 0
+        for entries in versions_map.values():
+            for item in entries:
+                total_bytes += max(0, _safe_int(item.get("size"), 0) or 0)
+                total_count += 1
+        return total_bytes, total_count
+
+    @staticmethod
+    def _verify_existing_versions_dir(host_target_root: Path) -> Path | None:
+        versions_root = host_target_root / PCBACKUP_VERSIONS_DIRNAME
+        try:
+            lst = os.lstat(versions_root)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise SecurityBoundaryError("VERSION_ARCHIVE_UNAVAILABLE", "无法访问历史版本归档目录") from exc
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
+            raise SecurityBoundaryError("SYMLINK_ESCAPE_DENIED", "历史版本归档目录不允许为符号链接或非常规目录")
+        return versions_root
+
+    @staticmethod
+    def _ensure_versions_dir(host_target_root: Path, owner_ids: tuple[int, int] | None = None) -> Path:
+        try:
+            target_lst = os.lstat(host_target_root)
+        except OSError as exc:
+            raise SecurityBoundaryError("TARGET_DIR_UNAVAILABLE", "备份目标目录不可访问") from exc
+        if stat.S_ISLNK(target_lst.st_mode) or not stat.S_ISDIR(target_lst.st_mode):
+            raise SecurityBoundaryError("SYMLINK_ESCAPE_DENIED", "备份目标根目录不允许为符号链接或非常规目录")
+        versions_root = ensure_private_dir(host_target_root / PCBACKUP_VERSIONS_DIRNAME, mode=0o700)
+        if owner_ids is not None:
+            try:
+                fd = os.open(versions_root, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    os.fchown(fd, *owner_ids)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+        return versions_root
+
+    def _version_blob_exists(self, host_target_root: Path, rec: Any) -> bool:
+        if not isinstance(rec, dict):
+            return False
+        blob_name = str(rec.get("blobName") or "").strip()
+        if not blob_name.endswith(".ver"):
+            return False
+        if not SAFE_VERSION_ID_RE.fullmatch(blob_name[:-4]):
+            return False
+        versions_dir = self._verify_existing_versions_dir(host_target_root)
+        if versions_dir is None:
+            return False
+        cand = versions_dir / blob_name
+        try:
+            st = os.lstat(cand)
+        except OSError:
+            return False
+        return (not stat.S_ISLNK(st.st_mode)) and stat.S_ISREG(st.st_mode)
+
+    def _verified_existing_file_sha(
+        self,
+        host_target_root: Path,
+        rel_path: str,
+        prev_meta: Any,
+    ) -> str | None:
+        if not isinstance(prev_meta, dict):
+            return None
+        prev_size = _safe_int(prev_meta.get("size"), None)
+        prev_sha = str(prev_meta.get("sha256") or "").strip().lower()
+        if prev_size is None or prev_size < 0 or not SHA256_HEX_RE.fullmatch(prev_sha):
+            return None
+        verified = self._verify_target_regular_file(
+            host_target_root,
+            rel_path,
+            prev_size,
+            prev_sha,
+            prev_meta.get("nasStat"),
+        )
+        return prev_sha if verified is not None else None
+
+    def _persist_versions_index_locked(
+        self,
+        job_id: str,
+        host_target_root: Path | None,
+        owner_ids: tuple[int, int] | None = None,
+    ) -> None:
+        versions_map = self._versions.get(job_id) or {}
+        self._write_bounded_json(self._versions_file(job_id), versions_map)
+        if host_target_root is None:
+            return
+        versions_dir = (
+            self._ensure_versions_dir(host_target_root, owner_ids=owner_ids)
+            if versions_map
+            else self._verify_existing_versions_dir(host_target_root)
+        )
+        if versions_dir is None:
+            return
+
+        def _fchown_if_needed(path: Path) -> None:
+            if owner_ids is not None:
+                try:
+                    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    try:
+                        os.fchown(fd, *owner_ids)
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    pass
+
+        job_index_name = f"index-{job_id}.json"
+        job_index_path = versions_dir / job_index_name
+        if versions_map or (job_index_path.is_file() and not job_index_path.is_symlink()):
+            self._write_bounded_json(
+                job_index_path,
+                {
+                    "schemaVersion": 1,
+                    "jobId": job_id,
+                    "files": versions_map,
+                },
+            )
+            _fchown_if_needed(job_index_path)
+
+        index_path = versions_dir / PCBACKUP_VERSIONS_INDEX_FILENAME
+        existing_index = self._read_bounded_json(index_path, default=None)
+        jobs_map: dict[str, dict[str, Any]] = {}
+        if isinstance(existing_index, dict):
+            if isinstance(existing_index.get("jobs"), dict):
+                for raw_jid, raw_jdoc in existing_index["jobs"].items():
+                    if (
+                        isinstance(raw_jid, str)
+                        and SAFE_STATE_ID_RE.fullmatch(raw_jid)
+                        and isinstance(raw_jdoc, dict)
+                        and isinstance(raw_jdoc.get("files"), dict)
+                    ):
+                        jobs_map[raw_jid] = {
+                            "jobId": raw_jid,
+                            "indexFile": str(raw_jdoc.get("indexFile") or f"index-{raw_jid}.json"),
+                            "files": raw_jdoc["files"],
+                        }
+            elif (
+                isinstance(existing_index.get("jobId"), str)
+                and SAFE_STATE_ID_RE.fullmatch(existing_index["jobId"])
+                and isinstance(existing_index.get("files"), dict)
+            ):
+                old_jid = str(existing_index["jobId"])
+                jobs_map[old_jid] = {
+                    "jobId": old_jid,
+                    "indexFile": f"index-{old_jid}.json",
+                    "files": existing_index["files"],
+                }
+
+        should_update_shared = bool(versions_map) or (job_id in jobs_map)
+        if should_update_shared:
+            jobs_map[job_id] = {
+                "jobId": job_id,
+                "indexFile": job_index_name,
+                "files": versions_map,
+            }
+            merged_files: dict[str, list[dict[str, Any]]] = {}
+            for j_entry in jobs_map.values():
+                j_files = j_entry.get("files") if isinstance(j_entry, dict) else None
+                if not isinstance(j_files, dict):
+                    continue
+                for rel_k, recs in j_files.items():
+                    if not isinstance(rel_k, str) or not isinstance(recs, list):
+                        continue
+                    bucket = merged_files.setdefault(rel_k, [])
+                    seen_vids = {str(x.get("versionId") or "") for x in bucket if isinstance(x, dict)}
+                    for rec in recs:
+                        if isinstance(rec, dict):
+                            vid = str(rec.get("versionId") or "")
+                            if vid and vid not in seen_vids:
+                                seen_vids.add(vid)
+                                bucket.append(rec)
+            self._write_bounded_json(
+                index_path,
+                {
+                    "schemaVersion": 2,
+                    "jobs": jobs_map,
+                    "files": merged_files,
+                },
+            )
+            _fchown_if_needed(index_path)
+
+    def _archive_file_revision_locked(
+        self,
+        host_target_root: Path,
+        existing_file: Path,
+        *,
+        rel_path: str,
+        generation: int,
+        reason: str,
+        expected_sha: str | None = None,
+        owner_ids: tuple[int, int] | None = None,
+        seq: int | None = None,
+    ) -> dict[str, Any] | None:
+        try:
+            src_st = os.lstat(existing_file)
+        except OSError:
+            return None
+        if stat.S_ISLNK(src_st.st_mode):
+            raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝归档符号链接目标")
+        if not stat.S_ISREG(src_st.st_mode):
+            return None
+        size = int(src_st.st_size)
+        now_ts = int(self.wall_clock())
+        version_id = f"v{max(0, int(generation))}-{now_ts}-{secrets.token_hex(6)}"
+        blob_name = f"{version_id}.ver"
+        versions_dir = self._ensure_versions_dir(host_target_root, owner_ids=owner_ids)
+        dest_blob = versions_dir / blob_name
+        sha_hex = expected_sha if (isinstance(expected_sha, str) and SHA256_HEX_RE.fullmatch(expected_sha)) else ""
+
+        linked = False
+        try:
+            os.link(existing_file, dest_blob)
+            linked = True
+        except OSError:
+            linked = False
+
+        if not linked:
+            tmp_blob = versions_dir / f".{version_id}.{secrets.token_hex(4)}.tmp"
+            rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            if hasattr(os, "O_BINARY"):
+                rflags |= getattr(os, "O_BINARY")
+                wflags |= getattr(os, "O_BINARY")
+            hasher = hashlib.sha256()
+            try:
+                rfd = os.open(existing_file, rflags)
+            except OSError as exc:
+                if exc.errno == getattr(errno, "ELOOP", -1):
+                    raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝归档符号链接目标") from exc
+                raise
+            try:
+                rfst = os.fstat(rfd)
+                if not stat.S_ISREG(rfst.st_mode):
+                    return None
+                size = int(rfst.st_size)
+                wfd = os.open(tmp_blob, wflags, 0o600)
+                try:
+                    while True:
+                        buf = os.read(rfd, self.STREAM_BUFFER_BYTES)
+                        if not buf:
+                            break
+                        hasher.update(buf)
+                        view = memoryview(buf)
+                        written = 0
+                        while written < len(view):
+                            n = os.write(wfd, view[written:])
+                            if n <= 0:
+                                raise OSError("short write while archiving version")
+                            written += n
+                    os.fsync(wfd)
+                    if owner_ids is not None:
+                        try:
+                            os.fchown(wfd, *owner_ids)
+                        except OSError:
+                            pass
+                except Exception:
+                    try:
+                        os.close(wfd)
+                    except OSError:
+                        pass
+                    tmp_blob.unlink(missing_ok=True)
+                    raise
+                os.close(wfd)
+                os.replace(tmp_blob, dest_blob)
+                sha_hex = hasher.hexdigest()
+            finally:
+                os.close(rfd)
+        else:
+            dest_st = os.lstat(dest_blob)
+            size = int(dest_st.st_size)
+            if not sha_hex:
+                sha_hex = self._stream_verify_part_file(dest_blob, size)
+
+        return {
+            "versionId": version_id,
+            "relPath": rel_path,
+            "seq": max(0, int(seq)) if seq is not None else 0,
+            "generation": max(0, int(generation)),
+            "archivedAt": now_ts,
+            "size": size,
+            "sha256": sha_hex,
+            "reason": reason,
+            "blobName": blob_name,
+        }
+
+    def _merge_archived_versions_locked(self, job_id: str, archived_versions: dict[str, dict[str, Any]]) -> None:
+        if not archived_versions:
+            return
+        versions_map = self._versions.setdefault(job_id, {})
+        for rel, rec in archived_versions.items():
+            if not isinstance(rec, dict):
+                continue
+            vid = str(rec.get("versionId") or "").strip()
+            if not SAFE_VERSION_ID_RE.fullmatch(vid):
+                continue
+            existing_list = versions_map.setdefault(rel, [])
+            if any(item.get("versionId") == vid for item in existing_list):
+                continue
+            existing_list.append(dict(rec))
+            existing_list.sort(key=self._version_sort_key, reverse=True)
+
+    def _unlink_version_blob_safe(self, versions_dir: Path | None, blob_name: str) -> bool:
+        if versions_dir is None or not blob_name.endswith(".ver"):
+            return False
+        vid = blob_name[:-4]
+        if not SAFE_VERSION_ID_RE.fullmatch(vid):
+            return False
+        blob_path = versions_dir / blob_name
+        try:
+            st = os.lstat(blob_path)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return False
+        try:
+            blob_path.resolve().relative_to(versions_dir.resolve())
+        except (ValueError, OSError):
+            return False
+        try:
+            blob_path.unlink()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return True
+
+    def _prune_versions_locked(self, job: dict[str, Any], host_target_root: Path) -> int:
+        job_id = str(job["id"])
+        policy = normalize_retention_policy(job.get("retentionPolicy"))
+        mode = policy["mode"]
+        if mode not in ("count", "days"):
+            return 0
+        versions_map = self._versions.get(job_id)
+        if not versions_map:
+            return 0
+        versions_dir = self._verify_existing_versions_dir(host_target_root)
+        pruned_count = 0
+        now_ts = int(self.wall_clock())
+        cutoff_ts = now_ts - int(policy["retentionDays"]) * 86400
+
+        for rel in list(versions_map.keys()):
+            entries = list(versions_map.get(rel) or [])
+            entries.sort(key=self._version_sort_key, reverse=True)
+            if mode == "count":
+                limit = max(1, int(policy["maxVersions"]))
+                kept = entries[:limit]
+                expired = entries[limit:]
+            else:
+                kept = [e for e in entries if (_safe_int(e.get("archivedAt"), 0) or 0) >= cutoff_ts]
+                expired = [e for e in entries if (_safe_int(e.get("archivedAt"), 0) or 0) < cutoff_ts]
+            retained_expired: list[dict[str, Any]] = []
+            for exp in expired:
+                removed = versions_dir is None or self._unlink_version_blob_safe(
+                    versions_dir, str(exp.get("blobName") or "")
+                )
+                if removed:
+                    pruned_count += 1
+                else:
+                    retained_expired.append(exp)
+            remaining = kept + retained_expired
+            if retained_expired:
+                remaining.sort(key=self._version_sort_key, reverse=True)
+            if remaining:
+                versions_map[rel] = remaining
+            else:
+                versions_map.pop(rel, None)
+        return pruned_count
+
+    def update_job_retention(self, *, job_id: str, retention_policy: dict[str, Any]) -> dict[str, Any]:
+        validated = validate_retention_policy(retention_policy)
+        with self._job_lock(job_id):
+            with self._lock:
+                job = self._find_job_locked(job_id)
+                nas_target_path = str(job["nasTargetPath"])
+            pruned_count = 0
+            if validated["mode"] in ("count", "days") and self.sandbox.is_pool_ready():
+                try:
+                    _, host_target_root = self.sandbox.normalize_logical_and_host_path(nas_target_path)
+                    if host_target_root.exists() and not host_target_root.is_symlink() and host_target_root.is_dir():
+                        self._reconcile_pending_restore(job_id, host_target_root)
+                        owner_ids = (
+                            self.sandbox.data_owner_ids() if os.name == "posix" and os.geteuid() == 0 else None
+                        )
+                        pruned_count = self._prune_versions_locked(
+                            {"id": job_id, "retentionPolicy": validated},
+                            host_target_root,
+                        )
+                        if pruned_count > 0:
+                            self._persist_versions_index_locked(job_id, host_target_root, owner_ids=owner_ids)
+                except SecurityBoundaryError:
+                    pass
+            with self._lock:
+                job = self._find_job_locked(job_id)
+                prev_policy = copy.deepcopy(job.get("retentionPolicy"))
+                prev_bytes = job.get("versionArchiveBytes", 0)
+                prev_count = job.get("versionArchiveCount", 0)
+                job["retentionPolicy"] = validated
+                ver_bytes, ver_count = self._compute_versions_totals(self._versions.get(job_id) or {})
+                job["versionArchiveBytes"] = ver_bytes
+                job["versionArchiveCount"] = ver_count
+                try:
+                    self._persist_locked()
+                except Exception:
+                    job["retentionPolicy"] = prev_policy
+                    job["versionArchiveBytes"] = prev_bytes
+                    job["versionArchiveCount"] = prev_count
+                    raise
+                return {
+                    "ok": True,
+                    "job": self._public_job_view(job),
+                    "prunedCount": pruned_count,
+                }
+
+    @staticmethod
+    def _resolve_browse_dir_no_symlink(host_target_root: Path, rel_dir: str) -> Path | None:
+        curr = host_target_root
+        try:
+            root_st = os.lstat(curr)
+        except OSError:
+            return None
+        if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+            raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "备份目标根目录不允许为符号链接")
+        if not rel_dir:
+            return curr
+        for seg in PurePosixPath(rel_dir).parts:
+            curr = curr / seg
+            try:
+                st = os.lstat(curr)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise SecurityBoundaryError("BROWSE_PATH_UNAVAILABLE", "无法访问目标目录") from exc
+            if stat.S_ISLNK(st.st_mode):
+                raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝访问符号链接目录")
+            if not stat.S_ISDIR(st.st_mode):
+                raise SecurityBoundaryError("NOT_A_DIRECTORY", "指定路径不是目录", int(HTTPStatus.BAD_REQUEST))
+        try:
+            curr.resolve().relative_to(host_target_root.resolve())
+        except ValueError as exc:
+            raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "目录路径解析越界") from exc
+        return curr
+
+    def browse_job_files(
+        self,
+        *,
+        job_id: str,
+        rel_dir: str = "",
+        include_deleted: bool = False,
+    ) -> dict[str, Any]:
+        cleaned_dir = (rel_dir or "").strip().strip("/")
+        norm_dir = validate_backup_rel_path(cleaned_dir) if cleaned_dir else ""
+        with self._job_lock(job_id):
+            with self._lock:
+                job = self._find_job_locked(job_id)
+                nas_target_path = str(job["nasTargetPath"])
+            self.sandbox.ensure_pool_ready()
+            norm_target, host_target_root = self.sandbox.normalize_logical_and_host_path(nas_target_path)
+            if host_target_root.exists() and not host_target_root.is_symlink() and host_target_root.is_dir():
+                self._reconcile_pending_restore(job_id, host_target_root)
+            with self._lock:
+                versions_map = self._versions.get(job_id) or {}
+                tombs_doc = self._normalize_tombstones_doc(self._tombstones.get(job_id))
+                file_tombs = tombs_doc["files"]
+
+            entries_by_name: dict[str, dict[str, Any]] = {}
+            target_dir = self._resolve_browse_dir_no_symlink(host_target_root, norm_dir)
+            if target_dir is not None:
+                try:
+                    with os.scandir(target_dir) as it:
+                        for sc in it:
+                            name = sc.name
+                            if not norm_dir and name in RESERVED_PCBACKUP_STAGING_NAMES:
+                                continue
+                            if name.endswith(".del"):
+                                continue
+                            try:
+                                st = os.lstat(sc.path)
+                            except OSError:
+                                continue
+                            if stat.S_ISLNK(st.st_mode):
+                                continue
+                            child_rel = f"{norm_dir}/{name}" if norm_dir else name
+                            if stat.S_ISDIR(st.st_mode):
+                                entries_by_name[name] = {
+                                    "name": name,
+                                    "relPath": child_rel,
+                                    "kind": "dir",
+                                    "deleted": False,
+                                    "size": 0,
+                                    "mtime": int(st.st_mtime),
+                                    "versionCount": 0,
+                                    "latestVersionId": None,
+                                }
+                            elif stat.S_ISREG(st.st_mode):
+                                vers = versions_map.get(child_rel) or []
+                                entries_by_name[name] = {
+                                    "name": name,
+                                    "relPath": child_rel,
+                                    "kind": "file",
+                                    "deleted": False,
+                                    "size": int(st.st_size),
+                                    "mtime": int(st.st_mtime),
+                                    "versionCount": len(vers),
+                                    "latestVersionId": vers[0]["versionId"] if vers else None,
+                                }
+                except OSError as exc:
+                    raise SecurityBoundaryError("BROWSE_FAILED", f"读取备份目录失败: {exc}") from exc
+
+            if include_deleted:
+                prefix = f"{norm_dir}/" if norm_dir else ""
+                candidate_rels = set(versions_map.keys()) | set(file_tombs.keys())
+                for cand_rel in sorted(candidate_rels):
+                    if prefix and not cand_rel.startswith(prefix):
+                        continue
+                    remainder = cand_rel[len(prefix):] if prefix else cand_rel
+                    if not remainder:
+                        continue
+                    parts = remainder.split("/")
+                    head = parts[0]
+                    if len(parts) == 1:
+                        if head in entries_by_name:
+                            continue
+                        vers = versions_map.get(cand_rel) or []
+                        if vers:
+                            latest = vers[0]
+                            entries_by_name[head] = {
+                                "name": head,
+                                "relPath": cand_rel,
+                                "kind": "file",
+                                "deleted": True,
+                                "size": _safe_int(latest.get("size"), 0) or 0,
+                                "mtime": _safe_int(latest.get("archivedAt"), 0) or 0,
+                                "versionCount": len(vers),
+                                "latestVersionId": latest.get("versionId"),
+                            }
+                        else:
+                            tomb = file_tombs.get(cand_rel)
+                            if isinstance(tomb, dict) and isinstance(tomb.get("path"), str):
+                                tomb_file = self._locate_existing_regular_file_no_symlink(
+                                    host_target_root, str(tomb["path"])
+                                )
+                                if tomb_file is not None:
+                                    tst = os.lstat(tomb_file)
+                                    entries_by_name[head] = {
+                                        "name": head,
+                                        "relPath": cand_rel,
+                                        "kind": "file",
+                                        "deleted": True,
+                                        "size": int(tst.st_size),
+                                        "mtime": int(tst.st_mtime),
+                                        "versionCount": 0,
+                                        "latestVersionId": None,
+                                    }
+                    else:
+                        if head not in entries_by_name:
+                            dir_rel = f"{norm_dir}/{head}" if norm_dir else head
+                            entries_by_name[head] = {
+                                "name": head,
+                                "relPath": dir_rel,
+                                "kind": "dir",
+                                "deleted": True,
+                                "size": 0,
+                                "mtime": 0,
+                                "versionCount": 0,
+                                "latestVersionId": None,
+                            }
+
+            sorted_entries = sorted(
+                entries_by_name.values(),
+                key=lambda item: (0 if item["kind"] == "dir" else 1, item["deleted"], item["name"].lower()),
+            )
+            return {
+                "ok": True,
+                "jobId": job_id,
+                "path": norm_dir,
+                "nasTargetPath": norm_target,
+                "entries": sorted_entries,
+            }
+
+    def list_file_versions(self, *, job_id: str, rel_path: str) -> dict[str, Any]:
+        norm_rel = validate_backup_rel_path(rel_path)
+        with self._job_lock(job_id):
+            with self._lock:
+                job = self._find_job_locked(job_id)
+                nas_target_path = str(job["nasTargetPath"])
+            self.sandbox.ensure_pool_ready()
+            _, host_target_root = self.sandbox.normalize_logical_and_host_path(nas_target_path)
+            if host_target_root.exists() and not host_target_root.is_symlink() and host_target_root.is_dir():
+                self._reconcile_pending_restore(job_id, host_target_root)
+            with self._lock:
+                manifest_entry = (self._manifests.get(job_id) or {}).get(norm_rel)
+                raw_versions = list((self._versions.get(job_id) or {}).get(norm_rel) or [])
+            current_file = self._locate_existing_regular_file_no_symlink(host_target_root, norm_rel)
+            if current_file is not None:
+                st = os.lstat(current_file)
+                current_info: dict[str, Any] = {
+                    "exists": True,
+                    "size": int(st.st_size),
+                    "mtime": int(st.st_mtime),
+                    "sha256": str(manifest_entry.get("sha256") or "") if isinstance(manifest_entry, dict) else "",
+                }
+            else:
+                current_info = {"exists": False, "size": 0, "mtime": 0, "sha256": ""}
+
+            versions_dir = self._verify_existing_versions_dir(host_target_root)
+            versions_out: list[dict[str, Any]] = []
+            for item in raw_versions:
+                blob_name = str(item.get("blobName") or "")
+                available = False
+                if versions_dir is not None and blob_name:
+                    cand = versions_dir / blob_name
+                    try:
+                        cst = os.lstat(cand)
+                        available = (not stat.S_ISLNK(cst.st_mode)) and stat.S_ISREG(cst.st_mode)
+                    except OSError:
+                        available = False
+                versions_out.append({
+                    "versionId": item["versionId"],
+                    "generation": item["generation"],
+                    "archivedAt": item["archivedAt"],
+                    "size": item["size"],
+                    "sha256": item["sha256"],
+                    "reason": item["reason"],
+                    "available": available,
+                })
+
+            return {
+                "ok": True,
+                "jobId": job_id,
+                "relPath": norm_rel,
+                "current": current_info,
+                "versions": versions_out,
+            }
+
+    def _resolve_source_file_locked(
+        self,
+        job_id: str,
+        host_target_root: Path,
+        norm_rel: str,
+        version_id: str | None,
+    ) -> tuple[Path, str, str]:
+        cleaned_vid = (version_id or "").strip()
+        if not cleaned_vid or cleaned_vid == "current":
+            current_file = self._locate_existing_regular_file_no_symlink(host_target_root, norm_rel)
+            if current_file is None:
+                raise SecurityBoundaryError(
+                    "FILE_NOT_FOUND",
+                    "当前备份目录中不存在该文件，请选择历史版本",
+                    int(HTTPStatus.NOT_FOUND),
+                )
+            manifest_entry = (self._manifests.get(job_id) or {}).get(norm_rel)
+            expected_sha = str(manifest_entry.get("sha256") or "") if isinstance(manifest_entry, dict) else ""
+            return current_file, "current", expected_sha
+
+        if not SAFE_VERSION_ID_RE.fullmatch(cleaned_vid):
+            raise SecurityBoundaryError("INVALID_VERSION_ID", "历史版本标识格式非法", int(HTTPStatus.BAD_REQUEST))
+        vers = (self._versions.get(job_id) or {}).get(norm_rel) or []
+        match = next((v for v in vers if v.get("versionId") == cleaned_vid), None)
+        if match is None:
+            raise SecurityBoundaryError("VERSION_NOT_FOUND", "找不到指定的历史版本记录", int(HTTPStatus.NOT_FOUND))
+        versions_dir = self._verify_existing_versions_dir(host_target_root)
+        if versions_dir is None:
+            raise SecurityBoundaryError("VERSION_BLOB_MISSING", "历史版本归档文件不存在", int(HTTPStatus.NOT_FOUND))
+        blob_path = versions_dir / str(match["blobName"])
+        try:
+            st = os.lstat(blob_path)
+        except FileNotFoundError as exc:
+            raise SecurityBoundaryError("VERSION_BLOB_MISSING", "历史版本归档文件已丢失", int(HTTPStatus.NOT_FOUND)) from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝访问符号链接归档文件")
+        if not stat.S_ISREG(st.st_mode):
+            raise SecurityBoundaryError("NON_REGULAR_FILE", "历史版本归档目标不是常规文件")
+        try:
+            blob_path.resolve().relative_to(versions_dir.resolve())
+        except ValueError as exc:
+            raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "归档文件路径解析越界") from exc
+        return blob_path, cleaned_vid, str(match.get("sha256") or "")
+
+    def open_download_file(
+        self,
+        *,
+        job_id: str,
+        rel_path: str,
+        version_id: str | None = None,
+    ) -> tuple[int, int, str]:
+        norm_rel = validate_backup_rel_path(rel_path)
+        with self._job_lock(job_id):
+            with self._lock:
+                job = self._find_job_locked(job_id)
+                nas_target_path = str(job["nasTargetPath"])
+            self.sandbox.ensure_pool_ready()
+            _, host_target_root = self.sandbox.normalize_logical_and_host_path(nas_target_path)
+            if host_target_root.exists() and not host_target_root.is_symlink() and host_target_root.is_dir():
+                self._reconcile_pending_restore(job_id, host_target_root)
+            source_path, resolved_vid, _ = self._resolve_source_file_locked(
+                job_id, host_target_root, norm_rel, version_id
+            )
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            if hasattr(os, "O_BINARY"):
+                flags |= getattr(os, "O_BINARY")
+            try:
+                fd = os.open(source_path, flags)
+            except OSError as exc:
+                if exc.errno == getattr(errno, "ELOOP", -1):
+                    raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝下载符号链接文件") from exc
+                raise SecurityBoundaryError("FILE_UNREADABLE", "无法打开待下载文件", int(HTTPStatus.NOT_FOUND)) from exc
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise SecurityBoundaryError("NON_REGULAR_FILE", "仅支持下载常规文件")
+                size = int(fst.st_size)
+            except Exception:
+                os.close(fd)
+                raise
+            base_name = PurePosixPath(norm_rel).name
+            if resolved_vid != "current":
+                stem = Path(base_name).stem
+                suffix = Path(base_name).suffix
+                download_name = f"{stem}.{resolved_vid}{suffix}"
+            else:
+                download_name = base_name
+            return fd, size, download_name
+
+    def _record_pre_restore_version(
+        self,
+        job_id: str,
+        host_target_root: Path,
+        norm_rel: str,
+        pre_restore_rec: dict[str, Any] | None,
+        policy: dict[str, Any],
+        *,
+        owner_ids: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
+        """Persist a pre_restore archive entry, prune if configured, and update job archive totals.
+
+        Caller MUST hold `self._job_lock(job_id)` and MUST NOT hold `self._lock`.
+        """
+        versions_updated = False
+        if pre_restore_rec is not None and self._version_blob_exists(host_target_root, pre_restore_rec):
+            self._merge_archived_versions_locked(job_id, {norm_rel: pre_restore_rec})
+            if policy["mode"] != "off":
+                self._prune_versions_locked(
+                    {"id": job_id, "retentionPolicy": policy},
+                    host_target_root,
+                )
+            self._persist_versions_index_locked(job_id, host_target_root, owner_ids=owner_ids)
+            versions_updated = True
+
+        with self._lock:
+            job = self._find_job_locked(job_id)
+            if versions_updated:
+                ver_bytes, ver_count = self._compute_versions_totals(self._versions.get(job_id) or {})
+                job["versionArchiveBytes"] = ver_bytes
+                job["versionArchiveCount"] = ver_count
+                self._persist_locked()
+            return self._public_job_view(job)
+
+    def _complete_restore_intent(
+        self,
+        job_id: str,
+        host_target_root: Path,
+        intent: dict[str, Any],
+        *,
+        owner_ids: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
+        """Finalize an in-place restore after the target file has been published on disk.
+
+        Caller MUST hold `self._job_lock(job_id)` and MUST NOT hold `self._lock`.
+        """
+        norm_rel = validate_backup_rel_path(str(intent.get("relPath") or ""))
+        src_size = max(0, _safe_int(intent.get("restoredSize"), 0) or 0)
+        actual_sha = str(intent.get("restoredSha256") or "").strip().lower()
+        policy = normalize_retention_policy(intent.get("policy"))
+        pre_restore_rec = intent.get("preRestore") if isinstance(intent.get("preRestore"), dict) else None
+
+        dest_file = self._locate_existing_regular_file_no_symlink(host_target_root, norm_rel)
+        if dest_file is None:
+            raise SecurityBoundaryError("FILE_NOT_FOUND", "恢复目标文件不存在", int(HTTPStatus.NOT_FOUND))
+        dest_st = os.lstat(dest_file)
+        stat_vec = [
+            int(dest_st.st_ino),
+            int(dest_st.st_mtime_ns),
+            int(getattr(dest_st, "st_ctime_ns", dest_st.st_mtime_ns)),
+        ]
+        with self._lock:
+            committed_prev = dict(self._manifests.get(job_id) or {})
+            tombs_doc = self._normalize_tombstones_doc(self._tombstones.get(job_id))
+        self._persist_commit_manifest(
+            job_id,
+            committed_prev,
+            {norm_rel: {"size": src_size, "sha256": actual_sha}},
+            {norm_rel: stat_vec},
+            {norm_rel},
+            batch=True,
+        )
+        owned_tomb = tombs_doc["files"].pop(norm_rel, None)
+        if isinstance(owned_tomb, dict):
+            if isinstance(owned_tomb.get("path"), str):
+                stale_del = self._locate_existing_regular_file_no_symlink(
+                    host_target_root, str(owned_tomb["path"])
+                )
+                if stale_del is not None and self._lstat_matches_file_tombstone(
+                    stale_del, owned_tomb.get("stat")
+                ):
+                    stale_del.unlink(missing_ok=True)
+            self._tombstones[job_id] = tombs_doc
+            self._write_bounded_json(self._tombstones_file(job_id), tombs_doc)
+
+        job_view = self._record_pre_restore_version(
+            job_id,
+            host_target_root,
+            norm_rel,
+            pre_restore_rec,
+            policy,
+            owner_ids=owner_ids,
+        )
+        self._restore_intent_file(job_id).unlink(missing_ok=True)
+        return job_view
+
+    def _reconcile_pending_restore(self, job_id: str, host_target_root: Path) -> dict[str, Any] | None:
+        """Reconcile an interrupted in-place restore intent before any further job mutation or read.
+
+        Caller MUST hold `self._job_lock(job_id)` and MUST NOT hold `self._lock`.
+        Returns the reconciled intent dict if the interrupted restore had already published and was
+        completed; otherwise returns None (including when rolled back or superseded by external edits).
+        """
+        if not SAFE_STATE_ID_RE.fullmatch(job_id):
+            return None
+        intent_path = self._restore_intent_file(job_id)
+        if not intent_path.is_file() or intent_path.is_symlink():
+            return None
+        intent = self._read_bounded_json(intent_path, default=None)
+        if not isinstance(intent, dict) or str(intent.get("jobId") or "") != job_id:
+            intent_path.unlink(missing_ok=True)
+            return None
+        try:
+            norm_rel = validate_backup_rel_path(str(intent.get("relPath") or ""))
+        except SecurityBoundaryError:
+            intent_path.unlink(missing_ok=True)
+            return None
+        restored_size = _safe_int(intent.get("restoredSize"), None)
+        restored_sha = str(intent.get("restoredSha256") or "").strip().lower()
+        if restored_size is None or restored_size < 0 or not SHA256_HEX_RE.fullmatch(restored_sha):
+            intent_path.unlink(missing_ok=True)
+            return None
+
+        existing = self._locate_existing_regular_file_no_symlink(host_target_root, norm_rel)
+        cur_triple = self._lstat_file_triple(existing)
+        prev_triple = intent.get("prevStat")
+        pre_restore_rec = intent.get("preRestore") if isinstance(intent.get("preRestore"), dict) else None
+        published = False
+        if existing is not None and (prev_triple is None or cur_triple != prev_triple):
+            verified = self._verify_target_regular_file(
+                host_target_root, norm_rel, restored_size, restored_sha, None
+            )
+            published = verified is not None
+
+        owner_ids = self.sandbox.data_owner_ids() if os.name == "posix" and os.geteuid() == 0 else None
+        if published:
+            self._complete_restore_intent(job_id, host_target_root, intent, owner_ids=owner_ids)
+            return intent
+
+        still_pre_restore = False
+        if prev_triple is None:
+            still_pre_restore = existing is None
+        elif existing is not None and cur_triple == prev_triple:
+            if pre_restore_rec is not None:
+                pre_size = _safe_int(pre_restore_rec.get("size"), None)
+                pre_sha = str(pre_restore_rec.get("sha256") or "").strip().lower()
+                if pre_size is not None and pre_size >= 0 and SHA256_HEX_RE.fullmatch(pre_sha):
+                    still_pre_restore = (
+                        self._verify_target_regular_file(
+                            host_target_root, norm_rel, pre_size, pre_sha, None
+                        )
+                        is not None
+                    )
+                else:
+                    still_pre_restore = True
+            else:
+                still_pre_restore = True
+
+        if still_pre_restore:
+            if pre_restore_rec is not None:
+                pre_vid = str(pre_restore_rec.get("versionId") or "").strip()
+                existing_vers = (self._versions.get(job_id) or {}).get(norm_rel) or []
+                if pre_vid and not any(item.get("versionId") == pre_vid for item in existing_vers):
+                    self._unlink_version_blob_safe(
+                        self._verify_existing_versions_dir(host_target_root),
+                        str(pre_restore_rec.get("blobName") or ""),
+                    )
+            intent_path.unlink(missing_ok=True)
+            return None
+
+        if pre_restore_rec is not None:
+            policy = normalize_retention_policy(intent.get("policy"))
+            self._record_pre_restore_version(
+                job_id,
+                host_target_root,
+                norm_rel,
+                pre_restore_rec,
+                policy,
+                owner_ids=owner_ids,
+            )
+        intent_path.unlink(missing_ok=True)
+        return None
+
+    def restore_file_version(
+        self,
+        *,
+        job_id: str,
+        rel_path: str,
+        version_id: str | None = None,
+        target_mode: str = "original",
+        target_dir: str | None = None,
+    ) -> dict[str, Any]:
+        norm_rel = validate_backup_rel_path(rel_path)
+        mode = (target_mode or "original").strip().lower()
+        if mode not in ("original", "custom"):
+            raise SecurityBoundaryError(
+                "INVALID_RESTORE_MODE",
+                "恢复目标模式仅支持 original 或 custom",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        with self._job_lock(job_id):
+            with self._lock:
+                job = self._find_job_locked(job_id)
+                nas_target_path = str(job["nasTargetPath"])
+            with self._heavy_io_sem:
+                self.sandbox.ensure_pool_ready()
+                norm_job_root, host_target_root = self.sandbox.ensure_host_dir(nas_target_path)
+                reconciled_intent = self._reconcile_pending_restore(job_id, host_target_root)
+                cleaned_req_vid = (version_id or "").strip()
+                if (
+                    mode == "original"
+                    and isinstance(reconciled_intent, dict)
+                    and str(reconciled_intent.get("relPath") or "") == norm_rel
+                    and str(reconciled_intent.get("sourceVersionId") or "") == cleaned_req_vid
+                ):
+                    with self._lock:
+                        job = self._find_job_locked(job_id)
+                        job_view = self._public_job_view(job)
+                    return {
+                        "ok": True,
+                        "restoredPath": f"{norm_job_root}/{norm_rel}",
+                        "size": max(0, _safe_int(reconciled_intent.get("restoredSize"), 0) or 0),
+                        "sha256": str(reconciled_intent.get("restoredSha256") or ""),
+                        "job": job_view,
+                    }
+
+                with self._lock:
+                    job = self._find_job_locked(job_id)
+                    policy = normalize_retention_policy(job.get("retentionPolicy"))
+                    cur_gen = _safe_int(job.get("manifestGeneration"), 0) or 0
+                    committed_prev = dict(self._manifests.get(job_id) or {})
+
+                source_path, resolved_vid, expected_sha = self._resolve_source_file_locked(
+                    job_id, host_target_root, norm_rel, version_id
+                )
+                if mode == "original" and resolved_vid == "current":
+                    raise SecurityBoundaryError(
+                        "INVALID_RESTORE_TARGET",
+                        "当前版本已位于原备份路径，请选择历史版本或指定其他 NAS 恢复目录",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                src_st = os.lstat(source_path)
+                if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISREG(src_st.st_mode):
+                    raise SecurityBoundaryError("SYMLINK_TARGET_DENIED", "拒绝从符号链接或非常规文件恢复")
+                src_size = int(src_st.st_size)
+                self.sandbox.assert_pool_space_available(src_size)
+                actual_sha = self._stream_verify_part_file(source_path, src_size)
+                if expected_sha and actual_sha != expected_sha:
+                    raise SecurityBoundaryError(
+                        "CHECKSUM_MISMATCH",
+                        "待恢复文件的 SHA-256 校验未通过",
+                        int(HTTPStatus.CONFLICT),
+                    )
+
+                owner_ids = self.sandbox.data_owner_ids() if os.name == "posix" and os.geteuid() == 0 else None
+                if mode == "original":
+                    dest_file = self._verify_safe_subpath(host_target_root, norm_rel, owner_ids)
+                    prev_existing = self._locate_existing_regular_file_no_symlink(host_target_root, norm_rel)
+                    prev_stat_triple = self._lstat_file_triple(prev_existing)
+                    pre_restore_rec: dict[str, Any] | None = None
+                    if policy["mode"] != "off" and prev_existing is not None:
+                        prev_sha = self._verified_existing_file_sha(
+                            host_target_root, norm_rel, committed_prev.get(norm_rel)
+                        )
+                        pre_restore_rec = self._archive_file_revision_locked(
+                            host_target_root,
+                            prev_existing,
+                            rel_path=norm_rel,
+                            generation=cur_gen,
+                            reason="pre_restore",
+                            expected_sha=prev_sha,
+                            owner_ids=owner_ids,
+                            seq=self._next_version_seq_locked(job_id, norm_rel),
+                        )
+
+                    restore_intent = {
+                        "jobId": job_id,
+                        "relPath": norm_rel,
+                        "sourceVersionId": resolved_vid,
+                        "restoredSize": src_size,
+                        "restoredSha256": actual_sha,
+                        "preRestore": pre_restore_rec,
+                        "policy": policy,
+                        "prevStat": prev_stat_triple,
+                    }
+                    intent_path = self._restore_intent_file(job_id)
+                    try:
+                        self._write_bounded_json(intent_path, restore_intent)
+                    except Exception:
+                        if pre_restore_rec is not None:
+                            self._unlink_version_blob_safe(
+                                self._verify_existing_versions_dir(host_target_root),
+                                str(pre_restore_rec.get("blobName") or ""),
+                            )
+                        raise
+
+                    try:
+                        self._stream_atomic_replace(
+                            source_path,
+                            dest_file,
+                            src_size,
+                            actual_sha,
+                            owner_ids=owner_ids,
+                            unlink_part=False,
+                        )
+                    except Exception:
+                        if pre_restore_rec is not None:
+                            self._unlink_version_blob_safe(
+                                self._verify_existing_versions_dir(host_target_root),
+                                str(pre_restore_rec.get("blobName") or ""),
+                            )
+                        intent_path.unlink(missing_ok=True)
+                        raise
+
+                    job_view = self._complete_restore_intent(
+                        job_id,
+                        host_target_root,
+                        restore_intent,
+                        owner_ids=owner_ids,
+                    )
+                    restored_logical = f"{norm_job_root}/{norm_rel}"
+                else:
+                    raw_target_dir = (target_dir or "").strip()
+                    if not raw_target_dir:
+                        raise SecurityBoundaryError(
+                            "TARGET_DIR_REQUIRED",
+                            "请选择有效的 NAS 恢复目标目录",
+                            int(HTTPStatus.BAD_REQUEST),
+                        )
+                    norm_dest_dir, host_dest_dir = self.sandbox.ensure_host_dir(raw_target_dir)
+                    dest_owner_ids = owner_ids
+                    base_name = PurePosixPath(norm_rel).name
+                    dest_name = base_name
+                    cand = host_dest_dir / dest_name
+                    if cand.exists() or cand.is_symlink():
+                        stem = Path(base_name).stem
+                        suffix = Path(base_name).suffix
+                        ts_tag = int(self.wall_clock())
+                        dest_name = f"{stem}.restored-{ts_tag}{suffix}"
+                        cand = host_dest_dir / dest_name
+                        while cand.exists() or cand.is_symlink():
+                            dest_name = f"{stem}.restored-{ts_tag}-{secrets.token_hex(3)}{suffix}"
+                            cand = host_dest_dir / dest_name
+                    dest_file = self._verify_safe_subpath(host_dest_dir, dest_name, dest_owner_ids)
+                    self._stream_atomic_replace(
+                        source_path,
+                        dest_file,
+                        src_size,
+                        actual_sha,
+                        owner_ids=dest_owner_ids,
+                        unlink_part=False,
+                    )
+                    with self._lock:
+                        job = self._find_job_locked(job_id)
+                        job_view = self._public_job_view(job)
+                    restored_logical = f"{norm_dest_dir}/{dest_name}"
+
+            return {
+                "ok": True,
+                "restoredPath": restored_logical,
+                "size": src_size,
+                "sha256": actual_sha,
+                "job": job_view,
+            }
 
 
 class _CompanionFailureLimiter:
@@ -5284,6 +6715,70 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
                 {"ok": True, "directories": self.pb_server.backend.sandbox.list_directories(parent)},
             )
             return
+        if sub_path == "/api/jobs/browse":
+            if not self._require_auth(mutate=False):
+                return
+            params = urllib.parse.parse_qs(query)
+            job_id = (params.get("jobId") or [""])[0].strip()
+            rel_dir = (params.get("path") or [""])[0]
+            inc_raw = (params.get("includeDeleted") or ["0"])[0].strip().lower()
+            include_deleted = inc_raw in ("1", "true", "yes")
+            res = self.pb_server.backend.browse_job_files(
+                job_id=job_id,
+                rel_dir=rel_dir,
+                include_deleted=include_deleted,
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+        if sub_path == "/api/jobs/versions":
+            if not self._require_auth(mutate=False):
+                return
+            params = urllib.parse.parse_qs(query)
+            job_id = (params.get("jobId") or [""])[0].strip()
+            rel_path = (params.get("relPath") or [""])[0]
+            res = self.pb_server.backend.list_file_versions(
+                job_id=job_id,
+                rel_path=rel_path,
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+        if sub_path == "/api/jobs/download":
+            if not self._require_auth(mutate=False):
+                return
+            params = urllib.parse.parse_qs(query)
+            job_id = (params.get("jobId") or [""])[0].strip()
+            rel_path = (params.get("relPath") or [""])[0]
+            version_id = (params.get("versionId") or [""])[0].strip() or None
+            fd, file_size, download_name = self.pb_server.backend.open_download_file(
+                job_id=job_id,
+                rel_path=rel_path,
+                version_id=version_id,
+            )
+            try:
+                ascii_fallback = re.sub(r'[^A-Za-z0-9._-]', "_", download_name) or "download.bin"
+                encoded_name = urllib.parse.quote(download_name, safe="")
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(file_size))
+                self.send_header("Cache-Control", "private, no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_name}',
+                )
+                self.end_headers()
+                if self.command != "HEAD":
+                    remaining = file_size
+                    while remaining > 0:
+                        chunk = os.read(fd, min(PcBackupBackend.STREAM_BUFFER_BYTES, remaining))
+                        if not chunk:
+                            self.close_connection = True
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+            finally:
+                os.close(fd)
+            return
         super().handle_api_get(base_prefix, sub_path, query)
 
     def _build_full_status_payload(self) -> dict[str, Any]:
@@ -5584,15 +7079,45 @@ class PcBackupRequestHandler(ZeroTrustPluginRequestHandler):
                 return
             body = self._read_json_object(
                 max_bytes=8192,
-                allowed_keys={"deviceId", "sourceId", "nasTargetPath", "schedule"},
+                allowed_keys={"deviceId", "sourceId", "nasTargetPath", "schedule", "retentionPolicy"},
             )
             job = self.pb_server.backend.create_job(
                 device_id=self._opt_str(body, "deviceId"),
                 source_id=self._opt_str(body, "sourceId"),
                 nas_target_path=self._opt_str(body, "nasTargetPath"),
                 schedule=self._opt_str(body, "schedule", default="6h"),
+                retention_policy=body.get("retentionPolicy") if "retentionPolicy" in body else None,
             )
             self._send_json(HTTPStatus.OK, {"ok": True, "job": job})
+            return
+        if sub_path == "/api/jobs/retention":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(
+                max_bytes=4096,
+                allowed_keys={"jobId", "retentionPolicy"},
+            )
+            res = self.pb_server.backend.update_job_retention(
+                job_id=self._opt_str(body, "jobId"),
+                retention_policy=body.get("retentionPolicy"),
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+        if sub_path == "/api/jobs/restore":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(
+                max_bytes=8192,
+                allowed_keys={"jobId", "relPath", "versionId", "targetMode", "targetDir"},
+            )
+            res = self.pb_server.backend.restore_file_version(
+                job_id=self._opt_str(body, "jobId"),
+                rel_path=body.get("relPath"),
+                version_id=self._opt_str(body, "versionId") or None,
+                target_mode=self._opt_str(body, "targetMode", default="original"),
+                target_dir=self._opt_str(body, "targetDir") or None,
+            )
+            self._send_json(HTTPStatus.OK, res)
             return
         if sub_path == "/api/jobs/action":
             if not self._require_auth(mutate=True):
