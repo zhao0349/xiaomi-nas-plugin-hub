@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { useToast } from '../../components/NotificationCenterProvider';
+import { SrOnly } from '../../components/SrOnly';
 import { exclusiveEndMs, locatePlayback, recentPlaybackBounds } from '../../lib/nvrContinuousPlayback';
 import { dispatchNvrSnapshotDownload } from '../../lib/nvrDownloadBridge';
 import {
@@ -13,7 +14,7 @@ import { NvrFullscreenStage, useNvrFullscreen } from './NvrFullscreenStage';
 import { NVR_PLAYBACK_RATES } from './NvrPlayerControls';
 import { captureVideoFramePngBlob } from '../../lib/nvrPlayer';
 import { NvrTimelineBar } from './NvrTimelineBar';
-import { deviceDate, formatDeviceClockTime } from './nvrTimelineWindow';
+import { deviceDate, formatDeviceClockTime, isValidClockTime } from './nvrTimelineWindow';
 import { useNvrPlaybackQueue } from './useNvrPlaybackQueue';
 
 export interface NvrPlaybackViewProps {
@@ -222,10 +223,16 @@ function CameraPlayback({ cameras, cameraId, runtimeCtx, capabilities, ensureMed
             canPlay,
             onTogglePlay: toggle,
             playTestId: 'nvr-playback-play-toggle-btn',
-            leftSlot: (
-              <time className="nvr-player-time hg-tabular-nums" aria-label="当前回看时间">
+            leftSlot: isValidClockTime(playbackClock) ? (
+              <time className="nvr-player-time hg-tabular-nums" dateTime={playbackClock}>
+                <SrOnly>当前回看时间 </SrOnly>
                 {playbackClock}
               </time>
+            ) : (
+              <span className="nvr-player-time hg-tabular-nums">
+                <SrOnly>当前回看时间 </SrOnly>
+                {playbackClock}
+              </span>
             ),
             snapshot: {
               busy: snapshotBusy,

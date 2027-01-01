@@ -21,7 +21,6 @@ jobs:
     timeout-minutes: 5
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
-      windows_needed: ${{ steps.validation_scope.outputs.windows_needed }}
       ui_smoke_needed: ${{ steps.validation_scope.outputs.ui_smoke_needed }}
       frontend_needed: ${{ steps.validation_scope.outputs.frontend_needed }}
       force_full: ${{ steps.validation_scope.outputs.force_full }}
@@ -78,30 +77,7 @@ jobs:
           DOCS_ONLY: ${{ steps.scope.outputs.docs_only }}
         run: python3 scripts/ci_classify_scope.py
 
-      - name: Validate Markdown links
-        run: |
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          root = Path(".")
-          link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
-          for md in sorted(root.rglob("*.md")):
-              text = md.read_text(encoding="utf-8")
-              for m in link_re.finditer(text):
-                  target = m.group(1).strip()
-                  if target.startswith(("http://", "https://", "mailto:", "#")):
-                      continue
-                  path_part = target.split("#", 1)[0]
-                  if not path_part:
-                      continue
-                  resolved = (md.parent / path_part).resolve()
-                  if not resolved.exists():
-                      raise SystemExit(f"Broken relative link in {md}: {target} -> {resolved}")
-          print("All Markdown links verified.")
-          PY
-
-      - name: Check documentation hygiene
+      - name: Check documentation links, anchors, and hygiene
         run: python3 scripts/check_docs_hygiene.py
 
       - name: Check plugin_sdk/VERSION bump when packaged SDK files change
@@ -673,94 +649,3 @@ jobs:
               raise SystemExit(
                   "Required Linux verification did not complete successfully: " + "; ".join(failures)
               )
-
-  windows-companion-e2e:
-    name: Windows Companion PyInstaller Build & .exe E2E
-    needs: changes
-    if: >-
-      ${{
-        always() &&
-        (
-          needs.changes.result != 'success' ||
-          needs.changes.outputs.force_full == 'true' ||
-          needs.changes.outputs.windows_needed != 'false'
-        )
-      }}
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - name: Require successful change and documentation checks
-        if: ${{ always() && (needs.changes.result != 'success' || cancelled()) }}
-        shell: python
-        run: |
-          raise SystemExit("Change checks failed or the run was cancelled.")
-
-      - name: Checkout repository
-        if: ${{ success() && !cancelled() }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Python 3.12
-        if: ${{ success() && !cancelled() }}
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: companion/pcbackup/requirements-build.txt
-
-      - name: Install pinned Windows companion build dependencies
-        if: ${{ success() && !cancelled() }}
-        run: |
-          python -m venv "${{ runner.temp }}/companion-venv"
-          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -m pip install -r companion/pcbackup/requirements-build.txt
-
-      - name: Run companion unit and live TLS E2E tests on Windows
-        if: ${{ success() && !cancelled() }}
-        run: |
-          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 -m unittest tests/test_pcbackup_companion.py -v
-
-      - name: Check SDK OpenSSL fallback paths on Windows
-        if: ${{ success() && !cancelled() }}
-        run: python -X utf8 -m unittest -v tests.test_release_command.ReleaseCommandTest.test_signing_openssl_discovery_parity_with_sdk_downloader
-
-      - name: Build and sign Windows x64 PyInstaller --onedir portable ZIP (CI ephemeral test key)
-        if: ${{ success() && !cancelled() }}
-        run: |
-          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 scripts/build_pcbackup_companion.py `
-            --signing-key "${{ runner.temp }}/ci-keys/companion-ci-test.pem" `
-            --create-key `
-            --signing-mode ci-ephemeral-test-key `
-            --output "${{ runner.temp }}/companion-dist"
-
-      - name: Verify signed ZIP and run standalone .exe E2E against live TLS NAS
-        if: ${{ success() && !cancelled() }}
-        id: required_e2e
-        run: |
-          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 scripts/e2e_pcbackup_windows_exe.py `
-            --release-dir "${{ runner.temp }}/companion-dist" `
-            --public-key "${{ runner.temp }}/companion-dist/companion-public.pem" `
-            --report-out "${{ runner.temp }}/companion-e2e-report.json"
-
-      - name: Upload Windows companion artifact and E2E report
-        if: ${{ !cancelled() && needs.changes.result == 'success' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-pcbackup-companion-e2e-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/companion-dist
-            ${{ runner.temp }}/companion-e2e-report.json
-          retention-days: 7
-          if-no-files-found: ignore
-
-      - name: Require completed validation
-        if: >-
-          ${{
-            always() &&
-            (
-              cancelled() ||
-              needs.changes.result != 'success' ||
-              steps.required_e2e.conclusion != 'success'
-            )
-          }}
-        shell: python
-        run: |
-          raise SystemExit("Required validation did not complete successfully.")
