@@ -163,22 +163,125 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertFalse(needs_ui_smoke("adapters/songloft/assets/songloft.png"))
         self.assertFalse(needs_ui_smoke("adapters/micloudbackup/assets/micloudbackup.png"))
 
-    def test_windows_classifier_preserves_406_scope_reductions(self) -> None:
-        self.assertTrue(needs_windows("companion/pcbackup/app.py"))
-        self.assertTrue(needs_windows("companion/pcbackup/requirements-build.txt"))
-        self.assertTrue(needs_windows("adapters/pcbackup/spec.json"))
-        self.assertFalse(needs_windows("adapters/pcbackup/ui/index.html"))
-        self.assertFalse(needs_windows("adapters/pcbackup/ui/styles.css"))
-        self.assertTrue(needs_windows("hub/diagnostics_v2.py"))
-        self.assertFalse(needs_windows("hub/web/index.html"))
-        self.assertFalse(needs_windows("hub/services/xiaomi_crypto.py"))
-        self.assertFalse(needs_windows("hub/services/cloudsync_service.py"))
-        self.assertTrue(needs_windows("hub/services/pcbackup_service.py"))
-        self.assertFalse(needs_windows("tests/test_pcbackup_backend.py"))
-        self.assertTrue(needs_windows("tests/test_pcbackup_companion.py"))
-        self.assertTrue(needs_windows("tests/_pcbackup_tls.py"))
-        self.assertTrue(needs_windows(".github/workflows/ci.yml"))
-        self.assertTrue(needs_windows("scripts/ci_classify_scope.py"))
+    def test_windows_classifier_narrowed_hub_allowlist_and_safety_files(self) -> None:
+        should_trigger = (
+            "companion/pcbackup/app.py",
+            "companion/pcbackup/requirements-build.txt",
+            "adapters/pcbackup/spec.json",
+            "hub/tls.py",
+            "hub/signing.py",
+            "hub/security.py",
+            "hub/native_entry.py",
+            "hub/services/__init__.py",
+            "hub/services/pcbackup_service.py",
+            "hub/VERSION",
+            "hub/official-release-key.sha256",
+            "tests/test_pcbackup_companion.py",
+            "tests/_pcbackup_tls.py",
+            "tests/test_release_command.py",
+            "scripts/download_plugin_sdk.py",
+            "COPYING.md",
+            ".github/workflows/windows-companion.yml",
+            "scripts/ci_classify_scope.py",
+        )
+        for path in should_trigger:
+            with self.subTest(trigger=path):
+                self.assertTrue(needs_windows(path), f"Expected {path} to trigger Windows CI")
+
+        should_skip = (
+            "adapters/pcbackup/ui/index.html",
+            "adapters/pcbackup/ui/styles.css",
+            "hub/server.py",
+            "hub/installer.py",
+            "hub/diagnostics_v2.py",
+            "hub/notifications.py",
+            "hub/cli.py",
+            "hub/web/index.html",
+            "hub/services/xiaomi_crypto.py",
+            "hub/services/cloudsync_service.py",
+            "tests/test_pcbackup_backend.py",
+            "tests/_helpers.py",
+            ".github/workflows/ci.yml",
+        )
+        for path in should_skip:
+            with self.subTest(skip=path):
+                self.assertFalse(needs_windows(path), f"Expected {path} not to trigger Windows CI")
+
+    def test_windows_entrypoints_hub_import_closure_triggers_windows(self) -> None:
+        def _resolve_hub_module(module_name: str) -> Path | None:
+            if not module_name.startswith("hub."):
+                return None
+            parts = module_name.split(".")
+            py_path = REPO_ROOT.joinpath(*parts).with_suffix(".py")
+            if py_path.is_file():
+                return py_path
+            init_path = REPO_ROOT.joinpath(*parts, "__init__.py")
+            if init_path.is_file():
+                return init_path
+            return None
+
+        def _top_level_imports(file_path: Path) -> set[str]:
+            tree = ast.parse(file_path.read_text(encoding="utf-8"))
+            pkg = list(file_path.relative_to(REPO_ROOT).with_suffix("").parts)[:-1]
+            mods: set[str] = set()
+            for node in tree.body:
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        mods.add(alias.name)
+                elif isinstance(node, ast.ImportFrom):
+                    if node.level > 0:
+                        base = pkg[: len(pkg) - (node.level - 1)]
+                        if node.module:
+                            mods.add(".".join(base + node.module.split(".")))
+                        else:
+                            for alias in node.names:
+                                mods.add(".".join(base + [alias.name]))
+                    elif node.module:
+                        mods.add(node.module)
+                        for alias in node.names:
+                            mods.add(f"{node.module}.{alias.name}")
+            return mods
+
+        entrypoints = (
+            REPO_ROOT / "tests" / "_pcbackup_tls.py",
+            REPO_ROOT / "tests" / "test_pcbackup_companion.py",
+            REPO_ROOT / "scripts" / "build_pcbackup_companion.py",
+            REPO_ROOT / "scripts" / "verify_pcbackup_companion.py",
+            REPO_ROOT / "scripts" / "e2e_pcbackup_windows_exe.py",
+        )
+        seen: set[Path] = set()
+        stack: list[Path] = list(entrypoints)
+        while stack:
+            current = stack.pop()
+            if current in seen or not current.is_file():
+                continue
+            seen.add(current)
+            for mod in _top_level_imports(current):
+                target = _resolve_hub_module(mod)
+                if target is not None and target not in seen:
+                    stack.append(target)
+
+        # tests/test_release_command.py only executes the OpenSSL parity check on Windows.
+        release_test = REPO_ROOT / "tests" / "test_release_command.py"
+        for mod in _top_level_imports(release_test):
+            target = _resolve_hub_module(mod)
+            if target is not None:
+                seen.add(target)
+
+        hub_closure = sorted(
+            path.relative_to(REPO_ROOT).as_posix()
+            for path in seen
+            if path.relative_to(REPO_ROOT).parts[0] == "hub"
+        )
+        self.assertTrue(hub_closure, "Expected non-empty hub.* import closure for Windows entrypoints")
+        self.assertNotIn("hub/server.py", hub_closure)
+        self.assertNotIn("hub/installer.py", hub_closure)
+        for rel in hub_closure:
+            with self.subTest(hub_module=rel):
+                self.assertTrue(
+                    needs_windows(rel),
+                    f"Windows entrypoint hub closure module {rel} must trigger windows_needed",
+                )
 
     def test_main_push_forces_ui_smoke_and_frontend_without_changing_windows(self) -> None:
         scope = classify_validation_scope(
@@ -309,14 +412,33 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertIn("needs.changes.outputs.frontend_needed == 'false'", ci_text)
         self.assertIn("needs.changes.outputs.frontend_needed != 'false'", ci_text)
         self.assertIn("python3 -X utf8 -m unittest -v tests.test_frontend_build_gate", ci_text)
-        # Preserve #406 Windows companion-only unit test scope.
-        self.assertIn("-m unittest tests/test_pcbackup_companion.py -v", ci_text)
-        self.assertNotIn("tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py", ci_text)
+        self.assertNotIn("windows-companion-e2e:", ci_text)
         # Preserve #407 treeless checkout, shard-1 Ruff install/cache, and Noto CJK font cache fallback.
         self.assertIn("filter: blob:none", ci_text)
         self.assertIn(".github/requirements-lint.txt", ci_text)
         self.assertIn("fonts-noto-cjk-${{ runner.os }}-${{ runner.arch }}-v1", ci_text)
         self.assertIn("fc-cache -f", ci_text)
+
+    def test_windows_companion_workflow_split_and_caching(self) -> None:
+        win_wf = (REPO_ROOT / ".github" / "workflows" / "windows-companion.yml").read_text(encoding="utf-8")
+        self.assertIn("name: Windows Companion PyInstaller Build & .exe E2E", win_wf)
+        self.assertIn("pull_request: {}", win_wf)
+        self.assertIn("workflow_dispatch: {}", win_wf)
+        self.assertNotIn("\n    paths:", win_wf)
+        self.assertNotIn("\n    paths-ignore:", win_wf)
+        self.assertIn("python3 scripts/ci_classify_scope.py", win_wf)
+        self.assertIn("filter: blob:none", win_wf)
+        self.assertIn("actions/cache@", win_wf)
+        self.assertIn("companion-venv", win_wf)
+        self.assertIn("hashFiles('companion/pcbackup/requirements-build.txt')", win_wf)
+        self.assertIn("-m unittest tests/test_pcbackup_companion.py -v", win_wf)
+        self.assertNotIn("tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py", win_wf)
+        self.assertIn(
+            "tests.test_release_command.ReleaseCommandTest.test_signing_openssl_discovery_parity_with_sdk_downloader",
+            win_wf,
+        )
+        self.assertIn("scripts/build_pcbackup_companion.py", win_wf)
+        self.assertIn("scripts/e2e_pcbackup_windows_exe.py", win_wf)
 
 
 if __name__ == "__main__":
