@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from collections.abc import Callable
+from contextlib import ExitStack, closing, contextmanager
 import base64
 import hashlib
 import http.client
@@ -33,6 +34,7 @@ from hub import log_utils
 from hub.deploy import _deploy_lock
 from hub.installer import HubError, HubInstaller
 from hub.native_entry import hub_log_settings_path, page_request, plugin_socket_path
+from hub.notification_reporter import HubNotificationReporter
 from hub.security import (
     BoundedRevocationStore,
     DataPoolSandbox,
@@ -928,25 +930,148 @@ class HubServerTest(unittest.TestCase):
                 lan_srv.shutdown(); lan_srv.server_close()
                 app_srv.shutdown(); app_srv.server_close()
 
+    @staticmethod
+    def _start_managed_plugin_server(
+        stack: ExitStack,
+        *,
+        make_backend: Callable[[Any], Any],
+        make_server: Callable[[Any], Any],
+        make_reporter: Callable[[], Any] | None = None,
+        starter: Callable[[Any], Any] = start_test_server,
+    ) -> Any:
+        reporter = None
+        if make_reporter is not None:
+            reporter = make_reporter()
+            stack.callback(reporter.close, timeout=2.0)
+        backend = make_backend(reporter)
+        close_fn = getattr(backend, "close", None)
+        if callable(close_fn):
+            stack.callback(close_fn)
+        server = make_server(backend)
+        stack.callback(server.server_close)
+        starter(server)
+        stack.callback(server.shutdown)
+        return server
+
+    def test_managed_plugin_server_cleanup_on_startup_and_close_failures(self) -> None:
+        class _FakeReporter:
+            def __init__(self, label: str, events: list[str]) -> None:
+                self.label = label
+                self.events = events
+
+            def close(self, timeout: float = 2.0) -> None:
+                self.events.append(f"{self.label}.reporter_close")
+
+        class _FakeBackend:
+            def __init__(self, label: str, events: list[str], *, fail_close: bool = False) -> None:
+                self.label = label
+                self.events = events
+                self.fail_close = fail_close
+
+            def close(self) -> None:
+                self.events.append(f"{self.label}.backend_close")
+                if self.fail_close:
+                    raise RuntimeError(f"{self.label} backend close failure")
+
+        class _FakeServer:
+            def __init__(self, label: str, events: list[str], *, fail_shutdown: bool = False) -> None:
+                self.label = label
+                self.events = events
+                self.fail_shutdown = fail_shutdown
+
+            def shutdown(self) -> None:
+                self.events.append(f"{self.label}.shutdown")
+                if self.fail_shutdown:
+                    raise RuntimeError(f"{self.label} shutdown failure")
+
+            def server_close(self) -> None:
+                self.events.append(f"{self.label}.server_close")
+
+        events_partial: list[str] = []
+        with self.assertRaisesRegex(RuntimeError, "b start failure"):
+            with ExitStack() as stack:
+                self._start_managed_plugin_server(
+                    stack,
+                    make_reporter=lambda: _FakeReporter("a", events_partial),
+                    make_backend=lambda _rep: _FakeBackend("a", events_partial),
+                    make_server=lambda _be: _FakeServer("a", events_partial),
+                    starter=lambda _srv: None,
+                )
+
+                def _fail_start(_srv: Any) -> None:
+                    raise RuntimeError("b start failure")
+
+                self._start_managed_plugin_server(
+                    stack,
+                    make_reporter=lambda: _FakeReporter("b", events_partial),
+                    make_backend=lambda _rep: _FakeBackend("b", events_partial),
+                    make_server=lambda _be: _FakeServer("b", events_partial),
+                    starter=_fail_start,
+                )
+        self.assertEqual(
+            events_partial,
+            [
+                "b.server_close",
+                "b.backend_close",
+                "b.reporter_close",
+                "a.shutdown",
+                "a.server_close",
+                "a.backend_close",
+                "a.reporter_close",
+            ],
+        )
+
+        events_close: list[str] = []
+        with self.assertRaises(RuntimeError):
+            with ExitStack() as stack:
+                self._start_managed_plugin_server(
+                    stack,
+                    make_reporter=lambda: _FakeReporter("a", events_close),
+                    make_backend=lambda _rep: _FakeBackend("a", events_close),
+                    make_server=lambda _be: _FakeServer("a", events_close),
+                    starter=lambda _srv: None,
+                )
+                self._start_managed_plugin_server(
+                    stack,
+                    make_reporter=lambda: _FakeReporter("b", events_close),
+                    make_backend=lambda _rep: _FakeBackend("b", events_close, fail_close=True),
+                    make_server=lambda _be: _FakeServer("b", events_close, fail_shutdown=True),
+                    starter=lambda _srv: None,
+                )
+        self.assertEqual(
+            events_close,
+            [
+                "b.shutdown",
+                "b.server_close",
+                "b.backend_close",
+                "b.reporter_close",
+                "a.shutdown",
+                "a.server_close",
+                "a.backend_close",
+                "a.reporter_close",
+            ],
+        )
+
     def test_dockerctl_lan_proxy_token_rejects_spoofed_and_duplicate_headers(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             root = Path(tmp)
             pool_dir = root / "pool0"
             (pool_dir / "u10001/data").mkdir(parents=True)
-            dk_srv = DockerCtlHTTPServer(
-                ("127.0.0.1", 0),
-                backend=DockerCtlBackend(state_dir=root / "dk-s", compose_dir=root / "dk-c", pool_mount=pool_dir, owner_id="u10001", cmd_runner=lambda a, _t=5.0: (0, "", ""), require_pool_ready=False),
-                ui_dir=REPO_ROOT / "adapters/dockerctl/ui", user_id="u10001", trusted_proxy=True, cgi_proxy_token="valid-lan-tok-2026", dev=False,
+            dk_srv = self._start_managed_plugin_server(
+                stack,
+                make_reporter=lambda: HubNotificationReporter("dockerctl", "Docker 控制台", enabled=False),
+                make_backend=lambda rep: DockerCtlBackend(state_dir=root / "dk-s", compose_dir=root / "dk-c", pool_mount=pool_dir, owner_id="u10001", cmd_runner=lambda a, _t=5.0: (0, "", ""), require_pool_ready=False, notification_reporter=rep),
+                make_server=lambda be: DockerCtlHTTPServer(
+                    ("127.0.0.1", 0),
+                    backend=be,
+                    ui_dir=REPO_ROOT / "adapters/dockerctl/ui", user_id="u10001", trusted_proxy=True, cgi_proxy_token="valid-lan-tok-2026", dev=False,
+                ),
             )
-            start_test_server(dk_srv)
-            try:
-                p = dk_srv.server_address[1]
-                base_p = "/plugin/u10001/dockerctl/index.html"
-                self.assertEqual(_raw_http_get(p, base_p, [("X-Xiaomi-LAN-Proxy-Token", "valid-lan-tok-2026")]), 403)
-                self.assertEqual(_raw_http_get(p, base_p, [("X-Xiaomi-Authenticated-User", "u10001"), ("X-Xiaomi-LAN-Proxy-Token", "valid-lan-tok-2026"), ("X-Xiaomi-LAN-Proxy-Token", "evil")]), 403)
-                self.assertEqual(_raw_http_get(p, base_p, [("X-Xiaomi-Authenticated-User", "u10001"), ("X-Xiaomi-LAN-Proxy-Token", "valid-lan-tok-2026")]), 200)
-            finally:
-                dk_srv.shutdown(); dk_srv.server_close()
+            p = dk_srv.server_address[1]
+            base_p = "/plugin/u10001/dockerctl/index.html"
+            self.assertEqual(_raw_http_get(p, base_p, [("X-Xiaomi-LAN-Proxy-Token", "valid-lan-tok-2026")]), 403)
+            self.assertEqual(_raw_http_get(p, base_p, [("X-Xiaomi-Authenticated-User", "u10001"), ("X-Xiaomi-LAN-Proxy-Token", "valid-lan-tok-2026"), ("X-Xiaomi-LAN-Proxy-Token", "evil")]), 403)
+            self.assertEqual(_raw_http_get(p, base_p, [("X-Xiaomi-Authenticated-User", "u10001"), ("X-Xiaomi-LAN-Proxy-Token", "valid-lan-tok-2026")]), 200)
 
     def test_https_lan_listener_cert_lifecycle_and_shared_security_state(self) -> None:
         unit_text = (REPO_ROOT / "adapters/hub-store/xiaomi-plugin-hub.service").read_text(encoding="utf-8")
@@ -1141,35 +1266,29 @@ class HubServerTest(unittest.TestCase):
             (pool_mount / "u10001/data/Photos").mkdir(parents=True, exist_ok=True)
             cloud_gw = _LoopbackCloudGateway()
 
-            with self.subTest("in_process_session_token_plugins_ui_closures"):
+            with self.subTest("in_process_session_token_plugins_ui_closures"), ExitStack() as stack:
                 servers = [
-                    ("dockerctl", DockerCtlHTTPServer(("127.0.0.1", 0), backend=DockerCtlBackend(state_dir=work / "dk-st", compose_dir=work / "dk-cp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda a, _t=5.0: (0, "", "")), ui_dir=REPO_ROOT / "adapters/dockerctl/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Dockerctl-Session", "/api/overview", "/api/containers/action"),
-                    ("pcbackup", PcBackupHTTPServer(("127.0.0.1", 0), backend=PcBackupBackend(state_dir=work / "pcb-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/pcbackup/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Pcbackup-Session", "/api/status", "/api/jobs"),
-                    ("webdav", WebdavHTTPServer(("127.0.0.1", 0), backend=WebdavBackend(state_dir=work / "wd-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/webdav/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Webdav-Session", "/api/status", "/api/tasks"),
-                    ("qbittorrent", DownloadHTTPServer(("127.0.0.1", 0), backend=DownloadBackend(provider_id="qbittorrent", state_dir=work / "qb-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/qbittorrent/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Qbittorrent-Session", "/api/status?filter=all", "/api/tasks"),
-                    ("motrix", DownloadHTTPServer(("127.0.0.1", 0), backend=DownloadBackend(provider_id="motrix", state_dir=work / "mx-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/motrix/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Motrix-Session", "/api/status?filter=all", "/api/tasks"),
-                    ("115sync", CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="115sync", state_dir=work / "115-st", pool_mount=pool_mount, owner_id="u10001", gateway=cloud_gw), ui_dir=REPO_ROOT / "adapters/115sync/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-115sync-Session", "/api/status", "/api/appid/verify"),
-                    ("aliyundrivesync", CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="aliyundrivesync", state_dir=work / "ali-st", pool_mount=pool_mount, owner_id="u10001", gateway=cloud_gw), ui_dir=REPO_ROOT / "adapters/aliyundrivesync/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Aliyundrivesync-Session", "/api/status", "/api/appid/verify"),
+                    ("dockerctl", self._start_managed_plugin_server(stack, make_reporter=lambda: HubNotificationReporter("dockerctl", "Docker 控制台", enabled=False), make_backend=lambda rep: DockerCtlBackend(state_dir=work / "dk-st", compose_dir=work / "dk-cp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda a, _t=5.0: (0, "", ""), notification_reporter=rep), make_server=lambda be: DockerCtlHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/dockerctl/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Dockerctl-Session", "/api/overview", "/api/containers/action"),
+                    ("pcbackup", self._start_managed_plugin_server(stack, make_backend=lambda _rep: PcBackupBackend(state_dir=work / "pcb-st", pool_mount=pool_mount, owner_id="u10001"), make_server=lambda be: PcBackupHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/pcbackup/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Pcbackup-Session", "/api/status", "/api/jobs"),
+                    ("webdav", self._start_managed_plugin_server(stack, make_backend=lambda _rep: WebdavBackend(state_dir=work / "wd-st", pool_mount=pool_mount, owner_id="u10001"), make_server=lambda be: WebdavHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/webdav/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Webdav-Session", "/api/status", "/api/tasks"),
+                    ("qbittorrent", self._start_managed_plugin_server(stack, make_reporter=lambda: HubNotificationReporter("qbittorrent", "qBittorrent", enabled=False), make_backend=lambda rep: DownloadBackend(provider_id="qbittorrent", state_dir=work / "qb-st", pool_mount=pool_mount, owner_id="u10001", notification_reporter=rep), make_server=lambda be: DownloadHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/qbittorrent/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Qbittorrent-Session", "/api/status?filter=all", "/api/tasks"),
+                    ("motrix", self._start_managed_plugin_server(stack, make_reporter=lambda: HubNotificationReporter("motrix", "Motrix", enabled=False), make_backend=lambda rep: DownloadBackend(provider_id="motrix", state_dir=work / "mx-st", pool_mount=pool_mount, owner_id="u10001", notification_reporter=rep), make_server=lambda be: DownloadHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/motrix/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Motrix-Session", "/api/status?filter=all", "/api/tasks"),
+                    ("115sync", self._start_managed_plugin_server(stack, make_backend=lambda _rep: CloudSyncBackend(provider_id="115sync", state_dir=work / "115-st", pool_mount=pool_mount, owner_id="u10001", gateway=cloud_gw), make_server=lambda be: CloudSyncHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/115sync/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-115sync-Session", "/api/status", "/api/appid/verify"),
+                    ("aliyundrivesync", self._start_managed_plugin_server(stack, make_backend=lambda _rep: CloudSyncBackend(provider_id="aliyundrivesync", state_dir=work / "ali-st", pool_mount=pool_mount, owner_id="u10001", gateway=cloud_gw), make_server=lambda be: CloudSyncHTTPServer(("127.0.0.1", 0), backend=be, ui_dir=REPO_ROOT / "adapters/aliyundrivesync/ui", user_id="u10001", dev=False, trusted_proxy=True)), "X-Aliyundrivesync-Session", "/api/status", "/api/appid/verify"),
                 ]
-                for _, s, _, _, _ in servers:
-                    start_test_server(s)
-                try:
-                    mtls = {"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=u10001"}
-                    for pid, s, sess_hdr, read_ep, write_ep in servers:
-                        p = s.server_address[1]
-                        base = f"http://127.0.0.1:{p}/plugin/u10001/{pid}"
-                        with urllib.request.urlopen(urllib.request.Request(f"{base}/index.html", headers=mtls), timeout=5) as r:
-                            self.assertIn("script-src 'self'", r.headers.get("Content-Security-Policy", ""))
-                            html = r.read().decode("utf-8")
-                        csrf = re.search(r'name="csrf-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
-                        sess = re.search(r'name="session-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
-                        st_r, doc_r, _ = json_request(urllib.request.urlopen, f"{base}{read_ep}", headers={**mtls, sess_hdr: sess})
-                        self.assertEqual((st_r, doc_r["ok"]), (200, True))
-                        self.assertEqual(json_request(urllib.request.urlopen, f"{base}{write_ep}", {}, headers={**mtls, sess_hdr: sess})[0], 403)
-                        self.assertEqual(json_request(urllib.request.urlopen, f"{base}{write_ep}", {}, headers={**mtls, sess_hdr: sess, "X-CSRF-Token": csrf})[0], 400, pid)
-                finally:
-                    for _, s, _, _, _ in servers:
-                        s.shutdown(); s.server_close()
+                mtls = {"X-Xiaomi-Client-Verify": "SUCCESS", "X-Xiaomi-Client-DN": "CN=u10001"}
+                for pid, s, sess_hdr, read_ep, write_ep in servers:
+                    p = s.server_address[1]
+                    base = f"http://127.0.0.1:{p}/plugin/u10001/{pid}"
+                    with urllib.request.urlopen(urllib.request.Request(f"{base}/index.html", headers=mtls), timeout=5) as r:
+                        self.assertIn("script-src 'self'", r.headers.get("Content-Security-Policy", ""))
+                        html = r.read().decode("utf-8")
+                    csrf = re.search(r'name="csrf-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
+                    sess = re.search(r'name="session-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
+                    st_r, doc_r, _ = json_request(urllib.request.urlopen, f"{base}{read_ep}", headers={**mtls, sess_hdr: sess})
+                    self.assertEqual((st_r, doc_r["ok"]), (200, True))
+                    self.assertEqual(json_request(urllib.request.urlopen, f"{base}{write_ep}", {}, headers={**mtls, sess_hdr: sess})[0], 403)
+                    self.assertEqual(json_request(urllib.request.urlopen, f"{base}{write_ep}", {}, headers={**mtls, sess_hdr: sess, "X-CSRF-Token": csrf})[0], 400, pid)
 
             if os.name == "posix":
                 with self.subTest("posix_installed_services_cgi_and_lan_cookie_proxy"):
