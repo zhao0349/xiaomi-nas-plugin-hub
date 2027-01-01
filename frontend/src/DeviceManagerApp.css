@@ -172,7 +172,7 @@
 .hg-chart-readout-val {
   font-size: 15px;
   font-weight: 700;
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
 }
 
 .hg-chart-readout-time {
@@ -241,7 +241,7 @@
 .hg-chart-popover-val {
   font-size: 15px;
   font-weight: 700;
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
   line-height: 1.3;
 }
 
