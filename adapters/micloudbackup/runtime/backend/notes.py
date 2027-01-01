@@ -28,7 +28,7 @@ from typing import Any
 from collections.abc import Callable
 
 from auth import MiCloudClient, MiCloudError, unwrap_api_payload
-from hub.services.xiaomi_e2ee import E2eeError, decrypt_e2ee_text, decrypt_e2ee_text_with_key, unwrap_record_key
+from hub.services.xiaomi_e2ee import E2eeError, decrypt_e2ee_text_with_key, unwrap_record_key
 from gallery import (
     ItemDeletedOnCloudError,
     TaskCancelledError,

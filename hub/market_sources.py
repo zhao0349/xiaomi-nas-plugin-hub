@@ -25,13 +25,10 @@ from .developer_mode import DeveloperModeStore
 from .installer import HubError
 from .manifest import MANIFEST_FORMAT_DECLARATIVE, load_verified_catalog
 from .mirror_transport import (
-    CNB_RAW_CATALOG,
-    CNB_REPOSITORY_URL,
     COMPAT_CATALOG_BRANCH,
     DECLARATIVE_CATALOG_BRANCH,
     DEFAULT_GITHUB_MIRROR_PREFIXES,
     GITHUB_RAW_CATALOG,
-    GITHUB_REPOSITORY_URL,
     _accepts_kw,
     official_raw_candidates,
     official_release_candidates,
