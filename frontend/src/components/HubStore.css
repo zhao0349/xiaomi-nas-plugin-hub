@@ -547,6 +547,15 @@
 }
 
 @media (max-width: 640px) {
+  .hg-toolbar-row {
+    gap: 8px;
+  }
+
+  .hg-toolbar-row > .hg-segmented-picker {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
   .hg-plugin-grid {
     grid-template-columns: minmax(0, 1fr);
   }

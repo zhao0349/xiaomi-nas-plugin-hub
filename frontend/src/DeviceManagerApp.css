@@ -397,6 +397,11 @@
   .hg-chart-tabs {
     width: 100%;
   }
+
+  .hg-chart-tabs > .hg-segmented-picker {
+    flex: 1 1 100%;
+    width: 100%;
+  }
 }
 
 @media (max-width: 480px) {

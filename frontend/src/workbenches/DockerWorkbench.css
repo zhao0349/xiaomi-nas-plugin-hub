@@ -148,6 +148,58 @@
   font-weight: 600;
 }
 
+.hg-compose-stacks-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hg-compose-stack-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hg-compose-stack-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-glass-1);
+  border: 1px solid var(--border-hairline);
+}
+
+.hg-compose-stack-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.hg-compose-stack-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hg-compose-stack-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.hg-compose-stack-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
 @media (max-width: 960px) {
   .hg-docker-container-row {
     grid-template-columns: minmax(0, 1fr) 176px;
@@ -167,5 +219,11 @@
 
   .hg-docker-container-col-policy {
     max-width: none;
+  }
+
+  .hg-compose-stack-actions .hg-btn-sm {
+    min-height: 44px;
+    height: auto;
+    padding: 0 12px;
   }
 }
