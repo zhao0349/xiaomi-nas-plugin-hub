@@ -748,6 +748,75 @@ def verify_update_check_focus(cdp: CDPClient, wait_u, press) -> None:
     cdp.eval_js("document.querySelector('button[aria-label=关闭更新中心]').click()")
 
 
+STRICT_FLAG_KEYS: tuple[str, ...] = (
+    "iframeSingleTopbarVerified",
+    "iframeWorkbenchReturnClosed",
+    "nestedEscapeSingleLayerDismissal",
+    "hubMoreMenuVerified",
+    "desktopMicroAppScrollVerified",
+    "chartPopoverVerified",
+    "modalBlurAndZeroJitterVerified",
+    "folderBrowserHierarchyVerified",
+    "downloadNatCheckboxVerified",
+    "pcbackupCompanionAndPairingVerified",
+    "glassButtonsVerified",
+    "springSliderVerified",
+    "officialMonitorVerified",
+    "semanticCapacityCopyVerified",
+    "noWaitingRateCopyVerified",
+    "dockerVolumesNetworksVerified",
+    "webdavEditConnVerified",
+    "webdavAutoCompletionVerified",
+    "downloadErrorStateVerified",
+    "nvrWorkbenchVerified",
+    "pluginBrandIconsVerified",
+    "lanAuthCardWidthVerified",
+    "sliderNoOverflowVerified",
+    "pluginInfoStorageVerified",
+    "pinnedIndicatorAndToastVerified",
+    "mobileDockerImagesWrapVerified",
+    "mobileDownloadWrapVerified",
+    "mobilePickerFullscreenVerified",
+)
+
+
+def _has_strict_failure(summary: dict[str, Any]) -> bool:
+    captures = summary.get("captures") or []
+    return bool(
+        not all(summary.get(flag) for flag in STRICT_FLAG_KEYS)
+        or summary.get("consoleErrors")
+        or summary.get("pageErrors")
+        or summary.get("innerCheckFailures")
+        or any(
+            int(c["audit"].get("horizontalOverflowPx", 0)) > 0
+            or c["audit"].get("unlabeledControls")
+            or c["audit"].get("clippedButtons")
+            or c["audit"].get("contrastWarnings")
+            for c in captures
+        )
+    )
+
+
+def _capture_diagnostic_screenshot_if_needed(
+    cdp: Any,
+    output_dir: Path,
+    summary: dict[str, Any],
+    *,
+    capture_screenshots: bool,
+) -> Path | None:
+    if capture_screenshots or not _has_strict_failure(summary):
+        return None
+    if any(c.get("screenshot") for c in summary.get("captures") or []):
+        return None
+    diag_path = output_dir / "failure_strict.png"
+    try:
+        cdp.screenshot(diag_path, full_page=False)
+        summary["failureScreenshot"] = str(diag_path)
+        return diag_path
+    except Exception:
+        return None
+
+
 def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
     dm_mod, chrome_bin = _load_devicemanager_module(), find_chromium_binary()
@@ -1818,6 +1887,12 @@ def run_walkthrough(output_dir: Path, capture_screenshots: bool = False) -> dict
                 "innerCheckFailures": inner_failures,
                 "captures": captures,
             }
+            _capture_diagnostic_screenshot_if_needed(
+                cdp,
+                output_dir,
+                summary,
+                capture_screenshots=capture_screenshots,
+            )
             (output_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
             return summary
         except Exception:
@@ -1890,37 +1965,7 @@ def main() -> int:
         "innerCheckFailures": in_fail,
         "summaryFile": str(args.output_dir / "summary.json"),
     }, ensure_ascii=False, indent=2))
-    strict_flags = (
-        summary["iframeSingleTopbarVerified"],
-        summary["iframeWorkbenchReturnClosed"],
-        summary["nestedEscapeSingleLayerDismissal"],
-        summary["hubMoreMenuVerified"],
-        summary["desktopMicroAppScrollVerified"],
-        summary["chartPopoverVerified"],
-        summary["modalBlurAndZeroJitterVerified"],
-        summary["folderBrowserHierarchyVerified"],
-        summary["downloadNatCheckboxVerified"],
-        summary["pcbackupCompanionAndPairingVerified"],
-        summary["glassButtonsVerified"],
-        summary["springSliderVerified"],
-        summary["officialMonitorVerified"],
-        summary["semanticCapacityCopyVerified"],
-        summary["noWaitingRateCopyVerified"],
-        summary["dockerVolumesNetworksVerified"],
-        summary["webdavEditConnVerified"],
-        summary["webdavAutoCompletionVerified"],
-        summary["downloadErrorStateVerified"],
-        summary["nvrWorkbenchVerified"],
-        summary["pluginBrandIconsVerified"],
-        summary["lanAuthCardWidthVerified"],
-        summary["sliderNoOverflowVerified"],
-        summary["pluginInfoStorageVerified"],
-        summary["pinnedIndicatorAndToastVerified"],
-        summary["mobileDockerImagesWrapVerified"],
-        summary["mobileDownloadWrapVerified"],
-        summary["mobilePickerFullscreenVerified"],
-    )
-    if args.strict and (not all(strict_flags) or summary["consoleErrors"] or summary["pageErrors"] or ov > 0 or un > 0 or cl > 0 or cw > 0 or in_fail):
+    if args.strict and _has_strict_failure(summary):
         return 1
     return 0
 

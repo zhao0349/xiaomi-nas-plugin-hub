@@ -2,6 +2,7 @@
 """Synthetic component keyboard and scroll regression checks for the frontend gate."""
 from __future__ import annotations
 
+from contextlib import ExitStack
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1277,97 +1278,103 @@ class _QuietFixtureHandler(SimpleHTTPRequestHandler):
         return
 
 
+def _terminate_process(proc: subprocess.Popen[bytes], timeout: float = 5.0) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        finally:
+            proc.wait(timeout=timeout)
+    except ProcessLookupError:
+        pass
+
+
 def run_standalone(repo_root: Path = REPO_ROOT) -> None:
     """Launch headless Chromium, serve the bundled picker fixture, and run all checks."""
     chrome_bin = find_chromium_binary()
-    with tempfile.TemporaryDirectory(prefix='picker-interactions-') as tmp:
-        root = Path(tmp)
+    with ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='picker-interactions-')))
         fixtures = root / 'ui-fixtures'
         fixtures.mkdir()
         fixture_srv = ThreadingHTTPServer(
             ('127.0.0.1', 0),
             partial(_QuietFixtureHandler, directory=str(fixtures)),
         )
-        threading.Thread(target=fixture_srv.serve_forever, daemon=True).start()
+        stack.callback(fixture_srv.server_close)
+        server_thread = threading.Thread(target=fixture_srv.serve_forever, daemon=True)
+        server_thread.start()
+        stack.callback(server_thread.join, 5.0)
+        stack.callback(fixture_srv.shutdown)
         fixture_origin = f'http://127.0.0.1:{fixture_srv.server_port}'
 
-        proc: subprocess.Popen[bytes] | None = None
         ws_url = ''
-        try:
-            for idx in range(2):
-                prof = root / f'chrome-prof-{idx}'
-                prof.mkdir(parents=True, exist_ok=True)
-                proc = subprocess.Popen(
-                    [
-                        chrome_bin,
-                        '--headless=new',
-                        '--remote-debugging-port=0',
-                        '--remote-allow-origins=*',
-                        f'--user-data-dir={prof}',
-                        '--no-first-run',
-                        '--no-default-browser-check',
-                        '--disable-background-networking',
-                        '--disable-dev-shm-usage',
-                        '--password-store=basic',
-                        '--use-mock-keychain',
-                        '--disable-sync',
-                        '--disable-extensions',
-                        '--disable-gpu',
-                        '--no-sandbox',
-                        '--hide-scrollbars',
-                        'about:blank',
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                port_f, dl, cdp_p = prof / 'DevToolsActivePort', time.time() + 45.0, None
-                while time.time() < dl and proc.poll() is None:
-                    if cdp_p is None and port_f.is_file():
-                        lines = port_f.read_text(encoding='utf-8').splitlines()
-                        cdp_p = int(lines[0].strip()) if lines and lines[0].strip().isdigit() else None
-                    if cdp_p is not None:
-                        try:
-                            with _NO_PROXY_OPEN(f'http://127.0.0.1:{cdp_p}/json/list', timeout=2.0) as r:
-                                pts = [
-                                    t
-                                    for t in json.loads(r.read().decode('utf-8'))
-                                    if t.get('type') == 'page' and t.get('webSocketDebuggerUrl')
-                                ]
-                                if pts:
-                                    ws_url = str(pts[0]['webSocketDebuggerUrl'])
-                                    break
-                        except Exception:
-                            pass
-                    time.sleep(0.05)
-                if ws_url:
-                    break
-                proc.terminate()
-                proc.wait(timeout=5)
-            if not ws_url or proc is None:
-                raise RuntimeError('Timed out waiting for headless Chromium CDP target')
+        for idx in range(2):
+            prof = root / f'chrome-prof-{idx}'
+            prof.mkdir(parents=True, exist_ok=True)
+            proc = subprocess.Popen(
+                [
+                    chrome_bin,
+                    '--headless=new',
+                    '--remote-debugging-port=0',
+                    '--remote-allow-origins=*',
+                    f'--user-data-dir={prof}',
+                    '--no-first-run',
+                    '--no-default-browser-check',
+                    '--disable-background-networking',
+                    '--disable-dev-shm-usage',
+                    '--password-store=basic',
+                    '--use-mock-keychain',
+                    '--disable-sync',
+                    '--disable-extensions',
+                    '--disable-gpu',
+                    '--no-sandbox',
+                    '--hide-scrollbars',
+                    'about:blank',
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            stack.callback(_terminate_process, proc)
+            port_f, dl, cdp_p = prof / 'DevToolsActivePort', time.time() + 45.0, None
+            while time.time() < dl and proc.poll() is None:
+                if cdp_p is None and port_f.is_file():
+                    lines = port_f.read_text(encoding='utf-8').splitlines()
+                    cdp_p = int(lines[0].strip()) if lines and lines[0].strip().isdigit() else None
+                if cdp_p is not None:
+                    try:
+                        with _NO_PROXY_OPEN(f'http://127.0.0.1:{cdp_p}/json/list', timeout=2.0) as r:
+                            pts = [
+                                t
+                                for t in json.loads(r.read().decode('utf-8'))
+                                if t.get('type') == 'page' and t.get('webSocketDebuggerUrl')
+                            ]
+                            if pts:
+                                ws_url = str(pts[0]['webSocketDebuggerUrl'])
+                                break
+                    except Exception:
+                        pass
+                time.sleep(0.05)
+            if ws_url:
+                break
+            _terminate_process(proc)
+        if not ws_url:
+            raise RuntimeError('Timed out waiting for headless Chromium CDP target')
 
-            cdp = CDPClient(ws_url)
-            try:
-                cdp.call('Page.enable')
-                cdp.call('Runtime.enable')
-                cdp.call('DOM.enable')
-                check_picker_interactions(cdp, repo_root, fixtures / 'picker', f'{fixture_origin}/picker')
-                if cdp.console_errors or cdp.page_errors:
-                    raise AssertionError(
-                        f'Picker interactions reported browser errors: '
-                        f'console={cdp.console_errors!r}, page={cdp.page_errors!r}'
-                    )
-            finally:
-                cdp.close()
-        finally:
-            if proc is not None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-            fixture_srv.shutdown()
-            fixture_srv.server_close()
+        cdp = CDPClient(ws_url)
+        stack.callback(cdp.close)
+        cdp.call('Page.enable')
+        cdp.call('Runtime.enable')
+        cdp.call('DOM.enable')
+        check_picker_interactions(cdp, repo_root, fixtures / 'picker', f'{fixture_origin}/picker')
+        if cdp.console_errors or cdp.page_errors:
+            raise AssertionError(
+                f'Picker interactions reported browser errors: '
+                f'console={cdp.console_errors!r}, page={cdp.page_errors!r}'
+            )
 
 
 def main() -> int:
