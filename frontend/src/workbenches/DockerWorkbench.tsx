@@ -31,10 +31,8 @@ import {
   normalizeDockerComposeEnginePayload,
   normalizeDockerContainersList,
   normalizeDockerImagesList,
-  normalizeDockerNetworksPayload,
   normalizeDockerOverviewPayload,
   normalizeDockerPendingContainerUpgrades,
-  normalizeDockerVolumesPayload,
   parseHostPrivilegeConfirmPayload,
   resolveDockerTabRefreshScope,
   sortDockerImages,
@@ -45,17 +43,22 @@ import {
   type DockerImageItem,
   type DockerImageSortOrder,
   type DockerLiveSnapshotSeed,
-  type DockerNetworkItem,
   type DockerPendingContainerUpgradeItem,
   type DockerRestartPolicy,
   type DockerUnconfirmedComposeDeploymentItem,
-  type DockerVolumeItem,
 } from './docker/model';
+import {
+  normalizeDockerNetworksPayload,
+  normalizeDockerVolumesPayload,
+  type DockerNetworkItem,
+  type DockerVolumeItem,
+} from './docker/topologyModel';
 import { ContainersTab } from './docker/ContainersTab';
 import { ImagesTab } from './docker/ImagesTab';
 import { ComposeTab } from './docker/ComposeTab';
 import { VolumesTab } from './docker/VolumesTab';
-import { HostPrivilegeModals, useHostPrivilegeWorkflow } from './docker/HostPrivilegeModals';
+import { HostPrivilegeModals } from './docker/HostPrivilegeModals';
+import { useHostPrivilegeWorkflow } from './docker/useHostPrivilegeWorkflow';
 import { TopologyModals, useTopologyModals } from './docker/TopologyModals';
 import {
   ContainerActionModals,

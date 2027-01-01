@@ -8,9 +8,11 @@ import {
   type DockerHostPrivilegeStatus,
   type DockerImageItem,
   type DockerImageSortOrder,
-  type DockerNetworkItem,
-  type DockerVolumeItem,
 } from '../../../frontend/src/workbenches/docker/model';
+import type {
+  DockerNetworkItem,
+  DockerVolumeItem,
+} from '../../../frontend/src/workbenches/docker/topologyModel';
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
 
 export class DockerMock implements DemoEndpointHandler {

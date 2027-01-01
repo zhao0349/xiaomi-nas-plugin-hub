@@ -4,7 +4,7 @@ import type {
   DockerNetworkItem,
   DockerTopologyRemoveTarget,
   DockerVolumeItem,
-} from './model';
+} from './topologyModel';
 
 export interface VolumesTabProps {
   volumes: DockerVolumeItem[];

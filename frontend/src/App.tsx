@@ -58,7 +58,8 @@ import { HubAuthView } from './hub/HubAuthView';
 import { useWebApps } from './hub/useWebApps';
 import { useUpdateCenter } from './hub/useUpdateCenter';
 import { HubUpdateCenterModals } from './hub/HubUpdateCenterModals';
-import { HubStackedModals, useHubStackedModals } from './hub/HubStackedModals';
+import { HubStackedModals } from './hub/HubStackedModals';
+import { useHubStackedModals } from './hub/useHubStackedModals';
 
 declare global {
   interface Window {

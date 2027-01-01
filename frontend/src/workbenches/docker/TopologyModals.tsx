@@ -15,7 +15,7 @@ import {
   type DockerNetworkItem,
   type DockerTopologyRemoveTarget,
   type DockerVolumeItem,
-} from './model';
+} from './topologyModel';
 
 export interface UseTopologyModalsOptions {
   mutationBusy: boolean;

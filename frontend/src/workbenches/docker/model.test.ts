@@ -12,7 +12,6 @@ import {
   HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
   HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
   HOST_PRIVILEGE_RISK_ACK_TEXT,
-  buildDockerNetworkRemovePayload,
   buildHostPrivilegeChallengeTriplet,
   canSubmitHostPrivilegeRequest,
   canSubmitHostPrivilegeRevoke,
@@ -27,9 +26,7 @@ import {
   normalizeDockerHostPrivilegeChallenge,
   normalizeDockerHostPrivilegePayload,
   normalizeDockerImagesList,
-  normalizeDockerNetworksPayload,
   normalizeDockerOverviewPayload,
-  normalizeDockerVolumesPayload,
   parseContainerUpgradeConfirmPayload,
   parseHostPrivilegeConfirmPayload,
   resolveDockerContainerRemoveEligibility,
@@ -37,9 +34,14 @@ import {
   resolveDockerContainersEmptyState,
   resolveDockerTabRefreshScope,
   sortDockerImages,
+} from './model.ts';
+import {
+  buildDockerNetworkRemovePayload,
+  normalizeDockerNetworksPayload,
+  normalizeDockerVolumesPayload,
   validateDockerNetworkCreateInput,
   validateDockerVolumeCreateName,
-} from './model.ts';
+} from './topologyModel.ts';
 import { computeScrollTargetTop } from '../../lib/pluginWorkbenches.ts';
 import { HostPrivilegeModals } from './HostPrivilegeModals.tsx';
 import { DockerWorkbench } from '../DockerWorkbench.tsx';
