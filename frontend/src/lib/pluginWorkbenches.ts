@@ -2176,7 +2176,71 @@ export function sortDockerImages(
 // ============================================================================
 
 export const PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE =
-  '单向非破坏增量备份：Windows 本机删文件、磁盘离线或撤销授权均不会删除 NAS 上已提交的历史备份。需恢复文件时，可直接通过小米 NAS 客户端或局域网 SMB 打开对应 NAS 目标目录按原目录结构复制取回。';
+  '单向非破坏增量备份：Windows 本机删文件、磁盘离线或撤销授权均不会删除 NAS 上已提交的历史备份。开启历史版本后，可在下方任务卡片中直接点击「浏览与恢复」查看历史版本与已删除文件并下载或恢复到 NAS 目录，也可通过小米 NAS 客户端或局域网 SMB 访问。';
+
+export type PcBackupRetentionMode = 'off' | 'count' | 'days';
+
+export interface PcBackupRetentionPolicy {
+  mode: PcBackupRetentionMode;
+  maxVersions: number;
+  retentionDays: number;
+}
+
+export const DEFAULT_PCBACKUP_RETENTION_POLICY: PcBackupRetentionPolicy = {
+  mode: 'off',
+  maxVersions: 10,
+  retentionDays: 30,
+};
+
+export const PCBACKUP_RETENTION_MODE_OPTIONS: readonly AdaptivePickerOption<PcBackupRetentionMode>[] = [
+  { value: 'off', label: '关闭历史版本', description: '默认关闭；仅保留最新镜像，不额外归档修改前版本（停用时不会清理已有历史）' },
+  { value: 'count', label: '按版本数量保留', description: '每个文件保留最近 N 个历史版本' },
+  { value: 'days', label: '按保留天数保留', description: '自动保留最近 N 天内的所有历史版本' },
+];
+
+export function formatPcBackupRetentionLabel(policy?: PcBackupRetentionPolicy | null): string {
+  if (!policy || policy.mode === 'off') {
+    return '未开启历史版本';
+  }
+  if (policy.mode === 'count') {
+    return `保留最近 ${Math.max(1, Math.round(policy.maxVersions || 10))} 个历史版本`;
+  }
+  return `保留 ${Math.max(1, Math.round(policy.retentionDays || 30))} 天内历史版本`;
+}
+
+export interface PcBackupBrowseEntry {
+  name: string;
+  relPath: string;
+  kind: 'dir' | 'file';
+  deleted: boolean;
+  size: number;
+  mtime: number;
+  versionCount: number;
+  latestVersionId?: string | null;
+}
+
+export interface PcBackupFileVersionItem {
+  versionId: string;
+  generation: number;
+  archivedAt: number;
+  size: number;
+  sha256: string;
+  reason: 'modified' | 'deleted' | 'pre_restore' | string;
+  available: boolean;
+}
+
+export interface PcBackupFileVersionsResponse {
+  ok?: boolean;
+  jobId: string;
+  relPath: string;
+  current: {
+    exists: boolean;
+    size: number;
+    mtime: number;
+    sha256: string;
+  };
+  versions: PcBackupFileVersionItem[];
+}
 
 export interface PcBackupAuthorizedSource {
   sourceId: string;
@@ -2258,6 +2322,11 @@ export interface PcBackupJobItem {
   nasTargetPath: string;
   schedule?: WebdavSchedule;
   scheduleLabel: string;
+  retentionPolicy?: PcBackupRetentionPolicy | null;
+  retentionLabel?: string;
+  versionArchiveBytes?: number;
+  versionArchiveBytesText?: string;
+  versionArchiveCount?: number;
   addedFiles: number;
   modifiedFiles: number;
   unchangedFiles: number;

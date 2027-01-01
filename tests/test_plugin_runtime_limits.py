@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from hub import diagnostics, log_utils
 from hub.download_bridge import sanitize_export_filename
+from hub.notification_reporter import HubNotificationReporter
 from hub.security import SecurityBoundaryError
 from hub.services import dockerctl_service as docker
 from hub.services import cloudsync_service as cloud
@@ -401,12 +402,14 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp); (p/"pool"/"u10001"/"data").mkdir(parents=True)
             for prov in ("motrix","qbittorrent"):
-                b = download.DownloadBackend(provider_id=prov,state_dir=p/prov,pool_mount=p/"pool",
-                                             owner_id="u10001",start_reconciler=False)
-                try:
+                with contextlib.ExitStack() as stack:
+                    rep = HubNotificationReporter(prov, "qBittorrent" if prov == "qbittorrent" else "Motrix", enabled=False)
+                    stack.callback(rep.close, timeout=2.0)
+                    b = download.DownloadBackend(provider_id=prov,state_dir=p/prov,pool_mount=p/"pool",
+                                                 owner_id="u10001",start_reconciler=False,
+                                                 notification_reporter=rep)
+                    stack.callback(b.close)
                     self.assertEqual(b.driver.host_data_root,b.sandbox.data_root)
-                finally:
-                    b.close()
 
     def test_revoking_nat_does_not_report_success_when_rule_remains(self):
         b=Mock()

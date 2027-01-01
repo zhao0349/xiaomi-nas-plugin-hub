@@ -173,6 +173,7 @@ import {
   createInitialWebdavTaskForm,
   measureDesktopPopoverContainerCoords,
   resolveDesktopPopoverFixedContainer,
+  DEFAULT_PCBACKUP_RETENTION_POLICY,
   DOCKER_RESTART_POLICY_OPTIONS,
   executeBatchDownloadSubmission,
   executeBulkDownloadActionBatches,
@@ -185,6 +186,7 @@ import {
   formatDownloadDeleteNotice,
   formatDownloadOrphanClearNotice,
   formatDownloadOrphanSummary,
+  formatPcBackupRetentionLabel,
   formatRemainingPairingSeconds,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
@@ -228,6 +230,7 @@ import {
   needsNewComposeDigestConfirmation,
   parseHostPrivilegeConfirmPayload,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
+  PCBACKUP_RETENTION_MODE_OPTIONS,
   pushTransientModalLayer,
   removeTransientModalLayer,
   resolveDockerContainerUpgradeEligibility,
@@ -1558,6 +1561,14 @@ test('PCBackup paired devices, authorized source selection, and phase presentati
   assert.equal(resolvePcBackupJobPresentation({ ...baseJob, serverConfirmedCompleted: true, phase: 'completed', status: 'completed' }).badgeTone, 'success');
   assert.equal(resolvePcBackupJobPresentation({ ...baseJob, localPaused: true }).badgeLabel, 'Windows 本机已暂停');
   assert.equal(resolvePcBackupJobPresentation({ ...baseJob, deviceRevoked: true }).badgeLabel, '设备已吊销');
+
+  assert.equal(DEFAULT_PCBACKUP_RETENTION_POLICY.mode, 'off');
+  assert.equal(PCBACKUP_RETENTION_MODE_OPTIONS.length, 3);
+  assert.equal(PCBACKUP_RETENTION_MODE_OPTIONS[0].value, 'off');
+  assert.equal(formatPcBackupRetentionLabel({ mode: 'off', maxVersions: 10, retentionDays: 30 }), '未开启历史版本');
+  assert.equal(formatPcBackupRetentionLabel({ mode: 'count', maxVersions: 8, retentionDays: 30 }), '保留最近 8 个历史版本');
+  assert.equal(formatPcBackupRetentionLabel({ mode: 'days', maxVersions: 10, retentionDays: 45 }), '保留 45 天内历史版本');
+  assert.equal(formatPcBackupRetentionLabel(undefined), '未开启历史版本');
 
   const pcbLiveHtml = renderToStaticMarkup(React.createElement(PcBackupWorkbench));
   assertNoDemoComparisonCopy(pcbLiveHtml, 'PcBackupWorkbench');
