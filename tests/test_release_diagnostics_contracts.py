@@ -5,6 +5,8 @@ import io
 import json
 from pathlib import Path
 import tempfile
+import threading
+import time
 import traceback
 import unittest
 from unittest.mock import patch
@@ -155,3 +157,72 @@ class ReleaseDiagnosticsTests(unittest.TestCase):
             if lazy:
                 result.close()
         self.assertEqual(closed, [True])
+
+    def test_parallel_smoke_worker_failure_raises_and_cleans_all_stage_dirs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            catalog = Path(tmp)
+            packages = []
+            for idx, plugin_id in enumerate(("alphaapp", "betaapp"), start=1):
+                bundle_name = f"{plugin_id}.zip"
+                manifest = {
+                    "schemaVersion": 1,
+                    "id": plugin_id,
+                    "name": f"Sample {idx}",
+                    "version": "1.0.0",
+                    "pluginId": 20000 + idx,
+                    "port": 19000 + idx,
+                    "paths": {
+                        "releaseRoot": f"/data/plugin/{plugin_id}",
+                        "uiKey": plugin_id,
+                        "iconName": f"{plugin_id}.icon",
+                    },
+                    "service": f"xmhub-{plugin_id}.service",
+                    "nginx": f"xmhub-{plugin_id}.conf",
+                    "healthPath": "/healthz",
+                    "entry": {"type": "unix-http"},
+                    "extension": {
+                        "author": "Test Author",
+                        "source": f"https://example.com/{plugin_id}",
+                        "license": "MIT",
+                        "minHubVersion": "1.6.0",
+                        "architecture": "any",
+                    },
+                    "registry": {"frontend": {"desc": "Test extension"}, "info": {}},
+                }
+                with zipfile.ZipFile(catalog / bundle_name, "w") as zf:
+                    zf.writestr("manifest.json", json.dumps(manifest))
+                packages.append({"id": plugin_id, "version": "1.0.0", "bundle": bundle_name})
+
+            metadata = {
+                "catalog_dir": catalog,
+                "expected_fp": "fixture",
+                "recorded_sums": {},
+                "packages": packages,
+            }
+            lock = threading.Lock()
+            barrier = threading.Barrier(2, timeout=5)
+            seen_stages: list[Path] = []
+            peer_stage_alive_during_work = False
+
+            def fake_smoke(stage: Path, bundle_name: str, repo_root: Path | None, *, entry: str = "server.py") -> None:
+                nonlocal peer_stage_alive_during_work
+                with lock:
+                    seen_stages.append(stage)
+                barrier.wait()
+                if bundle_name == "alphaapp.zip":
+                    raise VerificationError("synthetic smoke failure in alphaapp.zip")
+                time.sleep(0.05)
+                peer_stage_alive_during_work = stage.is_dir()
+
+            with (
+                patch("scripts.verify_release.os.cpu_count", return_value=2),
+                patch("scripts.verify_release.verify_catalog_integrity", return_value=metadata),
+                patch("scripts.verify_release._smoke_verify_vendored_runtime", side_effect=fake_smoke),
+            ):
+                with self.assertRaisesRegex(VerificationError, "synthetic smoke failure in alphaapp.zip"):
+                    verify_release_catalog(catalog, repo_root=None)
+
+            self.assertEqual(len(seen_stages), 2)
+            self.assertTrue(peer_stage_alive_during_work)
+            for stage in seen_stages:
+                self.assertFalse(stage.exists(), f"temporary stage directory was not cleaned up: {stage}")

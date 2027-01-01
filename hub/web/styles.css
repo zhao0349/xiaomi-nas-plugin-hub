@@ -1409,6 +1409,39 @@ main.hg-main:focus:not(:focus-visible) {
   font-weight: 600;
 }
 
+.hg-segmented-wrap.is-equal {
+  display: flex;
+  width: 100%;
+}
+
+.hg-segmented.is-equal {
+  display: grid;
+  grid-template-columns: repeat(var(--hg-segmented-cols, 2), minmax(0, 1fr));
+  align-items: stretch;
+  width: 100%;
+  overflow-x: visible;
+}
+
+.hg-segmented.is-equal .hg-segmented-item {
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 40px;
+  padding: 6px 12px;
+  justify-content: center;
+  text-align: center;
+  white-space: normal;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 480px) {
+  .hg-segmented.is-equal.is-wrap-compact {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* ============================================================================
  * Search Box (§2.5)
  * ============================================================================ */
@@ -2366,6 +2399,16 @@ main.hg-main:focus:not(:focus-visible) {
   color: var(--status-danger-text);
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+.hg-scrollable-region:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.hg-scrollable-region:focus-visible {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: var(--focus-outline-offset, 2px);
+  border-radius: 6px;
 }
 
 .hg-inline-alert-row {
@@ -6625,12 +6668,21 @@ html {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
   padding: 10px 14px;
   border-radius: 12px;
   background: var(--surface-recessed);
   border: 1px solid var(--border-hairline);
   font-size: 12.5px;
   color: var(--text-secondary);
+}
+
+.hg-nvr-notice-box > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .hg-nvr-guide-step {
@@ -7563,6 +7615,15 @@ html {
   color: var(--text-muted);
 }
 
+.hg-notif-popover-foot {
+  padding: 7px 2px 0;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
 .hg-notif-item {
   padding: 10px 12px;
   gap: 7px;
@@ -8406,7 +8467,7 @@ html {
 }
 
 .hg-diagnostics-controls {
-  align-items: flex-start;
+  align-items: center;
 }
 
 .hg-diagnostics-controls-main {
@@ -8422,7 +8483,7 @@ html {
   flex-wrap: wrap;
   align-items: center;
   gap: 6px 8px;
-  padding-left: 26px;
+  padding-left: 0;
 }
 
 .hg-diagnostics-window-label {
@@ -8464,6 +8525,12 @@ html {
 .hg-diag-window-btn[aria-disabled="true"] {
   opacity: 0.48;
   cursor: not-allowed;
+}
+
+.hg-diagnostics-export-hint {
+  flex-basis: 100%;
+  font-size: 12px;
+  color: var(--text-secondary);
 }
 
 .hg-diagnostics-window-hint {
@@ -8674,6 +8741,82 @@ html {
 }
 .hg-diag-settings-body {
   margin-top: 8px;
+}
+
+.hg-diag-disclosures {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hg-diag-disclosure {
+  display: flex;
+  flex-direction: column;
+}
+
+.hg-diag-disclosure-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  padding: 4px 6px;
+  margin-left: -6px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+
+.hg-diag-disclosure-summary::-webkit-details-marker {
+  display: none;
+}
+
+.hg-diag-disclosure-summary::before {
+  content: '▸';
+  display: inline-block;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--text-muted);
+  transition: transform 0.15s ease;
+}
+
+.hg-diag-disclosure[open] > .hg-diag-disclosure-summary::before {
+  transform: rotate(90deg);
+}
+
+.hg-diag-disclosure-summary:hover {
+  color: var(--text-primary);
+  background: var(--surface-recessed);
+}
+
+.hg-diag-disclosure-summary:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.hg-diag-disclosure > .hg-diag-view-filters {
+  margin-top: 8px;
+}
+
+.hg-diag-tech-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--surface-recessed);
+}
+
+.hg-diag-tech-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 /* Hub-only custom Docker / local Web app cards & wizard styles */

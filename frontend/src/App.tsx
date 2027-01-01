@@ -3095,6 +3095,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                 snapshot={diagnosticsSnapshot}
                 onQueryChange={changeDiagnosticsQuery}
                 requestLogSettings={requestLogSettings}
+                onCopyJson={() => void handleCopyDiagnostics()}
               />
             );
           }
@@ -3610,15 +3611,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   onClick={onRequestClose}
                 >
                   关闭
-                </button>
-                <button
-                  type="button"
-                  className="hg-btn hg-btn-glass"
-                  disabled={diagnosticsLoading || diagnosticsDownloading || !diagnosticsSnapshot}
-                  onClick={() => void handleCopyDiagnostics()}
-                >
-                  <HyperGlassIcon name="copy" size={15} />
-                  <span>复制当前页 JSON</span>
                 </button>
                 <button
                   type="button"
