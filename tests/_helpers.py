@@ -6,8 +6,10 @@ import atexit
 import contextlib
 import http.client
 import json
+import os
 import shutil
 import socket
+import stat
 import tempfile
 import threading
 import urllib.error
@@ -30,6 +32,24 @@ def start_test_server(server: BaseServer) -> None:
     threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
 
 
+def _mark_tree_files_read_only(root: Path) -> None:
+    """Prevent accidental in-place writes to process-cached catalog fixtures on POSIX."""
+    if os.name != "posix":
+        return
+    for path in root.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            path.chmod(path.stat().st_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+
+
+def _ensure_tree_files_writable(root: Path) -> None:
+    """Restore owner write permission on copied catalog files so tests can tamper safely."""
+    if os.name != "posix":
+        return
+    for path in root.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            path.chmod(path.stat().st_mode | stat.S_IWUSR)
+
+
 @cache
 def full_catalog_fixture() -> tuple[Path, Path, Path]:
     """Build the read-only offline catalog once per test process. Copy it before tampering."""
@@ -42,6 +62,7 @@ def full_catalog_fixture() -> tuple[Path, Path, Path]:
     signing_key = base / "keys" / "signing.pem"
     build_catalog(catalog, signing_key, create_key=True, allow_missing_rclone=True,
                   allow_missing_mibee_nvr=True, allow_missing_songloft=True)
+    _mark_tree_files_read_only(catalog)
     return catalog, catalog / "repository-public.pem", signing_key
 
 
@@ -66,12 +87,14 @@ def full_declarative_catalog_fixture(release_tag: str | None = "plugins-v2") -> 
         allow_missing_songloft=True,
         manifest_format=MANIFEST_FORMAT_DECLARATIVE,
     )
+    _mark_tree_files_read_only(catalog)
     return catalog, catalog / "repository-public.pem", signing_key
 
 
 def copy_catalog_fixture(src: Path, dest: Path) -> Path:
     """Copy a cached read-only catalog directory into an isolated writable directory before tampering."""
     shutil.copytree(src, dest)
+    _ensure_tree_files_writable(dest)
     return dest
 
 

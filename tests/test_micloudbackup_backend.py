@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -34,9 +35,6 @@ from hub.services import xiaomi_e2ee as e2ee
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BACKEND_DIR = REPO_ROOT / "adapters" / "micloudbackup" / "runtime" / "backend"
-# Test-only SQLite optimization: avoid per-commit fsync stalls in offline fixtures
-# without altering AccountLedger's production PRAGMA synchronous=NORMAL default.
-os.environ.setdefault("MICLOUDBACKUP_TEST_FAST_SQLITE", "1")
 
 
 def _load_mcb_modules() -> tuple[Any, ...]:
@@ -71,11 +69,47 @@ auth, exif, paths, xmp, audio_meta, ledger, gallery, recorder, mipush, service, 
 from hub.security import DataPoolSandbox, SecurityBoundaryError  # noqa: E402
 
 
+class _FastSqliteCursor(sqlite3.Cursor):
+    def execute(self, sql: str, *args: Any, **kwargs: Any):
+        if sql.strip().upper() == "PRAGMA SYNCHRONOUS=NORMAL;":
+            return super().execute("PRAGMA synchronous=OFF;", *args, **kwargs)
+        return super().execute(sql, *args, **kwargs)
+
+
+class _FastSqliteConnection(sqlite3.Connection):
+    def cursor(self, factory: Any = _FastSqliteCursor):
+        return super().cursor(factory)
+
+
+class _FastSqliteModuleProxy:
+    def __init__(self, real_mod: Any) -> None:
+        self._real = real_mod
+
+    def connect(self, *args: Any, **kwargs: Any):
+        kwargs.setdefault("factory", _FastSqliteConnection)
+        return self._real.connect(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
 @contextlib.contextmanager
-def _isolated_micloud_fixture(client_factory, *, aid="fixture", user_id="100", **service_options):
+def _fast_sqlite_ledgers():
+    """Temporarily set PRAGMA synchronous=OFF on newly opened test ledgers and restore on exit."""
+    with mock.patch.object(ledger, "sqlite3", _FastSqliteModuleProxy(ledger.sqlite3)):
+        yield
+
+
+@contextlib.contextmanager
+def _isolated_micloud_fixture(
+    client_factory, *, aid="fixture", user_id="100", fast_sqlite: bool = True, **service_options
+):
     """Offline service, synthetic account, and data pool with deterministic cleanup."""
     service_options.setdefault("retry_backoff_sec", 0.0)
-    with tempfile.TemporaryDirectory() as tmp:
+    with contextlib.ExitStack() as stack:
+        if fast_sqlite:
+            stack.enter_context(_fast_sqlite_ledgers())
+        tmp = stack.enter_context(tempfile.TemporaryDirectory())
         root = Path(tmp)
         pool = root / "pool0"
         data = pool / "u100" / "data"
@@ -753,30 +787,11 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
     def test_ledger_uses_delete_journal_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            # Production default (no test fast-sqlite env var): DELETE + synchronous=NORMAL (1).
-            env_without_fast = {k: v for k, v in os.environ.items() if k != "MICLOUDBACKUP_TEST_FAST_SQLITE"}
-            with mock.patch.dict(os.environ, env_without_fast, clear=True):
-                prod_db = ledger.AccountLedger(tmp_path / "prod_default.db")
-                try:
-                    self.assertEqual(prod_db.journal_mode(), "delete")
-                    self.assertEqual(int(prod_db._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
-                finally:
-                    prod_db.close()
-
-            # Non-"1" env values must keep production synchronous=NORMAL (1).
-            for val in ("0", "true", ""):
-                with mock.patch.dict(os.environ, {"MICLOUDBACKUP_TEST_FAST_SQLITE": val}):
-                    guarded_db = ledger.AccountLedger(tmp_path / f"guarded_{val or 'empty'}.db")
-                    try:
-                        self.assertEqual(int(guarded_db._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
-                    finally:
-                        guarded_db.close()
-
-            # Explicit test-only fast mode: DELETE + synchronous=OFF (0).
-            db = ledger.AccountLedger(tmp_path / "acct.db", _test_fast_sqlite=True)
+            # Production default (no test patch active): DELETE + synchronous=NORMAL (1).
+            db = ledger.AccountLedger(tmp_path / "acct.db")
             try:
                 self.assertEqual(db.journal_mode(), "delete")
-                self.assertEqual(int(db._conn.execute("PRAGMA synchronous;").fetchone()[0]), 0)
+                self.assertEqual(int(db._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
                 self.assertEqual(db.get_cursor("t1", "1"), "0")
                 self.assertEqual(db.get_cursor("t1", "1000"), "0")
                 db.set_cursor("t1", "1", "42")
@@ -791,6 +806,31 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
                 self.assertTrue(db.is_item_synced("t1", "i1"))
             finally:
                 db.close()
+
+            # Scoped test-only fast SQLite patch sets synchronous=OFF (0) and restores NORMAL (1) on exit.
+            with _fast_sqlite_ledgers():
+                fast_db = ledger.AccountLedger(tmp_path / "fast.db")
+                try:
+                    self.assertEqual(fast_db.journal_mode(), "delete")
+                    self.assertEqual(int(fast_db._conn.execute("PRAGMA synchronous;").fetchone()[0]), 0)
+                finally:
+                    fast_db.close()
+
+            restored_db = ledger.AccountLedger(tmp_path / "restored.db")
+            try:
+                self.assertEqual(int(restored_db._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
+            finally:
+                restored_db.close()
+
+            # Also restores cleanly when an exception unwinds the context.
+            with self.assertRaises(RuntimeError):
+                with _fast_sqlite_ledgers():
+                    raise RuntimeError("boom")
+            after_exc_db = ledger.AccountLedger(tmp_path / "after_exc.db")
+            try:
+                self.assertEqual(int(after_exc_db._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
+            finally:
+                after_exc_db.close()
 
 
 class _FakeMiCloudClient(auth.MiCloudClient):
@@ -868,6 +908,19 @@ class _FakeMiCloudClient(auth.MiCloudClient):
 
 
 class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
+    _REAL_DURABILITY_TESTS = frozenset({
+        "test_restart_reconciles_only_stale_running_history_after_process_exit",
+        "test_cloud_probe_round_robin_survives_ledger_reopen",
+        "test_run_history_limit_validation_pruning_and_persistence",
+    })
+
+    def setUp(self) -> None:
+        super().setUp()
+        if self._testMethodName not in self._REAL_DURABILITY_TESTS:
+            ctx = _fast_sqlite_ledgers()
+            ctx.__enter__()
+            self.addCleanup(ctx.__exit__, None, None, None)
+
     def test_pending_rebuild_primary_does_not_update_its_existing_companion(self):
         for kind, side_name, option in (
             ("gallery", "file.jpg.xmp", "xmpSidecar"),
@@ -1861,7 +1914,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     resumed.close()
 
     def test_restart_reconciles_only_stale_running_history_after_process_exit(self) -> None:
-        with _isolated_micloud_fixture(lambda *_: None) as (original, root, data, aid):
+        with _isolated_micloud_fixture(lambda *_: None, fast_sqlite=False) as (original, root, data, aid):
             original._tasks["fixture-task"] = {"lastRunAt": 123, "lastRunStatus": "succeeded"}
             original._save_config_locked()
             original.close()
@@ -4589,6 +4642,12 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
 
 
 class MiCloudBackupRecorderTest(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        ctx = _fast_sqlite_ledgers()
+        ctx.__enter__()
+        self.addCleanup(ctx.__exit__, None, None, None)
+
     def test_recorder_parser_paths_sidecar_whitelist_and_id3_guard(self) -> None:
         # 1. Official right-to-left parsing, xx@ stripping, contact/phone extraction, extraInfo whitelist
         raw_call = {
