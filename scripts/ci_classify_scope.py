@@ -14,18 +14,21 @@ WINDOWS_FILES = frozenset(
     {
         ".gitattributes",
         ".github/release-signing.pub",
-        ".github/workflows/ci.yml",
+        ".github/workflows/windows-companion.yml",
+        "COPYING.md",
         "LICENSE",
         "adapters/devicemanager/assets/devicemanager.png",
         "hub/services/__init__.py",
         "hub/services/pcbackup_service.py",
         "scripts/build_pcbackup_companion.py",
         "scripts/ci_classify_scope.py",
+        "scripts/download_plugin_sdk.py",
         "scripts/e2e_pcbackup_windows_exe.py",
         "scripts/verify_pcbackup_companion.py",
         "tests/_helpers.py",
         "tests/_pcbackup_tls.py",
         "tests/test_pcbackup_companion.py",
+        "tests/test_release_command.py",
     }
 )
 
