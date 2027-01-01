@@ -202,7 +202,16 @@ def run(root: Path, companion: Path, work: Path, install_password: str):
         expect(f"{source_options} === 0")
         target = element("#pcbackup-nas-target-input")
         create = element('[data-testid="pcbackup-create-job-btn"]')
-        assert browser.eval_js(f"{target}.value === '' && {create}.disabled"), "A NAS target must be chosen explicitly"
+        error = element('[data-testid="pcbackup-create-job-error"]')
+        jobs = "Array.from(document.querySelectorAll('[data-testid^=pcbackup-trigger-]'))"
+        assert browser.eval_js(f"{target}.value === '' && !{create}.disabled"), "A NAS target must be chosen explicitly"
+        click('[data-testid="pcbackup-create-job-btn"]')
+        expect(
+            f"Boolean({error}) && {error}.getAttribute('role') === 'alert' "
+            f"&& {target}.getAttribute('aria-invalid') === 'true' "
+            f"&& {target}.getAttribute('aria-describedby') === {error}.id "
+            f"&& {jobs}.length === 0"
+        )
 
         job_ids = []
         for index, name in enumerate(sources):
@@ -215,9 +224,8 @@ def run(root: Path, companion: Path, work: Path, install_password: str):
             path = f"{logical_root}/{name}"
             click(f'[data-testid="folder-item-{path}"]')
             click('[data-testid="folder-browser-confirm"]')
-            expect(f"{target}.value === {json.dumps(path)}")
+            expect(f"{target}.value === {json.dumps(path)} && !{error}")
             click('[data-testid="pcbackup-create-job-btn"]')
-            jobs = "Array.from(document.querySelectorAll('[data-testid^=pcbackup-trigger-]'))"
             expect(f"{jobs}.length === {index + 1}")
             ids = browser.eval_js(f"{jobs}.map(e => e.dataset.testid.slice('pcbackup-trigger-'.length))")
             job_ids.append(next(j for j in ids if j not in job_ids))

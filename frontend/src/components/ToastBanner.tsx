@@ -10,6 +10,8 @@ export interface ToastBannerProps {
   toastKey: number;
   tone?: ToastTone;
   onDismiss: () => void;
+  onHoverChange?: (hovered: boolean) => void;
+  onFocusChange?: (focused: boolean) => void;
 }
 
 const EXIT_DURATION_MS = 200;
@@ -27,6 +29,8 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
   toastKey,
   tone = 'info',
   onDismiss,
+  onHoverChange,
+  onFocusChange,
 }) => {
   const [exiting, setExiting] = useState<{ text: string; tone: ToastTone } | null>(null);
   const lastToastRef = useRef<{ text: string; tone: ToastTone } | null>(null);
@@ -72,8 +76,10 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
       if (exitTimerRef.current !== null && typeof window !== 'undefined') {
         window.clearTimeout(exitTimerRef.current);
       }
+      onHoverChange?.(false);
+      onFocusChange?.(false);
     },
-    [],
+    [onFocusChange, onHoverChange],
   );
 
   const isEntering = Boolean(message);
@@ -81,7 +87,6 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
   const activeTone: ToastTone = isEntering ? tone : exiting?.tone ?? tone;
   const isExiting = !isEntering && Boolean(exiting);
   const isHidden = !activeText;
-  const isAlert = activeTone === 'error' || activeTone === 'warn';
 
   return (
     <div className="hg-toast-host" hidden={isHidden}>
@@ -93,10 +98,33 @@ export const ToastBanner: React.FC<ToastBannerProps> = ({
         }`}
         hidden={isHidden}
         aria-hidden={isExiting ? true : undefined}
-        role={isEntering ? (isAlert ? 'alert' : 'status') : undefined}
-        aria-live={isEntering ? (isAlert ? 'assertive' : 'polite') : undefined}
         data-tone={activeTone}
         data-testid="hg-toast-banner"
+        onMouseEnter={() => {
+          if (isEntering) {
+            onHoverChange?.(true);
+          }
+        }}
+        onMouseLeave={() => {
+          onHoverChange?.(false);
+        }}
+        onFocus={() => {
+          if (isEntering) {
+            onFocusChange?.(true);
+          }
+        }}
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) {
+            onFocusChange?.(false);
+          }
+        }}
+        onKeyDown={(event) => {
+          if (isEntering && event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation();
+            onDismiss();
+          }
+        }}
         onClick={() => {
           if (isEntering) {
             onDismiss();

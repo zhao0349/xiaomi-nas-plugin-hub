@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
@@ -6,6 +6,7 @@ import {
 import { inferStorageRootPath, normalizeDirectoryPath } from '../../lib/folderBrowserState';
 import { useToast } from '../../components/NotificationCenterProvider';
 import { mergeDirectoryOptions } from '../../lib/pluginWorkbenches';
+import { buildFieldAriaProps } from '../../lib/useFormValidation';
 import { post, read, useAction, useRead, type EngineState } from './client';
 import { SongloftAccounts } from './accounts';
 
@@ -40,6 +41,9 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
   const [folders, setFolders] = useState(config.sources);
   const [video, setVideo] = useState(config.includeVideo);
   const [path, setPath] = useState('');
+  const [pathError, setPathError] = useState<string | null>(null);
+  const pathInputRef = useRef<HTMLInputElement | null>(null);
+  const pathErrorId = useId();
   const [browsing, setBrowsing] = useState(false);
   const [directories, setDirectories] = useState<string[]>([]);
   const [poolRoot, setPoolRoot] = useState('');
@@ -71,7 +75,12 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
   const add = (value: string) => {
     if (busy) return;
     const newPath = value.trim().replace(/\/+$/, '');
-    if (!newPath) return;
+    if (!newPath) {
+      setPathError('请输入有效的音乐源文件夹路径，或点击「浏览」选择目录。');
+      pathInputRef.current?.focus();
+      return;
+    }
+    setPathError(null);
     if (folders.includes(newPath)) {
       toast('该文件夹已在列表中。');
     } else {
@@ -176,7 +185,19 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
       <span className="sl-source-path">{folder}</span><button type="button" className="hg-btn hg-btn-sm" disabled={busy} aria-label={'移除音乐源 ' + folder} onClick={() => setFolders(folders.filter(p => p !== folder))}>移除</button>
     </li>)}</ul>}
     <form className="sl-row" onSubmit={e => { e.preventDefault(); if (!busy) add(path); }}>
-      <input className="hg-input" aria-label="音乐源文件夹路径" placeholder="输入文件夹路径，或浏览 NAS" value={path} disabled={busy} onChange={e => setPath(e.target.value)} />
+      <input
+        ref={pathInputRef}
+        className="hg-input"
+        aria-label="音乐源文件夹路径"
+        placeholder="输入文件夹路径，或浏览 NAS"
+        value={path}
+        disabled={busy}
+        {...buildFieldAriaProps({ invalid: Boolean(pathError), errorId: pathErrorId })}
+        onChange={e => {
+          setPath(e.target.value);
+          if (pathError) setPathError(null);
+        }}
+      />
       <button
         className="hg-btn"
         type="button"
@@ -191,8 +212,9 @@ function MusicSources({ config, revision, refresh }: { config: Sources; revision
           }
         }}
       >浏览</button>
-      {path.trim() && <button type="submit" className="hg-btn" disabled={busy}>添加</button>}
+      <button type="submit" className="hg-btn" disabled={busy}>添加</button>
     </form>
+    {pathError && <p id={pathErrorId} role="alert" className="hg-field-hint is-error">{pathError}</p>}
     <label className="sl-video-setting"><span><strong>收录视频音轨</strong><small>将音乐源中带音轨的视频加入曲库，通过音箱播放声音。</small></span>
       <input type="checkbox" role="switch" checked={video} disabled={busy} onChange={e => setVideo(e.target.checked)} /></label>
     <div className="sl-row"><button className="hg-btn hg-btn-primary" type="button" disabled={busy || !changed}
