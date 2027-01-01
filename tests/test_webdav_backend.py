@@ -300,13 +300,17 @@ class WebdavBackendTest(unittest.TestCase):
                     copy_release.wait(timeout=5.0)
                 return 0, "", ""
 
-            backend = WebdavBackend(state_dir=root / "wd-state", pool_mount=pool_mount, owner_id="u10001", rclone_runner=fake_rclone)
-            ui_dir = root / "wd-ui"
-            ui_dir.mkdir(parents=True)
-            (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
-            srv = WebdavHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
-            start_test_server(srv)
-            try:
+            with contextlib.ExitStack() as stack:
+                backend = WebdavBackend(state_dir=root / "wd-state", pool_mount=pool_mount, owner_id="u10001", rclone_runner=fake_rclone)
+                stack.callback(backend.close)
+                ui_dir = root / "wd-ui"
+                ui_dir.mkdir(parents=True)
+                (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
+                srv = WebdavHTTPServer(("127.0.0.1", 0), backend=backend, ui_dir=ui_dir, user_id="u10001", trusted_proxy=True)
+                stack.callback(srv.server_close)
+                start_test_server(srv)
+                stack.callback(srv.shutdown)
+                stack.callback(copy_release.set)
                 toks = _bootstrap_http_tokens(srv.server_address[1])
                 get_h = {"X-Webdav-Session": toks["sess"]}
                 post_h = {**get_h, "X-CSRF-Token": toks["csrf"]}
@@ -395,8 +399,6 @@ class WebdavBackendTest(unittest.TestCase):
                     for cli_args in rclone_calls:
                         self.assertNotIn("super-secret-dav-password-2026", " ".join(cli_args))
                     self.assertEqual(backend.run_or_delete_task(task_id=tid, action="delete")["deletedTaskId"], tid)
-            finally:
-                copy_release.set(); srv.shutdown(); srv.server_close(); backend.close()
 
     def test_rclone_stall_watchdog_bounded_flags_and_stop_abort(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

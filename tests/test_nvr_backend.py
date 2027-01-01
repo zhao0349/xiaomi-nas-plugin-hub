@@ -28,12 +28,12 @@ class NvrGatewayTest(unittest.TestCase):
         sandbox = DataPoolSandbox(root / "pool", "u10001", require_ready=True)
         sandbox.data_root.mkdir(parents=True)
         engine_rep = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
-        media_rep = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
         self.addCleanup(engine_rep.close, 2.0)
-        self.addCleanup(media_rep.close, 2.0)
         engine = ManagedNvrEngine(root / "state", sandbox, root / "unused-binary", notification_reporter=engine_rep)
-        media = NvrMedia(engine, sandbox, notification_reporter=media_rep)
         self.addCleanup(engine.close)
+        media_rep = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
+        self.addCleanup(media_rep.close, 2.0)
+        media = NvrMedia(engine, sandbox, notification_reporter=media_rep)
         self.addCleanup(media.close)
         self.installed = root / "nvr.json"
         self.state = {"managed": True, "userId": "u10001", "nativeProjected": True,
@@ -44,8 +44,8 @@ class NvrGatewayTest(unittest.TestCase):
         self.server = NvrHTTPServer(("127.0.0.1", 0), engine=engine, media=media,
                                     install_state=self.installed, trusted_proxy=True, cgi_proxy_token="fixture-gateway",
                                     ui_dir=Path(__file__).resolve().parents[1] / "adapters/nvr/ui")
-        start_test_server(self.server)
         self.addCleanup(self.server.server_close)
+        start_test_server(self.server)
         self.addCleanup(self.server.shutdown)
         self.proxy = {"X-Xiaomi-Proxy-Token": "fixture-gateway", "X-Xiaomi-Authenticated-User": "u10001",
                       "X-Xiaomi-Nvr-Entry": "projection", "X-Xiaomi-Nvr-Prefix": self.public}

@@ -2866,7 +2866,6 @@ class DownloadBackendTest(unittest.TestCase):
                     srv.shutdown()
                     srv.server_close()
                     backend.close()
-                    backend.close()
 
     def test_torrent_upload_validation_and_drivers(self) -> None:
         torrent_a = self._make_valid_torrent("debian-12.iso")

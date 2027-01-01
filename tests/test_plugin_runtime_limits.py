@@ -402,15 +402,14 @@ class PluginRuntimeLimitsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp); (p/"pool"/"u10001"/"data").mkdir(parents=True)
             for prov in ("motrix","qbittorrent"):
-                rep = HubNotificationReporter(prov, "qBittorrent" if prov == "qbittorrent" else "Motrix", enabled=False)
-                b = download.DownloadBackend(provider_id=prov,state_dir=p/prov,pool_mount=p/"pool",
-                                             owner_id="u10001",start_reconciler=False,
-                                             notification_reporter=rep)
-                try:
+                with contextlib.ExitStack() as stack:
+                    rep = HubNotificationReporter(prov, "qBittorrent" if prov == "qbittorrent" else "Motrix", enabled=False)
+                    stack.callback(rep.close, timeout=2.0)
+                    b = download.DownloadBackend(provider_id=prov,state_dir=p/prov,pool_mount=p/"pool",
+                                                 owner_id="u10001",start_reconciler=False,
+                                                 notification_reporter=rep)
+                    stack.callback(b.close)
                     self.assertEqual(b.driver.host_data_root,b.sandbox.data_root)
-                finally:
-                    b.close()
-                    rep.close(timeout=2.0)
 
     def test_revoking_nat_does_not_report_success_when_rule_remains(self):
         b=Mock()
