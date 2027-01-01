@@ -25,7 +25,8 @@ import urllib.request
 import uuid
 from datetime import timezone
 from functools import partial
-from typing import Any, Callable, Iterator
+from typing import Any
+from collections.abc import Callable, Iterator
 
 try:
     from hub import log_utils as _auth_log_utils
