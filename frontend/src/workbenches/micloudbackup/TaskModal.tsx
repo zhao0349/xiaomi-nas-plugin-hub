@@ -1298,6 +1298,31 @@ export function TaskModal({
                 浏览目录
               </button>
             </div>
+            {blockingDirectoryConflicts.length > 0 ? (
+              <div className="hg-modal-danger-box mcb-form-stack" role="alert" data-testid="mcb-task-dir-conflict-block">
+                <p id={conflictErrorId} style={{ margin: 0 }}>
+                  <strong>禁止保存（目录冲突）：</strong>
+                  {blockingDirectoryConflicts.map((c) => `「${c.task.name}」（${c.detail}）`).join('；')}
+                  。所有备份任务均须使用互不嵌套的独立目录；若只是想在同一目录下追加相册或调整同步范围，请直接编辑原任务，若需不同策略请另选空目录（不会自动移动或删除历史文件）。
+                </p>
+                {!editingTask &&
+                blockingDirectoryConflicts.length === 1 &&
+                onSwitchToEditTask &&
+                blockingDirectoryConflicts[0].task.accountId === accountId &&
+                (blockingDirectoryConflicts[0].task.taskType || 'gallery') === taskType ? (
+                  <div>
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-sm"
+                      onClick={() => onSwitchToEditTask(blockingDirectoryConflicts[0].task)}
+                      data-testid="mcb-switch-to-edit-overlap"
+                    >
+                      改为编辑原任务「{blockingDirectoryConflicts[0].task.name}」
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
           </div>
 
           {isRecorder ? (
@@ -1854,32 +1879,6 @@ export function TaskModal({
           </div>
             </>
           )}
-
-          {blockingDirectoryConflicts.length > 0 ? (
-            <div className="hg-modal-danger-box mcb-form-stack" role="alert" data-testid="mcb-task-dir-conflict-block">
-              <p id={conflictErrorId} style={{ margin: 0 }}>
-                <strong>禁止保存（目录冲突）：</strong>
-                {blockingDirectoryConflicts.map((c) => `「${c.task.name}」（${c.detail}）`).join('；')}
-                。所有备份任务均须使用互不嵌套的独立目录；若只是想在同一目录下追加相册或调整同步范围，请直接编辑原任务，若需不同策略请另选空目录（不会自动移动或删除历史文件）。
-              </p>
-              {!editingTask &&
-              blockingDirectoryConflicts.length === 1 &&
-              onSwitchToEditTask &&
-              blockingDirectoryConflicts[0].task.accountId === accountId &&
-              (blockingDirectoryConflicts[0].task.taskType || 'gallery') === taskType ? (
-                <div>
-                  <button
-                    type="button"
-                    className="hg-btn hg-btn-sm"
-                    onClick={() => onSwitchToEditTask(blockingDirectoryConflicts[0].task)}
-                    data-testid="mcb-switch-to-edit-overlap"
-                  >
-                    改为编辑原任务「{blockingDirectoryConflicts[0].task.name}」
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
 
           {warningDirectoryConflicts.length > 0 ? (
             <div className="hg-modal-warn-box mcb-form-stack" role="status" data-testid="mcb-task-dir-conflict-warn">
