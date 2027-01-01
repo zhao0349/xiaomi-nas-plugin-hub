@@ -153,8 +153,9 @@ def check_version_bump(base: str, head: str, *, source: Path = ROOT) -> list[str
         ).split(b"\0")
         if path
     }
-    # The called workflow lives on the SDK tag, outside the zipapp.
-    touched = sorted(changed & ((packaged_source_paths() - {VERSION_PATH}) | {PUBLISH_WORKFLOW}))
+    # The builder controls generated members; the called workflow lives on the SDK tag.
+    inputs = (packaged_source_paths() - {VERSION_PATH}) | {"scripts/build_plugin_sdk.py", PUBLISH_WORKFLOW}
+    touched = sorted(changed & inputs)
     if not touched and VERSION_PATH not in changed:
         return []
 

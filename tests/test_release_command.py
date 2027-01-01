@@ -1289,7 +1289,8 @@ class ReleaseCommandTest(unittest.TestCase):
             self.assertEqual(sdk.check_version_bump(base, bumped, source=repo), ["plugin_sdk/cli.py"])
 
             # Mapped notices, shared modules, the template and its target all follow the same version.
-            for extra_path in ("LICENSE", "COPYING.md", "hub/signing.py", sdk.CALLER_TEMPLATE, sdk.PUBLISH_WORKFLOW):
+            for extra_path in ("LICENSE", "COPYING.md", "hub/signing.py", "scripts/build_plugin_sdk.py",
+                               sdk.CALLER_TEMPLATE, sdk.PUBLISH_WORKFLOW):
                 git_raw("checkout", "-q", "--detach", base)
                 (repo / extra_path).parent.mkdir(parents=True, exist_ok=True)
                 (repo / extra_path).write_text(f"updated {extra_path}\n", encoding="utf-8")

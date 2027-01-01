@@ -1273,43 +1273,6 @@ export function deriveChartGeometry(
 }
 
 /**
- * Reconciles the user's pinned or hovered sample timestamp across polling updates.
- * Ensures that 2s/15s background polling does not reset or jump the user's active
- * inspection point on the 24h InteractiveChart.
- */
-export function reconcileSelectedPoint(
-  plottedPoints: ReadonlyArray<PlottedHistoryPoint>,
-  pinnedAt: number | null,
-  hoveredAt: number | null,
-): PlottedHistoryPoint | null {
-  if (plottedPoints.length === 0) {
-    return null;
-  }
-  const targetAt = pinnedAt ?? hoveredAt;
-  if (targetAt === null) {
-    return plottedPoints[plottedPoints.length - 1];
-  }
-  const exact = plottedPoints.find((pt) => pt.at === targetAt);
-  if (exact) {
-    return exact;
-  }
-  // If the exact point was updated in-place within the same 60s bucket, pick closest within 90s
-  let closest: PlottedHistoryPoint | null = null;
-  let minDiff = Infinity;
-  for (const pt of plottedPoints) {
-    const diff = Math.abs(pt.at - targetAt);
-    if (diff < minDiff) {
-      minDiff = diff;
-      closest = pt;
-    }
-  }
-  if (closest && minDiff <= 90_000) {
-    return closest;
-  }
-  return plottedPoints[plottedPoints.length - 1];
-}
-
-/**
  * Resolves only an actively hovered, touched, or pinned point for floating popover inspection.
  * Returns null when nothing is hovered or pinned (e.g. dismissed by clicking outside).
  */

@@ -149,7 +149,7 @@ python ../xmhub-plugin.pyz catalog dist/garden-search-0.1.0.mihub --key ../sourc
 
 ### 从 GitHub Actions 发布单个插件
 
-请在 SDK 1.6.2 正式发布后启用。先从 [Hub 的发行页](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases)进入 `sdk-v1.6.2` 对应的源码，确认该标签下有 [可复用发布工作流](../.github/workflows/publish-extension.yml)，再按[获取 SDK](#获取-sdk)验签这一版的两个附件。若任一条件不满足，请沿用 SDK 1.6.1 和上面的手动流程，不要修改旧标签。
+请在 SDK 1.6.2 正式发布后启用。先从 [Hub 的发行页](https://github.com/zhao0349/xiaomi-nas-plugin-hub/releases)进入 `sdk-v1.6.2` 对应的源码，打开该标签源码中的 `.github/workflows/publish-extension.yml`，确认文件存在后，再按[获取 SDK](#获取-sdk)验签这一版的两个附件。若任一条件不满足，请沿用 SDK 1.6.1 和上面的手动流程，不要修改旧标签。
 
 1. 用验签后的发行包执行 `init`。`static` 和 `wsgi` 项目都会生成 `.github/workflows/release.yml`。已有项目可在空目录初始化一个模板，只复制这个文件，保留原有的插件身份和软件源公钥。
 2. 确认文件中的 `uses` 固定为 `zhao0349/xiaomi-nas-plugin-hub/.github/workflows/publish-extension.yml@sdk-v1.6.2`，`sdk_version` 为 `'1.6.2'`。升级时同步改动这两处，先检查新标签下的文件和签名附件，不能使用浮动分支。

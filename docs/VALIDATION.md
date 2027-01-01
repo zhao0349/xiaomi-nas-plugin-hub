@@ -30,7 +30,7 @@ Linux 端运行的 `python3 -X utf8 -m unittest discover -s tests -v` 已涵盖�
 
 ### SDK 版本与发行检查
 
-有比较基线时，`changes` 作业对 SDK 归档源文件和 `.github/workflows/publish-extension.yml` 执行版本检查。PR 以当前目标分支和检出的合并结果为准，防止并行改动重复占用相同版本。变更须同时递增 `plugin_sdk/VERSION`，版本号使用严格的三段数字格式。仅改 `COPYING.md` 也会执行这项轻量检查，因为它和 `LICENSE` 都打入 SDK。普通文档仍可跳过重作业。
+有比较基线时，`changes` 作业对 SDK 归档源文件、决定归档内容的构建脚本和标签下的可复用发布工作流执行版本检查。PR 以当前目标分支和检出的合并结果为准，防止并行改动重复占用相同版本。变更须同时递增 `plugin_sdk/VERSION`，版本号使用严格的三段数字格式。仅改 `COPYING.md` 也会执行这项轻量检查，因为它和 `LICENSE` 都打入 SDK。普通文档仍可跳过重作业。
 
 完整 Linux 验证使用临时密钥构建并验签 SDK，签名前和验签后都扫描归档成员。Windows 作业额外运行 OpenSSL 查找路径兼容测试。正式发布后的标签、附件与示例插件切换顺序见[部署手册](DEPLOYMENT.md#sdk-与示例插件的发布顺序)。
 
