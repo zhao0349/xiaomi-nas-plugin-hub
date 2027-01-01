@@ -8,10 +8,11 @@ import os
 import re
 import stat
 import tempfile
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import BinaryIO, Callable, ContextManager, Iterable, Mapping
+from typing import BinaryIO
 
 from auth import MiCloudError
 from drive import _ensure_staging_dir
@@ -599,7 +600,7 @@ def _history_source(path: Path, original: LocalEntry):
 
 def apply_validated_root(
     sandbox: DataPoolSandbox, plan: RebuildPlan, *,
-    decisions: Mapping[str, str], fetch: Callable[[CloudEntry], bytes | ContextManager[BinaryIO]],
+    decisions: Mapping[str, str], fetch: Callable[[CloudEntry], bytes | AbstractContextManager[BinaryIO]],
     check_ownership: Callable[[str], None],
     record_verified: Callable[[tuple[VerifiedItem, ...]], None],
     cancel_event=None,
