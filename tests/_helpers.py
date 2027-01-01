@@ -106,6 +106,7 @@ class MockHTTPServer:
         )
         self._calls_lock = threading.Lock()
         self.calls: list[MockHTTPRequest] = []
+        self._started = False
         self._stopped = False
 
         router = self
@@ -225,13 +226,23 @@ class MockHTTPServer:
         return f"http://127.0.0.1:{self.port}"
 
     def start(self) -> MockHTTPServer:
-        start_test_server(self.server)
+        try:
+            start_test_server(self.server)
+        except BaseException:
+            self._stopped = True
+            self.server.server_close()
+            raise
+        self._started = True
         return self
 
     def stop(self) -> None:
-        if not self._stopped:
-            self._stopped = True
-            self.server.shutdown()
+        if self._stopped:
+            return
+        self._stopped = True
+        try:
+            if self._started:
+                self.server.shutdown()
+        finally:
             self.server.server_close()
 
     def __enter__(self) -> MockHTTPServer:

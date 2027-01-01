@@ -781,6 +781,57 @@ def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
         }})()""")
         cdp.call('Emulation.setEmulatedMedia', {'features': []})
         wait("getComputedStyle(q('[data-testid=nvr-fs-bar-stage] .nvr-player-bar-blur-layers')).display === 'block'")
+        # 2c) prefers-reduced-motion: reduce disables fullscreen bar transitions and default restores them.
+        assert js("""(()=>{
+          const stage = q('[data-testid=nvr-fs-bar-stage]');
+          const bar = stage.querySelector('.nvr-player-bar.is-fullscreen.is-shown');
+          const leaves = [
+            bar?.querySelector(':scope > .nvr-player-track'),
+            bar?.querySelector(':scope > .nvr-player-actions'),
+            bar?.querySelector('.nvr-player-bar-scrim'),
+            bar?.querySelector('.nvr-player-bar-blur-layer'),
+          ];
+          if (!bar || leaves.some(el => !el)) return false;
+          if (getComputedStyle(bar).transitionProperty === 'none') return false;
+          return leaves.every(el => {
+            const cs = getComputedStyle(el);
+            return cs.transitionProperty !== 'none' && parseFloat(cs.transitionDuration) >= 0.1;
+          });
+        })()"""), f'{filename}: desktop NVR fullscreen bar missing default transitions'
+        cdp.call('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-reduced-motion', 'value': 'reduce'}]})
+        wait("""(()=>{
+          const stage = q('[data-testid=nvr-fs-bar-stage]');
+          const bar = stage.querySelector('.nvr-player-bar.is-fullscreen.is-shown');
+          const targets = [
+            bar,
+            bar?.querySelector(':scope > .nvr-player-track'),
+            bar?.querySelector(':scope > .nvr-player-actions'),
+            bar?.querySelector('.nvr-player-bar-scrim'),
+            bar?.querySelector('.nvr-player-bar-blur-layer'),
+          ];
+          if (targets.some(el => !el)) return false;
+          return targets.every(el => {
+            const cs = getComputedStyle(el);
+            return cs.transitionProperty === 'none' && parseFloat(cs.transitionDuration) <= 0.001;
+          });
+        })()""")
+        cdp.call('Emulation.setEmulatedMedia', {'features': []})
+        wait("""(()=>{
+          const stage = q('[data-testid=nvr-fs-bar-stage]');
+          const bar = stage.querySelector('.nvr-player-bar.is-fullscreen.is-shown');
+          const leaves = [
+            bar?.querySelector(':scope > .nvr-player-track'),
+            bar?.querySelector(':scope > .nvr-player-actions'),
+            bar?.querySelector('.nvr-player-bar-scrim'),
+            bar?.querySelector('.nvr-player-bar-blur-layer'),
+          ];
+          if (!bar || leaves.some(el => !el)) return false;
+          if (getComputedStyle(bar).transitionProperty === 'none') return false;
+          return leaves.every(el => {
+            const cs = getComputedStyle(el);
+            return cs.transitionProperty !== 'none' && parseFloat(cs.transitionDuration) >= 0.1;
+          });
+        })()""")
         # 3) Hidden control bar: non-focusable & non-clickable; pointer activity reveals and restores interaction.
         # Move pointer away from the bottom bar so auto-hide (3s) can engage.
         cdp.call('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': 20, 'y': 20})
