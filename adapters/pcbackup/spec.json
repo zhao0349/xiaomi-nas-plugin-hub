@@ -42,6 +42,9 @@
       "/api/jobs/chunk": 12582912,
       "/api/jobs/commit": 65536
     },
+    "routeTimeouts": {
+      "/api/jobs/plan": 300
+    },
     "injectLanTlsHeaders": true,
     "companionRoutes": [
       "POST /api/companion/exchange",
