@@ -3591,3 +3591,74 @@ test('MiCloudBackup clear-failed clears ordinary failed items while preserving h
   assert.equal(task1.lastRunStatus, originalLastRunStatus);
   assert.equal(task1.lastRunMessage, originalLastRunMessage);
 });
+
+test('NVR demo mock supports alerts/webhook validation, maxArchiveGb, per-camera retentionDays, and motionEvents', async () => {
+  const router = new DemoBackendRouter();
+  const base = '/demo/nvr/api/';
+
+  // Initial state includes alerts config (fault-only defaults), maxArchiveGb, and cam-living retentionDays.
+  const stateResp = await (await router.handleFetch(base + 'state')).json();
+  assert.equal(stateResp.ok, true);
+  assert.equal(stateResp.storage.maxArchiveGb, 500);
+  assert.equal(stateResp.alerts.enabled, true);
+  assert.equal(stateResp.alerts.engineExit, true);
+  assert.equal(stateResp.alerts.cameraOffline, true);
+  assert.equal(stateResp.alerts.motionDetected, false);
+  assert.equal(stateResp.alerts.storageQuota, false);
+  const living = stateResp.cameras.find((c: { id: string }) => c.id === 'cam-living');
+  assert.equal(living.retentionDays, 14);
+
+  // Webhook validation rejects loopback and cloud metadata URLs.
+  const badLoopback = await router.handleFetch(base + 'alerts/config', {
+    method: 'POST',
+    bodyText: JSON.stringify({ enabled: true, webhookUrl: 'http://127.0.0.1:8080/hook' }),
+  });
+  assert.equal(badLoopback.status, 400);
+
+  const badMeta = await router.handleFetch(base + 'alerts/config', {
+    method: 'POST',
+    bodyText: JSON.stringify({ enabled: true, webhookUrl: 'http://169.254.169.254/latest/meta-data/' }),
+  });
+  assert.equal(badMeta.status, 400);
+
+  // Valid HTTPS webhook and cooldown persist.
+  const goodAlerts = await router.handleFetch(base + 'alerts/config', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      enabled: true,
+      engineExit: true,
+      cameraOffline: true,
+      motionDetected: true,
+      storageQuota: true,
+      cooldownMinutes: 10,
+      webhookUrl: 'https://hooks.example.com/nvr',
+    }),
+  });
+  assert.equal(goodAlerts.status, 200);
+  const goodBody = await goodAlerts.json();
+  assert.equal(goodBody.alerts.webhookUrl, 'https://hooks.example.com/nvr');
+  assert.equal(goodBody.alerts.cooldownMinutes, 10);
+
+  // Storage config updates maxArchiveGb.
+  const storageResp = await (
+    await router.handleFetch(base + 'storage/config', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        recordingDir: stateResp.storage.recordingDir,
+        retentionDays: 21,
+        diskThresholdPercent: 85,
+        maxArchiveGb: 300,
+      }),
+    })
+  ).json();
+  assert.equal(storageResp.storage.maxArchiveGb, 300);
+
+  // Coverage returns motionEvents for motion-mode camera cam-living.
+  const covResp = await (
+    await router.handleFetch(
+      `${base}recordings/coverage?cameraId=cam-living&from=2020-01-01T00:00:00Z&to=2030-01-01T00:00:00Z`,
+    )
+  ).json();
+  assert.ok(Array.isArray(covResp.coverage) && covResp.coverage.length > 0);
+  assert.ok(Array.isArray(covResp.motionEvents) && covResp.motionEvents.length > 0);
+});
