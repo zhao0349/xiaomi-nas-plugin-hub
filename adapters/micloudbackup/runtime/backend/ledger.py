@@ -704,12 +704,30 @@ class AccountLedger:
                     out[row_dict["itemId"]] = row_dict
         return out
 
-    def list_synced_item_paths(self, task_id: str) -> list[tuple[str, str]]:
+    def list_synced_item_paths(
+        self, task_id: str, *, exclude_pending_conflicts: bool = False,
+    ) -> list[tuple[str, str]]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT item_id, rel_path FROM synced_items WHERE task_id = ?",
-                (task_id,),
-            ).fetchall()
+            if exclude_pending_conflicts:
+                rows = self._conn.execute(
+                    """
+                    SELECT s.item_id, s.rel_path
+                    FROM synced_items s
+                    WHERE s.task_id = ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM rebuild_choices c
+                          WHERE c.task_id = s.task_id
+                            AND c.item_id = s.item_id
+                            AND c.action = 'pending_conflict'
+                      )
+                    """,
+                    (task_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT item_id, rel_path FROM synced_items WHERE task_id = ?",
+                    (task_id,),
+                ).fetchall()
         return [(str(r["item_id"]), str(r["rel_path"])) for r in rows]
 
     def record_failed_item(

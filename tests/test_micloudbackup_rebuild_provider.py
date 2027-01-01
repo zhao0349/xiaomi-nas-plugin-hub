@@ -602,6 +602,110 @@ class RebuildProviderTest(unittest.TestCase):
         # With interval=0.0, every verified item triggers a time-based flush (5) + 1 manifest commit.
         self.assertGreaterEqual(commits, 5)
 
+    def test_reclassify_incomplete_items_avoids_full_rebuild_choices_scan(self):
+        # Seed 500 keep_local choices plus 12 ordinary files to retry.
+        self.book.record_rebuild_local_only_batch(
+            "new",
+            [(f"local:{i:04d}", "local", f"local_only_{i:04d}.jpg") for i in range(500)],
+        )
+        rows = []
+        bodies = {}
+        retry_ids = []
+        for i in range(12):
+            iid = f"retry:{i}"
+            name = f"retry_{i:02d}.jpg"
+            payload = f"retry-payload-{i}".encode()
+            rows.append(self.row(name, payload, id=iid))
+            bodies[iid] = payload
+            retry_ids.append(iid)
+
+        # Case 1: source without bind_paths must not scan rebuild_choices or query synced_items per retry item.
+        inst = self.make_provider(rows, bodies)
+        full_choice_scans = []
+        synced_selects = []
+
+        def trace(sql: str) -> None:
+            norm = " ".join(sql.strip().upper().split())
+            if norm.startswith("SELECT") and "FROM REBUILD_CHOICES" in norm and "WHERE TASK_ID=?" in norm and "AND" not in norm:
+                full_choice_scans.append(norm)
+            if norm.startswith("SELECT") and "FROM SYNCED_ITEMS" in norm:
+                synced_selects.append(norm)
+
+        stats = dict(downloaded=0, skipped=0, failed=0, bytes=0)
+        self.book._conn.set_trace_callback(trace)
+        try:
+            handled = inst.reclassify_incomplete_items(
+                self.task, ledger=self.book, item_ids=retry_ids, cancel=self.cancel,
+                check_ownership=self.own, progress=lambda **kw: None, stats=stats,
+            )
+        finally:
+            self.book._conn.set_trace_callback(None)
+
+        self.assertEqual(handled, set(retry_ids))
+        self.assertEqual(stats["downloaded"], 12)
+        self.assertEqual(self.book.count_synced("new"), 12)
+        self.assertEqual(full_choice_scans, [])
+        # Only the single initial iter_synced_items() in _read(); zero per-item queries in _execute_root().
+        self.assertEqual(len(synced_selects), 1)
+
+        # Case 2: source WITH callable bind_paths binds non-pending synced paths via SQL without scanning all keep_local rows.
+        self.book.record_synced_item(
+            task_id="new", item_id="existing_ok", album_id="album", is_shared=False,
+            file_name="existing_ok.jpg", rel_path="existing_ok.jpg", size_bytes=2,
+            sha1=digest(b"ok"), disk_sha1=digest(b"ok"), date_taken_ms=0,
+        )
+        self.book.record_synced_item(
+            task_id="new", item_id="stale_pending", album_id="album", is_shared=False,
+            file_name="stale_pending.jpg", rel_path="stale_pending.jpg", size_bytes=2,
+            sha1=digest(b"st"), disk_sha1=digest(b"st"), date_taken_ms=0,
+        )
+        self.book._conn.execute(
+            "INSERT INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)",
+            ("new", "stale_pending", "pending_conflict", "stale_pending.jpg",
+             self.book._choice_path_key("stale_pending.jpg"), "", "", digest(b"st")),
+        )
+        self.book._conn.commit()
+
+        bound_calls = []
+        extra_rows = [
+            self.row(f"bound_{i:02d}.jpg", f"bound-body-{i}".encode(), id=f"bound:{i}")
+            for i in range(3)
+        ]
+        extra_bodies = {f"bound:{i}": f"bound-body-{i}".encode() for i in range(3)}
+        extra_snapshot = provider.snapshot_from_allocated_rows(extra_rows, complete=True)
+
+        def bind_source(task, *, drive_segments, evidence, cancel, progress=None):
+            return SimpleNamespace(
+                snapshot=extra_snapshot,
+                failure_payload=lambda entry, metadata: {"id": entry.item_id},
+                fetch=lambda entry, **kw: io.BytesIO(extra_bodies[entry.item_id]),
+                bind_paths=lambda mapping, *, private: bound_calls.append((private, dict(mapping))),
+            )
+
+        inst_bind = provider.TaskRebuildProvider(
+            self.sandbox, get_ledger=lambda aid: self.book, source_factory=bind_source,
+        )
+        full_choice_scans.clear()
+        with mock.patch.object(self.book, "list_rebuild_decisions", wraps=self.book.list_rebuild_decisions) as list_dec:
+            self.book._conn.set_trace_callback(trace)
+            try:
+                handled_bind = inst_bind.reclassify_incomplete_items(
+                    self.task, ledger=self.book, item_ids=[f"bound:{i}" for i in range(3)],
+                    cancel=self.cancel, check_ownership=self.own,
+                    progress=lambda **kw: None, stats=dict(downloaded=0, skipped=0, failed=0, bytes=0),
+                )
+            finally:
+                self.book._conn.set_trace_callback(None)
+
+        self.assertEqual(handled_bind, {f"bound:{i}" for i in range(3)})
+        self.assertEqual(list_dec.call_count, 0)
+        self.assertEqual(full_choice_scans, [])
+        self.assertEqual(len(bound_calls), 3)
+        for private, mapping in bound_calls:
+            self.assertFalse(private)
+            self.assertEqual(mapping.get("existing_ok"), "existing_ok.jpg")
+            self.assertNotIn("stale_pending", mapping)
+
 
 if __name__ == "__main__":
     unittest.main()

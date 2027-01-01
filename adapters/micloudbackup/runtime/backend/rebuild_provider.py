@@ -162,6 +162,7 @@ class RebuildUserError(RebuildError):
 
 
 REBUILD_WRITE_BATCH_SIZE = 250
+# Checked after each completed item; a single item's own processing time is not bounded by this interval.
 REBUILD_WRITE_FLUSH_INTERVAL_SEC = 1.0
 
 
@@ -369,7 +370,7 @@ class TaskRebuildProvider:
 
     def _execute_root(self, source, task, plan, root, *, book, cancel, check_ownership, progress,
                       stats, decisions=None, selected_ids=None, defer=(), segments=None, on_verified=None, omit_ids=(),
-                      retry_sidecar="", decisions_map=None, retained_owners=None):
+                      retry_sidecar="", retained_owners=None):
         snap = plan.context.snapshot
         scope = plan.context.scope
         tid = plan.context.task_id
@@ -479,21 +480,19 @@ class TaskRebuildProvider:
                 else:
                     stats["downloaded"] += 1
                     stats["bytes"] += v.size
-        active_decisions = decisions_map if decisions_map is not None else book.list_rebuild_decisions(tid)
-        pending_conflicts = {
-            iid for iid, choice in active_decisions.items() if choice.get("action") == "pending_conflict"
-        }
-        current_paths = {}
-        for row in book.iter_synced_items(tid):
-            if row["itemId"] in omit_ids or row["itemId"] in pending_conflicts:
-                continue
-            path = str(row["relPath"])
-            if root.logical_root == plan.logical_root and not path.startswith("/"):
-                current_paths[row["itemId"]] = path
-            elif root.logical_root != plan.logical_root and path.startswith(root.logical_root + "/"):
-                current_paths[row["itemId"]] = path.removeprefix(root.logical_root + "/")
-        def bind_paths(paths):
-            source.bind_paths({**current_paths, **paths}, private=root.logical_root != plan.logical_root)
+        source_bind_paths = getattr(source, "bind_paths", None)
+        bind_paths = None
+        if callable(source_bind_paths):
+            current_paths = {}
+            for item_id, path in book.list_synced_item_paths(tid, exclude_pending_conflicts=True):
+                if item_id in omit_ids:
+                    continue
+                if root.logical_root == plan.logical_root and not path.startswith("/"):
+                    current_paths[item_id] = path
+                elif root.logical_root != plan.logical_root and path.startswith(root.logical_root + "/"):
+                    current_paths[item_id] = path.removeprefix(root.logical_root + "/")
+            def bind_paths(paths):
+                source_bind_paths({**current_paths, **paths}, private=root.logical_root != plan.logical_root)
         def on_failure(entry, exc):
             flush_verified()
             return self._ordinary_failure(book, source, plan, entry, stats, exc)
@@ -503,7 +502,7 @@ class TaskRebuildProvider:
                 self._sandbox, root, decisions=decisions or {}, fetch=fetch, check_ownership=check_ownership,
                 record_verified=remember, cancel_event=cancel, allow_copy_destination=can_copy,
                 prepare_download=prepare if callable(getattr(source, "prepare", None)) else None,
-                bind_paths=bind_paths if hasattr(source, "bind_paths") else None,
+                bind_paths=bind_paths,
                 dependencies={iid: m["dependsOn"] for iid, m in root_info.items() if m.get("dependsOn")},
                 companions={iid: (m["anchor"], m["suffix"]) for iid, m in root_info.items() if m.get("anchor")},
                 defer_paths=defer, selected_ids=selected_ids, on_progress=progress,
@@ -815,7 +814,7 @@ class TaskRebuildProvider:
                     raise
                 self._execute_root(source, task, plan, root, book=book, cancel=cancel, check_ownership=check_ownership,
                                    progress=syncing, stats=stats, defer=defer | ordinary_defer, segments=segments,
-                                   decisions_map=decisions_map, retained_owners=retained_owners)
+                                   retained_owners=retained_owners)
             syncing()
             progress(phase="local_only", processed=0, totalItems=None, percent=None, currentFile="", **stats)
             report = self._local_only_report(book, plan, cancel=cancel, check_ownership=check_ownership)

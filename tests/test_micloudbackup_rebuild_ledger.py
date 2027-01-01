@@ -479,6 +479,26 @@ class RetiredRebuildEvidenceTest(unittest.TestCase):
             self.assertNotIn("local:1", decisions)
             self.assertNotIn("local:3", decisions)
 
+            # list_synced_item_paths(exclude_pending_conflicts=True) omits synced rows that
+            # also have a pending_conflict row, without loading unrelated keep_local decisions.
+            book.record_synced_item(
+                task_id="t", item_id="stale_pending", album_id="a", is_shared=False,
+                file_name="stale.jpg", rel_path="stale.jpg", size_bytes=1,
+                sha1=sha(b"stale"), disk_sha1=sha(b"stale"), date_taken_ms=0,
+            )
+            book._conn.execute(
+                "INSERT INTO rebuild_choices VALUES (?,?,?,?,?,?,?,?)",
+                ("t", "stale_pending", "pending_conflict", "stale.jpg",
+                 book._choice_path_key("stale.jpg"), "", "", sha(b"stale")),
+            )
+            book._conn.commit()
+            all_paths = dict(book.list_synced_item_paths("t"))
+            self.assertIn("ok", all_paths)
+            self.assertIn("stale_pending", all_paths)
+            non_pending_paths = dict(book.list_synced_item_paths("t", exclude_pending_conflicts=True))
+            self.assertIn("ok", non_pending_paths)
+            self.assertNotIn("stale_pending", non_pending_paths)
+
     def test_batch_rebuild_writes_benchmark_under_delete_journal(self):
         with tempfile.TemporaryDirectory() as tmp:
             book = ledger.AccountLedger(Path(tmp) / "bench.sqlite3")
