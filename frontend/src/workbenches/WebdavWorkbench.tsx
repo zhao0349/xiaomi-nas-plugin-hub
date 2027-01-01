@@ -7,6 +7,7 @@ import { FolderBrowserModal } from '../components/FolderBrowserModal';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
+import { TransferRouteSummary } from '../components/TransferRouteSummary';
 import { useToast } from '../components/NotificationCenterProvider';
 import {
   SegmentedControl,
@@ -410,7 +411,7 @@ export const WebdavWorkbench: React.FC = () => {
           connectionId: formState.connectionId,
           nasPath: formState.nasPath,
           remotePath: formState.remotePath,
-          schedule: runNow ? 'manual' : formState.schedule,
+          schedule: formState.schedule,
           remoteKind: formState.direction === 'download' ? remoteKind : 'directory',
         },
       );
@@ -892,6 +893,17 @@ export const WebdavWorkbench: React.FC = () => {
             >
               取消
             </button>
+            {formState.direction === 'download' && (
+              <button
+                type="button"
+                className="hg-btn"
+                disabled={!canSave || mutationBusy}
+                onClick={() => void handleSaveTask(true)}
+                data-testid="webdav-task-save-run-btn"
+              >
+                保存并立即下载
+              </button>
+            )}
             <button
               type="button"
               className="hg-btn hg-btn-primary"
@@ -901,7 +913,6 @@ export const WebdavWorkbench: React.FC = () => {
             >
               保存任务
             </button>
-            {formState.direction === 'download' && <button type="button" className="hg-btn hg-btn-primary" disabled={!canSave || mutationBusy} onClick={() => void handleSaveTask(true)}>立即下载到 NAS</button>}
           </>
         )}
       >
@@ -1064,24 +1075,29 @@ export const WebdavWorkbench: React.FC = () => {
                 />
 
                 {/* Live Route Summary Box (§3.3) */}
-                <div className="hg-route-summary-box" data-testid="webdav-route-summary">
-                  <div className="hg-route-summary-row">
-                    <span style={{ color: 'var(--text-muted)' }}>同步方向</span>
-                    <strong data-testid="webdav-summary-direction">
-                      {routeSummary.directionLabel}
-                    </strong>
-                  </div>
-                  <div className="hg-route-summary-row hg-tabular-nums">
-                    <span style={{ color: 'var(--text-muted)' }}>来源 (Source)</span>
-                    <strong data-testid="webdav-summary-source">{routeSummary.source}</strong>
-                  </div>
-                  <div className="hg-route-summary-row hg-tabular-nums">
-                    <span style={{ color: 'var(--text-muted)' }}>目的地 (Destination)</span>
-                    <strong data-testid="webdav-summary-destination">
-                      {routeSummary.destination}
-                    </strong>
-                  </div>
-                </div>
+                <TransferRouteSummary
+                  headerLabel="同步方向"
+                  sourceLabel="来源 (Source)"
+                  destinationLabel="目的地 (Destination)"
+                  directionLabel={routeSummary.directionLabel}
+                  source={routeSummary.source}
+                  destination={routeSummary.destination}
+                  sourcePending={routeSummary.source === '待选择'}
+                  destinationPending={routeSummary.destination === '待选择'}
+                  statusHint={
+                    !activeConnection
+                      ? '请先配置并选择远程连接'
+                      : !formState.nasPath.trim()
+                        ? '请先选择 NAS 目录'
+                        : !formState.remotePath.trim()
+                          ? formState.remotePlaceholder || '请先选择或填写远程目录'
+                          : null
+                  }
+                  testId="webdav-route-summary"
+                  directionTestId="webdav-summary-direction"
+                  sourceTestId="webdav-summary-source"
+                  destinationTestId="webdav-summary-destination"
+                />
                 {taskModalError ? (
                   <div
                     className="hg-modal-danger-box"
