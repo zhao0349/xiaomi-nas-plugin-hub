@@ -1,3 +1,5 @@
+import { formatByteSize } from '../../lib/byteFormat';
+
 export interface MiCloudAccountSummary {
   accountId: string;
   maskedUserId: string;
@@ -250,14 +252,11 @@ export interface MiCloudStateResponse {
 }
 
 export function formatBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
-    return '—';
-  }
-  if (bytes === 0) return '0 B';
-  if (bytes < 1024) return `${Math.round(bytes)} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+  return formatByteSize(bytes, {
+    units: ['B', 'KiB', 'MiB', 'GiB'],
+    invalidFallback: '—',
+    decimals: (_value, unitIndex) => (unitIndex >= 3 ? 2 : 1),
+  });
 }
 
 export function formatTimestamp(ts: number | null | undefined): string {
@@ -269,6 +268,14 @@ export function formatTimestamp(ts: number | null | undefined): string {
   } catch {
     return '—';
   }
+}
+
+export function formatIsoTimestamp(ts: number | null | undefined): string | null {
+  if (!ts || !Number.isFinite(ts)) return null;
+  const d = new Date(ts * 1000);
+  if (Number.isNaN(d.getTime())) return null;
+  const iso = d.toISOString();
+  return /^\d{4,}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/.test(iso) ? iso : null;
 }
 
 export function formatCompactTimestamp(ts: number | null | undefined, nowMs: number = Date.now()): string {

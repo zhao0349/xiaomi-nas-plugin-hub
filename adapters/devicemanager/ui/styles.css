@@ -41,6 +41,7 @@
   --text-disabled: #94A3B8;
 
   --accent-primary: #1664FF;
+  --accent-primary-text: #0B4FD4;
   --accent-primary-hover: #0E53DB;
   --accent-telemetry: #FF6900;
   --hg-task-progress-gradient: linear-gradient(90deg, #1664FF 0%, #0EA5E9 52%, #7C3AED 100%);
@@ -229,6 +230,7 @@
   --text-disabled: #475569;
 
   --accent-primary: #3B82F6;
+  --accent-primary-text: #7BB8FF;
   --accent-primary-hover: #2563EB;
   --accent-telemetry: #FF7A1A;
   --hg-task-progress-gradient: linear-gradient(90deg, #3B82F6 0%, #38BDF8 50%, #A78BFA 100%);
@@ -960,10 +962,48 @@ main.hg-main:focus:not(:focus-visible) {
   border: 1px solid var(--official-abnormal-pill-border);
   box-shadow: none;
   color: var(--official-abnormal-pill-text);
+  font-family: inherit;
   font-size: 12.5px;
   font-weight: 600;
   line-height: 1;
   white-space: nowrap;
+  cursor: pointer;
+  transition: filter 140ms ease, border-color 140ms ease;
+}
+
+.hg-official-abnormal-pill:hover,
+.hg-official-abnormal-pill.is-open {
+  filter: brightness(0.97);
+}
+
+.hg-official-abnormal-popover-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hg-official-abnormal-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-hairline);
+  font-size: 12.5px;
+}
+
+.hg-official-abnormal-popover-status {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--official-abnormal-pill-text);
+}
+
+.hg-official-abnormal-popover-recovery {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
 }
 
 .hg-official-popover {
@@ -1365,8 +1405,41 @@ main.hg-main:focus:not(:focus-visible) {
 
 .hg-segmented-item.is-selected .hg-segmented-count,
 .hg-segmented-item.is-active .hg-segmented-count {
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
   font-weight: 600;
+}
+
+.hg-segmented-wrap.is-equal {
+  display: flex;
+  width: 100%;
+}
+
+.hg-segmented.is-equal {
+  display: grid;
+  grid-template-columns: repeat(var(--hg-segmented-cols, 2), minmax(0, 1fr));
+  align-items: stretch;
+  width: 100%;
+  overflow-x: visible;
+}
+
+.hg-segmented.is-equal .hg-segmented-item {
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 40px;
+  padding: 6px 12px;
+  justify-content: center;
+  text-align: center;
+  white-space: normal;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 480px) {
+  .hg-segmented.is-equal.is-wrap-compact {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 /* ============================================================================
@@ -2909,6 +2982,80 @@ main.hg-main:focus:not(:focus-visible) {
   border-color: rgba(22, 100, 255, 0.24);
 }
 
+.hg-status-pill-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+}
+
+.hg-status-pill-btn {
+  font-family: inherit;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  text-align: left;
+  transition: filter 140ms ease, border-color 140ms ease;
+}
+
+.hg-status-pill-btn:hover,
+.hg-status-pill-btn.is-open {
+  filter: brightness(0.96);
+}
+
+.hg-status-pill-btn:focus-visible {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: 2px;
+}
+
+.hg-status-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 240;
+  box-sizing: border-box;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background-color: var(--surface-glass-3-fallback);
+  border: 1px solid var(--border-hairline);
+  box-shadow: inset 0 1px 0 var(--border-specular), var(--shadow-modal);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: normal;
+  word-break: break-word;
+  overflow-y: auto;
+  pointer-events: auto;
+}
+
+.hg-status-popover.is-portaled {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: auto;
+  bottom: auto;
+  z-index: 240;
+}
+
+.hg-status-popover.is-portaled.in-modal-backdrop {
+  position: absolute;
+  z-index: 240;
+}
+
+.hg-status-popover.is-flipped-up:not(.is-portaled) {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+
+@supports ((backdrop-filter: blur(18px)) or (-webkit-backdrop-filter: blur(18px))) {
+  .hg-status-popover {
+    background-color: var(--surface-glass-3);
+    backdrop-filter: blur(22px) saturate(180%);
+    -webkit-backdrop-filter: blur(22px) saturate(180%);
+  }
+}
+
 /* ============================================================================
  * UPS Orthogonal 3-Dimension Power Panel (§7.2)
  * ============================================================================ */
@@ -3174,7 +3321,7 @@ main.hg-main:focus:not(:focus-visible) {
 .hg-chart-readout-val {
   font-size: 15px;
   font-weight: 700;
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
 }
 
 .hg-chart-readout-time {
@@ -3210,7 +3357,7 @@ main.hg-main:focus:not(:focus-visible) {
   position: absolute;
   z-index: 6;
   min-width: 142px;
-  max-width: 196px;
+  max-width: 216px;
   padding: 8px 11px;
   border-radius: 11px;
   background: var(--surface-glass-3-fallback);
@@ -3232,6 +3379,22 @@ main.hg-main:focus:not(:focus-visible) {
   font-weight: 600;
 }
 
+.hg-chart-popover-lock-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-primary);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .hg-chart-popover-lock-dot {
   width: 6px;
   height: 6px;
@@ -3243,7 +3406,7 @@ main.hg-main:focus:not(:focus-visible) {
 .hg-chart-popover-val {
   font-size: 15px;
   font-weight: 700;
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
   line-height: 1.3;
 }
 
@@ -4538,7 +4701,7 @@ main.hg-main:focus:not(:focus-visible) {
 }
 
 .hg-picker-option-check {
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
   font-weight: 700;
   font-size: 13px;
   flex-shrink: 0;
@@ -5030,7 +5193,7 @@ main.hg-main:focus:not(:focus-visible) {
 }
 
 .hg-sheet-dualline-check {
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
   font-weight: 700;
   font-size: 15px;
 }
@@ -5126,7 +5289,7 @@ main.hg-main:focus:not(:focus-visible) {
 .hg-folder-crumb.is-current {
   background: var(--surface-recessed);
   border-color: var(--border-hairline);
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
   font-weight: 600;
 }
 
@@ -5229,7 +5392,7 @@ main.hg-main:focus:not(:focus-visible) {
 .hg-folder-tree-badge {
   font-size: 11.5px;
   font-weight: 600;
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
 }
 
 .hg-folder-new-row {
@@ -5373,7 +5536,7 @@ main.hg-main:focus:not(:focus-visible) {
 
 .hg-number-step:hover:not(:disabled) {
   background: var(--surface-glass-2);
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
 }
 
 .hg-number-step:focus-visible {
@@ -5824,7 +5987,7 @@ main.hg-main:focus:not(:focus-visible) {
 }
 
 .hg-op-progress-pct {
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
 }
 
 .hg-op-progress-detail {
@@ -6495,12 +6658,21 @@ html {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
   padding: 10px 14px;
   border-radius: 12px;
   background: var(--surface-recessed);
   border: 1px solid var(--border-hairline);
   font-size: 12.5px;
   color: var(--text-secondary);
+}
+
+.hg-nvr-notice-box > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .hg-nvr-guide-step {
@@ -6730,7 +6902,7 @@ html {
 }
 
 .hg-nvr-cal-day.is-selected {
-  background: var(--accent-primary);
+  background: var(--btn-primary-bg-color);
   color: #FFFFFF;
 }
 
@@ -6767,7 +6939,7 @@ html {
 }
 
 .hg-nvr-timeline-hover {
-  color: var(--accent-primary);
+  color: var(--accent-primary-text);
 }
 
 .hg-nvr-timeline-zoom-row {
@@ -7431,6 +7603,15 @@ html {
   text-align: center;
   font-size: 13px;
   color: var(--text-muted);
+}
+
+.hg-notif-popover-foot {
+  padding: 7px 2px 0;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  flex-shrink: 0;
 }
 
 .hg-notif-item {
