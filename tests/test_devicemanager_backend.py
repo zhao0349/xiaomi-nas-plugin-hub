@@ -1333,6 +1333,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
             ui_dir.mkdir()
             (ui_dir / "index.html").write_text("__CSRF_TOKEN__ __SESSION_TOKEN__", encoding="utf-8")
             state_dir = root / "state"
+            startup_sample_recorded = threading.Event()
             fixed_live_snapshot = {
                 "sampledAtMs": 1_700_000_000_000,
                 "cpu": {"percent": 12.5},
@@ -1354,8 +1355,17 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 def sample_live_snapshot(self) -> dict[str, Any]:
                     return dict(fixed_live_snapshot)
 
+                def record_history_point(self, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
+                    point = super().record_history_point(snapshot)
+                    if point.get("at") == fixed_live_snapshot["sampledAtMs"]:
+                        startup_sample_recorded.set()
+                    return point
+
             class _SigtermTriggerServer(dm.DeviceManagerHTTPServer):
                 def serve_forever(self, poll_interval: float = 0.05) -> None:
+                    assert startup_sample_recorded.wait(timeout=5.0), (
+                        "startup sampler did not record initial point before SIGTERM test write"
+                    )
                     self.backend.record_history_point(
                         {
                             "sampledAtMs": 1_700_000_060_000,
