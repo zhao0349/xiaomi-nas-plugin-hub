@@ -39,6 +39,49 @@
     "minHubVersion": "1.3.2",
     "architecture": "linux-arm64"
   },
+  "bridge": {
+    "socketPath": "/run/xmhub-micloudbackup/http.sock",
+    "projectionKey": "xmhubapp11007",
+    "projectionId": 11007
+  },
+  "lifecycle": {
+    "bootRestoreBefore": false,
+    "cleanTargets": {
+      "config": [
+        "/data/backup/plugins/micloudbackup/state"
+      ],
+      "all": []
+    },
+    "watermarkResetScope": "config"
+  },
+  "diagnostics": {
+    "unit": "xmhub-micloudbackup.service",
+    "persistentLog": true
+  },
+  "logging": {
+    "persistent": true
+  },
+  "verification": {
+    "entrypoint": "backend/app.py",
+    "forbiddenRuntimeFiles": [
+      "micloudbackup-state.json",
+      "micloudbackup-secrets.json",
+      "micloudbackup.db"
+    ],
+    "requiredRuntimeFiles": [
+      "sdk_http.py",
+      "backend/app.py",
+      "backend/auth.py",
+      "_vendor/hub/services/xiaomi_auth.py",
+      "_vendor/hub/services/xiaomi_crypto.py",
+      "_vendor/hub/services/xiaomi_e2ee.py",
+      "backend/exif.py",
+      "backend/gallery.py",
+      "backend/ledger.py",
+      "backend/paths.py",
+      "backend/service.py"
+    ]
+  },
   "registry": {
     "icon": "/icon/micloudbackup.icon?v=1.0.0",
     "frontend": {
