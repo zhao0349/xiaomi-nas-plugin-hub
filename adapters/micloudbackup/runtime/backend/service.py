@@ -21,7 +21,7 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -74,6 +74,7 @@ from drive import (
     DRIVE_ROOT_FOLDER_ID,
     DRIVE_SYNC_CURSOR_KEY,
     EMPTY_SHA1,
+    MAX_DRIVE_TREE_DEPTH,
     allocate_drive_path_segments,
     archive_drive_file_to_history,
     check_drive_item_exists_on_cloud,
@@ -219,41 +220,112 @@ def _shared_drive_paths(rows: list[dict[str, Any]]) -> set[tuple[str, ...]]:
     return {key for key, count in counts.items() if count > 1}
 
 
+def _has_legacy_shared_paths(rows: list[dict[str, Any]]) -> bool:
+    if _shared_drive_paths(rows):
+        return True
+    keys = {_drive_rel_key(str(row["relPath"])) for row in rows if row.get("relPath")}
+    dir_keys = {key[:depth] for key in keys for depth in range(1, len(key))}
+    return bool(keys & dir_keys)
+
+
 def _drive_segment_map(ledger: AccountLedger, task_id: str, nodes: list[dict[str, Any]],
                        legacy_rows: list[dict[str, Any]]) -> dict[str, str]:
+    existing = ledger.list_drive_path_segments(task_id)
     segments, new_rows = allocate_drive_path_segments(
-        nodes, ledger.list_drive_path_segments(task_id), legacy_rows,
+        nodes, existing, legacy_rows,
     )
     if new_rows:
-        ledger.reserve_drive_path_segments(task_id, new_rows)
+        mark_reconcile = (not existing) and _has_legacy_shared_paths(legacy_rows)
+        ledger.reserve_drive_path_segments(
+            task_id, new_rows, mark_local_reconcile=mark_reconcile,
+        )
     return segments
 
 
 class _DrivePathClaims:
     """Protect persisted sibling reservations and actual ledger paths during fallback selection."""
 
-    def __init__(self, ledger: AccountLedger, task_id: str, rows: list[dict[str, Any]],
-                 *, persist_reservations: bool = True) -> None:
+    def __init__(
+        self,
+        ledger: AccountLedger,
+        task_id: str,
+        rows: Iterable[dict[str, Any]] | None = None,
+        *,
+        persist_reservations: bool = True,
+        preloaded_segments: Iterable[tuple[str, str, str, str]] | None = None,
+        loaded_parents: Collection[str] | None = None,
+        physical_owners: Mapping[tuple[str, ...], Collection[str]] | None = None,
+    ) -> None:
         self.ledger = ledger
         self.task_id = task_id
         self.persist_reservations = persist_reservations
         self.reserved: dict[str, dict[str, str]] = collections.defaultdict(dict)
         self.physical: dict[tuple[str, ...], set[str]] = collections.defaultdict(set)
         self.physical_dirs: set[tuple[str, ...]] = set()
+        self._physical_dirs_ready = True
         self.non_actual_slots: set[tuple[str, str]] = set()
-        for parent, nid, base, segment in ledger.list_drive_path_segments(task_id):
+        self._folder_cache: dict[str, bool] = {}
+        if loaded_parents is None:
+            self._all_parents_loaded = True
+            self._loaded_parents: set[str] = set()
+            segments = (
+                preloaded_segments
+                if preloaded_segments is not None
+                else ledger.list_drive_path_segments(task_id)
+            )
+        else:
+            self._all_parents_loaded = False
+            self._loaded_parents = {str(p) for p in loaded_parents}
+            segments = preloaded_segments if preloaded_segments is not None else ()
+        self._ingest_segments(segments)
+        if rows is not None:
+            for row in rows:
+                key = _drive_rel_key(str(row["relPath"]))
+                self.physical[key].add(str(row["itemId"]))
+                self.physical_dirs.update(key[:depth] for depth in range(1, len(key)))
+        elif physical_owners is not None:
+            for key, iids in physical_owners.items():
+                self.physical[key].update(iids)
+            self._physical_dirs_ready = False
+
+    def _ensure_physical_dirs(self) -> None:
+        if self._physical_dirs_ready:
+            return
+        for key in self.physical:
+            if len(key) > 1:
+                self.physical_dirs.update(key[:depth] for depth in range(1, len(key)))
+        self._physical_dirs_ready = True
+
+    def _ingest_segments(self, segments: Iterable[tuple[str, str, str, str]]) -> None:
+        for parent, nid, base, segment in segments:
             key = drive_smb_name_key(segment)
             self.reserved[parent][key] = nid
             if not base.startswith("\x00actual:"):
                 self.non_actual_slots.add((parent, key))
-        for row in rows:
-            key = _drive_rel_key(str(row["relPath"]))
-            self.physical[key].add(str(row["itemId"]))
-            self.physical_dirs.update(key[:depth] for depth in range(1, len(key)))
+
+    def _ensure_parent_loaded(self, parent: str | None) -> None:
+        if parent is None or self._all_parents_loaded or parent in self._loaded_parents:
+            return
+        self._ingest_segments(self.ledger.list_drive_path_segments(self.task_id, parent_ids=[parent]))
+        self._loaded_parents.add(parent)
+
+    def _is_known_folder(self, owner: str, folder_ids: Collection[str]) -> bool:
+        if owner in folder_ids:
+            return True
+        if self._all_parents_loaded or owner.startswith("\x00"):
+            return False
+        cached = self._folder_cache.get(owner)
+        if cached is None:
+            node = self.ledger.get_drive_node(self.task_id, owner)
+            cached = bool(node and node.get("type") == "folder")
+            self._folder_cache[owner] = cached
+        return cached
 
     def parent_for_prefix(self, prefix: tuple[str, ...], folder_ids: Collection[str]) -> str | None:
+        self._ensure_physical_dirs()
         parent = DRIVE_ROOT_FOLDER_ID
         for depth, part in enumerate(prefix, start=1):
+            self._ensure_parent_loaded(parent)
             owner = self.reserved.get(parent, {}).get(part)
             if owner is None or (parent, part) not in self.non_actual_slots:
                 return None
@@ -265,12 +337,14 @@ class _DrivePathClaims:
                 owner.startswith("\x00legacy:") and not owner.startswith("\x00legacy:leaf:")
                 and path_key in self.physical_dirs and path_key not in self.physical
             )
-            if owner not in folder_ids and not historical_dir:
+            if not self._is_known_folder(owner, folder_ids) and not historical_dir:
                 return None
             parent = owner
         return parent
 
     def allows(self, parent: str | None, nid: str, prefix: tuple[str, ...], path: Path) -> bool:
+        self._ensure_parent_loaded(parent)
+        self._ensure_physical_dirs()
         name_key = drive_smb_name_key(path.name)
         owner = self.reserved.get(parent, {}).get(name_key) if parent is not None else None
         return ((owner is None or owner == nid)
@@ -281,6 +355,7 @@ class _DrivePathClaims:
     def remember(self, parent: str | None, nid: str, rel: str) -> None:
         key = _drive_rel_key(rel)
         self.physical[key].add(nid)
+        self._ensure_parent_loaded(parent)
         if parent is not None and key[-1] not in self.reserved[parent]:
             # Reserve an actual fallback independently of the desired base.
             # It remains owned by this node even after rename or cloud deletion.
@@ -3435,6 +3510,56 @@ class MiCloudBackupService:
         return rel, {"path_allowed": allowed, "force_target_path": host, "repair_mode": "overwrite",
                      "before_commit_hook": check_copy}
 
+    def _make_item_progress_emitter(
+        self,
+        stats: dict[str, int],
+        total_items: int | None,
+        allow_complete: bool,
+        *,
+        phase: str | None = None,
+        current_file: str | None = None,
+        file_total: int = 0,
+    ) -> Callable[..., None]:
+        default_phase = phase
+        default_current_file = current_file
+        default_file_total = file_total
+
+        def _emit(
+            *,
+            phase: str | None = None,
+            current_file: str | None = None,
+            bytes_val: int | None = None,
+            file_bytes: int = 0,
+            file_total: int | None = None,
+        ) -> None:
+            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
+            effective_phase = default_phase if phase is None else phase
+            effective_file = default_current_file if current_file is None else current_file
+            effective_file_total = default_file_total if file_total is None else file_total
+            payload: dict[str, Any] = {
+                "downloaded": stats["downloaded"],
+                "skipped": stats["skipped"],
+                "failed": stats["failed"],
+                "processed": processed_now,
+                "totalItems": total_items,
+                "percent": _compute_progress_percent(
+                    processed_now,
+                    total_items,
+                    current_file_bytes=file_bytes,
+                    current_file_total=effective_file_total,
+                    allow_complete=allow_complete,
+                ),
+            }
+            if effective_phase is not None:
+                payload["phase"] = effective_phase
+            if effective_file is not None:
+                payload["currentFile"] = effective_file
+            if bytes_val is not None:
+                payload["bytes"] = bytes_val
+            self._update_progress(**payload)
+
+        return _emit
+
     def _process_single_item(
         self,
         *,
@@ -3451,36 +3576,7 @@ class MiCloudBackupService:
         total_items: int | None = None,
         allow_complete: bool = True,
     ) -> None:
-        def _emit_item_progress(
-            *,
-            phase: str | None = None,
-            current_file: str | None = None,
-            bytes_val: int | None = None,
-            file_bytes: int = 0,
-            file_total: int = 0,
-        ) -> None:
-            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
-            payload: dict[str, Any] = {
-                "downloaded": stats["downloaded"],
-                "skipped": stats["skipped"],
-                "failed": stats["failed"],
-                "processed": processed_now,
-                "totalItems": total_items,
-                "percent": _compute_progress_percent(
-                    processed_now,
-                    total_items,
-                    current_file_bytes=file_bytes,
-                    current_file_total=file_total,
-                    allow_complete=allow_complete,
-                ),
-            }
-            if phase is not None:
-                payload["phase"] = phase
-            if current_file is not None:
-                payload["currentFile"] = current_file
-            if bytes_val is not None:
-                payload["bytes"] = bytes_val
-            self._update_progress(**payload)
+        _emit_item_progress = self._make_item_progress_emitter(stats, total_items, allow_complete)
 
         task_id = str(task["id"])
         item_id = str(item.get("id") or item.get("sharedGalleryId") or "").strip()
@@ -3732,36 +3828,7 @@ class MiCloudBackupService:
         total_items: int | None = None,
         allow_complete: bool = True,
     ) -> None:
-        def _emit_rec_progress(
-            *,
-            phase: str | None = None,
-            current_file: str | None = None,
-            bytes_val: int | None = None,
-            file_bytes: int = 0,
-            file_total: int = 0,
-        ) -> None:
-            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
-            payload: dict[str, Any] = {
-                "downloaded": stats["downloaded"],
-                "skipped": stats["skipped"],
-                "failed": stats["failed"],
-                "processed": processed_now,
-                "totalItems": total_items,
-                "percent": _compute_progress_percent(
-                    processed_now,
-                    total_items,
-                    current_file_bytes=file_bytes,
-                    current_file_total=file_total,
-                    allow_complete=allow_complete,
-                ),
-            }
-            if phase is not None:
-                payload["phase"] = phase
-            if current_file is not None:
-                payload["currentFile"] = current_file
-            if bytes_val is not None:
-                payload["bytes"] = bytes_val
-            self._update_progress(**payload)
+        _emit_rec_progress = self._make_item_progress_emitter(stats, total_items, allow_complete)
 
         task_id = str(task["id"])
         item_id = str(item.get("id") or "").strip()
@@ -3971,6 +4038,8 @@ class MiCloudBackupService:
         shared_previous_paths: set[tuple[str, ...]] | None = None,
         path_claims: _DrivePathClaims | None = None,
         folder_ids: Collection[str] = (),
+        preloaded_synced_rows: Mapping[str, dict[str, Any]] | None = None,
+        has_rebuild_choices: bool | None = None,
     ) -> None:
         task_id = str(task["id"])
         file_id = str(item.get("id") or "").strip()
@@ -3984,14 +4053,17 @@ class MiCloudBackupService:
         if size == 0 and not sha1:
             sha1 = EMPTY_SHA1
         target_key = "/".join(rel_segs)
-        choice = self._release_if_renamed_keep_local(
-            ledger, task, file_id, ledger.get_rebuild_decision(task_id, file_id), target_key,
-        )
-        if self._skip_retained(
-            ledger, task_id, file_id, top_folder_id or DRIVE_ROOT_FOLDER_ID, choice, sha1, stats,
-            path=choice["actualPath"] if choice and choice["actualPath"] else target_key,
-        ):
-            return
+        if has_rebuild_choices is False:
+            choice = None
+        else:
+            choice = self._release_if_renamed_keep_local(
+                ledger, task, file_id, ledger.get_rebuild_decision(task_id, file_id), target_key,
+            )
+            if self._skip_retained(
+                ledger, task_id, file_id, top_folder_id or DRIVE_ROOT_FOLDER_ID, choice, sha1, stats,
+                path=choice["actualPath"] if choice and choice["actualPath"] else target_key,
+            ):
+                return
         if choice:
             rel_segs = tuple(choice["actualPath"].split("/"))
         modify_time_ms = _safe_date_taken_ms(item.get("modifyTimeMs") or item.get("modifyTime"))
@@ -4001,53 +4073,15 @@ class MiCloudBackupService:
         target_logical = f"{task_target_dir}/{rel_path_display}"
         self._prepare_pending_root_for_write(task, target_logical, consume=False)
         parent_logical = target_logical.rsplit("/", 1)[0]
-        _, target_host = self.sandbox.normalize_logical_and_host_path(target_logical)
-        dest_dir = target_host.parent
-        known_disk_sha1s = ledger.find_known_disk_sha1s(file_id)
 
-        prefix = _drive_rel_key(rel_path_display)[:-1]
-        # A rebuilt copy stays in its confirmed directory after a cloud move.
-        # Its basename must never consult or claim a slot in the new parent.
-        parent_id = (path_claims.parent_for_prefix(prefix, folder_ids)
-                     if choice and path_claims is not None else drive_parent_id(item))
-
-        def _allowed(path: Path) -> bool:
-            rel = "/".join((*rel_segs[:-1], path.name))
-            return (not ledger.is_rebuild_path_retained(task_id, rel, item_id=file_id)
-                    and (not choice or rel == choice["actualPath"])
-                    and (path_claims is None or path_claims.allows(parent_id, file_id, prefix, path)))
-
-        def _record(**kwargs: Any) -> None:
-            if path_claims is not None:
-                path_claims.remember(parent_id, file_id, str(kwargs["rel_path"]))
-            ledger.record_synced_item(**kwargs)
-
-        def _emit_drive_progress(file_bytes: int = 0, bytes_val: int | None = None) -> None:
-            processed_now = stats["downloaded"] + stats["skipped"] + stats["failed"]
-            kwargs: dict[str, Any] = {
-                "phase": "downloading",
-                "currentFile": rel_path_display,
-                "downloaded": stats["downloaded"],
-                "skipped": stats["skipped"],
-                "failed": stats["failed"],
-                "processed": processed_now,
-                "totalItems": total_items,
-                "percent": _compute_progress_percent(
-                    processed_now,
-                    total_items,
-                    current_file_bytes=file_bytes,
-                    current_file_total=size,
-                    allow_complete=allow_complete,
-                ),
-            }
-            if bytes_val is not None:
-                kwargs["bytes"] = bytes_val
-            self._update_progress(**kwargs)
-
-        def _ensure_dir() -> Path:
-            self._prepare_pending_root_for_write(task, parent_logical)
-            _, resolved = self.sandbox.ensure_host_dir(parent_logical, validate_new_segments=False)
-            return resolved
+        _emit_drive_progress = self._make_item_progress_emitter(
+            stats,
+            total_items,
+            allow_complete,
+            phase="downloading",
+            current_file=rel_path_display,
+            file_total=size,
+        )
 
         def _regular_sha1_matches(path: Path, accepted: set[str]) -> bool:
             if not accepted or path.is_symlink() or not path.exists() or not path.is_file():
@@ -4059,9 +4093,13 @@ class MiCloudBackupService:
             except OSError:
                 return False
 
-        prev_row = ledger.get_synced_item(task_id, file_id)
+        if preloaded_synced_rows is not None:
+            prev_row = preloaded_synced_rows.get(file_id)
+        else:
+            prev_row = ledger.get_synced_item(task_id, file_id)
         prev_shared = bool(prev_row and shared_previous_paths and
                            _drive_rel_key(str(prev_row["relPath"])) in shared_previous_paths)
+        target_host: Path | None = None
         if prev_row is not None:
             prev_rel = str(prev_row.get("relPath") or "").strip()
             prev_sha1 = str(prev_row.get("sha1") or "").strip().lower()
@@ -4070,12 +4108,44 @@ class MiCloudBackupService:
             same_content = (prev_sha1 == sha1 and bool(sha1)) or (
                 not sha1 and not prev_sha1 and int(prev_row.get("sizeBytes") or 0) == size
             )
-            if (same_content and prev_rel == rel_path_display and not prev_row.get("cloudDeleted")
-                    and (not prev_shared or _regular_sha1_matches(target_host, prev_accepted))):
-                stats["skipped"] += 1
-                _emit_drive_progress()
-                return
+            if same_content and prev_rel == rel_path_display and not prev_row.get("cloudDeleted"):
+                if not prev_shared:
+                    stats["skipped"] += 1
+                    _emit_drive_progress()
+                    return
+                _, target_host = self.sandbox.normalize_logical_and_host_path(target_logical)
+                if _regular_sha1_matches(target_host, prev_accepted):
+                    stats["skipped"] += 1
+                    _emit_drive_progress()
+                    return
 
+        if target_host is None:
+            _, target_host = self.sandbox.normalize_logical_and_host_path(target_logical)
+        dest_dir = target_host.parent
+
+        prefix = _drive_rel_key(rel_path_display)[:-1]
+        # A rebuilt copy stays in its confirmed directory after a cloud move.
+        # Its basename must never consult or claim a slot in the new parent.
+        parent_id = (path_claims.parent_for_prefix(prefix, folder_ids)
+                     if choice and path_claims is not None else drive_parent_id(item))
+
+        def _allowed(path: Path) -> bool:
+            rel = "/".join((*rel_segs[:-1], path.name))
+            return ((has_rebuild_choices is False or not ledger.is_rebuild_path_retained(task_id, rel, item_id=file_id))
+                    and (not choice or rel == choice["actualPath"])
+                    and (path_claims is None or path_claims.allows(parent_id, file_id, prefix, path)))
+
+        def _record(**kwargs: Any) -> None:
+            if path_claims is not None:
+                path_claims.remember(parent_id, file_id, str(kwargs["rel_path"]))
+            ledger.record_synced_item(**kwargs)
+
+        def _ensure_dir() -> Path:
+            self._prepare_pending_root_for_write(task, parent_logical)
+            _, resolved = self.sandbox.ensure_host_dir(parent_logical, validate_new_segments=False)
+            return resolved
+
+        if prev_row is not None:
             prev_host: Path | None = None
             if prev_rel and prev_rel != rel_path_display:
                 try:
@@ -4271,6 +4341,8 @@ class MiCloudBackupService:
                     archive(final_path)
 
             before_commit_hook = _guard_rebuild_copy
+
+        known_disk_sha1s = set() if is_content_update else ledger.find_known_disk_sha1s(file_id)
 
         base_bytes = stats["bytes"]
         file_bytes_acc = 0
@@ -7564,8 +7636,6 @@ class MiCloudBackupService:
                             message = f"备份完成：新增 {stats['downloaded']}，跳过 {stats['skipped']}"
                 elif task_type == "drive":
                     micloud_keys = self._micloud_key_map(account_id)
-                    old_rows = ledger.iter_synced_items(task_id)
-                    shared_previous_paths = _shared_drive_paths(old_rows)
                     if mode == "repair":
                         actions = list(extra_data.get("actions") or [])
                         status, message = self._run_repair_body(
@@ -7579,6 +7649,8 @@ class MiCloudBackupService:
                             stats=stats,
                         )
                     elif mode == "retry_failed":
+                        old_rows = ledger.iter_synced_items(task_id)
+                        shared_previous_paths = _shared_drive_paths(old_rows)
                         handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
                         failed_rows = [
                             r for r in ledger.list_failed_items(task_id, include_payload=True, limit=500, include_conflicts=False)
@@ -7642,10 +7714,18 @@ class MiCloudBackupService:
                         cur_token = ledger.get_cursor(task_id, DRIVE_SYNC_CURSOR_KEY)
                         if cur_token == "0":
                             cur_token = ""
-                        if not ledger.list_drive_path_segments(task_id) and old_rows:
-                            old_nodes = ledger.list_drive_nodes(task_id)
-                            if old_nodes:
-                                _drive_segment_map(ledger, task_id, old_nodes, old_rows)
+                        reconcile_token = ledger.get_drive_local_reconcile_token(task_id)
+                        has_segments = ledger.has_drive_path_segments(task_id)
+                        old_rows: list[dict[str, Any]] | None = None
+                        if not has_segments:
+                            old_rows = ledger.iter_synced_items(task_id)
+                            if old_rows:
+                                old_nodes = ledger.list_drive_nodes(task_id)
+                                if old_nodes:
+                                    _drive_segment_map(ledger, task_id, old_nodes, old_rows)
+                                    has_segments = ledger.has_drive_path_segments(task_id)
+                                    reconcile_token = ledger.get_drive_local_reconcile_token(task_id)
+                        needs_local_reconcile = bool(reconcile_token)
                         rebuilt = ledger.get_rebuild_committed(task_id)
                         try:
                             changes, next_token, truncated = sync_drive_records_ex(
@@ -7663,89 +7743,234 @@ class MiCloudBackupService:
                             if truncated:
                                 raise exc
                             cur_token = ""
-                        if not cur_token and not truncated:
-                            ledger.replace_drive_nodes(task_id, changes)
-                        elif changes:
-                            ledger.upsert_drive_nodes(task_id, changes)
-                        all_nodes = ledger.list_drive_nodes(task_id)
-                        folder_map = {str(n["id"]): n for n in all_nodes if n.get("type") == "folder"}
-                        segment_map = _drive_segment_map(ledger, task_id, all_nodes, old_rows)
-                        path_claims = _DrivePathClaims(ledger, task_id, old_rows)
-                        drive_scope = str(task.get("driveScope") or "all")
-                        selected_fids = {
-                            str(fid).strip() for fid in (task.get("selectedDriveFolderIds") or []) if str(fid).strip()
-                        }
-                        include_root = bool(task.get("includeDriveRootFiles", drive_scope == "all"))
 
-                        deleted_ids: list[str] = []
-                        active_ids: list[str] = []
-                        eligible_files: list[tuple[dict[str, Any], tuple[str, ...], str]] = []
-                        for node in all_nodes:
-                            if node.get("type") != "file":
-                                continue
-                            nid = str(node.get("id") or "")
-                            rel_segs, top_fid = resolve_drive_tree_rel_path(node, folder_map, segment_map)
-                            if rel_segs is None:
-                                deleted_ids.append(nid)
-                                continue
-                            active_ids.append(nid)
-                            if drive_scope == "selected":
-                                if not top_fid:
-                                    if not include_root:
-                                        continue
-                                elif top_fid not in selected_fids:
-                                    continue
-                            eligible_files.append((node, rel_segs, top_fid))
-
-                        if not cur_token and not truncated:
-                            ledger.mark_unlisted_items_cloud_deleted(task_id, active_ids)
-                            # Only a complete full snapshot proves that a
-                            # missing failure record is no longer eligible.
-                            for iid in ledger.list_failed_item_ids(task_id) - set(active_ids):
-                                ledger.remove_failed_item(task_id, iid)
-                        elif deleted_ids:
-                            ledger.mark_items_cloud_deleted(task_id, deleted_ids, deleted=True)
-                        if active_ids:
-                            ledger.mark_items_cloud_deleted(task_id, active_ids, deleted=False)
-
-                        eligible_files.sort(key=lambda tup: "/".join(tup[1]))
-                        total_items = len(eligible_files)
-                        self._update_progress(
-                            phase="downloading" if total_items > 0 else "scanning",
-                            processed=0,
-                            totalItems=total_items,
-                            percent=_compute_progress_percent(0, total_items, allow_complete=(total_items == 0)),
-                        )
-                        handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
-                        for node, rel_segs, top_fid in eligible_files:
-                            if cancel_event.is_set():
-                                raise TaskCancelledError("任务已停止")
-                            if str(node.get("id") or "") in handled_incomplete:
-                                continue
-                            self._process_single_drive_file(
-                                task=task,
-                                client=client,
-                                ledger=ledger,
-                                micloud_keys=micloud_keys,
-                                item=node,
-                                rel_segs=rel_segs,
-                                top_folder_id=top_fid,
-                                cancel_event=cancel_event,
-                                stats=stats,
-                                total_items=total_items,
-                                allow_complete=(not truncated),
-                                shared_previous_paths=shared_previous_paths,
-                                path_claims=path_claims,
-                                folder_ids=folder_map.keys(),
+                        if (
+                            cur_token
+                            and not truncated
+                            and not changes
+                            and has_segments
+                            and not needs_local_reconcile
+                            and ledger.count_failed(task_id) == 0
+                        ):
+                            if not cancel_event.is_set() and next_token != cur_token:
+                                ledger.set_cursor(task_id, DRIVE_SYNC_CURSOR_KEY, next_token)
+                            self._update_progress(
+                                phase="scanning",
+                                processed=0,
+                                totalItems=0,
+                                percent=100.0,
                             )
-                        if not cancel_event.is_set():
-                            ledger.set_cursor(task_id, DRIVE_SYNC_CURSOR_KEY, next_token)
-                        if stats["failed"] > 0:
-                            status = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"
-                            label = "备份失败" if status == "failed" else "备份完成（部分失败）"
-                            message = f"{label}：新增 {stats['downloaded']}，跳过 {stats['skipped']}，失败 {stats['failed']}"
-                        else:
                             message = f"备份完成：新增 {stats['downloaded']}，跳过 {stats['skipped']}"
+                        else:
+                            drive_scope = str(task.get("driveScope") or "all")
+                            selected_fids = {
+                                str(fid).strip() for fid in (task.get("selectedDriveFolderIds") or []) if str(fid).strip()
+                            }
+                            include_root = bool(task.get("includeDriveRootFiles", drive_scope == "all"))
+                            deleted_ids: list[str] = []
+                            active_ids: list[str] = []
+                            eligible_files: list[tuple[dict[str, Any], tuple[str, ...], str]] = []
+                            has_rebuild_choices = ledger.has_rebuild_choices(task_id)
+
+                            if cur_token and has_segments and not needs_local_reconcile:
+                                changed_ids = {
+                                    str(n.get("id") or "").strip()
+                                    for n in changes
+                                    if isinstance(n, dict) and str(n.get("id") or "").strip()
+                                }
+                                pre_folder_ids = {
+                                    str(n["id"])
+                                    for n in ledger.get_drive_nodes_by_ids(task_id, changed_ids)
+                                    if n.get("type") == "folder"
+                                } if changed_ids else set()
+                                if changes:
+                                    ledger.upsert_drive_nodes(task_id, changes)
+                                synced_paths = ledger.list_synced_item_paths(task_id)
+                                path_owners: dict[tuple[str, ...], list[str]] = collections.defaultdict(list)
+                                for iid, rel in synced_paths:
+                                    path_owners[_drive_rel_key(rel)].append(iid)
+                                shared_previous_paths = {k for k, iids in path_owners.items() if len(iids) > 1}
+                                shared_item_ids = {iid for iids in path_owners.values() if len(iids) > 1 for iid in iids}
+
+                                node_map: dict[str, dict[str, Any]] = {
+                                    str(n["id"]): n for n in ledger.get_drive_nodes_by_ids(task_id, changed_ids)
+                                }
+                                changed_folder_ids = pre_folder_ids | {
+                                    nid for nid, n in node_map.items() if n.get("type") == "folder"
+                                }
+                                if changed_folder_ids:
+                                    for desc in ledger.list_drive_node_descendants(task_id, changed_folder_ids):
+                                        node_map[str(desc["id"])] = desc
+                                failed_ids = ledger.list_failed_item_ids(task_id)
+                                extra_ids = (failed_ids | shared_item_ids) - node_map.keys()
+                                if extra_ids:
+                                    for extra_node in ledger.get_drive_nodes_by_ids(task_id, extra_ids):
+                                        node_map[str(extra_node["id"])] = extra_node
+
+                                folder_map: dict[str, dict[str, Any]] = {
+                                    nid: n for nid, n in node_map.items() if n.get("type") == "folder"
+                                }
+                                seen_parents: set[str] = set(folder_map.keys()) | {DRIVE_ROOT_FOLDER_ID}
+                                pending_parents = {
+                                    drive_parent_id(n) for n in node_map.values()
+                                } - seen_parents
+                                for _ in range(MAX_DRIVE_TREE_DEPTH):
+                                    if not pending_parents:
+                                        break
+                                    fetched_parents = ledger.get_drive_nodes_by_ids(task_id, pending_parents)
+                                    seen_parents.update(pending_parents)
+                                    next_parents: set[str] = set()
+                                    for fn in fetched_parents:
+                                        fn_id = str(fn["id"])
+                                        if fn.get("type") == "folder":
+                                            folder_map[fn_id] = fn
+                                            pid = drive_parent_id(fn)
+                                            if pid not in seen_parents:
+                                                next_parents.add(pid)
+                                    pending_parents = next_parents
+
+                                relevant_nodes_map = {**node_map, **folder_map}
+                                relevant_nodes = list(relevant_nodes_map.values())
+                                affected_parent_ids = {drive_parent_id(n) for n in relevant_nodes}
+                                scoped_reservations = ledger.list_drive_path_segments(
+                                    task_id, parent_ids=affected_parent_ids,
+                                )
+                                segment_map, new_seg_rows = allocate_drive_path_segments(
+                                    relevant_nodes, scoped_reservations, None,
+                                )
+                                if new_seg_rows:
+                                    ledger.reserve_drive_path_segments(task_id, new_seg_rows)
+                                    scoped_reservations.extend(new_seg_rows)
+                                path_claims = _DrivePathClaims(
+                                    ledger,
+                                    task_id,
+                                    preloaded_segments=scoped_reservations,
+                                    loaded_parents=affected_parent_ids,
+                                    physical_owners=path_owners,
+                                )
+
+                                for node in node_map.values():
+                                    if node.get("type") != "file":
+                                        continue
+                                    nid = str(node.get("id") or "")
+                                    rel_segs, top_fid = resolve_drive_tree_rel_path(node, folder_map, segment_map)
+                                    if rel_segs is None:
+                                        deleted_ids.append(nid)
+                                        continue
+                                    active_ids.append(nid)
+                                    if drive_scope == "selected":
+                                        if not top_fid:
+                                            if not include_root:
+                                                continue
+                                        elif top_fid not in selected_fids:
+                                            continue
+                                    eligible_files.append((node, rel_segs, top_fid))
+
+                                if deleted_ids:
+                                    ledger.mark_items_cloud_deleted(task_id, deleted_ids, deleted=True)
+                                if active_ids:
+                                    ledger.mark_items_cloud_deleted(task_id, active_ids, deleted=False)
+                                preloaded_synced_rows = ledger.get_synced_items_by_ids(
+                                    task_id, [str(n.get("id") or "") for n, _, _ in eligible_files],
+                                )
+                            else:
+                                if old_rows is None:
+                                    old_rows = ledger.iter_synced_items(task_id)
+                                shared_previous_paths = _shared_drive_paths(old_rows)
+                                if not cur_token and not truncated:
+                                    ledger.replace_drive_nodes(task_id, changes)
+                                elif changes:
+                                    ledger.upsert_drive_nodes(task_id, changes)
+                                all_nodes = ledger.list_drive_nodes(task_id)
+                                folder_map = {str(n["id"]): n for n in all_nodes if n.get("type") == "folder"}
+                                existing_segments = ledger.list_drive_path_segments(task_id)
+                                segment_map, new_seg_rows = allocate_drive_path_segments(
+                                    all_nodes, existing_segments, old_rows,
+                                )
+                                if new_seg_rows:
+                                    ledger.reserve_drive_path_segments(task_id, new_seg_rows)
+                                    existing_segments.extend(new_seg_rows)
+                                path_claims = _DrivePathClaims(
+                                    ledger, task_id, old_rows, preloaded_segments=existing_segments,
+                                )
+
+                                for node in all_nodes:
+                                    if node.get("type") != "file":
+                                        continue
+                                    nid = str(node.get("id") or "")
+                                    rel_segs, top_fid = resolve_drive_tree_rel_path(node, folder_map, segment_map)
+                                    if rel_segs is None:
+                                        deleted_ids.append(nid)
+                                        continue
+                                    active_ids.append(nid)
+                                    if drive_scope == "selected":
+                                        if not top_fid:
+                                            if not include_root:
+                                                continue
+                                        elif top_fid not in selected_fids:
+                                            continue
+                                    eligible_files.append((node, rel_segs, top_fid))
+
+                                if not cur_token and not truncated:
+                                    ledger.mark_unlisted_items_cloud_deleted(task_id, active_ids)
+                                    # Only a complete full snapshot proves that a
+                                    # missing failure record is no longer eligible.
+                                    for iid in ledger.list_failed_item_ids(task_id) - set(active_ids):
+                                        ledger.remove_failed_item(task_id, iid)
+                                elif deleted_ids:
+                                    ledger.mark_items_cloud_deleted(task_id, deleted_ids, deleted=True)
+                                if active_ids:
+                                    ledger.mark_items_cloud_deleted(task_id, active_ids, deleted=False)
+                                active_id_set = set(active_ids)
+                                preloaded_synced_rows = {}
+                                for row in old_rows:
+                                    iid = str(row["itemId"])
+                                    if iid in active_id_set and row.get("cloudDeleted"):
+                                        row = dict(row, cloudDeleted=False)
+                                    preloaded_synced_rows[iid] = row
+
+                            eligible_files.sort(key=lambda tup: "/".join(tup[1]))
+                            total_items = len(eligible_files)
+                            self._update_progress(
+                                phase="downloading" if total_items > 0 else "scanning",
+                                processed=0,
+                                totalItems=total_items,
+                                percent=_compute_progress_percent(0, total_items, allow_complete=(total_items == 0)),
+                            )
+                            handled_incomplete = self._reclassify_incomplete_rebuild_items(task, ledger, cancel_event, stats)
+                            for node, rel_segs, top_fid in eligible_files:
+                                if cancel_event.is_set():
+                                    raise TaskCancelledError("任务已停止")
+                                if str(node.get("id") or "") in handled_incomplete:
+                                    continue
+                                self._process_single_drive_file(
+                                    task=task,
+                                    client=client,
+                                    ledger=ledger,
+                                    micloud_keys=micloud_keys,
+                                    item=node,
+                                    rel_segs=rel_segs,
+                                    top_folder_id=top_fid,
+                                    cancel_event=cancel_event,
+                                    stats=stats,
+                                    total_items=total_items,
+                                    allow_complete=(not truncated),
+                                    shared_previous_paths=shared_previous_paths,
+                                    path_claims=path_claims,
+                                    folder_ids=folder_map.keys(),
+                                    preloaded_synced_rows=preloaded_synced_rows,
+                                    has_rebuild_choices=has_rebuild_choices,
+                                )
+                            if not cancel_event.is_set() and (not cur_token or next_token != cur_token):
+                                ledger.set_cursor(task_id, DRIVE_SYNC_CURSOR_KEY, next_token)
+                            if not cancel_event.is_set() and not truncated and reconcile_token:
+                                ledger.consume_drive_local_reconcile(task_id, reconcile_token)
+                            if stats["failed"] > 0:
+                                status = "failed" if (stats["downloaded"] == 0 and stats["skipped"] == 0) else "partial"
+                                label = "备份失败" if status == "failed" else "备份完成（部分失败）"
+                                message = f"{label}：新增 {stats['downloaded']}，跳过 {stats['skipped']}，失败 {stats['failed']}"
+                            else:
+                                message = f"备份完成：新增 {stats['downloaded']}，跳过 {stats['skipped']}"
                 elif task_type in STRUCTURED_TASK_TYPES:
                     micloud_keys = self._micloud_key_map(account_id) if task_type != "contact" else {}
                     if mode == "repair":

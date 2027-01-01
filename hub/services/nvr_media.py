@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import calendar
+from collections import deque
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import http.client
@@ -16,6 +18,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import threading
 from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -55,6 +58,7 @@ INDEX_PAGE_SIZE = 100
 MAX_INDEX_PAGE_SIZE = 200
 MAX_TIMELINE_HOURS = 48
 MAX_COVERAGE_INTERVALS = 4096
+PLAYLIST_FETCH_WORKERS = 4
 
 
 def _denied():
@@ -204,6 +208,230 @@ def _stream_file(handler, path, mime, download=False, *, expected=None):
             length -= len(chunk)
 
 
+class _BatchStopped(Exception):
+    """Internal signal that a playlist batch stopped early after an error."""
+
+
+class _PlaylistConnection:
+    """Reusable HTTP/1.1 keep-alive connection for one playlist fetch worker."""
+
+    def __init__(self, factory):
+        self._factory = factory
+        self._lock = threading.Lock()
+        self._conn = None
+        self._used = False
+        self._closed = False
+
+    def _acquire(self):
+        with self._lock:
+            if self._closed:
+                raise OSError("playlist connection closed")
+            if self._conn is not None and self._used and getattr(self._conn, "sock", True) is not None:
+                return self._conn, True
+            old = self._conn
+            self._conn = None
+            self._used = False
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        conn = self._factory()
+        with self._lock:
+            if self._closed:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise OSError("playlist connection closed")
+            self._conn = conn
+            self._used = False
+            return conn, False
+
+    def _discard(self, conn):
+        to_close = None
+        with self._lock:
+            if self._conn is conn:
+                to_close = self._conn
+                self._conn = None
+                self._used = False
+            elif conn is not None:
+                to_close = conn
+        if to_close is not None:
+            try:
+                to_close.close()
+            except Exception:
+                pass
+
+    def request_text(self, path, headers):
+        for attempt in range(2):
+            conn, reused = self._acquire()
+            try:
+                conn.request("GET", path, headers=headers)
+                with conn.getresponse() as res:
+                    if res.status != 200:
+                        self._discard(conn)
+                        raise SecurityBoundaryError(
+                            "NVR_PLAYLIST_UNAVAILABLE",
+                            "媒体引擎暂时没有可播放清单",
+                            503,
+                        )
+                    data = res.read(MAX_MANIFEST + 1)
+                    if len(data) > MAX_MANIFEST:
+                        self._discard(conn)
+                        raise SecurityBoundaryError("NVR_PLAYLIST_LIMIT", "媒体清单超出容量", 502)
+                    if res.will_close:
+                        self._discard(conn)
+                    else:
+                        with self._lock:
+                            if self._conn is conn:
+                                self._used = True
+                    return data.decode("utf-8")
+            except SecurityBoundaryError:
+                raise
+            except (OSError, http.client.HTTPException):
+                self._discard(conn)
+                if reused and attempt == 0 and not self._closed:
+                    continue
+                raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "无法读取媒体引擎清单", 503) from None
+            except UnicodeError:
+                self._discard(conn)
+                raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "无法读取媒体引擎清单", 503) from None
+        raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "无法读取媒体引擎清单", 503)
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            conn = self._conn
+            self._conn = None
+            self._used = False
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+class _PlaylistBatchFetcher:
+    """Sliding-window playlist fetcher sharing plugin-wide concurrency and keep-alive sockets."""
+
+    def __init__(self, media, max_workers=None):
+        limit = PLAYLIST_FETCH_WORKERS if max_workers is None else max_workers
+        self._media = media
+        self._max_workers = max(1, min(int(limit), PLAYLIST_FETCH_WORKERS))
+        self._stop = threading.Event()
+        self._pending = set()
+        self._entered = False
+
+    @property
+    def max_workers(self):
+        return self._max_workers
+
+    def __enter__(self):
+        self._media._enter_playlist_batch()
+        self._entered = True
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def _run_one(self, cam, rec, cancel):
+        if cancel is not None and cancel.is_set():
+            return None, SecurityBoundaryError("NVR_PREPARATION_CANCELLED", "录像准备已取消", 409)
+        if self._stop.is_set():
+            return None, _BatchStopped()
+        try:
+            self._media._acquire_playlist_slot(self._max_workers, cancel=cancel, stop=self._stop)
+        except Exception as exc:
+            return None, exc
+        conn = None
+        try:
+            if cancel is not None and cancel.is_set():
+                return None, SecurityBoundaryError("NVR_PREPARATION_CANCELLED", "录像准备已取消", 409)
+            if self._stop.is_set():
+                return None, _BatchStopped()
+            conn = self._media._checkout_playlist_connection()
+            previous = getattr(self._media._playlist_local, "connection", None)
+            self._media._playlist_local.connection = conn
+            try:
+                return self._media._recording_playlist(cam, rec), None
+            except Exception as exc:
+                return None, exc
+            finally:
+                self._media._playlist_local.connection = previous
+        except Exception as exc:
+            return None, exc
+        finally:
+            if conn is not None:
+                self._media._checkin_playlist_connection(conn)
+            self._media._release_playlist_slot()
+
+    def submit(self, cam, rec, *, cancel=None):
+        if cancel is not None and cancel.is_set():
+            raise SecurityBoundaryError("NVR_PREPARATION_CANCELLED", "录像准备已取消", 409)
+        if self._max_workers <= 1:
+            return (cam, rec, cancel)
+        executor = self._media._get_playlist_executor()
+        fut = executor.submit(self._run_one, cam, rec, cancel)
+        self._pending.add(fut)
+        return fut
+
+    def wait(self, handle, *, cancel=None):
+        if isinstance(handle, tuple):
+            cam, rec, item_cancel = handle
+            result, error = self._run_one(cam, rec, item_cancel or cancel)
+        else:
+            self._pending.discard(handle)
+            try:
+                if cancel is None:
+                    result, error = handle.result()
+                else:
+                    while True:
+                        if cancel.is_set():
+                            handle.cancel()
+                            self.abort()
+                            raise SecurityBoundaryError("NVR_PREPARATION_CANCELLED", "录像准备已取消", 409)
+                        try:
+                            result, error = handle.result(timeout=0.05)
+                            break
+                        except TimeoutError:
+                            continue
+            except CancelledError:
+                result, error = None, SecurityBoundaryError("NVR_PREPARATION_CANCELLED", "录像准备已取消", 409)
+        if error is not None:
+            self.abort()
+            raise error
+        return result
+
+    def discard(self, handle):
+        if handle is None or isinstance(handle, tuple):
+            return
+        self._pending.discard(handle)
+        handle.cancel()
+
+    def fetch_one(self, cam, rec, *, cancel=None):
+        result, error = self._run_one(cam, rec, cancel)
+        if error is not None:
+            self.abort()
+            raise error
+        return result
+
+    def abort(self):
+        self._stop.set()
+        pending = list(self._pending)
+        self._pending.clear()
+        for fut in pending:
+            fut.cancel()
+        self._media._notify_playlist_waiters()
+
+    def close(self):
+        self.abort()
+        if self._entered:
+            self._entered = False
+            self._media._exit_playlist_batch()
+
+
 class NvrMedia:
     def __init__(self, engine, sandbox, *, notification_reporter=None):
         from .nvr_history import RecordingHistory
@@ -212,6 +440,15 @@ class NvrMedia:
 
         self.engine = engine
         self.sandbox = sandbox
+        self._playlist_local = threading.local()
+        self._playlist_pool_lock = threading.Lock()
+        self._playlist_cond = threading.Condition(self._playlist_pool_lock)
+        self._active_playlist_connections = set()
+        self._idle_playlist_connections = []
+        self._playlist_executor = None
+        self._playlist_active_batches = 0
+        self._playlist_inflight = 0
+        self._closed = threading.Event()
         self.renditions = Renditions(engine, sandbox)
         self.preparations = Preparations(self)
         self.history = RecordingHistory(self)
@@ -221,9 +458,109 @@ class NvrMedia:
             notification_reporter=notification_reporter,
         )
 
+    def _register_playlist_connection(self, conn):
+        with self._playlist_pool_lock:
+            if self._closed.is_set():
+                conn.close()
+                raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "无法读取媒体引擎清单", 503)
+            self._active_playlist_connections.add(conn)
+
+    def _enter_playlist_batch(self):
+        with self._playlist_pool_lock:
+            if self._closed.is_set():
+                raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "无法读取媒体引擎清单", 503)
+            self._playlist_active_batches += 1
+
+    def _exit_playlist_batch(self):
+        to_close = []
+        with self._playlist_pool_lock:
+            self._playlist_active_batches = max(0, self._playlist_active_batches - 1)
+            if self._playlist_active_batches == 0 and self._idle_playlist_connections:
+                to_close = list(self._idle_playlist_connections)
+                self._idle_playlist_connections.clear()
+                for conn in to_close:
+                    self._active_playlist_connections.discard(conn)
+        for conn in to_close:
+            conn.close()
+
+    def _notify_playlist_waiters(self):
+        with self._playlist_cond:
+            self._playlist_cond.notify_all()
+
+    def _acquire_playlist_slot(self, limit, *, cancel=None, stop=None):
+        with self._playlist_cond:
+            while not self._closed.is_set():
+                if cancel is not None and cancel.is_set():
+                    raise SecurityBoundaryError("NVR_PREPARATION_CANCELLED", "录像准备已取消", 409)
+                if stop is not None and stop.is_set():
+                    raise _BatchStopped()
+                cap = max(1, min(int(limit), PLAYLIST_FETCH_WORKERS))
+                if self._playlist_inflight < cap:
+                    self._playlist_inflight += 1
+                    return
+                self._playlist_cond.wait(timeout=0.05)
+            raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "无法读取媒体引擎清单", 503)
+
+    def _release_playlist_slot(self):
+        with self._playlist_cond:
+            self._playlist_inflight = max(0, self._playlist_inflight - 1)
+            self._playlist_cond.notify_all()
+
+    def _checkout_playlist_connection(self):
+        with self._playlist_pool_lock:
+            if self._closed.is_set():
+                raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "无法读取媒体引擎清单", 503)
+            if self._idle_playlist_connections:
+                return self._idle_playlist_connections.pop()
+            conn = _PlaylistConnection(self._connection)
+            self._active_playlist_connections.add(conn)
+            return conn
+
+    def _checkin_playlist_connection(self, conn):
+        should_close = False
+        with self._playlist_pool_lock:
+            if self._closed.is_set() or self._playlist_active_batches == 0:
+                self._active_playlist_connections.discard(conn)
+                should_close = True
+            else:
+                self._idle_playlist_connections.append(conn)
+        if should_close:
+            conn.close()
+
+    def _get_playlist_executor(self):
+        with self._playlist_pool_lock:
+            if self._closed.is_set():
+                raise SecurityBoundaryError("NVR_PLAYLIST_UNAVAILABLE", "无法读取媒体引擎清单", 503)
+            if self._playlist_executor is None:
+                self._playlist_executor = ThreadPoolExecutor(
+                    max_workers=PLAYLIST_FETCH_WORKERS,
+                    thread_name_prefix="nvr-playlist",
+                )
+            return self._playlist_executor
+
+    def _close_playlist_connections(self):
+        with self._playlist_pool_lock:
+            connections = list(self._active_playlist_connections)
+            self._active_playlist_connections.clear()
+            self._idle_playlist_connections.clear()
+        for conn in connections:
+            conn.close()
+
+    def _playlist_batch(self, max_workers=None):
+        return _PlaylistBatchFetcher(self, max_workers=max_workers)
+
     def close(self):
+        self._closed.set()
+        with self._playlist_cond:
+            self._playlist_cond.notify_all()
+            executor = self._playlist_executor
+            self._playlist_executor = None
+        self._close_playlist_connections()
         self.missing_cleanup.close()
         self.preparations.close()
+        if executor is not None:
+            executor.shutdown(wait=True)
+        self._close_playlist_connections()
         self.renditions.close()
 
     def invalidate_live(self, camera_id=None):
@@ -544,6 +881,9 @@ class NvrMedia:
         return http.client.HTTPConnection("127.0.0.1", 18125, timeout=15)
 
     def _fetch_playlist(self, path):
+        conn_slot = getattr(self._playlist_local, "connection", None)
+        if conn_slot is not None:
+            return conn_slot.request_text(path, {"Connection": "keep-alive", **self.engine.api_headers()})
         try:
             with closing(self._connection()) as conn:
                 conn.request("GET", path, headers=self.engine.api_headers())
@@ -650,48 +990,75 @@ class NvrMedia:
         leased_directories = set()
         target = 1
         manifest_size = 256
-        for rec in records:
-            self.renditions.extend_leases(leased_directories, seconds=180)
-            try:
-                path, info = self._path(rec, root)
-            except SecurityBoundaryError:
-                continue
-            codec, _, _ = inspect_original(path, info)
-            rid = rec["id"]
-            mode = self._vod_mode(audio, codec)
-            if mode:
-                self.renditions.extend_leases(leased_directories, seconds=180)
-                directory = self.renditions.vod(path, mode, expected=info)
-                self.renditions.pin(directory)
-                leased_directories.add(directory)
-                self.renditions.extend_leases(leased_directories, seconds=180)
-                text = self._read_manifest(directory)
+        with self._playlist_batch() as batch:
+            window = deque()
+            window_limit = batch.max_workers
+            rec_iter = iter(records)
+            input_exhausted = False
 
-                def rewrite(uri):
-                    if not re.fullmatch(r"init\.mp4|seg\d+\.m4s", uri):
-                        raise _denied()
-                    return f"{rid}/{mode}-{uri}"
-            else:
-                prefix, text = self._recording_playlist(cam, rec)
+            def fill_window():
+                nonlocal input_exhausted
+                while not input_exhausted and len(window) < window_limit:
+                    try:
+                        rec = next(rec_iter)
+                    except StopIteration:
+                        input_exhausted = True
+                        break
+                    try:
+                        path, info = self._path(rec, root)
+                    except SecurityBoundaryError:
+                        continue
+                    try:
+                        codec, _, _ = inspect_original(path, info)
+                        mode = self._vod_mode(audio, codec)
+                    except Exception as exc:
+                        window.append((rec, path, info, None, None, exc))
+                        input_exhausted = True
+                        break
+                    handle = None if mode else batch.submit(cam, rec)
+                    window.append((rec, path, info, mode, handle, None))
 
-                def rewrite(uri):
-                    if not uri.startswith(prefix) or not re.fullmatch(VOD_NATIVE, uri[len(prefix):]):
-                        raise _denied()
-                    return f"{rid}/" + uri[len(prefix):]
-            lines = _playlist_lines(text, rewrite)
-            period = [f"#EXT-X-PROGRAM-DATE-TIME:{_iso(_utc(rec['started_at']))}"]
-            for line in lines:
-                if line.startswith("#EXTINF:"):
-                    target = max(target, math.ceil(float(line[8:].split(",")[0])))
-                if line.startswith(("#EXT-X-MAP:", "#EXTINF:")) or (line and not line.startswith("#")):
-                    period.append(line)
-            if len(period) > 1:
-                manifest_size += sum(len(line.encode("utf-8")) + 1 for line in period) + 32
-                if manifest_size > MAX_MANIFEST:
-                    raise SecurityBoundaryError("NVR_PLAYLIST_LIMIT", "播放清单超出容量，请缩小范围", 400)
-                if periods:
-                    periods.append("#EXT-X-DISCONTINUITY")
-                periods.extend(period)
+            while True:
+                fill_window()
+                if not window:
+                    break
+                rec, path, info, mode, handle, precheck_error = window.popleft()
+                if precheck_error is not None:
+                    raise precheck_error
+                self.renditions.extend_leases(leased_directories, seconds=180)
+                rid = rec["id"]
+                if mode:
+                    directory = self.renditions.vod(path, mode, expected=info)
+                    self.renditions.pin(directory)
+                    leased_directories.add(directory)
+                    self.renditions.extend_leases(leased_directories, seconds=180)
+                    text = self._read_manifest(directory)
+
+                    def rewrite(uri):
+                        if not re.fullmatch(r"init\.mp4|seg\d+\.m4s", uri):
+                            raise _denied()
+                        return f"{rid}/{mode}-{uri}"
+                else:
+                    prefix, text = batch.wait(handle)
+
+                    def rewrite(uri):
+                        if not uri.startswith(prefix) or not re.fullmatch(VOD_NATIVE, uri[len(prefix):]):
+                            raise _denied()
+                        return f"{rid}/" + uri[len(prefix):]
+                lines = _playlist_lines(text, rewrite)
+                period = [f"#EXT-X-PROGRAM-DATE-TIME:{_iso(_utc(rec['started_at']))}"]
+                for line in lines:
+                    if line.startswith("#EXTINF:"):
+                        target = max(target, math.ceil(float(line[8:].split(",")[0])))
+                    if line.startswith(("#EXT-X-MAP:", "#EXTINF:")) or (line and not line.startswith("#")):
+                        period.append(line)
+                if len(period) > 1:
+                    manifest_size += sum(len(line.encode("utf-8")) + 1 for line in period) + 32
+                    if manifest_size > MAX_MANIFEST:
+                        raise SecurityBoundaryError("NVR_PLAYLIST_LIMIT", "播放清单超出容量，请缩小范围", 400)
+                    if periods:
+                        periods.append("#EXT-X-DISCONTINUITY")
+                    periods.extend(period)
         if not periods:
             raise SecurityBoundaryError("NVR_RECORDINGS_EMPTY", "该时段没有已封口的录像", 404)
         self.renditions.extend_leases(leased_directories)

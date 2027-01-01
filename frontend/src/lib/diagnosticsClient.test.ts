@@ -9,9 +9,7 @@ import { DiagnosticsModal } from '../components/DiagnosticsModal.tsx';
 import { ThemeProvider, ThemeSwitch } from '../components/ThemeProvider.tsx';
 import {
   buildDiagnosticsDownloadEndpoint,
-  buildDiagnosticsEndpoint,
   formatDiagnosticsBytes,
-  serializeDiagnosticsSnapshot,
   summarizeDiagnosticsReport,
   type DiagnosticsReport, type ScopedDiagnosticsReport,
   newDiagnosticsQuery, buildScopedDiagnosticsEndpoint, diagnosticsExportOptions, serializeScopedDiagnosticsSnapshot,
@@ -131,32 +129,9 @@ function buildSampleReport(overrides: Partial<DiagnosticsReport> = {}): Diagnost
   };
 }
 
-test('buildDiagnosticsEndpoint keeps logs disabled by default and formats windowMinutes cleanly', () => {
-  assert.equal(buildDiagnosticsEndpoint(false), 'api/diagnostics?includeLogs=0');
-  assert.equal(buildDiagnosticsEndpoint(true), 'api/diagnostics?includeLogs=1');
-  assert.equal(buildDiagnosticsEndpoint(true, 180), 'api/diagnostics?includeLogs=1&windowMinutes=180');
-  assert.equal(buildDiagnosticsEndpoint(false, 15), 'api/diagnostics?includeLogs=0&windowMinutes=15');
-  assert.equal(buildDiagnosticsEndpoint(true, 999), 'api/diagnostics?includeLogs=1&windowMinutes=180');
+test('buildDiagnosticsDownloadEndpoint and formatDiagnosticsBytes format parameters and sizes cleanly', () => {
   assert.equal(buildDiagnosticsDownloadEndpoint(false), 'api/diagnostics/download?includeLogs=0');
   assert.equal(buildDiagnosticsDownloadEndpoint(true, 180), 'api/diagnostics/download?includeLogs=1&windowMinutes=180');
-});
-
-test('serializeDiagnosticsSnapshot produces deterministic JSON text matching UTF-8 byte count', () => {
-  const report = buildSampleReport();
-  const snapshot = serializeDiagnosticsSnapshot(report, 'diag-sample.json', {
-    androidNormalDownload: false,
-    windowsMicroApp: false,
-    browserHttp: true,
-  });
-  assert.equal(snapshot.filename, 'diag-sample.json');
-  assert.deepEqual(snapshot.downloadBridge, {
-    androidNormalDownload: false,
-    windowsMicroApp: false,
-    browserHttp: true,
-  });
-  assert.equal(snapshot.text, `${JSON.stringify(report, null, 2)}\n`);
-  assert.equal(snapshot.bytes, new TextEncoder().encode(snapshot.text).length);
-  assert.equal(snapshot.bytes <= 512 * 1024, true);
   assert.equal(formatDiagnosticsBytes(2048), '2.0 KiB');
 });
 

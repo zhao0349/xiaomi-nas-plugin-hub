@@ -1,6 +1,8 @@
 import { copyTextToClipboard } from './lib/clipboard';
 import { useMenuKeyboard } from './lib/useMenuKeyboard';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CountBadge } from './components/CountBadge';
+import { SrOnly } from './components/SrOnly';
 import {
   buildHubResourceUrl,
   buildLanLoginPayload,
@@ -44,6 +46,7 @@ import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HyperGlassRadio } from './components/HyperGlassRadio';
 import { HubAboutDialog } from './components/HubAboutDialog';
 import { HyperGlassModal } from './components/HyperGlassModal';
+import { SkipLink } from './components/SkipLink';
 import { UpdateCenterDialog } from './components/UpdateCenterDialog';
 import { CustomInstallDialog } from './components/CustomInstallDialog';
 import { extractAutoUpdateStatusPayload, type AutoUpdateConfig } from './lib/autoUpdateState';
@@ -2023,6 +2026,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
 
   const shellContent = (
     <>
+      <SkipLink />
       {/* Sticky Top Bar */}
       <header className="hg-topbar">
         <div className="hg-topbar-inner">
@@ -2072,7 +2076,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                     }`}
                     aria-haspopup="dialog"
                     aria-expanded={updateCenterOpen}
-                    aria-label={ucBadgeCount > 0 ? `更新中心（${ucBadgeCount} 项可用更新）` : '更新中心'}
                     onClick={() => {
                       setUpdateCenterOpen(true);
                       void fetchUpdates();
@@ -2091,14 +2094,14 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                       size={18}
                       className={ucActive ? 'hg-spin' : undefined}
                     />
-                    {ucBadgeText ? (
-                      <span
-                        className="hg-notif-badge is-primary hg-tabular-nums"
-                        data-testid="hg-update-center-badge"
-                      >
-                        {ucBadgeText}
-                      </span>
-                    ) : null}
+                    <SrOnly>
+                      {ucBadgeCount > 0 ? `更新中心（${ucBadgeCount} 项可用更新）` : '更新中心'}
+                    </SrOnly>
+                    <CountBadge
+                      text={ucBadgeText}
+                      tone="primary"
+                      testId="hg-update-center-badge"
+                    />
                   </button>
                 );
               })()}
@@ -2239,7 +2242,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         </div>
       </header>
 
-      <main className="hg-main">
+      <main id="main-content" tabIndex={-1} className="hg-main">
         {/* Official App Read-Only Status Monitor (§7.1) */}
         {marketVisible && (
           <>

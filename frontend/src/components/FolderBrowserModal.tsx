@@ -411,7 +411,7 @@ export const FolderBrowserModal: React.FC<FolderBrowserModalProps> = ({
           type="button"
           className={`hg-btn hg-btn-sm hg-folder-action-btn hg-folder-copy-btn${pathCopied ? ' is-copied' : ''}`}
           disabled={!currentDir.trim()}
-          aria-label={pathCopied ? '已复制当前路径' : '复制当前路径'}
+          aria-label={pathCopied ? '已复制当前目录路径' : '复制路径（当前目录）'}
           title={pathCopied ? '已复制' : '复制路径'}
           data-copied={pathCopied ? 'true' : 'false'}
           onClick={() => void handleCopyPath()}

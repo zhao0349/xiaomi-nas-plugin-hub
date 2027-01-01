@@ -4,7 +4,12 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
-import { SegmentedControl } from '../components/SegmentedControl';
+import {
+  SegmentedControl,
+  SegmentedTabPanel,
+  segmentedPanelId,
+  segmentedTabId,
+} from '../components/SegmentedControl';
 import { AccountLoginModal, E2eeUnlockModal } from './micloudbackup/AccountModals';
 import { BatchManageTasksModal } from './micloudbackup/BatchManageTasksModal';
 import { mcbGet, mcbPost } from './micloudbackup/client';
@@ -660,6 +665,8 @@ export function MiCloudBackupWorkbench() {
     <div ref={workbenchRef} className="mcb-workbench" data-testid="mcb-workbench">
       <div className="mcb-toolbar">
         <SegmentedControl
+          role="tablist"
+          idPrefix="mcb-main"
           options={[
             { id: 'tasks', label: '备份任务', count: tasks.length },
             { id: 'accounts', label: '小米账号', count: accounts.length },
@@ -757,13 +764,34 @@ export function MiCloudBackupWorkbench() {
       {error ? <p role="alert" className="hg-modal-danger-box">{error}</p> : null}
 
       {loading && !state ? (
-        <section className="mcb-card mcb-empty" aria-busy="true">
-          <p>正在读取小米云备份状态…</p>
-        </section>
-      ) : null}
-
-      {!loading && tab === 'tasks' ? (
-        <section className="mcb-section" data-testid="mcb-tasks-section">
+        <>
+          <section
+            className="mcb-card mcb-empty"
+            aria-busy="true"
+            role="tabpanel"
+            id={segmentedPanelId('mcb-main', tab)}
+            aria-labelledby={segmentedTabId('mcb-main', tab)}
+          >
+            <p>正在读取小米云备份状态…</p>
+          </section>
+          {(['tasks', 'accounts', 'runs'] as const)
+            .filter((id) => id !== tab)
+            .map((id) => (
+              <SegmentedTabPanel key={id} idPrefix="mcb-main" optionId={id} hidden />
+            ))}
+        </>
+      ) : (
+        <>
+        <section
+          className="mcb-section"
+          role="tabpanel"
+          id={segmentedPanelId('mcb-main', 'tasks')}
+          aria-labelledby={segmentedTabId('mcb-main', 'tasks')}
+          hidden={tab !== 'tasks'}
+          data-testid={tab === 'tasks' ? 'mcb-tasks-section' : undefined}
+        >
+          {tab === 'tasks' ? (
+            <>
           {tasks.length > 0 || accountFilterState.showPicker ? (
             <div className="mcb-filter-bar">
               {tasks.length > 0 ? (
@@ -789,7 +817,7 @@ export function MiCloudBackupWorkbench() {
 
           {filteredTasks.length === 0 ? (
             <div className="mcb-card mcb-empty">
-              <h3>{tasks.length === 0 ? '暂无备份任务' : '当前筛选条件下暂无任务'}</h3>
+              <h2>{tasks.length === 0 ? '暂无备份任务' : '当前筛选条件下暂无任务'}</h2>
               <p>
                 {accounts.length === 0
                   ? '请先添加一个小米账号（支持扫码、密码及导入 cURL），随后即可创建云相册、云录音、云盘、云笔记、通讯录、短信或通话记录自动备份任务。'
@@ -886,7 +914,7 @@ export function MiCloudBackupWorkbench() {
                     <div className="mcb-card-header">
                       <div className="mcb-card-title-wrap">
                         <div className="mcb-card-title-row">
-                          <h3 className="mcb-card-title">{task.name}</h3>
+                          <h2 className="mcb-card-title">{task.name}</h2>
                           <div className="mcb-badges">
                             <span className={`mcb-badge ${typeBadgeClass}`}>
                               {taskTypeLabel(task.taskType)}
@@ -1172,14 +1200,23 @@ export function MiCloudBackupWorkbench() {
               })}
             </div>
           )}
+            </>
+          ) : null}
         </section>
-      ) : null}
 
-      {!loading && tab === 'accounts' ? (
-        <section className="mcb-section" data-testid="mcb-accounts-section">
+        <section
+          className="mcb-section"
+          role="tabpanel"
+          id={segmentedPanelId('mcb-main', 'accounts')}
+          aria-labelledby={segmentedTabId('mcb-main', 'accounts')}
+          hidden={tab !== 'accounts'}
+          data-testid={tab === 'accounts' ? 'mcb-accounts-section' : undefined}
+        >
+          {tab === 'accounts' ? (
+            <>
           {accounts.length === 0 ? (
             <div className="mcb-card mcb-empty">
-              <h3>尚未连接小米账号</h3>
+              <h2>尚未连接小米账号</h2>
               <p>点击右上角「添加小米账号」，支持多账号同时常驻并独立管理全部 7 类云端数据备份与端到端加密密钥。</p>
             </div>
           ) : (
@@ -1195,7 +1232,7 @@ export function MiCloudBackupWorkbench() {
                     <div className="mcb-card-header">
                       <div className="mcb-card-title-wrap">
                         <div className="mcb-card-title-row">
-                          <h3 className="mcb-card-title">{acct.nickname}</h3>
+                          <h2 className="mcb-card-title">{acct.nickname}</h2>
                           <div className="mcb-badges">
                             <span
                               className={`mcb-badge ${
@@ -1298,11 +1335,20 @@ export function MiCloudBackupWorkbench() {
               })}
             </div>
           )}
+            </>
+          ) : null}
         </section>
-      ) : null}
 
-      {!loading && tab === 'runs' ? (
-        <section className="mcb-section" data-testid="mcb-runs-section">
+        <section
+          className="mcb-section"
+          role="tabpanel"
+          id={segmentedPanelId('mcb-main', 'runs')}
+          aria-labelledby={segmentedTabId('mcb-main', 'runs')}
+          hidden={tab !== 'runs'}
+          data-testid={tab === 'runs' ? 'mcb-runs-section' : undefined}
+        >
+          {tab === 'runs' ? (
+            <>
           <div className="mcb-filter-bar">
             <SegmentedControl
               options={[
@@ -1338,7 +1384,7 @@ export function MiCloudBackupWorkbench() {
           <div className={`mcb-card mcb-runs-card${filteredRuns.length > 0 ? ' has-items' : ''}`}>
             {filteredRuns.length === 0 ? (
               <div className="mcb-empty">
-                <h3>{recentRuns.length === 0 ? '暂无运行记录' : '当前筛选条件下暂无运行记录'}</h3>
+                <h2>{recentRuns.length === 0 ? '暂无运行记录' : '当前筛选条件下暂无运行记录'}</h2>
                 <p>
                   {recentRuns.length === 0
                     ? '执行过备份任务后，这里会展示每次增量同步的结果、耗时和传输字节数。'
@@ -1348,16 +1394,17 @@ export function MiCloudBackupWorkbench() {
             ) : !compactRuns ? (
                 <div className="mcb-table-wrap mcb-runs-table-view">
                   <table className="mcb-table mcb-runs-table">
+                    <caption className="hg-sr-only">备份运行记录</caption>
                     <thead>
                       <tr>
-                        <th className="mcb-runs-col-status">状态</th>
-                        <th className="mcb-runs-col-task">任务</th>
-                        <th className="mcb-runs-col-trigger">触发</th>
-                        <th className="mcb-runs-col-time">开始时间</th>
-                        <th className="mcb-runs-col-counts">新增 / 跳过 / 失败</th>
-                        <th className="mcb-runs-col-bytes">流量</th>
-                        <th className="mcb-runs-col-msg">说明</th>
-                        <th className="mcb-runs-col-actions">操作</th>
+                        <th scope="col" className="mcb-runs-col-status">状态</th>
+                        <th scope="col" className="mcb-runs-col-task">任务</th>
+                        <th scope="col" className="mcb-runs-col-trigger">触发</th>
+                        <th scope="col" className="mcb-runs-col-time">开始时间</th>
+                        <th scope="col" className="mcb-runs-col-counts">新增 / 跳过 / 失败</th>
+                        <th scope="col" className="mcb-runs-col-bytes">流量</th>
+                        <th scope="col" className="mcb-runs-col-msg">说明</th>
+                        <th scope="col" className="mcb-runs-col-actions">操作</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1501,8 +1548,11 @@ export function MiCloudBackupWorkbench() {
             )}
           </div>
           {reportModal}
+            </>
+          ) : null}
         </section>
-      ) : null}
+        </>
+      )}
 
       <AccountLoginModal
         isOpen={loginModalOpen}
