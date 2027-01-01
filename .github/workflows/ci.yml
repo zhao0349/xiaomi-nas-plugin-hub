@@ -299,6 +299,15 @@ jobs:
           grep -i '^pillow==' companion/pcbackup/requirements-build.txt > "$RUNNER_TEMP/pillow.lock"
           python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/pillow.lock"
 
+      - name: Run Python lint (Ruff)
+        if: ${{ success() && !cancelled() }}
+        run: |
+          cat > "$RUNNER_TEMP/ruff.lock" <<'EOF'
+          ruff==0.17.6 --hash=sha256:aa3b08254a732acba246891089a152c47c5733dc36b8ecb76ce8602f8326e5e4
+          EOF
+          python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/ruff.lock"
+          ruff check hub scripts companion plugin_sdk tests
+
       - name: Set up Node and npm cache
         if: ${{ success() && !cancelled() }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
