@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import contextlib
 import hashlib
 import io
 import json
@@ -43,6 +45,13 @@ SECRET_PATTERNS: dict[str, re.Pattern[bytes]] = {
     "api_token": re.compile(rb"\bsk-(?:proj-)?[A-Za-z0-9_-]{32,}\b"),
     "local_macos_user_path": re.compile(rb"/Users/[A-Za-z0-9_.-]+/"),
     "local_windows_user_path": re.compile(rb"[A-Za-z]:\\Users\\[A-Za-z0-9_.-]+\\"),
+}
+_SECRET_PATTERN_PRECHECKS: dict[str, tuple[bytes, ...]] = {
+    "private_key": (b"PRIVATE KEY",),
+    "github_token": (b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_"),
+    "api_token": (b"sk-",),
+    "local_macos_user_path": (b"/Users/",),
+    "local_windows_user_path": (b":\\Users\\",),
 }
 HUB_CORE_FORBIDDEN_NAMES: frozenset[str] = frozenset({
     ".env",
@@ -184,6 +193,9 @@ def _scan_bytes(label: str, raw: bytes, is_rclone_binary: bool = False) -> list[
     scan_data = raw.replace(UPSTREAM_WSGIDAV_EXAMPLE, b"<upstream-doc-example>")
     for kind, pattern in SECRET_PATTERNS.items():
         if is_rclone_binary and kind == "private_key":
+            continue
+        prechecks = _SECRET_PATTERN_PRECHECKS.get(kind)
+        if prechecks is not None and not any(needle in scan_data for needle in prechecks):
             continue
         if pattern.search(scan_data):
             issues.append((label, kind))
@@ -442,106 +454,121 @@ def verify_release_catalog(
         (catalog_doc or {}).get("manifestFormat") if isinstance(catalog_doc, dict) else None
     ) or MANIFEST_FORMAT_COMPAT
 
-    for pkg in packages:
-        pkg_id = pkg["id"]
-        spec = _load_adapter_spec(source_root, pkg_id)
-        verification = spec.get("verification") if isinstance(spec.get("verification"), dict) else {}
-        # Resolve hash-pinned vendored binaries declaratively from spec.json.
-        pinned_entries: dict[str, dict[str, Any]] = {}
-        pinned_specs = verification.get("pinnedBinaries")
-        if not isinstance(pinned_specs, list) and any(k in spec for k in ("rcloneBinary", "frpcBinary")):
-            pinned_specs = [
-                {
-                    "specKey": "rcloneBinary",
-                    "optionalFlag": "allow_missing_rclone",
-                    "missingLabel": "WebDAV",
-                    "allowPrivateKeyPattern": True,
-                    "allowHubPathPattern": True,
-                },
-                {
-                    "specKey": "frpcBinary",
-                    "optionalFlag": "allow_missing_rclone",
-                    "missingLabel": "WebDAV",
-                },
-            ]
-        for bin_cfg in (pinned_specs or ()):
-            if not isinstance(bin_cfg, dict):
-                continue
-            spec_key = bin_cfg.get("specKey")
-            lock_asset = bin_cfg.get("lockAsset")
-            if isinstance(spec_key, str) and isinstance(spec.get(spec_key), dict):
-                meta = spec[spec_key]
-                rel_runtime = str(meta["path"])
-                digest = str(meta["sha256"])
-            elif isinstance(lock_asset, str) and isinstance(upstreams_assets.get(lock_asset), dict):
-                meta = upstreams_assets[lock_asset]
-                rel_runtime = str(bin_cfg["path"])
-                digest = str(meta[bin_cfg.get("digestKey", "sha256")])
-            else:
-                continue
-            pinned_entries["runtime/" + rel_runtime] = {
-                "relRuntime": rel_runtime,
-                "sha256": digest,
-                "meta": meta,
-                "cfg": bin_cfg,
-                "allowMissing": bool(optional_flags.get(str(bin_cfg.get("optionalFlag") or ""), False)),
-            }
-
-        bundle_file = catalog_dir / pkg["bundle"]
-
-        with zipfile.ZipFile(bundle_file) as zf:
-            if zf.testzip() is not None:
-                raise VerificationError(f"Corrupted ZIP archive: {pkg['bundle']}")
-            archive_names = set(zf.namelist())
-            if "manifest.json" in archive_names:
-                manifest_data = validate_manifest(json.loads(zf.read("manifest.json")))
-                if catalog_manifest_format != MANIFEST_FORMAT_DECLARATIVE:
-                    validate_legacy_v16_manifest_keys(manifest_data)
-            missing_pinned = sorted(
-                member_name
-                for member_name, pinfo in pinned_entries.items()
-                if not pinfo["allowMissing"] and member_name not in archive_names
+    with contextlib.ExitStack() as stage_stack, contextlib.ExitStack() as pool_stack:
+        executor = (
+            pool_stack.enter_context(
+                concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(len(packages), os.cpu_count() or 4, 8)
+                )
             )
-            if missing_pinned:
-                first_cfg = pinned_entries[missing_pinned[0]]["cfg"]
-                label = str(first_cfg.get("missingLabel") or pkg_id)
-                raise VerificationError(f"Missing pinned {label} binary: {missing_pinned}")
-            for entry in zf.infolist():
-                if entry.is_dir():
+            if len(packages) > 1
+            else None
+        )
+        smoke_futures: list[concurrent.futures.Future[None]] = []
+        for pkg in packages:
+            pkg_id = pkg["id"]
+            spec = _load_adapter_spec(source_root, pkg_id)
+            verification = spec.get("verification") if isinstance(spec.get("verification"), dict) else {}
+            # Resolve hash-pinned vendored binaries declaratively from spec.json.
+            pinned_entries: dict[str, dict[str, Any]] = {}
+            pinned_specs = verification.get("pinnedBinaries")
+            if not isinstance(pinned_specs, list) and any(k in spec for k in ("rcloneBinary", "frpcBinary")):
+                pinned_specs = [
+                    {
+                        "specKey": "rcloneBinary",
+                        "optionalFlag": "allow_missing_rclone",
+                        "missingLabel": "WebDAV",
+                        "allowPrivateKeyPattern": True,
+                        "allowHubPathPattern": True,
+                    },
+                    {
+                        "specKey": "frpcBinary",
+                        "optionalFlag": "allow_missing_rclone",
+                        "missingLabel": "WebDAV",
+                    },
+                ]
+            for bin_cfg in (pinned_specs or ()):
+                if not isinstance(bin_cfg, dict):
                     continue
-                rel_p = validate_rel_posix_path(entry.filename)
-                if _private_path(rel_p.parts, forbidden_names=forbidden_names):
-                    issues.append((f"{pkg['bundle']}!{entry.filename}", "forbidden file in bundle"))
-                entry_bytes = zf.read(entry)
-                pinfo = pinned_entries.get(entry.filename)
-                if pinfo is not None and hashlib.sha256(entry_bytes).hexdigest() != pinfo["sha256"]:
-                    raise VerificationError(f"Vendored binary digest mismatch in {pkg_id}: {entry.filename}")
-                bin_cfg = pinfo["cfg"] if pinfo is not None else {}
-                allow_priv_key = bool(bin_cfg.get("allowPrivateKeyPattern", False))
-                allow_hub_path = bool(bin_cfg.get("allowHubPathPattern", False))
-                scrub_key = bin_cfg.get("rodataScrub")
-                if isinstance(scrub_key, str) and scrub_key in _RODATA_SCRUBS:
-                    needle, repl = _RODATA_SCRUBS[scrub_key]
-                    entry_bytes = entry_bytes.replace(needle, repl)
-                if not allow_hub_path and (
-                    re.search(rb"(?<![\w.-])plugin-hub/", entry_bytes) or b"/data/plugin/plugin-hub" in entry_bytes
-                ):
-                    issues.append(
-                        (
+                spec_key = bin_cfg.get("specKey")
+                lock_asset = bin_cfg.get("lockAsset")
+                if isinstance(spec_key, str) and isinstance(spec.get(spec_key), dict):
+                    meta = spec[spec_key]
+                    rel_runtime = str(meta["path"])
+                    digest = str(meta["sha256"])
+                elif isinstance(lock_asset, str) and isinstance(upstreams_assets.get(lock_asset), dict):
+                    meta = upstreams_assets[lock_asset]
+                    rel_runtime = str(bin_cfg["path"])
+                    digest = str(meta[bin_cfg.get("digestKey", "sha256")])
+                else:
+                    continue
+                pinned_entries["runtime/" + rel_runtime] = {
+                    "relRuntime": rel_runtime,
+                    "sha256": digest,
+                    "meta": meta,
+                    "cfg": bin_cfg,
+                    "allowMissing": bool(optional_flags.get(str(bin_cfg.get("optionalFlag") or ""), False)),
+                }
+
+            bundle_file = catalog_dir / pkg["bundle"]
+
+            with zipfile.ZipFile(bundle_file) as zf:
+                if zf.testzip() is not None:
+                    raise VerificationError(f"Corrupted ZIP archive: {pkg['bundle']}")
+                archive_names = set(zf.namelist())
+                if "manifest.json" in archive_names:
+                    manifest_data = validate_manifest(json.loads(zf.read("manifest.json")))
+                    if catalog_manifest_format != MANIFEST_FORMAT_DECLARATIVE:
+                        validate_legacy_v16_manifest_keys(manifest_data)
+                missing_pinned = sorted(
+                    member_name
+                    for member_name, pinfo in pinned_entries.items()
+                    if not pinfo["allowMissing"] and member_name not in archive_names
+                )
+                if missing_pinned:
+                    first_cfg = pinned_entries[missing_pinned[0]]["cfg"]
+                    label = str(first_cfg.get("missingLabel") or pkg_id)
+                    raise VerificationError(f"Missing pinned {label} binary: {missing_pinned}")
+                for entry in zf.infolist():
+                    if entry.is_dir():
+                        continue
+                    rel_p = validate_rel_posix_path(entry.filename)
+                    if _private_path(rel_p.parts, forbidden_names=forbidden_names):
+                        issues.append((f"{pkg['bundle']}!{entry.filename}", "forbidden file in bundle"))
+                    entry_bytes = zf.read(entry)
+                    pinfo = pinned_entries.get(entry.filename)
+                    if pinfo is not None and hashlib.sha256(entry_bytes).hexdigest() != pinfo["sha256"]:
+                        raise VerificationError(f"Vendored binary digest mismatch in {pkg_id}: {entry.filename}")
+                    bin_cfg = pinfo["cfg"] if pinfo is not None else {}
+                    allow_priv_key = bool(bin_cfg.get("allowPrivateKeyPattern", False))
+                    allow_hub_path = bool(bin_cfg.get("allowHubPathPattern", False))
+                    scrub_key = bin_cfg.get("rodataScrub")
+                    if isinstance(scrub_key, str) and scrub_key in _RODATA_SCRUBS:
+                        needle, repl = _RODATA_SCRUBS[scrub_key]
+                        entry_bytes = entry_bytes.replace(needle, repl)
+                    if not allow_hub_path and (
+                        (b"plugin-hub/" in entry_bytes and re.search(rb"(?<![\w.-])plugin-hub/", entry_bytes))
+                        or b"/data/plugin/plugin-hub" in entry_bytes
+                    ):
+                        issues.append(
+                            (
+                                f"{pkg['bundle']}!{entry.filename}",
+                                "forbidden hub coupling path (plugin-hub/)",
+                            )
+                        )
+                    issues.extend(
+                        _scan_bytes(
                             f"{pkg['bundle']}!{entry.filename}",
-                            "forbidden hub coupling path (plugin-hub/)",
+                            entry_bytes,
+                            is_rclone_binary=allow_priv_key,
                         )
                     )
-                issues.extend(
-                    _scan_bytes(
-                        f"{pkg['bundle']}!{entry.filename}",
-                        entry_bytes,
-                        is_rclone_binary=allow_priv_key,
-                    )
-                )
 
-        with tempfile.TemporaryDirectory(prefix=f"verify-bundle-{pkg_id}-") as tmp:
-            stage = Path(tmp)
+            stage = Path(
+                stage_stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix=f"verify-bundle-{pkg_id}-")
+                )
+            )
             extract_verified_bundle(bundle_file, stage)
             manifest = validate_manifest(
                 json.loads((stage / "manifest.json").read_text(encoding="utf-8"))
@@ -596,10 +623,26 @@ def verify_release_catalog(
                     if not (stage / "runtime" / rel_runtime).is_file():
                         raise VerificationError(f"{pkg_id} runtime missing {rel_runtime}")
             entrypoint = str(verification.get("entrypoint") or "server.py")
-            _smoke_verify_vendored_runtime(
-                stage, pkg["bundle"], source_root,
-                entry=entrypoint,
-            )
+            if executor is not None:
+                smoke_futures.append(
+                    executor.submit(
+                        _smoke_verify_vendored_runtime,
+                        stage,
+                        pkg["bundle"],
+                        source_root,
+                        entry=entrypoint,
+                    )
+                )
+            else:
+                _smoke_verify_vendored_runtime(
+                    stage,
+                    pkg["bundle"],
+                    source_root,
+                    entry=entrypoint,
+                )
+
+        for future in smoke_futures:
+            future.result()
 
     _raise_scan_issues(issues)
 

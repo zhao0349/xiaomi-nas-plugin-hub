@@ -502,6 +502,7 @@ class DeclarativeManifestContractTest(unittest.TestCase):
             self.assertEqual(len(compat_catalog["packages"]), 11)
             verify_release.verify_release_catalog(
                 compat_dir,
+                repo_root=None,
                 allow_missing_rclone=True,
                 allow_missing_mibee_nvr=True,
                 allow_missing_songloft=True,
@@ -539,6 +540,7 @@ class DeclarativeManifestContractTest(unittest.TestCase):
             self.assertEqual(len(decl_catalog["packages"]), 11)
             verify_release.verify_release_catalog(
                 decl_dir,
+                repo_root=None,
                 allow_missing_rclone=True,
                 allow_missing_mibee_nvr=True,
                 allow_missing_songloft=True,
