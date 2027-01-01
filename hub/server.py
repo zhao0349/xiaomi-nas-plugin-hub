@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import html as html_lib
 import http.client
 import ipaddress
 import json
 import logging
 import math
-import mimetypes
 import os
 import re
 import secrets
