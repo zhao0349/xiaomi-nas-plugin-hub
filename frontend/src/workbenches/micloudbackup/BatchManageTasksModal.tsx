@@ -4,17 +4,19 @@ import { HyperGlassIcon } from '../../components/HyperGlassIcon';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { mcbPost } from './client';
 import {
+  classifyBatchRetryFailedResponse,
   formatBatchTaskActionToast,
   invertTaskSelection,
   pruneTaskSelection,
+  resolveBatchTaskStatusMeta,
   resolveBatchToolbarMode,
-  runStatusMeta,
   taskTypeLabel,
   toggleTaskSelection,
   type MiCloudAccountSummary,
   type MiCloudBatchTaskAction,
   type MiCloudBatchToolbarMetrics,
   type MiCloudBatchToolbarMode,
+  type MiCloudRetryFailedResponse,
   type MiCloudTaskSummary,
 } from './types';
 
@@ -202,7 +204,8 @@ export function BatchManageTasksModal({
 
     const syncClasses = (mode: MiCloudBatchToolbarMode) => {
       toolbarEl.classList.toggle('is-left-compact', mode !== 'full');
-      toolbarEl.classList.toggle('is-right-compact', mode === 'collapse-both');
+      toolbarEl.classList.toggle('is-right-compact', mode === 'collapse-both' || mode === 'stack-compact');
+      toolbarEl.classList.toggle('is-stacked', mode === 'stack-compact');
     };
 
     const measureAndApply = () => {
@@ -211,17 +214,19 @@ export function BatchManageTasksModal({
       const rightEl = rightGroupRef.current;
       if (!leftEl || !rightEl) return;
 
-      toolbarEl.classList.remove('is-left-compact', 'is-right-compact');
+      toolbarEl.classList.remove('is-left-compact', 'is-right-compact', 'is-stacked');
       const fullLeftWidth = Math.max(leftEl.offsetWidth, leftEl.scrollWidth);
       const fullRightWidth = Math.max(rightEl.offsetWidth, rightEl.scrollWidth);
 
-      toolbarEl.classList.add('is-left-compact');
+      toolbarEl.classList.add('is-left-compact', 'is-right-compact');
       const compactLeftWidth = Math.max(leftEl.offsetWidth, leftEl.scrollWidth);
+      const compactRightWidth = Math.max(rightEl.offsetWidth, rightEl.scrollWidth);
 
       const metrics: MiCloudBatchToolbarMetrics = {
         fullLeftWidth,
         compactLeftWidth,
         fullRightWidth,
+        compactRightWidth,
         minGap: currentGap(),
       };
       metricsRef.current = metrics;
@@ -282,6 +287,10 @@ export function BatchManageTasksModal({
   }, [isOpen, toolbarEl]);
 
   const taskIds = useMemo(() => tasks.map((t) => t.id), [tasks]);
+  const failedTaskIds = useMemo(
+    () => tasks.filter((t) => t.failedCount > 0).map((t) => t.id),
+    [tasks],
+  );
   const selectedIds = useMemo(
     () => pruneTaskSelection(taskIds, rawSelectedIds),
     [taskIds, rawSelectedIds],
@@ -296,6 +305,11 @@ export function BatchManageTasksModal({
 
   const allSelected = tasks.length > 0 && selectedIds.length === tasks.length;
   const hasSelection = selectedIds.length > 0;
+  const hasFailedTasks = failedTaskIds.length > 0;
+  const hasSelectedFailed = useMemo(
+    () => tasks.some((t) => selectedSet.has(t.id) && t.failedCount > 0),
+    [tasks, selectedSet],
+  );
 
   useLayoutEffect(() => {
     if (!isOpen) {
@@ -396,6 +410,8 @@ export function BatchManageTasksModal({
 
     let succeeded = 0;
     let skippedActive = 0;
+    let skippedNoFailed = 0;
+    let skippedRebuildPending = 0;
     const failures: BatchErrorEntry[] = [];
 
     for (let i = 0; i < targets.length; i += 1) {
@@ -405,6 +421,16 @@ export function BatchManageTasksModal({
       const task = targets[i];
       setProgressText(`正在处理 ${i + 1} / ${targets.length}：${task.name}`);
       try {
+        if (action === 'retry_failed') {
+          if (task.failedCount <= 0) {
+            skippedNoFailed += 1;
+            continue;
+          }
+          if (task.rebuildPending) {
+            skippedRebuildPending += 1;
+            continue;
+          }
+        }
         if (task.blockedCode === 'REBUILD_REVIEW_REQUIRED' && action !== 'delete') {
           throw new Error('旧版重建记录不能直接用于备份或校验');
         }
@@ -421,6 +447,25 @@ export function BatchManageTasksModal({
             skippedActive += 1;
           } else {
             succeeded += 1;
+          }
+        } else if (action === 'retry_failed') {
+          const resp = await mcbPost<MiCloudRetryFailedResponse>('tasks/retry-failed', {
+            taskId: task.id,
+            retryFailedOnly: true,
+          });
+          const outcome = classifyBatchRetryFailedResponse(resp);
+          if (outcome.outcome === 'queued') {
+            succeeded += 1;
+          } else if (outcome.outcome === 'skipped_rebuild_pending') {
+            skippedRebuildPending += 1;
+          } else if (outcome.outcome === 'skipped_active') {
+            skippedActive += 1;
+          } else {
+            failures.push({
+              taskId: task.id,
+              taskName: task.name,
+              message: outcome.message,
+            });
           }
         } else {
           const mode = action === 'verify_deep' ? 'deep' : 'quick';
@@ -462,6 +507,8 @@ export function BatchManageTasksModal({
         succeeded,
         skippedActive,
         failed: failures.length,
+        skippedNoFailed,
+        skippedRebuildPending,
       }),
     );
 
@@ -493,7 +540,7 @@ export function BatchManageTasksModal({
       <div className="mcb-batch-shell">
         <div
           ref={setToolbarEl}
-          className={`mcb-batch-toolbar${toolbarMode !== 'full' ? ' is-left-compact' : ''}${toolbarMode === 'collapse-both' ? ' is-right-compact' : ''}`}
+          className={`mcb-batch-toolbar${toolbarMode !== 'full' ? ' is-left-compact' : ''}${toolbarMode === 'collapse-both' || toolbarMode === 'stack-compact' ? ' is-right-compact' : ''}${toolbarMode === 'stack-compact' ? ' is-stacked' : ''}`}
           data-toolbar-mode={toolbarMode}
           role="toolbar"
           aria-label="批量选择与操作"
@@ -543,6 +590,18 @@ export function BatchManageTasksModal({
               <InvertSelectIcon />
               <span className="mcb-batch-btn-label">反选</span>
             </button>
+            <button
+              type="button"
+              className="hg-btn mcb-batch-btn"
+              disabled={busy || !hasFailedTasks}
+              aria-label="选失败"
+              title="选失败"
+              onClick={() => setRawSelectedIds(failedTaskIds)}
+              data-testid="mcb-batch-select-failed"
+            >
+              <HyperGlassIcon name="alert-triangle" size={15} className="mcb-batch-btn-icon" />
+              <span className="mcb-batch-btn-label">选失败</span>
+            </button>
           </div>
 
           <div ref={rightGroupRef} className="mcb-batch-action-group">
@@ -558,6 +617,18 @@ export function BatchManageTasksModal({
             >
               <HyperGlassIcon name="play" size={15} className="mcb-batch-btn-icon" />
               <span className="mcb-batch-btn-label">立即备份</span>
+            </button>
+            <button
+              type="button"
+              className="hg-btn mcb-batch-btn"
+              disabled={busy || !hasSelectedFailed}
+              aria-label="重试失败项"
+              title="重试失败项"
+              onClick={() => void executeBatchAction('retry_failed')}
+              data-testid="mcb-batch-retry-failed"
+            >
+              <HyperGlassIcon name="refresh" size={15} className="mcb-batch-btn-icon" />
+              <span className="mcb-batch-btn-label">重试失败项</span>
             </button>
             <button
               ref={verifyBtnRef}
@@ -711,9 +782,7 @@ export function BatchManageTasksModal({
           <div className="mcb-batch-list" role="list" aria-label="备份任务选择列表">
             {tasks.map((task) => {
               const checked = selectedSet.has(task.id);
-              const stMeta = runStatusMeta(
-                task.runtimeState !== 'idle' ? task.runtimeState : task.lastRunStatus,
-              );
+              const stMeta = resolveBatchTaskStatusMeta(task);
               const verifySum = task.lastVerifySummary;
               const verifyAnomaly = verifySum
                 ? verifySum.missingCount + verifySum.mismatchCount + verifySum.unreadableCount

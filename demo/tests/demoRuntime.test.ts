@@ -1231,10 +1231,12 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   const mcbRetry = (await (
     await router.handleFetch('/demo/micloudbackup/api/tasks/retry-failed', {
       method: 'POST',
-      bodyText: JSON.stringify({ taskId: 'task_demo_1' }),
+      bodyText: JSON.stringify({ taskId: 'task_demo_1', retryFailedOnly: true }),
     })
-  ).json()) as { ok: boolean; queued: boolean };
+  ).json()) as { ok: boolean; queued: boolean; mode?: string };
   assert.equal(mcbRetry.ok, true);
+  assert.equal(mcbRetry.queued, true);
+  assert.equal(mcbRetry.mode, 'retry_failed');
   // New dirPreset, mediaFilter cursor reset, xmpSidecar, verify & repair flows
   const mcbSaveFiltered = (await (
     await router.handleFetch('/demo/micloudbackup/api/tasks/save', {
