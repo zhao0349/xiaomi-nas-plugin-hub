@@ -117,12 +117,22 @@ function CameraPlayback({ cameras, cameraId, runtimeCtx, capabilities, ensureMed
     return () => { request.abort(); window.clearTimeout(timer); };
   }, [cameraId, runtimeCtx, deviceTimeZone, revision]);
 
-  const loadCoverage = useCallback(async (fromMs: number, toMs: number, signal: AbortSignal): Promise<NvrTimelineGap[]> => {
-    if (!runtimeCtx) return [];
+  const loadCoverage = useCallback(async (fromMs: number, toMs: number, signal: AbortSignal): Promise<{
+    coverage: NvrTimelineGap[];
+    motionEvents: NvrTimelineGap[];
+  }> => {
+    if (!runtimeCtx) return { coverage: [], motionEvents: [] };
     const q = new URLSearchParams({ cameraId, from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString() });
-    const r = await workbenchApiGet<{ coverage: NvrTimelineGap[] }>(runtimeCtx, `/api/recordings/coverage?${q}`, { signal });
+    const r = await workbenchApiGet<{ coverage: NvrTimelineGap[]; motionEvents?: NvrTimelineGap[] }>(
+      runtimeCtx,
+      `/api/recordings/coverage?${q}`,
+      { signal },
+    );
     if (!r.ok || !r.data) throw new Error(r.error || '无法载入时间轴');
-    return r.data.coverage;
+    return {
+      coverage: r.data.coverage ?? [],
+      motionEvents: r.data.motionEvents ?? [],
+    };
   }, [cameraId, runtimeCtx]);
 
   const latestLookup = useRef<AbortController | null>(null);
@@ -284,6 +294,7 @@ function CameraPlayback({ cameras, cameraId, runtimeCtx, capabilities, ensureMed
       {bounds && <NvrTimelineBar timeMs={queue.timeMs} selectedDate={selectedDate} deviceToday={today}
         deviceTimeZone={zone} deviceUtcOffsetMinutes={offset} recordedDays={days} bounds={bounds}
         cacheKey={`${cameraId}/${revision}`} loadCoverage={loadCoverage}
+        isMotionCamera={cameras.find((c) => c.id === cameraId)?.recordingMode === 'motion'}
         onLatest={() => void seekLatest()} onSeek={ms => seek(ms)} onSelectDate={date => seek(recordingDayStartMs(date, zone, offset), recordingDayStartMs(shiftDate(date, 1), zone, offset))} />}
     </div>
   );

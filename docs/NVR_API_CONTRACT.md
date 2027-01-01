@@ -24,6 +24,8 @@
 | POST `/api/storage/config` | 必填 `recordingDir, retentionDays, diskThresholdPercent`。可选 `segmentSeconds, deviceTimeZone` | `storage`。原片目标时长为 30 至 600 整秒，时区选自上面的列表。省略任一可选字段会保留其已有值 |
 | POST `/api/storage/legacy-shm/clear` | `{}` | `cleared, legacyShm`。仅清理与当前受管录像库 inode/device 精确匹配的旧版 `/dev/shm/sqlite-shm-*` 常规残留文件 |
 | POST `/api/engine/action` | `{action}`，取 `start`、`stop` 或 `restart` | `engine`，之后重新查询状态观察进程和摄像机 |
+| POST `/api/cameras/discover` | 可选 `mode`（`lan / range / auto`，默认 `lan`）、`ipRange`（RFC1918 私有 IPv4 地址、范围或 CIDR，单次最多 254 台主机）、`ports`（最多 8 个端口）、`timeoutSec`（`0.3–5` 秒） | `mode, scannedHosts, devices[]`。每项含 `id, ip, port, xaddr, name, manufacturer, model, hardware, source, alreadyAdded, existingCameraId, existingCameraName`；已匹配存量摄像机主机时标记 `alreadyAdded: true` |
+| POST `/api/cameras/onvif-resolve` | `{xaddr, username?, password?}`，仅允许局域网 RFC1918 私有 IPv4 的 ONVIF HTTP/HTTPS 服务地址 | `device`（含 `ip, port, xaddr, manufacturer, model, firmwareVersion, serialNumber, suggestedName`）、`mainUrl, subUrl, profiles[]`。支持 WS-Security `UsernameToken` 摘要认证与 HTTP Digest 回退；返回的 RTSP 地址均剥离内嵌凭据并通过同源主机安全校验 |
 | POST `/api/cameras/probe` | 主流及可选子流字段，可选 `cameraId` 复用已保存的源 | `probed`，每路有独立结果 |
 | POST `/api/cameras/save` | 新增提供 `name, mainUrl`。编辑提供 `id`。可选源字段及 `enabled, recordingEnabled, audioEnabled, keepMainPassword, keepSubPassword` | `camera` |
 | POST `/api/cameras/toggle` | `{id, recordingEnabled?, audioEnabled?}`，至少一个布尔开关 | `camera` |
@@ -166,9 +168,9 @@
 
 | 典型状态或错误码 | 前端处理 |
 | --- | --- |
-| 400 `INVALID_INPUT / INVALID_REQUEST / NVR_INVALID_QUERY / NVR_INVALID_RANGE` | 指出字段、日期或时间区间错误。所有写操作只发送本契约列出的字段 |
-| 401 `UNAUTHORIZED`；403 `INVALID_CSRF_TOKEN / CROSS_ORIGIN_DENIED / IDENTITY_FORBIDDEN` | 从有效工作台入口重新取得插件会话 |
-| 403 `MEDIA_FORBIDDEN / NVR_MEDIA_FORBIDDEN / RTSP_HOST_DENIED` | 媒体授权或源地址不可用。HTTP 媒体、HEAD 与 WebSocket 握手还可能仅返回 HTTP 状态 |
+| 400 `INVALID_INPUT / INVALID_REQUEST / NVR_INVALID_QUERY / NVR_INVALID_RANGE / ONVIF_RANGE_TOO_LARGE` | 指出字段、日期、IP 段超限（最多 254 台主机）或时间区间错误。所有写操作只发送本契约列出的字段 |
+| 401 `UNAUTHORIZED / ONVIF_AUTH_FAILED`；403 `INVALID_CSRF_TOKEN / CROSS_ORIGIN_DENIED / IDENTITY_FORBIDDEN` | 会话失效时从有效工作台入口重新取得插件会话；ONVIF 认证失败时提示核对摄像机用户名与密码并保留当前发现列表 |
+| 403 `MEDIA_FORBIDDEN / NVR_MEDIA_FORBIDDEN / RTSP_HOST_DENIED` | 媒体授权或源地址/扫描网段不可用（拦截回环、链路本地、公网、组播及广播目标）。HTTP 媒体、HEAD 与 WebSocket 握手还可能仅返回 HTTP 状态 |
 | 404 `CAMERA_NOT_FOUND / NVR_RECORDINGS_EMPTY / NVR_EXPORT_MISSING / NOT_FOUND` | 刷新相机、时间轴或已准备的下载 |
 | 409 `STORAGE_NOT_CONFIGURED / LIBRARY_NOT_EMPTY / DATA_POOL_OWNER_UNKNOWN`；503 `DATA_POOL_NOT_READY` | 展示存储状态及服务错误，待机主选择目录或数据池恢复 |
 | 409 `STREAM_UNAVAILABLE / NVR_CACHE_LIMIT / NVR_MEDIA_BUSY / NVR_EXPORT_CONFLICT` | 检查源、音轨开关、缓存空间或活动播放，请求可重新发起 |
