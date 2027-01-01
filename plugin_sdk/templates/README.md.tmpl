@@ -6,6 +6,8 @@
 
 在项目目录运行 `python ../xmhub-plugin.pyz dev .` 预览，使用 `python ../xmhub-plugin.pyz pack . --unsigned --out dist` 构建开发包。签名、发布和添加软件源的步骤见[外部插件开发指南](https://github.com/zhao0349/xiaomi-nas-plugin-hub/blob/main/docs/EXTENSION_DEVELOPMENT.md)。
 
+若项目含有 `.github/workflows/release.yml`，请先确认对应的 SDK 正式标签提供可复用工作流和签名附件。将本软件源的长期私钥配置为仓库 Actions Secret `PLUGIN_SOURCE_SIGNING_KEY`，递增 `plugin.json` 中的插件版本后，从 `main` 手动运行「发布插件」。使用源码构建的 SDK 或尚未正式发版时，按开发指南用 `pack --key` 和 `catalog --key` 手动发布。不要把私钥放进项目。
+
 后端或子进程出现业务故障时，建议将固定事件、阶段、错误代码逐行输出到 `stderr`，例如 `<4>event=sync_failed stage=fetch code=UPSTREAM_TIMEOUT retryable=true`。开发时直接查看终端；部署后请机主通过 Hub 导出本插件日志。不要记录账号、凭据、完整 URL 或业务数据。详见[日志与故障诊断](https://github.com/zhao0349/xiaomi-nas-plugin-hub/blob/main/docs/EXTENSION_DEVELOPMENT.md#日志与故障诊断)。
 
 模板代码与图标来自 Xiaomi NAS Plugin Hub，依 [GPL-3.0-only](LICENSE) 分发。
