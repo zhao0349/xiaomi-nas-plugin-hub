@@ -304,10 +304,10 @@ export function MiCloudBackupWorkbench() {
     return () => window.clearInterval(timer);
   }, [hasActiveQueue, refreshState]);
 
-  const accounts = state?.accounts ?? [];
-  const tasks = state?.tasks ?? [];
+  const accounts = useMemo(() => state?.accounts ?? [], [state?.accounts]);
+  const tasks = useMemo(() => state?.tasks ?? [], [state?.tasks]);
   tasksRef.current = tasks;
-  const recentRuns = state?.recentRuns ?? [];
+  const recentRuns = useMemo(() => state?.recentRuns ?? [], [state?.recentRuns]);
   const accountById = useMemo(
     () => new Map(accounts.map((a) => [a.accountId, a])),
     [accounts],

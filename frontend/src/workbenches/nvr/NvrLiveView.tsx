@@ -274,6 +274,11 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
   const audioChannelRef = useRef(plan?.audioChannel);
   audioChannelRef.current = plan?.audioChannel;
 
+  const activeCameraId = activeCamera?.id;
+  const activeCameraEnabled = activeCamera?.enabled;
+  const planVideoMediaPath = plan?.videoMediaPath;
+  const planTransport = plan?.transport;
+
   // Attach primary single-view video stream
   useEffect(() => {
     playerHandleRef.current?.destroy();
@@ -286,9 +291,10 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
       viewMode !== 'single' ||
       !videoEl ||
       !runtimeCtx ||
-      !activeCamera ||
-      !plan ||
-      !activeCamera.enabled ||
+      !activeCameraId ||
+      !planVideoMediaPath ||
+      !planTransport ||
+      !activeCameraEnabled ||
       engineStatus !== 'running' ||
       !isVisible
     ) {
@@ -309,7 +315,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
         setErrorBanner('媒体播放会话已失效或无法申请，请重试或重新进入插件。');
         return;
       }
-      const url = resolveNvrMediaUrl(runtimeCtx, plan.videoMediaPath, mediaBasePath);
+      const url = resolveNvrMediaUrl(runtimeCtx, planVideoMediaPath, mediaBasePath);
       if (!url) {
         setPlayerStatus('error');
         setErrorBanner('无法解析摄像机媒体流路径。');
@@ -317,7 +323,7 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
       }
       handle = attachNvrVideoPlayer({
         video: videoEl,
-        kind: plan.transport,
+        kind: planTransport,
         sourceUrl: url,
         isLive: true,
         shouldResume: () => wantsPlayback.current,
@@ -342,10 +348,10 @@ export const NvrLiveView: React.FC<NvrLiveViewProps> = ({
   }, [
     viewMode,
     runtimeCtx,
-    activeCamera?.id,
-    activeCamera?.enabled,
-    plan?.videoMediaPath,
-    plan?.transport,
+    activeCameraId,
+    activeCameraEnabled,
+    planVideoMediaPath,
+    planTransport,
     engineStatus,
     isVisible,
     retryNonce,

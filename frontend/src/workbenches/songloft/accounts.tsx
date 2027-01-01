@@ -148,11 +148,18 @@ export function SongloftAccounts({
     recoveryMessages: SONGLOFT_RECOVERY_MESSAGES,
   });
 
+  const {
+    completeFlow: completeCredFlow,
+    cancelRequests: cancelCredRequests,
+    stopPushPolling: stopCredPushPolling,
+    cancelPasswordFlowRemote,
+  } = cred;
+
   const completeBinding = useCallback(() => {
     noticeEpochRef.current += 1;
     needsRefreshOnCloseRef.current = false;
     closePopup();
-    cred.completeFlow();
+    completeCredFlow();
     setModalOpen(false);
     setLogin(null);
     setQrStatus('');
@@ -162,15 +169,15 @@ export function SongloftAccounts({
     setPollError('');
     setProgress('小米账号已绑定。');
     onRefresh();
-  }, [closePopup, cred.completeFlow, onRefresh]);
+  }, [closePopup, completeCredFlow, onRefresh]);
   completeBindingRef.current = completeBinding;
 
   useLayoutEffect(() => () => {
-    cred.cancelRequests();
+    cancelCredRequests();
     closePopup();
-    cred.stopPushPolling();
-    cred.cancelPasswordFlowRemote();
-  }, [modalOpen, closePopup, cred.cancelRequests, cred.stopPushPolling, cred.cancelPasswordFlowRemote]);
+    stopCredPushPolling();
+    cancelPasswordFlowRemote();
+  }, [modalOpen, closePopup, cancelCredRequests, stopCredPushPolling, cancelPasswordFlowRemote]);
 
   useEffect(() => () => {
     qrRequestSeqRef.current += 1;
@@ -178,9 +185,10 @@ export function SongloftAccounts({
     const attempt = attemptRef.current;
     attemptRef.current = null;
     if (attempt) void attempt.cancel().then(onRefresh);
-    cred.cancelRequests();
-    cred.stopPushPolling();
-    cred.cancelPasswordFlowRemote();
+    cancelCredRequests();
+    stopCredPushPolling();
+    cancelPasswordFlowRemote();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- unmount-only cleanup for active QR and password flows
   }, []);
 
   const stopWaiting = async (attempt: BindingAttempt, problem?: string, nextQrStatus = 'error') => {
@@ -242,6 +250,7 @@ export function SongloftAccounts({
     };
     timer = window.setTimeout(poll, 1000);
     return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- polling lifecycle is strictly keyed to the active login attempt
   }, [login]);
 
   function startQrAttempt(mode: 'qr' | 'redirect' = 'qr', popup: PopupWindowHandle | null = null, force = false) {

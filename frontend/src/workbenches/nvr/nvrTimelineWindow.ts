@@ -204,6 +204,7 @@ export function useCoverageWindow(
       error,
       loading,
     };
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- revision counter invalidates memo when entries.current ref mutates
   }, [from, to, revision, first, last, valid, left, right, bucketMs]);
 
   const retry = () => {

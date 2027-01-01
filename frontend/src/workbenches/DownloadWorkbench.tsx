@@ -487,7 +487,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       dirBrowseSeqRef.current += 1;
       dirBrowseControllerRef.current?.abort();
     };
-  }, [fetchLiveStatus, isQb]);
+  }, [fetchLiveStatus, isQb, setNotice]);
 
   const invalidateDirBrowse = () => {
     dirBrowseSeqRef.current += 1;
@@ -640,7 +640,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         window.clearTimeout(timerId);
       }
     };
-  }, [fetchLiveStatus, hasActiveOperations, isQb, providerId, refreshNotifications, scheduleNotificationRefresh]);
+  }, [fetchLiveStatus, hasActiveOperations, isQb, providerId, refreshNotifications, scheduleNotificationRefresh, setNotice]);
 
   const hasActiveTasks = hasActiveDownloadTasks(tasks);
   const shouldPollStatus = hasActiveTasks || speedSchedule.enabled;

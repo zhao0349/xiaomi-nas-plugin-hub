@@ -38,6 +38,7 @@ function toSafeLinkAction(href: string | null | undefined, filename?: string): N
       return null;
     }
   }
+  // eslint-disable-next-line no-control-regex -- sanitize ASCII control characters in download filenames
   const cleanDownload = filename?.trim().replace(/[\\/\x00-\x1f\x7f<>"]+/g, '_').slice(0, 128);
   return sanitizeNotificationLinkAction(
     cleanDownload
@@ -190,11 +191,12 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
     };
   }, [selected, runtimeCtx, ensureMediaSession, capabilities.mediaBasePath]);
 
+  const { fullscreen: isFullscreen, exitFullscreen } = fs;
   useEffect(() => {
-    if (!selected && fs.fullscreen) {
-      void fs.exitFullscreen();
+    if (!selected && isFullscreen) {
+      void exitFullscreen();
     }
-  }, [selected, fs.fullscreen, fs.exitFullscreen]);
+  }, [selected, isFullscreen, exitFullscreen]);
 
   const syncOriginalFromVideo = (target: HTMLVideoElement | null) => {
     if (!target) return;

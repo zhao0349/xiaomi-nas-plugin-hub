@@ -418,7 +418,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         }
       }
     },
-    [clearAuthSession, hubUrl, showToast],
+    [clearAuthSession, hubUrl, sessionTokenRef, setAuthError, setView, showToast],
   );
 
   const fetchWebApps = useCallback(
@@ -472,7 +472,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         }
       }
     },
-    [clearAuthSession, hubUrl],
+    [clearAuthSession, hubUrl, sessionTokenRef],
   );
 
   useEffect(() => {
@@ -690,7 +690,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         }
       }
     },
-    [acceptAndRefresh, clearAuthSession, hubUrl, showToast],
+    [acceptAndRefresh, clearAuthSession, hubUrl, sessionTokenRef, showToast],
   );
 
   useEffect(() => () => {
@@ -888,7 +888,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       setErrorMessage(outcome.message);
       showToast(outcome.message);
     }
-  }, [clearAuthSession, hubUrl, showToast]);
+  }, [clearAuthSession, csrfTokenRef, hubUrl, sessionTokenRef, showToast]);
 
   const clearPluginBusy = useCallback((pkgId: string) => {
     setBusyByPluginId((prev) => {
@@ -1028,9 +1028,11 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     buildAuthedHeaders,
     clearAuthSession,
     fetchCatalog,
+    fetchUpdates,
     hasActiveHubOperations,
     hubUrl,
     refreshNotifications,
+    sessionTokenRef,
     showToast,
   ]);
 
@@ -1115,6 +1117,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       clearAuthSession,
       clearPluginBusy,
       fetchCatalog,
+      fetchUpdates,
       hubUrl,
       recordIncomingHubOperation,
       refreshNotifications,
@@ -1195,6 +1198,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       clearAuthSession,
       clearPluginBusy,
       fetchCatalog,
+      fetchUpdates,
       hubUrl,
       recordIncomingHubOperation,
       refreshNotifications,
@@ -1257,7 +1261,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       fetchCatalog,
       hubUrl,
       recordIncomingHubOperation,
-      refreshNotifications,
       showToast,
     ],
   );
@@ -1427,7 +1430,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         clearPluginBusy(pkg.id);
       }
     },
-    [buildAuthedHeaders, clearAuthSession, clearPluginBusy, hubUrl, recordIncomingHubOperation, showToast],
+    [buildAuthedHeaders, clearAuthSession, clearPluginBusy, hubUrl, recordIncomingHubOperation, refreshNotifications, showToast],
   );
 
   const handleOpenPlugin = useCallback(
@@ -1747,7 +1750,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     } finally {
       setBatchUpdateBusy(false);
     }
-  }, [batchUpdateBusy, buildAuthedHeaders, clearAuthSession, fetchUpdates, hubUrl, ingestUpdateSnapshot, refreshNotifications, showToast]);
+  }, [batchUpdateBusy, buildAuthedHeaders, clearAuthSession, hubUrl, ingestUpdateSnapshot, refreshNotifications, showToast]);
 
   const handleUpdateAutoConfig = useCallback(async (patch: Partial<AutoUpdateConfig>) => {
     if (autoUpdateSaving) {

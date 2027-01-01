@@ -985,7 +985,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     trackedOpIdsRef.current.clear();
     setHasTrackedOperations(false);
     pendingOpContextRef.current.clear();
-  }, [applyHostPrivilegeSnapshot, initialLiveSnapshot]);
+  }, [applyHostPrivilegeSnapshot, initialLiveSnapshot, resetLogsSessionState, setStatusNotice]);
 
   const trackActiveOperation = useCallback((op: OperationSnapshot) => {
     if (isOperationActive(op) && !sessionOpIdsRef.current.has(op.operationId)) {
@@ -1516,8 +1516,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
   }, [activeLogContainer, logFollow, setStatusNotice]);
 
+  const logContainerId = logContainer?.id ?? null;
+
   useEffect(() => {
-    if (!logContainer) {
+    if (!logContainerId) {
       logControllerRef.current?.abort();
       logControllerRef.current = null;
       logSinceRef.current = null;
@@ -1558,7 +1560,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setLiveLogsState(EMPTY_DOCKER_LOGS_SESSION_STATE);
     // Always request timestamps internally so follow deduplication distinguishes
     // identical log lines emitted at different times; logTimestamps only controls display.
-    const logsPath = buildDockerLogsApiPath(logContainer.id, {
+    const logsPath = buildDockerLogsApiPath(logContainerId, {
       tail: logTail,
       timestamps: true,
     });
@@ -1607,10 +1609,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         logControllerRef.current = null;
       }
     };
-  }, [logContainer?.id, logTail, logRefreshNonce]);
+  }, [logContainerId, logTail, logRefreshNonce]);
 
   useEffect(() => {
-    if (!logContainer || !logFollow || typeof window === 'undefined') {
+    if (!logContainerId || !logFollow || typeof window === 'undefined') {
       if (logPollTimerRef.current !== null && typeof window !== 'undefined') {
         window.clearTimeout(logPollTimerRef.current);
         logPollTimerRef.current = null;
@@ -1643,7 +1645,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         logFollowControllerRef.current?.abort();
         logFollowControllerRef.current = pollController;
         const usedSince = logSinceRef.current;
-        const pollPath = buildDockerLogsApiPath(logContainer.id, {
+        const pollPath = buildDockerLogsApiPath(logContainerId, {
           tail: logTail,
           timestamps: true,
           since: usedSince,
@@ -1712,7 +1714,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       logFollowControllerRef.current?.abort();
       logFollowControllerRef.current = null;
     };
-  }, [logContainer?.id, logFollow, logTail, logRefreshNonce, setStatusNotice]);
+  }, [logContainerId, logFollow, logTail, logRefreshNonce, setStatusNotice]);
 
   const displayedLogsLines = useMemo(
     () => formatDockerLogLines(liveLogsLines, logTimestamps),
@@ -1998,7 +2000,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         window.clearTimeout(timerId);
       }
     };
-  }, [fetchLiveComposeEngine, fetchLiveImages, fetchLiveOverview, hasTrackedOperations, refreshNotifications, scheduleNotificationRefresh]);
+  }, [fetchLiveComposeEngine, fetchLiveImages, fetchLiveOverview, hasTrackedOperations, refreshNotifications, scheduleNotificationRefresh, setStatusNotice]);
 
   const activePullOrComposeOp = useMemo(
     () =>
@@ -2027,22 +2029,31 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   };
 
   // Drive live 3s / 1s confirmation countdown and 300s challenge expiry independently per open dialog
+  const {
+    open: reqModalOpen,
+    loading: reqModalLoading,
+    challenge: reqModalChallenge,
+    countdownEndMs: reqModalCountdownEndMs,
+    expireAtMs: reqModalExpireAtMs,
+    invalidated: reqModalInvalidated,
+    expired: reqModalExpired,
+  } = hostPrivRequestModal;
+
   useEffect(() => {
     if (
       typeof window === 'undefined' ||
-      !hostPrivRequestModal.open ||
-      hostPrivRequestModal.loading ||
-      !hostPrivRequestModal.challenge ||
-      hostPrivRequestModal.invalidated ||
-      hostPrivRequestModal.expired
+      !reqModalOpen ||
+      reqModalLoading ||
+      !reqModalChallenge ||
+      reqModalInvalidated ||
+      reqModalExpired
     ) {
       return undefined;
     }
-    const { countdownEndMs, expireAtMs } = hostPrivRequestModal;
     const syncTick = () => {
       const nowMs = Date.now();
-      const nextCountdown = computeChallengeRemainingSec(nowMs, countdownEndMs);
-      const nextExpired = nowMs >= expireAtMs;
+      const nextCountdown = computeChallengeRemainingSec(nowMs, reqModalCountdownEndMs);
+      const nextExpired = nowMs >= reqModalExpireAtMs;
       setHostPrivRequestModal((prev) => {
         if (!prev.open || prev.invalidated || prev.expired) {
           return prev;
@@ -2067,31 +2078,40 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     const timerId = window.setInterval(syncTick, 200);
     return () => window.clearInterval(timerId);
   }, [
-    hostPrivRequestModal.open,
-    hostPrivRequestModal.loading,
-    hostPrivRequestModal.challenge,
-    hostPrivRequestModal.countdownEndMs,
-    hostPrivRequestModal.expireAtMs,
-    hostPrivRequestModal.invalidated,
-    hostPrivRequestModal.expired,
+    reqModalOpen,
+    reqModalLoading,
+    reqModalChallenge,
+    reqModalCountdownEndMs,
+    reqModalExpireAtMs,
+    reqModalInvalidated,
+    reqModalExpired,
   ]);
+
+  const {
+    open: revokeModalOpen,
+    loading: revokeModalLoading,
+    challenge: revokeModalChallenge,
+    countdownEndMs: revokeModalCountdownEndMs,
+    expireAtMs: revokeModalExpireAtMs,
+    invalidated: revokeModalInvalidated,
+    expired: revokeModalExpired,
+  } = hostPrivRevokeModal;
 
   useEffect(() => {
     if (
       typeof window === 'undefined' ||
-      !hostPrivRevokeModal.open ||
-      hostPrivRevokeModal.loading ||
-      !hostPrivRevokeModal.challenge ||
-      hostPrivRevokeModal.invalidated ||
-      hostPrivRevokeModal.expired
+      !revokeModalOpen ||
+      revokeModalLoading ||
+      !revokeModalChallenge ||
+      revokeModalInvalidated ||
+      revokeModalExpired
     ) {
       return undefined;
     }
-    const { countdownEndMs, expireAtMs } = hostPrivRevokeModal;
     const syncTick = () => {
       const nowMs = Date.now();
-      const nextCountdown = computeChallengeRemainingSec(nowMs, countdownEndMs);
-      const nextExpired = nowMs >= expireAtMs;
+      const nextCountdown = computeChallengeRemainingSec(nowMs, revokeModalCountdownEndMs);
+      const nextExpired = nowMs >= revokeModalExpireAtMs;
       setHostPrivRevokeModal((prev) => {
         if (!prev.open || prev.invalidated || prev.expired) {
           return prev;
@@ -2116,13 +2136,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     const timerId = window.setInterval(syncTick, 200);
     return () => window.clearInterval(timerId);
   }, [
-    hostPrivRevokeModal.open,
-    hostPrivRevokeModal.loading,
-    hostPrivRevokeModal.challenge,
-    hostPrivRevokeModal.countdownEndMs,
-    hostPrivRevokeModal.expireAtMs,
-    hostPrivRevokeModal.invalidated,
-    hostPrivRevokeModal.expired,
+    revokeModalOpen,
+    revokeModalLoading,
+    revokeModalChallenge,
+    revokeModalCountdownEndMs,
+    revokeModalExpireAtMs,
+    revokeModalInvalidated,
+    revokeModalExpired,
   ]);
 
   const refreshHostPrivilegeOnConflict = (errorCode: string | null | undefined) => {

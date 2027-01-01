@@ -396,6 +396,7 @@ export function useModalKeyboardFocus({
 
     const capturedRoot = rootNodeRef.current;
     const capturedPrevActive = previousActiveElementRef.current;
+    const capturedTrigger = triggerRef?.current ?? null;
     window.addEventListener('keydown', handleKeyDown, true);
     return () => {
       window.cancelAnimationFrame(focusTimer);
@@ -429,7 +430,7 @@ export function useModalKeyboardFocus({
             ? (capturedRoot?.getElementById?.(triggerElementId) ??
               document.getElementById(triggerElementId))
             : null;
-          focusIfLost(targetById ?? triggerRef?.current ?? capturedPrevActive);
+          focusIfLost(targetById ?? capturedTrigger ?? capturedPrevActive);
         });
       }
     };

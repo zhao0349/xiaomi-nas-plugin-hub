@@ -456,7 +456,7 @@ export function TaskModal({
       setPrivateFolderName('私密相册');
       setPrivateHideDot(true);
     }
-  }, [isOpen, editingTask, defaultDataRoot]);
+  }, [clearSaveError, isOpen, editingTask, defaultDataRoot]);
 
   useEffect(() => {
     if (isOpen && (!editingTask || !editingHasLiveAccount) && !accountId && accounts.length > 0) {

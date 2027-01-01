@@ -3749,6 +3749,7 @@ const WINDOWS_RESERVED_DEVICE_NAMES = new Set([
 
 const WINDOWS_FORBIDDEN_NAME_CHARS_RE = /[<>:"|?*]/;
 const FORBIDDEN_CONTROL_OR_INVISIBLE_NAME_RE =
+  // eslint-disable-next-line no-control-regex -- reject ASCII control and invisible characters in names
   /[\x00-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/;
 const SUBFOLDER_UTF8_ENCODER = new TextEncoder();
 

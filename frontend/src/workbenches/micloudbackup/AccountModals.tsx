@@ -193,25 +193,32 @@ export function AccountLoginModal({
     }
   }, []);
 
+  const {
+    resetForms: resetCredForms,
+    cancelRequests: cancelCredRequests,
+    stopPushPolling: stopCredPushPolling,
+    cancelPasswordFlowRemote,
+  } = cred;
+
   const resetAll = useCallback(() => {
     pendingFocusRef.current = null;
     pendingFocusOriginRef.current = null;
     stopQrPolling(true);
-    cred.resetForms();
+    resetCredForms();
     setQrFlowId('');
     setQrDataUrl('');
     setRedirectUrl('');
     setQrStatus('');
-  }, [stopQrPolling, cred.resetForms]);
+  }, [stopQrPolling, resetCredForms]);
 
   // Invalidate on the commit that closes or retargets the dialog, before any
   // queued credential response can publish state into a subsequent opening.
   useLayoutEffect(() => () => {
-    cred.cancelRequests();
+    cancelCredRequests();
     stopQrPolling(true);
-    cred.stopPushPolling();
-    cred.cancelPasswordFlowRemote();
-  }, [isOpen, reloginAccount?.accountId, stopQrPolling, cred.cancelRequests, cred.stopPushPolling, cred.cancelPasswordFlowRemote]);
+    stopCredPushPolling();
+    cancelPasswordFlowRemote();
+  }, [isOpen, reloginAccount?.accountId, stopQrPolling, cancelCredRequests, stopCredPushPolling, cancelPasswordFlowRemote]);
 
   useEffect(() => {
     resetAll();

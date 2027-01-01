@@ -262,7 +262,7 @@ test('AdaptivePicker wheel step, mobile draft, and confirming ProgressBar presen
   assert.equal(stepWheelIndex(5, 0, -1), 0);
   assert.equal(stepWheelIndex(5, 2, 1), 3);
 
-  let draft = updateMobilePickerDraft(openMobilePickerDraft<string>('1h'), '24h');
+  const draft = updateMobilePickerDraft(openMobilePickerDraft<string>('1h'), '24h');
   assert.equal(cancelMobilePickerDraft(draft).committedValue, '1h');
   assert.equal(confirmMobilePickerDraft(draft).committedValue, '24h');
 
