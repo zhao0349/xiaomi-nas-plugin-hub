@@ -46,17 +46,7 @@ export function HyperGlassNumberInput({
   ...rest
 }: HyperGlassNumberInputProps): React.ReactElement {
   const inputRef = React.useRef<HTMLInputElement | null>(null);
-  const setRefs = React.useCallback(
-    (node: HTMLInputElement | null) => {
-      inputRef.current = node;
-      if (typeof ref === 'function') {
-        ref(node);
-      } else if (ref) {
-        ref.current = node;
-      }
-    },
-    [ref],
-  );
+  React.useImperativeHandle(ref, () => inputRef.current!, []);
 
   const text = String(value);
   const current = text.trim() === '' ? NaN : Number(text);
@@ -72,7 +62,7 @@ export function HyperGlassNumberInput({
     <div className={`hg-number-field${disabled ? ' is-disabled' : ''}${className ? ` ${className}` : ''}`}>
       <input
         {...rest}
-        ref={setRefs}
+        ref={inputRef}
         type="number"
         inputMode={inputMode ?? (integerStep && (min === undefined || min >= 0) ? 'numeric' : 'decimal')}
         className={`hg-number-input${inputClassName ? ` ${inputClassName}` : ''}`}
