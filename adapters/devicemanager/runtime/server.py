@@ -1869,7 +1869,7 @@ class DeviceMonitorBackend:
                 self._drive_refreshing = False
             raise
 
-    def collect_drives(self, force: bool = False) -> dict[str, Any]:
+    def collect_drives(self, force: bool = False, *, wait_if_stale: bool = False) -> dict[str, Any]:
         if not force:
             now_bt = self.clock()
             stale_payload: dict[str, Any] | None = None
@@ -1881,10 +1881,11 @@ class DeviceMonitorBackend:
                         and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
                     ):
                         return self._drive_cache
-                    stale_payload = self._drive_cache
-                    if not self._drive_refreshing:
-                        self._drive_refreshing = True
-                        start_refresh = True
+                    if not wait_if_stale:
+                        stale_payload = self._drive_cache
+                        if not self._drive_refreshing:
+                            self._drive_refreshing = True
+                            start_refresh = True
             if stale_payload is not None:
                 if start_refresh:
                     self._start_drive_refresh_thread()
@@ -2108,7 +2109,7 @@ class DeviceMonitorBackend:
                 self._docker_refreshing = False
             raise
 
-    def collect_docker(self, force: bool = False) -> dict[str, Any]:
+    def collect_docker(self, force: bool = False, *, wait_if_stale: bool = False) -> dict[str, Any]:
         if not force:
             now_bt = self.clock()
             stale_payload: dict[str, Any] | None = None
@@ -2120,10 +2121,11 @@ class DeviceMonitorBackend:
                         and (now_bt - self._docker_payload_clock) < self.docker_stats_ttl_sec
                     ):
                         return self._docker_payload_cache
-                    stale_payload = self._docker_payload_cache
-                    if not self._docker_refreshing:
-                        self._docker_refreshing = True
-                        start_refresh = True
+                    if not wait_if_stale:
+                        stale_payload = self._docker_payload_cache
+                        if not self._docker_refreshing:
+                            self._docker_refreshing = True
+                            start_refresh = True
             if stale_payload is not None:
                 if start_refresh:
                     self._start_docker_refresh_thread()
@@ -2131,20 +2133,40 @@ class DeviceMonitorBackend:
 
         return self._refresh_docker(force=force)
 
-    def get_details(self, history_cursor: str | None = None) -> dict[str, Any]:
+    def get_details(
+        self,
+        history_cursor: str | None = None,
+        wait_if_stale: bool = False,
+    ) -> dict[str, Any]:
+        now_bt = self.clock()
         with self._drive_lock:
-            drives_cold = self._drive_cache is None
+            drives_sync = self._drive_cache is None or (
+                wait_if_stale
+                and (
+                    self._drive_cache_clock is None
+                    or (now_bt - self._drive_cache_clock) >= self.drive_ttl_sec
+                )
+            )
         with self._docker_lock:
-            docker_cold = self._docker_payload_cache is None
+            docker_sync = self._docker_payload_cache is None or (
+                wait_if_stale
+                and (
+                    self._docker_payload_clock is None
+                    or (now_bt - self._docker_payload_clock) >= self.docker_stats_ttl_sec
+                )
+            )
 
-        if not drives_cold and not docker_cold:
-            drives = self.collect_drives()
-            docker = self.collect_docker()
-        else:
+        if drives_sync and docker_sync:
             with ThreadPoolExecutor(max_workers=1) as executor:
-                docker_future = executor.submit(self.collect_docker)
-                drives = self.collect_drives()
+                docker_future = executor.submit(self.collect_docker, wait_if_stale=wait_if_stale)
+                drives = self.collect_drives(wait_if_stale=wait_if_stale)
                 docker = docker_future.result()
+        elif drives_sync:
+            docker = self.collect_docker(wait_if_stale=wait_if_stale)
+            drives = self.collect_drives(wait_if_stale=wait_if_stale)
+        else:
+            drives = self.collect_drives(wait_if_stale=wait_if_stale)
+            docker = self.collect_docker(wait_if_stale=wait_if_stale)
 
         return {
             "ok": True,
@@ -3331,7 +3353,8 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
             if sub_path == "/api/details":
                 if not self._require_auth(mutate=False):
                     return
-                cursor_values = parse_qs(parsed_raw.query, keep_blank_values=True).get("historyCursor", [])
+                query_params = parse_qs(parsed_raw.query, keep_blank_values=True)
+                cursor_values = query_params.get("historyCursor", [])
                 history_cursor: str | None = None
                 if cursor_values:
                     raw_cursor = cursor_values[0] if len(cursor_values) == 1 else ""
@@ -3339,11 +3362,19 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
                         self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "无效的 historyCursor 参数"})
                         return
                     history_cursor = raw_cursor
-                details = (
-                    self.dm_server.backend.get_details()
-                    if history_cursor is None
-                    else self.dm_server.backend.get_details(history_cursor=history_cursor)
-                )
+                refresh_values = query_params.get("refresh", [])
+                wait_if_stale = False
+                if refresh_values:
+                    if len(refresh_values) != 1 or refresh_values[0] not in ("0", "1"):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "无效的 refresh 参数"})
+                        return
+                    wait_if_stale = refresh_values[0] == "1"
+                get_details_kwargs: dict[str, Any] = {}
+                if history_cursor is not None:
+                    get_details_kwargs["history_cursor"] = history_cursor
+                if wait_if_stale:
+                    get_details_kwargs["wait_if_stale"] = True
+                details = self.dm_server.backend.get_details(**get_details_kwargs)
                 self._send_json(HTTPStatus.OK, details)
                 return
             if sub_path.startswith("/api/"):

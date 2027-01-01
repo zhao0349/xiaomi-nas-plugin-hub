@@ -174,7 +174,7 @@ class MockDeviceMonitorBackend:
             "ups": ups,
         }
 
-    def get_details(self, history_cursor: str | None = None) -> dict[str, Any]:
+    def get_details(self, history_cursor: str | None = None, wait_if_stale: bool = False) -> dict[str, Any]:
         now_ms = int(time.time() * 1000)
         cursor = f"000000000000:{len(self.points)}"
         if history_cursor is None:

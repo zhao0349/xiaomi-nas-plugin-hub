@@ -956,9 +956,9 @@ describe('DeviceManagerRuntimeController & SSR App Integration', () => {
       assert.equal(detailsUrls[6], '/apps/devicemanager/api/details?historyCursor=a1b2c3d4e5f6%3A4');
       assert.deepEqual(emitted[6].history?.points, [pRollback, pPostRollback]);
 
-      // 8. Manual refreshAll() omits historyCursor and preserves array reference when full payload matches
+      // 8. Manual refreshAll() omits historyCursor, sends refresh=1, and preserves array reference when full payload matches
       await ctrl.refreshAll();
-      assert.equal(detailsUrls[7], '/apps/devicemanager/api/details');
+      assert.equal(detailsUrls[7], '/apps/devicemanager/api/details?refresh=1');
       assert.strictEqual(emitted[7].history?.points, emitted[6].history?.points);
     } finally {
       ctrl.stop();
