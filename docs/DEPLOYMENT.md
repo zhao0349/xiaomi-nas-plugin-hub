@@ -58,6 +58,21 @@ GitHub Release 页面会列出各上传附件的 SHA-256 摘要，并自动为�
 
 勾选 `publish` 正式构建出的安装包（`xmhub-bootstrap.tar.gz`、第一方插件 `.mihub`、独立 SDK `.pyz` 与 Windows 伴侣便携 ZIP）还会由 GitHub Actions 签发 SLSA Build Provenance Attestation，并托管在仓库的 **Actions → Attestations** 页面中，不会向 Release 增加额外附件（演练运行、纯复用旧附件及纯策略更新不签发新的构建证明）。NAS 端与安装脚本继续离线校验官方 P-256 分离签名；需要额外核验供应链构建出处时，可在装有 GitHub CLI 的电脑上执行 `gh attestation verify <文件> -R zhao0349/xiaomi-nas-plugin-hub`。
 
+#### SDK 与示例插件的发布顺序
+
+1. 将 SDK 的打包输入、脚手架模板、[可复用工作流](../.github/workflows/publish-extension.yml)和 `plugin_sdk/VERSION` 的递增一起合入 `main`。SDK 和 Hub 的版本独立。选择 `plugin-sdk` 先演练，检查版本查询和两个模板的 `init`、`check`，无需预先创建标签。
+2. 演练通过后在同一提交上执行正式发布。流程会核对远端 `sdk-vX.Y.Z` 标签指向当前提交，确认该标签下的工作流可复用，再公开并回读签名附件。若标签已指向其他提交，请递增版本，不能移动旧标签。
+3. 切换示例仓库前还要独立验证。以下命令在 Hub 仓库运行，以首个包含工作流的 SDK 1.6.2 为例，检查远端标签中的文件，下载并验签同版附件。版本输出必须与标签相同。
+
+   ```sh
+   git fetch --no-tags origin refs/tags/sdk-v1.6.2
+   git show FETCH_HEAD:.github/workflows/publish-extension.yml
+   python scripts/download_plugin_sdk.py 1.6.2 --output ../xmhub-plugin.pyz
+   python ../xmhub-plugin.pyz --version
+   ```
+
+4. 确认标签里的 `workflow_call` 接受 `sdk_version` 和 `PLUGIN_SOURCE_SIGNING_KEY`，再合入[便笺](https://github.com/zhao0349/xmhub-quicknote)和[录像容量计算器](https://github.com/zhao0349/xmhub-storage-calculator)的工作流改动。每个插件要用各自的软件源密钥和新插件版本[独立发布](EXTENSION_DEVELOPMENT.md#从-github-actions-发布单个插件)。此前请保留既有发布入口，SDK 1.6.1 仍支持手动打包和生成清单。
+
 ### 同步发行产物到 CNB 与动态加速源维护
 
 GitHub 正式发布完成后，[CNB 镜像触发工作流](../.github/workflows/mirror-cnb.yml) 采用**GitHub 轻量触发 → CNB 云原生构建主动拉取 → 腾讯云内网直传附件与分支推进**的全闭环架构：
@@ -137,6 +152,8 @@ sh scripts/deploy.sh install --user-id "$OWNER_ID" --catalog "$CATALOG"
   已有信任锚的设备会沿用本机保存的公钥验签，即使新版安装器内置了另一枚官方指纹也可平滑升级；使用自建目录重复 `install --trust-catalog-key` 时，公钥一致会直接复用锚点，不一致则返回 `TRUST_ANCHOR_MISMATCH`；若旧设备尚未记录任何信任锚，`upgrade` 会提示 `TRUST_ANCHOR_MISSING`，需先按上面的首次安装流程固定公钥。
 
   Hub 升级本身不会改动已装插件的运行版本；第一方业务插件由市场并发核对 CNB 镜像、动态下发的 GitHub 加速前缀与 GitHub `catalog` 分支上的签名清单（优先采用较新版本，外部源插件仍只按各自绑定的软件源查询），并在卡片点击「安装」或「更新」后对第一方插件并发试读 CNB 镜像、动态加速前缀与 GitHub Release 以自动选用更快的源下载、在断流、持续低速或校验异常时自动回退，最后完成验签并部署（下载阶段支持确认取消，进入安装后须等待完成）。命令行也可在 `/data/plugin/plugin-hub/current/` 下运行 `python3 -m hub.cli --user-id "$OWNER_ID" install <插件 ID>`，装完后核对版本号与服务状态即可。
+
+  115 云备份和阿里云盘备份从 `0.1.14` 起使用增量账本日志。需要保留断点时，请勿强制安装仅识别账本快照的旧版，详见[云盘同步的升级与回退](CLOUDSYNC_API_CONTRACT.md#升级与回退)。
 
   若 NAS 暂无法直接连通 Release，可在联网设备上下载对应插件的 `.mihub`，到市场右上角的「自定义安装 → 手动安装」上传；仓内第一方签名包即使关闭开发者模式也可直接安装。Hub 验签后会在确认卡展示名称、图标、版本与数据格式版本信息（已安装或存在留存数据时同时对照当前记录），确认即可部署。另外，单独安装或更新 NVR 插件时，前提是当前已装的 Hub 本身支持 NVR 原生入口。
 - **显式更换发行公钥（轮换信任锚）**：仅当确认更换签名身份时，传入新目录与 `--rotate-trust-anchor`，并显式指定新公钥、指纹或 `--trust-catalog-key`。新目录通过完整校验后才轮换锚点，写入失败会回滚到旧锚点与旧目录。若回滚本身未完全成功，工具会报错 `ROLLBACK_INCOMPLETE` 并在 `details.backupPath` 给出备份路径——在重试前请先保留该备份并排查失败项（待下次安装/升级/修复彻底成功后，旧部署临时备份才会自动清理）。

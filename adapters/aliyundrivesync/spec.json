@@ -1,7 +1,9 @@
 {
   "id": "aliyundrivesync",
   "name": "阿里云盘备份",
-  "version": "0.1.13",
+  "version": "0.1.14",
+  "dataVersion": 2,
+  "minDataVersion": 1,
   "category": "backup",
   "summary": "扫码连接阿里云盘并同步 NAS 文件",
   "pluginId": 1002,
@@ -16,6 +18,7 @@
   },
   "vendorModules": [
     "hub/log_utils.py",
+    "hub/http_delivery.py",
     "hub/security.py",
     "hub/services/cloudsync_service.py"
   ],
@@ -26,8 +29,37 @@
   "nginx": "xiaomi-aliyundrive-sync.conf",
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
+  "bridge": {
+    "socketPath": "/run/xiaomi-aliyundrive-sync/http.sock",
+    "sessionHeader": "X-Aliyundrivesync-Session",
+    "sessionCookie": "xiaomi_aliyundrivesync_session",
+    "projectionKey": "xmhubaliyundrivesync",
+    "projectionId": 11108
+  },
+  "lifecycle": {
+    "bootRestoreBefore": true,
+    "cleanTargets": {
+      "config": [
+        "/data/backup/plugins/aliyundrivesync/state"
+      ],
+      "all": []
+    },
+    "watermarkResetScope": "config"
+  },
+  "diagnostics": {
+    "unit": "xiaomi-aliyundrive-sync.service",
+    "persistentLog": true
+  },
+  "logging": {
+    "persistent": true
+  },
+  "verification": {
+    "forbiddenRuntimeFiles": [
+      "cloudsync-state.json"
+    ]
+  },
   "registry": {
-    "icon": "/icon/aliyundrive-sync.icon?v=0.1.13",
+    "icon": "/icon/aliyundrive-sync.icon?v=0.1.14",
     "frontend": {
       "title": "阿里云盘备份",
       "type": "url",
