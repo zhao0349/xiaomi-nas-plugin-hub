@@ -1409,6 +1409,39 @@ main.hg-main:focus:not(:focus-visible) {
   font-weight: 600;
 }
 
+.hg-segmented-wrap.is-equal {
+  display: flex;
+  width: 100%;
+}
+
+.hg-segmented.is-equal {
+  display: grid;
+  grid-template-columns: repeat(var(--hg-segmented-cols, 2), minmax(0, 1fr));
+  align-items: stretch;
+  width: 100%;
+  overflow-x: visible;
+}
+
+.hg-segmented.is-equal .hg-segmented-item {
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  min-height: 40px;
+  padding: 6px 12px;
+  justify-content: center;
+  text-align: center;
+  white-space: normal;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 480px) {
+  .hg-segmented.is-equal.is-wrap-compact {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 /* ============================================================================
  * Search Box (§2.5)
  * ============================================================================ */
@@ -2261,6 +2294,35 @@ main.hg-main:focus:not(:focus-visible) {
   background: var(--surface-recessed);
 }
 
+.hg-modal-footer.has-footer-error {
+  flex-direction: column;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.hg-modal-footer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
+}
+
+.hg-modal-footer-error {
+  margin-top: 0;
+  width: 100%;
+}
+
+.hg-modal-footer-error-text {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-height: 22vh;
+  max-height: 22dvh;
+  overflow-y: auto;
+}
+
 .hg-modal-info-box {
   --picker-trigger-surface: var(--surface-glass-3-fallback);
   --picker-control-border: var(--btn-glass-border);
@@ -2366,6 +2428,16 @@ main.hg-main:focus:not(:focus-visible) {
   color: var(--status-danger-text);
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+.hg-scrollable-region:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.hg-scrollable-region:focus-visible {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: var(--focus-outline-offset, 2px);
+  border-radius: 6px;
 }
 
 .hg-inline-alert-row {
@@ -4372,7 +4444,8 @@ main.hg-main:focus:not(:focus-visible) {
     padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
   }
 
-  .hg-modal-footer > .hg-btn {
+  .hg-modal-footer > .hg-btn,
+  .hg-modal-footer-actions > .hg-btn {
     max-width: 100%;
   }
 
@@ -6467,6 +6540,11 @@ html {
   font-weight: 600;
 }
 
+.hg-field-hint.is-error {
+  color: var(--status-danger-text);
+  font-weight: 600;
+}
+
 .hg-dl-error-reason {
   color: var(--status-danger-text);
   font-weight: 600;
@@ -6625,12 +6703,21 @@ html {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
   padding: 10px 14px;
   border-radius: 12px;
   background: var(--surface-recessed);
   border: 1px solid var(--border-hairline);
   font-size: 12.5px;
   color: var(--text-secondary);
+}
+
+.hg-nvr-notice-box > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .hg-nvr-guide-step {
@@ -7561,6 +7648,15 @@ html {
   text-align: center;
   font-size: 13px;
   color: var(--text-muted);
+}
+
+.hg-notif-popover-foot {
+  padding: 7px 2px 0;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  flex-shrink: 0;
 }
 
 .hg-notif-item {
