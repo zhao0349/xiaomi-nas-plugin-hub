@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import errno
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import tempfile
@@ -17,7 +18,6 @@ import urllib.request
 import uuid
 from collections import namedtuple
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -39,7 +39,7 @@ from hub.services.download_service import (
     validate_engine_image_ref,
     validate_rfc1918_bridge_cidr,
 )
-from tests._helpers import start_test_server
+from tests._helpers import MockHTTPRequest, MockHTTPResponse, MockHTTPServer, start_test_server
 
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
@@ -1584,68 +1584,51 @@ class DownloadBackendTest(unittest.TestCase):
             rpc_actions: list[tuple[str, Any]] = []
             seq = [0]
 
-            class Handler(BaseHTTPRequestHandler):
-                def log_message(self, format: str, *args: Any) -> None:
-                    return
+            def _bt_rpc(req: MockHTTPRequest) -> Any:
+                if req.headers.get("Authorization") != "Bearer mx-op-tok":
+                    return (401, {"error": "unauthorized"})
+                args = list(req.json().get("args") or [])
+                if req.path.startswith("/rpc/command/"):
+                    ch = urllib.parse.unquote(req.path.removeprefix("/rpc/command/"))
+                    rpc_actions.append((ch, args[0] if args else None))
+                    if ch == "command:createTask":
+                        seq[0] += 1
+                        sp = args[0]
+                        tid = f"mtx-{seq[0]}"
+                        payload = sp.get("payload") if isinstance(sp.get("payload"), dict) else {}
+                        uri = str(payload.get("uri") or (sp.get("uris") or [""])[0])
+                        btih = dl_mod._extract_btih_hex(uri) or ""
+                        motrix_tasks[tid] = {
+                            "id": tid,
+                            "type": "magnet" if btih else "direct",
+                            "kind": "bt" if btih else "direct",
+                            "infoHash": btih,
+                            "saveDir": sp["saveDir"],
+                            "status": "downloading",
+                            "transitionPhase": "following" if btih else "idle",
+                            "totalBytes": 0 if btih else 1024,
+                            "downloadedBytes": 0,
+                            "downloadSpeed": 0,
+                        }
+                        return {"outcome": "created", "gid": tid, "taskId": tid}
+                    if ch == "command:pauseTask" and args[0] in motrix_tasks:
+                        motrix_tasks[args[0]]["status"] = "paused"
+                    if ch == "command:removeTask":
+                        motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
+                    return {"ok": True}
+                ch = urllib.parse.unquote(req.path.removeprefix("/rpc/query/"))
+                if ch == "query:listTasks":
+                    return list(motrix_tasks.values())
+                tid = str(args[0])
+                if ch == "query:getTaskDetail":
+                    return motrix_tasks.get(tid)
+                if ch == "query:getTaskFiles":
+                    return motrix_files.get(tid, [])
+                return (404, b"")
 
-                def _send(self, st: int, body: bytes) -> None:
-                    self.send_response(st)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-
-                def do_POST(self) -> None:
-                    raw_p = self.path.split("?", 1)[0]
-                    if self.headers.get("Authorization") != "Bearer mx-op-tok":
-                        return self._send(401, b'{"error":"unauthorized"}')
-                    raw_body = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
-                    req_obj = json.loads(raw_body.decode("utf-8"))
-                    args = list(req_obj.get("args") or [])
-                    if raw_p.startswith("/rpc/command/"):
-                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/command/"))
-                        rpc_actions.append((ch, args[0] if args else None))
-                        if ch == "command:createTask":
-                            seq[0] += 1
-                            sp = args[0]
-                            tid = f"mtx-{seq[0]}"
-                            payload = sp.get("payload") if isinstance(sp.get("payload"), dict) else {}
-                            uri = str(payload.get("uri") or (sp.get("uris") or [""])[0])
-                            btih = dl_mod._extract_btih_hex(uri) or ""
-                            motrix_tasks[tid] = {
-                                "id": tid,
-                                "type": "magnet" if btih else "direct",
-                                "kind": "bt" if btih else "direct",
-                                "infoHash": btih,
-                                "saveDir": sp["saveDir"],
-                                "status": "downloading",
-                                "transitionPhase": "following" if btih else "idle",
-                                "totalBytes": 0 if btih else 1024,
-                                "downloadedBytes": 0,
-                                "downloadSpeed": 0,
-                            }
-                            return self._send(200, json.dumps({"outcome": "created", "gid": tid, "taskId": tid}).encode("utf-8"))
-                        if ch == "command:pauseTask" and args[0] in motrix_tasks:
-                            motrix_tasks[args[0]]["status"] = "paused"
-                        if ch == "command:removeTask":
-                            motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
-                        return self._send(200, b'{"ok":true}')
-                    if raw_p.startswith("/rpc/query/"):
-                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/query/"))
-                        if ch == "query:listTasks":
-                            return self._send(200, json.dumps(list(motrix_tasks.values())).encode("utf-8"))
-                        tid = str(args[0])
-                        if ch == "query:getTaskDetail":
-                            return self._send(200, json.dumps(motrix_tasks.get(tid)).encode("utf-8"))
-                        if ch == "query:getTaskFiles":
-                            return self._send(200, json.dumps(motrix_files.get(tid, [])).encode("utf-8"))
-                    self._send(404, b"")
-
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-            start_test_server(srv)
-            self.addCleanup(srv.server_close)
-            self.addCleanup(srv.shutdown)
-            base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            srv = MockHTTPServer({("POST", "/rpc/command/*"): _bt_rpc, ("POST", "/rpc/query/*"): _bt_rpc}).start()
+            self.addCleanup(srv.stop)
+            base_url = srv.url
             now = [1000]
             mx_drv = MotrixServerRpcDriver(api_url=base_url, operator_token_file=tok_file)
             mx = self._make_backend(
@@ -1814,69 +1797,52 @@ class DownloadBackendTest(unittest.TestCase):
             motrix_files: dict[str, list[dict[str, Any]]] = {}
             seq = [0]
 
-            class Handler(BaseHTTPRequestHandler):
-                def log_message(self, format: str, *args: Any) -> None:
-                    return
+            def _http_rpc(req: MockHTTPRequest) -> Any:
+                args = list(req.json().get("args") or [])
+                if req.path.startswith("/rpc/command/"):
+                    ch = urllib.parse.unquote(req.path.removeprefix("/rpc/command/"))
+                    if ch == "command:createTask":
+                        seq[0] += 1
+                        sp = args[0]
+                        tid = f"mx-http-{seq[0]}"
+                        dedup_name = f"file ({seq[0]}).iso"
+                        dedup_disk = Path(sp["saveDir"]) / f"{dedup_name}.motrix"
+                        motrix_tasks[tid] = {
+                            "id": tid,
+                            "type": "direct",
+                            "kind": "direct",
+                            "saveDir": sp["saveDir"],
+                            "diskPath": str(dedup_disk),
+                            "finalName": dedup_name,
+                            "status": "downloading",
+                            "transitionPhase": "idle",
+                            "totalBytes": 4096,
+                            "downloadedBytes": 0,
+                            "downloadSpeed": 0,
+                        }
+                        # Motrix strips `.motrix` in query:getTaskFiles display paths.
+                        motrix_files[tid] = [
+                            {"index": 0, "path": dedup_name, "size": 4096, "selected": True, "completedBytes": 0}
+                        ]
+                        return {"outcome": "created", "gid": tid, "taskId": tid}
+                    if ch == "command:pauseTask" and args[0] in motrix_tasks:
+                        motrix_tasks[args[0]]["status"] = "paused"
+                    if ch == "command:removeTask":
+                        motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
+                    return {"ok": True}
+                ch = urllib.parse.unquote(req.path.removeprefix("/rpc/query/"))
+                if ch == "query:listTasks":
+                    return list(motrix_tasks.values())
+                tid = str(args[0])
+                if ch == "query:getTaskDetail":
+                    return motrix_tasks.get(tid)
+                if ch == "query:getTaskFiles":
+                    return motrix_files.get(tid, [])
+                return (404, b"")
 
-                def _send(self, st: int, body: bytes) -> None:
-                    self.send_response(st)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-
-                def do_POST(self) -> None:
-                    raw_p = self.path.split("?", 1)[0]
-                    raw_body = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
-                    req_obj = json.loads(raw_body.decode("utf-8"))
-                    args = list(req_obj.get("args") or [])
-                    if raw_p.startswith("/rpc/command/"):
-                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/command/"))
-                        if ch == "command:createTask":
-                            seq[0] += 1
-                            sp = args[0]
-                            tid = f"mx-http-{seq[0]}"
-                            dedup_name = f"file ({seq[0]}).iso"
-                            dedup_disk = Path(sp["saveDir"]) / f"{dedup_name}.motrix"
-                            motrix_tasks[tid] = {
-                                "id": tid,
-                                "type": "direct",
-                                "kind": "direct",
-                                "saveDir": sp["saveDir"],
-                                "diskPath": str(dedup_disk),
-                                "finalName": dedup_name,
-                                "status": "downloading",
-                                "transitionPhase": "idle",
-                                "totalBytes": 4096,
-                                "downloadedBytes": 0,
-                                "downloadSpeed": 0,
-                            }
-                            # Motrix strips `.motrix` in query:getTaskFiles display paths.
-                            motrix_files[tid] = [
-                                {"index": 0, "path": dedup_name, "size": 4096, "selected": True, "completedBytes": 0}
-                            ]
-                            return self._send(200, json.dumps({"outcome": "created", "gid": tid, "taskId": tid}).encode("utf-8"))
-                        if ch == "command:pauseTask" and args[0] in motrix_tasks:
-                            motrix_tasks[args[0]]["status"] = "paused"
-                        if ch == "command:removeTask":
-                            motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
-                        return self._send(200, b'{"ok":true}')
-                    if raw_p.startswith("/rpc/query/"):
-                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/query/"))
-                        if ch == "query:listTasks":
-                            return self._send(200, json.dumps(list(motrix_tasks.values())).encode("utf-8"))
-                        tid = str(args[0])
-                        if ch == "query:getTaskDetail":
-                            return self._send(200, json.dumps(motrix_tasks.get(tid)).encode("utf-8"))
-                        if ch == "query:getTaskFiles":
-                            return self._send(200, json.dumps(motrix_files.get(tid, [])).encode("utf-8"))
-                    self._send(404, b"")
-
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-            start_test_server(srv)
-            self.addCleanup(srv.server_close)
-            self.addCleanup(srv.shutdown)
-            base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            srv = MockHTTPServer({("POST", "/rpc/command/*"): _http_rpc, ("POST", "/rpc/query/*"): _http_rpc}).start()
+            self.addCleanup(srv.stop)
+            base_url = srv.url
             mx = self._make_backend(
                 provider_id="motrix",
                 state_dir=root / "mx-http",
@@ -1933,113 +1899,87 @@ class DownloadBackendTest(unittest.TestCase):
                 "deleted_hashes": [],
             }
 
-            class Handler(BaseHTTPRequestHandler):
-                def log_message(self, format: str, *args: Any) -> None:
-                    return
+            def _qb_async_info(req: MockHTTPRequest) -> Any:
+                tag_q = req.query_first("tag")
+                h_q = req.query_first("hashes")
+                if tag_q:
+                    return [r for h, r in qb_state["torrents"].items()
+                            if h in qb_state["ready"] and tag_q == r.get("tags")]
+                if h_q:
+                    requested = [p.lower() for p in h_q.split("|") if p]
+                    if qb_state.get("unreachable_hash") in requested:
+                        req.handler.close_connection = True
+                        return None
+                    return [
+                        qb_state["torrents"][h_norm]
+                        for h_norm in requested
+                        if h_norm not in (qb_state["pending"] - qb_state["ready"]) and h_norm in qb_state["torrents"]
+                    ]
+                return list(qb_state["torrents"].values())
 
-                def _send(self, st: int, body: bytes, ctype: str = "application/json") -> None:
-                    self.send_response(st)
-                    self.send_header("Content-Type", ctype)
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+            def _qb_async_add(req: MockHTTPRequest) -> Any:
+                form = req.form()
+                urls = (form.get("urls") or [""])[0]
+                tag = (form.get("tags") or [""])[0]
+                pending = next((h for h in qb_state["pending"] if h in urls.lower()), None)
+                if pending:
+                    qb_state["torrents"][pending] = {
+                        "hash": pending,
+                        "name": "AsyncMagnet",
+                        "tags": tag,
+                        "progress": 0.0,
+                        "size": 1000,
+                        "amount_left": 1000,
+                        "save_path": str(media_dir),
+                        "state": "metaDL",
+                    }
+                    return (202, {
+                        "success_count": 0,
+                        "failure_count": 0,
+                        "pending_count": 1,
+                        "added_torrent_ids": [],
+                    })
+                return {
+                    "success_count": 1,
+                    "failure_count": 0,
+                    "pending_count": 0,
+                    "added_torrent_ids": [multi_btih],
+                }
 
-                def do_GET(self) -> None:
-                    parsed = urllib.parse.urlparse(self.path)
-                    qs = urllib.parse.parse_qs(parsed.query)
-                    if parsed.path == "/api/v2/torrents/info":
-                        tag_q = (qs.get("tag") or [""])[0]
-                        h_q = (qs.get("hashes") or [""])[0]
-                        if tag_q:
-                            rows = [r for h, r in qb_state["torrents"].items()
-                                    if h in qb_state["ready"] and tag_q == r.get("tags")]
-                            return self._send(200, json.dumps(rows).encode("utf-8"))
-                        if h_q:
-                            requested = [p.lower() for p in h_q.split("|") if p]
-                            if qb_state.get("unreachable_hash") in requested:
-                                self.close_connection = True
-                                return
-                            rows = []
-                            for h_norm in requested:
-                                if h_norm in qb_state["pending"] - qb_state["ready"]:
-                                    continue
-                                row = qb_state["torrents"].get(h_norm)
-                                if row:
-                                    rows.append(row)
-                            return self._send(200, json.dumps(rows).encode("utf-8"))
-                        return self._send(200, json.dumps(list(qb_state["torrents"].values())).encode("utf-8"))
-                    if parsed.path == "/api/v2/torrents/files":
-                        h = (qs.get("hash") or [""])[0].lower()
-                        return self._send(200, json.dumps(qb_state["files"].get(h, [])).encode("utf-8"))
-                    self._send(404, b"")
+            def _qb_async_stop(req: MockHTTPRequest) -> Any:
+                for h in (req.form().get("hashes") or [""])[0].split("|"):
+                    if h in qb_state["torrents"] and qb_state.get("honor_stop", True):
+                        qb_state["torrents"][h]["state"] = "stoppedDL"
+                        if "at_stop" in qb_state:
+                            qb_state["files"][h] = qb_state.pop("at_stop")
+                        if qb_state.pop("complete_at_stop", False):
+                            qb_state["torrents"][h].update(state="stoppedUP", progress=1, amount_left=0)
+                        if qb_state.get("disconnect_after_stop"):
+                            qb_state["unreachable_hash"] = h
+                return MockHTTPResponse(200, b"Ok.", content_type="text/plain")
 
-                def do_POST(self) -> None:
-                    raw_p = self.path.split("?", 1)[0]
-                    raw_body = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
-                    form = urllib.parse.parse_qs(raw_body.decode("utf-8"))
-                    if raw_p == "/api/v2/torrents/add":
-                        urls = (form.get("urls") or [""])[0]
-                        tag = (form.get("tags") or [""])[0]
-                        pending = next((h for h in qb_state["pending"] if h in urls.lower()), None)
-                        if pending:
-                            qb_state["torrents"][pending] = {
-                                "hash": pending,
-                                "name": "AsyncMagnet",
-                                "tags": tag,
-                                "progress": 0.0,
-                                "size": 1000,
-                                "amount_left": 1000,
-                                "save_path": str(media_dir),
-                                "state": "metaDL",
-                            }
-                            return self._send(
-                                202,
-                                json.dumps({
-                                    "success_count": 0,
-                                    "failure_count": 0,
-                                    "pending_count": 1,
-                                    "added_torrent_ids": [],
-                                }).encode("utf-8"),
-                            )
-                        return self._send(
-                            200,
-                            json.dumps({
-                                "success_count": 1,
-                                "failure_count": 0,
-                                "pending_count": 0,
-                                "added_torrent_ids": [multi_btih],
-                            }).encode("utf-8"),
-                        )
-                    if raw_p == "/api/v2/torrents/stop":
-                        for h in (form.get("hashes") or [""])[0].split("|"):
-                            if h in qb_state["torrents"] and qb_state.get("honor_stop", True):
-                                qb_state["torrents"][h]["state"] = "stoppedDL"
-                                if "at_stop" in qb_state:
-                                    qb_state["files"][h] = qb_state.pop("at_stop")
-                                if qb_state.pop("complete_at_stop", False):
-                                    qb_state["torrents"][h].update(state="stoppedUP", progress=1, amount_left=0)
-                                if qb_state.get("disconnect_after_stop"):
-                                    qb_state["unreachable_hash"] = h
-                        return self._send(200, b"Ok.", "text/plain")
-                    if raw_p == "/api/v2/torrents/delete":
-                        if qb_state.get("refuse_delete"):
-                            return self._send(503, b"busy")
-                        for h in (form.get("hashes") or [""])[0].split("|"):
-                            if h:
-                                qb_state["deleted_hashes"].append(h)
-                                qb_state["torrents"].pop(h.lower(), None)
-                                if qb_state.pop("lose_delete_ack", False):
-                                    qb_state["unreachable_hash"] = h
-                                    self.close_connection = True
-                                    return
-                        return self._send(200, b"Ok.", "text/plain")
-                    self._send(404, b"")
+            def _qb_async_delete(req: MockHTTPRequest) -> Any:
+                if qb_state.get("refuse_delete"):
+                    return (503, b"busy")
+                for h in (req.form().get("hashes") or [""])[0].split("|"):
+                    if h:
+                        qb_state["deleted_hashes"].append(h)
+                        qb_state["torrents"].pop(h.lower(), None)
+                        if qb_state.pop("lose_delete_ack", False):
+                            qb_state["unreachable_hash"] = h
+                            req.handler.close_connection = True
+                            return None
+                return MockHTTPResponse(200, b"Ok.", content_type="text/plain")
 
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-            start_test_server(srv)
-            self.addCleanup(srv.server_close)
-            self.addCleanup(srv.shutdown)
-            base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            srv = MockHTTPServer({
+                ("GET", "/api/v2/torrents/info"): _qb_async_info,
+                ("GET", "/api/v2/torrents/files"): lambda req: qb_state["files"].get(req.query_first("hash").lower(), []),
+                ("POST", "/api/v2/torrents/add"): _qb_async_add,
+                ("POST", "/api/v2/torrents/stop"): _qb_async_stop,
+                ("POST", "/api/v2/torrents/delete"): _qb_async_delete,
+            }).start()
+            self.addCleanup(srv.stop)
+            base_url = srv.url
             qb_drv = QbittorrentWebApiDriver(api_url=base_url, poll_attempts=1, poll_interval_sec=0.0)
             qb = self._make_backend(provider_id="qbittorrent", state_dir=root / "qb-st", pool_mount=pool_mount, driver=qb_drv)
 
@@ -2416,68 +2356,51 @@ class DownloadBackendTest(unittest.TestCase):
             motrix_files: dict[str, list[dict[str, Any]]] = {}
             seq = [0]
 
-            class Handler(BaseHTTPRequestHandler):
-                def log_message(self, format: str, *args: Any) -> None:
-                    return
+            def _orphan_rpc(req: MockHTTPRequest) -> Any:
+                if req.headers.get("Authorization") != "Bearer mx-op-tok":
+                    return (401, {"error": "unauthorized"})
+                args = list(req.json().get("args") or [])
+                if req.path.startswith("/rpc/command/"):
+                    ch = urllib.parse.unquote(req.path.removeprefix("/rpc/command/"))
+                    if ch == "command:createTask":
+                        seq[0] += 1
+                        sp = args[0]
+                        tid = f"mtx-tracked-{seq[0]}"
+                        payload = sp.get("payload") if isinstance(sp.get("payload"), dict) else {}
+                        uri = str(payload.get("uri") or (sp.get("uris") or [""])[0])
+                        btih = dl_mod._extract_btih_hex(uri) or ""
+                        motrix_tasks[tid] = {
+                            "id": tid,
+                            "type": "bt" if btih else "direct",
+                            "kind": "bt" if btih else "direct",
+                            "infoHash": btih,
+                            "saveDir": sp["saveDir"],
+                            "finalName": "ActivePack",
+                            "status": "downloading",
+                            "transitionPhase": "idle",
+                            "totalBytes": 2048,
+                            "downloadedBytes": 256,
+                            "downloadSpeed": 64,
+                        }
+                        return {"outcome": "created", "gid": tid, "taskId": tid}
+                    if ch == "command:pauseTask" and args[0] in motrix_tasks:
+                        motrix_tasks[args[0]]["status"] = "paused"
+                    if ch == "command:removeTask":
+                        motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
+                    return {"ok": True}
+                ch = urllib.parse.unquote(req.path.removeprefix("/rpc/query/"))
+                if ch == "query:listTasks":
+                    return list(motrix_tasks.values())
+                tid = str(args[0])
+                if ch == "query:getTaskDetail":
+                    return motrix_tasks.get(tid)
+                if ch == "query:getTaskFiles":
+                    return motrix_files.get(tid, [])
+                return (404, b"")
 
-                def _send(self, st: int, body: bytes) -> None:
-                    self.send_response(st)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-
-                def do_POST(self) -> None:
-                    raw_p = self.path.split("?", 1)[0]
-                    if self.headers.get("Authorization") != "Bearer mx-op-tok":
-                        return self._send(401, b'{"error":"unauthorized"}')
-                    raw_body = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
-                    req_obj = json.loads(raw_body.decode("utf-8"))
-                    args = list(req_obj.get("args") or [])
-                    if raw_p.startswith("/rpc/command/"):
-                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/command/"))
-                        if ch == "command:createTask":
-                            seq[0] += 1
-                            sp = args[0]
-                            tid = f"mtx-tracked-{seq[0]}"
-                            payload = sp.get("payload") if isinstance(sp.get("payload"), dict) else {}
-                            uri = str(payload.get("uri") or (sp.get("uris") or [""])[0])
-                            btih = dl_mod._extract_btih_hex(uri) or ""
-                            motrix_tasks[tid] = {
-                                "id": tid,
-                                "type": "bt" if btih else "direct",
-                                "kind": "bt" if btih else "direct",
-                                "infoHash": btih,
-                                "saveDir": sp["saveDir"],
-                                "finalName": "ActivePack",
-                                "status": "downloading",
-                                "transitionPhase": "idle",
-                                "totalBytes": 2048,
-                                "downloadedBytes": 256,
-                                "downloadSpeed": 64,
-                            }
-                            return self._send(200, json.dumps({"outcome": "created", "gid": tid, "taskId": tid}).encode("utf-8"))
-                        if ch == "command:pauseTask" and args[0] in motrix_tasks:
-                            motrix_tasks[args[0]]["status"] = "paused"
-                        if ch == "command:removeTask":
-                            motrix_tasks.pop(str(args[0].get("taskId") or ""), None)
-                        return self._send(200, b'{"ok":true}')
-                    if raw_p.startswith("/rpc/query/"):
-                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/query/"))
-                        if ch == "query:listTasks":
-                            return self._send(200, json.dumps(list(motrix_tasks.values())).encode("utf-8"))
-                        tid = str(args[0])
-                        if ch == "query:getTaskDetail":
-                            return self._send(200, json.dumps(motrix_tasks.get(tid)).encode("utf-8"))
-                        if ch == "query:getTaskFiles":
-                            return self._send(200, json.dumps(motrix_files.get(tid, [])).encode("utf-8"))
-                    self._send(404, b"")
-
-            eng_srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-            start_test_server(eng_srv)
-            self.addCleanup(eng_srv.server_close)
-            self.addCleanup(eng_srv.shutdown)
-            eng_url = f"http://127.0.0.1:{eng_srv.server_address[1]}"
+            eng_srv = MockHTTPServer({("POST", "/rpc/command/*"): _orphan_rpc, ("POST", "/rpc/query/*"): _orphan_rpc}).start()
+            self.addCleanup(eng_srv.stop)
+            eng_url = eng_srv.url
 
             mx = self._make_backend(
                 provider_id="motrix",
@@ -2874,23 +2797,13 @@ class DownloadBackendTest(unittest.TestCase):
         # 1. Verify QbittorrentWebApiDriver multipart upload to /api/v2/torrents/add
         qb_received: list[tuple[str, str, bytes]] = []
 
-        class _QbHandler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                cl = int(self.headers.get("Content-Length", "0"))
-                body = self.rfile.read(cl)
-                qb_received.append((self.path, self.headers.get("Content-Type", ""), body))
-                self.send_response(200)
-                self.end_headers()
-                self.wfile.write(b"Ok.")
+        def _qb_post(req: MockHTTPRequest) -> bytes:
+            qb_received.append((req.raw_path, req.headers.get("Content-Type", ""), req.body))
+            return b"Ok."
 
-            def log_message(self, format: str, *args: Any) -> None:
-                pass
-
-        qb_srv = ThreadingHTTPServer(("127.0.0.1", 0), _QbHandler)
-        start_test_server(qb_srv)
-        try:
+        with MockHTTPServer(fallback=_qb_post) as qb_srv:
             qb_drv = QbittorrentWebApiDriver(
-                api_url=f"http://127.0.0.1:{qb_srv.server_address[1]}",
+                api_url=qb_srv.url,
                 poll_attempts=1,
                 poll_interval_sec=0.0,
             )
@@ -2913,30 +2826,16 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertIn(b'name="torrents"; filename="debian-12.torrent"', raw)
             self.assertIn(torrent_a, raw)
             self.assertIn(b'name="tags"\r\n\r\nxmhub-testtag', raw)
-        finally:
-            qb_srv.shutdown()
-            qb_srv.server_close()
 
         # 2. Verify MotrixServerRpcDriver base64 BT payload creation
         mx_received: list[dict[str, Any]] = []
 
-        class _MxHandler(BaseHTTPRequestHandler):
-            def do_POST(self) -> None:
-                cl = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(cl).decode("utf-8"))
-                mx_received.append(payload)
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps({"outcome": "created", "taskId": "mx-bt-1"}).encode("utf-8"))
+        def _mx_post(req: MockHTTPRequest) -> dict[str, Any]:
+            mx_received.append(req.json())
+            return {"outcome": "created", "taskId": "mx-bt-1"}
 
-            def log_message(self, format: str, *args: Any) -> None:
-                pass
-
-        mx_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MxHandler)
-        start_test_server(mx_srv)
-        try:
-            mx_drv = MotrixServerRpcDriver(api_url=f"http://127.0.0.1:{mx_srv.server_address[1]}")
+        with MockHTTPServer(fallback=_mx_post) as mx_srv:
+            mx_drv = MotrixServerRpcDriver(api_url=mx_srv.url)
             gid = mx_drv.add_torrent(torrent_b, "alpine.torrent", Path("/tmp/dl"), "alpine-3.20.iso")
             self.assertEqual(gid, "mx-bt-1")
             self.assertEqual(len(mx_received), 1)
@@ -2944,9 +2843,6 @@ class DownloadBackendTest(unittest.TestCase):
             self.assertEqual(req_arg["type"], "bt")
             self.assertEqual(req_arg["payload"]["kind"], "torrent")
             self.assertEqual(base64.b64decode(req_arg["payload"]["torrentBase64"]), torrent_b)
-        finally:
-            mx_srv.shutdown()
-            mx_srv.server_close()
 
         # 3. End-to-end HTTP /api/tasks/torrent validation & partial failure
         with tempfile.TemporaryDirectory() as tmp:
@@ -3268,45 +3164,26 @@ class DownloadBackendTest(unittest.TestCase):
             qb_rpc_counts = {"info": 0, "files": 0}
             qb_delay_sec = 0.015
 
-            class QbBatchHandler(BaseHTTPRequestHandler):
-                def log_message(self, format: str, *args: Any) -> None:
-                    return
+            def _qb_batch_info(req: MockHTTPRequest) -> Any:
+                time.sleep(qb_delay_sec)
+                qb_rpc_counts["info"] += 1
+                h_q = req.query_first("hashes")
+                return [qb_torrents[p.lower()] for p in h_q.split("|") if p.lower() in qb_torrents]
 
-                def _send(self, code: int, body: bytes) -> None:
-                    self.send_response(code)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+            def _qb_batch_files(req: MockHTTPRequest) -> Any:
+                time.sleep(qb_delay_sec)
+                qb_rpc_counts["files"] += 1
+                return qb_files_map.get(req.query_first("hash").lower(), [])
 
-                def do_POST(self) -> None:
-                    length = int(self.headers.get("Content-Length") or "0")
-                    if length:
-                        self.rfile.read(length)
-                    self._send(200, b"Ok.")
-
-                def do_GET(self) -> None:
-                    time.sleep(qb_delay_sec)
-                    parsed = urllib.parse.urlparse(self.path)
-                    qs = urllib.parse.parse_qs(parsed.query)
-                    if parsed.path == "/api/v2/torrents/info":
-                        qb_rpc_counts["info"] += 1
-                        h_q = (qs.get("hashes") or [""])[0]
-                        rows = [qb_torrents[p.lower()] for p in h_q.split("|") if p.lower() in qb_torrents]
-                        return self._send(200, json.dumps(rows).encode("utf-8"))
-                    if parsed.path == "/api/v2/torrents/files":
-                        qb_rpc_counts["files"] += 1
-                        h = (qs.get("hash") or [""])[0].lower()
-                        return self._send(200, json.dumps(qb_files_map.get(h, [])).encode("utf-8"))
-                    self._send(404, b"")
-
-            qb_srv = ThreadingHTTPServer(("127.0.0.1", 0), QbBatchHandler)
-            start_test_server(qb_srv)
-            self.addCleanup(qb_srv.server_close)
-            self.addCleanup(qb_srv.shutdown)
+            qb_srv = MockHTTPServer({
+                ("POST", "/*"): MockHTTPResponse(200, b"Ok.", content_type="application/json"),
+                ("GET", "/api/v2/torrents/info"): _qb_batch_info,
+                ("GET", "/api/v2/torrents/files"): _qb_batch_files,
+            }).start()
+            self.addCleanup(qb_srv.stop)
 
             qb_drv = QbittorrentWebApiDriver(
-                api_url=f"http://127.0.0.1:{qb_srv.server_address[1]}",
+                api_url=qb_srv.url,
                 host_data_root=data_dir,
                 container_download_root=str(data_dir),
             )
@@ -3416,41 +3293,28 @@ class DownloadBackendTest(unittest.TestCase):
             mx_rpc_counts = {"listTasks": 0, "getTaskDetail": 0, "getTaskFiles": 0}
             mx_delay_sec = 0.015
 
-            class MxBatchHandler(BaseHTTPRequestHandler):
-                def log_message(self, format: str, *args: Any) -> None:
-                    return
+            def _mx_batch_post(req: MockHTTPRequest) -> Any:
+                time.sleep(mx_delay_sec)
+                channel = urllib.parse.unquote(req.raw_path.split("/", 3)[-1])
+                args = req.json().get("args") or []
+                if channel == "query:listTasks":
+                    mx_rpc_counts["listTasks"] += 1
+                    val: Any = list(mx_tasks_store.values())
+                elif channel == "query:getTaskDetail":
+                    mx_rpc_counts["getTaskDetail"] += 1
+                    val = mx_tasks_store.get(str(args[0])) if args else None
+                elif channel == "query:getTaskFiles":
+                    mx_rpc_counts["getTaskFiles"] += 1
+                    val = mx_files_store.get(str(args[0]), []) if args else []
+                else:
+                    val = {"ok": True}
+                return {"protocol": "motrix-rpc-v1", "ok": True, "value": val}
 
-                def do_POST(self) -> None:
-                    time.sleep(mx_delay_sec)
-                    length = int(self.headers.get("Content-Length") or "0")
-                    payload = json.loads(self.rfile.read(length).decode("utf-8"))
-                    channel = urllib.parse.unquote(self.path.split("/", 3)[-1])
-                    args = payload.get("args") or []
-                    if channel == "query:listTasks":
-                        mx_rpc_counts["listTasks"] += 1
-                        val: Any = list(mx_tasks_store.values())
-                    elif channel == "query:getTaskDetail":
-                        mx_rpc_counts["getTaskDetail"] += 1
-                        val = mx_tasks_store.get(str(args[0])) if args else None
-                    elif channel == "query:getTaskFiles":
-                        mx_rpc_counts["getTaskFiles"] += 1
-                        val = mx_files_store.get(str(args[0]), []) if args else []
-                    else:
-                        val = {"ok": True}
-                    body = json.dumps({"protocol": "motrix-rpc-v1", "ok": True, "value": val}).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-
-            mx_srv = ThreadingHTTPServer(("127.0.0.1", 0), MxBatchHandler)
-            start_test_server(mx_srv)
-            self.addCleanup(mx_srv.server_close)
-            self.addCleanup(mx_srv.shutdown)
+            mx_srv = MockHTTPServer({("POST", "/*"): _mx_batch_post}).start()
+            self.addCleanup(mx_srv.stop)
 
             mx_drv = MotrixServerRpcDriver(
-                api_url=f"http://127.0.0.1:{mx_srv.server_address[1]}",
+                api_url=mx_srv.url,
                 host_data_root=data_dir,
                 container_download_root=str(data_dir),
             )
@@ -3846,75 +3710,58 @@ class DownloadBackendTest(unittest.TestCase):
             remove_calls: list[str] = []
             seq = [0]
 
-            class StrictRemoveHandler(BaseHTTPRequestHandler):
-                def log_message(self, format: str, *args: Any) -> None:
-                    return
+            def _strict_remove_rpc(req: MockHTTPRequest) -> Any:
+                args = list(req.json().get("args") or [])
+                if req.path.startswith("/rpc/command/"):
+                    ch = urllib.parse.unquote(req.path.removeprefix("/rpc/command/"))
+                    if ch == "command:createTask":
+                        seq[0] += 1
+                        sp = args[0]
+                        tid = f"mtx-{seq[0]}"
+                        payload = sp.get("payload") if isinstance(sp.get("payload"), dict) else {}
+                        uri = str(payload.get("uri") or (sp.get("uris") or [""])[0])
+                        btih = dl_mod._extract_btih_hex(uri) or ""
+                        motrix_tasks[tid] = {
+                            "id": tid,
+                            "type": "bt" if btih else "direct",
+                            "kind": "bt" if btih else "direct",
+                            "infoHash": btih,
+                            "saveDir": sp["saveDir"],
+                            "finalName": f"item-{seq[0]}",
+                            "status": "downloading",
+                            "transitionPhase": "idle",
+                            "totalBytes": 1000,
+                            "downloadedBytes": 100,
+                            "downloadSpeed": 50,
+                        }
+                        return {"outcome": "created", "gid": tid, "taskId": tid}
+                    if ch == "command:removeTask":
+                        tid = str((args[0] or {}).get("taskId") or "")
+                        remove_calls.append(tid)
+                        if tid not in motrix_tasks:
+                            return (404, {"error": "task not found"})
+                        motrix_tasks.pop(tid, None)
+                        return {"ok": True}
+                    return {"ok": True}
+                ch = urllib.parse.unquote(req.path.removeprefix("/rpc/query/"))
+                if ch == "query:listTasks":
+                    return list(motrix_tasks.values())
+                if ch == "query:getTaskDetail":
+                    tid = str(args[0]) if args else ""
+                    return motrix_tasks.get(tid)
+                if ch == "query:getTaskFiles":
+                    return []
+                return (404, b"")
 
-                def _send(self, st: int, body: bytes) -> None:
-                    self.send_response(st)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-
-                def do_POST(self) -> None:
-                    raw_p = self.path.split("?", 1)[0]
-                    raw_body = self.rfile.read(int(self.headers.get("Content-Length") or "0"))
-                    req_obj = json.loads(raw_body.decode("utf-8"))
-                    args = list(req_obj.get("args") or [])
-                    if raw_p.startswith("/rpc/command/"):
-                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/command/"))
-                        if ch == "command:createTask":
-                            seq[0] += 1
-                            sp = args[0]
-                            tid = f"mtx-{seq[0]}"
-                            payload = sp.get("payload") if isinstance(sp.get("payload"), dict) else {}
-                            uri = str(payload.get("uri") or (sp.get("uris") or [""])[0])
-                            btih = dl_mod._extract_btih_hex(uri) or ""
-                            motrix_tasks[tid] = {
-                                "id": tid,
-                                "type": "bt" if btih else "direct",
-                                "kind": "bt" if btih else "direct",
-                                "infoHash": btih,
-                                "saveDir": sp["saveDir"],
-                                "finalName": f"item-{seq[0]}",
-                                "status": "downloading",
-                                "transitionPhase": "idle",
-                                "totalBytes": 1000,
-                                "downloadedBytes": 100,
-                                "downloadSpeed": 50,
-                            }
-                            return self._send(200, json.dumps({"outcome": "created", "gid": tid, "taskId": tid}).encode("utf-8"))
-                        if ch == "command:removeTask":
-                            tid = str((args[0] or {}).get("taskId") or "")
-                            remove_calls.append(tid)
-                            if tid not in motrix_tasks:
-                                return self._send(404, b'{"error":"task not found"}')
-                            motrix_tasks.pop(tid, None)
-                            return self._send(200, b'{"ok":true}')
-                        return self._send(200, b'{"ok":true}')
-                    if raw_p.startswith("/rpc/query/"):
-                        ch = urllib.parse.unquote(raw_p.removeprefix("/rpc/query/"))
-                        if ch == "query:listTasks":
-                            return self._send(200, json.dumps(list(motrix_tasks.values())).encode("utf-8"))
-                        if ch == "query:getTaskDetail":
-                            tid = str(args[0]) if args else ""
-                            return self._send(200, json.dumps(motrix_tasks.get(tid)).encode("utf-8"))
-                        if ch == "query:getTaskFiles":
-                            return self._send(200, b"[]")
-                    self._send(404, b"")
-
-            eng_srv = ThreadingHTTPServer(("127.0.0.1", 0), StrictRemoveHandler)
-            start_test_server(eng_srv)
-            self.addCleanup(eng_srv.server_close)
-            self.addCleanup(eng_srv.shutdown)
+            eng_srv = MockHTTPServer({("POST", "/rpc/command/*"): _strict_remove_rpc, ("POST", "/rpc/query/*"): _strict_remove_rpc}).start()
+            self.addCleanup(eng_srv.stop)
 
             mx = self._make_backend(
                 provider_id="motrix",
                 state_dir=root / "mx-bt-succ-st",
                 pool_mount=pool_mount,
                 driver=MotrixServerRpcDriver(
-                    api_url=f"http://127.0.0.1:{eng_srv.server_address[1]}",
+                    api_url=eng_srv.url,
                     operator_token_file=tok_file,
                 ),
             )
@@ -3985,52 +3832,34 @@ class DownloadBackendTest(unittest.TestCase):
             hash_101 = qb_hashes[-1]
             second_chunk_body = [b'[{"hash": "truncated']
 
-            class ChunkedBadSecondHandler(BaseHTTPRequestHandler):
-                def log_message(self, format: str, *args: Any) -> None:
-                    return
+            def _chunked_info(req: MockHTTPRequest) -> Any:
+                req_hashes = [p.lower() for p in req.query_first("hashes").split("|") if p]
+                if hash_101 in req_hashes and len(req_hashes) == 1:
+                    return MockHTTPResponse(200, second_chunk_body[0], content_type="application/json")
+                return [
+                    {
+                        "hash": h,
+                        "name": f"chunk-{idx}.bin",
+                        "progress": 0.6,
+                        "size": 1000,
+                        "amount_left": 400,
+                        "dlspeed": 2048,
+                        "upspeed": 0,
+                        "state": "downloading",
+                        "save_path": str(qb_save),
+                    }
+                    for idx, h in enumerate(req_hashes, start=1)
+                ]
 
-                def _send(self, code: int, body: bytes) -> None:
-                    self.send_response(code)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
-
-                def do_GET(self) -> None:
-                    parsed = urllib.parse.urlparse(self.path)
-                    qs = urllib.parse.parse_qs(parsed.query)
-                    if parsed.path == "/api/v2/torrents/info":
-                        req_hashes = [p.lower() for p in (qs.get("hashes") or [""])[0].split("|") if p]
-                        if hash_101 in req_hashes and len(req_hashes) == 1:
-                            return self._send(200, second_chunk_body[0])
-                        rows = [
-                            {
-                                "hash": h,
-                                "name": f"chunk-{idx}.bin",
-                                "progress": 0.6,
-                                "size": 1000,
-                                "amount_left": 400,
-                                "dlspeed": 2048,
-                                "upspeed": 0,
-                                "state": "downloading",
-                                "save_path": str(qb_save),
-                            }
-                            for idx, h in enumerate(req_hashes, start=1)
-                        ]
-                        return self._send(200, json.dumps(rows).encode("utf-8"))
-                    self._send(404, b"")
-
-            srv = ThreadingHTTPServer(("127.0.0.1", 0), ChunkedBadSecondHandler)
-            start_test_server(srv)
-            self.addCleanup(srv.server_close)
-            self.addCleanup(srv.shutdown)
+            srv = MockHTTPServer({("GET", "/api/v2/torrents/info"): _chunked_info}).start()
+            self.addCleanup(srv.stop)
 
             qb = self._make_backend(
                 provider_id="qbittorrent",
                 state_dir=root / "qb-chunk-st",
                 pool_mount=pool_mount,
                 driver=QbittorrentWebApiDriver(
-                    api_url=f"http://127.0.0.1:{srv.server_address[1]}",
+                    api_url=srv.url,
                     host_data_root=data_dir,
                     container_download_root=str(data_dir),
                 ),
