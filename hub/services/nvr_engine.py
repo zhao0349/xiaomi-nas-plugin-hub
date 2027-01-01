@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 from functools import lru_cache
 import http.client
@@ -27,9 +27,12 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 from hub.security import (
-    DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json,
-    ensure_private_dir, read_private_json, resolve_data_owner_identity,
+    DataPoolSandbox, SecurityBoundaryError, atomic_write_private_bytes,
+    atomic_write_private_json, ensure_private_dir, read_private_json,
+    resolve_data_owner_identity,
 )
+from .nvr_alerts import DEFAULT_OFFLINE_GRACE_SECONDS, NvrAlertManager, normalize_alert_config
+from .nvr_quota import NvrQuotaPruner
 from .nvr_recording_rules import changed_rules, native_schedule
 from .nvr_sqlite import NvrSqliteBridgePool, open_nvr_sqlite
 
@@ -59,6 +62,8 @@ CODECS = {"h264": "h264", "hevc": "h265"}
 STORAGE_CACHE_SECONDS = 30
 LIVE_CACHE_SECONDS = 2
 LIVE_STARTUP_GRACE_SECONDS = 10
+MOTION_EVENTS_MAX_BYTES = 1024 * 1024
+MOTION_EVENTS_MAX_PER_CAMERA = 5000
 
 
 class _EngineResponseError(SecurityBoundaryError):
@@ -114,6 +119,8 @@ def _archive_defaults(config):
     if not config.get("deviceTimeZone"):
         config["deviceTimeZone"] = _device_time_zone()
     config.setdefault("segmentSeconds", 30)
+    config.setdefault("maxArchiveGb", None)
+    config["alerts"] = normalize_alert_config(None, config.get("alerts"), validate_webhook=False)
     config.setdefault("nextArchiveChannel", 1)
     for row in config["cameras"].values():
         if not row.get("archiveChannel"):
@@ -302,7 +309,17 @@ def _masked(stream):
 
 
 class ManagedNvrEngine:
-    def __init__(self, state_dir: Path, sandbox: DataPoolSandbox, binary: Path):
+    def __init__(
+        self,
+        state_dir: Path,
+        sandbox: DataPoolSandbox,
+        binary: Path,
+        *,
+        notification_reporter=None,
+        webhook_sender=None,
+        locked_ids_provider=None,
+        offline_grace_sec: float = DEFAULT_OFFLINE_GRACE_SECONDS,
+    ):
         self.state_dir = ensure_private_dir(Path(state_dir))
         # systemd binds exactly this directory at a traversable path in its
         # private mount namespace. The original backup parents can remain 0700.
@@ -313,9 +330,10 @@ class ManagedNvrEngine:
         self.config_file = self.state_dir / "plugin-config.json"
         self.secrets_file = self.state_dir / "nvr-secrets.json"
         self.yaml_file = self.state_dir / "mibee-nvr.yaml"
+        self.motion_events_file = self.state_dir / "motion-events.json"
         self.config = read_private_json(self.config_file, {
             "recordingDir": "", "knownLibraries": [], "retentionDays": 30, "diskThresholdPercent": 85,
-            "desiredRunning": False, "cameras": {},
+            "maxArchiveGb": None, "desiredRunning": False, "cameras": {},
         })
         original = copy.deepcopy(self.config)
         _archive_defaults(self.config)
@@ -340,6 +358,20 @@ class ManagedNvrEngine:
         self._live_cache = None
         self._live_failure = None
         self._metrics_lock = threading.Lock()
+        self._motion_lock = threading.Lock()
+        self._motion_events = self._load_motion_events()
+        self._active_motion: dict[str, datetime] = {}
+        self._last_live_poll = 0.0
+        self._last_quota_prune = 0.0
+        self._live_poll_interval = 5.0
+        self._quota_prune_interval = 60.0
+        self.alert_manager = NvrAlertManager(
+            self.alerts_config,
+            notification_reporter=notification_reporter,
+            webhook_sender=webhook_sender,
+            offline_grace_sec=offline_grace_sec,
+        )
+        self.quota_pruner = NvrQuotaPruner(self, locked_ids_provider=locked_ids_provider)
         self.secrets = read_private_json(self.secrets_file)
         if self.secrets is None:
             self.secrets = {"key": "mbv_" + secrets.token_hex(24), "password": secrets.token_urlsafe(32),
@@ -399,6 +431,7 @@ class ManagedNvrEngine:
                       archiveLayoutAvailable=self.archive_layout_available,
                       recordingMode=row.get("recordingMode", "continuous"),
                       motionSensitivity=row.get("motionSensitivity", "medium"),
+                      retentionDays=row.get("retentionDays"),
                       recordingRules=copy.deepcopy(row.get("recordingRules", [])))
         for key in ("main", "sub"):
             result[key + "UrlMasked"] = _masked(streams[key])
@@ -555,6 +588,7 @@ class ManagedNvrEngine:
             )
             reason = f"（{self.failure_detail}）" if self.failure_detail else ""
             self._backoff(f"MiBeeNvr 意外退出，退出码 {code}{reason}")
+            self.alert_manager.notify_engine_exit(code, self.failure_detail)
         return False
 
     def _backoff(self, message):
@@ -600,12 +634,18 @@ class ManagedNvrEngine:
                     "archive_directories": row["archiveDirectories"],
                     "wall_clock_segments": True} if self.archive_layout_available else {}),
             })
+        camera_retentions = [
+            row["retentionDays"]
+            for row in self.config["cameras"].values()
+            if isinstance(row.get("retentionDays"), int) and row["retentionDays"] >= 1
+        ]
+        effective_retention_days = max([self.config["retentionDays"], *camera_retentions])
         return {
             "timezone": self.config["deviceTimeZone"],
             "server": {"listen": f"{ENGINE_HOST}:{ENGINE_PORT}", "rtsp": {"enabled": False},
                        "discovery": {"mdns": {"enabled": False}, "udp": {"enabled": False}}},
             "storage": {"root_dir": str(root), "db_path": str(self.child_state / self.database_path.name)},
-            "cleanup": {"retention_days": self.config["retentionDays"],
+            "cleanup": {"retention_days": effective_retention_days,
                         "disk_threshold_percent": self.config["diskThresholdPercent"]},
             "merge": {"enabled": False, "rolling_enabled": False},
             "auth": {"username": "nvr-internal", "password": self.secrets["password"], "local_bypass": False},
@@ -698,10 +738,16 @@ class ManagedNvrEngine:
 
     def _supervise(self):
         while not self.shutdown.is_set():
+            pid = None
             with self.lock:
-                if self.config["desiredRunning"] and not self._alive() and time.monotonic() >= self.next_attempt:
+                alive = self._alive()
+                if alive and self.process is not None:
+                    pid = self.process.pid
+                elif self.config["desiredRunning"] and not alive and time.monotonic() >= self.next_attempt:
                     try:
                         self._start()
+                        if self.process is not None:
+                            pid = self.process.pid
                     except SecurityBoundaryError as exc:
                         _log(
                             logging.WARNING,
@@ -719,15 +765,209 @@ class ManagedNvrEngine:
                             delay_sec=self.retry_delay,
                         )
                         self._backoff(f"引擎恢复失败 (errno {exc.errno})")
+            now = time.monotonic()
+            if pid is not None and (now - self._last_live_poll) >= self._live_poll_interval:
+                self._last_live_poll = now
+                self._live_summary(pid)
+            if pid is not None and (now - self._last_quota_prune) >= self._quota_prune_interval:
+                self._last_quota_prune = now
+                self.quota_pruner.prune_once()
             self.shutdown.wait(1)
 
     def close(self):
         self.shutdown.set()
+        self._flush_active_motion()
         with self.lock:
             self._stop()
         if self.monitor is not None:
             self.monitor.join()
+        self.alert_manager.close()
         self.sqlite_bridge.close()
+
+    def set_locked_ids_provider(self, provider):
+        self.quota_pruner.set_locked_ids_provider(provider)
+
+    def invalidate_storage_cache(self):
+        self._storage_cache = None
+
+    def alerts_config(self):
+        with self.lock:
+            return copy.deepcopy(normalize_alert_config(None, self.config.get("alerts"), validate_webhook=False))
+
+    def configure_alerts(self, payload):
+        with self.lock:
+            cfg = copy.deepcopy(self.config)
+            cfg["alerts"] = normalize_alert_config(payload, cfg.get("alerts"), validate_webhook=True)
+            if cfg != self.config:
+                self._persist(cfg, restart=False)
+            alerts = copy.deepcopy(cfg["alerts"])
+        return {"alerts": alerts}
+
+    def _load_motion_events(self):
+        try:
+            raw = read_private_json(
+                self.motion_events_file,
+                {},
+                max_bytes=MOTION_EVENTS_MAX_BYTES,
+            )
+        except (SecurityBoundaryError, OSError, ValueError) as exc:
+            _log(
+                logging.WARNING,
+                "nvr_motion_events_load_failed",
+                exc_type=type(exc).__name__,
+                error_code=getattr(exc, "code", None),
+            )
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        loaded = {}
+        for cam_id, items in raw.items():
+            if not isinstance(cam_id, str) or not isinstance(items, list):
+                continue
+            valid = []
+            for item in items:
+                if (isinstance(item, dict) and isinstance(item.get("startTime"), str)
+                        and isinstance(item.get("endTime"), str)):
+                    valid.append({"startTime": item["startTime"], "endTime": item["endTime"]})
+            if valid:
+                loaded[cam_id] = valid[-MOTION_EVENTS_MAX_PER_CAMERA:]
+        return loaded
+
+    def _encode_motion_events_bounded_locked(self) -> bytes:
+        for cid in list(self._motion_events.keys()):
+            if not self._motion_events[cid]:
+                del self._motion_events[cid]
+            elif len(self._motion_events[cid]) > MOTION_EVENTS_MAX_PER_CAMERA:
+                self._motion_events[cid] = self._motion_events[cid][-MOTION_EVENTS_MAX_PER_CAMERA:]
+
+        encoded = json.dumps(self._motion_events, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        while len(encoded) > MOTION_EVENTS_MAX_BYTES and self._motion_events:
+            all_items = [
+                (ev.get("endTime", ""), ev.get("startTime", ""), cid, idx)
+                for cid, items in self._motion_events.items()
+                for idx, ev in enumerate(items)
+            ]
+            total = len(all_items)
+            if total == 0:
+                self._motion_events.clear()
+                encoded = b"{}"
+                break
+            keep_ratio = min(0.95, (MOTION_EVENTS_MAX_BYTES * 0.92) / float(len(encoded)))
+            drop_count = max(1, total - int(total * keep_ratio))
+            all_items.sort()
+            drop_set = {(cid, idx) for _, _, cid, idx in all_items[:drop_count]}
+            trimmed = {}
+            for cid, items in self._motion_events.items():
+                kept = [ev for idx, ev in enumerate(items) if (cid, idx) not in drop_set]
+                if kept:
+                    trimmed[cid] = kept
+            self._motion_events = trimmed
+            encoded = json.dumps(self._motion_events, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return encoded
+
+    def _save_motion_events_locked(self):
+        encoded = self._encode_motion_events_bounded_locked()
+        try:
+            atomic_write_private_bytes(self.motion_events_file, encoded)
+        except (SecurityBoundaryError, OSError) as exc:
+            _log(
+                logging.WARNING,
+                "nvr_motion_events_save_failed",
+                exc_type=type(exc).__name__,
+                error_code=getattr(exc, "code", None),
+                errno=getattr(exc, "errno", None),
+            )
+
+    def record_motion_event(self, camera_id: str, started_at: datetime, ended_at: datetime):
+        start_utc = started_at.astimezone(timezone.utc)
+        end_utc = ended_at.astimezone(timezone.utc)
+        if end_utc <= start_utc:
+            end_utc = start_utc + timedelta(seconds=1)
+        start_iso = start_utc.isoformat().replace("+00:00", "Z")
+        end_iso = end_utc.isoformat().replace("+00:00", "Z")
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=35)).isoformat().replace("+00:00", "Z")
+        with self._motion_lock:
+            events = [e for e in self._motion_events.get(camera_id, []) if e["endTime"] >= cutoff]
+            events.append({"startTime": start_iso, "endTime": end_iso})
+            events.sort(key=lambda item: (item["startTime"], item["endTime"]))
+            self._motion_events[camera_id] = events[-MOTION_EVENTS_MAX_PER_CAMERA:]
+            self._save_motion_events_locked()
+
+    def _flush_active_motion(self, camera_id: str | None = None):
+        now_utc = datetime.now(timezone.utc)
+        with self._motion_lock:
+            if camera_id is not None:
+                started = self._active_motion.pop(camera_id, None)
+                closing_items = [(camera_id, started)] if started is not None else []
+            else:
+                closing_items = list(self._active_motion.items())
+                self._active_motion.clear()
+        for cid, started in closing_items:
+            self.record_motion_event(cid, started, now_utc)
+
+    def motion_events(self, camera_id: str, start: datetime, end: datetime):
+        start_utc = start.astimezone(timezone.utc)
+        end_utc = end.astimezone(timezone.utc)
+        now_utc = datetime.now(timezone.utc)
+        results = []
+        with self._motion_lock:
+            stored = list(self._motion_events.get(camera_id, []))
+            active_start = self._active_motion.get(camera_id)
+        for item in stored:
+            try:
+                ev_start = datetime.fromisoformat(item["startTime"].replace("Z", "+00:00")).astimezone(timezone.utc)
+                ev_end = datetime.fromisoformat(item["endTime"].replace("Z", "+00:00")).astimezone(timezone.utc)
+            except ValueError:
+                continue
+            if ev_end > start_utc and ev_start < end_utc:
+                results.append(item)
+        if active_start is not None and now_utc > start_utc and active_start < end_utc:
+            results.append({
+                "startTime": active_start.isoformat().replace("+00:00", "Z"),
+                "endTime": max(now_utc, active_start + timedelta(seconds=1)).isoformat().replace("+00:00", "Z"),
+            })
+        return results
+
+    def _observe_live_cameras(self, live: dict[str, Any]):
+        with self.lock:
+            cameras = [
+                (
+                    cid,
+                    str(row.get("name") or cid),
+                    bool(row.get("enabled")),
+                    row.get("recordingMode", "continuous"),
+                )
+                for cid, row in self.config["cameras"].items()
+            ]
+            started = self.started
+        within_startup_grace = started > 0 and (time.monotonic() - started) < LIVE_STARTUP_GRACE_SECONDS
+        now_utc = datetime.now(timezone.utc)
+        for cam_id, cam_name, enabled, rec_mode in cameras:
+            activity = _camera_activity(live.get(cam_id, {}))
+            if not within_startup_grace or activity["online"] or not enabled:
+                self.alert_manager.observe_camera_status(
+                    cam_id,
+                    cam_name,
+                    enabled=enabled,
+                    online=activity["online"],
+                )
+            if rec_mode == "motion" and enabled:
+                if activity["recording"]:
+                    started_new = False
+                    with self._motion_lock:
+                        if cam_id not in self._active_motion:
+                            self._active_motion[cam_id] = now_utc
+                            started_new = True
+                    if started_new:
+                        self.alert_manager.notify_motion_detected(
+                            cam_id,
+                            cam_name,
+                            started_at=now_utc.isoformat().replace("+00:00", "Z"),
+                        )
+                else:
+                    self._flush_active_motion(cam_id)
+            else:
+                self._flush_active_motion(cam_id)
 
     def _persist(self, config, *, restart):
         running = self._alive() and restart
@@ -754,6 +994,12 @@ class ManagedNvrEngine:
             cfg = copy.deepcopy(self.config)
             cfg["retentionDays"] = _int(payload.get("retentionDays"), 1, 3650)
             cfg["diskThresholdPercent"] = _int(payload.get("diskThresholdPercent"), 50, 99)
+            if "maxArchiveGb" in payload:
+                raw_gb = payload["maxArchiveGb"]
+                if raw_gb is None or raw_gb == 0:
+                    cfg["maxArchiveGb"] = None
+                else:
+                    cfg["maxArchiveGb"] = _int(raw_gb, 1, 100000)
             if "segmentSeconds" in payload:
                 cfg["segmentSeconds"] = _int(payload["segmentSeconds"], 30, 600)
             if "deviceTimeZone" in payload:
@@ -802,6 +1048,29 @@ class ManagedNvrEngine:
         streams = self._inputs(payload, previous, probe=True)
         return {"probed": _probe_pair(streams)}
 
+    def saved_camera_hosts(self) -> dict[str, dict[str, str]]:
+        hosts: dict[str, dict[str, str]] = {}
+        with self.lock:
+            for row in self.config["cameras"].values():
+                streams = self._streams(row)
+                main_url = (streams.get("main") or {}).get("url", "")
+                if not main_url:
+                    continue
+                host = (urlsplit(main_url).hostname or "").strip().lower()
+                if host and host not in hosts:
+                    hosts[host] = {"id": row["id"], "name": row["name"]}
+        return hosts
+
+    def discover_cameras(self, payload):
+        from .nvr_onvif import discover_cameras as _discover_onvif_cameras
+
+        return _discover_onvif_cameras(payload, existing_hosts=self.saved_camera_hosts())
+
+    def resolve_onvif_camera(self, payload):
+        from .nvr_onvif import resolve_onvif_camera as _resolve_onvif_camera
+
+        return _resolve_onvif_camera(payload)
+
     def _write_streams(self, streams):
         atomic_write_private_json(self.secrets_file, dict(self.secrets, streams=streams))
         self.secrets["streams"] = streams
@@ -823,6 +1092,12 @@ class ManagedNvrEngine:
         row = dict(copy.deepcopy(old), id=camera_id, name=name)
         for key in ("enabled", "recordingEnabled", "audioEnabled"):
             row[key] = _bool(payload.get(key, old.get(key, True)))
+        if "retentionDays" in payload:
+            raw_ret = payload["retentionDays"]
+            if raw_ret is None or raw_ret == "":
+                row.pop("retentionDays", None)
+            else:
+                row["retentionDays"] = _int(raw_ret, 1, 3650)
         streams = self._inputs(payload, previous)
         changed = previous != streams
         if changed:
@@ -939,6 +1214,8 @@ class ManagedNvrEngine:
             del cfg["cameras"][row["id"]]
             self._persist(cfg, restart=True)
             self._prune_streams()
+            self._flush_active_motion(row["id"])
+            self.alert_manager.forget_camera(row["id"])
             _log(logging.INFO, "nvr_camera_deleted", persist=True, camera_id=row["id"])
             return {"id": row["id"]}
 
@@ -947,7 +1224,7 @@ class ManagedNvrEngine:
             cfg = copy.deepcopy(self.config)
             db = self.database_path
         key = (cfg["recordingDir"], cfg["retentionDays"], cfg["diskThresholdPercent"],
-               cfg["deviceTimeZone"], cfg["segmentSeconds"])
+               cfg.get("maxArchiveGb"), cfg["deviceTimeZone"], cfg["segmentSeconds"])
         cached = self._storage_cache
         if cached and cached[0] == key and time.monotonic() - cached[1] < STORAGE_CACHE_SECONDS:
             return copy.deepcopy(cached[2])
@@ -989,10 +1266,11 @@ class ManagedNvrEngine:
                        "poolReady": ready, "poolTotalBytes": space.total if space else None,
                        "poolFreeBytes": space.free if space else None, "recordingsBytes": size,
                        "retentionDays": cfg["retentionDays"], "diskThresholdPercent": cfg["diskThresholdPercent"],
+                       "maxArchiveGb": cfg.get("maxArchiveGb"),
                        "deviceTimeZone": cfg["deviceTimeZone"], "segmentSeconds": cfg["segmentSeconds"],
                        "archiveLayoutAvailable": self.archive_layout_available,
                        "updatedAt": datetime.now(timezone.utc).isoformat(),
-                       "diskThresholdNotice": "录像超过保留天数或数据池达到使用阈值时，引擎会清理专用录像库内的录像。"}, count)
+                       "diskThresholdNotice": "录像超过保留天数、录像空间上限或数据池达到使用阈值时，引擎会清理专用录像库内的录像。"}, count)
             self._storage_cache = (key, time.monotonic(), result)
             return copy.deepcopy(result)
         finally:
@@ -1010,9 +1288,11 @@ class ManagedNvrEngine:
                 try:
                     summary = self.api_json("/api/cameras?view=summary")
                     result = ({cam["id"]: cam for cam in (summary or [])}, True)
+                    self.alert_manager.notify_engine_recovered()
                     if self._live_failure is not None:
                         _log(logging.INFO, "nvr_engine_summary_recovered", persist=True)
                         self._live_failure = None
+                    self._observe_live_cameras(result[0])
                 except SecurityBoundaryError as exc:
                     http_status = getattr(exc, "http_status", None)
                     failure = (pid, exc.code, http_status)
@@ -1062,4 +1342,5 @@ class ManagedNvrEngine:
                   "poolReady": storage["poolReady"], "storageConfigured": bool(storage["recordingDir"]),
                   "recordingCount": count, "activeCameraCount": sum(c["online"] for c in cameras)}
         return {"engine": engine, "storage": storage, "cameras": cameras,
+                "alerts": self.alerts_config(),
                 "deviceTimeZone": self.device_time_zone, "legacyShm": self.legacy_shm_status()}
