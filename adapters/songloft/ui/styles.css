@@ -5597,7 +5597,8 @@ main.hg-main:focus:not(:focus-visible) {
   max-width: 100%;
 }
 
-.hg-compose-editor-card {
+.hg-compose-editor-card,
+.hg-compose-stacks-card {
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -5662,12 +5663,6 @@ main.hg-main:focus:not(:focus-visible) {
   border-top: 1px solid var(--border-hairline);
 }
 
-.hg-compose-stacks-card {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
 .hg-compose-stack-list {
   display: flex;
   flex-direction: column;
@@ -5676,14 +5671,20 @@ main.hg-main:focus:not(:focus-visible) {
 
 .hg-compose-stack-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
+  gap: 10px 14px;
   padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--surface-glass-1);
+  border-radius: 12px;
+  background: var(--surface-recessed);
   border: 1px solid var(--border-hairline);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.hg-compose-stack-row.is-selected {
+  border-color: var(--accent-primary, rgba(59, 130, 246, 0.55));
+  background: var(--surface-card, var(--surface-recessed));
 }
 
 .hg-compose-stack-main {
@@ -5691,7 +5692,15 @@ main.hg-main:focus:not(:focus-visible) {
   flex-direction: column;
   gap: 4px;
   min-width: 0;
-  flex: 1 1 220px;
+  flex: 1 1 240px;
+}
+
+.hg-compose-stack-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
 }
 
 .hg-compose-stack-title-row {
@@ -5712,6 +5721,37 @@ main.hg-main:focus:not(:focus-visible) {
 .hg-compose-stack-meta {
   font-size: 12px;
   color: var(--text-secondary);
+}
+
+.hg-compose-env-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.hg-compose-env-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hg-compose-env-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.hg-compose-env-key {
+  flex: 1 1 180px;
+  min-width: 140px;
+}
+
+.hg-compose-env-val {
+  flex: 2 1 240px;
+  min-width: 180px;
 }
 
 @media (max-width: 640px) {
