@@ -919,12 +919,23 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
 
   const dkLogs100 = (await (
     await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=100')
-  ).json()) as { ok: boolean; containerId: string; logs: string };
+  ).json()) as { ok: boolean; containerId: string; logs: string; truncated: boolean; fetchedAt: string };
   assert.equal(dkLogs100.ok, true);
   assert.equal(dkLogs100.containerId, 'c-jellyfin');
   assert.equal(dkLogs100.logs.split('\n').length, 100);
+  assert.equal(dkLogs100.truncated, false);
+  assert.match(dkLogs100.fetchedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
   assert.ok(dkLogs100.logs.includes('jellyfin-hw'));
   assert.ok(dkLogs100.logs.includes('Healthcheck passing'));
+
+  const dkLogsTsSince = (await (
+    await router.handleFetch(
+      `/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=100&timestamps=1&since=${encodeURIComponent(dkLogs100.fetchedAt)}`,
+    )
+  ).json()) as { ok: boolean; logs: string; truncated: boolean; fetchedAt: string };
+  assert.equal(dkLogsTsSince.ok, true);
+  assert.ok(dkLogsTsSince.logs.includes('Incremental follow tick'));
+  assert.match(dkLogsTsSince.logs, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z /);
 
   const dkLogs500 = (await (
     await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=500')
@@ -935,6 +946,14 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   const dkLogsBad = await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=abc');
   assert.equal(dkLogsBad.status, 400);
   assert.equal(((await dkLogsBad.json()) as { errorCode?: string }).errorCode, 'INVALID_TAIL');
+
+  const dkLogsBadTs = await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&timestamps=maybe');
+  assert.equal(dkLogsBadTs.status, 400);
+  assert.equal(((await dkLogsBadTs.json()) as { errorCode?: string }).errorCode, 'INVALID_TIMESTAMPS');
+
+  const dkLogsBadSince = await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&since=--follow');
+  assert.equal(dkLogsBadSince.status, 400);
+  assert.equal(((await dkLogsBadSince.json()) as { errorCode?: string }).errorCode, 'INVALID_SINCE');
 
   const dkRemoveImg = (await (
     await router.handleFetch('/demo/dockerctl/api/images/remove', {

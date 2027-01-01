@@ -5295,6 +5295,126 @@ main.hg-main:focus:not(:focus-visible) {
   gap: 12px;
 }
 
+/* Collapsible Engine Status Bar & Deployed Compose Stacks Card */
+.hg-engine-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.hg-engine-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.hg-engine-bar-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.hg-engine-bar-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.hg-engine-bar-meta {
+  font-size: 12px;
+  color: var(--text-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hg-engine-bar-toggle {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hg-chevron-rotated {
+  transform: rotate(180deg);
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hg-engine-bar-body {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.hg-compose-stacks-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.hg-compose-stack-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hg-compose-stack-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-glass-1);
+  border: 1px solid var(--border-hairline);
+}
+
+.hg-compose-stack-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.hg-compose-stack-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hg-compose-stack-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.hg-compose-stack-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+@media (max-width: 640px) {
+  .hg-engine-bar-toggle,
+  .hg-compose-stack-actions .hg-btn-sm {
+    min-height: 44px;
+    height: auto;
+    padding: 0 12px;
+  }
+}
+
 /* Unified Backend Operation Progress Cards */
 .hg-op-progress-card {
   display: flex;
