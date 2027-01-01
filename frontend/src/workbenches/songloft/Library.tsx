@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { LibraryManager, type Playlists } from './LibraryManager';
+import { resolveSelectedPlaylist } from './libraryState';
 import { TransportControls, type OtherPlayback, type PlayMode } from './TransportControls';
 import { readCover, useRead, type SongloftDeviceList } from './client';
 import { usePlayback } from './usePlayback';
@@ -73,7 +74,7 @@ export function SongloftLibrary({ local, visible, revision, deviceRevision, spea
   const [discoveries, setDiscoveries] = useState(0);
   const devices = useRead<SongloftDeviceList>(visible ? prefix + 'devices' + (local && discoveries ? '?refresh=1' : '') : null, deviceRevision + (local ? discoveries : 0));
   const lists = useRead<Playlists>('library/playlists', revision);
-  const selectedList = lists.data?.playlists.find(list => list.id === playlistId) || lists.data?.playlists.find(list => list.isLibrary);
+  const selectedList = resolveSelectedPlaylist(lists.data, playlistId);
   const available = devices.data?.devices || [];
   const device = available.find(d => deviceKey(d) === speakers[output]) || available[0];
   const target: Record<string, string> | undefined = device && { deviceId: device.id };
@@ -148,6 +149,8 @@ export function SongloftLibrary({ local, visible, revision, deviceRevision, spea
     </section>
     <LibraryManager revision={revision} onChanged={refresh} current={selectedList} data={lists.data} error={lists.error}
       onSelectPlaylist={setPlaylistId} onPlay={play} canPlay={Boolean(device) && !busy}
+      playback={playing} onToggle={() => { void control('toggle'); }}
+      toggling={current.pending?.name === 'toggle'}
       starting={current.pending?.name === 'play' ? current.pending.body : undefined} />
     {current.takeoverPrompt && (() => {
       const promptOther = current.takeoverPrompt.otherPlayback;
