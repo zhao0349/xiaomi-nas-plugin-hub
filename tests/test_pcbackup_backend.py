@@ -1129,8 +1129,14 @@ class PcBackupBackendTest(unittest.TestCase):
                 srv.server_close()
 
     def test_companion_route_allowlist_parity_with_native_entry(self) -> None:
+        from hub.manifest import resolve_manifest_bridge
+        spec = json.loads((Path(__file__).resolve().parents[1] / "adapters/pcbackup/spec.json").read_text(encoding="utf-8"))
         self.assertEqual(
-            native_entry.PCBACKUP_COMPANION_ALLOWED_ROUTES,
+            resolve_manifest_bridge(spec, app_id="pcbackup")["companionRoutes"],
+            pcbackup_service.PCBACKUP_COMPANION_ALLOWED_ROUTES,
+        )
+        self.assertEqual(
+            resolve_manifest_bridge(None, app_id="pcbackup")["companionRoutes"],
             pcbackup_service.PCBACKUP_COMPANION_ALLOWED_ROUTES,
         )
 
