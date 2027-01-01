@@ -16,6 +16,24 @@ let activeTransientModalStack: string[] = [];
 let nextTransientLayerGen = 0;
 const transientLayerGenerations = new Map<string, number>();
 let lastRecoveredFocusTarget: HTMLElement | null = null;
+const popoverDismissEvents = new WeakSet<Event>();
+
+/**
+ * Marks a capture-phase native pointerdown event that dismissed a topmost
+ * transient popover so an underlying ModalStackHost backdrop skips onPopTop()
+ * for the same nativeEvent without blocking clicks on normal controls.
+ */
+export function markEventAsPopoverDismiss(event: Event): void {
+  popoverDismissEvents.add(event);
+}
+
+/**
+ * Returns true if the given native event was already used to dismiss a topmost
+ * transient popover during capture phase.
+ */
+export function isEventPopoverDismiss(event: Event | null | undefined): boolean {
+  return Boolean(event && popoverDismissEvents.has(event));
+}
 
 export function registerTransientModalLayer(layerId: string): () => void {
   const gen = ++nextTransientLayerGen;
@@ -48,11 +66,29 @@ export function hasOpenTransientModalLayer(): boolean {
   return activeTransientModalStack.length > 0;
 }
 
+export function resolveUsableFocusTarget(
+  ...candidates: Array<HTMLElement | null | undefined>
+): HTMLElement | null {
+  for (const candidate of candidates) {
+    if (
+      candidate &&
+      candidate.isConnected &&
+      typeof candidate.focus === 'function' &&
+      !isElementDisabledOrHidden(candidate)
+    ) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
 // A user can focus the next control before the closing modal's animation frame.
 // Only retry restoration if removing the modal actually left focus nowhere,
 // or if focus is only held by shared modal fallback recovery.
 export function focusIfLost(target: HTMLElement | null) {
-  if (!target?.isConnected || typeof target.focus !== 'function') return;
+  if (!target?.isConnected || typeof target.focus !== 'function' || isElementDisabledOrHidden(target)) {
+    return;
+  }
   const root = target.getRootNode() as Document | ShadowRoot;
   const doc = target.ownerDocument;
   const active = (root && 'activeElement' in root ? root.activeElement : null) ?? doc.activeElement;
@@ -107,12 +143,78 @@ export function focusIfUninterrupted(
   return true;
 }
 
+type FocusLookupRoot = (Document | ShadowRoot) & {
+  getElementById?: (id: string) => HTMLElement | null;
+};
+
+/**
+ * Returns adjacent item IDs (next sibling first, then previous sibling) around a removed row
+ * so keyboard focus can stay in the list after the deleted row's trigger unmounts.
+ */
+export function resolveNeighborItemIds<T extends { id: string }>(
+  items: readonly T[],
+  removedId: string,
+): string[] {
+  const idx = items.findIndex((item) => item.id === removedId);
+  if (idx < 0) return [];
+  const ids: string[] = [];
+  if (idx + 1 < items.length) {
+    ids.push(items[idx + 1].id);
+  }
+  if (idx - 1 >= 0) {
+    ids.push(items[idx - 1].id);
+  }
+  return ids;
+}
+
+/**
+ * Resolves the first connected, enabled, visible control from `candidateIds` (ShadowRoot-safe)
+ * and hands off focus via `focusIfUninterrupted`, avoiding stealing focus if the user already moved it.
+ */
+export function handoffFocusAfterRemoval(
+  root: FocusLookupRoot | null,
+  candidateIds: readonly string[],
+  origin: HTMLElement | null = null,
+): boolean {
+  const doc = typeof document !== 'undefined' ? document : null;
+  for (const id of candidateIds) {
+    if (!id) continue;
+    const el = root?.getElementById?.(id) ?? doc?.getElementById?.(id) ?? null;
+    if (!el || !el.isConnected) continue;
+    if (isElementDisabledOrHidden(el, false)) {
+      continue;
+    }
+    return focusIfUninterrupted(el, origin);
+  }
+  return false;
+}
+
+/**
+ * Schedules a post-removal focus handoff on the next animation frame after the deleted row
+ * and confirmation modal unmount.
+ */
+export function scheduleFocusAfterRemoval(
+  node: Node | null | undefined,
+  candidateIds: readonly string[],
+  origin: HTMLElement | null = null,
+): void {
+  if (typeof window === 'undefined' || candidateIds.length === 0) {
+    return;
+  }
+  const root = (node?.getRootNode?.() ??
+    (typeof document !== 'undefined' ? document : null)) as FocusLookupRoot | null;
+  window.requestAnimationFrame(() => {
+    handoffFocusAfterRemoval(root, candidateIds, origin);
+  });
+}
+
 export interface UseModalKeyboardFocusOptions {
   layerId: string;
   isOpen: boolean;
   dialogRef: React.RefObject<HTMLElement | null>;
   triggerElementId?: string;
   triggerRef?: React.RefObject<HTMLElement | null>;
+  fallbackFocusRef?: React.RefObject<HTMLElement | null>;
   disabled?: boolean;
   layerKind?: ModalKeyboardLayerKind;
   initialFocus?: 'auto' | 'first' | 'container';
@@ -128,6 +230,7 @@ export function useModalKeyboardFocus({
   dialogRef,
   triggerElementId,
   triggerRef,
+  fallbackFocusRef,
   disabled = false,
   layerKind = 'modal',
   initialFocus = 'auto',
@@ -171,8 +274,13 @@ export function useModalKeyboardFocus({
     const targetById = triggerElementId
       ? (rootNode?.getElementById?.(triggerElementId) ?? document.getElementById(triggerElementId))
       : null;
-    const targetEl = targetById ?? triggerRef?.current ?? previousActiveElementRef.current;
-    if (!targetEl || !targetEl.isConnected || typeof targetEl.focus !== 'function') {
+    const targetEl = resolveUsableFocusTarget(
+      targetById,
+      triggerRef?.current,
+      previousActiveElementRef.current,
+      fallbackFocusRef?.current,
+    );
+    if (!targetEl) {
       return;
     }
     const restoreGen = layerGenRef.current;
@@ -185,9 +293,9 @@ export function useModalKeyboardFocus({
       if (restoreGen > 0 && currentTopGen >= restoreGen) {
         return;
       }
-      focusIfLost(targetEl);
+      focusIfLost(resolveUsableFocusTarget(targetEl, fallbackFocusRef?.current));
     });
-  }, [dialogRef, triggerElementId, triggerRef]);
+  }, [dialogRef, fallbackFocusRef, triggerElementId, triggerRef]);
 
   useEffect(() => {
     if (!isOpen || typeof window === 'undefined' || typeof document === 'undefined') {
@@ -429,11 +537,28 @@ export function useModalKeyboardFocus({
             ? (capturedRoot?.getElementById?.(triggerElementId) ??
               document.getElementById(triggerElementId))
             : null;
-          focusIfLost(targetById ?? triggerRef?.current ?? capturedPrevActive);
+          focusIfLost(
+            resolveUsableFocusTarget(
+              targetById,
+              triggerRef?.current,
+              capturedPrevActive,
+              fallbackFocusRef?.current,
+            ),
+          );
         });
       }
     };
-  }, [dialogRef, initialFocus, isOpen, layerId, layerKind, restoreTriggerFocus, triggerElementId, triggerRef]);
+  }, [
+    dialogRef,
+    fallbackFocusRef,
+    initialFocus,
+    isOpen,
+    layerId,
+    layerKind,
+    restoreTriggerFocus,
+    triggerElementId,
+    triggerRef,
+  ]);
 
   return { restoreTriggerFocus };
 }

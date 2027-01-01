@@ -111,6 +111,11 @@ UPS_SHUTDOWN_AFTER_SEC = 300
 UPS_RETRY_THROTTLE_SEC = 30
 UPS_MAX_SAMPLE_GAP_SEC = 30
 UPS_SAMPLE_CHECKPOINT_SEC = 10
+UPS_UCI_STAT_PATHS = (Path("/etc/config/system"), Path("/tmp/.uci/system"))
+UPS_UCI_CACHE_TTL_SEC = 15.0
+UPS_POLL_ACTIVE_SEC = 1.0
+UPS_POLL_ADAPTER_IDLE_SEC = 5.0
+UPS_POLL_DISCONNECTED_IDLE_SEC = 10.0
 COMMAND_TIMEOUT_RC = 124
 UPS_SUPPLY_MODES = ("ADAPTER", "UPS", "DISABLE")
 UPS_TICKET_TTL_SECONDS = 15 * 60
@@ -272,8 +277,11 @@ def _atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
         raise
 
 
-def _atomic_write_json(path: Path, payload: Any, mode: int = 0o600) -> None:
-    encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+def _atomic_write_json(path: Path, payload: Any, mode: int = 0o600, *, compact: bool = False) -> None:
+    if compact:
+        encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    else:
+        encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     _atomic_write_bytes(path, encoded, mode=mode)
 
 
@@ -714,6 +722,29 @@ def _is_smart_standby(rc: int, stdout: str, smart_payload: dict[str, Any]) -> bo
     return _parse_smart_power_state(rc, smart_payload) == "standby"
 
 
+def _unquote_uci_value(raw: str) -> str:
+    value = raw.strip()
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1].replace("'\\''", "'").strip()
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1].strip()
+    return value
+
+
+def _parse_uci_show_system(output: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not line or "=" not in line:
+            continue
+        key, _, raw_val = line.partition("=")
+        key = key.strip()
+        if not key.startswith("system."):
+            continue
+        parsed[key] = _unquote_uci_value(raw_val)
+    return parsed
+
+
 class UpsMonitor:
     """Independent UPS state & countdown monitor with default-off auto-shutdown policy."""
 
@@ -728,6 +759,7 @@ class UpsMonitor:
         shutdown_after_sec: int = UPS_SHUTDOWN_AFTER_SEC,
         retry_throttle_sec: int = UPS_RETRY_THROTTLE_SEC,
         logger: logging.Logger | None = None,
+        uci_stat_paths: tuple[Path, ...] | list[Path] | None = None,
     ) -> None:
         self.state_dir = state_dir
         self._logger = logger
@@ -742,10 +774,21 @@ class UpsMonitor:
         self.shutdown_executor = shutdown_executor or self._default_poweroff
         self.shutdown_after_sec = shutdown_after_sec
         self.retry_throttle_sec = retry_throttle_sec
+        if uci_stat_paths is not None:
+            self._uci_stat_paths: tuple[Path, ...] | None = tuple(Path(p) for p in uci_stat_paths)
+        elif cmd_runner is _default_cmd_runner:
+            self._uci_stat_paths = UPS_UCI_STAT_PATHS
+        else:
+            self._uci_stat_paths = None
 
         self._lock = threading.Lock()
         self._sample_ready = threading.Condition(self._lock)
         self._tick_lock = threading.Lock()
+        self.wakeup_event = threading.Event()
+        self._watch_waiters = 0
+        self._uci_cache_sig: tuple[tuple[int, int, int, int, int] | None, ...] | None = None
+        self._uci_cache_value: tuple[str | None, str | None, str | None] | None = None
+        self._uci_cache_boottime: float | None = None
         self._boot_id = self.boot_id_reader()
         self._policy_enabled = self._load_policy()
         self._started_boottime: float | None = None
@@ -885,15 +928,74 @@ class UpsMonitor:
         self._timer_checkpoint_bt = None
         self._unlink_timer_file()
 
-    def read_uci_ups(self) -> tuple[str | None, str | None, str | None]:
-        def read(key: str) -> str:
-            rc, out, _ = self.cmd_runner(["uci", "-q", "get", key], 2.0)
-            return out.strip() if rc == 0 else ""
+    def _read_uci_stat_signature(self) -> tuple[tuple[int, int, int, int, int] | None, ...] | None:
+        if not self._uci_stat_paths:
+            return None
+        entries: list[tuple[int, int, int, int, int] | None] = []
+        any_present = False
+        for path in self._uci_stat_paths:
+            try:
+                st = os.stat(path)
+            except FileNotFoundError:
+                entries.append(None)
+            except OSError:
+                return None
+            else:
+                any_present = True
+                entries.append((st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size))
+        if not any_present:
+            return None
+        return tuple(entries)
 
-        state = read("system.ups.state").upper()
-        health = read("system.ups.health").upper()
-        device_power = read("system.device.power").lower()
-        return state or None, health or None, device_power if device_power in ("wake", "sleep") else None
+    def read_uci_ups(self, *, force: bool = False) -> tuple[str | None, str | None, str | None]:
+        stat_enabled = bool(self._uci_stat_paths)
+        sig = self._read_uci_stat_signature() if stat_enabled else None
+        if stat_enabled and not force and sig is not None:
+            now_bt = self.clock()
+            with self._lock:
+                if (
+                    not self._policy_enabled
+                    and self._watch_waiters == 0
+                    and self._uci_cache_value is not None
+                    and self._uci_cache_sig == sig
+                    and self._last_state == "ADAPTER"
+                    and self._uci_cache_value[0] == "ADAPTER"
+                    and self._uci_cache_boottime is not None
+                    and 0.0 <= now_bt - self._uci_cache_boottime < UPS_UCI_CACHE_TTL_SEC
+                ):
+                    return self._uci_cache_value
+
+        rc, out, _ = self.cmd_runner(["uci", "-q", "show", "system"], 2.0)
+        parsed = _parse_uci_show_system(out) if rc == 0 else {}
+        if parsed:
+            state = parsed.get("system.ups.state", "").upper()
+            health = parsed.get("system.ups.health", "").upper()
+            device_power = parsed.get("system.device.power", "").lower()
+        else:
+            def read(key: str) -> str:
+                key_rc, key_out, _ = self.cmd_runner(["uci", "-q", "get", key], 2.0)
+                return key_out.strip() if key_rc == 0 else ""
+
+            state = read("system.ups.state").upper()
+            health = read("system.ups.health").upper()
+            device_power = read("system.device.power").lower()
+
+        result = (
+            state or None,
+            health or None,
+            device_power if device_power in ("wake", "sleep") else None,
+        )
+        if stat_enabled:
+            with self._lock:
+                if sig is not None:
+                    self._uci_cache_sig = sig
+                    self._uci_cache_value = result
+                    self._uci_cache_boottime = self.clock()
+                else:
+                    self._uci_cache_sig = None
+                    self._uci_cache_value = None
+                    self._uci_cache_boottime = None
+        return result
 
     def _record_sample_locked(
         self, state: str | None, health: str | None, device_power: str | None, sampled_bt: float
@@ -964,6 +1066,8 @@ class UpsMonitor:
                 self._policy_enabled = target_enabled
                 if not self._policy_enabled:
                     self._reset_timer_locked()
+                else:
+                    self.wakeup_event.set()
             snap = self._format_snapshot_locked(self.clock())
         if not stale:
             _dm_log(
@@ -1023,7 +1127,7 @@ class UpsMonitor:
                 if not self._attempt_due_locked(now_bt):
                     return self._format_snapshot_locked(now_bt)
 
-            confirm_state, confirm_health, confirm_power = self.read_uci_ups()
+            confirm_state, confirm_health, confirm_power = self.read_uci_ups(force=True)
             confirm_bt = self.clock()
             with self._lock:
                 self._record_sample_locked(confirm_state, confirm_health, confirm_power, confirm_bt)
@@ -1111,11 +1215,29 @@ class UpsMonitor:
             if self._sampled_at_ms is None:
                 self._record_sample_locked(state, health, device_power, self.clock())
 
+    def _has_active_shutdown_countdown_locked(self) -> bool:
+        if self._started_boottime is None or not self._policy_enabled:
+            return False
+        return self._last_state == "UPS" or self._shutdown_request in ("pending", "accepted")
+
     def has_active_shutdown_countdown(self) -> bool:
         with self._lock:
-            if self._started_boottime is None or not self._policy_enabled:
-                return False
-            return self._last_state == "UPS" or self._shutdown_request in ("pending", "accepted")
+            return self._has_active_shutdown_countdown_locked()
+
+    def poll_interval_sec(self) -> float:
+        with self._lock:
+            if (
+                self._policy_enabled
+                or self._last_state == "UPS"
+                or self._has_active_shutdown_countdown_locked()
+                or self._watch_waiters > 0
+            ):
+                return UPS_POLL_ACTIVE_SEC
+            if self._last_state == "ADAPTER":
+                if self._uci_cache_sig is not None:
+                    return UPS_POLL_ACTIVE_SEC
+                return UPS_POLL_ADAPTER_IDLE_SEC
+            return UPS_POLL_DISCONNECTED_IDLE_SEC
 
     def snapshot(self) -> dict[str, Any]:
         self._ensure_first_sample()
@@ -1136,7 +1258,13 @@ class UpsMonitor:
                     or (mode == "UPS" and self._sample_boottime != initial_bt)
                 )
 
-            self._sample_ready.wait_for(ready, timeout=timeout_sec)
+            if not ready():
+                self._watch_waiters += 1
+                self.wakeup_event.set()
+                try:
+                    self._sample_ready.wait_for(ready, timeout=timeout_sec)
+                finally:
+                    self._watch_waiters -= 1
             return {
                 "ok": True, "sampledAtMs": self._sampled_at_ms,
                 "ups": self._format_snapshot_locked(self.clock()),
@@ -2784,6 +2912,7 @@ class DeviceMonitorBackend:
         drive_ttl_sec: int = 300,
         docker_stats_ttl_sec: int = 10,
         history_interval_sec: int = 60,
+        history_flush_interval_sec: float = 900.0,
         max_history_points: int = 1440,
         logger: logging.Logger | None = None,
         notification_reporter: Any = None,
@@ -2806,6 +2935,7 @@ class DeviceMonitorBackend:
         self.drive_ttl_sec = drive_ttl_sec
         self.docker_stats_ttl_sec = docker_stats_ttl_sec
         self.history_interval_sec = history_interval_sec
+        self.history_flush_interval_sec = max(0.0, float(history_flush_interval_sec))
         self.max_history_points = max_history_points
         self.history_file = state_dir / "history.json"
 
@@ -2835,10 +2965,14 @@ class DeviceMonitorBackend:
         self._docker_payload_clock: float | None = None
 
         self._history_lock = threading.Lock()
+        self._history_io_lock = threading.Lock()
         self._history: list[dict[str, Any]] = self._load_history()
         self._history_epoch: str = ""
         self._history_seq: int = 0
         self._history_meta: list[tuple[int, tuple[Any, ...]]] = []
+        self._history_dirty_gen: int = 0
+        self._history_flushed_gen: int = 0
+        self._history_last_flush_clock: float = self.clock()
         self._reset_history_meta_locked()
 
         self.ups = UpsMonitor(
@@ -2918,11 +3052,40 @@ class DeviceMonitorBackend:
             pass
         return []
 
-    def _save_history_locked(self) -> None:
-        try:
-            _atomic_write_json(self.history_file, self._history, mode=0o600)
-        except OSError:
-            pass
+    def flush_history(self, force: bool = True) -> bool:
+        """Persist dirty history points as compact JSON outside `_history_lock`."""
+        if not force:
+            now_bt = self.clock()
+            with self._history_lock:
+                if self._history_dirty_gen <= self._history_flushed_gen:
+                    return False
+                if (
+                    self.history_flush_interval_sec > 0
+                    and (now_bt - self._history_last_flush_clock) < self.history_flush_interval_sec
+                ):
+                    return False
+        with self._history_io_lock:
+            now_bt = self.clock()
+            with self._history_lock:
+                dirty_gen = self._history_dirty_gen
+                if dirty_gen <= self._history_flushed_gen:
+                    return False
+                if (
+                    not force
+                    and self.history_flush_interval_sec > 0
+                    and (now_bt - self._history_last_flush_clock) < self.history_flush_interval_sec
+                ):
+                    return False
+                snapshot = [dict(item) for item in self._history]
+            try:
+                _atomic_write_json(self.history_file, snapshot, mode=0o600, compact=True)
+            except OSError:
+                return False
+            with self._history_lock:
+                if dirty_gen > self._history_flushed_gen:
+                    self._history_flushed_gen = dirty_gen
+                self._history_last_flush_clock = now_bt
+            return True
 
     def _reset_history_meta_locked(self) -> None:
         self._history_epoch = secrets.token_hex(6)
@@ -3134,30 +3297,33 @@ class DeviceMonitorBackend:
             "diskIoBps": disk_total,
         }
         window_ms = int(self.history_interval_sec * 900)
+        force_flush = False
         with self._history_lock:
             self._sync_history_meta_locked()
             if self.max_history_points <= 0:
                 self._history.clear()
                 self._reset_history_meta_locked()
-                self._save_history_locked()
-                return point
-            last_at: int | None = None
-            if self._history:
-                raw_last_at = self._history[-1].get("at", 0)
-                if isinstance(raw_last_at, (int, float)) and not isinstance(raw_last_at, bool) and math.isfinite(float(raw_last_at)):
-                    last_at = int(raw_last_at)
-            self._history_seq += 1
-            fp = _history_point_fingerprint(point)
-            if last_at is not None and (point["at"] - last_at) < window_ms:
-                self._history[-1] = point
-                self._history_meta[-1] = (self._history_seq, fp)
+                self._history_dirty_gen += 1
+                force_flush = True
             else:
-                self._history.append(point)
-                self._history_meta.append((self._history_seq, fp))
-            if len(self._history) > self.max_history_points:
-                del self._history[: -self.max_history_points]
-                del self._history_meta[: -self.max_history_points]
-            self._save_history_locked()
+                last_at: int | None = None
+                if self._history:
+                    raw_last_at = self._history[-1].get("at", 0)
+                    if isinstance(raw_last_at, (int, float)) and not isinstance(raw_last_at, bool) and math.isfinite(float(raw_last_at)):
+                        last_at = int(raw_last_at)
+                self._history_seq += 1
+                fp = _history_point_fingerprint(point)
+                if last_at is not None and (point["at"] - last_at) < window_ms:
+                    self._history[-1] = point
+                    self._history_meta[-1] = (self._history_seq, fp)
+                else:
+                    self._history.append(point)
+                    self._history_meta.append((self._history_seq, fp))
+                if len(self._history) > self.max_history_points:
+                    del self._history[: -self.max_history_points]
+                    del self._history_meta[: -self.max_history_points]
+                self._history_dirty_gen += 1
+        self.flush_history(force=force_flush)
         return point
 
     def get_history(self, cursor: str | None = None) -> dict[str, Any]:
@@ -4785,11 +4951,19 @@ def start_background_workers(
 
     def ups_loop() -> None:
         while not stop_event.is_set():
+            backend.ups.wakeup_event.clear()
             try:
                 backend.ups.tick()
             except Exception as exc:
                 _dm_log(backend.logger, logging.ERROR, "worker_loop_error", worker="ups", exc_type=type(exc).__name__, exc_info=True)
-            stop_event.wait(1.0)
+            interval = backend.ups.poll_interval_sec()
+            deadline = time.monotonic() + interval
+            while not stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if backend.ups.wakeup_event.wait(min(remaining, 0.5)):
+                    break
 
     def diagnostics_loop() -> None:
         while not stop_event.is_set():
@@ -5022,9 +5196,13 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         finally:
             stop_event.set()
+            backend.ups.wakeup_event.set()
             for wt in worker_threads:
                 wt.join(timeout=3.0)
-            backend.close()
+            try:
+                backend.flush_history(force=True)
+            finally:
+                backend.close()
 
 
 if __name__ == "__main__":

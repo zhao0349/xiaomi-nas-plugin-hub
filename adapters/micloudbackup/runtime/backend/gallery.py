@@ -773,12 +773,16 @@ def _copy_file_cancellable(
 def _publish_verified_file(
     source: Path, target: Path, owner_ids: tuple[int, int] | None,
     cancel_event: threading.Event | None, *, overwrite: bool = False,
+    before_replace_hook: Callable[[Path], None] | None = None,
 ) -> None:
     def publish(src: Path) -> None:
         _check_cancelled(cancel_event)
         if overwrite:
             if target.is_symlink() or (target.exists() and not target.is_file()):
                 raise MiCloudError("REPAIR_TARGET_UNSAFE", "目标路径不是普通文件，已拒绝写入", 400)
+            if before_replace_hook is not None:
+                before_replace_hook(target)
+                _check_cancelled(cancel_event)
             os.replace(src, target)
         else:
             _rename_noreplace(src, target)
@@ -831,6 +835,7 @@ def download_and_decrypt_kss_file(
     repair_mode: str | None = None,
     post_merge_hook: Callable[[Path, Path, int, str], tuple[bool, int, str]] | None = None,
     before_commit_hook: Callable[[Path], None] | None = None,
+    before_replace_hook: Callable[[Path], None] | None = None,
     after_commit_hook: Callable[[Path, Path | None, bool], None] | None = None,
     preserve_sidecar_on_commit: bool = False,
     path_allowed: Callable[[Path], bool] | None = None,
@@ -1169,7 +1174,14 @@ def download_and_decrypt_kss_file(
             before_commit_hook(final_path)
         _check_cancelled(cancel_event)
         if repair_mode == "overwrite" and force_target_path is not None:
-            _publish_verified_file(merged_tmp, final_path, owner_ids, cancel_event, overwrite=True)
+            _publish_verified_file(
+                merged_tmp,
+                final_path,
+                owner_ids,
+                cancel_event,
+                overwrite=True,
+                before_replace_hook=before_replace_hook,
+            )
         else:
             # The target name was chosen before download. A concurrent SMB/App
             # write may have claimed it since then; exclusive publication is authoritative.

@@ -6,6 +6,7 @@ import logging
 import json
 import os
 import tempfile
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from copy import deepcopy
@@ -117,17 +118,6 @@ class TaskPlan:
     def entries(self):
         return tuple(e for p in self.roots for e in p.entries)
 
-    def linked_copies(self):
-        """Decision keys of sidecars and the media files whose copies they follow."""
-        links = {}
-        for root in self.roots:
-            paths = {e.item_id: self.key(root.logical_root, e.rel_path) for e in root.manifest}
-            for iid, path in paths.items():
-                anchor = self.context.snapshot.item_metadata.get(iid, {}).get("anchor")
-                if anchor in paths:
-                    links[path] = paths[anchor]
-        return links
-
     def key(self, root, path):
         return path if root == self.logical_root else root + "/" + path
 
@@ -159,6 +149,39 @@ def _close(source):
 
 class RebuildUserError(RebuildError):
     """A fixed, user-facing message that contains no file paths or provider details."""
+
+
+REBUILD_WRITE_BATCH_SIZE = 250
+# Checked after each completed item; a single item's own processing time is not bounded by this interval.
+REBUILD_WRITE_FLUSH_INTERVAL_SEC = 1.0
+
+
+def _index_decision(retained_owners: dict[str, set[str]], book, item_id: str, choice: Mapping[str, str]) -> None:
+    action = choice.get("action", "")
+    rel_path = choice.get("relPath", "")
+    actual_path = choice.get("actualPath", "")
+    if action != "track_sidecar" and rel_path:
+        retained_owners.setdefault(book._choice_path_key(rel_path), set()).add(item_id)
+    if actual_path:
+        retained_owners.setdefault(book._choice_path_key(actual_path), set()).add(item_id)
+
+
+def _build_retained_index(book, decisions_map: Mapping[str, Mapping[str, str]]) -> dict[str, set[str]]:
+    retained_owners: dict[str, set[str]] = {}
+    for item_id, choice in decisions_map.items():
+        _index_decision(retained_owners, book, item_id, choice)
+    return retained_owners
+
+
+def _is_path_retained_by_other(
+    retained_owners: Mapping[str, set[str]], book, path: str, *, item_id: str,
+) -> bool:
+    key = book._choice_path_key(path)
+    prefixes = [key[:i] for i, c in enumerate(key) if c == "/" and i] + [key]
+    return any(
+        any(owner != item_id for owner in retained_owners.get(prefix, ()))
+        for prefix in prefixes
+    )
 
 
 def prepare_conflict_actions(pending, selected):
@@ -197,10 +220,20 @@ def prepare_conflict_actions(pending, selected):
 
 
 class TaskRebuildProvider:
-    def __init__(self, sandbox, *, get_ledger, source_factory):
+    def __init__(
+        self,
+        sandbox,
+        *,
+        get_ledger,
+        source_factory,
+        write_batch_size: int = REBUILD_WRITE_BATCH_SIZE,
+        write_flush_interval_sec: float = REBUILD_WRITE_FLUSH_INTERVAL_SEC,
+    ):
         self._sandbox = sandbox
         self._get_ledger = get_ledger
         self._source_factory = source_factory
+        self._write_batch_size = max(1, int(write_batch_size))
+        self._write_flush_interval_sec = max(0.0, float(write_flush_interval_sec))
 
     @staticmethod
     def _cancelled(cancel):
@@ -286,10 +319,6 @@ class TaskRebuildProvider:
             raise
 
     @staticmethod
-    def _logical(plan, root, path):
-        return plan.key(root.logical_root, path)
-
-    @staticmethod
     def _row(plan, root, snap, item):
         m = snap.item_metadata[item.item_id]
         return dict(itemId=item.item_id, albumId=m["albumId"], isShared=m.get("isShared", False),
@@ -325,48 +354,123 @@ class TaskRebuildProvider:
             ids.update(added)
         return {paths[iid].rel_path for iid in ids if iid in paths}
 
+    @staticmethod
+    def _synced_paths_by_root(book, tid, plan, *, omit_ids=()):
+        by_root = {r.logical_root: {} for r in plan.roots}
+        for item_id, path in book.list_synced_item_paths(tid, exclude_pending_conflicts=True):
+            if item_id in omit_ids:
+                continue
+            if not path.startswith("/"):
+                by_root[plan.logical_root][item_id] = path
+                continue
+            for r in plan.roots:
+                if r.logical_root != plan.logical_root and path.startswith(r.logical_root + "/"):
+                    by_root[r.logical_root][item_id] = path.removeprefix(r.logical_root + "/")
+                    break
+        return by_root
+
     def _execute_root(self, source, task, plan, root, *, book, cancel, check_ownership, progress,
                       stats, decisions=None, selected_ids=None, defer=(), segments=None, on_verified=None, omit_ids=(),
-                      retry_sidecar=""):
+                      retry_sidecar="", retained_owners=None, synced_paths=None):
         snap = plan.context.snapshot
         scope = plan.context.scope
         tid = plan.context.task_id
         entries = {e.cloud.item_id: e for e in root.entries if e.cloud and e.cloud.item_id}
         slots = _drive_slots(segments or snap.drive_segments)
+        buffered_segments: list[tuple[str, str, str, str]] = []
+        buffered_synced: list[dict[str, Any]] = []
+        buffered_sidecars: list[dict[str, Any]] = []
+        last_flush = time.monotonic()
+
+        def flush_verified():
+            nonlocal last_flush
+            if not (buffered_segments or buffered_synced or buffered_sidecars):
+                return
+            book.record_rebuild_verified_batch(
+                tid,
+                drive_segments=buffered_segments,
+                synced_items=buffered_synced,
+                sidecars=buffered_sidecars,
+            )
+            if synced_paths is not None:
+                for row in buffered_synced:
+                    rel = row["rel_path"]
+                    if root.logical_root == plan.logical_root and not rel.startswith("/"):
+                        synced_paths[row["item_id"]] = rel
+                    elif root.logical_root != plan.logical_root and rel.startswith(root.logical_root + "/"):
+                        synced_paths[row["item_id"]] = rel.removeprefix(root.logical_root + "/")
+            buffered_segments.clear()
+            buffered_synced.clear()
+            buffered_sidecars.clear()
+            last_flush = time.monotonic()
+
         def fetch(entry):
             return source.fetch(entry, metadata=snap.item_metadata[entry.item_id], cancel=cancel)
         def prepare(entry, path):
             source.prepare(entry, path, metadata=snap.item_metadata[entry.item_id], cancel=cancel)
         def can_copy(entry, path):
-            if book.is_rebuild_path_retained_by_other(tid, plan.key(root.logical_root, path), item_id=entry.item_id):
+            logical = plan.key(root.logical_root, path)
+            if retained_owners is not None:
+                if _is_path_retained_by_other(retained_owners, book, logical, item_id=entry.item_id):
+                    return False
+            elif book.is_rebuild_path_retained_by_other(tid, logical, item_id=entry.item_id):
                 return False
             if scope.task_type != "drive":
                 return True
             return slots.get((snap.item_metadata[entry.item_id]["parentId"], drive_smb_name_key(path.rsplit("/", 1)[-1])),
                              entry.item_id) == entry.item_id
         def remember(items):
+            nonlocal last_flush
             for v in items:
                 m = snap.item_metadata[v.item_id]
                 e = entries[v.item_id]
                 logical = plan.key(root.logical_root, v.rel_path)
+                claim = None
                 if segments is not None and scope.task_type == "drive":
                     parent, key = m["parentId"], drive_smb_name_key(v.rel_path.rsplit("/", 1)[-1])
                     if slots.get((parent, key), v.item_id) != v.item_id:
                         raise RebuildError("Drive copy belongs to another item")
                     if (parent, key) not in slots:
                         claim = (parent, v.item_id, "\x00actual:" + key, v.rel_path.rsplit("/", 1)[-1])
-                        # Reserve a resolved copy before publishing its row; a
-                        # later ordinary sync must see that actual path's owner.
-                        book.reserve_drive_path_segments(tid, [claim])
+                        if on_verified is not None:
+                            # Reserve a resolved copy before publishing its row; a
+                            # later ordinary sync must see that actual path's owner.
+                            book.reserve_drive_path_segments(tid, [claim])
                         segments.add(claim)
                         slots[parent, key] = v.item_id
                 row = self._row(plan, root, snap, v) if m.get("ledger", True) else None
                 if on_verified is not None:
                     on_verified(v, row, logical)
-                elif row is not None:
-                    self._record_row(book, tid, row, pending_sidecar=retry_sidecar)
                 else:
-                    book.record_rebuild_sidecar(tid, v.item_id, logical, v.disk_sha1, finish_retry=bool(retry_sidecar))
+                    if not (buffered_segments or buffered_synced or buffered_sidecars):
+                        last_flush = time.monotonic()
+                    if claim is not None:
+                        buffered_segments.append(claim)
+                    if row is not None:
+                        buffered_synced.append({
+                            "item_id": row["itemId"],
+                            "album_id": row["albumId"],
+                            "is_shared": row["isShared"],
+                            "file_name": row["fileName"],
+                            "rel_path": row["relPath"],
+                            "size_bytes": row["sizeBytes"],
+                            "sha1": row["sha1"],
+                            "disk_sha1": row["diskSha1"],
+                            "media_type": row["mediaType"],
+                            "mime_type": row["mimeType"],
+                            "date_taken_ms": row["dateTakenMs"],
+                            "pending_sidecar": retry_sidecar,
+                        })
+                    else:
+                        buffered_sidecars.append({
+                            "item_id": v.item_id,
+                            "rel_path": logical,
+                            "disk_sha1": v.disk_sha1,
+                            "finish_retry": bool(retry_sidecar),
+                        })
+                    if ((len(buffered_synced) + len(buffered_sidecars)) >= self._write_batch_size
+                            or (time.monotonic() - last_flush) >= self._write_flush_interval_sec):
+                        flush_verified()
                 if retry_sidecar:
                     # One retry item has one outcome. Publish the primary now, but count success
                     # only after the generated companion has been verified and recorded too.
@@ -384,29 +488,45 @@ class TaskRebuildProvider:
                 else:
                     stats["downloaded"] += 1
                     stats["bytes"] += v.size
-        current_paths = {}
-        for row in book.iter_synced_items(tid):
-            if row["itemId"] in omit_ids or book.is_rebuild_conflict_pending(tid, row["itemId"]):
-                continue
-            path = str(row["relPath"])
-            if root.logical_root == plan.logical_root and not path.startswith("/"):
-                current_paths[row["itemId"]] = path
-            elif root.logical_root != plan.logical_root and path.startswith(root.logical_root + "/"):
-                current_paths[row["itemId"]] = path.removeprefix(root.logical_root + "/")
-        def bind_paths(paths):
-            source.bind_paths({**current_paths, **paths}, private=root.logical_root != plan.logical_root)
+        source_bind_paths = getattr(source, "bind_paths", None)
+        bind_paths = None
+        if callable(source_bind_paths):
+            if synced_paths is not None:
+                current_paths = synced_paths
+            else:
+                current_paths = {}
+                for item_id, path in book.list_synced_item_paths(tid, exclude_pending_conflicts=True):
+                    if item_id in omit_ids:
+                        continue
+                    if root.logical_root == plan.logical_root and not path.startswith("/"):
+                        current_paths[item_id] = path
+                    elif root.logical_root != plan.logical_root and path.startswith(root.logical_root + "/"):
+                        current_paths[item_id] = path.removeprefix(root.logical_root + "/")
+            def bind_paths(paths):
+                source_bind_paths({**current_paths, **paths}, private=root.logical_root != plan.logical_root)
+        def on_failure(entry, exc):
+            flush_verified()
+            return self._ordinary_failure(book, source, plan, entry, stats, exc)
         root_info = {e.item_id: snap.item_metadata.get(e.item_id, {}) for e in root.manifest}
-        return apply_validated_root(
-            self._sandbox, root, decisions=decisions or {}, fetch=fetch, check_ownership=check_ownership,
-            record_verified=remember, cancel_event=cancel, allow_copy_destination=can_copy,
-            prepare_download=prepare if callable(getattr(source, "prepare", None)) else None,
-            bind_paths=bind_paths if hasattr(source, "bind_paths") else None,
-            dependencies={iid: m["dependsOn"] for iid, m in root_info.items() if m.get("dependsOn")},
-            companions={iid: (m["anchor"], m["suffix"]) for iid, m in root_info.items() if m.get("anchor")},
-            defer_paths=defer, selected_ids=selected_ids, on_progress=progress,
-            on_failure=(lambda entry, exc: self._ordinary_failure(book, source, plan, entry, stats, exc))
-                       if on_verified is None else None,
-        )
+        try:
+            result = apply_validated_root(
+                self._sandbox, root, decisions=decisions or {}, fetch=fetch, check_ownership=check_ownership,
+                record_verified=remember, cancel_event=cancel, allow_copy_destination=can_copy,
+                prepare_download=prepare if callable(getattr(source, "prepare", None)) else None,
+                bind_paths=bind_paths,
+                dependencies={iid: m["dependsOn"] for iid, m in root_info.items() if m.get("dependsOn")},
+                companions={iid: (m["anchor"], m["suffix"]) for iid, m in root_info.items() if m.get("anchor")},
+                defer_paths=defer, selected_ids=selected_ids, on_progress=progress,
+                on_failure=on_failure if on_verified is None else None,
+            )
+        except BaseException:
+            try:
+                flush_verified()
+            except Exception:
+                logging.getLogger("micloudbackup").warning("rebuild_verified_flush_failed", exc_info=True)
+            raise
+        flush_verified()
+        return result
 
     def _ordinary_failure(self, book, source, plan, entry, stats, exc=None):
         c = entry.cloud
@@ -434,21 +554,25 @@ class TaskRebuildProvider:
                 or book.is_rebuild_path_retained_by_other(
                     plan.context.task_id, plan.key(root.logical_root, entry.rel_path), item_id=entry.cloud.item_id))
 
-    def _conflict_spec(self, book, plan, root, entry, *, linked=False, refresh_pending=False):
+    def _conflict_spec(self, book, plan, root, entry, *, linked=False, refresh_pending=False, retained_owners=None):
         c = entry.cloud
         m = plan.context.snapshot.item_metadata.get(c.item_id, {})
         logical = plan.key(root.logical_root, entry.rel_path)
         tid = plan.context.task_id
         code = ("REBUILD_TYPE_CONFLICT" if entry.status == "type_conflict" else
                 "REBUILD_UNKNOWN_DIGEST" if entry.status == "unknown" else "REBUILD_CONFLICT")
-        path_retained = book.is_rebuild_path_retained_by_other(tid, logical, item_id=c.item_id)
+        def retained_by_other(path, item_id):
+            if retained_owners is not None:
+                return _is_path_retained_by_other(retained_owners, book, path, item_id=item_id)
+            return book.is_rebuild_path_retained_by_other(tid, path, item_id=item_id)
+        path_retained = retained_by_other(logical, c.item_id)
         # A paired decision must be executable for both paths, even on separate list pages.
         anchor = m.get("anchor")
         peer_id = anchor or f"sidecar:{c.item_id}"
         companion = m if anchor else plan.context.snapshot.item_metadata.get(peer_id, {})
         if not path_retained and (suffix := companion.get("suffix")):
             peer_path = logical.removesuffix(suffix) if anchor else logical + suffix
-            path_retained = book.is_rebuild_path_retained_by_other(tid, peer_path, item_id=peer_id)
+            path_retained = retained_by_other(peer_path, peer_id)
         if entry.status == "different" or (entry.status in ("identical", "cloud_only")
                                            and (linked or refresh_pending or path_retained)):
             actions = ["keep_local", "keep_cloud"]
@@ -460,7 +584,7 @@ class TaskRebuildProvider:
             actions = []
         parent_retained = (
             "/" in logical
-            and book.is_rebuild_path_retained_by_other(tid, logical.rpartition("/")[0], item_id=c.item_id)
+            and retained_by_other(logical.rpartition("/")[0], c.item_id)
         )
         if parent_retained:
             actions = [a for a in actions if a == "keep_local"]
@@ -475,16 +599,32 @@ class TaskRebuildProvider:
                        revision=m.get("revision"), sourceSha1=m.get("sourceSha1") or c.sha1)
         return logical, code, reason, json.dumps(payload, ensure_ascii=False), (m.get("sourceSha1") or c.sha1 or "")
 
-    def _defer(self, book, plan, root, entry, *, linked=False, refresh_pending=False):
+    def _conflict_record(self, book, plan, root, entry, *, linked=False, refresh_pending=False, retained_owners=None):
         c = entry.cloud
         m = plan.context.snapshot.item_metadata.get(c.item_id, {})
         logical, code, reason, item_json, cloud_sha1 = self._conflict_spec(
             book, plan, root, entry, linked=linked, refresh_pending=refresh_pending,
+            retained_owners=retained_owners,
         )
-        book.record_rebuild_conflict(plan.context.task_id, c.item_id,
-                                     m.get("albumId") or "local", m.get("isShared", False),
-                                     entry.rel_path.rsplit("/", 1)[-1], logical, code, reason,
-                                     item_json, cloud_sha1, refresh_pending=refresh_pending)
+        return {
+            "item_id": c.item_id,
+            "album_id": m.get("albumId") or "local",
+            "is_shared": bool(m.get("isShared", False)),
+            "file_name": entry.rel_path.rsplit("/", 1)[-1],
+            "rel_path": logical,
+            "error_code": code,
+            "error_message": reason,
+            "item_json": item_json,
+            "cloud_sha1": cloud_sha1,
+            "refresh_pending": refresh_pending,
+        }
+
+    def _defer(self, book, plan, root, entry, *, linked=False, refresh_pending=False):
+        rec = self._conflict_record(book, plan, root, entry, linked=linked, refresh_pending=refresh_pending)
+        book.record_rebuild_conflict(plan.context.task_id, rec["item_id"],
+                                     rec["album_id"], rec["is_shared"],
+                                     rec["file_name"], rec["rel_path"], rec["error_code"], rec["error_message"],
+                                     rec["item_json"], rec["cloud_sha1"], refresh_pending=refresh_pending)
 
     @staticmethod
     def _old_local_id(plan, old_rel):
@@ -538,24 +678,48 @@ class TaskRebuildProvider:
     def _local_only_report(self, book, plan, *, cancel, check_ownership):
         paths = []
         managed = book.rebuild_managed_paths(plan.context.task_id)
-        for root in plan.roots:
-            self._cancelled(cancel)
-            check_ownership(root.logical_root)
-            local, _, issues = _scan(self._sandbox, root.logical_root, root.host_root,
-                                      cancel_event=cancel, excluded_subtree=root.excluded_subtree, skip_history=True)
-            if issues:
-                raise RebuildUserError("本地文件清单未能完整读取", code="REBUILD_INCOMPLETE")
-            cloud = {e.rel_path for e in root.entries if e.cloud}
-            for rel, item in local.items():
-                if item.kind != "file" or rel in cloud or drive_smb_name_key(rel.split("/")[0]) == "_history":
-                    continue
-                key = plan.key(root.logical_root, rel)
-                if key in managed:
-                    continue
-                logical = root.logical_root + "/" + rel
-                iid = "local:" + hashlib.sha256(logical.encode()).hexdigest()
-                book.record_rebuild_local_only(plan.context.task_id, iid, "local", key)
-                paths.append(logical)
+        pending_local_only: list[tuple[str, str, str]] = []
+        last_flush = time.monotonic()
+
+        def flush_local_only():
+            nonlocal last_flush
+            if not pending_local_only:
+                return
+            book.record_rebuild_local_only_batch(plan.context.task_id, pending_local_only)
+            pending_local_only.clear()
+            last_flush = time.monotonic()
+
+        try:
+            for root in plan.roots:
+                self._cancelled(cancel)
+                check_ownership(root.logical_root)
+                local, _, issues = _scan(self._sandbox, root.logical_root, root.host_root,
+                                          cancel_event=cancel, excluded_subtree=root.excluded_subtree, skip_history=True)
+                if issues:
+                    raise RebuildUserError("本地文件清单未能完整读取", code="REBUILD_INCOMPLETE")
+                cloud = {e.rel_path for e in root.entries if e.cloud}
+                for rel, item in local.items():
+                    if item.kind != "file" or rel in cloud or drive_smb_name_key(rel.split("/")[0]) == "_history":
+                        continue
+                    key = plan.key(root.logical_root, rel)
+                    if key in managed:
+                        continue
+                    logical = root.logical_root + "/" + rel
+                    iid = "local:" + hashlib.sha256(logical.encode()).hexdigest()
+                    if not pending_local_only:
+                        last_flush = time.monotonic()
+                    pending_local_only.append((iid, "local", key))
+                    paths.append(logical)
+                    if (len(pending_local_only) >= self._write_batch_size
+                            or (time.monotonic() - last_flush) >= self._write_flush_interval_sec):
+                        flush_local_only()
+                flush_local_only()
+        except BaseException:
+            try:
+                flush_local_only()
+            except Exception:
+                logging.getLogger("micloudbackup").warning("rebuild_local_only_flush_failed", exc_info=True)
+            raise
         if not paths:
             return ""
         root = plan.roots[0]
@@ -593,6 +757,8 @@ class TaskRebuildProvider:
             snap = plan.context.snapshot
             segments = set(snap.drive_segments)
             tid = plan.context.task_id
+            decisions_map = book.list_rebuild_decisions(tid)
+            retained_owners = _build_retained_index(book, decisions_map)
             syncing = _file_progress(progress, "downloading", sum(e.kind == "file" for e in snap.entries), stats)
             for root in plan.roots:
                 conflicts = {e.rel_path for e in root.entries if e.status in ("different", "unknown", "type_conflict")}
@@ -605,22 +771,61 @@ class TaskRebuildProvider:
                 for e in root.entries:
                     if not e.cloud or not e.cloud.item_id or e.rel_path in unverified_missing:
                         continue
-                    choice = book.get_rebuild_decision(tid, e.cloud.item_id)
+                    choice = decisions_map.get(e.cloud.item_id)
                     if choice and choice["action"] in ("pending_conflict", "keep_local", "keep_both"):
                         conflicts.add(e.rel_path)
                 ordinary_defer = self._group_paths(root, snap, unverified_missing) | unverified_missing
                 defer = (self._group_paths(root, snap, conflicts) | conflicts) - unverified_missing
-                for e in root.entries:
-                    if e.rel_path not in defer or not e.cloud or not e.cloud.item_id:
-                        continue
-                    choice = book.get_rebuild_decision(tid, e.cloud.item_id)
-                    if not choice or choice["action"] not in ("pending_conflict", "keep_local", "keep_both"):
-                        self._defer(book, plan, root, e, linked=e.rel_path not in conflicts)
-                    if not choice or choice["action"] == "pending_conflict":
-                        stats["conflicts"] = stats.get("conflicts", 0) + 1
-                        stats["failed"] += 1
+                pending_conflicts_batch: list[dict[str, Any]] = []
+                last_conflict_flush = time.monotonic()
+
+                def flush_conflicts():
+                    nonlocal last_conflict_flush
+                    if not pending_conflicts_batch:
+                        return
+                    book.record_rebuild_conflicts_batch(tid, pending_conflicts_batch)
+                    pending_conflicts_batch.clear()
+                    last_conflict_flush = time.monotonic()
+
+                try:
+                    for e in root.entries:
+                        if e.rel_path not in defer or not e.cloud or not e.cloud.item_id:
+                            continue
+                        choice = decisions_map.get(e.cloud.item_id)
+                        if not choice or choice["action"] not in ("pending_conflict", "keep_local", "keep_both"):
+                            if not pending_conflicts_batch:
+                                last_conflict_flush = time.monotonic()
+                            rec = self._conflict_record(
+                                book, plan, root, e,
+                                linked=e.rel_path not in conflicts,
+                                retained_owners=retained_owners,
+                            )
+                            pending_conflicts_batch.append(rec)
+                            if e.cloud.item_id not in decisions_map:
+                                new_choice = {
+                                    "action": "pending_conflict",
+                                    "relPath": rec["rel_path"],
+                                    "actualPath": "",
+                                    "cloudSha1": rec["cloud_sha1"].lower(),
+                                }
+                                decisions_map[e.cloud.item_id] = new_choice
+                                _index_decision(retained_owners, book, e.cloud.item_id, new_choice)
+                            if (len(pending_conflicts_batch) >= self._write_batch_size
+                                    or (time.monotonic() - last_conflict_flush) >= self._write_flush_interval_sec):
+                                flush_conflicts()
+                        if not choice or choice["action"] == "pending_conflict":
+                            stats["conflicts"] = stats.get("conflicts", 0) + 1
+                            stats["failed"] += 1
+                    flush_conflicts()
+                except BaseException:
+                    try:
+                        flush_conflicts()
+                    except Exception:
+                        logging.getLogger("micloudbackup").warning("rebuild_conflict_flush_failed", exc_info=True)
+                    raise
                 self._execute_root(source, task, plan, root, book=book, cancel=cancel, check_ownership=check_ownership,
-                                   progress=syncing, stats=stats, defer=defer | ordinary_defer, segments=segments)
+                                   progress=syncing, stats=stats, defer=defer | ordinary_defer, segments=segments,
+                                   retained_owners=retained_owners)
             syncing()
             progress(phase="local_only", processed=0, totalItems=None, percent=None, currentFile="", **stats)
             report = self._local_only_report(book, plan, cancel=cancel, check_ownership=check_ownership)
@@ -830,6 +1035,8 @@ class TaskRebuildProvider:
             snap = plan.context.snapshot
             by_id = {e.cloud.item_id: (root, e) for root in plan.roots for e in root.entries if e.cloud and e.cloud.item_id}
             segments = set(snap.drive_segments)
+            has_bind_paths = callable(getattr(source, "bind_paths", None))
+            synced_paths_by_root = None
             retrying = _file_progress(progress, "downloading", len(targets), stats)
             handled = set()
             for iid in sorted(targets):
@@ -880,6 +1087,10 @@ class TaskRebuildProvider:
                                 linked=comp_e.status in ("identical", "cloud_only"),
                                 refresh_pending=bool(comp_choice),
                             )
+                    if synced_paths_by_root is not None:
+                        synced_paths_by_root[root.logical_root].pop(iid, None)
+                        if comp_e:
+                            synced_paths_by_root[root.logical_root].pop(comp_id, None)
                     stats["failed"] += 1
                     handled.add(iid)
                     continue
@@ -890,11 +1101,17 @@ class TaskRebuildProvider:
                     side_path = comp_e.rel_path
                 def report(path, *, advance=True):
                     retrying(path, advance=advance and (not side_path or path == side_path))
+                root_synced_paths = None
+                if has_bind_paths:
+                    if synced_paths_by_root is None:
+                        synced_paths_by_root = self._synced_paths_by_root(book, tid, plan)
+                    root_synced_paths = synced_paths_by_root[root.logical_root]
                 self._execute_root(
                     source, task, plan, root, book=book, cancel=cancel,
                     check_ownership=check_ownership, progress=report, stats=stats,
                     selected_ids=sel, segments=segments,
                     retry_sidecar=side_path.rsplit("/", 1)[-1],
+                    synced_paths=root_synced_paths,
                 )
                 if plan.context.scope.task_type == "drive":
                     node_segs = [s for s in segments if s[1] == iid]

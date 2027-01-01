@@ -6,7 +6,6 @@ import {
   createComposeDraftFromDetail,
   createComposeSubmittedDraftSnapshot,
   createEmptyComposeDraft,
-  inferComposeStackName,
   isComposeDraftDirty,
   reconcileComposeDraftAfterDeploy,
   removeComposeDraftEnvRow,
@@ -20,7 +19,18 @@ import {
 } from '../lib/composeDraftState';
 import { triggerBrowserBlobDownload } from '../lib/nasDownload';
 import { mergeOperationDetails, mergeOverviewOperations } from '../lib/dockerOperationState';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  scheduleFocusFirstInvalidField,
+  useFormValidation,
+} from '../lib/useFormValidation';
+import {
+  normalizeComposeStackName,
+  resolveComposeStackName,
+  validateComposeStackName,
+  validateComposeYaml,
+  validateDockerImageRef,
+} from '../utils/formValidators';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
@@ -34,6 +44,11 @@ import {
   segmentedTabId,
   type SegmentedOption,
 } from '../components/SegmentedControl';
+import { StatusPill } from '../components/StatusPill';
+import {
+  WorkbenchErrorState,
+  type WorkbenchLoadStatus,
+} from '../components/WorkbenchErrorState';
 import {
   OPERATION_POLL_INTERVAL_MS,
   extractActiveOperationFromPayload,
@@ -604,12 +619,21 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [createVolumeModalOpen, setCreateVolumeModalOpen] = useState(false);
   const [newVolumeName, setNewVolumeName] = useState('');
   const [volumeModalError, setVolumeModalError] = useState<string | null>(null);
+  const volumeFormRef = useRef<HTMLDivElement | null>(null);
+  const volumeErrorId = useId();
+  const volumeHintId = useId();
+  const volumeValidation = useFormValidation<'name'>();
   const [createNetworkModalOpen, setCreateNetworkModalOpen] = useState(false);
   const [newNetworkName, setNewNetworkName] = useState('');
   const [newNetworkSubnet, setNewNetworkSubnet] = useState('');
   const [newNetworkGateway, setNewNetworkGateway] = useState('');
   const [newNetworkInternal, setNewNetworkInternal] = useState(false);
-  const [networkModalError, setNetworkModalError] = useState<string | null>(null);
+  const networkFormRef = useRef<HTMLDivElement | null>(null);
+  const networkErrorId = useId();
+  const networkNameHintId = useId();
+  const networkGatewayHintId = useId();
+  const networkValidation = useFormValidation<'name' | 'subnet' | 'gateway'>();
+  const { reset: resetNetworkValidation } = networkValidation;
   const [removeTopologyTarget, setRemoveTopologyTarget] = useState<
     | { kind: 'volume'; volume: DockerVolumeItem }
     | { kind: 'network'; network: DockerNetworkItem }
@@ -738,7 +762,14 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(
     () => initialLiveSnapshot !== null,
   );
+  const [loadStatus, setLoadStatus] = useState<WorkbenchLoadStatus>(() =>
+    initialLiveSnapshot !== null ? 'ready' : 'loading',
+  );
+  const [overviewError, setOverviewError] = useState<string | null>(null);
   const [pullInput, setPullInput] = useState('');
+  const [pullImageError, setPullImageError] = useState<string | null>(null);
+  const [composeStackError, setComposeStackError] = useState<string | null>(null);
+  const [composeYamlError, setComposeYamlError] = useState<string | null>(null);
   const [logContainer, setLogContainer] = useState<DockerContainerItem | null>(null);
   const [logTail, setLogTail] = useState<DockerLogTailOption>(DEFAULT_DOCKER_LOG_TAIL);
   const [logRefreshNonce, setLogRefreshNonce] = useState<number>(0);
@@ -914,7 +945,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setNewNetworkSubnet('');
     setNewNetworkGateway('');
     setNewNetworkInternal(false);
-    setNetworkModalError(null);
+    resetNetworkValidation();
     setRemoveTopologyTarget(null);
     setRemoveTopologyError(null);
     setRemoveContainerTarget(null);
@@ -948,6 +979,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setComposeCustomUrl('');
     setComposeCustomSha256('');
     setLiveSnapshotLoaded(initialLiveSnapshot !== null);
+    setLoadStatus(initialLiveSnapshot !== null ? 'ready' : 'loading');
+    setOverviewError(null);
     setSelectedIds([]);
     setPullInput('');
     composeLoadSeqRef.current += 1;
@@ -1066,18 +1099,24 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           return false;
         }
         if (!res.ok || !res.data || res.data.ok !== true) {
-          setStatusNotice(
-            res.timedOut
-              ? '读取 Docker 实时状态超时，当前保持原状态等待重试'
-              : res.error || `读取 Docker 实时状态失败 (${res.status || '异常'})`,
-          );
+          const errMsg = res.timedOut
+            ? '读取 Docker 实时状态超时，当前保持原状态等待重试'
+            : res.error || `读取 Docker 实时状态失败 (${res.status || '异常'})`;
+          setOverviewError(errMsg);
+          setLoadStatus('error');
+          setStatusNotice(errMsg);
           return false;
         }
         const normalized = normalizeDockerOverviewPayload(res.data);
         if (!normalized) {
-          setStatusNotice('读取 Docker 实时状态返回格式异常');
+          const errMsg = '读取 Docker 实时状态返回格式异常';
+          setOverviewError(errMsg);
+          setLoadStatus('error');
+          setStatusNotice(errMsg);
           return false;
         }
+        setOverviewError(null);
+        setLoadStatus('ready');
         setLiveSnapshotLoaded(true);
         if (containersRev === containersRevisionRef.current) {
           containersRevisionRef.current += 1;
@@ -1802,11 +1841,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
     );
   };
-
-  const inferStackName = useCallback(
-    (): string => inferComposeStackName(composeStackName, composeYaml),
-    [composeStackName, composeYaml],
-  );
 
   const recordIncomingOperation = useCallback((op: OperationSnapshot) => {
     trackActiveOperation(op);
@@ -3142,9 +3176,12 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
   const handlePullImage = async () => {
     const trimmed = pullInput.trim();
-    if (!trimmed) {
+    const imageCheck = validateDockerImageRef(trimmed);
+    if (!imageCheck.valid) {
+      setPullImageError(imageCheck.message);
       return;
     }
+    setPullImageError(null);
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
       setStatusNotice(formatBackendUnavailableMessage(`拉取镜像 ${trimmed}`));
@@ -3669,8 +3706,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       submittedDraftOverride?: ComposeSubmittedDraftSnapshot;
     },
   ) => {
-    const resolvedStack = (opts?.stackNameOverride ?? inferStackName()).trim().toLowerCase();
     const targetYaml = opts?.yamlOverride ?? composeYaml;
+    const resolvedStack = normalizeComposeStackName(
+      opts?.stackNameOverride ?? resolveComposeStackName(composeStackName, targetYaml),
+    );
+    const stackCheck = validateComposeStackName(resolvedStack);
+    const yamlCheck = validateComposeYaml(targetYaml);
+    setComposeStackError(stackCheck.valid ? null : stackCheck.message);
+    setComposeYamlError(yamlCheck.valid ? null : yamlCheck.message);
+    if (!stackCheck.valid || !yamlCheck.valid) {
+      return;
+    }
     const targetEnv = opts?.envOverride ?? buildComposeEnvPayload(composeEnvRows);
     const isEditorDraftDeploy =
       opts?.stackNameOverride === undefined &&
@@ -3686,10 +3732,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       setStatusNotice(
         formatBackendUnavailableMessage(`验证并部署 Compose 编排栈 ${resolvedStack || ''}`),
       );
-      return;
-    }
-    if (!resolvedStack || !targetYaml.trim()) {
-      setStatusNotice('请填写 Compose 编排栈名称（小写字母/数字/连字符）与 YAML 内容');
       return;
     }
     setMutationBusy(true);
@@ -3960,12 +4002,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
     setCreateVolumeModalOpen(false);
     setVolumeModalError(null);
+    volumeValidation.reset();
   };
 
   const handleCreateVolume = async () => {
+    volumeValidation.setFieldErrors({}, null, false);
     const validationError = validateDockerVolumeCreateName(newVolumeName);
     if (validationError) {
       setVolumeModalError(validationError);
+      volumeValidation.setFieldErrors({ name: validationError }, validationError, true);
+      scheduleFocusFirstInvalidField(() => volumeFormRef.current);
       return;
     }
     const trimmedName = newVolumeName.trim();
@@ -4009,7 +4055,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setNewNetworkSubnet('');
     setNewNetworkGateway('');
     setNewNetworkInternal(false);
-    setNetworkModalError(null);
+    networkValidation.reset();
     setCreateNetworkModalOpen(true);
   };
 
@@ -4018,17 +4064,25 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       return;
     }
     setCreateNetworkModalOpen(false);
-    setNetworkModalError(null);
+    networkValidation.reset();
   };
 
   const handleCreateNetwork = async () => {
+    networkValidation.setFieldErrors({}, null, false);
     const validationError = validateDockerNetworkCreateInput({
       name: newNetworkName,
       subnet: newNetworkSubnet,
       gateway: newNetworkGateway,
     });
     if (validationError) {
-      setNetworkModalError(validationError);
+      const invalidField: 'name' | 'subnet' | 'gateway' =
+        validationError.includes('网关')
+          ? 'gateway'
+          : validationError.includes('子网') || validationError.includes('CIDR')
+            ? 'subnet'
+            : 'name';
+      networkValidation.setFieldErrors({ [invalidField]: validationError }, null, true);
+      scheduleFocusFirstInvalidField(() => networkFormRef.current);
       return;
     }
     const trimmedName = newNetworkName.trim();
@@ -4036,11 +4090,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     const trimmedGateway = newNetworkGateway.trim();
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
-      setNetworkModalError(formatBackendUnavailableMessage(`新建 Docker 网络 ${trimmedName}`));
+      networkValidation.setFormError(
+        formatBackendUnavailableMessage(`新建 Docker 网络 ${trimmedName}`),
+      );
       return;
     }
     setMutationBusy(true);
-    setNetworkModalError(null);
+    networkValidation.setFormError(null);
     try {
       const res = await workbenchApiPost<{
         ok?: boolean;
@@ -4054,7 +4110,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         internal: newNetworkInternal,
       });
       if (!res.ok || !res.data) {
-        setNetworkModalError(res.error || '新建网络失败');
+        networkValidation.setFormError(res.error || '新建网络失败');
         if (res.errorCode === 'NETWORK_ALREADY_EXISTS') {
           await fetchLiveTopology({ clearNoticeOnSuccess: false, targets: 'networks' });
         }
@@ -4071,7 +4127,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       setNewNetworkSubnet('');
       setNewNetworkGateway('');
       setNewNetworkInternal(false);
-      setNetworkModalError(null);
+      networkValidation.reset();
       setStatusNotice(`已新建 Docker bridge 网络：${trimmedName}`);
     } finally {
       setMutationBusy(false);
@@ -4172,7 +4228,22 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   };
 
   return (
-    <div className="hg-workbench-stack" data-testid="docker-workbench">
+    <div
+      className="hg-workbench-stack"
+      data-testid="docker-workbench"
+      data-load-status={loadStatus}
+    >
+      {overviewError ? (
+        <WorkbenchErrorState
+          variant="inline"
+          message={overviewError}
+          onRetry={() => void fetchLiveOverview()}
+          retrying={refreshingOverview}
+          testId="docker-overview-error-banner"
+          retryTestId="docker-overview-error-retry-btn"
+        />
+      ) : null}
+
       {/* Top Summary Bento */}
       <section className="hg-dm-bento-grid" data-testid="docker-bento-summary">
         <article className="hg-dm-metric-card">
@@ -4616,31 +4687,37 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                               : container.state === 'paused' ? 'Ⅱ 已暂停' : '○ 已停止'}
                         </span>
                         {isProtected ? (
-                          <span
+                          <StatusPill
+                            mode="tooltip"
                             className="hg-dm-status-pill hg-pill-system"
-                            title="小米 NAS 系统核心容器，禁止停止或删除"
-                            data-testid="docker-miot-protected-badge"
+                            testId="docker-miot-protected-badge"
+                            popoverTestId="docker-miot-protected-tooltip"
+                            content="小米 NAS 系统核心容器，禁止停止或删除"
                           >
                             系统核心
-                          </span>
+                          </StatusPill>
                         ) : null}
                         {container.managedByHub ? (
-                          <span
+                          <StatusPill
+                            mode="tooltip"
                             className="hg-dm-status-pill hg-pill-system"
-                            title="由 Plugin Hub 托管的容器"
-                            data-testid={`docker-managed-badge-${container.name}`}
+                            testId={`docker-managed-badge-${container.name}`}
+                            popoverTestId={`docker-managed-tooltip-${container.name}`}
+                            content="由 Plugin Hub 托管的容器"
                           >
                             插件托管
-                          </span>
+                          </StatusPill>
                         ) : null}
                         {container.composeProject ? (
-                          <span
+                          <StatusPill
+                            mode="tooltip"
                             className="hg-dm-status-pill hg-pill-neutral"
-                            title={`属于 Compose 编排栈 ${container.composeProject}`}
-                            data-testid={`docker-compose-badge-${container.name}`}
+                            testId={`docker-compose-badge-${container.name}`}
+                            popoverTestId={`docker-compose-tooltip-${container.name}`}
+                            content={`属于 Compose 编排栈 ${container.composeProject}`}
                           >
                             Compose · {container.composeProject}
-                          </span>
+                          </StatusPill>
                         ) : null}
                       </div>
                       <div className="hg-dm-docker-meta hg-tabular-nums">
@@ -4794,10 +4871,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 type="text"
                 className="hg-input"
                 aria-label="镜像名称与标签"
+                aria-invalid={pullImageError ? true : undefined}
+                aria-describedby={pullImageError ? 'docker-pull-image-error' : undefined}
                 placeholder="输入镜像名称与标签（如 lscr.io/linuxserver/transmission:latest）"
                 value={pullInput}
                 disabled={Boolean(activePullOrComposeOp) || mutationBusy}
-                onChange={(e) => setPullInput(e.target.value)}
+                onChange={(e) => {
+                  setPullInput(e.target.value);
+                  if (pullImageError) {
+                    setPullImageError(null);
+                  }
+                }}
               />
               <button
                 type="button"
@@ -4810,6 +4894,16 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 <span>{activePullOrComposeOp?.kind === 'pull_image' ? '正在拉取镜像…' : '拉取镜像'}</span>
               </button>
             </div>
+            {pullImageError ? (
+              <div
+                id="docker-pull-image-error"
+                role="alert"
+                className="hg-modal-danger-box"
+                data-testid="docker-pull-image-error"
+              >
+                {pullImageError}
+              </div>
+            ) : null}
 
             <div className="hg-dm-docker-list">
               {sortedImages.length === 0 ? (
@@ -5626,11 +5720,27 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   className="hg-input hg-tabular-nums"
                   placeholder="例如 media-stack（仅允许小写字母、数字、连字符和下划线）"
                   value={composeStackName}
-                  onChange={(e) =>
-                    setComposeDraft((prev) => updateComposeDraftStackName(prev, e.target.value))
-                  }
+                  aria-invalid={composeStackError ? true : undefined}
+                  aria-describedby={composeStackError ? 'docker-compose-stack-name-error' : undefined}
+                  onChange={(e) => {
+                    setComposeDraft((prev) => updateComposeDraftStackName(prev, e.target.value));
+                    if (composeStackError) {
+                      setComposeStackError(null);
+                    }
+                  }}
                   data-testid="docker-compose-stack-name-input"
                 />
+                {composeStackError ? (
+                  <div
+                    id="docker-compose-stack-name-error"
+                    role="alert"
+                    className="hg-modal-danger-box"
+                    style={{ marginTop: 8 }}
+                    data-testid="docker-compose-stack-name-error"
+                  >
+                    {composeStackError}
+                  </div>
+                ) : null}
               </div>
               {composeStacks.some((s) => s.pendingUpdate) || unconfirmedComposeDeployments.length > 0 ? (
                 <div className="hg-modal-info-box" data-testid="docker-compose-unconfirmed-list">
@@ -5648,13 +5758,31 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <HyperGlassTextarea
                 variant="code"
                 value={composeYaml}
-                onChange={(e) =>
-                  setComposeDraft((prev) => updateComposeDraftYaml(prev, e.target.value))
-                }
+                aria-invalid={composeYamlError ? true : undefined}
+                aria-describedby={composeYamlError ? 'docker-compose-yaml-error' : undefined}
+                onChange={(e) => {
+                  setComposeDraft((prev) => updateComposeDraftYaml(prev, e.target.value));
+                  if (composeYamlError) {
+                    setComposeYamlError(null);
+                  }
+                  if (!composeStackName.trim() && composeStackError) {
+                    setComposeStackError(null);
+                  }
+                }}
                 placeholder="粘贴或输入 docker-compose.yml 配置内容…"
                 aria-label="Docker Compose YAML 编辑器"
                 rows={11}
               />
+              {composeYamlError ? (
+                <div
+                  id="docker-compose-yaml-error"
+                  role="alert"
+                  className="hg-modal-danger-box"
+                  data-testid="docker-compose-yaml-error"
+                >
+                  {composeYamlError}
+                </div>
+              ) : null}
 
               <div className="hg-compose-env-panel" data-testid="docker-compose-env-panel">
                 <div className="hg-wb-toolbar">
@@ -6484,6 +6612,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         dialogTestId="docker-create-volume-dialog"
         closeAriaLabel="关闭新建存储卷弹窗"
         onClose={handleCloseCreateVolumeModal}
+        footerError={volumeModalError}
+        footerErrorId={volumeErrorId}
+        footerErrorTestId="docker-create-volume-error"
         footer={({ onRequestClose }) => (
           <>
             <button
@@ -6497,7 +6628,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             <button
               type="button"
               className="hg-btn hg-btn-primary"
-              disabled={mutationBusy || !newVolumeName.trim()}
+              disabled={mutationBusy}
               onClick={() => void handleCreateVolume()}
               data-testid="docker-create-volume-submit-btn"
             >
@@ -6506,16 +6637,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           </>
         )}
       >
-        <div className="hg-workbench-stack" style={{ gap: 12 }}>
-          {volumeModalError ? (
-            <div
-              className="hg-modal-danger-box"
-              role="alert"
-              data-testid="docker-create-volume-error"
-            >
-              {volumeModalError}
-            </div>
-          ) : null}
+        <div ref={volumeFormRef} className="hg-workbench-stack" style={{ gap: 12 }}>
           <div>
             <label className="hg-field-label" htmlFor="docker-create-volume-name-input">
               存储卷名称
@@ -6527,15 +6649,20 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               placeholder="例如：media_cache_vol"
               value={newVolumeName}
               disabled={mutationBusy}
+              {...volumeValidation.getFieldAriaProps('name', {
+                errorId: volumeErrorId,
+                hintIds: [volumeHintId],
+              })}
               onChange={(e) => {
                 setNewVolumeName(e.target.value);
+                volumeValidation.clearFieldError('name');
                 if (volumeModalError) {
                   setVolumeModalError(null);
                 }
               }}
               data-testid="docker-create-volume-name-input"
             />
-            <div className="hg-field-hint">
+            <div id={volumeHintId} className="hg-field-hint">
               须以字母或数字开头，仅允许字母、数字、下划线（_）、点（.）或短横线（-），最长 128 个字符。
             </div>
           </div>
@@ -6554,6 +6681,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         dialogTestId="docker-create-network-dialog"
         closeAriaLabel="关闭新建网络弹窗"
         onClose={handleCloseCreateNetworkModal}
+        footerError={networkValidation.activeError}
+        footerErrorId={networkErrorId}
+        footerErrorTestId="docker-create-network-error"
         footer={({ onRequestClose }) => (
           <>
             <button
@@ -6567,7 +6697,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             <button
               type="button"
               className="hg-btn hg-btn-primary"
-              disabled={mutationBusy || !newNetworkName.trim()}
+              disabled={mutationBusy}
               onClick={() => void handleCreateNetwork()}
               data-testid="docker-create-network-submit-btn"
             >
@@ -6576,16 +6706,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           </>
         )}
       >
-        <div className="hg-workbench-stack" style={{ gap: 12 }}>
-          {networkModalError ? (
-            <div
-              className="hg-modal-danger-box"
-              role="alert"
-              data-testid="docker-create-network-error"
-            >
-              {networkModalError}
-            </div>
-          ) : null}
+        <div ref={networkFormRef} className="hg-workbench-stack" style={{ gap: 12 }}>
           <div>
             <label className="hg-field-label" htmlFor="docker-create-network-name-input">
               网络名称
@@ -6597,15 +6718,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               placeholder="例如：media_bridge"
               value={newNetworkName}
               disabled={mutationBusy}
+              {...networkValidation.getFieldAriaProps('name', {
+                errorId: networkErrorId,
+                hintIds: [networkNameHintId],
+              })}
               onChange={(e) => {
                 setNewNetworkName(e.target.value);
-                if (networkModalError) {
-                  setNetworkModalError(null);
-                }
+                networkValidation.clearFieldError('name');
               }}
               data-testid="docker-create-network-name-input"
             />
-            <div className="hg-field-hint">
+            <div id={networkNameHintId} className="hg-field-hint">
               须以字母或数字开头，仅允许字母、数字、下划线、点或短横线，不可使用系统保留名称（bridge / host / none / docker_gwbridge / miot_internal）。
             </div>
           </div>
@@ -6633,11 +6756,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               placeholder="留空由 Docker 自动分配（如 172.28.0.0/16）"
               value={newNetworkSubnet}
               disabled={mutationBusy}
+              {...networkValidation.getFieldAriaProps('subnet', { errorId: networkErrorId })}
               onChange={(e) => {
                 setNewNetworkSubnet(e.target.value);
-                if (networkModalError) {
-                  setNetworkModalError(null);
-                }
+                networkValidation.clearFieldError('subnet');
               }}
               data-testid="docker-create-network-subnet-input"
             />
@@ -6653,15 +6775,18 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               placeholder="例如：172.28.0.1"
               value={newNetworkGateway}
               disabled={mutationBusy}
+              {...networkValidation.getFieldAriaProps('gateway', {
+                errorId: networkErrorId,
+                hintIds: [networkGatewayHintId],
+              })}
               onChange={(e) => {
                 setNewNetworkGateway(e.target.value);
-                if (networkModalError) {
-                  setNetworkModalError(null);
-                }
+                networkValidation.clearFieldError('gateway');
               }}
               data-testid="docker-create-network-gateway-input"
             />
             <div
+              id={networkGatewayHintId}
               className={`hg-field-hint${
                 newNetworkGateway.trim() && !newNetworkSubnet.trim() ? ' is-warn' : ''
               }`}

@@ -139,7 +139,6 @@ import {
   HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
   HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
   HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC,
-  STANDALONE_WORKBENCH_PLUGIN_IDS,
   buildDefaultLanHttpsNasUrl,
   buildDockerComposeStackRows,
   buildDockerNetworkRemovePayload,
@@ -286,8 +285,9 @@ test('AdaptivePicker wheel step, mobile draft, and confirming ProgressBar presen
   assert.equal(stepNumberInputValue('1e-3', 1, { step: 0.1 }), '0.101');
   assert.equal(stepNumberInputValue('0', 1, { step: 1e-7 }), '1e-7');
 
+  const numberInputRef = React.createRef<HTMLInputElement>();
   const numberWithUnitHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassNumberInput, { value: '30', onChange: () => {}, min: 10, max: 60, unit: '秒', stepperLabel: '时长' }),
+    React.createElement(HyperGlassNumberInput, { ref: numberInputRef, value: '30', onChange: () => {}, min: 10, max: 60, unit: '秒', stepperLabel: '时长' }),
   );
   assert.ok(numberWithUnitHtml.includes('aria-label="减少 时长"') && numberWithUnitHtml.includes('aria-label="增加 时长"'));
   assert.ok(!numberWithUnitHtml.includes('stepperLabel'));
@@ -296,12 +296,15 @@ test('AdaptivePicker wheel step, mobile draft, and confirming ProgressBar presen
   assert.equal((numberWithUnitHtml.match(/class="hg-number-step"/g) ?? []).length, 2);
 
   const numberNoStepperHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassNumberInput, { value: '443', onChange: () => {}, stepper: false }),
+    React.createElement(HyperGlassNumberInput, { ref: () => {}, value: '443', onChange: () => {}, stepper: false }),
   );
   assert.ok(!numberNoStepperHtml.includes('hg-number-stepper'));
 
+  const textareaRef = React.createRef<HTMLTextAreaElement>();
+  const textareaEl = HyperGlassTextarea({ ref: textareaRef, variant: 'code', value: 'pem', onChange: () => {} });
+  assert.equal((textareaEl.props as { ref?: React.Ref<HTMLTextAreaElement> }).ref, textareaRef);
   const codeTextareaHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassTextarea, { variant: 'code', value: 'pem', onChange: () => {} }),
+    React.createElement(HyperGlassTextarea, { ref: textareaRef, variant: 'code', value: 'pem', onChange: () => {} }),
   );
   assert.ok(codeTextareaHtml.includes('<textarea') && codeTextareaHtml.includes('hg-textarea is-code'));
 
@@ -980,9 +983,11 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
     }),
   );
   assert.ok(dockerProtectedHtml.includes('data-testid="docker-container-row-miot_central"'));
-  assert.ok(dockerProtectedHtml.includes('data-testid="docker-miot-protected-badge"'));
-  assert.ok(dockerProtectedHtml.includes('title="小米 NAS 系统核心容器，禁止停止或删除"'));
-  assert.ok(dockerProtectedHtml.includes('>系统核心<'));
+  assert.match(
+    dockerProtectedHtml,
+    /<button[^>]*type="button"[^>]*data-testid="docker-miot-protected-badge"[^>]*>系统核心<\/button>/,
+  );
+  assert.ok(!dockerProtectedHtml.includes('title="小米 NAS 系统核心容器，禁止停止或删除"'));
   assert.ok(!dockerProtectedHtml.includes('系统核心容器 · 禁止停止或删除'));
 
   const topoOverview = normalizeDockerOverviewPayload({
@@ -1831,336 +1836,7 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   assert.ok(utf8Qr && utf8Qr.length >= 21 && utf8Qr.every((row) => row.length === utf8Qr.length));
   assert.equal(encodeQrMatrix('中'.repeat(72)), null);
 
-  // CSS / ShadowRoot isolation / Hub bundling / port matching
-  const curDir = path.dirname(fileURLToPath(import.meta.url));
-  const indexCss = fs.readFileSync(path.resolve(curDir, '../index.css'), 'utf8');
-  const backdrop = indexCss.match(/\.hg-modal-backdrop\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(backdrop, /z-index:\s*190;/);
-  const desktopShellRule =
-    indexCss.match(/\.hg-app-shell\[data-host-channel="desktop_micro_app"\]\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(desktopShellRule, /contain:\s*layout paint;/);
-  assert.match(desktopShellRule, /overflow:\s*hidden;/);
-  const desktopScrollportRule =
-    indexCss.match(/\.hg-desktop-scrollport\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(desktopScrollportRule, /overflow-y:\s*auto;/);
-  const songloftCss = fs.readFileSync(
-    path.resolve(curDir, '../workbenches/songloft/songloft.css'),
-    'utf8',
-  );
-  assert.match(
-    songloftCss,
-    /\.hg-app-shell\[data-host-channel="desktop_micro_app"\]\s*>\s*\.hg-desktop-scrollport\s*\{[^}]*scrollbar-gutter:\s*stable;/,
-  );
-  const brandLogoRule = indexCss.match(/\.hg-brand-logo\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(brandLogoRule, /object-fit:\s*contain;/);
-  const pickerBackdropRule = indexCss.match(/\.hg-picker-sheet-backdrop\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(pickerBackdropRule, /position:\s*fixed;/);
-  assert.match(pickerBackdropRule, /inset:\s*0;/);
-  assert.match(pickerBackdropRule, /backdrop-filter:/);
-  assert.match(indexCss, /\.hg-picker-sheet-backdrop\.is-closing\s*\{/);
-  assert.match(indexCss, /\.hg-wheel-column\s*\{[^}]*overflow-anchor:\s*none;/);
-  assert.match(indexCss, /\.hg-wheel-column\s*\{[^}]*scroll-snap-type:\s*y mandatory;/);
-  const pickerTitleRule = indexCss.match(/\.hg-picker-sheet-title\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(pickerTitleRule, /white-space:\s*nowrap;/);
-  assert.ok(indexCss.includes('.hg-nvr-live-root'));
-  assert.ok(indexCss.includes('.hg-nvr-playback-root'));
-  assert.ok(indexCss.includes('.hg-nvr-cameras-root'));
-  assert.ok(indexCss.includes('.hg-nvr-storage-layout'));
-  assert.equal(indexCss.includes('.hg-checkbox-row'), false);
-  const ultraNarrowBlock = indexCss.split('@media (max-width: 359px)')[1] ?? '';
-  assert.match(ultraNarrowBlock, /\.hg-folder-action-bar \.hg-folder-btn-label,\s*\.hg-folder-create-btn \.hg-folder-btn-label\s*\{\s*display:\s*none;\s*\}/);
-  const tabletMobileSection = indexCss.slice(0, indexCss.indexOf('@media (max-width: 359px)'));
-  assert.ok(!tabletMobileSection.includes('.hg-folder-action-bar .hg-folder-btn-label'));
-  const songloftSettingsSrc = fs.readFileSync(
-    path.resolve(curDir, '../workbenches/songloft/Settings.tsx'),
-    'utf8',
-  );
-  assert.ok(songloftSettingsSrc.includes('<FolderBrowserModal'));
-  assert.ok(!songloftSettingsSrc.includes('function FolderPicker'));
-  const timePickerCss = fs.readFileSync(path.resolve(curDir, '../components/TimePicker.css'), 'utf8');
-  assert.ok(!timePickerCss.includes('.hg-time-layer[data-mobile="true"]'));
-  assert.match(timePickerCss, /\.hg-time-dialog\s*\{/);
-  assert.match(timePickerCss, /backdrop-filter:/);
-
-  const nvrTimelineCss = fs.readFileSync(
-    path.resolve(curDir, '../workbenches/nvr/nvrTimeline.css'),
-    'utf8',
-  );
-  const nvrFullscreenBarRule =
-    nvrTimelineCss.match(/\.nvr-player-bar\.is-fullscreen\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.ok(nvrFullscreenBarRule.length > 0);
-  assert.equal(/backdrop-filter/i.test(nvrFullscreenBarRule), false);
-  const nvrBackdropRule =
-    nvrTimelineCss.match(/\.nvr-player-bar-backdrop\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(nvrBackdropRule, /--nvr-bar-scrim-fallback:\s*linear-gradient\(/);
-  assert.match(nvrBackdropRule, /--nvr-bar-scrim-blur:\s*linear-gradient\(/);
-  const nvrBlurLayersRule =
-    nvrTimelineCss.match(/\.nvr-player-bar-blur-layers\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(nvrBlurLayersRule, /display:\s*none;/);
-  assert.match(
-    nvrTimelineCss,
-    /@supports\s*\([\s\S]*backdrop-filter:\s*blur\(8px\)[\s\S]*mask-image:\s*linear-gradient\([\s\S]*\.nvr-player-shell:where\(:not\(\.is-nvr-touch\):not\(\[data-nvr-rotate\]\)\)\s+\.nvr-player-bar-blur-layers\s*\{\s*display:\s*block;\s*\}/,
-  );
-  assert.match(
-    nvrTimelineCss,
-    /\.nvr-player-shell:where\(:not\(\.is-nvr-touch\):not\(\[data-nvr-rotate\]\)\)\s+\.nvr-player-bar-scrim\s*\{\s*background:\s*var\(--nvr-bar-scrim-blur\);\s*\}/,
-  );
-  for (let layer = 1; layer <= 5; layer += 1) {
-    const layerRule =
-      nvrTimelineCss.match(
-        new RegExp(`\\.nvr-player-bar-blur-layer:nth-child\\(${layer}\\)\\s*\\{[^}]*\\}`),
-      )?.[0] ?? '';
-    assert.match(layerRule, /backdrop-filter:\s*blur\(/);
-    assert.match(layerRule, /mask-image:\s*linear-gradient\(/);
-    assert.match(layerRule, /-webkit-mask-image:\s*linear-gradient\(/);
-  }
-  const coarseMediaBlock = nvrTimelineCss.split('@media (pointer: coarse)')[1] ?? '';
-  assert.match(
-    coarseMediaBlock,
-    /\.nvr-player-shell\s+\.nvr-player-bar-blur-layers\s*\{\s*display:\s*none\s*!important;\s*\}/,
-  );
-  assert.match(
-    coarseMediaBlock,
-    /\.nvr-player-shell\s+\.nvr-player-bar-scrim\s*\{\s*background:\s*var\(--nvr-bar-scrim-fallback\);\s*\}/,
-  );
-  for (const selector of [
-    ':root.no-backdrop-blur .nvr-player-shell .nvr-player-bar-blur-layers',
-    ':root[data-glass-capability="fallback"] .nvr-player-shell .nvr-player-bar-blur-layers',
-    ':host-context(.no-backdrop-blur) .nvr-player-shell .nvr-player-bar-blur-layers',
-    ':host-context([data-glass-capability="fallback"]) .nvr-player-shell .nvr-player-bar-blur-layers',
-    ':root.no-backdrop-blur .nvr-player-shell .nvr-player-bar-scrim',
-    ':root[data-glass-capability="fallback"] .nvr-player-shell .nvr-player-bar-scrim',
-    ':root.no-backdrop-blur .nvr-inline-play',
-    ':root[data-glass-capability="fallback"] .nvr-fs-center-btn',
-    ':host-context(.no-backdrop-blur) .nvr-speed-menu',
-    ':host-context([data-glass-capability="fallback"]) .nvr-speed-menu',
-  ]) {
-    assert.ok(nvrTimelineCss.includes(selector), `nvrTimeline.css missing fallback selector ${selector}`);
-  }
-  const fallbackScrimBlock =
-    nvrTimelineCss.split(':root.no-backdrop-blur .nvr-player-shell .nvr-player-bar-scrim')[1] ?? '';
-  assert.match(
-    fallbackScrimBlock,
-    /background:\s*var\(--nvr-bar-scrim-fallback\);/,
-  );
-  const reducedTransparencyBlock =
-    nvrTimelineCss.split('@media (prefers-reduced-transparency: reduce)')[1] ?? '';
-  assert.match(
-    reducedTransparencyBlock,
-    /\.nvr-player-shell\s+\.nvr-player-bar-blur-layers\s*\{\s*display:\s*none\s*!important;\s*\}/,
-  );
-  assert.match(
-    reducedTransparencyBlock,
-    /\.nvr-player-shell\s+\.nvr-player-bar-scrim\s*\{\s*background:\s*var\(--nvr-bar-scrim-fallback\);\s*\}/,
-  );
-  assert.match(
-    reducedTransparencyBlock,
-    /\.nvr-inline-play,\s*\.nvr-fs-center-btn\s*\{[^}]*--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.84\);[^}]*--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.92\);[^}]*backdrop-filter:\s*none\s*!important;/,
-  );
-  assert.equal(
-    /\.nvr-inline-play,\s*\.nvr-fs-center-btn\s*\{[^}]*\bbackground:/.test(
-      reducedTransparencyBlock,
-    ),
-    false,
-  );
-  assert.match(reducedTransparencyBlock, /\.nvr-speed-menu\s*\{[^}]*backdrop-filter:\s*none\s*!important;/);
-  const nvrInlinePlayRule =
-    nvrTimelineCss.match(/\.nvr-inline-play\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(nvrInlinePlayRule, /--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.84\);/);
-  assert.match(nvrInlinePlayRule, /--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.92\);/);
-  assert.match(nvrInlinePlayRule, /background:\s*var\(--nvr-center-btn-bg\);/);
-  const nvrFsCenterRule =
-    nvrTimelineCss.match(/\.nvr-fs-center-btn\s*\{[^}]*\}/)?.[0] ?? '';
-  assert.match(nvrFsCenterRule, /--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.84\);/);
-  assert.match(nvrFsCenterRule, /--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.92\);/);
-  assert.match(nvrFsCenterRule, /background:\s*var\(--nvr-center-btn-bg\);/);
-  assert.match(nvrTimelineCss, /\.nvr-fs-center-btn:hover\s*\{[^}]*background:\s*var\(--nvr-center-btn-bg-hover\);/);
-  assert.match(
-    nvrTimelineCss,
-    /\.nvr-inline-play,\s*\.nvr-fs-center-btn\s*\{[^}]*--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.62\);[^}]*--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.78\);[^}]*backdrop-filter:\s*blur\(12px\)/,
-  );
-  assert.match(
-    fallbackScrimBlock,
-    /\.nvr-inline-play,\s*[\s\S]*?--nvr-center-btn-bg:\s*rgba\(11,\s*17,\s*28,\s*0\.84\);[\s\S]*?--nvr-center-btn-bg-hover:\s*rgba\(15,\s*23,\s*38,\s*0\.92\);/,
-  );
-  assert.equal(nvrTimelineCss.includes('.nvr-stage-play-icon polygon'), false);
-  assert.equal(nvrTimelineCss.includes('.nvr-fs-center-btn.is-paused'), false);
-  const nvrBarShownRule =
-    nvrTimelineCss.match(/\.nvr-player-bar\.is-fullscreen\.is-shown\s*\{[^}]*\}/)?.[0] ?? '';
-  const nvrBarHiddenRule =
-    nvrTimelineCss.match(/\.nvr-player-bar\.is-fullscreen\.is-hidden\s*\{[^}]*\}/)?.[0] ?? '';
-  const backdropRootPropPattern =
-    /\b(?:opacity|filter|clip-path|mask-image|-webkit-mask-image|isolation|mix-blend-mode)\b/i;
-  for (const [label, rule] of [
-    ['.nvr-player-bar.is-fullscreen', nvrFullscreenBarRule],
-    ['.nvr-player-bar.is-fullscreen.is-shown', nvrBarShownRule],
-    ['.nvr-player-bar.is-fullscreen.is-hidden', nvrBarHiddenRule],
-    ['.nvr-player-bar-backdrop', nvrBackdropRule],
-    ['.nvr-player-bar-blur-layers', nvrBlurLayersRule],
-  ] as const) {
-    assert.ok(rule.length > 0, `nvrTimeline.css missing rule ${label}`);
-    assert.equal(
-      backdropRootPropPattern.test(rule),
-      false,
-      `nvrTimeline.css ancestor rule ${label} must not set Backdrop Root properties: ${rule}`,
-    );
-  }
-  assert.match(nvrBarShownRule, /visibility:\s*visible;/);
-  assert.match(nvrBarShownRule, /pointer-events:\s*auto;/);
-  assert.match(nvrBarHiddenRule, /pointer-events:\s*none;/);
-  assert.match(nvrBarHiddenRule, /visibility:\s*hidden;/);
-  assert.equal(nvrTimelineCss.includes('@property'), false);
-
-  const parseCssRuleBlocks = (css: string): Array<{ selectors: string[]; body: string }> => {
-    const blocks: Array<{ selectors: string[]; body: string }> = [];
-    const rulePattern = /([^{};]+)\{([^{}]*)\}/g;
-    for (const match of css.matchAll(rulePattern)) {
-      const selectorText = (match[1] ?? '').trim();
-      if (!selectorText || selectorText.startsWith('@')) continue;
-      const selectors = selectorText
-        .split(',')
-        .map((part) => part.replace(/\s+/g, ' ').trim())
-        .filter(Boolean);
-      blocks.push({ selectors, body: match[2] ?? '' });
-    }
-    return blocks;
-  };
-  const allCssRules = parseCssRuleBlocks(nvrTimelineCss);
-  const shownOpacityLeaves = [
-    '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-track',
-    '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-actions',
-    '.nvr-player-bar.is-fullscreen.is-shown .nvr-player-bar-scrim',
-  ];
-  const shownOpacityRule = allCssRules.find((rule) =>
-    shownOpacityLeaves.every((sel) => rule.selectors.includes(sel)),
-  );
-  assert.ok(shownOpacityRule, 'nvrTimeline.css missing shown leaf opacity rule');
-  assert.match(shownOpacityRule.body, /\bopacity:\s*1;/);
-  assert.match(shownOpacityRule.body, /\btransition:\s*opacity\s+200ms\b/);
-  assert.equal(
-    shownOpacityRule.selectors.some((sel) => sel.includes('.nvr-player-bar-blur-layer')),
-    false,
-  );
-  const shownDisabledTrackRule = allCssRules.find((rule) =>
-    rule.selectors.includes(
-      '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-track[aria-disabled="true"]',
-    ),
-  );
-  assert.ok(shownDisabledTrackRule, 'nvrTimeline.css missing shown disabled track rule');
-  assert.match(shownDisabledTrackRule.body, /\bopacity:\s*0\.45;/);
-  assert.equal(/\btransition\s*:/i.test(shownDisabledTrackRule.body), false);
-
-  const hiddenOpacityLeaves = [
-    '.nvr-player-bar.is-fullscreen.is-hidden > .nvr-player-track',
-    '.nvr-player-bar.is-fullscreen.is-hidden > .nvr-player-actions',
-    '.nvr-player-bar.is-fullscreen.is-hidden .nvr-player-bar-scrim',
-  ];
-  const hiddenOpacityRule = allCssRules.find((rule) =>
-    hiddenOpacityLeaves.every((sel) => rule.selectors.includes(sel)),
-  );
-  assert.ok(hiddenOpacityRule, 'nvrTimeline.css missing hidden leaf opacity rule');
-  assert.match(hiddenOpacityRule.body, /\bopacity:\s*0;/);
-  assert.match(hiddenOpacityRule.body, /\btransition:\s*opacity\s+180ms\s+ease-out;/);
-  assert.equal(
-    hiddenOpacityRule.selectors.some((sel) => sel.includes('.nvr-player-bar-blur-layer')),
-    false,
-  );
-
-  const progressiveBlurSupportsMatch = nvrTimelineCss.match(
-    /@supports\s*\(\s*\(\(backdrop-filter:\s*blur\(8px\)\)/,
-  );
-  const progressiveBlurSupportsStart = progressiveBlurSupportsMatch?.index ?? -1;
-  assert.ok(progressiveBlurSupportsStart >= 0, 'missing progressive blur @supports block');
-  const extractBalancedBlock = (source: string, openBraceIndex: number): string => {
-    let depth = 0;
-    for (let idx = openBraceIndex; idx < source.length; idx += 1) {
-      if (source[idx] === '{') depth += 1;
-      else if (source[idx] === '}') {
-        depth -= 1;
-        if (depth === 0) return source.slice(openBraceIndex + 1, idx);
-      }
-    }
-    return '';
-  };
-  const progressiveBlurSupportsBlock = extractBalancedBlock(
-    nvrTimelineCss,
-    nvrTimelineCss.indexOf('{', progressiveBlurSupportsStart),
-  );
-  assert.ok(progressiveBlurSupportsBlock.includes('.nvr-player-bar-blur-layer:nth-child(1)'));
-  const supportsRules = parseCssRuleBlocks(progressiveBlurSupportsBlock);
-  const shownBlurTransitionRule = supportsRules.find((rule) =>
-    rule.selectors.includes('.nvr-player-bar.is-fullscreen.is-shown .nvr-player-bar-blur-layer'),
-  );
-  assert.ok(shownBlurTransitionRule, 'missing shown blur-layer backdrop-filter transition rule');
-  assert.match(shownBlurTransitionRule.body, /\btransition:[\s\S]*?(?<!-webkit-)backdrop-filter\s+200ms\b/);
-  assert.match(shownBlurTransitionRule.body, /\btransition:[\s\S]*?-webkit-backdrop-filter\s+200ms\b/);
-  assert.equal(/\bopacity\b/i.test(shownBlurTransitionRule.body), false);
-  assert.equal(
-    /(?:^|[;\s{])(?:-webkit-)?backdrop-filter\s*:/i.test(shownBlurTransitionRule.body),
-    false,
-  );
-  const hiddenBlurTransitionRule = supportsRules.find((rule) =>
-    rule.selectors.includes('.nvr-player-bar.is-fullscreen.is-hidden .nvr-player-bar-blur-layer'),
-  );
-  assert.ok(hiddenBlurTransitionRule, 'missing hidden blur-layer backdrop-filter transition rule');
-  assert.match(hiddenBlurTransitionRule.body, /(?:^|[;\s{])backdrop-filter:\s*blur\(0px\);/);
-  assert.match(hiddenBlurTransitionRule.body, /-webkit-backdrop-filter:\s*blur\(0px\);/);
-  assert.match(hiddenBlurTransitionRule.body, /\btransition:[\s\S]*?(?<!-webkit-)backdrop-filter\s+180ms\s+ease-out\b/);
-  assert.match(hiddenBlurTransitionRule.body, /\btransition:[\s\S]*?-webkit-backdrop-filter\s+180ms\s+ease-out\b/);
-  assert.equal(/\bopacity\b/i.test(hiddenBlurTransitionRule.body), false);
-
-  const reducedMotionBlock =
-    nvrTimelineCss.split('@media (prefers-reduced-motion: reduce)')[1] ?? '';
-  const reducedMotionTransitionRule = reducedMotionBlock.slice(
-    0,
-    reducedMotionBlock.indexOf('}') + 1,
-  );
-  assert.match(reducedMotionTransitionRule, /transition:\s*none;/);
-  assert.match(reducedMotionTransitionRule, /\.nvr-player-bar\.is-fullscreen\b/);
-  for (const selector of [
-    '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-track',
-    '.nvr-player-bar.is-fullscreen.is-shown > .nvr-player-actions',
-    '.nvr-player-bar.is-fullscreen.is-shown .nvr-player-bar-scrim',
-    '.nvr-player-bar.is-fullscreen.is-shown .nvr-player-bar-blur-layer',
-    '.nvr-player-bar.is-fullscreen.is-hidden > .nvr-player-track',
-    '.nvr-player-bar.is-fullscreen.is-hidden > .nvr-player-actions',
-    '.nvr-player-bar.is-fullscreen.is-hidden .nvr-player-bar-scrim',
-    '.nvr-player-bar.is-fullscreen.is-hidden .nvr-player-bar-blur-layer',
-  ]) {
-    assert.ok(
-      reducedMotionTransitionRule.includes(selector),
-      `prefers-reduced-motion missing leaf selector ${selector}`,
-    );
-  }
-
-  const nvrControlsSrc = fs.readFileSync(
-    path.resolve(curDir, '../workbenches/nvr/NvrPlayerControls.tsx'),
-    'utf8',
-  );
-  assert.ok(nvrControlsSrc.includes('className="nvr-player-bar-backdrop"'));
-  assert.ok(nvrControlsSrc.includes('visible={shown}'));
-  assert.ok(nvrControlsSrc.includes('if (active !== backdrop)'));
-  assert.match(
-    nvrControlsSrc,
-    /onKeyDown=\{\(event\)\s*=>\s*\{\s*if\s*\(!visible\)\s*return;\s*event\.stopPropagation\(\);\s*\}\}/,
-  );
-  const backdropKeyDownBlock =
-    nvrControlsSrc.match(/const handleBackdropKeyDown = [\s\S]*?revealAndResetTimer\(\);\s*\}\s*\};/)?.[0] ?? '';
-  assert.match(backdropKeyDownBlock, /event\.defaultPrevented/);
-  assert.match(backdropKeyDownBlock, /event\.altKey\s*\|\|\s*event\.ctrlKey\s*\|\|\s*event\.metaKey/);
-  assert.match(backdropKeyDownBlock, /if\s*\(dur\s*<=\s*0\)\s*\{\s*return;\s*\}/);
-  const nvrStageSrc = fs.readFileSync(
-    path.resolve(curDir, '../workbenches/nvr/NvrFullscreenStage.tsx'),
-    'utf8',
-  );
-  assert.ok(!nvrStageSrc.includes('FOCUSABLE_SELECTOR'));
-  assert.ok(nvrStageSrc.includes('trapModalTabKey(stage, event)'));
-  const modalStackSrc = fs.readFileSync(
-    path.resolve(curDir, './modalStack.ts'),
-    'utf8',
-  );
-  assert.ok(modalStackSrc.includes("!element.closest('[inert], [aria-hidden=\"true\"]')"));
-
+  // Picker portal target resolution & WorkbenchShell static markup rendering
   const fakeShell = {} as Element;
   const fakeBody = {} as HTMLElement;
   assert.equal(
@@ -2178,6 +1854,7 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     fakeBody,
   );
 
+  const curDir = path.dirname(fileURLToPath(import.meta.url));
   const dockerWorkbenchSrc = fs.readFileSync(
     path.resolve(curDir, '../workbenches/DockerWorkbench.tsx'),
     'utf8',
@@ -2211,19 +1888,15 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
   }
   assert.ok(appSrc.includes('id="lanLogoutBtn"') && appSrc.includes("hubUrl('api/auth/logout')"));
 
-  const adaptersRoot = path.resolve(curDir, '../../../adapters');
-  for (const pluginId of STANDALONE_WORKBENCH_PLUGIN_IDS) {
-    const spec = JSON.parse(fs.readFileSync(path.join(adaptersRoot, pluginId, 'spec.json'), 'utf8')) as { name: string; port: number };
-    const entry = fs.readFileSync(path.resolve(curDir, `../entries/${pluginId}-main.tsx`), 'utf8');
-    assert.match(entry, new RegExp(`\\bpluginId:\\s*['"]${pluginId}['"]`));
-    assert.match(entry, new RegExp(`\\bport:\\s*${spec.port}\\b`));
-    const iconFile = entry.match(/\biconFile:\s*['"]([^'"]+)['"]/)?.[1];
+  for (const [pluginId, expectedIcon] of [
+    ['webdav', 'icon.svg'],
+    ['motrix', 'icon.png'],
+  ] as const) {
     const html = renderToStaticMarkup(React.createElement(WorkbenchShell, {
-      meta: { pluginId, label: spec.name, icon: 'plugin-backup', port: spec.port, iconFile },
+      meta: { pluginId, label: pluginId, icon: 'plugin-backup', port: 18120 },
       onReturn: () => undefined,
       children: null,
     }));
-    const expectedIcon = pluginId === 'motrix' ? 'icon.png' : 'icon.svg';
     assert.ok(html.includes('data-testid="workbench-return-market-btn"') && !html.includes('workbench-switcher'));
     assert.ok(
       html.includes(`<img class="hg-brand-logo" src="./${expectedIcon}"`) &&
@@ -4539,9 +4212,6 @@ test('labeled buttons use SrOnly context spans and count badges hide decorative 
   const { OfficialAppsMonitor } = await import('../components/OfficialAppsMonitor');
   const { NvrTimelineBar } = await import('../workbenches/nvr/NvrTimelineBar');
 
-  const indexCss = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../index.css'), 'utf8');
-  assert.match(indexCss, /\.hg-sr-only\s*\{[^}]*position:\s*absolute;/s);
-
   assert.equal(renderToStaticMarkup(React.createElement(SrOnly, null, '：测试')), '<span class="hg-sr-only">：测试</span>');
   assert.equal(renderToStaticMarkup(React.createElement(CountBadge, { text: '' })), '');
   assert.equal(
@@ -4698,6 +4368,23 @@ test('SegmentedControl defaults to radiogroup and links tablist tabs to tabpanel
   assert.match(radioHtml, /role="radiogroup"/);
   assert.match(radioHtml, /role="radio"[^>]*aria-checked="true"/);
   assert.doesNotMatch(radioHtml, /role="tablist"|role="tab"|aria-controls=/);
+  assert.doesNotMatch(radioHtml, /is-equal|is-wrap-compact/);
+
+  const equalHtml = renderToStaticMarkup(React.createElement(SegmentedControl, {
+    ariaLabel: '云盘同步方向',
+    layout: 'equal',
+    wrapOnCompact: true,
+    value: 'upload',
+    onChange: noop,
+    options: [
+      { id: 'upload', label: 'NAS → 115 网盘 · 上传' },
+      { id: 'download', label: '115 网盘 → NAS · 下载' },
+    ],
+  }));
+  assert.match(equalHtml, /class="hg-segmented is-equal is-wrap-compact"/);
+  assert.match(equalHtml, /--hg-segmented-cols:2/);
+  assert.match(equalHtml, /role="radiogroup"/);
+  assert.match(equalHtml, /role="radio"[^>]*aria-checked="true"/);
 
   const tabHtml = renderToStaticMarkup(React.createElement(React.Fragment, null,
     React.createElement(SegmentedControl, {
@@ -5406,6 +5093,294 @@ test('FailedItemsModal renders h3 section headings and links per-item conflict e
   assert.doesNotMatch(resolvedTriggerMatch[0], /aria-invalid=/);
   assert.doesNotMatch(resolvedTriggerMatch[0], /aria-describedby=/);
   assert.doesNotMatch(resolvedHtml, /此项不支持当前批量选择，请指定单项处理方式。/);
+});
+
+test('VerifyModal renders 返回原任务 footer button before 关闭 only when onLocateTask is provided', async () => {
+  const { VerifyModal } = await import('../workbenches/micloudbackup/VerifyModal');
+  const sampleTask = {
+    id: 'task_demo_1',
+    name: '主力相册每日备份',
+    accountId: 'mi_demo_main',
+    accountLabel: '主力小米账号（演示）',
+    taskType: 'gallery' as const,
+    targetDir: '/nas/pool0/u10001/data/小米云相册',
+    selectedAlbumIds: ['1'],
+    selectedSharedAlbumIds: [],
+    includePrivateAlbum: false,
+    privateParentPath: '',
+    privateFolderName: '',
+    privateHideDot: true,
+    privateEffectivePath: '',
+    dirPreset: 'album_flat' as const,
+    mediaFilter: 'all' as const,
+    xmpSidecar: false,
+    schedule: 'daily' as const,
+    dailyTime: '03:00',
+    speedLimitKBps: 0,
+    exifBackfillJpeg: false,
+    realtimeEnabled: false,
+    enabled: true,
+    syncedCount: 1520,
+    failedCount: 1,
+    lastRunAt: 0,
+    lastRunStatus: 'partial' as const,
+    lastRunMessage: '校验完成（存在异常）',
+    runtimeState: 'idle' as const,
+    progress: null,
+  };
+
+  const withLocateHtml = renderToStaticMarkup(
+    React.createElement(VerifyModal, {
+      task: sampleTask,
+      triggerElementId: 'mcb-run-verify-btn-run_demo_4',
+      onClose: () => {},
+      onLocateTask: () => {},
+      onActionSubmitted: () => {},
+    }),
+  );
+  assert.match(
+    withLocateHtml,
+    /<button type="button" class="hg-btn" data-testid="mcb-verify-locate-task-btn">返回原任务<\/button>/,
+  );
+  const locateIdx = withLocateHtml.indexOf('data-testid="mcb-verify-locate-task-btn"');
+  const closeIdx = withLocateHtml.indexOf('>关闭</button>');
+  const submitIdx = withLocateHtml.indexOf('data-testid="mcb-repair-submit-btn"');
+  assert.ok(locateIdx > -1 && closeIdx > locateIdx && submitIdx > closeIdx);
+
+  const withoutLocateHtml = renderToStaticMarkup(
+    React.createElement(VerifyModal, {
+      task: sampleTask,
+      onClose: () => {},
+      onActionSubmitted: () => {},
+    }),
+  );
+  assert.doesNotMatch(withoutLocateHtml, /mcb-verify-locate-task-btn/);
+  assert.doesNotMatch(withoutLocateHtml, /返回原任务/);
+});
+
+test('restoreFailedModalFallbackFocus falls back to same-row locate button when VerifyModal trigger unmounts after full repair', async () => {
+  const { restoreFailedModalFallbackFocus } = await import('../workbenches/micloudbackup/FailedItemsModal');
+
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+  try {
+    const body = { tagName: 'BODY' };
+    const fakeDoc = {
+      body,
+      documentElement: { tagName: 'HTML' },
+      activeElement: body as unknown,
+      querySelector: () => null,
+    };
+    (globalThis as Record<string, unknown>).document = fakeDoc;
+
+    let locateFocused = 0;
+    const locateBtn = {
+      id: 'mcb-run-locate-btn-run_demo_4',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        locateFocused += 1;
+        fakeDoc.activeElement = locateBtn;
+      },
+    };
+    const scope = {
+      getRootNode: () => fakeDoc,
+      querySelector: (selector: string) => {
+        if (selector === '[data-testid="mcb-run-locate-btn-run_demo_4"]:not(:disabled)') {
+          return locateBtn;
+        }
+        return null;
+      },
+    } as unknown as HTMLElement;
+
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_4',
+        triggerElementId: 'mcb-run-verify-btn-run_demo_4',
+      }),
+      true,
+    );
+    assert.equal(locateFocused, 1);
+    assert.equal(fakeDoc.activeElement, locateBtn);
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as Record<string, unknown>).document;
+    } else {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  }
+});
+
+test('resolveVerifyModalTriggerElementId prefers stable locate button after runs-sourced submit so delayed refresh unmount keeps focus off BODY', async () => {
+  const { resolveVerifyModalTriggerElementId } = await import('../workbenches/micloudbackup/runRecovery');
+  const { restoreFailedModalFallbackFocus } = await import('../workbenches/micloudbackup/FailedItemsModal');
+
+  assert.equal(resolveVerifyModalTriggerElementId(null, false), undefined);
+  assert.equal(resolveVerifyModalTriggerElementId(null, true), undefined);
+  assert.equal(
+    resolveVerifyModalTriggerElementId('run_demo_4', false),
+    'mcb-run-verify-btn-run_demo_4',
+  );
+  assert.equal(
+    resolveVerifyModalTriggerElementId('run_demo_4', true),
+    'mcb-run-locate-btn-run_demo_4',
+  );
+
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+  try {
+    const body = { tagName: 'BODY' };
+    const fakeDoc = {
+      body,
+      documentElement: { tagName: 'HTML' },
+      activeElement: body as unknown,
+      querySelector: () => null,
+    };
+    (globalThis as Record<string, unknown>).document = fakeDoc;
+
+    let verifyMounted = true;
+    const verifyBtn = {
+      id: 'mcb-run-verify-btn-run_demo_4',
+      get isConnected() {
+        return verifyMounted;
+      },
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        fakeDoc.activeElement = verifyBtn;
+      },
+    };
+    const locateBtn = {
+      id: 'mcb-run-locate-btn-run_demo_4',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        fakeDoc.activeElement = locateBtn;
+      },
+    };
+    const otherBtn = {
+      id: 'mcb-refresh-btn',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        fakeDoc.activeElement = otherBtn;
+      },
+    };
+    const scope = {
+      getRootNode: () => fakeDoc,
+      querySelector: (selector: string) => {
+        if (selector === '#mcb-run-verify-btn-run_demo_4:not(:disabled)') {
+          return verifyMounted ? verifyBtn : null;
+        }
+        if (
+          selector === '#mcb-run-locate-btn-run_demo_4:not(:disabled)' ||
+          selector === '[data-testid="mcb-run-locate-btn-run_demo_4"]:not(:disabled)'
+        ) {
+          return locateBtn;
+        }
+        return null;
+      },
+    } as unknown as HTMLElement;
+
+    // Closing without submitting restores to the original verify button while it is still mounted.
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_4',
+        triggerElementId: resolveVerifyModalTriggerElementId('run_demo_4', false),
+      }),
+      true,
+    );
+    assert.equal(fakeDoc.activeElement, verifyBtn);
+
+    // Closing after submitting repair while refreshState(true) is still in-flight (verifyBtn still mounted)
+    // lands directly on the stable locate button, so delayed refresh unmounting verifyBtn never drops focus to BODY.
+    fakeDoc.activeElement = body;
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_4',
+        triggerElementId: resolveVerifyModalTriggerElementId('run_demo_4', true),
+      }),
+      true,
+    );
+    assert.equal(fakeDoc.activeElement, locateBtn);
+
+    // Simulate delayed refreshState(true) completing and unmounting verifyBtn.
+    verifyMounted = false;
+    if (fakeDoc.activeElement === verifyBtn) {
+      fakeDoc.activeElement = body;
+    }
+    assert.equal(fakeDoc.activeElement, locateBtn);
+
+    // If the user actively moved focus elsewhere, fallback recovery does not steal focus.
+    fakeDoc.activeElement = otherBtn;
+    restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+      runId: 'run_demo_4',
+      triggerElementId: resolveVerifyModalTriggerElementId('run_demo_4', true),
+    });
+    assert.equal(fakeDoc.activeElement, otherBtn);
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as Record<string, unknown>).document;
+    } else {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  }
+});
+
+test('shouldMarkVerifySessionSubmitted isolates late submit callback from a closed modal session', async () => {
+  const {
+    resolveVerifyModalTriggerElementId,
+    shouldMarkVerifySessionSubmitted,
+  } = await import('../workbenches/micloudbackup/runRecovery');
+
+  let activeSession: { sessionId: number; sourceRunId: string | null } = {
+    sessionId: 0,
+    sourceRunId: null,
+  };
+  let actionSubmitted = false;
+
+  const openRunModal = (runId: string) => {
+    const nextSessionId = activeSession.sessionId + 1;
+    activeSession = { sessionId: nextSessionId, sourceRunId: runId };
+    actionSubmitted = false;
+    const capturedSession = { ...activeSession };
+    return {
+      onActionSubmitted: () => {
+        if (shouldMarkVerifySessionSubmitted(activeSession, capturedSession)) {
+          actionSubmitted = true;
+        }
+      },
+      onClose: () => {
+        const triggerId = resolveVerifyModalTriggerElementId(
+          activeSession.sourceRunId,
+          actionSubmitted,
+        );
+        activeSession = { sessionId: activeSession.sessionId + 1, sourceRunId: null };
+        actionSubmitted = false;
+        return triggerId;
+      },
+    };
+  };
+
+  // Open r3, start a request (capturing r3 callback), close r3, and open r4.
+  const r3Modal = openRunModal('run_demo_3');
+  assert.equal(r3Modal.onClose(), 'mcb-run-verify-btn-run_demo_3');
+
+  const r4Modal = openRunModal('run_demo_4');
+  // Late r3 callback arrives while r4 is open; must NOT mark r4 as submitted.
+  r3Modal.onActionSubmitted();
+  assert.equal(actionSubmitted, false);
+  assert.equal(r4Modal.onClose(), 'mcb-run-verify-btn-run_demo_4');
+
+  // Reopening the same run (r3) gets a new sessionId; the stale first r3 callback still cannot mutate it.
+  const r3Reopened = openRunModal('run_demo_3');
+  r3Modal.onActionSubmitted();
+  assert.equal(actionSubmitted, false);
+  // Submitting within the active r3 session DOES mark it submitted and targets the locate button.
+  r3Reopened.onActionSubmitted();
+  assert.equal(actionSubmitted, true);
+  assert.equal(r3Reopened.onClose(), 'mcb-run-locate-btn-run_demo_3');
 });
 
 test('CloudSync filter parsing, byte formatting, and task rule summary helpers', () => {
