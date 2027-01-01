@@ -1981,7 +1981,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                         },
                         "uploadLimitKbps": 512,
                         "downloadLimitKbps": 1024,
-                        "conflictPolicy": "prefer_local",
+                        "conflictPolicy": "skip",
                         "expectedAccountId": "acct-mig",
                         "expectedSessionEpoch": 3,
                     },
@@ -1992,11 +1992,11 @@ class CloudSyncBackendTest(unittest.TestCase):
                 self.assertEqual(resp["task"]["filters"]["excludeExtensions"], [".log", ".part"])
                 self.assertEqual(resp["task"]["uploadLimitKbps"], 512)
                 self.assertEqual(resp["task"]["downloadLimitKbps"], 1024)
-                self.assertEqual(resp["task"]["conflictPolicy"], "prefer_local")
+                self.assertEqual(resp["task"]["conflictPolicy"], "skip")
                 self.assertTrue(ledger_file.exists())
                 self.assertTrue(baseline_file.exists())
 
-                # 4. Structural update (direction -> bidirectional) resets checkpoints & ledgers
+                # 4. Structural update (direction -> bidirectional) resets checkpoints, ledgers, and conflictPolicy to bidirectional default
                 code, resp2 = post(
                     "/api/tasks/update",
                     {
@@ -2008,9 +2008,23 @@ class CloudSyncBackendTest(unittest.TestCase):
                 )
                 self.assertEqual(code, 200)
                 self.assertEqual(resp2["task"]["direction"], "bidirectional")
+                self.assertEqual(resp2["task"]["conflictPolicy"], "conflict_copy")
                 self.assertEqual(resp2["task"]["percent"], 0)
                 self.assertFalse(ledger_file.exists())
                 self.assertFalse(baseline_file.exists())
+
+                # Update bidirectional conflictPolicy explicitly before restart persistence check
+                code, resp3 = post(
+                    "/api/tasks/update",
+                    {
+                        "taskId": "115sync-task-legacy1",
+                        "conflictPolicy": "prefer_local",
+                        "expectedAccountId": "acct-mig",
+                        "expectedSessionEpoch": 3,
+                    },
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(resp3["task"]["conflictPolicy"], "prefer_local")
             finally:
                 srv.shutdown()
                 srv.server_close()

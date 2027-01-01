@@ -1997,7 +1997,9 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   onChange={(nextId) => {
                     const nextDir = nextId as CloudSyncDirection;
                     setNewTaskDirection(nextDir);
-                    if (nextDir !== 'download') {
+                    if (nextDir !== newTaskDirection) {
+                      setNewTaskDownloadConflictPolicy('keep_both');
+                      setNewTaskBidirConflictPolicy('conflict_copy');
                       setConfirmOverwriteConflict(false);
                     }
                     setNewTaskError(null);

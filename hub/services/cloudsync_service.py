@@ -282,10 +282,25 @@ def _normalize_rate_limit_kbps(raw_value: Any, *, field_name: str) -> int:
     return raw_value
 
 
+def _allowed_conflict_policies_for_direction(direction: Any) -> tuple[str, ...]:
+    if direction == "download":
+        return VALID_DOWNLOAD_CONFLICT_POLICIES
+    if direction in ("bidirectional", "upload"):
+        return VALID_BIDIRECTIONAL_CONFLICT_POLICIES
+    return VALID_CONFLICT_POLICIES
+
+
 def _default_conflict_policy_for_direction(direction: Any) -> str:
     if direction == "download":
         return DEFAULT_DOWNLOAD_CONFLICT_POLICY
     return DEFAULT_BIDIRECTIONAL_CONFLICT_POLICY
+
+
+def _resolve_conflict_policy_for_direction(raw_value: Any, direction: Any) -> str:
+    cleaned = raw_value.strip() if isinstance(raw_value, str) else ""
+    if cleaned in _allowed_conflict_policies_for_direction(direction):
+        return cleaned
+    return _default_conflict_policy_for_direction(direction)
 
 
 def _normalize_conflict_policy(raw_value: Any, *, direction: str | None = None) -> str:
@@ -298,27 +313,30 @@ def _normalize_conflict_policy(raw_value: Any, *, direction: str | None = None) 
             int(HTTPStatus.BAD_REQUEST),
         )
     cleaned = raw_value.strip()
-    if not cleaned or cleaned not in VALID_CONFLICT_POLICIES:
+    allowed = _allowed_conflict_policies_for_direction(direction)
+    if not cleaned or cleaned not in allowed:
+        if direction == "download":
+            msg = f"下载任务冲突策略仅支持 {', '.join(allowed)}"
+        elif direction == "bidirectional":
+            msg = f"双向同步冲突策略仅支持 {', '.join(allowed)}"
+        elif direction == "upload":
+            msg = f"上传任务冲突策略仅支持 {', '.join(allowed)}"
+        else:
+            msg = f"冲突策略仅支持 {', '.join(allowed)}"
         raise SecurityBoundaryError(
             "INVALID_CONFLICT_POLICY",
-            f"冲突策略仅支持 {', '.join(VALID_CONFLICT_POLICIES)}",
+            msg,
             int(HTTPStatus.BAD_REQUEST),
         )
     return cleaned
 
 
 def _resolve_download_conflict_policy(raw_value: Any) -> str:
-    cleaned = str(raw_value or "").strip()
-    if cleaned in VALID_DOWNLOAD_CONFLICT_POLICIES:
-        return cleaned
-    return DEFAULT_DOWNLOAD_CONFLICT_POLICY
+    return _resolve_conflict_policy_for_direction(raw_value, "download")
 
 
 def _resolve_bidirectional_conflict_policy(raw_value: Any) -> str:
-    cleaned = str(raw_value or "").strip()
-    if cleaned in VALID_BIDIRECTIONAL_CONFLICT_POLICIES:
-        return cleaned
-    return DEFAULT_BIDIRECTIONAL_CONFLICT_POLICY
+    return _resolve_conflict_policy_for_direction(raw_value, "bidirectional")
 
 
 def _match_exclusion_reason(
@@ -1215,13 +1233,14 @@ class TransferIoGuard:
         upload_limit_kbps: int = 0,
         download_limit_kbps: int = 0,
         conflict_policy: str = "conflict_copy",
+        direction: str | None = None,
         wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self.max_state_bytes = max(4096, int(max_state_bytes))
         self.filters: dict[str, Any] = _normalize_task_filters(filters) if filters is not None else _default_task_filters()
         self._upload_pacer = _BandwidthPacer(upload_limit_kbps)
         self._download_pacer = _BandwidthPacer(download_limit_kbps)
-        self.conflict_policy: str = _normalize_conflict_policy(conflict_policy)
+        self.conflict_policy: str = _normalize_conflict_policy(conflict_policy, direction=direction)
         self.wall_clock = wall_clock
         self._active_ledger: _ShardedTransferLedger | None = None
         self._ledger_ref_lock = threading.Lock()
@@ -7075,8 +7094,10 @@ class CloudSyncBackend:
                             t["uploadLimitKbps"] = 0
                         if type(t.get("downloadLimitKbps")) is not int or t["downloadLimitKbps"] < 0:
                             t["downloadLimitKbps"] = 0
-                        if t.get("conflictPolicy") not in VALID_CONFLICT_POLICIES:
-                            t["conflictPolicy"] = _default_conflict_policy_for_direction(t.get("direction"))
+                        t["conflictPolicy"] = _resolve_conflict_policy_for_direction(
+                            t.get("conflictPolicy"),
+                            t.get("direction"),
+                        )
                         if t.get("status") in ("transferring", "confirming") and not t.get("serverConfirmedCompleted"):
                             t["status"] = "paused"
                             t["interruptedByRestart"] = True
@@ -7156,11 +7177,10 @@ class CloudSyncBackend:
             }
         else:
             pub_filters = _default_task_filters()
-        raw_policy = str(task.get("conflictPolicy") or "").strip()
-        if raw_policy in VALID_CONFLICT_POLICIES:
-            conflict_policy = raw_policy
-        else:
-            conflict_policy = _default_conflict_policy_for_direction(task.get("direction"))
+        conflict_policy = _resolve_conflict_policy_for_direction(
+            task.get("conflictPolicy"),
+            task.get("direction"),
+        )
         return {
             "id": task["id"],
             "accountId": task["accountId"],
@@ -8414,11 +8434,12 @@ class CloudSyncBackend:
             if download_limit_kbps is not None
             else None
         )
-        norm_conflict_policy = (
-            _normalize_conflict_policy(conflict_policy)
-            if conflict_policy is not None
-            else None
-        )
+        if conflict_policy is not None and not isinstance(conflict_policy, str):
+            raise SecurityBoundaryError(
+                "INVALID_CONFLICT_POLICY",
+                "字段 conflictPolicy 必须为字符串",
+                int(HTTPStatus.BAD_REQUEST),
+            )
         if nas_path is not None:
             self.sandbox.normalize_logical_and_host_path(nas_path)
         norm_cloud_arg = normalize_cloud_remote_path(cloud_path) if cloud_path is not None else None
@@ -8455,6 +8476,15 @@ class CloudSyncBackend:
                 )
 
             target_direction = direction if direction is not None else str(task["direction"])
+            if conflict_policy is not None:
+                norm_conflict_policy = _normalize_conflict_policy(conflict_policy, direction=target_direction)
+            elif target_direction != str(task["direction"]):
+                norm_conflict_policy = _default_conflict_policy_for_direction(target_direction)
+            else:
+                norm_conflict_policy = _resolve_conflict_policy_for_direction(
+                    task.get("conflictPolicy"),
+                    target_direction,
+                )
             target_nas_raw = nas_path if nas_path is not None else str(task["nasPath"])
             target_cloud = norm_cloud_arg if norm_cloud_arg is not None else str(task["cloudPath"])
             target_schedule = schedule if schedule is not None else str(task["schedule"])
@@ -8542,8 +8572,7 @@ class CloudSyncBackend:
                 task["uploadLimitKbps"] = norm_upload_kbps
             if norm_download_kbps is not None:
                 task["downloadLimitKbps"] = norm_download_kbps
-            if norm_conflict_policy is not None:
-                task["conflictPolicy"] = norm_conflict_policy
+            task["conflictPolicy"] = norm_conflict_policy
 
             now = int(self.wall_clock())
             task["nextRunAt"] = (
@@ -9270,11 +9299,9 @@ class CloudSyncBackend:
             direction = str(task["direction"])
             nas_path = str(task["nasPath"])
             cloud_path = str(task["cloudPath"])
-            raw_task_policy = str(task.get("conflictPolicy") or "").strip()
-            task_conflict_policy = (
-                raw_task_policy
-                if raw_task_policy in VALID_CONFLICT_POLICIES
-                else _default_conflict_policy_for_direction(direction)
+            task_conflict_policy = _resolve_conflict_policy_for_direction(
+                task.get("conflictPolicy"),
+                direction,
             )
             conflict_policy = _resolve_download_conflict_policy(task_conflict_policy)
             resume_offset = int(task.get("checkpointOffsetBytes", 0))
@@ -9816,6 +9843,7 @@ class CloudSyncBackend:
                 upload_limit_kbps=task_upload_limit_kbps,
                 download_limit_kbps=task_download_limit_kbps,
                 conflict_policy=task_conflict_policy,
+                direction=direction,
                 wall_clock=self.wall_clock,
             )
             with self._lock:

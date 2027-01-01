@@ -20,19 +20,45 @@ function normalizeDemoDirection(raw: unknown): CloudSyncDirection {
   return 'upload';
 }
 
-function isValidDemoConflictPolicy(raw: unknown): raw is CloudSyncConflictPolicy {
-  return (
-    raw === 'keep_both' ||
-    raw === 'skip' ||
-    raw === 'overwrite' ||
-    raw === 'conflict_copy' ||
-    raw === 'prefer_local' ||
-    raw === 'prefer_remote'
-  );
+const DEMO_DOWNLOAD_CONFLICT_POLICIES = ['keep_both', 'skip', 'overwrite'] as const;
+const DEMO_BIDIRECTIONAL_CONFLICT_POLICIES = ['conflict_copy', 'prefer_local', 'prefer_remote'] as const;
+
+function allowedDemoConflictPolicies(direction: CloudSyncDirection): readonly CloudSyncConflictPolicy[] {
+  return direction === 'download' ? DEMO_DOWNLOAD_CONFLICT_POLICIES : DEMO_BIDIRECTIONAL_CONFLICT_POLICIES;
 }
 
 function defaultDemoConflictPolicy(direction: CloudSyncDirection): CloudSyncConflictPolicy {
   return direction === 'download' ? 'keep_both' : 'conflict_copy';
+}
+
+function isValidDemoConflictPolicyForDirection(
+  raw: unknown,
+  direction: CloudSyncDirection,
+): raw is CloudSyncConflictPolicy {
+  if (typeof raw !== 'string') return false;
+  const cleaned = raw.trim();
+  return (allowedDemoConflictPolicies(direction) as readonly string[]).includes(cleaned);
+}
+
+function invalidDemoConflictPolicyMessage(direction: CloudSyncDirection): string {
+  const allowed = allowedDemoConflictPolicies(direction).join(', ');
+  if (direction === 'download') {
+    return `下载任务冲突策略仅支持 ${allowed}`;
+  }
+  if (direction === 'bidirectional') {
+    return `双向同步冲突策略仅支持 ${allowed}`;
+  }
+  return `上传任务冲突策略仅支持 ${allowed}`;
+}
+
+function resolveDemoConflictPolicyForDirection(
+  raw: unknown,
+  direction: CloudSyncDirection,
+): CloudSyncConflictPolicy {
+  if (isValidDemoConflictPolicyForDirection(raw, direction)) {
+    return raw.trim() as CloudSyncConflictPolicy;
+  }
+  return defaultDemoConflictPolicy(direction);
 }
 
 function normalizeDemoFilters(raw: unknown): CloudSyncTaskFilters {
@@ -401,13 +427,12 @@ export class CloudSyncMock implements DemoEndpointHandler {
       const direction = normalizeDemoDirection(body.direction);
       let conflictPolicy: CloudSyncConflictPolicy = defaultDemoConflictPolicy(direction);
       if (body.conflictPolicy !== undefined && body.conflictPolicy !== null) {
-        if (!isValidDemoConflictPolicy(body.conflictPolicy)) {
-          return errorResponse(
-            '冲突处理策略仅支持 keep_both、skip、overwrite、conflict_copy、prefer_local 或 prefer_remote',
-            400,
-          );
+        if (!isValidDemoConflictPolicyForDirection(body.conflictPolicy, direction)) {
+          return errorResponse(invalidDemoConflictPolicyMessage(direction), 400, {
+            errorCode: 'INVALID_CONFLICT_POLICY',
+          });
         }
-        conflictPolicy = body.conflictPolicy;
+        conflictPolicy = body.conflictPolicy.trim() as CloudSyncConflictPolicy;
       }
       const task: CloudSyncTask = {
         id: `cs-${this.providerId}-${Date.now()}`,
@@ -447,15 +472,18 @@ export class CloudSyncMock implements DemoEndpointHandler {
         nextDirection !== existing.direction ||
         nextNasPath !== existing.nasPath ||
         nextCloudPath !== existing.cloudPath;
-      let nextConflictPolicy: CloudSyncConflictPolicy | undefined = existing.conflictPolicy;
+      let nextConflictPolicy: CloudSyncConflictPolicy;
       if (body.conflictPolicy !== undefined && body.conflictPolicy !== null) {
-        if (!isValidDemoConflictPolicy(body.conflictPolicy)) {
-          return errorResponse(
-            '冲突处理策略仅支持 keep_both、skip、overwrite、conflict_copy、prefer_local 或 prefer_remote',
-            400,
-          );
+        if (!isValidDemoConflictPolicyForDirection(body.conflictPolicy, nextDirection)) {
+          return errorResponse(invalidDemoConflictPolicyMessage(nextDirection), 400, {
+            errorCode: 'INVALID_CONFLICT_POLICY',
+          });
         }
-        nextConflictPolicy = body.conflictPolicy;
+        nextConflictPolicy = body.conflictPolicy.trim() as CloudSyncConflictPolicy;
+      } else if (nextDirection !== existing.direction) {
+        nextConflictPolicy = defaultDemoConflictPolicy(nextDirection);
+      } else {
+        nextConflictPolicy = resolveDemoConflictPolicyForDirection(existing.conflictPolicy, nextDirection);
       }
       const updated: CloudSyncTask = {
         ...existing,

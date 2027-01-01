@@ -2227,22 +2227,101 @@ test('WebDAV, PCBackup, and Songloft mocks align with real frontend API contract
       }),
     });
     assert.equal(csDefaultDl.status, 200);
-    const csDefaultDlBody = (await csDefaultDl.json()) as { ok: boolean; task: { conflictPolicy?: string } };
+    const csDefaultDlBody = (await csDefaultDl.json()) as {
+      ok: boolean;
+      task: { id: string; direction: string; conflictPolicy?: string };
+    };
     assert.equal(csDefaultDlBody.ok, true);
     assert.equal(csDefaultDlBody.task.conflictPolicy, 'keep_both');
 
-    const csBadPolicy = await router.handleFetch(csUrl, {
+    for (const [direction, badPolicy] of [
+      ['download', 'invalid_mode'],
+      ['download', 'prefer_remote'],
+      ['bidirectional', 'overwrite'],
+    ] as const) {
+      const csBadPolicy = await router.handleFetch(csUrl, {
+        method: 'POST',
+        bodyText: JSON.stringify({
+          name: '非法冲突策略',
+          direction,
+          nasPath: '/nas/pool0/u10001/data/Documents',
+          cloudPath: '/Docs',
+          schedule: 'manual',
+          conflictPolicy: badPolicy,
+        }),
+      });
+      assert.equal(csBadPolicy.status, 400);
+      const csBadBody = (await csBadPolicy.json()) as { ok: boolean; errorCode?: string };
+      assert.equal(csBadBody.ok, false);
+      assert.equal(csBadBody.errorCode, 'INVALID_CONFLICT_POLICY');
+    }
+
+    const csUpdateUrl = `${csUrl}/update`;
+    const csSetOverwrite = await router.handleFetch(csUpdateUrl, {
       method: 'POST',
       bodyText: JSON.stringify({
-        name: '非法冲突策略',
-        direction: 'download',
-        nasPath: '/nas/pool0/u10001/data/Documents',
-        cloudPath: '/Docs',
-        schedule: 'manual',
-        conflictPolicy: 'invalid_mode',
+        taskId: csDefaultDlBody.task.id,
+        conflictPolicy: 'overwrite',
       }),
     });
-    assert.equal(csBadPolicy.status, 400);
+    assert.equal(csSetOverwrite.status, 200);
+    assert.equal(
+      ((await csSetOverwrite.json()) as { task: { conflictPolicy?: string } }).task.conflictPolicy,
+      'overwrite',
+    );
+
+    const csBadSwitch = await router.handleFetch(csUpdateUrl, {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        taskId: csDefaultDlBody.task.id,
+        direction: 'bidirectional',
+        conflictPolicy: 'overwrite',
+      }),
+    });
+    assert.equal(csBadSwitch.status, 400);
+
+    const csSwitchToBidir = await router.handleFetch(csUpdateUrl, {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        taskId: csDefaultDlBody.task.id,
+        direction: 'bidirectional',
+      }),
+    });
+    assert.equal(csSwitchToBidir.status, 200);
+    const csSwitchToBidirBody = (await csSwitchToBidir.json()) as {
+      ok: boolean;
+      task: { direction: string; conflictPolicy?: string };
+    };
+    assert.equal(csSwitchToBidirBody.task.direction, 'bidirectional');
+    assert.equal(csSwitchToBidirBody.task.conflictPolicy, 'conflict_copy');
+
+    const csSetPreferRemote = await router.handleFetch(csUpdateUrl, {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        taskId: csDefaultDlBody.task.id,
+        conflictPolicy: 'prefer_remote',
+      }),
+    });
+    assert.equal(csSetPreferRemote.status, 200);
+    assert.equal(
+      ((await csSetPreferRemote.json()) as { task: { conflictPolicy?: string } }).task.conflictPolicy,
+      'prefer_remote',
+    );
+
+    const csSwitchToDownload = await router.handleFetch(csUpdateUrl, {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        taskId: csDefaultDlBody.task.id,
+        direction: 'download',
+      }),
+    });
+    assert.equal(csSwitchToDownload.status, 200);
+    const csSwitchToDownloadBody = (await csSwitchToDownload.json()) as {
+      ok: boolean;
+      task: { direction: string; conflictPolicy?: string };
+    };
+    assert.equal(csSwitchToDownloadBody.task.direction, 'download');
+    assert.equal(csSwitchToDownloadBody.task.conflictPolicy, 'keep_both');
   }
 
   // PCBackup nasTargetPath and scheduleLabel

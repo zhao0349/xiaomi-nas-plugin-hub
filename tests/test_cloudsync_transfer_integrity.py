@@ -511,7 +511,7 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     )
                     self.assertEqual(created["conflictPolicy"], policy)
 
-                for bad_policy in ("invalid", "", "merge"):
+                for bad_policy in ("invalid", "", "merge", "conflict_copy", "prefer_local", "prefer_remote"):
                     with self.assertRaises(SecurityBoundaryError) as ctx:
                         backend.create_task(
                             name="BadDL",
@@ -524,13 +524,64 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     self.assertEqual(ctx.exception.status, 400)
                     self.assertEqual(ctx.exception.code, "INVALID_CONFLICT_POLICY")
 
-                # Existing persisted download task without conflictPolicy defaults to keep_both in task views.
-                acct = backend._state["accounts"]["acct-policy"]
-                acct["tasks"][0].pop("conflictPolicy", None)
-                views = backend.get_status()["tasks"]
-                self.assertEqual(views[0]["conflictPolicy"], "keep_both")
+                # Bidirectional accepts only bidirectional policies and rejects download policies.
+                default_bidir = backend.create_task(
+                    name="DefaultBidir",
+                    direction="bidirectional",
+                    nas_path="/nas/pool0/u10001/data/Downloads",
+                    cloud_path="/CloudDocs",
+                    schedule="manual",
+                )
+                self.assertEqual(default_bidir["conflictPolicy"], "conflict_copy")
+                for bad_bidir in ("keep_both", "skip", "overwrite", "invalid"):
+                    with self.assertRaises(SecurityBoundaryError) as ctx:
+                        backend.create_task(
+                            name="BadBidir",
+                            direction="bidirectional",
+                            nas_path="/nas/pool0/u10001/data/Downloads",
+                            cloud_path="/CloudDocs",
+                            schedule="manual",
+                            conflict_policy=bad_bidir,
+                        )
+                    self.assertEqual(ctx.exception.status, 400)
+                    self.assertEqual(ctx.exception.code, "INVALID_CONFLICT_POLICY")
 
-                # HTTP POST /api/tasks contract: omitted -> keep_both; invalid -> HTTP 400.
+                # Legacy/inconsistent persisted state normalizes to each direction's default on view & reload.
+                acct = backend._state["accounts"]["acct-policy"]
+                dl_task_rec = next(t for t in acct["tasks"] if t["id"] == default_dl["id"])
+                bidir_task_rec = next(t for t in acct["tasks"] if t["id"] == default_bidir["id"])
+                dl_task_rec["conflictPolicy"] = "prefer_remote"
+                bidir_task_rec["conflictPolicy"] = "overwrite"
+                views_by_id = {v["id"]: v for v in backend.get_status()["tasks"]}
+                self.assertEqual(views_by_id[default_dl["id"]]["conflictPolicy"], "keep_both")
+                self.assertEqual(views_by_id[default_bidir["id"]]["conflictPolicy"], "conflict_copy")
+                dl_task_rec.pop("conflictPolicy", None)
+                self.assertEqual(
+                    {v["id"]: v for v in backend.get_status()["tasks"]}[default_dl["id"]]["conflictPolicy"],
+                    "keep_both",
+                )
+
+                # Persist inconsistent legacy values to disk and verify _load_state normalizes them.
+                dl_task_rec["conflictPolicy"] = "prefer_remote"
+                bidir_task_rec["conflictPolicy"] = "overwrite"
+                with backend._lock:
+                    backend._persist_locked()
+                reloaded = cloud.CloudSyncBackend(
+                    provider_id="115sync",
+                    state_dir=root / "state",
+                    pool_mount=pool,
+                    owner_id="u10001",
+                    gateway=gateway,
+                    start_workers=False,
+                )
+                try:
+                    reloaded_by_id = {v["id"]: v for v in reloaded.get_status()["tasks"]}
+                    self.assertEqual(reloaded_by_id[default_dl["id"]]["conflictPolicy"], "keep_both")
+                    self.assertEqual(reloaded_by_id[default_bidir["id"]]["conflictPolicy"], "conflict_copy")
+                finally:
+                    reloaded.close()
+
+                # HTTP POST /api/tasks and /api/tasks/update contract: direction-scoped validation & reset.
                 from tests.test_cloudsync_backend import _http_client
 
                 ui_dir = root / "ui"
@@ -565,22 +616,107 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     self.assertEqual(code_def, 200)
                     self.assertTrue(body["ok"])
                     self.assertEqual(body["task"]["conflictPolicy"], "keep_both")
+                    http_task_id = body["task"]["id"]
 
-                    code_bad, err_body = post_json(
-                        "/api/tasks",
+                    for direction_val, bad_pol in (
+                        ("download", "bogus_mode"),
+                        ("download", "prefer_remote"),
+                        ("bidirectional", "overwrite"),
+                    ):
+                        code_bad, err_body = post_json(
+                            "/api/tasks",
+                            {
+                                "name": "HttpBadPolicy",
+                                "direction": direction_val,
+                                "nasPath": "/nas/pool0/u10001/data/Downloads",
+                                "cloudPath": "/CloudDocs",
+                                "schedule": "manual",
+                                "conflictPolicy": bad_pol,
+                                "expectedAccountId": "acct-policy",
+                                "expectedSessionEpoch": epoch,
+                            },
+                        )
+                        self.assertEqual(code_bad, 400)
+                        self.assertEqual(err_body.get("errorCode"), "INVALID_CONFLICT_POLICY")
+
+                    # Update download task to overwrite, then switch to bidirectional without policy -> resets to conflict_copy.
+                    code_ov, body_ov = post_json(
+                        "/api/tasks/update",
                         {
-                            "name": "HttpBadDL",
-                            "direction": "download",
-                            "nasPath": "/nas/pool0/u10001/data/Downloads",
-                            "cloudPath": "/CloudDocs",
-                            "schedule": "manual",
-                            "conflictPolicy": "bogus_mode",
+                            "taskId": http_task_id,
+                            "conflictPolicy": "overwrite",
                             "expectedAccountId": "acct-policy",
                             "expectedSessionEpoch": epoch,
                         },
                     )
-                    self.assertEqual(code_bad, 400)
-                    self.assertEqual(err_body.get("errorCode"), "INVALID_CONFLICT_POLICY")
+                    self.assertEqual(code_ov, 200)
+                    self.assertEqual(body_ov["task"]["conflictPolicy"], "overwrite")
+
+                    # Reject cross-direction policy during direction switch without mutating task.
+                    code_xdir, err_xdir = post_json(
+                        "/api/tasks/update",
+                        {
+                            "taskId": http_task_id,
+                            "direction": "bidirectional",
+                            "conflictPolicy": "overwrite",
+                            "expectedAccountId": "acct-policy",
+                            "expectedSessionEpoch": epoch,
+                        },
+                    )
+                    self.assertEqual(code_xdir, 400)
+                    self.assertEqual(err_xdir.get("errorCode"), "INVALID_CONFLICT_POLICY")
+
+                    code_to_bidir, body_to_bidir = post_json(
+                        "/api/tasks/update",
+                        {
+                            "taskId": http_task_id,
+                            "direction": "bidirectional",
+                            "expectedAccountId": "acct-policy",
+                            "expectedSessionEpoch": epoch,
+                        },
+                    )
+                    self.assertEqual(code_to_bidir, 200)
+                    self.assertEqual(body_to_bidir["task"]["direction"], "bidirectional")
+                    self.assertEqual(body_to_bidir["task"]["conflictPolicy"], "conflict_copy")
+
+                    # Set bidirectional policy to prefer_remote, then switch back to download -> resets to keep_both.
+                    code_pr, body_pr = post_json(
+                        "/api/tasks/update",
+                        {
+                            "taskId": http_task_id,
+                            "conflictPolicy": "prefer_remote",
+                            "expectedAccountId": "acct-policy",
+                            "expectedSessionEpoch": epoch,
+                        },
+                    )
+                    self.assertEqual(code_pr, 200)
+                    self.assertEqual(body_pr["task"]["conflictPolicy"], "prefer_remote")
+
+                    code_bad_back, err_bad_back = post_json(
+                        "/api/tasks/update",
+                        {
+                            "taskId": http_task_id,
+                            "direction": "download",
+                            "conflictPolicy": "prefer_remote",
+                            "expectedAccountId": "acct-policy",
+                            "expectedSessionEpoch": epoch,
+                        },
+                    )
+                    self.assertEqual(code_bad_back, 400)
+                    self.assertEqual(err_bad_back.get("errorCode"), "INVALID_CONFLICT_POLICY")
+
+                    code_to_dl, body_to_dl = post_json(
+                        "/api/tasks/update",
+                        {
+                            "taskId": http_task_id,
+                            "direction": "download",
+                            "expectedAccountId": "acct-policy",
+                            "expectedSessionEpoch": epoch,
+                        },
+                    )
+                    self.assertEqual(code_to_dl, 200)
+                    self.assertEqual(body_to_dl["task"]["direction"], "download")
+                    self.assertEqual(body_to_dl["task"]["conflictPolicy"], "keep_both")
                 finally:
                     server.shutdown()
                     server.server_close()
