@@ -5913,7 +5913,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
 
     def test_drive_in_place_update_preserves_live_file_on_cancel_or_io_error_after_archive(self) -> None:
         for sync_mode in ("smart", "append_only"):
-            for interrupt_kind in ("cancel", "io_error"):
+            for interrupt_kind in ("cancel", "io_error", "transient_io_error"):
                 with self.subTest(sync_mode=sync_mode, interrupt_kind=interrupt_kind), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     pool_mount = root / "pool0"
@@ -6013,15 +6013,21 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                         self.assertEqual(live_path.read_bytes(), v1_bytes)
                         self.assertFalse(hist_dir.exists())
 
+                        # Seed a pre-existing history file from an earlier version to verify it stays untouched
+                        prior_hist_bytes = b"drive-content-v0-previous"
+                        prior_hist_path = hist_dir / "工作" / "doc.20250101_000000.txt"
+                        prior_hist_path.parent.mkdir(parents=True, exist_ok=True)
+                        prior_hist_path.write_bytes(prior_hist_bytes)
+
                         # Step 2: interrupt right after _archive_before_commit, before _publish_verified_file
                         phase["step"] = 2
                         orig_archive = service.archive_drive_file_to_history
                         orig_publish = gallery._publish_verified_file
-                        hook_state = {"archived": False, "interrupted": False}
+                        hook_state = {"archive_calls": 0, "publish_attempts": 0, "interrupted": False}
 
                         def _archive_wrapper(*args: Any, **kwargs: Any) -> Path:
                             dst = orig_archive(*args, **kwargs)
-                            hook_state["archived"] = True
+                            hook_state["archive_calls"] += 1
                             if interrupt_kind == "cancel" and not hook_state["interrupted"]:
                                 hook_state["interrupted"] = True
                                 ce = kwargs.get("cancel_event")
@@ -6030,9 +6036,14 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                             return dst
 
                         def _publish_wrapper(source: Path, target: Path, *args: Any, **kwargs: Any) -> None:
-                            if interrupt_kind == "io_error" and target == live_path and hook_state["archived"]:
-                                hook_state["interrupted"] = True
-                                raise OSError(errno.EIO, "simulated publish I/O error")
+                            if target == live_path and hook_state["archive_calls"] > 0:
+                                hook_state["publish_attempts"] += 1
+                                if interrupt_kind == "io_error":
+                                    hook_state["interrupted"] = True
+                                    raise OSError(errno.EIO, "simulated publish I/O error")
+                                if interrupt_kind == "transient_io_error" and hook_state["publish_attempts"] == 1:
+                                    hook_state["interrupted"] = True
+                                    raise OSError(errno.EIO, "simulated transient publish I/O error")
                             orig_publish(source, target, *args, **kwargs)
 
                         with (
@@ -6042,29 +6053,51 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                             svc.enqueue_task(tid, mode="sync", trigger_type="manual")
                             self.assertTrue(svc.run_next_job_sync())
 
-                        self.assertTrue(hook_state["archived"])
+                        self.assertEqual(hook_state["archive_calls"], 1)
                         self.assertTrue(hook_state["interrupted"])
-                        # Live file must still exist with v1 bytes, consistent with ledger
-                        self.assertTrue(live_path.is_file())
-                        self.assertEqual(live_path.read_bytes(), v1_bytes)
-                        hist_files = sorted(hist_dir.rglob("*.txt"))
-                        self.assertGreaterEqual(len(hist_files), 1)
-                        self.assertTrue(all(p.read_bytes() == v1_bytes for p in hist_files))
-                        row = svc._get_ledger(aid).get_synced_item(tid, "f1")
-                        self.assertIsNotNone(row)
-                        self.assertEqual(row.get("sha1"), v1_sha1)
 
-                        # Step 3: retry succeeds and atomically replaces live file with v2
-                        svc._get_ledger(aid).set_cursor(tid, "__drive_sync__", "tok_1")
-                        svc.enqueue_task(tid, mode="sync", trigger_type="manual")
-                        self.assertTrue(svc.run_next_job_sync())
-                        self.assertEqual(live_path.read_bytes(), v2_bytes)
-                        row_after = svc._get_ledger(aid).get_synced_item(tid, "f1")
-                        self.assertIsNotNone(row_after)
-                        self.assertEqual(row_after.get("sha1"), v2_sha1)
-                        hist_files_after = sorted(hist_dir.rglob("*.txt"))
-                        self.assertGreater(len(hist_files_after), len(hist_files))
-                        self.assertTrue(all(p.read_bytes() == v1_bytes for p in hist_files_after))
+                        if interrupt_kind == "transient_io_error":
+                            # Attempt 2 reused the verified v1 archive and atomically committed v2
+                            self.assertEqual(hook_state["publish_attempts"], 2)
+                            self.assertEqual(live_path.read_bytes(), v2_bytes)
+                            row_after = svc._get_ledger(aid).get_synced_item(tid, "f1")
+                            self.assertIsNotNone(row_after)
+                            self.assertEqual(row_after.get("sha1"), v2_sha1)
+                            hist_files_after = sorted(hist_dir.rglob("*.txt"))
+                            self.assertEqual(len(hist_files_after), 2)
+                            self.assertEqual(prior_hist_path.read_bytes(), prior_hist_bytes)
+                            new_hist = [p for p in hist_files_after if p != prior_hist_path]
+                            self.assertEqual(len(new_hist), 1)
+                            self.assertEqual(new_hist[0].read_bytes(), v1_bytes)
+                        else:
+                            if interrupt_kind == "io_error":
+                                self.assertEqual(hook_state["publish_attempts"], service.MAX_ITEM_ATTEMPTS)
+                            # Live file must still exist with v1 bytes, consistent with ledger,
+                            # and the uncommitted v1 archive must be rolled back without touching prior history
+                            self.assertTrue(live_path.is_file())
+                            self.assertEqual(live_path.read_bytes(), v1_bytes)
+                            hist_files = sorted(hist_dir.rglob("*.txt"))
+                            self.assertEqual(hist_files, [prior_hist_path])
+                            self.assertEqual(prior_hist_path.read_bytes(), prior_hist_bytes)
+                            row = svc._get_ledger(aid).get_synced_item(tid, "f1")
+                            self.assertIsNotNone(row)
+                            self.assertEqual(row.get("sha1"), v1_sha1)
+
+                            # Step 3: recovery run succeeds and atomically replaces live file with v2,
+                            # leaving exactly one v1 archive plus the untouched prior history file
+                            svc._get_ledger(aid).set_cursor(tid, "__drive_sync__", "tok_1")
+                            svc.enqueue_task(tid, mode="sync", trigger_type="manual")
+                            self.assertTrue(svc.run_next_job_sync())
+                            self.assertEqual(live_path.read_bytes(), v2_bytes)
+                            row_after = svc._get_ledger(aid).get_synced_item(tid, "f1")
+                            self.assertIsNotNone(row_after)
+                            self.assertEqual(row_after.get("sha1"), v2_sha1)
+                            hist_files_after = sorted(hist_dir.rglob("*.txt"))
+                            self.assertEqual(len(hist_files_after), 2)
+                            self.assertEqual(prior_hist_path.read_bytes(), prior_hist_bytes)
+                            new_hist = [p for p in hist_files_after if p != prior_hist_path]
+                            self.assertEqual(len(new_hist), 1)
+                            self.assertEqual(new_hist[0].read_bytes(), v1_bytes)
                     finally:
                         svc.close()
 
