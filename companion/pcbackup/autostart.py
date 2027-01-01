@@ -21,10 +21,6 @@ def build_autostart_command() -> str:
     return f'"{sys.executable}" -m companion.pcbackup gui'
 
 
-def is_autostart_supported() -> bool:
-    return os.name == "nt"
-
-
 def get_autostart_status() -> dict[str, Any]:
     if os.name != "nt":
         return {"supported": False, "enabled": False, "command": ""}
