@@ -1333,6 +1333,26 @@ class DeviceManagerBackendTest(unittest.TestCase):
             ui_dir.mkdir()
             (ui_dir / "index.html").write_text("__CSRF_TOKEN__ __SESSION_TOKEN__", encoding="utf-8")
             state_dir = root / "state"
+            fixed_live_snapshot = {
+                "sampledAtMs": 1_700_000_000_000,
+                "cpu": {"percent": 12.5},
+                "memory": {"percent": 40.0},
+                "storage": {"percent": 50.0, "usedBytes": 2048},
+                "sensors": {"summary": {"maxCelsius": 39.0}, "fans": [{"rpm": 1100}]},
+                "network": {"rxBps": 1, "txBps": 2},
+                "diskIo": {"readBps": 3, "writeBps": 4},
+            }
+
+            class _IsolatedBackend(dm.DeviceMonitorBackend):
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    kwargs.setdefault("proc_root", root / "proc")
+                    kwargs.setdefault("sys_root", root / "sys")
+                    kwargs.setdefault("cmd_runner", lambda cmd, timeout=5.0: (1, "", "offline"))
+                    kwargs.setdefault("boot_id_reader", lambda: "test-boot")
+                    super().__init__(*args, **kwargs)
+
+                def sample_live_snapshot(self) -> dict[str, Any]:
+                    return dict(fixed_live_snapshot)
 
             class _SigtermTriggerServer(dm.DeviceManagerHTTPServer):
                 def serve_forever(self, poll_interval: float = 0.05) -> None:
@@ -1352,7 +1372,11 @@ class DeviceManagerBackendTest(unittest.TestCase):
                     threading.Timer(0.05, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
                     super().serve_forever(poll_interval=poll_interval)
 
-            with patch.object(dm, "DeviceManagerHTTPServer", _SigtermTriggerServer):
+            with (
+                patch.object(dm, "DeviceMonitorBackend", _IsolatedBackend),
+                patch.object(dm.UpsMonitor, "tick", return_value={"mode": "ADAPTER"}),
+                patch.object(dm, "DeviceManagerHTTPServer", _SigtermTriggerServer),
+            ):
                 rc = dm.main(
                     [
                         "--host", "127.0.0.1",
