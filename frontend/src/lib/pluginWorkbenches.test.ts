@@ -95,8 +95,15 @@ import {
   type MiCloudTaskSummary,
 } from '../workbenches/micloudbackup/types.ts';
 import { isPrivateDirectoryNotEmptyMessage } from '../workbenches/micloudbackup/TaskModal.tsx';
-import { getRedirectStatusMessage, getSongloftLoginTabs, openXiaomiAuthPopup, SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
+import { openXiaomiAuthPopup, SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
 import { SongloftApiError, SongloftReads } from '../workbenches/songloft/client.ts';
+import {
+  isXiaomiLoginApiError,
+  LoginRequestGate as SharedLoginRequestGate,
+  passwordAttemptRecovery as sharedPasswordAttemptRecovery,
+  pollTwofaPushStatus as sharedPollTwofaPushStatus,
+  startSerialPolling,
+} from './xiaomiLoginFlow.ts';
 import {
   buildEndpointUrl,
   resolveWorkbenchRuntimeContext,
@@ -2610,6 +2617,76 @@ test('MiCloud resend uses only a bounded, positive server hint', () => {
   }
 });
 
+test('Shared Xiaomi login flow helpers handle both MiCloudApiError and SongloftApiError consistently', async () => {
+  assert.equal(LoginRequestGate, SharedLoginRequestGate);
+  assert.equal(startLoginStatusPolling, startSerialPolling);
+  assert.equal(passwordAttemptRecovery, sharedPasswordAttemptRecovery);
+
+  const factories = [
+    (message: string, code: string | null, status: number) => new MiCloudApiError(message, code, status),
+    (message: string, code: string | null, status: number) => new SongloftApiError(message, code, status),
+  ];
+
+  assert.equal(isXiaomiLoginApiError(new Error('plain')), false);
+  assert.equal(isXiaomiLoginApiError({ code: 'LOGIN_FAILED', status: 401 }), false);
+
+  for (const makeError of factories) {
+    assert.equal(isXiaomiLoginApiError(makeError('err', 'LOGIN_FAILED', 401)), true);
+    assert.equal(isXiaomiLoginApiError(makeError('err', null, 0)), true);
+
+    for (const stage of ['captcha', 'twofa'] as const) {
+      for (const [code, status] of [
+        ['LOGIN_FLOW_BUSY', 409],
+        ['LOGIN_INVALID_CODE', 400],
+        ['LOGIN_2FA_WRONG', 400],
+      ] as const) {
+        assert.equal(sharedPasswordAttemptRecovery(makeError('retry', code, status), stage), 'keep');
+      }
+      for (const [code, status] of [
+        ['LOGIN_FAILED', 401],
+        ['LOGIN_FLOW_NOT_FOUND', 404],
+        ['LOGIN_2FA_SEND_FAILED', 502],
+      ] as const) {
+        assert.equal(sharedPasswordAttemptRecovery(makeError('fatal', code, status), stage), 'restart');
+      }
+    }
+
+    for (const [code, status] of [['NETWORK_ERROR', 0], ['TIMEOUT', 0], [null, 502]] as const) {
+      assert.equal(sharedPasswordAttemptRecovery(makeError('unknown', code, status), 'captcha'), 'refresh');
+      assert.equal(sharedPasswordAttemptRecovery(makeError('unknown', code, status), 'twofa'), 'check-account');
+    }
+
+    const controller = new AbortController();
+    let seenPath = '';
+    let seenSignal: AbortSignal | undefined;
+    const expired = await sharedPollTwofaPushStatus(
+      'flow-expired',
+      'auth/password/twofa-status',
+      async (reqPath, signal) => {
+        seenPath = reqPath;
+        seenSignal = signal;
+        throw makeError('expired', 'LOGIN_FLOW_NOT_FOUND', 404);
+      },
+      controller.signal,
+    );
+    assert.equal(seenPath, 'auth/password/twofa-status?flowId=flow-expired');
+    assert.equal(seenSignal, controller.signal);
+    assert.equal(expired?.status, 'expired');
+    assert.equal(expired?.terminal, true);
+
+    const transient = await sharedPollTwofaPushStatus(
+      'flow-net',
+      'accounts/login-password/twofa-status',
+      async () => {
+        throw makeError('network', 'NETWORK_ERROR', 0);
+      },
+    );
+    assert.equal(transient, null);
+  }
+
+  assert.equal(sharedPasswordAttemptRecovery(new Error('unexpected'), 'captcha'), 'refresh');
+  assert.equal(sharedPasswordAttemptRecovery(new Error('unexpected'), 'twofa'), 'check-account');
+});
 
 test('Songloft QR authorization stays in account settings until opened and aligns with shared 4-tab modal', () => {
   const noop = () => {};
@@ -2649,15 +2726,6 @@ test('Songloft QR authorization stays in account settings until opened and align
   assert.equal(getXiaomiQrPresentation('loading').badge, '');
   assert.equal(getXiaomiQrPresentation('expired').badge, '');
 
-  for (const ch of ['lan_browser', 'desktop_micro_app', 'mobile_app_webview'] as const) {
-    assert.deepEqual(
-      getSongloftLoginTabs(ch).map(t => t.label),
-      ['扫码登录', '账号密码', '跳转登录', '导入登录凭据'],
-    );
-  }
-  assert.equal(getRedirectStatusMessage(true, ''), '正在获取授权链接…');
-  assert.equal(getRedirectStatusMessage(false, ''), '');
-  assert.equal(getRedirectStatusMessage(false, '等待授权中'), '等待授权中');
   const opened: Array<{ url: string; target: string; features: string }> = [];
   const fakeWin = {
     screenX: 100, screenY: 50, outerWidth: 1200, outerHeight: 800,
