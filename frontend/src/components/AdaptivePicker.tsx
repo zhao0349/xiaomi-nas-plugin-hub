@@ -4,12 +4,9 @@ import { createPortal } from 'react-dom';
 import {
   type AdaptivePickerOption,
   cancelMobilePickerDraft,
-  computeDesktopPopoverLayout,
   confirmMobilePickerDraft,
   findEnabledPickerIndex,
-  measureDesktopPopoverContainerCoords,
   openMobilePickerDraft,
-  resolveDesktopPopoverFixedContainer,
   updateMobilePickerDraft,
 } from '../lib/pluginWorkbenches';
 import { HyperGlassIcon } from './HyperGlassIcon';
@@ -19,7 +16,7 @@ import {
   type PortalOriginLike,
 } from './MobilePickerSheet';
 import { WheelColumn, WheelGroup } from './WheelPicker';
-import { isTransientModalLayerTop, registerTransientModalLayer } from './useModalKeyboardFocus';
+import { useDesktopPopover } from './useDesktopPopover';
 
 export { resolvePickerPortalTarget, type PortalOriginLike };
 
@@ -117,10 +114,6 @@ export function AdaptivePicker<T extends string = string>({
   const mobileListRef = useRef<HTMLDivElement | null>(null);
 
   const [desktopOpen, setDesktopOpen] = useState(false);
-  const [flipUpward, setFlipUpward] = useState(false);
-  const [popoverPortalTarget, setPopoverPortalTarget] = useState<Element | DocumentFragment | null>(null);
-  const [inModalBackdrop, setInModalBackdrop] = useState(false);
-  const [popoverStyle, setPopoverStyle] = useState<React.CSSProperties>({});
   const [mobileSheetMounted, setMobileSheetMounted] = useState(false);
   const [highlightedValue, setHighlightedValue] = useState<T>(value);
   const firstEnabledIndex = findEnabledPickerIndex(options, 0, 1);
@@ -167,267 +160,34 @@ export function AdaptivePicker<T extends string = string>({
     }
   }, [disabled]);
 
-  // Close desktop popover on outside click (ShadowRoot & Portal safe) and capture Escape before parent modals
-  useEffect(() => {
-    if (!desktopOpen || isMobile) {
-      return;
-    }
-    const popoverLayerId = `picker-popover-${triggerId}`;
-    const unregisterPopoverLayer = registerTransientModalLayer(popoverLayerId);
-    const rootNode = (containerRef.current?.getRootNode?.() ??
-      (typeof document !== 'undefined' ? document : null)) as Document | ShadowRoot | null;
-    const isInsidePicker = (event: Event) => {
-      const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
-      const container = containerRef.current;
-      const popover = popoverRef.current;
-      const hitContainer = Boolean(
-        container &&
-          (path.includes(container) || (event.target instanceof Node && container.contains(event.target))),
-      );
-      const hitPopover = Boolean(
-        popover &&
-          (path.includes(popover) || (event.target instanceof Node && popover.contains(event.target))),
-      );
-      return hitContainer || hitPopover;
-    };
-    const handleRootMouseDown = (event: Event) => {
-      if (!isInsidePicker(event)) {
-        setDesktopOpen(false);
-      }
-    };
-    const handleHostDocMouseDown = (event: Event) => {
-      const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
-      if (typeof ShadowRoot !== 'undefined' && rootNode instanceof ShadowRoot && path.includes(rootNode.host)) {
-        return;
-      }
-      if (!isInsidePicker(event)) {
-        setDesktopOpen(false);
-      }
-    };
-    const handleCaptureKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && isTransientModalLayerTop(popoverLayerId)) {
-        event.preventDefault();
-        event.stopPropagation();
-        setDesktopOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
-    rootNode?.addEventListener('mousedown', handleRootMouseDown, true);
-    const ownerDoc =
-      typeof ShadowRoot !== 'undefined' && rootNode instanceof ShadowRoot ? rootNode.ownerDocument : null;
-    ownerDoc?.addEventListener('mousedown', handleHostDocMouseDown, true);
-    if (typeof window !== 'undefined') {
-      window.addEventListener('keydown', handleCaptureKeyDown, true);
-    }
-    return () => {
-      unregisterPopoverLayer();
-      rootNode?.removeEventListener('mousedown', handleRootMouseDown, true);
-      ownerDoc?.removeEventListener('mousedown', handleHostDocMouseDown, true);
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('keydown', handleCaptureKeyDown, true);
-      }
-    };
-  }, [desktopOpen, isMobile, triggerId]);
-
   const desktopAvailableCap = desktopPosition?.availableHeight;
-  useLayoutEffect(() => {
-    if (!desktopOpen || isMobile) {
-      setPopoverPortalTarget(null);
-      setInModalBackdrop(false);
-      setPopoverStyle({});
-      return;
-    }
-    const triggerEl = triggerRef.current;
-    const containerEl = containerRef.current;
-    if (!triggerEl || !containerEl || typeof window === 'undefined') {
-      return;
-    }
-    const modalBackdrop = containerEl.closest?.('.hg-modal-backdrop') as HTMLElement | null;
-    const portalTarget = modalBackdrop ?? resolvePickerPortalTarget(containerEl);
-    setPopoverPortalTarget(portalTarget);
-    setInModalBackdrop(Boolean(modalBackdrop));
-
-    const clipAncestors: HTMLElement[] = [];
-    let cursor: Node | null = containerEl.parentNode;
-    while (cursor) {
-      if (cursor instanceof Element) {
-        if (cursor !== document.documentElement && cursor !== document.body) {
-          const style = getComputedStyle(cursor);
-          if (style.overflowX !== 'visible' || style.overflowY !== 'visible') {
-            clipAncestors.push(cursor as HTMLElement);
-          }
-        }
-        cursor = cursor.parentNode;
-      } else if (typeof ShadowRoot !== 'undefined' && cursor instanceof ShadowRoot) {
-        cursor = cursor.host;
-      } else {
-        cursor = cursor.parentNode;
+  const {
+    portalTarget: popoverPortalTarget,
+    inModalBackdrop,
+    flipUpward,
+    popoverStyle,
+  } = useDesktopPopover({
+    open: desktopOpen && !isMobile,
+    layerId: `picker-popover-${triggerId}`,
+    containerRef,
+    triggerRef,
+    popoverRef,
+    minWidth: hasOptionAccessory ? 0 : 240,
+    preferredMaxHeight: 290,
+    availableHeightCap: desktopAvailableCap,
+    outsideEvent: 'mousedown',
+    onOutsideDismiss: () => setDesktopOpen(false),
+    onEscapeDismiss: () => {
+      setDesktopOpen(false);
+      triggerRef.current?.focus();
+    },
+    onOffscreenDismiss: () => {
+      if (popoverRef.current?.contains(activeElement(popoverRef.current))) {
+        triggerRef.current?.focus({ preventScroll: true });
       }
-    }
-
-    const viewport = window.visualViewport;
-    let seenOnscreen = false;
-    const updatePosition = () => {
-      const vpLeft = viewport?.offsetLeft ?? 0;
-      const vpTop = viewport?.offsetTop ?? 0;
-      const vpRight = vpLeft + (viewport?.width ?? window.innerWidth);
-      const vpBottom = vpTop + (viewport?.height ?? window.innerHeight);
-
-      let clipLeft = vpLeft;
-      let clipTop = vpTop;
-      let clipRight = vpRight;
-      let clipBottom = vpBottom;
-
-      let placeLeft = vpLeft;
-      let placeTop = vpTop;
-      let placeRight = vpRight;
-      let placeBottom = vpBottom;
-
-      for (const ancestor of clipAncestors) {
-        const rect = ancestor.getBoundingClientRect();
-        const style = getComputedStyle(ancestor);
-        const sx = rect.width / ancestor.offsetWidth || 1;
-        const sy = rect.height / ancestor.offsetHeight || 1;
-        const innerLeft = rect.left + ancestor.clientLeft * sx;
-        const innerRight = innerLeft + ancestor.clientWidth * sx;
-        const innerTop = rect.top + ancestor.clientTop * sy;
-        const innerBottom = innerTop + ancestor.clientHeight * sy;
-
-        if (style.overflowX !== 'visible') {
-          clipLeft = Math.max(clipLeft, innerLeft);
-          clipRight = Math.min(clipRight, innerRight);
-        }
-        if (style.overflowY !== 'visible') {
-          clipTop = Math.max(clipTop, innerTop);
-          clipBottom = Math.min(clipBottom, innerBottom);
-        }
-
-        if (modalBackdrop && !modalBackdrop.contains(ancestor) && ancestor !== modalBackdrop) {
-          if (style.overflowX !== 'visible') {
-            placeLeft = Math.max(placeLeft, innerLeft);
-            placeRight = Math.min(placeRight, innerRight);
-          }
-          if (style.overflowY !== 'visible') {
-            placeTop = Math.max(placeTop, innerTop);
-            placeBottom = Math.min(placeBottom, innerBottom);
-          }
-        }
-      }
-
-      if (!modalBackdrop) {
-        const shellRoot =
-          (containerEl.closest('.hg-app-shell') as ParentNode | null) ??
-          (containerEl.getRootNode() instanceof ShadowRoot
-            ? (containerEl.getRootNode() as ShadowRoot)
-            : containerEl.ownerDocument);
-        const topbars = shellRoot?.querySelectorAll<HTMLElement>('.hg-topbar') ?? [];
-        const triggerRectPreview = triggerEl.getBoundingClientRect();
-        for (const bar of topbars) {
-          if (bar.contains(containerEl) || bar.closest('[hidden]') || bar.offsetHeight <= 0) {
-            continue;
-          }
-          if (getComputedStyle(bar).position !== 'sticky') {
-            continue;
-          }
-          const barRect = bar.getBoundingClientRect();
-          if (
-            barRect.bottom > clipTop &&
-            barRect.top <= clipTop + 8 &&
-            barRect.right > triggerRectPreview.left &&
-            barRect.left < triggerRectPreview.right
-          ) {
-            clipTop = Math.max(clipTop, barRect.bottom);
-            placeTop = Math.max(placeTop, barRect.bottom);
-          }
-        }
-      }
-
-      let containerCoords = {
-        left: 0,
-        top: 0,
-        right: window.innerWidth,
-        bottom: window.innerHeight,
-        scaleX: 1,
-        scaleY: 1,
-      };
-      const fixedContainer = resolveDesktopPopoverFixedContainer(modalBackdrop, portalTarget);
-      if (fixedContainer) {
-        const measured = measureDesktopPopoverContainerCoords(fixedContainer);
-        placeLeft = Math.max(placeLeft, measured.left);
-        placeTop = Math.max(placeTop, measured.top);
-        placeRight = Math.min(placeRight, measured.right);
-        placeBottom = Math.min(placeBottom, measured.bottom);
-        containerCoords = measured;
-      }
-
-      const trigRect = triggerEl.getBoundingClientRect();
-      const layout = computeDesktopPopoverLayout(
-        {
-          left: trigRect.left,
-          top: trigRect.top,
-          right: trigRect.right,
-          bottom: trigRect.bottom,
-          width: trigRect.width,
-          height: trigRect.height,
-        },
-        { left: clipLeft, top: clipTop, right: clipRight, bottom: clipBottom },
-        { left: placeLeft, top: placeTop, right: placeRight, bottom: placeBottom },
-        {
-          minWidth: hasOptionAccessory ? 0 : 240,
-          preferredMaxHeight: 290,
-          container: containerCoords,
-        },
-      );
-
-      if (layout.offscreen) {
-        if (seenOnscreen) {
-          if (popoverRef.current?.contains(activeElement(popoverRef.current))) {
-            triggerRef.current?.focus({ preventScroll: true });
-          }
-          setDesktopOpen(false);
-          return;
-        }
-      } else {
-        seenOnscreen = true;
-      }
-
-      const cappedHeight =
-        typeof desktopAvailableCap === 'number' && Number.isFinite(desktopAvailableCap)
-          ? Math.max(0, Math.min(layout.maxHeight, desktopAvailableCap))
-          : layout.maxHeight;
-
-      setFlipUpward(layout.flipUpward);
-      setPopoverStyle({
-        left: `${layout.left}px`,
-        width: `${layout.width}px`,
-        top: layout.top !== null ? `${layout.top}px` : 'auto',
-        bottom: layout.bottom !== null ? `${layout.bottom}px` : 'auto',
-        maxHeight: `${cappedHeight}px`,
-      });
-    };
-
-    updatePosition();
-    const observer = new ResizeObserver(updatePosition);
-    observer.observe(triggerEl);
-    for (const ancestor of clipAncestors) {
-      observer.observe(ancestor);
-      ancestor.addEventListener('scroll', updatePosition, { passive: true });
-    }
-    window.addEventListener('scroll', updatePosition, { passive: true });
-    window.addEventListener('resize', updatePosition);
-    viewport?.addEventListener('resize', updatePosition);
-    viewport?.addEventListener('scroll', updatePosition);
-    return () => {
-      observer.disconnect();
-      for (const ancestor of clipAncestors) {
-        ancestor.removeEventListener('scroll', updatePosition);
-      }
-      window.removeEventListener('scroll', updatePosition);
-      window.removeEventListener('resize', updatePosition);
-      viewport?.removeEventListener('resize', updatePosition);
-      viewport?.removeEventListener('scroll', updatePosition);
-    };
-  }, [desktopAvailableCap, desktopOpen, hasOptionAccessory, isMobile]);
+      setDesktopOpen(false);
+    },
+  });
 
   const selectedOption = useMemo(
     () => options.find((item) => item.value === value) ?? options[0],
