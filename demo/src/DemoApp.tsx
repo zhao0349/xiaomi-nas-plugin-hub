@@ -196,12 +196,8 @@ export const DemoApp: React.FC<DemoAppProps> = ({
     if (!manualCollapseRef.current) {
       setCollapsed(mql.matches);
     }
-    if (typeof mql.addEventListener === 'function') {
-      mql.addEventListener('change', handleChange);
-      return () => mql.removeEventListener('change', handleChange);
-    }
-    mql.addListener(handleChange);
-    return () => mql.removeListener(handleChange);
+    mql.addEventListener('change', handleChange);
+    return () => mql.removeEventListener('change', handleChange);
   }, []);
 
   useEffect(() => {

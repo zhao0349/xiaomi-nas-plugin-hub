@@ -274,6 +274,7 @@ export interface VerifyModalProps {
   triggerElementId?: string;
   initialReport?: MiCloudVerifyReport | null;
   onClose: () => void;
+  onLocateTask?: () => void;
   onOpenFailedItems?: (task: MiCloudTaskSummary) => void;
   onActionSubmitted: (msg: string) => void;
 }
@@ -296,6 +297,7 @@ export function VerifyModal({
   triggerElementId,
   initialReport = null,
   onClose,
+  onLocateTask,
   onOpenFailedItems,
   onActionSubmitted,
 }: VerifyModalProps) {
@@ -620,6 +622,7 @@ export function VerifyModal({
           <button
             type="button"
             className="hg-btn hg-btn-sm mcb-verify-failed-bridge-btn"
+            disabled={busy}
             onClick={() => onOpenFailedItems(task)}
             data-testid="mcb-verify-open-failed-btn"
           >
@@ -637,6 +640,7 @@ export function VerifyModal({
       title={`本地完整性校验：${task?.name || ''}`}
       subtitle="默认不自动覆盖本地已有文件；请核对本地与云端大小后手动确认补拉。"
       triggerElementId={triggerElementId ?? (task ? `mcb-verify-btn-${task.id}` : undefined)}
+      closeDisabled={busy}
       onClose={onClose}
       dialogTestId="mcb-verify-dialog"
       footer={
@@ -662,6 +666,17 @@ export function VerifyModal({
                     }`}
             </span>
             <div className="mcb-field-row">
+              {onLocateTask ? (
+                <button
+                  type="button"
+                  className="hg-btn"
+                  disabled={busy}
+                  onClick={onLocateTask}
+                  data-testid="mcb-verify-locate-task-btn"
+                >
+                  返回原任务
+                </button>
+              ) : null}
               <button type="button" className="hg-btn" onClick={onClose} disabled={busy}>
                 关闭
               </button>
