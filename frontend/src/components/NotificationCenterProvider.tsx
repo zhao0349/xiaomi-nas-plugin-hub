@@ -22,11 +22,13 @@ import {
   type NotificationPublishInput,
   type NotificationPublishResult,
   type NotificationSummary,
+  type ToastOptions,
+  type ToastTone,
 } from '../lib/notificationCenter';
 import { NotificationClient, type NotificationHeaderBuilder } from '../lib/notificationClient';
 import { ToastBanner } from './ToastBanner';
 
-export type { NotificationPublishResult };
+export type { NotificationPublishResult, ToastOptions, ToastTone };
 
 export interface NotificationCenterContextValue {
   notifications: NotificationItem[];
@@ -34,7 +36,7 @@ export interface NotificationCenterContextValue {
   panelOpen: boolean;
   setPanelOpen: React.Dispatch<React.SetStateAction<boolean>>;
   refresh: () => Promise<void>;
-  toast: (message: string) => void;
+  toast: (message: string, options?: ToastOptions) => void;
   announce: (message: string) => void;
   dismissToast: () => void;
   publish: (input: NotificationPublishInput) => Promise<NotificationPublishResult>;
@@ -45,6 +47,7 @@ export interface NotificationCenterContextValue {
   cancelHubBatchUpdate: () => Promise<boolean>;
   toastBannerId?: string;
   toastMessage: string | null;
+  toastTone: ToastTone;
   toastKey: number;
 }
 
@@ -107,8 +110,13 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
 
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [panelOpen, setPanelOpen] = useState<boolean>(false);
-  const [toastState, setToastState] = useState<{ message: string | null; key: number }>({
+  const [toastState, setToastState] = useState<{
+    message: string | null;
+    tone: ToastTone;
+    key: number;
+  }>({
     message: null,
+    tone: 'info',
     key: 0,
   });
   const [liveAnnouncement, setLiveAnnouncement] = useState<string>('');
@@ -162,11 +170,12 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
     setToastState((prev) => (prev.message === null ? prev : { ...prev, message: null }));
   }, []);
 
-  const toast = useCallback((message: string) => {
+  const toast = useCallback((message: string, options?: ToastOptions) => {
     const clean = String(message ?? '').trim();
     if (!clean) {
       return;
     }
+    const tone: ToastTone = options?.tone ?? 'info';
     announce(clean);
     if (typeof window !== 'undefined') {
       if (toastTimerRef.current !== null) {
@@ -186,7 +195,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       toastTimerRef.current = timerId;
       win.__hgToastTimer = timerId;
     }
-    setToastState((prev) => ({ message: clean, key: prev.key + 1 }));
+    setToastState((prev) => ({ message: clean, tone, key: prev.key + 1 }));
   }, [announce]);
 
   useEffect(() => {
@@ -354,7 +363,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
         return res.ok;
       }
       if (!res.ok) {
-        toast(res.error || '取消下载失败');
+        toast(res.error || '取消下载失败', { tone: 'error' });
         return false;
       }
       toast('已取消安装');
@@ -374,7 +383,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       return res.ok;
     }
     if (!res.ok) {
-      toast(res.error || '取消批量更新失败');
+      toast(res.error || '取消批量更新失败', { tone: 'error' });
       return false;
     }
     toast('已请求取消剩余批量更新');
@@ -403,6 +412,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       cancelHubBatchUpdate,
       toastBannerId: toastElementId,
       toastMessage: toastState.message,
+      toastTone: toastState.tone,
       toastKey: toastState.key,
     }),
     [
@@ -422,6 +432,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
       toastElementId,
       toastState.key,
       toastState.message,
+      toastState.tone,
     ],
   );
 
@@ -442,6 +453,7 @@ export const NotificationCenterProvider: React.FC<NotificationCenterProviderProp
           id={toastElementId}
           message={toastState.message}
           toastKey={toastState.key}
+          tone={toastState.tone}
           onDismiss={dismissToast}
         />
       ) : null}
@@ -459,6 +471,7 @@ export const NotificationToastHost: React.FC<{ id?: string }> = ({ id }) => {
       id={id ?? ctx.toastBannerId}
       message={ctx.toastMessage}
       toastKey={ctx.toastKey}
+      tone={ctx.toastTone}
       onDismiss={ctx.dismissToast}
     />
   );
@@ -485,10 +498,11 @@ export function useNotificationCenter(): NotificationCenterContextValue {
     cancelHubDownload: async () => false,
     cancelHubBatchUpdate: async () => false,
     toastMessage: null,
+    toastTone: 'info',
     toastKey: 0,
   };
 }
 
-export function useToast(): (message: string) => void {
+export function useToast(): (message: string, options?: ToastOptions) => void {
   return useNotificationCenter().toast;
 }

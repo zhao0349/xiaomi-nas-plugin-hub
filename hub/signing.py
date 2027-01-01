@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import zipfile
 import zlib
@@ -18,27 +19,61 @@ MAX_EXPANDED_BYTES = 192 * 1024 * 1024
 MAX_BUNDLE_FILES = 5000
 DETERMINISTIC_ZIP_TIME = (2026, 9, 2, 0, 0, 0)
 
+# Keep in parity with scripts/download_plugin_sdk.py (which runs standalone outside a checkout).
+if os.name == "nt":
+    OPENSSL_CANDIDATES = (
+        r"C:\Program Files\Git\usr\bin\openssl.exe",
+        r"C:\Program Files\Git\ucrt64\bin\openssl.exe",
+        r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
+    )
+elif sys.platform == "darwin":
+    # Prefer Homebrew OpenSSL over the system's LibreSSL when PATH is incomplete.
+    OPENSSL_CANDIDATES = (
+        "/opt/homebrew/bin/openssl",
+        "/opt/homebrew/opt/openssl@3/bin/openssl",
+        "/usr/local/opt/openssl@3/bin/openssl",
+        "/usr/local/bin/openssl",
+        "/usr/bin/openssl",
+    )
+else:
+    OPENSSL_CANDIDATES = ("/usr/bin/openssl", "/usr/local/bin/openssl", "/bin/openssl", "/usr/sbin/openssl")
+
 
 class SignatureError(RuntimeError):
     """Raised when bundle or catalog verification fails."""
 
 
+def _fallback_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        # The path was already resolved. Reject any new link at the target.
+        info = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or not os.access(path, os.X_OK):
+        return None
+    if os.name == "posix" and (
+        info.st_uid not in (0, os.getuid()) or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+    ):
+        return None
+    return info.st_dev, info.st_ino
+
+
 def find_openssl() -> str:
-    found = shutil.which("openssl")
+    found = shutil.which("openssl", path=os.environ.get("PATH", ""))
     if found:
         return found
-    candidates = [
-        Path("/usr/bin/openssl"),
-        Path("/usr/local/bin/openssl"),
-        Path("/bin/openssl"),
-        Path("/usr/sbin/openssl"),
-        Path(r"C:\Program Files\Git\usr\bin\openssl.exe"),
-        Path(r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe"),
-    ]
-    for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate)
-    raise SignatureError("openssl executable not found in PATH")
+    for candidate in OPENSSL_CANDIDATES:
+        try:
+            # Check and use the same target even for alternatives and Homebrew links.
+            path = Path(candidate).resolve(strict=True)
+        except (OSError, RuntimeError):  # Missing, inaccessible or cyclic link.
+            continue
+        if _fallback_identity(path) is not None:
+            return str(path)
+    raise SignatureError(
+        "openssl executable not found; check the installation location and file permissions, "
+        "or add a trusted OpenSSL directory to PATH"
+    )
 
 
 def sha256_digest(path: Path) -> str:

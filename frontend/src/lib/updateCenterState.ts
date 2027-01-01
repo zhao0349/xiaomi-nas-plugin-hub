@@ -205,6 +205,75 @@ export function defaultSelectedTargets(pendingUpdates: ReadonlyArray<UnifiedUpda
     .map((entry) => entry.item.targetKey);
 }
 
+export type FocusedBatchVerificationState = 'idle' | 'checking' | 'verified' | 'unverified';
+export type FocusedBatchMatchStatus = 'none' | 'checking' | 'unverified' | 'matched' | 'stale';
+
+export function resolveFocusedBatchStatus(
+  snapshot: UpdateCenterSnapshot | null | undefined,
+  focusedBatchId: string | null | undefined,
+  verificationState: FocusedBatchVerificationState = 'verified',
+): FocusedBatchMatchStatus {
+  const targetId = focusedBatchId?.trim();
+  if (!targetId) {
+    return 'none';
+  }
+  if (verificationState === 'checking') {
+    return 'checking';
+  }
+  if (verificationState === 'unverified') {
+    return 'unverified';
+  }
+  if (!snapshot) {
+    return verificationState === 'idle' ? 'unverified' : 'none';
+  }
+  const currentBatchId = snapshot.batch?.batchId?.trim() || '';
+  return currentBatchId === targetId ? 'matched' : 'stale';
+}
+
+export function collectRetryableBatchTargets(
+  snapshot: UpdateCenterSnapshot | null | undefined,
+  expectedBatchId?: string | null,
+): string[] {
+  const batch = snapshot?.batch;
+  if (!snapshot || !batch || batch.items.length === 0) {
+    return [];
+  }
+  const normalizedExpected = expectedBatchId?.trim();
+  if (normalizedExpected && batch.batchId?.trim() !== normalizedExpected) {
+    return [];
+  }
+  const { pendingUpdates } = partitionUpdateItems(snapshot);
+  const eligibleByKey = new Map<string, UnifiedUpdateEntry>();
+  for (const entry of pendingUpdates) {
+    if (entry.item.eligible && !entry.item.ignored) {
+      eligibleByKey.set(entry.item.targetKey, entry);
+    }
+  }
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  for (const item of batch.items) {
+    if (item.status !== 'failed' && item.status !== 'interrupted') {
+      continue;
+    }
+    if (seen.has(item.targetKey) || !eligibleByKey.has(item.targetKey)) {
+      continue;
+    }
+    seen.add(item.targetKey);
+    candidates.push(item.targetKey);
+  }
+  const includesHub = seen.has('hub');
+  return candidates.filter((key) => {
+    const entry = eligibleByKey.get(key);
+    if (!entry) {
+      return false;
+    }
+    if (entry.kind === 'plugin' && entry.item.requiresHubUpgrade && !includesHub) {
+      return false;
+    }
+    return true;
+  });
+}
+
 export function formatIgnoreRuleLabel(rule: UpdateIgnoreRule | null | undefined): string {
   if (!rule) {
     return '';
