@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -68,10 +69,59 @@ auth, exif, paths, xmp, audio_meta, ledger, gallery, recorder, mipush, service, 
 from hub.security import DataPoolSandbox, SecurityBoundaryError  # noqa: E402
 
 
+class _FastSqliteCursor(sqlite3.Cursor):
+    def execute(self, sql: str, *args: Any, **kwargs: Any):
+        if sql.strip().upper() == "PRAGMA SYNCHRONOUS=NORMAL;":
+            return super().execute("PRAGMA synchronous=OFF;", *args, **kwargs)
+        return super().execute(sql, *args, **kwargs)
+
+
+class _FastSqliteConnection(sqlite3.Connection):
+    def cursor(self, factory: Any = _FastSqliteCursor):
+        return super().cursor(factory)
+
+
+class _FastSqliteModuleProxy:
+    def __init__(self, real_mod: Any) -> None:
+        self._real = real_mod
+
+    def connect(self, *args: Any, **kwargs: Any):
+        kwargs.setdefault("factory", _FastSqliteConnection)
+        return self._real.connect(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
 @contextlib.contextmanager
-def _isolated_micloud_fixture(client_factory, *, aid="fixture", user_id="100", **service_options):
+def _fast_sqlite_ledgers():
+    """Temporarily set PRAGMA synchronous=OFF on newly opened test ledgers and restore on exit."""
+    with mock.patch.object(ledger, "sqlite3", _FastSqliteModuleProxy(ledger.sqlite3)):
+        yield
+
+
+def _setup_fast_sqlite_ledgers(
+    test_case: unittest.TestCase,
+    *,
+    real_durability_tests: frozenset[str] = frozenset(),
+) -> None:
+    """Enable _fast_sqlite_ledgers() for test_case unless the current test requires real durability."""
+    if test_case._testMethodName not in real_durability_tests:
+        ctx = _fast_sqlite_ledgers()
+        ctx.__enter__()
+        test_case.addCleanup(ctx.__exit__, None, None, None)
+
+
+@contextlib.contextmanager
+def _isolated_micloud_fixture(
+    client_factory, *, aid="fixture", user_id="100", fast_sqlite: bool = True, **service_options
+):
     """Offline service, synthetic account, and data pool with deterministic cleanup."""
-    with tempfile.TemporaryDirectory() as tmp:
+    service_options.setdefault("retry_backoff_sec", 0.0)
+    with contextlib.ExitStack() as stack:
+        if fast_sqlite:
+            stack.enter_context(_fast_sqlite_ledgers())
+        tmp = stack.enter_context(tempfile.TemporaryDirectory())
         root = Path(tmp)
         pool = root / "pool0"
         data = pool / "u100" / "data"
@@ -748,9 +798,12 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
 
     def test_ledger_uses_delete_journal_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            db = ledger.AccountLedger(Path(tmp) / "acct.db")
+            tmp_path = Path(tmp)
+            # Production default (no test patch active): DELETE + synchronous=NORMAL (1).
+            db = ledger.AccountLedger(tmp_path / "acct.db")
             try:
                 self.assertEqual(db.journal_mode(), "delete")
+                self.assertEqual(int(db._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
                 self.assertEqual(db.get_cursor("t1", "1"), "0")
                 self.assertEqual(db.get_cursor("t1", "1000"), "0")
                 db.set_cursor("t1", "1", "42")
@@ -765,6 +818,31 @@ class MiCloudBackupAuthPathsExifLedgerTest(unittest.TestCase):
                 self.assertTrue(db.is_item_synced("t1", "i1"))
             finally:
                 db.close()
+
+            # Scoped test-only fast SQLite patch sets synchronous=OFF (0) and restores NORMAL (1) on exit.
+            with _fast_sqlite_ledgers():
+                fast_db = ledger.AccountLedger(tmp_path / "fast.db")
+                try:
+                    self.assertEqual(fast_db.journal_mode(), "delete")
+                    self.assertEqual(int(fast_db._conn.execute("PRAGMA synchronous;").fetchone()[0]), 0)
+                finally:
+                    fast_db.close()
+
+            restored_db = ledger.AccountLedger(tmp_path / "restored.db")
+            try:
+                self.assertEqual(int(restored_db._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
+            finally:
+                restored_db.close()
+
+            # Also restores cleanly when an exception unwinds the context.
+            with self.assertRaises(RuntimeError):
+                with _fast_sqlite_ledgers():
+                    raise RuntimeError("boom")
+            after_exc_db = ledger.AccountLedger(tmp_path / "after_exc.db")
+            try:
+                self.assertEqual(int(after_exc_db._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
+            finally:
+                after_exc_db.close()
 
 
 class _FakeMiCloudClient(auth.MiCloudClient):
@@ -842,6 +920,15 @@ class _FakeMiCloudClient(auth.MiCloudClient):
 
 
 class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
+    _REAL_DURABILITY_TESTS = frozenset({
+        "test_restart_reconciles_only_stale_running_history_after_process_exit",
+        "test_cloud_probe_round_robin_survives_ledger_reopen",
+    })
+
+    def setUp(self) -> None:
+        super().setUp()
+        _setup_fast_sqlite_ledgers(self, real_durability_tests=self._REAL_DURABILITY_TESTS)
+
     def test_pending_rebuild_primary_does_not_update_its_existing_companion(self):
         for kind, side_name, option in (
             ("gallery", "file.jpg.xmp", "xmpSidecar"),
@@ -1323,6 +1410,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             svc = service.MiCloudBackupService(
                 root / "state", DataPoolSandbox(root / "pool", "u10001", require_mount=False),
                 client_factory=lambda s, cb: Client(s, cb, "", {}), start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             cleanup.callback(svc.close)
             creds = {"userId": "123456", "passToken": "fixture"}
@@ -1670,6 +1758,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             sandbox = DataPoolSandbox(root / "pool0", "u100", require_mount=False)
             svc = service.MiCloudBackupService(
                 root / "state", sandbox, client_factory=lambda *_: client, start_scheduler=False,
+                retry_backoff_sec=0.0,
             )
             def finish_check_after_shutdown() -> dict[str, int]:
                 self.assertTrue(svc.close())
@@ -1691,7 +1780,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             root = Path(tmp)
             sandbox = DataPoolSandbox(root / "pool0", "u100", require_mount=False)
             factory = mock.Mock()
-            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=factory, start_scheduler=False)
+            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=factory, start_scheduler=False, retry_backoff_sec=0.0)
             svc._accounts_meta["acct"] = {"userId": "123", "status": "ok"}
             svc._sessions["acct"] = {"userId": "123"}
             svc._tasks["t"] = {"accountId": "acct", "realtimeEnabled": True}
@@ -1833,7 +1922,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                     resumed.close()
 
     def test_restart_reconciles_only_stale_running_history_after_process_exit(self) -> None:
-        with _isolated_micloud_fixture(lambda *_: None) as (original, root, data, aid):
+        with _isolated_micloud_fixture(lambda *_: None, fast_sqlite=False) as (original, root, data, aid):
             original._tasks["fixture-task"] = {"lastRunAt": 123, "lastRunStatus": "succeeded"}
             original._save_config_locked()
             original.close()
@@ -1857,9 +1946,11 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             resumed = service.MiCloudBackupService(
                 root / "state", DataPoolSandbox(root / "pool0", "u100", require_mount=False),
                 client_factory=lambda *_: None, start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 book = resumed._get_ledger(aid)
+                self.assertEqual(int(book._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
                 runs = book.list_runs(task_id="fixture-task")
                 self.assertEqual([r["runId"] for r in runs], ["unfinished", "completed"])
                 self.assertEqual(runs[0]["status"], "interrupted")
@@ -2531,7 +2622,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             pool = root / "pool0"
             (pool / "u10001" / "data" / "Mi").mkdir(parents=True)
             sandbox = DataPoolSandbox(pool, "u10001", require_mount=False)
-            svc = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False)
+            svc = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False, retry_backoff_sec=0.0)
             probes: list[str] = []
             fail_at = ""
             error_code = "NETWORK_ERROR"
@@ -2550,6 +2641,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             task = {"id": "synthetic", "targetDir": "/nas/pool0/u10001/data/Mi"}
             acc = ledger.AccountLedger(db)
             try:
+                self.assertEqual(int(acc._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
                 for i in range(51):
                     iid = f"item{i:03d}"
                     acc.record_synced_item(task_id="synthetic", item_id=iid, album_id="1", is_shared=False,
@@ -4472,6 +4564,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
                 realtime_debounce_sec=0.05,
                 realtime_listener_factory=_make_listener,
                 notification_reporter=notifier,
+                retry_backoff_sec=0.0,
             )
             try:
                 acct = svc.import_credentials({"userId": "100001234", "passToken": "pt", "serviceToken": "st"})["account"]
@@ -4851,6 +4944,14 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
 
 
 class MiCloudBackupRecorderTest(unittest.TestCase):
+    _REAL_DURABILITY_TESTS = frozenset({
+        "test_run_history_limit_validation_pruning_and_persistence",
+    })
+
+    def setUp(self) -> None:
+        super().setUp()
+        _setup_fast_sqlite_ledgers(self, real_durability_tests=self._REAL_DURABILITY_TESTS)
+
     def test_recorder_parser_paths_sidecar_whitelist_and_id3_guard(self) -> None:
         # 1. Official right-to-left parsing, xx@ stripping, contact/phone extraction, extraInfo whitelist
         raw_call = {
@@ -5536,7 +5637,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             data.mkdir(parents=True)
             sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
             svc = service.MiCloudBackupService(root / "state", sandbox,
-                client_factory=lambda *_a: Client(), start_scheduler=False, start_realtime=False)
+                client_factory=lambda *_a: Client(), start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)
             try:
                 aid = "acct_namespace"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "fixture", "status": "ok"}
@@ -5672,7 +5773,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             target.mkdir(parents=True)
             sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
             svc = service.MiCloudBackupService(root / "state", sandbox,
-                client_factory=lambda *_a: Client(), start_scheduler=False, start_realtime=False)
+                client_factory=lambda *_a: Client(), start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)
             try:
                 aid = "acct_legacy"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "fixture", "status": "ok"}
@@ -5844,7 +5945,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
 
                 sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
                 svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: Client(),
-                                                   start_scheduler=False, start_realtime=False)
+                                                   start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)
                 try:
                     aid = "acct_legacy"
                     svc._accounts_meta[aid] = {"userId": "100", "nickname": "fixture", "status": "ok"}
@@ -6132,6 +6233,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     client_factory=lambda _s, _cb: _FakeDriveClient(),  # type: ignore[arg-type,return-value]
                     start_scheduler=False,
                     start_realtime=False,
+                    retry_backoff_sec=0.0,
                 )
                 try:
                     aid = "acct_drv"
@@ -6257,6 +6359,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda _s, _cb: _FakeClient(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_drv2"
@@ -6438,6 +6541,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 sandbox,
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_rt"
@@ -6562,6 +6666,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     client_factory=lambda _s, _cb: _CollisionClient(),  # type: ignore[arg-type,return-value]
                     start_scheduler=False,
                     start_realtime=False,
+                    retry_backoff_sec=0.0,
                 )
                 try:
                     aid = "acct_col"
@@ -6714,6 +6819,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda _s, _cb: _MiscClient(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_misc"
@@ -6955,6 +7061,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 root / "state", sandbox,
                 client_factory=lambda *_a: _DeltaClient(),
                 start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_delta"
@@ -7185,6 +7292,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 root / "state", sandbox,
                 client_factory=lambda *_a: _EdgeClient(),
                 start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_edge"
@@ -7453,6 +7561,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 root / "state", sandbox,
                 client_factory=lambda *_a: _MigrationClient(),
                 start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_mig"
@@ -7664,7 +7773,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             data_dir.mkdir(parents=True)
             sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
             client = _NoteClient()
-            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: client, start_scheduler=False, start_realtime=False)  # type: ignore[arg-type,return-value]
+            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: client, start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)  # type: ignore[arg-type,return-value]
             try:
                 aid = "acct_note_shared"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "Note", "status": "ok"}
@@ -7899,6 +8008,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda _s, _cb: _FakeNoteClient(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_note"
@@ -8189,6 +8299,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda _s, _cb: _FakeContactClient(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_ct"
@@ -8411,6 +8522,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda _s, _cb: _FakeSmsCallClient(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_sc"
@@ -8716,6 +8828,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda *_a: _Client(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 for aid in ("acct_a", "acct_b"):
@@ -9101,6 +9214,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda *_a: _Client(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_n2"
@@ -9325,6 +9439,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda *_a: _CollClient(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_c5"
@@ -9664,6 +9779,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=lambda *_a: _Client(),  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_sc2"
@@ -9769,7 +9885,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             (pool_mount / "u100" / "data").mkdir(parents=True)
             sandbox = DataPoolSandbox(pool_mount, "u100", require_mount=False)
             svc = service.MiCloudBackupService(
-                root / "state", sandbox, start_scheduler=False, start_realtime=False
+                root / "state", sandbox, start_scheduler=False, start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_demo"
@@ -9887,6 +10004,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 client_factory=_factory,  # type: ignore[arg-type,return-value]
                 start_scheduler=False,
                 start_realtime=False,
+                retry_backoff_sec=0.0,
             )
             try:
                 aid = "acct_r4"
@@ -10127,7 +10245,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                         return 200, {"code": 0, "data": {"watermark": {"syncTag": "", "syncSmsTag": ""}, "entries": []}}
                     return 404, {"code": 404}
 
-            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: _SmsClient(), start_scheduler=False, start_realtime=False)  # type: ignore[arg-type,return-value]
+            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: _SmsClient(), start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)  # type: ignore[arg-type,return-value]
             try:
                 aid = "acct_sr4"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "sr4", "status": "ok"}
@@ -10294,7 +10412,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             data_dir = pool / "u100" / "data"
             data_dir.mkdir(parents=True)
             sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
-            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: _NoteClient(), start_scheduler=False, start_realtime=False)  # type: ignore[arg-type,return-value]
+            svc = service.MiCloudBackupService(root / "state", sandbox, client_factory=lambda *_a: _NoteClient(), start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)  # type: ignore[arg-type,return-value]
             try:
                 aid = "acct_nr4"
                 svc._accounts_meta[aid] = {"userId": "100", "nickname": "nr4", "status": "ok"}
@@ -10403,7 +10521,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             pool = root / "pool0"
             (pool / "u100" / "data").mkdir(parents=True)
             sandbox = DataPoolSandbox(pool, "u100", require_ready=True, require_mount=False)
-            svc = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False, start_realtime=False)
+            svc = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)
             try:
                 self.assertEqual(svc.get_state()["runHistoryLimit"], 30)
                 for bad in (0, 20, 40, 200, "30", True, None):
@@ -10417,6 +10535,8 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc._save_config_locked()
                 l1 = svc._get_ledger("acct_a1")
                 l2 = svc._get_ledger("acct_a2")
+                self.assertEqual(int(l1._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
+                self.assertEqual(int(l2._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
                 base_ts = 1700000000
                 for idx in range(60):
                     aid = "acct_a1" if idx % 2 == 0 else "acct_a2"
@@ -10474,8 +10594,9 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 svc.close()
 
             # Persistence across service reload
-            svc2 = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False, start_realtime=False)
+            svc2 = service.MiCloudBackupService(root / "state", sandbox, start_scheduler=False, start_realtime=False, retry_backoff_sec=0.0)
             try:
+                self.assertEqual(int(svc2._get_ledger("acct_a1")._conn.execute("PRAGMA synchronous;").fetchone()[0]), 1)
                 self.assertEqual(svc2.get_state()["runHistoryLimit"], 30)
                 self.assertEqual(len(svc2.get_state()["recentRuns"]), 30)
 

@@ -39,6 +39,12 @@ export function deviceDate(ms: number, zone: string | null | undefined, offset: 
   return new Date(ms + offset * 60_000).toISOString().slice(0, 10);
 }
 
+const VALID_CLOCK_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/;
+
+export function isValidClockTime(value: string): boolean {
+  return VALID_CLOCK_TIME_RE.test(value);
+}
+
 export function formatDeviceClockTime(
   ms: number,
   deviceTimeZone?: string | null,
