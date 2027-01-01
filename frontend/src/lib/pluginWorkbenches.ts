@@ -740,10 +740,44 @@ export interface DockerImageItem {
   inUse: boolean;
 }
 
+export type DockerComposeStackStatus = 'running' | 'partial' | 'stopped' | 'empty';
+
+export interface DockerComposeStackContainerSummary {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  statusText: string;
+  ports: string;
+}
+
+export interface DockerComposeEnvEntry {
+  key: string;
+  value: string;
+  secret: boolean;
+  masked: boolean;
+}
+
 export interface DockerComposeStackItem {
   name: string;
   updatedAt: number;
   pendingUpdate?: boolean;
+  status?: DockerComposeStackStatus;
+  serviceCount?: number;
+  runningCount?: number;
+  totalCount?: number;
+  hasEnv?: boolean;
+  envCount?: number;
+  containers?: DockerComposeStackContainerSummary[];
+}
+
+export interface DockerComposeStackDetail {
+  stack: DockerComposeStackItem;
+  yaml: string;
+  hasSourceYaml: boolean;
+  pendingUpdate: boolean;
+  candidateYaml?: string;
+  env: DockerComposeEnvEntry[];
 }
 
 export interface DockerUnconfirmedComposeDeploymentItem {
@@ -813,7 +847,7 @@ export interface DockerHostPrivilegeFinding {
 }
 
 export interface DockerHostPrivilegeConfirmPayload {
-  actionKind: 'compose_up' | 'compose_engine_install';
+  actionKind: 'compose_up' | 'compose_pull' | 'compose_engine_install';
   message: string;
   warning: string;
   findings: DockerHostPrivilegeFinding[];
@@ -1132,7 +1166,7 @@ function normalizeDockerFindingsList(rawFindings: unknown): DockerHostPrivilegeF
 
 export function parseHostPrivilegeConfirmPayload(
   raw: unknown,
-  fallbackActionKind: 'compose_up' | 'compose_engine_install',
+  fallbackActionKind: 'compose_up' | 'compose_pull' | 'compose_engine_install',
 ): DockerHostPrivilegeConfirmPayload | null {
   if (!raw || typeof raw !== 'object') {
     return null;
@@ -1142,7 +1176,9 @@ export function parseHostPrivilegeConfirmPayload(
     return null;
   }
   const actionKind =
-    obj.actionKind === 'compose_engine_install' || obj.actionKind === 'compose_up'
+    obj.actionKind === 'compose_engine_install' ||
+    obj.actionKind === 'compose_up' ||
+    obj.actionKind === 'compose_pull'
       ? obj.actionKind
       : fallbackActionKind;
   const findings = normalizeDockerFindingsList(obj.findings);
@@ -1328,6 +1364,81 @@ export function normalizeDockerComposeEnginePayload(
   };
 }
 
+function normalizeDockerComposeStackItem(raw: Record<string, unknown>): DockerComposeStackItem {
+  const updatedAt = Number(raw.updatedAt ?? 0);
+  const rawStatus = String(raw.status ?? '').trim().toLowerCase();
+  const status: DockerComposeStackStatus =
+    rawStatus === 'running' || rawStatus === 'partial' || rawStatus === 'stopped' || rawStatus === 'empty'
+      ? rawStatus
+      : 'empty';
+  const serviceCount = Number(raw.serviceCount ?? 0);
+  const runningCount = Number(raw.runningCount ?? 0);
+  const totalCount = Number(raw.totalCount ?? 0);
+  const envCount = Number(raw.envCount ?? 0);
+  const containers: DockerComposeStackContainerSummary[] = Array.isArray(raw.containers)
+    ? raw.containers
+        .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+        .map((c) => ({
+          id: String(c.id ?? ''),
+          name: String(c.name ?? ''),
+          image: String(c.image ?? ''),
+          state: String(c.state ?? 'exited'),
+          statusText: String(c.statusText ?? ''),
+          ports: String(c.ports ?? '-'),
+        }))
+        .filter((c) => Boolean(c.name || c.id))
+    : [];
+  const entry: DockerComposeStackItem = {
+    name: String(raw.name ?? ''),
+    updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
+    status,
+    serviceCount: Number.isFinite(serviceCount) && serviceCount >= 0 ? serviceCount : 0,
+    runningCount: Number.isFinite(runningCount) && runningCount >= 0 ? runningCount : 0,
+    totalCount: Number.isFinite(totalCount) && totalCount >= 0 ? totalCount : containers.length,
+    hasEnv: Boolean(raw.hasEnv || envCount > 0),
+    envCount: Number.isFinite(envCount) && envCount >= 0 ? envCount : 0,
+    containers,
+  };
+  if (raw.pendingUpdate === true) {
+    entry.pendingUpdate = true;
+  }
+  return entry;
+}
+
+export function normalizeDockerComposeStackDetail(raw: unknown): DockerComposeStackDetail | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const stackObj = obj.stack && typeof obj.stack === 'object' ? (obj.stack as Record<string, unknown>) : null;
+  if (!stackObj) {
+    return null;
+  }
+  const stack = normalizeDockerComposeStackItem(stackObj);
+  if (!stack.name) {
+    return null;
+  }
+  const env: DockerComposeEnvEntry[] = Array.isArray(obj.env)
+    ? obj.env
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+        .map((item) => ({
+          key: String(item.key ?? ''),
+          value: String(item.value ?? ''),
+          secret: Boolean(item.secret),
+          masked: Boolean(item.masked),
+        }))
+        .filter((item) => Boolean(item.key))
+    : [];
+  return {
+    stack,
+    yaml: typeof obj.yaml === 'string' ? obj.yaml : '',
+    hasSourceYaml: Boolean(obj.hasSourceYaml),
+    pendingUpdate: Boolean(obj.pendingUpdate),
+    candidateYaml: typeof obj.candidateYaml === 'string' ? obj.candidateYaml : undefined,
+    env,
+  };
+}
+
 export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSnapshot | null {
   if (!data || typeof data !== 'object') {
     return null;
@@ -1401,17 +1512,7 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
   const composeStacks: DockerComposeStackItem[] = Array.isArray(obj.composeStacks)
     ? obj.composeStacks
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-        .map((raw) => {
-          const updatedAt = Number(raw.updatedAt ?? 0);
-          const entry: DockerComposeStackItem = {
-            name: String(raw.name ?? ''),
-            updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
-          };
-          if (raw.pendingUpdate === true) {
-            entry.pendingUpdate = true;
-          }
-          return entry;
-        })
+        .map((raw) => normalizeDockerComposeStackItem(raw))
         .filter((s) => Boolean(s.name))
     : [];
   const unconfirmedComposeDeployments: DockerUnconfirmedComposeDeploymentItem[] = Array.isArray(
@@ -1670,7 +1771,71 @@ export function sortDockerImages(
 // ============================================================================
 
 export const PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE =
-  '单向非破坏增量备份：Windows 本机删文件、磁盘离线或撤销授权均不会删除 NAS 上已提交的历史备份。需恢复文件时，可直接通过小米 NAS 客户端或局域网 SMB 打开对应 NAS 目标目录按原目录结构复制取回。';
+  '单向非破坏增量备份：Windows 本机删文件、磁盘离线或撤销授权均不会删除 NAS 上已提交的历史备份。开启历史版本后，可在下方任务卡片中直接点击「浏览与恢复」查看历史版本与已删除文件并下载或恢复到 NAS 目录，也可通过小米 NAS 客户端或局域网 SMB 访问。';
+
+export type PcBackupRetentionMode = 'off' | 'count' | 'days';
+
+export interface PcBackupRetentionPolicy {
+  mode: PcBackupRetentionMode;
+  maxVersions: number;
+  retentionDays: number;
+}
+
+export const DEFAULT_PCBACKUP_RETENTION_POLICY: PcBackupRetentionPolicy = {
+  mode: 'off',
+  maxVersions: 10,
+  retentionDays: 30,
+};
+
+export const PCBACKUP_RETENTION_MODE_OPTIONS: readonly AdaptivePickerOption<PcBackupRetentionMode>[] = [
+  { value: 'off', label: '关闭历史版本', description: '默认关闭；仅保留最新镜像，不额外归档修改前版本（停用时不会清理已有历史）' },
+  { value: 'count', label: '按版本数量保留', description: '每个文件保留最近 N 个历史版本' },
+  { value: 'days', label: '按保留天数保留', description: '自动保留最近 N 天内的所有历史版本' },
+];
+
+export function formatPcBackupRetentionLabel(policy?: PcBackupRetentionPolicy | null): string {
+  if (!policy || policy.mode === 'off') {
+    return '未开启历史版本';
+  }
+  if (policy.mode === 'count') {
+    return `保留最近 ${Math.max(1, Math.round(policy.maxVersions || 10))} 个历史版本`;
+  }
+  return `保留 ${Math.max(1, Math.round(policy.retentionDays || 30))} 天内历史版本`;
+}
+
+export interface PcBackupBrowseEntry {
+  name: string;
+  relPath: string;
+  kind: 'dir' | 'file';
+  deleted: boolean;
+  size: number;
+  mtime: number;
+  versionCount: number;
+  latestVersionId?: string | null;
+}
+
+export interface PcBackupFileVersionItem {
+  versionId: string;
+  generation: number;
+  archivedAt: number;
+  size: number;
+  sha256: string;
+  reason: 'modified' | 'deleted' | 'pre_restore' | string;
+  available: boolean;
+}
+
+export interface PcBackupFileVersionsResponse {
+  ok?: boolean;
+  jobId: string;
+  relPath: string;
+  current: {
+    exists: boolean;
+    size: number;
+    mtime: number;
+    sha256: string;
+  };
+  versions: PcBackupFileVersionItem[];
+}
 
 export interface PcBackupAuthorizedSource {
   sourceId: string;
@@ -1752,6 +1917,11 @@ export interface PcBackupJobItem {
   nasTargetPath: string;
   schedule?: WebdavSchedule;
   scheduleLabel: string;
+  retentionPolicy?: PcBackupRetentionPolicy | null;
+  retentionLabel?: string;
+  versionArchiveBytes?: number;
+  versionArchiveBytesText?: string;
+  versionArchiveCount?: number;
   addedFiles: number;
   modifiedFiles: number;
   unchangedFiles: number;
@@ -2200,6 +2370,655 @@ export function hasActiveDownloadTasks(tasks: readonly Pick<DownloadTaskItem, 's
   );
 }
 
+export const MAX_DOWNLOAD_BATCH_ITEMS = 50;
+export const DOWNLOAD_URI_SUBMIT_CHUNK_SIZE = 3;
+export const DOWNLOAD_TORRENT_SUBMIT_CHUNK_SIZE = 2;
+
+export type DownloadTaskSortBy = 'default' | 'name' | 'progress' | 'size' | 'status';
+export type DownloadTaskSortDirection = 'asc' | 'desc';
+export type DownloadSpeedMode = 'default' | 'alternative' | 'unknown';
+export type DownloadScheduledSpeedMode = 'default' | 'alternative';
+export type DownloadSpeedScheduleSyncStatus = 'synced' | 'pending' | 'error';
+
+export interface DownloadSpeedLimits {
+  downloadLimitMib: number;
+  uploadLimitMib: number;
+}
+
+export interface DownloadSpeedScheduleWindow {
+  day: number;
+  startHour: number;
+  endHour: number;
+}
+
+export interface DownloadSpeedSchedule {
+  enabled: boolean;
+  altDownloadLimitMib: number;
+  altUploadLimitMib: number;
+  windows: DownloadSpeedScheduleWindow[];
+}
+
+export interface DownloadSpeedStatusSnapshot {
+  downloadLimitMib: number;
+  uploadLimitMib: number;
+  speedSchedule: DownloadSpeedSchedule;
+  activeSpeedMode: DownloadSpeedMode;
+  effectiveSpeedLimits: DownloadSpeedLimits | null;
+  scheduledSpeedMode: DownloadScheduledSpeedMode;
+  scheduledSpeedLimits: DownloadSpeedLimits;
+  speedScheduleSyncStatus: DownloadSpeedScheduleSyncStatus;
+  speedScheduleError: string | null;
+}
+
+export interface DownloadSpeedStatusPayloadLike {
+  speedLimits?: {
+    downloadLimitMib?: number;
+    uploadLimitMib?: number;
+  };
+  speedSchedule?: unknown;
+  activeSpeedMode?: unknown;
+  effectiveSpeedLimits?: {
+    downloadLimitMib?: number;
+    uploadLimitMib?: number;
+  } | null;
+  scheduledSpeedMode?: unknown;
+  scheduledSpeedLimits?: {
+    downloadLimitMib?: number;
+    uploadLimitMib?: number;
+  };
+  speedScheduleSyncStatus?: unknown;
+  speedScheduleError?: unknown;
+}
+
+export function createInitialDownloadSpeedStatus(
+  defaultDownloadMib: number,
+  defaultUploadMib: number,
+): DownloadSpeedStatusSnapshot {
+  const defaultLimits = {
+    downloadLimitMib: defaultDownloadMib,
+    uploadLimitMib: defaultUploadMib,
+  };
+  return {
+    downloadLimitMib: defaultDownloadMib,
+    uploadLimitMib: defaultUploadMib,
+    speedSchedule: normalizeDownloadSpeedSchedule(null, defaultDownloadMib, defaultUploadMib),
+    activeSpeedMode: 'default',
+    effectiveSpeedLimits: { ...defaultLimits },
+    scheduledSpeedMode: 'default',
+    scheduledSpeedLimits: { ...defaultLimits },
+    speedScheduleSyncStatus: 'synced',
+    speedScheduleError: null,
+  };
+}
+
+export function mergeDownloadSpeedStatusSnapshot(
+  prev: DownloadSpeedStatusSnapshot,
+  payload: DownloadSpeedStatusPayloadLike | null | undefined,
+): DownloadSpeedStatusSnapshot {
+  if (!payload || typeof payload !== 'object') {
+    return prev;
+  }
+  const downloadLimitMib =
+    typeof payload.speedLimits?.downloadLimitMib === 'number' && Number.isFinite(payload.speedLimits.downloadLimitMib)
+      ? payload.speedLimits.downloadLimitMib
+      : prev.downloadLimitMib;
+  const uploadLimitMib =
+    typeof payload.speedLimits?.uploadLimitMib === 'number' && Number.isFinite(payload.speedLimits.uploadLimitMib)
+      ? payload.speedLimits.uploadLimitMib
+      : prev.uploadLimitMib;
+  const speedSchedule =
+    payload.speedSchedule !== undefined
+      ? normalizeDownloadSpeedSchedule(payload.speedSchedule, downloadLimitMib, uploadLimitMib)
+      : prev.speedSchedule;
+  const activeSpeedMode: DownloadSpeedMode =
+    payload.activeSpeedMode === 'alternative' ||
+    payload.activeSpeedMode === 'default' ||
+    payload.activeSpeedMode === 'unknown'
+      ? payload.activeSpeedMode
+      : prev.activeSpeedMode;
+  const fallbackEffective: DownloadSpeedLimits =
+    activeSpeedMode === 'alternative' && speedSchedule.enabled
+      ? {
+          downloadLimitMib: speedSchedule.altDownloadLimitMib,
+          uploadLimitMib: speedSchedule.altUploadLimitMib,
+        }
+      : { downloadLimitMib, uploadLimitMib };
+  let effectiveSpeedLimits: DownloadSpeedLimits | null;
+  if (payload.effectiveSpeedLimits === null || activeSpeedMode === 'unknown') {
+    effectiveSpeedLimits = null;
+  } else if (
+    payload.effectiveSpeedLimits &&
+    typeof payload.effectiveSpeedLimits === 'object'
+  ) {
+    effectiveSpeedLimits = {
+      downloadLimitMib:
+        typeof payload.effectiveSpeedLimits.downloadLimitMib === 'number' &&
+        Number.isFinite(payload.effectiveSpeedLimits.downloadLimitMib)
+          ? payload.effectiveSpeedLimits.downloadLimitMib
+          : fallbackEffective.downloadLimitMib,
+      uploadLimitMib:
+        typeof payload.effectiveSpeedLimits.uploadLimitMib === 'number' &&
+        Number.isFinite(payload.effectiveSpeedLimits.uploadLimitMib)
+          ? payload.effectiveSpeedLimits.uploadLimitMib
+          : fallbackEffective.uploadLimitMib,
+    };
+  } else if (
+    payload.effectiveSpeedLimits === undefined &&
+    prev.effectiveSpeedLimits === null &&
+    payload.activeSpeedMode === undefined
+  ) {
+    effectiveSpeedLimits = null;
+  } else {
+    effectiveSpeedLimits = fallbackEffective;
+  }
+  const scheduledSpeedMode: DownloadScheduledSpeedMode =
+    payload.scheduledSpeedMode === 'alternative' || payload.scheduledSpeedMode === 'default'
+      ? payload.scheduledSpeedMode
+      : activeSpeedMode === 'alternative'
+        ? 'alternative'
+        : 'default';
+  const fallbackScheduled: DownloadSpeedLimits =
+    effectiveSpeedLimits ??
+    (scheduledSpeedMode === 'alternative' && speedSchedule.enabled
+      ? {
+          downloadLimitMib: speedSchedule.altDownloadLimitMib,
+          uploadLimitMib: speedSchedule.altUploadLimitMib,
+        }
+      : { downloadLimitMib, uploadLimitMib });
+  const scheduledSpeedLimits: DownloadSpeedLimits = {
+    downloadLimitMib:
+      typeof payload.scheduledSpeedLimits?.downloadLimitMib === 'number' &&
+      Number.isFinite(payload.scheduledSpeedLimits.downloadLimitMib)
+        ? payload.scheduledSpeedLimits.downloadLimitMib
+        : fallbackScheduled.downloadLimitMib,
+    uploadLimitMib:
+      typeof payload.scheduledSpeedLimits?.uploadLimitMib === 'number' &&
+      Number.isFinite(payload.scheduledSpeedLimits.uploadLimitMib)
+        ? payload.scheduledSpeedLimits.uploadLimitMib
+        : fallbackScheduled.uploadLimitMib,
+  };
+  const speedScheduleSyncStatus: DownloadSpeedScheduleSyncStatus =
+    payload.speedScheduleSyncStatus === 'synced' ||
+    payload.speedScheduleSyncStatus === 'pending' ||
+    payload.speedScheduleSyncStatus === 'error'
+      ? payload.speedScheduleSyncStatus
+      : 'synced';
+  const speedScheduleError =
+    typeof payload.speedScheduleError === 'string' && payload.speedScheduleError.trim().length > 0
+      ? payload.speedScheduleError.trim()
+      : null;
+
+  return {
+    downloadLimitMib,
+    uploadLimitMib,
+    speedSchedule,
+    activeSpeedMode,
+    effectiveSpeedLimits,
+    scheduledSpeedMode,
+    scheduledSpeedLimits,
+    speedScheduleSyncStatus,
+    speedScheduleError,
+  };
+}
+
+export function chunkDownloadBatch<T>(items: readonly T[], chunkSize: number): T[][] {
+  const safeSize = Math.max(1, Math.trunc(Number.isFinite(chunkSize) ? chunkSize : 1));
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += safeSize) {
+    chunks.push(items.slice(i, i + safeSize));
+  }
+  return chunks;
+}
+
+export interface DownloadTransportResponseLike<T = unknown> {
+  ok: boolean;
+  status: number;
+  data: T | null;
+  error: string | null;
+  timedOut?: boolean;
+  networkError?: boolean;
+}
+
+export function isDownloadTransportUncertain(res: DownloadTransportResponseLike<unknown>): boolean {
+  return !res.ok && (Boolean(res.timedOut) || Boolean(res.networkError) || res.status === 0 || res.status >= 502);
+}
+
+export interface DownloadBulkActionChunkPayload {
+  ok?: boolean;
+  succeededCount?: number;
+  failedCount?: number;
+  tasks?: DownloadTaskItem[];
+}
+
+export interface ExecuteBulkDownloadActionOptions {
+  taskIds: readonly string[];
+  chunkSize?: number;
+  sendBatch: (
+    chunkIds: string[],
+  ) => Promise<DownloadTransportResponseLike<DownloadBulkActionChunkPayload>>;
+  onChunkConfirmed?: (tasks: DownloadTaskItem[]) => void;
+}
+
+export interface ExecuteBulkDownloadActionResult {
+  updatedTasks: DownloadTaskItem[];
+  succeededCount: number;
+  failedCount: number;
+  unconfirmedCount: number;
+  unsubmittedCount: number;
+  firstError: string | null;
+}
+
+export async function executeBulkDownloadActionBatches(
+  options: ExecuteBulkDownloadActionOptions,
+): Promise<ExecuteBulkDownloadActionResult> {
+  const chunks = chunkDownloadBatch(options.taskIds, options.chunkSize ?? MAX_DOWNLOAD_BATCH_ITEMS);
+  const updatedTasks: DownloadTaskItem[] = [];
+  let succeededCount = 0;
+  let failedCount = 0;
+  let unconfirmedCount = 0;
+  let unsubmittedCount = 0;
+  let firstError: string | null = null;
+
+  for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx += 1) {
+    const chunk = chunks[chunkIdx];
+    const res = await options.sendBatch(chunk);
+    if (res.ok && res.data && res.data.ok === true) {
+      const tasks = Array.isArray(res.data.tasks) ? res.data.tasks : [];
+      if (tasks.length > 0) {
+        updatedTasks.push(...tasks);
+        options.onChunkConfirmed?.(tasks);
+      }
+      const chunkOk = typeof res.data.succeededCount === 'number' ? res.data.succeededCount : tasks.length;
+      const chunkFail =
+        typeof res.data.failedCount === 'number'
+          ? res.data.failedCount
+          : Math.max(0, chunk.length - chunkOk);
+      succeededCount += chunkOk;
+      failedCount += chunkFail;
+      continue;
+    }
+    if (isDownloadTransportUncertain(res)) {
+      unconfirmedCount += chunk.length;
+      for (let restIdx = chunkIdx + 1; restIdx < chunks.length; restIdx += 1) {
+        unsubmittedCount += chunks[restIdx].length;
+      }
+      if (!firstError) {
+        firstError = res.error ?? '网络中断或请求超时，部分任务操作状态待核实';
+      }
+      break;
+    }
+    failedCount += chunk.length;
+    if (!firstError) {
+      firstError = res.error ?? '批量操作失败';
+    }
+  }
+
+  return {
+    updatedTasks,
+    succeededCount,
+    failedCount,
+    unconfirmedCount,
+    unsubmittedCount,
+    firstError,
+  };
+}
+
+export interface DownloadBatchItemResultLike {
+  index?: number;
+  sourceUri?: string;
+  filename?: string;
+  ok?: boolean;
+  task?: DownloadTaskItem;
+  error?: string;
+  errorCode?: string;
+}
+
+export interface DownloadBatchCreatePayloadLike {
+  ok?: boolean;
+  createdCount?: number;
+  failedCount?: number;
+  tasks?: DownloadTaskItem[];
+  results?: DownloadBatchItemResultLike[];
+  error?: string;
+}
+
+export interface DownloadTorrentSubmissionItem<TFile = unknown> {
+  id: string;
+  name: string;
+  file: TFile;
+}
+
+export interface ExecuteBatchDownloadSubmissionOptions<TFile = unknown> {
+  uris: readonly string[];
+  torrents: readonly DownloadTorrentSubmissionItem<TFile>[];
+  uriChunkSize?: number;
+  torrentChunkSize?: number;
+  readTorrent: (item: DownloadTorrentSubmissionItem<TFile>) => Promise<string>;
+  sendUriBatch: (
+    chunkUris: string[],
+  ) => Promise<DownloadTransportResponseLike<DownloadBatchCreatePayloadLike>>;
+  sendTorrentBatch: (
+    chunkTorrents: Array<{ filename: string; contentBase64: string }>,
+  ) => Promise<DownloadTransportResponseLike<DownloadBatchCreatePayloadLike>>;
+  onConfirmedTasks?: (tasks: DownloadTaskItem[]) => void;
+  onRemainingState?: (state: { retryUris: string[]; retryTorrentIds: string[] }) => void;
+}
+
+export interface ExecuteBatchDownloadSubmissionResult {
+  createdTasks: DownloadTaskItem[];
+  retryUris: string[];
+  unconfirmedUris: string[];
+  retryTorrentIds: string[];
+  unconfirmedTorrentIds: string[];
+  unconfirmedLabels: string[];
+  failedCount: number;
+  unconfirmedCount: number;
+  errorMessages: string[];
+}
+
+export async function executeBatchDownloadSubmission<TFile = unknown>(
+  options: ExecuteBatchDownloadSubmissionOptions<TFile>,
+): Promise<ExecuteBatchDownloadSubmissionResult> {
+  const createdTasks: DownloadTaskItem[] = [];
+  const confirmedUriIndices = new Set<number>();
+  const unconfirmedUriIndices = new Set<number>();
+  const confirmedTorrentIds = new Set<string>();
+  const unconfirmedTorrentIds = new Set<string>();
+  const unconfirmedLabels: string[] = [];
+  const errorMessages: string[] = [];
+  let failedCount = 0;
+  let transportInterrupted = false;
+
+  const computeRemaining = () => ({
+    retryUris: options.uris.filter(
+      (_, idx) => !confirmedUriIndices.has(idx) && !unconfirmedUriIndices.has(idx),
+    ),
+    retryTorrentIds: options.torrents
+      .filter((item) => !confirmedTorrentIds.has(item.id) && !unconfirmedTorrentIds.has(item.id))
+      .map((item) => item.id),
+  });
+
+  const emitRemaining = () => {
+    options.onRemainingState?.(computeRemaining());
+  };
+
+  if (options.uris.length > 0) {
+    const indexedUris = options.uris.map((uri, idx) => ({ idx, uri }));
+    const uriChunks = chunkDownloadBatch(
+      indexedUris,
+      options.uriChunkSize ?? DOWNLOAD_URI_SUBMIT_CHUNK_SIZE,
+    );
+    for (const chunk of uriChunks) {
+      const batchRes = await options.sendUriBatch(chunk.map((entry) => entry.uri));
+      if (batchRes.ok && batchRes.data && batchRes.data.ok === true) {
+        const chunkTasks = Array.isArray(batchRes.data.tasks) ? batchRes.data.tasks : [];
+        if (chunkTasks.length > 0) {
+          createdTasks.push(...chunkTasks);
+          options.onConfirmedTasks?.(chunkTasks);
+        }
+        const results = Array.isArray(batchRes.data.results) ? batchRes.data.results : null;
+        if (results && results.length > 0) {
+          const handledIndices = new Set<number>();
+          for (const item of results) {
+            if (!item || typeof item.index !== 'number' || !chunk[item.index]) continue;
+            handledIndices.add(item.index);
+            if (item.ok === true) {
+              confirmedUriIndices.add(chunk[item.index].idx);
+            } else if (item.ok === false) {
+              failedCount += 1;
+              if (item.error) errorMessages.push(item.error);
+            }
+          }
+          for (let i = 0; i < chunk.length; i += 1) {
+            if (!handledIndices.has(i)) {
+              failedCount += 1;
+            }
+          }
+        } else {
+          for (const entry of chunk) {
+            confirmedUriIndices.add(entry.idx);
+          }
+        }
+        emitRemaining();
+        continue;
+      }
+      if (isDownloadTransportUncertain(batchRes)) {
+        for (const entry of chunk) {
+          unconfirmedUriIndices.add(entry.idx);
+          unconfirmedLabels.push(entry.uri);
+        }
+        errorMessages.push(batchRes.error ?? '网络中断或请求超时，部分下载链接状态待核实');
+        transportInterrupted = true;
+        emitRemaining();
+        break;
+      }
+      failedCount += chunk.length;
+      errorMessages.push(batchRes.error ?? '批量添加下载链接失败。');
+    }
+  }
+
+  if (!transportInterrupted && options.torrents.length > 0) {
+    const readableTorrents: Array<{ id: string; filename: string; contentBase64: string }> = [];
+    for (const item of options.torrents) {
+      try {
+        const contentBase64 = await options.readTorrent(item);
+        readableTorrents.push({ id: item.id, filename: item.name, contentBase64 });
+      } catch (err) {
+        failedCount += 1;
+        const reason = err instanceof Error && err.message ? err.message : '无法读取本地文件';
+        errorMessages.push(`读取种子文件「${item.name}」失败：${reason}`);
+      }
+    }
+
+    const torrentChunks = chunkDownloadBatch(
+      readableTorrents,
+      options.torrentChunkSize ?? DOWNLOAD_TORRENT_SUBMIT_CHUNK_SIZE,
+    );
+    for (const chunk of torrentChunks) {
+      const torrentRes = await options.sendTorrentBatch(
+        chunk.map((entry) => ({
+          filename: entry.filename,
+          contentBase64: entry.contentBase64,
+        })),
+      );
+      if (torrentRes.ok && torrentRes.data && torrentRes.data.ok === true) {
+        const chunkTasks = Array.isArray(torrentRes.data.tasks) ? torrentRes.data.tasks : [];
+        if (chunkTasks.length > 0) {
+          createdTasks.push(...chunkTasks);
+          options.onConfirmedTasks?.(chunkTasks);
+        }
+        const results = Array.isArray(torrentRes.data.results) ? torrentRes.data.results : null;
+        if (results && results.length > 0) {
+          const handledIndices = new Set<number>();
+          for (const item of results) {
+            if (!item || typeof item.index !== 'number' || !chunk[item.index]) continue;
+            handledIndices.add(item.index);
+            if (item.ok === true) {
+              confirmedTorrentIds.add(chunk[item.index].id);
+            } else if (item.ok === false) {
+              failedCount += 1;
+              if (item.error) errorMessages.push(item.error);
+            }
+          }
+          for (let i = 0; i < chunk.length; i += 1) {
+            if (!handledIndices.has(i)) {
+              failedCount += 1;
+            }
+          }
+        } else {
+          for (const entry of chunk) {
+            confirmedTorrentIds.add(entry.id);
+          }
+        }
+        emitRemaining();
+        continue;
+      }
+      if (isDownloadTransportUncertain(torrentRes)) {
+        for (const entry of chunk) {
+          unconfirmedTorrentIds.add(entry.id);
+          unconfirmedLabels.push(entry.filename);
+        }
+        errorMessages.push(torrentRes.error ?? '网络中断或请求超时，部分种子上传状态待核实');
+        transportInterrupted = true;
+        emitRemaining();
+        break;
+      }
+      failedCount += chunk.length;
+      errorMessages.push(torrentRes.error ?? '上传 .torrent 种子文件失败。');
+    }
+  }
+
+  const finalRemaining = computeRemaining();
+  return {
+    createdTasks,
+    retryUris: finalRemaining.retryUris,
+    unconfirmedUris: options.uris.filter((_, idx) => unconfirmedUriIndices.has(idx)),
+    retryTorrentIds: finalRemaining.retryTorrentIds,
+    unconfirmedTorrentIds: options.torrents
+      .filter((item) => unconfirmedTorrentIds.has(item.id))
+      .map((item) => item.id),
+    unconfirmedLabels,
+    failedCount,
+    unconfirmedCount: unconfirmedLabels.length,
+    errorMessages,
+  };
+}
+
+export interface UnconfirmedDownloadSubmitItem {
+  kind: 'uri' | 'torrent';
+  label: string;
+  sourceUri?: string;
+  savePath: string;
+  existingTaskIds: readonly string[];
+}
+
+function normalizeDownloadPathForMatch(path: string | undefined): string {
+  const trimmed = typeof path === 'string' ? path.trim() : '';
+  if (!trimmed) return '';
+  return trimmed.replace(/\/+$/, '') || '/';
+}
+
+export function mergeUnconfirmedDownloadItems(
+  existing: readonly UnconfirmedDownloadSubmitItem[],
+  incoming: readonly UnconfirmedDownloadSubmitItem[],
+): UnconfirmedDownloadSubmitItem[] {
+  if (incoming.length === 0) {
+    return [...existing];
+  }
+  return [...existing, ...incoming];
+}
+
+export function recordConfirmedTaskIdsOnUnconfirmedItems(
+  pendingItems: readonly UnconfirmedDownloadSubmitItem[],
+  confirmedTaskIds: readonly string[],
+): UnconfirmedDownloadSubmitItem[] {
+  if (pendingItems.length === 0 || confirmedTaskIds.length === 0) {
+    return [...pendingItems];
+  }
+  return pendingItems.map((item) => {
+    const merged = new Set(item.existingTaskIds);
+    for (const id of confirmedTaskIds) {
+      if (id) merged.add(id);
+    }
+    return {
+      ...item,
+      existingTaskIds: [...merged],
+    };
+  });
+}
+
+export function reconcileUnconfirmedDownloadItemsAfterRefresh(
+  pendingItems: readonly UnconfirmedDownloadSubmitItem[],
+  refreshOk: boolean,
+  refreshedTasks: readonly Pick<DownloadTaskItem, 'id' | 'sourceUri' | 'savePath'>[],
+): UnconfirmedDownloadSubmitItem[] {
+  if (!refreshOk || pendingItems.length === 0) {
+    return [...pendingItems];
+  }
+  const consumedTaskIds = new Set<string>();
+  const remaining: UnconfirmedDownloadSubmitItem[] = [];
+  for (const item of pendingItems) {
+    if (item.kind !== 'uri') {
+      remaining.push(item);
+      continue;
+    }
+    const itemUri = (item.sourceUri ?? item.label).trim();
+    const expectedSavePath = normalizeDownloadPathForMatch(item.savePath);
+    if (!itemUri || !expectedSavePath) {
+      remaining.push(item);
+      continue;
+    }
+    const excludedIds = new Set(item.existingTaskIds);
+    const matchedTask = refreshedTasks.find((task) => {
+      if (typeof task.id !== 'string' || !task.id.trim()) return false;
+      if (consumedTaskIds.has(task.id) || excludedIds.has(task.id)) return false;
+      if (typeof task.sourceUri !== 'string' || task.sourceUri.trim() !== itemUri) return false;
+      return normalizeDownloadPathForMatch(task.savePath) === expectedSavePath;
+    });
+    if (matchedTask) {
+      consumedTaskIds.add(matchedTask.id);
+    } else {
+      remaining.push(item);
+    }
+  }
+  return recordConfirmedTaskIdsOnUnconfirmedItems(remaining, [...consumedTaskIds]);
+}
+
+export function computeSettledDownloadUris(
+  prevRetryUris: readonly string[],
+  nextRetryUris: readonly string[],
+): string[] {
+  const remainingCounts = new Map<string, number>();
+  for (const uri of nextRetryUris) {
+    remainingCounts.set(uri, (remainingCounts.get(uri) ?? 0) + 1);
+  }
+  const settled: string[] = [];
+  for (const uri of prevRetryUris) {
+    const count = remainingCounts.get(uri) ?? 0;
+    if (count > 0) {
+      remainingCounts.set(uri, count - 1);
+    } else {
+      settled.push(uri);
+    }
+  }
+  return settled;
+}
+
+export function removeSettledDownloadUrisFromInput(
+  currentInput: string,
+  settledUris: readonly string[],
+): string {
+  if (settledUris.length === 0) {
+    return currentInput;
+  }
+  const toRemove = new Map<string, number>();
+  for (const uri of settledUris) {
+    const trimmed = uri.trim();
+    if (!trimmed) continue;
+    toRemove.set(trimmed, (toRemove.get(trimmed) ?? 0) + 1);
+  }
+  const keptLines: string[] = [];
+  for (const rawLine of currentInput.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const count = toRemove.get(trimmed) ?? 0;
+    if (count > 0) {
+      toRemove.set(trimmed, count - 1);
+      continue;
+    }
+    keptLines.push(trimmed);
+  }
+  return keptLines.join('\n');
+}
+
+export const DOWNLOAD_SORT_OPTIONS: readonly AdaptivePickerOption<DownloadTaskSortBy>[] = [
+  { value: 'default', label: '默认排序' },
+  { value: 'name', label: '按名称' },
+  { value: 'progress', label: '按进度' },
+  { value: 'size', label: '按大小' },
+  { value: 'status', label: '按状态' },
+] as const;
+
 export function filterDownloadTasks(
   tasks: readonly DownloadTaskItem[],
   filter: DownloadTaskFilter,
@@ -2208,6 +3027,197 @@ export function filterDownloadTasks(
     return [...tasks];
   }
   return tasks.filter((task) => task.category === filter);
+}
+
+export function parseBatchDownloadUris(rawText: string): string[] {
+  return String(rawText ?? '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+export function parseDownloadSizeBytes(
+  task: Pick<DownloadTaskItem, 'totalBytes' | 'sizeText'>,
+): number {
+  if (typeof task.totalBytes === 'number' && Number.isFinite(task.totalBytes) && task.totalBytes > 0) {
+    return task.totalBytes;
+  }
+  const raw = String(task.sizeText ?? '').trim();
+  const match = /^([0-9]+(?:\.[0-9]+)?)\s*(B|KiB|KB|MiB|MB|GiB|GB|TiB|TB)$/i.exec(raw);
+  if (!match) {
+    return 0;
+  }
+  const val = Number(match[1]);
+  if (!Number.isFinite(val) || val < 0) {
+    return 0;
+  }
+  const unit = match[2].toLowerCase();
+  const mult: Record<string, number> = {
+    b: 1,
+    kb: 1000,
+    kib: 1024,
+    mb: 1000 ** 2,
+    mib: 1024 ** 2,
+    gb: 1000 ** 3,
+    gib: 1024 ** 3,
+    tb: 1000 ** 4,
+    tib: 1024 ** 4,
+  };
+  return Math.round(val * (mult[unit] ?? 1));
+}
+
+export function searchDownloadTasks(
+  tasks: readonly DownloadTaskItem[],
+  query: string,
+): DownloadTaskItem[] {
+  const needle = String(query ?? '').trim().toLowerCase();
+  if (!needle) {
+    return [...tasks];
+  }
+  return tasks.filter((task) => {
+    const name = String(task.name ?? '').toLowerCase();
+    const uri = String(task.sourceUri ?? '').toLowerCase();
+    const savePath = String(task.savePath ?? '').toLowerCase();
+    return name.includes(needle) || uri.includes(needle) || savePath.includes(needle);
+  });
+}
+
+const DOWNLOAD_STATUS_SORT_RANK: Record<string, number> = {
+  transferring: 0,
+  confirming: 1,
+  queued: 2,
+  paused: 3,
+  error: 4,
+  completed: 5,
+};
+
+export function sortDownloadTasks(
+  tasks: readonly DownloadTaskItem[],
+  sortBy: DownloadTaskSortBy,
+  direction: DownloadTaskSortDirection = 'asc',
+): DownloadTaskItem[] {
+  if (sortBy === 'default') {
+    return direction === 'desc' ? [...tasks].reverse() : [...tasks];
+  }
+  const factor = direction === 'desc' ? -1 : 1;
+  return tasks
+    .map((task, idx) => ({ task, idx }))
+    .sort((a, b) => {
+      let cmp = 0;
+      if (sortBy === 'name') {
+        cmp = String(a.task.name ?? '').localeCompare(String(b.task.name ?? ''), 'zh-CN', {
+          numeric: true,
+          sensitivity: 'base',
+        });
+      } else if (sortBy === 'progress') {
+        const pa = a.task.serverConfirmedCompleted ? 100 : Math.max(0, Math.min(100, Number(a.task.percent) || 0));
+        const pb = b.task.serverConfirmedCompleted ? 100 : Math.max(0, Math.min(100, Number(b.task.percent) || 0));
+        cmp = pa - pb;
+      } else if (sortBy === 'size') {
+        cmp = parseDownloadSizeBytes(a.task) - parseDownloadSizeBytes(b.task);
+      } else if (sortBy === 'status') {
+        const ra = a.task.serverConfirmedCompleted ? 5 : (DOWNLOAD_STATUS_SORT_RANK[a.task.status] ?? 99);
+        const rb = b.task.serverConfirmedCompleted ? 5 : (DOWNLOAD_STATUS_SORT_RANK[b.task.status] ?? 99);
+        cmp = ra - rb;
+      }
+      if (cmp !== 0) {
+        return cmp * factor;
+      }
+      return a.idx - b.idx;
+    })
+    .map((entry) => entry.task);
+}
+
+export function filterAndSortDownloadTasks(
+  tasks: readonly DownloadTaskItem[],
+  options: {
+    filter: DownloadTaskFilter;
+    searchQuery?: string;
+    sortBy?: DownloadTaskSortBy;
+    sortDirection?: DownloadTaskSortDirection;
+  },
+): DownloadTaskItem[] {
+  const byCategory = filterDownloadTasks(tasks, options.filter);
+  const bySearch = searchDownloadTasks(byCategory, options.searchQuery ?? '');
+  return sortDownloadTasks(bySearch, options.sortBy ?? 'default', options.sortDirection ?? 'asc');
+}
+
+export function normalizeDownloadSpeedSchedule(
+  raw: unknown,
+  fallbackDownloadMib: number,
+  fallbackUploadMib: number,
+): DownloadSpeedSchedule {
+  const defaultAltDl = Math.max(5, Math.min(500, Math.floor(fallbackDownloadMib / 2)));
+  const defaultAltUl = Math.max(1, Math.min(200, Math.max(1, Math.floor(fallbackUploadMib / 2))));
+  if (!raw || typeof raw !== 'object') {
+    return {
+      enabled: false,
+      altDownloadLimitMib: defaultAltDl,
+      altUploadLimitMib: defaultAltUl,
+      windows: [],
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  const rawAltDl = typeof obj.altDownloadLimitMib === 'number' && Number.isFinite(obj.altDownloadLimitMib)
+    ? Math.round(obj.altDownloadLimitMib)
+    : defaultAltDl;
+  const rawAltUl = typeof obj.altUploadLimitMib === 'number' && Number.isFinite(obj.altUploadLimitMib)
+    ? Math.round(obj.altUploadLimitMib)
+    : defaultAltUl;
+  const windows: DownloadSpeedScheduleWindow[] = [];
+  if (Array.isArray(obj.windows)) {
+    for (const item of obj.windows) {
+      if (!item || typeof item !== 'object') continue;
+      const w = item as Record<string, unknown>;
+      const day = typeof w.day === 'number' ? Math.trunc(w.day) : -1;
+      const startHour = typeof w.startHour === 'number' ? Math.trunc(w.startHour) : -1;
+      const endHour = typeof w.endHour === 'number' ? Math.trunc(w.endHour) : -1;
+      if (day >= 0 && day <= 6 && startHour >= 0 && startHour <= 23 && endHour >= 1 && endHour <= 24 && startHour < endHour) {
+        windows.push({ day, startHour, endHour });
+      }
+    }
+  }
+  return {
+    enabled: Boolean(obj.enabled),
+    altDownloadLimitMib: Math.max(5, Math.min(500, rawAltDl)),
+    altUploadLimitMib: Math.max(1, Math.min(200, rawAltUl)),
+    windows,
+  };
+}
+
+export function scheduleWindowsToHourGrid(
+  windows: readonly DownloadSpeedScheduleWindow[],
+): boolean[][] {
+  const grid = Array.from({ length: 7 }, () => Array<boolean>(24).fill(false));
+  for (const w of windows) {
+    if (w.day < 0 || w.day > 6) continue;
+    const start = Math.max(0, Math.min(23, Math.trunc(w.startHour)));
+    const end = Math.max(start, Math.min(24, Math.trunc(w.endHour)));
+    for (let h = start; h < end; h += 1) {
+      grid[w.day][h] = true;
+    }
+  }
+  return grid;
+}
+
+export function hourGridToScheduleWindows(
+  grid: readonly (readonly boolean[])[],
+): DownloadSpeedScheduleWindow[] {
+  const windows: DownloadSpeedScheduleWindow[] = [];
+  for (let day = 0; day < 7; day += 1) {
+    const row = grid[day] ?? [];
+    let start: number | null = null;
+    for (let h = 0; h <= 24; h += 1) {
+      const active = h < 24 && Boolean(row[h]);
+      if (active && start === null) {
+        start = h;
+      } else if (!active && start !== null) {
+        windows.push({ day, startHour: start, endHour: h });
+        start = null;
+      }
+    }
+  }
+  return windows;
 }
 
 export function stepSpeedLimitValue(
@@ -2325,11 +3335,215 @@ export interface CloudSyncCompletedPathItem {
   path: string;
 }
 
+export type CloudSyncDirection = 'upload' | 'download' | 'bidirectional';
+export type CloudSyncConflictPolicy = 'conflict_copy' | 'prefer_local' | 'prefer_remote';
+export type CloudSyncHistoryStatus = 'transferred' | 'skipped' | 'conflicted' | 'failed';
+
+export interface CloudSyncTaskFilters {
+  excludeGlobs: string[];
+  excludeExtensions: string[];
+  maxFileSizeBytes: number;
+}
+
+export interface CloudSyncHistoryEntry {
+  id: string;
+  timestamp: number;
+  path: string;
+  direction: CloudSyncDirection;
+  status: CloudSyncHistoryStatus;
+  bytes: number;
+  reason?: string;
+}
+
+export interface CloudSyncTaskHistoryResponse {
+  ok: boolean;
+  taskId: string;
+  entries: CloudSyncHistoryEntry[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  hasMore: boolean;
+  error?: string;
+}
+
+export function formatCloudSyncHistoryTimestamp(timestampSec: number): string {
+  if (typeof timestampSec !== 'number' || !Number.isFinite(timestampSec) || timestampSec <= 0) {
+    return '—';
+  }
+  const parsed = new Date(timestampSec * 1000);
+  if (Number.isNaN(parsed.getTime())) {
+    return '—';
+  }
+  return parsed.toLocaleString('zh-CN', { hour12: false });
+}
+
+export function normalizeCloudSyncTaskHistoryPayload(
+  raw: unknown,
+  fallbackPage = 1,
+): CloudSyncTaskHistoryResponse | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.ok !== true) {
+    return null;
+  }
+  const rawEntries = Array.isArray(obj.entries) ? obj.entries : [];
+  const entries: CloudSyncHistoryEntry[] = [];
+  for (const item of rawEntries) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const rawDir = String(rec.direction ?? 'upload');
+    const direction: CloudSyncDirection =
+      rawDir === 'download' || rawDir === 'bidirectional' ? rawDir : 'upload';
+    const rawStatus = String(rec.status ?? 'transferred');
+    const status: CloudSyncHistoryStatus =
+      rawStatus === 'skipped' || rawStatus === 'conflicted' || rawStatus === 'failed'
+        ? rawStatus
+        : 'transferred';
+    const ts = typeof rec.timestamp === 'number' && Number.isFinite(rec.timestamp) ? rec.timestamp : 0;
+    const bytes = typeof rec.bytes === 'number' && Number.isFinite(rec.bytes) && rec.bytes >= 0 ? rec.bytes : 0;
+    const entry: CloudSyncHistoryEntry = {
+      id: typeof rec.id === 'string' ? rec.id : '',
+      timestamp: ts,
+      path: typeof rec.path === 'string' ? rec.path : '',
+      direction,
+      status,
+      bytes,
+    };
+    if (typeof rec.reason === 'string' && rec.reason) {
+      entry.reason = rec.reason;
+    }
+    entries.push(entry);
+  }
+  const pageSize =
+    typeof obj.pageSize === 'number' && Number.isFinite(obj.pageSize) && obj.pageSize >= 1
+      ? Math.floor(obj.pageSize)
+      : 20;
+  const page =
+    typeof obj.page === 'number' && Number.isFinite(obj.page) && obj.page >= 1
+      ? Math.floor(obj.page)
+      : Math.max(1, Math.floor(fallbackPage));
+  const total =
+    typeof obj.total === 'number' && Number.isFinite(obj.total) && obj.total >= 0
+      ? Math.floor(obj.total)
+      : entries.length;
+  const totalPages =
+    typeof obj.totalPages === 'number' && Number.isFinite(obj.totalPages) && obj.totalPages >= 1
+      ? Math.floor(obj.totalPages)
+      : Math.max(1, Math.ceil(total / pageSize));
+  const hasMore =
+    typeof obj.hasMore === 'boolean' ? obj.hasMore : page < totalPages;
+  return {
+    ok: true,
+    taskId: typeof obj.taskId === 'string' ? obj.taskId : '',
+    entries,
+    page,
+    pageSize,
+    total,
+    totalPages,
+    hasMore,
+  };
+}
+
+export const CLOUD_SYNC_CONFLICT_POLICY_OPTIONS: readonly AdaptivePickerOption<CloudSyncConflictPolicy>[] = [
+  {
+    value: 'conflict_copy',
+    label: '保留双方版本（最新覆盖，旧版生成冲突副本）',
+    description: '两边均修改时自动保留最新版本，另一侧另存为带时间戳的冲突副本',
+  },
+  {
+    value: 'prefer_local',
+    label: '本地优先（云端版本另存冲突副本）',
+    description: 'NAS 版本保留原路径，云端冲突版本另存为冲突副本',
+  },
+  {
+    value: 'prefer_remote',
+    label: '云端优先（本地版本另存冲突副本）',
+    description: '云端版本保留原路径，本地冲突版本另存为冲突副本',
+  },
+] as const;
+
+export function parseCloudSyncRuleList(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\r\n,，]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function normalizeCloudSyncExtensions(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of parseCloudSyncRuleList(raw)) {
+    const cleaned = item.replace(/^\*+/, '').toLowerCase();
+    const withDot = cleaned.startsWith('.') ? cleaned : `.${cleaned}`;
+    if (withDot.length < 2 || seen.has(withDot)) continue;
+    seen.add(withDot);
+    out.push(withDot);
+  }
+  return out;
+}
+
+export function formatCloudSyncBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0 B';
+  }
+  if (bytes < 1024) {
+    return `${Math.round(bytes)} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatCloudSyncTaskRuleSummary(task: CloudSyncTask): string[] {
+  const chips: string[] = [];
+  if (task.direction === 'bidirectional') {
+    const policyLabel =
+      task.conflictPolicy === 'prefer_local'
+        ? '双向 · 本地优先'
+        : task.conflictPolicy === 'prefer_remote'
+          ? '双向 · 云端优先'
+          : '双向 · 保留冲突副本';
+    chips.push(policyLabel);
+  }
+  const filters = task.filters;
+  if (filters) {
+    const ruleCount = (filters.excludeGlobs?.length ?? 0) + (filters.excludeExtensions?.length ?? 0);
+    if (ruleCount > 0) {
+      chips.push(`排除 ${ruleCount} 项`);
+    }
+    if (typeof filters.maxFileSizeBytes === 'number' && filters.maxFileSizeBytes > 0) {
+      chips.push(`单文件 ≤ ${formatCloudSyncBytes(filters.maxFileSizeBytes)}`);
+    }
+  }
+  const up = typeof task.uploadLimitKbps === 'number' && task.uploadLimitKbps > 0 ? task.uploadLimitKbps : 0;
+  const down = typeof task.downloadLimitKbps === 'number' && task.downloadLimitKbps > 0 ? task.downloadLimitKbps : 0;
+  if (up > 0 && down > 0) {
+    chips.push(`限速 ↑${up} / ↓${down} KB/s`);
+  } else if (up > 0) {
+    chips.push(`上传限速 ${up} KB/s`);
+  } else if (down > 0) {
+    chips.push(`下载限速 ${down} KB/s`);
+  }
+  return chips;
+}
+
 export interface CloudSyncTask {
   id: string;
   accountId: string;
   name: string;
-  direction: WebdavDirection;
+  direction: CloudSyncDirection;
   nasPath: string;
   cloudPath: string;
   schedule: WebdavSchedule;
@@ -2337,6 +3551,10 @@ export interface CloudSyncTask {
   serverConfirmedCompleted: boolean;
   status: TaskProgressStatus;
   lastRunText: string;
+  filters?: CloudSyncTaskFilters;
+  uploadLimitKbps?: number;
+  downloadLimitKbps?: number;
+  conflictPolicy?: CloudSyncConflictPolicy;
 }
 
 export interface CloudSyncAccountProfile {
