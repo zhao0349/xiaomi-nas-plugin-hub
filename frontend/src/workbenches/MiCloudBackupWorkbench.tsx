@@ -31,7 +31,10 @@ import { TaskModal } from './micloudbackup/TaskModal';
 import { computeLatestVerifyRunMarker, VerifyModal } from './micloudbackup/VerifyModal';
 import {
   MICLOUD_RUN_HISTORY_LIMITS,
+  applyMiCloudReadFailure,
+  applyMiCloudReadSuccess,
   classifyRunStatusBucket,
+  createEmptyMiCloudReadErrors,
   deriveAccountFilterState,
   deriveMiCloudToolbarState,
   dirPresetLabel,
@@ -44,16 +47,20 @@ import {
   formatDriveScopeSummary,
   formatRecorderCategoriesSummary,
   formatTimestamp,
+  getActiveMiCloudReadError,
   isRealtimeSupportedTaskType,
   mediaFilterLabel,
   normalizeRunHistoryLimit,
   realtimeStatusMeta,
+  resolveMiCloudRetryScope,
   runStatusMeta,
   scheduleLabel,
   shouldAllowRunMessageExpand,
   taskTypeLabel,
   triggerLabel,
   type MiCloudAccountSummary,
+  type MiCloudReadErrorScope,
+  type MiCloudReadErrorState,
   type MiCloudRunHistoryLimit,
   type MiCloudRunRecord,
   type MiCloudRunStatusFilter,
@@ -136,7 +143,9 @@ export function MiCloudBackupWorkbench() {
   const [state, setState] = useState<MiCloudStateResponse | null>(null);
   const [loadStatus, setLoadStatus] = useState<WorkbenchLoadStatus>('loading');
   const [stateRefreshing, setStateRefreshing] = useState(false);
-  const [error, setError] = useState('');
+  const [readErrors, setReadErrors] = useState<MiCloudReadErrorState>(createEmptyMiCloudReadErrors);
+  const activeReadError = useMemo(() => getActiveMiCloudReadError(readErrors), [readErrors]);
+  const error = activeReadError?.message ?? '';
   const toast = useToast();
   const [accountFilter, setAccountFilter] = useState('all');
   const [taskTypeFilter, setTaskTypeFilter] = useState<'all' | MiCloudTaskType>('all');
@@ -232,13 +241,14 @@ export function MiCloudBackupWorkbench() {
       if (!ctrl.signal.aborted) {
         setState(resp);
         setTasksSnapshotStale(false);
-        setError('');
+        setReadErrors((prev) => applyMiCloudReadSuccess(prev, 'state'));
         setLoadStatus('ready');
         return resp;
       }
     } catch (e) {
       if (!ctrl.signal.aborted) {
-        setError(e instanceof Error ? e.message : '无法读取小米云备份状态');
+        const msg = e instanceof Error ? e.message : '无法读取小米云备份状态';
+        setReadErrors((prev) => applyMiCloudReadFailure(prev, 'state', msg));
         setLoadStatus('error');
       }
     } finally {
@@ -279,24 +289,28 @@ export function MiCloudBackupWorkbench() {
     const ctrl = beginRefresh();
     tabRefreshAbortRef.current = ctrl;
     setTabRefreshing(true);
+    const readScope: MiCloudReadErrorScope =
+      tab === 'tasks' ? 'tasks' : tab === 'accounts' ? 'accounts' : 'state';
     try {
       if (tab === 'tasks') {
         await refreshTasksOnly(ctrl.signal);
+        if (!ctrl.signal.aborted) {
+          setReadErrors((prev) => applyMiCloudReadSuccess(prev, 'tasks'));
+        }
       } else if (tab === 'accounts') {
         const resp = await mcbGet<{ accounts: MiCloudAccountSummary[] }>('accounts', ctrl.signal);
         if (!ctrl.signal.aborted) {
           setState((prev) => (prev ? { ...prev, accounts: resp.accounts } : prev));
+          setReadErrors((prev) => applyMiCloudReadSuccess(prev, 'accounts'));
         }
       } else {
         const next = await mcbGet<MiCloudStateResponse>('state', ctrl.signal);
         if (!ctrl.signal.aborted) {
           setState(next);
           setTasksSnapshotStale(false);
+          setReadErrors((prev) => applyMiCloudReadSuccess(prev, 'state'));
+          setLoadStatus('ready');
         }
-      }
-      if (!ctrl.signal.aborted) {
-        setError('');
-        setLoadStatus('ready');
       }
     } catch (e) {
       if (!ctrl.signal.aborted) {
@@ -307,7 +321,7 @@ export function MiCloudBackupWorkbench() {
               ? '刷新小米账号失败'
               : '刷新运行记录失败';
         const errMsg = e instanceof Error ? e.message : fallback;
-        setError(errMsg);
+        setReadErrors((prev) => applyMiCloudReadFailure(prev, readScope, errMsg));
         setLoadStatus('error');
         toast(errMsg);
       }
@@ -319,6 +333,16 @@ export function MiCloudBackupWorkbench() {
       }
     }
   }, [beginRefresh, finishRefresh, refreshState, refreshTasksOnly, state, stateRefreshing, tab, tabRefreshing, toast]);
+
+  const handleRetryReadError = useCallback(async () => {
+    const retryScope = resolveMiCloudRetryScope(activeReadError, tab, state !== null);
+    if (retryScope === 'state') {
+      if (stateRefreshing || tabRefreshing) return;
+      await refreshState(false);
+      return;
+    }
+    await handleRefreshCurrentTab();
+  }, [activeReadError, handleRefreshCurrentTab, refreshState, state, stateRefreshing, tab, tabRefreshing]);
 
   useLayoutEffect(() => {
     // Changing pages cancels that page's explicit read, not a global poll.
@@ -460,6 +484,8 @@ export function MiCloudBackupWorkbench() {
           if (!ctrl.signal.aborted) {
             setState(next);
             setTasksSnapshotStale(false);
+            setReadErrors((prev) => applyMiCloudReadSuccess(prev, 'state'));
+            setLoadStatus('ready');
           }
         } catch {
           // Keep the updated runs/limit already applied above; if unmatched task IDs
@@ -825,8 +851,13 @@ export function MiCloudBackupWorkbench() {
       </div>
 
       {(() => {
+        const effectiveLoadStatus: WorkbenchLoadStatus = state
+          ? activeReadError
+            ? 'error'
+            : 'ready'
+          : loadStatus;
         const viewState = resolveWorkbenchViewState(
-          loadStatus,
+          effectiveLoadStatus,
           Boolean(state),
           error,
           '后端接口暂时不可用，请稍后重试。',
@@ -866,7 +897,7 @@ export function MiCloudBackupWorkbench() {
                   title="无法读取小米云备份状态"
                   description="未能连接到备份服务，现有账号与任务配置未受影响。请检查服务状态后重试。"
                   message={viewState.message}
-                  onRetry={() => void refreshState(false)}
+                  onRetry={() => void handleRetryReadError()}
                   retrying={isRefreshing}
                   retryLabel="重新读取"
                   retryingLabel="正在读取…"
@@ -897,7 +928,7 @@ export function MiCloudBackupWorkbench() {
               <WorkbenchErrorState
                 variant="inline"
                 message={viewState.inlineError}
-                onRetry={() => void refreshState(false)}
+                onRetry={() => void handleRetryReadError()}
                 retrying={isRefreshing}
                 testId="mcb-error-banner"
                 retryTestId="mcb-error-retry-btn"

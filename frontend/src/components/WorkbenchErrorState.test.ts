@@ -17,7 +17,14 @@ import {
   resolveDownloadSummaryError,
 } from '../workbenches/DownloadWorkbench.tsx';
 import { DockerWorkbench } from '../workbenches/DockerWorkbench.tsx';
-import { deriveMiCloudToolbarState } from '../workbenches/micloudbackup/types.ts';
+import {
+  applyMiCloudReadFailure,
+  applyMiCloudReadSuccess,
+  createEmptyMiCloudReadErrors,
+  deriveMiCloudToolbarState,
+  getActiveMiCloudReadError,
+  resolveMiCloudRetryScope,
+} from '../workbenches/micloudbackup/types.ts';
 import { NotificationCenterProvider } from './NotificationCenterProvider.tsx';
 import { normalizeDownloadEngineStatusPayload } from '../lib/pluginWorkbenches.ts';
 
@@ -282,5 +289,50 @@ describe('DockerWorkbench and MiCloudBackupWorkbench initial load state', () => 
         taskPrimaryCtaLabel: '新建备份任务',
       },
     );
+  });
+
+  it('scopes MiCloud read errors so partial tab success only clears its own error while full state clears all', () => {
+    let errors = createEmptyMiCloudReadErrors();
+
+    // state 503 -> partial tasks 200 must keep state 503 active
+    errors = applyMiCloudReadFailure(errors, 'state', 'state 503');
+    errors = applyMiCloudReadSuccess(errors, 'tasks');
+    assert.deepEqual(getActiveMiCloudReadError(errors), {
+      scope: 'state',
+      message: 'state 503',
+    });
+
+    // accounts 503 -> partial tasks 200 must keep accounts 503 active
+    errors = applyMiCloudReadFailure(errors, 'accounts', 'accounts 503');
+    assert.deepEqual(getActiveMiCloudReadError(errors), {
+      scope: 'accounts',
+      message: 'accounts 503',
+    });
+    errors = applyMiCloudReadSuccess(errors, 'tasks');
+    assert.deepEqual(getActiveMiCloudReadError(errors), {
+      scope: 'accounts',
+      message: 'accounts 503',
+    });
+
+    // accounts 200 clears accounts error and falls back to unresolved state 503
+    errors = applyMiCloudReadSuccess(errors, 'accounts');
+    assert.deepEqual(getActiveMiCloudReadError(errors), {
+      scope: 'state',
+      message: 'state 503',
+    });
+
+    // full state 200 clears all remaining errors
+    errors = applyMiCloudReadSuccess(errors, 'state');
+    assert.equal(getActiveMiCloudReadError(errors), null);
+  });
+
+  it('resolveMiCloudRetryScope retries full state for state/cross-tab errors and tab endpoint for same-tab errors', () => {
+    assert.equal(resolveMiCloudRetryScope({ scope: 'state', message: '503' }, 'tasks', false), 'state');
+    assert.equal(resolveMiCloudRetryScope({ scope: 'state', message: '503' }, 'tasks', true), 'state');
+    assert.equal(resolveMiCloudRetryScope({ scope: 'tasks', message: '503' }, 'tasks', true), 'tasks');
+    assert.equal(resolveMiCloudRetryScope({ scope: 'tasks', message: '503' }, 'accounts', true), 'state');
+    assert.equal(resolveMiCloudRetryScope({ scope: 'accounts', message: '503' }, 'accounts', true), 'accounts');
+    assert.equal(resolveMiCloudRetryScope({ scope: 'accounts', message: '503' }, 'tasks', true), 'state');
+    assert.equal(resolveMiCloudRetryScope({ scope: 'accounts', message: '503' }, 'runs', true), 'state');
   });
 });

@@ -495,10 +495,11 @@ class MiCloudBackupLoadErrorRecoveryTest(unittest.TestCase):
             self.assertFalse(degraded["batchDisabled"])
             self.assertFalse(degraded["addTaskDisabled"])
 
-            # 3. Restore /api/state to 200 with 2 tasks and trigger manual full read via inline retry button
+            # 3. Restore /api/tasks to 200 with 2 tasks and trigger same-tab retry via inline retry button
             srv.state_status = 200
             srv.tasks_status = 200
             srv.task_count = 2
+            tasks_calls_before = srv.request_log.count("/api/tasks")
             state_calls_before = srv.request_log.count("/api/state")
             self._eval(cdp, "document.querySelector('[data-testid=\"mcb-error-retry-btn\"]').click()")
             self._wait_until(
@@ -506,7 +507,8 @@ class MiCloudBackupLoadErrorRecoveryTest(unittest.TestCase):
                 "!document.querySelector('[data-testid=\"mcb-error-banner\"]') && Boolean(document.body && document.body.innerText.includes('合成相册备份二'))",
             )
 
-            self.assertGreater(srv.request_log.count("/api/state"), state_calls_before)
+            self.assertGreater(srv.request_log.count("/api/tasks"), tasks_calls_before)
+            self.assertEqual(srv.request_log.count("/api/state"), state_calls_before)
             recovered = self._snapshot_dom(cdp)
             self.assertFalse(recovered["hasErrorPanel"])
             self.assertFalse(recovered["hasErrorBanner"])
@@ -515,6 +517,130 @@ class MiCloudBackupLoadErrorRecoveryTest(unittest.TestCase):
             self.assertIn("合成相册备份二", recovered["bodyText"])
             self.assertEqual([t["badgeCount"] for t in recovered["tabs"]], [1, 1, 1])
             self.assertLessEqual(recovered["overflowPx"], 0)
+
+        self._with_env(run)
+
+    def test_state_503_preserved_after_partial_tasks_200_and_retried_via_state(self) -> None:
+        def run(srv: _SyntheticMiCloudServer, cdp: CDPClient, url: str) -> None:
+            # 1. Initial 200 load with 1 task
+            srv.state_status = 200
+            srv.task_count = 1
+            cdp.call("Page.navigate", {"url": url})
+            self._wait_until(cdp, "Boolean(document.body && document.body.innerText.includes('合成相册备份'))")
+
+            # 2. Trigger full /api/state 503 on runs tab (keeps state failing)
+            self._eval(cdp, "document.getElementById('mcb-main-tab-runs').click()")
+            self._wait_until(
+                cdp,
+                "document.getElementById('mcb-main-tab-runs').getAttribute('aria-selected') === 'true'",
+            )
+            srv.state_status = 503
+            srv.state_error = "Synthetic state 503"
+            self._eval(cdp, "document.querySelector('[data-testid=\"mcb-refresh-btn\"]').click()")
+            self._wait_until(cdp, "Boolean(document.querySelector('[data-testid=\"mcb-error-banner\"]'))")
+
+            # 3. Switch back to tasks tab and manually refresh /api/tasks (200 with 2 tasks) while /api/state remains 503
+            self._eval(cdp, "document.getElementById('mcb-main-tab-tasks').click()")
+            self._wait_until(
+                cdp,
+                "document.getElementById('mcb-main-tab-tasks').getAttribute('aria-selected') === 'true'",
+            )
+            srv.tasks_status = 200
+            srv.task_count = 2
+            tasks_calls_before = srv.request_log.count("/api/tasks")
+            self._eval(cdp, "document.querySelector('[data-testid=\"mcb-refresh-btn\"]').click()")
+            self._wait_until(
+                cdp,
+                "Boolean(document.body && document.body.innerText.includes('合成相册备份二'))",
+            )
+            self.assertGreater(srv.request_log.count("/api/tasks"), tasks_calls_before)
+
+            # Task list updated, but inline error MUST still show state 503
+            after_partial = self._snapshot_dom(cdp)
+            self.assertTrue(after_partial["hasErrorBanner"])
+            self.assertIn("Synthetic state 503", after_partial["errorBannerText"])
+            self.assertIn("合成相册备份二", after_partial["bodyText"])
+
+            # 4. Restore /api/state to 200 and click inline retry -> retries /api/state and clears error
+            srv.state_status = 200
+            state_calls_before = srv.request_log.count("/api/state")
+            self._eval(cdp, "document.querySelector('[data-testid=\"mcb-error-retry-btn\"]').click()")
+            self._wait_until(cdp, "!document.querySelector('[data-testid=\"mcb-error-banner\"]')")
+            self.assertGreater(srv.request_log.count("/api/state"), state_calls_before)
+
+            recovered = self._snapshot_dom(cdp)
+            self.assertFalse(recovered["hasErrorBanner"])
+            self.assertEqual(len(recovered["alerts"]), 0)
+            self.assertIn("合成相册备份二", recovered["bodyText"])
+
+        self._with_env(run)
+
+    def test_accounts_503_preserved_after_tasks_200_and_cross_tab_retry_uses_state(self) -> None:
+        def run(srv: _SyntheticMiCloudServer, cdp: CDPClient, url: str) -> None:
+            # 1. Initial 200 load with 1 task
+            srv.state_status = 200
+            srv.task_count = 1
+            cdp.call("Page.navigate", {"url": url})
+            self._wait_until(cdp, "Boolean(document.body && document.body.innerText.includes('合成相册备份'))")
+
+            # 2. Switch to accounts tab and trigger /api/accounts 503
+            self._eval(cdp, "document.getElementById('mcb-main-tab-accounts').click()")
+            self._wait_until(
+                cdp,
+                "document.getElementById('mcb-main-tab-accounts').getAttribute('aria-selected') === 'true'",
+            )
+            srv.accounts_status = 503
+            srv.accounts_error = "Synthetic accounts 503"
+            self._eval(cdp, "document.querySelector('[data-testid=\"mcb-refresh-btn\"]').click()")
+            self._wait_until(cdp, "Boolean(document.querySelector('[data-testid=\"mcb-error-banner\"]'))")
+
+            # 3. Same-tab partial retry on accounts tab calls /api/accounts (not /api/state) and clears error
+            srv.accounts_status = 200
+            accounts_calls_before = srv.request_log.count("/api/accounts")
+            state_calls_before = srv.request_log.count("/api/state")
+            self._eval(cdp, "document.querySelector('[data-testid=\"mcb-error-retry-btn\"]').click()")
+            self._wait_until(cdp, "!document.querySelector('[data-testid=\"mcb-error-banner\"]')")
+            self.assertGreater(srv.request_log.count("/api/accounts"), accounts_calls_before)
+            self.assertEqual(srv.request_log.count("/api/state"), state_calls_before)
+
+            # 4. Trigger /api/accounts 503 again, then switch to tasks tab and refresh /api/tasks (200 with 2 tasks)
+            srv.accounts_status = 503
+            self._eval(cdp, "document.querySelector('[data-testid=\"mcb-refresh-btn\"]').click()")
+            self._wait_until(cdp, "Boolean(document.querySelector('[data-testid=\"mcb-error-banner\"]'))")
+
+            self._eval(cdp, "document.getElementById('mcb-main-tab-tasks').click()")
+            self._wait_until(
+                cdp,
+                "document.getElementById('mcb-main-tab-tasks').getAttribute('aria-selected') === 'true'",
+            )
+            srv.tasks_status = 200
+            srv.task_count = 2
+            tasks_calls_before = srv.request_log.count("/api/tasks")
+            self._eval(cdp, "document.querySelector('[data-testid=\"mcb-refresh-btn\"]').click()")
+            self._wait_until(
+                cdp,
+                "Boolean(document.body && document.body.innerText.includes('合成相册备份二'))",
+            )
+            self.assertGreater(srv.request_log.count("/api/tasks"), tasks_calls_before)
+
+            # Tasks updated, but accounts 503 error MUST remain visible
+            after_tasks_refresh = self._snapshot_dom(cdp)
+            self.assertTrue(after_tasks_refresh["hasErrorBanner"])
+            self.assertIn("Synthetic accounts 503", after_tasks_refresh["errorBannerText"])
+            self.assertIn("合成相册备份二", after_tasks_refresh["bodyText"])
+
+            # 5. Cross-tab retry from tasks tab calls /api/state and clears accounts error
+            srv.state_status = 200
+            srv.accounts_status = 200
+            state_calls_before = srv.request_log.count("/api/state")
+            self._eval(cdp, "document.querySelector('[data-testid=\"mcb-error-retry-btn\"]').click()")
+            self._wait_until(cdp, "!document.querySelector('[data-testid=\"mcb-error-banner\"]')")
+            self.assertGreater(srv.request_log.count("/api/state"), state_calls_before)
+
+            recovered = self._snapshot_dom(cdp)
+            self.assertFalse(recovered["hasErrorBanner"])
+            self.assertEqual(len(recovered["alerts"]), 0)
+            self.assertIn("合成相册备份二", recovered["bodyText"])
 
         self._with_env(run)
 
