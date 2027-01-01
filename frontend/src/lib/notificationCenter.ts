@@ -852,8 +852,204 @@ export class NotificationSyncController {
 
 export type ToastTone = 'info' | 'success' | 'warn' | 'error';
 
+export type LiveAnnouncementPoliteness = 'polite' | 'assertive';
+
+export const TOAST_PERSIST_STORAGE_KEY = 'xiaomi_nas_ui_keep_toasts_open';
+
 export interface ToastOptions {
   tone?: ToastTone;
+  persistent?: boolean;
+  durationMs?: number;
+}
+
+export function getToastAnnouncementPoliteness(tone: ToastTone): LiveAnnouncementPoliteness {
+  return tone === 'warn' || tone === 'error' ? 'assertive' : 'polite';
+}
+
+export function isToastPersistent(
+  tone: ToastTone,
+  options?: ToastOptions,
+  keepToastsOpen = false,
+): boolean {
+  if (keepToastsOpen) {
+    return true;
+  }
+  if (typeof options?.persistent === 'boolean') {
+    return options.persistent;
+  }
+  return tone === 'warn' || tone === 'error';
+}
+
+export function resolveToastDurationMs(options?: ToastOptions): number {
+  const custom = options?.durationMs;
+  if (typeof custom === 'number' && Number.isFinite(custom) && custom > 0) {
+    return custom;
+  }
+  return TOAST_AUTO_DISMISS_MS;
+}
+
+export function readKeepToastsOpenPreference(
+  storage?: Pick<Storage, 'getItem'> | null,
+): boolean {
+  if (!storage) {
+    return false;
+  }
+  try {
+    const saved = storage.getItem(TOAST_PERSIST_STORAGE_KEY);
+    return saved === '1' || saved === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function writeKeepToastsOpenPreference(
+  value: boolean,
+  storage?: Pick<Storage, 'setItem'> | null,
+): void {
+  if (!storage) {
+    return;
+  }
+  try {
+    storage.setItem(TOAST_PERSIST_STORAGE_KEY, value ? '1' : '0');
+  } catch {
+    // Ignore storage errors in restricted webviews
+  }
+}
+
+export type ToastPauseReason = 'hover' | 'focus' | 'hidden';
+
+export interface ToastAutoDismissControllerOptions {
+  onExpire: () => void;
+  scheduleTimer: (fn: () => void, delayMs: number) => number;
+  clearTimer: (id: number) => void;
+  now?: () => number;
+  initiallyHidden?: boolean;
+}
+
+export class ToastAutoDismissController {
+  private readonly onExpire: () => void;
+  private readonly scheduleTimer: (fn: () => void, delayMs: number) => number;
+  private readonly clearTimer: (id: number) => void;
+  private readonly now: () => number;
+
+  private active = false;
+  private persistent = false;
+  private remainingMs = 0;
+  private startedAtMs: number | null = null;
+  private timerId: number | null = null;
+  private hovered = false;
+  private focused = false;
+  private hidden: boolean;
+
+  constructor(opts: ToastAutoDismissControllerOptions) {
+    this.onExpire = opts.onExpire;
+    this.scheduleTimer = opts.scheduleTimer;
+    this.clearTimer = opts.clearTimer;
+    this.now = opts.now ?? (() => Date.now());
+    this.hidden = Boolean(opts.initiallyHidden);
+  }
+
+  isPaused(): boolean {
+    return this.hovered || this.focused || this.hidden;
+  }
+
+  getRemainingMs(): number {
+    if (!this.active) {
+      return 0;
+    }
+    if (this.persistent) {
+      return Number.POSITIVE_INFINITY;
+    }
+    if (this.timerId !== null && this.startedAtMs !== null) {
+      const elapsed = Math.max(0, this.now() - this.startedAtMs);
+      return Math.max(0, this.remainingMs - elapsed);
+    }
+    return this.remainingMs;
+  }
+
+  private clearActiveTimer(): void {
+    if (this.timerId !== null) {
+      this.clearTimer(this.timerId);
+      this.timerId = null;
+    }
+    this.startedAtMs = null;
+  }
+
+  private armTimer(): void {
+    if (!this.active || this.persistent || this.isPaused() || this.timerId !== null) {
+      return;
+    }
+    const delay = Math.max(0, this.remainingMs);
+    this.startedAtMs = this.now();
+    this.timerId = this.scheduleTimer(() => {
+      this.timerId = null;
+      this.startedAtMs = null;
+      this.active = false;
+      this.remainingMs = 0;
+      this.hovered = false;
+      this.focused = false;
+      this.onExpire();
+    }, delay);
+  }
+
+  start(durationMs: number, persistent: boolean): void {
+    this.clearActiveTimer();
+    this.active = true;
+    this.persistent = persistent;
+    this.hovered = false;
+    this.focused = false;
+    this.remainingMs = persistent ? Number.POSITIVE_INFINITY : Math.max(0, durationMs);
+    if (!persistent && !this.isPaused()) {
+      this.armTimer();
+    }
+  }
+
+  setPersistent(persistent: boolean): void {
+    if (!this.active) {
+      return;
+    }
+    if (persistent) {
+      this.clearActiveTimer();
+      this.persistent = true;
+      this.remainingMs = Number.POSITIVE_INFINITY;
+    }
+  }
+
+  setPausedReason(reason: ToastPauseReason, value: boolean): void {
+    if (reason === 'hover') {
+      this.hovered = value;
+    } else if (reason === 'focus') {
+      this.focused = value;
+    } else {
+      this.hidden = value;
+    }
+
+    if (!this.active || this.persistent) {
+      return;
+    }
+
+    if (this.isPaused()) {
+      if (this.timerId !== null && this.startedAtMs !== null) {
+        const elapsed = Math.max(0, this.now() - this.startedAtMs);
+        this.remainingMs = Math.max(0, this.remainingMs - elapsed);
+        this.clearActiveTimer();
+      }
+      return;
+    }
+
+    if (this.timerId === null) {
+      this.armTimer();
+    }
+  }
+
+  stop(): void {
+    this.clearActiveTimer();
+    this.active = false;
+    this.persistent = false;
+    this.remainingMs = 0;
+    this.hovered = false;
+    this.focused = false;
+  }
 }
 
 export type ToastHandler = (message: string, options?: ToastOptions) => void;

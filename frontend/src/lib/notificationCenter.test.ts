@@ -2,18 +2,27 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { NotificationCenterProvider } from '../components/NotificationCenterProvider.tsx';
 import { ToastBanner } from '../components/ToastBanner.tsx';
 import {
   NotificationSyncController,
+  TOAST_AUTO_DISMISS_MS,
+  TOAST_PERSIST_STORAGE_KEY,
+  ToastAutoDismissController,
   bindGlobalToastHandler,
   formatNotificationRelativeTime,
   formatNotificationTransitionAnnouncement,
+  getToastAnnouncementPoliteness,
+  isToastPersistent,
   mergeNotificationItem,
   normalizeNotificationItem,
+  readKeepToastsOpenPreference,
   resolveHubNotificationsBase,
+  resolveToastDurationMs,
   sanitizeNotificationLinkAction,
   sortNotifications,
   summarizeNotifications,
+  writeKeepToastsOpenPreference,
   type GlobalToastHost,
   type NotificationItem,
   type NotificationSyncClient,
@@ -514,8 +523,8 @@ test('bindGlobalToastHandler forwards optional ToastOptions while preserving sin
   ]);
 });
 
-test('ToastBanner maps tones to semantic classes, icons, and ARIA live-region roles', () => {
-  // Default tone (info) uses info-circle and role="status" / aria-live="polite"
+test('ToastBanner maps tones to semantic classes and icons without duplicating live-region roles', () => {
+  // Default tone (info) uses info-circle and omits live-region attributes (owned by NotificationCenterProvider)
   const defaultHtml = renderToStaticMarkup(
     React.createElement(ToastBanner, {
       message: '已发起更新检查',
@@ -525,12 +534,13 @@ test('ToastBanner maps tones to semantic classes, icons, and ARIA live-region ro
   );
   assert.ok(defaultHtml.includes('hg-toast-tone-info'));
   assert.ok(defaultHtml.includes('data-tone="info"'));
-  assert.ok(defaultHtml.includes('role="status"'));
-  assert.ok(defaultHtml.includes('aria-live="polite"'));
+  assert.ok(!defaultHtml.includes('role="status"'));
+  assert.ok(!defaultHtml.includes('role="alert"'));
+  assert.ok(!defaultHtml.includes('aria-live='));
   assert.ok(defaultHtml.includes('x1="12" y1="11" x2="12" y2="16"')); // info-circle
   assert.ok(!defaultHtml.includes('M12 3L4.5 6.2')); // must not render shield-check
 
-  // Success uses check-circle and role="status" / aria-live="polite"
+  // Success uses check-circle and omits live-region attributes
   const successHtml = renderToStaticMarkup(
     React.createElement(ToastBanner, {
       message: '新密码已保存',
@@ -541,11 +551,12 @@ test('ToastBanner maps tones to semantic classes, icons, and ARIA live-region ro
   );
   assert.ok(successHtml.includes('hg-toast-tone-success'));
   assert.ok(successHtml.includes('data-tone="success"'));
-  assert.ok(successHtml.includes('role="status"'));
-  assert.ok(successHtml.includes('aria-live="polite"'));
+  assert.ok(!successHtml.includes('role="status"'));
+  assert.ok(!successHtml.includes('role="alert"'));
+  assert.ok(!successHtml.includes('aria-live='));
   assert.ok(successHtml.includes('8.5 12.2 11 14.8 15.8 9.5')); // check-circle
 
-  // Warn uses alert-triangle and role="alert" / aria-live="assertive"
+  // Warn uses alert-triangle and omits live-region attributes
   const warnHtml = renderToStaticMarkup(
     React.createElement(ToastBanner, {
       message: '三方签名·来自其他作者',
@@ -556,11 +567,12 @@ test('ToastBanner maps tones to semantic classes, icons, and ARIA live-region ro
   );
   assert.ok(warnHtml.includes('hg-toast-tone-warn'));
   assert.ok(warnHtml.includes('data-tone="warn"'));
-  assert.ok(warnHtml.includes('role="alert"'));
-  assert.ok(warnHtml.includes('aria-live="assertive"'));
+  assert.ok(!warnHtml.includes('role="alert"'));
+  assert.ok(!warnHtml.includes('role="status"'));
+  assert.ok(!warnHtml.includes('aria-live='));
   assert.ok(warnHtml.includes('M10.3 4.2L2.8 17.2')); // alert-triangle
 
-  // Error uses alert-triangle and role="alert" / aria-live="assertive"
+  // Error uses alert-triangle and omits live-region attributes
   const errorHtml = renderToStaticMarkup(
     React.createElement(ToastBanner, {
       message: '无签名·无法验证其来源与完整性',
@@ -571,11 +583,12 @@ test('ToastBanner maps tones to semantic classes, icons, and ARIA live-region ro
   );
   assert.ok(errorHtml.includes('hg-toast-tone-error'));
   assert.ok(errorHtml.includes('data-tone="error"'));
-  assert.ok(errorHtml.includes('role="alert"'));
-  assert.ok(errorHtml.includes('aria-live="assertive"'));
+  assert.ok(!errorHtml.includes('role="alert"'));
+  assert.ok(!errorHtml.includes('role="status"'));
+  assert.ok(!errorHtml.includes('aria-live='));
   assert.ok(errorHtml.includes('M10.3 4.2L2.8 17.2')); // alert-triangle
 
-  // Idle (message: null) does not publish a live-region role or aria-live
+  // Idle (message: null) also omits live-region attributes
   const idleHtml = renderToStaticMarkup(
     React.createElement(ToastBanner, {
       message: null,
@@ -587,6 +600,169 @@ test('ToastBanner maps tones to semantic classes, icons, and ARIA live-region ro
   assert.ok(!idleHtml.includes('role="alert"'));
   assert.ok(!idleHtml.includes('role="status"'));
   assert.ok(!idleHtml.includes('aria-live='));
+});
+
+test('NotificationCenterProvider mounts dual persistent polite and assertive hidden live regions', () => {
+  const html = renderToStaticMarkup(
+    React.createElement(NotificationCenterProvider, {
+      ownerPluginId: 'hub',
+      ownerLabel: '插件中心',
+      pollSuspended: true,
+      children: React.createElement('div', null, 'child'),
+    }),
+  );
+  assert.match(
+    html,
+    /<div[^>]*class="hg-sr-only"[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"[^>]*data-testid="hg-live-announcer"/,
+  );
+  assert.match(
+    html,
+    /<div[^>]*class="hg-sr-only"[^>]*role="alert"[^>]*aria-live="assertive"[^>]*aria-atomic="true"[^>]*data-testid="hg-live-announcer-assertive"/,
+  );
+  // Exactly one polite and one assertive live region exist
+  assert.equal((html.match(/aria-live="polite"/g) ?? []).length, 1);
+  assert.equal((html.match(/aria-live="assertive"/g) ?? []).length, 1);
+});
+
+test('toast politeness routing, persistence defaults, duration resolution, and localStorage preference', () => {
+  assert.equal(getToastAnnouncementPoliteness('info'), 'polite');
+  assert.equal(getToastAnnouncementPoliteness('success'), 'polite');
+  assert.equal(getToastAnnouncementPoliteness('warn'), 'assertive');
+  assert.equal(getToastAnnouncementPoliteness('error'), 'assertive');
+
+  // Warn and error default to persistent; info and success auto-dismiss by default
+  assert.equal(isToastPersistent('info'), false);
+  assert.equal(isToastPersistent('success'), false);
+  assert.equal(isToastPersistent('warn'), true);
+  assert.equal(isToastPersistent('error'), true);
+
+  // Explicit per-toast persistent override works when global keepToastsOpen is off
+  assert.equal(isToastPersistent('info', { persistent: true }, false), true);
+  assert.equal(isToastPersistent('error', { persistent: false }, false), false);
+
+  // Global keepToastsOpen preference keeps all tones persistent
+  assert.equal(isToastPersistent('info', undefined, true), true);
+  assert.equal(isToastPersistent('success', { persistent: false }, true), true);
+
+  // Custom durationMs falls back to TOAST_AUTO_DISMISS_MS for invalid values
+  assert.equal(resolveToastDurationMs(), TOAST_AUTO_DISMISS_MS);
+  assert.equal(resolveToastDurationMs({ durationMs: 8000 }), 8000);
+  assert.equal(resolveToastDurationMs({ durationMs: 0 }), TOAST_AUTO_DISMISS_MS);
+  assert.equal(resolveToastDurationMs({ durationMs: -100 }), TOAST_AUTO_DISMISS_MS);
+  assert.equal(resolveToastDurationMs({ durationMs: Number.NaN }), TOAST_AUTO_DISMISS_MS);
+
+  // Storage round-trip and error resilience
+  const backing = new Map<string, string>();
+  const fakeStorage = {
+    getItem: (k: string) => backing.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      backing.set(k, v);
+    },
+  };
+  assert.equal(readKeepToastsOpenPreference(fakeStorage), false);
+  writeKeepToastsOpenPreference(true, fakeStorage);
+  assert.equal(backing.get(TOAST_PERSIST_STORAGE_KEY), '1');
+  assert.equal(readKeepToastsOpenPreference(fakeStorage), true);
+  writeKeepToastsOpenPreference(false, fakeStorage);
+  assert.equal(readKeepToastsOpenPreference(fakeStorage), false);
+
+  const throwingStorage = {
+    getItem: () => {
+      throw new Error('blocked');
+    },
+    setItem: () => {
+      throw new Error('quota');
+    },
+  };
+  assert.equal(readKeepToastsOpenPreference(throwingStorage), false);
+  assert.doesNotThrow(() => writeKeepToastsOpenPreference(true, throwingStorage));
+});
+
+test('ToastAutoDismissController pauses on hover, focus, and visibility change and resumes remaining time', () => {
+  let nowMs = 1000;
+  let nextTimerId = 1;
+  const timers = new Map<number, { fn: () => void; fireAt: number }>();
+  let expiredCount = 0;
+
+  const ctrl = new ToastAutoDismissController({
+    now: () => nowMs,
+    onExpire: () => {
+      expiredCount += 1;
+    },
+    scheduleTimer: (fn, delayMs) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, fireAt: nowMs + delayMs });
+      return id;
+    },
+    clearTimer: (id) => {
+      timers.delete(id);
+    },
+  });
+
+  const advance = (ms: number) => {
+    nowMs += ms;
+    for (const [id, entry] of Array.from(timers.entries())) {
+      if (entry.fireAt <= nowMs) {
+        timers.delete(id);
+        entry.fn();
+      }
+    }
+  };
+
+  // Start a 5000ms non-persistent toast
+  ctrl.start(5000, false);
+  assert.equal(timers.size, 1);
+
+  // Advance 2000ms, then hover -> pauses with 3000ms remaining
+  advance(2000);
+  ctrl.setPausedReason('hover', true);
+  assert.equal(timers.size, 0);
+  assert.equal(ctrl.getRemainingMs(), 3000);
+
+  // Wait 10 seconds while hovered -> does not expire
+  advance(10_000);
+  assert.equal(expiredCount, 0);
+
+  // Focus inside toast while still hovered, then mouse leaves -> still paused by focus
+  ctrl.setPausedReason('focus', true);
+  ctrl.setPausedReason('hover', false);
+  assert.equal(timers.size, 0);
+  advance(5000);
+  assert.equal(expiredCount, 0);
+
+  // Blur -> resumes with 3000ms remaining
+  ctrl.setPausedReason('focus', false);
+  assert.equal(timers.size, 1);
+  advance(2999);
+  assert.equal(expiredCount, 0);
+  advance(1);
+  assert.equal(expiredCount, 1);
+
+  // Page visibility hidden pauses countdown and resumes when visible
+  ctrl.start(4000, false);
+  advance(1500);
+  ctrl.setPausedReason('hidden', true);
+  assert.equal(timers.size, 0);
+  assert.equal(ctrl.getRemainingMs(), 2500);
+  advance(8000);
+  assert.equal(expiredCount, 1);
+  ctrl.setPausedReason('hidden', false);
+  advance(2500);
+  assert.equal(expiredCount, 2);
+
+  // Persistent toast never schedules auto-dismiss
+  ctrl.start(5000, true);
+  assert.equal(timers.size, 0);
+  advance(60_000);
+  assert.equal(expiredCount, 2);
+
+  // Upgrading an active non-persistent toast to persistent cancels its timer
+  ctrl.start(5000, false);
+  assert.equal(timers.size, 1);
+  ctrl.setPersistent(true);
+  assert.equal(timers.size, 0);
+  advance(60_000);
+  assert.equal(expiredCount, 2);
 });
 
 test('formatNotificationTransitionAnnouncement announces terminal transitions without progress chatter', () => {

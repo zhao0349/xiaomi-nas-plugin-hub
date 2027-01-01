@@ -41,11 +41,15 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
     clearFinished,
     cancelHubDownload,
     cancelHubBatchUpdate,
+    keepToastsOpen,
+    setKeepToastsOpen,
   } = useNotificationCenter();
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const panelId = `hg-notification-panel-${useId()}`;
+  const baseId = useId();
+  const panelId = `hg-notification-panel-${baseId}`;
+  const keepToastsId = `hg-keep-toasts-open-${baseId}`;
   const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [clearingAll, setClearingAll] = useState<boolean>(false);
@@ -182,6 +186,26 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
               </button>
             ) : null}
           </div>
+
+          <label
+            className="hg-notif-toast-pref"
+            htmlFor={keepToastsId}
+            title="开启后，所有消息提示将保持显示直到手动关闭"
+          >
+            <span className="hg-notif-toast-pref-label">保持提示常驻</span>
+            <span className="hg-ups-switch-control hg-notif-toast-pref-switch">
+              <input
+                id={keepToastsId}
+                data-testid="hg-keep-toasts-open-toggle"
+                type="checkbox"
+                role="switch"
+                className="hg-ups-checkbox"
+                checked={keepToastsOpen}
+                onChange={(event) => setKeepToastsOpen(event.target.checked)}
+              />
+              <span className="hg-ups-slider" aria-hidden="true" />
+            </span>
+          </label>
 
           <div className="hg-notif-list">
             {notifications.length === 0 ? (
