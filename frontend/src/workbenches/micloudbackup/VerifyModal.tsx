@@ -273,6 +273,7 @@ export interface VerifyModalProps {
   latestVerifyRunMarker?: string;
   triggerElementId?: string;
   onClose: () => void;
+  onLocateTask?: () => void;
   onOpenFailedItems?: (task: MiCloudTaskSummary) => void;
   onActionSubmitted: (msg: string) => void;
 }
@@ -282,6 +283,7 @@ export function VerifyModal({
   latestVerifyRunMarker = '',
   triggerElementId,
   onClose,
+  onLocateTask,
   onOpenFailedItems,
   onActionSubmitted,
 }: VerifyModalProps) {
@@ -562,6 +564,17 @@ export function VerifyModal({
                     }`}
             </span>
             <div className="mcb-field-row">
+              {onLocateTask ? (
+                <button
+                  type="button"
+                  className="hg-btn"
+                  disabled={busy}
+                  onClick={onLocateTask}
+                  data-testid="mcb-verify-locate-task-btn"
+                >
+                  返回原任务
+                </button>
+              ) : null}
               <button type="button" className="hg-btn" onClick={onClose} disabled={busy}>
                 关闭
               </button>

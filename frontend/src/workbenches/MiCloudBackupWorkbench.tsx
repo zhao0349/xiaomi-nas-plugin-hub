@@ -1603,9 +1603,26 @@ export function MiCloudBackupWorkbench() {
         task={verifyTask}
         latestVerifyRunMarker={verifyTask ? computeLatestVerifyRunMarker(recentRuns, verifyTask.id) : ''}
         triggerElementId={verifySourceRunId ? `mcb-run-verify-btn-${verifySourceRunId}` : undefined}
-        onClose={() => {
+        onLocateTask={verifyTask && verifySourceRunId ? () => {
+          const targetId = verifyTask.id;
           setVerifyTaskId(null);
           setVerifySourceRunId(null);
+          locateTask(targetId);
+        } : undefined}
+        onClose={() => {
+          const closedTaskId = verifyTask?.id ?? verifyTaskId ?? '';
+          const closedRunId = verifySourceRunId;
+          const closedTriggerId = closedRunId ? `mcb-run-verify-btn-${closedRunId}` : undefined;
+          setVerifyTaskId(null);
+          setVerifySourceRunId(null);
+          if (closedRunId && typeof window !== 'undefined' && typeof document !== 'undefined') {
+            window.requestAnimationFrame(() => {
+              restoreFailedModalFallbackFocus(workbenchRef.current, closedTaskId, {
+                runId: closedRunId,
+                triggerElementId: closedTriggerId,
+              });
+            });
+          }
         }}
         onOpenFailedItems={(targetTask) => {
           const sourceRunId = tab === 'runs' ? verifySourceRunId : null;
