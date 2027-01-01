@@ -470,3 +470,441 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                 cloud._validate_safe_remote_entry_name(name)
             self.assertEqual(ctx.exception.code,"CLOUD_RESERVED_LOCAL_NAME")
         self.assertEqual(cloud._validate_safe_remote_entry_name(" example.part ")," example.part ")
+
+    def test_115_upload_persists_stat_identity_fast_skips_and_backfills(self):
+        stat_keys = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            source.mkdir()
+            rapid_file = source / "rapid.bin"
+            zero_file = source / "empty.bin"
+            normal_file = source / "normal.bin"
+            rapid_file.write_bytes(b"rapid-v1")
+            zero_file.write_bytes(b"")
+            normal_file.write_bytes(b"normal-v1")
+
+            state = root / "state"
+            state.mkdir()
+            factory = lambda key: state / f"{key}.json"
+            guard = cloud.TransferIoGuard()
+            adapter = cloud.Open115TransferAdapter(
+                api_base="https://example.invalid",
+                timeout_sec=2,
+                part_bytes=65536,
+                map_http_error=cloud.RealHttpCloudProviderGateway._map_http_error,
+            )
+
+            remote_files: dict[str, dict[str, object]] = {}
+            pending_objects: dict[str, dict[str, object]] = {}
+            upload_inits: list[str] = []
+            list_calls = 0
+            next_fid = 1
+
+            def request_115(_method, path, _token, *, form=None, **_kw):
+                nonlocal next_fid
+                self.assertEqual(path, "/open/upload/init")
+                assert isinstance(form, dict)
+                fname = form["file_name"]
+                fsize = int(form["file_size"])
+                fsha1 = form["fileid"].upper()
+                upload_inits.append(fname)
+                if fname == "rapid.bin":
+                    fid = f"fid-115-{next_fid}"
+                    next_fid += 1
+                    remote_files[fid] = {"fn": fname, "fc": "1", "fid": fid, "fs": fsize, "sha1": fsha1}
+                    return {}, {"status": 2, "file_id": fid}
+                obj_key = f"obj-{next_fid}-{fname}"
+                fid = f"fid-115-{next_fid}"
+                next_fid += 1
+                pending_objects[obj_key] = {"fn": fname, "fid": fid, "fs": fsize, "sha1": fsha1}
+                return {}, {
+                    "status": 1,
+                    "bucket": "bkt",
+                    "object": obj_key,
+                    "pick_code": f"pc-{fid}",
+                    "callback": {"callback": "e30=", "callback_var": "e30="},
+                }
+
+            def list_children(_token, _cid):
+                nonlocal list_calls
+                list_calls += 1
+                return list(remote_files.values())
+
+            def urlopen_transfer(req, **_kw):
+                url = req.full_url
+                method = req.get_method()
+                obj_key = url.split("bkt.oss.invalid/", 1)[1].split("?", 1)[0]
+                meta = pending_objects[obj_key]
+                if method == "POST" and "uploads" in url:
+                    return contextlib.nullcontext(
+                        io.BytesIO(b"<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>")
+                    )
+                if method == "PUT" and "partNumber=" in url:
+                    req.data.read()
+                    resp = io.BytesIO(b"")
+                    resp.headers = {"ETag": '"etag-1"'}
+                    return contextlib.nullcontext(resp)
+                # Zero-byte PUT or multipart Complete POST
+                fid = str(meta["fid"])
+                remote_files[fid] = {
+                    "fn": meta["fn"],
+                    "fc": "1",
+                    "fid": fid,
+                    "fs": meta["fs"],
+                    "sha1": meta["sha1"],
+                }
+                return contextlib.nullcontext(io.BytesIO(json.dumps({"state": True, "data": {"file_id": fid}}).encode("utf-8")))
+
+            progress_events: list[tuple[int, int, bool]] = []
+
+            def run_upload():
+                progress_events.clear()
+                return adapter.execute_upload(
+                    access_token="tok",
+                    host_nas_dir=source,
+                    cloud_path="/Backup",
+                    resume_offset_bytes=0,
+                    progress_callback=lambda pct, offset, done: (progress_events.append((pct, offset, done)) or True),
+                    upload_state_factory=factory,
+                    io_guard=guard,
+                )
+
+            real_hash = cloud._compute_file_sha1_and_pre128k_upper
+            with (
+                patch.object(adapter, "_resolve_folder_cid", return_value="cid-root"),
+                patch.object(adapter, "_list_children", side_effect=list_children),
+                patch.object(adapter, "_request_115", side_effect=request_115),
+                patch.object(
+                    adapter,
+                    "_get_oss_sts_token",
+                    return_value={
+                        "endpoint": "https://oss.invalid",
+                        "AccessKeyId": "ak",
+                        "AccessKeySecret": "sk",
+                        "SecurityToken": "st",
+                    },
+                ),
+                patch.object(
+                    cloud,
+                    "_build_oss_v1_url_and_headers",
+                    side_effect=lambda **kw: (
+                        f"https://{kw['bucket']}.oss.invalid/{kw['object_key']}"
+                        + (f"?{kw['subresource']}" if kw.get("subresource") else ""),
+                        {},
+                    ),
+                ),
+                patch.object(cloud, "_urlopen_transfer", side_effect=urlopen_transfer),
+                patch.object(cloud, "_compute_file_sha1_and_pre128k_upper", wraps=real_hash) as hash_spy,
+            ):
+                # 1. Initial upload persists stat identity for rapid, zero-byte, and multipart paths.
+                res1 = run_upload()
+                self.assertTrue(res1["completed"])
+                self.assertEqual(hash_spy.call_count, 3)
+                self.assertEqual(sorted(upload_inits), ["empty.bin", "normal.bin", "rapid.bin"])
+                manifest = guard.read_committed_upload_manifest(
+                    cloud_path="/Backup", target_root_id="115:cid-root", upload_state_factory=factory
+                )
+                for fname, fpath in (("rapid.bin", rapid_file), ("empty.bin", zero_file), ("normal.bin", normal_file)):
+                    rec = manifest[fname]
+                    st = os.lstat(fpath)
+                    for key in stat_keys:
+                        self.assertEqual(rec[key], getattr(st, key))
+
+                # 2. Second run over unchanged tree performs zero SHA-1 reads while confirming remote.
+                hash_spy.reset_mock()
+                upload_inits.clear()
+                list_calls = 0
+                res2 = run_upload()
+                self.assertTrue(res2["completed"])
+                self.assertEqual(hash_spy.call_count, 0)
+                self.assertEqual(upload_inits, [])
+                self.assertEqual(list_calls, 1)
+                self.assertEqual(progress_events[-1], (100, res2["transferredBytes"], True))
+
+                # 3. Modifying size/content invalidates fast-skip and uploads only the changed file.
+                hash_spy.reset_mock()
+                upload_inits.clear()
+                normal_file.write_bytes(b"normal-v2-longer")
+                self.assertTrue(run_upload()["completed"])
+                self.assertEqual(hash_spy.call_count, 1)
+                self.assertEqual(upload_inits, ["normal.bin"])
+
+                # 4. Modifying mtime_ns (same content) invalidates fast-skip, hashes once, confirms & backfills.
+                hash_spy.reset_mock()
+                upload_inits.clear()
+                st_before = os.lstat(normal_file)
+                os.utime(normal_file, ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 2_000_000_000))
+                self.assertTrue(run_upload()["completed"])
+                self.assertEqual(hash_spy.call_count, 1)
+                self.assertEqual(upload_inits, [])
+                hash_spy.reset_mock()
+                self.assertTrue(run_upload()["completed"])
+                self.assertEqual(hash_spy.call_count, 0)
+
+                # 5. Replacing inode with new content of same size invalidates fast-skip and uploads.
+                hash_spy.reset_mock()
+                upload_inits.clear()
+                replacement = source / ".replace.tmp"
+                replacement.write_bytes(b"NORMAL-V3-LONGER")
+                os.replace(replacement, normal_file)
+                self.assertTrue(run_upload()["completed"])
+                self.assertEqual(hash_spy.call_count, 1)
+                self.assertEqual(upload_inits, ["normal.bin"])
+
+                # 6. Deleting a file remotely invalidates confirmation and re-uploads even if local stat matches.
+                hash_spy.reset_mock()
+                upload_inits.clear()
+                rapid_fids = [fid for fid, item in remote_files.items() if item["fn"] == "rapid.bin"]
+                for fid in rapid_fids:
+                    del remote_files[fid]
+                self.assertTrue(run_upload()["completed"])
+                self.assertEqual(hash_spy.call_count, 1)
+                self.assertEqual(upload_inits, ["rapid.bin"])
+
+                # 7. Legacy manifest entry (missing stat fields) and post-reboot st_dev change backfill once.
+                manifest_legacy = guard.read_committed_upload_manifest(
+                    cloud_path="/Backup", target_root_id="115:cid-root", upload_state_factory=factory
+                )
+                for key in stat_keys:
+                    manifest_legacy["normal.bin"].pop(key, None)
+                manifest_legacy["rapid.bin"]["st_dev"] = int(manifest_legacy["rapid.bin"]["st_dev"]) + 999
+                self.assertTrue(
+                    guard.save_committed_upload_manifest(
+                        manifest_legacy,
+                        cloud_path="/Backup",
+                        target_root_id="115:cid-root",
+                        upload_state_factory=factory,
+                    )
+                )
+                hash_spy.reset_mock()
+                upload_inits.clear()
+                self.assertTrue(run_upload()["completed"])
+                self.assertEqual(hash_spy.call_count, 2)
+                self.assertEqual(upload_inits, [])
+                manifest_after = guard.read_committed_upload_manifest(
+                    cloud_path="/Backup", target_root_id="115:cid-root", upload_state_factory=factory
+                )
+                for fname, fpath in (("rapid.bin", rapid_file), ("normal.bin", normal_file)):
+                    st = os.lstat(fpath)
+                    for key in stat_keys:
+                        self.assertEqual(manifest_after[fname][key], getattr(st, key))
+                hash_spy.reset_mock()
+                self.assertTrue(run_upload()["completed"])
+                self.assertEqual(hash_spy.call_count, 0)
+
+    def test_aliyundrive_upload_persists_stat_identity_fast_skips_and_backfills(self):
+        stat_keys = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root / "source"
+            source.mkdir()
+            rapid_file = source / "rapid.bin"
+            normal_file = source / "normal.bin"
+            rapid_file.write_bytes(b"ali-rapid-v1")
+            normal_file.write_bytes(b"ali-normal-v1")
+
+            state = root / "state"
+            state.mkdir()
+            factory = lambda key: state / f"{key}.json"
+            guard = cloud.TransferIoGuard()
+            adapter = cloud.AliyunDriveOpenTransferAdapter(
+                api_base="https://example.invalid",
+                timeout_sec=2,
+                part_bytes=65536,
+                map_http_error=cloud.RealHttpCloudProviderGateway._map_http_error,
+            )
+
+            remote_files: dict[str, dict[str, object]] = {}
+            pending: dict[str, dict[str, object]] = {}
+            create_calls: list[str] = []
+            list_calls = 0
+            next_fid = 1
+
+            def post_alipan(route, _token, body, **_kw):
+                nonlocal list_calls, next_fid
+                if route == "/adrive/v1.0/openFile/list":
+                    list_calls += 1
+                    return {"items": list(remote_files.values()), "next_marker": ""}
+                if route == "/adrive/v1.0/openFile/create":
+                    fname = str(body["name"])
+                    fsize = int(body["size"])
+                    fsha1 = str(body["content_hash"]).upper()
+                    create_calls.append(fname)
+                    fid = f"ali-fid-{next_fid}"
+                    next_fid += 1
+                    if fname == "rapid.bin":
+                        remote_files[fid] = {
+                            "file_id": fid,
+                            "name": fname,
+                            "type": "file",
+                            "size": fsize,
+                            "content_hash_name": "sha1",
+                            "content_hash": fsha1,
+                        }
+                        return {
+                            "file_id": fid,
+                            "rapid_upload": True,
+                            "content_hash_name": "sha1",
+                            "content_hash": fsha1,
+                        }
+                    uid = f"ali-up-{fid}"
+                    pending[uid] = {"file_id": fid, "name": fname, "size": fsize, "sha1": fsha1}
+                    return {
+                        "file_id": fid,
+                        "upload_id": uid,
+                        "part_info_list": [{"part_number": 1, "upload_url": f"https://example.invalid/put/{uid}"}],
+                    }
+                if route == "/adrive/v1.0/openFile/complete":
+                    meta = pending.pop(str(body["upload_id"]))
+                    fid = str(meta["file_id"])
+                    entry = {
+                        "file_id": fid,
+                        "name": meta["name"],
+                        "type": "file",
+                        "size": meta["size"],
+                        "content_hash_name": "sha1",
+                        "content_hash": meta["sha1"],
+                    }
+                    remote_files[fid] = entry
+                    return entry
+                raise AssertionError(f"unexpected route: {route}")
+
+            def transfer(req, **_kw):
+                req.data.read()
+                return contextlib.nullcontext(io.BytesIO())
+
+            progress_events: list[tuple[int, int, bool]] = []
+
+            def run_upload():
+                progress_events.clear()
+                return adapter.execute_upload(
+                    access_token="tok",
+                    host_nas_dir=source,
+                    cloud_path="/Backup",
+                    resume_offset_bytes=0,
+                    progress_callback=lambda pct, offset, done: (progress_events.append((pct, offset, done)) or True),
+                    upload_state_factory=factory,
+                    io_guard=guard,
+                )
+
+            real_hash = cloud._compute_file_sha1_and_pre128k_upper
+            with (
+                patch.object(adapter, "get_default_drive_id", return_value="drv-1"),
+                patch.object(adapter, "_resolve_folder_id", return_value="fld-root"),
+                patch.object(adapter, "_post_alipan", side_effect=post_alipan),
+                patch.object(cloud, "_validate_provider_transfer_url", side_effect=lambda url, **_: url),
+                patch.object(cloud, "_urlopen_transfer", side_effect=transfer),
+                patch.object(cloud, "_compute_file_sha1_and_pre128k_upper", wraps=real_hash) as hash_spy,
+            ):
+                # 1. Initial upload persists stat identity for both rapid and multipart paths.
+                res1 = run_upload()
+                self.assertTrue(res1["completed"])
+                self.assertEqual(hash_spy.call_count, 2)
+                self.assertEqual(sorted(create_calls), ["normal.bin", "rapid.bin"])
+                manifest = guard.read_committed_upload_manifest(
+                    cloud_path="/Backup", target_root_id="alipan:drv-1:fld-root", upload_state_factory=factory
+                )
+                for fname, fpath in (("rapid.bin", rapid_file), ("normal.bin", normal_file)):
+                    st = os.lstat(fpath)
+                    for key in stat_keys:
+                        self.assertEqual(manifest[fname][key], getattr(st, key))
+
+                # 2. Second run over unchanged tree performs zero SHA-1 reads while confirming remote.
+                hash_spy.reset_mock()
+                create_calls.clear()
+                list_calls = 0
+                res2 = run_upload()
+                self.assertTrue(res2["completed"])
+                self.assertEqual(hash_spy.call_count, 0)
+                self.assertEqual(create_calls, [])
+                self.assertEqual(list_calls, 1)
+                self.assertEqual(progress_events[-1], (100, res2["transferredBytes"], True))
+
+                # 3. Modifying content/size invalidates fast-skip and uploads only the changed file.
+                hash_spy.reset_mock()
+                create_calls.clear()
+                normal_file.write_bytes(b"ali-normal-v2-updated")
+                self.assertTrue(run_upload()["completed"])
+                self.assertEqual(hash_spy.call_count, 1)
+                self.assertEqual(create_calls, ["normal.bin"])
+
+                # 4. Modifying mtime_ns invalidates fast-skip; unchanged content backfills without re-upload.
+                hash_spy.reset_mock()
+                create_calls.clear()
+                st_before = os.lstat(normal_file)
+                os.utime(normal_file, ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 2_000_000_000))
+                self.assertTrue(run_upload()["completed"])
+                self.assertEqual(hash_spy.call_count, 1)
+                self.assertEqual(create_calls, [])
+                hash_spy.reset_mock()
+                self.assertTrue(run_upload()["completed"])
+                self.assertEqual(hash_spy.call_count, 0)
+
+                # 5. Replacing inode with new content of same size invalidates fast-skip and uploads.
+                hash_spy.reset_mock()
+                create_calls.clear()
+                replacement = source / ".replace.tmp"
+                replacement.write_bytes(b"ALI-NORMAL-V3-UPDATED")
+                os.replace(replacement, normal_file)
+                self.assertTrue(run_upload()["completed"])
+                self.assertEqual(hash_spy.call_count, 1)
+                self.assertEqual(create_calls, ["normal.bin"])
+
+                # 6. Deleting a file remotely invalidates confirmation and triggers re-upload.
+                hash_spy.reset_mock()
+                create_calls.clear()
+                for fid in [k for k, v in remote_files.items() if v["name"] == "rapid.bin"]:
+                    del remote_files[fid]
+                self.assertTrue(run_upload()["completed"])
+                self.assertEqual(hash_spy.call_count, 1)
+                self.assertEqual(create_calls, ["rapid.bin"])
+
+                # 7. Legacy manifest without stat fields and post-reboot st_dev change backfill once.
+                manifest_legacy = guard.read_committed_upload_manifest(
+                    cloud_path="/Backup", target_root_id="alipan:drv-1:fld-root", upload_state_factory=factory
+                )
+                for key in stat_keys:
+                    manifest_legacy["normal.bin"].pop(key, None)
+                manifest_legacy["rapid.bin"]["st_dev"] = int(manifest_legacy["rapid.bin"]["st_dev"]) + 999
+                self.assertTrue(
+                    guard.save_committed_upload_manifest(
+                        manifest_legacy,
+                        cloud_path="/Backup",
+                        target_root_id="alipan:drv-1:fld-root",
+                        upload_state_factory=factory,
+                    )
+                )
+                hash_spy.reset_mock()
+                create_calls.clear()
+                self.assertTrue(run_upload()["completed"])
+                self.assertEqual(hash_spy.call_count, 2)
+                self.assertEqual(create_calls, [])
+                hash_spy.reset_mock()
+                self.assertTrue(run_upload()["completed"])
+                self.assertEqual(hash_spy.call_count, 0)
+
+                # 8. Active partial session prevents fast-skip and forces hashing.
+                guard.save_transfer_ledger(
+                    {"direction": "upload", "completedFiles": {}, "partialFiles": ["normal.bin"]},
+                    upload_state_factory=factory,
+                )
+                guard.save_upload_state(
+                    "ali-up-normal.bin",
+                    {
+                        "driveId": "drv-1",
+                        "parentFolderId": "fld-root",
+                        "fileId": "stale-fid",
+                        "uploadId": "stale-uid",
+                        "sha1": "0" * 40,
+                        "fileSize": os.lstat(normal_file).st_size,
+                        "partBytes": 65536,
+                        "completedParts": [],
+                    },
+                    upload_state_factory=factory,
+                )
+                hash_spy.reset_mock()
+                create_calls.clear()
+                self.assertTrue(run_upload()["completed"])
+                self.assertEqual(hash_spy.call_count, 1)
+                self.assertEqual(create_calls, ["normal.bin"])
