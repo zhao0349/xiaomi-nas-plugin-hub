@@ -459,53 +459,6 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
         if not stat.S_ISREG(st.st_mode):
             return response(start, "404 Not Found", b"Not found")
         override_ct = "image/png" if file.suffix.lower() == ".png" else None
-        tried_cache = False
-        if static_cache is not None and st.st_size <= static_cache.max_bytes:
-            tried_cache = True
-            asset = static_cache.get(
-                file,
-                content_type=override_ct,
-                max_file_bytes=static_cache.max_bytes,
-            )
-            if asset is not None:
-                query_string = environ.get("QUERY_STRING", "")
-                raw_path = f"{path}?{query_string}" if query_string else path
-                cache_control = (
-                    _http_delivery.IMMUTABLE_CACHE_CONTROL
-                    if _http_delivery.version_query_matches(raw_path, asset.sha256_hex)
-                    else _http_delivery.REVALIDATE_CACHE_CONTROL
-                )
-                use_gzip = (
-                    asset.gzip_bytes is not None
-                    and asset.gzip_etag is not None
-                    and _http_delivery.accepts_gzip(environ.get("HTTP_ACCEPT_ENCODING"))
-                )
-                selected_etag = asset.gzip_etag if use_gzip else asset.etag
-                if_none_match = environ.get("HTTP_IF_NONE_MATCH")
-                if if_none_match and _http_delivery.etag_matches(if_none_match, selected_etag):
-                    start(
-                        "304 Not Modified",
-                        [
-                            ("Cache-Control", cache_control),
-                            ("ETag", selected_etag),
-                            ("Vary", "Accept-Encoding"),
-                            ("X-Content-Type-Options", "nosniff"),
-                        ],
-                    )
-                    return _CloseableBody()
-                body = asset.gzip_bytes if use_gzip else asset.raw_bytes
-                headers = [
-                    ("Content-Type", asset.content_type),
-                    ("Content-Length", str(len(body))),
-                    ("Cache-Control", cache_control),
-                    ("ETag", selected_etag),
-                    ("Vary", "Accept-Encoding"),
-                    ("X-Content-Type-Options", "nosniff"),
-                ]
-                if use_gzip:
-                    headers.append(("Content-Encoding", "gzip"))
-                start("200 OK", headers)
-                return _CloseableBody() if method == "HEAD" else _CloseableBody((body,))
         if override_ct is not None:
             mime_type = override_ct
         elif _http_delivery is not None:
@@ -517,6 +470,59 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
             else:
                 mime_type = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
         mime_type = mime_type.replace("\r", "").replace("\n", "")
+        tried_cache = False
+        if static_cache is not None:
+            cache_file_limit = (
+                static_cache.max_bytes // 2
+                if _http_delivery.is_compressible_content_type(mime_type)
+                else static_cache.max_bytes
+            )
+            if st.st_size <= cache_file_limit:
+                tried_cache = True
+                asset = static_cache.get(
+                    file,
+                    content_type=override_ct,
+                    max_file_bytes=cache_file_limit,
+                )
+                if asset is not None:
+                    query_string = environ.get("QUERY_STRING", "")
+                    raw_path = f"{path}?{query_string}" if query_string else path
+                    cache_control = (
+                        _http_delivery.IMMUTABLE_CACHE_CONTROL
+                        if _http_delivery.version_query_matches(raw_path, asset.sha256_hex)
+                        else _http_delivery.REVALIDATE_CACHE_CONTROL
+                    )
+                    use_gzip = (
+                        asset.gzip_bytes is not None
+                        and asset.gzip_etag is not None
+                        and _http_delivery.accepts_gzip(environ.get("HTTP_ACCEPT_ENCODING"))
+                    )
+                    selected_etag = asset.gzip_etag if use_gzip else asset.etag
+                    if_none_match = environ.get("HTTP_IF_NONE_MATCH")
+                    if if_none_match and _http_delivery.etag_matches(if_none_match, selected_etag):
+                        start(
+                            "304 Not Modified",
+                            [
+                                ("Cache-Control", cache_control),
+                                ("ETag", selected_etag),
+                                ("Vary", "Accept-Encoding"),
+                                ("X-Content-Type-Options", "nosniff"),
+                            ],
+                        )
+                        return _CloseableBody()
+                    body = asset.gzip_bytes if use_gzip else asset.raw_bytes
+                    headers = [
+                        ("Content-Type", asset.content_type),
+                        ("Content-Length", str(len(body))),
+                        ("Cache-Control", cache_control),
+                        ("ETag", selected_etag),
+                        ("Vary", "Accept-Encoding"),
+                        ("X-Content-Type-Options", "nosniff"),
+                    ]
+                    if use_gzip:
+                        headers.append(("Content-Encoding", "gzip"))
+                    start("200 OK", headers)
+                    return _CloseableBody() if method == "HEAD" else _CloseableBody((body,))
         cache_control = (
             _http_delivery.REVALIDATE_CACHE_CONTROL
             if _http_delivery is not None
