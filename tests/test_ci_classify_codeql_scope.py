@@ -190,6 +190,15 @@ class CiClassifyCodeqlScopeTest(unittest.TestCase):
             env_s_py = root / "bin" / "tool-s"
             env_s_py.write_text("#!/usr/bin/env -S python3 -u\nprint('hi')\n", encoding="utf-8")
 
+            versioned_py = root / "bin" / "tool-ver"
+            versioned_py.write_text("#! /usr/local/bin/Python3.12 -u\nprint('hi')\n", encoding="utf-8")
+
+            not_py_config = root / "bin" / "python3-config"
+            not_py_config.write_text("#!/usr/bin/env python3-config\necho hi\n", encoding="utf-8")
+
+            env_only = root / "bin" / "env-only"
+            env_only.write_text("#!/usr/bin/env -S\necho hi\n", encoding="utf-8")
+
             shell_script = root / "bin" / "helper.sh"
             shell_script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
 
@@ -215,7 +224,15 @@ class CiClassifyCodeqlScopeTest(unittest.TestCase):
             self.assertEqual(
                 classify_codeql_languages(
                     event_name="pull_request",
-                    paths=("bin/helper.sh", "bin/blob.bin"),
+                    paths=("bin/tool-ver",),
+                    repo_root=root,
+                ),
+                [PYTHON_ENTRY],
+            )
+            self.assertEqual(
+                classify_codeql_languages(
+                    event_name="pull_request",
+                    paths=("bin/helper.sh", "bin/blob.bin", "bin/python3-config", "bin/env-only"),
                     repo_root=root,
                 ),
                 [],

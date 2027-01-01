@@ -48,10 +48,16 @@ ACTIONS_DIR_PREFIXES = (
     ".github/actions/",
 )
 
-_PYTHON_SHEBANG_RE = re.compile(
-    r"^#!\s*(?:/usr/bin/env\s+(?:-\S+\s+)*)?(?:[^\s]*/)?python(?:\d+(?:\.\d+)*)?(?:\s|$)",
-    re.IGNORECASE,
-)
+
+def _is_python_executable_name(token: str) -> bool:
+    name = token.rsplit("/", 1)[-1].lower()
+    if not name.startswith("python"):
+        return False
+    version = name[len("python") :]
+    if not version:
+        return True
+    parts = version.split(".")
+    return all(part.isascii() and part.isdigit() for part in parts)
 
 
 def _normalize_rel_path(path: str) -> str:
@@ -165,8 +171,17 @@ def is_python_shebang_file(path: str, repo_root: Path = REPO_ROOT) -> bool:
         return False
     if not first_line.startswith(b"#!"):
         return False
-    text = first_line.decode("utf-8", errors="replace").strip()
-    return _PYTHON_SHEBANG_RE.match(text) is not None
+    tokens = first_line[2:].decode("utf-8", errors="replace").split()
+    if not tokens:
+        return False
+    idx = 0
+    if tokens[0].lower() == "/usr/bin/env":
+        idx = 1
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            idx += 1
+        if idx >= len(tokens):
+            return False
+    return _is_python_executable_name(tokens[idx])
 
 
 def classify_path_languages(path: str, repo_root: Path = REPO_ROOT) -> set[str]:
