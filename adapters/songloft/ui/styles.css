@@ -6585,6 +6585,12 @@ html {
   min-width: 0;
 }
 
+.hg-notif-item-time {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
 .hg-notif-item-actions {
   display: inline-flex;
   align-items: center;
