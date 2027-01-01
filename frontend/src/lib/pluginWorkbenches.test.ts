@@ -166,6 +166,7 @@ import {
   createInitialWebdavTaskForm,
   measureDesktopPopoverContainerCoords,
   resolveDesktopPopoverFixedContainer,
+  DEFAULT_PCBACKUP_RETENTION_POLICY,
   DOCKER_RESTART_POLICY_OPTIONS,
   executeBatchDownloadSubmission,
   executeBulkDownloadActionBatches,
@@ -178,6 +179,7 @@ import {
   formatDownloadDeleteNotice,
   formatDownloadOrphanClearNotice,
   formatDownloadOrphanSummary,
+  formatPcBackupRetentionLabel,
   formatRemainingPairingSeconds,
   getActiveAccountTasks,
   getCloudExceptionPresentation,
@@ -221,6 +223,7 @@ import {
   needsNewComposeDigestConfirmation,
   parseHostPrivilegeConfirmPayload,
   PC_BACKUP_NON_DESTRUCTIVE_RECOVERY_NOTE,
+  PCBACKUP_RETENTION_MODE_OPTIONS,
   pushTransientModalLayer,
   removeTransientModalLayer,
   resolveDockerContainerUpgradeEligibility,
@@ -244,6 +247,10 @@ import {
   validateCreateSubfolderInput,
   validateDockerNetworkCreateInput,
   validateDockerVolumeCreateName,
+  formatCloudSyncBytes,
+  formatCloudSyncTaskRuleSummary,
+  normalizeCloudSyncExtensions,
+  parseCloudSyncRuleList,
   type WebdavConnection,
 } from './pluginWorkbenches.ts';
 
@@ -1551,6 +1558,14 @@ test('PCBackup paired devices, authorized source selection, and phase presentati
   assert.equal(resolvePcBackupJobPresentation({ ...baseJob, serverConfirmedCompleted: true, phase: 'completed', status: 'completed' }).badgeTone, 'success');
   assert.equal(resolvePcBackupJobPresentation({ ...baseJob, localPaused: true }).badgeLabel, 'Windows 本机已暂停');
   assert.equal(resolvePcBackupJobPresentation({ ...baseJob, deviceRevoked: true }).badgeLabel, '设备已吊销');
+
+  assert.equal(DEFAULT_PCBACKUP_RETENTION_POLICY.mode, 'off');
+  assert.equal(PCBACKUP_RETENTION_MODE_OPTIONS.length, 3);
+  assert.equal(PCBACKUP_RETENTION_MODE_OPTIONS[0].value, 'off');
+  assert.equal(formatPcBackupRetentionLabel({ mode: 'off', maxVersions: 10, retentionDays: 30 }), '未开启历史版本');
+  assert.equal(formatPcBackupRetentionLabel({ mode: 'count', maxVersions: 8, retentionDays: 30 }), '保留最近 8 个历史版本');
+  assert.equal(formatPcBackupRetentionLabel({ mode: 'days', maxVersions: 10, retentionDays: 45 }), '保留 45 天内历史版本');
+  assert.equal(formatPcBackupRetentionLabel(undefined), '未开启历史版本');
 
   const pcbLiveHtml = renderToStaticMarkup(React.createElement(PcBackupWorkbench));
   assertNoDemoComparisonCopy(pcbLiveHtml, 'PcBackupWorkbench');
@@ -5124,6 +5139,142 @@ test('FailedItemsModal renders disabled danger-subtle clear and primary retry bu
   assert.match(html, /class="hg-btn hg-btn-danger-subtle"[^>]*disabled=""[^>]*data-testid="mcb-clear-failed-btn"/);
   assert.match(html, /class="hg-btn hg-btn-primary"[^>]*disabled=""[^>]*data-testid="mcb-retry-failed-btn"/);
   assert.doesNotMatch(html, /mcb-clear-failed-confirm/);
+});
+
+test('CloudSync filter parsing, byte formatting, and task rule summary helpers', () => {
+  assert.deepEqual(
+    parseCloudSyncRuleList('*.tmp\n.DS_Store, @eaDir/**，*.tmp\n  '),
+    ['*.tmp', '.DS_Store', '@eaDir/**'],
+  );
+  assert.deepEqual(
+    normalizeCloudSyncExtensions('tmp, .LOG, *.part, .tmp'),
+    ['.tmp', '.log', '.part'],
+  );
+  assert.equal(formatCloudSyncBytes(0), '0 B');
+  assert.equal(formatCloudSyncBytes(512), '512 B');
+  assert.equal(formatCloudSyncBytes(1536), '1.5 KB');
+  assert.equal(formatCloudSyncBytes(5 * 1024 * 1024), '5.0 MB');
+  assert.equal(formatCloudSyncBytes(2 * 1024 * 1024 * 1024), '2.00 GB');
+
+  const chips = formatCloudSyncTaskRuleSummary({
+    id: 't1',
+    accountId: 'a1',
+    name: 'Bidirectional Photos',
+    direction: 'bidirectional',
+    nasPath: '/nas/pool0/u10001/data/Photos',
+    cloudPath: '/Photos',
+    schedule: '6h',
+    percent: 100,
+    serverConfirmedCompleted: true,
+    status: 'completed',
+    lastRunText: 'ok',
+    conflictPolicy: 'prefer_local',
+    filters: {
+      excludeGlobs: ['.DS_Store'],
+      excludeExtensions: ['.tmp', '.part'],
+      maxFileSizeBytes: 500 * 1024 * 1024,
+    },
+    uploadLimitKbps: 1024,
+    downloadLimitKbps: 2048,
+  });
+  assert.deepEqual(chips, [
+    '双向 · 本地优先',
+    '排除 3 项',
+    '单文件 ≤ 500.0 MB',
+    '限速 ↑1024 / ↓2048 KB/s',
+  ]);
+});
+
+test('CloudSync cross-layer history contract: real Python get_task_history() 21 entries -> frontend parser & timestamp formatter', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { formatCloudSyncHistoryTimestamp, normalizeCloudSyncTaskHistoryPayload } = await import('./pluginWorkbenches');
+  const pyScript = `
+import json, tempfile
+from pathlib import Path
+from hub.services.cloudsync_service import CloudSyncBackend, CloudProviderGateway
+
+class _StubGw(CloudProviderGateway):
+    def verify_and_start_device_auth(self, provider_id, app_id):
+        return {"qrCodeToken": "q1", "qrUrl": "https://example.invalid/q1", "expiresInSec": 300}
+    def poll_device_auth(self, provider_id, app_id, qr_code_token):
+        return {"status": "authorized", "accountId": "acct-21", "accountName": "U21", "accessToken": "t", "refreshToken": "r"}
+    def probe_account_health(self, provider_id, app_id, access_token):
+        return {"ok": True}
+    def execute_resumable_sync(self, **kw):
+        return {"completed": True, "transferredBytes": 0}
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    pool = root / "nas" / "pool0"
+    (pool / "u10001" / "data" / "Sync21").mkdir(parents=True)
+    ts = [1775989000]
+    b = CloudSyncBackend(
+        provider_id="115sync",
+        state_dir=root / "state",
+        pool_mount=pool,
+        owner_id="u10001",
+        gateway=_StubGw(),
+        wall_clock=lambda: ts[0],
+        start_workers=False,
+        require_pool_ready=False,
+        require_pool_mount=False,
+    )
+    try:
+        b.verify_and_save_app_id("app-21")
+        b.poll_qr_session()
+        t = b.create_task(
+            name="CrossLayer21",
+            direction="bidirectional",
+            nas_path="/nas/pool0/u10001/data/Sync21",
+            cloud_path="/Sync21",
+            schedule="manual",
+        )
+        for i in range(21):
+            ts[0] = 1775989000 + i * 60
+            b._append_task_history(
+                "acct-21",
+                t["id"],
+                path=f"dir/item-{i:02d}.bin",
+                direction="bidirectional",
+                status="transferred" if i % 2 == 0 else "skipped",
+                bytes_count=1024 * (i + 1),
+                reason="" if i % 2 == 0 else "命中排除规则",
+            )
+        p1 = b.get_task_history(task_id=t["id"], page=1, page_size=20)
+        p2 = b.get_task_history(task_id=t["id"], page=2, page_size=20)
+        print(json.dumps({"p1": p1, "p2": p2}, ensure_ascii=False))
+    finally:
+        b.close()
+`;
+  const rawJson = execFileSync('python3', ['-X', 'utf8', '-c', pyScript], {
+    cwd: process.cwd(),
+    encoding: 'utf-8',
+  });
+  const { p1: rawP1, p2: rawP2 } = JSON.parse(rawJson) as { p1: unknown; p2: unknown };
+
+  const page1 = normalizeCloudSyncTaskHistoryPayload(rawP1, 1);
+  assert.ok(page1);
+  assert.equal(page1.entries.length, 20);
+  assert.equal(page1.total, 21);
+  assert.equal(page1.page, 1);
+  assert.equal(page1.totalPages, 2);
+  assert.equal(page1.hasMore, true);
+  assert.equal(page1.page < page1.totalPages, true);
+  assert.equal(page1.entries[0].path, 'dir/item-20.bin');
+  const formatted1 = formatCloudSyncHistoryTimestamp(page1.entries[0].timestamp);
+  assert.match(formatted1, /^2026\//);
+
+  const page2 = normalizeCloudSyncTaskHistoryPayload(rawP2, 2);
+  assert.ok(page2);
+  assert.equal(page2.entries.length, 1);
+  assert.equal(page2.total, 21);
+  assert.equal(page2.page, 2);
+  assert.equal(page2.totalPages, 2);
+  assert.equal(page2.hasMore, false);
+  assert.equal(page2.page >= page2.totalPages, true);
+  assert.equal(page2.entries[0].path, 'dir/item-00.bin');
+  const formatted2 = formatCloudSyncHistoryTimestamp(page2.entries[0].timestamp);
+  assert.match(formatted2, /^2026\//);
 });
 
 test('download batch URI parser, search, sort, and speed schedule helpers', () => {
