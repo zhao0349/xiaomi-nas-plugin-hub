@@ -229,6 +229,11 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
     bodyText: JSON.stringify({ id: 'qbittorrent' }),
   });
   assert.equal(extClearCacheRes.status, 400);
+  const extStopRes = await router.handleFetch('./api/plugin/stop', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'qbittorrent' }),
+  });
+  assert.equal(extStopRes.status, 400);
   const extInfoBody = (await (await router.handleFetch('./api/plugin/info?id=qbittorrent')).json()) as {
     ok: boolean;
     plugin: PluginInfoDetail;
@@ -242,6 +247,62 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   assert.equal(extInfoBody.plugin.installDir, null);
   assert.equal(extInfoBody.plugin.storage, null);
   assert.deepEqual(extInfoBody.plugin.dataDirs, []);
+
+  // Plugin service stop -> start -> restart transitions in demo mock
+  const stopDkRes = await router.handleFetch('./api/plugin/stop', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'dockerctl' }),
+  });
+  assert.equal(stopDkRes.status, 200);
+  const stopDkBody = (await stopDkRes.json()) as { ok: boolean; serviceStatus: string };
+  assert.equal(stopDkBody.serviceStatus, 'inactive');
+  const catStopped = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
+  assert.equal(catStopped.catalog.packages.find((p) => p.id === 'dockerctl')?.serviceStatus, 'inactive');
+
+  const startDkRes = await router.handleFetch('./api/plugin/start', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'dockerctl' }),
+  });
+  assert.equal(startDkRes.status, 200);
+  assert.equal(((await startDkRes.json()) as { serviceStatus: string }).serviceStatus, 'active');
+
+  const restartDkRes = await router.handleFetch('./api/plugin/restart', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'dockerctl' }),
+  });
+  assert.equal(restartDkRes.status, 200);
+  assert.equal(((await restartDkRes.json()) as { serviceStatus: string }).serviceStatus, 'active');
+
+  // entry_missing plugin (115sync) keeps deployment reason in status/statusLabel while syncing serviceStatus in catalog & info
+  const stop115Res = await router.handleFetch('./api/plugin/stop', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: '115sync' }),
+  });
+  assert.equal(stop115Res.status, 200);
+  assert.equal(((await stop115Res.json()) as { serviceStatus: string }).serviceStatus, 'inactive');
+  const cat115Stopped = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
+  const pkg115Stopped = cat115Stopped.catalog.packages.find((p) => p.id === '115sync');
+  assert.equal(pkg115Stopped?.status, 'entry_missing');
+  assert.equal(pkg115Stopped?.statusLabel, '部署文件缺失');
+  assert.equal(pkg115Stopped?.serviceStatus, 'inactive');
+  const info115Stopped = (await (await router.handleFetch('./api/plugin/info?id=115sync')).json()) as {
+    ok: boolean;
+    plugin: PluginInfoDetail;
+  };
+  assert.equal(info115Stopped.ok, true);
+  assert.equal(info115Stopped.plugin.status, 'entry_missing');
+  assert.equal(info115Stopped.plugin.statusLabel, '部署文件缺失');
+  assert.equal(info115Stopped.plugin.serviceStatus, 'inactive');
+  const start115Res = await router.handleFetch('./api/plugin/start', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: '115sync' }),
+  });
+  assert.equal(start115Res.status, 200);
+  const info115Started = (await (await router.handleFetch('./api/plugin/info?id=115sync')).json()) as {
+    ok: boolean;
+    plugin: PluginInfoDetail;
+  };
+  assert.equal(info115Started.plugin.serviceStatus, 'active');
 
   // Plugin info & clear cache
   const infoRes = await router.handleFetch('./api/plugin/info?id=dockerctl');
@@ -855,6 +916,112 @@ test('All 10 plugin mocks answer interactive read/write APIs and honor abort/gua
   ).json()) as { ok: boolean; composeEngine: { available: boolean } };
   assert.equal(dkEngineRes.ok, true);
   assert.equal(dkEngineRes.composeEngine.available, true);
+
+  const dkStackMasked = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/stack?name=media-stack')
+  ).json()) as {
+    ok: boolean;
+    stack: { name: string };
+    yaml: string;
+    env: Array<{ key: string; value: string; secret: boolean; masked: boolean }>;
+  };
+  assert.equal(dkStackMasked.ok, true);
+  assert.equal(dkStackMasked.stack.name, 'media-stack');
+  assert.ok(dkStackMasked.yaml.includes('${DB_PASSWORD}'));
+  const maskedPwd = dkStackMasked.env.find((e) => e.key === 'DB_PASSWORD');
+  assert.ok(maskedPwd?.secret && maskedPwd.masked && maskedPwd.value === '');
+
+  const dkStackRevealed = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/stack?name=media-stack&reveal=1')
+  ).json()) as {
+    ok: boolean;
+    env: Array<{ key: string; value: string; secret: boolean; masked: boolean }>;
+  };
+  assert.equal(dkStackRevealed.ok, true);
+  const revealedPwd = dkStackRevealed.env.find((e) => e.key === 'DB_PASSWORD');
+  assert.ok(revealedPwd && !revealedPwd.masked && revealedPwd.value.length > 0);
+
+  const dkStopStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/action', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'media-stack', action: 'stop' }),
+    })
+  ).json()) as { ok: boolean; composeStacks: Array<{ name: string; status?: string; runningCount?: number }> };
+  assert.equal(dkStopStack.ok, true);
+  assert.equal(dkStopStack.composeStacks.find((s) => s.name === 'media-stack')?.status, 'stopped');
+
+  const dkPullStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/pull', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'media-stack' }),
+    })
+  ).json()) as { ok: boolean; composeStacks: Array<{ name: string; status?: string }> };
+  assert.equal(dkPullStack.ok, true);
+  assert.equal(dkPullStack.composeStacks.find((s) => s.name === 'media-stack')?.status, 'running');
+
+  const dkDownKeepConfig = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/down', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'media-stack', removeConfig: false }),
+    })
+  ).json()) as {
+    ok: boolean;
+    removedConfig: boolean;
+    composeStacks: Array<{ name: string; status?: string; totalCount?: number }>;
+  };
+  assert.equal(dkDownKeepConfig.ok, true);
+  assert.equal(dkDownKeepConfig.removedConfig, false);
+  const emptyMediaStack = dkDownKeepConfig.composeStacks.find((s) => s.name === 'media-stack');
+  assert.equal(emptyMediaStack?.status, 'empty');
+  assert.equal(emptyMediaStack?.totalCount, 0);
+
+  // start action only operates on existing containers and must not recreate removed containers
+  const dkStartEmptyStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/action', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'media-stack', action: 'start' }),
+    })
+  ).json()) as {
+    ok: boolean;
+    composeStacks: Array<{ name: string; status?: string; totalCount?: number }>;
+  };
+  assert.equal(dkStartEmptyStack.ok, true);
+  assert.equal(
+    dkStartEmptyStack.composeStacks.find((s) => s.name === 'media-stack')?.status,
+    'empty',
+  );
+
+  // redeploy via POST /api/compose/up recreates containers and preserves masked secrets
+  const dkRedeployStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/up', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        stackName: 'media-stack',
+        env: [
+          { key: 'IMMICH_PORT', value: '2283' },
+          { key: 'TZ', value: 'Asia/Shanghai' },
+          { key: 'DB_PASSWORD', value: '', keepExisting: true },
+        ],
+      }),
+    })
+  ).json()) as {
+    ok: boolean;
+    composeStacks: Array<{ name: string; status?: string; totalCount?: number }>;
+  };
+  assert.equal(dkRedeployStack.ok, true);
+  const redeployedMedia = dkRedeployStack.composeStacks.find((s) => s.name === 'media-stack');
+  assert.equal(redeployedMedia?.status, 'running');
+  assert.ok((redeployedMedia?.totalCount ?? 0) >= 1);
+
+  const dkDownStack = (await (
+    await router.handleFetch('/demo/dockerctl/api/compose/down', {
+      method: 'POST',
+      bodyText: JSON.stringify({ stackName: 'home-automation', removeConfig: true }),
+    })
+  ).json()) as { ok: boolean; removedConfig: boolean; composeStacks: Array<{ name: string }> };
+  assert.equal(dkDownStack.ok, true);
+  assert.equal(dkDownStack.removedConfig, true);
+  assert.ok(!dkDownStack.composeStacks.some((s) => s.name === 'home-automation'));
 
   const dkLogs100 = (await (
     await router.handleFetch('/demo/dockerctl/api/containers/logs?id=c-jellyfin&tail=100')
@@ -3645,4 +3812,134 @@ test('CloudSync demo supports in-place task update, filters, throttling, bidirec
     assert.equal(upd2.task.direction, 'upload');
     assert.equal(upd2.task.percent, 0);
   }
+});
+
+test('NVR demo mock supports ONVIF LAN discovery, bounded RFC1918 range validation, and Profile S resolution', async () => {
+  const router = new DemoBackendRouter();
+  const base = '/demo/nvr/api/cameras/';
+
+  // LAN auto-discovery marks already-added camera 192.168.31.120.
+  const lanRes = await router.handleFetch(base + 'discover', {
+    method: 'POST',
+    bodyText: JSON.stringify({ mode: 'lan' }),
+  });
+  assert.equal(lanRes.status, 200);
+  const lanData = await lanRes.json();
+  assert.equal(lanData.ok, true);
+  assert.ok(Array.isArray(lanData.devices) && lanData.devices.length >= 2);
+  const existingCam = lanData.devices.find((d: { ip: string }) => d.ip === '192.168.31.120');
+  const newCam = lanData.devices.find((d: { ip: string }) => d.ip === '192.168.31.126');
+  assert.equal(existingCam?.alreadyAdded, true);
+  assert.equal(newCam?.alreadyAdded, false);
+
+  // Invalid, public, loopback, and oversized IP ranges return 400 or 403.
+  assert.equal(
+    (await router.handleFetch(base + 'discover', { method: 'POST', bodyText: JSON.stringify({ mode: 'range', ipRange: '8.8.8.0/28' }) })).status,
+    403,
+  );
+  assert.equal(
+    (await router.handleFetch(base + 'discover', { method: 'POST', bodyText: JSON.stringify({ mode: 'range', ipRange: '127.0.0.1-127.0.0.5' }) })).status,
+    403,
+  );
+  assert.equal(
+    (await router.handleFetch(base + 'discover', { method: 'POST', bodyText: JSON.stringify({ mode: 'range', ipRange: '192.168.0.0/22' }) })).status,
+    400,
+  );
+
+  // Valid RFC1918 range succeeds.
+  const rangeRes = await router.handleFetch(base + 'discover', {
+    method: 'POST',
+    bodyText: JSON.stringify({ mode: 'range', ipRange: '192.168.31.120-130' }),
+  });
+  assert.equal(rangeRes.status, 200);
+  assert.equal((await rangeRes.json()).scannedHosts, 11);
+
+  // Auth failure returns 401 ONVIF_AUTH_FAILED.
+  const authFailRes = await router.handleFetch(base + 'onvif-resolve', {
+    method: 'POST',
+    bodyText: JSON.stringify({ xaddr: newCam.xaddr, username: 'admin', password: 'wrong' }),
+  });
+  assert.equal(authFailRes.status, 401);
+  assert.equal((await authFailRes.json()).errorCode, 'ONVIF_AUTH_FAILED');
+
+  // Valid resolve returns clean main and sub RTSP URLs.
+  const resolveRes = await router.handleFetch(base + 'onvif-resolve', {
+    method: 'POST',
+    bodyText: JSON.stringify({ xaddr: newCam.xaddr, username: 'admin', password: 'secret' }),
+  });
+  assert.equal(resolveRes.status, 200);
+  const resolved = await resolveRes.json();
+  assert.equal(resolved.mainUrl, 'rtsp://192.168.31.126:554/stream1');
+  assert.equal(resolved.subUrl, 'rtsp://192.168.31.126:554/stream2');
+});
+
+test('NVR demo mock supports alerts/webhook validation, maxArchiveGb, per-camera retentionDays, and motionEvents', async () => {
+  const router = new DemoBackendRouter();
+  const base = '/demo/nvr/api/';
+
+  // Initial state includes alerts config (fault-only defaults), maxArchiveGb, and cam-living retentionDays.
+  const stateResp = await (await router.handleFetch(base + 'state')).json();
+  assert.equal(stateResp.ok, true);
+  assert.equal(stateResp.storage.maxArchiveGb, 500);
+  assert.equal(stateResp.alerts.enabled, true);
+  assert.equal(stateResp.alerts.engineExit, true);
+  assert.equal(stateResp.alerts.cameraOffline, true);
+  assert.equal(stateResp.alerts.motionDetected, false);
+  assert.equal(stateResp.alerts.storageQuota, false);
+  const living = stateResp.cameras.find((c: { id: string }) => c.id === 'cam-living');
+  assert.equal(living.retentionDays, 14);
+
+  // Webhook validation rejects loopback and cloud metadata URLs.
+  const badLoopback = await router.handleFetch(base + 'alerts/config', {
+    method: 'POST',
+    bodyText: JSON.stringify({ enabled: true, webhookUrl: 'http://127.0.0.1:8080/hook' }),
+  });
+  assert.equal(badLoopback.status, 400);
+
+  const badMeta = await router.handleFetch(base + 'alerts/config', {
+    method: 'POST',
+    bodyText: JSON.stringify({ enabled: true, webhookUrl: 'http://169.254.169.254/latest/meta-data/' }),
+  });
+  assert.equal(badMeta.status, 400);
+
+  // Valid HTTPS webhook and cooldown persist.
+  const goodAlerts = await router.handleFetch(base + 'alerts/config', {
+    method: 'POST',
+    bodyText: JSON.stringify({
+      enabled: true,
+      engineExit: true,
+      cameraOffline: true,
+      motionDetected: true,
+      storageQuota: true,
+      cooldownMinutes: 10,
+      webhookUrl: 'https://hooks.example.com/nvr',
+    }),
+  });
+  assert.equal(goodAlerts.status, 200);
+  const goodBody = await goodAlerts.json();
+  assert.equal(goodBody.alerts.webhookUrl, 'https://hooks.example.com/nvr');
+  assert.equal(goodBody.alerts.cooldownMinutes, 10);
+
+  // Storage config updates maxArchiveGb.
+  const storageResp = await (
+    await router.handleFetch(base + 'storage/config', {
+      method: 'POST',
+      bodyText: JSON.stringify({
+        recordingDir: stateResp.storage.recordingDir,
+        retentionDays: 21,
+        diskThresholdPercent: 85,
+        maxArchiveGb: 300,
+      }),
+    })
+  ).json();
+  assert.equal(storageResp.storage.maxArchiveGb, 300);
+
+  // Coverage returns motionEvents for motion-mode camera cam-living.
+  const covResp = await (
+    await router.handleFetch(
+      `${base}recordings/coverage?cameraId=cam-living&from=2020-01-01T00:00:00Z&to=2030-01-01T00:00:00Z`,
+    )
+  ).json();
+  assert.ok(Array.isArray(covResp.coverage) && covResp.coverage.length > 0);
+  assert.ok(Array.isArray(covResp.motionEvents) && covResp.motionEvents.length > 0);
 });
