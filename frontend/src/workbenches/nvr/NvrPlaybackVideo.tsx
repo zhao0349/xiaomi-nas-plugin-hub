@@ -8,8 +8,8 @@ interface Props {
   playing: boolean;
   rate: number;
   muted: boolean;
-  videoRef: React.MutableRefObject<HTMLVideoElement | null>;
-  playerRef: React.MutableRefObject<NvrVideoPlayerHandle | null>;
+  videoRef: React.RefObject<HTMLVideoElement | null>;
+  playerRef: React.RefObject<NvrVideoPlayerHandle | null>;
   ensureSession: (force?: boolean) => Promise<boolean>;
   onStatusChange: (status: NvrVideoPlayerStatus, detail?: string) => void;
   onProgress: (clip: NvrPlaybackClip, seconds: number) => void;
