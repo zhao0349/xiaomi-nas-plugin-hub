@@ -19,6 +19,95 @@ function okJson(payload: Record<string, unknown> = {}): Response {
   return jsonResponse({ ok: true, ...payload });
 }
 
+function parseIpv4ToInt(raw: string): number | null {
+  const parts = raw.split('.');
+  if (parts.length !== 4) return null;
+  let num = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const val = Number(part);
+    if (val < 0 || val > 255) return null;
+    num = num * 256 + val;
+  }
+  return num;
+}
+
+function isDemoRfc1918Int(ipInt: number): boolean {
+  const a = Math.floor(ipInt / 16_777_216) & 255;
+  const b = Math.floor(ipInt / 65_536) & 255;
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+function validateDemoRfc1918Range(
+  raw: string,
+): { ok: true; count: number } | { ok: false; status: number; code: string; message: string } {
+  if (!raw) {
+    return { ok: false, status: 400, code: 'INVALID_INPUT', message: '请输入有效的局域网 IPv4 地址或网段' };
+  }
+  if (raw.includes('/')) {
+    const [ipPart, prefixPart] = raw.split('/');
+    const base = parseIpv4ToInt(ipPart);
+    const prefix = Number(prefixPart);
+    if (base === null || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) {
+      return { ok: false, status: 400, code: 'INVALID_INPUT', message: 'IP 网段格式无效，例如 192.168.31.0/24' };
+    }
+    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+    const net = (base & mask) >>> 0;
+    const bcast = (net | (~mask >>> 0)) >>> 0;
+    if (!isDemoRfc1918Int(net) || !isDemoRfc1918Int(bcast)) {
+      return { ok: false, status: 403, code: 'RTSP_HOST_DENIED', message: '仅允许扫描局域网 RFC1918 私有 IPv4 地址段' };
+    }
+    const total = Math.pow(2, 32 - prefix);
+    const count = prefix >= 31 ? total : Math.max(0, total - 2);
+    if (count > 254) {
+      return { ok: false, status: 400, code: 'ONVIF_RANGE_TOO_LARGE', message: '单次 IP 段扫描最多支持 254 个主机，请缩小范围' };
+    }
+    return { ok: true, count };
+  }
+  if (raw.includes('-')) {
+    const [left, right] = raw.split('-').map((s) => s.trim());
+    const startInt = parseIpv4ToInt(left);
+    if (startInt === null) {
+      return { ok: false, status: 400, code: 'INVALID_INPUT', message: '起始 IPv4 地址无效' };
+    }
+    let endInt: number | null = null;
+    if (/^\d{1,3}$/.test(right)) {
+      const oct = Number(right);
+      if (oct >= 0 && oct <= 255) {
+        const prefix = left.split('.').slice(0, 3).join('.');
+        endInt = parseIpv4ToInt(`${prefix}.${oct}`);
+      }
+    } else {
+      endInt = parseIpv4ToInt(right);
+    }
+    if (endInt === null) {
+      return { ok: false, status: 400, code: 'INVALID_INPUT', message: '结束 IPv4 地址无效' };
+    }
+    if (!isDemoRfc1918Int(startInt) || !isDemoRfc1918Int(endInt)) {
+      return { ok: false, status: 403, code: 'RTSP_HOST_DENIED', message: '仅允许扫描局域网 RFC1918 私有 IPv4 地址段' };
+    }
+    if (endInt < startInt) {
+      return { ok: false, status: 400, code: 'INVALID_INPUT', message: '结束 IP 地址不能小于起始 IP 地址' };
+    }
+    const count = endInt - startInt + 1;
+    if (count > 254) {
+      return { ok: false, status: 400, code: 'ONVIF_RANGE_TOO_LARGE', message: '单次 IP 段扫描最多支持 254 个主机，请缩小范围' };
+    }
+    return { ok: true, count };
+  }
+  const single = parseIpv4ToInt(raw);
+  if (single === null) {
+    return { ok: false, status: 400, code: 'INVALID_INPUT', message: 'IP 地址格式无效，请输入私有 IPv4 地址、范围或 CIDR 网段' };
+  }
+  if (!isDemoRfc1918Int(single)) {
+    return { ok: false, status: 403, code: 'RTSP_HOST_DENIED', message: '仅允许扫描局域网 RFC1918 私有 IPv4 地址' };
+  }
+  return { ok: true, count: 1 };
+}
+
 function shanghaiTodayDate(): string {
   try {
     return new Intl.DateTimeFormat('en-CA', {
@@ -354,6 +443,132 @@ export class NvrMock implements DemoEndpointHandler {
       });
       return okJson({ engine: this.state.engine });
     }
+    if (p === '/api/cameras/discover' && req.method === 'POST') {
+      const body = req.bodyJson<{ mode?: 'lan' | 'range' | 'auto'; ipRange?: string }>();
+      const mode = body.mode ?? 'lan';
+      if (mode !== 'lan' && mode !== 'range' && mode !== 'auto') {
+        return errorResponse('发现模式须为 lan、range 或 auto', 400, { errorCode: 'INVALID_INPUT' });
+      }
+      let scannedHosts = 0;
+      if (mode === 'range' || (body.ipRange && body.ipRange.trim())) {
+        const raw = String(body.ipRange ?? '').trim();
+        const checked = validateDemoRfc1918Range(raw);
+        if (!checked.ok) {
+          return errorResponse(checked.message, checked.status, { errorCode: checked.code });
+        }
+        scannedHosts = checked.count;
+      }
+      const existingByIp = new Map<string, NvrCameraItem>();
+      for (const cam of this.state.cameras) {
+        const m = cam.mainUrlMasked.match(/^rtsps?:\/\/([0-9.]+)/);
+        if (m) existingByIp.set(m[1], cam);
+      }
+      const source = mode === 'range' ? 'ip-scan' : 'ws-discovery';
+      const catalog = [
+        {
+          id: 'urn:uuid:demo-onvif-120',
+          ip: '192.168.31.120',
+          port: 80,
+          xaddr: 'http://192.168.31.120:80/onvif/device_service',
+          name: 'Hikvision DS-2CD2143G2',
+          manufacturer: 'Hikvision',
+          model: 'DS-2CD2143G2',
+          hardware: 'DS-2CD2143G2',
+        },
+        {
+          id: 'urn:uuid:demo-onvif-126',
+          ip: '192.168.31.126',
+          port: 8000,
+          xaddr: 'http://192.168.31.126:8000/onvif/device_service',
+          name: 'TP-LINK IPC44AW',
+          manufacturer: 'TP-LINK',
+          model: 'IPC44AW',
+          hardware: 'IPC44AW',
+        },
+        {
+          id: 'urn:uuid:demo-onvif-128',
+          ip: '192.168.31.128',
+          port: 80,
+          xaddr: 'http://192.168.31.128:80/onvif/device_service',
+          name: 'Dahua IPC-HDW2449T',
+          manufacturer: 'Dahua',
+          model: 'IPC-HDW2449T',
+          hardware: 'IPC-HDW2449T',
+        },
+      ];
+      const devices = catalog.map((item) => {
+        const existing = existingByIp.get(item.ip);
+        return {
+          ...item,
+          source,
+          alreadyAdded: Boolean(existing),
+          existingCameraId: existing?.id ?? null,
+          existingCameraName: existing?.name ?? null,
+        };
+      });
+      return okJson({ mode, scannedHosts, devices });
+    }
+    if (p === '/api/cameras/onvif-resolve' && req.method === 'POST') {
+      const body = req.bodyJson<{ xaddr?: string; username?: string; password?: string }>();
+      const xaddr = String(body.xaddr ?? '').trim();
+      const match = xaddr.match(/^https?:\/\/([0-9.]+)(?::(\d+))?/);
+      if (!match) {
+        return errorResponse('请输入有效的 ONVIF HTTP 或 HTTPS 服务地址', 400, { errorCode: 'INVALID_INPUT' });
+      }
+      const ip = match[1];
+      const port = Number(match[2] || (xaddr.startsWith('https://') ? 443 : 80));
+      const ipCheck = validateDemoRfc1918Range(ip);
+      if (!ipCheck.ok) {
+        return errorResponse(ipCheck.message, ipCheck.status, { errorCode: ipCheck.code });
+      }
+      if (body.password === 'wrong') {
+        return errorResponse('摄像机认证失败，请检查 ONVIF 用户名或密码是否正确', 401, { errorCode: 'ONVIF_AUTH_FAILED' });
+      }
+      const modelMap: Record<string, { manufacturer: string; model: string; mainPath: string; subPath: string }> = {
+        '192.168.31.120': {
+          manufacturer: 'Hikvision',
+          model: 'DS-2CD2143G2',
+          mainPath: '/Streaming/Channels/101',
+          subPath: '/Streaming/Channels/102',
+        },
+        '192.168.31.126': {
+          manufacturer: 'TP-LINK',
+          model: 'IPC44AW',
+          mainPath: '/stream1',
+          subPath: '/stream2',
+        },
+        '192.168.31.128': {
+          manufacturer: 'Dahua',
+          model: 'IPC-HDW2449T',
+          mainPath: '/cam/realmonitor?channel=1&subtype=0',
+          subPath: '/cam/realmonitor?channel=1&subtype=1',
+        },
+      };
+      const meta = modelMap[ip] ?? {
+        manufacturer: 'ONVIF',
+        model: `Camera-${ip.split('.').at(-1)}`,
+        mainPath: '/stream1',
+        subPath: '/stream2',
+      };
+      return okJson({
+        device: {
+          ip,
+          port,
+          xaddr,
+          manufacturer: meta.manufacturer,
+          model: meta.model,
+          firmwareVersion: 'V5.7.13',
+          serialNumber: `DEMO-${ip.replace(/\./g, '')}`,
+          suggestedName: `${meta.manufacturer} ${meta.model}`,
+        },
+        mainUrl: `rtsp://${ip}:554${meta.mainPath}`,
+        subUrl: `rtsp://${ip}:554${meta.subPath}`,
+        profiles: [
+          { token: 'Profile_1', name: 'mainStream', videoCodec: 'h265', width: 2560, height: 1440, fps: 20, role: 'main' },
+          { token: 'Profile_2', name: 'subStream', videoCodec: 'h264', width: 640, height: 360, fps: 15, role: 'sub' },
+        ],
+      });
+    }
     if (p === '/api/cameras/probe' && req.method === 'POST') {
       return okJson({
         probed: {
@@ -391,8 +606,16 @@ export class NvrMock implements DemoEndpointHandler {
             retentionDays: nextRetentionDays,
             online: this.state.engine.status === 'running' && body.enabled !== false,
             recording: this.state.engine.status === 'running' && body.recordingEnabled !== false,
-            mainUrlMasked: 'rtsp://192.168.31.188:554/***',
-            subUrlMasked: body.subUrl ? 'rtsp://192.168.31.188:554/***' : '',
+            mainUrlMasked: (() => {
+              const m = String(body.mainUrl || '').match(/^(rtsps?:\/\/[^/]+)/);
+              return m ? `${m[1]}/***` : 'rtsp://192.168.31.188:554/***';
+            })(),
+            subUrlMasked: body.subUrl
+              ? (() => {
+                  const m = String(body.subUrl).match(/^(rtsps?:\/\/[^/]+)/);
+                  return m ? `${m[1]}/***` : 'rtsp://192.168.31.188:554/***';
+                })()
+              : '',
             hasMainCredentials: true,
             hasSubCredentials: false,
             probed: {
