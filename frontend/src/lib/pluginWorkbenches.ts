@@ -3740,11 +3740,215 @@ export interface CloudSyncCompletedPathItem {
   path: string;
 }
 
+export type CloudSyncDirection = 'upload' | 'download' | 'bidirectional';
+export type CloudSyncConflictPolicy = 'conflict_copy' | 'prefer_local' | 'prefer_remote';
+export type CloudSyncHistoryStatus = 'transferred' | 'skipped' | 'conflicted' | 'failed';
+
+export interface CloudSyncTaskFilters {
+  excludeGlobs: string[];
+  excludeExtensions: string[];
+  maxFileSizeBytes: number;
+}
+
+export interface CloudSyncHistoryEntry {
+  id: string;
+  timestamp: number;
+  path: string;
+  direction: CloudSyncDirection;
+  status: CloudSyncHistoryStatus;
+  bytes: number;
+  reason?: string;
+}
+
+export interface CloudSyncTaskHistoryResponse {
+  ok: boolean;
+  taskId: string;
+  entries: CloudSyncHistoryEntry[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+  hasMore: boolean;
+  error?: string;
+}
+
+export function formatCloudSyncHistoryTimestamp(timestampSec: number): string {
+  if (typeof timestampSec !== 'number' || !Number.isFinite(timestampSec) || timestampSec <= 0) {
+    return '—';
+  }
+  const parsed = new Date(timestampSec * 1000);
+  if (Number.isNaN(parsed.getTime())) {
+    return '—';
+  }
+  return parsed.toLocaleString('zh-CN', { hour12: false });
+}
+
+export function normalizeCloudSyncTaskHistoryPayload(
+  raw: unknown,
+  fallbackPage = 1,
+): CloudSyncTaskHistoryResponse | null {
+  if (!raw || typeof raw !== 'object') {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.ok !== true) {
+    return null;
+  }
+  const rawEntries = Array.isArray(obj.entries) ? obj.entries : [];
+  const entries: CloudSyncHistoryEntry[] = [];
+  for (const item of rawEntries) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const rawDir = String(rec.direction ?? 'upload');
+    const direction: CloudSyncDirection =
+      rawDir === 'download' || rawDir === 'bidirectional' ? rawDir : 'upload';
+    const rawStatus = String(rec.status ?? 'transferred');
+    const status: CloudSyncHistoryStatus =
+      rawStatus === 'skipped' || rawStatus === 'conflicted' || rawStatus === 'failed'
+        ? rawStatus
+        : 'transferred';
+    const ts = typeof rec.timestamp === 'number' && Number.isFinite(rec.timestamp) ? rec.timestamp : 0;
+    const bytes = typeof rec.bytes === 'number' && Number.isFinite(rec.bytes) && rec.bytes >= 0 ? rec.bytes : 0;
+    const entry: CloudSyncHistoryEntry = {
+      id: typeof rec.id === 'string' ? rec.id : '',
+      timestamp: ts,
+      path: typeof rec.path === 'string' ? rec.path : '',
+      direction,
+      status,
+      bytes,
+    };
+    if (typeof rec.reason === 'string' && rec.reason) {
+      entry.reason = rec.reason;
+    }
+    entries.push(entry);
+  }
+  const pageSize =
+    typeof obj.pageSize === 'number' && Number.isFinite(obj.pageSize) && obj.pageSize >= 1
+      ? Math.floor(obj.pageSize)
+      : 20;
+  const page =
+    typeof obj.page === 'number' && Number.isFinite(obj.page) && obj.page >= 1
+      ? Math.floor(obj.page)
+      : Math.max(1, Math.floor(fallbackPage));
+  const total =
+    typeof obj.total === 'number' && Number.isFinite(obj.total) && obj.total >= 0
+      ? Math.floor(obj.total)
+      : entries.length;
+  const totalPages =
+    typeof obj.totalPages === 'number' && Number.isFinite(obj.totalPages) && obj.totalPages >= 1
+      ? Math.floor(obj.totalPages)
+      : Math.max(1, Math.ceil(total / pageSize));
+  const hasMore =
+    typeof obj.hasMore === 'boolean' ? obj.hasMore : page < totalPages;
+  return {
+    ok: true,
+    taskId: typeof obj.taskId === 'string' ? obj.taskId : '',
+    entries,
+    page,
+    pageSize,
+    total,
+    totalPages,
+    hasMore,
+  };
+}
+
+export const CLOUD_SYNC_CONFLICT_POLICY_OPTIONS: readonly AdaptivePickerOption<CloudSyncConflictPolicy>[] = [
+  {
+    value: 'conflict_copy',
+    label: '保留双方版本（最新覆盖，旧版生成冲突副本）',
+    description: '两边均修改时自动保留最新版本，另一侧另存为带时间戳的冲突副本',
+  },
+  {
+    value: 'prefer_local',
+    label: '本地优先（云端版本另存冲突副本）',
+    description: 'NAS 版本保留原路径，云端冲突版本另存为冲突副本',
+  },
+  {
+    value: 'prefer_remote',
+    label: '云端优先（本地版本另存冲突副本）',
+    description: '云端版本保留原路径，本地冲突版本另存为冲突副本',
+  },
+] as const;
+
+export function parseCloudSyncRuleList(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\r\n,，]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+export function normalizeCloudSyncExtensions(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of parseCloudSyncRuleList(raw)) {
+    const cleaned = item.replace(/^\*+/, '').toLowerCase();
+    const withDot = cleaned.startsWith('.') ? cleaned : `.${cleaned}`;
+    if (withDot.length < 2 || seen.has(withDot)) continue;
+    seen.add(withDot);
+    out.push(withDot);
+  }
+  return out;
+}
+
+export function formatCloudSyncBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0 B';
+  }
+  if (bytes < 1024) {
+    return `${Math.round(bytes)} B`;
+  }
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1)} KB`;
+  }
+  if (bytes < 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatCloudSyncTaskRuleSummary(task: CloudSyncTask): string[] {
+  const chips: string[] = [];
+  if (task.direction === 'bidirectional') {
+    const policyLabel =
+      task.conflictPolicy === 'prefer_local'
+        ? '双向 · 本地优先'
+        : task.conflictPolicy === 'prefer_remote'
+          ? '双向 · 云端优先'
+          : '双向 · 保留冲突副本';
+    chips.push(policyLabel);
+  }
+  const filters = task.filters;
+  if (filters) {
+    const ruleCount = (filters.excludeGlobs?.length ?? 0) + (filters.excludeExtensions?.length ?? 0);
+    if (ruleCount > 0) {
+      chips.push(`排除 ${ruleCount} 项`);
+    }
+    if (typeof filters.maxFileSizeBytes === 'number' && filters.maxFileSizeBytes > 0) {
+      chips.push(`单文件 ≤ ${formatCloudSyncBytes(filters.maxFileSizeBytes)}`);
+    }
+  }
+  const up = typeof task.uploadLimitKbps === 'number' && task.uploadLimitKbps > 0 ? task.uploadLimitKbps : 0;
+  const down = typeof task.downloadLimitKbps === 'number' && task.downloadLimitKbps > 0 ? task.downloadLimitKbps : 0;
+  if (up > 0 && down > 0) {
+    chips.push(`限速 ↑${up} / ↓${down} KB/s`);
+  } else if (up > 0) {
+    chips.push(`上传限速 ${up} KB/s`);
+  } else if (down > 0) {
+    chips.push(`下载限速 ${down} KB/s`);
+  }
+  return chips;
+}
+
 export interface CloudSyncTask {
   id: string;
   accountId: string;
   name: string;
-  direction: WebdavDirection;
+  direction: CloudSyncDirection;
   nasPath: string;
   cloudPath: string;
   schedule: WebdavSchedule;
@@ -3752,6 +3956,10 @@ export interface CloudSyncTask {
   serverConfirmedCompleted: boolean;
   status: TaskProgressStatus;
   lastRunText: string;
+  filters?: CloudSyncTaskFilters;
+  uploadLimitKbps?: number;
+  downloadLimitKbps?: number;
+  conflictPolicy?: CloudSyncConflictPolicy;
 }
 
 export interface CloudSyncAccountProfile {
