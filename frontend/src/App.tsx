@@ -1,6 +1,6 @@
 import { copyTextToClipboard } from './lib/clipboard';
 import { useMenuKeyboard } from './lib/useMenuKeyboard';
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CountBadge } from './components/CountBadge';
 import { SrOnly } from './components/SrOnly';
 import {
@@ -45,6 +45,7 @@ import { PluginRequirements } from './components/PluginRequirements';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HyperGlassRadio } from './components/HyperGlassRadio';
 import { HyperGlassModal } from './components/HyperGlassModal';
+import { ViewLoadBoundary } from './components/ViewLoadBoundary';
 import { SkipLink } from './components/SkipLink';
 import { extractAutoUpdateStatusPayload, type AutoUpdateConfig } from './lib/autoUpdateState';
 import {
@@ -123,18 +124,6 @@ function createInitialDiagnosticsQuery(pluginId?: string): DiagnosticsQuery {
     windowMinutes: 60,
   };
 }
-
-const lazyModalFallback = (
-  <div className="hg-modal-backdrop" role="status" aria-live="polite" aria-busy="true">
-    <div
-      className="hg-modal"
-      style={{ width: 'auto', minWidth: 220, padding: '18px 24px', display: 'flex', alignItems: 'center', gap: 10 }}
-    >
-      <HyperGlassIcon name="spinner" size={18} className="hg-spin" />
-      <span>正在加载窗口…</span>
-    </div>
-  </div>
-);
 
 type HubModalPayload =
   | { kind: 'uninstall'; pkg: CatalogPackage }
@@ -2373,17 +2362,18 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         )}
 
         {view === 'login' || view === 'reset' || view === 'setup' ? (
-          <Suspense
-            fallback={
-              <div
-                className="hg-loading-box"
-                role="status"
-                aria-live="polite"
-                style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10, padding: '32px 16px' }}
-              >
-                <HyperGlassIcon name="spinner" size={18} className="hg-spin" />
-                <span>正在加载验证界面…</span>
-              </div>
+          <ViewLoadBoundary
+            key={view}
+            mode="inline"
+            title={view === 'login' ? '局域网登录' : '重置密码'}
+            loadingText="正在加载验证界面…"
+            onClose={
+              view === 'reset'
+                ? () => {
+                    setAuthError(null);
+                    setView('market');
+                  }
+                : undefined
             }
           >
             <LanPasswordPage
@@ -2394,7 +2384,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
               onSubmit={view === 'login' ? handleLanLogin : handlePasswordReset}
               onCancel={() => { setAuthError(null); setView('market'); }}
             />
-          </Suspense>
+          </ViewLoadBoundary>
         ) : (
           <>
             {/* Filter & Search Toolbar */}
@@ -2547,7 +2537,15 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       )}
 
       {marketVisible && webAppDialogOpen && (
-        <Suspense fallback={lazyModalFallback}>
+        <ViewLoadBoundary
+          modalId={editingWebApp ? `webapp-edit-${editingWebApp.key}` : 'webapp-create-wizard'}
+          title={editingWebApp ? '编辑 Web 应用卡片' : '添加 Web 应用卡片'}
+          triggerElementId={webAppTriggerId}
+          onClose={() => {
+            setWebAppDialogOpen(false);
+            setEditingWebApp(null);
+          }}
+        >
           <WebAppCardDialog
             isOpen={webAppDialogOpen}
             editingCard={editingWebApp}
@@ -2572,11 +2570,19 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
               setEditingWebApp(null);
             }}
           />
-        </Suspense>
+        </ViewLoadBoundary>
       )}
 
       {marketVisible && customInstallOpen && (
-        <Suspense fallback={lazyModalFallback}>
+        <ViewLoadBoundary
+          modalId="custom-install"
+          title="自定义安装"
+          triggerElementId="hubMoreMenuBtn"
+          onClose={() => {
+            setCustomInstallOpen(false);
+            hubMenuWrapRef.current?.querySelector('button')?.focus();
+          }}
+        >
           <CustomInstallDialog
             hubUrl={hubUrl}
             buildHeaders={buildAuthedHeaders}
@@ -2594,10 +2600,15 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
               hubMenuWrapRef.current?.querySelector('button')?.focus();
             }}
           />
-        </Suspense>
+        </ViewLoadBoundary>
       )}
       {marketVisible && updateCenterOpen && (
-        <Suspense fallback={lazyModalFallback}>
+        <ViewLoadBoundary
+          modalId="update-center"
+          title="更新中心"
+          triggerElementId="updateCenterBtn"
+          onClose={() => setUpdateCenterOpen(false)}
+        >
           <UpdateCenterDialog
             snapshot={updateSnapshot}
             checkingAll={checkingUpdatesAll}
@@ -2624,7 +2635,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
             autoError={autoUpdateError}
             onClose={() => setUpdateCenterOpen(false)}
           />
-        </Suspense>
+        </ViewLoadBoundary>
       )}
       {marketVisible && confirmCheckIgnored && (
         <HyperGlassModal
@@ -2669,7 +2680,12 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         </HyperGlassModal>
       )}
       {marketVisible && aboutOpen && (
-        <Suspense fallback={lazyModalFallback}>
+        <ViewLoadBoundary
+          modalId="about-view"
+          title="关于插件中心"
+          triggerElementId="hubMoreMenuBtn"
+          onClose={() => setAboutOpen(false)}
+        >
           <HubAboutDialog
             apiUrl={hubUrl('api/hub-update')}
             currentVersion={updateSnapshot?.hub.currentVersion}
@@ -2677,7 +2693,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
             onAuthExpired={clearAuthSession}
             onClose={() => setAboutOpen(false)}
           />
-        </Suspense>
+        </ViewLoadBoundary>
       )}
       {/* 3-Zone Multi-Layer ModalStack for Uninstall & Plugin Info (§3.3, §7.1) */}
       <ModalStackHost
@@ -2692,17 +2708,11 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           }
           if (payload.kind === 'diagnostics') {
             return (
-              <Suspense
-                fallback={
-                  <div
-                    style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '12px 0' }}
-                    role="status"
-                    aria-live="polite"
-                  >
-                    <HyperGlassIcon name="spinner" size={18} className="hg-spin" />
-                    <span>正在加载诊断面板…</span>
-                  </div>
-                }
+              <ViewLoadBoundary
+                mode="inline"
+                title="日志与诊断"
+                loadingText="正在加载诊断面板…"
+                onClose={handlePopTopModal}
               >
                 <DiagnosticsModal
                   query={diagnosticsQuery}
@@ -2714,7 +2724,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   onQueryChange={changeDiagnosticsQuery}
                   requestLogSettings={requestLogSettings}
                 />
-              </Suspense>
+              </ViewLoadBoundary>
             );
           }
           const pkg = payload.pkg;
