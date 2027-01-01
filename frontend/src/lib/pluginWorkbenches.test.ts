@@ -87,6 +87,7 @@ import {
   resolveVerifyEmptySummary,
   sanitizeVerifyErrorMessage,
   shouldReloadVerifyReport,
+  VerifyModal,
 } from '../workbenches/micloudbackup/VerifyModal.tsx';
 import {
   classifyRunStatusBucket,
@@ -97,6 +98,7 @@ import {
   filterTasksByAccount,
   formatBatchTaskActionToast,
   formatCompactTimestamp,
+  formatIsoTimestamp,
   formatRecorderCategoriesSummary,
   formatTimestamp,
   invertTaskSelection,
@@ -284,8 +286,9 @@ test('AdaptivePicker wheel step, mobile draft, and confirming ProgressBar presen
   assert.equal(stepNumberInputValue('1e-3', 1, { step: 0.1 }), '0.101');
   assert.equal(stepNumberInputValue('0', 1, { step: 1e-7 }), '1e-7');
 
+  const numberInputRef = React.createRef<HTMLInputElement>();
   const numberWithUnitHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassNumberInput, { value: '30', onChange: () => {}, min: 10, max: 60, unit: '秒', stepperLabel: '时长' }),
+    React.createElement(HyperGlassNumberInput, { ref: numberInputRef, value: '30', onChange: () => {}, min: 10, max: 60, unit: '秒', stepperLabel: '时长' }),
   );
   assert.ok(numberWithUnitHtml.includes('aria-label="减少 时长"') && numberWithUnitHtml.includes('aria-label="增加 时长"'));
   assert.ok(!numberWithUnitHtml.includes('stepperLabel'));
@@ -294,12 +297,15 @@ test('AdaptivePicker wheel step, mobile draft, and confirming ProgressBar presen
   assert.equal((numberWithUnitHtml.match(/class="hg-number-step"/g) ?? []).length, 2);
 
   const numberNoStepperHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassNumberInput, { value: '443', onChange: () => {}, stepper: false }),
+    React.createElement(HyperGlassNumberInput, { ref: () => {}, value: '443', onChange: () => {}, stepper: false }),
   );
   assert.ok(!numberNoStepperHtml.includes('hg-number-stepper'));
 
+  const textareaRef = React.createRef<HTMLTextAreaElement>();
+  const textareaEl = HyperGlassTextarea({ ref: textareaRef, variant: 'code', value: 'pem', onChange: () => {} });
+  assert.equal((textareaEl.props as { ref?: React.Ref<HTMLTextAreaElement> }).ref, textareaRef);
   const codeTextareaHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassTextarea, { variant: 'code', value: 'pem', onChange: () => {} }),
+    React.createElement(HyperGlassTextarea, { ref: textareaRef, variant: 'code', value: 'pem', onChange: () => {} }),
   );
   assert.ok(codeTextareaHtml.includes('<textarea') && codeTextareaHtml.includes('hg-textarea is-code'));
 
@@ -3407,6 +3413,12 @@ test('MiCloudBackup account filter state handles 0/1/2+ accounts, deletion fallb
   assert.equal(formatCompactTimestamp(Number.NaN, nowMs), '从未');
   assert.equal(formatCompactTimestamp(new Date(2026, 11, 27, 16, 8, 0).getTime() / 1000, nowMs), '12-27 16:08');
   assert.equal(formatCompactTimestamp(new Date(2025, 11, 27, 9, 5, 0).getTime() / 1000, nowMs), '2025-12-27 09:05');
+  assert.equal(formatIsoTimestamp(null), null);
+  assert.equal(formatIsoTimestamp(undefined), null);
+  assert.equal(formatIsoTimestamp(0), null);
+  assert.equal(formatIsoTimestamp(Number.NaN), null);
+  assert.equal(formatIsoTimestamp(1e20), null);
+  assert.equal(formatIsoTimestamp(Date.UTC(2026, 11, 27, 8, 8, 0) / 1000), '2026-12-27T08:08:00.000Z');
 
   assert.equal(shouldAllowRunMessageExpand(''), false);
   assert.equal(shouldAllowRunMessageExpand('   '), false);
@@ -5088,6 +5100,186 @@ test('FailedItemsModal renders disabled danger-subtle clear and primary retry bu
   assert.doesNotMatch(html, /mcb-clear-failed-confirm/);
 });
 
+test('VerifyModal renders semantic desktop table headers, file-specific checkbox labels, and mobile cards in DOM order', () => {
+  const sampleTask = {
+    id: 'task_verify_a11y',
+    name: '相册校验测试',
+    accountId: 'mi_demo_main',
+    accountLabel: '测试账号',
+    taskType: 'gallery' as const,
+    targetDir: '/nas/pool0/u10001/data/photos',
+    selectedAlbumIds: ['1'],
+    selectedSharedAlbumIds: [],
+    includePrivateAlbum: false,
+    privateParentPath: '',
+    privateFolderName: '',
+    privateHideDot: true,
+    privateEffectivePath: '',
+    dirPreset: 'album_flat' as const,
+    mediaFilter: 'all' as const,
+    xmpSidecar: false,
+    schedule: 'daily' as const,
+    dailyTime: '03:00',
+    speedLimitKBps: 0,
+    exifBackfillJpeg: false,
+    realtimeEnabled: false,
+    enabled: true,
+    syncedCount: 100,
+    failedCount: 0,
+    lastRunAt: 0,
+    lastRunStatus: 'succeeded',
+    lastRunMessage: '完成',
+    runtimeState: 'idle' as const,
+    progress: null,
+  };
+  const sampleReport = {
+    taskId: sampleTask.id,
+    mode: 'quick' as const,
+    status: 'succeeded',
+    checkedAt: 1700000500,
+    totalChecked: 10,
+    okCount: 6,
+    missingCount: 1,
+    mismatchCount: 2,
+    suspectedCorruptedCount: 1,
+    unreadableCount: 1,
+    truncated: false,
+    items: [
+      {
+        itemId: 'item_missing',
+        albumId: '1',
+        isShared: false,
+        fileName: 'IMG_missing.jpg',
+        relPath: 'Camera/IMG_missing.jpg',
+        logicalPath: '/Camera/IMG_missing.jpg',
+        status: 'missing' as const,
+        expectedSize: 2048,
+        actualSize: null,
+        suspectedCorrupted: false,
+        defaultAction: 'redownload' as const,
+      },
+      {
+        itemId: 'item_deleted',
+        albumId: '1',
+        isShared: false,
+        fileName: 'IMG_deleted.jpg',
+        relPath: 'Camera/IMG_deleted.jpg',
+        logicalPath: '/Camera/IMG_deleted.jpg',
+        status: 'missing' as const,
+        expectedSize: 4096,
+        actualSize: null,
+        suspectedCorrupted: false,
+        cloudDeleted: true,
+        defaultAction: 'skip' as const,
+      },
+      {
+        itemId: 'item_mismatch',
+        albumId: '1',
+        isShared: false,
+        fileName: 'IMG_mismatch.jpg',
+        relPath: 'Camera/IMG_mismatch.jpg',
+        logicalPath: '/Camera/IMG_mismatch.jpg',
+        status: 'size_mismatch' as const,
+        expectedSize: 8192,
+        actualSize: 1024,
+        suspectedCorrupted: true,
+        defaultAction: 'overwrite' as const,
+      },
+      {
+        itemId: 'item_unreadable',
+        albumId: '1',
+        isShared: false,
+        fileName: 'IMG_locked.jpg',
+        relPath: 'Camera/IMG_locked.jpg',
+        logicalPath: '/Camera/IMG_locked.jpg',
+        status: 'unreadable' as const,
+        expectedSize: 512,
+        actualSize: 512,
+        suspectedCorrupted: false,
+        defaultAction: 'skip' as const,
+      },
+    ],
+  };
+
+  const renderModal = () =>
+    renderToStaticMarkup(
+      React.createElement(VerifyModal, {
+        task: sampleTask,
+        initialReport: sampleReport,
+        onClose: () => {},
+        onActionSubmitted: () => {},
+      }),
+    );
+
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  try {
+    // 1. Desktop fallback when window.matchMedia is absent
+    delete (globalThis as Record<string, unknown>).window;
+    const desktopHtml = renderModal();
+    assert.match(desktopHtml, /<table class="mcb-table mcb-verify-table" data-testid="mcb-verify-table">/);
+    assert.match(desktopHtml, /<thead>/);
+    assert.match(desktopHtml, /<th scope="row" class="mcb-verify-col-file">/);
+    assert.doesNotMatch(desktopHtml, /<td class="mcb-verify-col-file">/);
+    assert.doesNotMatch(desktopHtml, /<ul class="mcb-verify-list"/);
+    assert.match(desktopHtml, /aria-label="补拉「IMG_missing\.jpg」"/);
+    assert.match(desktopHtml, /aria-label="移除「IMG_deleted\.jpg」记录"/);
+    assert.match(desktopHtml, /data-testid="mcb-verify-row-item_missing"/);
+    assert.match(desktopHtml, /data-testid="mcb-verify-guidance-item_missing"/);
+
+    const unreadableRowMatch = desktopHtml.match(
+      /<tr data-testid="mcb-verify-row-item_unreadable">([\s\S]*?)<\/tr>/,
+    );
+    assert.ok(unreadableRowMatch, 'expected unreadable table row');
+    assert.match(unreadableRowMatch[1], /不可处理/);
+    assert.doesNotMatch(unreadableRowMatch[1], /<input|<button/);
+
+    // 2. Mobile card list when matchMedia('(max-width: 640px)') matches
+    (globalThis as Record<string, unknown>).window = {
+      matchMedia: (query: string) => ({
+        matches: query === '(max-width: 640px)',
+        media: query,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
+    };
+    const mobileHtml = renderModal();
+    assert.match(
+      mobileHtml,
+      /<ul class="mcb-verify-list" aria-label="备份文件校验结果" data-testid="mcb-verify-table">/,
+    );
+    assert.doesNotMatch(mobileHtml, /<table class="mcb-table mcb-verify-table"/);
+    assert.match(mobileHtml, /aria-label="补拉「IMG_missing\.jpg」"/);
+    assert.match(mobileHtml, /aria-label="移除「IMG_deleted\.jpg」记录"/);
+
+    const missingCardMatch = mobileHtml.match(
+      /<li class="mcb-verify-card" data-testid="mcb-verify-row-item_missing">([\s\S]*?)<\/li>/,
+    );
+    assert.ok(missingCardMatch, 'expected mobile card for missing item');
+    const cardBody = missingCardMatch[1];
+    const fileIdx = cardBody.indexOf('mcb-verify-card-file');
+    const statusIdx = cardBody.indexOf('mcb-verify-card-status');
+    const sizesIdx = cardBody.indexOf('<dl class="mcb-verify-card-sizes">');
+    const actionIdx = cardBody.indexOf('mcb-verify-card-action');
+    assert.ok(fileIdx >= 0 && statusIdx > fileIdx && sizesIdx > statusIdx && actionIdx > sizesIdx);
+    assert.match(cardBody, /<dt>本地大小<\/dt>/);
+    assert.match(cardBody, /<dt>云端大小<\/dt>/);
+    assert.match(cardBody, /data-testid="mcb-verify-guidance-item_missing"/);
+
+    const unreadableCardMatch = mobileHtml.match(
+      /<li class="mcb-verify-card" data-testid="mcb-verify-row-item_unreadable">([\s\S]*?)<\/li>/,
+    );
+    assert.ok(unreadableCardMatch, 'expected mobile card for unreadable item');
+    assert.match(unreadableCardMatch[1], /不可处理/);
+    assert.doesNotMatch(unreadableCardMatch[1], /<input|<button/);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  }
+});
+
 test('FailedItemsModal renders h3 section headings and links per-item conflict errors via aria-invalid and aria-describedby', async () => {
   const { FailedItemsModal } = await import('../workbenches/micloudbackup/FailedItemsModal');
   const task = {
@@ -5218,6 +5410,294 @@ test('FailedItemsModal renders h3 section headings and links per-item conflict e
   assert.doesNotMatch(resolvedTriggerMatch[0], /aria-invalid=/);
   assert.doesNotMatch(resolvedTriggerMatch[0], /aria-describedby=/);
   assert.doesNotMatch(resolvedHtml, /此项不支持当前批量选择，请指定单项处理方式。/);
+});
+
+test('VerifyModal renders 返回原任务 footer button before 关闭 only when onLocateTask is provided', async () => {
+  const { VerifyModal } = await import('../workbenches/micloudbackup/VerifyModal');
+  const sampleTask = {
+    id: 'task_demo_1',
+    name: '主力相册每日备份',
+    accountId: 'mi_demo_main',
+    accountLabel: '主力小米账号（演示）',
+    taskType: 'gallery' as const,
+    targetDir: '/nas/pool0/u10001/data/小米云相册',
+    selectedAlbumIds: ['1'],
+    selectedSharedAlbumIds: [],
+    includePrivateAlbum: false,
+    privateParentPath: '',
+    privateFolderName: '',
+    privateHideDot: true,
+    privateEffectivePath: '',
+    dirPreset: 'album_flat' as const,
+    mediaFilter: 'all' as const,
+    xmpSidecar: false,
+    schedule: 'daily' as const,
+    dailyTime: '03:00',
+    speedLimitKBps: 0,
+    exifBackfillJpeg: false,
+    realtimeEnabled: false,
+    enabled: true,
+    syncedCount: 1520,
+    failedCount: 1,
+    lastRunAt: 0,
+    lastRunStatus: 'partial' as const,
+    lastRunMessage: '校验完成（存在异常）',
+    runtimeState: 'idle' as const,
+    progress: null,
+  };
+
+  const withLocateHtml = renderToStaticMarkup(
+    React.createElement(VerifyModal, {
+      task: sampleTask,
+      triggerElementId: 'mcb-run-verify-btn-run_demo_4',
+      onClose: () => {},
+      onLocateTask: () => {},
+      onActionSubmitted: () => {},
+    }),
+  );
+  assert.match(
+    withLocateHtml,
+    /<button type="button" class="hg-btn" data-testid="mcb-verify-locate-task-btn">返回原任务<\/button>/,
+  );
+  const locateIdx = withLocateHtml.indexOf('data-testid="mcb-verify-locate-task-btn"');
+  const closeIdx = withLocateHtml.indexOf('>关闭</button>');
+  const submitIdx = withLocateHtml.indexOf('data-testid="mcb-repair-submit-btn"');
+  assert.ok(locateIdx > -1 && closeIdx > locateIdx && submitIdx > closeIdx);
+
+  const withoutLocateHtml = renderToStaticMarkup(
+    React.createElement(VerifyModal, {
+      task: sampleTask,
+      onClose: () => {},
+      onActionSubmitted: () => {},
+    }),
+  );
+  assert.doesNotMatch(withoutLocateHtml, /mcb-verify-locate-task-btn/);
+  assert.doesNotMatch(withoutLocateHtml, /返回原任务/);
+});
+
+test('restoreFailedModalFallbackFocus falls back to same-row locate button when VerifyModal trigger unmounts after full repair', async () => {
+  const { restoreFailedModalFallbackFocus } = await import('../workbenches/micloudbackup/FailedItemsModal');
+
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+  try {
+    const body = { tagName: 'BODY' };
+    const fakeDoc = {
+      body,
+      documentElement: { tagName: 'HTML' },
+      activeElement: body as unknown,
+      querySelector: () => null,
+    };
+    (globalThis as Record<string, unknown>).document = fakeDoc;
+
+    let locateFocused = 0;
+    const locateBtn = {
+      id: 'mcb-run-locate-btn-run_demo_4',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        locateFocused += 1;
+        fakeDoc.activeElement = locateBtn;
+      },
+    };
+    const scope = {
+      getRootNode: () => fakeDoc,
+      querySelector: (selector: string) => {
+        if (selector === '[data-testid="mcb-run-locate-btn-run_demo_4"]:not(:disabled)') {
+          return locateBtn;
+        }
+        return null;
+      },
+    } as unknown as HTMLElement;
+
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_4',
+        triggerElementId: 'mcb-run-verify-btn-run_demo_4',
+      }),
+      true,
+    );
+    assert.equal(locateFocused, 1);
+    assert.equal(fakeDoc.activeElement, locateBtn);
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as Record<string, unknown>).document;
+    } else {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  }
+});
+
+test('resolveVerifyModalTriggerElementId prefers stable locate button after runs-sourced submit so delayed refresh unmount keeps focus off BODY', async () => {
+  const { resolveVerifyModalTriggerElementId } = await import('../workbenches/micloudbackup/runRecovery');
+  const { restoreFailedModalFallbackFocus } = await import('../workbenches/micloudbackup/FailedItemsModal');
+
+  assert.equal(resolveVerifyModalTriggerElementId(null, false), undefined);
+  assert.equal(resolveVerifyModalTriggerElementId(null, true), undefined);
+  assert.equal(
+    resolveVerifyModalTriggerElementId('run_demo_4', false),
+    'mcb-run-verify-btn-run_demo_4',
+  );
+  assert.equal(
+    resolveVerifyModalTriggerElementId('run_demo_4', true),
+    'mcb-run-locate-btn-run_demo_4',
+  );
+
+  const prevDocument = (globalThis as Record<string, unknown>).document;
+  try {
+    const body = { tagName: 'BODY' };
+    const fakeDoc = {
+      body,
+      documentElement: { tagName: 'HTML' },
+      activeElement: body as unknown,
+      querySelector: () => null,
+    };
+    (globalThis as Record<string, unknown>).document = fakeDoc;
+
+    let verifyMounted = true;
+    const verifyBtn = {
+      id: 'mcb-run-verify-btn-run_demo_4',
+      get isConnected() {
+        return verifyMounted;
+      },
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        fakeDoc.activeElement = verifyBtn;
+      },
+    };
+    const locateBtn = {
+      id: 'mcb-run-locate-btn-run_demo_4',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        fakeDoc.activeElement = locateBtn;
+      },
+    };
+    const otherBtn = {
+      id: 'mcb-refresh-btn',
+      isConnected: true,
+      ownerDocument: fakeDoc,
+      getRootNode: () => fakeDoc,
+      focus: () => {
+        fakeDoc.activeElement = otherBtn;
+      },
+    };
+    const scope = {
+      getRootNode: () => fakeDoc,
+      querySelector: (selector: string) => {
+        if (selector === '#mcb-run-verify-btn-run_demo_4:not(:disabled)') {
+          return verifyMounted ? verifyBtn : null;
+        }
+        if (
+          selector === '#mcb-run-locate-btn-run_demo_4:not(:disabled)' ||
+          selector === '[data-testid="mcb-run-locate-btn-run_demo_4"]:not(:disabled)'
+        ) {
+          return locateBtn;
+        }
+        return null;
+      },
+    } as unknown as HTMLElement;
+
+    // Closing without submitting restores to the original verify button while it is still mounted.
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_4',
+        triggerElementId: resolveVerifyModalTriggerElementId('run_demo_4', false),
+      }),
+      true,
+    );
+    assert.equal(fakeDoc.activeElement, verifyBtn);
+
+    // Closing after submitting repair while refreshState(true) is still in-flight (verifyBtn still mounted)
+    // lands directly on the stable locate button, so delayed refresh unmounting verifyBtn never drops focus to BODY.
+    fakeDoc.activeElement = body;
+    assert.equal(
+      restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+        runId: 'run_demo_4',
+        triggerElementId: resolveVerifyModalTriggerElementId('run_demo_4', true),
+      }),
+      true,
+    );
+    assert.equal(fakeDoc.activeElement, locateBtn);
+
+    // Simulate delayed refreshState(true) completing and unmounting verifyBtn.
+    verifyMounted = false;
+    if (fakeDoc.activeElement === verifyBtn) {
+      fakeDoc.activeElement = body;
+    }
+    assert.equal(fakeDoc.activeElement, locateBtn);
+
+    // If the user actively moved focus elsewhere, fallback recovery does not steal focus.
+    fakeDoc.activeElement = otherBtn;
+    restoreFailedModalFallbackFocus(scope, 'task_demo_1', {
+      runId: 'run_demo_4',
+      triggerElementId: resolveVerifyModalTriggerElementId('run_demo_4', true),
+    });
+    assert.equal(fakeDoc.activeElement, otherBtn);
+  } finally {
+    if (prevDocument === undefined) {
+      delete (globalThis as Record<string, unknown>).document;
+    } else {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  }
+});
+
+test('shouldMarkVerifySessionSubmitted isolates late submit callback from a closed modal session', async () => {
+  const {
+    resolveVerifyModalTriggerElementId,
+    shouldMarkVerifySessionSubmitted,
+  } = await import('../workbenches/micloudbackup/runRecovery');
+
+  let activeSession: { sessionId: number; sourceRunId: string | null } = {
+    sessionId: 0,
+    sourceRunId: null,
+  };
+  let actionSubmitted = false;
+
+  const openRunModal = (runId: string) => {
+    const nextSessionId = activeSession.sessionId + 1;
+    activeSession = { sessionId: nextSessionId, sourceRunId: runId };
+    actionSubmitted = false;
+    const capturedSession = { ...activeSession };
+    return {
+      onActionSubmitted: () => {
+        if (shouldMarkVerifySessionSubmitted(activeSession, capturedSession)) {
+          actionSubmitted = true;
+        }
+      },
+      onClose: () => {
+        const triggerId = resolveVerifyModalTriggerElementId(
+          activeSession.sourceRunId,
+          actionSubmitted,
+        );
+        activeSession = { sessionId: activeSession.sessionId + 1, sourceRunId: null };
+        actionSubmitted = false;
+        return triggerId;
+      },
+    };
+  };
+
+  // Open r3, start a request (capturing r3 callback), close r3, and open r4.
+  const r3Modal = openRunModal('run_demo_3');
+  assert.equal(r3Modal.onClose(), 'mcb-run-verify-btn-run_demo_3');
+
+  const r4Modal = openRunModal('run_demo_4');
+  // Late r3 callback arrives while r4 is open; must NOT mark r4 as submitted.
+  r3Modal.onActionSubmitted();
+  assert.equal(actionSubmitted, false);
+  assert.equal(r4Modal.onClose(), 'mcb-run-verify-btn-run_demo_4');
+
+  // Reopening the same run (r3) gets a new sessionId; the stale first r3 callback still cannot mutate it.
+  const r3Reopened = openRunModal('run_demo_3');
+  r3Modal.onActionSubmitted();
+  assert.equal(actionSubmitted, false);
+  // Submitting within the active r3 session DOES mark it submitted and targets the locate button.
+  r3Reopened.onActionSubmitted();
+  assert.equal(actionSubmitted, true);
+  assert.equal(r3Reopened.onClose(), 'mcb-run-locate-btn-run_demo_3');
 });
 
 test('CloudSync filter parsing, byte formatting, and task rule summary helpers', () => {
