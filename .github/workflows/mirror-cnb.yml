@@ -41,6 +41,7 @@ jobs:
   dispatch:
     if: github.event_name == 'release' && github.repository == 'zhao0349/xiaomi-nas-plugin-hub'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       actions: write
     steps:
