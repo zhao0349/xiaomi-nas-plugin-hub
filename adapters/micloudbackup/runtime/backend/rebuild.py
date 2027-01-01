@@ -553,14 +553,6 @@ def _verified(entry: CloudEntry, rel: str, local: LocalEntry) -> VerifiedItem:
     return VerifiedItem(entry.item_id, rel, entry.sha1.lower(), local.sha1, local.size, local.stamp)
 
 
-def recheck_verified_outputs(sandbox, plan, items):
-    """Detect replacement of an earlier root while a later root was being processed."""
-    for item in items:
-        path = _checked_path(sandbox, plan.host_root, plan.logical_root, item.rel_path)
-        if _stamp(path.lstat()) != item.stamp:
-            raise RebuildError("verified output changed before ledger commit", code="REBUILD_CHANGED")
-
-
 def _stream_to_staging(source: BinaryIO, target: BinaryIO, *, size: int, sha1: str, cancel_event=None) -> None:
     """Never read more than one chunk; independently verify both length and digest."""
     count = 0
