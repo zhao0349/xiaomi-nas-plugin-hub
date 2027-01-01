@@ -364,7 +364,7 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
                     wait_until(
                         f"Boolean(document.querySelector('[data-testid=\"download-error-banner-{provider_id}\"]')) "
                         f"&& !document.querySelector('[data-testid=\"download-error-retry-{provider_id}\"]')?.disabled "
-                        "&& Boolean(document.querySelector('[data-testid=\"download-idle-io-chip\"]'))",
+                        "&& (document.querySelector('[data-testid=\"download-engine-status-pill\"]')?.textContent || '').includes('运行中')",
                     )
                     state = cdp.eval_js(
                         f"""(() => {{
@@ -375,17 +375,26 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
                                 bannerRole: banner?.getAttribute('role') || '',
                                 bannerText: banner?.textContent?.trim() || '',
                                 retryDisabled: Boolean(retry?.disabled),
+                                enginePill: panel?.querySelector('[data-testid="download-engine-status-pill"]')?.textContent?.trim() || '',
                                 engineHeading: panel?.querySelector('h3')?.textContent?.trim() || '',
-                                hasEngineChip: Boolean(document.querySelector('[data-testid="download-idle-io-chip"]')),
+                                engineMeta: panel?.querySelector('.hg-engine-bar-meta')?.textContent?.trim() || '',
+                                hasEngineError: Boolean(document.querySelector('[data-testid="download-engine-load-error"]')),
+                                hasToggle: Boolean(document.querySelector('[data-testid="download-engine-panel-toggle"]')),
                             }};
                         }})()""",
                     )
                     self.assertEqual(state["bannerRole"], "alert")
                     self.assertIn("503", state["bannerText"])
                     self.assertFalse(state["retryDisabled"])
-                    self.assertEqual(state["engineHeading"], f"受管下载引擎 · 运行中（{expected_bind}）")
-                    self.assertNotIn("探测失败", state["engineHeading"])
-                    self.assertTrue(state["hasEngineChip"])
+                    self.assertEqual(state["enginePill"], "● 运行中")
+                    self.assertEqual(state["engineHeading"], "受管下载引擎")
+                    self.assertEqual(state["engineMeta"], expected_bind)
+                    self.assertFalse(state["hasEngineError"])
+                    self.assertTrue(state["hasToggle"])
+
+                    # Expanding the healthy engine bar reveals the preserved engine status chips
+                    cdp.eval_js("document.querySelector('[data-testid=\"download-engine-panel-toggle\"]').click()")
+                    wait_until("Boolean(document.querySelector('[data-testid=\"download-idle-io-chip\"]'))")
 
                     # Clear 503 fault and click retry -> banner clears and tasks load
                     proxy.faults.clear()
@@ -424,6 +433,7 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
                                 bannerRole: banner?.getAttribute('role') || '',
                                 bannerText: banner?.textContent?.trim() || '',
                                 retryDisabled: Boolean(retry?.disabled),
+                                enginePill: panel?.querySelector('[data-testid="download-engine-status-pill"]')?.textContent?.trim() || '',
                                 engineHeading: panel?.querySelector('h3')?.textContent?.trim() || '',
                                 taskCards: document.querySelectorAll('[data-testid^="download-task-card-"]').length,
                                 limitText: document.querySelector('[data-testid="download-limit-value"]')?.textContent?.trim() || '',
@@ -433,7 +443,8 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
                     self.assertEqual(state["bannerRole"], "alert")
                     self.assertIn("503", state["bannerText"])
                     self.assertFalse(state["retryDisabled"])
-                    self.assertEqual(state["engineHeading"], "受管下载引擎 · 探测失败")
+                    self.assertEqual(state["enginePill"], "探测失败")
+                    self.assertEqual(state["engineHeading"], "受管下载引擎 · 状态探测失败")
                     self.assertGreaterEqual(state["taskCards"], 1)
                     self.assertEqual(state["limitText"], expected_limit)
 
@@ -444,12 +455,21 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
                     )
                     wait_until(
                         f"!document.querySelector('[data-testid=\"download-error-banner-{provider_id}\"]') "
-                        "&& Boolean(document.querySelector('[data-testid=\"download-idle-io-chip\"]'))",
+                        "&& (document.querySelector('[data-testid=\"download-engine-status-pill\"]')?.textContent || '').includes('运行中')",
                     )
-                    recovered_heading = cdp.eval_js(
-                        "document.querySelector('[data-testid=\"download-managed-engine-panel\"] h3')?.textContent?.trim() || ''",
+                    recovered = cdp.eval_js(
+                        """(() => {
+                            const panel = document.querySelector('[data-testid="download-managed-engine-panel"]');
+                            return {
+                                enginePill: panel?.querySelector('[data-testid="download-engine-status-pill"]')?.textContent?.trim() || '',
+                                engineHeading: panel?.querySelector('h3')?.textContent?.trim() || '',
+                                engineMeta: panel?.querySelector('.hg-engine-bar-meta')?.textContent?.trim() || '',
+                            };
+                        })()""",
                     )
-                    self.assertEqual(recovered_heading, f"受管下载引擎 · 运行中（{expected_bind}）")
+                    self.assertEqual(recovered["enginePill"], "● 运行中")
+                    self.assertEqual(recovered["engineHeading"], "受管下载引擎")
+                    self.assertEqual(recovered["engineMeta"], expected_bind)
 
         self._with_env(run)
 
@@ -466,20 +486,30 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
                     navigate(url)
                     wait_until(
                         f"!document.querySelector('[data-testid=\"download-error-banner-{provider_id}\"]') "
-                        "&& Boolean(document.querySelector('[data-testid=\"download-idle-io-chip\"]')) "
+                        "&& (document.querySelector('[data-testid=\"download-engine-status-pill\"]')?.textContent || '').includes('运行中') "
                         "&& document.querySelectorAll('[data-testid^=\"download-task-card-\"]').length >= 1 "
                         "&& !document.querySelector('[data-testid=\"download-refresh-btn\"]')?.disabled",
                     )
-                    initial_heading = cdp.eval_js(
-                        "document.querySelector('[data-testid=\"download-managed-engine-panel\"] h3')?.textContent?.trim() || ''",
+                    initial = cdp.eval_js(
+                        """(() => {
+                            const panel = document.querySelector('[data-testid="download-managed-engine-panel"]');
+                            return {
+                                enginePill: panel?.querySelector('[data-testid="download-engine-status-pill"]')?.textContent?.trim() || '',
+                                engineHeading: panel?.querySelector('h3')?.textContent?.trim() || '',
+                                engineMeta: panel?.querySelector('.hg-engine-bar-meta')?.textContent?.trim() || '',
+                            };
+                        })()""",
                     )
-                    self.assertEqual(initial_heading, f"受管下载引擎 · 运行中（{expected_bind}）")
+                    self.assertEqual(initial["enginePill"], "● 运行中")
+                    self.assertEqual(initial["engineHeading"], "受管下载引擎")
+                    self.assertEqual(initial["engineMeta"], expected_bind)
 
                     # Step 2: keep /api/status 200, flip /api/engine/status to 503, click「刷新状态」
                     proxy.faults["/api/engine/status"] = 503
                     cdp.eval_js("document.querySelector('[data-testid=\"download-refresh-btn\"]').click()")
                     wait_until(
                         f"Boolean(document.querySelector('[data-testid=\"download-error-banner-{provider_id}\"]')) "
+                        "&& Boolean(document.querySelector('[data-testid=\"download-engine-load-error\"]')) "
                         "&& !document.querySelector('[data-testid=\"download-refresh-btn\"]')?.disabled",
                     )
                     degraded = cdp.eval_js(
@@ -490,6 +520,7 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
                                 bannerRole: banner?.getAttribute('role') || '',
                                 bannerText: banner?.textContent?.trim() || '',
                                 engineHeading: panel?.querySelector('h3')?.textContent?.trim() || '',
+                                engineMeta: panel?.querySelector('.hg-engine-bar-meta')?.textContent?.trim() || '',
                                 hasEngineChip: Boolean(document.querySelector('[data-testid="download-idle-io-chip"]')),
                                 taskCards: document.querySelectorAll('[data-testid^="download-task-card-"]').length,
                                 limitText: document.querySelector('[data-testid="download-limit-value"]')?.textContent?.trim() || '',
@@ -498,10 +529,8 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
                     )
                     self.assertEqual(degraded["bannerRole"], "alert")
                     self.assertIn("503", degraded["bannerText"])
-                    self.assertEqual(
-                        degraded["engineHeading"],
-                        f"受管下载引擎 · 本次探测失败；上次状态：运行中（{expected_bind}）",
-                    )
+                    self.assertEqual(degraded["engineHeading"], "受管下载引擎 · 本次探测失败")
+                    self.assertEqual(degraded["engineMeta"], expected_bind)
                     self.assertTrue(degraded["hasEngineChip"])
                     self.assertGreaterEqual(degraded["taskCards"], 1)
                     self.assertEqual(degraded["limitText"], expected_limit)
@@ -511,21 +540,24 @@ class DownloadWorkbenchChannelErrorsTest(unittest.TestCase):
                     cdp.eval_js("document.querySelector('[data-testid=\"download-refresh-btn\"]').click()")
                     wait_until(
                         f"!document.querySelector('[data-testid=\"download-error-banner-{provider_id}\"]') "
+                        "&& !document.querySelector('[data-testid=\"download-engine-load-error\"]') "
                         "&& !document.querySelector('[data-testid=\"download-refresh-btn\"]')?.disabled",
                     )
                     recovered = cdp.eval_js(
                         """(() => {
                             const panel = document.querySelector('[data-testid="download-managed-engine-panel"]');
                             return {
+                                enginePill: panel?.querySelector('[data-testid="download-engine-status-pill"]')?.textContent?.trim() || '',
                                 engineHeading: panel?.querySelector('h3')?.textContent?.trim() || '',
-                                hasEngineChip: Boolean(document.querySelector('[data-testid="download-idle-io-chip"]')),
+                                engineMeta: panel?.querySelector('.hg-engine-bar-meta')?.textContent?.trim() || '',
                                 taskCards: document.querySelectorAll('[data-testid^="download-task-card-"]').length,
                             };
                         })()""",
                     )
-                    self.assertEqual(recovered["engineHeading"], f"受管下载引擎 · 运行中（{expected_bind}）")
+                    self.assertEqual(recovered["enginePill"], "● 运行中")
+                    self.assertEqual(recovered["engineHeading"], "受管下载引擎")
+                    self.assertEqual(recovered["engineMeta"], expected_bind)
                     self.assertNotIn("本次探测失败", recovered["engineHeading"])
-                    self.assertTrue(recovered["hasEngineChip"])
                     self.assertGreaterEqual(recovered["taskCards"], 1)
 
         self._with_env(run)
