@@ -8,6 +8,7 @@ import {
 import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { TransferRouteSummary } from '../components/TransferRouteSummary';
 import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
@@ -1776,6 +1777,50 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   />
                 </div>
               </div>
+
+              <TransferRouteSummary
+                directionLabel={
+                  newTaskDirection === 'upload'
+                    ? `NAS → ${providerMeta.providerName} · 上传`
+                    : `${providerMeta.providerName} → NAS · 下载`
+                }
+                source={
+                  newTaskDirection === 'upload'
+                    ? newTaskNasPath.trim()
+                      ? `NAS · ${newTaskNasPath.trim()}`
+                      : 'NAS · 待选择'
+                    : newTaskCloudPath.trim()
+                      ? `${providerMeta.providerName} · ${newTaskCloudPath.trim()}`
+                      : `${providerMeta.providerName} · 待选择`
+                }
+                destination={
+                  newTaskDirection === 'upload'
+                    ? newTaskCloudPath.trim()
+                      ? `${providerMeta.providerName} · ${newTaskCloudPath.trim()}`
+                      : `${providerMeta.providerName} · 待选择`
+                    : newTaskNasPath.trim()
+                      ? `NAS · ${newTaskNasPath.trim()}`
+                      : 'NAS · 待选择'
+                }
+                sourcePending={
+                  newTaskDirection === 'upload' ? !newTaskNasPath.trim() : !newTaskCloudPath.trim()
+                }
+                destinationPending={
+                  newTaskDirection === 'upload' ? !newTaskCloudPath.trim() : !newTaskNasPath.trim()
+                }
+                statusHint={
+                  !newTaskNasPath.trim()
+                    ? '请先选择 NAS 目录'
+                    : !newTaskCloudPath.trim()
+                      ? `请先填写${providerMeta.providerName}目录`
+                      : null
+                }
+                testId="cloudsync-route-summary"
+                directionTestId="cloudsync-summary-direction"
+                sourceTestId="cloudsync-summary-source"
+                destinationTestId="cloudsync-summary-destination"
+                statusHintTestId="cloudsync-route-summary-hint"
+              />
 
               <AdaptivePicker
                 label="运行计划"
