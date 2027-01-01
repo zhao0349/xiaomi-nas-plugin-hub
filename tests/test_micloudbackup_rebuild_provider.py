@@ -62,7 +62,9 @@ class RebuildProviderTest(unittest.TestCase):
         return {"id": "item", "relPath": path, "size": len(cloud_data),
                 "sha1": digest(cloud_data), "albumId": "album", **other}
 
-    def make_provider(self, rows, bodies, *, complete=True, drive_segments=(), prepare=None):
+    def make_provider(self, rows, bodies, *, complete=True, drive_segments=(), prepare=None,
+                      write_batch_size=provider.REBUILD_WRITE_BATCH_SIZE,
+                      write_flush_interval_sec=provider.REBUILD_WRITE_FLUSH_INTERVAL_SEC):
         snapshot = provider.snapshot_from_allocated_rows(rows, complete=complete, drive_segments=drive_segments)
         self.snapshots = [snapshot]
 
@@ -86,7 +88,11 @@ class RebuildProviderTest(unittest.TestCase):
                                    failure_payload=lambda entry, metadata: {"id":entry.item_id},
                                    fetch=lambda entry, **kw: fetch(task, entry, **kw),
                                    prepare=(lambda entry, path, **kw: prepare(task, entry, path, **kw)) if prepare else None)
-        return provider.TaskRebuildProvider(self.sandbox, get_ledger=get_ledger, source_factory=source)
+        return provider.TaskRebuildProvider(
+            self.sandbox, get_ledger=get_ledger, source_factory=source,
+            write_batch_size=write_batch_size,
+            write_flush_interval_sec=write_flush_interval_sec,
+        )
 
     def run_provider(self, instance, progress=lambda **kw: None):
         return instance.run(self.task, ledger=self.book, cancel=self.cancel, check_ownership=self.own,
@@ -481,6 +487,120 @@ class RebuildProviderTest(unittest.TestCase):
                         self.assertIsNone(self.book.get_synced_item("new", "item"))
                 finally:
                     self.backup, self.book, self.snapshots, self.sandbox, self.task, self.logical = saved
+
+    def test_rebuild_scales_commits_and_rebuild_choices_selects_sublinearly(self):
+        primary_count = 240
+        sidecar_count = 80
+        conflict_count = 60
+        local_only_count = 120
+        batch_size = 100
+
+        rows = []
+        bodies = {}
+        for i in range(primary_count):
+            name = f"ok_{i:03d}.jpg"
+            payload = f"ok-body-{i}".encode()
+            (self.backup / name).write_bytes(payload)
+            iid = f"ok:{i}"
+            rows.append(self.row(name, payload, id=iid))
+            bodies[iid] = payload
+            if i < sidecar_count:
+                sname = f"{name}.xmp"
+                spayload = f"xmp-body-{i}".encode()
+                (self.backup / sname).write_bytes(spayload)
+                sid = f"sidecar:{iid}"
+                rows.append(self.row(sname, spayload, id=sid, generated=True, ledger=False, anchor=iid, suffix=".xmp"))
+                bodies[sid] = spayload
+
+        for i in range(conflict_count):
+            name = f"conflict_{i:03d}.jpg"
+            (self.backup / name).write_bytes(f"local-conflict-{i}".encode())
+            payload = f"cloud-conflict-{i}".encode()
+            iid = f"conflict:{i}"
+            rows.append(self.row(name, payload, id=iid))
+            bodies[iid] = payload
+
+        for i in range(local_only_count):
+            (self.backup / f"local_only_{i:03d}.txt").write_bytes(f"local-only-{i}".encode())
+
+        inst = self.make_provider(rows, bodies, write_batch_size=batch_size, write_flush_interval_sec=60.0)
+        commits = 0
+        choice_selects = 0
+
+        def trace(sql: str) -> None:
+            nonlocal commits, choice_selects
+            norm = " ".join(sql.strip().upper().split())
+            if norm.startswith("COMMIT"):
+                commits += 1
+            elif norm.startswith("SELECT") and "REBUILD_CHOICES" in norm:
+                choice_selects += 1
+
+        self.book._conn.set_trace_callback(trace)
+        try:
+            status, _, _, report = self.run_provider(inst)
+        finally:
+            self.book._conn.set_trace_callback(None)
+
+        self.assertEqual(status, "partial")
+        self.assertEqual(self.book.count_synced("new"), primary_count)
+        self.assertEqual(len(self.book.list_rebuild_conflicts("new")), conflict_count)
+        self.assertEqual(len(self.book.iter_rebuild_sidecars("new")), sidecar_count)
+        report_lines = (self.backup / report.removeprefix(self.logical + "/")).read_text().splitlines()
+        self.assertEqual(len(report_lines), local_only_count)
+        # 1 conflict chunk + 4 verified chunks (320 items / 100) + 2 local-only chunks + 1 manifest commit = 8 commits.
+        self.assertLessEqual(commits, 15, f"expected O(N/chunk) commits, got {commits}")
+        # 1 bulk list_rebuild_decisions + 1 conflict batch check + 4 verified batch checks + 1 managed_paths + 2 local-only checks.
+        self.assertLessEqual(choice_selects, 15, f"expected O(N/chunk) rebuild_choices SELECTs, got {choice_selects}")
+
+    def test_rebuild_flushes_on_chunk_threshold_time_threshold_and_mid_run_cancel(self):
+        rows = []
+        bodies = {}
+        for i in range(5):
+            name = f"f_{i}.jpg"
+            payload = f"body-{i}".encode()
+            iid = f"item:{i}"
+            rows.append(self.row(name, payload, id=iid))
+            bodies[iid] = payload
+
+        # 1) Chunk threshold + mid-run cancellation flushes remaining verified items before exit.
+        inst = self.make_provider(rows, bodies, write_batch_size=2, write_flush_interval_sec=60.0)
+        synced_at_progress = []
+
+        def on_progress(**event):
+            if event.get("phase") == "downloading" and event.get("currentFile"):
+                synced_at_progress.append((event["processed"], self.book.count_synced("new")))
+                if event["processed"] == 3:
+                    # 3 items verified so far: chunk 1 (2 items) already committed, 3rd item buffered.
+                    self.cancel.set()
+
+        with self.assertRaises(rebuild.RebuildError) as caught:
+            self.run_provider(inst, on_progress)
+        self.assertEqual(caught.exception.code, "REBUILD_CANCELLED")
+        # Before the 4th item starts, chunk 1 (2 items) was already durable in SQLite.
+        self.assertIn((3, 2), synced_at_progress)
+        # Cleanup flush persisted the 3rd already-verified item too.
+        self.assertEqual(self.book.count_synced("new"), 3)
+
+        # 2) Time-based flush commits before reaching write_batch_size.
+        self.cancel.clear()
+        self.reads.clear()
+        inst_time = self.make_provider(rows, bodies, write_batch_size=100, write_flush_interval_sec=0.0)
+        commits = 0
+
+        def trace(sql: str) -> None:
+            nonlocal commits
+            if sql.strip().upper().startswith("COMMIT"):
+                commits += 1
+
+        self.book._conn.set_trace_callback(trace)
+        try:
+            status, _, _, _ = self.run_provider(inst_time)
+        finally:
+            self.book._conn.set_trace_callback(None)
+        self.assertEqual(status, "succeeded")
+        self.assertEqual(self.book.count_synced("new"), 5)
+        # With interval=0.0, every verified item triggers a time-based flush (5) + 1 manifest commit.
+        self.assertGreaterEqual(commits, 5)
 
 
 if __name__ == "__main__":
