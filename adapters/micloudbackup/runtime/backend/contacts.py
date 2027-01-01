@@ -21,7 +21,8 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 from auth import MiCloudClient, MiCloudError, unwrap_api_payload
 from gallery import ItemDeletedOnCloudError, TaskCancelledError
