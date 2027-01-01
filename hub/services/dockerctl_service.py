@@ -46,7 +46,8 @@ from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterator, Mapping
+from typing import Any
+from collections.abc import Callable, Collection, Iterator, Mapping
 
 from ..download_labels import MANAGED_CONTAINER_LABEL_KEY
 from ..notification_reporter import HubNotificationReporter
@@ -74,7 +75,7 @@ from ..operations import (
     run_streaming_command,
     save_operation_state_snapshot,
 )
-from ..root_approval import PENDING_TTL_SEC as HOST_PRIVILEGE_PENDING_TTL_SEC, RootApprovalStore
+from ..root_approval import PENDING_TTL_SEC, RootApprovalStore
 from ..security import (
     DataPoolSandbox,
     SecurityBoundaryError,
@@ -83,15 +84,19 @@ from ..security import (
     atomic_write_private_bytes,
     atomic_write_private_json,
     ensure_private_dir,
+    is_forbidden_ssrf_ip,
     load_native_access_and_proxy_token,
     read_private_json,
     sigterm_shutdown_context,
+    unwrap_ip_addresses,
 )
 
 try:
     from .. import log_utils as _dk_log_utils
 except ImportError:  # pragma: no cover - isolated fallback
     _dk_log_utils = None  # type: ignore[assignment]
+
+HOST_PRIVILEGE_PENDING_TTL_SEC = PENDING_TTL_SEC
 
 
 def _dk_log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
@@ -195,9 +200,6 @@ MAX_COMPOSE_REDIRECTS = 5
 EXTERNAL_COMPOSE_SEARCH_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 COMPOSE_VERSION_TOKEN_RE = re.compile(r"\bv?\d+\.\d+\.\d+(?:[-+._A-Za-z0-9]+)?\b")
-_IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
-_IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
-_IPV6_LOCAL_NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
 NAMED_VOLUME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 SYSTEM_NETWORK_NAMES = frozenset({"bridge", "host", "none", "miot_internal", "docker_gwbridge"})
 CAP_IDENTIFIER_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
@@ -2700,43 +2702,6 @@ def _parse_iso_timestamp_ms(raw_ts: str) -> int:
 
 
 
-def _unwrap_compose_ips(
-    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
-) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    out: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
-    if isinstance(ip_obj, ipaddress.IPv6Address):
-        if ip_obj.ipv4_mapped is not None:
-            out.append(ip_obj.ipv4_mapped)
-        if ip_obj.sixtofour is not None:
-            out.append(ip_obj.sixtofour)
-        if ip_obj.teredo is not None:
-            out.extend(ip_obj.teredo)
-        ip_int = int(ip_obj)
-        if (ip_int >> 32) == 0xFFFF_0000:
-            out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
-        if (ip_int >> 32) == 0x0064FF9B_00000000_00000000:
-            out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
-    return out
-
-
-def _is_forbidden_compose_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return bool(
-        not ip_obj.is_global
-        or ip_obj.is_loopback
-        or ip_obj.is_private
-        or ip_obj.is_link_local
-        or ip_obj.is_unspecified
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-        or getattr(ip_obj, "is_site_local", False)
-        or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _IPV4_THIS_NETWORK)
-        or (
-            isinstance(ip_obj, ipaddress.IPv6Address)
-            and (ip_obj in _IPV6_COMPAT_NETWORK or ip_obj in _IPV6_LOCAL_NAT64_NETWORK)
-        )
-    )
-
-
 def normalize_optional_sha256(raw: str | None) -> str | None:
     cleaned = str(raw or "").strip()
     if not cleaned:
@@ -2829,7 +2794,7 @@ def validate_compose_download_url(
     def _assert_public_ip(ip_str: str) -> None:
         clean_ip = ip_str.split("%", 1)[0]
         ip_obj = ipaddress.ip_address(clean_ip)
-        if any(_is_forbidden_compose_ip(cand) for cand in _unwrap_compose_ips(ip_obj)):
+        if any(is_forbidden_ssrf_ip(cand) for cand in unwrap_ip_addresses(ip_obj)):
             raise SecurityBoundaryError(
                 "SSRF_DOWNLOAD_DENIED",
                 "禁止向回环、私网、链路本地或非公网地址发起 Compose 下载请求",
