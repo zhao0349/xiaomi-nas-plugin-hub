@@ -10,12 +10,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import Any, Iterable, Mapping
+from typing import Any
+from collections.abc import Iterable, Mapping
 
 from ledger import RebuildLedgerScope, rebuild_scope
 from paths import drive_smb_name_key
 from rebuild import (
-    CloudEntry, LedgerEvidence, RebuildError, RebuildPlan, RebuildResult,
+    CloudEntry, LedgerEvidence, RebuildError, RebuildPlan,
     apply_validated_root, plan_rebuild, valid_sha1, _scan, _checked_path,
 )
 from gallery import _apply_owner_mode, _publish_verified_file
