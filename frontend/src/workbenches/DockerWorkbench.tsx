@@ -44,6 +44,7 @@ import {
   segmentedTabId,
   type SegmentedOption,
 } from '../components/SegmentedControl';
+import { StatusPill } from '../components/StatusPill';
 import {
   OPERATION_POLL_INTERVAL_MS,
   extractActiveOperationFromPayload,
@@ -4655,31 +4656,37 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                               : container.state === 'paused' ? 'Ⅱ 已暂停' : '○ 已停止'}
                         </span>
                         {isProtected ? (
-                          <span
+                          <StatusPill
+                            mode="tooltip"
                             className="hg-dm-status-pill hg-pill-system"
-                            title="小米 NAS 系统核心容器，禁止停止或删除"
-                            data-testid="docker-miot-protected-badge"
+                            testId="docker-miot-protected-badge"
+                            popoverTestId="docker-miot-protected-tooltip"
+                            content="小米 NAS 系统核心容器，禁止停止或删除"
                           >
                             系统核心
-                          </span>
+                          </StatusPill>
                         ) : null}
                         {container.managedByHub ? (
-                          <span
+                          <StatusPill
+                            mode="tooltip"
                             className="hg-dm-status-pill hg-pill-system"
-                            title="由 Plugin Hub 托管的容器"
-                            data-testid={`docker-managed-badge-${container.name}`}
+                            testId={`docker-managed-badge-${container.name}`}
+                            popoverTestId={`docker-managed-tooltip-${container.name}`}
+                            content="由 Plugin Hub 托管的容器"
                           >
                             插件托管
-                          </span>
+                          </StatusPill>
                         ) : null}
                         {container.composeProject ? (
-                          <span
+                          <StatusPill
+                            mode="tooltip"
                             className="hg-dm-status-pill hg-pill-neutral"
-                            title={`属于 Compose 编排栈 ${container.composeProject}`}
-                            data-testid={`docker-compose-badge-${container.name}`}
+                            testId={`docker-compose-badge-${container.name}`}
+                            popoverTestId={`docker-compose-tooltip-${container.name}`}
+                            content={`属于 Compose 编排栈 ${container.composeProject}`}
                           >
                             Compose · {container.composeProject}
-                          </span>
+                          </StatusPill>
                         ) : null}
                       </div>
                       <div className="hg-dm-docker-meta hg-tabular-nums">
