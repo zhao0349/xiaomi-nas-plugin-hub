@@ -317,9 +317,9 @@ export const NvrWorkbench: React.FC = () => {
         { timeoutMs: 60_000 },
       );
       if (!res.ok) {
-        const errMsg = res.error || '删除摄像机失败';
+        const errMsg = res.error?.trim() || '删除摄像机失败';
         setCameraError(errMsg);
-        return errMsg;
+        return { ok: false, error: errMsg };
       }
       applyStateMutation((prev) => ({
         ...prev,
@@ -550,7 +550,7 @@ export const NvrWorkbench: React.FC = () => {
             <strong>设备分工说明：</strong>
             <span>{state.capabilities.officialIpcNotice}</span>
           </div>
-          {cameraError ? (
+          {cameraError && !confirmAction.isOpen ? (
             <div className="hg-nvr-banner is-error" role="alert">
               {cameraError}
             </div>

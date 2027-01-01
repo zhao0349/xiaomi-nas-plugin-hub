@@ -1049,7 +1049,7 @@ export function MiCloudBackupWorkbench() {
                                   toast('已删除备份任务（NAS 已备份文件保持不变）');
                                   void refreshState(true);
                                 } catch (e) {
-                                  return e instanceof Error ? e.message : '删除任务失败';
+                                  return { ok: false, error: e instanceof Error ? e.message : '删除任务失败' };
                                 }
                               },
                             });
@@ -1334,7 +1334,7 @@ export function MiCloudBackupWorkbench() {
                                   toast('已移除账号及其凭据（NAS 已备份文件保持不变）');
                                   void refreshState(true);
                                 } catch (e) {
-                                  return e instanceof Error ? e.message : '移除账号失败';
+                                  return { ok: false, error: e instanceof Error ? e.message : '移除账号失败' };
                                 }
                               },
                             });

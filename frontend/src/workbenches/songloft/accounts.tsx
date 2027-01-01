@@ -437,7 +437,7 @@ export function SongloftAccounts({
       await post<{ accountId: string; loggedOut: boolean }>('auth/logout', { accountId: target.id });
     } catch (e) {
       if (!(e instanceof SongloftApiError && e.code === 'ACCOUNT_NOT_FOUND')) {
-        return e instanceof Error ? e.message : '退出登录失败，请稍后重试';
+        return { ok: false, error: e instanceof Error ? e.message : '退出登录失败，请稍后重试' };
       }
       message = '该小米账号已退出。';
     }

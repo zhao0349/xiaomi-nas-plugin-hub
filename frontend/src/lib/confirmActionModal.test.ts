@@ -31,6 +31,12 @@ test('extractConfirmActionError normalizes success and failure results', () => {
     extractConfirmActionError({ ok: false, error: '连接正在被任务占用' }),
     '连接正在被任务占用',
   );
+  assert.equal(
+    extractConfirmActionError({ ok: false, error: '  连接正在被任务占用  ' }),
+    '连接正在被任务占用',
+  );
+  assert.equal(extractConfirmActionError({ ok: false, error: '' }), '操作失败，请稍后重试。');
+  assert.equal(extractConfirmActionError({ ok: false, error: '   ' }), '操作失败，请稍后重试。');
   assert.equal(extractConfirmActionError({ ok: false }), '操作失败，请稍后重试。');
   assert.equal(extractConfirmActionError({ ok: false, silent: true }), null);
 
@@ -38,6 +44,66 @@ test('extractConfirmActionError normalizes success and failure results', () => {
   assert.equal(isSilentConfirmActionFailure({ ok: false }), false);
   assert.equal(isSilentConfirmActionFailure({ ok: true, silent: true }), false);
   assert.equal(isSilentConfirmActionFailure(false), false);
+});
+
+test('structured confirm failure keeps modal open for non-empty, empty, and whitespace errors and clears on retry', async () => {
+  const outcomes: Array<() => Promise<void>> = [
+    async () => {
+      throw new Error('任务正在运行中');
+    },
+    async () => {
+      throw new Error('');
+    },
+    async () => {
+      throw new Error('   \t ');
+    },
+    async () => {},
+  ];
+
+  let attempt = 0;
+  let isOpen = true;
+  let error: string | null = null;
+
+  const runConfirm = async () => {
+    error = null;
+    const result = await (async () => {
+      try {
+        await outcomes[attempt++]();
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : '删除任务失败' };
+      }
+    })();
+    if (isSilentConfirmActionFailure(result)) {
+      return;
+    }
+    const errMsg = extractConfirmActionError(result);
+    if (errMsg) {
+      error = errMsg;
+      return;
+    }
+    isOpen = false;
+    error = null;
+  };
+
+  // 1. Non-empty Error message stays open with trimmed message
+  await runConfirm();
+  assert.equal(isOpen, true);
+  assert.equal(error, '任务正在运行中');
+
+  // 2. Empty Error('') stays open with shared fallback instead of closing as success
+  await runConfirm();
+  assert.equal(isOpen, true);
+  assert.equal(error, '操作失败，请稍后重试。');
+
+  // 3. Whitespace Error('   \t ') stays open with shared fallback instead of closing as success
+  await runConfirm();
+  assert.equal(isOpen, true);
+  assert.equal(error, '操作失败，请稍后重试。');
+
+  // 4. Retry succeeds: clears inline error and closes modal
+  await runConfirm();
+  assert.equal(isOpen, false);
+  assert.equal(error, null);
 });
 
 test('ConfirmActionModal renders nothing when closed', () => {
@@ -265,6 +331,8 @@ test('all five migrated confirmation modals use ConfirmActionModal without custo
         'mcb-delete-task-error',
         'triggerElementId: `mcb-delete-account-${acct.accountId}`',
         'triggerElementId: `mcb-delete-task-${task.id}`',
+        "{ ok: false, error: e instanceof Error ? e.message : '删除任务失败' }",
+        "{ ok: false, error: e instanceof Error ? e.message : '移除账号失败' }",
       ],
     },
     {
@@ -273,6 +341,8 @@ test('all five migrated confirmation modals use ConfirmActionModal without custo
       tokens: [
         'nvr-confirm-delete-camera-btn',
         'triggerRef: deleteCameraTriggerRef',
+        '{ ok: false, error: errMsg }',
+        'cameraError && !confirmAction.isOpen',
       ],
     },
     {
@@ -284,6 +354,7 @@ test('all five migrated confirmation modals use ConfirmActionModal without custo
         'triggerElementId: `sl-logout-account-${account.id}`',
         'triggerRef: bindButtonRef',
         'confirmAction.busy',
+        "{ ok: false, error: e instanceof Error ? e.message : '退出登录失败，请稍后重试' }",
       ],
     },
     {
