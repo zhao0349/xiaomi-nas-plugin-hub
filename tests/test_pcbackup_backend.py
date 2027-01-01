@@ -1161,51 +1161,6 @@ class PcBackupBackendTest(unittest.TestCase):
             pcbackup_service.PCBACKUP_COMPANION_ALLOWED_ROUTES,
         )
 
-    def test_certificate_leaf_fingerprint_matches_comment_and_chain(self) -> None:
-        from hub.lan_tls import ensure_lan_tls_certificate
-        from hub.native_entry import _read_lan_tls_cert_sha256
-        from hub.security import leaf_certificate_sha256
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            cert = root / "cert.pem"
-            key = root / "key.pem"
-            ensure_lan_tls_certificate(cert, key, extra_sans=["IP:127.0.0.1"])
-            pem = cert.read_text(encoding="utf-8")
-            expected = leaf_certificate_sha256(pem)
-            cert.write_text("# normal PEM comment\n" + pem + pem, encoding="utf-8")
-            self.assertEqual(_read_lan_tls_cert_sha256(cert_path=cert), expected)
-
-    def test_native_entry_rejects_companion_bearer_on_cgi_plugin_route(self) -> None:
-        import io
-        from hub.installer import HubInstaller
-        from hub.native_entry import page_request
-        from tests._helpers import build_sample_catalog
-
-        with tempfile.TemporaryDirectory() as tmp:
-            work = Path(tmp)
-            cat_dir, pub_key, _ = build_sample_catalog(
-                work, "pcbackup", "1.7.0-hub.1", 11004, 9303, first_party_socket_bridge=True,
-            )
-            nas_root = work / "nas"
-            inst = HubInstaller(cat_dir, pub_key, user_id="u10001", root=nas_root, execute_system=False)
-            inst.install("pcbackup")
-            access = {"user_id": "u10001", "allowed_users": ["u10001"], "proxy_token": "hub-cgi-secret-token-2026"}
-            status, _, _ = page_request(
-                {
-                    "USER": "u10001",
-                    "REQUEST_METHOD": "GET",
-                    "HTTP_AUTHORIZATION": "Bearer synthetic-companion-token",
-                    "REQUEST_URI": "/plugin/10001/pluginhub/apps/pcbackup/api/companion/jobs",
-                },
-                io.BytesIO(),
-                access,
-                inst.state_dir,
-                nas_root=inst.root,
-                companion_auth_mode=True,
-            )
-            self.assertEqual(status, 403)
-
     def test_version_archiving_retention_pruning_and_web_restore_http(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

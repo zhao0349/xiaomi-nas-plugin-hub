@@ -42,7 +42,8 @@ from companion.pcbackup.tls_client import (
     RedirectDisallowedError,
     TlsPinMismatchError,
 )
-from hub.lan_tls import create_lan_ssl_context, ensure_lan_tls_certificate
+from hub.native_entry import page_request
+from hub.server import create_lan_ssl_context, ensure_lan_tls_certificate
 from scripts.build_pcbackup_companion import package_and_sign_companion_dir
 from scripts.verify_pcbackup_companion import CompanionVerificationError, _scan_companion_zip, verify_companion_release
 from tests._pcbackup_tls import observe_single_tls_peer, start_live_tls_nas
@@ -376,6 +377,18 @@ class PcBackupCompanionTest(unittest.TestCase):
                     self.assertEqual(path.read_bytes(), original)
                     self.assertEqual(list(path.parent.glob(".state.json.*.tmp")), [])
 
+    def test_certificate_leaf_fingerprint_matches_comment_and_chain(self):
+        from hub.security import leaf_certificate_sha256
+        from hub.native_entry import _read_lan_tls_cert_sha256
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            cert=root/"cert.pem"; key=root/"key.pem"
+            ensure_lan_tls_certificate(cert,key,extra_sans=["IP:127.0.0.1"])
+            pem=cert.read_text()
+            expected=leaf_certificate_sha256(pem)
+            cert.write_text("# normal PEM comment\n"+pem+pem)
+            self.assertEqual(_read_lan_tls_cert_sha256(cert_path=cert),expected)
+
     def test_cache_replacement_with_preserved_timestamp_misses(self):
         from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as tmp:
@@ -701,6 +714,13 @@ class PcBackupCompanionTest(unittest.TestCase):
                         ), timeout=5)
                     self.assertEqual(denied.exception.code, 403)
                     denied.exception.close()
+                    inst = nas["installer"]
+                    status, _, _ = page_request(
+                        {"USER": "u10001", "REQUEST_METHOD": "GET", "HTTP_AUTHORIZATION": f"Bearer {raw_dev_token}",
+                         "REQUEST_URI": "/plugin/10001/pluginhub/apps/pcbackup/api/companion/jobs"},
+                        io.BytesIO(), nas["access"], inst.state_dir, nas_root=inst.root, companion_auth_mode=True,
+                    )
+                    self.assertEqual(status, 403)
 
                     res1 = ctrl.run_sync_cycle(target_job_id=jid, force=True)
                     self.assertEqual(len(res1), 1)

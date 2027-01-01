@@ -7,10 +7,9 @@ import os
 from pathlib import Path
 from typing import Iterable
 
-# Explicit allowlist of non-hub files audited against the Windows companion
-# build, verification, OpenSSL discovery parity, and standalone TLS E2E closure.
-# Isolated from scripts/ci_classify_scope.py so frontend/UI smoke rule edits
-# do not trigger Windows companion builds.
+# Positive trigger rules audited against the Windows companion build/E2E
+# closure. Isolated from scripts/ci_classify_scope.py so frontend/UI smoke
+# classifier edits do not trigger Windows companion builds.
 WINDOWS_FILES = frozenset(
     {
         ".gitattributes",
@@ -19,41 +18,30 @@ WINDOWS_FILES = frozenset(
         "COPYING.md",
         "LICENSE",
         "adapters/devicemanager/assets/devicemanager.png",
+        "hub/services/__init__.py",
+        "hub/services/pcbackup_service.py",
         "scripts/build_pcbackup_companion.py",
         "scripts/ci_classify_windows_scope.py",
         "scripts/download_plugin_sdk.py",
         "scripts/e2e_pcbackup_windows_exe.py",
         "scripts/verify_pcbackup_companion.py",
+        "tests/_helpers.py",
         "tests/_pcbackup_tls.py",
-        "tests/test_openssl_discovery_parity.py",
         "tests/test_pcbackup_companion.py",
-    }
-)
-
-# Explicit allowlist of hub/ files in the Windows companion build, signing,
-# standalone TLS helper, version, and PCBackup service runtime closure.
-WINDOWS_HUB_FILES = frozenset(
-    {
-        "hub/__init__.py",
-        "hub/VERSION",
-        "hub/http_delivery.py",
-        "hub/lan_tls.py",
-        "hub/log_utils.py",
-        "hub/registry.py",
-        "hub/security.py",
-        "hub/services/__init__.py",
-        "hub/services/pcbackup_service.py",
-        "hub/signing.py",
-        "hub/version.py",
+        "tests/test_release_command.py",
     }
 )
 
 
 def needs_windows(path: str) -> bool:
-    if path in WINDOWS_FILES or path in WINDOWS_HUB_FILES or path.startswith("companion/"):
+    if path in WINDOWS_FILES or path.startswith("companion/"):
         return True
     if path.startswith("adapters/pcbackup/"):
         return not path.startswith("adapters/pcbackup/ui/")
+    # Shared Hub core modules & metadata under hub/ (excluding hub/web/
+    # and unrelated plugin services under hub/services/).
+    if path.startswith("hub/") and not path.startswith(("hub/web/", "hub/services/")):
+        return True
     return False
 
 

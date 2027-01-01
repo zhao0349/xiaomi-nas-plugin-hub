@@ -10,14 +10,12 @@ from typing import Iterable
 try:
     from scripts.ci_classify_windows_scope import (
         WINDOWS_FILES as WINDOWS_FILES,
-        WINDOWS_HUB_FILES as WINDOWS_HUB_FILES,
         classify_windows_scope,
         needs_windows as needs_windows,
     )
 except ImportError:  # pragma: no cover - direct script execution
     from ci_classify_windows_scope import (  # type: ignore[no-redef]
         WINDOWS_FILES as WINDOWS_FILES,
-        WINDOWS_HUB_FILES as WINDOWS_HUB_FILES,
         classify_windows_scope,
         needs_windows as needs_windows,
     )

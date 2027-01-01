@@ -164,7 +164,7 @@ jobs:
 
       - name: Check SDK OpenSSL fallback paths on Windows
         if: ${{ success() && !cancelled() }}
-        run: python -X utf8 -m unittest -v tests/test_openssl_discovery_parity.py
+        run: python -X utf8 -m unittest -v tests.test_release_command.ReleaseCommandTest.test_signing_openssl_discovery_parity_with_sdk_downloader
 
       - name: Build and sign Windows x64 PyInstaller --onedir portable ZIP (CI ephemeral test key)
         if: ${{ success() && !cancelled() }}
