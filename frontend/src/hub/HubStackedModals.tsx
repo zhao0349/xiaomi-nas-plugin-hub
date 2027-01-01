@@ -66,6 +66,7 @@ export const HubStackedModals: React.FC<HubStackedModalsProps> = ({
               snapshot={controller.diagnosticsSnapshot}
               onQueryChange={controller.changeDiagnosticsQuery}
               requestLogSettings={controller.requestLogSettings}
+              onCopyJson={() => void controller.handleCopyDiagnostics()}
             />
           );
         }
@@ -588,19 +589,6 @@ export const HubStackedModals: React.FC<HubStackedModalsProps> = ({
                 onClick={onRequestClose}
               >
                 关闭
-              </button>
-              <button
-                type="button"
-                className="hg-btn hg-btn-glass"
-                disabled={
-                  controller.diagnosticsLoading ||
-                  controller.diagnosticsDownloading ||
-                  !controller.diagnosticsSnapshot
-                }
-                onClick={() => void controller.handleCopyDiagnostics()}
-              >
-                <HyperGlassIcon name="copy" size={15} />
-                <span>复制当前页 JSON</span>
               </button>
               <button
                 type="button"

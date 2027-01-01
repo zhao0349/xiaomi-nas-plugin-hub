@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -189,6 +191,187 @@ class PickerStandaloneCleanupTest(unittest.TestCase):
                 "server.close",
             ],
         )
+
+
+class PickerWaitForContractTest(unittest.TestCase):
+    def _run_wait_for_harness(self, scenario_js: str) -> dict[str, object]:
+        node_bin = shutil.which("node")
+        self.assertIsNotNone(node_bin, "node must be available to run synthetic __waitFor tests")
+        script = f"""
+const observers = new Set();
+const listeners = new Map();
+const rafs = new Map();
+let nextRafId = 1;
+let totalObserved = 0;
+let totalDisconnected = 0;
+let mutationBursts = 0;
+
+class FakeMutationObserver {{
+  constructor(cb) {{
+    this._cb = cb;
+    this._active = false;
+  }}
+  observe() {{
+    if (!this._active) {{
+      this._active = true;
+      totalObserved += 1;
+      observers.add(this);
+    }}
+  }}
+  disconnect() {{
+    if (this._active) {{
+      this._active = false;
+      totalDisconnected += 1;
+      observers.delete(this);
+    }}
+  }}
+  _notify() {{
+    if (!this._active) return;
+    queueMicrotask(() => {{
+      if (this._active) this._cb([]);
+    }});
+  }}
+}}
+
+const attrs = new Map();
+const documentElement = {{
+  getAttribute(k) {{ return attrs.has(k) ? attrs.get(k) : null; }},
+  setAttribute(k, v) {{
+    attrs.set(k, String(v));
+    mutationBursts += 1;
+    for (const obs of Array.from(observers)) obs._notify();
+  }},
+  removeAttribute(k) {{
+    attrs.delete(k);
+    mutationBursts += 1;
+    for (const obs of Array.from(observers)) obs._notify();
+  }},
+}};
+
+globalThis.window = globalThis;
+globalThis.MutationObserver = FakeMutationObserver;
+globalThis.document = {{
+  documentElement,
+  body: {{ shadowRoot: null }},
+  querySelector: () => null,
+  addEventListener(type, fn) {{
+    if (!listeners.has(type)) listeners.set(type, new Set());
+    listeners.get(type).add(fn);
+  }},
+  removeEventListener(type, fn) {{
+    listeners.get(type)?.delete(fn);
+  }},
+}};
+globalThis.requestAnimationFrame = (cb) => {{
+  const id = nextRafId++;
+  const t = setTimeout(() => {{
+    rafs.delete(id);
+    cb(Date.now());
+  }}, 16);
+  rafs.set(id, t);
+  return id;
+}};
+globalThis.cancelAnimationFrame = (id) => {{
+  const t = rafs.get(id);
+  if (t) {{
+    clearTimeout(t);
+    rafs.delete(id);
+  }}
+}};
+
+{picker_mod.WAIT_FOR_JS}
+
+(async () => {{
+  const result = await ({scenario_js})();
+  console.log(JSON.stringify({{
+    ...result,
+    activeObservers: observers.size,
+    totalObserved,
+    totalDisconnected,
+    focusinListeners: listeners.get('focusin')?.size || 0,
+    activeRafs: rafs.size,
+    mutationBursts,
+  }}));
+}})().catch((err) => {{
+  console.error(err);
+  process.exit(1);
+}});
+"""
+        proc = subprocess.run(
+            [node_bin, "-e", script],
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=5.0,
+        )
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def test_false_predicate_with_attribute_mutations_times_out_and_cleans_observers(self) -> None:
+        result = self._run_wait_for_harness(
+            """async () => {
+              let evals = 0;
+              const started = Date.now();
+              const mutator = setInterval(() => {
+                document.documentElement.setAttribute('data-theme', 'light');
+                document.documentElement.setAttribute('data-theme', 'dark');
+                document.documentElement.removeAttribute('data-theme');
+              }, 5);
+              try {
+                const ok = await window.__waitFor(() => { evals += 1; return false; }, 60);
+                return { ok, evals, elapsedMs: Date.now() - started };
+              } finally {
+                clearInterval(mutator);
+              }
+            }"""
+        )
+        self.assertIs(result["ok"], False)
+        self.assertLess(int(result["elapsedMs"]), 500)
+        self.assertGreaterEqual(int(result["mutationBursts"]), 3)
+        self.assertGreaterEqual(int(result["totalObserved"]), 1)
+        self.assertEqual(result["activeObservers"], 0)
+        self.assertEqual(result["focusinListeners"], 0)
+        self.assertEqual(result["activeRafs"], 0)
+
+    def test_mutating_false_predicate_does_not_starve_timeout_and_cleans_observers(self) -> None:
+        result = self._run_wait_for_harness(
+            """async () => {
+              let evals = 0;
+              const started = Date.now();
+              const ok = await window.__waitFor(() => {
+                evals += 1;
+                document.documentElement.setAttribute('data-theme', 'light');
+                document.documentElement.setAttribute('data-theme', 'dark');
+                document.documentElement.removeAttribute('data-theme');
+                return false;
+              }, 60);
+              return { ok, evals, elapsedMs: Date.now() - started };
+            }"""
+        )
+        self.assertIs(result["ok"], False)
+        self.assertLess(int(result["elapsedMs"]), 500)
+        self.assertGreaterEqual(int(result["totalObserved"]), 1)
+        self.assertEqual(result["activeObservers"], 0)
+        self.assertEqual(result["focusinListeners"], 0)
+        self.assertEqual(result["activeRafs"], 0)
+
+    def test_predicate_resolves_true_on_attribute_mutation_and_cleans_observers(self) -> None:
+        result = self._run_wait_for_harness(
+            """async () => {
+              const started = Date.now();
+              setTimeout(() => document.documentElement.setAttribute('data-ready', 'yes'), 10);
+              const ok = await window.__waitFor(
+                () => document.documentElement.getAttribute('data-ready') === 'yes',
+                500,
+              );
+              return { ok, elapsedMs: Date.now() - started };
+            }"""
+        )
+        self.assertIs(result["ok"], True)
+        self.assertLess(int(result["elapsedMs"]), 400)
+        self.assertEqual(result["activeObservers"], 0)
+        self.assertEqual(result["focusinListeners"], 0)
+        self.assertEqual(result["activeRafs"], 0)
 
 
 class UiSmokeStrictFailureScreenshotTest(unittest.TestCase):

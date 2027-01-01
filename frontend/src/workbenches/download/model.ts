@@ -1,3 +1,4 @@
+import { formatByteSize, type FormatByteSizeOptions } from '../../lib/byteFormat';
 import {
   resolveTaskProgressPresentation,
   type TaskProgressStatus,
@@ -56,21 +57,13 @@ interface DownloadTaskCardModel {
   canCopyLink: boolean;
 }
 
-function formatCompactBytes(bytes: number): string {
-  const safe = Math.max(0, Math.round(Number.isFinite(bytes) ? bytes : 0));
-  if (safe < 1024) {
-    return `${safe} B`;
-  }
-  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
-  let val = safe;
-  for (const unit of units) {
-    val /= 1024;
-    if (val < 1024 || unit === units[units.length - 1]) {
-      return `${val.toFixed(1)} ${unit}`;
-    }
-  }
-  return `${safe} B`;
-}
+const COMPACT_BYTE_FORMAT_OPTIONS: FormatByteSizeOptions = {
+  units: ['B', 'KiB', 'MiB', 'GiB', 'TiB'],
+  invalidFallback: '0 B',
+  negativeHandling: 'clamp',
+  roundInput: true,
+  decimals: 1,
+};
 
 function isSeedingDownloadTask(
   task: DownloadTaskItem,
@@ -161,16 +154,19 @@ export function resolveDownloadTaskCardModel(
     if (task.serverConfirmedCompleted === true && totalText !== '待解析') {
       downloadedText = totalText;
     } else if (rawDlBytes !== undefined && rawDlBytes > 0) {
-      downloadedText = formatCompactBytes(rawDlBytes);
+      downloadedText = formatByteSize(rawDlBytes, COMPACT_BYTE_FORMAT_OPTIONS);
     } else if (rawTotalBytes !== undefined && rawTotalBytes > 0 && progress.percent > 0) {
-      downloadedText = formatCompactBytes(Math.round((progress.percent / 100) * rawTotalBytes));
+      downloadedText = formatByteSize(
+        Math.round((progress.percent / 100) * rawTotalBytes),
+        COMPACT_BYTE_FORMAT_OPTIONS,
+      );
     } else {
       downloadedText = '0 B';
     }
   }
   const resolvedTotalText =
     totalText === '待解析' && rawTotalBytes !== undefined && rawTotalBytes > 0
-      ? formatCompactBytes(rawTotalBytes)
+      ? formatByteSize(rawTotalBytes, COMPACT_BYTE_FORMAT_OPTIONS)
       : totalText;
 
   const sizeProgressText = `${downloadedText} / ${resolvedTotalText}`;

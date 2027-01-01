@@ -980,6 +980,8 @@ export const WebdavWorkbench: React.FC = () => {
                     role="radiogroup"
                     ariaLabel="备份方向"
                     dataTestId="webdav-direction-segmented"
+                    layout="equal"
+                    wrapOnCompact
                     value={formState.direction}
                     onChange={(nextId) => {
                       setTaskModalError(null);
