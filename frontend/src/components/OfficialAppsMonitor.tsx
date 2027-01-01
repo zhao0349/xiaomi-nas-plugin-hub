@@ -6,6 +6,7 @@ import {
 } from '../lib/pluginCardState';
 import { HyperGlassIcon } from './HyperGlassIcon';
 import { SrOnly } from './SrOnly';
+import { StatusPill } from './StatusPill';
 
 export interface OfficialAppsMonitorProps {
   apps: ReadonlyArray<OfficialAppItem>;
@@ -113,17 +114,40 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
       </div>
 
       <div id="officialAppList" className="hg-official-pills">
-        {abnormalApps.map((app) => (
-          <span
-            key={app.id}
-            className="hg-official-abnormal-pill"
-            data-testid={`official-app-abnormal-${app.id}`}
-            title={`${app.name}${app.version ? ` v${app.version}` : ''} · ${formatOfficialAppStatus(app.status)}（请在小米官方应用市场或原安装渠道排查或启动）`}
-          >
-            <span className="hg-official-dot is-danger" aria-hidden="true" />
-            <span className="hg-official-abnormal-label">异常：{app.name}</span>
-          </span>
-        ))}
+        {abnormalApps.map((app) => {
+          const statusLabel = formatOfficialAppStatus(app.status);
+          return (
+            <StatusPill
+              key={app.id}
+              mode="disclosure"
+              className="hg-official-abnormal-pill"
+              testId={`official-app-abnormal-${app.id}`}
+              popoverTestId={`official-app-abnormal-popover-${app.id}`}
+              popoverLabel={`${app.name} 异常状态与排查建议`}
+              popoverMinWidth={272}
+              content={
+                <div className="hg-official-abnormal-popover-body">
+                  <div className="hg-official-abnormal-popover-head">
+                    <span className="hg-official-popover-name">
+                      <span className="hg-official-dot is-danger" aria-hidden="true" />
+                      <span>{app.name}</span>
+                      {app.version ? (
+                        <span className="hg-official-popover-ver hg-tabular-nums">v{app.version}</span>
+                      ) : null}
+                    </span>
+                    <span className="hg-official-abnormal-popover-status">{statusLabel}</span>
+                  </div>
+                  <p className="hg-official-abnormal-popover-recovery">
+                    请在小米官方应用市场或原安装渠道排查或启动
+                  </p>
+                </div>
+              }
+            >
+              <span className="hg-official-dot is-danger" aria-hidden="true" />
+              <span className="hg-official-abnormal-label">异常：{app.name}</span>
+            </StatusPill>
+          );
+        })}
 
         {normalApps.length > 0 ? (
           <div className="hg-official-normal-anchor" style={{ position: 'static' }}>

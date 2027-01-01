@@ -952,9 +952,11 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
     }),
   );
   assert.ok(dockerProtectedHtml.includes('data-testid="docker-container-row-miot_central"'));
-  assert.ok(dockerProtectedHtml.includes('data-testid="docker-miot-protected-badge"'));
-  assert.ok(dockerProtectedHtml.includes('title="小米 NAS 系统核心容器，禁止停止或删除"'));
-  assert.ok(dockerProtectedHtml.includes('>系统核心<'));
+  assert.match(
+    dockerProtectedHtml,
+    /<button[^>]*type="button"[^>]*data-testid="docker-miot-protected-badge"[^>]*>系统核心<\/button>/,
+  );
+  assert.ok(!dockerProtectedHtml.includes('title="小米 NAS 系统核心容器，禁止停止或删除"'));
   assert.ok(!dockerProtectedHtml.includes('系统核心容器 · 禁止停止或删除'));
 
   const topoOverview = normalizeDockerOverviewPayload({
