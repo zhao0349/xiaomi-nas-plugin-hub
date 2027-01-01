@@ -1605,6 +1605,23 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
             wait_for_brand_logo()
             snap("14a_mobile_chromium_download_light", "mobile_chromium", full=True)
             mobile_download_wrap_ok = bool(cdp.eval_js("""(()=>{const panel=document.querySelector('[data-testid="download-managed-engine-panel"]');if(!panel)return false;const pr=panel.getBoundingClientRect();const btns=[...panel.querySelectorAll('.hg-wb-actions button')];const ov=Math.max(0, document.documentElement.scrollWidth - window.innerWidth);return btns.length>=2 && ov===0 && btns.every(b=>{const r=b.getBoundingClientRect();return r.right<=pr.right+1 && r.left>=pr.left-1;});})()"""))
+            cdp.eval_js("window.__hgShowToast?.('操作已完成，测试底部通知避让确认按钮')")
+            wait_u("Boolean(document.querySelector('[data-testid=\"hg-toast-banner\"]:not([hidden])'))", 5.0)
+            cdp.eval_js("document.getElementById('download-open-new-task-btn')?.click()")
+            wait_u("Boolean(document.querySelector('[data-testid=\"download-submit-task-btn\"]'))", 5.0)
+            mobile_modal_toast_avoidance_ok = bool(cdp.eval_js("""(() => {
+              const toast = document.querySelector('[data-testid="hg-toast-banner"]:not([hidden])');
+              const btn = document.querySelector('[data-testid="download-submit-task-btn"]');
+              if (!toast || !btn) return false;
+              const tr = toast.getBoundingClientRect();
+              const br = btn.getBoundingClientRect();
+              if (tr.height <= 0 || br.height <= 0) return false;
+              const noOverlap = tr.bottom <= br.top - 1 || tr.top >= br.bottom + 1;
+              const hit = document.elementFromPoint(br.left + br.width / 2, br.top + br.height / 2);
+              return Boolean(noOverlap && hit && (hit === btn || btn.contains(hit)));
+            })()"""))
+            esc()
+            wait_u("Boolean(!document.querySelector('[data-testid=\"download-submit-task-btn\"]'))", 5.0)
 
             inner_failures = validate_expected_inner_checks(captures)
             for extra_err in (mx_logo_err, ali_logo_err):
@@ -1657,6 +1674,7 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
                 "pinnedIndicatorAndToastVerified": pinned_indicator_toast_ok,
                 "mobileDockerImagesWrapVerified": mobile_docker_images_wrap_ok,
                 "mobileDownloadWrapVerified": mobile_download_wrap_ok,
+                "mobileModalToastAvoidanceVerified": mobile_modal_toast_avoidance_ok,
                 "mobilePickerFullscreenVerified": mobile_picker_fullscreen_ok,
                 "consoleErrors": cdp.console_errors,
                 "pageErrors": cdp.page_errors,
@@ -1717,6 +1735,7 @@ def main() -> int:
         "pinnedIndicatorAndToastVerified": summary["pinnedIndicatorAndToastVerified"],
         "mobileDockerImagesWrapVerified": summary["mobileDockerImagesWrapVerified"],
         "mobileDownloadWrapVerified": summary["mobileDownloadWrapVerified"],
+        "mobileModalToastAvoidanceVerified": summary["mobileModalToastAvoidanceVerified"],
         "mobilePickerFullscreenVerified": summary["mobilePickerFullscreenVerified"],
         "consoleErrorCount": len(summary["consoleErrors"]),
         "pageErrorCount": len(summary["pageErrors"]),
@@ -1757,6 +1776,7 @@ def main() -> int:
         summary["pinnedIndicatorAndToastVerified"],
         summary["mobileDockerImagesWrapVerified"],
         summary["mobileDownloadWrapVerified"],
+        summary["mobileModalToastAvoidanceVerified"],
         summary["mobilePickerFullscreenVerified"],
     )
     if args.strict and (not all(strict_flags) or summary["consoleErrors"] or summary["pageErrors"] or ov > 0 or un > 0 or cl > 0 or cw > 0 or in_fail):
