@@ -233,47 +233,33 @@ jobs:
         if: steps.scope.outputs.docs_only == 'true'
         run: python3 scripts/verify_release.py --scan-source-only
 
-  verify:
-    name: Unit Tests, Link Check & Offline Catalog E2E
+  verify-core:
+    name: Core Lint, Unit Tests, SDK & Offline Catalog E2E
     needs: changes
-    # Keep the required result alive; cancellable steps and the final gate
-    # prevent interrupted or incomplete validation from reporting success.
     if: >-
       ${{
-        always() &&
-        (
-          needs.changes.result != 'success' ||
-          needs.changes.outputs.force_full == 'true' ||
-          needs.changes.outputs.docs_only != 'true'
-        )
+        needs.changes.outputs.force_full == 'true' ||
+        needs.changes.outputs.docs_only != 'true'
       }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
-      - name: Require successful change and documentation checks
-        if: ${{ always() && (needs.changes.result != 'success' || cancelled()) }}
-        shell: python
-        run: |
-          raise SystemExit("Change checks failed or the run was cancelled.")
-
       - name: Checkout repository
-        if: ${{ success() && !cancelled() }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        if: ${{ success() && !cancelled() }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: companion/pcbackup/requirements-build.txt
 
       - name: Install build-time PNG verification dependency
-        if: ${{ success() && !cancelled() }}
         run: |
           grep -i '^pillow==' companion/pcbackup/requirements-build.txt > "$RUNNER_TEMP/pillow.lock"
           python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/pillow.lock"
 
       - name: Run Python lint (Ruff)
-        if: ${{ success() && !cancelled() }}
         run: |
           cat > "$RUNNER_TEMP/ruff.lock" <<'EOF'
           ruff==0.17.6 --hash=sha256:aa3b08254a732acba246891089a152c47c5733dc36b8ecb76ce8602f8326e5e4
@@ -282,7 +268,6 @@ jobs:
           ruff check hub scripts companion plugin_sdk tests
 
       - name: Set up Node and npm cache
-        if: ${{ success() && !cancelled() }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
@@ -290,74 +275,18 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Install frontend dependencies
-        if: ${{ success() && !cancelled() }}
         run: npm ci --no-audit --no-fund
 
-      - name: Run unit tests and prepare fonts for browser checks
-        if: ${{ success() && !cancelled() }}
-        env:
-          UI_SMOKE_NEEDED: ${{ needs.changes.outputs.force_full == 'true' || needs.changes.outputs.ui_smoke_needed != 'false' }}
-        run: |
-          font_job=""
-          if [[ "${UI_SMOKE_NEEDED}" == "true" ]]; then
-            (
-              if ! fc-list :lang=zh | grep . >/dev/null; then
-                sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk || {
-                  sudo apt-get update -qq
-                  sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
-                }
-              fi
-            ) &
-            font_job=$!
-          fi
-          test_status=0
-          python3 -X utf8 -m unittest discover -s tests -v || test_status=$?
-          if [[ -n "$font_job" ]]; then
-            wait "$font_job"
-          fi
-          exit "$test_status"
-
-      - name: Run UI 4-environment smoke walkthrough & basic accessibility gate
-        if: >-
-          ${{
-            success() &&
-            !cancelled() &&
-            (
-              needs.changes.outputs.force_full == 'true' ||
-              needs.changes.outputs.ui_smoke_needed != 'false'
-            )
-          }}
-        run: |
-          python3 -X utf8 scripts/ui_smoke_walkthrough.py \
-            --output-dir "${RUNNER_TEMP}/ui-smoke-evidence" \
-            --strict
-
-      - name: Upload UI smoke walkthrough & accessibility evidence
-        if: >-
-          ${{
-            !cancelled() &&
-            needs.changes.result == 'success' &&
-            (
-              needs.changes.outputs.force_full == 'true' ||
-              needs.changes.outputs.ui_smoke_needed != 'false'
-            )
-          }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ui-smoke-walkthrough-evidence-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/ui-smoke-evidence
-          retention-days: 7
-          if-no-files-found: ignore
+      - name: Run Python and frontend unit tests in parallel
+        run: python3 -X utf8 scripts/run_python_tests_parallel.py --workers 4
 
       - name: Verify root-to-www-data Unix socket proxy group isolation
-        if: ${{ success() && !cancelled() }}
         run: |
           sudo "$(which python3)" -X utf8 -m unittest -v \
             tests.test_hub_server.HubServerTest.test_unix_socket_preserves_shared_dirs_rejects_regular_files_and_grants_proxy_group_access \
             tests.test_devicemanager_backend.DeviceManagerBackendTest.test_unix_socket_preserves_shared_dirs_rejects_regular_files_and_grants_proxy_group_access
 
       - name: Build and verify Plugin SDK archive (CI ephemeral test key)
-        if: ${{ success() && !cancelled() }}
         run: |
           python3 -X utf8 - <<'PY'
           import os
@@ -379,8 +308,6 @@ jobs:
           PY
 
       - name: Offline Catalog Build & E2E Install/Restore/Uninstall
-        if: ${{ success() && !cancelled() }}
-        id: required_e2e
         run: |
           WORK_DIR="${RUNNER_TEMP}/hub-e2e"
           mkdir -p "${WORK_DIR}"
@@ -487,19 +414,132 @@ jobs:
               "$2" -B "$3" --nas-root "$1" --companion "$PWD/companion.pyz" --lan-password-file "$PWD/lan-password"
           ' sh "${NAS_ROOT}" "$(command -v python3)" "${GITHUB_WORKSPACE}/scripts/e2e_installed_pcbackup.py"
 
-      - name: Require completed validation
-        if: >-
-          ${{
-            always() &&
-            (
-              cancelled() ||
-              needs.changes.result != 'success' ||
-              steps.required_e2e.conclusion != 'success'
-            )
-          }}
+  verify-ui-smoke:
+    name: UI 4-Environment Smoke Walkthrough & Accessibility
+    needs: changes
+    if: >-
+      ${{
+        needs.changes.outputs.force_full == 'true' ||
+        (
+          needs.changes.outputs.docs_only != 'true' &&
+          needs.changes.outputs.ui_smoke_needed != 'false'
+        )
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node and npm cache
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install frontend dependencies and prepare CJK fonts
+        run: |
+          (
+            if ! fc-list :lang=zh | grep . >/dev/null; then
+              sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk || {
+                sudo apt-get update -qq
+                sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
+              }
+            fi
+          ) &
+          font_job=$!
+          npm_status=0
+          npm ci --no-audit --no-fund || npm_status=$?
+          font_status=0
+          wait "$font_job" || font_status=$?
+          if [[ "$npm_status" -ne 0 ]]; then
+            exit "$npm_status"
+          fi
+          exit "$font_status"
+
+      - name: Run UI 4-environment smoke walkthrough & basic accessibility gate
+        run: |
+          python3 -X utf8 scripts/ui_smoke_walkthrough.py \
+            --output-dir "${RUNNER_TEMP}/ui-smoke-evidence" \
+            --strict
+
+      - name: Upload UI smoke walkthrough & accessibility evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-smoke-walkthrough-evidence-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ui-smoke-evidence
+          retention-days: 7
+          if-no-files-found: ignore
+
+  verify:
+    name: Unit Tests, Link Check & Offline Catalog E2E
+    needs: [changes, verify-core, verify-ui-smoke]
+    # Keep the required branch-protection check alive and fail closed whenever
+    # upstream checks fail, any required child job fails, or the run cancels.
+    if: >-
+      ${{
+        always() &&
+        (
+          needs.changes.result != 'success' ||
+          needs.changes.outputs.force_full == 'true' ||
+          needs.changes.outputs.docs_only != 'true'
+        )
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail if workflow run was cancelled
+        if: ${{ always() && cancelled() }}
         shell: python
         run: |
-          raise SystemExit("Required validation did not complete successfully.")
+          raise SystemExit("Required Linux verification did not complete successfully: workflow was cancelled")
+
+      - name: Require all verification jobs to succeed
+        if: ${{ always() && !cancelled() }}
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FORCE_FULL: ${{ needs.changes.outputs.force_full }}
+          UI_SMOKE_NEEDED: ${{ needs.changes.outputs.ui_smoke_needed }}
+          VERIFY_CORE_RESULT: ${{ needs.verify-core.result }}
+          VERIFY_UI_SMOKE_RESULT: ${{ needs.verify-ui-smoke.result }}
+        shell: python
+        run: |
+          import os
+
+          force_full = os.environ.get("FORCE_FULL") == "true"
+          ui_smoke_required = force_full or os.environ.get("UI_SMOKE_NEEDED") != "false"
+
+          results = {
+              "changes": os.environ.get("CHANGES_RESULT", ""),
+              "verify-core": os.environ.get("VERIFY_CORE_RESULT", ""),
+              "verify-ui-smoke": os.environ.get("VERIFY_UI_SMOKE_RESULT", ""),
+          }
+          print(
+              f"Gate summary (ui_smoke_required={ui_smoke_required}): "
+              + ", ".join(f"{job}={res or 'missing'}" for job, res in results.items())
+          )
+
+          failures = []
+          for job in ("changes", "verify-core"):
+              if results[job] != "success":
+                  failures.append(f"{job}={results[job] or 'missing'}")
+          if ui_smoke_required:
+              if results["verify-ui-smoke"] != "success":
+                  failures.append(f"verify-ui-smoke={results['verify-ui-smoke'] or 'missing'}")
+          elif results["verify-ui-smoke"] not in {"skipped", "success"}:
+              failures.append(f"verify-ui-smoke={results['verify-ui-smoke'] or 'missing'}")
+
+          if failures:
+              raise SystemExit(
+                  "Required Linux verification did not complete successfully: " + "; ".join(failures)
+              )
 
   windows-companion-e2e:
     name: Windows Companion PyInstaller Build & .exe E2E
