@@ -45,6 +45,30 @@ def _comma_pseudo_lines(css: str) -> list[int]:
     return sorted(lines)
 
 
+def _run_prohibited_aria_label_scanner(source_text: str | None = None) -> list[dict[str, object]]:
+    """Invoke the TypeScript AST JSX scanner for ARIA 1.2 naming-prohibited HTML tags."""
+    script = REPO_ROOT / "frontend" / "scripts" / "check-prohibited-aria-labels.mjs"
+    env = _build_node_env()
+    node_bin = shutil.which("node", path=env.get("PATH"))
+    if not node_bin:
+        raise AssertionError("node must be available in CI/test environment")
+    cmd = [node_bin, str(script.relative_to(REPO_ROOT).as_posix())]
+    if source_text is not None:
+        cmd.append("--stdin")
+    proc = subprocess.run(
+        cmd,
+        input=source_text,
+        cwd=REPO_ROOT,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    return json.loads(proc.stdout)
+
+
 def _skip_frontend_build_gate() -> bool:
     return os.environ.get("SKIP_FRONTEND_BUILD_GATE", "").strip().lower() in {
         "1",
@@ -248,6 +272,49 @@ class FrontendBuildGateTest(unittest.TestCase):
                 ):
                     violations.append(f"frontend/src/{rel}:{lineno} use HyperGlassCheckbox: {snippet}")
         self.assertEqual(violations, [], "Native form controls found:\n" + "\n".join(violations))
+
+    def test_no_prohibited_aria_labels_on_unroled_elements(self) -> None:
+        """ARIA 1.2 prohibits naming on generic/text roles (WCAG 2.2 SC 4.1.2 / axe aria-prohibited-attr)."""
+        if _skip_frontend_build_gate():
+            self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Node/TypeScript ARIA label gate")
+        violations = [
+            f"{item['file']}:{item['line']} <{item['tag']}> cannot use aria-label/aria-labelledby "
+            f"without an explicit role (use a semantic landmark, an explicit role, or <SrOnly> / .hg-sr-only): "
+            f"{item['snippet']}"
+            for item in _run_prohibited_aria_label_scanner()
+        ]
+        self.assertEqual(
+            violations,
+            [],
+            "Prohibited aria-label/aria-labelledby on unroled HTML elements:\n" + "\n".join(violations),
+        )
+
+    def test_prohibited_aria_label_gate_scanner_cases(self) -> None:
+        if _skip_frontend_build_gate():
+            self.skipTest("SKIP_FRONTEND_BUILD_GATE is set; skipping Node/TypeScript ARIA label gate")
+        sample = "\n".join(
+            [
+                "export function Sample() {",
+                '  // <div aria-label="注释示例" />',
+                "  return (",
+                "    <>",
+                '      <div data-role="card" aria-label="分组" />',
+                '      <div data-aria-label="marker" />',
+                '      <div role="group" aria-label="选择受管插件" />',
+                '      <nav aria-label="日志分页"><button aria-label="上一页" /></nav>',
+                '      <time aria-labelledby="lbl">12:00</time>',
+                "    </>",
+                "  );",
+                "}",
+            ]
+        )
+        self.assertEqual(
+            _run_prohibited_aria_label_scanner(sample),
+            [
+                {"line": 5, "tag": "div", "snippet": '<div data-role="card" aria-label="分组" />'},
+                {"line": 9, "tag": "time", "snippet": '<time aria-labelledby="lbl">'},
+            ],
+        )
 
     def test_css_avoids_micro_app_comma_pseudo_selectors(self) -> None:
         """@micro-zoe/micro-app's CSS scoper splits selectors on commas, corrupting :not(a, b) specificity."""
