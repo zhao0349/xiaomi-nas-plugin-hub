@@ -180,7 +180,7 @@ def publish_index(assets, output, key, name=None):
 def sdk_version():
     try:
         return resources.files("plugin_sdk").joinpath("VERSION").read_text(encoding="utf-8").strip() or "unknown"
-    except OSError:
+    except (OSError, UnicodeError):
         return "unknown"
 
 
