@@ -1,3 +1,4 @@
+import { formatByteSize } from './byteFormat';
 import type { FrontendHostChannel } from './navigation';
 import type { NasDownloadBridgeCapabilities } from './nasDownload';
 import { buildEndpointUrl, normalizeSafeAssetBase, type WorkbenchRuntimeContext } from './workbenchClient';
@@ -896,20 +897,12 @@ export function formatDurationHms(rawSec: number): string {
 }
 
 export function formatStorageCapacity(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
-    return '—';
-  }
-  if (bytes < 1024) {
-    return `${bytes} B`;
-  }
-  const units = ['KiB', 'MiB', 'GiB', 'TiB'];
-  let val = bytes / 1024;
-  let idx = 0;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx += 1;
-  }
-  return `${val >= 100 ? val.toFixed(0) : val.toFixed(val >= 10 ? 1 : 2)} ${units[idx]}`;
+  return formatByteSize(bytes, {
+    units: ['B', 'KiB', 'MiB', 'GiB', 'TiB'],
+    invalidFallback: '—',
+    roundBytes: false,
+    decimals: (value) => (value >= 100 ? 0 : value >= 10 ? 1 : 2),
+  });
 }
 
 export function formatAudioCodecLabel(codec: string | null | undefined): string {
