@@ -26,6 +26,9 @@ export interface HyperGlassModalProps {
   closeButtonAutoFocus?: boolean;
   onClose: () => void;
   children: React.ReactNode;
+  footerError?: React.ReactNode;
+  footerErrorId?: string;
+  footerErrorTestId?: string;
   footer?:
     | React.ReactNode
     | ((ctx: { onRequestClose: () => void; restoreTriggerFocus: () => void }) => React.ReactNode);
@@ -56,6 +59,9 @@ export const HyperGlassModal: React.FC<HyperGlassModalProps> = ({
   closeButtonAutoFocus = false,
   onClose,
   children,
+  footerError,
+  footerErrorId,
+  footerErrorTestId,
   footer,
 }) => {
   const anchorRef = useRef<HTMLSpanElement | null>(null);
@@ -185,7 +191,25 @@ export const HyperGlassModal: React.FC<HyperGlassModalProps> = ({
 
         <div className="hg-modal-body">{children}</div>
 
-        {renderedFooter ? <div className="hg-modal-footer">{renderedFooter}</div> : null}
+        {footerError || renderedFooter ? (
+          <div className={`hg-modal-footer${footerError ? ' has-footer-error' : ''}`}>
+            {footerError ? (
+              <div
+                id={footerErrorId}
+                className="hg-modal-danger-box hg-modal-footer-error"
+                role="alert"
+                data-testid={footerErrorTestId}
+              >
+                <div className="hg-modal-footer-error-text">{footerError}</div>
+              </div>
+            ) : null}
+            {footerError ? (
+              renderedFooter ? <div className="hg-modal-footer-actions">{renderedFooter}</div> : null
+            ) : (
+              renderedFooter
+            )}
+          </div>
+        ) : null}
       </div>
     </div>
   );
