@@ -1546,8 +1546,15 @@ class CloudProviderGateway(Protocol):
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None = None,
         io_guard: TransferIoGuard | None = None,
+        verify_content: bool = False,
     ) -> dict[str, Any]:
-        """Execute a real resumable upload or download batch with 64 KiB streaming buffers."""
+        """Execute a real resumable upload or download batch with 64 KiB streaming buffers.
+
+        Regular incremental uploads (verify_content=False) may fast-skip re-reading unchanged local
+        files when persisted stat identity and live remote confirmation match. Callers requesting
+        explicit full content verification (verify_content=True) bypass the stat cache and always
+        read local file bytes.
+        """
 
 
 INTERNAL_STAGING_DIR_NAMES = frozenset(
@@ -2898,6 +2905,7 @@ class Open115TransferAdapter:
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None,
         io_guard: TransferIoGuard | None = None,
+        verify_content: bool = False,
     ) -> dict[str, Any]:
         guard = io_guard or TransferIoGuard()
         if not guard.is_live():
@@ -2972,8 +2980,9 @@ class Open115TransferAdapter:
                 target_cid = folder_cache[parent_rel]
                 leaf_name = rel_obj.name
 
-                # Fast-skip unchanged files using stored stat identity + live remote confirmation
-                # without reading local file bytes; fall back to full SHA-1 otherwise.
+                # Fast-skip unchanged files in regular incremental runs using stored stat identity
+                # + live remote confirmation without reading local bytes; explicit full content
+                # verification (verify_content=True) always reads file bytes instead of trusting cache.
                 done_rec = completed_files.get(rel_posix)
                 done_sha1 = _valid_sha1_upper(done_rec.get("sha1")) if isinstance(done_rec, dict) else ""
                 done_candidate = (
@@ -2983,7 +2992,11 @@ class Open115TransferAdapter:
                     and bool(done_sha1)
                     and str(done_rec.get("parentDirId") or "") == target_cid
                 )
-                stat_matched = done_candidate and _record_matches_file_identity(done_rec, file_identity)
+                stat_matched = (
+                    not verify_content
+                    and done_candidate
+                    and _record_matches_file_identity(done_rec, file_identity)
+                )
                 remote_confirmed = False
                 if stat_matched:
                     assert isinstance(done_rec, dict)
@@ -3895,6 +3908,7 @@ class AliyunDriveOpenTransferAdapter:
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None,
         io_guard: TransferIoGuard | None = None,
+        verify_content: bool = False,
     ) -> dict[str, Any]:
         guard = io_guard or TransferIoGuard()
         if not guard.is_live():
@@ -3972,6 +3986,9 @@ class AliyunDriveOpenTransferAdapter:
                         return {"aborted": True, "offsetBytes": global_cursor}
                 parent_folder_id = folder_cache[parent_rel]
 
+                # Fast-skip unchanged files in regular incremental runs using stored stat identity
+                # + live remote confirmation without reading local bytes; explicit full content
+                # verification (verify_content=True) always reads file bytes instead of trusting cache.
                 done_rec = completed_files.get(rel_posix)
                 done_sha1 = _valid_sha1_upper(done_rec.get("sha1")) if isinstance(done_rec, dict) else ""
                 done_candidate = (
@@ -3982,7 +3999,11 @@ class AliyunDriveOpenTransferAdapter:
                     and str(done_rec.get("driveId") or "") == drive_id
                     and str(done_rec.get("parentDirId") or "") == parent_folder_id
                 )
-                stat_matched = done_candidate and _record_matches_file_identity(done_rec, file_identity)
+                stat_matched = (
+                    not verify_content
+                    and done_candidate
+                    and _record_matches_file_identity(done_rec, file_identity)
+                )
                 remote_confirmed = False
                 if stat_matched:
                     assert isinstance(done_rec, dict)
@@ -5236,6 +5257,7 @@ class RealHttpCloudProviderGateway:
         progress_callback: Callable[[int, int, bool], bool],
         upload_state_factory: Callable[[str], Path] | None = None,
         io_guard: TransferIoGuard | None = None,
+        verify_content: bool = False,
     ) -> dict[str, Any]:
         if not app_id or not access_token:
             raise CloudProviderError("auth_expired", "登录授权已失效，无法执行同步任务")
@@ -5259,6 +5281,7 @@ class RealHttpCloudProviderGateway:
                     progress_callback=progress_callback,
                     upload_state_factory=upload_state_factory,
                     io_guard=io_guard,
+                    verify_content=verify_content,
                 )
             return adapter_115.execute_download(
                 access_token=access_token,
@@ -5288,6 +5311,7 @@ class RealHttpCloudProviderGateway:
                     progress_callback=progress_callback,
                     upload_state_factory=upload_state_factory,
                     io_guard=io_guard,
+                    verify_content=verify_content,
                 )
             return adapter_ali.execute_download(
                 access_token=access_token,

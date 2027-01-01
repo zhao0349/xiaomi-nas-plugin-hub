@@ -1004,7 +1004,7 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     entered = [stack.enter_context(p) for p in patches]
                     hash_spy = entered[-1]
 
-                    def run_upload(on_progress=None):
+                    def run_upload(on_progress=None, *, verify_content=False):
                         def cb(pct, offset, done):
                             if on_progress is not None:
                                 on_progress(pct, offset, done)
@@ -1018,6 +1018,7 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                             progress_callback=cb,
                             upload_state_factory=factory,
                             io_guard=guard,
+                            verify_content=verify_content,
                         )
 
                     # Seed committed manifest & in-memory remote index.
@@ -1028,6 +1029,7 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     sha1_first = hashlib.sha1(b"1111").hexdigest().upper()
                     sha1_aaaa = hashlib.sha1(b"AAAA").hexdigest().upper()
                     sha1_bbbb = hashlib.sha1(b"BBBB").hexdigest().upper()
+                    sha1_cccc = hashlib.sha1(b"CCCC").hexdigest().upper()
 
                     # Control group: unchanged files fast-skip with 0 hashes and manifest matches disk.
                     hash_spy.reset_mock()
@@ -1039,6 +1041,47 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     )
                     self.assertEqual(manifest_unchanged["01_first.bin"]["sha1"], sha1_first)
                     self.assertEqual(manifest_unchanged["02_second.bin"]["sha1"], sha1_aaaa)
+
+                    # Explicit full content verification (verify_content=True) must actually read
+                    # file bytes even when all stat fields and remote index match, without re-uploading.
+                    hash_spy.reset_mock()
+                    upload_calls_before = len(remote_files)
+                    res_verify = run_upload(verify_content=True)
+                    self.assertEqual(res_verify, {"completed": True, "transferredBytes": 8})
+                    self.assertEqual(hash_spy.call_count, 2)
+                    self.assertEqual(len(remote_files), upload_calls_before)
+
+                    # Even if disk bytes diverge while stat metadata matches the cached ledger
+                    # (e.g. silent corruption), verify_content=True detects the mismatch and re-uploads.
+                    second_file.write_bytes(b"CCCC")
+                    forged_manifest = guard.read_committed_upload_manifest(
+                        cloud_path="/Backup", target_root_id=target_root_id, upload_state_factory=factory
+                    )
+                    forged_manifest["02_second.bin"] = {
+                        **forged_manifest["02_second.bin"],
+                        **cloud._file_identity_fields(os.lstat(second_file)),
+                    }
+                    self.assertTrue(
+                        guard.save_committed_upload_manifest(
+                            cloud_path="/Backup",
+                            target_root_id=target_root_id,
+                            completed_files=forged_manifest,
+                            upload_state_factory=factory,
+                        )
+                    )
+                    hash_spy.reset_mock()
+                    res_verify_corrupt = run_upload(verify_content=True)
+                    self.assertEqual(res_verify_corrupt, {"completed": True, "transferredBytes": 8})
+                    self.assertEqual(hash_spy.call_count, 2)
+                    manifest_after_verify = guard.read_committed_upload_manifest(
+                        cloud_path="/Backup", target_root_id=target_root_id, upload_state_factory=factory
+                    )
+                    self.assertEqual(manifest_after_verify["02_second.bin"]["sha1"], sha1_cccc)
+
+                    # Restore second file back to AAAA for the mid-run edit/delete checks.
+                    second_file.write_bytes(b"AAAA")
+                    res_restore = run_upload()
+                    self.assertEqual(res_restore, {"completed": True, "transferredBytes": 8})
 
                     # Mutate second file after first item's progress callback: must fail and not commit manifest.
                     hash_spy.reset_mock()
