@@ -224,18 +224,31 @@ class PinnedNasClient:
         job_id: str,
         files: list[dict[str, Any]],
         run_id: str,
+        full_verify: bool = False,
     ) -> dict[str, Any]:
-        return self._request_json(
-            "POST",
-            "/api/jobs/plan",
-            payload={
-                "jobId": job_id,
-                "files": files,
-                "mode": "batch",
-                "runId": run_id,
-            },
-            timeout=60.0,
-        )
+        payload: dict[str, Any] = {
+            "jobId": job_id,
+            "files": files,
+            "mode": "batch",
+            "runId": run_id,
+        }
+        if full_verify:
+            payload["fullVerify"] = True
+        try:
+            return self._request_json(
+                "POST",
+                "/api/jobs/plan",
+                payload=payload,
+                timeout=300.0 if full_verify else 60.0,
+            )
+        except NasApiError as exc:
+            if full_verify and exc.status == 400 and exc.error_code == "UNEXPECTED_FIELDS":
+                raise NasApiError(
+                    status=exc.status,
+                    error_code=exc.error_code,
+                    message="当前 NAS 端 PC 增量备份插件版本不支持完整校验（fullVerify），请先升级 NAS 端插件后重试",
+                ) from exc
+            raise
 
     def upload_chunk(
         self,

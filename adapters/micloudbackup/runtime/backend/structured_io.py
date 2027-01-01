@@ -16,7 +16,8 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterator
+from typing import Any, BinaryIO
+from collections.abc import Callable, Iterator
 
 from auth import MiCloudError
 from drive import _apply_mtime, _ensure_staging_dir
