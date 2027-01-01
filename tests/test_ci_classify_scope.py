@@ -163,22 +163,43 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertFalse(needs_ui_smoke("adapters/songloft/assets/songloft.png"))
         self.assertFalse(needs_ui_smoke("adapters/micloudbackup/assets/micloudbackup.png"))
 
-    def test_windows_classifier_preserves_406_scope_reductions(self) -> None:
-        self.assertTrue(needs_windows("companion/pcbackup/app.py"))
-        self.assertTrue(needs_windows("companion/pcbackup/requirements-build.txt"))
-        self.assertTrue(needs_windows("adapters/pcbackup/spec.json"))
-        self.assertFalse(needs_windows("adapters/pcbackup/ui/index.html"))
-        self.assertFalse(needs_windows("adapters/pcbackup/ui/styles.css"))
-        self.assertTrue(needs_windows("hub/diagnostics_v2.py"))
-        self.assertFalse(needs_windows("hub/web/index.html"))
-        self.assertFalse(needs_windows("hub/services/xiaomi_crypto.py"))
-        self.assertFalse(needs_windows("hub/services/cloudsync_service.py"))
-        self.assertTrue(needs_windows("hub/services/pcbackup_service.py"))
-        self.assertFalse(needs_windows("tests/test_pcbackup_backend.py"))
-        self.assertTrue(needs_windows("tests/test_pcbackup_companion.py"))
-        self.assertTrue(needs_windows("tests/_pcbackup_tls.py"))
-        self.assertTrue(needs_windows(".github/workflows/ci.yml"))
-        self.assertTrue(needs_windows("scripts/ci_classify_scope.py"))
+    def test_windows_classifier_preserves_hub_scope_and_split_workflow(self) -> None:
+        should_trigger = (
+            "companion/pcbackup/app.py",
+            "companion/pcbackup/requirements-build.txt",
+            "adapters/pcbackup/spec.json",
+            "hub/server.py",
+            "hub/installer.py",
+            "hub/signing.py",
+            "hub/security.py",
+            "hub/services/__init__.py",
+            "hub/services/pcbackup_service.py",
+            "hub/VERSION",
+            "tests/_helpers.py",
+            "tests/test_pcbackup_companion.py",
+            "tests/_pcbackup_tls.py",
+            "tests/test_release_command.py",
+            "scripts/download_plugin_sdk.py",
+            "COPYING.md",
+            ".github/workflows/windows-companion.yml",
+            "scripts/ci_classify_scope.py",
+        )
+        for path in should_trigger:
+            with self.subTest(trigger=path):
+                self.assertTrue(needs_windows(path), f"Expected {path} to trigger Windows CI")
+
+        should_skip = (
+            "adapters/pcbackup/ui/index.html",
+            "adapters/pcbackup/ui/styles.css",
+            "hub/web/index.html",
+            "hub/services/xiaomi_crypto.py",
+            "hub/services/cloudsync_service.py",
+            "tests/test_pcbackup_backend.py",
+            ".github/workflows/ci.yml",
+        )
+        for path in should_skip:
+            with self.subTest(skip=path):
+                self.assertFalse(needs_windows(path), f"Expected {path} not to trigger Windows CI")
 
     def test_main_push_forces_ui_smoke_and_frontend_without_changing_windows(self) -> None:
         scope = classify_validation_scope(
@@ -309,14 +330,36 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertIn("needs.changes.outputs.frontend_needed == 'false'", ci_text)
         self.assertIn("needs.changes.outputs.frontend_needed != 'false'", ci_text)
         self.assertIn("python3 -X utf8 -m unittest -v tests.test_frontend_build_gate", ci_text)
-        # Preserve #406 Windows companion-only unit test scope.
-        self.assertIn("-m unittest tests/test_pcbackup_companion.py -v", ci_text)
-        self.assertNotIn("tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py", ci_text)
+        self.assertNotIn("windows-companion-e2e:", ci_text)
         # Preserve #407 treeless checkout, shard-1 Ruff install/cache, and Noto CJK font cache fallback.
         self.assertIn("filter: blob:none", ci_text)
         self.assertIn(".github/requirements-lint.txt", ci_text)
         self.assertIn("fonts-noto-cjk-${{ runner.os }}-${{ runner.arch }}-v1", ci_text)
         self.assertIn("fc-cache -f", ci_text)
+
+    def test_windows_companion_workflow_split_and_caching(self) -> None:
+        win_wf = (REPO_ROOT / ".github" / "workflows" / "windows-companion.yml").read_text(encoding="utf-8")
+        self.assertIn("name: Windows Companion PyInstaller Build & .exe E2E", win_wf)
+        self.assertIn("pull_request: {}", win_wf)
+        self.assertIn("workflow_dispatch: {}", win_wf)
+        self.assertNotIn("\n    paths:", win_wf)
+        self.assertNotIn("\n    paths-ignore:", win_wf)
+        self.assertIn("python3 scripts/ci_classify_scope.py", win_wf)
+        self.assertIn("filter: blob:none", win_wf)
+        self.assertIn("actions/cache@", win_wf)
+        self.assertIn("companion-venv", win_wf)
+        self.assertIn("hashFiles('companion/pcbackup/requirements-build.txt')", win_wf)
+        self.assertIn("VENV_CACHE_HIT", win_wf)
+        self.assertIn("Remove-Item -LiteralPath $venvDir -Recurse -Force", win_wf)
+        self.assertIn("-m pip install -r companion/pcbackup/requirements-build.txt", win_wf)
+        self.assertIn("-m unittest tests/test_pcbackup_companion.py -v", win_wf)
+        self.assertNotIn("tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py", win_wf)
+        self.assertIn(
+            "tests.test_release_command.ReleaseCommandTest.test_signing_openssl_discovery_parity_with_sdk_downloader",
+            win_wf,
+        )
+        self.assertIn("scripts/build_pcbackup_companion.py", win_wf)
+        self.assertIn("scripts/e2e_pcbackup_windows_exe.py", win_wf)
 
 
 if __name__ == "__main__":
