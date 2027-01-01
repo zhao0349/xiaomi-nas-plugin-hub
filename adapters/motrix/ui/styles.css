@@ -7643,6 +7643,15 @@ html {
   color: var(--text-muted);
 }
 
+.hg-notif-popover-foot {
+  padding: 7px 2px 0;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
 .hg-notif-item {
   padding: 10px 12px;
   gap: 7px;
