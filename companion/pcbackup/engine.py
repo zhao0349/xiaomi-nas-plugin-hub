@@ -807,7 +807,12 @@ class CompanionController:
                     run_id=run_id,
                 )
                 plan = self._call_with_retry(
-                    lambda me=manifest_entries: client.plan_batch(job_id=job_id, files=me, run_id=run_id),
+                    lambda me=manifest_entries: client.plan_batch(
+                        job_id=job_id,
+                        files=me,
+                        run_id=run_id,
+                        full_verify=full_verify,
+                    ),
                     job_id=job_id,
                 )
                 unchanged_total += len(plan.get("unchangedPaths") or [])
