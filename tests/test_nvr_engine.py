@@ -13,11 +13,27 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
 from hub import log_utils, security
+from hub.notification_reporter import HubNotificationReporter
 from hub.security import DataPoolSandbox, SecurityBoundaryError
 from hub.services import nvr_engine
 
 
 class NvrEngineTest(unittest.TestCase):
+    def _make_engine(self, state_dir: Path | None = None, **kwargs) -> nvr_engine.ManagedNvrEngine:
+        reporter = kwargs.get("notification_reporter")
+        if reporter is None:
+            reporter = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
+            kwargs["notification_reporter"] = reporter
+        self.addCleanup(reporter.close, 2.0)
+        engine = nvr_engine.ManagedNvrEngine(
+            state_dir if state_dir is not None else self.base / "state",
+            self.sandbox,
+            self.binary,
+            **kwargs,
+        )
+        self.addCleanup(engine.close)
+        return engine
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -28,7 +44,7 @@ class NvrEngineTest(unittest.TestCase):
         self.sandbox = DataPoolSandbox(self.pool, "u01", require_mount=True, mount_checker=lambda _: True)
         self.binary = self.base / "mibee-nvr"
         self.binary.touch()
-        self.engine = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)
+        self.engine = self._make_engine()
         self.storage = {"recordingDir": "/nas/pool0/u01/data/clips", "diskThresholdPercent": 85, "retentionDays": 30}
 
     def test_openwrt_timezone_and_copied_localtime_preserve_local_offset(self):
@@ -79,7 +95,7 @@ class NvrEngineTest(unittest.TestCase):
             self.assertFalse(camera["recording"])
             api.assert_called_with(path, update={"recording_enabled": False})
             stop.assert_not_called()
-        loaded = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)
+        loaded = self._make_engine()
         loaded.save_camera({"id": cam, "name": "改名保留规则", "keepMainPassword": True})
         yaml = loaded._yaml(self.library)
         selected = next(c for c in yaml["cameras"] if c["id"] == cam)
@@ -108,7 +124,7 @@ class NvrEngineTest(unittest.TestCase):
         with patch.object(self.engine, "_alive", return_value=True), patch.object(self.engine, "api_json") as api:
             self.engine.set_recording_mode(settings)
             api.assert_called_once_with("/api/cameras/" + selected, update={"hub_motion_sensitivity": "high"})
-        loaded = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)
+        loaded = self._make_engine()
         cameras = {c["id"]: c for c in loaded._yaml(self.library)["cameras"]}
         self.assertEqual(cameras[selected]["hub_motion_sensitivity"], "high")
         self.assertEqual(cameras[other]["hub_motion_sensitivity"], "")
@@ -216,7 +232,7 @@ class NvrEngineTest(unittest.TestCase):
 
     def test_managed_process_private_config_groups_and_shutdown_grace(self):
         self.binary.with_name("mibee-nvr.capabilities.json").write_text(json.dumps({"humanArchive": 1}))
-        self.engine = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)
+        self.engine = self._make_engine()
         self.engine.configure_storage(self.storage)
         child = Mock(pid=7654, stdout=io.BytesIO())
         child.poll.return_value = None
@@ -249,6 +265,20 @@ class NvrEngineTest(unittest.TestCase):
         self.assertIn("-9", self.engine.last_error)
         self.assertGreater(self.engine.next_attempt, time.monotonic())
         self.assertEqual(4, self.engine.retry_delay)
+        self.assertIsNone(self.engine.alert_manager._notifier._thread)
+
+        with patch("hub.notification_reporter._send_http_post", return_value=(False, None)):
+            default_engine = nvr_engine.ManagedNvrEngine(self.base / "default-state", self.sandbox, self.binary)
+            try:
+                default_engine.process = Mock()
+                default_engine.process.poll.return_value = -9
+                self.assertFalse(default_engine._alive())
+                reporter_thread = default_engine.alert_manager._notifier._thread
+                self.assertIsNotNone(reporter_thread)
+                self.assertTrue(reporter_thread.is_alive())
+            finally:
+                default_engine.close()
+            self.assertFalse(reporter_thread.is_alive())
 
     def test_live_summary_persists_status_transitions_without_logging_every_poll(self):
         logger = log_utils.configure_service_logger("nvr", log_dir=self.base / "logs", root=self.base,
@@ -334,14 +364,13 @@ class NvrEngineTest(unittest.TestCase):
             second=self.engine.save_camera({"name":"客厅","mainUrl":"rtsp://192.168.8.5/main"})["camera"]
             self.assertEqual(2,second["archiveChannel"])
         self.binary.with_name("mibee-nvr.capabilities.json").write_text(json.dumps({"humanArchive":1}))
-        restarted=nvr_engine.ManagedNvrEngine(self.base/"state",self.sandbox,self.binary)
+        restarted = self._make_engine()
         self.assertEqual(self.engine.device_time_zone,restarted.device_time_zone)
         cfg=restarted._yaml(self.library)
         self.assertEqual("02-客厅",cfg["cameras"][0]["archive_directory"])
         self.assertEqual("30s",cfg["cameras"][0]["segment_duration"])
         restarted.configure_storage({**self.storage, "segmentSeconds": 300, "deviceTimeZone": "UTC"})
-        loaded = nvr_engine.ManagedNvrEngine(self.base / "state", self.sandbox, self.binary)
-        self.addCleanup(loaded.close)
+        loaded = self._make_engine()
         self.assertEqual(loaded.device_time_zone, "UTC")
         self.assertEqual(loaded._yaml(self.library)["cameras"][0]["segment_duration"], "300s")
         self.assertTrue(cfg["cameras"][0]["wall_clock_segments"])
