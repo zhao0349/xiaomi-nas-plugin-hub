@@ -77,6 +77,65 @@ jobs:
           DOCS_ONLY: ${{ steps.scope.outputs.docs_only }}
         run: python3 scripts/ci_classify_scope.py
 
+      - name: Lint GitHub Actions workflows (actionlint)
+        run: |
+          archive="$RUNNER_TEMP/actionlint_1.7.12_linux_amd64.tar.gz"
+          curl -fsSL -o "$archive" \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          printf '%s  %s\n' \
+            "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8" \
+            "$archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -ignore 'unexpected key "queue" for "concurrency" section'
+
+      - name: Lint shell scripts (shellcheck)
+        run: shellcheck --shell=sh --severity=warning scripts/deploy.sh adapters/hub-restore/boot-restore.sh install.sh
+
+      - name: Validate YAML syntax and trailing newlines
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          from pathlib import Path
+          import yaml
+
+          exclude_re = re.compile(r"(^scripts/nvr-motion-eval/vibe/|\.svg$)")
+          tracked = [
+              p
+              for p in subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\0")
+              if p
+          ]
+
+          yaml_checked = 0
+          text_checked = 0
+          errors = []
+
+          for rel in tracked:
+              path = Path(rel)
+              if not path.is_file() or path.is_symlink():
+                  continue
+              raw = path.read_bytes()
+              if rel.lower().endswith((".yml", ".yaml")):
+                  yaml_checked += 1
+                  try:
+                      list(yaml.safe_load_all(raw.decode("utf-8")))
+                  except (UnicodeDecodeError, yaml.YAMLError) as exc:
+                      errors.append(f"Invalid YAML in {rel}: {exc}")
+              if exclude_re.search(rel) or not raw or b"\x00" in raw:
+                  continue
+              try:
+                  raw.decode("utf-8")
+              except UnicodeDecodeError:
+                  continue
+              text_checked += 1
+              if not raw.endswith(b"\n"):
+                  errors.append(f"Missing trailing newline in {rel}")
+
+          if errors:
+              raise SystemExit("\n".join(errors))
+          print(f"Verified {yaml_checked} YAML files and {text_checked} UTF-8 text files.")
+          PY
+
       - name: Check documentation links, anchors, and hygiene
         run: python3 scripts/check_docs_hygiene.py
 
