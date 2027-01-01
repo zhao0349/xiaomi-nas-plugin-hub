@@ -3,7 +3,11 @@ import { HyperGlassIcon } from './HyperGlassIcon';
 import { getVisibleFocusableElements } from '../lib/focusable';
 import { trapModalTabKey, type ModalStackEntry } from '../lib/modalStack';
 import { acquireModalScrollLock, resolveScrollLockTarget } from '../lib/modalScrollLock';
-import { isTransientModalLayerTop, registerTransientModalLayer } from './useModalKeyboardFocus';
+import {
+  isEventPopoverDismiss,
+  isTransientModalLayerTop,
+  registerTransientModalLayer,
+} from './useModalKeyboardFocus';
 
 /**
  * Resolves the element ID to restore focus to when a modal layer is popped.
@@ -82,7 +86,12 @@ export function ModalStackHost<TPayload = unknown>({
   const topModalId = stack.length > 0 ? stack[stack.length - 1].id : null;
   const topModalIdRef = useRef<string | null>(topModalId);
   topModalIdRef.current = topModalId;
+  const armedBackdropEntryIdRef = useRef<string | null>(null);
   const hasOpenModal = stack.length > 0;
+
+  useEffect(() => {
+    armedBackdropEntryIdRef.current = null;
+  }, [topModalId]);
 
   useEffect(() => {
     if (!topModalId) {
@@ -205,8 +214,33 @@ export function ModalStackHost<TPayload = unknown>({
           <div
             key={entry.id}
             className={`hg-modal-backdrop${isTop ? ' is-top' : ' is-underlay'}`}
-            onMouseDown={(event) => {
-              if (event.target === event.currentTarget && isTop && !busy) {
+            onPointerDownCapture={() => {
+              armedBackdropEntryIdRef.current = null;
+            }}
+            onPointerDown={(event) => {
+              if (
+                event.target === event.currentTarget &&
+                isTop &&
+                !busy &&
+                !isEventPopoverDismiss(event.nativeEvent) &&
+                isTransientModalLayerTop(`modal-stack:${entry.id}`)
+              ) {
+                armedBackdropEntryIdRef.current = entry.id;
+              }
+            }}
+            onPointerCancel={() => {
+              armedBackdropEntryIdRef.current = null;
+            }}
+            onClick={(event) => {
+              const wasArmed = armedBackdropEntryIdRef.current === entry.id;
+              armedBackdropEntryIdRef.current = null;
+              if (
+                wasArmed &&
+                event.target === event.currentTarget &&
+                isTop &&
+                !busy &&
+                isTransientModalLayerTop(`modal-stack:${entry.id}`)
+              ) {
                 onPopTop();
               }
             }}
