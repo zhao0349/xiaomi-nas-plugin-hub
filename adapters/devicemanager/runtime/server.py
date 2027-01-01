@@ -1707,6 +1707,15 @@ def _parse_smart_selftest_progress(
     }
 
 
+def _supports_strict_ata_nocheck(disk_name: str, blk: dict[str, Any]) -> bool:
+    """Return True only when smartctl -n standby,0,2 (STATUS2) can guarantee non-waking
+    exit on unknown/unsupported power mode. Per smartctl(8), STATUS2 applies to ATA only."""
+    if "tran" in blk:
+        tran = str(blk.get("tran") or "").strip().lower()
+        return tran in ("sata", "ata")
+    return bool(re.fullmatch(r"sd[a-z]+", disk_name))
+
+
 class SmartSelfTestManager:
     """Manages on-demand and scheduled SMART self-tests, progress polling, and persistent history."""
 
@@ -1788,9 +1797,9 @@ class SmartSelfTestManager:
         except OSError:
             pass
 
-    def _discover_physical_disks(self) -> dict[str, dict[str, str]]:
+    def _discover_physical_disks(self) -> dict[str, dict[str, Any]]:
         rc, out, _err = self.cmd_runner(
-            ["lsblk", "-b", "-J", "-o", "NAME,TYPE,MODEL,SERIAL"],
+            ["lsblk", "-b", "-J", "-o", "NAME,TYPE,MODEL,SERIAL,TRAN"],
             5.0,
         )
         if rc != 0 or not out.strip():
@@ -1802,17 +1811,21 @@ class SmartSelfTestManager:
         block_devices = parsed.get("blockdevices") if isinstance(parsed, dict) else None
         if not isinstance(block_devices, list):
             return {}
-        disks: dict[str, dict[str, str]] = {}
+        disks: dict[str, dict[str, Any]] = {}
         for blk in block_devices:
             if not isinstance(blk, dict):
                 continue
             name = str(blk.get("name") or "")
             if blk.get("type") != "disk" or not PHYSICAL_DISK_RE.fullmatch(name):
                 continue
-            disks[name] = {
+            disk_info: dict[str, Any] = {
                 "model": str(blk.get("model") or "").strip() or "未知型号",
                 "serial": str(blk.get("serial") or "").strip(),
+                "supportsStrictAtaNocheck": _supports_strict_ata_nocheck(name, blk),
             }
+            if "tran" in blk:
+                disk_info["tran"] = str(blk.get("tran") or "").strip().lower()
+            disks[name] = disk_info
         return disks
 
     def _probe_drive_power_state(self, disk_name: str) -> str:
@@ -1898,12 +1911,15 @@ class SmartSelfTestManager:
             with self._state_lock:
                 if device_path in self._active_tests:
                     raise SmartTestConflictError(device_path)
+                skip_standby = bool(self._schedule.get("skipStandby", True)) if source == "scheduled" else False
 
-            power_state = self._probe_drive_power_state(disk_name)
+            if source == "scheduled" and skip_standby and not discovered[disk_name].get("supportsStrictAtaNocheck", False):
+                power_state = "unknown"
+            else:
+                power_state = self._probe_drive_power_state(disk_name)
+
             if power_state != "active":
                 if source == "scheduled":
-                    with self._state_lock:
-                        skip_standby = bool(self._schedule.get("skipStandby", True))
                     if skip_standby:
                         _dm_log(
                             self.logger,
@@ -3201,14 +3217,7 @@ class DeviceMonitorBackend:
                 "points": points,
             }
 
-    @staticmethod
-    def _supports_strict_ata_nocheck(disk_name: str, blk: dict[str, Any]) -> bool:
-        """Return True only when smartctl -n standby,0,2 (STATUS2) can guarantee non-waking
-        exit on unknown/unsupported power mode. Per smartctl(8), STATUS2 applies to ATA only."""
-        if "tran" in blk:
-            tran = str(blk.get("tran") or "").strip().lower()
-            return tran in ("sata", "ata")
-        return bool(re.fullmatch(r"sd[a-z]+", disk_name))
+    _supports_strict_ata_nocheck = staticmethod(_supports_strict_ata_nocheck)
 
     def collect_drives(self, force: bool = False, *, strict_nocheck: bool = False) -> dict[str, Any]:
         if not force:
