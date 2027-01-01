@@ -1804,6 +1804,15 @@ from {
   border-radius: 6px;
 }
 
+.hg-confirm-action-error-text {
+  margin: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-height: 22vh;
+  max-height: 22dvh;
+  overflow-y: auto;
+}
+
 .hg-inline-alert-row {
   display: flex;
   flex-wrap: wrap;
