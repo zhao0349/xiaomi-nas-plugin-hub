@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
+import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import {
   FolderBrowserModal,
   type FolderCreateSubfolderResponse,
@@ -9,6 +10,7 @@ import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
+import { TransferRouteSummary } from '../components/TransferRouteSummary';
 import { useToast } from '../components/NotificationCenterProvider';
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
@@ -152,6 +154,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   providerId,
 }) => {
   const providerMeta = CLOUD_SYNC_PROVIDERS[providerId];
+  const confirmAction = useConfirmAction();
   const [state, setState] = useState<CloudSyncState>(() =>
     createInitialCloudSyncState(providerId),
   );
@@ -1018,13 +1021,13 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
   const handleTaskAction = async (
     taskId: string,
     action: 'pause' | 'resume' | 'run_now' | 'delete',
-  ) => {
+  ): Promise<string | null> => {
     if (!state.activeAccount || mutationBusy) {
-      return;
+      return null;
     }
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
-      return;
+      return formatBackendUnavailableMessage('更新同步任务');
     }
     setMutationBusy(true);
     setActionError(null);
@@ -1035,10 +1038,11 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         expectedAccountId: state.activeAccount.accountId,
         expectedSessionEpoch: sessionEpoch,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current) return null;
       if (!res.ok || !res.data || res.data.ok !== true) {
-        setActionError(res.error ?? '更新同步任务失败。');
-        return;
+        const errMsg = res.error ?? '更新同步任务失败。';
+        setActionError(errMsg);
+        return errMsg;
       }
       await fetchLiveTasks({ advanceStatusSeq: true });
       const labelMap: Record<typeof action, string> = {
@@ -1048,6 +1052,7 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
         delete: '已删除同步任务',
       };
       toast(labelMap[action]);
+      return null;
     } finally {
       if (mountedRef.current) {
         setMutationBusy(false);
@@ -1727,10 +1732,23 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                         历史
                       </button>
                       <button
+                        id={`cloudsync-task-delete-${task.id}`}
                         type="button"
                         className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                         disabled={mutationBusy}
-                        onClick={() => void handleTaskAction(task.id, 'delete')}
+                        onClick={() => {
+                          confirmAction.requestConfirm({
+                            modalId: `cloudsync-confirm-delete-task-modal-${providerId}`,
+                            title: '删除同步任务',
+                            subtitle: `${task.name} · ${task.nasPath}`,
+                            warning:
+                              '删除后将移除该云盘同步任务配置并停止后续定时调度；小米 NAS 存储池与云端网盘中已存在的文件会完整保留，不会被删除。',
+                            confirmLabel: '确认删除任务',
+                            busyLabel: '正在删除任务…',
+                            triggerElementId: `cloudsync-task-delete-${task.id}`,
+                            onConfirm: () => handleTaskAction(task.id, 'delete'),
+                          });
+                        }}
                         data-testid={`cloudsync-task-delete-${task.id}`}
                       >
                         删除
@@ -2019,6 +2037,58 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
                   />
                 </div>
               </div>
+
+              <TransferRouteSummary
+                directionLabel={
+                  newTaskDirection === 'upload'
+                    ? `NAS → ${providerMeta.providerName} · 上传`
+                    : newTaskDirection === 'bidirectional'
+                      ? `NAS ⇄ ${providerMeta.providerName} · 双向同步`
+                      : `${providerMeta.providerName} → NAS · 下载`
+                }
+                sourceLabel={newTaskDirection === 'bidirectional' ? '本地目录' : '来源'}
+                destinationLabel={newTaskDirection === 'bidirectional' ? '云端目录' : '目的地'}
+                source={
+                  newTaskDirection === 'upload' || newTaskDirection === 'bidirectional'
+                    ? newTaskNasPath.trim()
+                      ? `NAS · ${newTaskNasPath.trim()}`
+                      : 'NAS · 待选择'
+                    : newTaskCloudPath.trim()
+                      ? `${providerMeta.providerName} · ${newTaskCloudPath.trim()}`
+                      : `${providerMeta.providerName} · 待选择`
+                }
+                destination={
+                  newTaskDirection === 'upload' || newTaskDirection === 'bidirectional'
+                    ? newTaskCloudPath.trim()
+                      ? `${providerMeta.providerName} · ${newTaskCloudPath.trim()}`
+                      : `${providerMeta.providerName} · 待选择`
+                    : newTaskNasPath.trim()
+                      ? `NAS · ${newTaskNasPath.trim()}`
+                      : 'NAS · 待选择'
+                }
+                sourcePending={
+                  newTaskDirection === 'upload' || newTaskDirection === 'bidirectional'
+                    ? !newTaskNasPath.trim()
+                    : !newTaskCloudPath.trim()
+                }
+                destinationPending={
+                  newTaskDirection === 'upload' || newTaskDirection === 'bidirectional'
+                    ? !newTaskCloudPath.trim()
+                    : !newTaskNasPath.trim()
+                }
+                statusHint={
+                  !newTaskNasPath.trim()
+                    ? '请先选择 NAS 目录'
+                    : !newTaskCloudPath.trim()
+                      ? `请先填写${providerMeta.providerName}目录`
+                      : null
+                }
+                testId="cloudsync-route-summary"
+                directionTestId="cloudsync-summary-direction"
+                sourceTestId="cloudsync-summary-source"
+                destinationTestId="cloudsync-summary-destination"
+                statusHintTestId="cloudsync-route-summary-hint"
+              />
 
               <AdaptivePicker
                 label="运行计划"
@@ -2344,6 +2414,8 @@ export const CloudSyncWorkbench: React.FC<CloudSyncWorkbenchProps> = ({
           }}
         />
       ) : null}
+
+      <ConfirmActionModal {...confirmAction.modalProps} />
     </div>
   );
 };
