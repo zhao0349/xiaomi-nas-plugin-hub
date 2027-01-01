@@ -458,6 +458,8 @@ class UpdateCenterTest(unittest.TestCase):
             self.assertEqual(len(visible), 1)
             self.assertTrue(visible[0]["id"].startswith("hub:batch-update:"))
             self.assertEqual(visible[0]["status"], "failed")
+            self.assertEqual(visible[0]["actionKind"], "hub_open_update_center")
+            self.assertEqual(visible[0]["actionTarget"], batch["batchId"])
             self.assertIn("成功 1", visible[0]["title"])
             self.assertIn("失败 1", visible[0]["title"])
             uc.stop()
