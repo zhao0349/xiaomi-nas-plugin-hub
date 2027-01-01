@@ -1,22 +1,26 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { HyperGlassModal } from './HyperGlassModal';
+import { ScrollableRegion } from './ScrollableRegion';
 
 export type ConfirmActionResult =
   | void
   | boolean
   | string
   | null
-  | { ok: boolean; error?: string | null };
+  | { ok: boolean; error?: string | null; silent?: boolean };
 
 export interface ConfirmActionRequest {
   modalId: string;
   title: React.ReactNode;
   subtitle?: React.ReactNode;
   message?: React.ReactNode;
+  info?: React.ReactNode;
   warning?: React.ReactNode;
-  confirmLabel: string;
-  busyLabel?: string;
+  confirmLabel: React.ReactNode;
+  busyLabel?: React.ReactNode;
   cancelLabel?: string;
+  cancelAutoFocus?: boolean;
+  cancelButtonClassName?: string;
   closeAriaLabel?: string;
   triggerElementId?: string;
   triggerRef?: React.RefObject<HTMLElement | null>;
@@ -35,10 +39,13 @@ export interface ConfirmActionModalProps {
   title: React.ReactNode;
   subtitle?: React.ReactNode;
   message?: React.ReactNode;
+  info?: React.ReactNode;
   warning?: React.ReactNode;
-  confirmLabel: string;
-  busyLabel?: string;
+  confirmLabel: React.ReactNode;
+  busyLabel?: React.ReactNode;
   cancelLabel?: string;
+  cancelAutoFocus?: boolean;
+  cancelButtonClassName?: string;
   busy?: boolean;
   error?: string | null;
   triggerElementId?: string;
@@ -64,7 +71,16 @@ export interface UseConfirmActionResult {
   modalProps: ConfirmActionModalProps;
 }
 
+export function isSilentConfirmActionFailure(result: ConfirmActionResult): boolean {
+  return Boolean(
+    result && typeof result === 'object' && 'ok' in result && result.ok === false && result.silent === true,
+  );
+}
+
 export function extractConfirmActionError(result: ConfirmActionResult): string | null {
+  if (isSilentConfirmActionFailure(result)) {
+    return null;
+  }
   if (typeof result === 'string') {
     const trimmed = result.trim();
     return trimmed.length > 0 ? trimmed : null;
@@ -124,6 +140,9 @@ export function useConfirmAction(): UseConfirmActionResult {
       if (!mountedRef.current) {
         return;
       }
+      if (isSilentConfirmActionFailure(result)) {
+        return;
+      }
       const errMsg = extractConfirmActionError(result);
       if (errMsg) {
         setError(errMsg);
@@ -156,10 +175,13 @@ export function useConfirmAction(): UseConfirmActionResult {
     title: pending?.title ?? '',
     subtitle: pending?.subtitle,
     message: pending?.message,
+    info: pending?.info,
     warning: pending?.warning,
     confirmLabel: pending?.confirmLabel ?? '确认',
     busyLabel: pending?.busyLabel ?? '处理中…',
     cancelLabel: pending?.cancelLabel ?? '取消',
+    cancelAutoFocus: pending?.cancelAutoFocus,
+    cancelButtonClassName: pending?.cancelButtonClassName,
     busy,
     error,
     triggerElementId: pending?.triggerElementId,
@@ -194,10 +216,13 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
   title,
   subtitle,
   message,
+  info,
   warning,
   confirmLabel,
   busyLabel = '处理中…',
   cancelLabel = '取消',
+  cancelAutoFocus = false,
+  cancelButtonClassName = 'hg-btn',
   busy = false,
   error = null,
   triggerElementId,
@@ -230,7 +255,8 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
         <>
           <button
             type="button"
-            className="hg-btn"
+            data-autofocus={cancelAutoFocus ? 'true' : undefined}
+            className={cancelButtonClassName}
             disabled={busy}
             onClick={onRequestClose}
             data-testid={cancelTestId}
@@ -251,6 +277,11 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
     >
       <div className="hg-workbench-stack" style={{ gap: 12 }}>
         {message ? <p style={{ margin: 0 }}>{message}</p> : null}
+        {info ? (
+          <div className="hg-modal-info-box" style={{ marginTop: 0 }}>
+            {info}
+          </div>
+        ) : null}
         {warning ? (
           <div className="hg-modal-danger-box" style={{ marginTop: 0 }}>
             {warning}
@@ -263,7 +294,13 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
             style={{ marginTop: 0 }}
             data-testid={errorTestId}
           >
-            {error}
+            <ScrollableRegion
+              as="p"
+              label="错误详情"
+              className="hg-confirm-action-error-text"
+            >
+              {error}
+            </ScrollableRegion>
           </div>
         ) : null}
       </div>
