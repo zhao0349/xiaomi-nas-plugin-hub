@@ -177,9 +177,19 @@ def publish_index(assets, output, key, name=None):
     return pin
 
 
+def sdk_version():
+    try:
+        return resources.files("plugin_sdk").joinpath("VERSION").read_text(encoding="utf-8").strip() or "unknown"
+    except (OSError, UnicodeError):
+        return "unknown"
+
+
 def main():
+    version = sdk_version()
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-V", "--version", action="version", version=version)
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("version", help="Print the SDK version")
     init = commands.add_parser("init", help="Create a static or WSGI starter in a new or empty directory")
     init.add_argument("project", type=Path)
     init.add_argument("--template", choices=("static", "wsgi"), default="static")
@@ -229,6 +239,8 @@ def main():
         elif args.command == "publish":
             from .publisher import publish
             publish(args.project, args.key)
+        elif args.command == "version":
+            print(version)
         else:
             if args.private.resolve() == args.public.resolve():
                 raise ValueError("Use separate paths for the private and public key")
