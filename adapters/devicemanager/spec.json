@@ -16,6 +16,7 @@
   },
   "vendorModules": [
     "hub/log_utils.py",
+    "hub/security.py",
     "hub/http_delivery.py"
   ],
   "ui": "ui",
