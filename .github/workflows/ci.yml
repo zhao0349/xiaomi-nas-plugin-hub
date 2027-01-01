@@ -29,6 +29,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
 
       - name: Check the change range and classify its paths
         id: scope
@@ -265,21 +266,22 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            companion/pcbackup/requirements-build.txt
+            .github/requirements-lint.txt
 
-      - name: Install build-time PNG verification dependency
+      - name: Install pinned Python verification and lint dependencies
         if: ${{ success() && !cancelled() }}
         run: |
           grep -i '^pillow==' companion/pcbackup/requirements-build.txt > "$RUNNER_TEMP/pillow.lock"
-          python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/pillow.lock"
+          python -m pip install --require-hashes --only-binary=:all: \
+            -r "$RUNNER_TEMP/pillow.lock" \
+            -r .github/requirements-lint.txt
 
       - name: Run Python lint (Ruff)
         if: ${{ success() && !cancelled() }}
-        run: |
-          cat > "$RUNNER_TEMP/ruff.lock" <<'EOF'
-          ruff==0.17.6 --hash=sha256:aa3b08254a732acba246891089a152c47c5733dc36b8ecb76ce8602f8326e5e4
-          EOF
-          python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/ruff.lock"
-          ruff check hub scripts companion plugin_sdk tests
+        run: ruff check hub scripts companion plugin_sdk tests
 
       - name: Set up Node and npm cache
         if: ${{ success() && !cancelled() }}
@@ -293,19 +295,43 @@ jobs:
         if: ${{ success() && !cancelled() }}
         run: npm ci --no-audit --no-fund
 
+      - name: Cache Noto CJK fonts for browser checks
+        id: noto_cjk_cache
+        if: >-
+          ${{
+            success() &&
+            !cancelled() &&
+            (
+              needs.changes.outputs.force_full == 'true' ||
+              needs.changes.outputs.ui_smoke_needed != 'false'
+            )
+          }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/fonts/noto-cjk
+          key: fonts-noto-cjk-${{ runner.os }}-${{ runner.arch }}-v1
+
       - name: Run unit tests and prepare fonts for browser checks
         if: ${{ success() && !cancelled() }}
         env:
           UI_SMOKE_NEEDED: ${{ needs.changes.outputs.force_full == 'true' || needs.changes.outputs.ui_smoke_needed != 'false' }}
+          FONT_CACHE_HIT: ${{ steps.noto_cjk_cache.outputs.cache-hit }}
         run: |
           font_job=""
           if [[ "${UI_SMOKE_NEEDED}" == "true" ]]; then
             (
+              if [[ "${FONT_CACHE_HIT}" == "true" ]]; then
+                fc-cache -f
+              fi
               if ! fc-list :lang=zh | grep . >/dev/null; then
                 sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk || {
                   sudo apt-get update -qq
                   sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
                 }
+                if [[ -d /usr/share/fonts/opentype/noto ]]; then
+                  mkdir -p "$HOME/.local/share/fonts/noto-cjk"
+                  cp -a /usr/share/fonts/opentype/noto/. "$HOME/.local/share/fonts/noto-cjk/"
+                fi
               fi
             ) &
             font_job=$!
