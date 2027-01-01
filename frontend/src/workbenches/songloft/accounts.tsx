@@ -49,14 +49,6 @@ const SONGLOFT_RECOVERY_MESSAGES = {
   checkAccount: '（登录结果未知，请先关闭窗口查看账号列表，确认未绑定后再登录。）',
 };
 
-export function getSongloftLoginTabs(_channel?: FrontendHostChannel): Array<{ id: LoginTab; label: string }> {
-  return [...XIAOMI_LOGIN_TABS];
-}
-
-export function getRedirectStatusMessage(qrBusy: boolean, progress: string): string {
-  return qrBusy ? '正在获取授权链接…' : progress;
-}
-
 export const openXiaomiAuthPopup = sharedOpenXiaomiAuthPopup;
 
 export function SongloftLoginCode({
