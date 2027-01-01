@@ -344,7 +344,7 @@ class MiCloudBackupLoadErrorRecoveryTest(unittest.TestCase):
                 badgeCount: el.querySelectorAll('.hg-segmented-count').length,
               }));
               const alerts = Array.from(document.querySelectorAll('[role="alert"]'))
-                .filter((el) => !el.hidden && el.offsetParent !== null)
+                .filter((el) => !el.hidden && el.offsetParent !== null && !el.classList.contains('hg-sr-only'))
                 .map((el) => ({
                   testId: el.getAttribute('data-testid') || '',
                   text: (el.textContent || '').replace(/\\s+/g, ' ').trim(),

@@ -18,6 +18,7 @@ from scripts.ci_classify_scope import (
     needs_ui_smoke,
     needs_windows,
 )
+from scripts.ci_classify_windows_scope import classify_windows_scope
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -188,7 +189,7 @@ class CiClassifyScopeTest(unittest.TestCase):
             "scripts/download_plugin_sdk.py",
             "COPYING.md",
             ".github/workflows/windows-companion.yml",
-            "scripts/ci_classify_scope.py",
+            "scripts/ci_classify_windows_scope.py",
         )
         for path in should_trigger:
             with self.subTest(trigger=path):
@@ -201,11 +202,87 @@ class CiClassifyScopeTest(unittest.TestCase):
             "hub/services/xiaomi_crypto.py",
             "hub/services/cloudsync_service.py",
             "tests/test_pcbackup_backend.py",
+            "scripts/ci_classify_scope.py",
             ".github/workflows/ci.yml",
         )
         for path in should_skip:
             with self.subTest(skip=path):
                 self.assertFalse(needs_windows(path), f"Expected {path} not to trigger Windows CI")
+
+    def test_windows_scope_cli_writes_github_output_and_fallbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "non-doc-paths").write_bytes(b"scripts/ci_classify_scope.py\0hub/web/index.html\0")
+            github_output = tmp_dir / "github_output.txt"
+            env = {
+                **os.environ,
+                "EVENT_NAME": "pull_request",
+                "REF_NAME": "refs/pull/42/merge",
+                "DOCS_ONLY": "false",
+                "RUNNER_TEMP": str(tmp_dir),
+                "GITHUB_OUTPUT": str(github_output),
+            }
+            proc = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "ci_classify_windows_scope.py")],
+                cwd=REPO_ROOT,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("Windows required: False", proc.stdout)
+            outputs = dict(
+                line.split("=", 1)
+                for line in github_output.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(outputs, {"windows_needed": "false", "force_full": "false"})
+
+            # Editing the standalone Windows classifier triggers Windows CI.
+            (tmp_dir / "non-doc-paths").write_bytes(b"scripts/ci_classify_windows_scope.py\0")
+            github_output.write_text("", encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "ci_classify_windows_scope.py")],
+                cwd=REPO_ROOT,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            trigger_outputs = dict(
+                line.split("=", 1)
+                for line in github_output.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(trigger_outputs, {"windows_needed": "true", "force_full": "false"})
+
+            # Missing diff file fails safe to windows_needed=true.
+            (tmp_dir / "non-doc-paths").unlink()
+            github_output.write_text("", encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "ci_classify_windows_scope.py")],
+                cwd=REPO_ROOT,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            fallback_outputs = dict(
+                line.split("=", 1)
+                for line in github_output.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(fallback_outputs, {"windows_needed": "true", "force_full": "false"})
+
+        for event_name, ref_name in (
+            ("workflow_dispatch", "refs/heads/feature"),
+            ("merge_group", "refs/heads/gh-readonly-queue/main/pr-1"),
+            ("push", "refs/tags/v1.7.0"),
+        ):
+            self.assertEqual(
+                classify_windows_scope(event_name=event_name, ref_name=ref_name, docs_only=True, paths=()),
+                {"windows_needed": True, "force_full": True},
+            )
 
     def test_main_push_forces_ui_smoke_and_frontend_without_changing_windows(self) -> None:
         scope = classify_validation_scope(
@@ -366,7 +443,7 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertIn("workflow_dispatch: {}", win_wf)
         self.assertNotIn("\n    paths:", win_wf)
         self.assertNotIn("\n    paths-ignore:", win_wf)
-        self.assertIn("python3 scripts/ci_classify_scope.py", win_wf)
+        self.assertIn("python3 scripts/ci_classify_windows_scope.py", win_wf)
         self.assertIn("filter: blob:none", win_wf)
         self.assertIn("actions/cache@", win_wf)
         self.assertIn("companion-venv", win_wf)
