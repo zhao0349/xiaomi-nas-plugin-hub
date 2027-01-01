@@ -7,6 +7,7 @@ import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActio
 import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
+import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { useNotificationCenter } from '../components/NotificationCenterProvider';
 import {
@@ -4902,17 +4903,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                           >
                             CPU 上限（核数，如 0.5 / 1 / 2）
                           </label>
-                          <input
+                          <HyperGlassNumberInput
                             id={`docker-limit-cpu-input-${container.id}`}
-                            type="number"
-                            min="0"
-                            max="128"
-                            step="0.25"
-                            className="hg-input hg-tabular-nums"
+                            min={0}
+                            max={128}
+                            step={0.25}
+                            stepperLabel="CPU 上限"
+                            inputClassName="hg-tabular-nums"
                             placeholder="0 表示不限制"
                             value={limitCpuInput}
                             disabled={limitEditorSaving}
-                            onChange={(e) => setLimitCpuInput(e.target.value)}
+                            onChange={setLimitCpuInput}
                             data-testid={`docker-limit-cpu-input-${container.name}`}
                           />
                         </div>
@@ -4923,17 +4924,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                           >
                             内存上限（MiB，16–{DOCKER_MAX_MEMORY_LIMIT_MIB}）
                           </label>
-                          <input
+                          <HyperGlassNumberInput
                             id={`docker-limit-mem-input-${container.id}`}
-                            type="number"
-                            min="0"
+                            min={0}
                             max={DOCKER_MAX_MEMORY_LIMIT_MIB}
-                            step="64"
-                            className="hg-input hg-tabular-nums"
+                            step={64}
+                            stepperLabel="内存上限"
+                            inputClassName="hg-tabular-nums"
                             placeholder="0 表示不限制"
                             value={limitMemMibInput}
                             disabled={limitEditorSaving}
-                            onChange={(e) => setLimitMemMibInput(e.target.value)}
+                            onChange={setLimitMemMibInput}
                             data-testid={`docker-limit-mem-input-${container.name}`}
                           />
                         </div>
@@ -7224,17 +7225,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   <label className="hg-field-label" htmlFor="docker-wizard-cpu-input">
                     CPU 上限（核数，留空或 0 表示不限制）
                   </label>
-                  <input
+                  <HyperGlassNumberInput
                     id="docker-wizard-cpu-input"
-                    type="number"
-                    min="0"
-                    max="128"
-                    step="0.25"
-                    className="hg-input hg-tabular-nums"
+                    min={0}
+                    max={128}
+                    step={0.25}
+                    stepperLabel="CPU 上限"
+                    inputClassName="hg-tabular-nums"
                     placeholder="例如 1.5"
                     value={wizardCpuInput}
                     disabled={wizardBusy}
-                    onChange={(e) => setWizardCpuInput(e.target.value)}
+                    onChange={setWizardCpuInput}
                     data-testid="docker-wizard-cpu-input"
                   />
                 </div>
@@ -7242,17 +7243,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   <label className="hg-field-label" htmlFor="docker-wizard-mem-input">
                     内存上限（MiB，16–{DOCKER_MAX_MEMORY_LIMIT_MIB}，留空或 0 表示不限制）
                   </label>
-                  <input
+                  <HyperGlassNumberInput
                     id="docker-wizard-mem-input"
-                    type="number"
-                    min="0"
+                    min={0}
                     max={DOCKER_MAX_MEMORY_LIMIT_MIB}
-                    step="64"
-                    className="hg-input hg-tabular-nums"
+                    step={64}
+                    stepperLabel="内存上限"
+                    inputClassName="hg-tabular-nums"
                     placeholder="例如 512（保护 RP05 内存）"
                     value={wizardMemMibInput}
                     disabled={wizardBusy}
-                    onChange={(e) => setWizardMemMibInput(e.target.value)}
+                    onChange={setWizardMemMibInput}
                     data-testid="docker-wizard-mem-input"
                   />
                 </div>
@@ -7350,37 +7351,37 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 ) : (
                   wizardPorts.map((row, idx) => (
                     <div key={row.id} className="hg-docker-wizard-kv-row">
-                      <input
-                        type="number"
-                        min="1"
-                        max="65535"
-                        className="hg-input hg-tabular-nums"
+                      <HyperGlassNumberInput
+                        min={1}
+                        max={65535}
+                        stepper={false}
+                        inputClassName="hg-tabular-nums"
                         placeholder="宿主机端口（如 8080）"
                         aria-label={`第 ${idx + 1} 项宿主机端口`}
                         value={row.hostPort}
                         disabled={wizardBusy}
-                        onChange={(e) =>
+                        onChange={(value) =>
                           setWizardPorts((prev) =>
                             prev.map((item) =>
-                              item.id === row.id ? { ...item, hostPort: e.target.value } : item,
+                              item.id === row.id ? { ...item, hostPort: value } : item,
                             ),
                           )
                         }
                         data-testid={`docker-wizard-port-host-${idx}`}
                       />
-                      <input
-                        type="number"
-                        min="1"
-                        max="65535"
-                        className="hg-input hg-tabular-nums"
+                      <HyperGlassNumberInput
+                        min={1}
+                        max={65535}
+                        stepper={false}
+                        inputClassName="hg-tabular-nums"
                         placeholder="容器端口（如 80）"
                         aria-label={`第 ${idx + 1} 项容器端口`}
                         value={row.containerPort}
                         disabled={wizardBusy}
-                        onChange={(e) =>
+                        onChange={(value) =>
                           setWizardPorts((prev) =>
                             prev.map((item) =>
-                              item.id === row.id ? { ...item, containerPort: e.target.value } : item,
+                              item.id === row.id ? { ...item, containerPort: value } : item,
                             ),
                           )
                         }
