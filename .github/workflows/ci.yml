@@ -278,7 +278,10 @@ jobs:
         run: npm ci --no-audit --no-fund
 
       - name: Run Python and frontend unit tests in parallel
-        run: python3 -X utf8 scripts/run_python_tests_parallel.py --workers 4
+        run: >-
+          python3 -X utf8 scripts/run_python_tests_parallel.py
+          --workers 4
+          --require-module test_frontend_build_gate
 
       - name: Verify root-to-www-data Unix socket proxy group isolation
         run: |

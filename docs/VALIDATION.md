@@ -22,7 +22,7 @@
 
 Linux 端在 `changes` 路径分类与文档检查通过后，并行启动精简验证作业并汇总到轻量门禁作业 `verify`：
 
-- `verify-core`：在单个 `ubuntu-latest` 运行器上完成 Ruff 静态检查、前端依赖安装，并通过零依赖并行测试脚本 `python3 -X utf8 scripts/run_python_tests_parallel.py --workers 4` 按耗时权重（LPT）在 4 个隔离子进程中执行 `unittest.TestLoader().discover("tests")` 发现的全部模块（含前端单测、`npm run build` / TypeScript 类型检查与构建产物一致性校验，并核对总执行用例数与发现数完全一致；本地仍可直接运行 `python3 -X utf8 -m unittest discover -s tests -v`）；随后以 `root` 切换用户验证 Unix Socket 代理组隔离权限、使用临时密钥构建并验签 Plugin SDK，完成签名目录校验、隐私规则扫描，并在隔离的 Linux 根目录安装与修复后使用安装产物跑通 PC 备份端到端测试（以测试进程替代 `systemd`）。
+- `verify-core`：在单个 `ubuntu-latest` 运行器上完成 Ruff 静态检查、前端依赖安装，并通过零依赖并行测试脚本 `python3 -X utf8 scripts/run_python_tests_parallel.py --workers 4 --require-module test_frontend_build_gate` 按耗时权重（LPT）将 `unittest.TestLoader().discover("tests")` 发现的测试组分配到 4 个隔离子进程中直接执行原发现用例（保留 `load_tests`、`FunctionTestCase` 与模块级 `SkipTest` 语义并核对执行用例 ID 多重集合与发现结果完全一致，随后独立串行执行且强制校验 `test_frontend_build_gate` 前端单测、`npm run build` / TypeScript 类型检查与构建产物一致性门禁；本地仍可直接运行 `python3 -X utf8 -m unittest discover -s tests -v`）；随后以 `root` 切换用户验证 Unix Socket 代理组隔离权限、使用临时密钥构建并验签 Plugin SDK，完成签名目录校验、隐私规则扫描，并在隔离的 Linux 根目录安装与修复后使用安装产物跑通 PC 备份端到端测试（以测试进程替代 `systemd`）。
 - `verify-ui-smoke`：仅在变更命中 UI 巡检范围或强制全量运行时与 `verify-core` 并行触发，并发安装前端依赖与中文字体后执行四环境浏览器走查与基础无障碍门禁，并在非取消运行时上传巡检证据 `ui-smoke-walkthrough-evidence-<run_attempt>`。
 
 Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到端脚本先对同一份便携 ZIP 验签后再解压实跑。
