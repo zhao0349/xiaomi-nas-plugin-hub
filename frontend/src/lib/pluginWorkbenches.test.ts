@@ -5088,6 +5088,138 @@ test('FailedItemsModal renders disabled danger-subtle clear and primary retry bu
   assert.doesNotMatch(html, /mcb-clear-failed-confirm/);
 });
 
+test('FailedItemsModal renders h3 section headings and links per-item conflict errors via aria-invalid and aria-describedby', async () => {
+  const { FailedItemsModal } = await import('../workbenches/micloudbackup/FailedItemsModal');
+  const task = {
+    id: 'task_demo_1',
+    name: '主力相册每日备份',
+    accountId: 'mi_demo_main',
+    accountLabel: '主力小米账号（演示）',
+    taskType: 'gallery' as const,
+    targetDir: '/nas/pool0/u10001/data/小米云相册',
+    selectedAlbumIds: ['1'],
+    selectedSharedAlbumIds: [],
+    includePrivateAlbum: false,
+    privateParentPath: '',
+    privateFolderName: '',
+    privateHideDot: true,
+    privateEffectivePath: '',
+    dirPreset: 'album_flat' as const,
+    mediaFilter: 'all' as const,
+    xmpSidecar: false,
+    schedule: 'daily' as const,
+    dailyTime: '03:00',
+    speedLimitKBps: 0,
+    exifBackfillJpeg: false,
+    realtimeEnabled: false,
+    enabled: true,
+    syncedCount: 1520,
+    failedCount: 3,
+    lastRunAt: 0,
+    lastRunStatus: 'partial',
+    lastRunMessage: '备份完成（部分失败）',
+    runtimeState: 'idle' as const,
+    progress: null,
+  };
+  const snapshot = {
+    items: [
+      {
+        itemId: 'conflict item with spaces',
+        albumId: '1',
+        isShared: false,
+        fileName: 'dir_clash.jpg',
+        relPath: '旅行/dir_clash.jpg',
+        errorCode: 'REBUILD_TYPE_CONFLICT',
+        errorMessage: '本地目录与云端文件同名',
+        attempts: 1,
+        updatedAt: 1700000000,
+        isRebuildConflict: true,
+        allowedDecisions: ['keep_local' as const],
+      },
+      {
+        itemId: 'conflict_supported',
+        albumId: '1',
+        isShared: false,
+        fileName: 'diff.jpg',
+        relPath: '旅行/diff.jpg',
+        errorCode: 'REBUILD_CONFLICT',
+        errorMessage: '本地与云端摘要不同',
+        attempts: 1,
+        updatedAt: 1700000000,
+        isRebuildConflict: true,
+        allowedDecisions: ['keep_cloud' as const, 'keep_local' as const, 'keep_both' as const],
+      },
+      {
+        itemId: 'ordinary_1',
+        albumId: '1',
+        isShared: false,
+        fileName: 'timeout.jpg',
+        relPath: '旅行/timeout.jpg',
+        errorCode: 'NETWORK_TIMEOUT',
+        errorMessage: '下载超时',
+        attempts: 2,
+        updatedAt: 1700000000,
+      },
+    ],
+    conflictCount: 2,
+    ordinaryCount: 1,
+  };
+
+  // 1. Bulk action unsupported on first conflict item -> h3 headings + linked aria-invalid/aria-describedby
+  const invalidHtml = renderToStaticMarkup(
+    React.createElement(FailedItemsModal, {
+      task,
+      initialSnapshot: snapshot,
+      initialDefaultAction: 'keep_cloud',
+      onClose: () => {},
+      onSubmitted: () => {},
+    }),
+  );
+  assert.match(invalidHtml, /<h3 class="mcb-section-heading">重建冲突项（2）<\/h3>/);
+  assert.match(invalidHtml, /<h3 class="mcb-section-heading">普通同步失败项（1）<\/h3>/);
+
+  const invalidTriggerMatch = invalidHtml.match(
+    /<button[^>]*data-testid="mcb-rebuild-choice-conflict item with spaces-trigger"[^>]*>/,
+  );
+  assert.ok(invalidTriggerMatch, 'Expected trigger button for unsupported conflict item');
+  assert.match(invalidTriggerMatch[0], /aria-invalid="true"/);
+  const describedByMatch = invalidTriggerMatch[0].match(/aria-describedby="([^"]+)"/);
+  assert.ok(describedByMatch, 'Expected aria-describedby on unsupported conflict trigger');
+  const errorId = describedByMatch[1];
+  assert.doesNotMatch(errorId, /\s/, 'Error ID must not contain whitespace');
+  assert.ok(
+    invalidHtml.includes(`<p id="${errorId}" class="mcb-field-error">此项不支持当前批量选择，请指定单项处理方式。</p>`),
+    `Expected matching error paragraph with id="${errorId}"`,
+  );
+
+  // Supported conflict item omits aria-invalid and aria-describedby
+  const supportedTriggerMatch = invalidHtml.match(
+    /<button[^>]*data-testid="mcb-rebuild-choice-conflict_supported-trigger"[^>]*>/,
+  );
+  assert.ok(supportedTriggerMatch, 'Expected trigger button for supported conflict item');
+  assert.doesNotMatch(supportedTriggerMatch[0], /aria-invalid=/);
+  assert.doesNotMatch(supportedTriggerMatch[0], /aria-describedby=/);
+
+  // 2. Choosing an allowed override removes aria-invalid, aria-describedby, and the per-item error
+  const resolvedHtml = renderToStaticMarkup(
+    React.createElement(FailedItemsModal, {
+      task,
+      initialSnapshot: snapshot,
+      initialDefaultAction: 'keep_cloud',
+      initialOverrides: new Map([['conflict item with spaces', 'keep_local' as const]]),
+      onClose: () => {},
+      onSubmitted: () => {},
+    }),
+  );
+  const resolvedTriggerMatch = resolvedHtml.match(
+    /<button[^>]*data-testid="mcb-rebuild-choice-conflict item with spaces-trigger"[^>]*>/,
+  );
+  assert.ok(resolvedTriggerMatch, 'Expected trigger button after choosing allowed override');
+  assert.doesNotMatch(resolvedTriggerMatch[0], /aria-invalid=/);
+  assert.doesNotMatch(resolvedTriggerMatch[0], /aria-describedby=/);
+  assert.doesNotMatch(resolvedHtml, /此项不支持当前批量选择，请指定单项处理方式。/);
+});
+
 test('CloudSync filter parsing, byte formatting, and task rule summary helpers', () => {
   assert.deepEqual(
     parseCloudSyncRuleList('*.tmp\n.DS_Store, @eaDir/**，*.tmp\n  '),

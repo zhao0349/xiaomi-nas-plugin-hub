@@ -43,6 +43,12 @@
   min-width: 0;
 }
 
+.mcb-section-heading {
+  margin: 0;
+  font-size: inherit;
+  font-weight: 600;
+}
+
 .mcb-field {
   display: flex;
   flex-direction: column;
