@@ -16,10 +16,29 @@ export interface TrackRowState {
   buffering: boolean;
   pendingPlay: boolean;
   pendingToggle: boolean;
-  action: 'toggle' | 'play';
+  disabled: boolean;
+  action: 'toggle' | 'play' | 'wait';
   actionIcon: 'pause' | 'play';
   actionLabel: string;
   pendingText: string | null;
+}
+
+export interface TransportPrimaryContext {
+  playback?: Playback | null;
+  pending?: { name: string } | null;
+  canStart: boolean;
+}
+
+export interface TransportPrimaryState {
+  active: boolean;
+  playing: boolean;
+  paused: boolean;
+  buffering: boolean;
+  action: 'toggle' | 'start' | 'wait';
+  icon: 'pause' | 'play';
+  label: string;
+  disabled: boolean;
+  ariaBusy: boolean;
 }
 
 const ACTIVE_STATES = new Set(['playing', 'paused', 'buffering']);
@@ -32,6 +51,39 @@ export function isTrackRowActive(
   if (!playback || !ACTIVE_STATES.has(playback.state)) return false;
   if (playback.song?.id !== track.id) return false;
   return playback.playlistId == null || playback.playlistId === list.id || list.isLibrary;
+}
+
+export function resolveTransportPrimaryState({
+  playback,
+  pending,
+  canStart,
+}: TransportPrimaryContext): TransportPrimaryState {
+  const playing = playback?.state === 'playing';
+  const paused = playback?.state === 'paused';
+  const buffering = playback?.state === 'buffering';
+  const active = playing || paused;
+  const busy = Boolean(pending);
+  const action: 'toggle' | 'start' | 'wait' = buffering ? 'wait' : active ? 'toggle' : 'start';
+  const icon: 'pause' | 'play' = action === 'toggle' && playing ? 'pause' : 'play';
+  const label = buffering
+    ? '正在缓冲…'
+    : action === 'toggle'
+      ? (playing ? '暂停' : '继续播放')
+      : '播放';
+  const disabled = busy || buffering || (action === 'start' && !canStart);
+  const ariaBusy = pending?.name === 'toggle' || pending?.name === 'play' || buffering;
+
+  return {
+    active,
+    playing,
+    paused,
+    buffering,
+    action,
+    icon,
+    label,
+    disabled,
+    ariaBusy,
+  };
 }
 
 export function resolveTrackRowState({
@@ -47,17 +99,26 @@ export function resolveTrackRowState({
   const paused = active && playback?.state === 'paused';
   const buffering = active && playback?.state === 'buffering';
   const pendingPlay = starting?.playlistId === list.id && starting?.songId === track.id;
-  const pendingToggle = active && toggling;
-  const action: 'toggle' | 'play' = active && canToggle ? 'toggle' : 'play';
-  const actionIcon: 'pause' | 'play' = playing ? 'pause' : 'play';
-  const actionLabel = action === 'toggle'
-    ? (playing ? `暂停《${track.title}》` : `继续播放《${track.title}》`)
-    : `从《${track.title}》开始播放`;
+  const action: 'toggle' | 'play' | 'wait' = buffering
+    ? 'wait'
+    : (playing || paused) && canToggle
+      ? 'toggle'
+      : 'play';
+  const pendingToggle = action === 'toggle' && toggling;
+  const disabled = action === 'wait';
+  const actionIcon: 'pause' | 'play' = action === 'toggle' && playing ? 'pause' : 'play';
+  const actionLabel = action === 'wait'
+    ? `正在缓冲…（${track.title}）`
+    : action === 'toggle'
+      ? (playing ? `暂停《${track.title}》` : `继续播放《${track.title}》`)
+      : `从《${track.title}》开始播放`;
   const pendingText = pendingPlay
     ? '正在点播…'
     : pendingToggle
       ? (playing ? '正在暂停…' : '正在继续播放…')
-      : null;
+      : buffering
+        ? '正在缓冲…'
+        : null;
 
   return {
     active,
@@ -66,6 +127,7 @@ export function resolveTrackRowState({
     buffering,
     pendingPlay,
     pendingToggle,
+    disabled,
     action,
     actionIcon,
     actionLabel,

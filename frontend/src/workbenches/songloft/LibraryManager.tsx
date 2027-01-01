@@ -293,10 +293,14 @@ function Tracks({ list, libraryId, playlists, revision, onChanged, onSelectPlayl
           <button
             type="button"
             className={`hg-btn hg-btn-sm${row.active ? ' hg-btn-primary sl-track-toggle' : ''}`}
-            disabled={!canPlay}
-            aria-busy={row.pendingPlay || row.pendingToggle || undefined}
+            disabled={!canPlay || row.disabled}
+            aria-busy={row.pendingPlay || row.pendingToggle || row.buffering || undefined}
             aria-label={row.pendingText ? `${row.pendingText}（${track.title}）` : row.actionLabel}
-            onClick={() => (row.action === 'toggle' && onToggle ? onToggle() : onPlay(list.id, track.id))}
+            onClick={() => {
+              if (row.action === 'wait') return;
+              if (row.action === 'toggle' && onToggle) onToggle();
+              else onPlay(list.id, track.id);
+            }}
           >
             {row.pendingText || <HyperGlassIcon name={row.actionIcon} size={16} />}
           </button>
