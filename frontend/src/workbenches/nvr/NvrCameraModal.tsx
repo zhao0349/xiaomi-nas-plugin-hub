@@ -26,6 +26,7 @@ import {
   type NvrOnvifResolveResponse,
 } from '../../lib/nvrState';
 import { workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
+import { validateRtspUrl } from '../../utils/formValidators';
 
 export interface NvrCameraModalProps {
   isOpen: boolean;
@@ -93,7 +94,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
   const [probeResult, setProbeResult] = useState<NvrCameraProbed | null>(editingCamera?.probed ?? null);
   const formRef = useRef<HTMLDivElement | null>(null);
   const errorId = useId();
-  const validation = useFormValidation<'name' | 'mainUrl' | 'mainPassword' | 'subPassword' | 'retentionDays'>();
+  const validation = useFormValidation<'name' | 'mainUrl' | 'subUrl' | 'mainPassword' | 'subPassword' | 'retentionDays'>();
   const { reset: resetValidation } = validation;
 
   // ONVIF discovery & Profile S resolution state
@@ -388,11 +389,21 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
 
   const handleProbe = async () => {
     validation.setFieldErrors({}, null, false);
-    if (!editingCamera && !draft.mainUrl.trim()) {
-      const msg = '请先填写主码流 RTSP 地址后再探测';
-      validation.setFieldErrors({ mainUrl: msg }, null, true);
-      scheduleFocusFirstInvalidField(() => formRef.current);
-      return;
+    if (!editingCamera || draft.mainUrl.trim()) {
+      const mainCheck = validateRtspUrl(draft.mainUrl);
+      if (!mainCheck.valid) {
+        validation.setFieldErrors({ mainUrl: mainCheck.message }, null, true);
+        scheduleFocusFirstInvalidField(() => formRef.current);
+        return;
+      }
+    }
+    if (!draft.subCleared && draft.subUrl.trim()) {
+      const subCheck = validateRtspUrl(draft.subUrl);
+      if (!subCheck.valid) {
+        validation.setFieldErrors({ subUrl: subCheck.message }, null, true);
+        scheduleFocusFirstInvalidField(() => formRef.current);
+        return;
+      }
     }
     if (!runtimeCtx) {
       validation.setFormError('未获取到 NVR 服务上下文，无法发起探测');
@@ -425,11 +436,21 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
       scheduleFocusFirstInvalidField(() => formRef.current);
       return;
     }
-    if (!editingCamera && !draft.mainUrl.trim()) {
-      const msg = '请输入主码流 RTSP 地址';
-      validation.setFieldErrors({ mainUrl: msg }, null, true);
-      scheduleFocusFirstInvalidField(() => formRef.current);
-      return;
+    if (!editingCamera || draft.mainUrl.trim()) {
+      const mainCheck = validateRtspUrl(draft.mainUrl);
+      if (!mainCheck.valid) {
+        validation.setFieldErrors({ mainUrl: mainCheck.message }, null, true);
+        scheduleFocusFirstInvalidField(() => formRef.current);
+        return;
+      }
+    }
+    if (!draft.subCleared && draft.subUrl.trim()) {
+      const subCheck = validateRtspUrl(draft.subUrl);
+      if (!subCheck.valid) {
+        validation.setFieldErrors({ subUrl: subCheck.message }, null, true);
+        scheduleFocusFirstInvalidField(() => formRef.current);
+        return;
+      }
     }
     if (mainPolicy.requiresPasswordReentry && !draft.mainPassword) {
       const msg = '已更改主码流地址，请重新输入主码流 RTSP 密码';
@@ -994,6 +1015,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                       : '可选：rtsp://192.168.31.120:554/Streaming/Channels/102'
                   }
                   value={draft.subUrl}
+                  {...validation.getFieldAriaProps('subUrl', { errorId })}
                   onChange={(e) => {
                     setDraft((prev) => ({
                       ...prev,
@@ -1001,7 +1023,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                       subUrlDirty: true,
                       subCleared: false,
                     }));
-                    validation.clearFieldError();
+                    validation.clearFieldError('subUrl');
                   }}
                 />
               </div>

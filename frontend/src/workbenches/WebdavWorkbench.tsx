@@ -20,6 +20,7 @@ import {
   workbenchApiPost,
 } from '../lib/workbenchClient';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
+import { validateHttpUrl } from '../utils/formValidators';
 import {
   scheduleFocusFirstInvalidField,
   useFormValidation,
@@ -480,11 +481,13 @@ export const WebdavWorkbench: React.FC = () => {
       scheduleFocusFirstInvalidField(() => connFormRef.current);
       return;
     }
-    if (dav && !trimmedUrl) {
-      const msg = '请填写 WebDAV 服务地址。';
-      connValidation.setFieldErrors({ url: msg }, null, true);
-      scheduleFocusFirstInvalidField(() => connFormRef.current);
-      return;
+    if (dav) {
+      const urlCheck = validateHttpUrl(trimmedUrl);
+      if (!urlCheck.valid) {
+        connValidation.setFieldErrors({ url: urlCheck.message }, null, true);
+        scheduleFocusFirstInvalidField(() => connFormRef.current);
+        return;
+      }
     }
     if (!editingConn && oauth && !credential.trim()) {
       const msg = '请粘贴 rclone 授权配置。';

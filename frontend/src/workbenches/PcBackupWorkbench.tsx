@@ -17,6 +17,7 @@ import {
   useFormValidation,
 } from '../lib/useFormValidation';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
+import { validateHttpsUrl } from '../utils/formValidators';
 import {
   buildEndpointUrl,
   resolveWorkbenchRuntimeContext,
@@ -523,6 +524,7 @@ export const PcBackupWorkbench: React.FC = () => {
       return;
     }
     setPairingModalError(null);
+    pairingValidation.reset();
     setPairingModalOpen(false);
   };
 
@@ -531,10 +533,10 @@ export const PcBackupWorkbench: React.FC = () => {
       return;
     }
     pairingValidation.setFieldErrors({}, null, false);
-    if (!pairingNasUrl.trim()) {
-      const msg = `请填写电脑访问 NAS 的局域网 HTTPS 地址（例如 https://192.168.31.10:${lanTlsPort}）。`;
-      setPairingModalError(msg);
-      pairingValidation.setFieldErrors({ nasUrl: msg }, msg, true);
+    const urlCheck = validateHttpsUrl(pairingNasUrl);
+    if (!urlCheck.valid) {
+      setPairingModalError(urlCheck.message);
+      pairingValidation.setFieldErrors({ nasUrl: urlCheck.message }, urlCheck.message, true);
       scheduleFocusFirstInvalidField(() => pairingFormRef.current);
       return;
     }

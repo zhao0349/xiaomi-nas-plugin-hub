@@ -13,6 +13,7 @@ import { useNotificationCenter } from '../components/NotificationCenterProvider'
 import { ProgressBar } from '../components/ProgressBar';
 import { SegmentedControl } from '../components/SegmentedControl';
 import { copyTextToClipboard } from '../lib/clipboard';
+import { validateDownloadUri } from '../utils/formValidators';
 import {
   scheduleFocusFirstInvalidField,
   useFormValidation,
@@ -1335,6 +1336,18 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       );
       scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
       return;
+    }
+    for (let i = 0; i < uris.length; i += 1) {
+      const uriCheck = validateDownloadUri(uris[i]);
+      if (!uriCheck.valid) {
+        newTaskValidation.setFieldErrors(
+          { url: uris.length > 1 ? `第 ${i + 1} 条链接格式有误：${uriCheck.message}` : uriCheck.message },
+          null,
+          true,
+        );
+        scheduleFocusFirstInvalidField(() => newTaskFormRef.current);
+        return;
+      }
     }
     if (torrentSnapshot.length > MAX_DOWNLOAD_BATCH_ITEMS) {
       newTaskValidation.setFormError(`单次最多支持上传 ${MAX_DOWNLOAD_BATCH_ITEMS} 个 .torrent 种子文件。`);
