@@ -10,7 +10,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import Any, Iterable, Mapping
+from typing import Any
+from collections.abc import Iterable, Mapping
 
 from ledger import RebuildLedgerScope, rebuild_scope
 from paths import drive_smb_name_key
