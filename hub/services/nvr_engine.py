@@ -22,6 +22,7 @@ import stat
 import subprocess
 import threading
 import time
+from typing import Any
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 

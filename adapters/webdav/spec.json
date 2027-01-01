@@ -43,6 +43,53 @@
   "nginx": "xiaomi-webdav.conf",
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
+  "bridge": {
+    "socketPath": "/run/xiaomi-webdav/http.sock",
+    "sessionHeader": "X-Webdav-Session",
+    "sessionCookie": "xiaomi_webdav_session",
+    "projectionKey": "xmhubwebdav",
+    "projectionId": 11105,
+    "routeMaxBodyBytes": {
+      "/api/connections": 81920
+    }
+  },
+  "lifecycle": {
+    "bootRestoreBefore": true,
+    "cleanTargets": {
+      "config": [
+        "/data/backup/plugins/webdav/state"
+      ],
+      "all": []
+    },
+    "watermarkResetScope": "config"
+  },
+  "diagnostics": {
+    "unit": "xiaomi-webdav.service",
+    "persistentLog": true
+  },
+  "logging": {
+    "persistent": true
+  },
+  "verification": {
+    "forbiddenRuntimeFiles": [
+      "webdav-secrets.json",
+      "webdav-frpc.token"
+    ],
+    "pinnedBinaries": [
+      {
+        "specKey": "rcloneBinary",
+        "optionalFlag": "allow_missing_rclone",
+        "allowPrivateKeyPattern": true,
+        "allowHubPathPattern": true,
+        "missingLabel": "WebDAV"
+      },
+      {
+        "specKey": "frpcBinary",
+        "optionalFlag": "allow_missing_rclone",
+        "missingLabel": "WebDAV"
+      }
+    ]
+  },
   "registry": {
     "icon": "/icon/webdav-file-bridge.icon?v=0.2.8",
     "frontend": {

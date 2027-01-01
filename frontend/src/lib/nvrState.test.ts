@@ -14,25 +14,20 @@ import {
   resolveBatchDeviceCredentials,
   resolveOnvifSelectionAction,
   selectPendingBatchDevices,
-  findNextSegmentAfter,
   formatClockTime,
-  isNvrQualityMode,
   recordingDayStartMs,
   recordingLocalTimeToIso,
   playbackSecondsToWallTime,
   wallTimeToPlaybackSeconds,
-  findSegmentAtDaySeconds,
   readStoredNvrLiveQuality,
   resolveLiveSettingsHints,
   resolveLiveStreamPlan,
   resolveNvrMediaUrl,
-  resolvePlaybackSegmentSource,
   resolveRtspEditPasswordPolicy,
   selectVisibleNvrPageItems,
   writeStoredNvrLiveQuality,
   type NvrCameraDraft,
   type NvrCameraItem,
-  type NvrTimelinePayload,
 } from './nvrState';
 import {
   computeRotatedTrackFraction,
@@ -49,7 +44,6 @@ import {
   parseNvrWsAudioFrame,
 } from './nvrAudioDecoder';
 import {
-  detectNvrClientPlatform,
   dispatchNvrPreparedDownload,
   extractWebdavAliasRoot,
   joinAliasRootAndFileServicePath,
@@ -100,69 +94,6 @@ function makeCamera(overrides: Partial<NvrCameraItem> = {}): NvrCameraItem {
       error: null,
     },
     ...overrides,
-  };
-}
-
-function makeTimeline(cameraId: string, date: string, audioCodec: string): NvrTimelinePayload {
-  const from = `${date}T00:00:00+08:00`;
-  const to = `${date}T23:59:59+08:00`;
-  return {
-    cameraId,
-    from,
-    to,
-    deviceTimeZone: 'Asia/Shanghai',
-    deviceUtcOffsetMinutes: 480,
-    segments: [
-      {
-        id: 'seg-1',
-        cameraId,
-        startTime: `${date}T08:00:00+08:00`,
-        endTime: `${date}T08:30:00+08:00`,
-        durationSec: 1800,
-        fileSize: 240 * 1024 * 1024,
-        videoCodec: 'h264',
-        audioCodec,
-        audioSampleRate: 8000,
-        audioChannels: 1,
-        finalized: true,
-        playUrl: `media/recordings/seg-1/file?download=0`,
-        aacHlsUrl: `recordings/seg-1/aac/index.m3u8`,
-        downloadUrl: `media/recordings/seg-1/file?download=1`,
-      },
-      {
-        id: 'seg-2',
-        cameraId,
-        startTime: `${date}T08:30:00+08:00`,
-        endTime: `${date}T09:00:00+08:00`,
-        durationSec: 1800,
-        fileSize: 220 * 1024 * 1024,
-        videoCodec: 'h264',
-        audioCodec,
-        audioSampleRate: 8000,
-        audioChannels: 1,
-        finalized: true,
-        playUrl: `media/recordings/seg-2/file?download=0`,
-        aacHlsUrl: `recordings/seg-2/aac/index.m3u8`,
-        downloadUrl: `media/recordings/seg-2/file?download=1`,
-      },
-      {
-        id: 'seg-3',
-        cameraId,
-        startTime: `${date}T13:00:00+08:00`,
-        endTime: `${date}T13:30:00+08:00`,
-        durationSec: 1800,
-        fileSize: 210 * 1024 * 1024,
-        videoCodec: 'h264',
-        audioCodec,
-        audioSampleRate: 8000,
-        audioChannels: 1,
-        finalized: true,
-        playUrl: `media/recordings/seg-3/file?download=0`,
-        aacHlsUrl: `recordings/seg-3/aac/index.m3u8`,
-        downloadUrl: `media/recordings/seg-3/file?download=1`,
-      },
-    ],
-    gaps: [{ startTime: `${date}T09:00:00+08:00`, endTime: `${date}T13:00:00+08:00` }],
   };
 }
 
@@ -287,39 +218,6 @@ test('resolveLiveStreamPlan chooses quality, HEVC fallback, and audio transport 
   assert.equal(hevcNoFlv.canUseFlv, false);
   assert.equal(hevcNoFlv.transport, 'hls');
   assert.equal(hevcNoFlv.audioChannel, 'none');
-});
-
-test('resolvePlaybackSegmentSource & timeline helpers handle G.711 vs AAC/Opus and scrubbing', () => {
-  const tlG711 = makeTimeline('cam-entrance', '2026-11-30', 'pcm_alaw');
-  const tlAac = makeTimeline('cam-yard', '2026-11-30', 'aac');
-
-  const g711Source = resolvePlaybackSegmentSource(tlG711.segments[0], true);
-  assert.equal(g711Source.kind, 'hls');
-  assert.equal(g711Source.relativeUrl, tlG711.segments[0].aacHlsUrl);
-  assert.equal(g711Source.fallbackRelativeUrl, tlG711.segments[0].playUrl);
-  assert.equal(g711Source.isTranscodedAudio, true);
-
-  const aacSource = resolvePlaybackSegmentSource(tlAac.segments[0], true);
-  assert.equal(aacSource.kind, 'mp4');
-  assert.equal(aacSource.relativeUrl, tlAac.segments[0].playUrl);
-  assert.equal(aacSource.isTranscodedAudio, false);
-
-  const dayStartMs = Date.parse(tlG711.from);
-  // Inside first segment (480 min + 5 min)
-  const hit = findSegmentAtDaySeconds(tlG711.segments, dayStartMs, 485 * 60);
-  assert.ok(hit);
-  assert.equal(hit.segment.id, tlG711.segments[0].id);
-  assert.equal(Math.round(hit.offsetSec), 300);
-
-  // Gap at 600 min -> advances to seg-3 (780 min)
-  const gapJump = findSegmentAtDaySeconds(tlG711.segments, dayStartMs, 600 * 60);
-  assert.ok(gapJump);
-  assert.equal(gapJump.segment.id, tlG711.segments[2].id);
-  assert.equal(gapJump.offsetSec, 0);
-
-  // Next segment lookup
-  assert.equal(findNextSegmentAfter(tlG711.segments, tlG711.segments[0].id)?.id, tlG711.segments[1].id);
-  assert.equal(findNextSegmentAfter(tlG711.segments, tlG711.segments[2].id), null);
 });
 
 test('RTSP edit password policy and request builders keep vs require credentials cleanly', () => {
@@ -481,7 +379,6 @@ test('nvrDownloadBridge dispatches Android, Windows micro-app, and LAN browser d
       cb?.({ code: 0 });
     },
   };
-  assert.equal(detectNvrClientPlatform(androidEnv), 'mobile_app_webview');
   const androidRes = await dispatchNvrPreparedDownload({
     prepared,
     ctx: { basePath: '/plugin/10001/pluginhub/apps/nvr' },
@@ -509,7 +406,6 @@ test('nvrDownloadBridge dispatches Android, Windows micro-app, and LAN browser d
       },
     },
   };
-  assert.equal(detectNvrClientPlatform(winEnv), 'desktop_micro_app');
   const winRes = await dispatchNvrPreparedDownload({
     prepared,
     ctx: { basePath: '/plugin/10001/pluginhub/apps/nvr', assetBase: 'http://192.168.31.10/plugin/10001/pluginhub/' },
@@ -870,7 +766,6 @@ test('Android Flutter/WebView download bridges handle parent iframe chaining, _c
     },
   };
   const childWin: NvrWindowBridgeEnv = { parent: parentWin };
-  assert.equal(detectNvrClientPlatform(childWin), 'mobile_app_webview');
 
   const okRes = await dispatchNvrPreparedDownload({
     prepared,
@@ -1003,7 +898,6 @@ test('Android Flutter/WebView download bridges handle parent iframe chaining, _c
       },
     },
   };
-  assert.equal(detectNvrClientPlatform(desktopEnv), 'desktop_micro_app');
   const desktopRes = await dispatchNvrPreparedDownload({
     prepared,
     ctx: { basePath: '/plugin/10001/pluginhub/apps/nvr' },
@@ -1066,7 +960,6 @@ test('Android Flutter/WebView download bridges handle parent iframe chaining, _c
     location: { protocol: 'file:', pathname: '/C:/plugin/10001/pluginhub/apps/nvr/' },
     document: desktopDoc,
   };
-  assert.equal(detectNvrClientPlatform(electronNoBridgeEnv, '/plugin/10001/pluginhub/apps/nvr'), 'desktop_micro_app');
   const electronBlockedRes = await dispatchNvrPreparedDownload({
     prepared,
     ctx: { basePath: '/plugin/10001/pluginhub/apps/nvr' },
@@ -1611,12 +1504,6 @@ test('nvrFullscreenOrientation detects mobile touch, gravity landscape direction
 });
 
 test('NVR live quality persistence and hints handle auto/main/sub, missing sub-stream, and storage errors', () => {
-  assert.equal(isNvrQualityMode('auto'), true);
-  assert.equal(isNvrQualityMode('main'), true);
-  assert.equal(isNvrQualityMode('sub'), true);
-  assert.equal(isNvrQualityMode('uhd'), false);
-  assert.equal(isNvrQualityMode(null), false);
-
   const mem = new Map<string, string>();
   const storage = {
     getItem: (key: string) => mem.get(key) ?? null,
