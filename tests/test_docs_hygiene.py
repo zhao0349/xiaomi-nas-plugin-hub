@@ -113,3 +113,45 @@ class DocsHygieneTest(unittest.TestCase):
                     any(expected_msg in err for err in errors),
                     f"expected '{expected_msg}' in errors for {label}, got {errors}",
                 )
+
+    def test_markdown_links_code_labels_and_custom_anchors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_docs(root)
+            (root / "install.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            (root / "docs" / "GUIDE.md").write_text(
+                "# 指南\n\n"
+                "### 维护者发布 Hub、插件、SDK 或伴侣\n\n"
+                '<a id="custom-id"></a>\n'
+                '<a name="legacy-name"></a>\n'
+                '<h4 id="heading-id">自定义标题</h4>\n',
+                encoding="utf-8",
+            )
+            (root / "README.md").write_text(
+                "# Demo\n\n"
+                "- [install.sh](install.sh)\n"
+                "- [`install.sh`](install.sh)\n"
+                "- [维护者发布](docs/GUIDE.md#维护者发布-hub插件sdk-或伴侣)\n"
+                "- [id 锚点](docs/GUIDE.md#custom-id)\n"
+                "- [name 锚点](docs/GUIDE.md#legacy-name)\n"
+                "- [标题 id](docs/GUIDE.md#heading-id)\n"
+                "- `[ignored inline](absent.sh)`\n"
+                "```md\n[ignored fence](absent.sh#missing)\n```\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(check_docs_hygiene(root), [])
+
+            (root / "README.md").write_text(
+                "# Demo\n\n"
+                "- [install.sh](absent.sh)\n"
+                "- [`install.sh`](absent.sh)\n"
+                "- [broken same](#missing-heading)\n"
+                "- [broken cross](docs/GUIDE.md#旧标题锚点)\n",
+                encoding="utf-8",
+            )
+            errors = check_docs_hygiene(root)
+            self.assertEqual(len(errors), 4, f"expected 4 link/anchor errors, got {errors}")
+            self.assertTrue(any("README.md:3:" in err and "absent.sh" in err for err in errors), errors)
+            self.assertTrue(any("README.md:4:" in err and "absent.sh" in err for err in errors), errors)
+            self.assertTrue(any("README.md:5:" in err and "#missing-heading" in err for err in errors), errors)
+            self.assertTrue(any("README.md:6:" in err and "#旧标题锚点" in err for err in errors), errors)

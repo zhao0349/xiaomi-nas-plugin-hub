@@ -7,16 +7,20 @@ import argparse
 import http.client
 import importlib.util
 import json
+import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import urllib.parse
 import urllib.request
 import zipfile
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -299,7 +303,28 @@ AUDIT_PROBE_JS = r"""
   const contrastRatio = (c1, c2) => (Math.max(lum(c1), lum(c2)) + 0.05) / (Math.min(lum(c1), lum(c2)) + 0.05);
   const effectiveBg = (el) => {
     const layers = []; let cur = el;
-    while (cur && cur.nodeType === 1) { const bg = parseRgba(getComputedStyle(cur).backgroundColor); if (bg[3] > 0) layers.push(bg); if (bg[3] >= 0.999) break; cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null; }
+    const segItem = el.closest && el.closest('.hg-segmented-item.is-selected, .hg-segmented-item.is-active, .hg-segmented-btn.is-selected, .hg-segmented-btn.is-active');
+    const segGroup = segItem && segItem.closest('.hg-segmented.has-sliding-thumb, .hg-segmented-group.has-sliding-thumb');
+    const thumb = segGroup && segGroup.querySelector(':scope > .hg-sliding-thumb');
+    const thumbBg = thumb ? parseRgba(getComputedStyle(thumb).backgroundColor) : null;
+    const nvrDateBtn = el.closest && el.closest('.hg-nvr-dates-rail button[aria-pressed="true"]');
+    const nvrDateBefore = nvrDateBtn ? getComputedStyle(nvrDateBtn, '::before') : null;
+    const nvrDateBg = (nvrDateBefore && nvrDateBefore.content !== 'none' && nvrDateBefore.display !== 'none' && nvrDateBefore.visibility !== 'hidden')
+      ? parseRgba(nvrDateBefore.backgroundColor) : null;
+    while (cur && cur.nodeType === 1) {
+      if (cur === nvrDateBtn && nvrDateBg && nvrDateBg[3] > 0) {
+        layers.push(nvrDateBg);
+        if (nvrDateBg[3] >= 0.999) break;
+      }
+      const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+      if (bg[3] > 0) layers.push(bg);
+      if (bg[3] >= 0.999) break;
+      if (cur === segItem && thumbBg && thumbBg[3] > 0) {
+        layers.push(thumbBg);
+        if (thumbBg[3] >= 0.999) break;
+      }
+      cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+    }
     const rootBg = parseRgba(getComputedStyle((el.ownerDocument && el.ownerDocument.body) || document.body).backgroundColor);
     let acc = rootBg[3] > 0 ? rootBg : [242,245,249,1];
     for (let i = layers.length - 1; i >= 0; i--) acc = blend(layers[i], acc);
@@ -329,7 +354,7 @@ AUDIT_PROBE_JS = r"""
       if (el.tagName === 'BUTTON' && getComputedStyle(el).overflowX === 'hidden' && el.scrollWidth > el.clientWidth + 2) clippedButtons.push({ text: el.textContent?.trim().slice(0, 40) });
     }
     for (const dlg of root.querySelectorAll('[role="dialog"]')) { if (isVisible(dlg) && dlg.getAttribute('aria-modal') !== 'true') unlabeledControls.push({ tag: 'dialog-missing-aria-modal' }); }
-    for (const sel of ['.hg-brand-title', '.hg-plugin-title', '.hg-plugin-summary', '.hg-status-label', '.hg-dm-card-label', '.hg-dm-card-sub', '.hg-dm-status-pill', '.hg-field-label', '.hg-btn', '.hg-official-normal-label', '.hg-official-count-btn', '.hg-official-abnormal-pill']) {
+    for (const sel of ['.hg-brand-title', '.hg-plugin-title', '.hg-plugin-summary', '.hg-status-label', '.hg-dm-card-label', '.hg-dm-card-sub', '.hg-dm-status-pill', '.hg-field-label', '.hg-btn', '.hg-official-normal-label', '.hg-official-count-btn', '.hg-official-abnormal-pill', '.hg-segmented-item.is-selected .hg-segmented-count', '.hg-chart-readout-val', '.hg-nvr-dates-rail button[aria-pressed=true]']) {
       const n = root.querySelector(sel); if (!n || !isVisible(n)) continue;
       const bg = effectiveBg(n), fg = blend(parseRgba(getComputedStyle(n).color), bg), fs = parseFloat(getComputedStyle(n).fontSize || '14');
       const ratio = Number(contrastRatio(fg, bg).toFixed(2)), minRatio = fs >= 18 ? 3.0 : 4.5;
@@ -442,6 +467,17 @@ AUDIT_PROBE_JS = r"""
     if (authCard && isBoxRendered(authCard)) {
       const ar = authCard.getBoundingClientRect();
       innerChecks.lanAuthCard = { width: Number(ar.width.toFixed(2)) };
+    }
+    const nad = root.querySelector('.hg-nvr-dates-rail button[aria-pressed="true"]');
+    if (nad && isVisible(nad)) {
+      const nr = nad.getBoundingClientRect();
+      const nbg = effectiveBg(nad), nfg = blend(parseRgba(getComputedStyle(nad).color), nbg);
+      innerChecks.nvrActiveDate = {
+        visible: true,
+        width: Number(nr.width.toFixed(1)),
+        height: Number(nr.height.toFixed(1)),
+        ratio: Number(contrastRatio(nfg, nbg).toFixed(2)),
+      };
     }
   }
   return { htmlLang: document.documentElement.lang, innerWidth: window.innerWidth, scrollWidth: document.documentElement.scrollWidth, horizontalOverflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth), unlabeledControls, clippedButtons, contrastWarnings, innerChecks };
@@ -571,7 +607,85 @@ def validate_expected_inner_checks(captures: list[dict[str, Any]]) -> list[str]:
         cw_val = card.get("width") if isinstance(card, dict) else None
         if not isinstance(cw_val, (int, float)) or abs(float(cw_val) - 440.0) > 1.0:
             failures.append(f"{auth_screen}: invalid lanAuthCard ({card})")
+    for nvr_screen in ("15a_desktop_chromium_nvr_playback_dark", "16a_mobile_chromium_nvr_playback_light"):
+        if (ni := get_inner(nvr_screen)) is None:
+            continue
+        nad = ni.get("nvrActiveDate")
+        ratio = nad.get("ratio") if isinstance(nad, dict) else None
+        if (
+            not isinstance(nad, dict)
+            or not nad.get("visible")
+            or float(nad.get("width", 0)) <= 0
+            or float(nad.get("height", 0)) <= 0
+            or not isinstance(ratio, (int, float))
+            or float(ratio) < 4.5
+        ):
+            failures.append(f"{nvr_screen}: invalid nvrActiveDate ({nad})")
     return failures
+
+
+def _seed_nvr_playback_fixture(nvr_engine: ManagedNvrEngine, library: Path) -> None:
+    """Seed one camera, one indexed recording, and a running engine stub so playback date rail renders."""
+    cam_id = "cam-smoke"
+    stream_ref = "stream-smoke"
+    cam_dir = library / cam_id
+    cam_dir.mkdir(parents=True, exist_ok=True)
+    rec_file = cam_dir / "sample.mp4"
+    rec_file.write_bytes(b"\x00" * 64)
+    now_utc = datetime.now(timezone.utc).replace(microsecond=0)
+    start_dt = now_utc - timedelta(hours=1)
+    end_dt = now_utc - timedelta(minutes=30)
+    with nvr_engine.lock:
+        nvr_engine.secrets.setdefault("streams", {})[stream_ref] = {
+            "main": {"url": "rtsp://127.0.0.1:554/main", "username": "", "password": ""},
+            "sub": {"url": "rtsp://127.0.0.1:554/sub", "username": "", "password": ""},
+        }
+        nvr_engine.config["cameras"][cam_id] = {
+            "id": cam_id,
+            "name": "玄关门口",
+            "enabled": True,
+            "recordingEnabled": True,
+            "audioEnabled": True,
+            "streamRef": stream_ref,
+            "probed": None,
+            "recordingMode": "continuous",
+            "motionSensitivity": "medium",
+            "recordingRules": [],
+        }
+        nvr_engine._storage_cache = None
+        nvr_engine._live_cache = None
+        db_path = nvr_engine.database_path
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS recordings("
+            "id TEXT PRIMARY KEY,camera_id TEXT,file_path TEXT,format TEXT,"
+            "started_at TEXT,ended_at TEXT,duration REAL,file_size INTEGER)"
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO recordings(id,camera_id,file_path,format,started_at,ended_at,duration,file_size)"
+            " VALUES(?,?,?,?,?,?,?,?)",
+            (
+                "rec-smoke-1",
+                cam_id,
+                str(rec_file),
+                "h264",
+                start_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                end_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                1800.0,
+                rec_file.stat().st_size,
+            ),
+        )
+        db.commit()
+    nvr_engine.process = types.SimpleNamespace(
+        pid=os.getpid(),
+        poll=lambda: None,
+        terminate=lambda: None,
+        wait=lambda timeout=None: 0,
+        kill=lambda: None,
+    )
+    nvr_engine.started = time.monotonic()
+    nvr_engine._alive = lambda: True  # type: ignore[method-assign]
+    nvr_engine._live_summary = lambda _pid: ({cam_id: {"online": True, "recording": True}}, True)  # type: ignore[method-assign]
 
 
 def verify_lan_diagnostics_zip(cdp: CDPClient, origin: str, directory: Path, wait_u) -> None:
@@ -1584,10 +1698,24 @@ def run_walkthrough(output_dir: Path) -> dict[str, Any]:
               return inputs.length >= 6 && inputs.every((el) => { const r = el.getBoundingClientRect(); return r.width >= 24 && r.height >= 24; });
             })()"""))
 
+            _seed_nvr_playback_fixture(nvr_engine, library)
+            nav(app_url("nvr"), "[data-testid='nvr-workbench']"); set_theme("dark")
+            cdp.eval_js("document.querySelector('[data-testid=\"nvr-tab-playback\"]')?.click()")
+            nvr_playback_dark_ok = wait_u(
+                "Boolean(document.querySelector('[data-testid=\"nvr-playback-view\"] .hg-nvr-dates-rail button[aria-pressed=\"true\"]'))",
+                6.0,
+            )
+            snap("15a_desktop_chromium_nvr_playback_dark", "desktop_chromium", full=True)
+
             set_env(390, 844, 3.0, True, "light")
             nav(app_url("nvr"), "[data-testid='nvr-workbench']"); set_theme("light")
             cdp.eval_js("document.querySelector('[data-testid=\"nvr-tab-playback\"]')?.click()")
-            nvr_playback_ok = wait_u("Boolean(document.querySelector('[data-testid=\"nvr-playback-view\"]'))", 5.0)
+            nvr_playback_light_ok = wait_u(
+                "Boolean(document.querySelector('[data-testid=\"nvr-playback-view\"] .hg-nvr-dates-rail button[aria-pressed=\"true\"]'))",
+                6.0,
+            )
+            snap("16a_mobile_chromium_nvr_playback_light", "mobile_chromium", full=True)
+            nvr_playback_ok = bool(nvr_playback_dark_ok and nvr_playback_light_ok)
             cdp.eval_js("document.querySelector('[data-testid=\"nvr-tab-cameras\"]')?.click()")
             nvr_cameras_ok = wait_u("Boolean(document.querySelector('[data-testid=\"nvr-cameras-view\"]'))", 5.0)
             snap("16_mobile_chromium_nvr_cameras_light", "mobile_chromium", full=True)
