@@ -162,7 +162,7 @@ def _checked_path(sandbox: DataPoolSandbox, root: Path, logical_root: str, rel: 
 
 
 class _DirSmbIndex:
-    """Per-run write-through directory SMB alias index scoped to one apply_validated_root call."""
+    """Per-run read-only directory SMB alias index scoped to one apply_validated_root call."""
 
     __slots__ = ("_dirs", "_keys")
 
@@ -184,12 +184,17 @@ class _DirSmbIndex:
         self._dirs.pop(directory, None)
 
     def ensure_fresh(
-        self, directory: Path, *, stamp: tuple[int, ...] | None = None,
+        self,
+        directory: Path,
+        *,
+        stamp: tuple[int, ...] | None = None,
+        force_refresh: bool = False,
     ) -> dict[str, set[str]]:
         current_stamp = _stamp(directory.lstat()) if stamp is None else stamp
-        cached = self._dirs.get(directory)
-        if cached is not None and cached[0] == current_stamp:
-            return cached[1]
+        if not force_refresh:
+            cached = self._dirs.get(directory)
+            if cached is not None and cached[0] == current_stamp:
+                return cached[1]
         self._dirs.pop(directory, None)
         names_by_key: dict[str, set[str]] = {}
         with os.scandir(directory) as iterator:
@@ -209,60 +214,21 @@ class _DirSmbIndex:
         segment: str,
         *,
         stamp: tuple[int, ...] | None = None,
+        force_refresh: bool = False,
         message: str,
         code: str = "REBUILD_FAILED",
     ) -> None:
-        names_by_key = self.ensure_fresh(directory, stamp=stamp)
+        names_by_key = self.ensure_fresh(directory, stamp=stamp, force_refresh=force_refresh)
         if self.has_alias(names_by_key, segment):
             raise RebuildError(message, code=code)
 
-    def capture_stamp(self, directory: Path) -> tuple[int, ...] | None:
-        if directory not in self._dirs:
-            return None
-        try:
-            return _stamp(directory.lstat())
-        except OSError:
-            self._dirs.pop(directory, None)
-            return None
-
-    def record_add(self, directory: Path, name: str, pre_stamp: tuple[int, ...] | None) -> None:
-        cached = self._dirs.get(directory)
-        if cached is None:
-            return
-        if pre_stamp is None or cached[0] != pre_stamp:
-            self._dirs.pop(directory, None)
-            return
-        try:
-            post_stamp = _stamp(directory.lstat())
-        except OSError:
-            self._dirs.pop(directory, None)
-            return
-        cached[1].setdefault(self.key_of(name), set()).add(name)
-        self._dirs[directory] = (post_stamp, cached[1])
-
-    def record_remove(self, directory: Path, name: str, pre_stamp: tuple[int, ...] | None) -> None:
-        cached = self._dirs.get(directory)
-        if cached is None:
-            return
-        if pre_stamp is None or cached[0] != pre_stamp:
-            self._dirs.pop(directory, None)
-            return
-        try:
-            post_stamp = _stamp(directory.lstat())
-        except OSError:
-            self._dirs.pop(directory, None)
-            return
-        key = self.key_of(name)
-        matches = cached[1].get(key)
-        if matches is not None:
-            matches.discard(name)
-            if not matches:
-                cached[1].pop(key, None)
-        self._dirs[directory] = (post_stamp, cached[1])
-
 
 def _check_root_aliases(
-    sandbox: DataPoolSandbox, root: Path, *, dir_index: _DirSmbIndex | None = None,
+    sandbox: DataPoolSandbox,
+    root: Path,
+    *,
+    dir_index: _DirSmbIndex | None = None,
+    force_refresh: bool = False,
 ) -> None:
     parent = sandbox.data_root
     for segment in root.relative_to(parent).parts:
@@ -271,6 +237,7 @@ def _check_root_aliases(
                 dir_index.require_no_alias(
                     parent,
                     segment,
+                    force_refresh=force_refresh,
                     message="SMB-equivalent root path has different physical spelling",
                 )
             else:
@@ -738,14 +705,13 @@ def apply_validated_root(
             else:
                 if plan.host_root.exists() or plan.host_root.is_symlink():
                     raise RebuildError("root appeared since scan", code="REBUILD_CHANGED")
-                ancestors: list[tuple[Path, str, tuple[int, ...] | None]] = []
-                ancestor = sandbox.data_root
-                for segment in plan.host_root.relative_to(sandbox.data_root).parts:
-                    ancestors.append((ancestor, segment, dir_index.capture_stamp(ancestor)))
-                    ancestor = ancestor / segment
-                sandbox.ensure_host_dir(plan.logical_root)
-                for ancestor, segment, pre_stamp in ancestors:
-                    dir_index.record_add(ancestor, segment, pre_stamp)
+                try:
+                    sandbox.ensure_host_dir(plan.logical_root)
+                finally:
+                    ancestor = sandbox.data_root
+                    for segment in plan.host_root.relative_to(sandbox.data_root).parts:
+                        dir_index.invalidate(ancestor)
+                        ancestor = ancestor / segment
                 parents[""] = _stamp(plan.host_root.lstat())
         path_parts = rel.split("/")[:-1]
         for n in range(1, len(path_parts) + 1):
@@ -756,9 +722,10 @@ def apply_validated_root(
                 sandbox, plan, part, None, parents, cancel_event=cancel_event, dir_index=dir_index,
             )
             path = _checked_path(sandbox, plan.host_root, plan.logical_root, part)
-            pre_stamp = dir_index.capture_stamp(path.parent)
-            sandbox.ensure_host_dir(plan.logical_root + "/" + part, validate_new_segments=False)
-            dir_index.record_add(path.parent, path.name, pre_stamp)
+            try:
+                sandbox.ensure_host_dir(plan.logical_root + "/" + part, validate_new_segments=False)
+            finally:
+                dir_index.invalidate(path.parent)
             parents[part] = _stamp(path.lstat())
 
     @contextmanager
@@ -773,9 +740,10 @@ def apply_validated_root(
                     sandbox, plan, rel, expected, parents, cancel_event=cancel_event, dir_index=dir_index,
                 )
                 owner_ids = sandbox.data_owner_ids()
-                pre_stamp = dir_index.capture_stamp(target.parent)
-                staging_dir = _ensure_staging_dir(target.parent, owner_ids)
-                dir_index.record_add(target.parent, staging_dir.name, pre_stamp)
+                try:
+                    staging_dir = _ensure_staging_dir(target.parent, owner_ids)
+                finally:
+                    dir_index.invalidate(target.parent)
                 fd, name = tempfile.mkstemp(prefix=".xmhub-rebuild-", suffix=".drive.tmp", dir=staging_dir)
                 staged = Path(name)
                 with os.fdopen(fd, "wb") as output:
@@ -798,9 +766,10 @@ def apply_validated_root(
                     sandbox, plan, rel, expected, parents, cancel_event=cancel_event, dir_index=dir_index,
                 )
                 before = _stat_entry(staged, rel)
-                pre_stamp = dir_index.capture_stamp(target.parent)
-                _publish_verified_file(staged, target, owner_ids, cancel_event, overwrite=expected is not None)
-                dir_index.record_add(target.parent, target.name, pre_stamp)
+                try:
+                    _publish_verified_file(staged, target, owner_ids, cancel_event, overwrite=expected is not None)
+                finally:
+                    dir_index.invalidate(target.parent)
                 written = _stat_entry(target, rel)
                 # Rename publishes the existing verified inode; the NAS fallback
                 # copies to a new inode and must still verify that copied content.
@@ -817,13 +786,12 @@ def apply_validated_root(
             if staged is not None:
                 staged.unlink(missing_ok=True)
             if staging_dir is not None:
-                pre_stamp = dir_index.capture_stamp(staging_dir.parent)
                 try:
                     staging_dir.rmdir()
                 except OSError:
                     pass
-                else:
-                    dir_index.record_remove(staging_dir.parent, staging_dir.name, pre_stamp)
+                finally:
+                    dir_index.invalidate(staging_dir.parent)
 
     # Plan derived destinations before writing even the first unrelated file.
     # Reserve *all* required archive directories before assigning any file name.
@@ -958,9 +926,10 @@ def apply_validated_root(
                     sandbox, plan, rel, None, parents, cancel_event=cancel_event, dir_index=dir_index,
                 )
                 path = _checked_path(sandbox, plan.host_root, plan.logical_root, rel)
-                pre_stamp = dir_index.capture_stamp(path.parent)
-                sandbox.ensure_host_dir(plan.logical_root + "/" + rel, validate_new_segments=False)
-                dir_index.record_add(path.parent, path.name, pre_stamp)
+                try:
+                    sandbox.ensure_host_dir(plan.logical_root + "/" + rel, validate_new_segments=False)
+                finally:
+                    dir_index.invalidate(path.parent)
                 parents[rel] = _stamp(path.lstat())
             continue
         if action == "identical":
@@ -1053,7 +1022,7 @@ def apply_validated_root(
     if verified:
         if cancel_event is not None and cancel_event.is_set():
             raise RebuildError("rebuild cancelled", code="REBUILD_CANCELLED")
-        _check_root_aliases(sandbox, plan.host_root, dir_index=dir_index)
+        _check_root_aliases(sandbox, plan.host_root, dir_index=dir_index, force_refresh=True)
         checked_parents: dict[str, dict[str, set[str]]] = {}
         checked_dir_aliases: set[str] = set()
         for item in verified:
@@ -1065,7 +1034,9 @@ def apply_validated_root(
                     parent_stamp = _stamp(parent.lstat())
                     if parent_rel not in parents or parent_stamp[:3] != parents[parent_rel][:3]:
                         raise RebuildError("parent directory changed since confirmation", code="REBUILD_CHANGED")
-                    checked_parents[parent_rel] = dir_index.ensure_fresh(parent, stamp=parent_stamp)
+                    checked_parents[parent_rel] = dir_index.ensure_fresh(
+                        parent, stamp=parent_stamp, force_refresh=True,
+                    )
                 if n < len(parts) - 1:
                     child_rel = "/".join(parts[:n + 1])
                     if child_rel not in checked_dir_aliases:

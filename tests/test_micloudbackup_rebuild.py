@@ -757,17 +757,30 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
                 plan = self.plan(manifest)
                 self.assertTrue(plan.complete, plan.issues)
 
-                with mock.patch("os.scandir", wraps=os.scandir) as scandir, \
+                scanned_dirs: list[Path] = []
+                real_scandir = os.scandir
+
+                def tracking_scandir(path="."):
+                    scanned_dirs.append(Path(path))
+                    return real_scandir(path)
+
+                with mock.patch("os.scandir", side_effect=tracking_scandir) as scandir, \
                      mock.patch.object(rebuild, "drive_smb_name_key", wraps=rebuild.drive_smb_name_key) as smb_key:
                     result = self.apply(plan)
 
                 self.assertEqual(len(result.verified), count)
-                self.assertLessEqual(scandir.call_count, 5)
                 self.assertLess(smb_key.call_count, count * 2)
-                if mode == "cloud_only":
-                    self.assertEqual(len(self.fetches), count)
-                else:
+                if mode == "identical":
+                    # Read-only reuse: 3 dirs scanned once in loop + 3 forced fresh scans in final recheck.
+                    self.assertEqual(scandir.call_count, 6)
                     self.assertEqual(self.fetches, [])
+                else:
+                    # Write path: read-only ancestors stay cached (constant scans), while the mutated
+                    # album directory rescans after writes instead of stamping an incomplete cache.
+                    self.assertEqual(len(self.fetches), count)
+                    self.assertEqual(scanned_dirs.count(self.data), 2)
+                    self.assertLessEqual(scanned_dirs.count(self.backup), 3)
+                    self.assertGreaterEqual(scanned_dirs.count(self.backup / "旅行相册"), count)
 
     def test_mid_run_external_smb_alias_raises_rebuild_changed(self) -> None:
         # 1. Alias injected mid-loop during identical run is caught before verifying next file.
@@ -828,32 +841,79 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "REBUILD_CHANGED")
 
-    def test_write_through_index_does_not_mask_pre_mutation_external_alias(self) -> None:
-        self.backup = self.data / "pre-mutation-guard"
+    def test_dir_index_does_not_mask_concurrent_external_write_during_publish(self) -> None:
+        # Direct unit check: after populating the cache, a local write plus a concurrent
+        # external file (notes.txt) followed by invalidate() must return both entries.
+        scratch = self.data / "concurrent-scratch"
+        scratch.mkdir()
+        index = rebuild._DirSmbIndex()
+        self.assertEqual(index.ensure_fresh(scratch), {})
+        (scratch / "photo.jpg").write_bytes(b"photo")
+        (scratch / "notes.txt").write_bytes(b"notes")
+        index.invalidate(scratch)
+        refreshed = index.ensure_fresh(scratch)
+        all_names = {name for names in refreshed.values() for name in names}
+        self.assertEqual(all_names, {"photo.jpg", "notes.txt"})
+
+        # End-to-end check: an external alias created during _publish_verified_file
+        # (between pre-publish validation and post-publish stat) is not masked.
+        self.backup = self.data / "concurrent-publish"
         self.backup.mkdir()
-        self.logical = "/nas/pool0/u100/data/pre-mutation-guard"
+        self.logical = "/nas/pool0/u100/data/concurrent-publish"
         plan = self.plan([self.cloud("a", "album/a.jpg", b"a"), self.cloud("b", "album/b.jpg", b"b")])
         self.assertTrue(plan.complete, plan.issues)
 
-        real_stat_entry = rebuild._stat_entry
-        staged_stats = 0
+        real_publish = rebuild._publish_verified_file
         injected = False
 
-        def stat_and_inject_before_publish(path: Path, rel: str):
-            nonlocal staged_stats, injected
-            result = real_stat_entry(path, rel)
-            # Trigger on the second staged stat (inside publish(), after _validate_destination
-            # and right before capture_stamp + _publish_verified_file).
-            if rel == "album/a.jpg" and path.parent.name == rebuild.TEMP_STAGING_DIR_NAME:
-                staged_stats += 1
-                if staged_stats == 2 and not injected:
-                    injected = True
-                    (self.backup / "album" / "B.JPG").write_bytes(b"external")
-            return result
+        def publish_with_concurrent_alias(staged: Path, target: Path, *args, **kwargs):
+            nonlocal injected
+            real_publish(staged, target, *args, **kwargs)
+            if target.name == "a.jpg" and not injected:
+                injected = True
+                (target.parent / "B.JPG").write_bytes(b"external")
 
-        with mock.patch.object(rebuild, "_stat_entry", side_effect=stat_and_inject_before_publish), \
+        with mock.patch.object(rebuild, "_publish_verified_file", side_effect=publish_with_concurrent_alias), \
              self.assertRaises(rebuild.RebuildError) as ctx:
             self.apply(plan)
+        self.assertTrue(injected)
+        self.assertEqual(ctx.exception.code, "REBUILD_CHANGED")
+
+    def test_final_recheck_forces_fresh_scan_per_parent_directory(self) -> None:
+        self.backup = self.data / "forced-recheck"
+        self.backup.mkdir()
+        self.logical = "/nas/pool0/u100/data/forced-recheck"
+        album_dir = self.backup / "album"
+        self.local("album/a.jpg", b"a")
+        self.local("album/b.jpg", b"b")
+        plan = self.plan([self.cloud("a", "album/a.jpg", b"a"), self.cloud("b", "album/b.jpg", b"b")])
+        self.assertTrue(plan.complete, plan.issues)
+
+        # Even if directory lstat stamp is unchanged (e.g. coarse mtime granularity),
+        # final recheck must still force a fresh os.scandir and catch the alias.
+        real_stamp = rebuild._stamp
+        frozen_album_stamp = real_stamp(album_dir.lstat())
+        injected = False
+
+        def inject_on_last(items) -> None:
+            nonlocal injected
+            self.remember(items)
+            if items and items[0].item_id == "b" and not injected:
+                injected = True
+                (album_dir / "A.JPG").write_bytes(b"external")
+
+        def stamp_with_frozen_album(st):
+            s = real_stamp(st)
+            if s[:2] == frozen_album_stamp[:2]:
+                return frozen_album_stamp
+            return s
+
+        with mock.patch.object(rebuild, "_stamp", side_effect=stamp_with_frozen_album), \
+             self.assertRaises(rebuild.RebuildError) as ctx:
+            rebuild.apply_validated_root(
+                self.sandbox, plan, decisions={}, fetch=self.fetch,
+                check_ownership=self.check_owner, record_verified=inject_on_last,
+            )
         self.assertTrue(injected)
         self.assertEqual(ctx.exception.code, "REBUILD_CHANGED")
 
