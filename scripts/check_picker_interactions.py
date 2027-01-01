@@ -46,21 +46,6 @@ import { WorkbenchShell } from './frontend/src/workbenches/WorkbenchShell';
 import css from './adapters/micloudbackup/ui/styles.css';
 const root = location.pathname.endsWith('shadow.html') ? document.body.attachShadow({mode:'open'}) : document.body;
 root.appendChild(document.createElement('style')).textContent = css;
-// Test-only timer acceleration shim: compress 1000-2500ms polling delays while
-// preserving relative ordering, native timer IDs for clearTimeout, and AbortSignal cancellation.
-const rawSetTimeout = window.setTimeout.bind(window);
-const rawClearTimeout = window.clearTimeout.bind(window);
-window.__rawSetTimeout = rawSetTimeout;
-window.__rawClearTimeout = rawClearTimeout;
-window.__fastTimers = true;
-window.setTimeout = (fn, delay, ...args) => {
-  const d = Number(delay);
-  const effective =
-    window.__fastTimers && Number.isFinite(d) && d >= 1000 && d <= 2500
-      ? Math.min(25, Math.max(10, Math.round(d / 100)))
-      : delay;
-  return rawSetTimeout(fn, effective, ...args);
-};
 window.__waitFor = (predicate, timeoutMs) => new Promise((resolve, reject) => {
   const evalCond = () => {
     const r = document.body?.shadowRoot || document;
@@ -85,7 +70,7 @@ window.__waitFor = (predicate, timeoutMs) => new Promise((resolve, reject) => {
     shadowObserver.disconnect();
     document.removeEventListener('focusin', check, true);
     if (rafId) cancelAnimationFrame(rafId);
-    rawClearTimeout(timerId);
+    clearTimeout(timerId);
   };
   const attachShadowObserver = () => {
     const sr = document.body?.shadowRoot;
@@ -117,7 +102,7 @@ window.__waitFor = (predicate, timeoutMs) => new Promise((resolve, reject) => {
     if (!done) rafId = requestAnimationFrame(tick);
   };
   rafId = requestAnimationFrame(tick);
-  const timerId = rawSetTimeout(() => {
+  const timerId = setTimeout(() => {
     if (done) return;
     check();
     if (!done) { cleanup(); resolve(false); }
@@ -365,8 +350,8 @@ def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
         return f'q({json.dumps(selector)})'
 
     def focus(selector):
-        sel = json.dumps(selector)
-        wait(f'(() => {{ const el = q({sel}); if (!el) return false; if (r.activeElement !== el) el.focus(); return r.activeElement === el; }})()')
+        js(f'{select(selector)}.focus()')
+        wait(f'!!{select(selector)} && r.activeElement === {select(selector)}')
 
     def check_focus(selector):
         wait(f'!!{select(selector)} && r.activeElement === {select(selector)}')
@@ -480,8 +465,7 @@ def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
 
         # Copy-path button must keep a full accessible name with action verb before and
         # after click at both 360px (label visible) and 359px (label hidden via CSS).
-        # Pause fast timers so the 2000ms copied-state reset does not race with AX tree inspection.
-        js("""(window.__fastTimers=false, Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
+        js("""(Object.defineProperty(navigator,'clipboard',{configurable:true,value:{
               writeText:()=>Promise.resolve()
             }}), true)""")
         for width, expect_hidden in ((360, False), (359, True)):
@@ -506,7 +490,6 @@ def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
                 assert after_name.startswith(visible_after), f'{filename}@{width}px copied label mismatch: {visible_after!r} vs {after_name!r}'
             js("q('[data-testid=folder-browser-close]').click()")
             wait("!q('[data-testid=folder-browser-dialog]')")
-        js("window.__fastTimers=true")
         cdp.call('Emulation.setDeviceMetricsOverride', {
             'width': 390, 'height': 844, 'deviceScaleFactor': 1, 'mobile': True,
         })
@@ -630,10 +613,8 @@ def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
             # checks Chromium's scroll snap behavior.
             assert js(f"""new Promise(resolve => {{
               const el={select(column)};
-              const rawSet=window.__rawSetTimeout || window.setTimeout.bind(window);
-              const rawClear=window.__rawClearTimeout || window.clearTimeout.bind(window);
-              const timeout=rawSet(()=>resolve(false),3000);
-              el.addEventListener('scrollend',()=>{{rawClear(timeout);resolve(true)}},{{once:true}});
+              const timeout=setTimeout(()=>resolve(false),3000);
+              el.addEventListener('scrollend',()=>{{clearTimeout(timeout);resolve(true)}},{{once:true}});
               el.scrollTop={top};
             }})"""), 'wheel did not settle'
 
@@ -649,31 +630,8 @@ def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
             r.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key,bubbles:true,cancelable:true}));
             await Promise.resolve();
         } })()""")
-        # Native smooth scrolling (if started) may begin on the next frame; settle after
-        # animation frames or native scrollend, bounded by a 500ms fallback timeout.
-        js(f"""new Promise(resolve => {{
-          const el = {select(wheel)};
-          const rawSet = window.__rawSetTimeout || window.setTimeout.bind(window);
-          const rawClear = window.__rawClearTimeout || window.clearTimeout.bind(window);
-          let settled = false;
-          let scrolled = false;
-          const finish = () => {{
-            if (settled) return;
-            settled = true;
-            el.removeEventListener('scroll', onScroll);
-            el.removeEventListener('scrollend', onScrollEnd);
-            rawClear(fallback);
-            resolve(true);
-          }};
-          const onScroll = () => {{ scrolled = true; }};
-          const onScrollEnd = () => finish();
-          el.addEventListener('scroll', onScroll, {{passive: true}});
-          el.addEventListener('scrollend', onScrollEnd, {{once: true}});
-          const fallback = rawSet(finish, 500);
-          requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(() => {{
-            if (!scrolled) finish();
-          }})));
-        }})""")
+        # Native smooth scrolling (if started) may begin on the next frame.
+        js("new Promise(resolve=>setTimeout(resolve,500))")
         wait(f'{selected}.textContent.trim() === "C" && {select(wheel)}.scrollTop === {2 * height} && '
              f'{log}.endsWith("AC")')
         disabled = '[role=listbox][aria-label=disabled]'
