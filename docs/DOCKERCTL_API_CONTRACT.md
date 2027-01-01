@@ -15,7 +15,7 @@
 | GET `/api/images` | 可选查询 `sort` | `images[]`。排序可选 `pulled_desc`（默认）、`pulled_asc`、`created_desc` |
 | POST `/api/images/pull` | `{image, waitTimeoutSec?}`，如 `{"image":"lscr.io/linuxserver/transmission:latest","waitTimeoutSec":0.4}` | 已完成时返回 `pulledImage, images, operationId, operationStatus`；后台执行时返回 202 |
 | POST `/api/images/remove` | `{image}` | `removedImage, images` |
-| GET `/api/containers/logs` | 查询 `id`，可选 `tail` | `containerId, logs`。默认 200 行，整数收敛到 1–500；返回 stdout 和 stderr 合并后的末尾最多 65,536 个字符 |
+| GET `/api/containers/logs` | 查询 `id`，可选 `tail`、`timestamps`（`0/1/true/false`）、`since`（RFC3339 时间、Unix 时间戳或相对时长，禁止前导 `-`） | `containerId, logs, truncated, fetchedAt`。默认 200 行，整数收敛到 1–500；开启 `timestamps` 时传 `--timestamps`，提供 `since` 时传 `--since`；返回 stdout 和 stderr 合并后的末尾最多 65,536 个字符，`truncated` 标示是否发生截断，`fetchedAt` 为 UTC RFC3339 时间 |
 | POST `/api/containers/action` | `{id?, ids?, action, confirmProtectedRestart?}`。`action` 为 `start/stop/restart/remove`，合计 1–32 个容器标识 | `action, targets, containers` |
 | POST `/api/containers/restart-policy` | `{id, restartPolicy}`。策略为 `no/always/unless-stopped/on-failure` | `containerId, restartPolicy` |
 | POST `/api/containers/upgrade` | `{id, targetImage?, confirmHighRiskUpgrade?, forceRecreate?, waitTimeoutSec?}` | 同步完成返回 `containerName, oldContainerId, newContainerId, upToDate, recreated, oldImageRetained, healthVerificationMode, healthVerificationSummary, containers, operationId, operationStatus`；后台执行时返回 202 |

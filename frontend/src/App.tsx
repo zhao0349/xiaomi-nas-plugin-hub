@@ -31,8 +31,11 @@ import {
   formatUninstallSuccessToast,
   getResidualCleanOptions,
   getUninstallCleanOptions,
+  matchesCatalogStatusFilter,
   type CatalogPackage,
   type CatalogPayload,
+  type CatalogSortBy,
+  type CatalogStatusFilter,
   type PluginCleanMode,
   type PluginInfoDetail,
 } from './lib/pluginCardState';
@@ -55,6 +58,7 @@ import {
   formatSingleCheckToast,
   isBatchActive,
   isHubDisconnectError,
+  type FocusedBatchVerificationState,
   type SingleCheckOutcome,
   type UnifiedUpdateEntry,
   type UpdateCenterSnapshot,
@@ -63,10 +67,16 @@ import {
 import { DiagnosticsModal } from './components/DiagnosticsModal';
 import { WebAppCardDialog } from './components/WebAppCardDialog';
 import { WebAppSection } from './components/WebAppSection';
-import type { WebAppCardItem } from './lib/webApps';
+import {
+  filterWebAppCards,
+  resolveMarketEmptyDisplayState,
+  type WebAppCardItem,
+} from './lib/webApps';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
 import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
+import { AdaptivePicker } from './components/AdaptivePicker';
+import type { AdaptivePickerOption } from './lib/pluginWorkbenches';
 import { ModalStackHost } from './components/ModalStack';
 import { OfficialAppsMonitor } from './components/OfficialAppsMonitor';
 import { NotificationBell } from './components/NotificationBell';
@@ -187,6 +197,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [authBusy, setAuthBusy] = useState(false);
 
   const [activeCategory, setActiveCategory] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<CatalogStatusFilter>('all');
+  const [sourceFilter, setSourceFilter] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<CatalogSortBy>('default');
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [busyByPluginId, setBusyByPluginId] = useState<Record<string, Exclude<PluginCardBusyAction, null>>>({});
 
@@ -213,6 +227,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [hubMenuOpen, setHubMenuOpen] = useState<boolean>(false);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [updateCenterOpen, setUpdateCenterOpen] = useState(false);
+  const [updateCenterFocusBatchId, setUpdateCenterFocusBatchId] = useState<string | null>(null);
+  const [updateCenterFocusState, setUpdateCenterFocusState] = useState<FocusedBatchVerificationState>('idle');
+  const focusBatchCheckSeqRef = useRef<number>(0);
   const [confirmCheckIgnored, setConfirmCheckIgnored] = useState<{
     targetKey: string;
     targetName: string;
@@ -298,6 +315,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       pluginInfoRequest.current?.abort();
       setAboutOpen(false);
       setUpdateCenterOpen(false);
+      focusBatchCheckSeqRef.current += 1;
+      setUpdateCenterFocusBatchId(null);
+      setUpdateCenterFocusState('idle');
       setConfirmCheckIgnored(null);
       setUpdateSnapshot(null);
       setReconnectingHub(false);
@@ -380,7 +400,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         }
         const msg = err instanceof Error ? err.message : '加载插件目录失败';
         if (mode !== 'background') setErrorMessage(msg);
-        if (mode !== 'load') showToast(msg);
+        if (mode !== 'load') showToast(msg, { tone: 'error' });
       } finally {
         if (catalogAbortRef.current === controller) {
           catalogAbortRef.current = null;
@@ -519,13 +539,26 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       setReconnectingHub(false);
       const snap = ingestUpdateSnapshot(body, false);
       if (snap) {
+        focusBatchCheckSeqRef.current += 1;
+        setUpdateCenterFocusState((prev) =>
+          prev === 'checking' || prev === 'unverified' ? 'verified' : prev,
+        );
         const prevStatus = prevBatchStatusRef.current;
         const nextStatus = snap.batch?.status ?? null;
         const wasActive = prevStatus === 'running' || prevStatus === 'waiting_hub_restart';
         const nowActive = isBatchActive(snap.batch);
         prevBatchStatusRef.current = nextStatus;
         if (wasActive && !nowActive && snap.batch) {
-          showToast(formatBatchTerminalToast(snap.batch));
+          const hasBatchFailure = snap.batch.items.some(
+            (it) => it.status === 'failed' || it.status === 'interrupted',
+          );
+          const hasBatchSkipped = snap.batch.items.some((it) => it.status === 'skipped');
+          const batchTone = hasBatchFailure
+            ? 'error'
+            : snap.batch.status === 'cancelled' || hasBatchSkipped
+              ? 'warn'
+              : 'success';
+          showToast(formatBatchTerminalToast(snap.batch), { tone: batchTone });
           void refreshNotifications();
           void fetchCatalog('refresh');
         }
@@ -596,7 +629,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
               errBody && typeof errBody.error === 'string' && errBody.error.trim()
                 ? errBody.error.trim()
                 : '';
-            showToast(serverErr || `密码状态检测失败 (${resp.status})`);
+            showToast(serverErr || `密码状态检测失败 (${resp.status})`, { tone: 'error' });
           }
           return;
         }
@@ -628,17 +661,18 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
               normalized.corrupted
                 ? normalized.error || '管理密码记录仍处于异常状态'
                 : '局域网管理密码配置已恢复正常',
+              { tone: normalized.corrupted ? 'error' : 'success' },
             );
           }
         } else if (manual) {
-          showToast('密码状态检测返回异常，请稍后重试');
+          showToast('密码状态检测返回异常，请稍后重试', { tone: 'error' });
         }
       } catch {
         if (controller?.signal.aborted || reqSeq !== authSecuritySeqRef.current) {
           return;
         }
         if (manual) {
-          showToast('密码状态检测失败，请检查网络连接后重试');
+          showToast('密码状态检测失败，请检查网络连接后重试', { tone: 'error' });
         }
       } finally {
         if (authSecurityAbortRef.current === controller) {
@@ -743,7 +777,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         throw new Error(body?.error || '重置密码失败');
       }
       acceptAndRefresh(body.sessionToken, body.csrfToken);
-      showToast('新密码已保存');
+      showToast('新密码已保存', { tone: 'success' });
       void fetchAuthSecurity({ overrideSessionToken: body.sessionToken });
       await fetchCatalog('refresh', body.sessionToken);
     } catch (err) {
@@ -797,7 +831,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       }
 
       acceptAndRefresh(body.sessionToken, body.csrfToken);
-      showToast('已通过局域网管理认证');
+      showToast('已通过局域网管理认证', { tone: 'success' });
       await fetchCatalog('load', body.sessionToken);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : '认证请求失败');
@@ -1592,6 +1626,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         return;
       }
       const snap = ingestUpdateSnapshot(body);
+      focusBatchCheckSeqRef.current += 1;
+      setUpdateCenterFocusBatchId(null);
+      setUpdateCenterFocusState('idle');
       prevBatchStatusRef.current = snap?.batch?.status ?? null;
       void refreshNotifications();
       showToast(targets.includes('hub') ? '已启动批量更新，Hub 重启后将自动续跑' : `已开始批量更新（共 ${targets.length} 项）`);
@@ -1976,10 +2013,136 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     return [allOption, ...catOptions];
   }, [catalog.categories, catalog.packages]);
 
-  const filteredPackages = useMemo(
-    () => filterCatalogPackages(catalog.packages, activeCategory, searchQuery),
-    [catalog.packages, activeCategory, searchQuery],
+  const entryMissingCount = useMemo(
+    () => catalog.packages.filter((p) => p.status === 'entry_missing').length,
+    [catalog.packages],
   );
+
+  const statusOptions: SegmentedOption[] = useMemo(() => {
+    const items: SegmentedOption[] = [
+      {
+        id: 'all',
+        label: '全部状态',
+        count: catalog.packages.length,
+        testId: 'market-status-all',
+      },
+      {
+        id: 'installed',
+        label: '已安装',
+        count: catalog.packages.filter((p) => matchesCatalogStatusFilter(p.status, 'installed')).length,
+        testId: 'market-status-installed',
+      },
+      {
+        id: 'not_installed',
+        label: '未安装',
+        count: catalog.packages.filter((p) => matchesCatalogStatusFilter(p.status, 'not_installed')).length,
+        testId: 'market-status-not-installed',
+      },
+      {
+        id: 'updatable',
+        label: '可更新',
+        count: catalog.packages.filter((p) => matchesCatalogStatusFilter(p.status, 'updatable')).length,
+        testId: 'market-status-updatable',
+      },
+    ];
+    if (entryMissingCount > 0) {
+      items.push({
+        id: 'entry_missing',
+        label: '部署异常',
+        count: entryMissingCount,
+        testId: 'market-status-entry-missing',
+      });
+    }
+    return items;
+  }, [catalog.packages, entryMissingCount]);
+
+  useEffect(() => {
+    if (statusFilter === 'entry_missing' && entryMissingCount === 0) {
+      setStatusFilter('all');
+    }
+  }, [entryMissingCount, statusFilter]);
+
+  const distinctCatalogSources = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const pkg of catalog.packages) {
+      const id = (pkg.sourceId || '').trim();
+      if (!id || seen.has(id)) {
+        continue;
+      }
+      seen.set(id, (pkg.sourceName || '').trim() || id);
+    }
+    return Array.from(seen.entries()).map(([value, label]) => ({ value, label }));
+  }, [catalog.packages]);
+
+  const sourcePickerOptions: AdaptivePickerOption<string>[] = useMemo(() => {
+    if (distinctCatalogSources.length <= 1) {
+      return [];
+    }
+    return [{ value: 'all', label: '全部来源' }, ...distinctCatalogSources];
+  }, [distinctCatalogSources]);
+
+  useEffect(() => {
+    if (
+      sourceFilter !== 'all' &&
+      (distinctCatalogSources.length <= 1 ||
+        !distinctCatalogSources.some((source) => source.value === sourceFilter))
+    ) {
+      setSourceFilter('all');
+    }
+  }, [distinctCatalogSources, sourceFilter]);
+
+  const sortPickerOptions: readonly AdaptivePickerOption<CatalogSortBy>[] = useMemo(
+    () => [
+      { value: 'default', label: '默认排序' },
+      { value: 'name', label: '按名称排序' },
+      { value: 'status', label: '按状态优先' },
+      { value: 'installed_at', label: '按安装时间' },
+    ],
+    [],
+  );
+
+  const filteredPackages = useMemo(
+    () =>
+      filterCatalogPackages(catalog.packages, activeCategory, searchQuery, {
+        statusFilter,
+        sourceFilter,
+        sortBy,
+      }),
+    [catalog.packages, activeCategory, searchQuery, statusFilter, sourceFilter, sortBy],
+  );
+
+  const filteredWebApps = useMemo(
+    () => filterWebAppCards(webApps, searchQuery),
+    [webApps, searchQuery],
+  );
+
+  const hasActiveSearch = searchQuery.trim().length > 0;
+  const marketEmptyDisplayState = resolveMarketEmptyDisplayState({
+    catalogLoading: loading,
+    webAppsLoading,
+    filteredPluginCount: filteredPackages.length,
+    filteredWebAppCount: filteredWebApps.length,
+    hasActiveSearch,
+  });
+
+  const activeSecondaryFilterCount =
+    (statusFilter !== 'all' ? 1 : 0) +
+    (sourceFilter !== 'all' ? 1 : 0) +
+    (sortBy !== 'default' ? 1 : 0);
+
+  const hasActiveMarketFilters =
+    activeCategory !== 'all' ||
+    statusFilter !== 'all' ||
+    sourceFilter !== 'all' ||
+    hasActiveSearch;
+
+  const resetMarketFilters = useCallback(() => {
+    setActiveCategory('all');
+    setStatusFilter('all');
+    setSourceFilter('all');
+    setSortBy('default');
+    setSearchQuery('');
+  }, []);
 
   const installedCount = useMemo(
     () => catalog.packages.filter((p) => Boolean(p.installedVersion)).length,
@@ -2077,6 +2240,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                     aria-haspopup="dialog"
                     aria-expanded={updateCenterOpen}
                     onClick={() => {
+                      focusBatchCheckSeqRef.current += 1;
+                      setUpdateCenterFocusBatchId(null);
+                      setUpdateCenterFocusState('idle');
                       setUpdateCenterOpen(true);
                       void fetchUpdates();
                     }}
@@ -2106,7 +2272,27 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                 );
               })()}
 
-              {marketVisible && <NotificationBell />}
+              {marketVisible && (
+                <NotificationBell
+                  onOpenUpdateCenter={(batchId) => {
+                    const normalizedBatchId = batchId?.trim() || null;
+                    const checkSeq = ++focusBatchCheckSeqRef.current;
+                    setUpdateCenterFocusBatchId(normalizedBatchId);
+                    setUpdateCenterOpen(true);
+                    if (normalizedBatchId) {
+                      setUpdateCenterFocusState('checking');
+                      void fetchUpdates().then((snap) => {
+                        if (focusBatchCheckSeqRef.current === checkSeq) {
+                          setUpdateCenterFocusState(snap ? 'verified' : 'unverified');
+                        }
+                      });
+                    } else {
+                      setUpdateCenterFocusState('idle');
+                      void fetchUpdates();
+                    }
+                  }}
+                />
+              )}
 
               <div className="hg-topbar-menu-wrap" ref={hubMenuWrapRef} onBlur={hubMenuKeys.onBlur}>
                 <button
@@ -2258,9 +2444,6 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                 已安装 {installedCount} / {catalog.packages.length} 款插件
               </span>
               <span className="hg-status-chip">当前通道：{formatHostChannelLabel(hostChannel)}</span>
-              {capabilities.entryMode === 'lan-direct' ? (
-                <span className="hg-status-chip">已通过管理员会话认证</span>
-              ) : null}
             </section>
 
             {catalog.sourceError && <p className="hg-source-error" role="status">{catalog.sourceError}</p>}
@@ -2341,28 +2524,91 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   ariaLabel="插件分类筛选"
                 />
 
-                <div className="hg-search-wrap">
-                  <span className="hg-search-icon" aria-hidden="true">
-                    <HyperGlassIcon name="search" size={16} />
-                  </span>
-                  <input
-                    type="search"
-                    className="hg-search-input"
-                    aria-label="搜索插件名称、ID、功能或端口"
-                    placeholder="搜索插件名称、ID、功能或端口…"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
+                <div className="hg-toolbar-search-line">
+                  <div className="hg-search-wrap">
+                    <span className="hg-search-icon" aria-hidden="true">
+                      <HyperGlassIcon name="search" size={16} />
+                    </span>
+                    <input
+                      type="search"
+                      className="hg-search-input"
+                      aria-label="搜索插件或 Web 应用名称、ID、功能或端口"
+                      placeholder="搜索插件或 Web 应用名称、ID、功能或端口…"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                    />
+                    {searchQuery && (
+                      <button
+                        type="button"
+                        className="hg-search-clear"
+                        aria-label="清除搜索关键词"
+                        onClick={() => setSearchQuery('')}
+                      >
+                        <HyperGlassIcon name="close" size={14} />
+                      </button>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    className={`hg-btn hg-btn-glass hg-toolbar-filter-toggle${activeSecondaryFilterCount > 0 ? ' is-active' : ''}${mobileFiltersOpen ? ' is-open' : ''}`}
+                    aria-expanded={mobileFiltersOpen}
+                    aria-controls="marketFilterPanel"
+                    data-testid="market-filters-toggle"
+                    onClick={() => setMobileFiltersOpen((prev) => !prev)}
+                  >
+                    <span>筛选</span>
+                    {activeSecondaryFilterCount > 0 && (
+                      <span className="hg-toolbar-filter-badge hg-tabular-nums">
+                        {activeSecondaryFilterCount}
+                      </span>
+                    )}
+                    <HyperGlassIcon
+                      name="chevron-down"
+                      size={14}
+                      className="hg-toolbar-filter-chevron"
+                    />
+                  </button>
+                </div>
+
+                <div
+                  id="marketFilterPanel"
+                  className={`hg-toolbar-filters${mobileFiltersOpen ? ' is-mobile-open' : ''}`}
+                >
+                  <SegmentedControl
+                    options={statusOptions}
+                    value={statusFilter}
+                    onChange={(nextId) => setStatusFilter(nextId as CatalogStatusFilter)}
+                    ariaLabel="插件状态筛选"
+                    role="radiogroup"
+                    dataTestId="market-status-filter"
                   />
-                  {searchQuery && (
-                    <button
-                      type="button"
-                      className="hg-search-clear"
-                      aria-label="清除搜索关键词"
-                      onClick={() => setSearchQuery('')}
-                    >
-                      <HyperGlassIcon name="close" size={14} />
-                    </button>
-                  )}
+
+                  <div className="hg-toolbar-pickers">
+                    {sourcePickerOptions.length > 0 && (
+                      <AdaptivePicker
+                        sheetTitle="插件来源"
+                        ariaLabel="按插件来源筛选"
+                        variant="wheel"
+                        options={sourcePickerOptions}
+                        value={sourceFilter}
+                        onChange={setSourceFilter}
+                        className="hg-toolbar-picker"
+                        testId="market-source-picker"
+                      />
+                    )}
+
+                    <AdaptivePicker
+                      sheetTitle="排序方式"
+                      ariaLabel="插件排序方式"
+                      variant="wheel"
+                      options={sortPickerOptions}
+                      value={sortBy}
+                      onChange={setSortBy}
+                      className="hg-toolbar-picker"
+                      testId="market-sort-picker"
+                    />
+                  </div>
                 </div>
               </div>
             )}
@@ -2388,22 +2634,31 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                 </button>
               </section>
             ) : filteredPackages.length === 0 ? (
-              <section className="hg-state-panel" aria-live="polite">
-                <p>没有找到匹配的插件条目。</p>
-                {(activeCategory !== 'all' || searchQuery) && (
-                  <button
-                    type="button"
-                    className="hg-btn hg-btn-glass"
-                    style={{ marginTop: 12 }}
-                    onClick={() => {
-                      setActiveCategory('all');
-                      setSearchQuery('');
-                    }}
-                  >
-                    显示全部插件
-                  </button>
-                )}
-              </section>
+              marketEmptyDisplayState === 'none' ? null : marketEmptyDisplayState === 'loading' ? (
+                <section className="hg-state-panel" aria-live="polite" data-testid="market-search-loading">
+                  <HyperGlassIcon name="spinner" size={24} className="hg-spin" />
+                  <p style={{ marginTop: 10 }}>正在读取自定义 Web 应用列表并匹配搜索结果…</p>
+                </section>
+              ) : (
+                <section className="hg-state-panel" aria-live="polite" data-testid="market-empty-state">
+                  <p>
+                    {hasActiveSearch
+                      ? '没有找到匹配的插件或自定义 Web 应用。'
+                      : '没有找到匹配的插件条目。'}
+                  </p>
+                  {hasActiveMarketFilters && (
+                    <button
+                      type="button"
+                      className="hg-btn hg-btn-glass"
+                      style={{ marginTop: 12 }}
+                      data-testid="market-empty-reset-btn"
+                      onClick={resetMarketFilters}
+                    >
+                      {hasActiveSearch ? '重置搜索与筛选' : '重置筛选条件'}
+                    </button>
+                  )}
+                </section>
+              )
             ) : (
               <section aria-label="插件列表">
                 <div id="pluginGrid" className="hg-plugin-grid" aria-live="polite">
@@ -2449,7 +2704,9 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
             )}
             {marketVisible && !loading && (
               <WebAppSection
-                apps={webApps}
+                apps={filteredWebApps}
+                totalCount={webApps.length}
+                searchQuery={searchQuery}
                 loading={webAppsLoading}
                 busyKey={busyWebAppKey}
                 hostChannel={hostChannel}
@@ -2534,6 +2791,38 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           ignoringTargetKey={ignoringTargetKey}
           batchBusy={batchUpdateBusy}
           reconnectingHub={reconnectingHub}
+          focusedBatchId={updateCenterFocusBatchId}
+          focusedBatchState={updateCenterFocusState}
+          onRetryVerifyFocusedBatch={() => {
+            if (!updateCenterFocusBatchId) {
+              return;
+            }
+            const checkSeq = ++focusBatchCheckSeqRef.current;
+            setUpdateCenterFocusState('checking');
+            void fetchUpdates().then((snap) => {
+              if (focusBatchCheckSeqRef.current === checkSeq) {
+                setUpdateCenterFocusState(snap ? 'verified' : 'unverified');
+              }
+            });
+          }}
+          onClearFocusedBatch={() => {
+            if (updateCenterFocusState === 'verified') {
+              focusBatchCheckSeqRef.current += 1;
+              setUpdateCenterFocusBatchId(null);
+              setUpdateCenterFocusState('idle');
+              return;
+            }
+            const checkSeq = ++focusBatchCheckSeqRef.current;
+            setUpdateCenterFocusState('checking');
+            void fetchUpdates().then((snap) => {
+              if (snap) {
+                setUpdateCenterFocusBatchId(null);
+                setUpdateCenterFocusState('idle');
+              } else if (focusBatchCheckSeqRef.current === checkSeq) {
+                setUpdateCenterFocusState('unverified');
+              }
+            });
+          }}
           coveredByNestedModal={Boolean(confirmCheckIgnored)}
           iconUrl={safeHubIconUrl}
           onCheckAll={handleCheckAllUpdates}
@@ -2551,7 +2840,12 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           onUpdateAutoConfig={handleUpdateAutoConfig}
           autoSaving={autoUpdateSaving}
           autoError={autoUpdateError}
-          onClose={() => setUpdateCenterOpen(false)}
+          onClose={() => {
+            focusBatchCheckSeqRef.current += 1;
+            setUpdateCenterOpen(false);
+            setUpdateCenterFocusBatchId(null);
+            setUpdateCenterFocusState('idle');
+          }}
         />
       )}
       {marketVisible && confirmCheckIgnored && (
