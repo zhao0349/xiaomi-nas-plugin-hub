@@ -522,6 +522,7 @@ export function VerifyModal({
           <button
             type="button"
             className="hg-btn hg-btn-sm mcb-verify-failed-bridge-btn"
+            disabled={busy}
             onClick={() => onOpenFailedItems(task)}
             data-testid="mcb-verify-open-failed-btn"
           >
@@ -539,6 +540,7 @@ export function VerifyModal({
       title={`本地完整性校验：${task?.name || ''}`}
       subtitle="默认不自动覆盖本地已有文件；请核对本地与云端大小后手动确认补拉。"
       triggerElementId={triggerElementId ?? (task ? `mcb-verify-btn-${task.id}` : undefined)}
+      closeDisabled={busy}
       onClose={onClose}
       dialogTestId="mcb-verify-dialog"
       footer={

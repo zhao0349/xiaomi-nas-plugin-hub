@@ -5225,6 +5225,61 @@ test('resolveVerifyModalTriggerElementId prefers stable locate button after runs
   }
 });
 
+test('shouldMarkVerifySessionSubmitted isolates late submit callback from a closed modal session', async () => {
+  const {
+    resolveVerifyModalTriggerElementId,
+    shouldMarkVerifySessionSubmitted,
+  } = await import('../workbenches/micloudbackup/runRecovery');
+
+  let activeSession: { sessionId: number; sourceRunId: string | null } = {
+    sessionId: 0,
+    sourceRunId: null,
+  };
+  let actionSubmitted = false;
+
+  const openRunModal = (runId: string) => {
+    const nextSessionId = activeSession.sessionId + 1;
+    activeSession = { sessionId: nextSessionId, sourceRunId: runId };
+    actionSubmitted = false;
+    const capturedSession = { ...activeSession };
+    return {
+      onActionSubmitted: () => {
+        if (shouldMarkVerifySessionSubmitted(activeSession, capturedSession)) {
+          actionSubmitted = true;
+        }
+      },
+      onClose: () => {
+        const triggerId = resolveVerifyModalTriggerElementId(
+          activeSession.sourceRunId,
+          actionSubmitted,
+        );
+        activeSession = { sessionId: activeSession.sessionId + 1, sourceRunId: null };
+        actionSubmitted = false;
+        return triggerId;
+      },
+    };
+  };
+
+  // Open r3, start a request (capturing r3 callback), close r3, and open r4.
+  const r3Modal = openRunModal('run_demo_3');
+  assert.equal(r3Modal.onClose(), 'mcb-run-verify-btn-run_demo_3');
+
+  const r4Modal = openRunModal('run_demo_4');
+  // Late r3 callback arrives while r4 is open; must NOT mark r4 as submitted.
+  r3Modal.onActionSubmitted();
+  assert.equal(actionSubmitted, false);
+  assert.equal(r4Modal.onClose(), 'mcb-run-verify-btn-run_demo_4');
+
+  // Reopening the same run (r3) gets a new sessionId; the stale first r3 callback still cannot mutate it.
+  const r3Reopened = openRunModal('run_demo_3');
+  r3Modal.onActionSubmitted();
+  assert.equal(actionSubmitted, false);
+  // Submitting within the active r3 session DOES mark it submitted and targets the locate button.
+  r3Reopened.onActionSubmitted();
+  assert.equal(actionSubmitted, true);
+  assert.equal(r3Reopened.onClose(), 'mcb-run-locate-btn-run_demo_3');
+});
+
 test('isDownloadEngineHealthy collapses only when running, sufficient disk, no redeploy needed, no external conflict, and idle', () => {
   const healthy = normalizeDownloadEngineStatusPayload(
     {

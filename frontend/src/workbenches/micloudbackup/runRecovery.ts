@@ -106,3 +106,19 @@ export function resolveVerifyModalTriggerElementId(
     ? `mcb-run-locate-btn-${sourceRunId}`
     : `mcb-run-verify-btn-${sourceRunId}`;
 }
+
+export interface VerifyModalSessionIdentity {
+  sessionId: number;
+  sourceRunId: string | null;
+}
+
+export function shouldMarkVerifySessionSubmitted(
+  activeSession: VerifyModalSessionIdentity,
+  callbackSession: VerifyModalSessionIdentity,
+): boolean {
+  return (
+    Boolean(callbackSession.sourceRunId) &&
+    activeSession.sessionId === callbackSession.sessionId &&
+    activeSession.sourceRunId === callbackSession.sourceRunId
+  );
+}

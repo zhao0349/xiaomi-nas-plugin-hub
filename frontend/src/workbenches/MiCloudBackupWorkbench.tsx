@@ -21,6 +21,8 @@ import {
   hasUnmatchedRunTaskIds,
   resolveRunRowActionState,
   resolveVerifyModalTriggerElementId,
+  shouldMarkVerifySessionSubmitted,
+  type VerifyModalSessionIdentity,
 } from './micloudbackup/runRecovery';
 import { TaskRunStatus } from './micloudbackup/TaskRunStatus';
 import { TaskModal } from './micloudbackup/TaskModal';
@@ -164,6 +166,11 @@ export function MiCloudBackupWorkbench() {
   const [failedModalRunId, setFailedModalRunId] = useState<string | null>(null);
   const [verifyTaskId, setVerifyTaskId] = useState<string | null>(null);
   const [verifySourceRunId, setVerifySourceRunId] = useState<string | null>(null);
+  const [verifySessionId, setVerifySessionId] = useState(0);
+  const verifySessionRef = useRef<VerifyModalSessionIdentity>({
+    sessionId: 0,
+    sourceRunId: null,
+  });
   const [verifyActionSubmitted, setVerifyActionSubmitted] = useState(false);
   const verifyActionSubmittedRef = useRef(false);
   const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
@@ -602,6 +609,9 @@ export function MiCloudBackupWorkbench() {
             className="hg-btn hg-btn-sm hg-btn-primary"
             disabled={verifyDisabled}
             onClick={() => {
+              const nextSessionId = verifySessionRef.current.sessionId + 1;
+              verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: run.runId };
+              setVerifySessionId(nextSessionId);
               setVerifySourceRunId(run.runId);
               verifyActionSubmittedRef.current = false;
               setVerifyActionSubmitted(false);
@@ -1019,6 +1029,9 @@ export function MiCloudBackupWorkbench() {
                           className="hg-btn hg-btn-sm"
                           disabled={legacyRebuild || task.rebuildPending}
                           onClick={() => {
+                            const nextSessionId = verifySessionRef.current.sessionId + 1;
+                            verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: null };
+                            setVerifySessionId(nextSessionId);
                             setVerifySourceRunId(null);
                             verifyActionSubmittedRef.current = false;
                             setVerifyActionSubmitted(false);
@@ -1612,6 +1625,9 @@ export function MiCloudBackupWorkbench() {
         triggerElementId={resolveVerifyModalTriggerElementId(verifySourceRunId, verifyActionSubmitted)}
         onLocateTask={verifyTask && verifySourceRunId ? () => {
           const targetId = verifyTask.id;
+          const nextSessionId = verifySessionRef.current.sessionId + 1;
+          verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: null };
+          setVerifySessionId(nextSessionId);
           setVerifyTaskId(null);
           setVerifySourceRunId(null);
           verifyActionSubmittedRef.current = false;
@@ -1625,6 +1641,9 @@ export function MiCloudBackupWorkbench() {
             closedRunId,
             verifyActionSubmittedRef.current,
           );
+          const nextSessionId = verifySessionRef.current.sessionId + 1;
+          verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: null };
+          setVerifySessionId(nextSessionId);
           setVerifyTaskId(null);
           setVerifySourceRunId(null);
           verifyActionSubmittedRef.current = false;
@@ -1644,6 +1663,9 @@ export function MiCloudBackupWorkbench() {
             sourceRunId,
             verifyActionSubmittedRef.current,
           );
+          const nextSessionId = verifySessionRef.current.sessionId + 1;
+          verifySessionRef.current = { sessionId: nextSessionId, sourceRunId: null };
+          setVerifySessionId(nextSessionId);
           setVerifyTaskId(null);
           setVerifySourceRunId(null);
           verifyActionSubmittedRef.current = false;
@@ -1659,7 +1681,12 @@ export function MiCloudBackupWorkbench() {
           );
         }}
         onActionSubmitted={(msg) => {
-          if (verifySourceRunId) {
+          if (
+            shouldMarkVerifySessionSubmitted(verifySessionRef.current, {
+              sessionId: verifySessionId,
+              sourceRunId: verifySourceRunId,
+            })
+          ) {
             verifyActionSubmittedRef.current = true;
             setVerifyActionSubmitted(true);
           }
