@@ -70,12 +70,6 @@ export function setInlineWorkbenchRuntimeContext(
   });
 }
 
-export function getInlineWorkbenchRuntimeContext(
-  pluginId: StandaloneWorkbenchPluginId,
-): WorkbenchRuntimeContext | null {
-  return inlineRuntimeContextMap.get(pluginId) ?? null;
-}
-
 export interface WorkbenchApiResult<T> {
   ok: boolean;
   status: number;
