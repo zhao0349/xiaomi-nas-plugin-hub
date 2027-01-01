@@ -65,7 +65,6 @@ class CiClassifyScopeTest(unittest.TestCase):
             "hub/web/assets/hub-store.js",
             "adapters/nvr/ui/index.html",
             "adapters/devicemanager/ui/styles.css",
-            "adapters/micloudbackup/ui/styles.css",
             "adapters/motrix/assets/motrix.png",
             "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
             "assets/icons/pluginhub.png",
@@ -75,6 +74,7 @@ class CiClassifyScopeTest(unittest.TestCase):
             "tsconfig.json",
             "vite.config.mts",
             ".github/workflows/ci.yml",
+            "scripts/chromium_cdp.py",
             "scripts/ci_classify_scope.py",
         )
         for path in both_paths:
@@ -119,8 +119,6 @@ class CiClassifyScopeTest(unittest.TestCase):
             "adapters/devicemanager/assets/devicemanager.png",
             "adapters/nvr/assets/nvr.png",
             "scripts/ui_smoke_walkthrough.py",
-            "scripts/check_picker_interactions.py",
-            "scripts/chromium_cdp.py",
             "tests/webapp_shell_copy.html",
         )
         for path in ui_smoke_only_paths:
@@ -148,11 +146,19 @@ class CiClassifyScopeTest(unittest.TestCase):
     def test_frontend_only_paths_trigger_frontend_without_ui_smoke(self) -> None:
         frontend_only_paths = (
             "tests/test_frontend_build_gate.py",
+            "scripts/check_picker_interactions.py",
             "eslint.config.mjs",
             "eslint.config.js",
             "eslint.config.cjs",
             "adapters/songloft/ui/index.html",
             "adapters/micloudbackup/ui/index.html",
+            "adapters/micloudbackup/ui/styles.css",
+            "frontend/src/workbenches/micloudbackup/BatchManageTasksModal.tsx",
+            "frontend/src/workbenches/songloft/AccountPanel.tsx",
+            "frontend/src/workbenches/MiCloudBackupWorkbench.tsx",
+            "frontend/src/workbenches/SongloftWorkbench.tsx",
+            "frontend/src/lib/formatBytes.test.ts",
+            "frontend/src/components/AdaptivePicker.test.tsx",
         )
         for path in frontend_only_paths:
             with self.subTest(path=path):
@@ -336,6 +342,22 @@ class CiClassifyScopeTest(unittest.TestCase):
         self.assertIn(".github/requirements-lint.txt", ci_text)
         self.assertIn("fonts-noto-cjk-${{ runner.os }}-${{ runner.arch }}-v1", ci_text)
         self.assertIn("fc-cache -f", ci_text)
+        # Picker checks run in verify-frontend; verify-ui-smoke has no Node/npm setup and gates screenshots.
+        self.assertIn("python3 -X utf8 scripts/check_picker_interactions.py", ci_text)
+        self.assertIn("--capture-screenshots", ci_text)
+        ui_smoke_match = re.search(
+            r"^  verify-ui-smoke:\n(.*?)(?=^  \S|\Z)",
+            ci_text,
+            flags=re.M | re.S,
+        )
+        self.assertIsNotNone(ui_smoke_match, "Could not locate verify-ui-smoke job in ci.yml")
+        assert ui_smoke_match is not None
+        ui_smoke_block = ui_smoke_match.group(1)
+        self.assertNotIn("actions/setup-node", ui_smoke_block)
+        self.assertNotIn("npm ci", ui_smoke_block)
+        self.assertIn("--capture-screenshots", ui_smoke_block)
+        self.assertIn("workflow_dispatch", ui_smoke_block)
+        self.assertIn("refs/heads/main", ui_smoke_block)
 
     def test_windows_companion_workflow_split_and_caching(self) -> None:
         win_wf = (REPO_ROOT / ".github" / "workflows" / "windows-companion.yml").read_text(encoding="utf-8")
