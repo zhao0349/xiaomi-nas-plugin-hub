@@ -22,6 +22,7 @@ import {
   type NvrOnvifResolveResponse,
 } from '../../lib/nvrState';
 import { workbenchApiPost, type WorkbenchRuntimeContext } from '../../lib/workbenchClient';
+import { validateRtspUrl } from '../../utils/formValidators';
 
 export interface NvrCameraModalProps {
   isOpen: boolean;
@@ -88,6 +89,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [probeResult, setProbeResult] = useState<NvrCameraProbed | null>(editingCamera?.probed ?? null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [invalidField, setInvalidField] = useState<'name' | 'mainUrl' | 'subUrl' | null>(null);
 
   // ONVIF discovery & Profile S resolution state
   const [activeDiscoverMode, setActiveDiscoverMode] = useState<'lan' | 'range' | null>(null);
@@ -115,6 +117,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
       setDraft(makeInitialDraft(editingCamera));
       setProbeResult(editingCamera?.probed ?? null);
       setErrorMsg(null);
+      setInvalidField(null);
       setProbing(false);
       setSaving(false);
       setActiveDiscoverMode(null);
@@ -381,9 +384,22 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
 
   const handleProbe = async () => {
     setErrorMsg(null);
-    if (!editingCamera && !draft.mainUrl.trim()) {
-      setErrorMsg('请先填写主码流 RTSP 地址后再探测');
-      return;
+    setInvalidField(null);
+    if (!editingCamera || draft.mainUrl.trim()) {
+      const mainCheck = validateRtspUrl(draft.mainUrl);
+      if (!mainCheck.valid) {
+        setInvalidField('mainUrl');
+        setErrorMsg(mainCheck.message);
+        return;
+      }
+    }
+    if (!draft.subCleared && draft.subUrl.trim()) {
+      const subCheck = validateRtspUrl(draft.subUrl);
+      if (!subCheck.valid) {
+        setInvalidField('subUrl');
+        setErrorMsg(subCheck.message);
+        return;
+      }
     }
     if (!runtimeCtx) {
       setErrorMsg('未获取到 NVR 服务上下文，无法发起探测');
@@ -410,13 +426,27 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
 
   const handleSave = async () => {
     setErrorMsg(null);
+    setInvalidField(null);
     if (!draft.name.trim()) {
+      setInvalidField('name');
       setErrorMsg('请输入摄像机名称');
       return;
     }
-    if (!editingCamera && !draft.mainUrl.trim()) {
-      setErrorMsg('请输入主码流 RTSP 地址');
-      return;
+    if (!editingCamera || draft.mainUrl.trim()) {
+      const mainCheck = validateRtspUrl(draft.mainUrl);
+      if (!mainCheck.valid) {
+        setInvalidField('mainUrl');
+        setErrorMsg(mainCheck.message);
+        return;
+      }
+    }
+    if (!draft.subCleared && draft.subUrl.trim()) {
+      const subCheck = validateRtspUrl(draft.subUrl);
+      if (!subCheck.valid) {
+        setInvalidField('subUrl');
+        setErrorMsg(subCheck.message);
+        return;
+      }
     }
     if (mainPolicy.requiresPasswordReentry && !draft.mainPassword) {
       setErrorMsg('已更改主码流地址，请重新输入主码流 RTSP 密码');
@@ -852,7 +882,7 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
             ) : null}
 
             {errorMsg ? (
-              <div className="hg-nvr-banner is-error" role="alert">
+              <div id="nvr-camera-modal-error" className="hg-nvr-banner is-error" role="alert">
                 {errorMsg}
               </div>
             ) : null}
@@ -868,7 +898,17 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                 placeholder="例如：大门口 / 车库 / 客厅"
                 maxLength={60}
                 value={draft.name}
-                onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
+                aria-invalid={invalidField === 'name' ? true : undefined}
+                aria-describedby={invalidField === 'name' && errorMsg ? 'nvr-camera-modal-error' : undefined}
+                onChange={(e) => {
+                  setDraft((prev) => ({ ...prev, name: e.target.value }));
+                  if (errorMsg) {
+                    setErrorMsg(null);
+                  }
+                  if (invalidField) {
+                    setInvalidField(null);
+                  }
+                }}
                 data-testid="nvr-cam-name-input"
               />
             </div>
@@ -889,9 +929,17 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                       : 'rtsp://192.168.31.120:554/Streaming/Channels/101'
                   }
                   value={draft.mainUrl}
-                  onChange={(e) =>
-                    setDraft((prev) => ({ ...prev, mainUrl: e.target.value, mainUrlDirty: true }))
-                  }
+                  aria-invalid={invalidField === 'mainUrl' ? true : undefined}
+                  aria-describedby={invalidField === 'mainUrl' && errorMsg ? 'nvr-camera-modal-error' : undefined}
+                  onChange={(e) => {
+                    setDraft((prev) => ({ ...prev, mainUrl: e.target.value, mainUrlDirty: true }));
+                    if (errorMsg) {
+                      setErrorMsg(null);
+                    }
+                    if (invalidField) {
+                      setInvalidField(null);
+                    }
+                  }}
                   data-testid="nvr-cam-main-url-input"
                 />
               </div>
@@ -964,14 +1012,22 @@ export const NvrCameraModal: React.FC<NvrCameraModalProps> = ({
                       : '可选：rtsp://192.168.31.120:554/Streaming/Channels/102'
                   }
                   value={draft.subUrl}
-                  onChange={(e) =>
+                  aria-invalid={invalidField === 'subUrl' ? true : undefined}
+                  aria-describedby={invalidField === 'subUrl' && errorMsg ? 'nvr-camera-modal-error' : undefined}
+                  onChange={(e) => {
                     setDraft((prev) => ({
                       ...prev,
                       subUrl: e.target.value,
                       subUrlDirty: true,
                       subCleared: false,
-                    }))
-                  }
+                    }));
+                    if (errorMsg) {
+                      setErrorMsg(null);
+                    }
+                    if (invalidField) {
+                      setInvalidField(null);
+                    }
+                  }}
                 />
               </div>
               <div className="hg-wb-grid-2">
