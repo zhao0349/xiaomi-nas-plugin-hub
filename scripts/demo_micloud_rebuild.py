@@ -6,4 +6,4 @@ import unittest
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    unittest.main(module="tests.test_micloudbackup_rebuild_production_flow", verbosity=2)
+    unittest.main(module="tests.test_micloudbackup_rebuild_lifecycle", verbosity=2)
