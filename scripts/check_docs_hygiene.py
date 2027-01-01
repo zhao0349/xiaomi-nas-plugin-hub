@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Check docs/VALIDATION.md and docs/HANDOFF.md for acceptance-log regressions."""
+"""Check documentation links, heading anchors, and acceptance-log hygiene."""
 
 from __future__ import annotations
 
 import argparse
 import re
 import sys
+import unicodedata
+import urllib.parse
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -13,6 +15,8 @@ VALIDATION_REL = Path("docs/VALIDATION.md")
 HANDOFF_REL = Path("docs/HANDOFF.md")
 COVERAGE_HEADING = "### RP05 实机覆盖与边界"
 MAX_INTRO_PROSE_LINES = 2
+
+EXCLUDED_DIR_NAMES = frozenset({".git", "node_modules", "artifacts", "__pycache__", ".venv", "venv"})
 
 FORBIDDEN_REF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("PR # reference", re.compile(r"(?<![A-Za-z0-9_/.-])PR\s*#\d+\b", re.IGNORECASE)),
@@ -23,9 +27,158 @@ FORBIDDEN_REF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 BARE_VERSION_RE = re.compile(r"^v?\d+(?:\.\d+)+$", re.IGNORECASE)
 SECTION_END_HEADING_RE = re.compile(r"^#{1,3}\s+")
 SUBHEADING_RE = re.compile(r"^#{4,6}\s+")
+ATX_HEADING_RE = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$")
+FENCE_RE = re.compile(r"^(`{3,}|~{3,})")
+INLINE_CODE_RE = re.compile(r"(`+)(?!`).*?\1")
+LINK_OR_CODE_RE = re.compile(
+    r"(?P<code>(`+)(?!`).*?\2)"
+    r"|(?P<bang>!?)\[(?P<label>(?:`[^`]*`|[^`\[\]])+)\]\((?P<target>[^)]+)\)"
+)
+HTML_TAG_RE = re.compile(r"<[^>]+>")
+HTML_ID_RE = re.compile(
+    r"""<[A-Za-z][^>]*\bid\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))""",
+    re.IGNORECASE,
+)
+HTML_A_NAME_RE = re.compile(
+    r"""<a\b[^>]*\bname\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))""",
+    re.IGNORECASE,
+)
+MD_LINK_INLINE_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 HR_RE = re.compile(r"^---+\s*$")
 LIST_ITEM_RE = re.compile(r"^(?:[-*+]\s+|\d+\.\s+)")
 SEPARATOR_CELL_RE = re.compile(r"^:?-{3,}:?$")
+
+
+def _github_heading_slug(heading: str) -> str:
+    text = MD_LINK_INLINE_RE.sub(r"\1", heading)
+    text = HTML_TAG_RE.sub("", text)
+    text = text.replace("`", "")
+    text = re.sub(r"[*_~]", "", text)
+    text = text.strip().lower()
+    out: list[str] = []
+    for ch in text:
+        if ch in (" ", "-"):
+            out.append("-")
+        elif ch == "_":
+            out.append("_")
+        elif unicodedata.category(ch)[0] in ("L", "N"):
+            out.append(ch)
+    return "".join(out)
+
+
+def _extract_anchors(path: Path) -> set[str]:
+    anchors: set[str] = set()
+    counts: dict[str, int] = {}
+    fence_char = ""
+    fence_len = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        fence_match = FENCE_RE.match(stripped)
+        if fence_match:
+            marker = fence_match.group(1)
+            if not fence_char:
+                fence_char, fence_len = marker[0], len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len:
+                fence_char, fence_len = "", 0
+            continue
+        if fence_char:
+            continue
+
+        scrubbed = INLINE_CODE_RE.sub("", line)
+        for pattern in (HTML_ID_RE, HTML_A_NAME_RE):
+            for html_match in pattern.finditer(scrubbed):
+                custom_id = next((g for g in html_match.groups() if g), "").strip()
+                if custom_id:
+                    anchors.add(custom_id)
+                    anchors.add(custom_id.lower())
+
+        match = ATX_HEADING_RE.match(line)
+        if not match:
+            continue
+        base = _github_heading_slug(match.group(1))
+        if not base:
+            continue
+        if base in counts:
+            counts[base] += 1
+            anchors.add(f"{base}-{counts[base]}")
+        else:
+            counts[base] = 0
+            anchors.add(base)
+    return anchors
+
+
+def _iter_markdown_files(repo_root: Path) -> list[Path]:
+    result: list[Path] = []
+    for md in sorted(repo_root.rglob("*.md")):
+        rel_parts = md.relative_to(repo_root).parts
+        if any(part in EXCLUDED_DIR_NAMES for part in rel_parts):
+            continue
+        result.append(md)
+    return result
+
+
+def _check_markdown_links_and_anchors(repo_root: Path) -> list[str]:
+    errors: list[str] = []
+    anchor_cache: dict[Path, set[str]] = {}
+
+    for md in _iter_markdown_files(repo_root):
+        rel_md = md.relative_to(repo_root).as_posix()
+        fence_char = ""
+        fence_len = 0
+        for lineno, line in enumerate(md.read_text(encoding="utf-8").splitlines(), start=1):
+            stripped = line.strip()
+            fence_match = FENCE_RE.match(stripped)
+            if fence_match:
+                marker = fence_match.group(1)
+                if not fence_char:
+                    fence_char, fence_len = marker[0], len(marker)
+                elif marker[0] == fence_char and len(marker) >= fence_len:
+                    fence_char, fence_len = "", 0
+                continue
+            if fence_char:
+                continue
+
+            for match in LINK_OR_CODE_RE.finditer(line):
+                if match.group("code") is not None:
+                    continue
+                is_image = bool(match.group("bang"))
+                raw_target = match.group("target").strip()
+                if not raw_target:
+                    continue
+                if raw_target.startswith("<") and ">" in raw_target:
+                    raw_target = raw_target[1 : raw_target.index(">")].strip()
+                else:
+                    raw_target = raw_target.split()[0]
+                if raw_target.startswith(("http://", "https://", "mailto:", "tel:", "data:")):
+                    continue
+
+                path_part, has_hash, anchor = raw_target.partition("#")
+                if path_part:
+                    resolved = (md.parent / urllib.parse.unquote(path_part)).resolve()
+                else:
+                    resolved = md.resolve()
+
+                if not resolved.exists():
+                    errors.append(
+                        f"{rel_md}:{lineno}: broken relative link '{raw_target}' -> {resolved}"
+                    )
+                    continue
+
+                if not is_image and has_hash and anchor:
+                    if resolved.is_file() and resolved.suffix.lower() == ".md":
+                        if resolved not in anchor_cache:
+                            anchor_cache[resolved] = _extract_anchors(resolved)
+                        decoded_anchor = urllib.parse.unquote(anchor).strip()
+                        anchors = anchor_cache[resolved]
+                        if decoded_anchor not in anchors and decoded_anchor.lower() not in anchors:
+                            try:
+                                target_rel = resolved.relative_to(repo_root).as_posix()
+                            except ValueError:
+                                target_rel = str(resolved)
+                            errors.append(
+                                f"{rel_md}:{lineno}: broken anchor '#{decoded_anchor}' in '{raw_target}' (not found in {target_rel})"
+                            )
+    return errors
 
 
 def _scan_forbidden_refs(rel_path: Path, lines: list[str]) -> list[str]:
@@ -163,6 +316,7 @@ def check_docs_hygiene(repo_root: Path = REPO_ROOT) -> list[str]:
         errors.extend(_scan_forbidden_refs(rel, lines))
         if rel == VALIDATION_REL:
             errors.extend(_check_validation_coverage_section(lines))
+    errors.extend(_check_markdown_links_and_anchors(repo_root))
     return errors
 
 
