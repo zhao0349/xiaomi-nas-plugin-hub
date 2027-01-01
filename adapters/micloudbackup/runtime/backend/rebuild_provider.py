@@ -333,9 +333,15 @@ class TaskRebuildProvider:
         entries = {e.cloud.item_id: e for e in root.entries if e.cloud and e.cloud.item_id}
         slots = _drive_slots(segments or snap.drive_segments)
         def fetch(entry):
-            return source.fetch(entry, metadata=snap.item_metadata[entry.item_id], cancel=cancel)
+            meta = snap.item_metadata[entry.item_id]
+            stage_fn = getattr(source, "stage_download", None)
+            if callable(stage_fn):
+                staged = stage_fn(entry, metadata=meta, cancel=cancel)
+                if staged is not None:
+                    return staged
+            return source.fetch(entry, metadata=meta, cancel=cancel)
         def prepare(entry, path):
-            source.prepare(entry, path, metadata=snap.item_metadata[entry.item_id], cancel=cancel)
+            return source.prepare(entry, path, metadata=snap.item_metadata[entry.item_id], cancel=cancel)
         def can_copy(entry, path):
             if book.is_rebuild_path_retained_by_other(tid, plan.key(root.logical_root, path), item_id=entry.item_id):
                 return False

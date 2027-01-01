@@ -10,7 +10,7 @@ from drive import (
     allocate_drive_path_segments, download_drive_file, drive_parent_id,
     resolve_drive_tree_rel_path, sync_drive_records_ex,
 )
-from rebuild import RebuildError
+from rebuild import DirectStageSource, RebuildError
 from rebuild_provider import snapshot_from_allocated_rows
 
 
@@ -80,6 +80,27 @@ class _DriveSource:
     def failure_payload(self, entry, metadata):
         return dict(self.nodes[entry.item_id], _relSegs=entry.rel_path.split("/"), _topFolderId=metadata["albumId"])
 
+    def stage_download(self, entry, *, metadata, cancel):
+        return DirectStageSource(lambda staged_path: self._download_to_staging(entry, staged_path, metadata, cancel))
+
+    def _download_to_staging(self, entry, staged_path: Path, metadata, cancel) -> tuple[int, str] | None:
+        sandbox = self.service.sandbox
+        if entry.kind != "file" or type(entry.size) is not int or entry.size < 0 or not entry.sha1:
+            raise RebuildError("云端缺少有效的大小或摘要，不能下载并确认此条目")
+        result = download_drive_file(
+            self.client, file_id=entry.item_id, expected_sha1=entry.sha1 or "",
+            expected_size=entry.size, modify_time_ms=metadata["dateTakenMs"],
+            micloud_keys=self.service._micloud_key_map(self.task["accountId"]),
+            sandbox=sandbox, dest_dir=staged_path.parent, final_filename=staged_path.name,
+            force_target_path=staged_path, repair_mode="overwrite", resume_enabled=False,
+            speed_limit_kbps=int(self.task.get("speedLimitKBps") or 0), cancel_event=cancel,
+        )
+        if isinstance(result, dict):
+            if result.get("status") != "downloaded" or ("path" in result and Path(result["path"]) != staged_path):
+                raise RebuildError("staged drive download did not write expected target")
+            return int(result["fileSize"]), str(result["sha1"]).lower()
+        return None
+
     @contextmanager
     def fetch(self, entry, *, metadata, cancel):
         # Keep all uncommitted source bytes outside the user-visible backup root
@@ -98,10 +119,10 @@ class _DriveSource:
                 sandbox=sandbox, dest_dir=dest.parent, final_filename=dest.name, resume_enabled=False,
                 speed_limit_kbps=int(self.task.get("speedLimitKBps") or 0), cancel_event=cancel,
             )
-            sandbox.assert_pool_space_available(dest.stat().st_size)
             with dest.open("rb") as fp:
                 yield fp
 
     @staticmethod
-    def prepare(entry, path, *, metadata, cancel):
+    def prepare(entry, path, *, metadata, cancel) -> bool:
         _apply_mtime(path, metadata["dateTakenMs"])
+        return False

@@ -739,6 +739,209 @@ class MiCloudBackupRebuildTest(unittest.TestCase):
         self.assertEqual(self.fetches, [])
         self.assertEqual(self.batches, [])
 
+    def test_direct_stage_source_verifies_size_sha1_skips_stream_and_cleans_on_error(self) -> None:
+        payload = b"direct-staged-payload" * 64
+        entry = self.cloud("item1", "sub/direct.bin", payload)
+        plan = self.plan([entry])
+        seen_paths: list[Path] = []
+
+        def direct_fetch(_entry):
+            def _download(staged: Path):
+                seen_paths.append(staged)
+                self.assertEqual(staged.parent.name, rebuild.TEMP_STAGING_DIR_NAME)
+                self.assertEqual(staged.parent.parent, self.backup / "sub")
+                staged.write_bytes(payload)
+                return len(payload), sha1(payload)
+            return rebuild.DirectStageSource(_download)
+
+        with mock.patch.object(rebuild, "_stream_to_staging", wraps=rebuild._stream_to_staging) as stream_mock, \
+             mock.patch.object(rebuild, "_inspect", wraps=rebuild._inspect) as inspect_mock:
+            result = rebuild.apply_validated_root(
+                self.sandbox, plan, decisions={}, fetch=direct_fetch,
+                check_ownership=self.check_owner, record_verified=self.remember,
+            )
+        self.assertEqual(stream_mock.call_count, 0)
+        self.assertEqual(inspect_mock.call_count, 0)
+        self.assertEqual(len(seen_paths), 1)
+        self.assertFalse(seen_paths[0].exists())
+        self.assertFalse(seen_paths[0].parent.exists())
+        self.assertEqual((self.backup / "sub/direct.bin").read_bytes(), payload)
+        self.assertEqual(result.verified[0].disk_sha1, sha1(payload))
+
+        # Mismatched digest or size from DirectStageSource must fail and clean up staging artifacts.
+        bad_entry = self.cloud("bad1", "sub/bad.bin", payload)
+        bad_plan = self.plan([bad_entry])
+        for bad_result in ((len(payload), sha1(b"wrong")), (len(payload) + 1, sha1(payload))):
+            staged_holder: list[Path] = []
+            def bad_fetch(_entry, res=bad_result, holder=staged_holder):
+                def _download(staged: Path):
+                    holder.append(staged)
+                    staged.write_bytes(payload)
+                    return res
+                return rebuild.DirectStageSource(_download)
+            with self.subTest(bad_result=bad_result), self.assertRaises(rebuild.RebuildError):
+                rebuild.apply_validated_root(
+                    self.sandbox, bad_plan, decisions={}, fetch=bad_fetch,
+                    check_ownership=self.check_owner, record_verified=self.remember,
+                )
+            self.assertEqual(len(staged_holder), 1)
+            self.assertFalse(staged_holder[0].exists())
+            self.assertFalse(staged_holder[0].parent.exists())
+            self.assertFalse((self.backup / "sub/bad.bin").exists())
+
+    def test_prepare_download_false_skips_inspect_and_verifies_inode_and_size(self) -> None:
+        payload = b"unchanged-content" * 32
+        entry = self.cloud("p1", "doc.bin", payload)
+        plan = self.plan([entry])
+
+        def touch_only(_cloud, staged: Path) -> bool:
+            os.utime(staged, (1700000000, 1700000000))
+            return False
+
+        with mock.patch.object(rebuild, "_inspect", wraps=rebuild._inspect) as inspect_mock:
+            result = rebuild.apply_validated_root(
+                self.sandbox, plan, decisions={}, fetch=self.fetch,
+                check_ownership=self.check_owner, record_verified=self.remember,
+                prepare_download=touch_only,
+            )
+        self.assertEqual(inspect_mock.call_count, 0)
+        self.assertEqual(result.verified[0].disk_sha1, sha1(payload))
+        self.assertEqual(int((self.backup / "doc.bin").stat().st_mtime), 1700000000)
+
+        # Returning False after changing size or replacing inode must be rejected.
+        for label, mutator in (
+            ("size_changed", lambda p: p.write_bytes(payload + b"!")),
+            ("inode_replaced", lambda p: (p.with_name(p.name + ".swap").write_bytes(payload),
+                                          os.replace(p.with_name(p.name + ".swap"), p))),
+        ):
+            e2 = self.cloud(f"p_{label}", f"{label}.bin", payload)
+            p2 = self.plan([e2])
+            def bad_prepare(_cloud, staged: Path, fn=mutator) -> bool:
+                fn(staged)
+                return False
+            with self.subTest(label=label), self.assertRaises(rebuild.RebuildError):
+                rebuild.apply_validated_root(
+                    self.sandbox, p2, decisions={}, fetch=self.fetch,
+                    check_ownership=self.check_owner, record_verified=self.remember,
+                    prepare_download=bad_prepare,
+                )
+            self.assertFalse((self.backup / f"{label}.bin").exists())
+
+        # Returning True must still invoke _inspect and record updated disk_sha1 and size.
+        e3 = self.cloud("p_true", "modified.bin", payload)
+        p3 = self.plan([e3])
+        def modify_true(_cloud, staged: Path) -> bool:
+            with staged.open("ab") as fp:
+                fp.write(b"-tail")
+            return True
+        with mock.patch.object(rebuild, "_inspect", wraps=rebuild._inspect) as inspect_mock:
+            res3 = rebuild.apply_validated_root(
+                self.sandbox, p3, decisions={}, fetch=self.fetch,
+                check_ownership=self.check_owner, record_verified=self.remember,
+                prepare_download=modify_true,
+            )
+        self.assertEqual(inspect_mock.call_count, 1)
+        self.assertEqual(res3.verified[0].disk_sha1, sha1(payload + b"-tail"))
+        self.assertEqual(res3.verified[0].size, len(payload + b"-tail"))
+
+    def test_kss_single_block_fast_path_and_multiblock_merge(self) -> None:
+        gallery = fixture.gallery
+        payload = b"single-block-kss-data-" * 128
+        expected_sha = sha1(payload)
+        dest_dir = self.backup / "kss_single"
+
+        class _SingleBlockClient:
+            def open_download_stream(self, url, timeout=90.0):
+                import io
+                if url == "mock://b0":
+                    return io.BytesIO(payload)
+                if url == "mock://p0":
+                    return io.BytesIO(payload[:1000])
+                if url == "mock://p1":
+                    return io.BytesIO(payload[1000:])
+                raise AssertionError(url)
+
+        client = _SingleBlockClient()
+        real_path_open = Path.open
+        opened_for_read: list[str] = []
+
+        def tracked_open(path_self, mode="r", *args, **kwargs):
+            if "r" in mode:
+                opened_for_read.append(path_self.name)
+            return real_path_open(path_self, mode, *args, **kwargs)
+
+        real_sha1 = hashlib.sha1
+        sha1_calls = 0
+
+        def tracked_sha1(*args, **kwargs):
+            nonlocal sha1_calls
+            sha1_calls += 1
+            return real_sha1(*args, **kwargs)
+
+        with mock.patch.object(Path, "open", tracked_open), \
+             mock.patch.object(gallery, "_open_staging_write", wraps=gallery._open_staging_write) as write_mock, \
+             mock.patch.object(gallery.hashlib, "sha1", side_effect=tracked_sha1):
+            res = gallery.download_and_decrypt_kss_file(
+                client,
+                item_id="single1",
+                expected_sha1=expected_sha,
+                expected_size=len(payload),
+                date_taken_ms=1700000000000,
+                app_keys={},
+                fetch_meta_fn=lambda: {"kss": {"blocks": [{"sha1": expected_sha, "urls": ["mock://b0"]}]}},
+                sandbox=self.sandbox,
+                dest_dir=dest_dir,
+                final_filename="one.bin",
+                resume_enabled=False,
+            )
+        self.assertEqual(res["status"], "downloaded")
+        self.assertEqual(res["sha1"], expected_sha)
+        self.assertEqual((dest_dir / "one.bin").read_bytes(), payload)
+        self.assertEqual(write_mock.call_count, 1)
+        self.assertEqual(sha1_calls, 1)
+        self.assertFalse(any(name.endswith(".part") for name in opened_for_read), opened_for_read)
+        self.assertFalse((dest_dir / gallery.TEMP_STAGING_DIR_NAME).exists())
+
+        # Single-block mismatch against clean_expected_sha1 must still raise FILE_SHA1_MISMATCH.
+        with self.assertRaises(fixture.auth.MiCloudError) as ctx:
+            gallery.download_and_decrypt_kss_file(
+                client,
+                item_id="single_bad",
+                expected_sha1=sha1(b"different-file"),
+                expected_size=len(payload),
+                date_taken_ms=1700000000000,
+                app_keys={},
+                fetch_meta_fn=lambda: {"kss": {"blocks": [{"sha1": expected_sha, "urls": ["mock://b0"]}]}},
+                sandbox=self.sandbox,
+                dest_dir=dest_dir,
+                final_filename="bad.bin",
+                resume_enabled=False,
+            )
+        self.assertEqual(ctx.exception.code, "FILE_SHA1_MISMATCH")
+        self.assertFalse((dest_dir / "bad.bin").exists())
+        self.assertFalse((dest_dir / gallery.TEMP_STAGING_DIR_NAME).exists())
+
+        # Multi-block download must still merge all .part files sequentially and verify full-file SHA-1.
+        res_multi = gallery.download_and_decrypt_kss_file(
+            client,
+            item_id="multi1",
+            expected_sha1=expected_sha,
+            expected_size=len(payload),
+            date_taken_ms=1700000000000,
+            app_keys={},
+            fetch_meta_fn=lambda: {"kss": {"blocks": [
+                {"sha1": sha1(payload[:1000]), "urls": ["mock://p0"]},
+                {"sha1": sha1(payload[1000:]), "urls": ["mock://p1"]},
+            ]}},
+            sandbox=self.sandbox,
+            dest_dir=dest_dir,
+            final_filename="multi.bin",
+            resume_enabled=False,
+        )
+        self.assertEqual(res_multi["status"], "downloaded")
+        self.assertEqual(res_multi["sha1"], expected_sha)
+        self.assertEqual((dest_dir / "multi.bin").read_bytes(), payload)
+
 
 if __name__ == "__main__":
     unittest.main()

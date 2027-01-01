@@ -495,13 +495,19 @@ def _history_source(path: Path, original: LocalEntry):
             raise RebuildError("local file changed during history copy", code="REBUILD_CHANGED")
 
 
+@dataclass(frozen=True)
+class DirectStageSource:
+    """Download directly into the rebuild staging path and return verified (fileSize, sha1)."""
+    download: Callable[[Path], tuple[int, str] | None]
+
+
 def apply_validated_root(
     sandbox: DataPoolSandbox, plan: RebuildPlan, *,
-    decisions: Mapping[str, str], fetch: Callable[[CloudEntry], bytes | ContextManager[BinaryIO]],
+    decisions: Mapping[str, str], fetch: Callable[[CloudEntry], bytes | ContextManager[BinaryIO] | DirectStageSource],
     check_ownership: Callable[[str], None],
     record_verified: Callable[[tuple[VerifiedItem, ...]], None],
     cancel_event=None,
-    prepare_download: Callable[[CloudEntry, Path], None] | None = None,
+    prepare_download: Callable[[CloudEntry, Path], bool | None] | None = None,
     commit_result: Callable[[RebuildResult], None] | None = None,
     allow_copy_destination: Callable[[CloudEntry, str], bool] | None = None,
     companions: Mapping[str, tuple[str, str]] | None = None,
@@ -620,23 +626,63 @@ def apply_validated_root(
         staging_dir = None
         staged = None
         try:
-            with source as stream:
+            if isinstance(source, DirectStageSource):
                 ensure_parent(rel)
                 target = _validate_destination(sandbox, plan, rel, expected, parents, cancel_event=cancel_event)
                 owner_ids = sandbox.data_owner_ids()
                 staging_dir = _ensure_staging_dir(target.parent, owner_ids)
                 fd, name = tempfile.mkstemp(prefix=".xmhub-rebuild-", suffix=".drive.tmp", dir=staging_dir)
+                os.close(fd)
                 staged = Path(name)
-                with os.fdopen(fd, "wb") as output:
-                    _stream_to_staging(stream, output, size=size, sha1=sha1, cancel_event=cancel_event)
-                    output.flush()
-            raw_stat = _stat_entry(staged, rel)
-            if raw_stat.kind != "file" or raw_stat.size != size:
-                raise RebuildError("staged file failed verification")
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RebuildError("rebuild cancelled", code="REBUILD_CANCELLED")
+                result = source.download(staged)
+                if result is None:
+                    raw_stat, _ = _inspect(staged, rel, cancel_event=cancel_event)
+                    if raw_stat.kind != "file" or raw_stat.size != size or raw_stat.sha1 != sha1.lower():
+                        raise RebuildError("content changed or failed SHA-1/size verification")
+                else:
+                    if not isinstance(result, tuple) or len(result) != 2:
+                        raise RebuildError("direct staging returned an invalid result")
+                    file_size, file_sha1 = result
+                    if (
+                        type(file_size) is not int
+                        or file_size != size
+                        or not isinstance(file_sha1, str)
+                        or file_sha1.lower() != sha1.lower()
+                    ):
+                        raise RebuildError("content changed or failed SHA-1/size verification")
+                    raw_stat = _stat_entry(staged, rel)
+                    if raw_stat.kind != "file" or raw_stat.size != size:
+                        raise RebuildError("staged file failed verification")
+            else:
+                with source as stream:
+                    ensure_parent(rel)
+                    target = _validate_destination(sandbox, plan, rel, expected, parents, cancel_event=cancel_event)
+                    owner_ids = sandbox.data_owner_ids()
+                    staging_dir = _ensure_staging_dir(target.parent, owner_ids)
+                    fd, name = tempfile.mkstemp(prefix=".xmhub-rebuild-", suffix=".drive.tmp", dir=staging_dir)
+                    staged = Path(name)
+                    with os.fdopen(fd, "wb") as output:
+                        _stream_to_staging(stream, output, size=size, sha1=sha1, cancel_event=cancel_event)
+                        output.flush()
+                raw_stat = _stat_entry(staged, rel)
+                if raw_stat.kind != "file" or raw_stat.size != size:
+                    raise RebuildError("staged file failed verification")
             raw_item = LocalEntry(rel, "file", size, sha1.lower(), raw_stat.stamp)
             if cloud_entry is not None and prepare_download is not None:
-                prepare_download(cloud_entry, staged)
-                staged_item, _ = _inspect(staged, rel, cancel_event=cancel_event)
+                modified = prepare_download(cloud_entry, staged)
+                if modified is False:
+                    prepared_stat = _stat_entry(staged, rel)
+                    if (
+                        prepared_stat.kind != "file"
+                        or prepared_stat.size != raw_item.size
+                        or prepared_stat.stamp[:2] != raw_stat.stamp[:2]
+                    ):
+                        raise RebuildError("staged file changed unexpectedly during prepare")
+                    staged_item = LocalEntry(rel, "file", raw_item.size, raw_item.sha1, prepared_stat.stamp)
+                else:
+                    staged_item, _ = _inspect(staged, rel, cancel_event=cancel_event)
             else:
                 staged_item = raw_item
             _apply_owner_mode(staged, owner_ids, is_dir=False)
@@ -823,7 +869,9 @@ def apply_validated_root(
         try:
             raw = fetch(c)
             source = io.BytesIO(raw) if isinstance(raw, bytes) else raw
-            if not hasattr(source, "__enter__") or not hasattr(source, "__exit__"):
+            if not isinstance(source, DirectStageSource) and (
+                not hasattr(source, "__enter__") or not hasattr(source, "__exit__")
+            ):
                 raise RebuildError("cloud provider must return a context-managed stream")
             with stage(destination, source, size=c.size, sha1=c.sha1,
                        expected=expected, cloud_entry=c) as (publish, staged_item):
