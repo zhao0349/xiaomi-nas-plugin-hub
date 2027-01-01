@@ -121,6 +121,17 @@ def _host_privilege_cli(state_dir: Path, *args: str, uid: int = 0) -> tuple[int,
 
 
 class DockerCtlBackendTest(unittest.TestCase):
+    def _make_backend(self, **kwargs: Any) -> DockerCtlBackend:
+        # Only the dedicated notification test supplies an active reporter.
+        reporter = kwargs.get("notification_reporter")
+        if reporter is None:
+            reporter = HubNotificationReporter("dockerctl", "Docker 控制台", enabled=False)
+            kwargs["notification_reporter"] = reporter
+        self.addCleanup(reporter.close, 2.0)
+        backend = DockerCtlBackend(**kwargs)
+        self.addCleanup(backend.close)
+        return backend
+
     def test_storage_topology_http_lifecycle_and_container_ownership(self) -> None:
         core_volume = "7" * 64
         volumes = {name: {"Name": name, "Driver": "local", "Scope": "local", "Mountpoint": "/vol/" + name,
@@ -170,7 +181,7 @@ class DockerCtlBackendTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            backend = DockerCtlBackend(state_dir=root / "state", compose_dir=root / "compose", pool_mount=root, cmd_runner=runner)
+            backend = self._make_backend(state_dir=root / "state", compose_dir=root / "compose", pool_mount=root, cmd_runner=runner)
             ui = root / "ui"
             ui.mkdir()
             (ui / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
@@ -289,7 +300,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, "Jellyfin server ready on 8096\n", ""
                 return 0, "", ""
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "dk-state",
                 compose_dir=root / "dk-compose",
                 pool_mount=pool_mount,
@@ -429,7 +440,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 1, "", f"Error response from daemon: get {vid}: no such volume"
                 return 0, "", ""
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "dk-state",
                 compose_dir=root / "dk-compose",
                 pool_mount=pool_mount,
@@ -519,16 +530,20 @@ class DockerCtlBackendTest(unittest.TestCase):
                         executed_images.append(str(doc["services"]["app"]["image"]))
                 return 0, "", ""
 
-            dk_s = DockerCtlBackend(state_dir=root / "s-st", compose_dir=root / "s-cmp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=serial_runner, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
+            dk_s = self._make_backend(state_dir=root / "s-st", compose_dir=root / "s-cmp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=serial_runner, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
             errs: list[Exception] = []
             t1 = threading.Thread(target=lambda: self._capture_deploy(dk_s, "edge", "name: edge\nservices:\n  app:\n    image: alpine:3.20\n", errs))
             t2 = threading.Thread(target=lambda: self._capture_deploy(dk_s, "edge", "name: edge\nservices:\n  app:\n    image: alpine:3.21\n", errs))
             t1.start()
-            self.assertTrue(first_up_entered.wait(timeout=3.0))
-            t2.start()
-            time.sleep(0.08)
-            release_first_up.set()
-            t1.join(timeout=5.0); t2.join(timeout=5.0)
+            try:
+                self.assertTrue(first_up_entered.wait(timeout=3.0))
+                t2.start()
+                time.sleep(0.08)
+            finally:
+                release_first_up.set()
+                t1.join(timeout=5.0)
+                if t2.ident is not None:
+                    t2.join(timeout=5.0)
             self.assertEqual((errs, executed_images), ([], ["alpine:3.20", "alpine:3.21"]))
 
     def test_compose_candidate_commit_and_enospc_rollback(self) -> None:
@@ -553,7 +568,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                         return 1, "", "compose startup error"
                 return 0, "", ""
 
-            dk = DockerCtlBackend(state_dir=root / "rb-st", compose_dir=cmp_dir, pool_mount=pool_mount, owner_id="u10001", cmd_runner=rb_runner, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
+            dk = self._make_backend(state_dir=root / "rb-st", compose_dir=cmp_dir, pool_mount=pool_mount, owner_id="u10001", cmd_runner=rb_runner, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
             y1 = "name: media\nservices:\n  app:\n    image: alpine:3.20\n"
             y2 = "name: media\nservices:\n  app:\n    image: alpine:3.21\n"
             y3 = "name: media\nservices:\n  app:\n    image: alpine:3.22\n"
@@ -573,9 +588,12 @@ class DockerCtlBackendTest(unittest.TestCase):
             mode[0] = "gate_fail"
             th = threading.Thread(target=lambda: self._capture_deploy(dk, "brand-new", "name: brand-new\nservices:\n  app:\n    image: alpine:3.20\n"))
             th.start()
-            self.assertTrue(entered_new.wait(timeout=3.0))
-            self.assertEqual([s["name"] for s in dk.list_compose_stacks()], ["media"])
-            release_new.set(); th.join(timeout=4.0)
+            try:
+                self.assertTrue(entered_new.wait(timeout=3.0))
+                self.assertEqual([s["name"] for s in dk.list_compose_stacks()], ["media"])
+            finally:
+                release_new.set()
+                th.join(timeout=4.0)
             self.assertFalse((cmp_dir / "brand-new").exists())
 
             mode[0] = "ok"
@@ -617,17 +635,23 @@ class DockerCtlBackendTest(unittest.TestCase):
             kill_cmp, kill_st = root / "kill-cmp", root / "kill-st"
             y1 = "name: media\nservices:\n  app:\n    image: alpine:3.20\n"
             y2 = "name: media\nservices:\n  app:\n    image: alpine:3.21\n"
-            dk_k1 = DockerCtlBackend(state_dir=kill_st, compose_dir=kill_cmp, pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda _a, _t: (0, "", ""), native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
+            dk_k1 = self._make_backend(state_dir=kill_st, compose_dir=kill_cmp, pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda _a, _t: (0, "", ""), native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
             dk_k1.deploy_compose_stack(stack_name="media", yaml_text=y1)
             kv1_bytes = (kill_cmp / "media" / "compose.yaml").read_bytes()
             worker_code = (
                 "import sys, time\nfrom pathlib import Path\nfrom hub.services.dockerctl_service import DockerCtlBackend\n"
+                "from hub.notification_reporter import HubNotificationReporter\n"
                 "ready = Path(sys.argv[1])\n"
                 "def hang(argv, _t):\n"
                 "    if '-f' in argv and 'up' in argv:\n"
                 "        ready.write_text(argv[argv.index('-f') + 1], encoding='utf-8'); time.sleep(30)\n"
                 "    return 0, '', ''\n"
-                "DockerCtlBackend(state_dir=Path(sys.argv[2]), compose_dir=Path(sys.argv[3]), pool_mount=Path(sys.argv[4]), owner_id='u10001', cmd_runner=hang, native_compose_plugin_finder=lambda: '/usr/libexec/docker/cli-plugins/docker-compose').deploy_compose_stack(stack_name=sys.argv[5], yaml_text=sys.argv[6])\n"
+                "reporter = HubNotificationReporter('dockerctl', 'Docker 控制台', enabled=False)\n"
+                "backend = DockerCtlBackend(state_dir=Path(sys.argv[2]), compose_dir=Path(sys.argv[3]), pool_mount=Path(sys.argv[4]), owner_id='u10001', cmd_runner=hang, native_compose_plugin_finder=lambda: '/usr/libexec/docker/cli-plugins/docker-compose', notification_reporter=reporter)\n"
+                "try:\n"
+                "    backend.deploy_compose_stack(stack_name=sys.argv[5], yaml_text=sys.argv[6])\n"
+                "finally:\n"
+                "    backend.close(); reporter.close()\n"
             )
             for flag_name, sname, syml in (("up.flag", "media", y2), ("new.flag", "fresh", "name: fresh\nservices:\n  web:\n    image: nginx:1.27\n")):
                 flag_f = root / flag_name
@@ -643,7 +667,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     if proc.poll() is None:
                         proc.kill(); proc.wait(timeout=5.0)
 
-            dk_k2 = DockerCtlBackend(state_dir=kill_st, compose_dir=kill_cmp, pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda _a, _t: (0, "", ""), native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
+            dk_k2 = self._make_backend(state_dir=kill_st, compose_dir=kill_cmp, pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda _a, _t: (0, "", ""), native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
             self.assertEqual((kill_cmp / "media" / "compose.yaml").read_bytes(), kv1_bytes)
             self.assertEqual([(u["name"], u["kind"]) for u in dk_k2.list_unconfirmed_compose_deployments()], [("fresh", "create"), ("media", "update")])
             dk_k2.deploy_compose_stack(stack_name="media", yaml_text=y2)
@@ -802,7 +826,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 dest_tmp.write_bytes(payload)
                 return override or hashlib.sha256(payload).hexdigest(), len(payload), url
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "dk-st", compose_dir=compose_dir, compose_bin_dir=compose_bin_dir, pool_mount=pool_mount, owner_id="u10001",
                 cmd_runner=fake_runner, external_compose_which=lambda: ext_path[0], compose_downloader=fake_dl, http_long_op_wait_sec=5.0,
                 trusted_compose_sha256s={arm64_sha}, native_compose_plugin_finder=lambda: native_path[0],
@@ -811,7 +835,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             valid_yaml = "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/data/app:/app:ro\n"
 
             with self.subTest("native_finder_bypasses_docker_config_and_missing_engine_fails_closed"):
-                self.assertEqual(DockerCtlBackend(state_dir=root / "dk0", compose_dir=compose_dir, compose_bin_dir=compose_bin_dir, pool_mount=pool_mount, owner_id="u10001")._trusted_compose_sha256s, TRUSTED_COMPOSE_ARM64_SHA256S)
+                self.assertEqual(self._make_backend(state_dir=root / "dk0", compose_dir=compose_dir, compose_bin_dir=compose_bin_dir, pool_mount=pool_mount, owner_id="u10001")._trusted_compose_sha256s, TRUSTED_COMPOSE_ARM64_SHA256S)
                 with mock.patch.dict("os.environ", {"HOME": "/tmp/evil-home", "DOCKER_CONFIG": "/tmp/custom-dcfg"}, clear=False):
                     self.assertEqual(dk._default_find_trusted_native_compose_plugin(), "/usr/libexec/docker/cli-plugins/docker-compose")
                 self.assertEqual((dk.detect_compose_engine()["available"], recorded_cmds), (False, []))
@@ -832,7 +856,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     dk.start_compose_engine_install_operation(source_mode="custom", custom_url="https://releases.example.com/c", expected_sha256=x86_sha, wait_timeout_sec=1.0)
                 self.assertEqual(ctx_ut_op.exception.code, "COMPOSE_UNTRUSTED_DIGEST")
 
-                dk_x86 = DockerCtlBackend(state_dir=root / "dk-x86", compose_dir=compose_dir, compose_bin_dir=compose_bin_dir, pool_mount=pool_mount, owner_id="u10001", cmd_runner=fake_runner, compose_downloader=fake_dl, trusted_compose_sha256s={x86_sha})
+                dk_x86 = self._make_backend(state_dir=root / "dk-x86", compose_dir=compose_dir, compose_bin_dir=compose_bin_dir, pool_mount=pool_mount, owner_id="u10001", cmd_runner=fake_runner, compose_downloader=fake_dl, trusted_compose_sha256s={x86_sha})
                 dl_payload[0] = (x86_elf, None)
                 with self.assertRaises(SecurityBoundaryError) as ctx_arch:
                     dk_x86.install_compose_engine(source_mode="custom", custom_url="https://releases.example.com/c", expected_sha256=x86_sha)
@@ -959,7 +983,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             root = Path(tmp)
             unmounted_stub = root / "unmounted-pool"
             unmounted_stub.mkdir()
-            dk_unm = DockerCtlBackend(
+            dk_unm = self._make_backend(
                 state_dir=root / "unm-st", compose_dir=root / "unm-cmp", pool_mount=unmounted_stub, owner_id="u10001",
                 cmd_runner=lambda _a, _t: (0, "", ""), require_pool_mount=True, mount_checker=lambda _p: False,
                 native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose",
@@ -970,15 +994,12 @@ class DockerCtlBackendTest(unittest.TestCase):
 
             pool_mount = root / "nas" / "pool0"
             (pool_mount / "u10001" / "data").mkdir(parents=True)
-            dk_to = DockerCtlBackend(
+            dk_to = self._make_backend(
                 state_dir=root / "to-st", compose_dir=root / "to-cmp", pool_mount=pool_mount, owner_id="u10001",
                 cmd_runner=lambda cmd, _t: (0, json.dumps({"ID": "abc123456789", "Names": "app1", "Image": "nginx:1.25", "State": "running", "Status": "Up", "Ports": ""}) + "\n", "") if cmd[1] == "ps" else (_ for _ in ()).throw(SecurityBoundaryError("COMMAND_TIMEOUT", "timeout", 504)) if cmd[1] in ("stats", "inspect", "container") else (0, "", ""),
             )
-            try:
-                ctrs = dk_to.list_containers()
-                self.assertEqual((len(ctrs), ctrs[0]["restartPolicy"]), (1, "no"))
-            finally:
-                dk_to.close()
+            ctrs = dk_to.list_containers()
+            self.assertEqual((len(ctrs), ctrs[0]["restartPolicy"]), (1, "no"))
 
     def test_async_compose_operations_pull_singleflight_and_overview_lite(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1011,7 +1032,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, json.dumps({"ID": "sha256:" + "9" * 64, "Repository": "alpine", "Tag": "3.20", "Size": "7MB", "CreatedAt": "2026-11-01 00:00:00 +0000 UTC"}) + "\n", ""
                 return 0, "", ""
 
-            dk_op = DockerCtlBackend(state_dir=root / "op-st", compose_dir=root / "op-cmp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=op_runner, wall_clock=clock, http_long_op_wait_sec=0.05, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
+            dk_op = self._make_backend(state_dir=root / "op-st", compose_dir=root / "op-cmp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=op_runner, wall_clock=clock, http_long_op_wait_sec=0.05, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
             ui_dir = root / "op-ui"
             ui_dir.mkdir(parents=True)
             (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
@@ -1158,7 +1179,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             st_dir = root / "dk-state"
             now_sec = [time.time()]
             monotonic_sec = [0.0]
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=st_dir, compose_dir=root / "dk-compose", pool_mount=root, owner_id="u10001",
                 cmd_runner=lambda _a, _t: (0, "", ""), wall_clock=lambda: now_sec[0],
                 monotonic_clock=lambda: monotonic_sec[0], host_privilege_euid_getter=lambda: 0,
@@ -1312,7 +1333,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             st_dir = root / "dk-st"
             cmp_dir = root / "dk-cmp"
             out_of_sandbox_posix = "/opt/xmhub-nonexistent-host-bind"
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=st_dir,
                 compose_dir=cmp_dir,
                 pool_mount=pool_mount,
@@ -1675,7 +1696,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 dest_tmp.write_bytes(data)
                 return hashlib.sha256(data).hexdigest(), len(data), url
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=st_dir,
                 compose_dir=cmp_dir,
                 compose_bin_dir=bin_dir,
@@ -1957,7 +1978,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     dest.write_bytes(release_elf)
                     return release_sha, len(release_elf), "https://example.com/compose"
 
-                dk = DockerCtlBackend(
+                dk = self._make_backend(
                     state_dir=st_dir,
                     compose_dir=cmp_dir,
                     pool_mount=pool_mount,
@@ -2050,7 +2071,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     },
                     mode=0o600,
                 )
-                dk_rec = DockerCtlBackend(state_dir=rec_dir, compose_dir=root / "cmp-rec", pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda _a, _t: (0, "", ""))
+                dk_rec = self._make_backend(state_dir=rec_dir, compose_dir=root / "cmp-rec", pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda _a, _t: (0, "", ""))
                 ops_rec = dk_rec.list_operations()
                 self.assertEqual(len(ops_rec), 1)
                 self.assertEqual((ops_rec[0]["operationStatus"], ops_rec[0]["errorCode"], ops_rec[0]["percent"]), ("interrupted", "INTERRUPTED_BY_RESTART", None))
@@ -2292,7 +2313,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, "\n".join(lines) + "\n", ""
                 return 0, "", ""
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "state",
                 compose_dir=root / "compose",
                 pool_mount=pool_mount,
@@ -2401,7 +2422,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     ), ""
                 return 0, "", ""
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "state",
                 compose_dir=root / "compose",
                 pool_mount=pool_mount,
@@ -2555,7 +2576,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 }
                 eng = self._build_fake_engine(c_seed, i_seed, health_sequence=seq)
                 clock = [0.0]
-                bk = DockerCtlBackend(
+                bk = self._make_backend(
                     state_dir=root / f"st-{len(seq)}-{running}-{secrets.token_hex(3)}",
                     compose_dir=root / f"cmp-{secrets.token_hex(3)}",
                     pool_mount=pool_mount,
@@ -2737,7 +2758,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 )
 
             eng1 = make_recover_engine()
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=st_dir,
                 compose_dir=root / "compose",
                 pool_mount=pool_mount,
@@ -2892,7 +2913,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     old: {"Id": old, "Name": "/web-backup",
                           "State": {"Running": True, "Status": status, flag: True}},
                 }, {})
-                dk = DockerCtlBackend(state_dir=root / "state", compose_dir=root / "compose",
+                dk = self._make_backend(state_dir=root / "state", compose_dir=root / "compose",
                                       pool_mount=root, owner_id="u10001", engine_client=eng,
                                       cmd_runner=lambda _args, _timeout: (0, "", ""))
                 dk._save_container_upgrade_tx({"transactionId": tx_id, "containerName": "web",
@@ -2916,7 +2937,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 a: {"Id": a, "Name": "/one", "State": {"Running": False, "Status": "exited"}},
                 c: {"Id": c, "Name": "/two", "State": {"Running": True}},
             }, {})
-            dk = DockerCtlBackend(state_dir=root / "state", compose_dir=root / "compose",
+            dk = self._make_backend(state_dir=root / "state", compose_dir=root / "compose",
                                   pool_mount=root, owner_id="u10001", engine_client=eng,
                                   cmd_runner=lambda _args, _timeout: (0, "", ""))
             for tx_id, name, orig_id, new_id in [(one, "one", a, ""), (two, "two", b, c)]:
@@ -3008,15 +3029,13 @@ class DockerCtlBackendTest(unittest.TestCase):
                 tcp_address=("127.0.0.1", port),
                 progress_min_interval_sec=0.0,
             )
-            self.addCleanup(rep.close, 2.0)
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=state_dir,
                 compose_dir=compose_dir,
                 pool_mount=pool_mount,
                 notification_reporter=rep,
                 require_pool_ready=False,
             )
-            self.addCleanup(dk.close)
 
             self.assertTrue(rep.flush(timeout=2.0))
             boot_ids = {i["id"]: i for i in center.list_visible()}
@@ -3209,7 +3228,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, "ok\n", ""
                 return 0, "", ""
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=state_dir,
                 compose_dir=compose_dir,
                 pool_mount=pool_mount,
@@ -3217,7 +3236,6 @@ class DockerCtlBackendTest(unittest.TestCase):
                 cmd_runner=fake_runner,
                 http_long_op_wait_sec=2.0,
             )
-            self.addCleanup(dk.close)
             dk._probe_compose_engine = lambda *, force=False: (  # type: ignore[method-assign]
                 {"available": True, "source": "native_plugin", "version": "v2.40.3"},
                 ["docker", "compose"],
@@ -3468,7 +3486,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 return 0, "", ""
 
             fake_engine = self._build_fake_engine({}, {})
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "state",
                 compose_dir=root / "compose",
                 pool_mount=pool_mount,
@@ -3476,7 +3494,6 @@ class DockerCtlBackendTest(unittest.TestCase):
                 cmd_runner=runner,
                 engine_client=fake_engine,
             )
-            self.addCleanup(dk.close)
             dk._save_container_upgrade_tx({
                 "transactionId": "dk-upg-abcdef012345",
                 "containerName": "web",
@@ -3536,7 +3553,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, "Docker Compose version v2.40.3\n", ""
                 return 0, "", ""
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "state",
                 compose_dir=root / "compose",
                 compose_bin_dir=bin_dir,
@@ -3551,7 +3568,6 @@ class DockerCtlBackendTest(unittest.TestCase):
                 overview_cache_ttl_sec=0.0,
                 compose_probe_cache_ttl_sec=30.0,
             )
-            self.addCleanup(dk.close)
 
             with mock.patch.object(
                 dockerctl_service,
@@ -3652,7 +3668,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, json.dumps([{"Id": "b" * 64, "Name": "bridge", "Driver": "bridge", "Scope": "local"}]), ""
                 return 0, "", ""
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "state",
                 compose_dir=root / "compose",
                 pool_mount=pool_mount,
@@ -3662,14 +3678,15 @@ class DockerCtlBackendTest(unittest.TestCase):
                 external_compose_which=lambda: None,
                 overview_cache_ttl_sec=2.0,
             )
-            self.addCleanup(dk.close)
 
             # 1. Concurrent get_overview calls coalesce into a single backend probe pass.
             with ThreadPoolExecutor(max_workers=4) as caller_pool:
                 futs = [caller_pool.submit(dk.get_overview) for _ in range(4)]
-                self.assertTrue(ps_started.wait(timeout=5.0))
-                time.sleep(0.03)
-                ps_release.set()
+                try:
+                    self.assertTrue(ps_started.wait(timeout=5.0))
+                    time.sleep(0.03)
+                finally:
+                    ps_release.set()
                 results = [f.result(timeout=5.0) for f in futs]
 
             self.assertEqual(ps_calls[0], 1)
@@ -3746,7 +3763,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 encoding="utf-8",
             )
             fake_docker.chmod(0o755)
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 docker_bin=str(fake_docker),
                 state_dir=root / "state",
                 compose_dir=root / "compose",
@@ -3756,7 +3773,6 @@ class DockerCtlBackendTest(unittest.TestCase):
                 external_compose_which=lambda: None,
                 overview_cache_ttl_sec=0.0,
             )
-            self.addCleanup(dk.close)
             overview = dk.get_overview()
             self.assertEqual(len(overview["containers"]), 30)
             self.assertTrue(all(c["composeProject"] == "stack" for c in overview["containers"]))
@@ -3810,7 +3826,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                         return 0, "", ""
                     return 0, "", ""
 
-                dk = DockerCtlBackend(
+                dk = self._make_backend(
                     state_dir=root / "state",
                     compose_dir=root / "compose",
                     pool_mount=pool_mount,
@@ -3820,7 +3836,6 @@ class DockerCtlBackendTest(unittest.TestCase):
                     external_compose_which=lambda: None,
                     overview_cache_ttl_sec=0.0,
                 )
-                self.addCleanup(dk.close)
 
                 if expected_code is not None:
                     with self.assertRaises(SecurityBoundaryError) as ctx:
@@ -3859,7 +3874,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, "Docker Compose version v2.40.3\n", ""
                 return 0, "", ""
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "state",
                 compose_dir=root / "compose",
                 compose_bin_dir=bin_dir,
@@ -3873,7 +3888,6 @@ class DockerCtlBackendTest(unittest.TestCase):
                 host_privilege_euid_getter=lambda: 0,
                 compose_probe_cache_ttl_sec=30.0,
             )
-            self.addCleanup(dk.close)
 
             ui_dir = root / "dk-ui"
             ui_dir.mkdir(parents=True)
@@ -3945,7 +3959,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, log_output[0], ""
                 return 0, "", ""
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "dk-state",
                 compose_dir=root / "dk-compose",
                 pool_mount=pool_mount,
@@ -3953,7 +3967,6 @@ class DockerCtlBackendTest(unittest.TestCase):
                 cmd_runner=runner,
                 require_pool_ready=False,
             )
-            self.addCleanup(dk.close)
 
             ui_dir = root / "dk-ui"
             ui_dir.mkdir(parents=True)
