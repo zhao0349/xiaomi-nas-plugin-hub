@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  normalizeComposeStackName,
+  resolveComposeStackName,
   validateComposeStackName,
   validateComposeYaml,
   validateDockerImageRef,
@@ -12,33 +14,40 @@ import {
 
 const VALID_SHA256 = `sha256:${'a1b2c3d4'.repeat(8)}`;
 
-test('validateDockerImageRef accepts standard lowercase image references', () => {
+test('validateDockerImageRef accepts lowercase repositories with standard or mixed-case tags', () => {
   const validRefs = [
     'nginx',
     'nginx:latest',
     'alpine:3.19',
+    'alpine:ReleaseCandidate',
+    'mcr.microsoft.com/dotnet/sdk:8.0-Alpine',
     'library/redis:7-alpine',
     'lscr.io/linuxserver/transmission:latest',
     'ghcr.io/owner/repo/sub-app:v1.2.3',
+    'ghcr.io/owner/app:Release_1.0-RC1',
     'localhost:5000/my_app:dev',
     '192.168.1.10:5000/team/service:1.0.0',
     `nginx@${VALID_SHA256}`,
-    `ghcr.io/owner/app:1.0@${VALID_SHA256}`,
+    `ghcr.io/owner/app:ReleaseCandidate@${VALID_SHA256}`,
   ];
   for (const ref of validRefs) {
     assert.deepEqual(validateDockerImageRef(ref), { valid: true }, `expected valid: ${ref}`);
   }
 });
 
-test('validateDockerImageRef rejects uppercase, whitespace, and malformed syntax', () => {
+test('validateDockerImageRef rejects uppercase repositories, invalid tags, whitespace, and malformed syntax', () => {
   const invalidRefs = [
     '',
     '   ',
     'INVALID UPPERCASE :::!!!',
     'Nginx:latest',
     'ghcr.io/Owner/app:latest',
+    'GHCR.IO/owner/app:latest',
     'nginx:latest extra',
     'nginx:',
+    'alpine:-badtag',
+    'alpine:.badtag',
+    'alpine:bad!tag',
     ':latest',
     'foo//bar',
     '/nginx',
@@ -57,8 +66,8 @@ test('validateDockerImageRef rejects uppercase, whitespace, and malformed syntax
   }
 });
 
-test('validateComposeStackName validates lowercase alphanumeric stack names up to 64 chars', () => {
-  assert.deepEqual(validateComposeStackName('a'), { valid: true });
+test('validateComposeStackName enforces 2-64 char lowercase stack names aligned with backend contract', () => {
+  assert.deepEqual(validateComposeStackName('ab'), { valid: true });
   assert.deepEqual(validateComposeStackName('media-stack'), { valid: true });
   assert.deepEqual(validateComposeStackName('stack_01-prod'), { valid: true });
   assert.deepEqual(validateComposeStackName('a'.repeat(64)), { valid: true });
@@ -66,6 +75,8 @@ test('validateComposeStackName validates lowercase alphanumeric stack names up t
   const invalidNames = [
     '',
     '   ',
+    'a',
+    '1',
     'BAD STACK!!!',
     'MediaStack',
     '-leading-hyphen',
@@ -80,36 +91,76 @@ test('validateComposeStackName validates lowercase alphanumeric stack names up t
   }
 });
 
-test('validateComposeYaml accepts valid compose YAML with top-level services mapping', () => {
-  const validYaml = [
-    'name: media-stack',
-    '# comment with apostrophe: don\'t break',
-    'services:',
-    '  web:',
-    '    image: "nginx:latest"',
-    "    ports: ['8080:80']",
-    '    labels: { env: "prod" }',
-  ].join('\n');
-  assert.deepEqual(validateComposeYaml(validYaml), { valid: true });
-  assert.deepEqual(validateComposeYaml('services: { web: { image: nginx } }'), { valid: true });
+test('normalizeComposeStackName and resolveComposeStackName preserve lowercase normalization before validation', () => {
+  const normalizedManual = resolveComposeStackName('  Media-Stack_01  ', 'services:\n  web:\n    image: alpine');
+  assert.equal(normalizedManual, 'media-stack_01');
+  assert.deepEqual(validateComposeStackName(normalizedManual), { valid: true });
+
+  const normalizedOverride = normalizeComposeStackName('  DemoStack  ');
+  assert.equal(normalizedOverride, 'demostack');
+  assert.deepEqual(validateComposeStackName(normalizedOverride), { valid: true });
+
+  const fromYamlName = resolveComposeStackName('', 'name: MyYamlStack\nservices:\n  web:\n    image: alpine');
+  assert.equal(fromYamlName, 'myyamlstack');
+  assert.deepEqual(validateComposeStackName(fromYamlName), { valid: true });
+
+  const fromJsonName = resolveComposeStackName(
+    '',
+    '{"name":"MyJsonStack","services":{"demo":{"image":"alpine"}}}',
+  );
+  assert.equal(fromJsonName, 'myjsonstack');
+  assert.deepEqual(validateComposeStackName(fromJsonName), { valid: true });
+
+  const invalidManual = resolveComposeStackName('BAD STACK!!!', 'services:\n  web:\n    image: alpine');
+  assert.equal(validateComposeStackName(invalidManual).valid, false);
 });
 
-test('validateComposeYaml rejects empty, unbalanced delimiters, and missing services mapping', () => {
-  const invalidYamls = [
+test('validateComposeYaml accepts valid Compose JSON and YAML including non-trivial scalars', () => {
+  const validPayloads = [
+    '{"services":{"demo":{"image":"alpine"}}}',
+    '{"name":"demo-stack","services":{"demo":{"image":"alpine:ReleaseCandidate"}}}',
+    [
+      'name: media-stack',
+      "# comment with apostrophe: don't break",
+      'services:',
+      '  web:',
+      '    image: "nginx:latest"',
+      "    ports: ['8080:80']",
+      '    labels: { env: "prod" }',
+    ].join('\n'),
+    'services: { web: { image: nginx } }',
+    '"services":\n  web:\n    image: alpine',
+    [
+      'services:',
+      '  web:',
+      '    image: alpine',
+      '    environment:',
+      "      MSG: It's a [plain scalar",
+    ].join('\n'),
+  ];
+  for (const payload of validPayloads) {
+    assert.deepEqual(validateComposeYaml(payload), { valid: true }, `expected valid Compose: ${payload}`);
+  }
+});
+
+test('validateComposeYaml rejects empty, invalid JSON, missing services, and non-mapping services', () => {
+  const invalidPayloads = [
     '',
     '   \n  ',
+    'services:\n  web:\n    image: alpine\0',
     ':::not: [valid yaml',
-    'services:\n  web:\n    ports: ["8080:80"',
-    'services:\n  web:\n    labels: { a: 1',
-    'services:\n  web:\n    image: "nginx:latest',
-    "services:\n  web:\n    image: 'nginx:latest",
+    '{"services": {',
+    '{"version":"3.9"}',
+    '{"services":{}}',
+    '{"services":["demo"]}',
+    '{"services":"not-an-object"}',
     'version: "3.9"\nnetworks:\n  default: {}',
     '  services:\n    web:\n      image: nginx',
     'services: not-a-mapping',
   ];
-  for (const yaml of invalidYamls) {
-    const res = validateComposeYaml(yaml);
-    assert.equal(res.valid, false, `expected invalid YAML: ${yaml}`);
+  for (const payload of invalidPayloads) {
+    const res = validateComposeYaml(payload);
+    assert.equal(res.valid, false, `expected invalid Compose: ${payload}`);
   }
 });
 

@@ -5,11 +5,13 @@ export type ValidationResult =
 const DOCKER_REGISTRY_RE =
   /^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*)(?::([0-9]{1,5}))?$/;
 const DOCKER_PATH_SEGMENT_RE = /^[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*$/;
-const DOCKER_TAG_RE = /^[a-z0-9_][a-z0-9._-]{0,127}$/;
+const DOCKER_TAG_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/;
 const DOCKER_SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
-const COMPOSE_STACK_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const COMPOSE_STACK_NAME_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
 const COMPOSE_TOP_LEVEL_SERVICES_RE =
-  /^services[ \t]*:(?:[ \t]*(?:#.*)?|[ \t]*\{.*\}[ \t]*(?:#.*)?)\r?$/m;
+  /^(?:services|"services"|'services')[ \t]*:(?:[ \t]*(?:#.*)?|[ \t]*\{.*\}[ \t]*(?:#.*)?)\r?$/m;
+const COMPOSE_TOP_LEVEL_NAME_RE =
+  /^(?:name|"name"|'name')[ \t]*:[ \t]*['"]?([A-Za-z0-9][A-Za-z0-9_-]{1,63})['"]?[ \t]*(?:#.*)?\r?$/m;
 
 function isValidDockerRegistry(segment: string): boolean {
   const match = DOCKER_REGISTRY_RE.exec(segment);
@@ -37,9 +39,6 @@ export function validateDockerImageRef(value: string): ValidationResult {
   if (/\s/.test(trimmed)) {
     return { valid: false, message: '镜像名称不能包含空格或换行符。' };
   }
-  if (/[A-Z]/.test(trimmed)) {
-    return { valid: false, message: '镜像名称须使用小写字母，不能包含大写字母。' };
-  }
 
   let beforeDigest = trimmed;
   const atIndex = trimmed.indexOf('@');
@@ -61,12 +60,19 @@ export function validateDockerImageRef(value: string): ValidationResult {
     const tag = beforeDigest.slice(lastColon + 1);
     namePart = beforeDigest.slice(0, lastColon);
     if (!DOCKER_TAG_RE.test(tag)) {
-      return { valid: false, message: '镜像标签格式无效，仅允许小写字母、数字、点、下划线和连字符。' };
+      return {
+        valid: false,
+        message: '镜像标签格式无效，仅允许字母、数字、点、下划线和连字符，且不能以点或连字符开头。',
+      };
     }
   }
 
   if (!namePart || namePart.length > 255 || namePart.startsWith('/') || namePart.endsWith('/')) {
     return { valid: false, message: '镜像仓库名称格式无效，请检查路径语法。' };
+  }
+
+  if (/[A-Z]/.test(namePart)) {
+    return { valid: false, message: '镜像仓库名称须使用小写字母，不能包含大写字母。' };
   }
 
   const segments = namePart.split('/');
@@ -95,6 +101,38 @@ export function validateDockerImageRef(value: string): ValidationResult {
   return { valid: true };
 }
 
+export function normalizeComposeStackName(value: string): string {
+  return value.trim().toLowerCase();
+}
+
+export function resolveComposeStackName(manualInput: string, composeContent: string): string {
+  const manual = normalizeComposeStackName(manualInput);
+  if (manual) {
+    return manual;
+  }
+  const normalizedContent = composeContent.replace(/^\uFEFF/, '');
+  const trimmed = normalizedContent.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const rawName = (parsed as Record<string, unknown>).name;
+        if (typeof rawName === 'string') {
+          return normalizeComposeStackName(rawName);
+        }
+      }
+    } catch {
+      return '';
+    }
+    return '';
+  }
+  const nameMatch = normalizedContent.match(COMPOSE_TOP_LEVEL_NAME_RE);
+  if (nameMatch) {
+    return nameMatch[1].toLowerCase();
+  }
+  return '';
+}
+
 export function validateComposeStackName(value: string): ValidationResult {
   const trimmed = value.trim();
   if (!trimmed) {
@@ -103,80 +141,41 @@ export function validateComposeStackName(value: string): ValidationResult {
   if (!COMPOSE_STACK_NAME_RE.test(trimmed)) {
     return {
       valid: false,
-      message: '编排栈名称须以小写字母或数字开头，仅允许小写字母、数字、连字符和下划线，且不超过 64 个字符。',
+      message: '编排栈名称须以小写字母或数字开头，长度 2–64 个字符，仅允许小写字母、数字、连字符和下划线。',
     };
   }
   return { valid: true };
 }
 
-function hasBalancedYamlDelimiters(text: string): boolean {
-  const stack: string[] = [];
-  let inSingleQuote = false;
-  let inDoubleQuote = false;
-
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    const prev = i > 0 ? text[i - 1] : '\n';
-
-    if (inSingleQuote) {
-      if (ch === "'") {
-        if (text[i + 1] === "'") {
-          i += 1;
-        } else {
-          inSingleQuote = false;
-        }
-      }
-      continue;
-    }
-
-    if (inDoubleQuote) {
-      if (ch === '\\') {
-        i += 1;
-      } else if (ch === '"') {
-        inDoubleQuote = false;
-      }
-      continue;
-    }
-
-    if (ch === '#' && (prev === '\n' || prev === '\r' || prev === ' ' || prev === '\t')) {
-      while (i < text.length && text[i] !== '\n') {
-        i += 1;
-      }
-      continue;
-    }
-
-    if (ch === "'" && /[\s:,[\]{}-]/.test(prev)) {
-      inSingleQuote = true;
-      continue;
-    }
-    if (ch === '"' && /[\s:,[\]{}-]/.test(prev)) {
-      inDoubleQuote = true;
-      continue;
-    }
-
-    if (ch === '[' || ch === '{') {
-      stack.push(ch);
-    } else if (ch === ']' || ch === '}') {
-      const expected = ch === ']' ? '[' : '{';
-      if (stack.length === 0 || stack[stack.length - 1] !== expected) {
-        return false;
-      }
-      stack.pop();
-    }
-  }
-
-  return !inSingleQuote && !inDoubleQuote && stack.length === 0;
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 export function validateComposeYaml(value: string): ValidationResult {
-  const trimmed = value.trim();
+  const normalized = value.replace(/^\uFEFF/, '');
+  const trimmed = normalized.trim();
   if (!trimmed) {
-    return { valid: false, message: '请填写 Docker Compose YAML 配置内容。' };
+    return { valid: false, message: '请填写 Docker Compose 配置内容（支持 YAML 或 JSON）。' };
   }
-  if (!hasBalancedYamlDelimiters(value)) {
-    return { valid: false, message: 'Compose YAML 存在未闭合的引号或括号，请检查语法。' };
+  if (normalized.includes('\0')) {
+    return { valid: false, message: 'Compose 内容不能包含非法空字节。' };
   }
-  if (!COMPOSE_TOP_LEVEL_SERVICES_RE.test(value)) {
+  if (trimmed.startsWith('{')) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return { valid: false, message: 'JSON 格式的 Compose 内容解析失败，请检查语法。' };
+    }
+    if (!isPlainRecord(parsed)) {
+      return { valid: false, message: 'Compose 顶层结构必须为映射对象。' };
+    }
+    if (!isPlainRecord(parsed.services) || Object.keys(parsed.services).length === 0) {
+      return { valid: false, message: 'Compose 必须包含非空的顶层 services 对象。' };
+    }
+    return { valid: true };
+  }
+  if (!COMPOSE_TOP_LEVEL_SERVICES_RE.test(normalized)) {
     return { valid: false, message: 'Compose YAML 必须包含顶层 services: 服务映射。' };
   }
   return { valid: true };

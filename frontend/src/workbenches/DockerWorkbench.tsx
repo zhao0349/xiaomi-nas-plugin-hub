@@ -1,6 +1,8 @@
 import { copyTextToClipboard } from '../lib/clipboard';
 import { mergeOperationDetails, mergeOverviewOperations } from '../lib/dockerOperationState';
 import {
+  normalizeComposeStackName,
+  resolveComposeStackName,
   validateComposeStackName,
   validateComposeYaml,
   validateDockerImageRef,
@@ -1134,18 +1136,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
     );
   };
-
-  const inferStackName = useCallback((): string => {
-    const manual = composeStackName.trim().toLowerCase();
-    if (manual) {
-      return manual;
-    }
-    const nameMatch = composeYaml.match(/^name[ \t]*:[ \t]*['"]?([A-Za-z0-9][A-Za-z0-9_-]{1,63})['"]?[ \t]*(?:#.*)?\r?$/m);
-    if (nameMatch) {
-      return nameMatch[1].toLowerCase();
-    }
-    return '';
-  }, [composeStackName, composeYaml]);
 
   const recordIncomingOperation = useCallback((op: OperationSnapshot) => {
     trackActiveOperation(op);
@@ -2551,16 +2541,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const handleDeployCompose = async (
     opts?: { confirmHostPrivilege?: boolean; stackNameOverride?: string; yamlOverride?: string },
   ) => {
-    const rawStack = (opts?.stackNameOverride ?? (composeStackName.trim() || inferStackName())).trim();
     const targetYaml = opts?.yamlOverride ?? composeYaml;
-    const stackCheck = validateComposeStackName(rawStack);
+    const resolvedStack = normalizeComposeStackName(
+      opts?.stackNameOverride ?? resolveComposeStackName(composeStackName, targetYaml),
+    );
+    const stackCheck = validateComposeStackName(resolvedStack);
     const yamlCheck = validateComposeYaml(targetYaml);
     setComposeStackError(stackCheck.valid ? null : stackCheck.message);
     setComposeYamlError(yamlCheck.valid ? null : yamlCheck.message);
     if (!stackCheck.valid || !yamlCheck.valid) {
       return;
     }
-    const resolvedStack = rawStack.toLowerCase();
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
       setStatusNotice(
