@@ -286,8 +286,9 @@ test('AdaptivePicker wheel step, mobile draft, and confirming ProgressBar presen
   assert.equal(stepNumberInputValue('1e-3', 1, { step: 0.1 }), '0.101');
   assert.equal(stepNumberInputValue('0', 1, { step: 1e-7 }), '1e-7');
 
+  const numberInputRef = React.createRef<HTMLInputElement>();
   const numberWithUnitHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassNumberInput, { value: '30', onChange: () => {}, min: 10, max: 60, unit: '秒', stepperLabel: '时长' }),
+    React.createElement(HyperGlassNumberInput, { ref: numberInputRef, value: '30', onChange: () => {}, min: 10, max: 60, unit: '秒', stepperLabel: '时长' }),
   );
   assert.ok(numberWithUnitHtml.includes('aria-label="减少 时长"') && numberWithUnitHtml.includes('aria-label="增加 时长"'));
   assert.ok(!numberWithUnitHtml.includes('stepperLabel'));
@@ -296,12 +297,15 @@ test('AdaptivePicker wheel step, mobile draft, and confirming ProgressBar presen
   assert.equal((numberWithUnitHtml.match(/class="hg-number-step"/g) ?? []).length, 2);
 
   const numberNoStepperHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassNumberInput, { value: '443', onChange: () => {}, stepper: false }),
+    React.createElement(HyperGlassNumberInput, { ref: () => {}, value: '443', onChange: () => {}, stepper: false }),
   );
   assert.ok(!numberNoStepperHtml.includes('hg-number-stepper'));
 
+  const textareaRef = React.createRef<HTMLTextAreaElement>();
+  const textareaEl = HyperGlassTextarea({ ref: textareaRef, variant: 'code', value: 'pem', onChange: () => {} });
+  assert.equal((textareaEl.props as { ref?: React.Ref<HTMLTextAreaElement> }).ref, textareaRef);
   const codeTextareaHtml = renderToStaticMarkup(
-    React.createElement(HyperGlassTextarea, { variant: 'code', value: 'pem', onChange: () => {} }),
+    React.createElement(HyperGlassTextarea, { ref: textareaRef, variant: 'code', value: 'pem', onChange: () => {} }),
   );
   assert.ok(codeTextareaHtml.includes('<textarea') && codeTextareaHtml.includes('hg-textarea is-code'));
 
