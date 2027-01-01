@@ -3356,6 +3356,41 @@ class HubInstaller:
         val = (res.stdout or res.stderr or "").strip().splitlines()
         return val[0].strip() if val else ("active" if res.returncode == 0 else "inactive")
 
+    def _inspect_services_status(self, unit_names: list[str]) -> dict[str, str]:
+        unique_units: list[str] = []
+        seen: set[str] = set()
+        for raw_unit in unit_names:
+            unit = raw_unit.strip() if isinstance(raw_unit, str) else ""
+            if unit and unit not in seen:
+                seen.add(unit)
+                unique_units.append(unit)
+        if not unique_units:
+            return {}
+        if not self.execute_system:
+            return {unit: "unknown" for unit in unique_units}
+        try:
+            res = subprocess.run(
+                ["systemctl", "is-active", *unique_units],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return {unit: "unknown" for unit in unique_units}
+        lines = [line.strip() for line in (res.stdout or "").splitlines()]
+        if not lines and len(unique_units) == 1:
+            err_lines = [line.strip() for line in (res.stderr or "").splitlines() if line.strip()]
+            if err_lines:
+                return {unique_units[0]: err_lines[0]}
+            return {unique_units[0]: "active" if res.returncode == 0 else "inactive"}
+        statuses: dict[str, str] = {}
+        fallback = "active" if res.returncode == 0 else "unknown"
+        for idx, unit in enumerate(unique_units):
+            val = lines[idx] if idx < len(lines) and lines[idx] else fallback
+            statuses[unit] = val
+        return statuses
+
     def _measure_data_paths(
         self,
         plugin_id: str,
@@ -3641,6 +3676,97 @@ class HubInstaller:
             "plugin": self.plugin_info(package_id),
         }
 
+    def control_plugin_service(self, package_id: str, action: str) -> dict[str, Any]:
+        if not isinstance(package_id, str) or not PLUGIN_ID_RE.fullmatch(package_id):
+            raise HubError(f"Invalid plugin id: {package_id!r}", code="INVALID_PLUGIN_ID", status_code=400)
+        action_labels = {
+            "start": "启动",
+            "stop": "停止",
+            "restart": "重启",
+        }
+        if action not in action_labels:
+            raise HubError("不支持的服务控制操作。", code="INVALID_SERVICE_ACTION", status_code=400)
+        states = self._load_valid_managed_states()
+        if package_id not in states:
+            raise HubError(
+                f"插件 {package_id} 未由社区插件中心托管安装，无法执行服务控制。",
+                code="PLUGIN_NOT_MANAGED",
+                status_code=400,
+            )
+        _, manifest = states[package_id]
+        raw_unit = manifest.get("service")
+        service_unit = raw_unit.strip() if isinstance(raw_unit, str) else ""
+        if not service_unit:
+            raise HubError(
+                f"插件 {package_id} 未配置受管系统服务。",
+                code="PLUGIN_SERVICE_UNAVAILABLE",
+                status_code=400,
+            )
+        if self.execute_system:
+            try:
+                res = subprocess.run(
+                    ["systemctl", action, service_unit],
+                    capture_output=True,
+                    text=True,
+                    timeout=30.0,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                log_utils.log_event(
+                    self.logger,
+                    logging.ERROR,
+                    "plugin_service_control_timeout",
+                    plugin_id=package_id,
+                    action=action,
+                    service=service_unit,
+                )
+                raise HubError(
+                    f"插件服务{action_labels[action]}超时，请稍后刷新状态重试。",
+                    code="PLUGIN_SERVICE_CONTROL_FAILED",
+                    status_code=504,
+                ) from exc
+            except OSError as exc:
+                log_utils.log_event(
+                    self.logger,
+                    logging.ERROR,
+                    "plugin_service_control_failed",
+                    plugin_id=package_id,
+                    action=action,
+                    service=service_unit,
+                    exc_type=type(exc).__name__,
+                    detail=str(exc),
+                )
+                raise HubError(
+                    f"插件服务{action_labels[action]}失败，请检查宿主机服务状态后重试。",
+                    code="PLUGIN_SERVICE_CONTROL_FAILED",
+                    status_code=500,
+                ) from exc
+            if res.returncode != 0:
+                detail = (res.stderr or res.stdout or "command failed").strip()
+                log_utils.log_event(
+                    self.logger,
+                    logging.ERROR,
+                    "plugin_service_control_failed",
+                    plugin_id=package_id,
+                    action=action,
+                    service=service_unit,
+                    rc=res.returncode,
+                    detail=detail,
+                )
+                raise HubError(
+                    f"插件服务{action_labels[action]}失败，请检查服务运行状态或导出诊断信息排查。",
+                    code="PLUGIN_SERVICE_CONTROL_FAILED",
+                    status_code=500,
+                )
+        service_status = self._inspect_service_status(service_unit)
+        return {
+            "ok": True,
+            "id": package_id,
+            "action": action,
+            "service": service_unit,
+            "serviceStatus": service_status,
+        }
+
     def _emit_plugin_lifecycle(self, plugin_id: str, event: str) -> None:
         cb = self.on_plugin_lifecycle
         if cb is None:
@@ -3768,6 +3894,12 @@ class HubInstaller:
         inv = self.inventory()
         reg = self.registry.load()
         managed_states = self._load_valid_managed_states()
+        managed_units = [
+            manifest["service"]
+            for _, manifest in managed_states.values()
+            if isinstance(manifest.get("service"), str) and manifest["service"].strip()
+        ]
+        service_statuses = self._inspect_services_status(managed_units)
         suppressed_by_id: dict[str, dict[str, Any]] = {}
         packages: dict[str, dict[str, Any]] = {}
         for pkg in catalog["packages"]:
@@ -3988,6 +4120,10 @@ class HubInstaller:
             pkg["nativeProjectionAvailable"] = proj_available
             pkg["nativeProjected"] = proj_enabled
             pkg["nativeProjectionKey"] = proj_key if proj_enabled else None
+            if pkg["managed"] and state_entry is not None:
+                raw_service = state_entry[1].get("service")
+                service_unit = raw_service.strip() if isinstance(raw_service, str) else ""
+                pkg["serviceStatus"] = service_statuses.get(service_unit, "unknown") if service_unit else "unknown"
 
             enriched.append(pkg)
 
