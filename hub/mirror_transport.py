@@ -8,9 +8,7 @@ import http.client
 import inspect
 import io
 import ipaddress
-import os
 import queue
-import re
 import socket
 import string
 import threading
@@ -19,14 +17,13 @@ import urllib.error
 import urllib.request
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any
+from collections.abc import Callable, Sequence
 from urllib.parse import quote, urljoin, urlsplit
 
 from .manifest import (
     DEFAULT_GITHUB_MIRROR_PREFIXES,
     GITHUB_ALLOWED_HOSTS,
-    MAX_GITHUB_MIRROR_PREFIXES,
-    _is_ip_literal,
     _validate_public_hostname,
     is_allowed_cnb_host,
     normalize_github_mirror_prefix,
@@ -40,8 +37,11 @@ from .version import HUB_VERSION
 PROJECT_SLUG = "zhao0349/xiaomi-nas-plugin-hub"
 GITHUB_REPOSITORY_URL = f"https://github.com/{PROJECT_SLUG}"
 CNB_REPOSITORY_URL = f"https://cnb.cool/{PROJECT_SLUG}"
-GITHUB_RAW_CATALOG = f"https://raw.githubusercontent.com/{PROJECT_SLUG}/catalog"
-CNB_RAW_CATALOG = f"{CNB_REPOSITORY_URL}/-/git/raw/catalog"
+COMPAT_CATALOG_BRANCH = "catalog"
+DECLARATIVE_CATALOG_BRANCH = "catalog-v2"
+GITHUB_RAW_CATALOG = f"https://raw.githubusercontent.com/{PROJECT_SLUG}/{COMPAT_CATALOG_BRANCH}"
+CNB_RAW_CATALOG = f"{CNB_REPOSITORY_URL}/-/git/raw/{COMPAT_CATALOG_BRANCH}"
+GITHUB_RAW_CATALOG_V2 = f"https://raw.githubusercontent.com/{PROJECT_SLUG}/{DECLARATIVE_CATALOG_BRANCH}"
 GITHUB_RAW_STABLE = f"https://raw.githubusercontent.com/{PROJECT_SLUG}/hub-stable"
 CNB_RAW_STABLE = f"{CNB_REPOSITORY_URL}/-/git/raw/hub-stable"
 MIRROR_LABELS = {
@@ -131,7 +131,7 @@ def official_raw_candidates(
     *,
     github_mirrors: Sequence[str] | None = None,
 ) -> list[tuple[str, str]]:
-    """Return ordered official raw file candidates: CNB -> dynamic proxies -> GitHub."""
+    """Return ordered official raw file candidates: CNB (when synced) -> dynamic proxies -> GitHub."""
     mirrors = (
         list(DEFAULT_GITHUB_MIRROR_PREFIXES)
         if github_mirrors is None
@@ -139,12 +139,15 @@ def official_raw_candidates(
     )
     clean_rel = rel_path.lstrip("/")
     github_url = f"https://raw.githubusercontent.com/{PROJECT_SLUG}/{branch}/{clean_rel}"
-    cnb_url = f"{CNB_REPOSITORY_URL}/-/git/raw/{branch}/{clean_rel}"
-    return [
-        ("CNB", cnb_url),
-        *((mirror_proxy_label(prefix), apply_github_mirror_prefix(prefix, github_url)) for prefix in mirrors),
-        ("GitHub", github_url),
-    ]
+    candidates: list[tuple[str, str]] = []
+    # CNB currently mirrors the compat catalog/stable branches, not catalog-v2.
+    if branch != DECLARATIVE_CATALOG_BRANCH:
+        candidates.append(("CNB", f"{CNB_REPOSITORY_URL}/-/git/raw/{branch}/{clean_rel}"))
+    candidates.extend(
+        (mirror_proxy_label(prefix), apply_github_mirror_prefix(prefix, github_url)) for prefix in mirrors
+    )
+    candidates.append(("GitHub", github_url))
+    return candidates
 
 
 def _resolve_public_addresses(
