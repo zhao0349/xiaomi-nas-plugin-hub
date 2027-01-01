@@ -43,9 +43,13 @@ _INTERNAL_STAGING_DIR_NAMES = frozenset({
 })
 
 
+def _raise_walk_error(err: OSError) -> None:
+    raise err
+
+
 def _list_regular_files_excluding_staging(root_dir: Path) -> list[str]:
     found: list[str] = []
-    for dirpath, dirnames, filenames in os.walk(root_dir):
+    for dirpath, dirnames, filenames in os.walk(root_dir, onerror=_raise_walk_error):
         dirnames[:] = sorted(d for d in dirnames if d not in _INTERNAL_STAGING_DIR_NAMES)
         for name in sorted(filenames):
             candidate = Path(dirpath) / name
