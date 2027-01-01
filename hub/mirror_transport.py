@@ -27,7 +27,7 @@ from .manifest import (
     _validate_public_hostname,
     is_allowed_cnb_host,
     normalize_github_mirror_prefix,
-    parse_github_mirrors_input,
+    parse_github_mirrors_input as parse_github_mirrors_input,
     validate_github_mirrors,
 )
 from .security import SecurityBoundaryError

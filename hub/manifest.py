@@ -208,6 +208,9 @@ LEGACY_V16_MANIFEST_FALLBACKS: dict[str, dict[str, Any]] = {
                 "/api/jobs/chunk": 12 * 1024 * 1024,
                 "/api/jobs/commit": 65536,
             },
+            "routeTimeouts": {
+                "/api/jobs/plan": 300,
+            },
             "injectLanTlsHeaders": True,
             "companionRoutes": [
                 "POST /api/companion/exchange",
