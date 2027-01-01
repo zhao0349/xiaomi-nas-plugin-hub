@@ -4,24 +4,40 @@ import {
   partitionOfficialApps,
   type OfficialAppItem,
 } from '../lib/pluginCardState';
+import { formatOfficialAppsMonitorAnnouncement } from '../lib/liveStatusAnnouncement';
 import { HyperGlassIcon } from './HyperGlassIcon';
+import { LiveStatusRegion, useDebouncedStatusAnnouncement } from './LiveStatusRegion';
 import { SrOnly } from './SrOnly';
 
 export interface OfficialAppsMonitorProps {
   apps: ReadonlyArray<OfficialAppItem>;
 }
 
-export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }) => {
-  const { normalApps, officialNormalApps, otherNormalApps, abnormalApps } = useMemo(
-    () => partitionOfficialApps(apps),
-    [apps],
-  );
+interface OfficialAppsMonitorContentProps {
+  normalApps: OfficialAppItem[];
+  officialNormalApps: OfficialAppItem[];
+  otherNormalApps: OfficialAppItem[];
+  abnormalApps: OfficialAppItem[];
+}
+
+const OfficialAppsMonitorContent: React.FC<OfficialAppsMonitorContentProps> = ({
+  normalApps,
+  officialNormalApps,
+  otherNormalApps,
+  abnormalApps,
+}) => {
   const [popoverOpen, setPopoverOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
 
-  const totalInstalled = normalApps.length + abnormalApps.length;
   const hasAbnormal = abnormalApps.length > 0;
+  const monitorStatusMessage = formatOfficialAppsMonitorAnnouncement({
+    abnormalCount: abnormalApps.length,
+    normalCount: normalApps.length,
+  });
+  const monitorAnnouncement = useDebouncedStatusAnnouncement(monitorStatusMessage, {
+    delayMs: 0,
+  });
 
   // Close popover if there are no longer any normal apps
   useEffect(() => {
@@ -72,10 +88,6 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
     };
   }, [popoverOpen]);
 
-  if (totalInstalled === 0) {
-    return null;
-  }
-
   const renderNormalAppItem = (app: OfficialAppItem) => (
     <li
       key={app.id}
@@ -97,9 +109,12 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
     <section
       className={hasAbnormal ? 'hg-coexistence-bar is-alert' : 'hg-coexistence-bar'}
       aria-label="其他应用运行状态监测"
-      aria-live="polite"
       data-testid="official-apps-monitor"
     >
+      <LiveStatusRegion
+        message={monitorAnnouncement}
+        testId="official-apps-live-status"
+      />
       <div className="hg-coexistence-left">
         <span className="hg-coexistence-title-group">
           <span
@@ -205,5 +220,25 @@ export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }
         ) : null}
       </div>
     </section>
+  );
+};
+
+export const OfficialAppsMonitor: React.FC<OfficialAppsMonitorProps> = ({ apps }) => {
+  const { normalApps, officialNormalApps, otherNormalApps, abnormalApps } = useMemo(
+    () => partitionOfficialApps(apps),
+    [apps],
+  );
+
+  if (normalApps.length + abnormalApps.length === 0) {
+    return null;
+  }
+
+  return (
+    <OfficialAppsMonitorContent
+      normalApps={normalApps}
+      officialNormalApps={officialNormalApps}
+      otherNormalApps={otherNormalApps}
+      abnormalApps={abnormalApps}
+    />
   );
 };
