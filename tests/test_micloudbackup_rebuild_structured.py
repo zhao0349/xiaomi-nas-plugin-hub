@@ -15,7 +15,7 @@ if __package__:
     from .test_micloudbackup_structured import _StructuredClient, fixture
 else:  # unittest discover -s tests
     from test_micloudbackup_structured import _StructuredClient, fixture
-from tests.test_micloudbackup_rebuild_production_flow import RebuildWsgiMixin
+from tests.test_micloudbackup_rebuild_lifecycle import RebuildWsgiMixin
 
 with mock.patch.object(sys, "path", [str(fixture.BACKEND_DIR), *sys.path]):
     import rebuild_structured

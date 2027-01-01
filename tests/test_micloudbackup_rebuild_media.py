@@ -11,8 +11,8 @@ from itertools import product
 from unittest import mock
 
 from tests import test_micloudbackup_backend as fixture
-from tests.test_micloudbackup_rebuild_production_flow import RebuildWsgiMixin
-from tests.test_micloudbackup_rebuild_continuation import seed_resolved_rebuild
+from tests.test_micloudbackup_rebuild_lifecycle import RebuildWsgiMixin
+from tests.test_micloudbackup_rebuild_sync import seed_resolved_rebuild
 
 def digest(data):
     return hashlib.sha1(data).hexdigest()
