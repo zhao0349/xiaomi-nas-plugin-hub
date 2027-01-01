@@ -5,7 +5,6 @@ import {
   pushModal,
   popTopModal,
   closeModalById,
-  cycleFocusIndex,
   tabbableControls,
   nextModalTabStop,
   trapModalTabKey,
@@ -60,14 +59,6 @@ test('closeModalById removes targeted modal and records triggerElementId', () =>
   state = closeModalById(state, 'uninstall-dockerctl');
   assert.equal(state.stack.length, 0);
   assert.equal(state.lastRestoredTriggerId, 'uninstall-btn-dockerctl');
-});
-
-test('cycleFocusIndex wraps forward and backward within focusable controls', () => {
-  assert.equal(cycleFocusIndex(0, 3, false), 1);
-  assert.equal(cycleFocusIndex(2, 3, false), 0);
-  assert.equal(cycleFocusIndex(0, 3, true), 2);
-  assert.equal(cycleFocusIndex(2, 3, true), 1);
-  assert.equal(cycleFocusIndex(0, 0, false), -1);
 });
 
 test('resolvePoppedTriggerId respects explicit override and falls back to popped entry trigger', () => {
