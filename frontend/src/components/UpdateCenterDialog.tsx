@@ -9,13 +9,16 @@ import {
   type AutoUpdateConfig,
 } from '../lib/autoUpdateState';
 import {
+  collectRetryableBatchTargets,
   computeBatchOverallPercent,
   defaultSelectedTargets,
   formatIgnoreRuleLabel,
   formatUpdateSummaryText,
   isBatchActive,
   partitionUpdateItems,
+  resolveFocusedBatchStatus,
   type BatchItemStatus,
+  type FocusedBatchVerificationState,
   type UnifiedUpdateEntry,
   type UpdateCenterSnapshot,
   type UpdateIgnoreMode,
@@ -37,6 +40,10 @@ interface Props {
   ignoringTargetKey: string | null;
   batchBusy: boolean;
   reconnectingHub: boolean;
+  focusedBatchId?: string | null;
+  focusedBatchState?: FocusedBatchVerificationState;
+  onRetryVerifyFocusedBatch?: () => void;
+  onClearFocusedBatch?: () => void;
   coveredByNestedModal?: boolean;
   iconUrl: (relPath: string) => string;
   onCheckAll: () => Promise<void>;
@@ -83,6 +90,10 @@ export function UpdateCenterDialog({
   ignoringTargetKey,
   batchBusy,
   reconnectingHub,
+  focusedBatchId = null,
+  focusedBatchState = 'idle',
+  onRetryVerifyFocusedBatch,
+  onClearFocusedBatch,
   coveredByNestedModal = false,
   iconUrl,
   onCheckAll,
@@ -175,6 +186,19 @@ export function UpdateCenterDialog({
 
   const batch = snapshot?.batch ?? null;
   const activeBatch = isBatchActive(batch);
+  const focusedBatchStatus = useMemo(
+    () => resolveFocusedBatchStatus(snapshot, focusedBatchId, focusedBatchState),
+    [snapshot, focusedBatchId, focusedBatchState],
+  );
+  const isFocusedBatchVerifying = focusedBatchStatus === 'checking';
+  const isFocusedBatchUnverified = focusedBatchStatus === 'unverified';
+  const isFocusedBatchStale = focusedBatchStatus === 'stale';
+  const retryableTargets = useMemo(() => {
+    if (isFocusedBatchVerifying || isFocusedBatchUnverified || isFocusedBatchStale) {
+      return [];
+    }
+    return collectRetryableBatchTargets(snapshot, focusedBatchId);
+  }, [snapshot, focusedBatchId, isFocusedBatchVerifying, isFocusedBatchUnverified, isFocusedBatchStale]);
   const selectedTargets = eligibleKeys.filter((k) => selectedKeys.has(k));
   const allSelected = eligibleKeys.length > 0 && selectedTargets.length === eligibleKeys.length;
   const someSelected = selectedTargets.length > 0 && !allSelected;
@@ -481,7 +505,86 @@ export function UpdateCenterDialog({
         </div>
       )}
 
-      {batch && batchProgress && (
+      {isFocusedBatchVerifying ? (
+        <div
+          className="hg-uc-batch-banner"
+          role="status"
+          data-testid="hg-uc-focus-batch-checking"
+        >
+          <div className="hg-uc-batch-head">
+            <span className="hg-uc-batch-head-left">
+              <HyperGlassIcon name="spinner" size={15} className="hg-spin" />
+              <span>正在核对通知对应的更新批次状态…</span>
+            </span>
+          </div>
+        </div>
+      ) : isFocusedBatchUnverified ? (
+        <div
+          className="hg-uc-stale-batch-card"
+          role="status"
+          data-testid="hg-uc-unverified-batch-notice"
+        >
+          <div className="hg-uc-stale-batch-head">
+            <HyperGlassIcon name="alert-triangle" size={15} />
+            <span>无法核对通知对应的批量更新状态</span>
+          </div>
+          <div>
+            当前无法读取最新更新状态，为避免误操作过期批次，已禁用从此通知直接重试。请重新读取状态，或转到当前更新中心查看。
+          </div>
+          {(onRetryVerifyFocusedBatch || onClearFocusedBatch) && (
+            <div className="hg-uc-stale-batch-actions">
+              {onRetryVerifyFocusedBatch && (
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-primary hg-btn-sm"
+                  data-testid="hg-uc-retry-verify-batch-btn"
+                  onClick={onRetryVerifyFocusedBatch}
+                >
+                  重新读取
+                </button>
+              )}
+              {onClearFocusedBatch && (
+                <button
+                  type="button"
+                  className="hg-btn hg-btn-glass hg-btn-sm"
+                  data-testid="hg-uc-view-current-update-center-btn"
+                  onClick={onClearFocusedBatch}
+                >
+                  转到当前更新中心
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      ) : isFocusedBatchStale ? (
+        <div
+          className="hg-uc-stale-batch-card"
+          role="status"
+          data-testid="hg-uc-stale-batch-notice"
+        >
+          <div className="hg-uc-stale-batch-head">
+            <HyperGlassIcon name="alert-triangle" size={15} />
+            <span>该通知对应的批量更新已过期</span>
+          </div>
+          <div>
+            {batch
+              ? '当前更新中心已记录更新的批量任务，为避免误操作其他批次，无法直接从此通知重试原批次失败项。'
+              : '原批量更新记录已不存在，无法直接从此通知重试原批次失败项。'}
+          </div>
+          {onClearFocusedBatch && (
+            <div className="hg-uc-stale-batch-actions">
+              <button
+                type="button"
+                className="hg-btn hg-btn-glass hg-btn-sm"
+                data-testid="hg-uc-view-current-update-center-btn"
+                onClick={onClearFocusedBatch}
+              >
+                查看更新中心
+              </button>
+            </div>
+          )}
+        </div>
+      ) : batch && batchProgress && (
         <div
           className={`hg-uc-batch-banner ${activeBatch ? 'is-active' : ''} ${batch.status === 'failed' ? 'is-failed' : ''}`}
           data-testid="hg-uc-batch-banner"
@@ -537,22 +640,63 @@ export function UpdateCenterDialog({
           )}
 
           <ul className="hg-uc-batch-items">
-            {batch.items.map((item) => (
-              <li key={item.targetKey} className="hg-uc-batch-item">
-                <span className="hg-uc-batch-item-name">
-                  <span>{item.name}</span>
-                  <small className="tabular-nums">
-                    {formatVersionTransition(item.fromVersion, item.toVersion)}
-                  </small>
-                </span>
-                <span className={`hg-uc-batch-item-status is-${item.status} tabular-nums`}>
-                  {item.status === 'running' && item.percent != null
-                    ? `${item.stage || '更新中'} ${Math.round(item.percent)}%`
-                    : item.stage || BATCH_STATUS_LABELS[item.status]}
-                </span>
-              </li>
-            ))}
+            {batch.items.map((item) => {
+              const showItemError =
+                (item.status === 'failed' || item.status === 'interrupted') &&
+                Boolean(item.error);
+              return (
+                <li
+                  key={item.targetKey}
+                  className={`hg-uc-batch-item${showItemError ? ' has-error' : ''}`}
+                >
+                  <div className="hg-uc-batch-item-main">
+                    <span className="hg-uc-batch-item-name">
+                      <span>{item.name}</span>
+                      <small className="tabular-nums">
+                        {formatVersionTransition(item.fromVersion, item.toVersion)}
+                      </small>
+                    </span>
+                    <span className={`hg-uc-batch-item-status is-${item.status} tabular-nums`}>
+                      {item.status === 'running' && item.percent != null
+                        ? `${item.stage || '更新中'} ${Math.round(item.percent)}%`
+                        : item.stage || BATCH_STATUS_LABELS[item.status]}
+                    </span>
+                  </div>
+                  {showItemError && (
+                    <div
+                      className="hg-uc-batch-item-error"
+                      data-testid={`hg-uc-batch-error-${item.targetKey}`}
+                    >
+                      {item.error}
+                    </div>
+                  )}
+                </li>
+              );
+            })}
           </ul>
+
+          {!activeBatch && retryableTargets.length > 0 && (
+            <div className="hg-uc-batch-actions">
+              <button
+                type="button"
+                className="hg-btn hg-btn-primary hg-btn-sm"
+                data-testid="hg-uc-retry-failed-btn"
+                disabled={batchBusy || reconnectingHub}
+                onClick={() => triggerBatch(retryableTargets)}
+              >
+                <HyperGlassIcon
+                  name={batchBusy ? 'spinner' : 'refresh'}
+                  size={14}
+                  className={batchBusy ? 'hg-spin' : undefined}
+                />
+                <span>
+                  {retryableTargets.length > 1
+                    ? `重试失败项（${retryableTargets.length}）`
+                    : '重试失败项'}
+                </span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 
