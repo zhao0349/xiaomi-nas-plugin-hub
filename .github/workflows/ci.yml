@@ -334,6 +334,9 @@ jobs:
       - name: Run frontend build and unit test gate
         run: python3 -X utf8 -m unittest -v tests.test_frontend_build_gate
 
+      - name: Run picker and modal interaction checks
+        run: python3 -X utf8 scripts/check_picker_interactions.py
+
   verify-ui-smoke:
     name: UI 4-Environment Smoke Walkthrough & Accessibility
     needs: changes
@@ -356,13 +359,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Set up Node and npm cache
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version-file: .nvmrc
-          cache: npm
-          cache-dependency-path: package-lock.json
-
       - name: Cache Noto CJK fonts for browser checks
         id: noto_cjk_cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -370,42 +366,35 @@ jobs:
           path: ~/.local/share/fonts/noto-cjk
           key: fonts-noto-cjk-${{ runner.os }}-${{ runner.arch }}-v1
 
-      - name: Install frontend dependencies and prepare CJK fonts
+      - name: Prepare CJK fonts for browser checks
         env:
           FONT_CACHE_HIT: ${{ steps.noto_cjk_cache.outputs.cache-hit }}
         run: |
-          (
-            if [[ "${FONT_CACHE_HIT}" == "true" ]]; then
-              if ! fc-cache -f; then
-                echo "Font cache refresh failed; checking installed fonts"
-              fi
+          if [[ "${FONT_CACHE_HIT}" == "true" ]]; then
+            if ! fc-cache -f; then
+              echo "Font cache refresh failed; checking installed fonts"
             fi
-            if ! fc-list :lang=zh | grep . >/dev/null; then
-              sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk || {
-                sudo apt-get update -qq
-                sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
-              }
-              if [[ -d /usr/share/fonts/opentype/noto ]]; then
-                mkdir -p "$HOME/.local/share/fonts/noto-cjk"
-                cp -a /usr/share/fonts/opentype/noto/. "$HOME/.local/share/fonts/noto-cjk/"
-              fi
-            fi
-          ) &
-          font_job=$!
-          npm_status=0
-          npm ci --no-audit --no-fund || npm_status=$?
-          font_status=0
-          wait "$font_job" || font_status=$?
-          if [[ "$npm_status" -ne 0 ]]; then
-            exit "$npm_status"
           fi
-          exit "$font_status"
+          if ! fc-list :lang=zh | grep . >/dev/null; then
+            sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk || {
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
+            }
+            if [[ -d /usr/share/fonts/opentype/noto ]]; then
+              mkdir -p "$HOME/.local/share/fonts/noto-cjk"
+              cp -a /usr/share/fonts/opentype/noto/. "$HOME/.local/share/fonts/noto-cjk/"
+            fi
+          fi
 
       - name: Run UI 4-environment smoke walkthrough & basic accessibility gate
+        env:
+          CAPTURE_SCREENSHOTS: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'true' || 'false' }}
         run: |
-          python3 -X utf8 scripts/ui_smoke_walkthrough.py \
-            --output-dir "${RUNNER_TEMP}/ui-smoke-evidence" \
-            --strict
+          args=(--output-dir "${RUNNER_TEMP}/ui-smoke-evidence" --strict)
+          if [[ "${CAPTURE_SCREENSHOTS}" == "true" ]]; then
+            args+=(--capture-screenshots)
+          fi
+          python3 -X utf8 scripts/ui_smoke_walkthrough.py "${args[@]}"
 
       - name: Upload UI smoke walkthrough & accessibility evidence
         if: ${{ !cancelled() }}
