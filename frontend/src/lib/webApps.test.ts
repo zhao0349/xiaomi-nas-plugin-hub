@@ -8,10 +8,13 @@ import {
   buildWebAppMutationPayload,
   createEmptyWebAppDraft,
   draftFromWebAppCard,
+  filterWebAppCards,
   formatOpenModeLabel,
+  formatWebAppSectionSubCopy,
   isLocalLanHostname,
   isProxyOpenMode,
   normalizeEntryPathInput,
+  resolveMarketEmptyDisplayState,
   validateWebAppDraft,
   type DockerWebCandidate,
   type WebAppCardItem,
@@ -231,4 +234,159 @@ test('LAN URL detection, card draft roundtrip, and openMode helpers work cleanly
   assert.equal(formatOpenModeLabel('proxy_direct'), '标准反代');
   assert.equal(formatOpenModeLabel('proxy_rewrite_base'), '重写 <base> 反代');
   assert.equal(formatOpenModeLabel('redirect'), '局域网引导');
+});
+
+test('filterWebAppCards matches name, key, summary, container name, and target port', () => {
+  const portainer: WebAppCardItem = {
+    id: 12001,
+    key: 'xmhubweb12001',
+    name: 'Portainer',
+    summary: 'Docker 容器与堆栈可视化管理面板',
+    target: { scheme: 'https', port: 9443, entryPath: '/', tlsInsecure: true },
+    openMode: 'proxy_direct',
+    sendForwardedPrefix: false,
+    autoRedirectOnLan: true,
+    container: {
+      name: '/portainer-ce',
+      image: 'portainer/portainer-ce:latest',
+      composeProject: 'infra',
+    },
+    iconVersion: 1,
+    pinned: true,
+    iconUrl: 'catalog/webapp-icons/xmhubweb12001.png?v=1',
+    nativeProjectionUrl: '/plugin/10001/xmhubweb12001/index.html#/',
+    lanProxyPreviewUrl: null,
+    createdAt: 1760000000,
+    updatedAt: 1760000000,
+  };
+  const jellyfin: WebAppCardItem = {
+    id: 12002,
+    key: 'xmhubweb12002',
+    name: 'Jellyfin',
+    summary: '家庭影音媒体服务器',
+    target: { scheme: 'http', port: 8096, entryPath: '/web/', tlsInsecure: false },
+    openMode: 'redirect',
+    sendForwardedPrefix: false,
+    autoRedirectOnLan: true,
+    container: null,
+    iconVersion: 1,
+    pinned: false,
+    iconUrl: 'catalog/webapp-icons/xmhubweb12002.png?v=1',
+    nativeProjectionUrl: null,
+    lanProxyPreviewUrl: null,
+    createdAt: 1760000000,
+    updatedAt: 1760000000,
+  };
+
+  const all = [portainer, jellyfin];
+  assert.equal(filterWebAppCards(all, '').length, 2);
+  assert.equal(filterWebAppCards(all, '   ').length, 2);
+  assert.deepEqual(filterWebAppCards(all, 'portainer').map((item) => item.key), ['xmhubweb12001']);
+  assert.deepEqual(filterWebAppCards(all, 'XMHUBWEB12002').map((item) => item.key), ['xmhubweb12002']);
+  assert.deepEqual(filterWebAppCards(all, '影音').map((item) => item.key), ['xmhubweb12002']);
+  assert.deepEqual(filterWebAppCards(all, 'portainer-ce').map((item) => item.key), ['xmhubweb12001']);
+  assert.deepEqual(filterWebAppCards(all, '9443').map((item) => item.key), ['xmhubweb12001']);
+  assert.deepEqual(filterWebAppCards(all, '8096').map((item) => item.key), ['xmhubweb12002']);
+  assert.deepEqual(filterWebAppCards(all, 'nonexistent-app-xyz'), []);
+});
+
+test('resolveMarketEmptyDisplayState waits for webAppsLoading before showing search empty state', () => {
+  // Active search with 0 plugin matches and 0 Web App matches while Web Apps are still loading -> loading
+  assert.equal(
+    resolveMarketEmptyDisplayState({
+      catalogLoading: false,
+      webAppsLoading: true,
+      filteredPluginCount: 0,
+      filteredWebAppCount: 0,
+      hasActiveSearch: true,
+    }),
+    'loading',
+  );
+
+  // Active search with 0 matches after both sources finished loading -> empty
+  assert.equal(
+    resolveMarketEmptyDisplayState({
+      catalogLoading: false,
+      webAppsLoading: false,
+      filteredPluginCount: 0,
+      filteredWebAppCount: 0,
+      hasActiveSearch: true,
+    }),
+    'empty',
+  );
+
+  // Active search matching Web Apps (even while refreshing) -> none
+  assert.equal(
+    resolveMarketEmptyDisplayState({
+      catalogLoading: false,
+      webAppsLoading: true,
+      filteredPluginCount: 0,
+      filteredWebAppCount: 1,
+      hasActiveSearch: true,
+    }),
+    'none',
+  );
+
+  // Active search matching plugins -> none
+  assert.equal(
+    resolveMarketEmptyDisplayState({
+      catalogLoading: false,
+      webAppsLoading: true,
+      filteredPluginCount: 2,
+      filteredWebAppCount: 0,
+      hasActiveSearch: true,
+    }),
+    'none',
+  );
+
+  // No active search (e.g. empty category) -> plugin empty state regardless of webAppsLoading
+  assert.equal(
+    resolveMarketEmptyDisplayState({
+      catalogLoading: false,
+      webAppsLoading: true,
+      filteredPluginCount: 0,
+      filteredWebAppCount: 0,
+      hasActiveSearch: false,
+    }),
+    'empty',
+  );
+});
+
+test('formatWebAppSectionSubCopy shows loading copy while searching during initial Web App load', () => {
+  assert.equal(
+    formatWebAppSectionSubCopy({
+      hasActiveSearch: true,
+      matchedCount: 0,
+      totalCount: 0,
+      loading: true,
+    }),
+    '正在读取已保存的自定义 Web 应用卡片…',
+  );
+  assert.equal(
+    formatWebAppSectionSubCopy({
+      hasActiveSearch: true,
+      matchedCount: 0,
+      totalCount: 2,
+      loading: false,
+    }),
+    '当前搜索下暂无匹配的自定义 Web 应用',
+  );
+  assert.equal(
+    formatWebAppSectionSubCopy({
+      hasActiveSearch: true,
+      matchedCount: 1,
+      totalCount: 2,
+      loading: false,
+    }),
+    '已匹配 1 / 2 个自定义 Web 应用',
+  );
+  assert.equal(
+    formatWebAppSectionSubCopy({
+      hasActiveSearch: false,
+      matchedCount: 0,
+      totalCount: 0,
+      loading: true,
+    }),
+    '正在读取已保存的自定义 Web 应用卡片…',
+  );
 });
