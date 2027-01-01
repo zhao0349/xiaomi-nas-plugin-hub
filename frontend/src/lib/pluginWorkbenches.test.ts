@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import test from 'node:test';
 import { AccountLoginModal, activeQrImage, LoginRequestGate, passwordAttemptRecovery, pollQrLoginStatus, pollTwofaPushStatus, preserveTwofaCodeAfterSelect, startLoginStatusPolling, twofaChannelShortLabel, twofaResendDeadline } from '../workbenches/micloudbackup/AccountModals.tsx';
 import { MiCloudApiError } from '../workbenches/micloudbackup/client.ts';
+import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { resolvePickerPortalTarget } from '../components/AdaptivePicker.tsx';
@@ -1850,6 +1853,40 @@ test('Routing, workbench client context, Shadow DOM isolation, QR matrix, and in
     }),
     fakeBody,
   );
+
+  const curDir = path.dirname(fileURLToPath(import.meta.url));
+  const dockerWorkbenchSrc = fs.readFileSync(
+    path.resolve(curDir, '../workbenches/DockerWorkbench.tsx'),
+    'utf8',
+  );
+  assert.ok(
+    dockerWorkbenchSrc.includes("'/api/host-privilege'"),
+    "DockerWorkbench missing endpoint '/api/host-privilege'",
+  );
+  for (const endpoint of [
+    '/api/host-privilege/request/init',
+    '/api/host-privilege/request/confirm',
+    '/api/host-privilege/request/cancel',
+    '/api/host-privilege/revoke/init',
+    '/api/host-privilege/revoke/cancel',
+    '/api/host-privilege/pending/cancel',
+  ]) {
+    assert.ok(dockerWorkbenchSrc.includes(endpoint), `DockerWorkbench missing endpoint ${endpoint}`);
+  }
+  assert.ok(
+    dockerWorkbenchSrc.includes(
+      '我已理解启用后会产生的权限变化，知晓该操作可能带来的风险，并自愿承担由此可能导致的不利后果',
+    ),
+  );
+  assert.ok(!dockerWorkbenchSrc.includes('sshEnableCommand'));
+  assert.ok(!dockerWorkbenchSrc.includes('复制 SSH enable 命令'));
+
+  const appSrc = fs.readFileSync(path.resolve(curDir, '../App.tsx'), 'utf8');
+  const mainSrc = fs.readFileSync(path.resolve(curDir, '../main.tsx'), 'utf8');
+  for (const src of [mainSrc, appSrc]) {
+    assert.ok(!src.includes('DeviceManagerApp') && !src.includes('/workbenches/'));
+  }
+  assert.ok(appSrc.includes('id="lanLogoutBtn"') && appSrc.includes("hubUrl('api/auth/logout')"));
 
   for (const [pluginId, expectedIcon] of [
     ['webdav', 'icon.svg'],

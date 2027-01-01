@@ -6,6 +6,7 @@ import base64
 import copy
 import errno
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import http.client
 import io
 import json
@@ -65,6 +66,15 @@ def _wait_until(pred: Callable[[], bool], timeout: float = 5.0, interval: float 
             return True
         time.sleep(interval)
     return pred()
+
+
+def _send_json_resp(handler: BaseHTTPRequestHandler, status: int, obj: Any) -> None:
+    raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(raw)))
+    handler.end_headers()
+    handler.wfile.write(raw)
 
 
 def _http_client(srv: CloudSyncHTTPServer, provider_id: str = "115sync", user_id: str = "u10001", proxy_token: str = "cs-proxy-tok"):
@@ -206,70 +216,81 @@ class CloudSyncBackendTest(unittest.TestCase):
                 "queries": [],
             }
 
-            def _get_115_status(req: MockHTTPRequest) -> Any:
-                state["queries"].append({k: v[0] for k, v in req.query.items()})
-                m = state["m115"]
-                if m == "waiting_scan":
-                    return {"state": 1, "code": 0, "data": {"status": 0}}
-                if m == "scanned":
-                    return {"state": 1, "code": 0, "data": {"status": 1}}
-                if m == "expired":
-                    return {"state": 0, "code": 40199002, "message": "二维码已过期", "data": {}}
-                return {"state": 1, "code": 0, "data": {"status": 2}}
+            class QrAndPkceHandler(BaseHTTPRequestHandler):
+                def log_message(self, *_a: Any) -> None:
+                    return
 
-            def _get_ali_status(req: MockHTTPRequest) -> Any:
-                if not req.path.endswith("/status"):
-                    return (404, {"code": "NotFound"})
-                m = state["mali"]
-                if m == "QRCodeExpired":
-                    return {"status": "QRCodeExpired"}
-                if m == "LoginSuccess":
-                    return {"status": "LoginSuccess", "authCode": "ali-code-ok"}
-                return {"status": m}
+                def do_GET(self) -> None:
+                    p = urllib.parse.urlsplit(self.path)
+                    qs = {k: v[0] for k, v in urllib.parse.parse_qs(p.query).items()}
+                    if p.path == "/get/status/":
+                        state["queries"].append(qs)
+                        m = state["m115"]
+                        if m == "waiting_scan":
+                            _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"status": 0}})
+                        elif m == "scanned":
+                            _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"status": 1}})
+                        elif m == "expired":
+                            _send_json_resp(self, 200, {"state": 0, "code": 40199002, "message": "二维码已过期", "data": {}})
+                        else:
+                            _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"status": 2}})
+                        return
+                    if p.path == "/open/user/info":
+                        _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"user_id": "u115-strict", "user_name": "115严格扫码"}})
+                        return
+                    if p.path.startswith("/oauth/qrcode/") and p.path.endswith("/status"):
+                        m = state["mali"]
+                        if m == "QRCodeExpired":
+                            _send_json_resp(self, 200, {"status": "QRCodeExpired"})
+                        elif m == "LoginSuccess":
+                            _send_json_resp(self, 200, {"status": "LoginSuccess", "authCode": "ali-code-ok"})
+                        else:
+                            _send_json_resp(self, 200, {"status": m})
+                        return
+                    _send_json_resp(self, 404, {"code": "NotFound"})
 
-            def _post_115_auth_device_code(req: MockHTTPRequest) -> Any:
-                form = req.form()
-                uid = f"u115-uid-{len(state['c115']) + 1}"
-                state["c115"][uid] = form.get("code_challenge", [""])[0]
-                return {"state": 1, "code": 0, "data": {"uid": uid, "time": 1795000123, "sign": "sig-115", "qrcode": f"https://qrcode.115.com/s/{uid}", "expires_in": 300}}
+                def do_POST(self) -> None:
+                    raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8")
+                    if self.path == "/open/authDeviceCode":
+                        form = urllib.parse.parse_qs(raw)
+                        uid = f"u115-uid-{len(state['c115']) + 1}"
+                        state["c115"][uid] = form.get("code_challenge", [""])[0]
+                        _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"uid": uid, "time": 1795000123, "sign": "sig-115", "qrcode": f"https://qrcode.115.com/s/{uid}", "expires_in": 300}})
+                        return
+                    if self.path == "/open/deviceCodeToToken":
+                        state["ex_calls"] += 1
+                        if state["tok115"] == "biz_error_200":
+                            _send_json_resp(self, 200, {"state": 0, "code": 40101017, "errno": 40101017, "data": {}, "message": "老乡验证失败！", "error": "老乡验证失败！"})
+                            return
+                        form = urllib.parse.parse_qs(raw)
+                        uid, verifier = form.get("uid", [""])[0], form.get("code_verifier", [""])[0]
+                        expect_c = base64.b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii") if verifier else ""
+                        if not verifier or expect_c != state["c115"].get(uid):
+                            _send_json_resp(self, 400, {"state": 0, "code": 40140117, "message": "PKCE mismatch"})
+                            return
+                        _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"access_token": "tok-115-pkce", "refresh_token": "ref-115-pkce", "expires_in": 7200}})
+                        return
+                    body = json.loads(raw or "{}")
+                    if self.path == "/oauth/authorize/qrcode":
+                        sid = f"ali-sid-{len(state['cali']) + 1}"
+                        state["cali"][sid] = str(body.get("code_challenge") or "")
+                        _send_json_resp(self, 200, {"sid": sid, "qrCodeUrl": f"https://openapi.alipan.com/qr/{sid}", "expires_in": 300})
+                        return
+                    if self.path == "/oauth/access_token":
+                        ver = str(body.get("code_verifier") or "")
+                        if not ver or ver not in state["cali"].values():
+                            _send_json_resp(self, 400, {"code": "InvalidCodeVerifier"})
+                            return
+                        _send_json_resp(self, 200, {"access_token": "tok-ali-pkce", "refresh_token": "ref-ali-pkce", "expires_in": 7200})
+                        return
+                    if self.path == "/adrive/v1.0/user/getDriveInfo":
+                        _send_json_resp(self, 200, {"user_id": "ali-u1", "nick_name": "阿里严格扫码", "default_drive_id": "drv-1"})
+                        return
+                    _send_json_resp(self, 404, {"code": "NotFound"})
 
-            def _post_115_device_token(req: MockHTTPRequest) -> Any:
-                state["ex_calls"] += 1
-                if state["tok115"] == "biz_error_200":
-                    return {"state": 0, "code": 40101017, "errno": 40101017, "data": {}, "message": "老乡验证失败！", "error": "老乡验证失败！"}
-                form = req.form()
-                uid, verifier = form.get("uid", [""])[0], form.get("code_verifier", [""])[0]
-                expect_c = base64.b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).decode("ascii") if verifier else ""
-                if not verifier or expect_c != state["c115"].get(uid):
-                    return (400, {"state": 0, "code": 40140117, "message": "PKCE mismatch"})
-                return {"state": 1, "code": 0, "data": {"access_token": "tok-115-pkce", "refresh_token": "ref-115-pkce", "expires_in": 7200}}
-
-            def _post_ali_qr(req: MockHTTPRequest) -> Any:
-                body = req.json()
-                sid = f"ali-sid-{len(state['cali']) + 1}"
-                state["cali"][sid] = str(body.get("code_challenge") or "")
-                return {"sid": sid, "qrCodeUrl": f"https://openapi.alipan.com/qr/{sid}", "expires_in": 300}
-
-            def _post_ali_token(req: MockHTTPRequest) -> Any:
-                ver = str(req.json().get("code_verifier") or "")
-                if not ver or ver not in state["cali"].values():
-                    return (400, {"code": "InvalidCodeVerifier"})
-                return {"access_token": "tok-ali-pkce", "refresh_token": "ref-ali-pkce", "expires_in": 7200}
-
-            srv = MockHTTPServer(
-                {
-                    ("GET", "/get/status/"): _get_115_status,
-                    ("GET", "/open/user/info"): {"state": 1, "code": 0, "data": {"user_id": "u115-strict", "user_name": "115严格扫码"}},
-                    ("GET", "/oauth/qrcode/*"): _get_ali_status,
-                    ("POST", "/open/authDeviceCode"): _post_115_auth_device_code,
-                    ("POST", "/open/deviceCodeToToken"): _post_115_device_token,
-                    ("POST", "/oauth/authorize/qrcode"): _post_ali_qr,
-                    ("POST", "/oauth/access_token"): _post_ali_token,
-                    ("POST", "/adrive/v1.0/user/getDriveInfo"): {"user_id": "ali-u1", "nick_name": "阿里严格扫码", "default_drive_id": "drv-1"},
-                },
-                default_not_found=(404, {"code": "NotFound"}),
-            ).start()
-            srv_u = srv.url
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), QrAndPkceHandler)
+            start_test_server(srv)
+            srv_u = f"http://127.0.0.1:{srv.server_address[1]}"
             try:
                 with self.subTest("115sync_qr_routes_40101017_and_pkce_restart"):
                     st_115 = root / "pkce-115"
@@ -322,7 +343,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                     finally:
                         bali_r.close()
             finally:
-                srv.stop()
+                srv.shutdown()
+                srv.server_close()
 
     def test_two_account_isolation_epoch_fencing_and_dual_level_logout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -494,66 +516,85 @@ class CloudSyncBackendTest(unittest.TestCase):
             worker_finished_request = threading.Event()
             srv_url_ref: list[str] = [""]
 
-            def _race_download(req: MockHTTPRequest) -> None:
-                h = req.handler
-                try:
-                    if mode_holder[0] == "block_pre_headers":
-                        pre_headers_entered.set()
-                        pre_headers_release.wait(timeout=5.0)
-                        h.send_response(200)
-                        h.send_header("Content-Type", "application/octet-stream")
-                        h.send_header("Content-Length", str(len(blob)))
-                        h.end_headers()
-                        h.wfile.write(blob)
-                        h.wfile.flush()
+            class WipeRaceAlipanHandler(BaseHTTPRequestHandler):
+                def log_message(self, *_a: Any) -> None:
+                    return
+
+                def do_GET(self) -> None:
+                    parsed = urllib.parse.urlsplit(self.path)
+                    if parsed.path == "/oauth/qrcode/race-sid-1/status":
+                        _send_json_resp(self, 200, {"status": "LoginSuccess", "authCode": "race-code-1"})
                         return
-                    h.send_response(200)
-                    h.send_header("Content-Type", "application/octet-stream")
-                    h.send_header("Content-Length", str(len(blob)))
-                    h.end_headers()
-                    h.wfile.write(blob[:65536])
-                    h.wfile.flush()
-                    mid_stream_entered.set()
-                    mid_stream_release.wait(timeout=5.0)
+                    if parsed.path == "/oss-race/download/file-race-1":
+                        try:
+                            if mode_holder[0] == "block_pre_headers":
+                                pre_headers_entered.set()
+                                pre_headers_release.wait(timeout=5.0)
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/octet-stream")
+                                self.send_header("Content-Length", str(len(blob)))
+                                self.end_headers()
+                                self.wfile.write(blob)
+                                self.wfile.flush()
+                                return
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Content-Length", str(len(blob)))
+                            self.end_headers()
+                            self.wfile.write(blob[:65536])
+                            self.wfile.flush()
+                            mid_stream_entered.set()
+                            mid_stream_release.wait(timeout=5.0)
+                            try:
+                                self.wfile.write(blob[65536:])
+                                self.wfile.flush()
+                            except OSError:
+                                pass
+                        finally:
+                            worker_finished_request.set()
+                        return
+                    _send_json_resp(self, 404, {"code": "NotFound"})
+
+                def do_PUT(self) -> None:
+                    length = int(self.headers.get("Content-Length") or 0)
+                    if length > 0:
+                        self.rfile.read(length)
                     try:
-                        h.wfile.write(blob[65536:])
-                        h.wfile.flush()
-                    except OSError:
-                        pass
-                finally:
-                    worker_finished_request.set()
+                        upload_put_entered.set()
+                        upload_put_release.wait(timeout=5.0)
+                        self.send_response(200)
+                        self.send_header("ETag", '"etag-race-1"')
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                    finally:
+                        worker_finished_request.set()
 
-            def _race_put(_req: MockHTTPRequest) -> Any:
-                try:
-                    upload_put_entered.set()
-                    upload_put_release.wait(timeout=5.0)
-                    return (200, b"", {"ETag": '"etag-race-1"'})
-                finally:
-                    worker_finished_request.set()
+                def do_POST(self) -> None:
+                    body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8") or "{}")
+                    if self.path == "/oauth/authorize/qrcode":
+                        _send_json_resp(self, 200, {"sid": "race-sid-1", "qrCodeUrl": "https://example.com/qr", "expires_in": 300})
+                    elif self.path == "/oauth/access_token":
+                        _send_json_resp(self, 200, {"access_token": "race-tok-1", "refresh_token": "race-ref-1", "expires_in": 7200})
+                    elif self.path == "/adrive/v1.0/user/getDriveInfo":
+                        _send_json_resp(self, 200, {"user_id": "race-acct-1", "nick_name": "竞态测试", "default_drive_id": "drv-race"})
+                    elif self.path == "/adrive/v1.0/openFile/get_by_path":
+                        _send_json_resp(self, 200, {"file_id": "fld-race-docs", "type": "folder", "name": "Docs"})
+                    elif self.path == "/adrive/v1.0/openFile/list":
+                        _send_json_resp(self, 200, {"items": [{"file_id": "file-race-1", "parent_file_id": "fld-race-docs", "name": "delayed-stream.bin", "type": "file", "size": len(blob), "content_hash": blob_sha1, "content_hash_name": "sha1"}], "next_marker": ""})
+                    elif self.path == "/adrive/v1.0/openFile/getDownloadUrl":
+                        _send_json_resp(self, 200, {"url": f"{srv_url_ref[0]}/oss-race/download/file-race-1"})
+                    elif self.path == "/adrive/v1.0/openFile/create":
+                        if body.get("type") == "folder":
+                            _send_json_resp(self, 200, {"file_id": "fld-race-up", "type": "folder"})
+                        else:
+                            parts = [{"part_number": p["part_number"], "upload_url": f"{srv_url_ref[0]}/oss-race/upload/up-race-1/{p['part_number']}"} for p in body.get("part_info_list") or []]
+                            _send_json_resp(self, 200, {"file_id": "f-up-race-1", "upload_id": "up-race-1", "part_info_list": parts})
+                    else:
+                        _send_json_resp(self, 404, {"code": "NotFound"})
 
-            def _race_create(req: MockHTTPRequest) -> Any:
-                body = req.json()
-                if body.get("type") == "folder":
-                    return {"file_id": "fld-race-up", "type": "folder"}
-                parts = [{"part_number": p["part_number"], "upload_url": f"{srv_url_ref[0]}/oss-race/upload/up-race-1/{p['part_number']}"} for p in body.get("part_info_list") or []]
-                return {"file_id": "f-up-race-1", "upload_id": "up-race-1", "part_info_list": parts}
-
-            race_srv = MockHTTPServer(
-                {
-                    ("GET", "/oauth/qrcode/race-sid-1/status"): {"status": "LoginSuccess", "authCode": "race-code-1"},
-                    ("GET", "/oss-race/download/file-race-1"): _race_download,
-                    ("PUT", "/*"): _race_put,
-                    ("POST", "/oauth/authorize/qrcode"): {"sid": "race-sid-1", "qrCodeUrl": "https://example.com/qr", "expires_in": 300},
-                    ("POST", "/oauth/access_token"): {"access_token": "race-tok-1", "refresh_token": "race-ref-1", "expires_in": 7200},
-                    ("POST", "/adrive/v1.0/user/getDriveInfo"): {"user_id": "race-acct-1", "nick_name": "竞态测试", "default_drive_id": "drv-race"},
-                    ("POST", "/adrive/v1.0/openFile/get_by_path"): {"file_id": "fld-race-docs", "type": "folder", "name": "Docs"},
-                    ("POST", "/adrive/v1.0/openFile/list"): {"items": [{"file_id": "file-race-1", "parent_file_id": "fld-race-docs", "name": "delayed-stream.bin", "type": "file", "size": len(blob), "content_hash": blob_sha1, "content_hash_name": "sha1"}], "next_marker": ""},
-                    ("POST", "/adrive/v1.0/openFile/getDownloadUrl"): lambda _r: {"url": f"{srv_url_ref[0]}/oss-race/download/file-race-1"},
-                    ("POST", "/adrive/v1.0/openFile/create"): _race_create,
-                },
-                default_not_found=(404, {"code": "NotFound"}),
-            ).start()
-            srv_url_ref[0] = race_srv.url
+            race_srv = ThreadingHTTPServer(("127.0.0.1", 0), WipeRaceAlipanHandler)
+            srv_url_ref[0] = f"http://127.0.0.1:{race_srv.server_address[1]}"
+            start_test_server(race_srv)
 
             def _new_backend(sub_name: str) -> tuple[CloudSyncBackend, Path]:
                 st_d = root / sub_name
@@ -645,7 +686,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                 pre_headers_release.set()
                 mid_stream_release.set()
                 upload_put_release.set()
-                race_srv.stop()
+                race_srv.shutdown()
+                race_srv.server_close()
 
     def test_normalize_cloud_remote_path_spaces_and_whitespace_rejection(self) -> None:
         self.assertEqual((normalize_cloud_remote_path("/Photos "), normalize_cloud_remote_path("/ Photos/Sub ")), ("/Photos ", "/ Photos/Sub "))
@@ -950,62 +992,82 @@ class CloudSyncBackendTest(unittest.TestCase):
                 "gate_ent": threading.Event(), "gate_rel": threading.Event(), "use_gate": False,
             }
 
-            def _refresh_115_token(req: MockHTTPRequest) -> Any:
-                got = {k: v[0] for k, v in req.form().items()}.get("refresh_token", "")
-                s["calls115"].append(got)
-                if not s["allow115"] or got != s["ref115"]:
-                    return {"state": 0, "code": 40140116, "message": "expired", "data": {}}
-                s["acc115"], s["ref115"] = "115-t2", "115-r2"
-                return {"state": 1, "code": 0, "data": {"access_token": s["acc115"], "refresh_token": s["ref115"], "expires_in": 7200}}
+            class RefreshHandler(BaseHTTPRequestHandler):
+                def log_message(self, *_a: Any) -> None:
+                    return
 
-            def _refresh_115_authed(req: MockHTTPRequest) -> Any:
-                if req.headers.get("Authorization") != f"Bearer {s['acc115']}":
-                    return {"state": 0, "code": 40140125, "message": "expired"}
-                if req.path == "/open/folder/get_info":
-                    return {"state": True, "code": 0, "data": {"file_id": "cid-r"}}
-                return {"state": 1, "code": 0, "data": {"status": 2}}
+                def do_GET(self) -> None:
+                    p = urllib.parse.urlsplit(self.path).path
+                    if p == "/get/status/":
+                        _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"status": 2}})
+                    elif p == "/open/user/info":
+                        if self.headers.get("Authorization") != f"Bearer {s['acc115']}":
+                            _send_json_resp(self, 401, {"state": 0, "code": 40140125, "message": "expired"})
+                        else:
+                            _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"user_id": "u115-r", "user_name": "115续期"}})
+                    elif p.startswith("/oauth/qrcode/") and p.endswith("/status"):
+                        _send_json_resp(self, 200, {"status": "LoginSuccess", "authCode": "ali-c"})
+                    else:
+                        _send_json_resp(self, 404, {})
 
-            def _refresh_ali_token(req: MockHTTPRequest) -> Any:
-                body = req.json()
-                if body.get("grant_type") != "refresh_token":
-                    return {"access_token": s["accali"], "refresh_token": "ali-r1", "expires_in": 7200}
-                rt = str(body.get("refresh_token") or "")
-                s["ali_calls"].append(rt)
-                if s["ali_outage"]:
-                    return (503, {"message": "down"})
-                if rt in s["consumed_ali"] or rt != "ali-r1":
-                    return (401, {"code": "AccessTokenInvalid", "message": "replayed"})
-                s["consumed_ali"].add(rt)
-                if s["use_gate"]:
-                    s["gate_ent"].set(); s["gate_rel"].wait(timeout=4.0)
-                s["accali"] = "ali-t2"
-                return {"access_token": "ali-t2", "refresh_token": "ali-r2", "expires_in": 7200}
+                def do_POST(self) -> None:
+                    raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode("utf-8")
+                    if self.path == "/open/authDeviceCode":
+                        _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"uid": "u115-r-qr", "time": 1, "sign": "s", "qrcode": "https://qrcode.115.com/r", "expires_in": 300}})
+                    elif self.path == "/open/deviceCodeToToken":
+                        _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"access_token": s["acc115"], "refresh_token": s["ref115"], "expires_in": 7200}})
+                    elif self.path == "/open/refreshToken":
+                        got = {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}.get("refresh_token", "")
+                        s["calls115"].append(got)
+                        if not s["allow115"] or got != s["ref115"]:
+                            _send_json_resp(self, 200, {"state": 0, "code": 40140116, "message": "expired", "data": {}})
+                        else:
+                            s["acc115"], s["ref115"] = "115-t2", "115-r2"
+                            _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"access_token": s["acc115"], "refresh_token": s["ref115"], "expires_in": 7200}})
+                    elif self.path in ("/open/folder/get_info", "/open/upload/init"):
+                        if self.headers.get("Authorization") != f"Bearer {s['acc115']}":
+                            _send_json_resp(self, 200, {"state": 0, "code": 40140125, "message": "expired"})
+                        elif self.path == "/open/folder/get_info":
+                            _send_json_resp(self, 200, {"state": True, "code": 0, "data": {"file_id": "cid-r"}})
+                        else:
+                            _send_json_resp(self, 200, {"state": 1, "code": 0, "data": {"status": 2}})
+                    else:
+                        body = json.loads(raw or "{}")
+                        if self.path == "/oauth/authorize/qrcode":
+                            _send_json_resp(self, 200, {"sid": "ali-r-s", "qrCodeUrl": "https://openapi.alipan.com/qr/r", "expires_in": 300})
+                        elif self.path == "/oauth/access_token":
+                            if body.get("grant_type") == "refresh_token":
+                                rt = str(body.get("refresh_token") or "")
+                                s["ali_calls"].append(rt)
+                                if s["ali_outage"]:
+                                    _send_json_resp(self, 503, {"message": "down"}); return
+                                if rt in s["consumed_ali"] or rt != "ali-r1":
+                                    _send_json_resp(self, 401, {"code": "AccessTokenInvalid", "message": "replayed"}); return
+                                s["consumed_ali"].add(rt)
+                                if s["use_gate"]:
+                                    s["gate_ent"].set(); s["gate_rel"].wait(timeout=4.0)
+                                s["accali"] = "ali-t2"
+                                _send_json_resp(self, 200, {"access_token": "ali-t2", "refresh_token": "ali-r2", "expires_in": 7200})
+                            else:
+                                _send_json_resp(self, 200, {"access_token": s["accali"], "refresh_token": "ali-r1", "expires_in": 7200})
+                        elif self.path == "/adrive/v1.0/user/getDriveInfo":
+                            if self.headers.get("Authorization") != f"Bearer {s['accali']}":
+                                _send_json_resp(self, 401, {"code": "AccessTokenInvalid"})
+                            else:
+                                _send_json_resp(self, 200, {"user_id": "uali-r", "nick_name": "阿里续期", "default_drive_id": "drv-r"})
+                        elif self.path == "/adrive/v1.0/openFile/create":
+                            if self.headers.get("Authorization") != f"Bearer {s['accali']}":
+                                _send_json_resp(self, 401, {"code": "AccessTokenInvalid"})
+                            elif body.get("type") == "folder":
+                                _send_json_resp(self, 200, {"file_id": "fld-r", "type": "folder"})
+                            else:
+                                _send_json_resp(self, 200, {"file_id": "fid-r", "rapid_upload": True})
+                        else:
+                            _send_json_resp(self, 404, {})
 
-            def _refresh_ali_create(req: MockHTTPRequest) -> Any:
-                if req.headers.get("Authorization") != f"Bearer {s['accali']}":
-                    return (401, {"code": "AccessTokenInvalid"})
-                if req.json().get("type") == "folder":
-                    return {"file_id": "fld-r", "type": "folder"}
-                return {"file_id": "fid-r", "rapid_upload": True}
-
-            srv = MockHTTPServer(
-                {
-                    ("GET", "/get/status/"): {"state": 1, "code": 0, "data": {"status": 2}},
-                    ("GET", "/open/user/info"): lambda req: (401, {"state": 0, "code": 40140125, "message": "expired"}) if req.headers.get("Authorization") != f"Bearer {s['acc115']}" else {"state": 1, "code": 0, "data": {"user_id": "u115-r", "user_name": "115续期"}},
-                    ("GET", "/oauth/qrcode/*"): lambda req: {"status": "LoginSuccess", "authCode": "ali-c"} if req.path.endswith("/status") else (404, {}),
-                    ("POST", "/open/authDeviceCode"): {"state": 1, "code": 0, "data": {"uid": "u115-r-qr", "time": 1, "sign": "s", "qrcode": "https://qrcode.115.com/r", "expires_in": 300}},
-                    ("POST", "/open/deviceCodeToToken"): lambda _r: {"state": 1, "code": 0, "data": {"access_token": s["acc115"], "refresh_token": s["ref115"], "expires_in": 7200}},
-                    ("POST", "/open/refreshToken"): _refresh_115_token,
-                    ("POST", "/open/folder/get_info"): _refresh_115_authed,
-                    ("POST", "/open/upload/init"): _refresh_115_authed,
-                    ("POST", "/oauth/authorize/qrcode"): {"sid": "ali-r-s", "qrCodeUrl": "https://openapi.alipan.com/qr/r", "expires_in": 300},
-                    ("POST", "/oauth/access_token"): _refresh_ali_token,
-                    ("POST", "/adrive/v1.0/user/getDriveInfo"): lambda req: (401, {"code": "AccessTokenInvalid"}) if req.headers.get("Authorization") != f"Bearer {s['accali']}" else {"user_id": "uali-r", "nick_name": "阿里续期", "default_drive_id": "drv-r"},
-                    ("POST", "/adrive/v1.0/openFile/create"): _refresh_ali_create,
-                },
-                default_not_found=(404, {}),
-            ).start()
-            srv_u = srv.url
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), RefreshHandler)
+            srv_u = f"http://127.0.0.1:{srv.server_address[1]}"
+            start_test_server(srv)
             try:
                 with self.subTest("115_auto_refresh_and_revoked_scheduler_stop"):
                     b115 = CloudSyncBackend(provider_id="115sync", state_dir=root / "r115", pool_mount=pool_mount, owner_id="u10001", gateway=RealHttpCloudProviderGateway(timeout_sec=4.0, api_base_overrides={"115sync": srv_u, "115sync_qrcode": srv_u}), wall_clock=lambda: now_sec[0], start_workers=True, scheduler_poll_sec=0.04)
@@ -1050,7 +1112,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                         s["gate_rel"].set()
                         bali.close()
             finally:
-                srv.stop()
+                srv.shutdown()
+                srv.server_close()
 
     def test_rotating_refresh_token_persist_failure_survival(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1725,10 +1788,25 @@ class CloudSyncBackendTest(unittest.TestCase):
     def test_control_plane_redirect_ssrf_blocked(self) -> None:
         hits: list[str] = []
 
-        sec_srv = MockHTTPServer(fallback=lambda req: (hits.append(req.raw_path), (200, b""))[1]).start()
-        red_srv = MockHTTPServer(fallback=lambda _req: (302, b"", {"Location": f"{sec_srv.url}/pwn"})).start()
+        class SecretH(BaseHTTPRequestHandler):
+            def log_message(self, *_a: Any) -> None: return
+            def do_GET(self) -> None: hits.append(self.path); self.send_response(200); self.end_headers()
+            def do_POST(self) -> None: hits.append(self.path); self.send_response(200); self.end_headers()
+
+        sec_srv = ThreadingHTTPServer(("127.0.0.1", 0), SecretH)
+
+        class RedirH(BaseHTTPRequestHandler):
+            def log_message(self, *_a: Any) -> None: return
+            def do_GET(self) -> None:
+                self.send_response(302); self.send_header("Location", f"http://127.0.0.1:{sec_srv.server_address[1]}/pwn"); self.send_header("Content-Length", "0"); self.end_headers()
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers.get("Content-Length") or 0)); self.do_GET()
+
+        red_srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirH)
+        start_test_server(sec_srv)
+        start_test_server(red_srv)
         try:
-            cb = red_srv.url
+            cb = f"http://127.0.0.1:{red_srv.server_address[1]}"
             with self.assertRaises(CloudProviderError):
                 Open115TransferAdapter(api_base=cb, timeout_sec=2.0, part_bytes=65536, map_http_error=RealHttpCloudProviderGateway._map_http_error)._request_115("GET", "/open/user/info", "t")
             with self.assertRaises(CloudProviderError):
@@ -1738,8 +1816,8 @@ class CloudSyncBackendTest(unittest.TestCase):
                 gw_c.verify_and_start_device_auth("115sync", "app-1")
             self.assertEqual(hits, [])
         finally:
-            red_srv.stop()
-            sec_srv.stop()
+            red_srv.shutdown(); red_srv.server_close()
+            sec_srv.shutdown(); sec_srv.server_close()
 
     def test_existing_task_migration_and_in_place_update_with_checkpoint_policy(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
