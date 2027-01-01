@@ -2210,9 +2210,13 @@ class PcBackupBackendTest(unittest.TestCase):
 
             # Inject transient EIO on os.lstat for the oldest expired .ver blob
             real_lstat = pcbackup_service.os.lstat
+            old_blob_targets = {
+                os.path.normcase(str(old_blob_path)),
+                os.path.normcase(str(old_blob_path.resolve())),
+            }
 
             def _flaky_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
-                if Path(path) == old_blob_path:
+                if isinstance(path, (str, os.PathLike)) and os.path.normcase(os.fspath(path)) in old_blob_targets:
                     raise OSError(errno.EIO, "transient I/O error")
                 return real_lstat(path, *args, **kwargs)
 
