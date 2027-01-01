@@ -798,3 +798,145 @@ test('silent plugin info refresh superseding initial loading request still clear
   assert.equal(detail, null);
   assert.equal(error, '服务暂时不可用');
 });
+
+test('filterCatalogPackages supports statusFilter, sourceFilter, sortBy, and preserves 3-arg compatibility', () => {
+  const richPackages: CatalogPackage[] = [
+    {
+      ...samplePackages[4], // motrix, not_installed
+      sourceId: 'official',
+      sourceName: '官方内置源',
+      installedAt: null,
+    },
+    {
+      ...samplePackages[0], // devicemanager, installed
+      sourceId: 'official',
+      sourceName: '官方内置源',
+      installedAt: 1700000100,
+    },
+    {
+      ...samplePackages[3], // webdav, external
+      sourceId: 'community',
+      sourceName: '社区三方源',
+      installedAt: 1700000300,
+    },
+    {
+      ...samplePackages[1], // dockerctl, update_available
+      sourceId: 'official',
+      sourceName: '官方内置源',
+      installedAt: 1700000200,
+    },
+    {
+      ...samplePackages[2], // pcbackup, installed
+      sourceId: 'community',
+      sourceName: '社区三方源',
+      installedAt: null,
+    },
+    {
+      id: '115sync',
+      name: '115 云备份',
+      version: '0.1.8',
+      installedVersion: '0.1.8',
+      category: 'backup',
+      categoryLabel: '备份同步',
+      status: 'entry_missing',
+      statusLabel: '部署文件缺失',
+      managed: true,
+      port: 18115,
+      summary: '115 云备份',
+      icon: 'icons/115sync.png',
+      entryUrl: null,
+      sourceId: 'community',
+      sourceName: '社区三方源',
+      installedAt: 1700000200,
+    },
+  ];
+  const originalOrder = richPackages.map((p) => p.id);
+
+  // Backward-compatible 3-argument call preserves default order
+  assert.deepEqual(
+    filterCatalogPackages(richPackages, 'all', '').map((p) => p.id),
+    originalOrder,
+  );
+
+  // Status filters
+  assert.deepEqual(
+    filterCatalogPackages(richPackages, 'all', '', { statusFilter: 'installed' }).map((p) => p.id),
+    ['devicemanager', 'webdav', 'dockerctl', 'pcbackup', '115sync'],
+  );
+  assert.deepEqual(
+    filterCatalogPackages(richPackages, 'all', '', { statusFilter: 'not_installed' }).map((p) => p.id),
+    ['motrix'],
+  );
+  assert.deepEqual(
+    filterCatalogPackages(richPackages, 'all', '', { statusFilter: 'updatable' }).map((p) => p.id),
+    ['dockerctl'],
+  );
+  assert.deepEqual(
+    filterCatalogPackages(richPackages, 'all', '', { statusFilter: 'entry_missing' }).map((p) => p.id),
+    ['115sync'],
+  );
+
+  // Source filter
+  assert.deepEqual(
+    filterCatalogPackages(richPackages, 'all', '', { sourceFilter: 'community' }).map((p) => p.id),
+    ['webdav', 'pcbackup', '115sync'],
+  );
+  assert.deepEqual(
+    filterCatalogPackages(richPackages, 'all', '', { sourceFilter: 'missing-source' }).map((p) => p.id),
+    [],
+  );
+
+  // Sort by name (deterministic)
+  const byName = filterCatalogPackages(richPackages, 'all', '', { sortBy: 'name' });
+  const expectedByName = [...richPackages]
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.id.localeCompare(b.id))
+    .map((p) => p.id);
+  assert.deepEqual(
+    byName.map((p) => p.id),
+    expectedByName,
+  );
+
+  // Sort by status priority (update_available -> entry_missing -> installed -> external -> not_installed)
+  const byStatus = filterCatalogPackages(richPackages, 'all', '', { sortBy: 'status' }).map((p) => p.id);
+  assert.equal(byStatus[0], 'dockerctl');
+  assert.equal(byStatus[1], '115sync');
+  assert.deepEqual(
+    byStatus.slice(2, 4),
+    [richPackages[1], richPackages[4]]
+      .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.id.localeCompare(b.id))
+      .map((p) => p.id),
+  );
+  assert.equal(byStatus[4], 'webdav');
+  assert.equal(byStatus[5], 'motrix');
+
+  // Sort by installedAt (descending; equal timestamps and nulls break deterministically by name/id)
+  const byInstalledAt = filterCatalogPackages(richPackages, 'all', '', { sortBy: 'installed_at' }).map((p) => p.id);
+  assert.equal(byInstalledAt[0], 'webdav'); // 1700000300
+  assert.deepEqual(
+    byInstalledAt.slice(1, 3),
+    [richPackages[3], richPackages[5]]
+      .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.id.localeCompare(b.id))
+      .map((p) => p.id),
+  ); // both 1700000200
+  assert.equal(byInstalledAt[3], 'devicemanager'); // 1700000100
+  assert.deepEqual(
+    byInstalledAt.slice(4),
+    [richPackages[0], richPackages[4]]
+      .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN') || a.id.localeCompare(b.id))
+      .map((p) => p.id),
+  ); // both null
+
+  // Combined filters + sort and input immutability
+  assert.deepEqual(
+    filterCatalogPackages(richPackages, 'backup', '备份', {
+      statusFilter: 'installed',
+      sourceFilter: 'community',
+      sortBy: 'status',
+    }).map((p) => p.id),
+    ['115sync', 'pcbackup'],
+  );
+  assert.deepEqual(
+    richPackages.map((p) => p.id),
+    originalOrder,
+  );
+});
