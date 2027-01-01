@@ -1,6 +1,6 @@
 import { copyTextToClipboard } from './lib/clipboard';
 import { useMenuKeyboard } from './lib/useMenuKeyboard';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CountBadge } from './components/CountBadge';
 import { SrOnly } from './components/SrOnly';
 import {
@@ -44,11 +44,8 @@ import {
 import { PluginRequirements } from './components/PluginRequirements';
 import { HyperGlassIcon } from './components/HyperGlassIcon';
 import { HyperGlassRadio } from './components/HyperGlassRadio';
-import { HubAboutDialog } from './components/HubAboutDialog';
 import { HyperGlassModal } from './components/HyperGlassModal';
 import { SkipLink } from './components/SkipLink';
-import { UpdateCenterDialog } from './components/UpdateCenterDialog';
-import { CustomInstallDialog } from './components/CustomInstallDialog';
 import { extractAutoUpdateStatusPayload, type AutoUpdateConfig } from './lib/autoUpdateState';
 import {
   formatBatchTerminalToast,
@@ -60,12 +57,10 @@ import {
   type UpdateCenterSnapshot,
   type UpdateIgnoreMode,
 } from './lib/updateCenterState';
-import { DiagnosticsModal } from './components/DiagnosticsModal';
-import { WebAppCardDialog } from './components/WebAppCardDialog';
 import { WebAppSection } from './components/WebAppSection';
 import type { WebAppCardItem } from './lib/webApps';
 import { ThemeProvider, ThemeSwitch } from './components/ThemeProvider';
-import { LanPasswordPage, type LanPasswordView } from './components/LanPasswordPage';
+import type { LanPasswordView } from './components/LanPasswordPage';
 import { SegmentedControl, type SegmentedOption } from './components/SegmentedControl';
 import { ModalStackHost } from './components/ModalStack';
 import { OfficialAppsMonitor } from './components/OfficialAppsMonitor';
@@ -85,14 +80,61 @@ import {
   normalizeOperationList,
   type OperationSnapshot,
 } from './lib/operationState';
-import {
-  DIAGNOSTICS_PREPARE_DOWNLOAD_ENDPOINT,
-  buildScopedDiagnosticsEndpoint, diagnosticsExportOptions, newDiagnosticsQuery, serializeScopedDiagnosticsSnapshot,
-  type DiagnosticsQuery, type ScopedDiagnosticsApiResponse, type ScopedDiagnosticsSnapshot,
-  type LogSettings, type LogSettingsResponse,
+import type {
+  DiagnosticsQuery,
+  LogSettings,
+  LogSettingsResponse,
+  ScopedDiagnosticsApiResponse,
+  ScopedDiagnosticsSnapshot,
 } from './lib/diagnosticsClient';
-import { dispatchNasDownload, type NasPreparedNativeFile } from './lib/nasDownload';
+import type { NasPreparedNativeFile } from './lib/nasDownload';
 import { readMicroAppPublicPath } from './lib/workbenchClient';
+
+const HubAboutDialog = lazy(() =>
+  import('./components/HubAboutDialog').then((m) => ({ default: m.HubAboutDialog })),
+);
+const UpdateCenterDialog = lazy(() =>
+  import('./components/UpdateCenterDialog').then((m) => ({ default: m.UpdateCenterDialog })),
+);
+const CustomInstallDialog = lazy(() =>
+  import('./components/CustomInstallDialog').then((m) => ({ default: m.CustomInstallDialog })),
+);
+const DiagnosticsModal = lazy(() =>
+  import('./components/DiagnosticsModal').then((m) => ({ default: m.DiagnosticsModal })),
+);
+const WebAppCardDialog = lazy(() =>
+  import('./components/WebAppCardDialog').then((m) => ({ default: m.WebAppCardDialog })),
+);
+const LanPasswordPage = lazy(() =>
+  import('./components/LanPasswordPage').then((m) => ({ default: m.LanPasswordPage })),
+);
+
+function createInitialDiagnosticsQuery(pluginId?: string): DiagnosticsQuery {
+  return {
+    page: 1,
+    cursorHistory: [],
+    level: 'all',
+    keyword: '',
+    source: '',
+    from: '',
+    to: '',
+    scope: pluginId ? 'plugins' : 'overview',
+    pluginIds: pluginId ? [pluginId] : [],
+    windowMinutes: 60,
+  };
+}
+
+const lazyModalFallback = (
+  <div className="hg-modal-backdrop" role="status" aria-live="polite" aria-busy="true">
+    <div
+      className="hg-modal"
+      style={{ width: 'auto', minWidth: 220, padding: '18px 24px', display: 'flex', alignItems: 'center', gap: 10 }}
+    >
+      <HyperGlassIcon name="spinner" size={18} className="hg-spin" />
+      <span>正在加载窗口…</span>
+    </div>
+  </div>
+);
 
 type HubModalPayload =
   | { kind: 'uninstall'; pkg: CatalogPackage }
@@ -200,7 +242,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [pluginInfoLoading, setPluginInfoLoading] = useState<boolean>(false);
   const [pluginInfoError, setPluginInfoError] = useState<string | null>(null);
   const [storageExpanded, setStorageExpanded] = useState<boolean>(false);
-  const [diagnosticsQuery, setDiagnosticsQuery] = useState<DiagnosticsQuery>(() => newDiagnosticsQuery());
+  const [diagnosticsQuery, setDiagnosticsQuery] = useState<DiagnosticsQuery>(() => createInitialDiagnosticsQuery());
   const [diagnosticsSnapshot, setDiagnosticsSnapshot] = useState<ScopedDiagnosticsSnapshot | null>(null);
   const diagnosticsAbortRef = useRef<AbortController | null>(null);
   const [diagnosticsLoading, setDiagnosticsLoading] = useState<boolean>(false);
@@ -1742,6 +1784,12 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         return;
       }
       try {
+        const { buildScopedDiagnosticsEndpoint, serializeScopedDiagnosticsSnapshot } = await import(
+          './lib/diagnosticsClient'
+        );
+        if (controller.signal.aborted) {
+          return;
+        }
         const resp = await fetch(hubUrl(buildScopedDiagnosticsEndpoint(query)), {
           cache: 'no-store',
           credentials: 'same-origin',
@@ -1784,7 +1832,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
 
   const handleOpenDiagnostics = useCallback(
     (triggerId: string, pkg?: CatalogPackage) => {
-      const query = newDiagnosticsQuery(pkg?.id);
+      const query = createInitialDiagnosticsQuery(pkg?.id);
       setDiagnosticsQuery(query);
       setDiagnosticsSnapshot(null);
       setDiagnosticsError(null);
@@ -1862,6 +1910,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       leaseMs: 90_000,
     });
     try {
+      const [
+        { dispatchNasDownload },
+        { DIAGNOSTICS_PREPARE_DOWNLOAD_ENDPOINT, buildScopedDiagnosticsEndpoint, diagnosticsExportOptions },
+      ] = await Promise.all([import('./lib/nasDownload'), import('./lib/diagnosticsClient')]);
       const assetBase = readMicroAppPublicPath() || undefined;
       const dispatched = await dispatchNasDownload({
         filename,
@@ -2321,14 +2373,28 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         )}
 
         {view === 'login' || view === 'reset' || view === 'setup' ? (
-          <LanPasswordPage
-            key={view}
-            view={view}
-            busy={authBusy}
-            error={authError}
-            onSubmit={view === 'login' ? handleLanLogin : handlePasswordReset}
-            onCancel={() => { setAuthError(null); setView('market'); }}
-          />
+          <Suspense
+            fallback={
+              <div
+                className="hg-loading-box"
+                role="status"
+                aria-live="polite"
+                style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10, padding: '32px 16px' }}
+              >
+                <HyperGlassIcon name="spinner" size={18} className="hg-spin" />
+                <span>正在加载验证界面…</span>
+              </div>
+            }
+          >
+            <LanPasswordPage
+              key={view}
+              view={view}
+              busy={authBusy}
+              error={authError}
+              onSubmit={view === 'login' ? handleLanLogin : handlePasswordReset}
+              onCancel={() => { setAuthError(null); setView('market'); }}
+            />
+          </Suspense>
         ) : (
           <>
             {/* Filter & Search Toolbar */}
@@ -2481,78 +2547,84 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       )}
 
       {marketVisible && webAppDialogOpen && (
-        <WebAppCardDialog
-          isOpen={webAppDialogOpen}
-          editingCard={editingWebApp}
-          reservedPorts={webAppReservedPorts}
-          triggerElementId={webAppTriggerId}
-          hubUrl={hubUrl}
-          buildHeaders={buildAuthedHeaders}
-          onAuthExpired={clearAuthSession}
-          onSaved={(nextApps, saved, wasEdit) => {
-            setWebApps(nextApps.length > 0 ? nextApps : [saved]);
-            setWebAppDialogOpen(false);
-            setEditingWebApp(null);
-            showToast(
-              wasEdit
-                ? `已更新「${saved.name}」卡片配置`
-                : `已创建「${saved.name}」卡片${saved.pinned ? '并同步原生桌面入口' : ''}`,
-            );
-            void fetchWebApps();
-          }}
-          onClose={() => {
-            setWebAppDialogOpen(false);
-            setEditingWebApp(null);
-          }}
-        />
+        <Suspense fallback={lazyModalFallback}>
+          <WebAppCardDialog
+            isOpen={webAppDialogOpen}
+            editingCard={editingWebApp}
+            reservedPorts={webAppReservedPorts}
+            triggerElementId={webAppTriggerId}
+            hubUrl={hubUrl}
+            buildHeaders={buildAuthedHeaders}
+            onAuthExpired={clearAuthSession}
+            onSaved={(nextApps, saved, wasEdit) => {
+              setWebApps(nextApps.length > 0 ? nextApps : [saved]);
+              setWebAppDialogOpen(false);
+              setEditingWebApp(null);
+              showToast(
+                wasEdit
+                  ? `已更新「${saved.name}」卡片配置`
+                  : `已创建「${saved.name}」卡片${saved.pinned ? '并同步原生桌面入口' : ''}`,
+              );
+              void fetchWebApps();
+            }}
+            onClose={() => {
+              setWebAppDialogOpen(false);
+              setEditingWebApp(null);
+            }}
+          />
+        </Suspense>
       )}
 
       {marketVisible && customInstallOpen && (
-        <CustomInstallDialog
-          hubUrl={hubUrl}
-          buildHeaders={buildAuthedHeaders}
-          operations={hubOperations}
-          observe={recordIncomingHubOperation}
-          refresh={() => {
-            void fetchCatalog('refresh');
-            void refreshNotifications();
-            void fetchUpdates();
-          }}
-          onAuthExpired={clearAuthSession}
-          hostBusy={hasActiveHostLifecycleOp}
-          onClose={() => {
-            setCustomInstallOpen(false);
-            hubMenuWrapRef.current?.querySelector('button')?.focus();
-          }}
-        />
+        <Suspense fallback={lazyModalFallback}>
+          <CustomInstallDialog
+            hubUrl={hubUrl}
+            buildHeaders={buildAuthedHeaders}
+            operations={hubOperations}
+            observe={recordIncomingHubOperation}
+            refresh={() => {
+              void fetchCatalog('refresh');
+              void refreshNotifications();
+              void fetchUpdates();
+            }}
+            onAuthExpired={clearAuthSession}
+            hostBusy={hasActiveHostLifecycleOp}
+            onClose={() => {
+              setCustomInstallOpen(false);
+              hubMenuWrapRef.current?.querySelector('button')?.focus();
+            }}
+          />
+        </Suspense>
       )}
       {marketVisible && updateCenterOpen && (
-        <UpdateCenterDialog
-          snapshot={updateSnapshot}
-          checkingAll={checkingUpdatesAll}
-          checkingTargetKey={checkingTargetKey}
-          ignoringTargetKey={ignoringTargetKey}
-          batchBusy={batchUpdateBusy}
-          reconnectingHub={reconnectingHub}
-          coveredByNestedModal={Boolean(confirmCheckIgnored)}
-          iconUrl={safeHubIconUrl}
-          onCheckAll={handleCheckAllUpdates}
-          onCheckSingle={async (entry: UnifiedUpdateEntry, triggerElementId: string) => {
-            requestSingleUpdateCheck(
-              entry.item.targetKey,
-              entry.item.name,
-              entry.item.ignoreRule?.mode ?? null,
-              triggerElementId,
-            );
-          }}
-          onSetIgnore={handleSetUpdateIgnore}
-          onStartBatch={handleStartBatchUpdate}
-          onCancelBatch={handleCancelBatchUpdate}
-          onUpdateAutoConfig={handleUpdateAutoConfig}
-          autoSaving={autoUpdateSaving}
-          autoError={autoUpdateError}
-          onClose={() => setUpdateCenterOpen(false)}
-        />
+        <Suspense fallback={lazyModalFallback}>
+          <UpdateCenterDialog
+            snapshot={updateSnapshot}
+            checkingAll={checkingUpdatesAll}
+            checkingTargetKey={checkingTargetKey}
+            ignoringTargetKey={ignoringTargetKey}
+            batchBusy={batchUpdateBusy}
+            reconnectingHub={reconnectingHub}
+            coveredByNestedModal={Boolean(confirmCheckIgnored)}
+            iconUrl={safeHubIconUrl}
+            onCheckAll={handleCheckAllUpdates}
+            onCheckSingle={async (entry: UnifiedUpdateEntry, triggerElementId: string) => {
+              requestSingleUpdateCheck(
+                entry.item.targetKey,
+                entry.item.name,
+                entry.item.ignoreRule?.mode ?? null,
+                triggerElementId,
+              );
+            }}
+            onSetIgnore={handleSetUpdateIgnore}
+            onStartBatch={handleStartBatchUpdate}
+            onCancelBatch={handleCancelBatchUpdate}
+            onUpdateAutoConfig={handleUpdateAutoConfig}
+            autoSaving={autoUpdateSaving}
+            autoError={autoUpdateError}
+            onClose={() => setUpdateCenterOpen(false)}
+          />
+        </Suspense>
       )}
       {marketVisible && confirmCheckIgnored && (
         <HyperGlassModal
@@ -2597,13 +2669,15 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
         </HyperGlassModal>
       )}
       {marketVisible && aboutOpen && (
-        <HubAboutDialog
-          apiUrl={hubUrl('api/hub-update')}
-          currentVersion={updateSnapshot?.hub.currentVersion}
-          buildHeaders={buildAuthedHeaders}
-          onAuthExpired={clearAuthSession}
-          onClose={() => setAboutOpen(false)}
-        />
+        <Suspense fallback={lazyModalFallback}>
+          <HubAboutDialog
+            apiUrl={hubUrl('api/hub-update')}
+            currentVersion={updateSnapshot?.hub.currentVersion}
+            buildHeaders={buildAuthedHeaders}
+            onAuthExpired={clearAuthSession}
+            onClose={() => setAboutOpen(false)}
+          />
+        </Suspense>
       )}
       {/* 3-Zone Multi-Layer ModalStack for Uninstall & Plugin Info (§3.3, §7.1) */}
       <ModalStackHost
@@ -2618,16 +2692,29 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
           }
           if (payload.kind === 'diagnostics') {
             return (
-              <DiagnosticsModal
-                query={diagnosticsQuery}
-                packages={catalog.packages}
-                loading={diagnosticsLoading || diagnosticsDownloading}
-                error={diagnosticsError}
-                downloadNotice={diagnosticsDownloadNotice}
-                snapshot={diagnosticsSnapshot}
-                onQueryChange={changeDiagnosticsQuery}
-                requestLogSettings={requestLogSettings}
-              />
+              <Suspense
+                fallback={
+                  <div
+                    style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '12px 0' }}
+                    role="status"
+                    aria-live="polite"
+                  >
+                    <HyperGlassIcon name="spinner" size={18} className="hg-spin" />
+                    <span>正在加载诊断面板…</span>
+                  </div>
+                }
+              >
+                <DiagnosticsModal
+                  query={diagnosticsQuery}
+                  packages={catalog.packages}
+                  loading={diagnosticsLoading || diagnosticsDownloading}
+                  error={diagnosticsError}
+                  downloadNotice={diagnosticsDownloadNotice}
+                  snapshot={diagnosticsSnapshot}
+                  onQueryChange={changeDiagnosticsQuery}
+                  requestLogSettings={requestLogSettings}
+                />
+              </Suspense>
             );
           }
           const pkg = payload.pkg;
