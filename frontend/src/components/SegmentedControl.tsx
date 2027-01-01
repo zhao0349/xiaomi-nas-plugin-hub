@@ -1,5 +1,7 @@
-import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useSlidingThumb } from '../lib/useSlidingThumb';
+import { AdaptivePicker } from './AdaptivePicker';
+import { HyperGlassIcon } from './HyperGlassIcon';
 
 export interface SegmentedOption {
   id: string;
@@ -23,6 +25,50 @@ interface SegmentedControlBaseProps {
   ariaLabel: string;
   className?: string;
   dataTestId?: string;
+  /**
+   * Collapse into an AdaptivePicker bottom sheet on mobile viewports (< 640px)
+   * when option count exceeds this threshold. Defaults to 5 (Category I 2-5 item rule).
+   * Pass 0 to disable collapsing.
+   */
+  mobileCollapseThreshold?: number;
+  /** Optional custom title for the mobile AdaptivePicker sheet (defaults to ariaLabel). */
+  mobilePickerTitle?: string;
+}
+
+const NARROW_MOBILE_QUERY = '(max-width: 639px)';
+const SCROLL_EPSILON_PX = 2;
+const AUTO_SCROLL_EDGE_PAD_PX = 44;
+
+function useNarrowMobileViewport(): boolean {
+  const [isNarrow, setIsNarrow] = useState(() =>
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia(NARROW_MOBILE_QUERY).matches,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+    const media = window.matchMedia(NARROW_MOBILE_QUERY);
+    const update = () => setIsNarrow(media.matches);
+    update();
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  }, []);
+
+  return isNarrow;
+}
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch {
+    return false;
+  }
 }
 
 export type SegmentedControlProps =
@@ -73,65 +119,161 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
   idPrefix,
   className,
   dataTestId,
+  mobileCollapseThreshold = 5,
+  mobilePickerTitle,
 }) => {
   const fallbackPrefix = useId().replace(/:/g, '');
   const resolvedPrefix = idPrefix || fallbackPrefix;
+  const isNarrowMobile = useNarrowMobileViewport();
+  const collapseToPicker =
+    isNarrowMobile && mobileCollapseThreshold > 0 && options.length > mobileCollapseThreshold;
+
   const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const hasMountedValueRef = useRef(false);
+  const [canScrollLeft, setCanScrollLeft] = useState(false);
+  const [canScrollRight, setCanScrollRight] = useState(false);
+
   const activeIndex = options.findIndex((opt) => opt.id === value);
   const { containerRef, thumbRef, setItemRef, thumbReady } = useSlidingThumb({
     activeIndex,
     itemCount: options.length,
-  });
-  const [scrollFade, setScrollFade] = useState<{ left: boolean; right: boolean }>({
-    left: false,
-    right: false,
+    enabled: !collapseToPicker,
   });
 
-  const updateScrollFade = useCallback(() => {
+  const syncScrollOverflow = useCallback(() => {
     const el = containerRef.current;
-    if (!el) {
+    if (!el || collapseToPicker) {
+      setCanScrollLeft(false);
+      setCanScrollRight(false);
       return;
     }
     const maxScrollLeft = el.scrollWidth - el.clientWidth;
-    if (maxScrollLeft <= 2) {
-      setScrollFade((prev) => (prev.left || prev.right ? { left: false, right: false } : prev));
-      return;
-    }
-    const left = el.scrollLeft > 2;
-    const right = el.scrollLeft < maxScrollLeft - 2;
-    setScrollFade((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
-  }, [containerRef]);
+    const nextLeft = el.scrollLeft > SCROLL_EPSILON_PX;
+    const nextRight = maxScrollLeft > SCROLL_EPSILON_PX && el.scrollLeft < maxScrollLeft - SCROLL_EPSILON_PX;
+    setCanScrollLeft((prev) => (prev === nextLeft ? prev : nextLeft));
+    setCanScrollRight((prev) => (prev === nextRight ? prev : nextRight));
+  }, [collapseToPicker, containerRef]);
 
   useLayoutEffect(() => {
-    updateScrollFade();
-  }, [options, updateScrollFade]);
-
-  useEffect(() => {
+    if (collapseToPicker) {
+      setCanScrollLeft(false);
+      setCanScrollRight(false);
+      return undefined;
+    }
     const el = containerRef.current;
     if (!el) {
       return undefined;
     }
-    updateScrollFade();
-    const handleScroll = () => updateScrollFade();
-    el.addEventListener('scroll', handleScroll, { passive: true });
+
+    syncScrollOverflow();
+    el.addEventListener('scroll', syncScrollOverflow, { passive: true });
 
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(handleScroll);
+      ro = new ResizeObserver(syncScrollOverflow);
       ro.observe(el);
-    }
-    if (typeof window !== 'undefined') {
-      window.addEventListener('resize', handleScroll);
+      for (const btn of buttonRefs.current) {
+        if (btn) {
+          ro.observe(btn);
+        }
+      }
     }
 
     return () => {
-      el.removeEventListener('scroll', handleScroll);
+      el.removeEventListener('scroll', syncScrollOverflow);
       ro?.disconnect();
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('resize', handleScroll);
-      }
     };
-  }, [containerRef, options.length, updateScrollFade]);
+  }, [collapseToPicker, containerRef, options, syncScrollOverflow]);
+
+  useEffect(() => {
+    if (collapseToPicker) {
+      hasMountedValueRef.current = false;
+      return;
+    }
+    const el = containerRef.current;
+    const activeBtn = activeIndex >= 0 ? buttonRefs.current[activeIndex] : null;
+    if (!el || !activeBtn) {
+      return;
+    }
+    if (el.scrollWidth <= el.clientWidth + SCROLL_EPSILON_PX) {
+      hasMountedValueRef.current = true;
+      return;
+    }
+
+    const itemLeft = activeBtn.offsetLeft;
+    const itemRight = itemLeft + activeBtn.offsetWidth;
+    const viewLeft = el.scrollLeft;
+    const viewRight = viewLeft + el.clientWidth;
+    const maxScrollLeft = Math.max(0, el.scrollWidth - el.clientWidth);
+
+    let targetScrollLeft: number | null = null;
+    if (itemLeft < viewLeft + AUTO_SCROLL_EDGE_PAD_PX) {
+      targetScrollLeft = Math.max(0, itemLeft - AUTO_SCROLL_EDGE_PAD_PX);
+    } else if (itemRight > viewRight - AUTO_SCROLL_EDGE_PAD_PX) {
+      targetScrollLeft = Math.min(maxScrollLeft, itemRight - el.clientWidth + AUTO_SCROLL_EDGE_PAD_PX);
+    }
+
+    if (targetScrollLeft !== null && Math.abs(targetScrollLeft - viewLeft) > 1) {
+      const smooth = hasMountedValueRef.current && !prefersReducedMotion();
+      el.scrollTo({
+        left: targetScrollLeft,
+        behavior: smooth ? 'smooth' : 'auto',
+      });
+    }
+    hasMountedValueRef.current = true;
+  }, [activeIndex, collapseToPicker, containerRef, value]);
+
+  const pickerOptions = useMemo(
+    () =>
+      options.map((opt) => ({
+        value: opt.id,
+        label: typeof opt.count === 'number' ? `${opt.label} (${opt.count})` : opt.label,
+      })),
+    [options],
+  );
+
+  if (collapseToPicker) {
+    const selectedOpt = options.find((opt) => opt.id === value) ?? options[0];
+    const selectedLabel = selectedOpt
+      ? typeof selectedOpt.count === 'number'
+        ? `${selectedOpt.label} ${selectedOpt.count}`
+        : selectedOpt.label
+      : undefined;
+    return (
+      <AdaptivePicker
+        sheetTitle={mobilePickerTitle ?? ariaLabel}
+        variant="dual-line"
+        options={pickerOptions}
+        value={selectedOpt?.id ?? value}
+        onChange={onChange}
+        ariaLabel={selectedLabel ? `${ariaLabel}：${selectedLabel}` : ariaLabel}
+        className={`hg-segmented-picker${className ? ` ${className}` : ''}`}
+        testId={dataTestId}
+        triggerLabel={
+          selectedOpt ? (
+            <span className="hg-segmented-picker-trigger">
+              <span className="hg-segmented-picker-label">{selectedOpt.label}</span>
+              {typeof selectedOpt.count === 'number' && (
+                <span className="hg-segmented-count tabular-nums">{selectedOpt.count}</span>
+              )}
+            </span>
+          ) : undefined
+        }
+      />
+    );
+  }
+
+  const handleScrollStep = (direction: -1 | 1) => {
+    const el = containerRef.current;
+    if (!el) {
+      return;
+    }
+    const delta = Math.max(120, Math.round(el.clientWidth * 0.6)) * direction;
+    el.scrollBy({
+      left: delta,
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+    });
+  };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
     if (options.length === 0) {
@@ -157,58 +299,98 @@ export const SegmentedControl: React.FC<SegmentedControlProps> = ({
   };
 
   const isRadio = role === 'radiogroup';
+  const wrapClasses = ['hg-segmented-wrap'];
+  if (canScrollLeft) {
+    wrapClasses.push('can-scroll-left');
+  }
+  if (canScrollRight) {
+    wrapClasses.push('can-scroll-right');
+  }
+  if (className) {
+    wrapClasses.push(className);
+  }
+
   const containerClasses = ['hg-segmented'];
   if (thumbReady) {
     containerClasses.push('has-sliding-thumb');
   }
-  if (scrollFade.left) {
-    containerClasses.push('has-scroll-fade-left');
-  }
-  if (scrollFade.right) {
-    containerClasses.push('has-scroll-fade-right');
-  }
-  if (className) {
-    containerClasses.push(className);
-  }
 
   return (
     <div
-      ref={containerRef}
-      className={containerClasses.join(' ')}
-      role={role}
-      aria-label={ariaLabel}
-      data-testid={dataTestId}
+      className={wrapClasses.join(' ')}
+      data-scroll-left={canScrollLeft ? 'true' : 'false'}
+      data-scroll-right={canScrollRight ? 'true' : 'false'}
     >
-      <span ref={thumbRef} className="hg-sliding-thumb hg-segmented-thumb" aria-hidden="true" />
-      {options.map((opt, idx) => {
-        const selected = opt.id === value;
-        const bindThumbItem = setItemRef(idx);
-        return (
+      <div
+        ref={containerRef}
+        className={containerClasses.join(' ')}
+        role={role}
+        aria-label={ariaLabel}
+        data-testid={dataTestId}
+      >
+        <span ref={thumbRef} className="hg-sliding-thumb hg-segmented-thumb" aria-hidden="true" />
+        {options.map((opt, idx) => {
+          const selected = opt.id === value;
+          const bindThumbItem = setItemRef(idx);
+          return (
+            <button
+              key={opt.id}
+              ref={(el) => {
+                buttonRefs.current[idx] = el;
+                bindThumbItem(el);
+              }}
+              type="button"
+              id={isRadio ? undefined : segmentedTabId(resolvedPrefix, opt.id)}
+              role={isRadio ? 'radio' : 'tab'}
+              aria-selected={isRadio ? undefined : selected}
+              aria-controls={isRadio ? undefined : segmentedPanelId(resolvedPrefix, opt.id)}
+              aria-checked={isRadio ? selected : undefined}
+              tabIndex={selected || (activeIndex < 0 && idx === 0) ? 0 : -1}
+              className={`hg-segmented-item${selected ? ' is-selected is-active' : ''}`}
+              data-testid={opt.testId}
+              onClick={() => onChange(opt.id)}
+              onKeyDown={(e) => handleKeyDown(e, idx)}
+            >
+              <span className="hg-segmented-label">{opt.label}</span>
+              {typeof opt.count === 'number' && (
+                <span className="hg-segmented-count tabular-nums">{opt.count}</span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {canScrollLeft && (
+        <div className="hg-segmented-edge is-left">
           <button
-            key={opt.id}
-            ref={(el) => {
-              buttonRefs.current[idx] = el;
-              bindThumbItem(el);
-            }}
             type="button"
-            id={isRadio ? undefined : segmentedTabId(resolvedPrefix, opt.id)}
-            role={isRadio ? 'radio' : 'tab'}
-            aria-selected={isRadio ? undefined : selected}
-            aria-controls={isRadio ? undefined : segmentedPanelId(resolvedPrefix, opt.id)}
-            aria-checked={isRadio ? selected : undefined}
-            tabIndex={selected || (activeIndex < 0 && idx === 0) ? 0 : -1}
-            className={`hg-segmented-item${selected ? ' is-selected is-active' : ''}`}
-            data-testid={opt.testId}
-            onClick={() => onChange(opt.id)}
-            onKeyDown={(e) => handleKeyDown(e, idx)}
+            tabIndex={-1}
+            className="hg-segmented-cue-btn"
+            aria-label="向左查看更多标签"
+            onClick={() => handleScrollStep(-1)}
           >
-            <span className="hg-segmented-label">{opt.label}</span>
-            {typeof opt.count === 'number' && (
-              <span className="hg-segmented-count tabular-nums">{opt.count}</span>
-            )}
+            <span className="hg-segmented-cue-pill" aria-hidden="true">
+              <HyperGlassIcon name="chevron-right" size={14} className="hg-segmented-cue-icon is-left" />
+            </span>
           </button>
-        );
-      })}
+        </div>
+      )}
+
+      {canScrollRight && (
+        <div className="hg-segmented-edge is-right">
+          <button
+            type="button"
+            tabIndex={-1}
+            className="hg-segmented-cue-btn"
+            aria-label="向右查看更多标签"
+            onClick={() => handleScrollStep(1)}
+          >
+            <span className="hg-segmented-cue-pill" aria-hidden="true">
+              <HyperGlassIcon name="chevron-right" size={14} className="hg-segmented-cue-icon" />
+            </span>
+          </button>
+        </div>
+      )}
     </div>
   );
 };
