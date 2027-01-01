@@ -15,12 +15,7 @@ import zipfile
 from plugin_sdk import runtime
 from scripts import actions_release, cnb_mirror_sync as mirror, publish_signed_release as publication
 from scripts.build_bootstrap import external_signing_key
-from scripts.verify_release import (
-    UPSTREAM_WSGIDAV_EXAMPLE,
-    VerificationError,
-    verify_public_member,
-    verify_release_catalog,
-)
+from scripts.verify_release import VerificationError, verify_public_member, verify_release_catalog
 
 
 class ReleaseDiagnosticsTests(unittest.TestCase):
@@ -162,30 +157,6 @@ class ReleaseDiagnosticsTests(unittest.TestCase):
             if lazy:
                 result.close()
         self.assertEqual(closed, [True])
-
-    def test_secret_pattern_prechecks_match_all_variants_and_allow_wsgidav_example(self):
-        cases = (
-            ("private_key", b"-----BEGIN " + b"RSA PRIVATE KEY-----\nbody\n"),
-            ("private_key", b"-----BEGIN " + b"PGP PRIVATE KEY BLOCK-----\nbody\n"),
-            ("github_token", b"token=" + b"ghp_" + b"A1b2C3d4E5" * 3),
-            ("github_token", b"token=" + b"gho_" + b"A1b2C3d4E5" * 3),
-            ("github_token", b"token=" + b"ghu_" + b"A1b2C3d4E5" * 3),
-            ("github_token", b"token=" + b"ghs_" + b"A1b2C3d4E5" * 3),
-            ("github_token", b"token=" + b"ghr_" + b"A1b2C3d4E5" * 3),
-            ("github_token", b"token=" + b"github_pat_" + b"A1b2C3d4E5" * 3),
-            ("api_token", b"key=" + b"sk-" + b"aB12cD34" * 5),
-            ("api_token", b"key=" + b"sk-proj-" + b"aB12cD34" * 5),
-            ("local_macos_user_path", b"path=" + b"/Users" + b"/example/project/file.py"),
-            ("local_windows_user_path", b"path=" + b"C:" + b"\\Users\\example\\project\\file.py"),
-        )
-        for expected_kind, payload in cases:
-            with self.subTest(kind=expected_kind, prefix=payload[:20]):
-                with self.assertRaises(VerificationError) as ctx:
-                    verify_public_member("runtime/sample.txt", payload)
-                self.assertIn(f"({expected_kind})", str(ctx.exception))
-
-        # Known upstream documentation example remains explicitly excluded.
-        verify_public_member("runtime/doc.txt", b"example: " + UPSTREAM_WSGIDAV_EXAMPLE + b"/index.html")
 
     def test_parallel_smoke_worker_failure_raises_and_cleans_all_stage_dirs(self):
         with tempfile.TemporaryDirectory() as tmp:

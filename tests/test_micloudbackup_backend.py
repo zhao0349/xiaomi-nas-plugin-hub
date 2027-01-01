@@ -1174,7 +1174,7 @@ class MiCloudBackupEndToEndServiceTest(unittest.TestCase):
             root = Path(tmp)
             catalog = root / "catalog"
             built = build_catalog(catalog, root / "fixture-signing.pem", create_key=True, plugin_ids=["micloudbackup"])
-            self.assertEqual(verify_release_catalog(catalog, repo_root=None)["verifiedPackages"], ["micloudbackup"])
+            self.assertEqual(verify_release_catalog(catalog, repo_root=REPO_ROOT)["verifiedPackages"], ["micloudbackup"])
             unpacked = root / "unpacked"
             extract_verified_bundle(catalog / built["catalog"]["packages"][0]["bundle"], unpacked)
             runtime = unpacked / "runtime"

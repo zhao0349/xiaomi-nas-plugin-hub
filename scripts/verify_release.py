@@ -46,13 +46,6 @@ SECRET_PATTERNS: dict[str, re.Pattern[bytes]] = {
     "local_macos_user_path": re.compile(rb"/Users/[A-Za-z0-9_.-]+/"),
     "local_windows_user_path": re.compile(rb"[A-Za-z]:\\Users\\[A-Za-z0-9_.-]+\\"),
 }
-_SECRET_PATTERN_PRECHECKS: dict[str, tuple[bytes, ...]] = {
-    "private_key": (b"PRIVATE KEY",),
-    "github_token": (b"ghp_", b"gho_", b"ghu_", b"ghs_", b"ghr_", b"github_pat_"),
-    "api_token": (b"sk-",),
-    "local_macos_user_path": (b"/Users/",),
-    "local_windows_user_path": (b":\\Users\\",),
-}
 HUB_CORE_FORBIDDEN_NAMES: frozenset[str] = frozenset({
     ".env",
     "admin-token",
@@ -193,9 +186,6 @@ def _scan_bytes(label: str, raw: bytes, is_rclone_binary: bool = False) -> list[
     scan_data = raw.replace(UPSTREAM_WSGIDAV_EXAMPLE, b"<upstream-doc-example>")
     for kind, pattern in SECRET_PATTERNS.items():
         if is_rclone_binary and kind == "private_key":
-            continue
-        prechecks = _SECRET_PATTERN_PRECHECKS.get(kind)
-        if prechecks is not None and not any(needle in scan_data for needle in prechecks):
             continue
         if pattern.search(scan_data):
             issues.append((label, kind))
@@ -547,8 +537,7 @@ def verify_release_catalog(
                         needle, repl = _RODATA_SCRUBS[scrub_key]
                         entry_bytes = entry_bytes.replace(needle, repl)
                     if not allow_hub_path and (
-                        (b"plugin-hub/" in entry_bytes and re.search(rb"(?<![\w.-])plugin-hub/", entry_bytes))
-                        or b"/data/plugin/plugin-hub" in entry_bytes
+                        re.search(rb"(?<![\w.-])plugin-hub/", entry_bytes) or b"/data/plugin/plugin-hub" in entry_bytes
                     ):
                         issues.append(
                             (
