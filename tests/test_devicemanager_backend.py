@@ -935,6 +935,1314 @@ class DeviceManagerBackendTest(unittest.TestCase):
         finally:
             handler.wfile.close()
 
+    def test_smart_self_test_lifecycle_standby_guard_and_nvme_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            now = [1700000000.0]
+            notifications: list[dict[str, Any]] = []
+            commands: list[list[str]] = []
+            ata_poll_stage = [0]
+
+            class _FakeNotifier:
+                def upsert(self, task_id: str, **kwargs: Any) -> None:
+                    notifications.append({"task_id": task_id, **kwargs})
+
+            lsblk_json = json.dumps({
+                "blockdevices": [
+                    {"name": "sda", "type": "disk", "model": "WDC WD40", "tran": "sata"},
+                    {"name": "sdb", "type": "disk", "model": "ST4000", "tran": "sata"},
+                    {"name": "nvme0n1", "type": "disk", "model": "NVMe SSD", "tran": "nvme"},
+                ]
+            })
+
+            def _runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+                commands.append(list(cmd))
+                if cmd[0] == "lsblk":
+                    return (0, lsblk_json, "")
+                if "-c" in cmd and "-l" in cmd and "selftest" in cmd and "-j" in cmd:
+                    dev = cmd[-1]
+                    if dev == "/dev/sda":
+                        if ata_poll_stage[0] == 0:
+                            ata_poll_stage[0] = 1
+                            return (0, json.dumps({
+                                "ata_smart_data": {
+                                    "self_test": {
+                                        "status": {
+                                            "value": 245,
+                                            "string": "in progress, 50% remaining",
+                                            "remaining_percent": 50,
+                                        },
+                                        "polling_minutes": {"short": 2, "extended": 120},
+                                    }
+                                }
+                            }), "")
+                        return (0, json.dumps({
+                            "ata_smart_data": {
+                                "self_test": {
+                                    "status": {"value": 0, "string": "completed without error", "passed": True},
+                                }
+                            }
+                        }), "")
+                    if dev == "/dev/nvme0n1":
+                        return (0, json.dumps({
+                            "nvme_self_test_log": {
+                                "current_self_test_operation": {"value": 2, "string": "Extended device self-test operation"},
+                                "current_self_test_completion_percent": 40,
+                            }
+                        }), "")
+                if "-l" in cmd and "selftest" in cmd and "-j" in cmd:
+                    return (0, json.dumps({"ata_smart_self_test_log": {"standard": {"table": []}}}), "")
+                if "-n" in cmd and "standby,0,2" in cmd:
+                    dev = cmd[-1]
+                    if dev == "/dev/sdb":
+                        return (2, json.dumps({"power_mode": {"name": "STANDBY"}}), "")
+                    return (0, json.dumps({"power_mode": {"name": "ACTIVE or IDLE"}}), "")
+                if "-t" in cmd:
+                    return (0, "Testing has begun.\n", "")
+                if "-X" in cmd:
+                    return (0, "Self-testing aborted by host\n", "")
+                return (1, "", "unsupported")
+
+            mgr = dm.SmartSelfTestManager(
+                state_dir,
+                smartctl_bin="/usr/sbin/smartctl",
+                cmd_runner=_runner,
+                wall_clock=lambda: now[0],
+                notifier=_FakeNotifier(),
+            )
+
+            # Standby drive without confirmWake is blocked before invoking smartctl -t
+            with self.assertRaises(dm.StandbyConfirmRequiredError):
+                mgr.start_test("sdb", "short", confirm_wake=False)
+            self.assertFalse(any("-t" in c and "/dev/sdb" in c for c in commands))
+
+            # Explicit confirmWake allows launching test on standby drive
+            started_sdb = mgr.start_test("/dev/sdb", "short", confirm_wake=True)
+            self.assertEqual(started_sdb["test"]["device"], "/dev/sdb")
+            self.assertTrue(any("-t" in c and "/dev/sdb" in c for c in commands))
+            mgr.abort_test("sdb")
+
+            # Active SATA drive lifecycle: start -> conflict -> 50% poll -> completed
+            started_sda = mgr.start_test("sda", "short")
+            self.assertEqual(started_sda["test"]["status"], "running")
+            with self.assertRaises(dm.SmartTestConflictError):
+                mgr.start_test("sda", "long")
+
+            now[0] += 30.0
+            mgr.poll_active_tests()
+            status_mid = mgr.status()
+            self.assertEqual(len(status_mid["active"]), 1)
+            self.assertEqual(status_mid["active"]["/dev/sda"]["progressPercent"], 50)
+            self.assertEqual(status_mid["active"]["/dev/sda"]["remainingSec"], 60)
+
+            now[0] += 60.0
+            mgr.poll_active_tests()
+            status_done = mgr.status()
+            self.assertEqual(status_done["active"], {})
+            self.assertEqual(status_done["history"][0]["device"], "/dev/sda")
+            self.assertEqual(status_done["history"][0]["status"], "passed")
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE((state_dir / "smart-history.json").stat().st_mode), 0o600)
+
+            # NVMe extended test: progress polling + abort
+            mgr.start_test("nvme0n1", "long")
+            mgr.poll_active_tests()
+            nvme_active = mgr.status()["active"]["/dev/nvme0n1"]
+            self.assertEqual(nvme_active["device"], "/dev/nvme0n1")
+            self.assertEqual(nvme_active["progressPercent"], 40)
+
+            aborted = mgr.abort_test("nvme0n1")
+            self.assertTrue(aborted["aborted"])
+            self.assertEqual(mgr.status()["active"], {})
+            self.assertEqual(mgr.status()["history"][0]["status"], "aborted")
+
+            # Verify HubNotificationReporter received running, succeeded, and interrupted transitions
+            statuses = [n.get("status") for n in notifications]
+            self.assertIn("running", statuses)
+            self.assertIn("succeeded", statuses)
+            self.assertIn("interrupted", statuses)
+
+    def test_smart_scheduler_persistence_skip_standby_and_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            base_ts = 1700000000.0
+            now_dt = dm.datetime.fromtimestamp(base_ts)
+
+            launched: list[tuple[str, str]] = []
+            lsblk_json = json.dumps({
+                "blockdevices": [
+                    {"name": "sda", "type": "disk", "model": "ActiveDisk", "tran": "sata"},
+                    {"name": "sdb", "type": "disk", "model": "StandbyDisk", "tran": "sata"},
+                ]
+            })
+
+            def _runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+                if cmd[0] == "lsblk":
+                    return (0, lsblk_json, "")
+                if "-n" in cmd and "standby,0,2" in cmd:
+                    if cmd[-1] == "/dev/sdb":
+                        return (2, json.dumps({"power_mode": {"name": "STANDBY"}}), "")
+                    return (0, json.dumps({"power_mode": {"name": "ACTIVE or IDLE"}}), "")
+                if "-t" in cmd:
+                    launched.append((cmd[-1], cmd[cmd.index("-t") + 1]))
+                    return (0, "Testing has begun.\n", "")
+                return (1, "", "unsupported")
+
+            mgr = dm.SmartSelfTestManager(state_dir, cmd_runner=_runner, wall_clock=lambda: base_ts)
+            saved = mgr.update_schedule({
+                "skipStandby": True,
+                "devices": [],
+                "quick": {
+                    "enabled": True,
+                    "frequency": "weekly",
+                    "dayOfWeek": now_dt.weekday(),
+                    "dayOfMonth": 1,
+                    "hour": now_dt.hour,
+                    "minute": now_dt.minute,
+                },
+                "extended": {
+                    "enabled": False,
+                    "frequency": "monthly",
+                    "dayOfWeek": 6,
+                    "dayOfMonth": 1,
+                    "hour": 4,
+                    "minute": 0,
+                },
+            })
+            self.assertTrue(saved["quick"]["enabled"])
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE((state_dir / "smart-schedule.json").stat().st_mode), 0o600)
+
+            # Reload from disk into a new manager and run tick_schedule
+            mgr_reloaded = dm.SmartSelfTestManager(state_dir, cmd_runner=_runner, wall_clock=lambda: base_ts)
+            self.assertTrue(mgr_reloaded.status()["schedule"]["quick"]["enabled"])
+            started = mgr_reloaded.tick_schedule()
+            # Only active sda should be launched; standby sdb must be skipped
+            self.assertEqual([item["test"]["device"] for item in started if not item.get("skipped")], ["/dev/sda"])
+            self.assertEqual(launched, [("/dev/sda", "short")])
+
+            # Recreate manager again in the same minute slot (simulating restart): must NOT re-trigger
+            mgr_restarted = dm.SmartSelfTestManager(state_dir, cmd_runner=_runner, wall_clock=lambda: base_ts + 10.0)
+            started_again = mgr_restarted.tick_schedule()
+            self.assertEqual(started_again, [])
+            self.assertEqual(len(launched), 1)
+
+    def test_hardware_alerts_hysteresis_cooldown_escalation_and_webhook(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            now = [1700000000.0]
+            notifications: list[dict[str, Any]] = []
+            webhooks: list[tuple[str, dict[str, Any]]] = []
+            webhook_event = threading.Event()
+
+            class _FakeNotifier:
+                def upsert(self, task_id: str, **kwargs: Any) -> None:
+                    notifications.append({"task_id": task_id, **kwargs})
+
+            def _fake_webhook(url: str, payload: dict[str, Any], timeout: float) -> bool:
+                webhooks.append((url, payload))
+                webhook_event.set()
+                return True
+
+            mgr = dm.HardwareAlertManager(
+                state_dir,
+                wall_clock=lambda: now[0],
+                notifier=_FakeNotifier(),
+                webhook_sender=_fake_webhook,
+            )
+
+            base_rules_payload = {
+                "cooldownSec": 600,
+                "webhook": {"enabled": False, "url": ""},
+                "rules": {
+                    "driveTemp": {"enabled": True, "warn": 55, "critical": 62},
+                    "sensorTemp": {"enabled": True, "warn": 80, "critical": 90},
+                    "badSectors": {"enabled": True, "warn": 1, "critical": 10},
+                    "smartHealth": {"enabled": True},
+                    "storageUsage": {"enabled": True, "warn": 85, "critical": 95},
+                },
+            }
+
+            # Reject invalid webhook schemes, invalid threshold order, and out-of-range cooldown
+            for bad_body in (
+                {**base_rules_payload, "webhook": {"enabled": True, "url": "ftp://example.com/hook"}},
+                {**base_rules_payload, "webhook": {"enabled": True, "url": "file:///etc/passwd"}},
+                {**base_rules_payload, "webhook": {"enabled": True, "url": ""}},
+                {**base_rules_payload, "cooldownSec": 10},
+                {
+                    **base_rules_payload,
+                    "rules": {**base_rules_payload["rules"], "driveTemp": {"enabled": True, "warn": 60, "critical": 55}},
+                },
+            ):
+                with self.assertRaises(ValueError):
+                    mgr.update_rules(bad_body)
+
+            # Configure rules with valid HTTPS webhook
+            mgr.update_rules({
+                **base_rules_payload,
+                "webhook": {"enabled": True, "url": "https://hooks.example.test/nas-alert"},
+            })
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE((state_dir / "alert-rules.json").stat().st_mode), 0o600)
+
+            # Trigger breaches across all 5 rule families
+            live_breach = {
+                "sensors": {"temperatures": [{"id": "cpu0", "label": "CPU", "celsius": 84.0}]},
+                "storage": {"mount": "/nas/pool0", "percent": 88.5},
+            }
+            drives_breach = {
+                "available": True,
+                "items": [{
+                    "device": "/dev/sda",
+                    "standby": False,
+                    "temperatureCelsius": 56.0,
+                    "smartPassed": False,
+                    "reallocatedSectors": 2,
+                    "pendingSectors": 0,
+                    "offlineUncorrectable": 0,
+                }],
+            }
+            events = mgr.evaluate(live_breach, drives_breach)
+            self.assertEqual(len(events), 5)
+            self.assertTrue(webhook_event.wait(timeout=3.0))
+            self.assertGreaterEqual(len(notifications), 5)
+
+            # Slight drop within hysteresis (56 -> 54 with warn=55, hysteresis=2): alert remains active, no new notification
+            now[0] += 60.0
+            prev_notif_count = len(notifications)
+            drives_hyst = {
+                "available": True,
+                "items": [{
+                    "device": "/dev/sda",
+                    "standby": False,
+                    "temperatureCelsius": 54.0,
+                    "smartPassed": False,
+                    "reallocatedSectors": 2,
+                    "pendingSectors": 0,
+                    "offlineUncorrectable": 0,
+                }],
+            }
+            events_hyst = mgr.evaluate(live_breach, drives_hyst)
+            self.assertEqual(events_hyst, [])
+            self.assertEqual(len(notifications), prev_notif_count)
+            active_keys = {a["key"] for a in mgr.status()["activeAlerts"]}
+            self.assertIn("driveTemp:/dev/sda", active_keys)
+
+            # Escalate driveTemp from warning -> critical within cooldown: must notify immediately
+            now[0] += 60.0
+            drives_crit = {
+                "available": True,
+                "items": [{
+                    "device": "/dev/sda",
+                    "standby": False,
+                    "temperatureCelsius": 65.0,
+                    "smartPassed": True,
+                    "reallocatedSectors": 0,
+                    "pendingSectors": 0,
+                    "offlineUncorrectable": 0,
+                }],
+            }
+            live_ok = {
+                "sensors": {"temperatures": [{"id": "cpu0", "label": "CPU", "celsius": 50.0}]},
+                "storage": {"mount": "/nas/pool0", "percent": 60.0},
+            }
+            events_esc = mgr.evaluate(live_ok, drives_crit)
+            self.assertEqual(len(events_esc), 1)
+            self.assertEqual(events_esc[0]["rule"], "driveTemp")
+            self.assertEqual(events_esc[0]["severity"], "critical")
+            self.assertGreater(len(notifications), prev_notif_count)
+
+            # Drop below warn - hysteresis (55 - 2 = 53 -> 52°C): driveTemp clears
+            now[0] += 60.0
+            drives_cool = {
+                "available": True,
+                "items": [{
+                    "device": "/dev/sda",
+                    "standby": False,
+                    "temperatureCelsius": 52.0,
+                    "smartPassed": True,
+                    "reallocatedSectors": 0,
+                    "pendingSectors": 0,
+                    "offlineUncorrectable": 0,
+                }],
+            }
+            mgr.evaluate(live_ok, drives_cool)
+            self.assertEqual(mgr.status()["activeAlerts"], [])
+            self.assertEqual(mgr.summary()["activeCount"], 0)
+
+    def test_smart_and_alert_http_endpoints_auth_csrf_and_validation(self) -> None:
+        ui_dir = REPO_ROOT / "adapters" / "devicemanager" / "ui"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lsblk_json = json.dumps({
+                "blockdevices": [
+                    {"name": "sda", "type": "disk", "model": "WDC", "tran": "sata"},
+                    {"name": "sdb", "type": "disk", "model": "ST4000", "tran": "sata"},
+                ]
+            })
+
+            def _runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+                if cmd[0] == "lsblk":
+                    return (0, lsblk_json, "")
+                if "-n" in cmd and ("standby,0,2" in cmd or "standby,0" in cmd):
+                    if cmd[-1] == "/dev/sdb":
+                        return (2, json.dumps({"power_mode": {"name": "STANDBY"}}), "")
+                    return (0, json.dumps({"power_mode": {"name": "ACTIVE or IDLE"}}), "")
+                if "-t" in cmd or "-X" in cmd:
+                    return (0, "ok\n", "")
+                return (1, "", "offline")
+
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                pool_mount=root / "pool0",
+                cmd_runner=_runner,
+            )
+            backend.sample_live_snapshot()
+            server = dm.DeviceManagerHTTPServer(
+                ("127.0.0.1", 0),
+                backend=backend,
+                ui_dir=ui_dir,
+                dev=False,
+                trusted_proxy=True,
+            )
+            port = server.server_address[1]
+            start_test_server(server)
+            try:
+                base = f"http://127.0.0.1:{port}/plugin/u10001/devicemanager"
+                mtls = {
+                    "X-Real-IP": "192.168.31.88",
+                    "X-Xiaomi-Client-Verify": "SUCCESS",
+                    "X-Xiaomi-Client-DN": "CN=nas.10001.client",
+                }
+
+                # Unauthenticated POST must return 401
+                for ep in ("/api/smart/test", "/api/smart/schedule", "/api/alerts/rules"):
+                    with self.assertRaises(HTTPError) as ctx_401:
+                        urlopen(Request(f"{base}{ep}", data=b"{}", method="POST"), timeout=5)
+                    self.assertEqual(ctx_401.exception.code, 401)
+                    ctx_401.exception.close()
+
+                with urlopen(Request(f"{base}/index.html", headers=mtls), timeout=5) as r:
+                    html = r.read().decode("utf-8")
+                csrf_tok = re.search(r'<meta name="csrf-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
+                sess_tok = re.search(r'<meta name="session-token" content="([^"]+)"', html).group(1)  # type: ignore[union-attr]
+                auth_hdrs = {
+                    "Content-Type": "application/json",
+                    "X-DeviceManager-Session": sess_tok,
+                    "X-CSRF-Token": csrf_tok,
+                }
+
+                # Bad CSRF returns 403
+                with self.assertRaises(HTTPError) as ctx_csrf:
+                    urlopen(Request(
+                        f"{base}/api/smart/test",
+                        data=json.dumps({"device": "sda", "action": "short"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-DeviceManager-Session": sess_tok, "X-CSRF-Token": "wrong"},
+                        method="POST",
+                    ), timeout=5)
+                self.assertEqual(ctx_csrf.exception.code, 403)
+                ctx_csrf.exception.close()
+
+                # Invalid device names rejected with 400
+                for bad_dev in ("../sda", "sda1", "sdc"):
+                    with self.assertRaises(HTTPError) as ctx_bad:
+                        urlopen(Request(
+                            f"{base}/api/smart/test",
+                            data=json.dumps({"device": bad_dev, "action": "short"}).encode("utf-8"),
+                            headers=auth_hdrs,
+                            method="POST",
+                        ), timeout=5)
+                    self.assertEqual(ctx_bad.exception.code, 400)
+                    ctx_bad.exception.close()
+
+                # Standby drive without confirmWake returns 409 STANDBY_CONFIRM_REQUIRED
+                with self.assertRaises(HTTPError) as ctx_standby:
+                    urlopen(Request(
+                        f"{base}/api/smart/test",
+                        data=json.dumps({"device": "sdb", "action": "short"}).encode("utf-8"),
+                        headers=auth_hdrs,
+                        method="POST",
+                    ), timeout=5)
+                self.assertEqual(ctx_standby.exception.code, 409)
+                standby_body = json.loads(ctx_standby.exception.read().decode("utf-8"))
+                self.assertEqual(standby_body.get("errorCode"), "STANDBY_CONFIRM_REQUIRED")
+                ctx_standby.exception.close()
+
+                # Confirm wake succeeds; concurrent test returns 409 SMART_TEST_CONFLICT; abort succeeds
+                with urlopen(Request(
+                    f"{base}/api/smart/test",
+                    data=json.dumps({"device": "sdb", "action": "short", "confirmWake": True}).encode("utf-8"),
+                    headers=auth_hdrs,
+                    method="POST",
+                ), timeout=5) as r_ok:
+                    res = json.loads(r_ok.read().decode("utf-8"))
+                    self.assertTrue(res["ok"])
+                    self.assertEqual(res["result"]["test"]["device"], "/dev/sdb")
+
+                with self.assertRaises(HTTPError) as ctx_conflict:
+                    urlopen(Request(
+                        f"{base}/api/smart/test",
+                        data=json.dumps({"device": "sdb", "action": "long", "confirmWake": True}).encode("utf-8"),
+                        headers=auth_hdrs,
+                        method="POST",
+                    ), timeout=5)
+                self.assertEqual(ctx_conflict.exception.code, 409)
+                self.assertEqual(json.loads(ctx_conflict.exception.read().decode("utf-8")).get("errorCode"), "SMART_TEST_CONFLICT")
+                ctx_conflict.exception.close()
+
+                with urlopen(Request(
+                    f"{base}/api/smart/test",
+                    data=json.dumps({"device": "sdb", "action": "abort"}).encode("utf-8"),
+                    headers=auth_hdrs,
+                    method="POST",
+                ), timeout=5) as r_abort:
+                    self.assertTrue(json.loads(r_abort.read().decode("utf-8"))["ok"])
+
+                # Schedule update persists and appears in /api/details and /api/live
+                with urlopen(Request(
+                    f"{base}/api/smart/schedule",
+                    data=json.dumps({
+                        "skipStandby": True,
+                        "devices": [],
+                        "quick": {"enabled": True, "frequency": "weekly", "dayOfWeek": 6, "dayOfMonth": 1, "hour": 3, "minute": 15},
+                        "extended": {"enabled": False, "frequency": "monthly", "dayOfWeek": 6, "dayOfMonth": 1, "hour": 4, "minute": 0},
+                    }).encode("utf-8"),
+                    headers=auth_hdrs,
+                    method="POST",
+                ), timeout=5) as r_sched:
+                    sched_res = json.loads(r_sched.read().decode("utf-8"))
+                    self.assertTrue(sched_res["ok"])
+                    self.assertTrue(sched_res["schedule"]["quick"]["enabled"])
+
+                # Alert rules validation rejects bad webhook URL and accepts valid payload
+                valid_rules_body = {
+                    "cooldownSec": 300,
+                    "webhook": {"enabled": False, "url": ""},
+                    "rules": {
+                        "driveTemp": {"enabled": True, "warn": 52, "critical": 60},
+                        "sensorTemp": {"enabled": True, "warn": 80, "critical": 90},
+                        "badSectors": {"enabled": True, "warn": 1, "critical": 10},
+                        "smartHealth": {"enabled": True},
+                        "storageUsage": {"enabled": True, "warn": 85, "critical": 95},
+                    },
+                }
+                with self.assertRaises(HTTPError) as ctx_rules_bad:
+                    urlopen(Request(
+                        f"{base}/api/alerts/rules",
+                        data=json.dumps({**valid_rules_body, "webhook": {"enabled": True, "url": "ftp://bad.local/hook"}}).encode("utf-8"),
+                        headers=auth_hdrs,
+                        method="POST",
+                    ), timeout=5)
+                self.assertEqual(ctx_rules_bad.exception.code, 400)
+                ctx_rules_bad.exception.close()
+
+                with urlopen(Request(
+                    f"{base}/api/alerts/rules",
+                    data=json.dumps(valid_rules_body).encode("utf-8"),
+                    headers=auth_hdrs,
+                    method="POST",
+                ), timeout=5) as r_rules:
+                    rules_res = json.loads(r_rules.read().decode("utf-8"))
+                    self.assertTrue(rules_res["ok"])
+                    self.assertEqual(rules_res["alerts"]["rules"]["rules"]["driveTemp"]["warn"], 52)
+
+                # Verify /api/live and /api/details expose the new summaries and payloads
+                with urlopen(Request(f"{base}/api/live", headers={"X-DeviceManager-Session": sess_tok}), timeout=5) as r_live:
+                    live_payload = json.loads(r_live.read().decode("utf-8"))
+                    self.assertIn("alertSummary", live_payload)
+                    self.assertIn("smartTestSummary", live_payload)
+                    self.assertEqual(live_payload["smartTestSummary"]["activeCount"], 0)
+
+                with urlopen(Request(f"{base}/api/details", headers={"X-DeviceManager-Session": sess_tok}), timeout=5) as r_det:
+                    det_payload = json.loads(r_det.read().decode("utf-8"))
+                    self.assertIn("smartTests", det_payload)
+                    self.assertIn("alerts", det_payload)
+                    self.assertEqual(det_payload["alerts"]["rules"]["rules"]["driveTemp"]["warn"], 52)
+            finally:
+                server.shutdown()
+                server.server_close()
+                backend.close()
+
+    def test_smart_power_state_parsing_and_unknown_guard(self) -> None:
+        # Pure parsing synthetic regressions:
+        # 1. Explicit active/idle (both legacy string and smartmontools 7.5 structured object)
+        #    with 'standby' inside smartctl.argv metadata must NOT be misclassified as standby
+        active_with_argv = {
+            "smartctl": {"argv": ["smartctl", "-n", "standby,0,2", "-i", "-j", "/dev/sda"]},
+            "power_mode": "ACTIVE or IDLE",
+        }
+        active_struct = {
+            "smartctl": {"argv": ["smartctl", "-n", "standby,0,2", "-i", "-j", "/dev/sda"]},
+            "power_mode": {"name": "ACTIVE or IDLE"},
+        }
+        active_raw = json.dumps(active_struct)
+        self.assertEqual(dm._parse_smart_power_state(0, active_with_argv), "active")
+        self.assertEqual(dm._parse_smart_power_state(0, active_struct), "active")
+        self.assertFalse(dm._is_smart_standby(0, active_raw, active_struct))
+
+        # 2. Explicit standby (both legacy string and structured object)
+        standby_payload = {
+            "smartctl": {"argv": ["smartctl", "-n", "standby,0,2", "-i", "-j", "/dev/sdb"]},
+            "power_mode": {"name": "STANDBY"},
+        }
+        self.assertEqual(dm._parse_smart_power_state(2, {"power_mode": "STANDBY"}), "standby")
+        self.assertEqual(dm._parse_smart_power_state(2, standby_payload), "standby")
+        self.assertTrue(dm._is_smart_standby(2, json.dumps(standby_payload), standby_payload))
+
+        # 3. Empty, unrecognized string/object name, or unsupported message -> unknown
+        unknown_empty: dict[str, Any] = {}
+        unknown_weird = {
+            "smartctl": {"argv": ["smartctl", "-n", "standby,0,2", "-i", "-j", "/dev/sdc"]},
+            "power_mode": "UNRECOGNIZED_STATE",
+        }
+        unknown_struct = {
+            "smartctl": {"argv": ["smartctl", "-n", "standby,0,2", "-i", "-j", "/dev/sdc"]},
+            "power_mode": {"name": "UNKNOWN_VENDOR_MODE"},
+        }
+        unsupported_msg = {
+            "smartctl": {
+                "argv": ["smartctl", "-n", "standby,0,2", "-i", "-j", "/dev/sdd"],
+                "messages": [{"string": "CHECK POWER MODE not implemented, exit(2)"}],
+            }
+        }
+        self.assertEqual(dm._parse_smart_power_state(1, unknown_empty), "unknown")
+        self.assertFalse(dm._is_smart_standby(1, "", unknown_empty))
+        self.assertEqual(dm._parse_smart_power_state(0, unknown_weird), "unknown")
+        self.assertEqual(dm._parse_smart_power_state(0, unknown_struct), "unknown")
+        self.assertEqual(dm._parse_smart_power_state(2, unsupported_msg), "unknown")
+        self.assertFalse(dm._is_smart_standby(0, json.dumps(unknown_weird), unknown_weird))
+
+        # End-to-end SmartSelfTestManager guard across active / standby / unknown / unsupported
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            base_ts = 1700000000.0
+            now_dt = dm.datetime.fromtimestamp(base_ts)
+            launched: list[tuple[str, str]] = []
+            precheck_cmds: list[list[str]] = []
+            lsblk_json = json.dumps({
+                "blockdevices": [
+                    {"name": "sda", "type": "disk", "model": "ActiveDisk", "tran": "sata"},
+                    {"name": "sdb", "type": "disk", "model": "StandbyDisk", "tran": "sata"},
+                    {"name": "sdc", "type": "disk", "model": "UnknownDisk", "tran": "sata"},
+                    {"name": "sdd", "type": "disk", "model": "UnsupportedDisk", "tran": "sata"},
+                ]
+            })
+
+            def _runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+                if cmd[0] == "lsblk":
+                    return (0, lsblk_json, "")
+                if "-n" in cmd and "-i" in cmd:
+                    precheck_cmds.append(list(cmd))
+                    # Must pass STATUS2 so smartctl stops on unsupported/unknown power mode
+                    self.assertIn("standby,0,2", cmd)
+                    dev = cmd[-1]
+                    if dev == "/dev/sda":
+                        return (0, active_raw, "")
+                    if dev == "/dev/sdb":
+                        return (2, json.dumps(standby_payload), "")
+                    if dev == "/dev/sdd":
+                        return (2, json.dumps(unsupported_msg), "")
+                    return (2, json.dumps(unknown_struct), "")
+                if "-t" in cmd:
+                    launched.append((cmd[-1], cmd[cmd.index("-t") + 1]))
+                    return (0, "Testing has begun.\n", "")
+                return (1, "", "unsupported")
+
+            mgr = dm.SmartSelfTestManager(state_dir, cmd_runner=_runner, wall_clock=lambda: base_ts)
+            # Default install policy: quick/extended disabled, skipStandby enabled
+            default_sched = mgr.status()["schedule"]
+            self.assertFalse(default_sched["quick"]["enabled"])
+            self.assertFalse(default_sched["extended"]["enabled"])
+            self.assertTrue(default_sched["skipStandby"])
+
+            mgr.update_schedule({
+                "skipStandby": True,
+                "devices": [],
+                "quick": {
+                    "enabled": True,
+                    "frequency": "daily",
+                    "dayOfWeek": now_dt.weekday(),
+                    "dayOfMonth": 1,
+                    "hour": now_dt.hour,
+                    "minute": now_dt.minute,
+                },
+                "extended": default_sched["extended"],
+            })
+            results = mgr.tick_schedule()
+            # Only active /dev/sda (structured power_mode.name) is launched; standby sdb, unknown sdc, unsupported sdd are skipped
+            self.assertEqual(launched, [("/dev/sda", "short")])
+            self.assertEqual(len(precheck_cmds), 4)
+            skipped_reasons = {r["device"]: r["reason"] for r in results if r.get("skipped")}
+            self.assertEqual(
+                skipped_reasons,
+                {"/dev/sdb": "standby", "/dev/sdc": "unknown", "/dev/sdd": "unknown"},
+            )
+
+            # Manual run on unknown/unsupported-state drives requires explicit confirmation
+            for dev_name in ("sdc", "sdd"):
+                with self.assertRaises(dm.StandbyConfirmRequiredError) as ctx_unknown:
+                    mgr.start_test(dev_name, "short", confirm_wake=False)
+                self.assertEqual(ctx_unknown.exception.power_state, "unknown")
+            self.assertEqual(launched, [("/dev/sda", "short")])
+
+            # Explicit confirmWake=True allows manual launch on unknown-state drive
+            started_sdc = mgr.start_test("sdc", "short", confirm_wake=True)
+            self.assertEqual(started_sdc["test"]["device"], "/dev/sdc")
+            self.assertEqual(launched[-1], ("/dev/sdc", "short"))
+
+    def test_smart_selftest_reset_interruption_precedence_and_log_attribution(self) -> None:
+        now_ms = 1700001000000
+        started_ms = 1700000000000
+
+        # 1. Extended test explicitly interrupted by host reset while table[0] is a prior passed Short test
+        reset_payload = {
+            "ata_smart_data": {
+                "self_test": {
+                    "status": {
+                        "value": 32,
+                        "string": "was interrupted by the host with a hard or soft reset",
+                    }
+                }
+            },
+            "ata_smart_self_test_log": {
+                "standard": {
+                    "table": [
+                        {
+                            "type": {"value": 1, "string": "Short offline"},
+                            "status": {"value": 0, "string": "Completed without error", "passed": True},
+                            "lifetime_hours": 100,
+                        }
+                    ]
+                }
+            },
+        }
+        parsed_reset = dm._parse_smart_selftest_progress(
+            reset_payload, "long", started_ms, now_ms, 3600
+        )
+        self.assertFalse(parsed_reset["running"])
+        self.assertEqual(parsed_reset["status"], "aborted")
+        self.assertNotEqual(parsed_reset["status"], "passed")
+
+        # 2. No explicit interruption, but table[0] belongs to a prior Short test while current run is Extended:
+        #    keeps waiting before timeout, and resolves to unknown (never passed) after timeout
+        mismatched_log_payload = {
+            "ata_smart_data": {
+                "self_test": {
+                    "status": {"value": 0, "string": "completed without error", "passed": True}
+                }
+            },
+            "ata_smart_self_test_log": {
+                "standard": {
+                    "table": [
+                        {
+                            "type": {"value": 1, "string": "Short offline"},
+                            "status": {"value": 0, "string": "Completed without error", "passed": True},
+                            "lifetime_hours": 100,
+                        }
+                    ]
+                }
+            },
+        }
+        parsed_mismatch_early = dm._parse_smart_selftest_progress(
+            mismatched_log_payload, "long", started_ms, now_ms, 3600
+        )
+        self.assertTrue(parsed_mismatch_early["running"])
+        self.assertNotEqual(parsed_mismatch_early["status"], "passed")
+        parsed_mismatch_timeout = dm._parse_smart_selftest_progress(
+            mismatched_log_payload, "long", started_ms, started_ms + 3700 * 1000, 3600
+        )
+        self.assertFalse(parsed_mismatch_timeout["running"])
+        self.assertEqual(parsed_mismatch_timeout["status"], "unknown")
+        self.assertNotEqual(parsed_mismatch_timeout["status"], "passed")
+
+        # 3. Attributable Extended offline passed entry (new vs pre-start baseline or after observed running) -> passed
+        matched_log_payload = {
+            "ata_smart_data": {
+                "self_test": {
+                    "status": {"value": 0, "string": "completed without error", "passed": True}
+                }
+            },
+            "ata_smart_self_test_log": {
+                "standard": {
+                    "table": [
+                        {
+                            "type": {"value": 2, "string": "Extended offline"},
+                            "status": {"value": 0, "string": "Completed without error", "passed": True},
+                            "lifetime_hours": 102,
+                        }
+                    ]
+                }
+            },
+        }
+        empty_baseline = dm._extract_selftest_log_fingerprint(
+            {"ata_smart_self_test_log": {"standard": {"table": []}}}
+        )
+        parsed_match_new = dm._parse_smart_selftest_progress(
+            matched_log_payload,
+            "long",
+            started_ms,
+            now_ms,
+            3600,
+            baseline_log_fingerprint=empty_baseline,
+        )
+        self.assertFalse(parsed_match_new["running"])
+        self.assertEqual(parsed_match_new["status"], "passed")
+
+        parsed_match_observed = dm._parse_smart_selftest_progress(
+            matched_log_payload,
+            "long",
+            started_ms,
+            now_ms,
+            3600,
+            observed_running=True,
+        )
+        self.assertFalse(parsed_match_observed["running"])
+        self.assertEqual(parsed_match_observed["status"], "passed")
+
+        # Pre-existing Extended offline entry unchanged from baseline with no observed running -> never passed
+        same_baseline = dm._extract_selftest_log_fingerprint(matched_log_payload)
+        parsed_stale_same_type = dm._parse_smart_selftest_progress(
+            matched_log_payload,
+            "long",
+            started_ms,
+            started_ms + 3700 * 1000,
+            3600,
+            observed_running=False,
+            baseline_log_fingerprint=same_baseline,
+        )
+        self.assertFalse(parsed_stale_same_type["running"])
+        self.assertEqual(parsed_stale_same_type["status"], "unknown")
+
+    def test_smart_selftest_round_attribution_empty_history_and_untyped_logs(self) -> None:
+        # 1. 1-hour extended ATA self-test polled after 2.1s with value=0, passed=true and empty history
+        #    must NOT immediately report passed; keeps waiting and becomes unknown after timeout without succeeded notif.
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            now = [1700000000.0]
+            notifications: list[dict[str, Any]] = []
+
+            class _FakeNotifier:
+                def upsert(self, task_id: str, **kwargs: Any) -> None:
+                    notifications.append({"task_id": task_id, **kwargs})
+
+            lsblk_json = json.dumps({
+                "blockdevices": [{"name": "sda", "type": "disk", "model": "WDC", "tran": "sata"}]
+            })
+            ata_never_run_payload = json.dumps({
+                "ata_smart_data": {
+                    "self_test": {
+                        "status": {"value": 0, "string": "completed without error", "passed": True}
+                    }
+                },
+                "ata_smart_self_test_log": {"standard": {"table": []}},
+            })
+
+            def _runner_empty(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+                if cmd[0] == "lsblk":
+                    return (0, lsblk_json, "")
+                if "-l" in cmd and "selftest" in cmd:
+                    return (0, ata_never_run_payload, "")
+                if "-n" in cmd and "standby,0,2" in cmd:
+                    return (0, json.dumps({"power_mode": {"name": "ACTIVE or IDLE"}}), "")
+                if "-t" in cmd:
+                    return (0, "Testing has begun.\nPlease wait 60 minutes for test to complete.\n", "")
+                return (1, "", "unsupported")
+
+            mgr = dm.SmartSelfTestManager(
+                state_dir,
+                cmd_runner=_runner_empty,
+                wall_clock=lambda: now[0],
+                notifier=_FakeNotifier(),
+            )
+            mgr.start_test("sda", "long")
+            # First poll only 2.1s later: must keep waiting, never immediately passed
+            now[0] += 2.1
+            mgr.poll_active_tests()
+            st_early = mgr.status()
+            self.assertIn("/dev/sda", st_early["active"])
+            self.assertEqual(st_early["history"], [])
+            self.assertNotIn("succeeded", [n.get("status") for n in notifications])
+
+            # After 1-hour timeout with still no round evidence: unknown, never succeeded
+            now[0] += 3700.0
+            mgr.poll_active_tests()
+            st_done = mgr.status()
+            self.assertEqual(st_done["active"], {})
+            self.assertEqual(st_done["history"][0]["status"], "unknown")
+            self.assertNotIn("succeeded", [n.get("status") for n in notifications])
+            self.assertEqual(notifications[-1]["status"], "interrupted")
+
+        # 2. Untyped ATA & NVMe old logs (type matcher returns None) must NEVER be marked passed
+        started_ms = 1700000000000
+        untyped_ata = {
+            "ata_smart_data": {
+                "self_test": {"status": {"value": 0, "string": "completed without error", "passed": True}}
+            },
+            "ata_smart_self_test_log": {
+                "standard": {
+                    "table": [
+                        {"status": {"value": 0, "string": "Completed without error", "passed": True}, "lifetime_hours": 50}
+                    ]
+                }
+            },
+        }
+        untyped_nvme = {
+            "nvme_self_test_log": {
+                "current_self_test_operation": {"value": 0, "string": "No device self-test operation in progress"},
+                "table": [
+                    {"self_test_result": {"value": 0, "string": "Operation completed without error"}, "power_on_hours": 50}
+                ],
+            }
+        }
+        for label, payload in (("ata_untyped", untyped_ata), ("nvme_untyped", untyped_nvme)):
+            with self.subTest(case=label):
+                early = dm._parse_smart_selftest_progress(
+                    payload, "long", started_ms, started_ms + 2100, 3600
+                )
+                self.assertTrue(early["running"])
+                self.assertNotEqual(early["status"], "passed")
+                timed_out = dm._parse_smart_selftest_progress(
+                    payload, "long", started_ms, started_ms + 3700 * 1000, 3600
+                )
+                self.assertFalse(timed_out["running"])
+                self.assertEqual(timed_out["status"], "unknown")
+                self.assertNotEqual(timed_out["status"], "passed")
+
+        # 3. Newly added NVMe log entry with matching type vs pre-start baseline -> passed
+        nvme_before = dm._extract_selftest_log_fingerprint(
+            {"nvme_self_test_log": {"table": []}}
+        )
+        nvme_after = {
+            "nvme_self_test_log": {
+                "current_self_test_operation": {"value": 0, "string": "No device self-test operation in progress"},
+                "table": [
+                    {
+                        "self_test_code": {"value": 2, "string": "Extended device self-test operation"},
+                        "self_test_result": {"value": 0, "string": "Operation completed without error"},
+                        "power_on_hours": 51,
+                    }
+                ],
+            }
+        }
+        parsed_nvme_new = dm._parse_smart_selftest_progress(
+            nvme_after,
+            "long",
+            started_ms,
+            started_ms + 30000,
+            3600,
+            baseline_log_fingerprint=nvme_before,
+        )
+        self.assertFalse(parsed_nvme_new["running"])
+        self.assertEqual(parsed_nvme_new["status"], "passed")
+
+    def test_smart_selftest_unconfirmed_result_never_marked_passed(self) -> None:
+        cases = [
+            ("read_error", (1, "", "smartctl read failed")),
+            ("empty_output", (0, "", "")),
+            ("unrecognized_json", (0, json.dumps({"smartctl": {"argv": ["smartctl", "-l", "selftest"]}}), "")),
+        ]
+        for label, poll_reply in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                state_dir = Path(tmp) / "state"
+                now = [1700000000.0]
+                notifications: list[dict[str, Any]] = []
+
+                class _FakeNotifier:
+                    def upsert(self, task_id: str, **kwargs: Any) -> None:
+                        notifications.append({"task_id": task_id, **kwargs})
+
+                lsblk_json = json.dumps({
+                    "blockdevices": [{"name": "sda", "type": "disk", "model": "WDC", "tran": "sata"}]
+                })
+
+                def _runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+                    if cmd[0] == "lsblk":
+                        return (0, lsblk_json, "")
+                    if "-l" in cmd and "selftest" in cmd:
+                        return poll_reply
+                    if "-n" in cmd and "standby,0,2" in cmd:
+                        return (0, json.dumps({"power_mode": {"name": "ACTIVE or IDLE"}}), "")
+                    if "-t" in cmd:
+                        return (0, "Testing has begun.\n", "")
+                    return (1, "", "unsupported")
+
+                mgr = dm.SmartSelfTestManager(
+                    state_dir,
+                    cmd_runner=_runner,
+                    wall_clock=lambda: now[0],
+                    notifier=_FakeNotifier(),
+                )
+                mgr.start_test("sda", "short")
+                # Advance past estimated 120s duration
+                now[0] += 300.0
+                mgr.poll_active_tests()
+                st = mgr.status()
+                self.assertEqual(st["active"], {})
+                self.assertEqual(len(st["history"]), 1)
+                self.assertEqual(st["history"][0]["status"], "unknown")
+                self.assertNotEqual(st["history"][0]["status"], "passed")
+                self.assertNotIn("succeeded", [n.get("status") for n in notifications])
+                self.assertEqual(notifications[-1]["status"], "interrupted")
+
+    def test_background_drive_alerts_without_details_and_stale_sample_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeClock(boottime=1000.0, walltime=1700000000.0)
+            smart_calls: list[list[str]] = []
+            notifications: list[dict[str, Any]] = []
+
+            class _FakeNotifier:
+                def upsert(self, task_id: str, **kwargs: Any) -> None:
+                    notifications.append({"task_id": task_id, **kwargs})
+
+            lsblk_json = json.dumps({
+                "blockdevices": [
+                    {"name": "sda", "type": "disk", "size": 4000787030016, "model": "HotActive", "serial": "A1", "rota": True, "tran": "sata"},
+                    {"name": "sdb", "type": "disk", "size": 4000787030016, "model": "Sleeping", "serial": "B2", "rota": True, "tran": "sata"},
+                    {"name": "sdc", "type": "disk", "size": 4000787030016, "model": "UnknownState", "serial": "C3", "rota": True, "tran": "sata"},
+                ]
+            })
+
+            def _runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+                if cmd[0] == "lsblk":
+                    return (0, lsblk_json, "")
+                if "smartctl" in cmd[0]:
+                    smart_calls.append(list(cmd))
+                    dev = cmd[-1]
+                    if dev == "/dev/sda":
+                        return (0, json.dumps({
+                            "power_mode": {"name": "ACTIVE or IDLE"},
+                            "temperature": {"current": 61},
+                            "smart_status": {"passed": True},
+                        }), "")
+                    if dev == "/dev/sdb":
+                        return (2, json.dumps({"power_mode": {"name": "STANDBY"}}), "")
+                    # Synthetic unsupported/unknown negative control: smartctl exits with STATUS2=2 without reading SMART
+                    return (2, json.dumps({
+                        "smartctl": {
+                            "messages": [{"string": "CHECK POWER MODE not implemented, exit(2)"}]
+                        }
+                    }), "")
+                return (1, "", "unsupported")
+
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                pool_mount=root / "pool0",
+                cmd_runner=_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                drive_ttl_sec=300,
+                notification_reporter=_FakeNotifier(),
+            )
+            try:
+                # Never call get_details(): background diagnostics tick probes with strict -n standby,0,2
+                backend.run_diagnostics_tick()
+                self.assertEqual(len(smart_calls), 3)
+                for call in smart_calls:
+                    self.assertIn("standby,0,2", call)
+                cached = backend.get_cached_drives()
+                self.assertIsNotNone(cached)
+                by_dev = {item["device"]: item for item in cached["items"]}  # type: ignore[index]
+                self.assertEqual(by_dev["/dev/sda"]["powerState"], "active")
+                self.assertEqual(by_dev["/dev/sdb"]["powerState"], "standby")
+                self.assertEqual(by_dev["/dev/sdc"]["powerState"], "unknown")
+                self.assertFalse(by_dev["/dev/sdc"]["smartAvailable"])
+                active_keys = {a["key"] for a in backend.alerts.status()["activeAlerts"]}
+                self.assertEqual(active_keys, {"driveTemp:/dev/sda"})
+
+                # Second tick within TTL reuses cached drives without issuing new smartctl commands
+                clock.advance(60.0)
+                backend.run_diagnostics_tick()
+                self.assertEqual(len(smart_calls), 3)
+
+                # Once drive cache exceeds TTL, get_cached_drives() returns None
+                clock.advance(300.0)
+                self.assertIsNone(backend.get_cached_drives())
+
+                # Stale hot drive snapshot (cachedAtMs older than ttlSec) must NOT re-alert after cooldown
+                # and must clear stale active drive alerts rather than treating them as current facts
+                stale_drives = {
+                    "available": True,
+                    "cachedAtMs": int((clock.wall() - 900.0) * 1000),
+                    "ttlSec": 300,
+                    "items": [{
+                        "device": "/dev/sda",
+                        "standby": False,
+                        "powerState": "active",
+                        "smartAvailable": True,
+                        "temperatureCelsius": 65.0,
+                        "smartPassed": True,
+                    }],
+                }
+                clock.advance(1000.0)
+                prev_notifs = len(notifications)
+                emitted_stale = backend.alerts.evaluate(None, stale_drives)
+                self.assertEqual(emitted_stale, [])
+                self.assertEqual(len(notifications), prev_notifs)
+                self.assertEqual(backend.alerts.status()["activeAlerts"], [])
+            finally:
+                backend.close()
+
+    def test_nvme_background_strict_sampling_does_not_alter_details_in_either_order(self) -> None:
+        # Same synthetic NVMe device (42°C, smart passed, no ATA power_mode) tested in both call orders:
+        # Order 1: background run_diagnostics_tick() first -> get_details() second
+        # Order 2: get_details() first -> background run_diagnostics_tick() second -> get_details() third
+        lsblk_json = json.dumps({
+            "blockdevices": [
+                {
+                    "name": "nvme0n1",
+                    "type": "disk",
+                    "size": 1000204886016,
+                    "model": "NVMe SSD 1TB",
+                    "serial": "NVME-001",
+                    "rota": False,
+                    "tran": "nvme",
+                }
+            ]
+        })
+        nvme_smart_json = json.dumps({
+            "model_name": "NVMe SSD 1TB",
+            "serial_number": "NVME-001",
+            "temperature": {"current": 42},
+            "smart_status": {"passed": True},
+        })
+
+        def _make_backend(root: Path, smart_calls: list[list[str]]) -> tuple[dm.DeviceMonitorBackend, FakeClock]:
+            clock = FakeClock(boottime=1000.0, walltime=1700000000.0)
+
+            def _runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+                if cmd[0] == "lsblk":
+                    return (0, lsblk_json, "")
+                if "smartctl" in cmd[0]:
+                    smart_calls.append(list(cmd))
+                    return (0, nvme_smart_json, "")
+                return (1, "", "unsupported")
+
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                pool_mount=root / "pool0",
+                cmd_runner=_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                drive_ttl_sec=300,
+            )
+            return backend, clock
+
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            # Order 1: background first, then interactive get_details()
+            calls_bg_first: list[list[str]] = []
+            b1, _c1 = _make_backend(Path(tmp1), calls_bg_first)
+            try:
+                b1.run_diagnostics_tick()
+                # Background strict sampling MUST skip deep SMART read on non-ATA NVMe
+                self.assertEqual(calls_bg_first, [])
+                # Interactive details must NOT hit the unsampled background cache; it must query and show 42°C
+                det1 = b1.get_details()
+                self.assertEqual(len(calls_bg_first), 1)
+                self.assertIn("standby,0", calls_bg_first[0])
+                nvme1 = det1["drives"]["items"][0]
+                self.assertEqual(nvme1["device"], "/dev/nvme0n1")
+                self.assertEqual(nvme1["temperatureCelsius"], 42.0)
+                self.assertTrue(nvme1["smartPassed"])
+                self.assertTrue(nvme1["smartAvailable"])
+            finally:
+                b1.close()
+
+            # Order 2: interactive get_details() first, then background tick, then get_details() again
+            calls_det_first: list[list[str]] = []
+            b2, c2 = _make_backend(Path(tmp2), calls_det_first)
+            try:
+                det2_first = b2.get_details()
+                self.assertEqual(len(calls_det_first), 1)
+                nvme2 = det2_first["drives"]["items"][0]
+                self.assertEqual(nvme2["device"], "/dev/nvme0n1")
+                self.assertEqual(nvme2["temperatureCelsius"], 42.0)
+                self.assertTrue(nvme2["smartPassed"])
+                self.assertTrue(nvme2["smartAvailable"])
+
+                # Background tick within TTL reuses fresh interactive cache with 0 extra smartctl calls
+                c2.advance(30.0)
+                b2.run_diagnostics_tick()
+                self.assertEqual(len(calls_det_first), 1)
+
+                det2_after = b2.get_details()
+                self.assertEqual(det2_after["drives"]["items"][0]["temperatureCelsius"], 42.0)
+                self.assertEqual(det2_after["drives"]["items"], det1["drives"]["items"])
+            finally:
+                b2.close()
+
+    def test_scheduled_smart_selftest_skip_standby_preflight_controls(self) -> None:
+        # Synthetic verification (no real hardware commands) of scheduled skipStandby=True:
+        # - Non-ATA (nvme/usb) and unknown-transport (tran=None) drives must be skipped as
+        #   powerState="unknown" BEFORE issuing any smartctl command (0 SMART requests).
+        # - ATA/SATA standby and ATA/SATA unknown/unsupported power mode must skip after
+        #   strict -n standby,0,2 precheck without entering baseline log read or -t launch.
+        # - Active ATA/SATA drives must keep launching the scheduled self-test normally.
+        base_ts = 1700000000.0
+        now_dt = dm.datetime.fromtimestamp(base_ts)
+
+        def _due_schedule() -> dict[str, Any]:
+            return {
+                "skipStandby": True,
+                "devices": [],
+                "quick": {
+                    "enabled": True,
+                    "frequency": "daily",
+                    "dayOfWeek": 0,
+                    "dayOfMonth": 1,
+                    "hour": now_dt.hour,
+                    "minute": now_dt.minute,
+                },
+                "extended": {
+                    "enabled": False,
+                    "frequency": "monthly",
+                    "dayOfWeek": 6,
+                    "dayOfMonth": 1,
+                    "hour": 4,
+                    "minute": 0,
+                },
+            }
+
+        # 1) Single synthetic NVMe under run_diagnostics_tick():
+        #    default disabled -> 0 SMART requests; due daily quick + skipStandby=True -> still 0 SMART requests.
+        nvme_lsblk = json.dumps({
+            "blockdevices": [
+                {
+                    "name": "nvme0n1",
+                    "type": "disk",
+                    "size": 1000204886016,
+                    "model": "NVMe SSD 1TB",
+                    "serial": "NVME-001",
+                    "rota": False,
+                    "tran": "nvme",
+                }
+            ]
+        })
+        with tempfile.TemporaryDirectory() as tmp_nvme:
+            nvme_smart_cmds: list[list[str]] = []
+            nvme_lsblk_cmds: list[list[str]] = []
+            clock = FakeClock(boottime=1000.0, walltime=base_ts)
+
+            def _nvme_runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+                if cmd[0] == "lsblk":
+                    nvme_lsblk_cmds.append(list(cmd))
+                    return (0, nvme_lsblk, "")
+                if "smartctl" in cmd[0]:
+                    nvme_smart_cmds.append(list(cmd))
+                    return (0, json.dumps({"smart_status": {"passed": True}}), "")
+                return (1, "", "unsupported")
+
+            backend = dm.DeviceMonitorBackend(
+                state_dir=Path(tmp_nvme) / "state",
+                pool_mount=Path(tmp_nvme) / "pool0",
+                cmd_runner=_nvme_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                drive_ttl_sec=300,
+            )
+            try:
+                # Default schedule disabled: 0 SMART requests
+                backend.run_diagnostics_tick()
+                self.assertEqual(nvme_smart_cmds, [])
+
+                # Enable due daily quick schedule with skipStandby=True: MUST still issue 0 SMART requests
+                backend.smart_tests.update_schedule(_due_schedule())
+                backend.run_diagnostics_tick()
+                self.assertEqual(nvme_smart_cmds, [])
+                self.assertEqual(backend.smart_tests.status()["active"], {})
+                self.assertTrue(any("TRAN" in " ".join(c) for c in nvme_lsblk_cmds))
+            finally:
+                backend.close()
+
+        # 2) Mixed synthetic fleet: unsupported transports (nvme/usb/tran=None/missing tran key),
+        #    SATA standby, SATA unknown power mode, and SATA active.
+        mixed_lsblk = json.dumps({
+            "blockdevices": [
+                {"name": "nvme0n1", "type": "disk", "model": "NVMeDisk", "serial": "N1", "tran": "nvme"},
+                {"name": "sde", "type": "disk", "model": "UsbDisk", "serial": "U1", "tran": "usb"},
+                {"name": "sdd", "type": "disk", "model": "UnknownTranDisk", "serial": "X1", "tran": None},
+                {"name": "sdf", "type": "disk", "model": "MissingTranDisk", "serial": "M1"},
+                {"name": "sda", "type": "disk", "model": "ActiveSata", "serial": "A1", "tran": "sata"},
+                {"name": "sdb", "type": "disk", "model": "StandbySata", "serial": "B1", "tran": "sata"},
+                {"name": "sdc", "type": "disk", "model": "UnknownPowerSata", "serial": "C1", "tran": "sata"},
+            ]
+        })
+        with tempfile.TemporaryDirectory() as tmp_mix:
+            smart_cmds: list[list[str]] = []
+
+            def _mixed_runner(cmd: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+                if cmd[0] == "lsblk":
+                    return (0, mixed_lsblk, "")
+                if "smartctl" in cmd[0]:
+                    smart_cmds.append(list(cmd))
+                    dev = cmd[-1]
+                    if "-i" in cmd and "-n" in cmd and "standby,0,2" in cmd:
+                        if dev == "/dev/sda":
+                            return (0, json.dumps({"power_mode": {"name": "ACTIVE or IDLE"}}), "")
+                        if dev == "/dev/sdb":
+                            return (2, json.dumps({"power_mode": {"name": "STANDBY"}}), "")
+                        if dev == "/dev/sdc":
+                            return (
+                                2,
+                                json.dumps({
+                                    "smartctl": {
+                                        "messages": [
+                                            {"string": "CHECK POWER MODE: not implemented", "severity": "error"}
+                                        ]
+                                    }
+                                }),
+                                "",
+                            )
+                    if "-l" in cmd and "selftest" in cmd:
+                        return (0, json.dumps({"ata_smart_self_test_log": {"standard": {"table": []}}}), "")
+                    if "-t" in cmd:
+                        return (0, "Testing has begun.\n", "")
+                return (1, "", "unsupported")
+
+            mgr = dm.SmartSelfTestManager(
+                Path(tmp_mix) / "state",
+                cmd_runner=_mixed_runner,
+                wall_clock=lambda: base_ts,
+            )
+            mgr.update_schedule(_due_schedule())
+            results = mgr.tick_schedule()
+            by_device = {
+                (item["device"] if item.get("skipped") else item["test"]["device"]): item
+                for item in results
+            }
+
+            # Unsupported / unknown transport drives (including omitted tran key on sd*):
+            # skipped as unknown with 0 smartctl calls
+            for dev in ("/dev/nvme0n1", "/dev/sde", "/dev/sdd", "/dev/sdf"):
+                self.assertTrue(by_device[dev]["skipped"])
+                self.assertEqual(by_device[dev]["reason"], "unknown")
+                self.assertEqual(by_device[dev]["powerState"], "unknown")
+                self.assertEqual([c for c in smart_cmds if c[-1] == dev], [])
+
+            # SATA standby & SATA unknown power mode: only precheck -i, never baseline -l or launch -t
+            self.assertTrue(by_device["/dev/sdb"]["skipped"])
+            self.assertEqual(by_device["/dev/sdb"]["reason"], "standby")
+            self.assertEqual(by_device["/dev/sdb"]["powerState"], "standby")
+            sdb_cmds = [c for c in smart_cmds if c[-1] == "/dev/sdb"]
+            self.assertEqual(len(sdb_cmds), 1)
+            self.assertIn("-i", sdb_cmds[0])
+            self.assertFalse(any("-t" in c or "-l" in c for c in sdb_cmds))
+
+            self.assertTrue(by_device["/dev/sdc"]["skipped"])
+            self.assertEqual(by_device["/dev/sdc"]["reason"], "unknown")
+            self.assertEqual(by_device["/dev/sdc"]["powerState"], "unknown")
+            sdc_cmds = [c for c in smart_cmds if c[-1] == "/dev/sdc"]
+            self.assertEqual(len(sdc_cmds), 1)
+            self.assertIn("-i", sdc_cmds[0])
+            self.assertFalse(any("-t" in c or "-l" in c for c in sdc_cmds))
+
+            # Active SATA drive: keeps normal precheck + baseline + launch behavior
+            self.assertFalse(by_device["/dev/sda"]["skipped"])
+            self.assertEqual(by_device["/dev/sda"]["test"]["status"], "running")
+            sda_cmds = [c for c in smart_cmds if c[-1] == "/dev/sda"]
+            self.assertTrue(any("-t" in c and "short" in c for c in sda_cmds))
+            self.assertEqual(list(mgr.status()["active"].keys()), ["/dev/sda"])
+
     def test_vendors_hub_security_and_preserves_oserror_file_boundaries(self) -> None:
         spec_path = REPO_ROOT / "adapters" / "devicemanager" / "spec.json"
         spec = json.loads(spec_path.read_text(encoding="utf-8"))
