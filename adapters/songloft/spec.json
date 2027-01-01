@@ -37,6 +37,58 @@
     "minHubVersion": "1.3.2",
     "architecture": "linux-arm64"
   },
+  "bridge": {
+    "socketPath": "/run/xmhub-songloft/http.sock",
+    "projectionKey": "xmhubapp11006",
+    "projectionId": 11006
+  },
+  "lifecycle": {
+    "bootRestoreBefore": false,
+    "cleanTargets": {
+      "config": [
+        "/data/backup/plugins/songloft/state"
+      ],
+      "all": []
+    },
+    "watermarkResetScope": "config"
+  },
+  "diagnostics": {
+    "unit": "xmhub-songloft.service",
+    "persistentLog": true
+  },
+  "logging": {
+    "persistent": true
+  },
+  "verification": {
+    "entrypoint": "backend/app.py",
+    "forbiddenRuntimeFiles": [
+      "songloft.db"
+    ],
+    "requiredRuntimeFiles": [
+      "sdk_http.py",
+      "backend/app.py",
+      "backend/engine.py",
+      "backend/songloft_api.py",
+      "_vendor/hub/services/xiaomi_auth.py"
+    ],
+    "pinnedBinaries": [
+      {
+        "lockAsset": "songloft",
+        "path": "bin/songloft",
+        "digestKey": "sha256",
+        "optionalFlag": "allow_missing_songloft",
+        "rodataScrub": "songloft",
+        "missingLabel": "Songloft"
+      },
+      {
+        "lockAsset": "songloftMiot",
+        "path": "miot.jsplugin.zip",
+        "digestKey": "hubSha256",
+        "optionalFlag": "allow_missing_songloft",
+        "missingLabel": "Songloft"
+      }
+    ]
+  },
   "registry": {
     "icon": "/icon/songloft.icon?v=0.1.13",
     "frontend": {
