@@ -67,6 +67,7 @@ import {
   resolveVerifyEmptySummary,
   sanitizeVerifyErrorMessage,
   shouldReloadVerifyReport,
+  VerifyModal,
 } from '../workbenches/micloudbackup/VerifyModal.tsx';
 import {
   classifyRunStatusBucket,
@@ -77,6 +78,7 @@ import {
   filterTasksByAccount,
   formatBatchTaskActionToast,
   formatCompactTimestamp,
+  formatIsoTimestamp,
   formatRecorderCategoriesSummary,
   formatTimestamp,
   invertTaskSelection,
@@ -1709,6 +1711,12 @@ test('MiCloudBackup account filter state handles 0/1/2+ accounts, deletion fallb
   assert.equal(formatCompactTimestamp(Number.NaN, nowMs), '从未');
   assert.equal(formatCompactTimestamp(new Date(2026, 11, 27, 16, 8, 0).getTime() / 1000, nowMs), '12-27 16:08');
   assert.equal(formatCompactTimestamp(new Date(2025, 11, 27, 9, 5, 0).getTime() / 1000, nowMs), '2025-12-27 09:05');
+  assert.equal(formatIsoTimestamp(null), null);
+  assert.equal(formatIsoTimestamp(undefined), null);
+  assert.equal(formatIsoTimestamp(0), null);
+  assert.equal(formatIsoTimestamp(Number.NaN), null);
+  assert.equal(formatIsoTimestamp(1e20), null);
+  assert.equal(formatIsoTimestamp(Date.UTC(2026, 11, 27, 8, 8, 0) / 1000), '2026-12-27T08:08:00.000Z');
 
   assert.equal(shouldAllowRunMessageExpand(''), false);
   assert.equal(shouldAllowRunMessageExpand('   '), false);
@@ -3378,6 +3386,186 @@ test('FailedItemsModal renders disabled danger-subtle clear and primary retry bu
   assert.match(html, /class="hg-btn hg-btn-danger-subtle"[^>]*disabled=""[^>]*data-testid="mcb-clear-failed-btn"/);
   assert.match(html, /class="hg-btn hg-btn-primary"[^>]*disabled=""[^>]*data-testid="mcb-retry-failed-btn"/);
   assert.doesNotMatch(html, /mcb-clear-failed-confirm/);
+});
+
+test('VerifyModal renders semantic desktop table headers, file-specific checkbox labels, and mobile cards in DOM order', () => {
+  const sampleTask = {
+    id: 'task_verify_a11y',
+    name: '相册校验测试',
+    accountId: 'mi_demo_main',
+    accountLabel: '测试账号',
+    taskType: 'gallery' as const,
+    targetDir: '/nas/pool0/u10001/data/photos',
+    selectedAlbumIds: ['1'],
+    selectedSharedAlbumIds: [],
+    includePrivateAlbum: false,
+    privateParentPath: '',
+    privateFolderName: '',
+    privateHideDot: true,
+    privateEffectivePath: '',
+    dirPreset: 'album_flat' as const,
+    mediaFilter: 'all' as const,
+    xmpSidecar: false,
+    schedule: 'daily' as const,
+    dailyTime: '03:00',
+    speedLimitKBps: 0,
+    exifBackfillJpeg: false,
+    realtimeEnabled: false,
+    enabled: true,
+    syncedCount: 100,
+    failedCount: 0,
+    lastRunAt: 0,
+    lastRunStatus: 'succeeded',
+    lastRunMessage: '完成',
+    runtimeState: 'idle' as const,
+    progress: null,
+  };
+  const sampleReport = {
+    taskId: sampleTask.id,
+    mode: 'quick' as const,
+    status: 'succeeded',
+    checkedAt: 1700000500,
+    totalChecked: 10,
+    okCount: 6,
+    missingCount: 1,
+    mismatchCount: 2,
+    suspectedCorruptedCount: 1,
+    unreadableCount: 1,
+    truncated: false,
+    items: [
+      {
+        itemId: 'item_missing',
+        albumId: '1',
+        isShared: false,
+        fileName: 'IMG_missing.jpg',
+        relPath: 'Camera/IMG_missing.jpg',
+        logicalPath: '/Camera/IMG_missing.jpg',
+        status: 'missing' as const,
+        expectedSize: 2048,
+        actualSize: null,
+        suspectedCorrupted: false,
+        defaultAction: 'redownload' as const,
+      },
+      {
+        itemId: 'item_deleted',
+        albumId: '1',
+        isShared: false,
+        fileName: 'IMG_deleted.jpg',
+        relPath: 'Camera/IMG_deleted.jpg',
+        logicalPath: '/Camera/IMG_deleted.jpg',
+        status: 'missing' as const,
+        expectedSize: 4096,
+        actualSize: null,
+        suspectedCorrupted: false,
+        cloudDeleted: true,
+        defaultAction: 'skip' as const,
+      },
+      {
+        itemId: 'item_mismatch',
+        albumId: '1',
+        isShared: false,
+        fileName: 'IMG_mismatch.jpg',
+        relPath: 'Camera/IMG_mismatch.jpg',
+        logicalPath: '/Camera/IMG_mismatch.jpg',
+        status: 'size_mismatch' as const,
+        expectedSize: 8192,
+        actualSize: 1024,
+        suspectedCorrupted: true,
+        defaultAction: 'overwrite' as const,
+      },
+      {
+        itemId: 'item_unreadable',
+        albumId: '1',
+        isShared: false,
+        fileName: 'IMG_locked.jpg',
+        relPath: 'Camera/IMG_locked.jpg',
+        logicalPath: '/Camera/IMG_locked.jpg',
+        status: 'unreadable' as const,
+        expectedSize: 512,
+        actualSize: 512,
+        suspectedCorrupted: false,
+        defaultAction: 'skip' as const,
+      },
+    ],
+  };
+
+  const renderModal = () =>
+    renderToStaticMarkup(
+      React.createElement(VerifyModal, {
+        task: sampleTask,
+        initialReport: sampleReport,
+        onClose: () => {},
+        onActionSubmitted: () => {},
+      }),
+    );
+
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  try {
+    // 1. Desktop fallback when window.matchMedia is absent
+    delete (globalThis as Record<string, unknown>).window;
+    const desktopHtml = renderModal();
+    assert.match(desktopHtml, /<table class="mcb-table mcb-verify-table" data-testid="mcb-verify-table">/);
+    assert.match(desktopHtml, /<thead>/);
+    assert.match(desktopHtml, /<th scope="row" class="mcb-verify-col-file">/);
+    assert.doesNotMatch(desktopHtml, /<td class="mcb-verify-col-file">/);
+    assert.doesNotMatch(desktopHtml, /<ul class="mcb-verify-list"/);
+    assert.match(desktopHtml, /aria-label="补拉「IMG_missing\.jpg」"/);
+    assert.match(desktopHtml, /aria-label="移除「IMG_deleted\.jpg」记录"/);
+    assert.match(desktopHtml, /data-testid="mcb-verify-row-item_missing"/);
+    assert.match(desktopHtml, /data-testid="mcb-verify-guidance-item_missing"/);
+
+    const unreadableRowMatch = desktopHtml.match(
+      /<tr data-testid="mcb-verify-row-item_unreadable">([\s\S]*?)<\/tr>/,
+    );
+    assert.ok(unreadableRowMatch, 'expected unreadable table row');
+    assert.match(unreadableRowMatch[1], /不可处理/);
+    assert.doesNotMatch(unreadableRowMatch[1], /<input|<button/);
+
+    // 2. Mobile card list when matchMedia('(max-width: 640px)') matches
+    (globalThis as Record<string, unknown>).window = {
+      matchMedia: (query: string) => ({
+        matches: query === '(max-width: 640px)',
+        media: query,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
+    };
+    const mobileHtml = renderModal();
+    assert.match(
+      mobileHtml,
+      /<ul class="mcb-verify-list" aria-label="备份文件校验结果" data-testid="mcb-verify-table">/,
+    );
+    assert.doesNotMatch(mobileHtml, /<table class="mcb-table mcb-verify-table"/);
+    assert.match(mobileHtml, /aria-label="补拉「IMG_missing\.jpg」"/);
+    assert.match(mobileHtml, /aria-label="移除「IMG_deleted\.jpg」记录"/);
+
+    const missingCardMatch = mobileHtml.match(
+      /<li class="mcb-verify-card" data-testid="mcb-verify-row-item_missing">([\s\S]*?)<\/li>/,
+    );
+    assert.ok(missingCardMatch, 'expected mobile card for missing item');
+    const cardBody = missingCardMatch[1];
+    const fileIdx = cardBody.indexOf('mcb-verify-card-file');
+    const statusIdx = cardBody.indexOf('mcb-verify-card-status');
+    const sizesIdx = cardBody.indexOf('<dl class="mcb-verify-card-sizes">');
+    const actionIdx = cardBody.indexOf('mcb-verify-card-action');
+    assert.ok(fileIdx >= 0 && statusIdx > fileIdx && sizesIdx > statusIdx && actionIdx > sizesIdx);
+    assert.match(cardBody, /<dt>本地大小<\/dt>/);
+    assert.match(cardBody, /<dt>云端大小<\/dt>/);
+    assert.match(cardBody, /data-testid="mcb-verify-guidance-item_missing"/);
+
+    const unreadableCardMatch = mobileHtml.match(
+      /<li class="mcb-verify-card" data-testid="mcb-verify-row-item_unreadable">([\s\S]*?)<\/li>/,
+    );
+    assert.ok(unreadableCardMatch, 'expected mobile card for unreadable item');
+    assert.match(unreadableCardMatch[1], /不可处理/);
+    assert.doesNotMatch(unreadableCardMatch[1], /<input|<button/);
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  }
 });
 
 test('FailedItemsModal renders h3 section headings and links per-item conflict errors via aria-invalid and aria-describedby', async () => {
