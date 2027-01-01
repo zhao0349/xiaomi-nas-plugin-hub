@@ -1,7 +1,9 @@
 """Offline QR and common-check regressions; no live credentials or transport."""
 from __future__ import annotations
 
+import email.message
 import http.client
+import json
 import logging
 import threading
 import tempfile
@@ -10,7 +12,6 @@ from pathlib import Path
 from unittest import mock
 
 from tests import test_micloudbackup_backend as fixture
-from tests._micloud_auth_fixtures import FakePassport, passport_response as response
 
 
 auth = fixture.auth
@@ -19,36 +20,46 @@ ORIGIN = "https://i.mi.com"
 REGION = "https://us.i.mi.com"
 
 
+def response(status: int, payload=None, *, content_type: str | None = None, body: bytes | None = None,
+             cookies=(), location: str = ""):
+    headers = email.message.Message()
+    if content_type:
+        headers["Content-Type"] = content_type
+    for cookie in cookies:
+        headers.add_header("Set-Cookie", cookie)
+    if location:
+        headers["Location"] = location
+    raw = body if body is not None else json.dumps(payload or {}).encode()
+    return status, headers, raw
+
+
 class QrLoginTest(unittest.TestCase):
     def test_init_http_refusal_and_missing_or_invalid_image_never_start_poll(self):
         for failure in ("init401", "qr403", "image401", "image_invalid", "image_empty",
                         "short_init", "short_qr_url", "short_image", "bad_init", "bad_qr_url", "bad_image"):
             with self.subTest(failure=failure):
-                exc_kind = (http.client.BadStatusLine("synthetic") if failure.startswith("bad_")
-                            else http.client.IncompleteRead(b"partial"))
-                short_stage = failure.removeprefix("short_").removeprefix("bad_") if failure.startswith(("short_", "bad_")) else None
-                passport = FakePassport(
-                    mode="qr",
-                    qr_url=ACCOUNT + "/image",
-                    qr_lp=ACCOUNT + "/poll",
-                    qr_strict_no_poll=True,
-                    qr_init_reply=(
-                        exc_kind if short_stage == "init"
-                        else response(401 if failure == "init401" else 200,
-                                      {"qs": "fixture", "callback": "fixture", "_sign": "fixture"})
-                    ),
-                    qr_login_url_reply=(
-                        exc_kind if short_stage == "qr_url"
-                        else response(403 if failure == "qr403" else 200,
-                                      {"code": 0, "qr": ACCOUNT + "/image", "lp": ACCOUNT + "/poll"})
-                    ),
-                    qr_image_reply=(
-                        exc_kind if short_stage == "image"
-                        else response(401 if failure == "image401" else 200, content_type="image/png",
-                                      body={"image_invalid": b"html", "image_empty": b""}.get(failure, b"\x89PNG\r\n\x1a\nfixture"))
-                    ),
-                )
-                manager = auth.QrLoginManager(on_completed=lambda *_: self.fail("unexpected login"), http_fn=passport.http)
+                calls = []
+                short_at = {"init": "/pass/serviceLogin", "qr_url": "/longPolling/loginUrl",
+                            "image": "/image"}.get(failure.removeprefix("short_").removeprefix("bad_"))
+
+                def request(url, **_kwargs):
+                    calls.append(url)
+                    if short_at and short_at in url:
+                        if failure.startswith("bad_"):
+                            raise http.client.BadStatusLine("synthetic")
+                        raise http.client.IncompleteRead(b"partial")
+                    if "/pass/serviceLogin" in url:
+                        return response(401 if failure == "init401" else 200,
+                                        {"qs": "fixture", "callback": "fixture", "_sign": "fixture"})
+                    if "/longPolling/loginUrl" in url:
+                        return response(403 if failure == "qr403" else 200,
+                                        {"code": 0, "qr": ACCOUNT + "/image", "lp": ACCOUNT + "/poll"})
+                    if url.endswith("/image"):
+                        return response(401 if failure == "image401" else 200, content_type="image/png",
+                                        body={"image_invalid": b"html", "image_empty": b""}.get(failure, b"\x89PNG\r\n\x1a\nfixture"))
+                    self.fail("an unsuccessful initialization must not start a poll")
+
+                manager = auth.QrLoginManager(on_completed=lambda *_: self.fail("unexpected login"), http_fn=request)
                 with mock.patch.object(threading.Thread, "start") as start:
                     with self.assertRaises(auth.MiCloudError) as exc:
                         manager.start()
@@ -56,14 +67,24 @@ class QrLoginTest(unittest.TestCase):
                 self.assertEqual((exc.exception.code, exc.exception.status), (expected, 502))
                 self.assertFalse(manager._flows)
                 start.assert_not_called()
-                self.assertFalse(any(url.endswith("/poll") for url in passport.urls))
+                self.assertFalse(any(url.endswith("/poll") for url in calls))
 
     def poll(self, events, *, timepoints=None):
         results = []
-        passport = FakePassport(mode="qr", qr_poll_replies=events)
+        calls = []
+        events = iter(events)
+
+        def http(url, **_kwargs):
+            calls.append(url)
+            event = next(events)
+            if isinstance(event, Exception):
+                raise event
+            status, payload = event
+            return response(status, payload)
+
         manager = auth.QrLoginManager(
             on_completed=lambda session, _: (results.append(session) or {"accountId": "fixture"}),
-            http_fn=passport.http, poll_interval_sec=0.05,
+            http_fn=http, poll_interval_sec=0.05,
         )
         cancelled = threading.Event()
         flow = {"flowId": "fixture", "status": "waiting", "error": None, "account": None, "cancel": cancelled}
@@ -73,7 +94,7 @@ class QrLoginTest(unittest.TestCase):
         else:
             with mock.patch.object(auth.time, "monotonic", side_effect=timepoints):
                 manager._poll_loop("fixture", ACCOUNT + "/poll", {}, "fixture_device", 1, cancelled, None)
-        return manager.status("fixture"), results, passport.urls
+        return manager.status("fixture"), results, calls
 
     def test_refused_poll_is_terminal_and_never_accepts_body_credentials(self):
         for status in (401, 403, 429):

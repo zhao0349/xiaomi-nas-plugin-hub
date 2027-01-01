@@ -9,8 +9,75 @@ from unittest import mock
 from urllib.parse import urlsplit
 
 from hub.services import xiaomi_auth
-from tests._micloud_auth_fixtures import FakePassport, passport_json as _json
 from tests.test_micloudbackup_backend import auth
+from tests.test_micloudbackup_captcha_refresh import _headers, _json
+
+
+class PushPassport:
+    def __init__(self):
+        self.notification = "/fe/service/identity/authStart"
+        self.push_url = "/identity/auth/pushStart"
+        self.lp = "https://lp.account.xiaomi.com/identity/lp"
+        self.flags = [33554432, 4]
+        self.send_reply = (200, b"")
+        self.poll_reply = (200, _json({"code": 70016}))
+        self.verify_reply = (200, _json({"code": 70014}))
+        self.polls = 0
+        self.poll_cookies = []
+        self.send_cookies = []
+        self.urls = []
+        self.second_poll = threading.Event()
+        self.release_poll = threading.Event()
+        self.hold_first_poll = False
+        self.first_poll = threading.Event()
+        self.phone_sent = threading.Event()
+        self.confirm_posts = 0
+
+    def http(self, url, *, method="GET", headers=None, **kwargs):
+        self.urls.append(url)
+        parsed = urlsplit(url)
+        path = parsed.path
+        cookie = (headers or {}).get("Cookie", "")
+        if path == "/pass/serviceLogin":
+            return 200, _headers(), _json({"sid": "i.mi.com", "callback": "fixture", "_sign": "s", "qs": "q"})
+        if path == "/pass/serviceLoginAuth2":
+            return 200, _headers(), _json({"notificationUrl": self.notification})
+        if path == "/identity/list":
+            return 200, _headers("stage=identity"), _json({"code": 2, "options": self.flags})
+        if path == "/identity/auth/deviceAuth" and method == "GET":
+            return 200, _headers(), _json({"code": 0, "type": "push", "pushUrl": self.push_url, "lp": self.lp})
+        if path == "/identity/auth/verifyPhone":
+            return 200, _headers(), _json({"code": 0, "maskedPhone": "***"})
+        if path == "/identity/auth/pushStart":
+            status, body = self.send_reply
+            return status, _headers("stage=activation"), body
+        if path == "/identity/lp":
+            self.polls += 1
+            self.poll_cookies.append(cookie)
+            if self.polls == 1 and self.hold_first_poll:
+                self.first_poll.set()
+                if not self.release_poll.wait(3):
+                    raise TimeoutError()
+            if self.polls == 2:
+                self.second_poll.set()
+                if not self.release_poll.wait(3):
+                    raise TimeoutError()
+                return 200, _headers("stage=late"), _json({"code": 70016})
+            if isinstance(self.poll_reply, Exception):
+                raise self.poll_reply
+            status, body = self.poll_reply
+            return status, _headers("stage=polled"), body
+        if path == "/identity/auth/deviceAuth" and method == "POST":
+            self.confirm_posts += 1
+            if isinstance(self.verify_reply, Exception):
+                raise self.verify_reply
+            status, body = self.verify_reply
+            return status, _headers("stage=confirmed"), body
+        if path == "/identity/auth/sendPhoneTicket":
+            self.send_cookies.append(cookie)
+            self.phone_sent.set()
+            return 200, _headers("stage=phone"), _json({"code": 0})
+        raise AssertionError("unexpected fixture route")
 
 
 class PushSessionTest(unittest.TestCase):
@@ -36,7 +103,7 @@ class PushSessionTest(unittest.TestCase):
         self.fail("push did not report the terminal error")
 
     def test_waiting_poll_updates_active_session_before_switch(self):
-        passport = FakePassport(mode="push")
+        passport = PushPassport()
         mgr, fid = self.open_push(passport)
         self.assertTrue(passport.second_poll.wait(2))
         worker = next(t for t in threading.enumerate() if t.name == f"mcb-2fa-{fid[:8]}")
@@ -84,7 +151,7 @@ class PushSessionTest(unittest.TestCase):
         # claims the flow, rather than waiting for a prior response to be saved.
         for body in (_json({"code": 70016}), _json({"code": 0, "confirmResult": "fixture"})):
             with self.subTest(body=body):
-                passport = FakePassport(mode="push")
+                passport = PushPassport()
                 passport.hold_first_poll = True
                 passport.poll_reply = (200, body)
                 mgr, fid = self.open_push(passport)
@@ -104,7 +171,7 @@ class PushSessionTest(unittest.TestCase):
                 self.assertEqual(passport.confirm_posts, 0)
 
     def test_switch_wait_is_bounded_and_user_can_retry_after_current_response(self):
-        passport = FakePassport(mode="push")
+        passport = PushPassport()
         passport.hold_first_poll = True
         mgr, fid = self.open_push(passport)
         self.assertTrue(passport.first_poll.wait(1))
@@ -132,7 +199,7 @@ class PushSessionTest(unittest.TestCase):
         self.assertEqual(passport.confirm_posts, 0)
 
     def test_switch_does_not_send_when_current_poll_fails_without_response(self):
-        passport = FakePassport(mode="push")
+        passport = PushPassport()
         passport.hold_first_poll = True
         passport.poll_reply = http.client.BadStatusLine("fixture")
         mgr, fid = self.open_push(passport)
@@ -151,7 +218,7 @@ class PushSessionTest(unittest.TestCase):
     def test_cancel_or_close_wakes_selector_before_blocked_poll_returns(self):
         for action in ("cancel", "close"):
             with self.subTest(action=action):
-                passport = FakePassport(mode="push")
+                passport = PushPassport()
                 passport.hold_first_poll = True
                 mgr, fid = self.open_push(passport)
                 self.assertTrue(passport.first_poll.wait(1))
@@ -178,7 +245,7 @@ class PushSessionTest(unittest.TestCase):
     def test_cancelled_or_expired_flow_during_poll_cannot_affect_new_login(self):
         for cancel_selection in (True, False):
             with self.subTest(cancel_selection=cancel_selection):
-                passport = FakePassport(mode="push")
+                passport = PushPassport()
                 passport.hold_first_poll = True
                 mgr, fid = self.open_push(passport)
                 self.assertTrue(passport.first_poll.wait(1))
@@ -210,7 +277,7 @@ class PushSessionTest(unittest.TestCase):
         for reply in ((200, _json({"code": 70014})), (503, b""),
                       (200, b"<malformed>")):
             with self.subTest(reply=reply):
-                passport = FakePassport(mode="push")
+                passport = PushPassport()
                 passport.poll_reply = (200, _json({"code": 0, "confirmResult": "fixture"}))
                 passport.verify_reply = reply
                 mgr, fid = self.open_push(passport)
@@ -221,7 +288,7 @@ class PushSessionTest(unittest.TestCase):
     def test_protocol_errors_report_push_error_instead_of_hanging(self):
         for stage in ("poll", "verify"):
             with self.subTest(stage=stage):
-                passport = FakePassport(mode="push")
+                passport = PushPassport()
                 if stage == "poll":
                     passport.poll_reply = http.client.BadStatusLine("fixture")
                 else:
@@ -238,7 +305,7 @@ class PushSessionTest(unittest.TestCase):
             (_json({}), False), (_json({"code": "unknown"}), False), (_json({"code": 42}), False),
         ):
             with self.subTest(body=body):
-                passport = FakePassport(mode="push")
+                passport = PushPassport()
                 passport.send_reply = 200, body
                 mgr = self.manager(passport)
                 fid = mgr.start("fixture", "fixture")["flowId"]
@@ -256,7 +323,7 @@ class PushSessionTest(unittest.TestCase):
     def test_identity_endpoints_use_account_hosts_and_path_only_rewrite(self):
         for field in ("notification", "push_url", "lp"):
             with self.subTest(field=field):
-                passport = FakePassport(mode="push")
+                passport = PushPassport()
                 passport.flags = [33554432]
                 setattr(passport, field, "https://other.mi.com/fixture")
                 mgr = self.manager(passport)
@@ -264,7 +331,7 @@ class PushSessionTest(unittest.TestCase):
                     mgr.start("fixture", "fixture")
                 self.assertEqual(err.exception.code, "UNTRUSTED_ENDPOINT")
                 self.assertFalse(any(urlsplit(url).hostname == "other.mi.com" for url in passport.urls))
-        passport = FakePassport(mode="push")
+        passport = PushPassport()
         passport.notification += "?context=/fe/service/identity/authStart"
         mgr = self.manager(passport)
         mgr.start("fixture", "fixture")
@@ -274,18 +341,34 @@ class PushSessionTest(unittest.TestCase):
     def test_qr_poll_accepts_relative_url_and_rejects_controls(self):
         for lp, accepted in (("/poll", True), ("\n/poll", False), ("/po\tll", False)):
             with self.subTest(lp=lp):
-                passport = FakePassport(mode="qr", qr_lp=lp, qr_poll_replies=[(200, {"code": 70008})])
-                mgr = auth.QrLoginManager(http_fn=passport.http, on_completed=lambda *_: self.fail("unexpected completion"))
+                observed = []
+                polled = threading.Event()
+
+                def http(url, **_kw):
+                    observed.append(url)
+                    path = urlsplit(url).path
+                    if path == "/pass/serviceLogin":
+                        return 200, _headers(), _json({"qs": "fixture", "callback": "fixture", "_sign": "fixture"})
+                    if path == "/longPolling/loginUrl":
+                        return 200, _headers(), _json({"code": 0, "qr": "https://account.xiaomi.com/qr", "lp": lp})
+                    if path == "/qr":
+                        return 200, _headers(), b"\x89PNG\r\n\x1a\nfixture"
+                    if path == "/poll":
+                        polled.set()
+                        return 200, _headers(), _json({"code": 70008})
+                    self.fail("unexpected fixture route")
+
+                mgr = auth.QrLoginManager(http_fn=http, on_completed=lambda *_: self.fail("unexpected completion"))
                 if accepted:
                     fid = mgr.start()["flowId"]
                     self.addCleanup(mgr.cancel, fid)
-                    self.assertTrue(passport.qr_polled.wait(1))
-                    self.assertIn("https://account.xiaomi.com/poll", passport.urls)
+                    self.assertTrue(polled.wait(1))
+                    self.assertIn("https://account.xiaomi.com/poll", observed)
                 else:
                     with self.assertRaises(auth.MiCloudError) as err:
                         mgr.start()
                     self.assertEqual(err.exception.code, "UNTRUSTED_ENDPOINT")
-                    self.assertFalse(passport.qr_polled.is_set())
+                    self.assertFalse(polled.is_set())
 
 
 if __name__ == "__main__":
