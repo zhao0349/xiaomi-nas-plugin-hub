@@ -229,6 +229,11 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
     bodyText: JSON.stringify({ id: 'qbittorrent' }),
   });
   assert.equal(extClearCacheRes.status, 400);
+  const extStopRes = await router.handleFetch('./api/plugin/stop', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'qbittorrent' }),
+  });
+  assert.equal(extStopRes.status, 400);
   const extInfoBody = (await (await router.handleFetch('./api/plugin/info?id=qbittorrent')).json()) as {
     ok: boolean;
     plugin: PluginInfoDetail;
@@ -242,6 +247,62 @@ test('Hub Store mock exposes 5 lifecycle states, officialApps, CRUD, diagnostics
   assert.equal(extInfoBody.plugin.installDir, null);
   assert.equal(extInfoBody.plugin.storage, null);
   assert.deepEqual(extInfoBody.plugin.dataDirs, []);
+
+  // Plugin service stop -> start -> restart transitions in demo mock
+  const stopDkRes = await router.handleFetch('./api/plugin/stop', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'dockerctl' }),
+  });
+  assert.equal(stopDkRes.status, 200);
+  const stopDkBody = (await stopDkRes.json()) as { ok: boolean; serviceStatus: string };
+  assert.equal(stopDkBody.serviceStatus, 'inactive');
+  const catStopped = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
+  assert.equal(catStopped.catalog.packages.find((p) => p.id === 'dockerctl')?.serviceStatus, 'inactive');
+
+  const startDkRes = await router.handleFetch('./api/plugin/start', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'dockerctl' }),
+  });
+  assert.equal(startDkRes.status, 200);
+  assert.equal(((await startDkRes.json()) as { serviceStatus: string }).serviceStatus, 'active');
+
+  const restartDkRes = await router.handleFetch('./api/plugin/restart', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: 'dockerctl' }),
+  });
+  assert.equal(restartDkRes.status, 200);
+  assert.equal(((await restartDkRes.json()) as { serviceStatus: string }).serviceStatus, 'active');
+
+  // entry_missing plugin (115sync) keeps deployment reason in status/statusLabel while syncing serviceStatus in catalog & info
+  const stop115Res = await router.handleFetch('./api/plugin/stop', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: '115sync' }),
+  });
+  assert.equal(stop115Res.status, 200);
+  assert.equal(((await stop115Res.json()) as { serviceStatus: string }).serviceStatus, 'inactive');
+  const cat115Stopped = (await (await router.handleFetch('./api/catalog')).json()) as typeof catData;
+  const pkg115Stopped = cat115Stopped.catalog.packages.find((p) => p.id === '115sync');
+  assert.equal(pkg115Stopped?.status, 'entry_missing');
+  assert.equal(pkg115Stopped?.statusLabel, '部署文件缺失');
+  assert.equal(pkg115Stopped?.serviceStatus, 'inactive');
+  const info115Stopped = (await (await router.handleFetch('./api/plugin/info?id=115sync')).json()) as {
+    ok: boolean;
+    plugin: PluginInfoDetail;
+  };
+  assert.equal(info115Stopped.ok, true);
+  assert.equal(info115Stopped.plugin.status, 'entry_missing');
+  assert.equal(info115Stopped.plugin.statusLabel, '部署文件缺失');
+  assert.equal(info115Stopped.plugin.serviceStatus, 'inactive');
+  const start115Res = await router.handleFetch('./api/plugin/start', {
+    method: 'POST',
+    bodyText: JSON.stringify({ id: '115sync' }),
+  });
+  assert.equal(start115Res.status, 200);
+  const info115Started = (await (await router.handleFetch('./api/plugin/info?id=115sync')).json()) as {
+    ok: boolean;
+    plugin: PluginInfoDetail;
+  };
+  assert.equal(info115Started.plugin.serviceStatus, 'active');
 
   // Plugin info & clear cache
   const infoRes = await router.handleFetch('./api/plugin/info?id=dockerctl');
