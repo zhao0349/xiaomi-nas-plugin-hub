@@ -148,18 +148,11 @@ export function SongloftAccounts({
     recoveryMessages: SONGLOFT_RECOVERY_MESSAGES,
   });
 
-  const {
-    completeFlow: completeCredFlow,
-    cancelRequests: cancelCredRequests,
-    stopPushPolling: stopCredPushPolling,
-    cancelPasswordFlowRemote,
-  } = cred;
-
   const completeBinding = useCallback(() => {
     noticeEpochRef.current += 1;
     needsRefreshOnCloseRef.current = false;
     closePopup();
-    completeCredFlow();
+    cred.completeFlow();
     setModalOpen(false);
     setLogin(null);
     setQrStatus('');
@@ -169,15 +162,17 @@ export function SongloftAccounts({
     setPollError('');
     setProgress('小米账号已绑定。');
     onRefresh();
-  }, [closePopup, completeCredFlow, onRefresh]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing account binding callback deps; defer auth/account semantics to dedicated review.
+  }, [closePopup, cred.completeFlow, onRefresh]);
   completeBindingRef.current = completeBinding;
 
   useLayoutEffect(() => () => {
-    cancelCredRequests();
+    cred.cancelRequests();
     closePopup();
-    stopCredPushPolling();
-    cancelPasswordFlowRemote();
-  }, [modalOpen, closePopup, cancelCredRequests, stopCredPushPolling, cancelPasswordFlowRemote]);
+    cred.stopPushPolling();
+    cred.cancelPasswordFlowRemote();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing account binding cleanup deps; defer auth/account semantics to dedicated review.
+  }, [modalOpen, closePopup, cred.cancelRequests, cred.stopPushPolling, cred.cancelPasswordFlowRemote]);
 
   useEffect(() => () => {
     qrRequestSeqRef.current += 1;
@@ -185,10 +180,10 @@ export function SongloftAccounts({
     const attempt = attemptRef.current;
     attemptRef.current = null;
     if (attempt) void attempt.cancel().then(onRefresh);
-    cancelCredRequests();
-    stopCredPushPolling();
-    cancelPasswordFlowRemote();
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- unmount-only cleanup for active QR and password flows
+    cred.cancelRequests();
+    cred.stopPushPolling();
+    cred.cancelPasswordFlowRemote();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Unmount-only cleanup for active QR and password flows.
   }, []);
 
   const stopWaiting = async (attempt: BindingAttempt, problem?: string, nextQrStatus = 'error') => {
@@ -250,7 +245,7 @@ export function SongloftAccounts({
     };
     timer = window.setTimeout(poll, 1000);
     return () => window.clearTimeout(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- polling lifecycle is strictly keyed to the active login attempt
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Polling lifecycle is strictly keyed to the active login attempt.
   }, [login]);
 
   function startQrAttempt(mode: 'qr' | 'redirect' = 'qr', popup: PopupWindowHandle | null = null, force = false) {

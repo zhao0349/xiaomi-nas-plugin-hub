@@ -191,12 +191,12 @@ export function NvrRecordingsView({ runtimeCtx, capabilities, cameras, ensureMed
     };
   }, [selected, runtimeCtx, ensureMediaSession, capabilities.mediaBasePath]);
 
-  const { fullscreen: isFullscreen, exitFullscreen } = fs;
   useEffect(() => {
-    if (!selected && isFullscreen) {
-      void exitFullscreen();
+    if (!selected && fs.fullscreen) {
+      void fs.exitFullscreen();
     }
-  }, [selected, isFullscreen, exitFullscreen]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Effect only depends on fs.fullscreen and fs.exitFullscreen, not the wrapper object.
+  }, [selected, fs.fullscreen, fs.exitFullscreen]);
 
   const syncOriginalFromVideo = (target: HTMLVideoElement | null) => {
     if (!target) return;

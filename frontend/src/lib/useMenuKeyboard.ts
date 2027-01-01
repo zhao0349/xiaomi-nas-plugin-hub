@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, type FocusEvent, type KeyboardEvent, type RefObject } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, type FocusEvent, type KeyboardEvent, type RefObject } from 'react';
 import { isTransientModalLayerTop, registerTransientModalLayer } from '../components/useModalKeyboardFocus';
 import { tabbableControls } from './modalStack';
 
@@ -65,19 +65,13 @@ export function useMenuKeyboard(
 ) {
   const layerId = `action-menu-${useId()}`;
   const initialEdge = useRef<'first' | 'last'>('first');
-  const trigger = useCallback(
-    () => wrap.current?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]'),
-    [wrap],
-  );
-  const items = useCallback(
-    () => Array.from(wrap.current?.querySelectorAll<HTMLButtonElement>(ITEM_SELECTOR) ?? [])
-      .filter(item => !item.disabled && item.getAttribute('aria-disabled') !== 'true'),
-    [wrap],
-  );
-  const focusEdge = useCallback((edge: 'first' | 'last') => {
+  const trigger = () => wrap.current?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]');
+  const items = () => Array.from(wrap.current?.querySelectorAll<HTMLButtonElement>(ITEM_SELECTOR) ?? [])
+    .filter(item => !item.disabled && item.getAttribute('aria-disabled') !== 'true');
+  const focusEdge = (edge: 'first' | 'last') => {
     const enabled = items();
     focusItem(enabled[edge === 'first' ? 0 : enabled.length - 1]);
-  }, [items]);
+  };
 
   useLayoutEffect(() => {
     const element = wrap.current;
@@ -109,7 +103,8 @@ export function useMenuKeyboard(
       view.removeEventListener('resize', schedule);
       view.visualViewport?.removeEventListener('resize', schedule);
     };
-  }, [focusEdge, open, wrap]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- focusEdge reads wrap.current directly; effect is intentionally keyed on open and wrap.
+  }, [open, wrap]);
 
   useEffect(() => {
     if (!open || !wrap.current) return;
@@ -137,7 +132,8 @@ export function useMenuKeyboard(
       doc.removeEventListener('pointerdown', outside, true);
       doc.defaultView?.removeEventListener('keydown', escape, true);
     };
-  }, [open, setOpen, trigger, wrap, layerId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- trigger reads wrap.current directly; effect is intentionally keyed on open, setOpen, wrap, and layerId.
+  }, [open, setOpen, wrap, layerId]);
 
   const close = () => {
     // Restore focus before removing the item (and before an action opens a dialog).

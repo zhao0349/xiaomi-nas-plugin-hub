@@ -86,34 +86,29 @@ export const NvrStorageEngineView: React.FC<NvrStorageEngineViewProps> = ({
   }, [state.storage.retentionDays, state.storage.diskThresholdPercent, state.storage.maxArchiveGb]);
   useEffect(() => { setSegmentSeconds(String(savedSeconds)); }, [savedSeconds]);
   useEffect(() => { setDeviceTimeZone(savedZone); }, [savedZone]);
-  const alertsEnabled = state.alerts?.enabled ?? DEFAULT_NVR_ALERTS_CONFIG.enabled;
-  const alertsEngineExit = state.alerts?.engineExit ?? DEFAULT_NVR_ALERTS_CONFIG.engineExit;
-  const alertsCameraOffline = state.alerts?.cameraOffline ?? DEFAULT_NVR_ALERTS_CONFIG.cameraOffline;
-  const alertsMotionDetected = state.alerts?.motionDetected ?? DEFAULT_NVR_ALERTS_CONFIG.motionDetected;
-  const alertsStorageQuota = state.alerts?.storageQuota ?? DEFAULT_NVR_ALERTS_CONFIG.storageQuota;
-  const alertsCooldownMinutes = state.alerts?.cooldownMinutes ?? DEFAULT_NVR_ALERTS_CONFIG.cooldownMinutes;
-  const alertsWebhookUrl = state.alerts?.webhookUrl ?? DEFAULT_NVR_ALERTS_CONFIG.webhookUrl;
   useEffect(() => {
     if (selectedRecordingDir.trim()) {
       clearFieldError('recordingDir');
     }
   }, [selectedRecordingDir, clearFieldError]);
   useEffect(() => {
-    setAlertEnabled(alertsEnabled);
-    setAlertEngineExit(alertsEngineExit);
-    setAlertCameraOffline(alertsCameraOffline);
-    setAlertMotionDetected(alertsMotionDetected);
-    setAlertStorageQuota(alertsStorageQuota);
-    setAlertCooldown(String(alertsCooldownMinutes || 5));
-    setAlertWebhookUrl(alertsWebhookUrl || '');
+    const next = state.alerts ?? DEFAULT_NVR_ALERTS_CONFIG;
+    setAlertEnabled(next.enabled);
+    setAlertEngineExit(next.engineExit);
+    setAlertCameraOffline(next.cameraOffline);
+    setAlertMotionDetected(next.motionDetected);
+    setAlertStorageQuota(next.storageQuota);
+    setAlertCooldown(String(next.cooldownMinutes || 5));
+    setAlertWebhookUrl(next.webhookUrl || '');
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Keyed on individual alert scalar fields so unchanged polls do not clobber local form state.
   }, [
-    alertsEnabled,
-    alertsEngineExit,
-    alertsCameraOffline,
-    alertsMotionDetected,
-    alertsStorageQuota,
-    alertsCooldownMinutes,
-    alertsWebhookUrl,
+    state.alerts?.enabled,
+    state.alerts?.engineExit,
+    state.alerts?.cameraOffline,
+    state.alerts?.motionDetected,
+    state.alerts?.storageQuota,
+    state.alerts?.cooldownMinutes,
+    state.alerts?.webhookUrl,
   ]);
 
   const poolTotal = state.storage.poolTotalBytes ?? 0;

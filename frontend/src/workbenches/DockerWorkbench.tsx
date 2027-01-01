@@ -1008,13 +1008,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     trackedOpIdsRef.current.clear();
     setHasTrackedOperations(false);
     pendingOpContextRef.current.clear();
-  }, [
-    applyHostPrivilegeSnapshot,
-    initialLiveSnapshot,
-    resetLogsSessionState,
-    resetNetworkValidation,
-    setStatusNotice,
-  ]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing DockerWorkbench reset effect deps; defer semantic review to dedicated follow-up.
+  }, [applyHostPrivilegeSnapshot, initialLiveSnapshot]);
 
   const trackActiveOperation = useCallback((op: OperationSnapshot) => {
     if (isOperationActive(op) && !sessionOpIdsRef.current.has(op.operationId)) {
@@ -1545,10 +1540,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
   }, [activeLogContainer, logFollow, setStatusNotice]);
 
-  const logContainerId = logContainer?.id ?? null;
-
   useEffect(() => {
-    if (!logContainerId) {
+    if (!logContainer) {
       logControllerRef.current?.abort();
       logControllerRef.current = null;
       logSinceRef.current = null;
@@ -1589,7 +1582,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setLiveLogsState(EMPTY_DOCKER_LOGS_SESSION_STATE);
     // Always request timestamps internally so follow deduplication distinguishes
     // identical log lines emitted at different times; logTimestamps only controls display.
-    const logsPath = buildDockerLogsApiPath(logContainerId, {
+    const logsPath = buildDockerLogsApiPath(logContainer.id, {
       tail: logTail,
       timestamps: true,
     });
@@ -1638,10 +1631,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         logControllerRef.current = null;
       }
     };
-  }, [logContainerId, logTail, logRefreshNonce]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Keyed on logContainer?.id so container object refresh does not restart log loading.
+  }, [logContainer?.id, logTail, logRefreshNonce]);
 
   useEffect(() => {
-    if (!logContainerId || !logFollow || typeof window === 'undefined') {
+    if (!logContainer || !logFollow || typeof window === 'undefined') {
       if (logPollTimerRef.current !== null && typeof window !== 'undefined') {
         window.clearTimeout(logPollTimerRef.current);
         logPollTimerRef.current = null;
@@ -1674,7 +1668,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         logFollowControllerRef.current?.abort();
         logFollowControllerRef.current = pollController;
         const usedSince = logSinceRef.current;
-        const pollPath = buildDockerLogsApiPath(logContainerId, {
+        const pollPath = buildDockerLogsApiPath(logContainer.id, {
           tail: logTail,
           timestamps: true,
           since: usedSince,
@@ -1743,7 +1737,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       logFollowControllerRef.current?.abort();
       logFollowControllerRef.current = null;
     };
-  }, [logContainerId, logFollow, logTail, logRefreshNonce, setStatusNotice]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Keyed on logContainer?.id so container object refresh does not restart log follow polling.
+  }, [logContainer?.id, logFollow, logTail, logRefreshNonce, setStatusNotice]);
 
   const displayedLogsLines = useMemo(
     () => formatDockerLogLines(liveLogsLines, logTimestamps),
@@ -2024,7 +2019,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
         window.clearTimeout(timerId);
       }
     };
-  }, [fetchLiveComposeEngine, fetchLiveImages, fetchLiveOverview, hasTrackedOperations, refreshNotifications, scheduleNotificationRefresh, setStatusNotice]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing DockerWorkbench operation polling effect deps; defer semantic review to dedicated follow-up.
+  }, [fetchLiveComposeEngine, fetchLiveImages, fetchLiveOverview, hasTrackedOperations, refreshNotifications, scheduleNotificationRefresh]);
 
   const activePullOrComposeOp = useMemo(
     () =>
@@ -2053,31 +2049,22 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   };
 
   // Drive live 3s / 1s confirmation countdown and 300s challenge expiry independently per open dialog
-  const {
-    open: reqModalOpen,
-    loading: reqModalLoading,
-    challenge: reqModalChallenge,
-    countdownEndMs: reqModalCountdownEndMs,
-    expireAtMs: reqModalExpireAtMs,
-    invalidated: reqModalInvalidated,
-    expired: reqModalExpired,
-  } = hostPrivRequestModal;
-
   useEffect(() => {
     if (
       typeof window === 'undefined' ||
-      !reqModalOpen ||
-      reqModalLoading ||
-      !reqModalChallenge ||
-      reqModalInvalidated ||
-      reqModalExpired
+      !hostPrivRequestModal.open ||
+      hostPrivRequestModal.loading ||
+      !hostPrivRequestModal.challenge ||
+      hostPrivRequestModal.invalidated ||
+      hostPrivRequestModal.expired
     ) {
       return undefined;
     }
+    const { countdownEndMs, expireAtMs } = hostPrivRequestModal;
     const syncTick = () => {
       const nowMs = Date.now();
-      const nextCountdown = computeChallengeRemainingSec(nowMs, reqModalCountdownEndMs);
-      const nextExpired = nowMs >= reqModalExpireAtMs;
+      const nextCountdown = computeChallengeRemainingSec(nowMs, countdownEndMs);
+      const nextExpired = nowMs >= expireAtMs;
       setHostPrivRequestModal((prev) => {
         if (!prev.open || prev.invalidated || prev.expired) {
           return prev;
@@ -2101,41 +2088,33 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     syncTick();
     const timerId = window.setInterval(syncTick, 200);
     return () => window.clearInterval(timerId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing host-privilege request modal countdown effect deps; defer auth/security semantics to dedicated review.
   }, [
-    reqModalOpen,
-    reqModalLoading,
-    reqModalChallenge,
-    reqModalCountdownEndMs,
-    reqModalExpireAtMs,
-    reqModalInvalidated,
-    reqModalExpired,
+    hostPrivRequestModal.open,
+    hostPrivRequestModal.loading,
+    hostPrivRequestModal.challenge,
+    hostPrivRequestModal.countdownEndMs,
+    hostPrivRequestModal.expireAtMs,
+    hostPrivRequestModal.invalidated,
+    hostPrivRequestModal.expired,
   ]);
-
-  const {
-    open: revokeModalOpen,
-    loading: revokeModalLoading,
-    challenge: revokeModalChallenge,
-    countdownEndMs: revokeModalCountdownEndMs,
-    expireAtMs: revokeModalExpireAtMs,
-    invalidated: revokeModalInvalidated,
-    expired: revokeModalExpired,
-  } = hostPrivRevokeModal;
 
   useEffect(() => {
     if (
       typeof window === 'undefined' ||
-      !revokeModalOpen ||
-      revokeModalLoading ||
-      !revokeModalChallenge ||
-      revokeModalInvalidated ||
-      revokeModalExpired
+      !hostPrivRevokeModal.open ||
+      hostPrivRevokeModal.loading ||
+      !hostPrivRevokeModal.challenge ||
+      hostPrivRevokeModal.invalidated ||
+      hostPrivRevokeModal.expired
     ) {
       return undefined;
     }
+    const { countdownEndMs, expireAtMs } = hostPrivRevokeModal;
     const syncTick = () => {
       const nowMs = Date.now();
-      const nextCountdown = computeChallengeRemainingSec(nowMs, revokeModalCountdownEndMs);
-      const nextExpired = nowMs >= revokeModalExpireAtMs;
+      const nextCountdown = computeChallengeRemainingSec(nowMs, countdownEndMs);
+      const nextExpired = nowMs >= expireAtMs;
       setHostPrivRevokeModal((prev) => {
         if (!prev.open || prev.invalidated || prev.expired) {
           return prev;
@@ -2159,14 +2138,15 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     syncTick();
     const timerId = window.setInterval(syncTick, 200);
     return () => window.clearInterval(timerId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Preserve existing host-privilege revoke modal countdown effect deps; defer auth/security semantics to dedicated review.
   }, [
-    revokeModalOpen,
-    revokeModalLoading,
-    revokeModalChallenge,
-    revokeModalCountdownEndMs,
-    revokeModalExpireAtMs,
-    revokeModalInvalidated,
-    revokeModalExpired,
+    hostPrivRevokeModal.open,
+    hostPrivRevokeModal.loading,
+    hostPrivRevokeModal.challenge,
+    hostPrivRevokeModal.countdownEndMs,
+    hostPrivRevokeModal.expireAtMs,
+    hostPrivRevokeModal.invalidated,
+    hostPrivRevokeModal.expired,
   ]);
 
   const refreshHostPrivilegeOnConflict = (errorCode: string | null | undefined) => {

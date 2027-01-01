@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { attachNvrVideoPlayer, type NvrVideoPlayerHandle, type NvrVideoPlayerStatus } from '../../lib/nvrPlayer';
 import type { NvrPlaybackClip } from '../../lib/nvrContinuousPlayback';
 
@@ -25,7 +25,7 @@ export function NvrPlaybackVideo(props: Props) {
   const latest = useRef(props);
   latest.current = props;
 
-  const syncPlayState = useCallback(() => {
+  function syncPlayState() {
     const video = videoRef.current;
     const current = latest.current;
     if (!video || !current.clip) return;
@@ -38,7 +38,7 @@ export function NvrPlaybackVideo(props: Props) {
         }
       });
     }
-  }, [videoRef]);
+  }
 
   useEffect(() => {
     const video = videoRef.current;
@@ -73,7 +73,8 @@ export function NvrPlaybackVideo(props: Props) {
 
   useEffect(() => {
     syncPlayState();
-  }, [playing, syncPlayState]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- syncPlayState reads latest.current and videoRef; effect is intentionally keyed on playing.
+  }, [playing]);
 
   useEffect(() => {
     const video = videoRef.current;

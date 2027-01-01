@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { findEnabledPickerIndex, prefersReducedMotion, stepWheelIndex } from '../lib/pluginWorkbenches';
 
 export const WHEEL_ROW_HEIGHT = 40;
@@ -114,17 +114,17 @@ export function WheelColumn<T extends string = string>({
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
-  const clearProgrammaticTarget = useCallback(() => {
+  const clearProgrammaticTarget = () => {
     programmaticTargetRef.current = null;
     if (programmaticTimerRef.current !== null && typeof window !== 'undefined') {
       window.clearTimeout(programmaticTimerRef.current);
       programmaticTimerRef.current = null;
     }
-  }, []);
+  };
 
-  useEffect(() => clearProgrammaticTarget, [clearProgrammaticTarget]);
+  useEffect(() => clearProgrammaticTarget, []);
 
-  const scrollToIndex = useCallback((index: number, smooth: boolean) => {
+  const scrollToIndex = (index: number, smooth: boolean) => {
     const el = listRef.current;
     if (!el) {
       return;
@@ -149,7 +149,7 @@ export function WheelColumn<T extends string = string>({
       }, 1200);
     }
     el.scrollTo({ top: targetTop, behavior: 'smooth' });
-  }, [clearProgrammaticTarget]);
+  };
 
   useEffect(() => {
     const el = listRef.current;
@@ -182,7 +182,7 @@ export function WheelColumn<T extends string = string>({
     };
     el.addEventListener('scrollend', handleScrollEnd);
     return () => el.removeEventListener('scrollend', handleScrollEnd);
-  }, [clearProgrammaticTarget, disabled]);
+  }, [disabled]);
 
   useLayoutEffect(() => {
     const el = listRef.current;
@@ -205,7 +205,8 @@ export function WheelColumn<T extends string = string>({
     lastScrolledIndexRef.current = selectedIndex;
     setActiveIndex(selectedIndex);
     scrollToIndex(selectedIndex, true);
-  }, [scrollToIndex, selectedIndex]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- Only re-sync wheel scroll position when selectedIndex changes.
+  }, [selectedIndex]);
 
   const commitIndex = (nextIndex: number, smoothScroll: boolean) => {
     if (disabled || options.length === 0) {
