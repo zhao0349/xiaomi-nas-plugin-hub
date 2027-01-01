@@ -2,12 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   NVR_LIVE_QUALITY_STORAGE_KEY,
+  applyBatchDeviceOutcome,
   applyLiveAudioModeSelection,
   applyLiveTransportModeSelection,
+  applyOnvifResolveToDraft,
   buildNvrPageNumbers,
   buildNvrWebSocketUrl,
   buildProbeCameraRequestBody,
   buildSaveCameraRequestBody,
+  mergePendingBatchOutcomes,
+  resolveBatchDeviceCredentials,
+  resolveOnvifSelectionAction,
+  selectPendingBatchDevices,
   formatClockTime,
   recordingDayStartMs,
   recordingLocalTimeToIso,
@@ -1605,6 +1611,198 @@ test('NVR live quality persistence and hints handle auto/main/sub, missing sub-s
     qualityPref: 'auto',
   });
   assert.match(mainOnlyAutoHints.qualityHint || '', /未配置子码流.*高清主码流/);
+});
+
+test('applyOnvifResolveToDraft prefills main/sub RTSP URLs, credentials, and suggested name', () => {
+  const emptyDraft: NvrCameraDraft = {
+    name: '',
+    mainUrl: '',
+    mainUrlDirty: true,
+    mainUsername: '',
+    mainPassword: '',
+    subUrl: '',
+    subUrlDirty: false,
+    subCleared: false,
+    subUsername: '',
+    subPassword: '',
+    enabled: true,
+    recordingEnabled: true,
+    audioEnabled: true,
+  };
+  const resolved = {
+    device: {
+      ip: '192.168.31.126',
+      port: 8000,
+      xaddr: 'http://192.168.31.126:8000/onvif/device_service',
+      manufacturer: 'TP-LINK',
+      model: 'IPC44AW',
+      firmwareVersion: '1.0',
+      serialNumber: 'SN1',
+      suggestedName: 'TP-LINK IPC44AW',
+    },
+    mainUrl: 'rtsp://192.168.31.126:554/stream1',
+    subUrl: 'rtsp://192.168.31.126:554/stream2',
+    profiles: [],
+  };
+  const next = applyOnvifResolveToDraft(emptyDraft, resolved, { username: ' admin ', password: 'secret' });
+  assert.equal(next.name, 'TP-LINK IPC44AW');
+  assert.equal(next.mainUrl, 'rtsp://192.168.31.126:554/stream1');
+  assert.equal(next.subUrl, 'rtsp://192.168.31.126:554/stream2');
+  assert.equal(next.mainUsername, 'admin');
+  assert.equal(next.mainPassword, 'secret');
+  assert.equal(next.subUsername, 'admin');
+  assert.equal(next.subPassword, 'secret');
+  assert.equal(next.subCleared, false);
+
+  const probeBody = buildProbeCameraRequestBody(next, null);
+  assert.equal(probeBody.mainUrl, 'rtsp://192.168.31.126:554/stream1');
+  assert.equal(probeBody.subUrl, 'rtsp://192.168.31.126:554/stream2');
+  const saveBody = buildSaveCameraRequestBody(next, null);
+  assert.equal(saveBody.name, 'TP-LINK IPC44AW');
+  assert.equal(saveBody.mainUsername, 'admin');
+  assert.equal(saveBody.mainPassword, 'secret');
+});
+
+test('resolveBatchDeviceCredentials prefers per-device overrides and falls back to shared credentials', () => {
+  const shared = { username: ' admin ', password: 'shared-pass' };
+  const overrides = {
+    'cam-b': { username: ' operator ', password: 'custom-pass' },
+  };
+  assert.deepEqual(resolveBatchDeviceCredentials('cam-a', shared, overrides), {
+    username: 'admin',
+    password: 'shared-pass',
+  });
+  assert.deepEqual(resolveBatchDeviceCredentials('cam-b', shared, overrides), {
+    username: 'operator',
+    password: 'custom-pass',
+  });
+});
+
+test('batch partial failure preserves saved outcomes, removes succeeded items, and retries only failed items', () => {
+  const devices = [
+    {
+      id: 'dev-a',
+      ip: '192.168.31.125',
+      port: 80,
+      xaddr: 'http://192.168.31.125/onvif/device_service',
+      name: 'Cam A',
+      manufacturer: 'BrandA',
+      model: 'ModelA',
+      hardware: 'ModelA',
+      source: 'ws-discovery',
+      alreadyAdded: false,
+      existingCameraId: null,
+      existingCameraName: null,
+    },
+    {
+      id: 'dev-b',
+      ip: '192.168.31.126',
+      port: 8000,
+      xaddr: 'http://192.168.31.126:8000/onvif/device_service',
+      name: 'Cam B',
+      manufacturer: 'BrandB',
+      model: 'ModelB',
+      hardware: 'ModelB',
+      source: 'ws-discovery',
+      alreadyAdded: false,
+      existingCameraId: null,
+      existingCameraName: null,
+    },
+  ];
+
+  // Attempt 1: both A and B are selected.
+  let selectedIds = ['dev-a', 'dev-b'];
+  let outcomes = mergePendingBatchOutcomes({}, selectPendingBatchDevices(devices, selectedIds, {}));
+  assert.equal(outcomes['dev-a']?.status, 'pending');
+  assert.equal(outcomes['dev-b']?.status, 'pending');
+
+  // A succeeds -> removed from selectedIds, outcome preserved.
+  const afterA = applyBatchDeviceOutcome(selectedIds, outcomes, 'dev-a', {
+    status: 'saved',
+    message: '已添加为「Cam A」',
+  });
+  selectedIds = afterA.selectedIds;
+  outcomes = afterA.outcomes;
+
+  // B fails -> stays in selectedIds with error outcome.
+  const afterB = applyBatchDeviceOutcome(selectedIds, outcomes, 'dev-b', {
+    status: 'error',
+    message: '认证失败',
+  });
+  selectedIds = afterB.selectedIds;
+  outcomes = afterB.outcomes;
+
+  assert.deepEqual(selectedIds, ['dev-b']);
+  assert.equal(outcomes['dev-a']?.status, 'saved');
+  assert.equal(outcomes['dev-b']?.status, 'error');
+
+  // Attempt 2 (retry): pending set contains ONLY B, and merging pending preserves A's saved outcome.
+  const retryTargets = selectPendingBatchDevices(devices, selectedIds, outcomes);
+  assert.deepEqual(retryTargets.map((d) => d.id), ['dev-b']);
+  const retryOutcomes = mergePendingBatchOutcomes(outcomes, retryTargets);
+  assert.equal(retryOutcomes['dev-a']?.status, 'saved');
+  assert.equal(retryOutcomes['dev-a']?.message, '已添加为「Cam A」');
+  assert.equal(retryOutcomes['dev-b']?.status, 'pending');
+
+  // Even if dev-a were still in selectedIds, selectPendingBatchDevices excludes saved items.
+  assert.deepEqual(
+    selectPendingBatchDevices(devices, ['dev-a', 'dev-b'], outcomes).map((d) => d.id),
+    ['dev-b'],
+  );
+
+  // Action resolution after A succeeded and B failed:
+  const devC = {
+    id: 'dev-c',
+    ip: '192.168.31.127',
+    port: 80,
+    xaddr: 'http://192.168.31.127/onvif/device_service',
+    name: 'Cam C',
+    manufacturer: 'BrandC',
+    model: 'ModelC',
+    hardware: 'ModelC',
+    source: 'ws-discovery',
+    alreadyAdded: false,
+    existingCameraId: null,
+    existingCameraName: null,
+  };
+  const allDevices = [...devices, devC];
+
+  // 1) Only failed B selected -> retry-only batch action (1 device).
+  assert.deepEqual(
+    resolveOnvifSelectionAction(selectPendingBatchDevices(allDevices, ['dev-b'], outcomes), outcomes),
+    { mode: 'batch', isRetryOnly: true, count: 1 },
+  );
+
+  // 2) Uncheck B and select untried C -> single-device resolve/prefill flow, not retry.
+  assert.deepEqual(
+    resolveOnvifSelectionAction(selectPendingBatchDevices(allDevices, ['dev-c'], outcomes), outcomes),
+    { mode: 'single', isRetryOnly: false, count: 1 },
+  );
+
+  // 3) Mixed selection (failed B + untried C) -> normal batch add (not retry-only).
+  assert.deepEqual(
+    resolveOnvifSelectionAction(selectPendingBatchDevices(allDevices, ['dev-b', 'dev-c'], outcomes), outcomes),
+    { mode: 'batch', isRetryOnly: false, count: 2 },
+  );
+
+  // 4) Multiple failed devices selected -> retry-only batch action.
+  const bothFailedOutcomes = {
+    ...outcomes,
+    'dev-c': { status: 'error' as const, message: '超时' },
+  };
+  assert.deepEqual(
+    resolveOnvifSelectionAction(
+      selectPendingBatchDevices(allDevices, ['dev-b', 'dev-c'], bothFailedOutcomes),
+      bothFailedOutcomes,
+    ),
+    { mode: 'batch', isRetryOnly: true, count: 2 },
+  );
+
+  // 5) In-flight retry of single failed B (status transitioned to pending) keeps batch mode.
+  assert.deepEqual(
+    resolveOnvifSelectionAction(retryTargets, retryOutcomes, 'batch'),
+    { mode: 'batch', isRetryOnly: false, count: 1 },
+  );
 });
 
 test('buildSaveCameraRequestBody serializes per-camera retentionDays override and blank reset', () => {
