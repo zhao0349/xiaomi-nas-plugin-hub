@@ -310,6 +310,8 @@ def _negotiate_wsgi_response(status_line, headers, result, accept_encoding):
 def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=None):
     prefix = "/plugin/" + owner + "/" + plugin_id + "/"
     ui_root = Path(ui).resolve()
+    ui_root_norm = os.path.normpath(str(ui_root))
+    ui_root_prefix = ui_root_norm if ui_root_norm.endswith(os.sep) else ui_root_norm + os.sep
     static_cache = _http_delivery.StaticAssetCache() if _http_delivery is not None else None
     activity_lock = threading.Lock()
     last_user_activity_at = [None]
@@ -440,12 +442,19 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
                 )
         if method not in ("GET", "HEAD"):
             return response(start, "405 Method Not Allowed", b"Method not allowed")
-        file = (ui_root / (route or "index.html")).resolve()
-        if not file.is_relative_to(ui_root):
+        rel_route = route or "index.html"
+        if "\x00" in rel_route:
+            return response(start, "404 Not Found", b"Not found")
+        joined_norm = os.path.normpath(os.path.join(ui_root_norm, rel_route))
+        if not joined_norm.startswith(ui_root_prefix):
             return response(start, "404 Not Found", b"Not found")
         try:
+            file = Path(joined_norm).resolve()
+            file_norm = os.path.normpath(str(file))
+            if not file_norm.startswith(ui_root_prefix):
+                return response(start, "404 Not Found", b"Not found")
             st = file.stat()
-        except OSError:
+        except (OSError, ValueError):
             return response(start, "404 Not Found", b"Not found")
         if not stat.S_ISREG(st.st_mode):
             return response(start, "404 Not Found", b"Not found")
@@ -507,6 +516,7 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
                 mime_type = "image/svg+xml"
             else:
                 mime_type = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+        mime_type = mime_type.replace("\r", "").replace("\n", "")
         cache_control = (
             _http_delivery.REVALIDATE_CACHE_CONTROL
             if _http_delivery is not None
