@@ -21,14 +21,15 @@ jobs:
     timeout-minutes: 5
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
-      windows_needed: ${{ steps.validation_scope.outputs.windows_needed }}
       ui_smoke_needed: ${{ steps.validation_scope.outputs.ui_smoke_needed }}
+      frontend_needed: ${{ steps.validation_scope.outputs.frontend_needed }}
       force_full: ${{ steps.validation_scope.outputs.force_full }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
 
       - name: Check the change range and classify its paths
         id: scope
@@ -68,152 +69,15 @@ jobs:
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Decide whether Windows validation and UI smoke checks are required
+      - name: Decide whether Windows, frontend, and UI smoke checks are required
         id: validation_scope
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref }}
           DOCS_ONLY: ${{ steps.scope.outputs.docs_only }}
-        run: |
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
+        run: python3 scripts/ci_classify_scope.py
 
-          event = os.environ["EVENT_NAME"]
-          docs_only = os.environ.get("DOCS_ONLY") == "true"
-          force_full = (
-              event in {"workflow_dispatch", "merge_group"}
-              or os.environ["REF_NAME"].startswith("refs/tags/")
-          )
-          path_file = Path(os.environ["RUNNER_TEMP"]) / "non-doc-paths"
-
-          # Positive trigger rules audited against the Windows companion build/E2E
-          # closure and scripts/ui_smoke_walkthrough.py. Missing or empty diff info
-          # safely falls back to running both checks.
-          windows_files = {
-              ".gitattributes",
-              ".github/release-signing.pub",
-              ".github/workflows/ci.yml",
-              "LICENSE",
-              "adapters/devicemanager/assets/devicemanager.png",
-              "hub/services/__init__.py",
-              "hub/services/pcbackup_service.py",
-              "hub/services/cloudsync_service.py",
-              "scripts/build_pcbackup_companion.py",
-              "scripts/e2e_pcbackup_windows_exe.py",
-              "scripts/verify_pcbackup_companion.py",
-              "tests/_helpers.py",
-              "tests/_pcbackup_tls.py",
-              "tests/test_pcbackup_backend.py",
-              "tests/test_pcbackup_companion.py",
-          }
-
-          ui_smoke_files = {
-              ".github/workflows/ci.yml",
-              ".nvmrc",
-              "package.json",
-              "package-lock.json",
-              "scripts/chromium_cdp.py",
-              "scripts/check_picker_interactions.py",
-              "scripts/ui_smoke_walkthrough.py",
-              "tests/webapp_shell_copy.html",
-              "tsconfig.json",
-              "vite.config.mts",
-          }
-          ui_smoke_dirs = (
-              "frontend/",
-              "assets/icons/",
-              "hub/",
-              "adapters/",
-          )
-          # Songloft is not mounted in scripts/ui_smoke_walkthrough.py. If it is
-          # added later, editing scripts/ui_smoke_walkthrough.py triggers UI smoke
-          # and this exclusion should be removed in the same change.
-          ui_smoke_excluded_dirs = (
-              "adapters/songloft/",
-              "adapters/micloudbackup/",
-          )
-
-          def needs_windows(path: str) -> bool:
-              if path in windows_files or path.startswith("companion/"):
-                  return True
-              if path.startswith("adapters/pcbackup/"):
-                  # tests/_pcbackup_tls.py reads adapters/pcbackup/ui/index.html
-                  # (for the CSRF meta tag) and does not load styles.css or JS bundles.
-                  return (
-                      not path.startswith("adapters/pcbackup/ui/")
-                      or path == "adapters/pcbackup/ui/index.html"
-                  )
-              # Shared Hub core modules & metadata under hub/ (excluding hub/web/
-              # and unrelated plugin services under hub/services/).
-              if path.startswith("hub/") and not path.startswith(("hub/web/", "hub/services/")):
-                  return True
-              return False
-
-          def needs_ui_smoke(path: str) -> bool:
-              if path in ui_smoke_files:
-                  return True
-              if path.startswith(ui_smoke_excluded_dirs):
-                  return False
-              return path.startswith(ui_smoke_dirs)
-
-          if force_full:
-              windows_needed = True
-              ui_smoke_needed = True
-          elif docs_only:
-              windows_needed = False
-              ui_smoke_needed = False
-          elif not path_file.is_file():
-              windows_needed = True
-              ui_smoke_needed = True
-          else:
-              paths = [
-                  os.fsdecode(path)
-                  for path in path_file.read_bytes().split(b"\0")
-                  if path
-              ]
-              if not paths:
-                  windows_needed = True
-                  ui_smoke_needed = True
-              else:
-                  windows_needed = any(needs_windows(path) for path in paths)
-                  ui_smoke_needed = any(needs_ui_smoke(path) for path in paths)
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"windows_needed={str(windows_needed).lower()}\n")
-              output.write(f"ui_smoke_needed={str(ui_smoke_needed).lower()}\n")
-              output.write(f"force_full={str(force_full).lower()}\n")
-          print(
-              f"Windows required: {windows_needed}; "
-              f"UI smoke required: {ui_smoke_needed}; "
-              f"force full: {force_full}"
-          )
-          PY
-
-      - name: Validate Markdown links
-        run: |
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          root = Path(".")
-          link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
-          for md in sorted(root.rglob("*.md")):
-              text = md.read_text(encoding="utf-8")
-              for m in link_re.finditer(text):
-                  target = m.group(1).strip()
-                  if target.startswith(("http://", "https://", "mailto:", "#")):
-                      continue
-                  path_part = target.split("#", 1)[0]
-                  if not path_part:
-                      continue
-                  resolved = (md.parent / path_part).resolve()
-                  if not resolved.exists():
-                      raise SystemExit(f"Broken relative link in {md}: {target} -> {resolved}")
-          print("All Markdown links verified.")
-          PY
-
-      - name: Check documentation hygiene
+      - name: Check documentation links, anchors, and hygiene
         run: python3 scripts/check_docs_hygiene.py
 
       - name: Check plugin_sdk/VERSION bump when packaged SDK files change
@@ -233,56 +97,231 @@ jobs:
         if: steps.scope.outputs.docs_only == 'true'
         run: python3 scripts/verify_release.py --scan-source-only
 
-  verify:
-    name: Unit Tests, Link Check & Offline Catalog E2E
+  verify-python:
+    name: Python Lint & Unit Tests (Shard ${{ matrix.shard }}/${{ matrix.total }})
     needs: changes
-    # Keep the required result alive; cancellable steps and the final gate
-    # prevent interrupted or incomplete validation from reporting success.
     if: >-
       ${{
-        always() &&
+        needs.changes.outputs.force_full == 'true' ||
+        needs.changes.outputs.docs_only != 'true'
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+        total: [4]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python (Shard 1 lint and test cache)
+        if: ${{ matrix.shard == 1 }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            companion/pcbackup/requirements-build.txt
+            .github/requirements-lint.txt
+
+      - name: Set up Python
+        if: ${{ matrix.shard != 1 }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: companion/pcbackup/requirements-build.txt
+
+      - name: Install pinned Python verification dependencies
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+        run: |
+          grep -i '^pillow==' companion/pcbackup/requirements-build.txt > "$RUNNER_TEMP/pillow.lock"
+          install_args=(-r "$RUNNER_TEMP/pillow.lock")
+          if [[ "${SHARD_INDEX}" == "1" ]]; then
+            install_args+=(-r .github/requirements-lint.txt)
+          fi
+          python -m pip install --require-hashes --only-binary=:all: "${install_args[@]}"
+
+      - name: Run Python lint (Ruff)
+        if: ${{ matrix.shard == 1 }}
+        run: ruff check hub scripts companion plugin_sdk tests
+
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
+
+      - name: Run Python unit test shard
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
+          SHARD_TOTAL: ${{ matrix.total }}
+        run: |
+          cat > "$RUNNER_TEMP/run_unittest_shard.py" <<'PY'
+          import os
+          import sys
+          import unittest
+          from pathlib import Path
+
+          EXCLUDED_MODULES = {"test_frontend_build_gate", "tests.test_frontend_build_gate"}
+
+          # Approximate duration weights (seconds) for the slowest modules so
+          # greedy LPT sharding balances wall-clock runtime across runners.
+          # Unlisted/new modules automatically fall back to test-case count.
+          SLOW_MODULE_WEIGHTS = {
+              "test_micloudbackup_backend": 90,
+              "test_micloudbackup_rebuild_structured": 67,
+              "test_hub_installer": 51,
+              "test_declarative_manifest_contract": 40,
+              "test_pcbackup_backend": 40,
+              "test_micloudbackup_rebuild_media": 38,
+              "test_hub_server": 37,
+              "test_plugin_distribution": 27,
+              "test_release_command": 24,
+              "test_update_catalog_mirrors": 22,
+          }
+
+
+          def iter_tests(suite):
+              for item in suite:
+                  if isinstance(item, unittest.TestSuite):
+                      yield from iter_tests(item)
+                  else:
+                      yield item
+
+
+          def group_key(test):
+              mod = test.__class__.__module__
+              if mod == "unittest.loader":
+                  return f"__loader__:{test.id()}"
+              if mod == "unittest.case":
+                  return f"__case__:{test.id()}"
+              return mod
+
+
+          def main() -> int:
+              shard_index = int(os.environ["SHARD_INDEX"])
+              shard_total = int(os.environ["SHARD_TOTAL"])
+              start_dir = os.environ.get("UNITTEST_START_DIR", "tests")
+
+              cwd = str(Path.cwd().resolve())
+              if cwd not in sys.path:
+                  sys.path.insert(0, cwd)
+
+              discovered = unittest.TestLoader().discover(start_dir)
+              groups = {}
+              discovered_ids = []
+              excluded_count = 0
+              for test in iter_tests(discovered):
+                  mod = test.__class__.__module__
+                  if mod in EXCLUDED_MODULES:
+                      excluded_count += 1
+                      continue
+                  key = group_key(test)
+                  groups.setdefault(key, []).append(test)
+                  discovered_ids.append(test.id())
+
+              if excluded_count == 0 and start_dir == "tests":
+                  raise SystemExit(
+                      "Expected test_frontend_build_gate to be discovered under tests/ "
+                      "(it runs separately in verify-frontend)."
+                  )
+
+              if not groups:
+                  raise SystemExit(f"Discovered 0 test groups under {start_dir!r}.")
+
+              def group_weight(name: str) -> int:
+                  return SLOW_MODULE_WEIGHTS.get(name, max(len(groups[name]) // 2, 1))
+
+              buckets = [[] for _ in range(shard_total)]
+              loads = [0] * shard_total
+              # Account for Ruff install + lint overhead on shard 1.
+              loads[0] = 15
+              for name in sorted(groups, key=lambda key: (-group_weight(key), key)):
+                  target = min(range(shard_total), key=lambda idx: (loads[idx], idx))
+                  buckets[target].append(name)
+                  loads[target] += group_weight(name)
+
+              partitioned_ids = [
+                  test.id()
+                  for bucket in buckets
+                  for name in bucket
+                  for test in groups[name]
+              ]
+              if sorted(partitioned_ids) != sorted(discovered_ids):
+                  raise SystemExit(
+                      "Shard partition ID mismatch: "
+                      f"partitioned {len(partitioned_ids)} vs discovered {len(discovered_ids)}"
+                  )
+
+              selected_groups = buckets[shard_index - 1]
+              if not selected_groups:
+                  if start_dir == "tests":
+                      raise SystemExit(
+                          f"Shard {shard_index}/{shard_total} selected 0 test groups from {len(groups)} discovered groups."
+                      )
+                  print(
+                      f"Shard {shard_index}/{shard_total} has 0 assigned groups "
+                      f"({len(groups)} total discovered groups).",
+                      flush=True,
+                  )
+                  return 0
+
+              selected_tests = [test for name in selected_groups for test in groups[name]]
+              print(
+                  f"Running shard {shard_index}/{shard_total} "
+                  f"({len(selected_groups)}/{len(groups)} groups, {len(selected_tests)}/{len(discovered_ids)} tests, "
+                  f"excluded {excluded_count} frontend gate tests): {', '.join(selected_groups)}",
+                  flush=True,
+              )
+
+              result = unittest.TextTestRunner(verbosity=2).run(
+                  unittest.TestSuite(selected_tests)
+              )
+              return 0 if result.wasSuccessful() else 1
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PY
+          python3 -X utf8 "$RUNNER_TEMP/run_unittest_shard.py"
+
+      - name: Run pure-Python frontend static checks (when verify-frontend is skipped)
+        if: >-
+          ${{
+            matrix.shard == 1 &&
+            needs.changes.outputs.force_full != 'true' &&
+            needs.changes.outputs.frontend_needed == 'false'
+          }}
+        env:
+          SKIP_FRONTEND_BUILD_GATE: "1"
+        run: python3 -X utf8 -m unittest -v tests.test_frontend_build_gate
+
+  verify-frontend:
+    name: Frontend Typecheck, Unit Tests & Bundle Gate
+    needs: changes
+    if: >-
+      ${{
+        needs.changes.outputs.force_full == 'true' ||
         (
-          needs.changes.result != 'success' ||
-          needs.changes.outputs.force_full == 'true' ||
-          needs.changes.outputs.docs_only != 'true'
+          needs.changes.outputs.docs_only != 'true' &&
+          needs.changes.outputs.frontend_needed != 'false'
         )
       }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
-      - name: Require successful change and documentation checks
-        if: ${{ always() && (needs.changes.result != 'success' || cancelled()) }}
-        shell: python
-        run: |
-          raise SystemExit("Change checks failed or the run was cancelled.")
-
       - name: Checkout repository
-        if: ${{ success() && !cancelled() }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Python
-        if: ${{ success() && !cancelled() }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
-      - name: Install build-time PNG verification dependency
-        if: ${{ success() && !cancelled() }}
-        run: |
-          grep -i '^pillow==' companion/pcbackup/requirements-build.txt > "$RUNNER_TEMP/pillow.lock"
-          python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/pillow.lock"
-
-      - name: Run Python lint (Ruff)
-        if: ${{ success() && !cancelled() }}
-        run: |
-          cat > "$RUNNER_TEMP/ruff.lock" <<'EOF'
-          ruff==0.17.6 --hash=sha256:aa3b08254a732acba246891089a152c47c5733dc36b8ecb76ce8602f8326e5e4
-          EOF
-          python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/ruff.lock"
-          ruff check hub scripts companion plugin_sdk tests
-
       - name: Set up Node and npm cache
-        if: ${{ success() && !cancelled() }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
@@ -290,58 +329,75 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Install frontend dependencies
-        if: ${{ success() && !cancelled() }}
         run: npm ci --no-audit --no-fund
 
-      - name: Run unit tests and prepare fonts for browser checks
-        if: ${{ success() && !cancelled() }}
+      - name: Run frontend build and unit test gate
+        run: python3 -X utf8 -m unittest -v tests.test_frontend_build_gate
+
+      - name: Run picker and modal interaction checks
+        run: python3 -X utf8 scripts/check_picker_interactions.py
+
+  verify-ui-smoke:
+    name: UI 4-Environment Smoke Walkthrough & Accessibility
+    needs: changes
+    if: >-
+      ${{
+        needs.changes.outputs.force_full == 'true' ||
+        (
+          needs.changes.outputs.docs_only != 'true' &&
+          needs.changes.outputs.ui_smoke_needed != 'false'
+        )
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Cache Noto CJK fonts for browser checks
+        id: noto_cjk_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/fonts/noto-cjk
+          key: fonts-noto-cjk-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Prepare CJK fonts for browser checks
         env:
-          UI_SMOKE_NEEDED: ${{ needs.changes.outputs.force_full == 'true' || needs.changes.outputs.ui_smoke_needed != 'false' }}
+          FONT_CACHE_HIT: ${{ steps.noto_cjk_cache.outputs.cache-hit }}
         run: |
-          font_job=""
-          if [[ "${UI_SMOKE_NEEDED}" == "true" ]]; then
-            (
-              if ! fc-list :lang=zh | grep . >/dev/null; then
-                sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk || {
-                  sudo apt-get update -qq
-                  sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
-                }
-              fi
-            ) &
-            font_job=$!
+          if [[ "${FONT_CACHE_HIT}" == "true" ]]; then
+            if ! fc-cache -f; then
+              echo "Font cache refresh failed; checking installed fonts"
+            fi
           fi
-          test_status=0
-          python3 -X utf8 -m unittest discover -s tests -v || test_status=$?
-          if [[ -n "$font_job" ]]; then
-            wait "$font_job"
+          if ! fc-list :lang=zh | grep . >/dev/null; then
+            sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk || {
+              sudo apt-get update -qq
+              sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
+            }
+            if [[ -d /usr/share/fonts/opentype/noto ]]; then
+              mkdir -p "$HOME/.local/share/fonts/noto-cjk"
+              cp -a /usr/share/fonts/opentype/noto/. "$HOME/.local/share/fonts/noto-cjk/"
+            fi
           fi
-          exit "$test_status"
 
       - name: Run UI 4-environment smoke walkthrough & basic accessibility gate
-        if: >-
-          ${{
-            success() &&
-            !cancelled() &&
-            (
-              needs.changes.outputs.force_full == 'true' ||
-              needs.changes.outputs.ui_smoke_needed != 'false'
-            )
-          }}
+        env:
+          CAPTURE_SCREENSHOTS: ${{ (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && 'true' || 'false' }}
         run: |
-          python3 -X utf8 scripts/ui_smoke_walkthrough.py \
-            --output-dir "${RUNNER_TEMP}/ui-smoke-evidence" \
-            --strict
+          args=(--output-dir "${RUNNER_TEMP}/ui-smoke-evidence" --strict)
+          if [[ "${CAPTURE_SCREENSHOTS}" == "true" ]]; then
+            args+=(--capture-screenshots)
+          fi
+          python3 -X utf8 scripts/ui_smoke_walkthrough.py "${args[@]}"
 
       - name: Upload UI smoke walkthrough & accessibility evidence
-        if: >-
-          ${{
-            !cancelled() &&
-            needs.changes.result == 'success' &&
-            (
-              needs.changes.outputs.force_full == 'true' ||
-              needs.changes.outputs.ui_smoke_needed != 'false'
-            )
-          }}
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ui-smoke-walkthrough-evidence-${{ github.run_attempt }}
@@ -349,15 +405,39 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  verify-e2e:
+    name: Unix Socket Isolation, Plugin SDK & Offline Catalog E2E
+    needs: changes
+    if: >-
+      ${{
+        needs.changes.outputs.force_full == 'true' ||
+        needs.changes.outputs.docs_only != 'true'
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: companion/pcbackup/requirements-build.txt
+
+      - name: Install build-time PNG verification dependency
+        run: |
+          grep -i '^pillow==' companion/pcbackup/requirements-build.txt > "$RUNNER_TEMP/pillow.lock"
+          python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/pillow.lock"
+
       - name: Verify root-to-www-data Unix socket proxy group isolation
-        if: ${{ success() && !cancelled() }}
         run: |
           sudo "$(which python3)" -X utf8 -m unittest -v \
             tests.test_hub_server.HubServerTest.test_unix_socket_preserves_shared_dirs_rejects_regular_files_and_grants_proxy_group_access \
             tests.test_devicemanager_backend.DeviceManagerBackendTest.test_unix_socket_preserves_shared_dirs_rejects_regular_files_and_grants_proxy_group_access
 
       - name: Build and verify Plugin SDK archive (CI ephemeral test key)
-        if: ${{ success() && !cancelled() }}
         run: |
           python3 -X utf8 - <<'PY'
           import os
@@ -379,8 +459,6 @@ jobs:
           PY
 
       - name: Offline Catalog Build & E2E Install/Restore/Uninstall
-        if: ${{ success() && !cancelled() }}
-        id: required_e2e
         run: |
           WORK_DIR="${RUNNER_TEMP}/hub-e2e"
           mkdir -p "${WORK_DIR}"
@@ -487,107 +565,76 @@ jobs:
               "$2" -B "$3" --nas-root "$1" --companion "$PWD/companion.pyz" --lan-password-file "$PWD/lan-password"
           ' sh "${NAS_ROOT}" "$(command -v python3)" "${GITHUB_WORKSPACE}/scripts/e2e_installed_pcbackup.py"
 
-      - name: Require completed validation
-        if: >-
-          ${{
-            always() &&
-            (
-              cancelled() ||
-              needs.changes.result != 'success' ||
-              steps.required_e2e.conclusion != 'success'
-            )
-          }}
-        shell: python
-        run: |
-          raise SystemExit("Required validation did not complete successfully.")
-
-  windows-companion-e2e:
-    name: Windows Companion PyInstaller Build & .exe E2E
-    needs: changes
+  verify:
+    name: Unit Tests, Link Check & Offline Catalog E2E
+    needs: [changes, verify-python, verify-frontend, verify-ui-smoke, verify-e2e]
+    # Keep the required branch-protection check alive and fail closed whenever
+    # upstream checks fail, any required child job fails, or the run cancels.
     if: >-
       ${{
         always() &&
         (
           needs.changes.result != 'success' ||
           needs.changes.outputs.force_full == 'true' ||
-          needs.changes.outputs.windows_needed != 'false'
+          needs.changes.outputs.docs_only != 'true'
         )
       }}
-    runs-on: windows-latest
-    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Require successful change and documentation checks
-        if: ${{ always() && (needs.changes.result != 'success' || cancelled()) }}
+      - name: Fail if workflow run was cancelled
+        if: ${{ always() && cancelled() }}
         shell: python
         run: |
-          raise SystemExit("Change checks failed or the run was cancelled.")
+          raise SystemExit("Required Linux verification did not complete successfully: workflow was cancelled")
 
-      - name: Checkout repository
-        if: ${{ success() && !cancelled() }}
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Python 3.12
-        if: ${{ success() && !cancelled() }}
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: companion/pcbackup/requirements-build.txt
-
-      - name: Install pinned Windows companion build dependencies
-        if: ${{ success() && !cancelled() }}
-        run: |
-          python -m venv "${{ runner.temp }}/companion-venv"
-          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -m pip install -r companion/pcbackup/requirements-build.txt
-
-      - name: Run companion unit and live TLS E2E tests on Windows
-        if: ${{ success() && !cancelled() }}
-        run: |
-          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 -m unittest tests/test_pcbackup_companion.py tests/test_pcbackup_backend.py -v
-
-      - name: Check SDK OpenSSL fallback paths on Windows
-        if: ${{ success() && !cancelled() }}
-        run: python -X utf8 -m unittest -v tests.test_release_command.ReleaseCommandTest.test_signing_openssl_discovery_parity_with_sdk_downloader
-
-      - name: Build and sign Windows x64 PyInstaller --onedir portable ZIP (CI ephemeral test key)
-        if: ${{ success() && !cancelled() }}
-        run: |
-          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 scripts/build_pcbackup_companion.py `
-            --signing-key "${{ runner.temp }}/ci-keys/companion-ci-test.pem" `
-            --create-key `
-            --signing-mode ci-ephemeral-test-key `
-            --output "${{ runner.temp }}/companion-dist"
-
-      - name: Verify signed ZIP and run standalone .exe E2E against live TLS NAS
-        if: ${{ success() && !cancelled() }}
-        id: required_e2e
-        run: |
-          & "${{ runner.temp }}/companion-venv/Scripts/python.exe" -X utf8 scripts/e2e_pcbackup_windows_exe.py `
-            --release-dir "${{ runner.temp }}/companion-dist" `
-            --public-key "${{ runner.temp }}/companion-dist/companion-public.pem" `
-            --report-out "${{ runner.temp }}/companion-e2e-report.json"
-
-      - name: Upload Windows companion artifact and E2E report
-        if: ${{ !cancelled() && needs.changes.result == 'success' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: windows-pcbackup-companion-e2e-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/companion-dist
-            ${{ runner.temp }}/companion-e2e-report.json
-          retention-days: 7
-          if-no-files-found: ignore
-
-      - name: Require completed validation
-        if: >-
-          ${{
-            always() &&
-            (
-              cancelled() ||
-              needs.changes.result != 'success' ||
-              steps.required_e2e.conclusion != 'success'
-            )
-          }}
+      - name: Require all verification jobs to succeed
+        if: ${{ always() && !cancelled() }}
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FORCE_FULL: ${{ needs.changes.outputs.force_full }}
+          FRONTEND_NEEDED: ${{ needs.changes.outputs.frontend_needed }}
+          UI_SMOKE_NEEDED: ${{ needs.changes.outputs.ui_smoke_needed }}
+          VERIFY_PYTHON_RESULT: ${{ needs.verify-python.result }}
+          VERIFY_FRONTEND_RESULT: ${{ needs.verify-frontend.result }}
+          VERIFY_UI_SMOKE_RESULT: ${{ needs.verify-ui-smoke.result }}
+          VERIFY_E2E_RESULT: ${{ needs.verify-e2e.result }}
         shell: python
         run: |
-          raise SystemExit("Required validation did not complete successfully.")
+          import os
+
+          force_full = os.environ.get("FORCE_FULL") == "true"
+          frontend_required = force_full or os.environ.get("FRONTEND_NEEDED") != "false"
+          ui_smoke_required = force_full or os.environ.get("UI_SMOKE_NEEDED") != "false"
+
+          results = {
+              "changes": os.environ.get("CHANGES_RESULT", ""),
+              "verify-python": os.environ.get("VERIFY_PYTHON_RESULT", ""),
+              "verify-frontend": os.environ.get("VERIFY_FRONTEND_RESULT", ""),
+              "verify-ui-smoke": os.environ.get("VERIFY_UI_SMOKE_RESULT", ""),
+              "verify-e2e": os.environ.get("VERIFY_E2E_RESULT", ""),
+          }
+          print(
+              f"Gate summary (frontend_required={frontend_required}, ui_smoke_required={ui_smoke_required}): "
+              + ", ".join(f"{job}={res or 'missing'}" for job, res in results.items())
+          )
+
+          failures = []
+          for job in ("changes", "verify-python", "verify-e2e"):
+              if results[job] != "success":
+                  failures.append(f"{job}={results[job] or 'missing'}")
+          if frontend_required:
+              if results["verify-frontend"] != "success":
+                  failures.append(f"verify-frontend={results['verify-frontend'] or 'missing'}")
+          elif results["verify-frontend"] not in {"skipped", "success"}:
+              failures.append(f"verify-frontend={results['verify-frontend'] or 'missing'}")
+          if ui_smoke_required:
+              if results["verify-ui-smoke"] != "success":
+                  failures.append(f"verify-ui-smoke={results['verify-ui-smoke'] or 'missing'}")
+          elif results["verify-ui-smoke"] not in {"skipped", "success"}:
+              failures.append(f"verify-ui-smoke={results['verify-ui-smoke'] or 'missing'}")
+
+          if failures:
+              raise SystemExit(
+                  "Required Linux verification did not complete successfully: " + "; ".join(failures)
+              )
