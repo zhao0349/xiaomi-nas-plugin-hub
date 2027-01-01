@@ -20,7 +20,8 @@ import tempfile
 import time
 import warnings
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
+from collections.abc import Callable, Iterator
 
 try:
     import fcntl
@@ -1224,7 +1225,7 @@ def deploy_repair(
     resolved_root, isolated_root = _validate_root(root)
     effective_execute_system = False if isolated_root else bool(execute_system)
 
-    preflight = _run_preflight_or_raise(resolved_root, uid)
+    _run_preflight_or_raise(resolved_root, uid)
 
     installed_catalog = _safe_target(resolved_root, CATALOG_POSIX)
     anchor_res = resolve_and_verify_trust_anchor(
