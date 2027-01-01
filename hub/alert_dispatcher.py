@@ -1382,6 +1382,8 @@ class AlertDispatcher:
             self._stop_flag = True
             self._queue_cond.notify_all()
             thread = self._worker_thread
-            self._worker_thread = None
         if thread is not None and thread.is_alive():
             thread.join(timeout=timeout)
+        with self._queue_cond:
+            if self._worker_thread is thread and (thread is None or not thread.is_alive()):
+                self._worker_thread = None

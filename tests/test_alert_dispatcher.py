@@ -543,6 +543,54 @@ class AlertDispatcherUnitTests(unittest.TestCase):
             "https://open.feishu.cn/open-apis/bot/v2/hook/***",
         )
 
+    def test_stop_timeout_keeps_live_worker_and_start_does_not_duplicate(self) -> None:
+        dispatcher = AlertDispatcher(state_file=None)
+        entered = threading.Event()
+        release = threading.Event()
+        second_entered = threading.Event()
+        started_count = 0
+
+        def fake_worker_loop() -> None:
+            nonlocal started_count
+            started_count += 1
+            if started_count == 1:
+                entered.set()
+                release.wait(timeout=5.0)
+            else:
+                second_entered.set()
+
+        with patch.object(dispatcher, "_worker_loop", side_effect=fake_worker_loop):
+            dispatcher.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            first_worker = dispatcher._worker_thread
+            self.assertIsNotNone(first_worker)
+            assert first_worker is not None
+            self.assertTrue(first_worker.is_alive())
+            self.assertEqual(started_count, 1)
+
+            # Stop times out while worker is still alive: reference must remain intact.
+            dispatcher.stop(timeout=0.02)
+            self.assertTrue(first_worker.is_alive())
+            self.assertIs(dispatcher._worker_thread, first_worker)
+
+            # Calling start() while the old worker is still alive must not spawn a second worker.
+            dispatcher.start()
+            self.assertIs(dispatcher._worker_thread, first_worker)
+            self.assertEqual(started_count, 1)
+
+            # Once the old worker exits, stop() clears the reference and a later start() can spawn a fresh worker.
+            release.set()
+            dispatcher.stop(timeout=2.0)
+            self.assertFalse(first_worker.is_alive())
+            self.assertIsNone(dispatcher._worker_thread)
+
+            dispatcher.start()
+            self.assertTrue(second_entered.wait(timeout=2.0))
+            self.assertEqual(started_count, 2)
+            self.assertIsNot(dispatcher._worker_thread, first_worker)
+            dispatcher.stop(timeout=2.0)
+            self.assertIsNone(dispatcher._worker_thread)
+
 
 class AlertDispatcherHttpAndDiagnosticsTests(unittest.TestCase):
     def test_http_endpoints_auth_csrf_crud_test_and_diagnostics_exclusion(self) -> None:
