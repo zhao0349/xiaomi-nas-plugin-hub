@@ -61,11 +61,15 @@
 | GET `/api/compose/engine` | 无 | `composeEngine`，含 `available, source, version, binaryPath, managedInstalled, managedTrusted, managedDigestTrustSource, managedUntrustedReason, managedRequiresHostPrivilege, canUninstallManaged, managedBinaryPath, defaultRelease` 等 |
 | POST `/api/compose/engine/install` | `{sourceMode?, url?, sha256?, waitTimeoutSec?, confirmHostPrivilege?, confirmedSha256?}`。默认安装可发 `{}`；自定义模式传 `sourceMode:"custom"` 和 HTTPS `url` | `composeEngine, installedVersion, sha256, digestTrustSource, bytes, operationId, operationStatus`，或 202 |
 | POST `/api/compose/engine/uninstall` | `{}` | `removed, composeEngine`。卸载对象是插件管理的引擎 |
-| POST `/api/compose/up` | `{stackName, yaml, waitTimeoutSec?, confirmHostPrivilege?}`。`yaml` 是编排文本，栈名归一为小写，长 2–64 个字符，以字母或数字开头，可含 `-` 和 `_` | `stackName, composeStacks, operationId, operationStatus`，或 202 |
+| GET `/api/compose/stack` | 查询参数 `name`（必填栈名）、`reveal`（可选 `1` 或 `true` 以明文返回密钥类变量，默认脱敏） | `stack, yaml, hasSourceYaml, pendingUpdate, candidateYaml?, env` |
+| POST `/api/compose/up` | `{stackName, yaml, env?, waitTimeoutSec?, confirmHostPrivilege?}`。`yaml` 是编排文本，`env` 可为键值对象或 `{key, value, keepExisting?}[]`；栈名归一为小写，长 2–64 个字符，以字母或数字开头，可含 `-` 和 `_` | `stackName, composeStacks, operationId, operationStatus`，或 202 |
+| POST `/api/compose/action` | `{stackName, action}`，`action` 为 `start / stop / restart`（仅作用于既有容器，不重建已移除容器；清理保留配置后的空栈需通过 `POST /api/compose/up` 重新部署） | `stackName, action, composeStacks, containers` |
+| POST `/api/compose/pull` | `{stackName, waitTimeoutSec?, confirmHostPrivilege?}`。拉取镜像前重新按本栈 `.env` 审计编排配置 | `stackName, composeStacks, operationId, operationStatus`，或 202 |
+| POST `/api/compose/down` | `{stackName, removeConfig?, waitTimeoutSec?}`。仅停止并移除编排容器与网络，绝不传递 `--volumes`；`removeConfig:true` 时额外删除已保存配置与 `.env` | `stackName, removedConfig, composeStacks, operationId, operationStatus`，或 202 |
 
 `composeEngine.source` 依现场探测结果返回 `native_plugin`、`managed_binary`、`external_binary` 或 `missing`，而 `defaultRelease` 给出当前锁定的 `version, url, sha256`。默认安装时，NAS 会在 8 秒窗口内并发试读 GitHub 与 DaoCloud 上同一 ARM64 文件的前 256 KiB，优先选择最快返回有效样本的源，并在下载失败或摘要不符时自动回退至另一候选源；传入自定义 `url` 时则仅从该地址下载。任何来源的完整文件都必须通过架构与 SHA-256 校验。
 
-`composeStacks[]` 列出已有正式配置的编排栈（含 `name, updatedAt` Unix 秒；存在待确认更新时带 `pendingUpdate: true`），`unconfirmedComposeDeployments[]` 则列出 `name, updatedAt, kind`（`create / update`）。一旦部署失败或服务中途重启，应核对这些状态条目与实际容器（尤其是容器已由引擎拉起但正式配置尚未写盘的情况）。
+`composeStacks[]` 列出已有正式配置的编排栈（含 `name, updatedAt` Unix 秒、`status` 为 `running / partial / stopped / empty`、`serviceCount, runningCount, totalCount, hasEnv, envCount, containers[]`；存在待确认更新时带 `pendingUpdate: true`），`unconfirmedComposeDeployments[]` 则列出 `name, updatedAt, kind`（`create / update`）。部署时后端会保留用户原始模板 `compose.source.yaml` 与仅本栈可见的 `0600` 权限 `.env` 文件，并在安全审计前严格按本栈 `.env` 展开 `${VAR}`、`${VAR:-default}` 与 `${VAR-default}`（拒绝未定义变量、宿主机环境读取、裸 `$VAR` 及外部 `env_file`），随后将展开后的字面量 `$` 转义为 `$$` 写入规范化 `compose.yaml`。一旦部署失败或服务中途重启，应核对这些状态条目与实际容器（尤其是容器已由引擎拉起但正式配置尚未写盘的情况）。
 
 ## 耗时任务与历史
 
@@ -74,7 +78,7 @@
 | GET `/api/operations?id=<operationId>` | 单个任务的字段位于 JSON 顶层。成功详情可含 `result`，失败或中断含 `errorCode, error`，可带 `errorStatus` 及权限确认详情 | 提交得到 202，或冲突响应给出 `activeOperation` 时，按该 ID 跟踪到终态 |
 | GET `/api/operations` | `operations[]`，按新到旧列出后端保留的任务摘要 | 查看历史。运行时最多保留 64 条已结束任务，活动任务单独保留 |
 
-`pull_image`、`container_upgrade`、`compose_up` 与 `compose_engine_install` 均支持以 `waitTimeoutSec` 指定本次 HTTP 同步等待上限（`0` 表示立即异步返回）：若任务在窗口内结束则直接返回结果或错误，超时未完则返回 `202 {ok:true, accepted:true, operationId, operationStatus, …}` 表示已受理；若提交前撞上同资源互斥锁，则会返回 `429`，若响应包含 `activeOperation.operationId`，可用该 ID 继续跟踪已有任务。
+`pull_image`、`container_upgrade`、`compose_up`、`compose_pull`、`compose_down` 与 `compose_engine_install` 均支持以 `waitTimeoutSec` 指定本次 HTTP 同步等待上限（`0` 表示立即异步返回）：若任务在窗口内结束则直接返回结果或错误，超时未完则返回 `202 {ok:true, accepted:true, operationId, operationStatus, …}` 表示已受理；若提交前撞上同资源互斥锁，则会返回 `429`，若响应包含 `activeOperation.operationId`，可用该 ID 继续跟踪已有任务。
 
 任务快照字段包括 `operationId, kind, target, resourceKey, title, operationStatus, stage, progressMode, percent, detail, startedAtMs, updatedAtMs, finishedAtMs`，其中 `queued / running` 为进行态，`succeeded / failed / interrupted` 为终态（`progressMode: "indeterminate"` 时 `percent` 为 `null`）。读取失败任务详情时 HTTP 状态码仍为 200，调用方应以 `operationStatus` 判断业务成败。
 
