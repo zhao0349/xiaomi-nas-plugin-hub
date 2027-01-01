@@ -18,6 +18,7 @@
   },
   "vendorModules": [
     "hub/log_utils.py",
+    "hub/http_delivery.py",
     "hub/security.py",
     "hub/services/cloudsync_service.py"
   ],
@@ -28,6 +29,35 @@
   "nginx": "xiaomi-115-sync.conf",
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
+  "bridge": {
+    "socketPath": "/run/xiaomi-115-sync/http.sock",
+    "sessionHeader": "X-115sync-Session",
+    "sessionCookie": "xiaomi_115sync_session",
+    "projectionKey": "xmhub115sync",
+    "projectionId": 11107
+  },
+  "lifecycle": {
+    "bootRestoreBefore": true,
+    "cleanTargets": {
+      "config": [
+        "/data/backup/plugins/115sync/state"
+      ],
+      "all": []
+    },
+    "watermarkResetScope": "config"
+  },
+  "diagnostics": {
+    "unit": "xiaomi-115-sync.service",
+    "persistentLog": true
+  },
+  "logging": {
+    "persistent": true
+  },
+  "verification": {
+    "forbiddenRuntimeFiles": [
+      "cloudsync-state.json"
+    ]
+  },
   "registry": {
     "icon": "/icon/115-sync.icon?v=0.1.14",
     "frontend": {

@@ -14,6 +14,7 @@ import contextlib
 import errno
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import mimetypes
@@ -32,7 +33,8 @@ from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterator
+from typing import Any
+from collections.abc import Callable, Iterator
 from urllib.parse import unquote, urlparse
 
 try:
@@ -46,6 +48,8 @@ try:
     from . import log_utils
 except ImportError:  # pragma: no cover - optional when hub/security.py is isolated
     log_utils = None  # type: ignore[assignment]
+
+from . import http_delivery
 
 
 DEFAULT_CSP = (
@@ -96,6 +100,68 @@ FORBIDDEN_SYSTEM_PREFIXES = (
     "/data/plugin",
 )
 SAFE_SUBFOLDER_NAME_RE = re.compile(r'^[^/\x00-\x1f\x7f\\<>:"|?*]{1,120}$')
+IPV4_THIS_NETWORK = ipaddress.IPv4Network("0.0.0.0/8")
+IPV6_COMPAT_NETWORK = ipaddress.IPv6Network("::/96")
+IPV6_LOCAL_NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+
+def unwrap_ip_addresses(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Return an IP address along with any IPv4 addresses embedded in IPv6 transition formats."""
+    out: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            out.append(ip_obj.ipv4_mapped)
+        if ip_obj.sixtofour is not None:
+            out.append(ip_obj.sixtofour)
+        if ip_obj.teredo is not None:
+            out.append(ip_obj.teredo[0])
+            out.append(ip_obj.teredo[1])
+        ip_int = int(ip_obj)
+        if (ip_int >> 32) == 0xFFFF_0000:
+            out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
+        if (ip_int >> 32) == 0x0064FF9B_00000000_00000000:
+            out.append(ipaddress.IPv4Address(ip_int & 0xFFFFFFFF))
+    return out
+
+
+def is_forbidden_ssrf_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private: bool = False,
+) -> bool:
+    """Return True if an IP address is disallowed for outbound SSRF-protected requests.
+
+    Strict mode (``allow_private=False``) rejects non-global, loopback, private,
+    link-local, unspecified, multicast, reserved, site-local, and reserved
+    compatibility/NAT64 ranges.
+
+    Permissive mode (``allow_private=True``) omits ``is_global``, ``is_private``,
+    ``is_reserved``, and ``is_site_local`` checks so LAN targets remain reachable
+    while loopback, unspecified, link-local, multicast, and reserved compatibility
+    ranges stay blocked.
+    """
+    if (
+        ip_obj.is_loopback
+        or ip_obj.is_unspecified
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in IPV4_THIS_NETWORK)
+        or (
+            isinstance(ip_obj, ipaddress.IPv6Address)
+            and (ip_obj in IPV6_COMPAT_NETWORK or ip_obj in IPV6_LOCAL_NAT64_NETWORK)
+        )
+    ):
+        return True
+    if allow_private:
+        return False
+    return bool(
+        not ip_obj.is_global
+        or ip_obj.is_private
+        or ip_obj.is_reserved
+        or getattr(ip_obj, "is_site_local", False)
+    )
 
 
 def validate_http_header_part(value: str, *, label: str = "header") -> str:
@@ -2399,6 +2465,7 @@ class ZeroTrustPluginHTTPServer(ThreadingHTTPServer):
         self._last_user_activity_at: float | None = None
         self._bound_unix_socket = False
         self._bound_socket_identity: tuple[int, int] | None = None
+        self.static_asset_cache = http_delivery.StaticAssetCache()
         self._route_re = re.compile(
             r"^(?P<prefix>/plugin/(?P<user>[^/]+)/" + re.escape(self.ui_key) + r")(?P<subpath>/.*)?$"
         )
@@ -2625,68 +2692,17 @@ def check_mutation_origin_headers(
     return (not sec) or (sec in ("same-origin", "none", "cross-site"))
 
 
-class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
-    """Base HTTP handler enforcing single-owner auth, CSRF, schema checks, and error sanitization."""
-
-    server_version = "XiaomiNASFirstPartyPlugin/1.0"
-    max_json_body_bytes = 16384
-
-    @property
-    def zt_server(self) -> ZeroTrustPluginHTTPServer:
-        return self.server  # type: ignore[return-value]
+class ZeroTrustHttpHandlerMixin:
+    """Shared HTTP transport and zero-trust request validation helpers for Hub and plugin handlers."""
 
     def address_string(self) -> str:
-        if isinstance(self.client_address, tuple) and self.client_address:
-            return str(self.client_address[0])
+        addr = getattr(self, "client_address", None)
+        if isinstance(addr, tuple) and addr:
+            return str(addr[0])
         return "unix"
 
     def log_message(self, format_str: str, *args: Any) -> None:
         return
-
-    def parse_route(self) -> tuple[str, str, str | None]:
-        try:
-            parsed = urlparse(self.path).path or "/"
-        except ValueError:
-            return "", "/", None
-        m = self.zt_server._route_re.match(parsed)
-        if not m:
-            return "", parsed, None
-        return m.group("prefix"), m.group("subpath") or "/", m.group("user")
-
-    def _content_security_policy(self, content_type: str) -> str:
-        return DEFAULT_CSP
-
-    def _send_bytes(
-        self,
-        status: int,
-        payload: bytes,
-        content_type: str,
-        extra_headers: dict[str, str] | None = None,
-    ) -> None:
-        safe_content_type = validate_http_header_part(content_type, label="Content-Type")
-        safe_extra = [
-            (
-                validate_http_header_part(k, label="header name"),
-                validate_http_header_part(v, label="header value"),
-            )
-            for k, v in (extra_headers or {}).items()
-        ]
-        self.send_response(status)
-        self.send_header("Content-Type", safe_content_type)
-        self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("X-Frame-Options", "SAMEORIGIN")
-        self.send_header("Content-Security-Policy", self._content_security_policy(safe_content_type))
-        for k, v in safe_extra:
-            if k.lower() == "access-control-allow-origin" and v.strip() == "*":
-                raise RuntimeError("Wildcard Access-Control-Allow-Origin is prohibited")
-            self.send_header(k, v)
-        try:
-            self.end_headers()
-            self.wfile.write(payload)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            self.close_connection = True
 
     def _logger(self) -> logging.Logger | None:
         return getattr(getattr(self, "server", None), "logger", None)
@@ -2710,10 +2726,10 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 error_code=payload.get("errorCode"),
             )
         body = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        self._send_bytes(status, body, "application/json; charset=utf-8", extra_headers)
+        self._send_bytes(status, body, "application/json; charset=utf-8", extra_headers)  # type: ignore[attr-defined]
 
     def _header_values(self, name: str) -> list[str]:
-        hdrs = self.headers
+        hdrs = self.headers  # type: ignore[attr-defined]
         if hasattr(hdrs, "get_all"):
             return [str(v) for v in (hdrs.get_all(name) or [])]
         val = hdrs.get(name)
@@ -2747,7 +2763,7 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
             drained = read_stream_with_deadline(
-                self.rfile,
+                self.rfile,  # type: ignore[attr-defined]
                 getattr(self, "connection", None),
                 length,
                 timeout_sec=0.5,
@@ -2758,7 +2774,185 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _sign_text(self, text: str) -> str:
-        return hmac.new(self.zt_server.secret_key, text.encode("ascii"), hashlib.sha256).hexdigest()
+        srv: Any = self.server  # type: ignore[attr-defined]
+        return hmac.new(srv.secret_key, text.encode("ascii"), hashlib.sha256).hexdigest()
+
+    def _has_valid_proxy_token(self) -> bool:
+        srv: Any = self.server  # type: ignore[attr-defined]
+        if not srv.trusted_proxy:
+            return False
+        if not srv.proxy_token:
+            return False
+        native_vals = self._header_values("X-Xiaomi-Proxy-Token")
+        if len(native_vals) != 1:
+            return False
+        provided = native_vals[0].strip()
+        return bool(provided) and secrets.compare_digest(
+            provided.encode("utf-8"),
+            str(srv.proxy_token).encode("utf-8"),
+        )
+
+    def _has_valid_mtls_headers(self) -> bool:
+        verify_hdr = (self.headers.get("X-Xiaomi-Client-Verify") or "").strip()  # type: ignore[attr-defined]
+        dn_hdr = (self.headers.get("X-Xiaomi-Client-DN") or "").strip()  # type: ignore[attr-defined]
+        if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
+            return False
+        srv: Any = self.server  # type: ignore[attr-defined]
+        return is_authorized_admin_dn(dn_hdr, srv.user_id, srv.admin_users)
+
+    def _has_mtls_attempt_headers(self) -> bool:
+        raw_verify = self.headers.get("X-Xiaomi-Client-Verify")  # type: ignore[attr-defined]
+        verify_val = (raw_verify or "").strip().upper()
+        raw_dn = self.headers.get("X-Xiaomi-Client-DN")  # type: ignore[attr-defined]
+        return (raw_verify is not None and verify_val not in ("", "NONE")) or (raw_dn is not None)
+
+    def _is_trusted_client(self) -> bool:
+        if not self._is_matching_route_user():  # type: ignore[attr-defined]
+            return False
+        srv: Any = self.server  # type: ignore[attr-defined]
+        if getattr(srv, "dev", False):
+            return True
+        if not srv.trusted_proxy:
+            return False
+        role_hdr = (self.headers.get("X-Xiaomi-Client-Role") or "").strip().lower()  # type: ignore[attr-defined]
+        if role_hdr and role_hdr not in {"admin", "owner", "root"}:
+            return False
+        raw_account = self.headers.get("X-Xiaomi-Authenticated-User")  # type: ignore[attr-defined]
+        has_mtls_hdrs = self._has_mtls_attempt_headers()
+        if raw_account is not None:
+            if not self._has_valid_cgi_proxy_token():  # type: ignore[attr-defined]
+                return False
+            account = raw_account.strip()
+            if not account or not account_in_admin_users(account, srv.admin_users):
+                return False
+            if has_mtls_hdrs:
+                return self._has_valid_mtls_headers()
+            return True
+        if not self._is_trusted_proxy():  # type: ignore[attr-defined]
+            return False
+        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:  # type: ignore[attr-defined]
+            return False
+        if self.headers.get("X-Xiaomi-Proxy-Token") is not None and not self._has_valid_proxy_token():  # type: ignore[attr-defined]
+            return False
+        return self._has_valid_mtls_headers()
+
+    def _has_conflicting_client_identity(self) -> bool:
+        if not self._is_matching_route_user():  # type: ignore[attr-defined]
+            return True
+        srv: Any = getattr(self, "server", None)
+        if getattr(srv, "dev", False):
+            return False
+        has_proxy_hdr = (
+            self.headers.get("X-Xiaomi-Proxy-Token") is not None  # type: ignore[attr-defined]
+            or self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None  # type: ignore[attr-defined]
+        )
+        has_account_hdr = self.headers.get("X-Xiaomi-Authenticated-User") is not None  # type: ignore[attr-defined]
+        has_role_hdr = self.headers.get("X-Xiaomi-Client-Role") is not None  # type: ignore[attr-defined]
+        has_mtls_hdrs = self._has_mtls_attempt_headers()
+        if not self._is_trusted_proxy():  # type: ignore[attr-defined]
+            return has_proxy_hdr or has_account_hdr or has_role_hdr or has_mtls_hdrs
+        if has_proxy_hdr or has_account_hdr or has_role_hdr or has_mtls_hdrs:
+            return not self._is_trusted_client()
+        return False
+
+    def _check_same_origin_mutation_headers(self) -> bool:
+        srv = getattr(self, "server", None)
+        return check_mutation_origin_headers(
+            self._header_values("Origin"),
+            self._header_values("Host"),
+            self.headers.get("Sec-Fetch-Site", ""),  # type: ignore[attr-defined]
+            allow_app_host_origin=(
+                srv is not None and self._current_entrypoint_channel() == "app_proxy"  # type: ignore[attr-defined]
+            ),
+        )
+
+    _check_same_origin_headers = _check_same_origin_mutation_headers
+
+    def _effective_client_ip(self) -> str:
+        srv = getattr(self, "server", None)
+        if (
+            srv is not None
+            and not getattr(srv, "dev", False)
+            and self._is_trusted_proxy()  # type: ignore[attr-defined]
+            and not self._has_conflicting_client_identity()
+        ):
+            forwarded = self.headers.get("X-Real-IP", "").strip()  # type: ignore[attr-defined]
+            if forwarded:
+                return forwarded
+        return self.address_string()
+
+
+class ZeroTrustPluginRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
+    """Base HTTP handler enforcing single-owner auth, CSRF, schema checks, and error sanitization."""
+
+    server_version = "XiaomiNASFirstPartyPlugin/1.0"
+    max_json_body_bytes = 16384
+
+    @property
+    def zt_server(self) -> ZeroTrustPluginHTTPServer:
+        return self.server  # type: ignore[return-value]
+
+    def parse_route(self) -> tuple[str, str, str | None]:
+        try:
+            parsed = urlparse(self.path).path or "/"
+        except ValueError:
+            return "", "/", None
+        m = self.zt_server._route_re.match(parsed)
+        if not m:
+            return "", parsed, None
+        return m.group("prefix"), m.group("subpath") or "/", m.group("user")
+
+    def _content_security_policy(self, content_type: str) -> str:
+        return DEFAULT_CSP
+
+    def _send_bytes(
+        self,
+        status: int,
+        payload: bytes,
+        content_type: str,
+        extra_headers: dict[str, str] | None = None,
+        *,
+        precompressed_gzip: bytes | None = None,
+    ) -> None:
+        safe_content_type = validate_http_header_part(content_type, label="Content-Type")
+        body_bytes, effective_extra = http_delivery.negotiate_payload_delivery(
+            int(status),
+            payload,
+            safe_content_type,
+            extra_headers,
+            http_delivery.handler_header_values(self, "Accept-Encoding"),
+            precompressed_gzip=precompressed_gzip,
+        )
+        safe_extra = [
+            (
+                validate_http_header_part(k, label="header name"),
+                validate_http_header_part(v, label="header value"),
+            )
+            for k, v in effective_extra.items()
+        ]
+        has_cache_control = any(k.lower() == "cache-control" for k, _ in safe_extra)
+        status_int = int(status)
+        bodyless_status = status_int in (204, 304)
+        is_head = getattr(self, "command", "GET") == "HEAD"
+        self.send_response(status)
+        self.send_header("Content-Type", safe_content_type)
+        if not bodyless_status:
+            self.send_header("Content-Length", str(len(body_bytes)))
+        if not has_cache_control:
+            self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Content-Security-Policy", self._content_security_policy(safe_content_type))
+        for k, v in safe_extra:
+            if k.lower() == "access-control-allow-origin" and v.strip() == "*":
+                raise RuntimeError("Wildcard Access-Control-Allow-Origin is prohibited")
+            self.send_header(k, v)
+        try:
+            self.end_headers()
+            if not bodyless_status and not is_head:
+                self.wfile.write(body_bytes)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def _current_entrypoint_channel(self) -> str:
         if self.zt_server.dev:
@@ -2795,20 +2989,6 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             return False
         return account_in_admin_users(self.zt_server.user_id, self.zt_server.admin_users)
 
-    def _has_valid_proxy_token(self) -> bool:
-        if not self.zt_server.trusted_proxy:
-            return False
-        if not self.zt_server.proxy_token:
-            return False
-        native_vals = self._header_values("X-Xiaomi-Proxy-Token")
-        if len(native_vals) != 1:
-            return False
-        provided = native_vals[0].strip()
-        return bool(provided) and secrets.compare_digest(
-            provided.encode("utf-8"),
-            str(self.zt_server.proxy_token).encode("utf-8"),
-        )
-
     def _has_valid_cgi_proxy_token(self) -> bool:
         if not self.zt_server.trusted_proxy:
             return False
@@ -2837,66 +3017,6 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         if self.zt_server.proxy_token:
             return self._has_valid_proxy_token()
         return True
-
-    def _has_valid_mtls_headers(self) -> bool:
-        verify_hdr = (self.headers.get("X-Xiaomi-Client-Verify") or "").strip()
-        dn_hdr = (self.headers.get("X-Xiaomi-Client-DN") or "").strip()
-        if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
-            return False
-        return is_authorized_admin_dn(dn_hdr, self.zt_server.user_id, self.zt_server.admin_users)
-
-    def _has_mtls_attempt_headers(self) -> bool:
-        raw_verify = self.headers.get("X-Xiaomi-Client-Verify")
-        verify_val = (raw_verify or "").strip().upper()
-        raw_dn = self.headers.get("X-Xiaomi-Client-DN")
-        return (raw_verify is not None and verify_val not in ("", "NONE")) or (raw_dn is not None)
-
-    def _is_trusted_client(self) -> bool:
-        if not self._is_matching_route_user():
-            return False
-        if self.zt_server.dev:
-            return True
-        if not self.zt_server.trusted_proxy:
-            return False
-        role_hdr = (self.headers.get("X-Xiaomi-Client-Role") or "").strip().lower()
-        if role_hdr and role_hdr not in {"admin", "owner", "root"}:
-            return False
-        raw_account = self.headers.get("X-Xiaomi-Authenticated-User")
-        has_mtls_hdrs = self._has_mtls_attempt_headers()
-        if raw_account is not None:
-            if not self._has_valid_cgi_proxy_token():
-                return False
-            account = raw_account.strip()
-            if not account or not account_in_admin_users(account, self.zt_server.admin_users):
-                return False
-            if has_mtls_hdrs:
-                return self._has_valid_mtls_headers()
-            return True
-        if not self._is_trusted_proxy():
-            return False
-        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:
-            return False
-        if self.headers.get("X-Xiaomi-Proxy-Token") is not None and not self._has_valid_proxy_token():
-            return False
-        return self._has_valid_mtls_headers()
-
-    def _has_conflicting_client_identity(self) -> bool:
-        if not self._is_matching_route_user():
-            return True
-        if self.zt_server.dev:
-            return False
-        has_proxy_hdr = (
-            self.headers.get("X-Xiaomi-Proxy-Token") is not None
-            or self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None
-        )
-        has_account_hdr = self.headers.get("X-Xiaomi-Authenticated-User") is not None
-        has_role_hdr = self.headers.get("X-Xiaomi-Client-Role") is not None
-        has_mtls_hdrs = self._has_mtls_attempt_headers()
-        if not self._is_trusted_proxy():
-            return has_proxy_hdr or has_account_hdr or has_role_hdr or has_mtls_hdrs
-        if has_proxy_hdr or has_account_hdr or has_role_hdr or has_mtls_hdrs:
-            return not self._is_trusted_client()
-        return False
 
     def _verify_session(self) -> dict[str, Any] | None:
         if self.zt_server.health_only or not self._is_matching_route_user():
@@ -2932,30 +3052,6 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
             "expires": expires,
             "channel": channel,
         }
-
-    def _check_same_origin_mutation_headers(self) -> bool:
-        srv = getattr(self, "server", None)
-        return check_mutation_origin_headers(
-            self._header_values("Origin"),
-            self._header_values("Host"),
-            self.headers.get("Sec-Fetch-Site", ""),
-            allow_app_host_origin=(
-                srv is not None and self._current_entrypoint_channel() == "app_proxy"
-            ),
-        )
-
-    def _effective_client_ip(self) -> str:
-        srv = getattr(self, "server", None)
-        if (
-            srv is not None
-            and not getattr(srv, "dev", False)
-            and self._is_trusted_proxy()
-            and not self._has_conflicting_client_identity()
-        ):
-            forwarded = self.headers.get("X-Real-IP", "").strip()
-            if forwarded:
-                return forwarded
-        return self.address_string()
 
     def _require_auth(
         self,
@@ -3158,16 +3254,36 @@ class ZeroTrustPluginRequestHandler(BaseHTTPRequestHandler):
         if not candidate.is_file():
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
-        suffix = candidate.suffix.lower()
-        if suffix in (".js", ".mjs"):
-            mime = "application/javascript; charset=utf-8"
-        elif suffix == ".css":
-            mime = "text/css; charset=utf-8"
-        elif suffix == ".svg":
-            mime = "image/svg+xml"
-        else:
-            mime = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
-        self._send_bytes(HTTPStatus.OK, candidate.read_bytes(), mime)
+        if not http_delivery.send_static_file(self, candidate):
+            self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+            return
+
+    def do_HEAD(self) -> None:
+        if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
+        try:
+            urlparse(self.path)
+        except ValueError:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "errorCode": "INVALID_URL", "error": "请求路径格式无效"},
+            )
+            return
+        if self.zt_server.health_only:
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放健康检查路径"},
+            )
+            return
+        base_prefix, sub_path, _ = self.parse_route()
+        if sub_path in ("/", "/index.html", "/healthz") or sub_path.startswith("/api/"):
+            self.send_error(HTTPStatus.METHOD_NOT_ALLOWED)
+            return
+        self._serve_ui_index_or_static(base_prefix, sub_path)
 
     def do_GET(self) -> None:
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):

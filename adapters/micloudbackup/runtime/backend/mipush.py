@@ -25,7 +25,8 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import xml.parsers.expat as _expat
 import zlib
-from typing import Any, Callable, Iterable
+from typing import Any
+from collections.abc import Callable, Iterable
 
 try:
     from hub import log_utils as _mcb_log_utils
@@ -386,7 +387,7 @@ def _recv_exact(
             raise TimeoutError("timed out reading MiPush frame body")
         try:
             chunk = sock.recv(n - len(buf))
-        except socket.timeout:
+        except TimeoutError:
             if idle_before_first_byte and not buf:
                 return b""
             if frame_deadline is not None and time.monotonic() < frame_deadline:

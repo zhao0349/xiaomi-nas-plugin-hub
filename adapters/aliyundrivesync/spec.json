@@ -18,6 +18,7 @@
   },
   "vendorModules": [
     "hub/log_utils.py",
+    "hub/http_delivery.py",
     "hub/security.py",
     "hub/services/cloudsync_service.py"
   ],
@@ -28,6 +29,35 @@
   "nginx": "xiaomi-aliyundrive-sync.conf",
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
+  "bridge": {
+    "socketPath": "/run/xiaomi-aliyundrive-sync/http.sock",
+    "sessionHeader": "X-Aliyundrivesync-Session",
+    "sessionCookie": "xiaomi_aliyundrivesync_session",
+    "projectionKey": "xmhubaliyundrivesync",
+    "projectionId": 11108
+  },
+  "lifecycle": {
+    "bootRestoreBefore": true,
+    "cleanTargets": {
+      "config": [
+        "/data/backup/plugins/aliyundrivesync/state"
+      ],
+      "all": []
+    },
+    "watermarkResetScope": "config"
+  },
+  "diagnostics": {
+    "unit": "xiaomi-aliyundrive-sync.service",
+    "persistentLog": true
+  },
+  "logging": {
+    "persistent": true
+  },
+  "verification": {
+    "forbiddenRuntimeFiles": [
+      "cloudsync-state.json"
+    ]
+  },
   "registry": {
     "icon": "/icon/aliyundrive-sync.icon?v=0.1.14",
     "frontend": {

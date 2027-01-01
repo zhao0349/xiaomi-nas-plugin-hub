@@ -18,6 +18,7 @@
   "vendorModules": [
     "hub/log_utils.py",
     "hub/download_labels.py",
+    "hub/http_delivery.py",
     "hub/security.py",
     "hub/notification_reporter.py",
     "hub/operations.py",
@@ -30,6 +31,37 @@
   "nginx": "xiaomi-qbittorrent.conf",
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
+  "bridge": {
+    "socketPath": "/run/xiaomi-qbittorrent/http.sock",
+    "sessionHeader": "X-Qbittorrent-Session",
+    "sessionCookie": "xiaomi_qbittorrent_session",
+    "projectionKey": "xmhubqbittorrent",
+    "projectionId": 11106
+  },
+  "lifecycle": {
+    "bootRestoreBefore": true,
+    "engineContainer": "xiaomi-hub-qbittorrent",
+    "cleanTargets": {
+      "config": [
+        "/data/backup/plugins/qbittorrent/state",
+        "/data/plugin/qbittorrent/engine-config"
+      ],
+      "all": []
+    },
+    "watermarkResetScope": "config"
+  },
+  "diagnostics": {
+    "unit": "xiaomi-qbittorrent.service",
+    "persistentLog": true
+  },
+  "logging": {
+    "persistent": true
+  },
+  "verification": {
+    "forbiddenRuntimeFiles": [
+      "qbittorrent-webui-credentials.json"
+    ]
+  },
   "registry": {
     "icon": "/icon/qbittorrent.icon?v=0.1.4",
     "frontend": {
