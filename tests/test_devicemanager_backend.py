@@ -7,12 +7,14 @@ import importlib.util
 import json
 import os
 import re
+import signal
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from email.message import Message
 from pathlib import Path
@@ -88,6 +90,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                             statvfs.assert_not_called()
 
             self.assertTrue(pool.is_dir())
+            self.assertTrue(backend.flush_history(force=True))
             saved = json.loads(backend.history_file.read_text(encoding="utf-8"))
             reloaded = dm.DeviceMonitorBackend(state_dir=root / "state")
             self.assertEqual(reloaded.get_history()["points"], saved)
@@ -263,6 +266,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
             backend.record_history_point(backend.sample_live_snapshot())
 
             # Include a point persisted by an older version alongside the new samples.
+            self.assertTrue(backend.flush_history(force=True))
             saved = json.loads(backend.history_file.read_text(encoding="utf-8"))
             legacy = {"at": saved[0]["at"] - 60000, "cpuPercent": 12.5, "storagePercent": 60.0}
             backend.history_file.write_text(json.dumps([legacy, *saved]), encoding="utf-8")
@@ -884,6 +888,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 backend.ups.set_policy(True)
                 backend.ups.tick()
                 backend.record_history_point()
+                self.assertTrue(backend.flush_history(force=True))
                 target_group = "www-data" if os.geteuid() == 0 else grp.getgrgid(os.getegid()).gr_name
                 expected_gid = dm.resolve_socket_gid(target_group)
                 proxy_sock = shared_run / "dm-proxy" / "http.sock"
@@ -2477,6 +2482,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 self.assertEqual([pt["at"] for pt in client_points], [500_000])
 
                 # 8. Service restart + first sample within 54s replacing tail -> new epoch forces full fallback
+                self.assertTrue(backend.flush_history(force=True))
                 restarted = dm.DeviceMonitorBackend(
                     state_dir=root / "state",
                     pool_mount=root / "pool0",
@@ -2512,6 +2518,822 @@ class DeviceManagerBackendTest(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_ups_uci_show_system_parsing_and_get_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock(boottime=100.0)
+            calls: list[list[str]] = []
+            mode = ["show_ok"]
+
+            def fake_runner(cmd: list[str], timeout: float = 2.0) -> tuple[int, str, str]:
+                calls.append(list(cmd))
+                if cmd == ["uci", "-q", "show", "system"]:
+                    if mode[0] == "show_ok":
+                        return (
+                            0,
+                            (
+                                "system.ups=ups\n"
+                                "system.ups.state='adapter'\n"
+                                'system.ups.health="HEALTH"\n'
+                                "system.device=device\n"
+                                "system.device.power=WAKE\n"
+                            ),
+                            "",
+                        )
+                    if mode[0] == "show_nonzero":
+                        return (1, "", "uci: Entry not found")
+                    if mode[0] == "show_no_system_lines":
+                        return (0, "HEALTH\n", "")
+                    if mode[0] == "show_empty_ups":
+                        return (0, "system.device=device\nsystem.device.power='sleep'\n", "")
+                if cmd[:3] == ["uci", "-q", "get"]:
+                    vals = {
+                        "system.ups.state": "UPS",
+                        "system.ups.health": "GOOD",
+                        "system.device.power": "sleep",
+                    }
+                    v = vals.get(cmd[3])
+                    return (0, f"{v}\n", "") if v is not None else (1, "", "")
+                return (1, "", "")
+
+            ups = dm.UpsMonitor(
+                state_dir=Path(tmp) / "state",
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-uci",
+            )
+
+            # 1. Single uci -q show system command parses all 3 keys without get fallback
+            self.assertEqual(ups.read_uci_ups(), ("ADAPTER", "HEALTH", "wake"))
+            self.assertEqual(calls, [["uci", "-q", "show", "system"]])
+
+            # 2. Valid system.* output without UPS keys returns None without get fallback
+            calls.clear()
+            mode[0] = "show_empty_ups"
+            self.assertEqual(ups.read_uci_ups(), (None, None, "sleep"))
+            self.assertEqual(calls, [["uci", "-q", "show", "system"]])
+
+            # 3. Non-zero exit falls back to three uci -q get calls
+            calls.clear()
+            mode[0] = "show_nonzero"
+            self.assertEqual(ups.read_uci_ups(), ("UPS", "GOOD", "sleep"))
+            self.assertEqual(
+                calls,
+                [
+                    ["uci", "-q", "show", "system"],
+                    ["uci", "-q", "get", "system.ups.state"],
+                    ["uci", "-q", "get", "system.ups.health"],
+                    ["uci", "-q", "get", "system.device.power"],
+                ],
+            )
+
+            # 4. Zero exit with no system.* key-value lines falls back to three uci -q get calls
+            calls.clear()
+            mode[0] = "show_no_system_lines"
+            self.assertEqual(ups.read_uci_ups(), ("UPS", "GOOD", "sleep"))
+            self.assertEqual(len(calls), 4)
+
+    def test_ups_stat_cache_hits_invalidation_ttl_ups_bypass_and_forced_confirm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            etc_sys = root / "etc_system"
+            delta_sys = root / "tmp_uci_system"
+            etc_sys.write_text("config ups 'ups'\n", encoding="utf-8")
+
+            clock = FakeClock(boottime=200.0)
+            calls: list[list[str]] = []
+            current = {"state": "ADAPTER", "health": "HEALTH", "power": "wake"}
+
+            def fake_runner(cmd: list[str], timeout: float = 2.0) -> tuple[int, str, str]:
+                calls.append(list(cmd))
+                if cmd == ["uci", "-q", "show", "system"]:
+                    return (
+                        0,
+                        (
+                            f"system.ups.state='{current['state']}'\n"
+                            f"system.ups.health='{current['health']}'\n"
+                            f"system.device.power='{current['power']}'\n"
+                        ),
+                        "",
+                    )
+                return (1, "", "")
+
+            # Default runner enables stat cache; custom runner without override disables it.
+            default_ups = dm.UpsMonitor(state_dir=root / "s_default", boot_id_reader=lambda: "b0")
+            self.assertEqual(default_ups._uci_stat_paths, dm.UPS_UCI_STAT_PATHS)
+            custom_no_stat = dm.UpsMonitor(
+                state_dir=root / "s_nostat",
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "b0",
+            )
+            self.assertIsNone(custom_no_stat._uci_stat_paths)
+
+            ups = dm.UpsMonitor(
+                state_dir=root / "state",
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-stat",
+                shutdown_executor=lambda: None,
+                uci_stat_paths=(etc_sys, delta_sys),
+            )
+
+            # First read populates cache (even while delta_sys does not exist).
+            self.assertEqual(ups.tick()["state"], "ADAPTER")
+            self.assertEqual(len(calls), 1)
+
+            # Within 15s and unchanged stat -> cache hit (0 spawns).
+            clock.advance(5.0)
+            self.assertEqual(ups.tick()["state"], "ADAPTER")
+            self.assertEqual(len(calls), 1)
+
+            # Modifying /etc/config/system invalidates cache immediately.
+            etc_sys.write_text("config ups 'ups'\n\toption state 'ADAPTER'\n", encoding="utf-8")
+            clock.advance(1.0)
+            self.assertEqual(ups.tick()["state"], "ADAPTER")
+            self.assertEqual(len(calls), 2)
+
+            # Creating /tmp/.uci/system invalidates cache immediately.
+            delta_sys.write_text("system.ups.state='ADAPTER'\n", encoding="utf-8")
+            clock.advance(1.0)
+            self.assertEqual(ups.tick()["state"], "ADAPTER")
+            self.assertEqual(len(calls), 3)
+
+            # Removing /tmp/.uci/system invalidates cache immediately.
+            delta_sys.unlink()
+            clock.advance(1.0)
+            self.assertEqual(ups.tick()["state"], "ADAPTER")
+            self.assertEqual(len(calls), 4)
+
+            # 15s safety TTL forces a fresh uci read even with unchanged stat.
+            clock.advance(14.9)
+            ups.tick()
+            self.assertEqual(len(calls), 4)
+            clock.advance(0.1)
+            ups.tick()
+            self.assertEqual(len(calls), 5)
+
+            # force=True bypasses cache immediately.
+            self.assertEqual(ups.read_uci_ups(force=True), ("ADAPTER", "HEALTH", "wake"))
+            self.assertEqual(len(calls), 6)
+
+            # OSError from os.stat() or all stat paths missing falls back cleanly without raising.
+            with patch.object(dm.os, "stat", side_effect=PermissionError("denied")):
+                self.assertEqual(ups.read_uci_ups(), ("ADAPTER", "HEALTH", "wake"))
+            self.assertEqual(len(calls), 7)
+
+            etc_sys.unlink()
+            self.assertEqual(ups.read_uci_ups(), ("ADAPTER", "HEALTH", "wake"))
+            self.assertEqual(len(calls), 8)
+            etc_sys.write_text("config ups 'ups'\n", encoding="utf-8")
+
+            # Last state == UPS bypasses stat cache on every read, and pre-shutdown confirm uses force=True.
+            current["state"] = "UPS"
+            ups.set_policy(True)
+            ups.tick()
+            count_after_first_ups = len(calls)
+            clock.advance(1.0)
+            ups.tick()
+            self.assertEqual(len(calls), count_after_first_ups + 1)
+
+            force_flags: list[bool] = []
+            orig_read = ups.read_uci_ups
+
+            def spy_read(*, force: bool = False):
+                force_flags.append(force)
+                return orig_read(force=force)
+
+            with patch.object(ups, "read_uci_ups", side_effect=spy_read):
+                for _ in range(20):
+                    clock.advance(15.0)
+                    ups.tick()
+            self.assertIn(True, force_flags)
+            self.assertTrue(force_flags[-1])
+
+    def test_ups_adaptive_poll_intervals_and_wakeup_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeClock(boottime=300.0)
+            state_box = ["DISABLE"]
+
+            def fake_runner(cmd: list[str], timeout: float = 2.0) -> tuple[int, str, str]:
+                if cmd == ["uci", "-q", "show", "system"]:
+                    if state_box[0] is None:
+                        return (0, "system.device=device\n", "")
+                    return (0, f"system.ups.state='{state_box[0]}'\nsystem.ups.health='HEALTH'\n", "")
+                return (1, "", "")
+
+            ups = dm.UpsMonitor(
+                state_dir=root / "state",
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-poll",
+            )
+
+            # None / DISABLE -> 10.0s
+            self.assertEqual(ups.poll_interval_sec(), 10.0)
+            ups.tick()
+            self.assertEqual(ups.poll_interval_sec(), 10.0)
+            state_box[0] = None
+            ups.tick()
+            self.assertEqual(ups.poll_interval_sec(), 10.0)
+
+            # ADAPTER -> 5.0s
+            state_box[0] = "ADAPTER"
+            ups.tick()
+            self.assertEqual(ups.poll_interval_sec(), 5.0)
+
+            # Active watch() client drops poll_interval_sec to 1.0s and signals wakeup_event
+            ups.wakeup_event.clear()
+            entered_wait = threading.Event()
+            release_wait = threading.Event()
+            orig_wait_for = ups._sample_ready.wait_for
+
+            def intercept_wait(predicate, timeout=None):
+                entered_wait.set()
+                return orig_wait_for(lambda: release_wait.is_set() or predicate(), timeout=timeout)
+
+            watch_thread = threading.Thread(target=ups.watch, args=("ADAPTER", 5.0), daemon=True)
+            with patch.object(ups._sample_ready, "wait_for", side_effect=intercept_wait):
+                watch_thread.start()
+                self.assertTrue(entered_wait.wait(2.0))
+                self.assertTrue(ups.wakeup_event.is_set())
+                self.assertEqual(ups.poll_interval_sec(), 1.0)
+                with ups._sample_ready:
+                    release_wait.set()
+                    ups._sample_ready.notify_all()
+                watch_thread.join(2.0)
+            self.assertFalse(watch_thread.is_alive())
+            self.assertEqual(ups.poll_interval_sec(), 5.0)
+
+            # set_policy(True) signals wakeup_event and switches to 1.0s polling; set_policy(False) restores backoff
+            ups.wakeup_event.clear()
+            ups.set_policy(True)
+            self.assertTrue(ups.wakeup_event.is_set())
+            self.assertEqual(ups.poll_interval_sec(), 1.0)
+            ups.wakeup_event.clear()
+            ups.set_policy(False)
+            self.assertFalse(ups.wakeup_event.is_set())
+            self.assertEqual(ups.poll_interval_sec(), 5.0)
+
+            # UPS state -> 1.0s
+            state_box[0] = "UPS"
+            ups.tick()
+            self.assertEqual(ups.poll_interval_sec(), 1.0)
+
+            # Active shutdown countdown keeps poll_interval_sec at 1.0s even if state momentarily unreadable
+            ups.set_policy(True)
+            ups.tick()
+            with ups._lock:
+                ups._shutdown_request = "accepted"
+                ups._last_state = None
+            self.assertTrue(ups.has_active_shutdown_countdown())
+            self.assertEqual(ups.poll_interval_sec(), 1.0)
+
+            # ups_loop wakes promptly on wakeup_event while in 10.0s idle backoff and stops promptly on stop_event
+            tick_count = [0]
+            ticked = threading.Event()
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "backend_state",
+                pool_mount=root / "pool0",
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-loop",
+            )
+            state_box[0] = "DISABLE"
+            orig_tick = backend.ups.tick
+
+            def counted_tick():
+                res = orig_tick()
+                tick_count[0] += 1
+                if tick_count[0] >= 2:
+                    ticked.set()
+                return res
+
+            stop_event = threading.Event()
+            with patch.object(backend.ups, "tick", side_effect=counted_tick):
+                threads = dm.start_background_workers(backend, stop_event, live_interval_sec=5.0)
+                try:
+                    deadline = time.monotonic() + 2.0
+                    while tick_count[0] < 1 and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertGreaterEqual(tick_count[0], 1)
+                    self.assertEqual(backend.ups.poll_interval_sec(), 10.0)
+                    started = time.monotonic()
+                    backend.ups.set_policy(True)
+                    self.assertTrue(ticked.wait(1.5))
+                    self.assertLess(time.monotonic() - started, 1.5)
+                finally:
+                    stop_event.set()
+                    for t in threads:
+                        t.join(timeout=2.0)
+                    for t in threads:
+                        self.assertFalse(t.is_alive())
+
+    def test_ups_idle_60s_spawn_benchmark_reduces_spawns_by_over_95_percent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            etc_sys = root / "etc_system"
+            delta_sys = root / "tmp_uci_system"
+            etc_sys.write_text("config ups 'ups'\n\toption state 'ADAPTER'\n", encoding="utf-8")
+
+            # Baseline: 1.0s unconditional loop with 3 sequential uci -q get calls per tick = 180 spawns / 60s.
+            baseline_spawns_60s = 60 * 3
+
+            def measure_idle_60s(state_name: str) -> int:
+                clock = FakeClock(boottime=1000.0)
+                spawns = [0]
+
+                def counting_runner(cmd: list[str], timeout: float = 2.0) -> tuple[int, str, str]:
+                    spawns[0] += 1
+                    if cmd == ["uci", "-q", "show", "system"]:
+                        return (
+                            0,
+                            (
+                                f"system.ups.state='{state_name}'\n"
+                                "system.ups.health='HEALTH'\n"
+                                "system.device.power='wake'\n"
+                            ),
+                            "",
+                        )
+                    return (1, "", "")
+
+                ups = dm.UpsMonitor(
+                    state_dir=root / f"bench_{state_name}",
+                    cmd_runner=counting_runner,
+                    clock=clock,
+                    wall_clock=clock.wall,
+                    boot_id_reader=lambda: "boot-bench",
+                    uci_stat_paths=(etc_sys, delta_sys),
+                )
+                elapsed = 0.0
+                while elapsed < 60.0:
+                    ups.tick()
+                    step = ups.poll_interval_sec()
+                    clock.advance(step)
+                    elapsed += step
+                return spawns[0]
+
+            adapter_spawns_60s = measure_idle_60s("ADAPTER")
+            disable_spawns_60s = measure_idle_60s("DISABLE")
+
+            # 4 spawns/60s on ADAPTER (97.78% reduction) and 6 spawns/60s on DISABLE (96.67% reduction)
+            self.assertLessEqual(adapter_spawns_60s, 4)
+            self.assertLessEqual(disable_spawns_60s, 6)
+            self.assertGreaterEqual(1.0 - (adapter_spawns_60s / baseline_spawns_60s), 0.95)
+            self.assertGreaterEqual(1.0 - (disable_spawns_60s / baseline_spawns_60s), 0.95)
+
+    def test_ups_adapter_to_ups_detection_latency_matrix(self) -> None:
+        def run_case(
+            initial_state: str | None,
+            sig_changed: bool,
+            has_watch: bool,
+            policy_enabled: bool,
+            expected_sec: float,
+            expected_spawns: int,
+        ) -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                etc_sys = root / "etc_system"
+                delta_sys = root / "tmp_uci_system"
+                etc_sys.write_text(
+                    f"config ups 'ups'\n\toption state '{initial_state or ''}'\n",
+                    encoding="utf-8",
+                )
+
+                clock = FakeClock(boottime=500.0)
+                state_box: list[str | None] = [initial_state]
+                spawns = [0]
+
+                def fake_runner(cmd: list[str], timeout: float = 2.0) -> tuple[int, str, str]:
+                    spawns[0] += 1
+                    if cmd == ["uci", "-q", "show", "system"]:
+                        lines = ["system.device=device", "system.device.power='wake'"]
+                        if state_box[0] is not None:
+                            lines.append(f"system.ups.state='{state_box[0]}'")
+                            lines.append("system.ups.health='HEALTH'")
+                        return (0, "\n".join(lines) + "\n", "")
+                    return (1, "", "")
+
+                ups = dm.UpsMonitor(
+                    state_dir=root / "state",
+                    cmd_runner=fake_runner,
+                    clock=clock,
+                    wall_clock=clock.wall,
+                    boot_id_reader=lambda: "boot-latency",
+                    uci_stat_paths=(etc_sys, delta_sys),
+                )
+                if policy_enabled:
+                    ups.set_policy(True)
+
+                # t=0: initial sample reads initial_state
+                self.assertEqual(ups.tick()["state"], initial_state)
+                self.assertEqual(spawns[0], 1)
+
+                watch_thread: threading.Thread | None = None
+                watch_result: list[dict[str, Any]] = []
+                if has_watch:
+                    entered_wait = threading.Event()
+                    orig_wait_for = ups._sample_ready.wait_for
+
+                    def intercept_wait(predicate, timeout=None):
+                        entered_wait.set()
+                        return orig_wait_for(predicate, timeout=timeout)
+
+                    def run_watch() -> None:
+                        watch_result.append(ups.watch(initial_state or "UNKNOWN", 5.0))
+
+                    watch_thread = threading.Thread(target=run_watch, daemon=True)
+                    with patch.object(ups._sample_ready, "wait_for", side_effect=intercept_wait):
+                        watch_thread.start()
+                        self.assertTrue(entered_wait.wait(2.0))
+
+                # Immediately after t=0 sample, switch underlying UCI output to UPS
+                state_box[0] = "UPS"
+                if sig_changed:
+                    etc_sys.write_text(
+                        "config ups 'ups'\n\toption state 'UPS'\n\toption updated '1'\n",
+                        encoding="utf-8",
+                    )
+
+                elapsed = 0.0
+                first_ups_elapsed: float | None = None
+                while elapsed < 25.0:
+                    step = ups.poll_interval_sec()
+                    clock.advance(step)
+                    elapsed += step
+                    snap = ups.tick()
+                    if snap["state"] == "UPS":
+                        first_ups_elapsed = elapsed
+                        break
+
+                self.assertEqual(first_ups_elapsed, expected_sec)
+                self.assertEqual(spawns[0], expected_spawns)
+
+                if watch_thread is not None:
+                    watch_thread.join(2.0)
+                    self.assertFalse(watch_thread.is_alive())
+                    self.assertEqual(len(watch_result), 1)
+                    self.assertEqual(watch_result[0]["ups"]["state"], "UPS")
+
+        scenarios: list[tuple[str | None, bool, bool, bool, float, int]] = [
+            # (initial_state, sig_changed, has_watch, policy_enabled, expected_first_ups_sec, expected_spawns)
+            ("ADAPTER", True, False, False, 1.0, 2),
+            ("ADAPTER", False, False, False, dm.UPS_UCI_CACHE_TTL_SEC, 2),
+            ("ADAPTER", True, True, False, 1.0, 2),
+            ("ADAPTER", False, True, False, 1.0, 2),
+            ("DISABLE", False, False, False, dm.UPS_POLL_DISCONNECTED_IDLE_SEC, 2),
+            (None, False, False, False, dm.UPS_POLL_DISCONNECTED_IDLE_SEC, 2),
+            ("ADAPTER", False, False, True, 1.0, 2),
+            ("DISABLE", False, False, True, 1.0, 2),
+            (None, False, False, True, 1.0, 2),
+        ]
+        for initial_state, sig_changed, has_watch, policy_enabled, expected_sec, expected_spawns in scenarios:
+            with self.subTest(
+                initial_state=initial_state,
+                sig_changed=sig_changed,
+                has_watch=has_watch,
+                policy_enabled=policy_enabled,
+            ):
+                run_case(initial_state, sig_changed, has_watch, policy_enabled, expected_sec, expected_spawns)
+
+    def test_ups_policy_toggle_switches_between_1s_real_sampling_and_idle_backoff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            etc_sys = root / "etc_system"
+            delta_sys = root / "tmp_uci_system"
+            etc_sys.write_text("config ups 'ups'\n\toption state 'ADAPTER'\n", encoding="utf-8")
+
+            clock = FakeClock(boottime=700.0)
+            state_box: list[str] = ["ADAPTER"]
+            calls: list[list[str]] = []
+
+            def fake_runner(cmd: list[str], timeout: float = 2.0) -> tuple[int, str, str]:
+                calls.append(list(cmd))
+                if cmd == ["uci", "-q", "show", "system"]:
+                    return (
+                        0,
+                        (
+                            f"system.ups.state='{state_box[0]}'\n"
+                            "system.ups.health='HEALTH'\n"
+                            "system.device.power='wake'\n"
+                        ),
+                        "",
+                    )
+                return (1, "", "")
+
+            ups = dm.UpsMonitor(
+                state_dir=root / "state",
+                cmd_runner=fake_runner,
+                clock=clock,
+                wall_clock=clock.wall,
+                boot_id_reader=lambda: "boot-policy-toggle",
+                uci_stat_paths=(etc_sys, delta_sys),
+            )
+
+            # 1. Policy OFF + idle ADAPTER + unchanged stat -> cheap 1s check hits cache (no extra spawns).
+            self.assertEqual(ups.tick()["state"], "ADAPTER")
+            self.assertEqual(len(calls), 1)
+            for _ in range(5):
+                step = ups.poll_interval_sec()
+                self.assertEqual(step, 1.0)
+                clock.advance(step)
+                self.assertEqual(ups.tick()["state"], "ADAPTER")
+            self.assertEqual(len(calls), 1)
+
+            # 2. Enable policy -> every 1s tick performs a real batched uci show read even on ADAPTER with no watch.
+            ups.set_policy(True)
+            for expected_total in range(2, 6):
+                step = ups.poll_interval_sec()
+                self.assertEqual(step, 1.0)
+                clock.advance(step)
+                self.assertEqual(ups.tick()["state"], "ADAPTER")
+                self.assertEqual(len(calls), expected_total)
+                self.assertEqual(calls[-1], ["uci", "-q", "show", "system"])
+
+            # Even on DISABLE with policy ON, poll_interval_sec stays 1.0s and reads real UCI every second.
+            state_box[0] = "DISABLE"
+            clock.advance(ups.poll_interval_sec())
+            self.assertEqual(ups.tick()["state"], "DISABLE")
+            self.assertEqual(len(calls), 6)
+            self.assertEqual(ups.poll_interval_sec(), 1.0)
+            clock.advance(1.0)
+            self.assertEqual(ups.tick()["state"], "DISABLE")
+            self.assertEqual(len(calls), 7)
+
+            # 3. Disable policy -> returns to idle backoff (10s on DISABLE; cache hits + 15s TTL on ADAPTER).
+            ups.set_policy(False)
+            self.assertEqual(ups.poll_interval_sec(), 10.0)
+
+            state_box[0] = "ADAPTER"
+            clock.advance(ups.poll_interval_sec())
+            self.assertEqual(ups.tick()["state"], "ADAPTER")
+            spawns_after_adapter = len(calls)
+            for _ in range(5):
+                step = ups.poll_interval_sec()
+                self.assertEqual(step, 1.0)
+                clock.advance(step)
+                self.assertEqual(ups.tick()["state"], "ADAPTER")
+            self.assertEqual(len(calls), spawns_after_adapter)
+
+            # Safety TTL refresh still occurs at 15.0s after the last real ADAPTER read.
+            clock.advance(10.0)
+            self.assertEqual(ups.tick()["state"], "ADAPTER")
+            self.assertEqual(len(calls), spawns_after_adapter + 1)
+
+    def test_history_flush_runs_outside_history_lock_without_blocking_readers_or_dropping_dirty_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeClock(boottime=1000.0, walltime=1_700_000_000.0)
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                pool_mount=root / "pool0",
+                clock=clock,
+                wall_clock=clock.wall,
+                history_flush_interval_sec=0,
+            )
+
+            def make_snap(at_ms: int, cpu: float) -> dict[str, Any]:
+                return {
+                    "sampledAtMs": at_ms,
+                    "cpu": {"percent": cpu},
+                    "memory": {"percent": 40.0},
+                    "storage": {"percent": 50.0, "usedBytes": 1024 * 1024},
+                    "sensors": {"summary": {"maxCelsius": 45.0}, "fans": [{"rpm": 1200}]},
+                    "network": {"rxBps": 100, "txBps": 200},
+                    "diskIo": {"readBps": 300, "writeBps": 400},
+                }
+
+            real_atomic_write_bytes = dm._atomic_write_bytes
+            write_started = threading.Event()
+            allow_write_finish = threading.Event()
+            lock_held_during_write: list[bool] = []
+            write_calls = 0
+
+            def slow_atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
+                nonlocal write_calls
+                write_calls += 1
+                acquired = backend._history_lock.acquire(blocking=False)
+                lock_held_during_write.append(not acquired)
+                if acquired:
+                    backend._history_lock.release()
+                if write_calls == 1:
+                    write_started.set()
+                    self.assertTrue(allow_write_finish.wait(timeout=5.0))
+                real_atomic_write_bytes(path, payload, mode=mode)
+
+            with patch.object(dm, "_atomic_write_bytes", side_effect=slow_atomic_write_bytes):
+                writer = threading.Thread(
+                    target=backend.record_history_point,
+                    args=(make_snap(60_000, 11.0),),
+                    daemon=True,
+                )
+                writer.start()
+                self.assertTrue(write_started.wait(timeout=5.0))
+
+                # Concurrent reader must acquire _history_lock immediately while disk I/O is blocked.
+                reader_done = threading.Event()
+                reader_result: list[dict[str, Any]] = []
+
+                def _read() -> None:
+                    reader_result.append(backend.get_history())
+                    reader_done.set()
+
+                reader = threading.Thread(target=_read, daemon=True)
+                reader.start()
+                self.assertTrue(reader_done.wait(timeout=1.0), "get_history() blocked on slow disk write")
+                self.assertEqual([pt["at"] for pt in reader_result[0]["points"]], [60_000])
+
+                # A new point arriving while the first flush is in flight must keep dirty state set.
+                backend.history_flush_interval_sec = 900.0
+                mid_writer_done = threading.Event()
+
+                def _mid_write() -> None:
+                    backend.record_history_point(make_snap(120_000, 22.0))
+                    mid_writer_done.set()
+
+                mid_writer = threading.Thread(target=_mid_write, daemon=True)
+                mid_writer.start()
+                self.assertTrue(mid_writer_done.wait(timeout=1.0), "record_history_point() blocked during unrelated flush")
+
+                allow_write_finish.set()
+                writer.join(timeout=5.0)
+                mid_writer.join(timeout=5.0)
+                self.assertFalse(writer.is_alive())
+                self.assertFalse(mid_writer.is_alive())
+
+                # First flush only persisted point 1; dirty state must still be pending for point 2.
+                on_disk_after_first = json.loads(backend.history_file.read_text(encoding="utf-8"))
+                self.assertEqual([pt["at"] for pt in on_disk_after_first], [60_000])
+                self.assertTrue(backend.flush_history(force=True))
+                self.assertFalse(backend.flush_history(force=True))
+                on_disk_after_second = json.loads(backend.history_file.read_text(encoding="utf-8"))
+                self.assertEqual([pt["at"] for pt in on_disk_after_second], [60_000, 120_000])
+                self.assertEqual(lock_held_during_write, [False, False])
+
+    def test_history_coalesces_15min_compact_json_and_flushes_immediately_on_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clock = FakeClock(boottime=0.0, walltime=1_700_000_000.0)
+            backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                pool_mount=root / "pool0",
+                clock=clock,
+                wall_clock=clock.wall,
+            )
+            self.assertEqual(backend.history_flush_interval_sec, 900.0)
+
+            real_atomic_write_bytes = dm._atomic_write_bytes
+            history_writes: list[int] = []
+
+            def counting_write(path: Path, payload: bytes, mode: int = 0o600) -> None:
+                if path == backend.history_file:
+                    history_writes.append(len(payload))
+                real_atomic_write_bytes(path, payload, mode=mode)
+
+            with patch.object(dm, "_atomic_write_bytes", side_effect=counting_write):
+                for idx in range(1, 1441):
+                    clock.advance(60.0)
+                    backend.record_history_point(
+                        {
+                            "sampledAtMs": int(clock.wall() * 1000),
+                            "cpu": {"percent": round((idx % 100) + 0.5, 1)},
+                            "memory": {"percent": 42.3},
+                            "storage": {"percent": 61.8, "usedBytes": 1_234_567_890_123},
+                            "sensors": {"summary": {"maxCelsius": 47.5}, "fans": [{"rpm": 1450}]},
+                            "network": {"rxBps": 123_456, "txBps": 654_321},
+                            "diskIo": {"readBps": 987_654, "writeBps": 456_789},
+                        }
+                    )
+
+            self.assertEqual(len(history_writes), 96)
+            raw_history = backend.history_file.read_bytes()
+            self.assertLess(len(raw_history), 285 * 1024)
+            self.assertNotIn(b"\n  ", raw_history)
+            parsed = json.loads(raw_history.decode("utf-8"))
+            self.assertEqual(len(parsed), 1440)
+            self.assertFalse(backend.flush_history(force=True))
+
+            # Other _atomic_write_json callers keep pretty-printed indent=2 formatting.
+            backend.ups.set_policy(True)
+            config_text = (root / "state" / "config.json").read_text(encoding="utf-8")
+            self.assertIn("\n  ", config_text)
+
+            # max_history_points <= 0 clears history and flushes immediately outside _history_lock.
+            clear_backend = dm.DeviceMonitorBackend(
+                state_dir=root / "state",
+                pool_mount=root / "pool0",
+                clock=clock,
+                wall_clock=clock.wall,
+                max_history_points=0,
+            )
+            lock_held_on_clear: list[bool] = []
+
+            def check_clear_write(path: Path, payload: bytes, mode: int = 0o600) -> None:
+                acquired = clear_backend._history_lock.acquire(blocking=False)
+                lock_held_on_clear.append(not acquired)
+                if acquired:
+                    clear_backend._history_lock.release()
+                real_atomic_write_bytes(path, payload, mode=mode)
+
+            with patch.object(dm, "_atomic_write_bytes", side_effect=check_clear_write):
+                clear_backend.record_history_point(
+                    {
+                        "sampledAtMs": int(clock.wall() * 1000),
+                        "cpu": {"percent": 10.0},
+                        "memory": {"percent": 20.0},
+                        "storage": {"percent": 30.0, "usedBytes": 100},
+                        "sensors": {"summary": {"maxCelsius": 40.0}, "fans": []},
+                        "network": {"rxBps": 0, "txBps": 0},
+                        "diskIo": {"readBps": 0, "writeBps": 0},
+                    }
+                )
+            self.assertEqual(lock_held_on_clear, [False])
+            self.assertEqual(json.loads(clear_backend.history_file.read_text(encoding="utf-8")), [])
+
+    @unittest.skipUnless(hasattr(signal, "SIGTERM"), "SIGTERM required")
+    def test_main_flushes_dirty_history_on_sigterm_shutdown(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ui_dir = root / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "index.html").write_text("__CSRF_TOKEN__ __SESSION_TOKEN__", encoding="utf-8")
+            state_dir = root / "state"
+            startup_sample_recorded = threading.Event()
+            fixed_live_snapshot = {
+                "sampledAtMs": 1_700_000_000_000,
+                "cpu": {"percent": 12.5},
+                "memory": {"percent": 40.0},
+                "storage": {"percent": 50.0, "usedBytes": 2048},
+                "sensors": {"summary": {"maxCelsius": 39.0}, "fans": [{"rpm": 1100}]},
+                "network": {"rxBps": 1, "txBps": 2},
+                "diskIo": {"readBps": 3, "writeBps": 4},
+            }
+
+            class _IsolatedBackend(dm.DeviceMonitorBackend):
+                def __init__(self, *args: Any, **kwargs: Any) -> None:
+                    kwargs.setdefault("proc_root", root / "proc")
+                    kwargs.setdefault("sys_root", root / "sys")
+                    kwargs.setdefault("cmd_runner", lambda cmd, timeout=5.0: (1, "", "offline"))
+                    kwargs.setdefault("boot_id_reader", lambda: "test-boot")
+                    super().__init__(*args, **kwargs)
+
+                def sample_live_snapshot(self) -> dict[str, Any]:
+                    return dict(fixed_live_snapshot)
+
+                def record_history_point(self, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
+                    point = super().record_history_point(snapshot)
+                    if point.get("at") == fixed_live_snapshot["sampledAtMs"]:
+                        startup_sample_recorded.set()
+                    return point
+
+            class _SigtermTriggerServer(dm.DeviceManagerHTTPServer):
+                def serve_forever(self, poll_interval: float = 0.05) -> None:
+                    assert startup_sample_recorded.wait(timeout=5.0), (
+                        "startup sampler did not record initial point before SIGTERM test write"
+                    )
+                    self.backend.record_history_point(
+                        {
+                            "sampledAtMs": 1_700_000_060_000,
+                            "cpu": {"percent": 33.5},
+                            "memory": {"percent": 44.0},
+                            "storage": {"percent": 55.0, "usedBytes": 4096},
+                            "sensors": {"summary": {"maxCelsius": 41.0}, "fans": [{"rpm": 1200}]},
+                            "network": {"rxBps": 10, "txBps": 20},
+                            "diskIo": {"readBps": 30, "writeBps": 40},
+                        }
+                    )
+                    # Dirty point is buffered in memory and not yet written before SIGTERM.
+                    assert not self.backend.history_file.exists()
+                    threading.Timer(0.05, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+                    super().serve_forever(poll_interval=poll_interval)
+
+            with (
+                patch.object(dm, "DeviceMonitorBackend", _IsolatedBackend),
+                patch.object(dm.UpsMonitor, "tick", return_value={"mode": "ADAPTER"}),
+                patch.object(dm, "DeviceManagerHTTPServer", _SigtermTriggerServer),
+            ):
+                rc = dm.main(
+                    [
+                        "--host", "127.0.0.1",
+                        "--port", "0",
+                        "--unix-socket", "",
+                        "--user-id", "u10001",
+                        "--ui-dir", str(ui_dir),
+                        "--state-dir", str(state_dir),
+                        "--pool-mount", str(root / "pool0"),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            history_file = state_dir / "history.json"
+            self.assertTrue(history_file.exists(), "history.json was not flushed on SIGTERM shutdown")
+            saved = json.loads(history_file.read_text(encoding="utf-8"))
+            self.assertTrue(any(pt["cpuPercent"] == 33.5 for pt in saved))
 
 
 if __name__ == "__main__":
