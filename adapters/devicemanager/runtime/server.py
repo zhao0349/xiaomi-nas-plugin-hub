@@ -1024,8 +1024,8 @@ class UpsMonitor:
                     self._watch_waiters == 0
                     and self._uci_cache_value is not None
                     and self._uci_cache_sig == sig
-                    and self._last_state != "UPS"
-                    and self._uci_cache_value[0] != "UPS"
+                    and self._last_state == "ADAPTER"
+                    and self._uci_cache_value[0] == "ADAPTER"
                     and self._uci_cache_boottime is not None
                     and 0.0 <= now_bt - self._uci_cache_boottime < UPS_UCI_CACHE_TTL_SEC
                 ):

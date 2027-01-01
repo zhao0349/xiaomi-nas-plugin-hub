@@ -1512,14 +1512,15 @@ class DeviceManagerBackendTest(unittest.TestCase):
             adapter_spawns_60s = measure_idle_60s("ADAPTER")
             disable_spawns_60s = measure_idle_60s("DISABLE")
 
-            # 4 spawns/60s on ADAPTER -> 5,760 spawns/day (97.78% reduction vs 259,200/day)
+            # 4 spawns/60s on ADAPTER (97.78% reduction) and 6 spawns/60s on DISABLE (96.67% reduction)
             self.assertLessEqual(adapter_spawns_60s, 4)
-            self.assertLessEqual(disable_spawns_60s, 3)
-            reduction = 1.0 - (adapter_spawns_60s / baseline_spawns_60s)
-            self.assertGreaterEqual(reduction, 0.95)
+            self.assertLessEqual(disable_spawns_60s, 6)
+            self.assertGreaterEqual(1.0 - (adapter_spawns_60s / baseline_spawns_60s), 0.95)
+            self.assertGreaterEqual(1.0 - (disable_spawns_60s / baseline_spawns_60s), 0.95)
 
     def test_ups_adapter_to_ups_detection_latency_matrix(self) -> None:
         def run_case(
+            initial_state: str | None,
             sig_changed: bool,
             has_watch: bool,
             expected_sec: float,
@@ -1529,24 +1530,23 @@ class DeviceManagerBackendTest(unittest.TestCase):
                 root = Path(tmp)
                 etc_sys = root / "etc_system"
                 delta_sys = root / "tmp_uci_system"
-                etc_sys.write_text("config ups 'ups'\n\toption state 'ADAPTER'\n", encoding="utf-8")
+                etc_sys.write_text(
+                    f"config ups 'ups'\n\toption state '{initial_state or ''}'\n",
+                    encoding="utf-8",
+                )
 
                 clock = FakeClock(boottime=500.0)
-                state_box = ["ADAPTER"]
+                state_box: list[str | None] = [initial_state]
                 spawns = [0]
 
                 def fake_runner(cmd: list[str], timeout: float = 2.0) -> tuple[int, str, str]:
                     spawns[0] += 1
                     if cmd == ["uci", "-q", "show", "system"]:
-                        return (
-                            0,
-                            (
-                                f"system.ups.state='{state_box[0]}'\n"
-                                "system.ups.health='HEALTH'\n"
-                                "system.device.power='wake'\n"
-                            ),
-                            "",
-                        )
+                        lines = ["system.device=device", "system.device.power='wake'"]
+                        if state_box[0] is not None:
+                            lines.append(f"system.ups.state='{state_box[0]}'")
+                            lines.append("system.ups.health='HEALTH'")
+                        return (0, "\n".join(lines) + "\n", "")
                     return (1, "", "")
 
                 ups = dm.UpsMonitor(
@@ -1558,8 +1558,8 @@ class DeviceManagerBackendTest(unittest.TestCase):
                     uci_stat_paths=(etc_sys, delta_sys),
                 )
 
-                # t=0: initial sample reads ADAPTER
-                self.assertEqual(ups.tick()["state"], "ADAPTER")
+                # t=0: initial sample reads initial_state
+                self.assertEqual(ups.tick()["state"], initial_state)
                 self.assertEqual(spawns[0], 1)
 
                 watch_thread: threading.Thread | None = None
@@ -1573,7 +1573,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
                         return orig_wait_for(predicate, timeout=timeout)
 
                     def run_watch() -> None:
-                        watch_result.append(ups.watch("ADAPTER", 5.0))
+                        watch_result.append(ups.watch(initial_state or "UNKNOWN", 5.0))
 
                     watch_thread = threading.Thread(target=run_watch, daemon=True)
                     with patch.object(ups._sample_ready, "wait_for", side_effect=intercept_wait):
@@ -1590,7 +1590,7 @@ class DeviceManagerBackendTest(unittest.TestCase):
 
                 elapsed = 0.0
                 first_ups_elapsed: float | None = None
-                while elapsed < 20.0:
+                while elapsed < 25.0:
                     step = ups.poll_interval_sec()
                     clock.advance(step)
                     elapsed += step
@@ -1608,16 +1608,18 @@ class DeviceManagerBackendTest(unittest.TestCase):
                     self.assertEqual(len(watch_result), 1)
                     self.assertEqual(watch_result[0]["ups"]["state"], "UPS")
 
-        scenarios = [
-            # (sig_changed, has_watch, expected_first_ups_sec, expected_spawns)
-            (True, False, 1.0, 2),
-            (False, False, dm.UPS_UCI_CACHE_TTL_SEC, 2),
-            (True, True, 1.0, 2),
-            (False, True, 1.0, 2),
+        scenarios: list[tuple[str | None, bool, bool, float, int]] = [
+            # (initial_state, sig_changed, has_watch, expected_first_ups_sec, expected_spawns)
+            ("ADAPTER", True, False, 1.0, 2),
+            ("ADAPTER", False, False, dm.UPS_UCI_CACHE_TTL_SEC, 2),
+            ("ADAPTER", True, True, 1.0, 2),
+            ("ADAPTER", False, True, 1.0, 2),
+            ("DISABLE", False, False, dm.UPS_POLL_DISCONNECTED_IDLE_SEC, 2),
+            (None, False, False, dm.UPS_POLL_DISCONNECTED_IDLE_SEC, 2),
         ]
-        for sig_changed, has_watch, expected_sec, expected_spawns in scenarios:
-            with self.subTest(sig_changed=sig_changed, has_watch=has_watch):
-                run_case(sig_changed, has_watch, expected_sec, expected_spawns)
+        for initial_state, sig_changed, has_watch, expected_sec, expected_spawns in scenarios:
+            with self.subTest(initial_state=initial_state, sig_changed=sig_changed, has_watch=has_watch):
+                run_case(initial_state, sig_changed, has_watch, expected_sec, expected_spawns)
 
 
 if __name__ == "__main__":
