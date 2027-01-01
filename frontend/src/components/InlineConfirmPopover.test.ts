@@ -363,32 +363,86 @@ test('InlineConfirmPopover and PluginInstallButton render dialog ARIA attributes
   assert.match(downloadingBtnMarkup, /aria-expanded="false"/);
 });
 
-test('markEventAsPopoverDismiss skips outer backdrop onPointerDown for the same nativeEvent and allows subsequent gestures', () => {
+test('markEventAsPopoverDismiss prevents arming backdrop on pointerdown and defers close until click while clearing on new press or pointercancel', () => {
   const unregisterModal = registerTransientModalLayer('modal-stack:upload');
   try {
     const unregisterPopover = registerTransientModalLayer('market-source-confirm-s1');
+    let armedEntryId: string | null = null;
     let popCount = 0;
-    const simulateBackdropPointerDown = (nativeEvent: Event) => {
+
+    const handleBackdropPointerDownCapture = () => {
+      armedEntryId = null;
+    };
+    const handleBackdropPointerDown = (
+      entryId: string,
+      nativeEvent: Event,
+      startedOnBackdrop: boolean,
+    ) => {
       if (
+        startedOnBackdrop &&
         !isEventPopoverDismiss(nativeEvent) &&
-        isTransientModalLayerTop('modal-stack:upload')
+        isTransientModalLayerTop(`modal-stack:${entryId}`)
+      ) {
+        armedEntryId = entryId;
+      }
+    };
+    const handleBackdropPointerCancel = () => {
+      armedEntryId = null;
+    };
+    const handleBackdropClick = (entryId: string, clickedOnBackdrop: boolean) => {
+      const wasArmed = armedEntryId === entryId;
+      armedEntryId = null;
+      if (
+        wasArmed &&
+        clickedOnBackdrop &&
+        isTransientModalLayerTop(`modal-stack:${entryId}`)
       ) {
         popCount += 1;
       }
     };
 
-    // Gesture 1 (mouse or touch press+hold): capture-phase pointerdown marks the nativeEvent and unmounts popover
+    // Gesture 1 (popover open): capture-phase pointerdown marks nativeEvent and unmounts popover
     const firstGestureEvent = new Event('pointerdown');
     markEventAsPopoverDismiss(firstGestureEvent);
     unregisterPopover();
-    // Same nativeEvent reaching ModalStackHost backdrop onPointerDown is skipped -> outer modal stays open
-    simulateBackdropPointerDown(firstGestureEvent);
+    handleBackdropPointerDownCapture();
+    handleBackdropPointerDown('upload', firstGestureEvent, true);
+    assert.equal(armedEntryId, null);
+    // Subsequent click from the same gesture does NOT close the outer modal
+    handleBackdropClick('upload', true);
     assert.equal(popCount, 0);
 
-    // Gesture 2: a fresh pointerdown event on the backdrop is NOT marked -> outer modal closes
+    // Gesture 2 (pointercancel): arming on pointerdown is cleared by pointercancel
+    const cancelledEvent = new Event('pointerdown');
+    handleBackdropPointerDownCapture();
+    handleBackdropPointerDown('upload', cancelledEvent, true);
+    assert.equal(armedEntryId, 'upload');
+    handleBackdropPointerCancel();
+    assert.equal(armedEntryId, null);
+    handleBackdropClick('upload', true);
+    assert.equal(popCount, 0);
+
+    // Gesture 3 (stale arm cleared by a new pointerdown inside dialog): does not close on click
+    const staleArmEvent = new Event('pointerdown');
+    handleBackdropPointerDownCapture();
+    handleBackdropPointerDown('upload', staleArmEvent, true);
+    assert.equal(armedEntryId, 'upload');
+    const dialogPressEvent = new Event('pointerdown');
+    handleBackdropPointerDownCapture();
+    handleBackdropPointerDown('upload', dialogPressEvent, false);
+    assert.equal(armedEntryId, null);
+    handleBackdropClick('upload', true);
+    assert.equal(popCount, 0);
+
+    // Gesture 4 (popover closed): pointerdown arms backdrop without unmounting yet; click closes outer modal
     const secondGestureEvent = new Event('pointerdown');
     assert.equal(isEventPopoverDismiss(secondGestureEvent), false);
-    simulateBackdropPointerDown(secondGestureEvent);
+    handleBackdropPointerDownCapture();
+    handleBackdropPointerDown('upload', secondGestureEvent, true);
+    assert.equal(armedEntryId, 'upload');
+    assert.equal(popCount, 0);
+    handleBackdropClick('upload', true);
+    assert.equal(armedEntryId, null);
     assert.equal(popCount, 1);
 
     // Null/undefined guard
