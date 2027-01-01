@@ -1,6 +1,9 @@
 export type NotificationStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'interrupted';
 export type NotificationProgressMode = 'determinate' | 'indeterminate';
-export type NotificationActionKind = 'hub_cancel_download' | 'hub_cancel_batch_update';
+export type NotificationActionKind =
+  | 'hub_cancel_download'
+  | 'hub_cancel_batch_update'
+  | 'hub_open_update_center';
 
 export interface NotificationLinkAction {
   label: string;
@@ -206,7 +209,10 @@ export function normalizeNotificationItem(raw: unknown): NotificationItem | null
     isNotificationActive({ status }) &&
     (obj.actionKind === 'hub_cancel_download' || obj.actionKind === 'hub_cancel_batch_update')
       ? obj.actionKind
-      : null;
+      : (status === 'failed' || status === 'interrupted') &&
+          obj.actionKind === 'hub_open_update_center'
+        ? obj.actionKind
+        : null;
   const actionTarget =
     actionKind && typeof obj.actionTarget === 'string' && obj.actionTarget.trim()
       ? obj.actionTarget.trim().slice(0, 96)
@@ -252,6 +258,57 @@ export function normalizeNotificationItem(raw: unknown): NotificationItem | null
     updatedAtMs,
     finishedAtMs,
   };
+}
+
+export interface NotificationRelativeTime {
+  label: string;
+  title: string;
+  dateTime: string;
+}
+
+export function formatNotificationRelativeTime(
+  item: Pick<NotificationItem, 'createdAtMs' | 'updatedAtMs' | 'finishedAtMs'>,
+  nowMs: number = Date.now(),
+): NotificationRelativeTime | null {
+  const candidates = [item.finishedAtMs, item.updatedAtMs, item.createdAtMs];
+  let tsMs = 0;
+  for (const cand of candidates) {
+    if (typeof cand === 'number' && Number.isFinite(cand) && cand > 0) {
+      tsMs = cand;
+      break;
+    }
+  }
+  if (tsMs <= 0) {
+    return null;
+  }
+  const date = new Date(tsMs);
+  if (Number.isNaN(date.getTime())) {
+    return null;
+  }
+  const yyyy = date.getFullYear();
+  const mm = String(date.getMonth() + 1).padStart(2, '0');
+  const dd = String(date.getDate()).padStart(2, '0');
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mi = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  const title = `${yyyy}-${mm}-${dd} ${hh}:${mi}:${ss}`;
+  const dateTime = date.toISOString();
+
+  const effectiveNow = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const diffMs = Math.max(0, effectiveNow - tsMs);
+  let label: string;
+  if (diffMs < 60_000) {
+    label = '刚刚';
+  } else if (diffMs < 3_600_000) {
+    label = `${Math.floor(diffMs / 60_000)} 分钟前`;
+  } else if (diffMs < 86_400_000) {
+    label = `${Math.floor(diffMs / 3_600_000)} 小时前`;
+  } else if (diffMs < 7 * 86_400_000) {
+    label = `${Math.floor(diffMs / 86_400_000)} 天前`;
+  } else {
+    label = `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
+  }
+  return { label, title, dateTime };
 }
 
 export function sortNotifications(items: readonly NotificationItem[]): NotificationItem[] {
