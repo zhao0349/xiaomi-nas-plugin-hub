@@ -23,6 +23,84 @@ from scripts.chromium_cdp import CDPClient, find_chromium_binary
 
 _NO_PROXY_OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
+WAIT_FOR_JS = """window.__waitFor = (predicate, timeoutMs) => new Promise((resolve, reject) => {
+  const deadline = Date.now() + timeoutMs;
+  const evalCond = () => {
+    const r = document.body?.shadowRoot || document;
+    const q = s => r.querySelector(s);
+    return Boolean(predicate(r, q));
+  };
+  try {
+    if (evalCond()) { resolve(true); return; }
+  } catch (err) {
+    reject(err);
+    return;
+  }
+  let done = false;
+  let rafId = 0;
+  let scheduledTimer = 0;
+  let observedShadow = null;
+  const docObserver = new MutationObserver(() => scheduleCheck());
+  const shadowObserver = new MutationObserver(() => scheduleCheck());
+  const cleanup = () => {
+    if (done) return;
+    done = true;
+    docObserver.disconnect();
+    shadowObserver.disconnect();
+    document.removeEventListener('focusin', scheduleCheck, true);
+    if (rafId) cancelAnimationFrame(rafId);
+    if (scheduledTimer) clearTimeout(scheduledTimer);
+    clearTimeout(timerId);
+  };
+  const attachShadowObserver = () => {
+    const sr = document.body?.shadowRoot;
+    if (sr && sr !== observedShadow) {
+      shadowObserver.disconnect();
+      observedShadow = sr;
+      shadowObserver.observe(sr, {subtree: true, childList: true, attributes: true, characterData: true});
+    }
+  };
+  const check = () => {
+    if (done) return;
+    attachShadowObserver();
+    try {
+      if (evalCond()) { cleanup(); resolve(true); return; }
+    } catch (err) {
+      cleanup();
+      reject(err);
+      return;
+    }
+    if (Date.now() >= deadline) {
+      cleanup();
+      resolve(false);
+    }
+  };
+  const scheduleCheck = () => {
+    if (done || scheduledTimer) return;
+    scheduledTimer = setTimeout(() => {
+      scheduledTimer = 0;
+      check();
+    }, 0);
+  };
+  const rootNode = document.documentElement || document;
+  if (rootNode) {
+    docObserver.observe(rootNode, {subtree: true, childList: true, attributes: true, characterData: true});
+  }
+  attachShadowObserver();
+  document.addEventListener('focusin', scheduleCheck, true);
+  const tick = () => {
+    if (done) return;
+    check();
+    if (!done) rafId = requestAnimationFrame(tick);
+  };
+  rafId = requestAnimationFrame(tick);
+  const timerId = setTimeout(() => {
+    if (done) return;
+    check();
+    if (!done) { cleanup(); resolve(false); }
+  }, timeoutMs);
+});"""
+
 FIXTURE = """
 import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -46,68 +124,7 @@ import { WorkbenchShell } from './frontend/src/workbenches/WorkbenchShell';
 import css from './adapters/micloudbackup/ui/styles.css';
 const root = location.pathname.endsWith('shadow.html') ? document.body.attachShadow({mode:'open'}) : document.body;
 root.appendChild(document.createElement('style')).textContent = css;
-window.__waitFor = (predicate, timeoutMs) => new Promise((resolve, reject) => {
-  const evalCond = () => {
-    const r = document.body?.shadowRoot || document;
-    const q = s => r.querySelector(s);
-    return Boolean(predicate(r, q));
-  };
-  try {
-    if (evalCond()) { resolve(true); return; }
-  } catch (err) {
-    reject(err);
-    return;
-  }
-  let done = false;
-  let rafId = 0;
-  let observedShadow = null;
-  const docObserver = new MutationObserver(() => check());
-  const shadowObserver = new MutationObserver(() => check());
-  const cleanup = () => {
-    if (done) return;
-    done = true;
-    docObserver.disconnect();
-    shadowObserver.disconnect();
-    document.removeEventListener('focusin', check, true);
-    if (rafId) cancelAnimationFrame(rafId);
-    clearTimeout(timerId);
-  };
-  const attachShadowObserver = () => {
-    const sr = document.body?.shadowRoot;
-    if (sr && sr !== observedShadow) {
-      shadowObserver.disconnect();
-      observedShadow = sr;
-      shadowObserver.observe(sr, {subtree: true, childList: true, attributes: true, characterData: true});
-    }
-  };
-  const check = () => {
-    if (done) return;
-    attachShadowObserver();
-    try {
-      if (evalCond()) { cleanup(); resolve(true); }
-    } catch (err) {
-      cleanup();
-      reject(err);
-    }
-  };
-  const rootNode = document.documentElement || document;
-  if (rootNode) {
-    docObserver.observe(rootNode, {subtree: true, childList: true, attributes: true, characterData: true});
-  }
-  attachShadowObserver();
-  document.addEventListener('focusin', check, true);
-  const tick = () => {
-    if (done) return;
-    check();
-    if (!done) rafId = requestAnimationFrame(tick);
-  };
-  rafId = requestAnimationFrame(tick);
-  const timerId = setTimeout(() => {
-    if (done) return;
-    check();
-    if (!done) { cleanup(); resolve(false); }
-  }, timeoutMs);
-});
+__WAIT_FOR_JS__
 // Record popup and anchor navigation locally, including clicks inside the ShadowRoot.
 window.authNavigation = [];
 window.open = url => {
@@ -244,7 +261,7 @@ function App() {
   </>;
 }
 createRoot(root.appendChild(document.createElement('main'))).render(<App/>);
-"""
+""".replace('__WAIT_FOR_JS__', WAIT_FOR_JS)
 
 
 def _launch_chromium(chrome_bin: str, profile_root: Path, stack: ExitStack) -> CDPClient:
@@ -1383,24 +1400,30 @@ def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
           return sr.height > 10 && sr.top >= tr.bottom - 1 && sr.bottom <= cr.bottom + 1;
         })()""")
         # Verify SkipLink uses a WCAG AA (>=4.5:1) background token in both light and dark themes.
-        wait("""(()=>{
+        wait("!!(r instanceof ShadowRoot ? r.host : document.documentElement) && !!q('.hg-skip-link')")
+        contrast = js("""(()=>{
           const host = r instanceof ShadowRoot ? r.host : document.documentElement;
           const link = q('.hg-skip-link');
-          if(!host||!link)return false;
           const parseRgb = s => (s.match(/\\d+/g)||[]).slice(0,3).map(Number);
           const lum = ([R,G,B]) => [R,G,B].map(v=>{v/=255;return v<=0.03928?v/12.92:((v+0.055)/1.055)**2.4;})
             .reduce((a,v,i)=>a+v*[0.2126,0.7152,0.0722][i],0);
           const ratio = (a,b) => {const la=lum(a),lb=lum(b);return (Math.max(la,lb)+0.05)/(Math.min(la,lb)+0.05);};
           const prev = host.getAttribute('data-theme');
-          host.setAttribute('data-theme','light');
-          const csL = getComputedStyle(link);
-          const rL = ratio(parseRgb(csL.color), parseRgb(csL.backgroundColor));
-          host.setAttribute('data-theme','dark');
-          const csD = getComputedStyle(link);
-          const rD = ratio(parseRgb(csD.color), parseRgb(csD.backgroundColor));
-          if(prev===null) host.removeAttribute('data-theme'); else host.setAttribute('data-theme', prev);
-          return rL >= 4.5 && rD >= 4.5;
+          try {
+            host.setAttribute('data-theme','light');
+            const csL = getComputedStyle(link);
+            const light = ratio(parseRgb(csL.color), parseRgb(csL.backgroundColor));
+            host.setAttribute('data-theme','dark');
+            const csD = getComputedStyle(link);
+            const dark = ratio(parseRgb(csD.color), parseRgb(csD.backgroundColor));
+            return {light, dark};
+          } finally {
+            if(prev===null) host.removeAttribute('data-theme'); else host.setAttribute('data-theme', prev);
+          }
         })()""")
+        assert contrast['light'] >= 4.5 and contrast['dark'] >= 4.5, (
+            f'SkipLink contrast below WCAG AA 4.5:1 ({filename}): {contrast!r}'
+        )
 
 
 def check_picker_interactions(cdp: CDPClient, repo_root: Path, fixture_dir: Path, fixture_url: str) -> None:
