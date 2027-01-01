@@ -10,7 +10,8 @@ import stat
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any
+from collections.abc import Callable, Mapping
 
 from .registry import atomic_write_json
 from .security import SecurityBoundaryError, read_regular_file_bytes

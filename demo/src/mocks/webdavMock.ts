@@ -262,7 +262,16 @@ export class WebdavMock implements DemoEndpointHandler {
     if (p === '/api/connections/delete' && req.method === 'POST') {
       const body = req.bodyJson<{ id?: string; connectionId?: string }>();
       const id = body.id ?? body.connectionId;
+      if (this.tasks.some((t) => t.connectionId === id)) {
+        return errorResponse('仍有同步任务引用该远程 WebDAV 连接，请先删除关联任务', 409, {
+          errorCode: 'CONNECTION_IN_USE',
+        });
+      }
+      const prevLen = this.connections.length;
       this.connections = this.connections.filter((c) => c.id !== id);
+      if (this.connections.length === prevLen) {
+        return errorResponse('连接不存在', 404, { errorCode: 'CONNECTION_NOT_FOUND' });
+      }
       return jsonResponse({ ok: true });
     }
     if (p === '/api/directories' && req.method === 'GET') {

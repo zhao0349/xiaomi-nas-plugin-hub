@@ -1,3 +1,5 @@
+import { formatByteSize } from './byteFormat';
+
 export type PluginLifecycleStatus =
   | 'not_installed'
   | 'installed'
@@ -183,6 +185,37 @@ export interface PluginInfoDetail {
   storage: PluginStorageInfo | null;
 }
 
+export type PluginServiceAction = 'start' | 'stop' | 'restart';
+
+export interface ServiceStatusDescriptor {
+  state: 'active' | 'inactive' | 'failed' | 'activating' | 'deactivating';
+  label: string;
+  tone: BadgeTone;
+}
+
+export function normalizeServiceStatus(raw?: string | null): string {
+  return typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+}
+
+export function describeServiceStatus(raw?: string | null): ServiceStatusDescriptor | null {
+  const status = normalizeServiceStatus(raw);
+  switch (status) {
+    case 'active':
+    case 'reloading':
+      return { state: 'active', label: '运行中', tone: 'ok' };
+    case 'activating':
+      return { state: 'activating', label: '启动中', tone: 'warn' };
+    case 'deactivating':
+      return { state: 'deactivating', label: '停止中', tone: 'warn' };
+    case 'inactive':
+      return { state: 'inactive', label: '已停止', tone: 'standby' };
+    case 'failed':
+      return { state: 'failed', label: '运行异常', tone: 'danger' };
+    default:
+      return null;
+  }
+}
+
 export interface CatalogPackage {
   extension?: ExtensionMetadata | null;
   id: string;
@@ -200,6 +233,7 @@ export interface CatalogPackage {
   status: PluginLifecycleStatus;
   statusLabel: string;
   managed: boolean;
+  serviceStatus?: string | null;
   port: number | string;
   summary: string;
   icon: string;
@@ -264,6 +298,7 @@ export interface PluginCardViewModel {
   id: string;
   badgeLabel: string;
   badgeTone: BadgeTone;
+  serviceBadge: ServiceStatusDescriptor | null;
   versionLineText: string;
   versionInlineAction: VersionInlineAction;
   footer: FooterActionConfig;
@@ -291,6 +326,7 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
         id: pkg.id,
         badgeLabel: pkg.statusLabel || (retainedOnly ? '已卸载 · 保留数据' : '未安装'),
         badgeTone: retainedOnly ? 'standby' : 'neutral',
+        serviceBadge: null,
         versionLineText: retainedOnly
           ? pkg.residualData?.highestVersion
             ? `留存数据来源 ${pkg.residualData.highestVersion}`
@@ -307,11 +343,13 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
       };
     }
 
-    case 'installed':
+    case 'installed': {
+      const svc = describeServiceStatus(pkg.serviceStatus);
       return {
         id: pkg.id,
-        badgeLabel: pkg.statusLabel || '已安装',
-        badgeTone: 'ok',
+        badgeLabel: svc ? svc.label : pkg.statusLabel || '已安装',
+        badgeTone: svc ? svc.tone : 'ok',
+        serviceBadge: null,
         versionLineText: `当前 ${pkg.installedVersion ?? pkg.version} · 端口 ${pkg.port}`,
         versionInlineAction: { kind: 'none' },
         footer: {
@@ -322,12 +360,15 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
           uninstallLabel: '卸载',
         },
       };
+    }
 
-    case 'update_available':
+    case 'update_available': {
+      const svc = describeServiceStatus(pkg.serviceStatus);
       return {
         id: pkg.id,
         badgeLabel: pkg.statusLabel || '有新版可升级',
         badgeTone: 'warn',
+        serviceBadge: svc,
         versionLineText: `当前 ${pkg.installedVersion ?? '旧版'} → ${pkg.version} · 端口 ${pkg.port}`,
         versionInlineAction: {
           kind: 'upgrade',
@@ -342,12 +383,14 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
           uninstallLabel: '卸载',
         },
       };
+    }
 
     case 'external':
       return {
         id: pkg.id,
         badgeLabel: pkg.statusLabel || '外部安装',
         badgeTone: 'standby',
+        serviceBadge: null,
         versionLineText: `检测到版本 ${pkg.installedVersion ?? pkg.version} · 端口 ${pkg.port}`,
         versionInlineAction: { kind: 'none' },
         footer: {
@@ -359,10 +402,12 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
 
     case 'entry_missing': {
       const missingReason = pkg.statusLabel || '入口已移除';
+      const svc = describeServiceStatus(pkg.serviceStatus);
       return {
         id: pkg.id,
         badgeLabel: missingReason,
         badgeTone: 'warn',
+        serviceBadge: svc,
         versionLineText: `当前 ${pkg.installedVersion ?? pkg.version} · ${missingReason}`,
         versionInlineAction: pkg.marketPackageAvailable === false ? { kind: 'none' } : {
           kind: 'redeploy',
@@ -384,15 +429,77 @@ export function derivePluginCardModel(pkg: CatalogPackage): PluginCardViewModel 
   }
 }
 
+export type CatalogStatusFilter =
+  | 'all'
+  | 'installed'
+  | 'not_installed'
+  | 'updatable'
+  | 'entry_missing';
+
+export type CatalogSortBy = 'default' | 'name' | 'status' | 'installed_at';
+
+export interface CatalogFilterOptions {
+  statusFilter?: CatalogStatusFilter;
+  sourceFilter?: string;
+  sortBy?: CatalogSortBy;
+}
+
+const STATUS_SORT_PRIORITY: Record<PluginLifecycleStatus, number> = {
+  update_available: 0,
+  entry_missing: 1,
+  installed: 2,
+  external: 3,
+  not_installed: 4,
+};
+
+function comparePackagesByName(a: CatalogPackage, b: CatalogPackage): number {
+  const nameDiff = a.name.localeCompare(b.name, 'zh-CN');
+  if (nameDiff !== 0) {
+    return nameDiff;
+  }
+  return a.id.localeCompare(b.id);
+}
+
+export function matchesCatalogStatusFilter(
+  status: PluginLifecycleStatus,
+  statusFilter: CatalogStatusFilter,
+): boolean {
+  switch (statusFilter) {
+    case 'all':
+      return true;
+    case 'installed':
+      return status !== 'not_installed';
+    case 'not_installed':
+      return status === 'not_installed';
+    case 'updatable':
+      return status === 'update_available';
+    case 'entry_missing':
+      return status === 'entry_missing';
+    default:
+      return assertNever(statusFilter);
+  }
+}
+
 export function filterCatalogPackages(
   packages: ReadonlyArray<CatalogPackage>,
   category: string,
   searchQuery: string,
+  options?: CatalogFilterOptions,
 ): CatalogPackage[] {
   const normalizedQuery = searchQuery.trim().toLowerCase();
-  return packages.filter((pkg) => {
+  const statusFilter: CatalogStatusFilter = options?.statusFilter ?? 'all';
+  const sourceFilter = options?.sourceFilter ?? 'all';
+  const sortBy: CatalogSortBy = options?.sortBy ?? 'default';
+
+  const filtered = packages.filter((pkg) => {
     const matchesCategory = category === 'all' || pkg.category === category;
     if (!matchesCategory) {
+      return false;
+    }
+    if (!matchesCatalogStatusFilter(pkg.status, statusFilter)) {
+      return false;
+    }
+    if (sourceFilter && sourceFilter !== 'all' && pkg.sourceId !== sourceFilter) {
       return false;
     }
     if (!normalizedQuery) {
@@ -404,6 +511,45 @@ export function filterCatalogPackages(
       pkg.summary.toLowerCase().includes(normalizedQuery) ||
       String(pkg.port).includes(normalizedQuery)
     );
+  });
+
+  if (sortBy === 'default') {
+    return filtered;
+  }
+
+  return filtered.sort((a, b) => {
+    switch (sortBy) {
+      case 'name':
+        return comparePackagesByName(a, b);
+      case 'status': {
+        const rankDiff = STATUS_SORT_PRIORITY[a.status] - STATUS_SORT_PRIORITY[b.status];
+        if (rankDiff !== 0) {
+          return rankDiff;
+        }
+        return comparePackagesByName(a, b);
+      }
+      case 'installed_at': {
+        const aTime =
+          typeof a.installedAt === 'number' && Number.isFinite(a.installedAt) ? a.installedAt : null;
+        const bTime =
+          typeof b.installedAt === 'number' && Number.isFinite(b.installedAt) ? b.installedAt : null;
+        if (aTime !== null && bTime !== null) {
+          if (bTime !== aTime) {
+            return bTime - aTime;
+          }
+          return comparePackagesByName(a, b);
+        }
+        if (aTime !== null) {
+          return -1;
+        }
+        if (bTime !== null) {
+          return 1;
+        }
+        return comparePackagesByName(a, b);
+      }
+      default:
+        return assertNever(sortBy);
+    }
   });
 }
 
@@ -602,24 +748,27 @@ export function formatHubOperationSuccessToast(
   if (op.kind === 'plugin_install' && opts?.pluginName?.trim()) {
     return `${opts.pluginName.trim()} 已部署完成`;
   }
+  if (op.kind === 'plugin_start') {
+    const name = opts?.pluginName?.trim() || op.target;
+    return `已启动「${name}」服务`;
+  }
+  if (op.kind === 'plugin_stop') {
+    const name = opts?.pluginName?.trim() || op.target;
+    return `已停止「${name}」服务`;
+  }
+  if (op.kind === 'plugin_restart') {
+    const name = opts?.pluginName?.trim() || op.target;
+    return `已重启「${name}」服务`;
+  }
   return `${op.title} 已完成`;
 }
 
 export function formatStorageBytes(bytes: number | null | undefined): string {
-  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) {
-    return '0 B';
-  }
-  if (bytes < 1024) {
-    return `${Math.round(bytes)} B`;
-  }
-  const units = ['KB', 'MB', 'GB', 'TB'];
-  let val = bytes / 1024;
-  let unitIdx = 0;
-  while (val >= 1024 && unitIdx < units.length - 1) {
-    val /= 1024;
-    unitIdx += 1;
-  }
-  return `${val >= 100 ? val.toFixed(0) : val.toFixed(1)} ${units[unitIdx]}`;
+  return formatByteSize(bytes, {
+    units: ['B', 'KB', 'MB', 'GB', 'TB'],
+    invalidFallback: '0 B',
+    decimals: (value) => (value >= 100 ? 0 : 1),
+  });
 }
 
 export function formatInstalledTime(epochSec?: number | null): string {
@@ -665,4 +814,147 @@ export function buildPluginMetadataRows(
     };
   }
   return { fields: [], sourceUrl: null };
+}
+
+export interface PluginInfoRefreshResponse {
+  status: number;
+  ok: boolean;
+  body: {
+    ok?: boolean;
+    plugin?: PluginInfoDetail;
+    error?: string;
+  } | null;
+}
+
+export async function executePluginInfoRefresh(params: {
+  pkgId: string;
+  showLoading: boolean;
+  requestRef: { current: AbortController | null };
+  fetchInfo: (pkgId: string, signal: AbortSignal) => Promise<PluginInfoRefreshResponse>;
+  setLoading: (loading: boolean) => void;
+  setDetail: (detail: PluginInfoDetail) => void;
+  setError: (error: string | null) => void;
+  onAuthExpired: (msg: string) => void;
+}): Promise<void> {
+  const { pkgId, showLoading, requestRef, fetchInfo, setLoading, setDetail, setError, onAuthExpired } = params;
+  requestRef.current?.abort();
+  const request = new AbortController();
+  requestRef.current = request;
+  if (showLoading) {
+    setLoading(true);
+  }
+  try {
+    const { status, ok, body } = await fetchInfo(pkgId, request.signal);
+    if (requestRef.current !== request || request.signal.aborted) return;
+    if (status === 401) {
+      const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
+      onAuthExpired(authMsg);
+      setError(authMsg);
+      return;
+    }
+    if (!ok || !body?.ok || !body.plugin) {
+      throw new Error(body?.error || '获取插件详细信息失败');
+    }
+    setDetail(body.plugin);
+    setError(null);
+  } catch (err) {
+    if (requestRef.current === request && !request.signal.aborted) {
+      setError(err instanceof Error ? err.message : '加载插件详细信息失败');
+    }
+  } finally {
+    if (requestRef.current === request && !request.signal.aborted) {
+      setLoading(false);
+    }
+  }
+}
+
+export interface PluginServiceControlResponse {
+  status: number;
+  ok: boolean;
+  body:
+    | (Record<string, unknown> & {
+        ok?: boolean;
+        accepted?: boolean;
+        serviceStatus?: string;
+        error?: string;
+      })
+    | null;
+}
+
+export async function executePluginServiceControl<TOp extends { operationId: string }>(params: {
+  pkg: Pick<CatalogPackage, 'id' | 'name'>;
+  action: PluginServiceAction;
+  sendRequest: (pkgId: string, action: PluginServiceAction) => Promise<PluginServiceControlResponse>;
+  extractActiveOperation: (body: Record<string, unknown> | null) => TOp | null;
+  clearServiceError: (pkgId: string) => void;
+  setBusy: (pkgId: string, action: PluginServiceAction) => void;
+  clearBusy: (pkgId: string) => void;
+  onAuthExpired: (msg: string) => void;
+  recordIncomingOperation: (op: TOp) => void;
+  recordPendingOperationMeta: (operationId: string, pluginName: string) => void;
+  applyServiceStatusToDetail: (pkgId: string, serviceStatus: string) => void;
+  refreshCatalog: (mode: 'refresh' | 'silent') => void;
+  refreshOpenPluginInfo: (pkgId: string) => void;
+  setServiceError: (pkgId: string, message: string) => void;
+  showToast: (msg: string) => void;
+}): Promise<void> {
+  const {
+    pkg,
+    action,
+    sendRequest,
+    extractActiveOperation,
+    clearServiceError,
+    setBusy,
+    clearBusy,
+    onAuthExpired,
+    recordIncomingOperation,
+    recordPendingOperationMeta,
+    applyServiceStatusToDetail,
+    refreshCatalog,
+    refreshOpenPluginInfo,
+    setServiceError,
+    showToast,
+  } = params;
+  const actionVerb = action === 'start' ? '启动' : action === 'stop' ? '停止' : '重启';
+  clearServiceError(pkg.id);
+  setBusy(pkg.id, action);
+  try {
+    const { status, ok, body } = await sendRequest(pkg.id, action);
+    if (status === 401) {
+      const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
+      onAuthExpired(authMsg);
+      showToast(authMsg);
+      return;
+    }
+    if (!ok || !body?.ok) {
+      const conflictOp = extractActiveOperation(body);
+      if (conflictOp) {
+        recordIncomingOperation(conflictOp);
+      }
+      throw new Error(body?.error || `${actionVerb}「${pkg.name}」服务失败`);
+    }
+    if (status === 202 || body.accepted) {
+      const acceptedOp = extractActiveOperation(body);
+      if (acceptedOp) {
+        recordPendingOperationMeta(acceptedOp.operationId, pkg.name);
+        recordIncomingOperation(acceptedOp);
+      }
+      showToast(`正在${actionVerb}「${pkg.name}」服务…`);
+      return;
+    }
+    if (typeof body.serviceStatus === 'string') {
+      applyServiceStatusToDetail(pkg.id, body.serviceStatus);
+    }
+    refreshCatalog('refresh');
+    refreshOpenPluginInfo(pkg.id);
+    showToast(`已${actionVerb}「${pkg.name}」服务`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : `${actionVerb}「${pkg.name}」服务失败`;
+    setServiceError(pkg.id, msg);
+    showToast(msg);
+    refreshCatalog('silent');
+    refreshOpenPluginInfo(pkg.id);
+  } finally {
+    clearBusy(pkg.id);
+  }
 }

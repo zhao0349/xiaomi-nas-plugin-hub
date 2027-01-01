@@ -3,6 +3,7 @@ import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { HyperGlassCheckbox } from '../../components/HyperGlassCheckbox';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { ProgressBar } from '../../components/ProgressBar';
+import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { mcbGet, mcbPost } from './client';
 import {
   formatBytes,
@@ -272,27 +273,71 @@ export interface VerifyModalProps {
   task: MiCloudTaskSummary | null;
   latestVerifyRunMarker?: string;
   triggerElementId?: string;
+  initialReport?: MiCloudVerifyReport | null;
   onClose: () => void;
+  onLocateTask?: () => void;
   onOpenFailedItems?: (task: MiCloudTaskSummary) => void;
   onActionSubmitted: (msg: string) => void;
+}
+
+function buildInitialVerifyActions(nextReport: MiCloudVerifyReport | null): Record<string, RowActionChoice> {
+  const next: Record<string, RowActionChoice> = {};
+  for (const item of nextReport?.items ?? []) {
+    if (item.cloudDeleted || item.status === 'unreadable') {
+      next[item.itemId] = 'skip';
+    } else {
+      next[item.itemId] = item.defaultAction;
+    }
+  }
+  return next;
 }
 
 export function VerifyModal({
   task,
   latestVerifyRunMarker = '',
   triggerElementId,
+  initialReport = null,
   onClose,
+  onLocateTask,
   onOpenFailedItems,
   onActionSubmitted,
 }: VerifyModalProps) {
   const [mode, setMode] = useState<MiCloudVerifyMode>('quick');
-  const [report, setReport] = useState<MiCloudVerifyReport | null>(null);
+  const [report, setReport] = useState<MiCloudVerifyReport | null>(initialReport);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [errorSeq, setErrorSeq] = useState(0);
-  const [actions, setActions] = useState<Record<string, RowActionChoice>>({});
+  const [actions, setActions] = useState<Record<string, RowActionChoice>>(() =>
+    buildInitialVerifyActions(initialReport),
+  );
   const [lastRepairFeedback, setLastRepairFeedback] = useState('');
+  const [compactVerify, setCompactVerify] = useState(
+    () =>
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(max-width: 640px)').matches,
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 640px)');
+    const update = () => setCompactVerify(mq.matches);
+    update();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', update);
+      return () => {
+        if (typeof mq.removeEventListener === 'function') mq.removeEventListener('change', update);
+      };
+    }
+    if (typeof mq.addListener === 'function') {
+      mq.addListener(update);
+      return () => {
+        if (typeof mq.removeListener === 'function') mq.removeListener(update);
+      };
+    }
+    return undefined;
+  }, []);
 
   const showError = useCallback((msg: string) => {
     setError(msg);
@@ -314,15 +359,7 @@ export function VerifyModal({
     runtimeState !== 'idle' && (progress?.phase === 'verifying' || progress?.phase === 'repairing');
 
   const hydrateActions = useCallback((nextReport: MiCloudVerifyReport | null) => {
-    const next: Record<string, RowActionChoice> = {};
-    for (const item of nextReport?.items ?? []) {
-      if (item.cloudDeleted || item.status === 'unreadable') {
-        next[item.itemId] = 'skip';
-      } else {
-        next[item.itemId] = item.defaultAction;
-      }
-    }
-    setActions(next);
+    setActions(buildInitialVerifyActions(nextReport));
   }, []);
 
   const loadReport = useCallback(async (tid: string) => {
@@ -510,6 +547,72 @@ export function VerifyModal({
   const displayRemainingCount = Math.max(remainingAnomalyCount, items.length);
   const emptySummary = report ? resolveVerifyEmptySummary(report, pendingFailedCount) : null;
 
+  const renderItemAction = (item: MiCloudVerifyItem, curAction: RowActionChoice) => {
+    if (item.status === 'unreadable') {
+      return <span className="mcb-card-sub">不可处理</span>;
+    }
+    if (item.cloudDeleted) {
+      return (
+        <HyperGlassCheckbox
+          checked={curAction === 'forget'}
+          onChange={(checked) =>
+            setActions((prev) => ({
+              ...prev,
+              [item.itemId]: checked ? 'forget' : 'skip',
+            }))
+          }
+          label="移除记录"
+          ariaLabel={`移除「${item.fileName}」记录`}
+        />
+      );
+    }
+    if (item.status === 'missing') {
+      return (
+        <HyperGlassCheckbox
+          checked={curAction === 'redownload'}
+          onChange={(checked) =>
+            setActions((prev) => ({
+              ...prev,
+              [item.itemId]: checked ? 'redownload' : 'skip',
+            }))
+          }
+          label="补拉"
+          ariaLabel={`补拉「${item.fileName}」`}
+        />
+      );
+    }
+    return (
+      <AdaptivePicker
+        sheetTitle={`选择「${item.fileName}」处理方式`}
+        variant="wheel"
+        options={MISMATCH_ACTION_OPTIONS}
+        value={curAction}
+        onChange={(v) =>
+          setActions((prev) => ({
+            ...prev,
+            [item.itemId]: v,
+          }))
+        }
+      />
+    );
+  };
+
+  const renderItemFileDetails = (
+    item: MiCloudVerifyItem,
+    causeText: string,
+    consequenceText: string,
+    sanitizedError: string,
+  ) => (
+    <div className="mcb-verify-file">
+      <strong>{item.fileName}</strong>
+      <span className="mcb-card-sub">{item.relPath}</span>
+      <span className="mcb-verify-guidance" data-testid={`mcb-verify-guidance-${item.itemId}`}>
+        原因：{causeText} · {consequenceText}
+      </span>
+      {sanitizedError ? <span className="mcb-field-error">{sanitizedError}</span> : null}
+    </div>
+  );
+
   const failedItemsBridge =
     task && pendingFailedCount > 0 ? (
       <div className="mcb-verify-failed-bridge" data-testid="mcb-verify-failed-bridge">
@@ -520,6 +623,7 @@ export function VerifyModal({
           <button
             type="button"
             className="hg-btn hg-btn-sm mcb-verify-failed-bridge-btn"
+            disabled={busy}
             onClick={() => onOpenFailedItems(task)}
             data-testid="mcb-verify-open-failed-btn"
           >
@@ -537,6 +641,7 @@ export function VerifyModal({
       title={`本地完整性校验：${task?.name || ''}`}
       subtitle="默认不自动覆盖本地已有文件；请核对本地与云端大小后手动确认补拉。"
       triggerElementId={triggerElementId ?? (task ? `mcb-verify-btn-${task.id}` : undefined)}
+      closeDisabled={busy}
       onClose={onClose}
       dialogTestId="mcb-verify-dialog"
       footer={
@@ -548,7 +653,9 @@ export function VerifyModal({
               className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
               data-testid="mcb-verify-error"
             >
-              <p className="mcb-footer-alert-text">{error}</p>
+              <ScrollableRegion as="p" label="错误详情" className="mcb-footer-alert-text">
+                {error}
+              </ScrollableRegion>
             </div>
           ) : null}
           <div className="mcb-modal-footer-actions mcb-modal-footer-actions-split">
@@ -562,6 +669,17 @@ export function VerifyModal({
                     }`}
             </span>
             <div className="mcb-field-row">
+              {onLocateTask ? (
+                <button
+                  type="button"
+                  className="hg-btn"
+                  disabled={busy}
+                  onClick={onLocateTask}
+                  data-testid="mcb-verify-locate-task-btn"
+                >
+                  返回原任务
+                </button>
+              ) : null}
               <button type="button" className="hg-btn" onClick={onClose} disabled={busy}>
                 关闭
               </button>
@@ -721,97 +839,93 @@ export function VerifyModal({
                   ) : null}
                 </div>
 
-                <div className="mcb-table-wrap mcb-verify-table-wrap">
-                  <table className="mcb-table mcb-verify-table" data-testid="mcb-verify-table">
-                    <caption className="hg-sr-only">备份文件校验结果</caption>
-                    <thead>
-                      <tr>
-                        <th scope="col">处理方式</th>
-                        <th scope="col">文件</th>
-                        <th scope="col">状态</th>
-                        <th scope="col">本地大小</th>
-                        <th scope="col">云端大小</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {items.map((item) => {
-                        const meta = statusLabel(item);
-                        const curAction = actions[item.itemId] ?? 'skip';
-                        const causeText = getVerifyCauseGuidance(item);
-                        const consequenceText = getVerifyActionConsequence(item, curAction);
-                        const sanitizedError = sanitizeVerifyErrorMessage(item.error, item);
-                        return (
-                          <tr key={item.itemId} data-testid={`mcb-verify-row-${item.itemId}`}>
-                            <td className="mcb-verify-col-action" style={{ minWidth: 120 }}>
-                              {item.status === 'unreadable' ? (
-                                <span className="mcb-card-sub">不可处理</span>
-                              ) : item.cloudDeleted ? (
-                                <HyperGlassCheckbox
-                                  checked={curAction === 'forget'}
-                                  onChange={(checked) =>
-                                    setActions((prev) => ({
-                                      ...prev,
-                                      [item.itemId]: checked ? 'forget' : 'skip',
-                                    }))
-                                  }
-                                  label="移除记录"
-                                />
-                              ) : item.status === 'missing' ? (
-                                <HyperGlassCheckbox
-                                  checked={curAction === 'redownload'}
-                                  onChange={(checked) =>
-                                    setActions((prev) => ({
-                                      ...prev,
-                                      [item.itemId]: checked ? 'redownload' : 'skip',
-                                    }))
-                                  }
-                                  label="补拉"
-                                />
-                              ) : (
-                                <AdaptivePicker
-                                  sheetTitle={`选择「${item.fileName}」处理方式`}
-                                  variant="wheel"
-                                  options={MISMATCH_ACTION_OPTIONS}
-                                  value={curAction}
-                                  onChange={(v) =>
-                                    setActions((prev) => ({
-                                      ...prev,
-                                      [item.itemId]: v,
-                                    }))
-                                  }
-                                />
-                              )}
-                            </td>
-                            <td className="mcb-verify-col-file">
-                              <div className="mcb-verify-file">
-                                <strong>{item.fileName}</strong>
-                                <span className="mcb-card-sub">{item.relPath}</span>
-                                <span
-                                  className="mcb-verify-guidance"
-                                  data-testid={`mcb-verify-guidance-${item.itemId}`}
-                                >
-                                  原因：{causeText} · {consequenceText}
-                                </span>
-                                {sanitizedError ? (
-                                  <span className="mcb-field-error">{sanitizedError}</span>
-                                ) : null}
-                              </div>
-                            </td>
-                            <td className="mcb-verify-col-status">
-                              <span className={`mcb-badge mcb-badge-${meta.tone}`}>{meta.text}</span>
-                            </td>
-                            <td className="mcb-verify-col-local hg-tabular-nums" data-label="本地大小">
-                              {item.actualSize === null ? '—' : formatBytes(item.actualSize)}
-                            </td>
-                            <td className="mcb-verify-col-cloud hg-tabular-nums" data-label="云端大小">
-                              {formatBytes(item.expectedSize)}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                {compactVerify ? (
+                  <ul
+                    className="mcb-verify-list"
+                    aria-label="备份文件校验结果"
+                    data-testid="mcb-verify-table"
+                  >
+                    {items.map((item) => {
+                      const meta = statusLabel(item);
+                      const curAction = actions[item.itemId] ?? 'skip';
+                      const causeText = getVerifyCauseGuidance(item);
+                      const consequenceText = getVerifyActionConsequence(item, curAction);
+                      const sanitizedError = sanitizeVerifyErrorMessage(item.error, item);
+                      return (
+                        <li
+                          key={item.itemId}
+                          className="mcb-verify-card"
+                          data-testid={`mcb-verify-row-${item.itemId}`}
+                        >
+                          <div className="mcb-verify-card-file">
+                            {renderItemFileDetails(item, causeText, consequenceText, sanitizedError)}
+                          </div>
+                          <div className="mcb-verify-card-status">
+                            <span className={`mcb-badge mcb-badge-${meta.tone}`}>{meta.text}</span>
+                          </div>
+                          <dl className="mcb-verify-card-sizes">
+                            <div className="mcb-verify-card-size">
+                              <dt>本地大小</dt>
+                              <dd className="hg-tabular-nums">
+                                {item.actualSize === null ? '—' : formatBytes(item.actualSize)}
+                              </dd>
+                            </div>
+                            <div className="mcb-verify-card-size">
+                              <dt>云端大小</dt>
+                              <dd className="hg-tabular-nums">{formatBytes(item.expectedSize)}</dd>
+                            </div>
+                          </dl>
+                          <div className="mcb-verify-card-action">
+                            {renderItemAction(item, curAction)}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : (
+                  <div className="mcb-table-wrap mcb-verify-table-wrap">
+                    <table className="mcb-table mcb-verify-table" data-testid="mcb-verify-table">
+                      <caption className="hg-sr-only">备份文件校验结果</caption>
+                      <thead>
+                        <tr>
+                          <th scope="col">处理方式</th>
+                          <th scope="col">文件</th>
+                          <th scope="col">状态</th>
+                          <th scope="col">本地大小</th>
+                          <th scope="col">云端大小</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {items.map((item) => {
+                          const meta = statusLabel(item);
+                          const curAction = actions[item.itemId] ?? 'skip';
+                          const causeText = getVerifyCauseGuidance(item);
+                          const consequenceText = getVerifyActionConsequence(item, curAction);
+                          const sanitizedError = sanitizeVerifyErrorMessage(item.error, item);
+                          return (
+                            <tr key={item.itemId} data-testid={`mcb-verify-row-${item.itemId}`}>
+                              <td className="mcb-verify-col-action" style={{ minWidth: 120 }}>
+                                {renderItemAction(item, curAction)}
+                              </td>
+                              <th scope="row" className="mcb-verify-col-file">
+                                {renderItemFileDetails(item, causeText, consequenceText, sanitizedError)}
+                              </th>
+                              <td className="mcb-verify-col-status">
+                                <span className={`mcb-badge mcb-badge-${meta.tone}`}>{meta.text}</span>
+                              </td>
+                              <td className="mcb-verify-col-local hg-tabular-nums">
+                                {item.actualSize === null ? '—' : formatBytes(item.actualSize)}
+                              </td>
+                              <td className="mcb-verify-col-cloud hg-tabular-nums">
+                                {formatBytes(item.expectedSize)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </>
             )}
           </>

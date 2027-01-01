@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
-import hmac
+import contextlib
 import html as html_lib
 import http.client
 import ipaddress
 import json
 import logging
 import math
-import mimetypes
 import os
 import re
 import secrets
@@ -22,7 +19,6 @@ import socketserver
 import ssl
 import stat
 import subprocess
-import sys
 import threading
 import time
 from http import HTTPStatus
@@ -48,7 +44,12 @@ from .developer_mode import DeveloperModeStore
 from .distribution import PluginDistribution
 from .download_bridge import build_download_bridge_capabilities, stage_export_file
 from .installer import HubError, HubInstaller
-from .manifest import MAX_PACKAGE_BYTES, PLUGIN_ID_RE
+from .manifest import (
+    MAX_PACKAGE_BYTES,
+    PLUGIN_ID_RE,
+    resolve_manifest_bridge,
+    resolve_manifest_lan_routing,
+)
 from .notifications import (
     DEFAULT_INTERNAL_NOTIFICATION_SOCKET,
     InternalNotificationServer,
@@ -62,11 +63,11 @@ from .update_center import UpdateCenter
 from .updater import HubUpdater
 from .version import HUB_VERSION
 from .native_entry import (
-    MANAGED_APP_BRIDGES, PCBACKUP_COMPANION_ALLOWED_ROUTES, UnixConnection,
-    WEB_APP_PROJECTION_PATTERN, WEBAPP_PROXY_SOCKET,
-    _load_bridged_app_runtime, page_request,
+    UnixConnection,
+    WEBAPP_PROXY_SOCKET,
+    _load_bridged_app_runtime, _norm_uid, page_request, plugin_socket_path,
 )
-from .nvr_transport import relay as relay_nvr_media, revoke_native_media
+from .nvr_transport import relay as relay_media_stream, revoke_native_media
 from .web_apps import (
     WEB_APP_COOKIE_PREFIX,
     WebAppError,
@@ -82,12 +83,11 @@ from .security import (
     LanAuthManager,
     LoginRateLimiter,
     SecurityBoundaryError,
+    ZeroTrustHttpHandlerMixin,
     account_in_admin_users,
     atomic_write_private_json,
-    check_mutation_origin_headers,
     derive_domain_key,
     extract_cookie_value,
-    is_authorized_admin_dn,
     load_native_access_and_proxy_token,
     load_or_create_plugin_secret,
     normalize_admin_users,
@@ -104,10 +104,9 @@ HUB_DIR = Path(__file__).resolve().parent
 WEB_DIR = HUB_DIR / "web"
 COOKIE_NAME = "xiaomi_plugin_hub_session"
 SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
-UPS_MONITOR_SAMPLE_PATH = "/api/ups-monitor/sample"
-_NVR_MEDIA_QUERY_KEYS = frozenset(
-    {"quality", "audio", "audio_only", "mode", "download", "recordingId", "date", "from", "to"}
-)
+_BRIDGE_KEY_FORMAT_REGEXES: dict[str, re.Pattern[str]] = {
+    "timestamp-hex64": re.compile(r"[0-9]{1,12}\.[0-9a-f]{64}"),
+}
 
 _PASSTHROUGH_PLUGIN_ERROR_CODES = frozenset(
     {
@@ -134,6 +133,9 @@ _PASSTHROUGH_PLUGIN_ERROR_CODES = frozenset(
         "INSTALL_CANCELLED",
         "INSTALL_NOT_CANCELLABLE",
         "PREVIEW_EXPIRED",
+        "INVALID_SERVICE_ACTION",
+        "PLUGIN_SERVICE_UNAVAILABLE",
+        "PLUGIN_SERVICE_CONTROL_FAILED",
     }
 )
 
@@ -903,7 +905,7 @@ class HubUnixWebServer(HubWebServer):
         )
 
 
-class HubRequestHandler(BaseHTTPRequestHandler):
+class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
     server_version = f"XiaomiNASPluginHub/{HUB_VERSION}"
 
     @property
@@ -912,15 +914,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
 
     def _auto_updater(self) -> AutoUpdater | None:
         return getattr(getattr(self, "server", None), "auto_updater", None)
-
-    def address_string(self) -> str:
-        addr = getattr(self, "client_address", None)
-        if isinstance(addr, tuple) and addr:
-            return str(addr[0])
-        return "unix"
-
-    def log_message(self, format_str: str, *args: Any) -> None:
-        return
 
     def _send_bytes(
         self,
@@ -986,33 +979,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True
 
-    def _logger(self) -> logging.Logger | None:
-        return getattr(getattr(self, "server", None), "logger", None)
-
-    def _send_json(
-        self,
-        status: int,
-        data: dict[str, Any],
-        extra_headers: dict[str, str] | None = None,
-        *,
-        _skip_error_log: bool = False,
-    ) -> None:
-        if not _skip_error_log and int(status) >= 400 and isinstance(data, dict):
-            log_utils.log_event(
-                self._logger(),
-                logging.ERROR if int(status) >= 500 else logging.WARNING,
-                "http_api_error",
-                method=getattr(self, "command", "UNKNOWN"),
-                path=log_utils.sanitize_route_path(getattr(self, "path", "/")),
-                status=int(status),
-                error_code=data.get("errorCode"),
-            )
-        body = (json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        self._send_bytes(status, body, "application/json; charset=utf-8", extra_headers)
-
-    def _sign_text(self, value: str) -> str:
-        return hmac.new(self.hub_server.secret_key, value.encode("ascii"), hashlib.sha256).hexdigest()
-
     def _current_entrypoint_channel(self) -> str:
         return "app_proxy" if self._is_trusted_proxy() else "lan_direct"
 
@@ -1042,20 +1008,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         }:
             return False
         return account_in_admin_users(self.hub_server.user_id, self.hub_server.admin_users)
-
-    def _has_valid_proxy_token(self) -> bool:
-        if not self.hub_server.trusted_proxy:
-            return False
-        if not self.hub_server.proxy_token:
-            return False
-        native_vals = self._header_values("X-Xiaomi-Proxy-Token")
-        if len(native_vals) != 1:
-            return False
-        provided = native_vals[0].strip()
-        return bool(provided) and secrets.compare_digest(
-            provided.encode("utf-8"),
-            str(self.hub_server.proxy_token).encode("utf-8"),
-        )
 
     def _has_valid_cgi_proxy_token(self) -> bool:
         if not self.hub_server.trusted_proxy:
@@ -1088,17 +1040,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if self.hub_server.proxy_token:
             return self._has_valid_proxy_token()
         return True
-
-    def _has_valid_mtls_headers(self) -> bool:
-        verify_hdr = (self.headers.get("X-Xiaomi-Client-Verify") or "").strip()
-        dn_hdr = (self.headers.get("X-Xiaomi-Client-DN") or "").strip()
-        if verify_hdr.upper() != "SUCCESS" or not dn_hdr:
-            return False
-        return is_authorized_admin_dn(
-            dn_hdr,
-            self.hub_server.user_id,
-            self.hub_server.admin_users,
-        )
 
     def _verify_session(self) -> dict[str, Any] | None:
         if getattr(getattr(self, "server", None), "health_only", False):
@@ -1147,91 +1088,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             "channel": channel,
             "epoch": token_epoch,
         }
-
-    def _has_mtls_attempt_headers(self) -> bool:
-        raw_verify = self.headers.get("X-Xiaomi-Client-Verify")
-        verify_val = (raw_verify or "").strip().upper()
-        raw_dn = self.headers.get("X-Xiaomi-Client-DN")
-        return (raw_verify is not None and verify_val not in ("", "NONE")) or (raw_dn is not None)
-
-    def _is_trusted_client(self) -> bool:
-        if not self._is_matching_route_user():
-            return False
-        if not self.hub_server.trusted_proxy:
-            return False
-        role_hdr = (self.headers.get("X-Xiaomi-Client-Role") or "").strip().lower()
-        if role_hdr and role_hdr not in {"admin", "owner", "root"}:
-            return False
-        raw_account = self.headers.get("X-Xiaomi-Authenticated-User")
-        has_mtls_hdrs = self._has_mtls_attempt_headers()
-        if raw_account is not None:
-            if not self._has_valid_cgi_proxy_token():
-                return False
-            account = raw_account.strip()
-            if not account or not account_in_admin_users(account, self.hub_server.admin_users):
-                return False
-            if has_mtls_hdrs:
-                return self._has_valid_mtls_headers()
-            return True
-        if not self._is_trusted_proxy():
-            return False
-        if self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None:
-            return False
-        if self.headers.get("X-Xiaomi-Proxy-Token") is not None and not self._has_valid_proxy_token():
-            return False
-        return self._has_valid_mtls_headers()
-
-    def _has_conflicting_client_identity(self) -> bool:
-        if not self._is_matching_route_user():
-            return True
-        has_proxy_hdr = (
-            self.headers.get("X-Xiaomi-Proxy-Token") is not None
-            or self.headers.get("X-Xiaomi-LAN-Proxy-Token") is not None
-        )
-        has_account_hdr = self.headers.get("X-Xiaomi-Authenticated-User") is not None
-        has_role_hdr = self.headers.get("X-Xiaomi-Client-Role") is not None
-        has_mtls_hdrs = self._has_mtls_attempt_headers()
-        if not self._is_trusted_proxy():
-            return has_proxy_hdr or has_account_hdr or has_role_hdr or has_mtls_hdrs
-        if has_proxy_hdr or has_account_hdr or has_role_hdr or has_mtls_hdrs:
-            return not self._is_trusted_client()
-        return False
-
-    def _header_values(self, name: str) -> list[str]:
-        hdrs = self.headers
-        if hasattr(hdrs, "get_all"):
-            return [str(v) for v in (hdrs.get_all(name) or [])]
-        val = hdrs.get(name)
-        if val is None:
-            lower = name.lower()
-            for k, v in hdrs.items():
-                if str(k).lower() == lower:
-                    return [str(v)]
-            return []
-        return [str(val)]
-
-    def _check_same_origin_headers(self) -> bool:
-        srv = getattr(self, "server", None)
-        return check_mutation_origin_headers(
-            self._header_values("Origin"),
-            self._header_values("Host"),
-            self.headers.get("Sec-Fetch-Site", ""),
-            allow_app_host_origin=(
-                srv is not None and self._current_entrypoint_channel() == "app_proxy"
-            ),
-        )
-
-    def _effective_client_ip(self) -> str:
-        srv = getattr(self, "server", None)
-        if (
-            srv is not None
-            and self._is_trusted_proxy()
-            and not self._has_conflicting_client_identity()
-        ):
-            forwarded = self.headers.get("X-Real-IP", "").strip()
-            if forwarded:
-                return forwarded
-        return self.address_string()
 
     def _source_fingerprint(self) -> str:
         ip = self._effective_client_ip()
@@ -1454,17 +1310,81 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             raise HubError(f"Field {field!r} must be a string")
         return val
 
+    def _load_installed_manifest(self, app_id: str) -> dict[str, Any] | None:
+        if not isinstance(app_id, str) or not PLUGIN_ID_RE.fullmatch(app_id):
+            return None
+        srv = getattr(self, "server", None)
+        if srv is None or not hasattr(srv, "installer"):
+            return None
+        state_file = srv.installer.state_dir / f"{app_id}.json"
+        if state_file.is_symlink() or not state_file.is_file():
+            return None
+        try:
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(state, dict) or state.get("managed") is not True:
+            return None
+        if _norm_uid(str(state.get("userId") or "")) != _norm_uid(srv.user_id):
+            return None
+        manifest = state.get("manifest")
+        if not isinstance(manifest, dict) or manifest.get("id") != app_id:
+            return None
+        return manifest
+
+    def _iter_installed_manifests(self) -> list[tuple[str, Path, dict[str, Any]]]:
+        srv = getattr(self, "server", None)
+        if srv is None or not hasattr(srv, "installer"):
+            return []
+        state_dir = srv.installer.state_dir
+        if state_dir.is_symlink() or not state_dir.is_dir():
+            return []
+        owner_u = _norm_uid(self.hub_server.user_id)
+        found: list[tuple[str, Path, dict[str, Any]]] = []
+        for state_file in sorted(state_dir.glob("*.json")):
+            if state_file.is_symlink() or not state_file.is_file():
+                continue
+            try:
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                continue
+            if not isinstance(state, dict) or state.get("managed") is not True:
+                continue
+            if _norm_uid(str(state.get("userId") or "")) != owner_u:
+                continue
+            manifest = state.get("manifest")
+            if not isinstance(manifest, dict):
+                continue
+            pid = manifest.get("id")
+            if isinstance(pid, str) and PLUGIN_ID_RE.fullmatch(pid) and state_file.stem == pid:
+                found.append((pid, state_file, manifest))
+        return found
+
+    def _find_internal_socket_bridge(self, req_path: str) -> tuple[str, dict[str, Any], dict[str, Any]] | None:
+        if not req_path or not req_path.startswith("/") or "?" in req_path:
+            return None
+        for pid, _, manifest in self._iter_installed_manifests():
+            lan_cfg = resolve_manifest_lan_routing(manifest, app_id=pid)
+            for spec in lan_cfg["internalSocketBridges"]:
+                if spec["publicPath"] == req_path:
+                    return pid, manifest, spec
+        return None
+
     def _serve_lan_plugin(self, base_prefix: str, req_path: str) -> None:
         # The market authenticates every hop, including static files and POSTs.
-        # Scoped companion requests on LAN direct are strictly allowlisted for pcbackup only.
+        # Scoped companion requests on LAN direct are strictly allowlisted by manifest capability.
         self.close_connection = True
         path_parts = req_path.split("/", 3)
         app_id = path_parts[2] if len(path_parts) > 2 else ""
         subpath = ("/" + path_parts[3]) if len(path_parts) > 3 and path_parts[3] else "/"
-        if app_id == "nvr" and subpath.startswith("/media/"):
-            self._serve_lan_nvr_media(subpath)
+        app_manifest = self._load_installed_manifest(app_id)
+        bridge_cfg = resolve_manifest_bridge(app_manifest, app_id=app_id) if app_manifest is not None else None
+        lan_cfg = resolve_manifest_lan_routing(app_manifest, app_id=app_id) if app_manifest is not None else None
+        media_relay = lan_cfg["mediaRelay"] if lan_cfg is not None else None
+        if app_manifest is not None and media_relay and subpath.startswith(media_relay["pathPrefix"]):
+            self._serve_lan_media_relay(app_id, app_manifest, media_relay, subpath)
             return
-        if app_id == "devicemanager" and subpath == "/api/ups/pairing" and self.hub_server.ssl_context is None:
+        if lan_cfg is not None and subpath in lan_cfg["httpsRequiredPaths"] and self.hub_server.ssl_context is None:
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "LAN_HTTPS_REQUIRED"})
             return
 
@@ -1476,6 +1396,9 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             return
         has_bearer = bool(auth_vals and auth_vals[0].strip().lower().startswith("bearer "))
         has_hub_session = bool(self._extract_session_token())
+
+        companion_routes = bridge_cfg["companionRoutes"] if bridge_cfg is not None else frozenset()
+        companion_anon_routes = bridge_cfg["companionAnonymousRoutes"] if bridge_cfg is not None else frozenset()
 
         companion_auth_mode = False
         is_lan_direct_listener = not self.hub_server.is_unix_socket and not self._is_trusted_proxy()
@@ -1496,7 +1419,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                         {"ok": False, "errorCode": "BROWSER_ORIGIN_FORBIDDEN"},
                     )
                     return
-                if app_id != "pcbackup" or (self.command, subpath) not in PCBACKUP_COMPANION_ALLOWED_ROUTES:
+                if (self.command, subpath) not in companion_routes:
                     if self.command == "POST":
                         self._drain_small_request_body()
                     self._send_json(
@@ -1506,9 +1429,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     return
                 companion_auth_mode = True
             elif (
-                app_id == "pcbackup"
-                and self.command == "POST"
-                and subpath == "/api/companion/exchange"
+                (self.command, subpath) in companion_anon_routes
                 and not self.headers.get("Cookie")
             ):
                 if self._has_conflicting_client_identity():
@@ -1533,7 +1454,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             if session["channel"] != "lan_direct":
                 self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "LAN_SESSION_REQUIRED"})
                 return
-        bridge = MANAGED_APP_BRIDGES.get(app_id)
         if not companion_auth_mode and self.command == "POST" and not self._check_same_origin_headers():
             self._drain_small_request_body()
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "CROSS_ORIGIN_DENIED"})
@@ -1545,6 +1465,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             "REQUEST_METHOD": self.command,
             "REMOTE_ADDR": self._effective_client_ip(),
         }
+        session_hdr = bridge_cfg["sessionHeader"][1] if bridge_cfg and bridge_cfg["sessionHeader"] else None
         forward_headers = (
             ("Host", "User-Agent", "Content-Type", "Content-Length", "Transfer-Encoding", "Authorization")
             if companion_auth_mode
@@ -1560,7 +1481,7 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 "Content-Length",
                 "Transfer-Encoding",
                 "X-CSRF-Token",
-                *((bridge[2][1],) if bridge else ()),
+                *((session_hdr,) if session_hdr else ()),
             )
         )
         for name in forward_headers:
@@ -1612,7 +1533,13 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if int(status) not in (204, 304) and self.command != "HEAD":
             self.wfile.write(body)
 
-    def _serve_lan_nvr_media(self, subpath: str) -> None:
+    def _serve_lan_media_relay(
+        self,
+        app_id: str,
+        app_manifest: dict[str, Any],
+        media_relay: dict[str, Any],
+        subpath: str,
+    ) -> None:
         self.close_connection = True
         if self.command not in ("GET", "HEAD"):
             self.send_error(405)
@@ -1621,9 +1548,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         if not session or session["channel"] != "lan_direct" or self._has_conflicting_client_identity():
             self.send_error(403)
             return
+        path_prefix = str(media_relay["pathPrefix"])
         if (
             not isinstance(subpath, str)
-            or not subpath.startswith("/media/")
+            or not subpath.startswith(path_prefix)
             or "\\" in subpath
             or any(ord(ch) < 32 or ord(ch) == 127 for ch in subpath)
             or any(
@@ -1636,23 +1564,24 @@ class HubRequestHandler(BaseHTTPRequestHandler):
         owner = self.hub_server.user_id
         installer = self.hub_server.installer
         _, token, error = _load_bridged_app_runtime(
-            "nvr", owner, installer.state_dir, {}, proxy_token=self.hub_server.cgi_proxy_token,
+            app_id, owner, installer.state_dir, {}, proxy_token=self.hub_server.cgi_proxy_token,
             nas_root=installer.root, lan_market_prefix="",
         )
         if error or not token:
             self.send_error(403)
             return
         headers = {"X-Xiaomi-Authenticated-User": owner, "X-Xiaomi-LAN-Proxy-Token": token}
+        allowed_query_keys = frozenset(media_relay.get("queryKeys") or ())
         raw_query = urlparse(self.path).query
         safe_pairs = [
             (k, v)
             for k, v in parse_qsl(raw_query, keep_blank_values=True)
-            if k in _NVR_MEDIA_QUERY_KEYS and not any(ord(ch) < 32 or ord(ch) == 127 for ch in v)
+            if k in allowed_query_keys and not any(ord(ch) < 32 or ord(ch) == 127 for ch in v)
         ]
         safe_query = urlencode(safe_pairs)
-        target_path = "/apps/nvr" + subpath + (f"?{safe_query}" if safe_query else "")
-        conn = UnixConnection("localhost", timeout=300, socket_path=MANAGED_APP_BRIDGES["nvr"][1])
-        relay_nvr_media(self, conn, target_path, headers)
+        target_path = f"/apps/{app_id}" + subpath + (f"?{safe_query}" if safe_query else "")
+        conn = UnixConnection("localhost", timeout=300, socket_path=plugin_socket_path(app_id, app_manifest))
+        relay_media_stream(self, conn, target_path, headers)
 
     def _serve_webapp_shell(self, base_prefix: str, req_path: str) -> None:
         self.close_connection = True
@@ -2012,11 +1941,24 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                 {"ok": False, "errorCode": "HEALTH_PORT_ISOLATED", "error": "探活监听端口仅开放 /healthz"},
             )
             return
-        if path.startswith("/apps/nvr/media/") or (
-            path.startswith("/apps/") and not path.startswith("/apps/nvr/api/") and "/api/" not in path
-        ):
-            self._serve_lan_plugin(base, path)
-            return
+        if path.startswith("/apps/"):
+            path_parts = path.split("/", 3)
+            head_app_id = path_parts[2] if len(path_parts) > 2 else ""
+            head_subpath = ("/" + path_parts[3]) if len(path_parts) > 3 and path_parts[3] else "/"
+            head_manifest = self._load_installed_manifest(head_app_id)
+            head_media = (
+                resolve_manifest_lan_routing(head_manifest, app_id=head_app_id)["mediaRelay"]
+                if head_manifest is not None
+                else None
+            )
+            allow_head_media = bool(
+                head_media
+                and head_media.get("allowHeadUnderPrefix")
+                and head_subpath.startswith(head_media["pathPrefix"])
+            )
+            if allow_head_media or "/api/" not in path:
+                self._serve_lan_plugin(base, path)
+                return
         if re.fullmatch(r"/web-apps/(?:xmhubweb[0-9]+)/app(?:/.*)?", path):
             self._serve_lan_webapp_proxy(base, path)
             return
@@ -2052,37 +1994,55 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._drain_small_request_body()
             self.send_error(HTTPStatus.NOT_IMPLEMENTED, "Unsupported method ('DELETE')")
 
-    def _serve_ups_monitor_sample(self) -> None:
+    def _serve_internal_socket_bridge(
+        self,
+        app_id: str,
+        app_manifest: dict[str, Any],
+        bridge_spec: dict[str, Any],
+    ) -> None:
         # This separate LAN grant authorizes one read. Never forward browser
         # credentials, an owner identity, a user-selected URL, or a method.
         srv = self.hub_server
-        if srv.is_unix_socket or srv.health_only or srv.ssl_context is None or srv.trusted_proxy:
+        if (
+            srv.is_unix_socket
+            or srv.health_only
+            or (bridge_spec.get("requireHttps", True) and srv.ssl_context is None)
+            or srv.trusted_proxy
+        ):
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False})
             return
+        allowed_origins = tuple([origin] for origin in bridge_spec["allowedOrigins"])
         origins = self._header_values("Origin")
-        if origins and origins not in (["null"], ["file://"]):
+        if origins and origins not in allowed_origins:
             self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "errorCode": "ORIGIN_FORBIDDEN"})
             return
         cors = {"Access-Control-Allow-Origin": origins[0], "Vary": "Origin"} if origins else {}
+        key_header = str(bridge_spec["keyHeader"])
+        bridge_method = str(bridge_spec["method"])
         if self.command == "OPTIONS":
             method = self._header_values("Access-Control-Request-Method")
             requested = self._header_values("Access-Control-Request-Headers")
-            if not cors or method != ["GET"] or [v.strip().lower() for v in requested] != ["x-ups-monitor-key"]:
+            if not cors or method != [bridge_method] or [v.strip().lower() for v in requested] != [key_header.lower()]:
                 self._send_json(HTTPStatus.FORBIDDEN, {"ok": False})
                 return
-            cors.update({"Access-Control-Allow-Methods": "GET", "Access-Control-Allow-Headers": "X-UPS-Monitor-Key",
+            cors.update({"Access-Control-Allow-Methods": bridge_method, "Access-Control-Allow-Headers": key_header,
                          "Access-Control-Max-Age": "300"})
             if self.headers.get("Access-Control-Request-Private-Network") == "true":
                 cors["Access-Control-Allow-Private-Network"] = "true"
             self._send_bytes(HTTPStatus.NO_CONTENT, b"", "application/json", cors)
             return
-        keys = self._header_values("X-UPS-Monitor-Key")
-        if len(keys) != 1 or not re.fullmatch(r"[0-9]{1,12}\.[0-9a-f]{64}", keys[0]):
-            self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "errorCode": "UPS_TICKET_INVALID"}, cors)
+        keys = self._header_values(key_header)
+        key_re = _BRIDGE_KEY_FORMAT_REGEXES[bridge_spec["keyFormat"]]
+        if len(keys) != 1 or not key_re.fullmatch(keys[0]):
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"ok": False, "errorCode": bridge_spec["errorCode"]}, cors)
             return
-        upstream = UnixConnection("localhost", timeout=4, socket_path=MANAGED_APP_BRIDGES["devicemanager"][1])
+        upstream = UnixConnection(
+            "localhost",
+            timeout=int(bridge_spec["timeoutSeconds"]),
+            socket_path=plugin_socket_path(app_id, app_manifest),
+        )
         try:
-            upstream.request("GET", "/internal/ups-monitor/sample", headers={"X-UPS-Monitor-Key": keys[0]})
+            upstream.request(bridge_method, str(bridge_spec["upstreamPath"]), headers={key_header: keys[0]})
             response = upstream.getresponse()
             self._send_bytes(response.status, response.read(), "application/json; charset=utf-8", cors)
         except (OSError, http.client.HTTPException):
@@ -2091,8 +2051,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             upstream.close()
 
     def do_OPTIONS(self) -> None:
-        if self.path == UPS_MONITOR_SAMPLE_PATH:
-            self._serve_ups_monitor_sample()
+        if internal_bridge := self._find_internal_socket_bridge(self.path):
+            self._serve_internal_socket_bridge(*internal_bridge)
             return
         base, path, _ = normalize_hub_route(self.path)
         if re.fullmatch(r"/web-apps/(?:xmhubweb[0-9]+)/app(?:/.*)?", path):
@@ -2101,8 +2061,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self.send_error(HTTPStatus.NOT_IMPLEMENTED, "Unsupported method ('OPTIONS')")
 
     def do_GET(self) -> None:
-        if self.path == UPS_MONITOR_SAMPLE_PATH:
-            self._serve_ups_monitor_sample()
+        if internal_bridge := self._find_internal_socket_bridge(self.path):
+            self._serve_internal_socket_bridge(*internal_bridge)
             return
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
             self._send_json(
@@ -2520,38 +2480,6 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
             return
 
-    def _drain_small_request_body(self, max_bytes: int = 65536) -> None:
-        try:
-            if self._header_values("Transfer-Encoding"):
-                self.close_connection = True
-                return
-            cl_values = self._header_values("Content-Length")
-            if len(cl_values) > 1:
-                self.close_connection = True
-                return
-            if not cl_values:
-                return
-            raw_cl = cl_values[0].strip()
-            if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
-                self.close_connection = True
-                return
-            content_len = int(raw_cl)
-            if content_len == 0:
-                return
-            if content_len > max_bytes:
-                self.close_connection = True
-                return
-            drained = read_stream_with_deadline(
-                self.rfile,
-                getattr(self, "connection", None),
-                content_len,
-                timeout_sec=0.5,
-            )
-            if len(drained) != content_len:
-                self.close_connection = True
-        except Exception:
-            self.close_connection = True
-
     def do_POST(self) -> None:
         if any(ord(c) < 32 or ord(c) == 127 for c in self.path):
             self._drain_small_request_body()
@@ -2939,34 +2867,39 @@ class HubRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"ok": False,
                         "errorCode": "DATA_POOL_NOT_READY", "error": "外挂存储数据目录尚未就绪"})
                     return
-        with diagnostics_v2.capture_diagnostics(installer=self.hub_server.installer, **scope,
-                preview_filters=options if not download else None,
-                export_parent=export_parent, export_boundary=export_boundary) as (report, spool, work):
-            pid = scope["plugin_ids"][0] if len(scope["plugin_ids"]) == 1 else None
-            filename = build_diagnostics_filename(report["generatedAt"], pid).removesuffix(".json") + ".zip"
+        with contextlib.ExitStack() as stack:
+            with diagnostics_v2.capture_diagnostics(installer=self.hub_server.installer, **scope,
+                    preview_filters=options if not download else None,
+                    export_parent=export_parent, export_boundary=export_boundary) as (report, spool, work):
+                pid = scope["plugin_ids"][0] if len(scope["plugin_ids"]) == 1 else None
+                filename = build_diagnostics_filename(report["generatedAt"], pid).removesuffix(".json") + ".zip"
+                if not download:
+                    report = diagnostics_v2.page_diagnostics(report, spool, options)
+                    source = None
+                else:
+                    source = stack.enter_context(diagnostics_v2.build_zip(report, spool, work))
             if not download:
-                report = diagnostics_v2.page_diagnostics(report, spool, options)
                 self._send_json(HTTPStatus.OK, {"ok": True, "filename": filename,
                     "downloadBridge": build_download_bridge_capabilities(is_lan_direct=session["channel"] == "lan_direct"),
                     "diagnostics": report})
                 return
-            with diagnostics_v2.build_zip(report, spool, work) as source:
-                if not prepare:
-                    # Avoid os.fstat(fd) on unlinked TemporaryFile handles: RP05 fuse.cfs returns ENOENT.
-                    content_length = source.seek(0, os.SEEK_END)
-                    source.seek(0)
-                    self._send_bytes(HTTPStatus.OK, source, "application/zip",
-                        extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-                        content_length=content_length)
-                    return
-                assert sandbox is not None
-                try:
-                    staged = stage_export_file(sandbox, category="diagnostics", filename=filename,
-                        payload=source, mime_type="application/zip", allowed_extensions=(".json", ".zip"))
-                except SecurityBoundaryError as exc:
-                    self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
-                    return
-                self._send_json(HTTPStatus.OK, {"ok": True, **staged})
+            assert source is not None
+            if not prepare:
+                # Avoid os.fstat(fd) on unlinked TemporaryFile handles: RP05 fuse.cfs returns ENOENT.
+                content_length = source.seek(0, os.SEEK_END)
+                source.seek(0)
+                self._send_bytes(HTTPStatus.OK, source, "application/zip",
+                    extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+                    content_length=content_length)
+                return
+            assert sandbox is not None
+            try:
+                staged = stage_export_file(sandbox, category="diagnostics", filename=filename,
+                    payload=source, mime_type="application/zip", allowed_extensions=(".json", ".zip"))
+            except SecurityBoundaryError as exc:
+                self._send_json(exc.status, {"ok": False, "errorCode": exc.code, "error": exc.message})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, **staged})
 
     def _handle_diagnostics_prepare_download(self) -> None:
         session = self._require_auth(mutate=True)
@@ -3364,7 +3297,10 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             )
             try:
                 if sess["channel"] == "app_proxy":
-                    revoke_native_media(self.hub_server.installer.state_dir / "nvr.json")
+                    for pid, state_file, manifest in self._iter_installed_manifests():
+                        media_relay = resolve_manifest_lan_routing(manifest, app_id=pid)["mediaRelay"]
+                        if media_relay and media_relay.get("revokeNativeMediaOnLogout"):
+                            revoke_native_media(state_file)
                 self.hub_server.revocation_store.revoke(
                     str(sess["token"]),
                     int(sess.get("expires", now + SESSION_TTL_SECONDS)),
@@ -3434,7 +3370,8 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             self._handle_notifications_post(req_path.removeprefix("/api/notifications/"))
             return
         if req_path not in ("/api/install", "/api/uninstall", "/api/native-projection", "/api/plugin/clear-cache",
-                            "/api/plugin/clean-data", "/api/install/preview", "/api/install/manual",
+                            "/api/plugin/clean-data", "/api/plugin/start", "/api/plugin/stop", "/api/plugin/restart",
+                            "/api/install/preview", "/api/install/manual",
                             "/api/install/discard", "/api/install/cancel"):
             self._drain_small_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
@@ -3638,6 +3575,16 @@ class HubRequestHandler(BaseHTTPRequestHandler):
             op_title = f"{'固定' if proj_enabled else '取消固定'}原生入口 {pkg_id}"
             op_stage = "更新原生应用入口投影"
             op_runner = lambda _op_id: self.hub_server.installer.set_native_projection(pkg_id, enabled=proj_enabled)
+        elif req_path in ("/api/plugin/start", "/api/plugin/stop", "/api/plugin/restart"):
+            svc_action = req_path.rsplit("/", 1)[-1]
+            svc_verb = {"start": "启动", "stop": "停止", "restart": "重启"}[svc_action]
+            op_kind = f"plugin_{svc_action}"
+            op_scopes = [f"plugin:{pkg_id}"]
+            op_title = f"{svc_verb}插件 {pkg_id}"
+            op_stage = f"{svc_verb}插件服务"
+            op_runner = lambda _op_id, _action=svc_action: self.hub_server.installer.control_plugin_service(
+                pkg_id, _action
+            )
         else:
             op_kind = "plugin_clear_cache"
             op_scopes = [f"plugin:{pkg_id}"]

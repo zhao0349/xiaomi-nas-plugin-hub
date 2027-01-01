@@ -3,11 +3,12 @@ import { extractActiveOperationFromPayload, isOperationActive, type OperationSna
 import type { ExtensionMetadata } from '../lib/pluginCardState';
 import { PluginRequirements } from './PluginRequirements';
 import { HyperGlassIcon } from './HyperGlassIcon';
-import { ModalStackHost, focusElementWithoutScroll } from './ModalStack';
+import { ModalStackHost } from './ModalStack';
 import { DeveloperModeControl, DeveloperModeWarning, useInstallDeveloperMode } from './InstallDeveloperMode';
 import { DeveloperModeApiError } from '../lib/developerModeState';
-import { MarketSourcesPanel, type SourceConfirmation } from './MarketSourcesPanel';
+import { MarketSourcesPanel } from './MarketSourcesPanel';
 import { HyperGlassCheckbox } from './HyperGlassCheckbox';
+import { SrOnly } from './SrOnly';
 import { useToast } from './NotificationCenterProvider';
 
 interface PackageCompatibility {
@@ -67,7 +68,6 @@ export const CustomInstallDialog: React.FC<Props> = ({
   const [installed, setInstalled] = useState(false);
   const [error, setError] = useState('');
   const [sourceAction, setSourceAction] = useState('');
-  const [sourceConfirmation, setSourceConfirmation] = useState<SourceConfirmation | null>(null);
   const [cleanBeforeInstall, setCleanBeforeInstall] = useState(false);
   const [forceDataIncompatible, setForceDataIncompatible] = useState(false);
   const unsignedOverwrite = preview?.signatureStatus === 'unsigned' && preview.installedSignatureStatus === 'unsigned';
@@ -162,11 +162,6 @@ export const CustomInstallDialog: React.FC<Props> = ({
 
   async function close() {
     if (dialogBusy) return;
-    if (sourceConfirmation) {
-      setSourceConfirmation(null);
-      focusElementWithoutScroll(sourceConfirmation.trigger);
-      return;
-    }
     if (preview && !operationId && !complete) {
       setPending('discard');
       try {
@@ -217,7 +212,8 @@ export const CustomInstallDialog: React.FC<Props> = ({
               </div>
               <div>
                 <h3>{preview.name}</h3>
-                <p className="tabular-nums" aria-label="插件版本">
+                <p className="tabular-nums">
+                  <SrOnly>插件版本：</SrOnly>
                   {preview.installedVersion && <>{preview.installedVersion}
                     {preview.installedSignatureStatus === 'unsigned' && <strong style={{ color: 'var(--status-danger-text)' }}>（未签名）</strong>}
                     {' → '}
@@ -325,7 +321,6 @@ export const CustomInstallDialog: React.FC<Props> = ({
             <MarketSourcesPanel hubUrl={hubUrl} buildHeaders={buildHeaders}
               onAuthExpired={onAuthExpired} refresh={refresh}
               developerEnabled={developerEnabled} refreshMode={mode.refresh}
-              confirmation={sourceConfirmation} setConfirmation={setSourceConfirmation}
               disabled={dialogBusy} action={sourceAction} setAction={setSourceAction} />
           </>}
           {complete && <p role="status">已安装「{preview?.name}」。</p>}

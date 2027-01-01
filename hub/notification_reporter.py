@@ -15,12 +15,14 @@ import socket
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 DEFAULT_NOTIFICATION_SOCKET = "/run/xiaomi-plugin-hub/notifications.sock"
 ACTIVE_STATUSES = frozenset({"queued", "running"})
 TERMINAL_STATUSES = frozenset({"succeeded", "failed", "interrupted"})
-VALID_STATUSES = ACTIVE_STATUSES | TERMINAL_STATUSES
+STATELESS_STATUSES = frozenset({"notice"})
+VALID_STATUSES = ACTIVE_STATUSES | TERMINAL_STATUSES | STATELESS_STATUSES
 DEFAULT_ACTIVE_LEASE_MS = 180_000
 DEFAULT_HEARTBEAT_INTERVAL_SEC = 30.0
 DEFAULT_PROGRESS_MIN_INTERVAL_SEC = 1.0
@@ -255,7 +257,7 @@ class HubNotificationReporter:
                 or existing["kind"] != "upsert"
                 or existing["status"] != clean_status
                 or existing["stage"] != clean_stage
-                or clean_status in TERMINAL_STATUSES
+                or clean_status not in ACTIVE_STATUSES
                 or existing["last_sent_at"] is None
             )
             last_sent_at = (
@@ -389,7 +391,7 @@ class HubNotificationReporter:
             if entry["dirty"]:
                 due = float(entry["due_at"])
                 if due <= now:
-                    priority = 0 if (entry["kind"] == "remove" or entry["status"] in TERMINAL_STATUSES) else 1
+                    priority = 0 if (entry["kind"] == "remove" or entry["status"] not in ACTIVE_STATUSES) else 1
                     candidate = (priority, due, nid, str(entry["kind"]), int(entry["gen"]), dict(entry["payload"]))
                     if best_task is None or (candidate[0], candidate[1], candidate[2]) < (
                         best_task[0],
@@ -471,7 +473,7 @@ class HubNotificationReporter:
                             cur["due_at"] = done_at + self._retry_backoff_sec[idx]
                     elif ok:
                         self._record_bounded_gen(self._delivered_gen, nid, sent_gen)
-                        if action == "remove" or cur["status"] in TERMINAL_STATUSES:
+                        if action == "remove" or cur["status"] not in ACTIVE_STATUSES:
                             self._entries.pop(nid, None)
                         else:
                             cur["dirty"] = False

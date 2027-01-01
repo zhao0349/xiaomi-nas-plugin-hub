@@ -11,7 +11,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Sequence
+from collections.abc import Callable, Sequence
 
 from .cache_db import CacheDB
 from .config import AuthorizedSource
@@ -87,14 +87,41 @@ class ScanResult:
     total_bytes: int = 0
 
 
-def _matches_filter_pattern(name: str, patterns: Sequence[str]) -> bool:
-    target = name.lower() if os.name == "nt" else name
+def _matches_filter_pattern(
+    name: str,
+    patterns: Sequence[str],
+    rel_posix: str = "",
+    is_dir: bool = False,
+) -> bool:
+    if not patterns:
+        return False
+    case_insensitive = os.name == "nt"
+    target_name = name.lower() if case_insensitive else name
+    target_rel = rel_posix.lower() if case_insensitive else rel_posix
+    rel_parts = target_rel.split("/") if target_rel else ()
     for pat in patterns:
-        cleaned = pat.strip()
+        cleaned = pat.strip().replace("\\", "/")
         if not cleaned:
             continue
-        p = cleaned.lower() if os.name == "nt" else cleaned
-        if fnmatch.fnmatchcase(target, p):
+        dir_only = cleaned.endswith("/")
+        if dir_only:
+            if not is_dir:
+                continue
+            cleaned = cleaned.rstrip("/")
+            if not cleaned:
+                continue
+        elif is_dir:
+            continue
+        p = cleaned.lower() if case_insensitive else cleaned
+        if "/" in p:
+            rule_parts = p.split("/")
+            if (
+                rel_parts
+                and len(rel_parts) == len(rule_parts)
+                and all(fnmatch.fnmatchcase(seg, rule) for seg, rule in zip(rel_parts, rule_parts))
+            ):
+                return True
+        elif fnmatch.fnmatchcase(target_name, p):
             return True
     return False
 
@@ -198,6 +225,9 @@ def scan_authorized_directory(
                 continue
 
             if stat.S_ISDIR(lst.st_mode):
+                if _matches_filter_pattern(name, filter_patterns, rel_posix=rel_posix, is_dir=True):
+                    result.filtered_count += 1
+                    continue
                 invalid_reason = _validate_nas_rel_constraints(rel_posix, name)
                 if invalid_reason:
                     result.skipped_count += 1
@@ -217,7 +247,7 @@ def scan_authorized_directory(
                 continue
 
             # Ordinary hidden dotfiles are NOT excluded by default; only explicit temp filter rules apply.
-            if _matches_filter_pattern(name, filter_patterns):
+            if _matches_filter_pattern(name, filter_patterns, rel_posix=rel_posix, is_dir=False):
                 result.filtered_count += 1
                 continue
 
