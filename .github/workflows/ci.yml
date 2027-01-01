@@ -23,6 +23,7 @@ jobs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
       windows_needed: ${{ steps.validation_scope.outputs.windows_needed }}
       ui_smoke_needed: ${{ steps.validation_scope.outputs.ui_smoke_needed }}
+      frontend_needed: ${{ steps.validation_scope.outputs.frontend_needed }}
       force_full: ${{ steps.validation_scope.outputs.force_full }}
     steps:
       - name: Checkout repository
@@ -68,127 +69,13 @@ jobs:
             echo "docs_only=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Decide whether Windows validation and UI smoke checks are required
+      - name: Decide whether Windows, frontend, and UI smoke checks are required
         id: validation_scope
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref }}
           DOCS_ONLY: ${{ steps.scope.outputs.docs_only }}
-        run: |
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-
-          event = os.environ["EVENT_NAME"]
-          docs_only = os.environ.get("DOCS_ONLY") == "true"
-          force_full = (
-              event in {"workflow_dispatch", "merge_group"}
-              or os.environ["REF_NAME"].startswith("refs/tags/")
-          )
-          path_file = Path(os.environ["RUNNER_TEMP"]) / "non-doc-paths"
-
-          # Positive trigger rules audited against the Windows companion build/E2E
-          # closure and scripts/ui_smoke_walkthrough.py. Missing or empty diff info
-          # safely falls back to running both checks.
-          windows_files = {
-              ".gitattributes",
-              ".github/release-signing.pub",
-              ".github/workflows/ci.yml",
-              "LICENSE",
-              "adapters/devicemanager/assets/devicemanager.png",
-              "hub/services/__init__.py",
-              "hub/services/pcbackup_service.py",
-              "hub/services/cloudsync_service.py",
-              "scripts/build_pcbackup_companion.py",
-              "scripts/e2e_pcbackup_windows_exe.py",
-              "scripts/verify_pcbackup_companion.py",
-              "tests/_helpers.py",
-              "tests/_pcbackup_tls.py",
-              "tests/test_pcbackup_backend.py",
-              "tests/test_pcbackup_companion.py",
-          }
-
-          ui_smoke_files = {
-              ".github/workflows/ci.yml",
-              ".nvmrc",
-              "package.json",
-              "package-lock.json",
-              "scripts/chromium_cdp.py",
-              "scripts/check_picker_interactions.py",
-              "scripts/ui_smoke_walkthrough.py",
-              "tests/webapp_shell_copy.html",
-              "tsconfig.json",
-              "vite.config.mts",
-          }
-          ui_smoke_dirs = (
-              "frontend/",
-              "assets/icons/",
-              "hub/",
-              "adapters/",
-          )
-          # Songloft is not mounted in scripts/ui_smoke_walkthrough.py. If it is
-          # added later, editing scripts/ui_smoke_walkthrough.py triggers UI smoke
-          # and this exclusion should be removed in the same change.
-          ui_smoke_excluded_dirs = (
-              "adapters/songloft/",
-              "adapters/micloudbackup/",
-          )
-
-          def needs_windows(path: str) -> bool:
-              if path in windows_files or path.startswith("companion/"):
-                  return True
-              if path.startswith("adapters/pcbackup/"):
-                  # tests/_pcbackup_tls.py reads adapters/pcbackup/ui/index.html
-                  # (for the CSRF meta tag) and does not load styles.css or JS bundles.
-                  return (
-                      not path.startswith("adapters/pcbackup/ui/")
-                      or path == "adapters/pcbackup/ui/index.html"
-                  )
-              # Shared Hub core modules & metadata under hub/ (excluding hub/web/
-              # and unrelated plugin services under hub/services/).
-              if path.startswith("hub/") and not path.startswith(("hub/web/", "hub/services/")):
-                  return True
-              return False
-
-          def needs_ui_smoke(path: str) -> bool:
-              if path in ui_smoke_files:
-                  return True
-              if path.startswith(ui_smoke_excluded_dirs):
-                  return False
-              return path.startswith(ui_smoke_dirs)
-
-          if force_full:
-              windows_needed = True
-              ui_smoke_needed = True
-          elif docs_only:
-              windows_needed = False
-              ui_smoke_needed = False
-          elif not path_file.is_file():
-              windows_needed = True
-              ui_smoke_needed = True
-          else:
-              paths = [
-                  os.fsdecode(path)
-                  for path in path_file.read_bytes().split(b"\0")
-                  if path
-              ]
-              if not paths:
-                  windows_needed = True
-                  ui_smoke_needed = True
-              else:
-                  windows_needed = any(needs_windows(path) for path in paths)
-                  ui_smoke_needed = any(needs_ui_smoke(path) for path in paths)
-
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              output.write(f"windows_needed={str(windows_needed).lower()}\n")
-              output.write(f"ui_smoke_needed={str(ui_smoke_needed).lower()}\n")
-              output.write(f"force_full={str(force_full).lower()}\n")
-          print(
-              f"Windows required: {windows_needed}; "
-              f"UI smoke required: {ui_smoke_needed}; "
-              f"force full: {force_full}"
-          )
-          PY
+        run: python3 scripts/ci_classify_scope.py
 
       - name: Validate Markdown links
         run: |
@@ -282,7 +169,16 @@ jobs:
           ruff check hub scripts companion plugin_sdk tests
 
       - name: Set up Node and npm cache
-        if: ${{ success() && !cancelled() }}
+        if: >-
+          ${{
+            success() &&
+            !cancelled() &&
+            (
+              needs.changes.outputs.force_full == 'true' ||
+              needs.changes.outputs.frontend_needed != 'false' ||
+              needs.changes.outputs.ui_smoke_needed != 'false'
+            )
+          }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version-file: .nvmrc
@@ -290,14 +186,27 @@ jobs:
           cache-dependency-path: package-lock.json
 
       - name: Install frontend dependencies
-        if: ${{ success() && !cancelled() }}
+        if: >-
+          ${{
+            success() &&
+            !cancelled() &&
+            (
+              needs.changes.outputs.force_full == 'true' ||
+              needs.changes.outputs.frontend_needed != 'false' ||
+              needs.changes.outputs.ui_smoke_needed != 'false'
+            )
+          }}
         run: npm ci --no-audit --no-fund
 
       - name: Run unit tests and prepare fonts for browser checks
         if: ${{ success() && !cancelled() }}
         env:
           UI_SMOKE_NEEDED: ${{ needs.changes.outputs.force_full == 'true' || needs.changes.outputs.ui_smoke_needed != 'false' }}
+          FRONTEND_NEEDED: ${{ needs.changes.outputs.force_full == 'true' || needs.changes.outputs.frontend_needed != 'false' }}
         run: |
+          if [[ "${FRONTEND_NEEDED}" != "true" ]]; then
+            export SKIP_FRONTEND_BUILD_GATE=1
+          fi
           font_job=""
           if [[ "${UI_SMOKE_NEEDED}" == "true" ]]; then
             (

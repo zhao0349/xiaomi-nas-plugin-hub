@@ -10,17 +10,18 @@
 
 在普通 PR 或 `main` 推送中，若改动仅涉及文档、`demo/**` 或独立部署工作流 `.github/workflows/deploy-demo-pages.yml`（具体范围由 [CI 工作流](../.github/workflows/ci.yml) 的路径分类规则判定），仅运行差异空白检查、Markdown 相对链接检查、文档反流水检查（`python scripts/check_docs_hygiene.py`）和源码隐私扫描（`python scripts/verify_release.py --scan-source-only`）；其余变更及手动触发的验证范围如下。同时，改动命中 `frontend/**`、`demo/**` 或演示站图标资源时，会一并触发 [Demo Pages 工作流](../.github/workflows/deploy-demo-pages.yml) 在 PR 阶段执行 `npm run typecheck:demo`、`npm run build:demo` 与 `npm run test:demo`，并在合入 `main` 后自动构建发布在线演示站与离线体验包：
 
-| 触发与变更范围 | Linux 单测与离线目录 E2E | Linux 四环境浏览器走查 | Windows 伴侣构建与 `.exe` E2E |
-| --- | --- | --- | --- |
-| PR 或 `main` 推送，仅涉及文档、`demo/**` 或 `.github/workflows/deploy-demo-pages.yml` | 跳过 | 跳过 | 跳过 |
-| PR 或 `main` 推送，改动仅涉及非 UI 且非 Windows 路径（如 `adapters/songloft/`、镜像/发版脚本、`plugin_sdk/` 或其他后端单测） | 完整运行 | 跳过 | 跳过 |
-| PR 或 `main` 推送，改动涉及前端、构建配置、图标、`hub/`（仅 `hub/web/` 或非 PC 备份插件服务）、其他 `adapters/`（含仅重生成的 `adapters/pcbackup/ui/styles.css`）或浏览器走查脚本 | 完整运行 | 完整运行 | 跳过 |
-| PR 或 `main` 推送，改动命中伴侣源码/打包依赖（`companion/`）、PC 备份适配器本体及 `adapters/pcbackup/ui/index.html`、`hub/services/pcbackup_service.py`、共享 Hub 核心（`hub/` 顶层模块）、相关打包/测试夹具、`LICENSE` / `.gitattributes` / `.github/release-signing.pub` 或 `.github/workflows/ci.yml` | 完整运行 | 按上行 UI 规则判定 | 完整运行 |
-| 手动 `workflow_dispatch`、`merge_group`、`refs/tags/*` 或无法可靠确定变更范围 | 完整运行 | 完整运行 | 完整运行 |
+| 触发与变更范围 | Linux Python 单测与离线目录 E2E | Linux 前端构建门禁（Node / npm） | Linux 四环境浏览器走查 | Windows 伴侣构建与 `.exe` E2E |
+| --- | --- | --- | --- | --- |
+| PR 或 `main` 推送，仅涉及文档、`demo/**` 或 `.github/workflows/deploy-demo-pages.yml` | 跳过 | 跳过 | 跳过 | 跳过 |
+| PR，改动仅涉及纯后端或测试路径（如 `hub/services/`、`hub/diagnostics_v2.py`、`adapters/*/runtime/`、`adapters/*/spec.json`、镜像/发版脚本或 `plugin_sdk/`） | 完整运行 | 跳过（仍运行纯 Python 静态闭包与 CSP 检查） | 跳过 | 按 Windows 路径规则判定 |
+| PR，改动涉及前端源码/构建产物/配置（`frontend/`、`hub/web/`、`adapters/*/ui/`、`assets/icons/`、`tests/test_frontend_build_gate.py`、`package.json`、`eslint.config.*` 等） | 完整运行 | 完整运行 | 命中 UI 表面时运行 | 按 Windows 路径规则判定 |
+| PR，改动涉及 HTTP 壳层或浏览器走查表面（`hub/server.py`、`hub/http_delivery.py`、`hub/web_apps.py`、`hub/webapp_proxy.py`、`adapters/*/assets/`、走查脚本等） | 完整运行 | 仅安装 Node 依赖供走查使用，跳过前端构建门禁 | 完整运行 | 按 Windows 路径规则判定 |
+| 非纯文档的 `main` 推送 | 完整运行 | 完整运行 | 完整运行 | 按 Windows 路径规则判定 |
+| 手动 `workflow_dispatch`、`merge_group`、`refs/tags/*` 或无法可靠确定变更范围 | 完整运行 | 完整运行 | 完整运行 | 完整运行 |
 
-[CI 工作流](../.github/workflows/ci.yml) 通过正向路径清单分别判定是否需要执行 Windows 伴侣验证与四环境浏览器走查（跨范围重命名按新旧两个路径联合判定），`main` 推送与 PR 共用同一套路径分类逻辑：仅当变更命中 Windows 伴侣源码、PC 备份适配器（不含与伴侣 TLS 夹具无关的 `adapters/pcbackup/ui/` 样式与脚本）、共享 Hub 核心、相关构建/测试夹具或基础发布元数据/工作流时才触发 Windows 验证；Dependabot 提交的 `companion/pcbackup/requirements-build.txt` 更新也会命中伴侣目录从而触发完整 Windows 验证。
+[CI 工作流](../.github/workflows/ci.yml) 通过 `scripts/ci_classify_scope.py` 的正向路径白名单分别判定是否需要执行 Windows 伴侣验证、前端构建门禁与四环境浏览器走查（跨范围重命名按新旧两个路径联合判定）：仅当变更命中 Windows 伴侣源码、PC 备份适配器（不含与伴侣 TLS 夹具无关的 `adapters/pcbackup/ui/` 样式与脚本）、共享 Hub 核心、相关构建/测试夹具或基础发布元数据/工作流时才触发 Windows 验证；仅当变更命中前端源码、构建产物、图标、构建/Lint 配置或前端门禁测试时才触发 Node/npm 前端构建门禁；仅当变更命中 UI 渲染与 HTTP 壳层表面（不含未接入走查的 `adapters/songloft/` 与 `adapters/micloudbackup/`）或走查脚本时才触发四环境浏览器走查；非纯文档的 `main` 推送始终执行完整前端构建门禁与浏览器走查。Dependabot 提交的 `companion/pcbackup/requirements-build.txt` 更新也会命中伴侣目录从而触发完整 Windows 验证。
 
-Linux 端运行的 `python3 -X utf8 -m unittest discover -s tests -v` 已涵盖前端单测、`npm run build`（含 TypeScript 类型检查）与构建产物一致性校验；当变更命中 UI 巡检范围或强制全量运行时，运行单测期间会并行准备中文字体，两者都成功后随即执行四环境浏览器走查并上传巡检证据，随后校验签名目录与隐私规则、以 `root` 切换用户验证 Unix Socket 代理组隔离权限，并在隔离的 Linux 根目录安装与修复后，使用安装产物完成 PC 备份端到端测试（以测试进程替代 `systemd`）。Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到端脚本先对同一份便携 ZIP 验签后再解压实跑。
+Linux 端在命中前端构建门禁或浏览器走查时才配置 Node 与安装 `npm` 依赖；纯后端 PR 会跳过 `actions/setup-node`、`npm ci` 与 `tests/test_frontend_build_gate.py` 中的 Node/npm 用例，同时保留其中的纯 Python 静态闭包、CSP 与走查断言检查。当变更命中 UI 巡检范围或强制全量运行时，运行单测期间会并行准备中文字体，两者都成功后随即执行四环境浏览器走查并上传巡检证据，随后校验签名目录与隐私规则、以 `root` 切换用户验证 Unix Socket 代理组隔离权限，并在隔离的 Linux 根目录安装与修复后，使用安装产物完成 PC 备份端到端测试（以测试进程替代 `systemd`）。Windows 端则在需要验证时并行构建独立伴侣，并由 `.exe` 端到端脚本先对同一份便携 ZIP 验签后再解压实跑。
 
 如果本地容器禁止创建 Unix Socket，代理、安装后的跨进程通信以及部分测试启动器将无法运行。应在支持套接字的 Linux CI 中补验，不必因此占用 NAS；反过来，Linux 用例和 Windows 测试替身也不能代替 Windows 原生伴侣验证。
 

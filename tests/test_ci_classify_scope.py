@@ -1,0 +1,247 @@
+"""Unit tests for CI path classification (UI smoke, frontend build gate, Windows E2E)."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from scripts.ci_classify_scope import (
+    classify_validation_scope,
+    needs_frontend,
+    needs_ui_smoke,
+    needs_windows,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+class CiClassifyScopeTest(unittest.TestCase):
+    def test_backend_only_paths_skip_ui_smoke_and_frontend(self) -> None:
+        backend_paths = (
+            "hub/services/xiaomi_crypto.py",
+            "hub/services/dockerctl_service.py",
+            "hub/diagnostics_v2.py",
+            "hub/installer.py",
+            "adapters/devicemanager/runtime/server.py",
+            "adapters/pcbackup/spec.json",
+            "adapters/nvr/runtime/ui/helper.py",
+            "tests/test_hub_server.py",
+            "scripts/build_catalog.py",
+        )
+        for path in backend_paths:
+            with self.subTest(path=path):
+                self.assertFalse(needs_ui_smoke(path), f"Expected {path} not to trigger UI smoke")
+                self.assertFalse(needs_frontend(path), f"Expected {path} not to trigger frontend")
+
+        scope = classify_validation_scope(
+            event_name="pull_request",
+            ref_name="refs/pull/999/merge",
+            docs_only=False,
+            paths=backend_paths,
+        )
+        self.assertFalse(scope["ui_smoke_needed"])
+        self.assertFalse(scope["frontend_needed"])
+        self.assertFalse(scope["force_full"])
+        # Shared hub core / pcbackup spec still trigger Windows validation as before.
+        self.assertTrue(scope["windows_needed"])
+
+    def test_ui_and_frontend_paths_trigger_expected_classifiers(self) -> None:
+        both_paths = (
+            "frontend/src/App.tsx",
+            "hub/web/index.html",
+            "hub/web/assets/hub-store.js",
+            "adapters/nvr/ui/index.html",
+            "adapters/devicemanager/ui/styles.css",
+            "assets/icons/pluginhub.png",
+            "package.json",
+            "package-lock.json",
+            ".nvmrc",
+            "tsconfig.json",
+            "vite.config.mts",
+            ".github/workflows/ci.yml",
+            "scripts/ci_classify_scope.py",
+        )
+        for path in both_paths:
+            with self.subTest(path=path):
+                self.assertTrue(needs_ui_smoke(path), f"Expected {path} to trigger UI smoke")
+                self.assertTrue(needs_frontend(path), f"Expected {path} to trigger frontend")
+
+    def test_http_shell_and_walkthrough_paths_trigger_ui_smoke_only(self) -> None:
+        ui_smoke_only_paths = (
+            "hub/server.py",
+            "hub/http_delivery.py",
+            "hub/web_apps.py",
+            "hub/webapp_proxy.py",
+            "adapters/devicemanager/assets/devicemanager.png",
+            "adapters/nvr/assets/nvr.png",
+            "scripts/ui_smoke_walkthrough.py",
+            "scripts/check_picker_interactions.py",
+            "scripts/chromium_cdp.py",
+            "tests/webapp_shell_copy.html",
+        )
+        for path in ui_smoke_only_paths:
+            with self.subTest(path=path):
+                self.assertTrue(needs_ui_smoke(path), f"Expected {path} to trigger UI smoke")
+                self.assertFalse(needs_frontend(path), f"Expected {path} not to trigger frontend")
+
+    def test_frontend_only_paths_trigger_frontend_without_ui_smoke(self) -> None:
+        frontend_only_paths = (
+            "tests/test_frontend_build_gate.py",
+            "eslint.config.mjs",
+            "eslint.config.js",
+            "eslint.config.cjs",
+            "adapters/songloft/ui/index.html",
+            "adapters/micloudbackup/ui/index.html",
+        )
+        for path in frontend_only_paths:
+            with self.subTest(path=path):
+                self.assertTrue(needs_frontend(path), f"Expected {path} to trigger frontend")
+                self.assertFalse(needs_ui_smoke(path), f"Expected {path} not to trigger UI smoke")
+
+        self.assertFalse(needs_frontend("docs/eslint.config.md"))
+        self.assertFalse(needs_ui_smoke("adapters/songloft/assets/songloft.png"))
+        self.assertFalse(needs_ui_smoke("adapters/micloudbackup/assets/micloudbackup.png"))
+
+    def test_windows_classifier_unchanged(self) -> None:
+        self.assertTrue(needs_windows("companion/pcbackup/app.py"))
+        self.assertTrue(needs_windows("adapters/pcbackup/spec.json"))
+        self.assertTrue(needs_windows("adapters/pcbackup/ui/index.html"))
+        self.assertFalse(needs_windows("adapters/pcbackup/ui/styles.css"))
+        self.assertTrue(needs_windows("hub/diagnostics_v2.py"))
+        self.assertFalse(needs_windows("hub/web/index.html"))
+        self.assertFalse(needs_windows("hub/services/xiaomi_crypto.py"))
+        self.assertTrue(needs_windows("hub/services/pcbackup_service.py"))
+        self.assertTrue(needs_windows(".github/workflows/ci.yml"))
+        self.assertTrue(needs_windows("scripts/ci_classify_scope.py"))
+
+    def test_main_push_forces_ui_smoke_and_frontend_without_changing_windows(self) -> None:
+        scope = classify_validation_scope(
+            event_name="push",
+            ref_name="refs/heads/main",
+            docs_only=False,
+            paths=("hub/services/xiaomi_crypto.py",),
+        )
+        self.assertTrue(scope["ui_smoke_needed"])
+        self.assertTrue(scope["frontend_needed"])
+        self.assertFalse(scope["windows_needed"])
+        self.assertFalse(scope["force_full"])
+
+    def test_force_full_events_and_missing_diff_fallbacks(self) -> None:
+        for event_name, ref_name in (
+            ("workflow_dispatch", "refs/heads/feature"),
+            ("merge_group", "refs/heads/gh-readonly-queue/main/pr-1"),
+            ("push", "refs/tags/v1.6.2"),
+        ):
+            with self.subTest(event=event_name, ref=ref_name):
+                scope = classify_validation_scope(
+                    event_name=event_name,
+                    ref_name=ref_name,
+                    docs_only=True,
+                    paths=(),
+                )
+                self.assertEqual(
+                    scope,
+                    {
+                        "windows_needed": True,
+                        "ui_smoke_needed": True,
+                        "frontend_needed": True,
+                        "force_full": True,
+                    },
+                )
+
+        for missing_paths in (None, ()):
+            with self.subTest(paths=missing_paths):
+                scope = classify_validation_scope(
+                    event_name="pull_request",
+                    ref_name="refs/pull/1/merge",
+                    docs_only=False,
+                    paths=missing_paths,
+                )
+                self.assertEqual(
+                    scope,
+                    {
+                        "windows_needed": True,
+                        "ui_smoke_needed": True,
+                        "frontend_needed": True,
+                        "force_full": False,
+                    },
+                )
+
+        docs_pr = classify_validation_scope(
+            event_name="pull_request",
+            ref_name="refs/pull/1/merge",
+            docs_only=True,
+            paths=(),
+        )
+        self.assertEqual(
+            docs_pr,
+            {
+                "windows_needed": False,
+                "ui_smoke_needed": False,
+                "frontend_needed": False,
+                "force_full": False,
+            },
+        )
+
+    def test_cli_writes_github_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / "non-doc-paths").write_bytes(
+                b"hub/services/xiaomi_crypto.py\0adapters/devicemanager/runtime/server.py\0"
+            )
+            github_output = tmp_dir / "github_output.txt"
+            env = {
+                **os.environ,
+                "EVENT_NAME": "pull_request",
+                "REF_NAME": "refs/pull/42/merge",
+                "DOCS_ONLY": "false",
+                "RUNNER_TEMP": str(tmp_dir),
+                "GITHUB_OUTPUT": str(github_output),
+            }
+            proc = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts" / "ci_classify_scope.py")],
+                cwd=REPO_ROOT,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("Frontend required: False", proc.stdout)
+            outputs = dict(
+                line.split("=", 1)
+                for line in github_output.read_text(encoding="utf-8").splitlines()
+                if "=" in line
+            )
+            self.assertEqual(
+                outputs,
+                {
+                    "windows_needed": "false",
+                    "ui_smoke_needed": "false",
+                    "frontend_needed": "false",
+                    "force_full": "false",
+                },
+            )
+
+    def test_skip_frontend_build_gate_env_gates_only_node_tests(self) -> None:
+        from tests.test_frontend_build_gate import _skip_frontend_build_gate
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SKIP_FRONTEND_BUILD_GATE", None)
+            self.assertFalse(_skip_frontend_build_gate())
+
+        for val in ("1", "true", "TRUE", "yes"):
+            with mock.patch.dict(os.environ, {"SKIP_FRONTEND_BUILD_GATE": val}, clear=False):
+                self.assertTrue(_skip_frontend_build_gate())
+
+        for val in ("0", "false", ""):
+            with mock.patch.dict(os.environ, {"SKIP_FRONTEND_BUILD_GATE": val}, clear=False):
+                self.assertFalse(_skip_frontend_build_gate())
+
+
+if __name__ == "__main__":
+    unittest.main()
