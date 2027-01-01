@@ -2930,6 +2930,160 @@ class CloudSyncBackendTest(unittest.TestCase):
                 skipped_paths = {e["path"] for e in events if e["status"] == "skipped"}
                 self.assertEqual(skipped_paths, {"report.txt", "remote_big.txt", "new_local_big.txt"})
 
+    def test_bidirectional_one_sided_deletions_preserve_asymmetry_across_consecutive_rounds(self) -> None:
+        """One-sided deletions must keep the surviving side, never auto-restore the deleted side across consecutive rounds, allow explicit user restore, and keep two-sided conflict copies."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nas_dir = root / "nas"
+            nas_dir.mkdir()
+            now_ts = 1775990000
+
+            (nas_dir / "local_del.txt").write_bytes(b"keep-on-remote")
+            (nas_dir / "remote_del.txt").write_bytes(b"keep-on-local")
+            (nas_dir / "both_edit.txt").write_bytes(b"shared-v1")
+            for name in ("local_del.txt", "remote_del.txt", "both_edit.txt"):
+                os.utime(nas_dir / name, (now_ts, now_ts))
+
+            remote_files: dict[str, dict[str, Any]] = {}
+            baseline_store: dict[str, dict[str, Any]] = {}
+            events: list[dict[str, Any]] = []
+            upload_calls: list[set[str]] = []
+            download_calls: list[set[str]] = []
+
+            def _put_remote(rel: str, content: bytes, mtime_sec: int) -> None:
+                remote_files[rel] = {
+                    "relPosix": rel,
+                    "content": content,
+                    "size": len(content),
+                    "sha1": hashlib.sha1(content).hexdigest().upper(),
+                    "remoteId": f"rem-{rel}",
+                    "mtimeSec": mtime_sec,
+                }
+
+            class _MemGuard(TransferIoGuard):
+                def read_baseline_ledger(self, **kwargs: Any) -> dict[str, dict[str, Any]]:
+                    return copy.deepcopy(baseline_store)
+
+                def save_baseline_ledger(self, files_map: dict[str, dict[str, Any]], **kwargs: Any) -> bool:
+                    baseline_store.clear()
+                    baseline_store.update(copy.deepcopy(files_map))
+                    return True
+
+                def record_transfer_event(self, **kwargs: Any) -> None:
+                    events.append(dict(kwargs))
+
+            class _SyntheticBidirAdapter:
+                def list_remote_snapshot(self, **_kw: Any) -> tuple[list[dict[str, Any]], set[str], str]:
+                    entries = [
+                        {
+                            "relPosix": rel,
+                            "size": item["size"],
+                            "sha1": item["sha1"],
+                            "remoteId": item["remoteId"],
+                            "mtimeSec": item["mtimeSec"],
+                        }
+                        for rel, item in sorted(remote_files.items())
+                    ]
+                    return (entries, set(), "root")
+
+                def execute_upload(self, **kw: Any) -> dict[str, Any]:
+                    rels = set(kw.get("only_rel_paths") or set())
+                    upload_calls.append(rels)
+                    total = 0
+                    for rel in sorted(rels):
+                        data = (nas_dir / rel).read_bytes()
+                        _put_remote(rel, data, now_ts + 200)
+                        total += len(data)
+                    return {"completed": True, "transferredBytes": total}
+
+                def execute_download(self, **kw: Any) -> dict[str, Any]:
+                    rels = set(kw.get("only_rel_paths") or set())
+                    overrides = dict(kw.get("dest_rel_overrides") or {})
+                    download_calls.append(rels)
+                    total = 0
+                    for rel in sorted(rels):
+                        item = remote_files[rel]
+                        dest_rel = overrides.get(rel, rel)
+                        dest_path = nas_dir / dest_rel
+                        dest_path.parent.mkdir(parents=True, exist_ok=True)
+                        dest_path.write_bytes(item["content"])
+                        total += len(item["content"])
+                    return {"completed": True, "transferredBytes": total}
+
+            guard = _MemGuard(conflict_policy="conflict_copy", wall_clock=lambda: float(now_ts + 300))
+            adapter = _SyntheticBidirAdapter()
+
+            def _run_round() -> dict[str, Any]:
+                upload_calls.clear()
+                download_calls.clear()
+                return cs_mod._execute_bidirectional_sync(
+                    adapter=adapter,  # type: ignore[arg-type]
+                    access_token="tok",
+                    host_nas_dir=nas_dir,
+                    cloud_path="/Sync",
+                    resume_offset_bytes=0,
+                    partial_file_factory=lambda name: root / name,
+                    progress_callback=lambda pct, off, conf: True,
+                    io_guard=guard,
+                )
+
+            # Round 1: initial sync establishes shared baseline for all three files
+            res1 = _run_round()
+            self.assertTrue(res1.get("completed"))
+            self.assertEqual(set(remote_files.keys()), {"local_del.txt", "remote_del.txt", "both_edit.txt"})
+            self.assertEqual(set(baseline_store.keys()), {"local_del.txt", "remote_del.txt", "both_edit.txt"})
+
+            # Perform one-sided deletions on opposite sides
+            (nas_dir / "local_del.txt").unlink()
+            del remote_files["remote_del.txt"]
+
+            # Round 2 & Round 3: consecutive normal syncs must preserve asymmetry on both sides
+            for round_idx in (2, 3):
+                with self.subTest(round=round_idx):
+                    res = _run_round()
+                    self.assertTrue(res.get("completed"))
+                    self.assertEqual(res.get("transferredBytes"), 0)
+                    self.assertEqual(upload_calls, [])
+                    self.assertEqual(download_calls, [])
+                    # Local deletion: remote kept, local NOT auto-restored
+                    self.assertFalse((nas_dir / "local_del.txt").exists())
+                    self.assertIn("local_del.txt", remote_files)
+                    self.assertEqual(remote_files["local_del.txt"]["content"], b"keep-on-remote")
+                    # Remote deletion: local kept, remote NOT auto-restored
+                    self.assertTrue((nas_dir / "remote_del.txt").exists())
+                    self.assertEqual((nas_dir / "remote_del.txt").read_bytes(), b"keep-on-local")
+                    self.assertNotIn("remote_del.txt", remote_files)
+                    # Baseline entries retained across consecutive rounds
+                    self.assertIn("local_del.txt", baseline_store)
+                    self.assertIn("remote_del.txt", baseline_store)
+
+            # Round 4: user explicitly restores/copies deleted files back, while both sides edit both_edit.txt
+            (nas_dir / "local_del.txt").write_bytes(b"keep-on-remote")
+            _put_remote("remote_del.txt", b"keep-on-local", now_ts + 250)
+            (nas_dir / "both_edit.txt").write_bytes(b"both-local-v2")
+            os.utime(nas_dir / "both_edit.txt", (now_ts + 120, now_ts + 120))
+            _put_remote("both_edit.txt", b"both-remote-v2", now_ts + 30)
+
+            res4 = _run_round()
+            self.assertTrue(res4.get("completed"))
+            # User-restored files converge cleanly with no unnecessary re-transfer or conflict
+            self.assertEqual((nas_dir / "local_del.txt").read_bytes(), b"keep-on-remote")
+            self.assertEqual(remote_files["local_del.txt"]["content"], b"keep-on-remote")
+            self.assertEqual((nas_dir / "remote_del.txt").read_bytes(), b"keep-on-local")
+            self.assertEqual(remote_files["remote_del.txt"]["content"], b"keep-on-local")
+            for rel_set in upload_calls + download_calls:
+                self.assertNotIn("local_del.txt", rel_set)
+                self.assertNotIn("remote_del.txt", rel_set)
+            # Two-sided concurrent edit still preserves both versions via conflict copy
+            self.assertEqual((nas_dir / "both_edit.txt").read_bytes(), b"both-local-v2")
+            self.assertEqual(remote_files["both_edit.txt"]["content"], b"both-local-v2")
+            conflict_copies = list(nas_dir.glob("both_edit.conflict-*-remote.txt"))
+            self.assertEqual(len(conflict_copies), 1)
+            self.assertEqual(conflict_copies[0].read_bytes(), b"both-remote-v2")
+            self.assertIn(conflict_copies[0].name, remote_files)
+            self.assertEqual(remote_files[conflict_copies[0].name]["content"], b"both-remote-v2")
+            self.assertTrue(any(e["path"] == "both_edit.txt" and e["status"] == "conflicted" for e in events))
+
     def test_batched_history_writes_avoid_per_file_full_rewrite(self) -> None:
         """Appending 2000 excluded file history events must batch disk writes instead of rewriting JSON 2000 times."""
         with tempfile.TemporaryDirectory() as tmp:
