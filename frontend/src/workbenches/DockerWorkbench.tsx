@@ -94,7 +94,6 @@ import {
   formatDockerCpuLimit,
   formatDockerMemoryLimit,
   normalizeDockerContainerConfigSpec,
-  parseImportedDockerContainerConfigJson,
   validateDockerResourceLimitInput,
   validateDockerWizardBasicStep,
 } from '../lib/pluginWorkbenches';
@@ -3645,12 +3644,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   };
 
   const handleCloseWizard = () => {
-    if (wizardBusy) return;
+    if (wizardBusy || wizardImportControllerRef.current.isBusy()) return;
     wizardImportControllerRef.current.invalidateSession();
     setWizardOpen(false);
   };
 
   const applyImportedWizardConfig = (config: DockerContainerConfigSpec) => {
+    if (wizardImportControllerRef.current.isBusy()) return;
     applyConfigToWizardForm(config);
     setWizardStep('basic');
     setWizardError(null);
@@ -3660,19 +3660,21 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   };
 
   const handleImportWizardJsonText = (rawText: string) => {
-    wizardImportControllerRef.current.cancelPendingRead();
-    const parsed = parseImportedDockerContainerConfigJson(rawText);
-    if (!parsed.ok) {
-      setWizardError(parsed.error);
-      return;
-    }
-    applyImportedWizardConfig(parsed.config);
+    if (wizardBusy || wizardImportControllerRef.current.isBusy()) return;
+    wizardImportControllerRef.current.importJsonText(rawText, {
+      onSuccess: (config) => {
+        applyImportedWizardConfig(config);
+      },
+      onError: (error) => {
+        setWizardError(error);
+      },
+    });
   };
 
   const handleImportWizardJsonFile = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file) return;
+    if (!file || wizardBusy || wizardImportControllerRef.current.isBusy()) return;
     wizardImportControllerRef.current.readFile(file, {
       onSuccess: (config) => {
         applyImportedWizardConfig(config);
@@ -3706,6 +3708,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   };
 
   const handleSubmitContainerWizard = async (confirmHostPrivilege = false) => {
+    if (wizardBusy || wizardImportControllerRef.current.isBusy()) return;
+    wizardImportControllerRef.current.cancelPendingRead();
     const basicValidation = validateDockerWizardBasicStep({
       name: wizardName,
       image: wizardImage,
@@ -3828,6 +3832,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       ...(confirmHostPrivilege ? { confirmHostPrivilege: true } : {}),
     };
 
+    wizardImportControllerRef.current.setBusy(true);
     setWizardBusy(true);
     setMutationBusy(true);
     setWizardError(null);
@@ -3874,6 +3879,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             : `已创建单容器（未启动）：${trimmedName}`,
       );
     } finally {
+      wizardImportControllerRef.current.setBusy(false);
       setWizardBusy(false);
       setMutationBusy(false);
     }
@@ -7134,6 +7140,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                   type="file"
                   accept=".json,application/json"
                   style={{ display: 'none' }}
+                  disabled={wizardBusy}
                   onChange={handleImportWizardJsonFile}
                   data-testid="docker-wizard-import-file-input"
                 />
@@ -7167,15 +7174,20 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               <HyperGlassTextarea
                 id="docker-wizard-import-textarea"
                 rows={5}
+                disabled={wizardBusy}
                 placeholder='{"schemaVersion": 1, "kind": "dockerctl.container-config", "name": "my-app", "image": "nginx:alpine", ...}'
                 value={wizardImportJsonText}
-                onChange={(e) => setWizardImportJsonText(e.target.value)}
+                onChange={(e) => {
+                  if (wizardBusy || wizardImportControllerRef.current.isBusy()) return;
+                  setWizardImportJsonText(e.target.value);
+                }}
                 data-testid="docker-wizard-import-textarea"
               />
               <div className="hg-wb-actions" style={{ justifyContent: 'flex-end' }}>
                 <button
                   type="button"
                   className="hg-btn hg-btn-sm hg-btn-primary"
+                  disabled={wizardBusy}
                   onClick={() => handleImportWizardJsonText(wizardImportJsonText)}
                   data-testid="docker-wizard-import-apply-btn"
                 >

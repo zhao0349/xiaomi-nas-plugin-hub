@@ -1543,17 +1543,19 @@ export interface DockerWizardFileReaderLike {
   readAsText: (file: Blob, encoding?: string) => void;
 }
 
+export interface DockerWizardFileImportCallbacks {
+  onSuccess: (config: DockerContainerConfigSpec) => void;
+  onError: (error: string) => void;
+}
+
 export interface DockerWizardFileImportController {
   beginSession: () => void;
   invalidateSession: () => void;
   cancelPendingRead: () => void;
-  readFile: (
-    file: Blob,
-    callbacks: {
-      onSuccess: (config: DockerContainerConfigSpec) => void;
-      onError: (error: string) => void;
-    },
-  ) => void;
+  setBusy: (busy: boolean) => void;
+  isBusy: () => boolean;
+  importJsonText: (rawText: string, callbacks: DockerWizardFileImportCallbacks) => boolean;
+  readFile: (file: Blob, callbacks: DockerWizardFileImportCallbacks) => boolean;
 }
 
 export function createDockerWizardFileImportController(
@@ -1561,6 +1563,7 @@ export function createDockerWizardFileImportController(
 ): DockerWizardFileImportController {
   let sessionId = 0;
   let readSeq = 0;
+  let busy = false;
   let activeReader: DockerWizardFileReaderLike | null = null;
 
   const abortActiveReader = () => {
@@ -1578,18 +1581,47 @@ export function createDockerWizardFileImportController(
     beginSession() {
       sessionId += 1;
       readSeq += 1;
+      busy = false;
       abortActiveReader();
     },
     invalidateSession() {
       sessionId += 1;
       readSeq += 1;
+      busy = false;
       abortActiveReader();
     },
     cancelPendingRead() {
       readSeq += 1;
       abortActiveReader();
     },
+    setBusy(nextBusy) {
+      busy = nextBusy;
+      if (nextBusy) {
+        readSeq += 1;
+        abortActiveReader();
+      }
+    },
+    isBusy() {
+      return busy;
+    },
+    importJsonText(rawText, callbacks) {
+      if (busy) {
+        return false;
+      }
+      readSeq += 1;
+      abortActiveReader();
+      const parsed = parseImportedDockerContainerConfigJson(rawText);
+      if (!parsed.ok) {
+        callbacks.onError(parsed.error);
+        return false;
+      }
+      callbacks.onSuccess(parsed.config);
+      return true;
+    },
     readFile(file, callbacks) {
+      if (busy) {
+        return false;
+      }
       readSeq += 1;
       abortActiveReader();
       const capturedSession = sessionId;
@@ -1597,7 +1629,7 @@ export function createDockerWizardFileImportController(
       const reader = createReader();
       activeReader = reader;
 
-      const isCurrent = () => sessionId === capturedSession && readSeq === capturedReadSeq;
+      const isCurrent = () => !busy && sessionId === capturedSession && readSeq === capturedReadSeq;
 
       reader.onload = () => {
         if (activeReader === reader) {
@@ -1633,6 +1665,7 @@ export function createDockerWizardFileImportController(
       };
 
       reader.readAsText(file, 'utf-8');
+      return true;
     },
   };
 }

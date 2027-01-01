@@ -6203,3 +6203,151 @@ test('Docker wizard FileReader import ignores out-of-order completion and pasted
   assert.equal(form.name, 'pasted-app');
   assert.equal(form.image, 'caddy:2');
 });
+
+test('Docker wizard import blocks paste and file import while busy without mutating visible draft', () => {
+  const { readers, createReader } = createSyntheticFileReaderPool();
+  const controller = createDockerWizardFileImportController(createReader);
+
+  const form = {
+    name: 'submitting-app',
+    image: 'nginx:1.25',
+    step: 'storage' as 'basic' | 'network' | 'storage',
+    error: null as string | null,
+    statusNotice: null as string | null,
+  };
+  const callbacks = {
+    onSuccess: (cfg: { name: string; image: string }) => {
+      form.name = cfg.name;
+      form.image = cfg.image;
+      form.step = 'basic';
+      form.error = null;
+      form.statusNotice = `已导入容器 JSON 配置（镜像：${cfg.image}），请核对后提交`;
+    },
+    onError: (err: string) => {
+      form.error = err;
+    },
+  };
+
+  controller.beginSession();
+  // Capture a stale busy snapshot (false) before entering busy to verify handler relies on live controller state.
+  const staleBusy = controller.isBusy();
+  assert.equal(staleBusy, false);
+
+  controller.setBusy(true);
+  assert.equal(controller.isBusy(), true);
+
+  // Pasting valid or invalid JSON during busy must be blocked and leave draft/step/error untouched.
+  const validPasteApplied = controller.importJsonText(
+    JSON.stringify({ kind: 'dockerctl.container-config', name: 'hijack-app', image: 'alpine:3.19' }),
+    callbacks,
+  );
+  assert.equal(validPasteApplied, false);
+  assert.equal(form.name, 'submitting-app');
+  assert.equal(form.image, 'nginx:1.25');
+  assert.equal(form.step, 'storage');
+  assert.equal(form.error, null);
+  assert.equal(form.statusNotice, null);
+
+  const invalidPasteApplied = controller.importJsonText('{not-json', callbacks);
+  assert.equal(invalidPasteApplied, false);
+  assert.equal(form.error, null);
+
+  // Starting a file read during busy must also be blocked without creating a reader.
+  const fileStarted = controller.readFile(new Blob(['{}']), callbacks);
+  assert.equal(fileStarted, false);
+  assert.equal(readers.length, 0);
+
+  // After busy ends (e.g. submit failed and modal remains open), paste import works again and jumps to basic.
+  controller.setBusy(false);
+  const afterBusyApplied = controller.importJsonText(
+    JSON.stringify({ kind: 'dockerctl.container-config', name: 'after-busy-app', image: 'redis:7-alpine' }),
+    callbacks,
+  );
+  assert.equal(afterBusyApplied, true);
+  assert.equal(form.name, 'after-busy-app');
+  assert.equal(form.image, 'redis:7-alpine');
+  assert.equal(form.step, 'basic');
+  assert.match(form.statusNotice ?? '', /redis:7-alpine/);
+});
+
+test('Docker wizard submit cancels in-flight FileReader started before busy so it cannot mutate draft or return to basic', () => {
+  const { readers, createReader } = createSyntheticFileReaderPool();
+  const controller = createDockerWizardFileImportController(createReader);
+
+  const form = {
+    name: 'submitting-app',
+    image: 'nginx:1.25',
+    step: 'storage' as 'basic' | 'network' | 'storage',
+    error: null as string | null,
+    statusNotice: null as string | null,
+  };
+
+  controller.beginSession();
+  // Start reading a file while NOT busy (callbacks are captured with non-busy closure).
+  const started = controller.readFile(new Blob(['{}']), {
+    onSuccess: (cfg) => {
+      form.name = cfg.name;
+      form.image = cfg.image;
+      form.step = 'basic';
+      form.error = null;
+      form.statusNotice = `已导入容器 JSON 配置（镜像：${cfg.image}），请核对后提交`;
+    },
+    onError: (err) => {
+      form.error = err;
+    },
+  });
+  assert.equal(started, true);
+  assert.equal(readers.length, 1);
+  assert.equal(readers[0].aborted, false);
+
+  // Submit begins -> enters busy and aborts/invalidates the in-flight reader.
+  controller.setBusy(true);
+  assert.equal(readers[0].aborted, true);
+
+  // Even if the in-flight reader fires onload or onerror during busy, it must NOT mutate fields or jump to basic.
+  readers[0].triggerLoad(
+    JSON.stringify({ kind: 'dockerctl.container-config', name: 'late-inflight', image: 'httpd:2' }),
+  );
+  assert.equal(form.name, 'submitting-app');
+  assert.equal(form.image, 'nginx:1.25');
+  assert.equal(form.step, 'storage');
+  assert.equal(form.error, null);
+  assert.equal(form.statusNotice, null);
+
+  readers[0].triggerError();
+  assert.equal(form.error, null);
+  assert.equal(form.step, 'storage');
+
+  // Even after busy ends, the pre-busy reader remains invalidated and cannot overwrite the draft.
+  controller.setBusy(false);
+  readers[0].triggerLoad(
+    JSON.stringify({ kind: 'dockerctl.container-config', name: 'late-after-busy', image: 'caddy:2' }),
+  );
+  assert.equal(form.name, 'submitting-app');
+  assert.equal(form.image, 'nginx:1.25');
+  assert.equal(form.step, 'storage');
+  assert.equal(form.statusNotice, null);
+
+  // A new file import initiated after busy ends succeeds normally.
+  const nextStarted = controller.readFile(new Blob(['{}']), {
+    onSuccess: (cfg) => {
+      form.name = cfg.name;
+      form.image = cfg.image;
+      form.step = 'basic';
+      form.error = null;
+      form.statusNotice = `已导入容器 JSON 配置（镜像：${cfg.image}），请核对后提交`;
+    },
+    onError: (err) => {
+      form.error = err;
+    },
+  });
+  assert.equal(nextStarted, true);
+  assert.equal(readers.length, 2);
+  readers[1].triggerLoad(
+    JSON.stringify({ kind: 'dockerctl.container-config', name: 'fresh-import', image: 'postgres:16-alpine' }),
+  );
+  assert.equal(form.name, 'fresh-import');
+  assert.equal(form.image, 'postgres:16-alpine');
+  assert.equal(form.step, 'basic');
+  assert.match(form.statusNotice ?? '', /postgres:16-alpine/);
+});
