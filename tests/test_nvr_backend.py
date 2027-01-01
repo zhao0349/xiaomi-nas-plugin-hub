@@ -12,6 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from hub.notification_reporter import HubNotificationReporter
 from hub.security import DataPoolSandbox
 from hub.nvr_transport import revoke_native_media
 from hub.services.nvr_service import ManagedNvrEngine, NvrHTTPServer, NvrMedia
@@ -26,9 +27,13 @@ class NvrGatewayTest(unittest.TestCase):
         root = Path(tmp.name)
         sandbox = DataPoolSandbox(root / "pool", "u10001", require_ready=True)
         sandbox.data_root.mkdir(parents=True)
-        engine = ManagedNvrEngine(root / "state", sandbox, root / "unused-binary")
-        media = NvrMedia(engine, sandbox)
+        engine_rep = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
+        self.addCleanup(engine_rep.close, 2.0)
+        engine = ManagedNvrEngine(root / "state", sandbox, root / "unused-binary", notification_reporter=engine_rep)
         self.addCleanup(engine.close)
+        media_rep = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
+        self.addCleanup(media_rep.close, 2.0)
+        media = NvrMedia(engine, sandbox, notification_reporter=media_rep)
         self.addCleanup(media.close)
         self.installed = root / "nvr.json"
         self.state = {"managed": True, "userId": "u10001", "nativeProjected": True,
@@ -39,8 +44,8 @@ class NvrGatewayTest(unittest.TestCase):
         self.server = NvrHTTPServer(("127.0.0.1", 0), engine=engine, media=media,
                                     install_state=self.installed, trusted_proxy=True, cgi_proxy_token="fixture-gateway",
                                     ui_dir=Path(__file__).resolve().parents[1] / "adapters/nvr/ui")
-        start_test_server(self.server)
         self.addCleanup(self.server.server_close)
+        start_test_server(self.server)
         self.addCleanup(self.server.shutdown)
         self.proxy = {"X-Xiaomi-Proxy-Token": "fixture-gateway", "X-Xiaomi-Authenticated-User": "u10001",
                       "X-Xiaomi-Nvr-Entry": "projection", "X-Xiaomi-Nvr-Prefix": self.public}
