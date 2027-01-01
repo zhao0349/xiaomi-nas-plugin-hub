@@ -46,7 +46,8 @@ from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterator, Mapping
+from typing import Any
+from collections.abc import Callable, Collection, Iterator, Mapping
 
 from ..download_labels import MANAGED_CONTAINER_LABEL_KEY
 from ..notification_reporter import HubNotificationReporter
@@ -74,7 +75,7 @@ from ..operations import (
     run_streaming_command,
     save_operation_state_snapshot,
 )
-from ..root_approval import PENDING_TTL_SEC as HOST_PRIVILEGE_PENDING_TTL_SEC, RootApprovalStore
+from ..root_approval import PENDING_TTL_SEC, RootApprovalStore
 from ..security import (
     DataPoolSandbox,
     SecurityBoundaryError,
@@ -94,6 +95,8 @@ try:
     from .. import log_utils as _dk_log_utils
 except ImportError:  # pragma: no cover - isolated fallback
     _dk_log_utils = None  # type: ignore[assignment]
+
+HOST_PRIVILEGE_PENDING_TTL_SEC = PENDING_TTL_SEC
 
 
 def _dk_log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:

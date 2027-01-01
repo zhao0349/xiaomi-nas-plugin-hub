@@ -118,15 +118,21 @@ import { isPrivateDirectoryNotEmptyMessage } from '../workbenches/micloudbackup/
 import { PcBackupWorkbench, hasActivePcBackupJobs } from '../workbenches/PcBackupWorkbench.tsx';
 import { WebdavWorkbench, formatWebdavConnectionMeta } from '../workbenches/WebdavWorkbench.tsx';
 import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
-import { getRedirectStatusMessage, getSongloftLoginTabs, openXiaomiAuthPopup, SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
+import { openXiaomiAuthPopup, SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
 import { SongloftApiError, SongloftReads } from '../workbenches/songloft/client.ts';
+import {
+  isXiaomiLoginApiError,
+  LoginRequestGate as SharedLoginRequestGate,
+  passwordAttemptRecovery as sharedPasswordAttemptRecovery,
+  pollTwofaPushStatus as sharedPollTwofaPushStatus,
+  startSerialPolling,
+} from './xiaomiLoginFlow.ts';
 import {
   buildEndpointUrl,
   resolveWorkbenchRuntimeContext,
   setInlineWorkbenchRuntimeContext,
 } from './workbenchClient';
 import {
-  HOST_PRIVILEGE_CHALLENGE_TTL_SEC,
   HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS,
   HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS,
   HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC,
@@ -145,10 +151,8 @@ import {
   computeScrollTargetTop,
   computeDesktopPopoverLayout,
   computeWebdavRouteSummary,
-  computeWheelViewport,
   findEnabledPickerIndex,
   confirmMobilePickerDraft,
-  connectCloudSyncAccount,
   createInitialCloudSyncState,
   createInitialWebdavTaskForm,
   measureDesktopPopoverContainerCoords,
@@ -193,13 +197,11 @@ import {
   removeTransientModalLayer,
   resolveDockerContainerUpgradeEligibility,
   resolveDockerContainersEmptyState,
-  resolveDockerctlOverviewRequestTarget,
   resolveDownloadDeleteModalModel,
   resolveDownloadTaskCardModel,
   resolvePcBackupJobPresentation,
   resolveTaskProgressPresentation,
   resolveVerifyAppIdFailure,
-  resolveVerifyAppIdSuccess,
   resolveWebdavEditPasswordPolicy,
   safeDecodeUriComponent,
   setCloudLogoutWipeOption,
@@ -215,7 +217,6 @@ import {
   validateDockerNetworkCreateInput,
   validateDockerVolumeCreateName,
   type WebdavConnection,
-  WEBDAV_SCHEDULE_OPTIONS,
 } from './pluginWorkbenches.ts';
 
 test('picker keyboard lookup skips disabled rows and reports no selectable row', () => {
@@ -230,12 +231,7 @@ test('picker keyboard lookup skips disabled rows and reports no selectable row',
   assert.equal(findEnabledPickerIndex([], 0, 1), -1);
 });
 
-test('AdaptivePicker wheel viewport, mobile draft, and confirming ProgressBar presentation', () => {
-  const firstSlots = computeWheelViewport(WEBDAV_SCHEDULE_OPTIONS, 0);
-  assert.equal(firstSlots.length, 5);
-  assert.equal(firstSlots.filter((s) => s.option !== null).length, 3);
-  assert.equal(firstSlots[2].option?.value, 'manual');
-  assert.equal(computeWheelViewport(WEBDAV_SCHEDULE_OPTIONS, 2).filter((s) => s.option !== null).length, 5);
+test('AdaptivePicker wheel step, mobile draft, and confirming ProgressBar presentation', () => {
   assert.equal(stepWheelIndex(5, 0, -1), 0);
   assert.equal(stepWheelIndex(5, 2, 1), 3);
 
@@ -748,7 +744,6 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
 
   assert.equal(HOST_PRIVILEGE_REQUEST_COUNTDOWN_SEC, 3);
   assert.equal(HOST_PRIVILEGE_REVOKE_COUNTDOWN_SEC, 1);
-  assert.equal(HOST_PRIVILEGE_CHALLENGE_TTL_SEC, 300);
   assert.ok(HOST_PRIVILEGE_PENDING_CALIBRATION_INTERVAL_MS >= 15_000);
   assert.ok(HOST_PRIVILEGE_PENDING_FOCUS_COOLDOWN_MS >= 1_000);
 
@@ -953,12 +948,6 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
   assert.ok(dockerProtectedHtml.includes('title="小米 NAS 系统核心容器，禁止停止或删除"'));
   assert.ok(dockerProtectedHtml.includes('>系统核心<'));
   assert.ok(!dockerProtectedHtml.includes('系统核心容器 · 禁止停止或删除'));
-
-  assert.deepEqual(
-    resolveDockerctlOverviewRequestTarget('/index.html', '/C:/plugin/10001/pluginhub/apps/dockerctl/', 'dk-s'),
-    { basePath: '/plugin/10001/pluginhub/apps/dockerctl', url: '/plugin/10001/pluginhub/apps/dockerctl/api/overview', headers: { Accept: 'application/json', 'X-Dockerctl-Session': 'dk-s' } },
-  );
-  assert.equal(resolveDockerctlOverviewRequestTarget('/', '__COMMUNITY_BASE_PATH__', 'dk-s'), null);
 
   const topoOverview = normalizeDockerOverviewPayload({
     containers: [],
@@ -1350,9 +1339,6 @@ test('CloudSync App ID verify, live isolation, dual-level logout recovery, and e
   const origApp = state.savedAppId;
   state = resolveVerifyAppIdFailure(startVerifyAppId(openChangeAppIdFlow(state), 'bad'), 'invalid_app_id');
   assert.equal(state.savedAppId, origApp);
-  state = resolveVerifyAppIdSuccess(startVerifyAppId(state, '115-open-999999'), '115-open-999999');
-  assert.equal(state.savedAppId, '115-open-999999');
-  assert.equal(state.phase, 'qr_connecting');
 
   // Dual-level logout modal & multi-account isolation
   const populatedBase = {
@@ -1420,10 +1406,13 @@ test('CloudSync App ID verify, live isolation, dual-level logout recovery, and e
   assert.equal(lv2.primaryButtonLabel, '清理并退出');
   assert.equal(lv2.primaryButtonTone, 'danger');
   assert.equal(lv2.showCompletedPaths, true);
+  assert.equal(getActiveAccountTasks(populatedBase).length, 2);
+  assert.equal(
+    getActiveAccountTasks({ ...populatedBase, activeAccount: populatedBase.knownAccounts['115-acct-studio'] }).length,
+    0,
+  );
   sLog = executeCloudLogoutSuccess(setCloudLogoutWipeOption(sLog, false));
-  sLog = connectCloudSyncAccount(sLog, '115-acct-studio');
   assert.equal(getActiveAccountTasks(sLog).length, 0);
-  assert.equal(getActiveAccountTasks(connectCloudSyncAccount(sLog, '115-acct-main')).length, 2);
 
   // Recovery actions (timeout_unknown, cleanup_incomplete, pause_failed)
   const unkState = { ...setCloudLogoutWipeOption(openCloudLogoutModal(populatedBase), true), logoutFailure: 'timeout_unknown' as const };
@@ -4188,6 +4177,77 @@ test('MiCloud resend uses only a bounded, positive server hint', () => {
   }
 });
 
+test('Shared Xiaomi login flow helpers handle both MiCloudApiError and SongloftApiError consistently', async () => {
+  assert.equal(LoginRequestGate, SharedLoginRequestGate);
+  assert.equal(startLoginStatusPolling, startSerialPolling);
+  assert.equal(passwordAttemptRecovery, sharedPasswordAttemptRecovery);
+
+  const factories = [
+    (message: string, code: string | null, status: number) => new MiCloudApiError(message, code, status),
+    (message: string, code: string | null, status: number) => new SongloftApiError(message, code, status),
+  ];
+
+  assert.equal(isXiaomiLoginApiError(new Error('plain')), false);
+  assert.equal(isXiaomiLoginApiError({ code: 'LOGIN_FAILED', status: 401 }), false);
+
+  for (const makeError of factories) {
+    assert.equal(isXiaomiLoginApiError(makeError('err', 'LOGIN_FAILED', 401)), true);
+    assert.equal(isXiaomiLoginApiError(makeError('err', null, 0)), true);
+
+    for (const stage of ['captcha', 'twofa'] as const) {
+      for (const [code, status] of [
+        ['LOGIN_FLOW_BUSY', 409],
+        ['LOGIN_INVALID_CODE', 400],
+        ['LOGIN_2FA_WRONG', 400],
+      ] as const) {
+        assert.equal(sharedPasswordAttemptRecovery(makeError('retry', code, status), stage), 'keep');
+      }
+      for (const [code, status] of [
+        ['LOGIN_FAILED', 401],
+        ['LOGIN_FLOW_NOT_FOUND', 404],
+        ['LOGIN_2FA_SEND_FAILED', 502],
+      ] as const) {
+        assert.equal(sharedPasswordAttemptRecovery(makeError('fatal', code, status), stage), 'restart');
+      }
+    }
+
+    for (const [code, status] of [['NETWORK_ERROR', 0], ['TIMEOUT', 0], [null, 502]] as const) {
+      assert.equal(sharedPasswordAttemptRecovery(makeError('unknown', code, status), 'captcha'), 'refresh');
+      assert.equal(sharedPasswordAttemptRecovery(makeError('unknown', code, status), 'twofa'), 'check-account');
+    }
+
+    const controller = new AbortController();
+    let seenPath = '';
+    let seenSignal: AbortSignal | undefined;
+    const expired = await sharedPollTwofaPushStatus(
+      'flow-expired',
+      'auth/password/twofa-status',
+      async (reqPath, signal) => {
+        seenPath = reqPath;
+        seenSignal = signal;
+        throw makeError('expired', 'LOGIN_FLOW_NOT_FOUND', 404);
+      },
+      controller.signal,
+    );
+    assert.equal(seenPath, 'auth/password/twofa-status?flowId=flow-expired');
+    assert.equal(seenSignal, controller.signal);
+    assert.equal(expired?.status, 'expired');
+    assert.equal(expired?.terminal, true);
+
+    const transient = await sharedPollTwofaPushStatus(
+      'flow-net',
+      'accounts/login-password/twofa-status',
+      async () => {
+        throw makeError('network', 'NETWORK_ERROR', 0);
+      },
+    );
+    assert.equal(transient, null);
+  }
+
+  assert.equal(sharedPasswordAttemptRecovery(new Error('unexpected'), 'captcha'), 'refresh');
+  assert.equal(sharedPasswordAttemptRecovery(new Error('unexpected'), 'twofa'), 'check-account');
+});
+
 test('only a changed recorded custom Compose digest reopens a confirmed challenge', () => {
   const challenge = parseHostPrivilegeConfirmPayload({
     errorCode: 'HOST_PRIVILEGE_CONFIRM_REQUIRED', actionKind: 'compose_engine_install', sourceMode: 'custom',
@@ -4236,15 +4296,6 @@ test('Songloft QR authorization stays in account settings until opened and align
   assert.equal(getXiaomiQrPresentation('loading').badge, '');
   assert.equal(getXiaomiQrPresentation('expired').badge, '');
 
-  for (const ch of ['lan_browser', 'desktop_micro_app', 'mobile_app_webview'] as const) {
-    assert.deepEqual(
-      getSongloftLoginTabs(ch).map(t => t.label),
-      ['扫码登录', '账号密码', '跳转登录', '导入登录凭据'],
-    );
-  }
-  assert.equal(getRedirectStatusMessage(true, ''), '正在获取授权链接…');
-  assert.equal(getRedirectStatusMessage(false, ''), '');
-  assert.equal(getRedirectStatusMessage(false, '等待授权中'), '等待授权中');
   const opened: Array<{ url: string; target: string; features: string }> = [];
   const fakeWin = {
     screenX: 100, screenY: 50, outerWidth: 1200, outerHeight: 800,

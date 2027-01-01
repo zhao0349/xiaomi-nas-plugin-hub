@@ -31,6 +31,32 @@
   "nginx": "xiaomi-motrix.conf",
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
+  "bridge": {
+    "socketPath": "/run/xiaomi-motrix/http.sock",
+    "sessionHeader": "X-Motrix-Session",
+    "sessionCookie": "xiaomi_motrix_session",
+    "projectionKey": "xmhubmotrix",
+    "projectionId": 11104
+  },
+  "lifecycle": {
+    "bootRestoreBefore": true,
+    "engineContainer": "xiaomi-hub-motrix",
+    "cleanTargets": {
+      "config": [
+        "/data/backup/plugins/motrix/state",
+        "/data/plugin/motrix/engine-config"
+      ],
+      "all": []
+    },
+    "watermarkResetScope": "config"
+  },
+  "diagnostics": {
+    "unit": "motrix-web-proxy.service",
+    "persistentLog": true
+  },
+  "logging": {
+    "persistent": true
+  },
   "registry": {
     "icon": "/icon/motrix.icon?v=0.3.34",
     "progress": "100",
