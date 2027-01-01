@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { OfficialAppsMonitor } from '../components/OfficialAppsMonitor.tsx';
-import { StatusPill } from '../components/StatusPill.tsx';
+import { StatusPill, type AccessibleTooltipProps, type StatusPillProps } from '../components/StatusPill.tsx';
 import {
   formatChartSliderValueText,
   INITIAL_STATUS_PILL_TOOLTIP_STATE,
@@ -15,6 +15,135 @@ import {
 } from './statusPillState.ts';
 
 const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+interface FakeTimerEntry {
+  callback: () => void;
+  dueAt: number;
+}
+
+function mountStatusPillHarness(props: StatusPillProps) {
+  let now = 0;
+  let nextTimerId = 1;
+  const timers = new Map<number, FakeTimerEntry>();
+  const prevWindow = (globalThis as Record<string, unknown>).window;
+  (globalThis as Record<string, unknown>).window = {
+    setTimeout(callback: () => void, delay = 0) {
+      const id = nextTimerId++;
+      timers.set(id, { callback, dueAt: now + delay });
+      return id;
+    },
+    clearTimeout(id: number) {
+      timers.delete(id);
+    },
+  };
+
+  const slots: unknown[] = [];
+  let cursor = 0;
+  const internals = (
+    React as unknown as {
+      __CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE: { H: unknown };
+    }
+  ).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;
+  const prevDispatcher = internals.H;
+
+  let currentTree: React.ReactElement | null = null;
+  const render = (): React.ReactElement => {
+    cursor = 0;
+    internals.H = {
+      useId: () => 'test-id',
+      useRef: <T,>(initial: T) => {
+        const idx = cursor++;
+        if (!(idx in slots)) {
+          slots[idx] = { current: initial };
+        }
+        return slots[idx] as { current: T };
+      },
+      useState: <T,>(initial: T | (() => T)) => {
+        const idx = cursor++;
+        if (!(idx in slots)) {
+          slots[idx] = typeof initial === 'function' ? (initial as () => T)() : initial;
+        }
+        const setState = (next: T | ((prev: T) => T)) => {
+          slots[idx] = typeof next === 'function' ? (next as (prev: T) => T)(slots[idx] as T) : next;
+          render();
+        };
+        return [slots[idx] as T, setState] as const;
+      },
+      useReducer: <S, A>(reducer: (state: S, action: A) => S, initial: S) => {
+        const idx = cursor++;
+        if (!(idx in slots)) {
+          slots[idx] = initial;
+        }
+        const dispatch = (action: A) => {
+          slots[idx] = reducer(slots[idx] as S, action);
+          render();
+        };
+        return [slots[idx] as S, dispatch] as const;
+      },
+      useCallback: <T,>(fn: T) => {
+        cursor++;
+        return fn;
+      },
+      useEffect: () => {
+        cursor++;
+      },
+    };
+    try {
+      currentTree = StatusPill(props) as React.ReactElement;
+      return currentTree;
+    } finally {
+      internals.H = prevDispatcher;
+    }
+  };
+
+  render();
+
+  const getElements = () => {
+    const children = React.Children.toArray(
+      (currentTree?.props as { children?: React.ReactNode }).children,
+    ) as React.ReactElement[];
+    return {
+      buttonProps: children[0].props as React.ButtonHTMLAttributes<HTMLButtonElement>,
+      tooltipProps: children[1].props as AccessibleTooltipProps,
+    };
+  };
+
+  const advanceTime = (ms: number) => {
+    now += ms;
+    while (true) {
+      let dueId: number | null = null;
+      let dueAt = Infinity;
+      for (const [id, entry] of timers.entries()) {
+        if (entry.dueAt <= now && entry.dueAt < dueAt) {
+          dueId = id;
+          dueAt = entry.dueAt;
+        }
+      }
+      if (dueId === null) {
+        break;
+      }
+      const entry = timers.get(dueId);
+      timers.delete(dueId);
+      entry?.callback();
+    }
+  };
+
+  const cleanup = () => {
+    timers.clear();
+    if (prevWindow === undefined) {
+      delete (globalThis as Record<string, unknown>).window;
+    } else {
+      (globalThis as Record<string, unknown>).window = prevWindow;
+    }
+  };
+
+  return {
+    getElements,
+    advanceTime,
+    pendingTimerCount: () => timers.size,
+    cleanup,
+  };
+}
 
 test('reduceStatusPillTooltipState supports hover, focus, click toggle, and Escape dismissal without moving focus', () => {
   let state = INITIAL_STATUS_PILL_TOOLTIP_STATE;
@@ -207,4 +336,99 @@ test('InteractiveChart, OfficialAppsMonitor, and DockerWorkbench use StatusPill 
     dockerSrc.includes('testId="docker-miot-protected-badge"'),
     'DockerWorkbench must migrate protected badge to StatusPill',
   );
+});
+
+test('StatusPill preserves pending pointerLeave timer when Tab blurs within 150ms of hover leave', () => {
+  const harness = mountStatusPillHarness({
+    mode: 'tooltip',
+    testId: 'docker-miot-protected-badge',
+    popoverTestId: 'docker-miot-protected-tooltip',
+    content: '小米 NAS 系统核心容器，禁止停止或删除',
+    children: '系统核心',
+  });
+  try {
+    // 1. Hover + keyboard focus simultaneously
+    harness.getElements().buttonProps.onPointerEnter?.({ pointerType: 'mouse' } as React.PointerEvent<HTMLButtonElement>);
+    harness.getElements().buttonProps.onFocus?.({} as React.FocusEvent<HTMLButtonElement>);
+    assert.equal(harness.getElements().tooltipProps.open, true);
+
+    // 2. Pointer leaves -> schedules 150ms leave timer
+    harness.getElements().buttonProps.onPointerLeave?.({ pointerType: 'mouse' } as React.PointerEvent<HTMLButtonElement>);
+    assert.equal(harness.pendingTimerCount(), 1);
+    assert.equal(harness.getElements().tooltipProps.open, true);
+
+    // 3. Within 150ms, Tab blurs the trigger -> leave timer must remain active
+    harness.advanceTime(50);
+    harness.getElements().buttonProps.onBlur?.({ relatedTarget: null } as React.FocusEvent<HTMLButtonElement>);
+    assert.equal(harness.pendingTimerCount(), 1);
+
+    // 4. After remaining 100ms, leave timer fires and closes tooltip instead of sticking open
+    harness.advanceTime(100);
+    assert.equal(harness.pendingTimerCount(), 0);
+    assert.equal(harness.getElements().tooltipProps.open, false);
+    assert.equal(harness.getElements().buttonProps['aria-describedby'], undefined);
+
+    // 5. Hover -> pointerLeave -> keyboard focus within 150ms -> timer clears hovered while focused -> blur closes cleanly
+    harness.getElements().buttonProps.onPointerEnter?.({ pointerType: 'mouse' } as React.PointerEvent<HTMLButtonElement>);
+    harness.getElements().buttonProps.onPointerLeave?.({ pointerType: 'mouse' } as React.PointerEvent<HTMLButtonElement>);
+    harness.advanceTime(50);
+    harness.getElements().buttonProps.onFocus?.({} as React.FocusEvent<HTMLButtonElement>);
+    harness.advanceTime(100);
+    assert.equal(harness.getElements().tooltipProps.open, true);
+    harness.getElements().buttonProps.onBlur?.({ relatedTarget: null } as React.FocusEvent<HTMLButtonElement>);
+    assert.equal(harness.getElements().tooltipProps.open, false);
+
+    // 6. Moving pointer into popover after blur within 150ms keeps tooltip open until popover leave completes
+    harness.getElements().buttonProps.onPointerEnter?.({ pointerType: 'mouse' } as React.PointerEvent<HTMLButtonElement>);
+    harness.getElements().buttonProps.onFocus?.({} as React.FocusEvent<HTMLButtonElement>);
+    harness.getElements().buttonProps.onPointerLeave?.({ pointerType: 'mouse' } as React.PointerEvent<HTMLButtonElement>);
+    harness.advanceTime(50);
+    harness.getElements().buttonProps.onBlur?.({ relatedTarget: null } as React.FocusEvent<HTMLButtonElement>);
+    harness.advanceTime(50);
+    harness.getElements().tooltipProps.onPointerEnter?.({ pointerType: 'mouse' } as React.PointerEvent<HTMLDivElement>);
+    assert.equal(harness.pendingTimerCount(), 0);
+    assert.equal(harness.getElements().tooltipProps.open, true);
+    harness.getElements().tooltipProps.onPointerLeave?.({ pointerType: 'mouse' } as React.PointerEvent<HTMLDivElement>);
+    harness.advanceTime(150);
+    assert.equal(harness.getElements().tooltipProps.open, false);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test('StatusPill resets pointerDownRef on pointercancel so subsequent keyboard focus opens tooltip', () => {
+  const harness = mountStatusPillHarness({
+    mode: 'tooltip',
+    testId: 'docker-miot-protected-badge',
+    popoverTestId: 'docker-miot-protected-tooltip',
+    content: '小米 NAS 系统核心容器，禁止停止或删除',
+    children: '系统核心',
+  });
+  try {
+    // 1. Touch pointerdown followed by scroll-induced pointercancel (no click, no blur)
+    harness.getElements().buttonProps.onPointerDown?.({ pointerType: 'touch' } as React.PointerEvent<HTMLButtonElement>);
+    harness.getElements().buttonProps.onPointerCancel?.({ pointerType: 'touch' } as React.PointerEvent<HTMLButtonElement>);
+    assert.equal(harness.getElements().tooltipProps.open, false);
+
+    // 2. Subsequent keyboard focus must open the tooltip normally
+    harness.getElements().buttonProps.onFocus?.({} as React.FocusEvent<HTMLButtonElement>);
+    assert.equal(harness.getElements().tooltipProps.open, true);
+    assert.ok(harness.getElements().buttonProps['aria-describedby']);
+
+    // 3. Blur closes, and normal two-tap touch toggle still works without premature focus toggle
+    harness.getElements().buttonProps.onBlur?.({ relatedTarget: null } as React.FocusEvent<HTMLButtonElement>);
+    assert.equal(harness.getElements().tooltipProps.open, false);
+
+    harness.getElements().buttonProps.onPointerDown?.({ pointerType: 'touch' } as React.PointerEvent<HTMLButtonElement>);
+    harness.getElements().buttonProps.onFocus?.({} as React.FocusEvent<HTMLButtonElement>);
+    assert.equal(harness.getElements().tooltipProps.open, false);
+    harness.getElements().buttonProps.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    assert.equal(harness.getElements().tooltipProps.open, true);
+
+    harness.getElements().buttonProps.onPointerDown?.({ pointerType: 'touch' } as React.PointerEvent<HTMLButtonElement>);
+    harness.getElements().buttonProps.onClick?.({} as React.MouseEvent<HTMLButtonElement>);
+    assert.equal(harness.getElements().tooltipProps.open, false);
+  } finally {
+    harness.cleanup();
+  }
 });

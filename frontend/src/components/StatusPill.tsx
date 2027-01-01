@@ -188,6 +188,7 @@ export const StatusPill: React.FC<StatusPillProps> = ({
 
   const handleOutsideDismiss = () => {
     clearLeaveTimer();
+    pointerDownRef.current = false;
     if (isTooltip) {
       dispatchTooltip({ type: 'outsideDismiss' });
     } else {
@@ -208,6 +209,7 @@ export const StatusPill: React.FC<StatusPillProps> = ({
 
   const handleOffscreenDismiss = () => {
     clearLeaveTimer();
+    pointerDownRef.current = false;
     if (isTooltip) {
       dispatchTooltip({ type: 'outsideDismiss' });
     } else {
@@ -243,6 +245,9 @@ export const StatusPill: React.FC<StatusPillProps> = ({
         onPointerDown={() => {
           pointerDownRef.current = true;
         }}
+        onPointerCancel={() => {
+          pointerDownRef.current = false;
+        }}
         onPointerEnter={(event) => handleHoverEnter(event.pointerType)}
         onPointerLeave={(event) => handleHoverLeave(event.pointerType)}
         onFocus={() => {
@@ -250,7 +255,6 @@ export const StatusPill: React.FC<StatusPillProps> = ({
             return;
           }
           if (isTooltip) {
-            clearLeaveTimer();
             dispatchTooltip({ type: 'focus' });
           }
         }}
@@ -263,12 +267,10 @@ export const StatusPill: React.FC<StatusPillProps> = ({
           if (nextTarget && containerRef.current?.contains(nextTarget)) {
             return;
           }
-          clearLeaveTimer();
           dispatchTooltip({ type: 'blur' });
         }}
         onClick={() => {
           pointerDownRef.current = false;
-          clearLeaveTimer();
           if (isTooltip) {
             dispatchTooltip({ type: 'toggleClick' });
           } else {
