@@ -53,8 +53,10 @@
     #1664FF 360deg
   );
   --hg-notif-glow-opacity: 0.58;
+  --status-system-icon: #1664FF;
   --status-system-text: #0B4FD4;
   --status-system-bg: rgba(22, 100, 255, 0.12);
+  --status-system-border: rgba(22, 100, 255, 0.30);
 
   /* Calibrated Light Mode Status Tokens (Icon/Dot vs Deepened Label Text >= 6.1:1) */
   --status-ok-icon: #059669;
@@ -83,6 +85,17 @@
   --status-danger-icon: #DC2626;
   --status-danger-text: #991B1B;
   --status-danger-bg: rgba(239, 68, 68, 0.12);
+  --status-danger-border: rgba(220, 38, 38, 0.32);
+
+  /* Semantic ToastBanner surfaces (Light) */
+  --hg-toast-info-bg: rgba(239, 246, 255, 0.92);
+  --hg-toast-info-bg-fallback: #EFF6FF;
+  --hg-toast-success-bg: rgba(236, 253, 245, 0.92);
+  --hg-toast-success-bg-fallback: #ECFDF5;
+  --hg-toast-warn-bg: rgba(255, 251, 235, 0.94);
+  --hg-toast-warn-bg-fallback: #FFFBEB;
+  --hg-toast-error-bg: rgba(254, 242, 242, 0.92);
+  --hg-toast-error-bg-fallback: #FEF2F2;
 
   /* Restrained Flat-First Light-Skeuomorphic Button, Thumb & Official Monitor Tokens (Light) */
   --btn-glass-bg-color: rgba(255, 255, 255, 0.90);
@@ -227,8 +240,10 @@
     #3B82F6 360deg
   );
   --hg-notif-glow-opacity: 0.72;
+  --status-system-icon: #60A5FA;
   --status-system-text: #93C5FD;
   --status-system-bg: rgba(59, 130, 246, 0.16);
+  --status-system-border: rgba(59, 130, 246, 0.40);
 
   /* Calibrated Dark Mode Status Tokens (vs #141B29 composite base) */
   --status-ok-icon: #34D399;
@@ -257,6 +272,17 @@
   --status-danger-icon: #F87171;
   --status-danger-text: #FCA5A5;
   --status-danger-bg: rgba(248, 113, 113, 0.16);
+  --status-danger-border: rgba(248, 113, 113, 0.42);
+
+  /* Semantic ToastBanner surfaces (Dark) */
+  --hg-toast-info-bg: rgba(23, 37, 64, 0.94);
+  --hg-toast-info-bg-fallback: #172540;
+  --hg-toast-success-bg: rgba(16, 42, 39, 0.94);
+  --hg-toast-success-bg-fallback: #102A27;
+  --hg-toast-warn-bg: rgba(46, 33, 18, 0.94);
+  --hg-toast-warn-bg-fallback: #2E2112;
+  --hg-toast-error-bg: rgba(52, 23, 28, 0.94);
+  --hg-toast-error-bg-fallback: #34171C;
 
   /* Restrained Obsidian Flat-First Light-Skeuomorphic Tokens (Dark) */
   --btn-glass-bg-color: rgba(34, 44, 64, 0.84);
@@ -780,7 +806,7 @@ main.hg-main:focus:not(:focus-visible) {
 }
 
 .hg-coexistence-left {
-  flex: 1 1 260px;
+  flex: 0 1 auto;
   min-width: 0;
   line-height: 1.45;
 }
@@ -791,7 +817,6 @@ main.hg-main:focus:not(:focus-visible) {
   gap: 6px;
   white-space: nowrap;
   vertical-align: middle;
-  margin-right: 10px;
 }
 
 .hg-coexistence-note {
@@ -1010,6 +1035,15 @@ main.hg-main:focus:not(:focus-visible) {
   flex-shrink: 0;
 }
 
+.hg-official-popover-note {
+  margin: 8px 0 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-hairline);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
 .hg-official-popover-foot {
   margin-top: 8px;
   padding-top: 6px;
@@ -1075,6 +1109,40 @@ main.hg-main:focus:not(:focus-visible) {
   width: fit-content;
   min-width: 0;
   max-width: 100%;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.hg-segmented::-webkit-scrollbar,
+.hg-segmented-group::-webkit-scrollbar {
+  display: none;
+}
+
+.hg-segmented.has-scroll-fade-left:not(.has-scroll-fade-right) {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 28px, #000 100%);
+}
+
+.hg-segmented.has-scroll-fade-right:not(.has-scroll-fade-left) {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 28px), transparent 100%);
+}
+
+.hg-segmented.has-scroll-fade-left.has-scroll-fade-right {
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 28px,
+    #000 calc(100% - 28px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 28px,
+    #000 calc(100% - 28px),
+    transparent 100%
+  );
 }
 
 .hg-segmented-item,
@@ -2069,6 +2137,38 @@ main.hg-main:focus:not(:focus-visible) {
   word-break: break-word;
 }
 
+.hg-inline-alert-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.hg-inline-alert-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.hg-inline-alert-icon {
+  flex: 0 0 auto;
+  margin-top: 2px;
+  color: var(--status-danger-icon);
+}
+
+.hg-inline-alert-text {
+  min-width: 0;
+  line-height: 1.5;
+}
+
+.hg-inline-alert-action {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
 /* ============================================================================
  * Empty, Skeleton & Error States + Toast Banner
  * ============================================================================ */
@@ -2113,15 +2213,52 @@ main.hg-main:focus:not(:focus-visible) {
   gap: 10px;
   padding: 11px 18px;
   border-radius: 18px;
-  background: var(--surface-glass-3-fallback);
-  color: var(--text-primary);
-  border: 1px solid var(--border-hairline);
+  background: var(--hg-toast-bg-fallback, var(--surface-glass-3-fallback));
+  color: var(--hg-toast-text, var(--text-primary));
+  border: 1px solid var(--hg-toast-border, var(--border-hairline));
   box-shadow: inset 0 1px 0 var(--border-specular), var(--shadow-modal);
   font-size: 13.5px;
   font-weight: 500;
   cursor: pointer;
   pointer-events: auto;
   user-select: none;
+}
+
+.hg-toast-banner.hg-toast-tone-info {
+  --hg-toast-bg: var(--hg-toast-info-bg);
+  --hg-toast-bg-fallback: var(--hg-toast-info-bg-fallback);
+  --hg-toast-border: var(--status-system-border);
+  --hg-toast-text: var(--status-system-text);
+  --hg-toast-icon: var(--status-system-icon);
+}
+
+.hg-toast-banner.hg-toast-tone-success {
+  --hg-toast-bg: var(--hg-toast-success-bg);
+  --hg-toast-bg-fallback: var(--hg-toast-success-bg-fallback);
+  --hg-toast-border: var(--status-ok-border);
+  --hg-toast-text: var(--status-ok-text);
+  --hg-toast-icon: var(--status-ok-icon);
+}
+
+.hg-toast-banner.hg-toast-tone-warn {
+  --hg-toast-bg: var(--hg-toast-warn-bg);
+  --hg-toast-bg-fallback: var(--hg-toast-warn-bg-fallback);
+  --hg-toast-border: var(--status-warn-border);
+  --hg-toast-text: var(--status-warn-text);
+  --hg-toast-icon: var(--status-warn-icon);
+}
+
+.hg-toast-banner.hg-toast-tone-error {
+  --hg-toast-bg: var(--hg-toast-error-bg);
+  --hg-toast-bg-fallback: var(--hg-toast-error-bg-fallback);
+  --hg-toast-border: var(--status-danger-border);
+  --hg-toast-text: var(--status-danger-text);
+  --hg-toast-icon: var(--status-danger-icon);
+}
+
+.hg-toast-icon {
+  color: var(--hg-toast-icon, currentColor);
+  flex-shrink: 0;
 }
 
 .hg-toast-host > .hg-toast-banner,
@@ -2171,7 +2308,7 @@ main.hg-main:focus:not(:focus-visible) {
 @supports ((backdrop-filter: blur(18px)) or (-webkit-backdrop-filter: blur(18px))) {
   .hg-toast-banner,
   .toast-banner {
-    background: var(--surface-glass-3);
+    background: var(--hg-toast-bg, var(--surface-glass-3));
     backdrop-filter: blur(22px) saturate(180%);
     -webkit-backdrop-filter: blur(22px) saturate(180%);
   }
@@ -3513,7 +3650,20 @@ main.hg-main:focus:not(:focus-visible) {
   }
 
   .hg-main {
-    padding: 14px 14px 36px;
+    padding: 8px 14px 36px;
+    gap: 8px;
+  }
+
+  .hg-status-strip {
+    justify-content: space-between;
+    margin-bottom: 0;
+    padding: 7px 12px;
+    gap: 6px 10px;
+    font-size: 12px;
+  }
+
+  .hg-toolbar-row {
+    gap: 8px;
   }
 
   .hg-plugin-grid,
@@ -4089,7 +4239,12 @@ main.hg-main:focus:not(:focus-visible) {
 :root.no-backdrop-blur .toast-banner,
 :root[data-glass-capability="fallback"] .toast-banner,
 :host-context(.no-backdrop-blur) .toast-banner,
-:host-context([data-glass-capability="fallback"]) .toast-banner,
+:host-context([data-glass-capability="fallback"]) .toast-banner {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  background: var(--hg-toast-bg-fallback, var(--surface-glass-3-fallback));
+}
+
 :root.no-backdrop-blur .hg-notif-popover,
 :root[data-glass-capability="fallback"] .hg-notif-popover,
 :host-context(.no-backdrop-blur) .hg-notif-popover,
@@ -4128,12 +4283,17 @@ main.hg-main:focus:not(:focus-visible) {
   .hg-modal-dialog,
   .hg-picker-popover,
   .hg-picker-sheet,
-  .hg-toast-banner,
-  .toast-banner,
   .hg-notif-popover {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     background: var(--surface-glass-3-fallback);
+  }
+
+  .hg-toast-banner,
+  .toast-banner {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background: var(--hg-toast-bg-fallback, var(--surface-glass-3-fallback));
   }
 }
 
@@ -6457,6 +6617,12 @@ html {
   min-width: 0;
 }
 
+.hg-notif-item-time {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
 .hg-notif-item-actions {
   display: inline-flex;
   align-items: center;
@@ -6668,13 +6834,35 @@ html {
 
 .hg-uc-batch-item {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
   padding: 6px 8px;
   border-radius: 9px;
   background: var(--surface-recessed);
   font-size: 12.5px;
+}
+
+.hg-uc-batch-item-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.hg-uc-batch-item-error {
+  font-size: 11.5px;
+  color: var(--status-danger-text);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.hg-uc-batch-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 2px;
 }
 
 .hg-uc-batch-item-name {
@@ -6727,6 +6915,34 @@ html {
 }
 
 .hg-uc-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.hg-uc-stale-batch-card {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid rgba(217, 119, 6, 0.36);
+  background: var(--status-warn-bg);
+  color: var(--status-warn-text);
+  font-size: 12.5px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hg-uc-stale-batch-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.hg-uc-stale-batch-actions {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
