@@ -1021,28 +1021,42 @@ class PcBackupCompanionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src_dir = root / "project"
+            (src_dir / "project.tmp").mkdir(parents=True)
             (src_dir / "node_modules" / "pkg").mkdir(parents=True)
-            (src_dir / "cache.tmp").mkdir(parents=True)
-            (src_dir / ".git").mkdir(parents=True)
+            (src_dir / "cache").mkdir(parents=True)
+            (src_dir / "nested" / "cache").mkdir(parents=True)
+            (src_dir / "docs").mkdir(parents=True)
             (src_dir / "build").mkdir(parents=True)
-            (src_dir / "nested").mkdir(parents=True)
             (src_dir / "sub" / "cache").mkdir(parents=True)
             (src_dir / "other" / "cache").mkdir(parents=True)
-            (src_dir / "logs").mkdir(parents=True)
+            (src_dir / "logs" / "cache").mkdir(parents=True)
+            (src_dir / "logs" / "sub" / "cache").mkdir(parents=True)
+            (src_dir / "logs" / "app.log").mkdir(parents=True)
             (src_dir / "ignored.del").mkdir(parents=True)
 
             (src_dir / "keep.txt").write_text("keep", encoding="utf-8")
             (src_dir / ".env.example").write_text("PORT=8080\n", encoding="utf-8")
             (src_dir / "scratch.tmp").write_text("temp", encoding="utf-8")
+            # Legacy *.tmp rule must NOT skip project.tmp/ directory or its regular files
+            (src_dir / "project.tmp" / "report.txt").write_text("important", encoding="utf-8")
+            (src_dir / "project.tmp" / "temp.tmp").write_text("temp inside dir", encoding="utf-8")
+            # Non-trailing-slash rule matches files only, not directories
             (src_dir / "node_modules" / "pkg" / "index.js").write_text("module.exports = {};\n", encoding="utf-8")
-            (src_dir / "cache.tmp" / "data.bin").write_bytes(b"cached")
-            (src_dir / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+            (src_dir / "nested" / "node_modules").write_text("regular file named node_modules", encoding="utf-8")
+            # Trailing-slash directory rules prune matching directories without affecting same-named files
+            (src_dir / "cache" / "root.bin").write_bytes(b"cached")
+            (src_dir / "nested" / "cache" / "deep.bin").write_bytes(b"cached")
+            (src_dir / "docs" / "cache").write_text("regular file named cache", encoding="utf-8")
             (src_dir / "build" / "out.bin").write_bytes(b"artifact")
             (src_dir / "nested" / "build").write_text("regular file named build", encoding="utf-8")
             (src_dir / "sub" / "cache" / "skip.txt").write_text("skip", encoding="utf-8")
             (src_dir / "other" / "cache" / "keep.txt").write_text("keep", encoding="utf-8")
+            (src_dir / "logs" / "cache" / "skip.bin").write_bytes(b"log-cache")
+            (src_dir / "logs" / "sub" / "cache" / "keep.txt").write_text("keep", encoding="utf-8")
             (src_dir / "logs" / "debug.log").write_text("log", encoding="utf-8")
             (src_dir / "logs" / "summary.txt").write_text("summary", encoding="utf-8")
+            # Non-trailing-slash relative file rule logs\*.log must NOT prune directory logs/app.log/
+            (src_dir / "logs" / "app.log" / "keep.txt").write_text("keep", encoding="utf-8")
             (src_dir / "ignored.del" / "child.txt").write_text("ignored", encoding="utf-8")
 
             logs_src = root / "logs-depth"
@@ -1055,17 +1069,23 @@ class PcBackupCompanionTest(unittest.TestCase):
             try:
                 auth_src = ctrl.authorize_directory(src_dir, label="Project")
                 src_obj = ctrl.config_store.resolve_authorized_source(auth_src["sourceId"])
+                # Synthetic regression combining legacy default file rules + new trailing-slash directory rules
+                legacy_patterns = list(ctrl.config_store.config.filterPatterns)
                 patterns = [
-                    "*.tmp",
+                    *legacy_patterns,
                     "node_modules",
-                    ".git",
+                    "cache/",
+                    "logs/cache/",
                     "build/",
                     r"sub\cache\\",
                     r"logs\*.log",
-                    "*.del",
+                    "*.del/",
                     "/",
                 ]
                 res = scan_authorized_directory(src_obj, filter_patterns=patterns)
+
+                # Relative-only directory rule (without global cache/) verifies logs/cache/ only prunes logs/cache
+                res_rel_dir = scan_authorized_directory(src_obj, filter_patterns=[*legacy_patterns, "logs/cache/", "*.del/"])
 
                 logs_auth = ctrl.authorize_directory(logs_src, label="LogsDepth")
                 logs_obj = ctrl.config_store.resolve_authorized_source(logs_auth["sourceId"])
@@ -1080,16 +1100,29 @@ class PcBackupCompanionTest(unittest.TestCase):
                 {
                     "keep.txt",
                     ".env.example",
+                    "project.tmp/report.txt",
+                    "node_modules/pkg/index.js",
+                    "docs/cache",
                     "nested/build",
-                    "other/cache/keep.txt",
                     "logs/summary.txt",
+                    "logs/app.log/keep.txt",
                 },
             )
-            # Filtered: scratch.tmp, node_modules, cache.tmp, .git, build, sub/cache, logs/debug.log, ignored.del
-            self.assertEqual(res.filtered_count, 8)
-            # Excluded ignored.del directory must not produce a skipped constraint issue
+            # Filtered: scratch.tmp, project.tmp/temp.tmp, nested/node_modules, cache/, nested/cache/,
+            # build/, sub/cache/, other/cache/ (matched by cache/), logs/cache/, logs/sub/cache/ (matched by cache/),
+            # logs/debug.log, ignored.del/
+            self.assertEqual(res.filtered_count, 12)
+            # Excluded ignored.del/ directory must not produce a skipped constraint issue
             self.assertEqual(res.skipped_count, 0)
             self.assertEqual(res.issues, [])
+
+            # Relative directory rule logs/cache/ prunes logs/cache/ while keeping other/cache/ and logs/sub/cache/
+            rel_dir_set = {f.rel_path for f in res_rel_dir.files}
+            self.assertNotIn("logs/cache/skip.bin", rel_dir_set)
+            self.assertIn("other/cache/keep.txt", rel_dir_set)
+            self.assertIn("logs/sub/cache/keep.txt", rel_dir_set)
+            self.assertIn("project.tmp/report.txt", rel_dir_set)
+            self.assertNotIn("project.tmp/temp.tmp", rel_dir_set)
 
             # Per-segment matching: logs/*.log excludes only first-level logs/current.log;
             # *.log matches at any depth and excludes both logs/current.log and logs/year/historic.log.
@@ -1106,14 +1139,39 @@ class PcBackupCompanionTest(unittest.TestCase):
 
             # Windows case folding and backslash normalization in _matches_filter_pattern
             with mock.patch.object(scanner.os, "name", "nt"):
-                self.assertTrue(
+                self.assertFalse(
+                    scanner._matches_filter_pattern(
+                        "Project.TMP", ["*.tmp"], rel_posix="Project.TMP", is_dir=True
+                    )
+                )
+                self.assertFalse(
                     scanner._matches_filter_pattern(
                         "Node_Modules", ["node_modules"], rel_posix="Node_Modules", is_dir=True
                     )
                 )
                 self.assertTrue(
                     scanner._matches_filter_pattern(
+                        "Node_Modules", ["node_modules"], rel_posix="Node_Modules", is_dir=False
+                    )
+                )
+                self.assertTrue(
+                    scanner._matches_filter_pattern(
+                        "Node_Modules", ["node_modules/"], rel_posix="Node_Modules", is_dir=True
+                    )
+                )
+                self.assertFalse(
+                    scanner._matches_filter_pattern(
+                        "Node_Modules", ["node_modules/"], rel_posix="Node_Modules", is_dir=False
+                    )
+                )
+                self.assertTrue(
+                    scanner._matches_filter_pattern(
                         "Cache", [r"Sub\Cache\\"], rel_posix="sub/Cache", is_dir=True
+                    )
+                )
+                self.assertFalse(
+                    scanner._matches_filter_pattern(
+                        "Cache", [r"Sub\Cache\\"], rel_posix="sub/Cache", is_dir=False
                     )
                 )
                 self.assertFalse(
@@ -1129,6 +1187,11 @@ class PcBackupCompanionTest(unittest.TestCase):
                 self.assertTrue(
                     scanner._matches_filter_pattern(
                         "Current.log", [r"Logs\*.LOG"], rel_posix="logs/Current.log", is_dir=False
+                    )
+                )
+                self.assertFalse(
+                    scanner._matches_filter_pattern(
+                        "App.log", [r"Logs\*.LOG"], rel_posix="logs/App.log", is_dir=True
                     )
                 )
                 self.assertFalse(

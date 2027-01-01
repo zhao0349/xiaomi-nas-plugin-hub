@@ -105,9 +105,13 @@ def _matches_filter_pattern(
             continue
         dir_only = cleaned.endswith("/")
         if dir_only:
-            cleaned = cleaned.rstrip("/")
-            if not cleaned or not is_dir:
+            if not is_dir:
                 continue
+            cleaned = cleaned.rstrip("/")
+            if not cleaned:
+                continue
+        elif is_dir:
+            continue
         p = cleaned.lower() if case_insensitive else cleaned
         if "/" in p:
             rule_parts = p.split("/")
