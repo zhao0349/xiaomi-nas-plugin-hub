@@ -80,6 +80,11 @@ import { AdaptivePicker } from './components/AdaptivePicker';
 import type { AdaptivePickerOption } from './lib/pluginWorkbenches';
 import { ModalStackHost } from './components/ModalStack';
 import { OfficialAppsMonitor } from './components/OfficialAppsMonitor';
+import { LiveStatusRegion, useDebouncedStatusAnnouncement } from './components/LiveStatusRegion';
+import {
+  DEFAULT_STATUS_DEBOUNCE_MS,
+  formatMarketLiveStatusMessage,
+} from './lib/liveStatusAnnouncement';
 import { NotificationBell } from './components/NotificationBell';
 import {
   NotificationCenterProvider,
@@ -238,6 +243,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
   const [sortBy, setSortBy] = useState<CatalogSortBy>('default');
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [marketStatusArmed, setMarketStatusArmed] = useState<boolean>(false);
+  const [marketStatusDelayMs, setMarketStatusDelayMs] = useState<number>(DEFAULT_STATUS_DEBOUNCE_MS);
+  const [marketRefreshAnnounceKey, setMarketRefreshAnnounceKey] = useState<number>(0);
+  const pendingManualRefreshAnnounceRef = useRef<boolean>(false);
   const [busyByPluginId, setBusyByPluginId] = useState<Record<string, Exclude<PluginCardBusyAction, null>>>({});
 
   const [modalState, setModalState] = useState<ModalStackState<HubModalPayload>>(
@@ -428,11 +437,20 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
 
         setView((current) => current === 'reset' ? current : 'market');
         setCatalog(body.catalog);
+        if (mode === 'refresh' && pendingManualRefreshAnnounceRef.current) {
+          pendingManualRefreshAnnounceRef.current = false;
+          setMarketStatusDelayMs(0);
+          setMarketStatusArmed(true);
+          setMarketRefreshAnnounceKey((k) => k + 1);
+        }
         if (Array.isArray(body.operations)) {
           const ops = normalizeOperationList(body.operations);
           setHubOperations(ops);
         }
       } catch (err) {
+        if (mode === 'refresh') {
+          pendingManualRefreshAnnounceRef.current = false;
+        }
         if (controller?.signal.aborted || reqSeq !== catalogSeqRef.current) {
           return;
         }
@@ -2250,7 +2268,48 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
     sourceFilter !== 'all' ||
     hasActiveSearch;
 
+  const activeCategoryLabel = useMemo(
+    () => categoryOptions.find((opt) => opt.id === activeCategory)?.label,
+    [activeCategory, categoryOptions],
+  );
+
+  const marketStatusMessage = useMemo(
+    () =>
+      marketStatusArmed
+        ? formatMarketLiveStatusMessage({
+            marketVisible,
+            loading,
+            errorMessage,
+            hasActiveSearch,
+            filteredPluginCount: filteredPackages.length,
+            filteredWebAppCount: filteredWebApps.length,
+            totalWebAppCount: webApps.length,
+            webAppsLoading,
+            activeCategoryLabel,
+          })
+        : '',
+    [
+      marketStatusArmed,
+      marketVisible,
+      loading,
+      errorMessage,
+      hasActiveSearch,
+      filteredPackages.length,
+      filteredWebApps.length,
+      webApps.length,
+      webAppsLoading,
+      activeCategoryLabel,
+    ],
+  );
+
+  const marketStatusAnnouncement = useDebouncedStatusAnnouncement(marketStatusMessage, {
+    delayMs: marketStatusDelayMs,
+    announceKey: marketRefreshAnnounceKey,
+  });
+
   const resetMarketFilters = useCallback(() => {
+    setMarketStatusDelayMs(0);
+    setMarketStatusArmed(true);
     setActiveCategory('all');
     setStatusFilter('all');
     setSourceFilter('all');
@@ -2336,6 +2395,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   aria-label={refreshing ? '正在刷新状态' : '刷新状态'}
                   disabled={loading || refreshing}
                   onClick={() => {
+                    pendingManualRefreshAnnounceRef.current = true;
                     void fetchCatalog('refresh');
                     void fetchWebApps();
                     void fetchUpdates();
@@ -2555,6 +2615,10 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
       </header>
 
       <main id="main-content" tabIndex={-1} className="hg-main">
+        <LiveStatusRegion
+          message={marketStatusAnnouncement}
+          testId="market-live-status"
+        />
         {/* Official App Read-Only Status Monitor (§7.1) */}
         {marketVisible && (
           <>
@@ -2661,7 +2725,11 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                 <SegmentedControl
                   options={categoryOptions}
                   value={activeCategory}
-                  onChange={setActiveCategory}
+                  onChange={(nextCategory) => {
+                    setMarketStatusDelayMs(0);
+                    setMarketStatusArmed(true);
+                    setActiveCategory(nextCategory);
+                  }}
                   ariaLabel="插件分类筛选"
                 />
 
@@ -2676,14 +2744,22 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                       aria-label="搜索插件或 Web 应用名称、ID、功能或端口"
                       placeholder="搜索插件或 Web 应用名称、ID、功能或端口…"
                       value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
+                      onChange={(e) => {
+                        setMarketStatusDelayMs(DEFAULT_STATUS_DEBOUNCE_MS);
+                        setMarketStatusArmed(true);
+                        setSearchQuery(e.target.value);
+                      }}
                     />
                     {searchQuery && (
                       <button
                         type="button"
                         className="hg-search-clear"
                         aria-label="清除搜索关键词"
-                        onClick={() => setSearchQuery('')}
+                        onClick={() => {
+                          setMarketStatusDelayMs(0);
+                          setMarketStatusArmed(true);
+                          setSearchQuery('');
+                        }}
                       >
                         <HyperGlassIcon name="close" size={14} />
                       </button>
@@ -2719,7 +2795,11 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                   <SegmentedControl
                     options={statusOptions}
                     value={statusFilter}
-                    onChange={(nextId) => setStatusFilter(nextId as CatalogStatusFilter)}
+                    onChange={(nextId) => {
+                      setMarketStatusDelayMs(0);
+                      setMarketStatusArmed(true);
+                      setStatusFilter(nextId as CatalogStatusFilter);
+                    }}
                     ariaLabel="插件状态筛选"
                     role="radiogroup"
                     dataTestId="market-status-filter"
@@ -2733,7 +2813,11 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                         variant="wheel"
                         options={sourcePickerOptions}
                         value={sourceFilter}
-                        onChange={setSourceFilter}
+                        onChange={(nextSource) => {
+                          setMarketStatusDelayMs(0);
+                          setMarketStatusArmed(true);
+                          setSourceFilter(nextSource);
+                        }}
                         className="hg-toolbar-picker"
                         testId="market-source-picker"
                       />
@@ -2745,7 +2829,11 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
                       variant="wheel"
                       options={sortPickerOptions}
                       value={sortBy}
-                      onChange={setSortBy}
+                      onChange={(nextSort) => {
+                        setMarketStatusDelayMs(0);
+                        setMarketStatusArmed(true);
+                        setSortBy(nextSort);
+                      }}
                       className="hg-toolbar-picker"
                       testId="market-sort-picker"
                     />
@@ -2776,12 +2864,12 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
               </section>
             ) : filteredPackages.length === 0 ? (
               marketEmptyDisplayState === 'none' ? null : marketEmptyDisplayState === 'loading' ? (
-                <section className="hg-state-panel" aria-live="polite" data-testid="market-search-loading">
+                <section className="hg-state-panel" data-testid="market-search-loading">
                   <HyperGlassIcon name="spinner" size={24} className="hg-spin" />
                   <p style={{ marginTop: 10 }}>正在读取自定义 Web 应用列表并匹配搜索结果…</p>
                 </section>
               ) : (
-                <section className="hg-state-panel" aria-live="polite" data-testid="market-empty-state">
+                <section className="hg-state-panel" data-testid="market-empty-state">
                   <p>
                     {hasActiveSearch
                       ? '没有找到匹配的插件或自定义 Web 应用。'
@@ -2802,7 +2890,7 @@ const HubStoreScreen: React.FC<HubStoreScreenProps> = ({
               )
             ) : (
               <section aria-label="插件列表">
-                <div id="pluginGrid" className="hg-plugin-grid" aria-live="polite">
+                <div id="pluginGrid" className="hg-plugin-grid">
                   {filteredPackages.map((pkg) => {
                     const effectiveBusy = resolveEffectiveBusyAction(pkg.id);
                     return (
