@@ -68,6 +68,23 @@ def parse_curl_or_manual_credentials(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def unwrap_api_payload(payload: dict[str, Any]) -> tuple[int | None, dict[str, Any]]:
+    """Extract numeric status code (rejecting booleans) and data dict from a MiCloud API response."""
+    raw_code = payload.get("code")
+    if isinstance(raw_code, str) and raw_code.lstrip("-").isdigit():
+        code: int | None = int(raw_code)
+    elif isinstance(raw_code, int) and not isinstance(raw_code, bool):
+        code = raw_code
+    else:
+        code = None
+    data = payload.get("data")
+    if isinstance(data, dict):
+        return code, data
+    if "code" not in payload:
+        return code, payload
+    return code, {}
+
+
 class QrLoginManager(_SharedQrLoginManager):
     """MiCloudBackup-configured QR login manager targeting i.mi.com."""
 
