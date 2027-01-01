@@ -907,8 +907,10 @@ button.nvr-inline-play:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
-.hg-nvr-axis-clocks time { flex-shrink: 0; }
-.hg-nvr-axis-clocks time:not(:first-child) { color: var(--accent-primary-text); }
+.hg-nvr-axis-clocks time,
+.hg-nvr-axis-clocks .hg-nvr-axis-clock { flex-shrink: 0; }
+.hg-nvr-axis-clocks time:not(:first-child),
+.hg-nvr-axis-clocks .hg-nvr-axis-clock-target { color: var(--accent-primary-text); }
 .hg-nvr-axis-clocks small {
   color: var(--text-secondary);
   font-size: 12px;
