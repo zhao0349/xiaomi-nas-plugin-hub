@@ -10215,7 +10215,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                         "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='synced_items'"
                     ).fetchall()
                 }
-                self.assertIn("idx_synced_items_task_rel_path", idx_names)
+                self.assertIn("idx_synced_items_task_rel_path_key", idx_names)
 
                 book.record_synced_item(
                     task_id="t1",
@@ -10250,18 +10250,44 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                     sha1="c" * 40,
                     date_taken_ms=1700000000000,
                 )
+                book.record_synced_item(
+                    task_id="t1",
+                    item_id="104",
+                    album_id="1",
+                    is_shared=False,
+                    file_name="Straße.jpg",
+                    rel_path="Camera/Stra\u00dfe.jpg",
+                    size_bytes=10,
+                    sha1="d" * 40,
+                    date_taken_ms=1700000000000,
+                )
+                book.record_synced_item(
+                    task_id="t2",
+                    item_id="204",
+                    album_id="1",
+                    is_shared=False,
+                    file_name="STRASSE.jpg",
+                    rel_path="Camera/STRASSE.jpg",
+                    size_bytes=10,
+                    sha1="d" * 40,
+                    date_taken_ms=1700000000000,
+                )
 
                 # Same item_id or different task_id is allowed; other item_id is rejected
                 self.assertFalse(book.is_rel_path_owned_by_other("t1", "Camera/IMG_001.jpg", item_id="101"))
                 self.assertFalse(book.is_rel_path_owned_by_other("t2", "Camera/IMG_001.jpg", item_id="999"))
                 self.assertTrue(book.is_rel_path_owned_by_other("t1", "Camera/IMG_001.jpg", item_id="999"))
 
-                # Case-insensitive SMB matches (ASCII and Unicode NFC/NFD/casefold)
+                # Case-insensitive SMB matches (ASCII and Unicode NFC/NFD/casefold in both orders)
                 self.assertTrue(book.is_rel_path_owned_by_other("t1", "Camera/img_001.JPG", item_id="999"))
                 self.assertTrue(book.is_rel_path_owned_by_other("t1", "camera/IMG_001.jpg", item_id="999"))
                 self.assertTrue(book.is_rel_path_owned_by_other("t1", "Camera/Cafe\u0301.jpg", item_id="999"))
                 self.assertTrue(book.is_rel_path_owned_by_other("t1", "Camera/CAF\u00c9.JPG", item_id="999"))
                 self.assertFalse(book.is_rel_path_owned_by_other("t1", "Camera/Caf\u00e9.jpg", item_id="102"))
+                self.assertTrue(book.is_rel_path_owned_by_other("t1", "Camera/STRASSE.jpg", item_id="999"))
+                self.assertFalse(book.is_rel_path_owned_by_other("t1", "Camera/STRASSE.jpg", item_id="104"))
+                self.assertTrue(book.is_rel_path_owned_by_other("t2", "Camera/Stra\u00dfe.jpg", item_id="999"))
+                self.assertFalse(book.is_rel_path_owned_by_other("t2", "Camera/Stra\u00dfe.jpg", item_id="204"))
 
                 # Private absolute logical path
                 self.assertTrue(
@@ -10272,6 +10298,35 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
                 )
             finally:
                 book.close()
+
+            # Legacy DB without rel_path_key column backfills normalized keys on open
+            legacy_db = Path(tmp) / "legacy_rel_key.db"
+            import sqlite3 as _sqlite3
+            with _sqlite3.connect(legacy_db) as raw_conn:
+                raw_conn.execute(
+                    """
+                    CREATE TABLE synced_items (
+                        task_id TEXT NOT NULL, item_id TEXT NOT NULL, album_id TEXT NOT NULL,
+                        is_shared INTEGER NOT NULL DEFAULT 0, file_name TEXT NOT NULL, rel_path TEXT NOT NULL,
+                        size_bytes INTEGER NOT NULL DEFAULT 0, sha1 TEXT NOT NULL DEFAULT '',
+                        disk_sha1 TEXT NOT NULL DEFAULT '', media_type TEXT NOT NULL DEFAULT '',
+                        mime_type TEXT NOT NULL DEFAULT '', date_taken_ms INTEGER NOT NULL DEFAULT 0,
+                        cloud_deleted INTEGER NOT NULL DEFAULT 0, synced_at INTEGER NOT NULL,
+                        PRIMARY KEY (task_id, item_id)
+                    )
+                    """
+                )
+                raw_conn.execute(
+                    "INSERT INTO synced_items VALUES ('t_mig','m1','1',0,'Stra\u00dfe.jpg','Camera/Stra\u00dfe.jpg',10,?,'','','',0,0,1)",
+                    ("e" * 40,),
+                )
+                raw_conn.commit()
+            migrated = ledger.AccountLedger(legacy_db)
+            try:
+                self.assertTrue(migrated.is_rel_path_owned_by_other("t_mig", "Camera/STRASSE.jpg", item_id="m2"))
+                self.assertFalse(migrated.is_rel_path_owned_by_other("t_mig", "Camera/STRASSE.jpg", item_id="m1"))
+            finally:
+                migrated.close()
 
     def test_gallery_sync_and_repair_enforce_ledger_path_ownership(self) -> None:
         payload = b"\xff\xd8\xff\xe0" + b"identical-gallery-bytes-0123456789"
@@ -10323,7 +10378,7 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             }
             book = svc._get_ledger(aid)
             client = _FakeGalleryClient(svc._sessions[aid])
-            album_names = {"1": "Camera", "1000": "私密相册"}
+            album_names = {"1": "Camera", "2": "OrderFwd", "3": "OrderRev", "1000": "私密相册"}
 
             def _sync_one(item_dict: dict[str, Any], album_id: str) -> dict[str, int]:
                 st = {"downloaded": 0, "skipped": 0, "failed": 0, "bytes": 0}
@@ -10444,6 +10499,61 @@ class MiCloudBackupRecorderTest(unittest.TestCase):
             self.assertNotEqual(repaired_101["relPath"], f"Camera/{default_copy}")
             self.assertTrue(repaired_101["fileName"].startswith("IMG_001_cloud_"))
             self.assertTrue((cam_dir / repaired_101["fileName"]).is_file())
+
+            # 5. Arrival-order-independent Unicode casefold SMB collision (Straße.jpg <-> STRASSE.jpg)
+            for album_id, album_dir_name, first_spec, second_spec in (
+                (
+                    "2",
+                    "OrderFwd",
+                    ("item_fwd_1", "Stra\u00dfe.jpg", "FwdSharpS"),
+                    ("item_fwd_2", "STRASSE.jpg", "FwdAscii"),
+                ),
+                (
+                    "3",
+                    "OrderRev",
+                    ("item_rev_1", "STRASSE.jpg", "RevAscii"),
+                    ("item_rev_2", "Stra\u00dfe.jpg", "RevSharpS"),
+                ),
+            ):
+                first_id, first_name, first_addr = first_spec
+                second_id, second_name, second_addr = second_spec
+                first_item = {
+                    "id": first_id, "fileName": first_name, "mimeType": "image/jpeg", "type": "image",
+                    "size": len(payload), "sha1": sha, "dateTaken": 1700000000000, "geoInfo": {"address": first_addr},
+                }
+                second_item = {
+                    "id": second_id, "fileName": second_name, "mimeType": "image/jpeg", "type": "image",
+                    "size": len(payload), "sha1": sha, "dateTaken": 1700000000000, "geoInfo": {"address": second_addr},
+                }
+                self.assertEqual(_sync_one(first_item, album_id)["downloaded"], 1)
+                self.assertEqual(_sync_one(second_item, album_id)["downloaded"], 1)
+
+                rf1 = book.get_synced_item("t_gal", first_id)
+                rf2 = book.get_synced_item("t_gal", second_id)
+                assert rf1 and rf2
+                self.assertEqual(rf1["relPath"], f"{album_dir_name}/{first_name}")
+                self.assertEqual(
+                    rf2["relPath"],
+                    f"{album_dir_name}/{gallery.media_collision_name(second_name, second_id)}",
+                )
+                # Both primary files and their .xmp sidecars have independent SMB keys
+                self.assertNotEqual(
+                    paths.drive_smb_name_key(rf1["fileName"]),
+                    paths.drive_smb_name_key(rf2["fileName"]),
+                )
+                self.assertNotEqual(
+                    paths.drive_smb_name_key(f"{rf1['fileName']}.xmp"),
+                    paths.drive_smb_name_key(f"{rf2['fileName']}.xmp"),
+                )
+                alb_dir = target_dir / album_dir_name
+                self.assertEqual((alb_dir / rf1["fileName"]).read_bytes(), payload)
+                self.assertEqual((alb_dir / rf2["fileName"]).read_bytes(), payload)
+                xmp1 = (alb_dir / f"{rf1['fileName']}.xmp").read_text(encoding="utf-8")
+                xmp2 = (alb_dir / f"{rf2['fileName']}.xmp").read_text(encoding="utf-8")
+                self.assertIn(first_addr, xmp1)
+                self.assertNotIn(second_addr, xmp1)
+                self.assertIn(second_addr, xmp2)
+                self.assertNotIn(first_addr, xmp2)
 
     def test_recorder_sync_and_repair_enforce_ledger_path_ownership(self) -> None:
         audio_plain = b"\x00\x00\x00\x18ftypM4A " + b"identical-recorder-bytes-0123456789"
