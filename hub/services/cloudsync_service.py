@@ -5909,30 +5909,23 @@ def _execute_bidirectional_sync(
             continue
 
         if loc is not None and rem is None:
-            # Local-only: upload if new or locally modified; never auto-delete local!
+            # Local-only: upload ONLY when the path has no existing baseline (new file).
+            # When a baseline exists, remote was deleted: keep the local file and preserve
+            # the original baseline without auto-recreating the deleted remote side even if
+            # the surviving local file is subsequently modified.
             if base is None:
                 to_upload.add(rel)
             else:
-                base_sha1 = str(base.get("sha1") or "").upper()
-                base_size = int(base.get("size", -1))
-                if loc["sha1"] != base_sha1 or loc["size"] != base_size:
-                    to_upload.add(rel)
-                else:
-                    # Remote was deleted; preserve local copy without propagating deletion.
-                    next_baseline[rel] = dict(base)
+                next_baseline[rel] = dict(base)
         elif rem is not None and loc is None:
-            # Remote-only: download if new or remotely modified; never auto-delete remote!
+            # Remote-only: download ONLY when the path has no existing baseline (new file).
+            # When a baseline exists, local was deleted: keep the remote file and preserve
+            # the original baseline without auto-recreating the deleted local side even if
+            # the surviving remote file is subsequently modified.
             if base is None:
                 to_download.add(rel)
             else:
-                base_sha1 = str(base.get("sha1") or "").upper()
-                base_size = int(base.get("size", -1))
-                rem_changed = (rem["size"] != base_size) or (bool(rem["sha1"]) and rem["sha1"] != base_sha1)
-                if rem_changed:
-                    to_download.add(rel)
-                else:
-                    # Local was deleted; preserve remote copy without propagating deletion.
-                    next_baseline[rel] = dict(base)
+                next_baseline[rel] = dict(base)
         elif loc is not None and rem is not None:
             if rel in remote_duplicates:
                 if base is not None:

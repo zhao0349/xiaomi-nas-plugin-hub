@@ -2931,7 +2931,7 @@ class CloudSyncBackendTest(unittest.TestCase):
                 self.assertEqual(skipped_paths, {"report.txt", "remote_big.txt", "new_local_big.txt"})
 
     def test_bidirectional_one_sided_deletions_preserve_asymmetry_across_consecutive_rounds(self) -> None:
-        """One-sided deletions must keep the surviving side, never auto-restore the deleted side across consecutive rounds, allow explicit user restore, and keep two-sided conflict copies."""
+        """One-sided deletions must keep the surviving side, never auto-restore the deleted side across consecutive rounds (even after surviving-side edits), drop baseline when both sides are gone, and resume 3-way sync/conflict logic upon active user restore."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             nas_dir = root / "nas"
@@ -2940,8 +2940,10 @@ class CloudSyncBackendTest(unittest.TestCase):
 
             (nas_dir / "local_del.txt").write_bytes(b"keep-on-remote")
             (nas_dir / "remote_del.txt").write_bytes(b"keep-on-local")
+            (nas_dir / "local_del_conflict.txt").write_bytes(b"conflict-v1")
+            (nas_dir / "both_del.txt").write_bytes(b"remove-both-v1")
             (nas_dir / "both_edit.txt").write_bytes(b"shared-v1")
-            for name in ("local_del.txt", "remote_del.txt", "both_edit.txt"):
+            for name in ("local_del.txt", "remote_del.txt", "local_del_conflict.txt", "both_del.txt", "both_edit.txt"):
                 os.utime(nas_dir / name, (now_ts, now_ts))
 
             remote_files: dict[str, dict[str, Any]] = {}
@@ -3027,15 +3029,21 @@ class CloudSyncBackendTest(unittest.TestCase):
                     io_guard=guard,
                 )
 
-            # Round 1: initial sync establishes shared baseline for all three files
+            # Round 1: initial sync establishes shared baseline for all five files
             res1 = _run_round()
             self.assertTrue(res1.get("completed"))
-            self.assertEqual(set(remote_files.keys()), {"local_del.txt", "remote_del.txt", "both_edit.txt"})
-            self.assertEqual(set(baseline_store.keys()), {"local_del.txt", "remote_del.txt", "both_edit.txt"})
+            expected_all = {"local_del.txt", "remote_del.txt", "local_del_conflict.txt", "both_del.txt", "both_edit.txt"}
+            self.assertEqual(set(remote_files.keys()), expected_all)
+            self.assertEqual(set(baseline_store.keys()), expected_all)
+            orig_local_del_base = copy.deepcopy(baseline_store["local_del.txt"])
+            orig_remote_del_base = copy.deepcopy(baseline_store["remote_del.txt"])
+            orig_local_del_conflict_base = copy.deepcopy(baseline_store["local_del_conflict.txt"])
 
             # Perform one-sided deletions on opposite sides
             (nas_dir / "local_del.txt").unlink()
+            (nas_dir / "local_del_conflict.txt").unlink()
             del remote_files["remote_del.txt"]
+            del remote_files["both_del.txt"]
 
             # Round 2 & Round 3: consecutive normal syncs must preserve asymmetry on both sides
             for round_idx in (2, 3):
@@ -3049,32 +3057,99 @@ class CloudSyncBackendTest(unittest.TestCase):
                     self.assertFalse((nas_dir / "local_del.txt").exists())
                     self.assertIn("local_del.txt", remote_files)
                     self.assertEqual(remote_files["local_del.txt"]["content"], b"keep-on-remote")
+                    self.assertFalse((nas_dir / "local_del_conflict.txt").exists())
+                    self.assertEqual(remote_files["local_del_conflict.txt"]["content"], b"conflict-v1")
                     # Remote deletion: local kept, remote NOT auto-restored
                     self.assertTrue((nas_dir / "remote_del.txt").exists())
                     self.assertEqual((nas_dir / "remote_del.txt").read_bytes(), b"keep-on-local")
                     self.assertNotIn("remote_del.txt", remote_files)
-                    # Baseline entries retained across consecutive rounds
-                    self.assertIn("local_del.txt", baseline_store)
-                    self.assertIn("remote_del.txt", baseline_store)
+                    self.assertTrue((nas_dir / "both_del.txt").exists())
+                    self.assertNotIn("both_del.txt", remote_files)
+                    # Original baseline entries retained across consecutive rounds
+                    self.assertEqual(baseline_store["local_del.txt"], orig_local_del_base)
+                    self.assertEqual(baseline_store["remote_del.txt"], orig_remote_del_base)
+                    self.assertEqual(baseline_store["local_del_conflict.txt"], orig_local_del_conflict_base)
+                    self.assertIn("both_del.txt", baseline_store)
 
-            # Round 4: user explicitly restores/copies deleted files back, while both sides edit both_edit.txt
-            (nas_dir / "local_del.txt").write_bytes(b"keep-on-remote")
-            _put_remote("remote_del.txt", b"keep-on-local", now_ts + 250)
+            # Edit surviving sides on BOTH directions after deletion; also delete remaining local copy of both_del.txt
+            _put_remote("local_del.txt", b"keep-on-remote-edited-v2", now_ts + 100)
+            _put_remote("local_del_conflict.txt", b"conflict-remote-edited-v2", now_ts + 100)
+            (nas_dir / "remote_del.txt").write_bytes(b"keep-on-local-edited-v2")
+            os.utime(nas_dir / "remote_del.txt", (now_ts + 100, now_ts + 100))
+            (nas_dir / "both_del.txt").unlink()
+
+            # Round 4 & Round 5: surviving-side edits must NOT recreate deleted sides in either direction
+            for round_idx in (4, 5):
+                with self.subTest(round=round_idx):
+                    res = _run_round()
+                    self.assertTrue(res.get("completed"))
+                    self.assertEqual(res.get("transferredBytes"), 0)
+                    self.assertEqual(upload_calls, [])
+                    self.assertEqual(download_calls, [])
+                    # Local-deleted paths stay absent locally; surviving remote edits & original baselines kept
+                    self.assertFalse((nas_dir / "local_del.txt").exists())
+                    self.assertEqual(remote_files["local_del.txt"]["content"], b"keep-on-remote-edited-v2")
+                    self.assertEqual(baseline_store["local_del.txt"], orig_local_del_base)
+                    self.assertFalse((nas_dir / "local_del_conflict.txt").exists())
+                    self.assertEqual(remote_files["local_del_conflict.txt"]["content"], b"conflict-remote-edited-v2")
+                    self.assertEqual(baseline_store["local_del_conflict.txt"], orig_local_del_conflict_base)
+                    # Remote-deleted path stays absent remotely; surviving local edit & original baseline kept
+                    self.assertTrue((nas_dir / "remote_del.txt").exists())
+                    self.assertEqual((nas_dir / "remote_del.txt").read_bytes(), b"keep-on-local-edited-v2")
+                    self.assertNotIn("remote_del.txt", remote_files)
+                    self.assertEqual(baseline_store["remote_del.txt"], orig_remote_del_base)
+                    # Both-sides-absent path is naturally removed from baseline
+                    self.assertNotIn("both_del.txt", baseline_store)
+
+            # Round 6: active user restore/recreation resumes 3-way comparison & conflict logic
+            # 1) User copies surviving remote edit back to local -> converges cleanly without transfer
+            (nas_dir / "local_del.txt").write_bytes(b"keep-on-remote-edited-v2")
+            # 2) User restores original baseline content on remote while local has surviving edit -> 3-way uploads local edit
+            _put_remote("remote_del.txt", b"keep-on-local", now_ts + 50)
+            # 3) User recreates local with different new content while remote also edited -> 3-way conflict copy
+            (nas_dir / "local_del_conflict.txt").write_bytes(b"conflict-local-recreated-v2")
+            os.utime(nas_dir / "local_del_conflict.txt", (now_ts + 150, now_ts + 150))
+            # 4) User creates a brand-new file at previously both-deleted path -> treated as new addition and uploaded
+            (nas_dir / "both_del.txt").write_bytes(b"brand-new-after-both-deleted")
+            os.utime(nas_dir / "both_del.txt", (now_ts + 150, now_ts + 150))
+            # 5) Normal two-sided concurrent edit on both_edit.txt -> conflict copy preserved
             (nas_dir / "both_edit.txt").write_bytes(b"both-local-v2")
             os.utime(nas_dir / "both_edit.txt", (now_ts + 120, now_ts + 120))
             _put_remote("both_edit.txt", b"both-remote-v2", now_ts + 30)
 
-            res4 = _run_round()
-            self.assertTrue(res4.get("completed"))
-            # User-restored files converge cleanly with no unnecessary re-transfer or conflict
-            self.assertEqual((nas_dir / "local_del.txt").read_bytes(), b"keep-on-remote")
-            self.assertEqual(remote_files["local_del.txt"]["content"], b"keep-on-remote")
-            self.assertEqual((nas_dir / "remote_del.txt").read_bytes(), b"keep-on-local")
-            self.assertEqual(remote_files["remote_del.txt"]["content"], b"keep-on-local")
+            res6 = _run_round()
+            self.assertTrue(res6.get("completed"))
+            # 1) Identical active restore converges cleanly with no transfer and updated baseline
+            self.assertEqual((nas_dir / "local_del.txt").read_bytes(), b"keep-on-remote-edited-v2")
+            self.assertEqual(remote_files["local_del.txt"]["content"], b"keep-on-remote-edited-v2")
+            self.assertEqual(
+                baseline_store["local_del.txt"]["sha1"],
+                hashlib.sha1(b"keep-on-remote-edited-v2").hexdigest().upper(),
+            )
             for rel_set in upload_calls + download_calls:
                 self.assertNotIn("local_del.txt", rel_set)
-                self.assertNotIn("remote_del.txt", rel_set)
-            # Two-sided concurrent edit still preserves both versions via conflict copy
+            # 2) Restoring original baseline on remote resumes 3-way diff -> local surviving edit propagates to remote
+            self.assertEqual((nas_dir / "remote_del.txt").read_bytes(), b"keep-on-local-edited-v2")
+            self.assertEqual(remote_files["remote_del.txt"]["content"], b"keep-on-local-edited-v2")
+            self.assertEqual(
+                baseline_store["remote_del.txt"]["sha1"],
+                hashlib.sha1(b"keep-on-local-edited-v2").hexdigest().upper(),
+            )
+            # 3) Recreating local with divergent content triggers 3-way conflict copy preservation
+            self.assertEqual((nas_dir / "local_del_conflict.txt").read_bytes(), b"conflict-local-recreated-v2")
+            self.assertEqual(remote_files["local_del_conflict.txt"]["content"], b"conflict-local-recreated-v2")
+            restored_conflicts = list(nas_dir.glob("local_del_conflict.conflict-*-remote.txt"))
+            self.assertEqual(len(restored_conflicts), 1)
+            self.assertEqual(restored_conflicts[0].read_bytes(), b"conflict-remote-edited-v2")
+            self.assertIn(restored_conflicts[0].name, remote_files)
+            self.assertTrue(any(e["path"] == "local_del_conflict.txt" and e["status"] == "conflicted" for e in events))
+            # 4) Brand-new file after both-sides deletion syncs cleanly as new addition
+            self.assertEqual(remote_files["both_del.txt"]["content"], b"brand-new-after-both-deleted")
+            self.assertEqual(
+                baseline_store["both_del.txt"]["sha1"],
+                hashlib.sha1(b"brand-new-after-both-deleted").hexdigest().upper(),
+            )
+            # 5) Two-sided concurrent edit still preserves both versions via conflict copy
             self.assertEqual((nas_dir / "both_edit.txt").read_bytes(), b"both-local-v2")
             self.assertEqual(remote_files["both_edit.txt"]["content"], b"both-local-v2")
             conflict_copies = list(nas_dir.glob("both_edit.conflict-*-remote.txt"))
