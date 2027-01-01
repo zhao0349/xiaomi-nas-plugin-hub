@@ -38,21 +38,15 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Download signed SDK, build and publish extension
+      - name: Download and verify the released SDK
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
           SDK_VERSION: ${{ inputs.sdk_version }}
-          SIGNING_KEY: ${{ secrets.PLUGIN_SOURCE_SIGNING_KEY }}
         run: |
           set -euo pipefail
           umask 077
-          if [[ ! "$SDK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ ! "$SDK_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "::error::sdk_version must be a stable X.Y.Z release version (for example, 1.6.2)."
-            exit 1
-          fi
-          if [[ -z "$SIGNING_KEY" ]]; then
-            echo "::error::PLUGIN_SOURCE_SIGNING_KEY secret is empty."
             exit 1
           fi
 
@@ -78,7 +72,8 @@ jobs:
           openssl dgst -sha256 -verify "$work/repository-public.pem" \
             -signature "$work/xmhub-plugin.pyz.sig" "$work/xmhub-plugin.pyz" >/dev/null
 
-          python3 - "$work/xmhub-plugin.pyz" "$SDK_VERSION" <<'PY'
+          python3 -I - "$work/xmhub-plugin.pyz" "$SDK_VERSION" <<'PY'
+          import re
           import sys
           import zipfile
 
@@ -88,12 +83,26 @@ jobs:
               min_hub = zf.read("plugin_sdk/MIN_HUB_VERSION").decode("ascii").strip()
           if version != expected:
               raise SystemExit(f"Embedded SDK version ({version}) does not match requested ({expected}).")
-          if not min_hub:
-              raise SystemExit("Embedded plugin_sdk/MIN_HUB_VERSION is empty.")
+          if not re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", min_hub):
+              raise SystemExit("Invalid embedded plugin_sdk/MIN_HUB_VERSION.")
           PY
+          mv "$work/xmhub-plugin.pyz" "$RUNNER_TEMP/xmhub-plugin.pyz"
 
-          key="$work/extension.key"
+      - name: Sign and publish the plugin and its catalog
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_KEY: ${{ secrets.PLUGIN_SOURCE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -z "$SIGNING_KEY" ]]; then
+            echo "::error::PLUGIN_SOURCE_SIGNING_KEY secret is empty."
+            exit 1
+          fi
+          key=$(mktemp "$RUNNER_TEMP/extension.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
           printf '%s\n' "$SIGNING_KEY" > "$key"
           unset SIGNING_KEY
           gh auth setup-git
-          python3 "$work/xmhub-plugin.pyz" publish . --key "$key"
+          python3 -I "$RUNNER_TEMP/xmhub-plugin.pyz" publish . --key "$key"
