@@ -984,9 +984,11 @@ test('Docker workbench protected aliases, Compose trust normalization, non-finit
     }),
   );
   assert.ok(dockerProtectedHtml.includes('data-testid="docker-container-row-miot_central"'));
-  assert.ok(dockerProtectedHtml.includes('data-testid="docker-miot-protected-badge"'));
-  assert.ok(dockerProtectedHtml.includes('title="小米 NAS 系统核心容器，禁止停止或删除"'));
-  assert.ok(dockerProtectedHtml.includes('>系统核心<'));
+  assert.match(
+    dockerProtectedHtml,
+    /<button[^>]*type="button"[^>]*data-testid="docker-miot-protected-badge"[^>]*>系统核心<\/button>/,
+  );
+  assert.ok(!dockerProtectedHtml.includes('title="小米 NAS 系统核心容器，禁止停止或删除"'));
   assert.ok(!dockerProtectedHtml.includes('系统核心容器 · 禁止停止或删除'));
 
   const topoOverview = normalizeDockerOverviewPayload({
@@ -4702,6 +4704,23 @@ test('SegmentedControl defaults to radiogroup and links tablist tabs to tabpanel
   assert.match(radioHtml, /role="radiogroup"/);
   assert.match(radioHtml, /role="radio"[^>]*aria-checked="true"/);
   assert.doesNotMatch(radioHtml, /role="tablist"|role="tab"|aria-controls=/);
+  assert.doesNotMatch(radioHtml, /is-equal|is-wrap-compact/);
+
+  const equalHtml = renderToStaticMarkup(React.createElement(SegmentedControl, {
+    ariaLabel: '云盘同步方向',
+    layout: 'equal',
+    wrapOnCompact: true,
+    value: 'upload',
+    onChange: noop,
+    options: [
+      { id: 'upload', label: 'NAS → 115 网盘 · 上传' },
+      { id: 'download', label: '115 网盘 → NAS · 下载' },
+    ],
+  }));
+  assert.match(equalHtml, /class="hg-segmented is-equal is-wrap-compact"/);
+  assert.match(equalHtml, /--hg-segmented-cols:2/);
+  assert.match(equalHtml, /role="radiogroup"/);
+  assert.match(equalHtml, /role="radio"[^>]*aria-checked="true"/);
 
   const tabHtml = renderToStaticMarkup(React.createElement(React.Fragment, null,
     React.createElement(SegmentedControl, {

@@ -52,8 +52,8 @@ jobs:
           fi
 
           # Include all changed paths (including COPYING.md, which is packaged
-          # into the companion ZIP) so scripts/ci_classify_scope.py is the
-          # single source of truth for Windows scope gating.
+          # into the companion ZIP) so scripts/ci_classify_windows_scope.py is
+          # the single source of truth for Windows scope gating.
           git diff --name-only --no-renames -z "$base" "$head" -- . > "$RUNNER_TEMP/non-doc-paths"
           if [[ -s "$RUNNER_TEMP/non-doc-paths" ]]; then
             echo "docs_only=false" >> "$GITHUB_OUTPUT"
@@ -67,7 +67,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref }}
           DOCS_ONLY: ${{ steps.scope.outputs.docs_only }}
-        run: python3 scripts/ci_classify_scope.py
+        run: python3 scripts/ci_classify_windows_scope.py
 
   windows-companion-e2e:
     name: Windows Companion PyInstaller Build & .exe E2E
