@@ -112,6 +112,13 @@ import { formatScanFailureMessage } from '../workbenches/songloft/Settings.tsx';
 import { openXiaomiAuthPopup, SongloftAccounts, SongloftLoginCode } from '../workbenches/songloft/accounts.tsx';
 import { SongloftApiError, SongloftReads } from '../workbenches/songloft/client.ts';
 import {
+  isXiaomiLoginApiError,
+  LoginRequestGate as SharedLoginRequestGate,
+  passwordAttemptRecovery as sharedPasswordAttemptRecovery,
+  pollTwofaPushStatus as sharedPollTwofaPushStatus,
+  startSerialPolling,
+} from './xiaomiLoginFlow.ts';
+import {
   buildEndpointUrl,
   resolveWorkbenchRuntimeContext,
   setInlineWorkbenchRuntimeContext,
@@ -3933,6 +3940,77 @@ test('MiCloud resend uses only a bounded, positive server hint', () => {
   for (const wait of [undefined, 0, -1, 0.5, NaN, Infinity, 86401]) {
     assert.equal(twofaResendDeadline(wait, 10_000), 0);
   }
+});
+
+test('Shared Xiaomi login flow helpers handle both MiCloudApiError and SongloftApiError consistently', async () => {
+  assert.equal(LoginRequestGate, SharedLoginRequestGate);
+  assert.equal(startLoginStatusPolling, startSerialPolling);
+  assert.equal(passwordAttemptRecovery, sharedPasswordAttemptRecovery);
+
+  const factories = [
+    (message: string, code: string | null, status: number) => new MiCloudApiError(message, code, status),
+    (message: string, code: string | null, status: number) => new SongloftApiError(message, code, status),
+  ];
+
+  assert.equal(isXiaomiLoginApiError(new Error('plain')), false);
+  assert.equal(isXiaomiLoginApiError({ code: 'LOGIN_FAILED', status: 401 }), false);
+
+  for (const makeError of factories) {
+    assert.equal(isXiaomiLoginApiError(makeError('err', 'LOGIN_FAILED', 401)), true);
+    assert.equal(isXiaomiLoginApiError(makeError('err', null, 0)), true);
+
+    for (const stage of ['captcha', 'twofa'] as const) {
+      for (const [code, status] of [
+        ['LOGIN_FLOW_BUSY', 409],
+        ['LOGIN_INVALID_CODE', 400],
+        ['LOGIN_2FA_WRONG', 400],
+      ] as const) {
+        assert.equal(sharedPasswordAttemptRecovery(makeError('retry', code, status), stage), 'keep');
+      }
+      for (const [code, status] of [
+        ['LOGIN_FAILED', 401],
+        ['LOGIN_FLOW_NOT_FOUND', 404],
+        ['LOGIN_2FA_SEND_FAILED', 502],
+      ] as const) {
+        assert.equal(sharedPasswordAttemptRecovery(makeError('fatal', code, status), stage), 'restart');
+      }
+    }
+
+    for (const [code, status] of [['NETWORK_ERROR', 0], ['TIMEOUT', 0], [null, 502]] as const) {
+      assert.equal(sharedPasswordAttemptRecovery(makeError('unknown', code, status), 'captcha'), 'refresh');
+      assert.equal(sharedPasswordAttemptRecovery(makeError('unknown', code, status), 'twofa'), 'check-account');
+    }
+
+    const controller = new AbortController();
+    let seenPath = '';
+    let seenSignal: AbortSignal | undefined;
+    const expired = await sharedPollTwofaPushStatus(
+      'flow-expired',
+      'auth/password/twofa-status',
+      async (reqPath, signal) => {
+        seenPath = reqPath;
+        seenSignal = signal;
+        throw makeError('expired', 'LOGIN_FLOW_NOT_FOUND', 404);
+      },
+      controller.signal,
+    );
+    assert.equal(seenPath, 'auth/password/twofa-status?flowId=flow-expired');
+    assert.equal(seenSignal, controller.signal);
+    assert.equal(expired?.status, 'expired');
+    assert.equal(expired?.terminal, true);
+
+    const transient = await sharedPollTwofaPushStatus(
+      'flow-net',
+      'accounts/login-password/twofa-status',
+      async () => {
+        throw makeError('network', 'NETWORK_ERROR', 0);
+      },
+    );
+    assert.equal(transient, null);
+  }
+
+  assert.equal(sharedPasswordAttemptRecovery(new Error('unexpected'), 'captcha'), 'refresh');
+  assert.equal(sharedPasswordAttemptRecovery(new Error('unexpected'), 'twofa'), 'check-account');
 });
 
 test('only a changed recorded custom Compose digest reopens a confirmed challenge', () => {

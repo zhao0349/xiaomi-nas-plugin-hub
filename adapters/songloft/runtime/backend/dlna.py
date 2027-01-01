@@ -216,7 +216,7 @@ class Controller:
                     sock.settimeout(max(.001, end - time.monotonic()))
                     try:
                         data, (peer, _) = sock.recvfrom(8192)
-                    except socket.timeout:
+                    except TimeoutError:
                         break
                     # MIoT can advertise virtual renderers on this NAS which drive
                     # Xiaomi Cloud. They cannot deliver offline playback.
