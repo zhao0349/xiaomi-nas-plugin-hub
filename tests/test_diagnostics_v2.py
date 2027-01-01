@@ -442,3 +442,248 @@ class DiagnosticsV2Test(unittest.TestCase):
             self.assertEqual(cli.main(["--root", str(fixture), "--user-id", "u10001", "--no-system",
                                       "diagnostics", *flags, "--output", str(fixture/filename)]), 0)
             self.assertTrue((fixture/filename).is_file())
+
+    def test_preview_filter_pushdown_and_pre_sanitization(self):
+        from datetime import datetime, timezone
+        _write_managed_state(self.root, plugin_id="nvr", name="NVR", version="1.0.0",
+                             plugin_num_id=59085, port=18885, service="xiaomi-nvr.service", nginx="nvr.conf")
+        now = int(time.time())
+        from_epoch = now - 600
+        to_epoch = now - 60
+        from_iso = datetime.fromtimestamp(from_epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        to_iso = datetime.fromtimestamp(to_epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        in_range_ts = datetime.fromtimestamp(from_epoch + 120, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        out_range_ts = datetime.fromtimestamp(from_epoch - 120, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        logs_dir = self.root / "data/plugin/plugin-hub/logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        (logs_dir / "nvr.log").write_text(
+            f"{out_range_ts} [ERROR] [nvr] persistent-old-error\n"
+            f"{in_range_ts} [INFO] [nvr] persistent-info-skip\n"
+            f"{in_range_ts} [ERROR] [nvr] persistent-match-error\n",
+            encoding="utf-8",
+        )
+
+        calls = []
+        def runner(unit, window, capture, deadline, *, since=None, until=None, priority=None):
+            calls.append((unit, since, until, priority))
+            return [
+                journal_line("journal-info-skip", from_epoch + 10, "6"),
+                journal_line("journal-old-error-skip", from_epoch - 10, "3"),
+                journal_line("journal-after-to-skip", to_epoch + 1.0, "3"),
+                journal_line("journal-match-micro", to_epoch + 0.75, "3"),
+                journal_line("journal-match-mid", from_epoch + 60, "3"),
+            ]
+
+        filters = d.query_options(
+            f"scope=plugins&pluginIds=nvr,oneapp,twoapp&windowMinutes=60"
+            f"&source=nvr&level=error&from={from_iso}&to={to_iso}",
+            preview=True,
+        )
+        sanitized_inputs = []
+        real_sanitize = d.legacy.sanitize_log_message
+
+        def tracking_sanitize(raw, *args, **kwargs):
+            sanitized_inputs.append(raw)
+            return real_sanitize(raw, *args, **kwargs)
+
+        with patch.object(d.legacy, "sanitize_log_message", side_effect=tracking_sanitize):
+            with d.capture_diagnostics(
+                root=self.root, scope="plugins", plugin_ids=["nvr", "oneapp", "twoapp"],
+                window_minutes=60, journal_chunks=runner, preview_filters=filters,
+            ) as (report, spool, _):
+                result = d.page_diagnostics(report, spool, filters)
+
+        self.assertEqual([s["id"] for s in result["logs"]["sources"]], ["nvr", "oneapp", "twoapp"])
+        self.assertEqual(result["logs"]["unitsQueried"], ["xiaomi-nvr.service"])
+        self.assertEqual(calls, [("xiaomi-nvr.service", from_epoch, to_epoch + 1, "3..3")])
+        self.assertEqual(
+            sanitized_inputs,
+            ["journal-match-micro", "journal-match-mid", "persistent-match-error"],
+        )
+        self.assertEqual(
+            [row["message"] for row in result["logs"]["entries"]],
+            ["journal-match-micro", "persistent-match-error", "journal-match-mid"],
+        )
+
+        # Export path (preview_filters=None) must still query all units without pushdown.
+        calls.clear()
+        with d.capture_diagnostics(
+            root=self.root, scope="plugins", plugin_ids=["nvr", "oneapp", "twoapp"],
+            window_minutes=60, journal_chunks=runner,
+        ) as (report, spool, work):
+            with d.build_zip(report, spool, work) as fh, zipfile.ZipFile(fh) as archive:
+                exported = json.loads(archive.read("diagnostics.json"))
+        self.assertEqual([c[0] for c in calls], ["xiaomi-nvr.service", "xmhub-oneapp.service", "xmhub-twoapp.service"])
+        self.assertTrue(all(c[1:] == (None, None, None) for c in calls))
+        self.assertEqual(len(exported["logs"]["entries"]), 18)
+
+    def test_journal_chunks_priority_and_until_flags(self):
+        captured_cmds = []
+
+        def fake_output(args, end):
+            captured_cmds.append(list(args))
+            return iter(())
+
+        with patch.object(d.legacy, "_journal_output_chunks", side_effect=fake_output):
+            for level, expected_range in (
+                ("critical", "0..2"),
+                ("error", "3..3"),
+                ("warning", "4..4"),
+                ("info", "5..6"),
+                ("debug", "7..7"),
+            ):
+                list(d._journal_chunks(
+                    "xmhub-oneapp.service", 60, 1700001000, time.monotonic() + 5,
+                    since=1700000100, until=1700000501, priority=d.LEVEL_PRIORITY_RANGE[level],
+                ))
+                cmd = captured_cmds[-1]
+                self.assertIn("--since=@1700000100", cmd)
+                self.assertIn("--until=@1700000501", cmd)
+                self.assertIn("-p", cmd)
+                self.assertEqual(cmd[cmd.index("-p") + 1], expected_range)
+
+            # Omitting priority (used for level=all and level=unknown) must omit -p.
+            list(d._journal_chunks("xmhub-oneapp.service", 60, 1700001000, time.monotonic() + 5))
+            cmd = captured_cmds[-1]
+            self.assertNotIn("-p", cmd)
+            self.assertIn("--until=@1700001001", cmd)
+            self.assertIn(f"--since=@{1700001000 - 3600}", cmd)
+
+    def test_level_unknown_omits_priority_and_returns_records_without_priority(self):
+        seen_kwargs = []
+
+        def runner(unit, window, capture, deadline, *, since=None, until=None, priority=None):
+            seen_kwargs.append({"unit": unit, "since": since, "until": until, "priority": priority})
+            return [
+                journal_line("info-skip", 1700000001, "6"),
+                journal_line("error-skip", 1700000002, "3"),
+                json.dumps({"MESSAGE": "missing-priority", "__REALTIME_TIMESTAMP": "1700000003000000"}).encode() + b"\n",
+                json.dumps({"MESSAGE": "invalid-priority", "PRIORITY": "99", "__REALTIME_TIMESTAMP": "1700000004000000"}).encode() + b"\n",
+            ]
+
+        sanitized = []
+        real_sanitize = d.legacy.sanitize_log_message
+
+        def tracking_sanitize(raw, *args, **kwargs):
+            sanitized.append(raw)
+            return real_sanitize(raw, *args, **kwargs)
+
+        filters = d.query_options("scope=plugins&pluginIds=oneapp&level=unknown", preview=True)
+        with patch.object(d.legacy, "sanitize_log_message", side_effect=tracking_sanitize):
+            with d.capture_diagnostics(
+                root=self.root, scope="plugins", plugin_ids=["oneapp"],
+                window_minutes=0, journal_chunks=runner, preview_filters=filters,
+            ) as (report, spool, _):
+                result = d.page_diagnostics(report, spool, filters)
+
+        self.assertEqual(seen_kwargs, [{"unit": "xmhub-oneapp.service", "since": None, "until": None, "priority": None}])
+        self.assertEqual(sanitized, ["missing-priority", "invalid-priority"])
+        self.assertEqual([row["message"] for row in result["logs"]["entries"]], ["invalid-priority", "missing-priority"])
+        self.assertTrue(all(row["level"] == "unknown" for row in result["logs"]["entries"]))
+
+    def test_empty_effective_time_range_short_circuits_collection(self):
+        _write_managed_state(self.root, plugin_id="nvr", name="NVR", version="1.0.0",
+                             plugin_num_id=59085, port=18885, service="xiaomi-nvr.service", nginx="nvr.conf")
+        logs_dir = self.root / "data/plugin/plugin-hub/logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        (logs_dir / "nvr.log").write_text("2000-01-01T00:00:00Z [ERROR] [nvr] old\n", encoding="utf-8")
+
+        def fail_runner(*_, **__):
+            self.fail("empty intersected time range must not query journalctl")
+
+        filters = d.query_options(
+            "scope=plugins&pluginIds=nvr,oneapp&windowMinutes=5"
+            "&from=2000-01-01T00:00:00Z&to=2000-01-01T00:01:00Z",
+            preview=True,
+        )
+        with d.capture_diagnostics(
+            root=self.root, scope="plugins", plugin_ids=["nvr", "oneapp"],
+            window_minutes=5, journal_chunks=fail_runner, preview_filters=filters,
+        ) as (report, spool, _):
+            result = d.page_diagnostics(report, spool, filters)
+
+        self.assertEqual([s["id"] for s in result["logs"]["sources"]], ["nvr", "oneapp"])
+        self.assertEqual(result["logs"]["unitsQueried"], [])
+        self.assertEqual(result["logs"]["persistentFilesRead"], [])
+        self.assertEqual(result["logs"]["scannedPersistentBytes"], 0)
+        self.assertEqual(result["logs"]["entries"], [])
+
+    def test_keyword_matches_sanitized_rows_and_cursor_pagination(self):
+        base_ts = 1700000000
+        from_iso = "2023-11-14T22:13:20Z"
+        to_iso = "2023-11-14T22:25:00Z"
+
+        def runner(unit, *_):
+            if unit != "xmhub-oneapp.service":
+                return []
+            rows = [
+                journal_line("auth serviceToken=secretneedle123456", base_ts + 1, "3"),
+            ]
+            for i in range(450):
+                rows.append(journal_line(f"noise {i}", base_ts + 2 + i, "6"))
+                rows.append(journal_line(f"target-event {i:03}", base_ts + 2 + i, "3"))
+            return rows
+
+        # Redacted secret must not be matchable via keyword.
+        secret_filters = d.query_options(
+            f"scope=plugins&pluginIds=oneapp,twoapp&source=oneapp&level=error"
+            f"&from={from_iso}&to={to_iso}&keyword=secretneedle123456",
+            preview=True,
+        )
+        with d.capture_diagnostics(
+            root=self.root, scope="plugins", plugin_ids=["oneapp", "twoapp"],
+            window_minutes=0, journal_chunks=runner, preview_filters=secret_filters,
+        ) as (report, spool, _):
+            secret_res = d.page_diagnostics(report, spool, secret_filters)
+        self.assertEqual(secret_res["logs"]["entries"], [])
+
+        # Multi-page cursor pagination with all filters combined must be contiguous and duplicate-free.
+        base_query = (
+            f"scope=plugins&pluginIds=oneapp,twoapp&source=oneapp&level=error"
+            f"&from={from_iso}&to={to_iso}&keyword=target-event"
+        )
+        seen = []
+        cursor = ""
+        for page in range(1, 5):
+            filters = d.query_options(f"{base_query}&page={page}&cursor={cursor}", preview=True)
+            with d.capture_diagnostics(
+                root=self.root, scope="plugins", plugin_ids=["oneapp", "twoapp"],
+                window_minutes=0, journal_chunks=runner, preview_filters=filters,
+            ) as (report, spool, _):
+                res = d.page_diagnostics(report, spool, filters)
+            self.assertEqual(res["pagination"]["totalEntries"], 450)
+            seen.extend(row["message"] for row in res["logs"]["entries"])
+            cursor = res["pagination"]["nextCursor"] or ""
+            if not cursor:
+                break
+        self.assertEqual(seen, [f"target-event {i:03}" for i in range(449, -1, -1)])
+
+    def test_plugins_scope_batches_service_inspection_into_single_call(self):
+        _write_managed_state(self.root, plugin_id="badsvc", name="badsvc", version="1.0.0",
+                             plugin_num_id=59079, port=18879, service="sshd.service", nginx="badsvc.conf")
+        inspect_calls = []
+        real_batch = d.legacy._batch_inspect_services
+
+        def spy_batch(units, execute_system, **kwargs):
+            inspect_calls.append((list(units), execute_system))
+            return real_batch(units, execute_system, **kwargs)
+
+        filters = d.query_options("scope=plugins&pluginIds=oneapp,twoapp,otherapp,badsvc", preview=True)
+        with patch.object(d.legacy, "_batch_inspect_services", side_effect=spy_batch):
+            with d.capture_diagnostics(
+                root=self.root, scope="plugins", plugin_ids=["oneapp", "twoapp", "otherapp", "badsvc"],
+                window_minutes=60, journal_chunks=lambda *_: iter(()), preview_filters=filters,
+            ) as (report, spool, _):
+                result = d.page_diagnostics(report, spool, filters)
+
+        self.assertEqual(len(inspect_calls), 1)
+        self.assertEqual(
+            inspect_calls[0][0],
+            ["xmhub-oneapp.service", "xmhub-twoapp.service", "xmhub-otherapp.service"],
+        )
+        by_id = {pkg["id"]: pkg for pkg in result["plugins"]["packages"]}
+        self.assertEqual(list(by_id), ["oneapp", "twoapp", "otherapp", "badsvc"])
+        self.assertNotIn("allowed", by_id["oneapp"]["serviceStatus"])
+        self.assertEqual(by_id["oneapp"]["serviceStatus"]["unit"], "xmhub-oneapp.service")
+        self.assertFalse(by_id["badsvc"]["serviceStatus"]["allowed"])
