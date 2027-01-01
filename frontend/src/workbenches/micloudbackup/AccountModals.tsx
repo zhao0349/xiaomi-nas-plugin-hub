@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { focusIfUninterrupted, getActiveElementInRoot } from '../../components/useModalKeyboardFocus';
+import { buildFieldAriaProps } from '../../lib/useFormValidation';
 import {
   closeReservedXiaomiAuthPopup,
   getXiaomiQrPresentation,
@@ -547,6 +548,8 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [errorSeq, setErrorSeq] = useState(0);
+  const [codeInvalid, setCodeInvalid] = useState(false);
+  const e2eeErrorId = useId();
   const codeInputRef = useRef<HTMLInputElement | null>(null);
   const pendingFocusCodeRef = useRef(false);
   const pendingFocusOriginRef = useRef<HTMLElement | null>(null);
@@ -563,6 +566,7 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
     setCode('');
     setPushed(false);
     setError('');
+    setCodeInvalid(false);
     setBusy(false);
   }, [account?.accountId]);
 
@@ -599,7 +603,14 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
 
   const handleUnlock = async () => {
     if (!account) return;
+    if (!/^\d{6}$/.test(code.trim())) {
+      setCodeInvalid(true);
+      showError('请输入 6 位数字验证码');
+      codeInputRef.current?.focus();
+      return;
+    }
     setError('');
+    setCodeInvalid(false);
     setBusy(true);
     try {
       const resp = await mcbPost<{ account: MiCloudAccountSummary }>('accounts/e2ee/unlock', {
@@ -608,6 +619,7 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
       });
       onUnlocked(resp.account);
     } catch (e) {
+      setCodeInvalid(true);
       showError(e instanceof Error ? e.message : '解锁失败，请核对 6 位验证码');
     } finally {
       setBusy(false);
@@ -627,6 +639,7 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
           {error ? (
             <div
               key={errorSeq}
+              id={e2eeErrorId}
               role="alert"
               className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
               data-testid="mcb-e2ee-error"
@@ -644,7 +657,7 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
               type="button"
               className="hg-btn hg-btn-primary"
               onClick={() => void handleUnlock()}
-              disabled={busy || !/^\d{6}$/.test(code.trim())}
+              disabled={busy}
               data-testid="mcb-e2ee-submit-btn"
             >
               {busy ? '正在解锁…' : '验证并解锁'}
@@ -678,7 +691,12 @@ export function E2eeUnlockModal({ account, onClose, onUnlocked }: E2eeUnlockModa
             maxLength={6}
             className="hg-input mcb-code-input"
             value={code}
-            onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+            {...buildFieldAriaProps({ invalid: codeInvalid && Boolean(error), errorId: e2eeErrorId })}
+            onChange={(e) => {
+              setCode(e.target.value.replace(/\D/g, '').slice(0, 6));
+              setCodeInvalid(false);
+              if (error) setError('');
+            }}
             placeholder="000000"
             data-testid="mcb-e2ee-code-input"
           />

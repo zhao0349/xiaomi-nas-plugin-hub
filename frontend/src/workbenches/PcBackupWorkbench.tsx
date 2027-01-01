@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import { usePickerPosition } from '../components/usePickerPosition';
@@ -10,8 +10,13 @@ import { HyperGlassNumberInput } from '../components/HyperGlassNumberInput';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { ProgressBar } from '../components/ProgressBar';
 import { TransferRouteSummary } from '../components/TransferRouteSummary';
+import { WorkbenchListState } from '../components/WorkbenchListState';
 import { useToast } from '../components/NotificationCenterProvider';
 import { copyTextToClipboard } from '../lib/clipboard';
+import {
+  scheduleFocusFirstInvalidField,
+  useFormValidation,
+} from '../lib/useFormValidation';
 import { useVisibilityPolling } from '../lib/visibilityPolling';
 import { validateHttpsUrl } from '../utils/formValidators';
 import {
@@ -207,7 +212,12 @@ export const PcBackupWorkbench: React.FC = () => {
   } | null>(null);
   const [pairingBusy, setPairingBusy] = useState<boolean>(false);
   const [pairingModalError, setPairingModalError] = useState<string | null>(null);
-  const [pairingUrlInvalid, setPairingUrlInvalid] = useState<boolean>(false);
+  const createJobPanelRef = useRef<HTMLElement | null>(null);
+  const createJobErrorId = useId();
+  const createJobValidation = useFormValidation<'device' | 'source' | 'nasTarget'>();
+  const pairingFormRef = useRef<HTMLDivElement | null>(null);
+  const pairingErrorId = useId();
+  const pairingValidation = useFormValidation<'nasUrl'>();
   const pairingTextareaRef = useRef<HTMLTextAreaElement>(null);
   const [nowSec, setNowSec] = useState<number>(() => performance.now() / 1000);
 
@@ -216,7 +226,9 @@ export const PcBackupWorkbench: React.FC = () => {
   const [expandedIssuesJobs, setExpandedIssuesJobs] = useState<Record<string, boolean>>({});
 
   const [liveLoaded, setLiveLoaded] = useState<boolean>(false);
-  const [loadingStatus, setLoadingStatus] = useState<boolean>(false);
+  const [loadingStatus, setLoadingStatus] = useState<boolean>(
+    () => typeof window !== 'undefined' && resolveWorkbenchRuntimeContext('pcbackup') !== null,
+  );
   const [loadingDirectories, setLoadingDirectories] = useState<boolean>(false);
   const [dirLoadError, setDirLoadError] = useState<string | null>(null);
   const dirBrowseSeqRef = useRef(0);
@@ -515,7 +527,7 @@ export const PcBackupWorkbench: React.FC = () => {
       return;
     }
     setPairingModalError(null);
-    setPairingUrlInvalid(false);
+    pairingValidation.reset();
     setPairingModalOpen(false);
   };
 
@@ -523,13 +535,14 @@ export const PcBackupWorkbench: React.FC = () => {
     if (pairingBusy) {
       return;
     }
+    pairingValidation.setFieldErrors({}, null, false);
     const urlCheck = validateHttpsUrl(pairingNasUrl);
     if (!urlCheck.valid) {
-      setPairingUrlInvalid(true);
       setPairingModalError(urlCheck.message);
+      pairingValidation.setFieldErrors({ nasUrl: urlCheck.message }, urlCheck.message, true);
+      scheduleFocusFirstInvalidField(() => pairingFormRef.current);
       return;
     }
-    setPairingUrlInvalid(false);
     const ctx = resolveWorkbenchRuntimeContext('pcbackup');
     if (!ctx) {
       setPairingModalError('当前未连接到 PC 备份服务端接口');
@@ -614,9 +627,25 @@ export const PcBackupWorkbench: React.FC = () => {
   };
 
   const handleCreateJob = async () => {
+    createJobValidation.setFieldErrors({}, null, false);
     const dev = selectedDeviceObj;
     const src = selectableSources.find((s) => s.sourceId === selectedSourceId);
-    if (!dev || !src || !nasTargetPath.trim()) {
+    if (!dev) {
+      const msg = '请先选择已配对的 Windows 电脑（若暂无设备请先完成配对）。';
+      createJobValidation.setFieldErrors({ device: msg }, null, true);
+      scheduleFocusFirstInvalidField(() => createJobPanelRef.current);
+      return;
+    }
+    if (!src) {
+      const msg = '请先选择该电脑在本机已授权的目录。';
+      createJobValidation.setFieldErrors({ source: msg }, null, true);
+      scheduleFocusFirstInvalidField(() => createJobPanelRef.current);
+      return;
+    }
+    if (!nasTargetPath.trim()) {
+      const msg = '请先选择小米 NAS 目标备份目录。';
+      createJobValidation.setFieldErrors({ nasTarget: msg }, null, true);
+      scheduleFocusFirstInvalidField(() => createJobPanelRef.current);
       return;
     }
 
@@ -1164,7 +1193,7 @@ export const PcBackupWorkbench: React.FC = () => {
       </section>
 
       {/* Panel 2: Cross-Client Backup Job Creation Wizard */}
-      <section className="hg-dm-panel" data-testid="pcbackup-wizard-panel">
+      <section ref={createJobPanelRef} className="hg-dm-panel" data-testid="pcbackup-wizard-panel">
         <div className="hg-dm-panel-head" style={{ flexWrap: 'wrap', gap: 8 }}>
           <div className="hg-dm-panel-title-wrap">
             <span className="hg-dm-section-icon">
@@ -1190,7 +1219,11 @@ export const PcBackupWorkbench: React.FC = () => {
               value={selectedDeviceId}
               disabled={deviceOptions.length === 0}
               triggerLabel={deviceOptions.length === 0 ? '暂无可用已配对设备（请先完成配对）' : undefined}
-              onChange={setSelectedDeviceId}
+              {...createJobValidation.getFieldAriaProps('device', { errorId: createJobErrorId })}
+              onChange={(nextId) => {
+                setSelectedDeviceId(nextId);
+                createJobValidation.clearFieldError('device');
+              }}
               testId="pcbackup-device-select"
             />
           </div>
@@ -1207,7 +1240,11 @@ export const PcBackupWorkbench: React.FC = () => {
               value={selectedSourceId}
               disabled={sourceOptions.length === 0}
               triggerLabel={sourceOptions.length === 0 ? '该设备暂无本机已授权目录' : undefined}
-              onChange={setSelectedSourceId}
+              {...createJobValidation.getFieldAriaProps('source', { errorId: createJobErrorId })}
+              onChange={(nextId) => {
+                setSelectedSourceId(nextId);
+                createJobValidation.clearFieldError('source');
+              }}
               testId="pcbackup-source-select"
             />
           </div>
@@ -1225,7 +1262,8 @@ export const PcBackupWorkbench: React.FC = () => {
               className="hg-input hg-tabular-nums"
               style={{ flex: '1 1 0', minWidth: 0 }}
               value={nasTargetPath}
-              placeholder="选择 NAS 目录"
+              placeholder="请点击右侧选择 NAS 目标备份目录"
+              {...createJobValidation.getFieldAriaProps('nasTarget', { errorId: createJobErrorId })}
             />
             <button
               id="pcbackup-choose-nas-btn"
@@ -1381,8 +1419,14 @@ export const PcBackupWorkbench: React.FC = () => {
                   <button
                     type="button"
                     className="hg-btn hg-btn-primary"
-                    disabled={!selectedDeviceId || !selectedSourceId || !nasTargetPath.trim() || mutationBusy}
-                    aria-describedby={pcBackupInlineHint ? 'pcbackup-create-job-hint' : undefined}
+                    disabled={mutationBusy}
+                    aria-describedby={
+                      createJobValidation.activeError
+                        ? createJobErrorId
+                        : pcBackupInlineHint
+                          ? 'pcbackup-create-job-hint'
+                          : undefined
+                    }
                     onClick={() => void handleCreateJob()}
                     data-testid="pcbackup-create-job-btn"
                   >
@@ -1391,6 +1435,16 @@ export const PcBackupWorkbench: React.FC = () => {
                   </button>
                 </div>
               </div>
+              {createJobValidation.activeError ? (
+                <p
+                  id={createJobErrorId}
+                  role="alert"
+                  className="hg-field-hint is-error"
+                  data-testid="pcbackup-create-job-error"
+                >
+                  {createJobValidation.activeError}
+                </p>
+              ) : null}
             </>
           );
         })()}
@@ -1414,17 +1468,20 @@ export const PcBackupWorkbench: React.FC = () => {
         </div>
 
         <div className="hg-dm-docker-list" data-testid="pcbackup-jobs-list">
-          {jobs.length === 0 ? (
-            <div className="hg-modal-info-box" data-testid="pcbackup-live-empty-state">
-              {liveLoaded
-                ? poolReady
-                  ? '已连接 PC 备份服务端 · 当前暂无备份任务，请先配对电脑并授权本机目录后在上方创建。'
-                  : '已连接 PC 备份服务端 · 数据存储池暂未就绪（/nas/pool0），挂载就绪后可创建备份任务。'
-                : '尚未获取到 PC 增量备份任务列表，请刷新重试。'}
-            </div>
-          ) : null}
-
-          {jobs.map((job) => {
+          <WorkbenchListState
+            isLoading={loadingStatus}
+            isLoaded={liveLoaded}
+            isEmpty={jobs.length === 0}
+            loadingText="正在读取 PC 增量备份任务列表…"
+            errorText="尚未获取到 PC 增量备份任务列表，请刷新重试。"
+            emptyText={
+              poolReady
+                ? '已连接 PC 备份服务端 · 当前暂无备份任务，请先配对电脑并授权本机目录后在上方创建。'
+                : '已连接 PC 备份服务端 · 数据存储池暂未就绪（/nas/pool0），挂载就绪后可创建备份任务。'
+            }
+            testId="pcbackup-live-empty-state"
+          >
+            {jobs.map((job) => {
             const presentation = resolvePcBackupJobPresentation(job);
             const { progress } = presentation;
             const summary = job.reportSummary;
@@ -1643,6 +1700,7 @@ export const PcBackupWorkbench: React.FC = () => {
               </div>
             );
           })}
+          </WorkbenchListState>
         </div>
       </section>
 
@@ -1657,7 +1715,13 @@ export const PcBackupWorkbench: React.FC = () => {
         triggerElementId="pcbackup-open-pairing-btn"
         backdropTestId="pcbackup-pairing-backdrop"
         dialogTestId="pcbackup-pairing-dialog"
-        onClose={handleClosePairingModal}
+        onClose={() => {
+          pairingValidation.reset();
+          handleClosePairingModal();
+        }}
+        footerError={pairingModalError}
+        footerErrorId={pairingErrorId}
+        footerErrorTestId="pcbackup-pairing-error"
         footer={({ onRequestClose }) => (
           <>
             <button type="button" className="hg-btn" disabled={pairingBusy} onClick={onRequestClose}>
@@ -1666,7 +1730,7 @@ export const PcBackupWorkbench: React.FC = () => {
             <button
               type="button"
               className="hg-btn hg-btn-primary"
-              disabled={pairingBusy || !pairingNasUrl.trim()}
+              disabled={pairingBusy}
               onClick={() => void handleGeneratePairing()}
               data-testid="pcbackup-generate-pairing-btn"
             >
@@ -1675,7 +1739,7 @@ export const PcBackupWorkbench: React.FC = () => {
           </>
         )}
       >
-        <div className="hg-workbench-stack">
+        <div ref={pairingFormRef} className="hg-workbench-stack">
           <div className="hg-plugin-info-list">
             <div className="hg-plugin-info-row" style={{ flexWrap: 'wrap' }}>
               <span>NAS 局域网 HTTPS 证书 SHA-256 指纹</span>
@@ -1699,12 +1763,11 @@ export const PcBackupWorkbench: React.FC = () => {
               className="hg-input hg-tabular-nums"
               value={pairingNasUrl}
               disabled={pairingBusy}
-              aria-invalid={pairingUrlInvalid ? true : undefined}
-              aria-describedby={pairingUrlInvalid && pairingModalError ? 'pcbackup-pairing-error' : undefined}
+              {...pairingValidation.getFieldAriaProps('nasUrl', { errorId: pairingErrorId })}
               onChange={(e) => {
                 setPairingNasUrl(e.target.value);
-                setPairingUrlInvalid(false);
                 setPairingModalError(null);
+                pairingValidation.clearFieldError('nasUrl');
               }}
               placeholder={`例如 https://192.168.31.10:${lanTlsPort}`}
               data-testid="pcbackup-pairing-nas-url"
@@ -1729,17 +1792,6 @@ export const PcBackupWorkbench: React.FC = () => {
               data-testid="pcbackup-pairing-label"
             />
           </div>
-
-          {pairingModalError ? (
-            <div
-              id="pcbackup-pairing-error"
-              className="hg-modal-danger-box"
-              role="alert"
-              data-testid="pcbackup-pairing-error"
-            >
-              {pairingModalError}
-            </div>
-          ) : null}
 
           {pairingBundleResult ? (
             <div className="hg-route-summary-box" data-testid="pcbackup-pairing-result">
@@ -2353,6 +2405,7 @@ export const PcBackupWorkbench: React.FC = () => {
           onCancel={() => setFolderModalOpen(false)}
           onConfirm={(selected) => {
             setNasTargetPath(selected);
+            createJobValidation.clearFieldError('nasTarget');
             setFolderModalOpen(false);
           }}
         />
