@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
-import { ConfirmActionModal } from '../components/ConfirmActionModal';
+import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import {
   getActiveElementInRoot,
   resolveNeighborItemIds,
@@ -114,6 +114,7 @@ function OpenCompanionLink() {
 }
 
 export const PcBackupWorkbench: React.FC = () => {
+  const confirmAction = useConfirmAction();
   const [devices, setDevices] = useState<PcBackupDeviceItem[]>([]);
   const [jobs, setJobs] = useState<PcBackupJobItem[]>([]);
   const [nasDirectories, setNasDirectories] = useState<readonly string[]>(EMPTY_NAS_DIRECTORIES);
@@ -153,8 +154,6 @@ export const PcBackupWorkbench: React.FC = () => {
 
   const [revokeTargetDevice, setRevokeTargetDevice] = useState<PcBackupDeviceItem | null>(null);
   const [revokeModalError, setRevokeModalError] = useState<string | null>(null);
-  const [deleteTargetJob, setDeleteTargetJob] = useState<PcBackupJobItem | null>(null);
-  const [deleteJobError, setDeleteJobError] = useState<string | null>(null);
   const [expandedIssuesJobs, setExpandedIssuesJobs] = useState<Record<string, boolean>>({});
 
   const [liveLoaded, setLiveLoaded] = useState<boolean>(false);
@@ -590,17 +589,22 @@ export const PcBackupWorkbench: React.FC = () => {
   const handleJobAction = async (
     jobId: string,
     action: 'trigger' | 'full_verify' | 'pause' | 'resume' | 'delete',
-    opts?: { inlineError?: (msg: string) => void },
-  ): Promise<boolean> => {
+  ): Promise<string | null> => {
     const ctx = resolveWorkbenchRuntimeContext('pcbackup');
     if (!ctx) {
-      opts?.inlineError?.('当前未连接到 PC 备份服务端接口');
-      return false;
+      return '缺少 PC 备份后端会话上下文，无法执行任务操作。';
     }
+    const originEl = action === 'delete' ? getActiveElementInRoot(containerRef.current) : null;
+    const candidateIds =
+      action === 'delete'
+        ? [
+            ...resolveNeighborItemIds(jobs, jobId).map((id) => `pcbackup-delete-${id}`),
+            'pcbackup-create-job-btn',
+            'pcbackup-choose-nas-btn',
+          ]
+        : [];
     setMutationBusy(true);
-    if (!opts?.inlineError) {
-      setActionError(null);
-    }
+    setActionError(null);
     try {
       const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/jobs/action', {
         jobId,
@@ -608,12 +612,8 @@ export const PcBackupWorkbench: React.FC = () => {
       });
       if (!res.ok) {
         const errMsg = res.error || '操作 PC 备份任务失败';
-        if (opts?.inlineError) {
-          opts.inlineError(errMsg);
-        } else {
-          setActionError(errMsg);
-        }
-        return false;
+        setActionError(errMsg);
+        return errMsg;
       }
       await fetchLiveJobsLight({ advanceSeq: true });
       const msgMap: Record<typeof action, string> = {
@@ -624,30 +624,12 @@ export const PcBackupWorkbench: React.FC = () => {
         delete: '已删除 PC 备份任务（NAS 数据目录下的已落盘备份文件完整保留）',
       };
       toast(msgMap[action]);
-      return true;
+      if (action === 'delete' && mountedRef.current) {
+        scheduleFocusAfterRemoval(containerRef.current, candidateIds, originEl);
+      }
+      return null;
     } finally {
       setMutationBusy(false);
-    }
-  };
-
-  const handleConfirmDeleteJob = async () => {
-    if (!deleteTargetJob || mutationBusy) {
-      return;
-    }
-    const targetJob = deleteTargetJob;
-    const originEl = getActiveElementInRoot(containerRef.current);
-    const candidateIds = [
-      ...resolveNeighborItemIds(jobs, targetJob.id).map((id) => `pcbackup-delete-${id}`),
-      'pcbackup-create-job-btn',
-      'pcbackup-choose-nas-btn',
-    ];
-    setDeleteJobError(null);
-    const ok = await handleJobAction(targetJob.id, 'delete', {
-      inlineError: setDeleteJobError,
-    });
-    if (ok && mountedRef.current) {
-      setDeleteTargetJob(null);
-      scheduleFocusAfterRemoval(containerRef.current, candidateIds, originEl);
     }
   };
 
@@ -1163,11 +1145,20 @@ export const PcBackupWorkbench: React.FC = () => {
                     <button
                       id={`pcbackup-delete-${job.id}`}
                       type="button"
-                      className="hg-btn hg-btn-sm hg-btn-danger"
+                      className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                       disabled={mutationBusy}
                       onClick={() => {
-                        setDeleteJobError(null);
-                        setDeleteTargetJob(job);
+                        confirmAction.requestConfirm({
+                          modalId: 'pcbackup-confirm-delete-job-modal',
+                          title: '删除 PC 备份任务',
+                          subtitle: `${job.pcName} · ${job.sourceName || job.sourcePath}`,
+                          warning:
+                            '删除后将移除该 PC 增量备份任务配置并停止后续自动同步；已经写入小米 NAS 存储池的历史备份文件会完整保留，不会被删除。',
+                          confirmLabel: '确认删除任务',
+                          busyLabel: '正在删除任务…',
+                          triggerElementId: `pcbackup-delete-${job.id}`,
+                          onConfirm: () => handleJobAction(job.id, 'delete'),
+                        });
                       }}
                       data-testid={`pcbackup-delete-${job.id}`}
                     >
@@ -1467,31 +1458,6 @@ export const PcBackupWorkbench: React.FC = () => {
         </div>
       </HyperGlassModal>
 
-      <ConfirmActionModal
-        isOpen={deleteTargetJob !== null}
-        modalId="pcbackup-delete-job-modal"
-        title="删除 PC 备份任务"
-        subtitle={
-          deleteTargetJob ? `${deleteTargetJob.pcName} · ${deleteTargetJob.sourcePath}` : undefined
-        }
-        impactSummary="删除后将移除该备份任务及其调度规则，Windows 伴侣将不再自动执行此任务；NAS 数据目录下的已落盘备份文件将完整保留，不会被删除。"
-        errorMessage={deleteJobError}
-        confirmLabel="确认删除"
-        pendingLabel="删除中…"
-        closeAriaLabel="关闭删除备份任务确认弹窗"
-        busy={mutationBusy}
-        triggerElementId={deleteTargetJob ? `pcbackup-delete-${deleteTargetJob.id}` : undefined}
-        dialogTestId="pcbackup-delete-job-modal"
-        confirmTestId="pcbackup-delete-job-confirm-btn"
-        cancelTestId="pcbackup-delete-job-cancel-btn"
-        errorTestId="pcbackup-delete-job-error"
-        onClose={() => {
-          setDeleteJobError(null);
-          setDeleteTargetJob(null);
-        }}
-        onConfirm={() => void handleConfirmDeleteJob()}
-      />
-
       {folderModalOpen ? (
         <FolderBrowserModal
           modalId="pcbackup-nas-folder-modal"
@@ -1511,6 +1477,8 @@ export const PcBackupWorkbench: React.FC = () => {
           }}
         />
       ) : null}
+
+      <ConfirmActionModal {...confirmAction.modalProps} />
     </div>
   );
 };

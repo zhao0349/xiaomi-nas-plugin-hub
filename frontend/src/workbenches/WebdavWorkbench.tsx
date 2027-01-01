@@ -3,15 +3,15 @@ import { WebdavSharePanel } from './WebdavSharePanel';
 import { WebdavRemotePanel } from './WebdavRemotePanel';
 import { WebdavDownloadPicker } from './WebdavDownloadPicker';
 import { AdaptivePicker } from '../components/AdaptivePicker';
-import { FolderBrowserModal } from '../components/FolderBrowserModal';
-import { HyperGlassIcon } from '../components/HyperGlassIcon';
-import { HyperGlassModal } from '../components/HyperGlassModal';
-import { ConfirmActionModal } from '../components/ConfirmActionModal';
+import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
 import {
   getActiveElementInRoot,
   resolveNeighborItemIds,
   scheduleFocusAfterRemoval,
 } from '../components/useModalKeyboardFocus';
+import { FolderBrowserModal } from '../components/FolderBrowserModal';
+import { HyperGlassIcon } from '../components/HyperGlassIcon';
+import { HyperGlassModal } from '../components/HyperGlassModal';
 import { HyperGlassTextarea } from '../components/HyperGlassTextarea';
 import { TransferRouteSummary } from '../components/TransferRouteSummary';
 import { useToast } from '../components/NotificationCenterProvider';
@@ -104,6 +104,7 @@ export function formatWebdavConnectionMeta(conn: Pick<WebdavConnection, 'url' | 
 }
 
 export const WebdavWorkbench: React.FC = () => {
+  const confirmAction = useConfirmAction();
   const [availableConnections, setAvailableConnections] = useState<WebdavConnection[]>([]);
   const [page, setPage] = useState('transfer');
   const [connProvider, setConnProvider] = useState<WebdavProvider>('webdav');
@@ -148,10 +149,6 @@ export const WebdavWorkbench: React.FC = () => {
   const [connUserInput, setConnUserInput] = useState('');
   const [connPassInput, setConnPassInput] = useState('');
   const [folderPickerTarget, setFolderPickerTarget] = useState<'nas' | 'remote' | null>(null);
-  const [deleteTargetConn, setDeleteTargetConn] = useState<WebdavConnection | null>(null);
-  const [deleteConnError, setDeleteConnError] = useState<string | null>(null);
-  const [deleteTargetTask, setDeleteTargetTask] = useState<SavedWebdavTask | null>(null);
-  const [deleteTaskError, setDeleteTaskError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const toast = useToast();
   const [formState, setFormState] = useState<WebdavTaskFormState>(() =>
@@ -510,60 +507,35 @@ export const WebdavWorkbench: React.FC = () => {
     }
   };
 
-  const handleDeleteConnection = async (
-    connectionId: string,
-    name: string,
-    opts?: { inlineError?: (msg: string) => void },
-  ): Promise<boolean> => {
+  const handleDeleteConnection = async (connectionId: string, name: string): Promise<string | null> => {
     const ctx = resolveWorkbenchRuntimeContext('webdav');
     if (!ctx) {
-      opts?.inlineError?.('当前未连接到 WebDAV 服务端接口');
-      return false;
+      return formatBackendUnavailableMessage(`删除远程连接 ${name}`);
     }
+    const originEl = getActiveElementInRoot(containerRef.current);
+    const candidateIds = [
+      ...resolveNeighborItemIds(availableConnections, connectionId).map(
+        (id) => `webdav-delete-conn-${id}`,
+      ),
+      'webdav-open-conn-modal-btn',
+    ];
     setMutationBusy(true);
-    if (!opts?.inlineError) {
-      setActionError(null);
-    }
+    setActionError(null);
     try {
       const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/connections/delete', {
         id: connectionId,
       });
       if (!res.ok) {
         const errMsg = res.error || '删除远程 WebDAV 连接失败';
-        if (opts?.inlineError) {
-          opts.inlineError(errMsg);
-        } else {
-          setActionError(errMsg);
-        }
-        return false;
+        setActionError(errMsg);
+        return errMsg;
       }
       await fetchLiveStatus();
       toast(`已删除远程 WebDAV 连接：${name}`);
-      return true;
+      scheduleFocusAfterRemoval(containerRef.current, candidateIds, originEl);
+      return null;
     } finally {
       setMutationBusy(false);
-    }
-  };
-
-  const handleConfirmDeleteConnection = async () => {
-    if (!deleteTargetConn || mutationBusy) {
-      return;
-    }
-    const targetConn = deleteTargetConn;
-    const originEl = getActiveElementInRoot(containerRef.current);
-    const candidateIds = [
-      ...resolveNeighborItemIds(availableConnections, targetConn.id).map(
-        (id) => `webdav-delete-conn-${id}`,
-      ),
-      'webdav-open-conn-modal-btn',
-    ];
-    setDeleteConnError(null);
-    const ok = await handleDeleteConnection(targetConn.id, targetConn.name, {
-      inlineError: setDeleteConnError,
-    });
-    if (ok && mountedRef.current) {
-      setDeleteTargetConn(null);
-      scheduleFocusAfterRemoval(containerRef.current, candidateIds, originEl);
     }
   };
 
@@ -571,17 +543,21 @@ export const WebdavWorkbench: React.FC = () => {
     taskId: string,
     action: 'run_now' | 'delete',
     taskName: string,
-    opts?: { inlineError?: (msg: string) => void },
-  ): Promise<boolean> => {
+  ): Promise<string | null> => {
     const ctx = resolveWorkbenchRuntimeContext('webdav');
     if (!ctx) {
-      opts?.inlineError?.('当前未连接到 WebDAV 服务端接口');
-      return false;
+      return formatBackendUnavailableMessage(`操作 WebDAV 任务 ${taskName}`);
     }
+    const originEl = action === 'delete' ? getActiveElementInRoot(containerRef.current) : null;
+    const candidateIds =
+      action === 'delete'
+        ? [
+            ...resolveNeighborItemIds(savedTasks, taskId).map((id) => `webdav-delete-task-${id}`),
+            'webdav-open-task-modal-btn',
+          ]
+        : [];
     setMutationBusy(true);
-    if (!opts?.inlineError) {
-      setActionError(null);
-    }
+    setActionError(null);
     try {
       const res = await workbenchApiPost<{ ok?: boolean }>(ctx, '/api/tasks/action', {
         taskId,
@@ -589,40 +565,19 @@ export const WebdavWorkbench: React.FC = () => {
       });
       if (!res.ok) {
         const errMsg = res.error || '操作 WebDAV 任务失败';
-        if (opts?.inlineError) {
-          opts.inlineError(errMsg);
-        } else {
-          setActionError(errMsg);
-        }
-        return false;
+        setActionError(errMsg);
+        return errMsg;
       }
       await fetchLiveStatus({ tasksOnly: true, advanceSeq: true });
       toast(
         action === 'run_now' ? `已触发后台同步任务：${taskName}` : `已删除 WebDAV 任务：${taskName}`,
       );
-      return true;
+      if (action === 'delete') {
+        scheduleFocusAfterRemoval(containerRef.current, candidateIds, originEl);
+      }
+      return null;
     } finally {
       setMutationBusy(false);
-    }
-  };
-
-  const handleConfirmDeleteTask = async () => {
-    if (!deleteTargetTask || mutationBusy) {
-      return;
-    }
-    const targetTask = deleteTargetTask;
-    const originEl = getActiveElementInRoot(containerRef.current);
-    const candidateIds = [
-      ...resolveNeighborItemIds(savedTasks, targetTask.id).map((id) => `webdav-delete-task-${id}`),
-      'webdav-open-task-modal-btn',
-    ];
-    setDeleteTaskError(null);
-    const ok = await handleTaskAction(targetTask.id, 'delete', targetTask.name, {
-      inlineError: setDeleteTaskError,
-    });
-    if (ok && mountedRef.current) {
-      setDeleteTargetTask(null);
-      scheduleFocusAfterRemoval(containerRef.current, candidateIds, originEl);
     }
   };
 
@@ -849,11 +804,21 @@ export const WebdavWorkbench: React.FC = () => {
                   <button
                     id={`webdav-delete-conn-${conn.id}`}
                     type="button"
-                    className="hg-btn hg-btn-sm hg-btn-danger"
+                    className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                     disabled={mutationBusy}
                     onClick={() => {
-                      setDeleteConnError(null);
-                      setDeleteTargetConn(conn);
+                      const meta = formatWebdavConnectionMeta(conn);
+                      confirmAction.requestConfirm({
+                        modalId: 'webdav-confirm-delete-conn-modal',
+                        title: '删除远程连接',
+                        subtitle: [conn.name, meta.url].filter(Boolean).join(' · '),
+                        warning:
+                          '删除后将立即移除该远程连接的地址与已保存凭据；若仍有传输任务引用此连接，须先清理关联任务后才能删除。已经写入小米 NAS 存储池的历史文件会完整保留，不会被删除。',
+                        confirmLabel: '确认删除连接',
+                        busyLabel: '正在删除连接…',
+                        triggerElementId: `webdav-delete-conn-${conn.id}`,
+                        onConfirm: () => handleDeleteConnection(conn.id, conn.name),
+                      });
                     }}
                     data-testid={`webdav-delete-conn-${conn.id}`}
                   >
@@ -921,11 +886,20 @@ export const WebdavWorkbench: React.FC = () => {
                 <button
                   id={`webdav-delete-task-${task.id}`}
                   type="button"
-                  className="hg-btn hg-btn-sm hg-btn-danger"
+                  className="hg-btn hg-btn-sm hg-btn-danger-subtle"
                   disabled={mutationBusy || task.status === 'running'}
                   onClick={() => {
-                    setDeleteTaskError(null);
-                    setDeleteTargetTask(task);
+                    confirmAction.requestConfirm({
+                      modalId: 'webdav-confirm-delete-task-modal',
+                      title: '删除传输任务',
+                      subtitle: `${task.name} · ${task.routeSummaryText}`,
+                      warning:
+                        '删除后将移除该 WebDAV 传输任务及其定时计划；远程连接配置和小米 NAS 存储池中已写入的文件会完整保留，不会被删除。',
+                      confirmLabel: '确认删除任务',
+                      busyLabel: '正在删除任务…',
+                      triggerElementId: `webdav-delete-task-${task.id}`,
+                      onConfirm: () => handleTaskAction(task.id, 'delete', task.name),
+                    });
                   }}
                   data-testid={`webdav-delete-task-${task.id}`}
                 >
@@ -1369,53 +1343,6 @@ export const WebdavWorkbench: React.FC = () => {
               </div>
       </HyperGlassModal>
 
-      <ConfirmActionModal
-        isOpen={deleteTargetConn !== null}
-        modalId="webdav-delete-conn-modal"
-        title="删除远程 WebDAV 连接"
-        subtitle={deleteTargetConn?.name}
-        impactSummary="删除后将移除该远程连接及已保存的认证信息。若有传输任务引用该连接，请先删除关联任务；删除连接不会删除 NAS 或远端现有文件。"
-        impactTone="danger"
-        errorMessage={deleteConnError}
-        confirmLabel="确认删除连接"
-        pendingLabel="删除中…"
-        closeAriaLabel="关闭删除连接确认弹窗"
-        busy={mutationBusy}
-        triggerElementId={deleteTargetConn ? `webdav-delete-conn-${deleteTargetConn.id}` : undefined}
-        dialogTestId="webdav-delete-conn-modal"
-        confirmTestId="webdav-delete-conn-confirm-btn"
-        cancelTestId="webdav-delete-conn-cancel-btn"
-        errorTestId="webdav-delete-conn-error"
-        onClose={() => {
-          setDeleteConnError(null);
-          setDeleteTargetConn(null);
-        }}
-        onConfirm={() => void handleConfirmDeleteConnection()}
-      />
-
-      <ConfirmActionModal
-        isOpen={deleteTargetTask !== null}
-        modalId="webdav-delete-task-modal"
-        title="删除传输任务"
-        subtitle={deleteTargetTask?.name}
-        impactSummary="删除后将移除该 WebDAV 传输任务及计划配置；NAS 本地与远程目录中已传输的文件不会被删除。"
-        errorMessage={deleteTaskError}
-        confirmLabel="确认删除"
-        pendingLabel="删除中…"
-        closeAriaLabel="关闭删除传输任务确认弹窗"
-        busy={mutationBusy}
-        triggerElementId={deleteTargetTask ? `webdav-delete-task-${deleteTargetTask.id}` : undefined}
-        dialogTestId="webdav-delete-task-modal"
-        confirmTestId="webdav-delete-task-confirm-btn"
-        cancelTestId="webdav-delete-task-cancel-btn"
-        errorTestId="webdav-delete-task-error"
-        onClose={() => {
-          setDeleteTaskError(null);
-          setDeleteTargetTask(null);
-        }}
-        onConfirm={() => void handleConfirmDeleteTask()}
-      />
-
       {/* Child Modal: Nested FolderBrowserModal on top of WebDAV Task Modal */}
       {taskModalOpen &&
       folderPickerTarget !== null &&
@@ -1466,6 +1393,8 @@ export const WebdavWorkbench: React.FC = () => {
           }}
         />
       ) : null}
+
+      <ConfirmActionModal {...confirmAction.modalProps} />
     </div>
   );
 };
