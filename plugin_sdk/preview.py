@@ -1,12 +1,9 @@
 """Preview an independent project locally without a NAS or signing key."""
-import importlib
 import os
 from pathlib import Path
 import secrets
-import sys
-from wsgiref.simple_server import make_server
 
-from .runtime import Request, plugin_application, response
+from .runtime import Request, ThreadedWSGIServer, plugin_application, response, run_server
 
 
 def preview(project: Path, port: int):
@@ -16,24 +13,41 @@ def preview(project: Path, port: int):
     plugin = project_manifest(project)["id"]
     for key, name in (("XMHUB_DATA_DIR", "data"), ("XMHUB_STATE_DIR", "state")):
         os.environ[key] = str(project / ".xmhub-dev" / name)
-    backend = None
-    if (project / "backend/app.py").exists():
-        sys.path.insert(0, str(project / "backend"))
-        backend = importlib.import_module("app").application
     owner, token = "u10001", secrets.token_urlsafe(32)
-    app = plugin_application(plugin, owner, token, project / "ui", backend)
 
-    def local(environ, start):
-        if environ.get("HTTP_HOST") != host:
-            return response(start, "403 Forbidden", b"Open the local preview URL")
-        if environ["REQUEST_METHOD"] == "POST" and environ.get("HTTP_ORIGIN") != "http://" + host:
-            return response(start, "403 Forbidden", b"Open the local preview URL")
-        environ["HTTP_X_XIAOMI_LAN_PROXY_TOKEN"] = token
-        environ["HTTP_X_XIAOMI_AUTHENTICATED_USER"] = owner
-        environ["PATH_INFO"] = f"/plugin/{owner}/{plugin}" + environ["PATH_INFO"]
-        return app(environ, start)
-
-    with make_server("127.0.0.1", port, local, handler_class=Request) as server:
+    def create_server(backend, defer_update):
+        app = plugin_application(
+            plugin,
+            owner,
+            token,
+            project / "ui",
+            backend,
+            defer_update=defer_update,
+        )
+        server = ThreadedWSGIServer(("127.0.0.1", port), Request)
         host = f"127.0.0.1:{server.server_port}"
-        print("http://" + host + "/", flush=True)
-        server.serve_forever()
+
+        def local(environ, start):
+            if environ.get("HTTP_HOST") != host:
+                return response(start, "403 Forbidden", b"Open the local preview URL")
+            if environ["REQUEST_METHOD"] == "POST" and environ.get("HTTP_ORIGIN") != "http://" + host:
+                return response(start, "403 Forbidden", b"Open the local preview URL")
+            environ["HTTP_X_XIAOMI_LAN_PROXY_TOKEN"] = token
+            environ["HTTP_X_XIAOMI_AUTHENTICATED_USER"] = owner
+            if not (environ["PATH_INFO"] == "/healthz" and environ["REQUEST_METHOD"] == "GET"):
+                environ["PATH_INFO"] = f"/plugin/{owner}/{plugin}" + environ["PATH_INFO"]
+            return app(environ, start)
+
+        server.set_app(local)
+        return server
+
+    def announce(server):
+        print(f"http://127.0.0.1:{server.server_port}/", flush=True)
+
+    run_server(
+        plugin,
+        project,
+        create_server,
+        start_log_fields={"preview": True},
+        on_started=announce,
+    )
