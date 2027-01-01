@@ -35,7 +35,7 @@ SOCKET = "/run/xiaomi-nvr/http.sock"
 MAX_SNAPSHOT_PNG_BYTES = 8 * 1024 * 1024
 SOURCE_FIELDS = {"mainUrl", "mainUsername", "mainPassword", "subUrl", "subUsername", "subPassword"}
 SAVE_FIELDS = SOURCE_FIELDS | {"id", "name", "enabled", "recordingEnabled", "audioEnabled",
-                               "keepMainPassword", "keepSubPassword"}
+                               "keepMainPassword", "keepSubPassword", "retentionDays"}
 
 
 def _forbidden():
@@ -261,6 +261,8 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
             result = {"directories": engine.sandbox.list_directories(params.get("parent", [""])[0])}
         elif sub_path == "/api/storage/time-zones":
             result = engine.storage_time_zones()
+        elif sub_path == "/api/alerts/config":
+            result = {"alerts": engine.alerts_config()}
         elif sub_path == "/api/recordings/days":
             result = self.server.media.days(params)
         elif sub_path == "/api/recordings/missing-cleanup/status":
@@ -352,9 +354,13 @@ class NvrRequestHandler(ZeroTrustPluginRequestHandler):
         else:
             routes = {
                 "/api/storage/config": ({"recordingDir", "retentionDays", "diskThresholdPercent", "segmentSeconds",
-                                        "deviceTimeZone"}, engine.configure_storage),
+                                        "deviceTimeZone", "maxArchiveGb"}, engine.configure_storage),
+                "/api/alerts/config": ({"enabled", "engineExit", "cameraOffline", "motionDetected",
+                                        "storageQuota", "cooldownMinutes", "webhookUrl"}, engine.configure_alerts),
                 "/api/storage/legacy-shm/clear": (set(), lambda _p: engine.clear_legacy_shm()),
                 "/api/engine/action": ({"action"}, lambda p: engine.action(p.get("action"))),
+                "/api/cameras/discover": ({"mode", "ipRange", "ports", "timeoutSec"}, engine.discover_cameras),
+                "/api/cameras/onvif-resolve": ({"xaddr", "username", "password"}, engine.resolve_onvif_camera),
                 "/api/cameras/probe": (SOURCE_FIELDS | {"cameraId"}, engine.probe_camera),
                 "/api/cameras/save": (SAVE_FIELDS, engine.save_camera),
                 "/api/cameras/recording-mode": ({"cameraId", "recordingMode", "motionSensitivity"},
@@ -421,6 +427,7 @@ def main(argv=None):
     with sigterm_shutdown_context() as (stop, register, dispatched), ExitStack() as stack:
         engine = ManagedNvrEngine(args.state_dir, sandbox, Path("/data/plugin/nvr/current/bin/mibee-nvr"))
         media = NvrMedia(engine, sandbox)
+        engine.set_locked_ids_provider(media.preparations.locked_recording_ids)
         stack.callback(media.close)
         stack.callback(engine.close)
         config = dict(engine=engine, media=media, user_id=owner, install_state=args.install_state)
