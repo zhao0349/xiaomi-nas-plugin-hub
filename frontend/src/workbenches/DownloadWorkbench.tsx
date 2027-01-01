@@ -105,8 +105,10 @@ export interface DownloadLiveStatusFetchHandlers<TStatus, TEngine> {
   fetchStatus: (signal: AbortSignal) => Promise<TStatus>;
   fetchEngine: (signal: AbortSignal) => Promise<TEngine>;
   onStatusResolved: (res: TStatus) => boolean;
+  onStatusRejected?: (reason: unknown) => void;
   onTaskListSettled: () => void;
   onEngineResolved: (res: TEngine) => void;
+  onEngineRejected?: (reason: unknown) => void;
   onAllSettled: () => void;
 }
 
@@ -120,8 +122,10 @@ export async function runDownloadLiveStatusFetch<TStatus, TEngine>(
     fetchStatus,
     fetchEngine,
     onStatusResolved,
+    onStatusRejected,
     onTaskListSettled,
     onEngineResolved,
+    onEngineRejected,
     onAllSettled,
   } = handlers;
 
@@ -139,6 +143,11 @@ export async function runDownloadLiveStatusFetch<TStatus, TEngine>(
           return false;
         }
         return onStatusResolved(statusRes);
+      } catch (err) {
+        if (!isStale()) {
+          onStatusRejected?.(err);
+        }
+        return false;
       } finally {
         if (!isStale()) {
           onTaskListSettled();
@@ -147,11 +156,17 @@ export async function runDownloadLiveStatusFetch<TStatus, TEngine>(
     };
 
     const handleEngine = async (): Promise<void> => {
-      const engineRes = await enginePromise;
-      if (isStale()) {
-        return;
+      try {
+        const engineRes = await enginePromise;
+        if (isStale()) {
+          return;
+        }
+        onEngineResolved(engineRes);
+      } catch (err) {
+        if (!isStale()) {
+          onEngineRejected?.(err);
+        }
       }
-      onEngineResolved(engineRes);
     };
 
     const [statusSettled] = await Promise.allSettled([
@@ -167,6 +182,15 @@ export async function runDownloadLiveStatusFetch<TStatus, TEngine>(
       onAllSettled();
     }
   }
+}
+
+function formatDownloadLoadError(
+  prefix: string,
+  detail: string | null | undefined,
+  suffix: string,
+): string {
+  const cleaned = typeof detail === 'string' ? detail.trim().replace(/[。.]$/, '') : '';
+  return cleaned ? `${prefix}（${cleaned}），${suffix}` : `${prefix}，${suffix}`;
 }
 
 export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
@@ -214,6 +238,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     [toast],
   );
   const [liveLoaded, setLiveLoaded] = useState<boolean>(false);
+  const [statusLoadError, setStatusLoadError] = useState<string | null>(null);
+  const [engineLoadError, setEngineLoadError] = useState<string | null>(null);
   const [poolReady, setPoolReady] = useState<boolean>(false);
   const [nasDirectories, setNasDirectories] = useState<readonly string[]>(EMPTY_NAS_DIRECTORIES);
   const [loadingStatus, setLoadingStatus] = useState<boolean>(
@@ -227,6 +253,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setTrackedProviderId(providerId);
     setTasks([]);
     setLiveLoaded(false);
+    setStatusLoadError(null);
+    setEngineLoadError(null);
     const hasRuntimeCtx =
       typeof window !== 'undefined' && resolveWorkbenchRuntimeContext(providerId) !== null;
     setLoadingStatus(hasRuntimeCtx);
@@ -257,6 +285,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     };
   }, []);
   const [engineSnapshot, setEngineSnapshot] = useState<DownloadManagedEngineSnapshot | null>(null);
+  const engineSnapshotRef = useRef<DownloadManagedEngineSnapshot | null>(null);
+  engineSnapshotRef.current = engineSnapshot;
   const [engineImageInput, setEngineImageInput] = useState<string>(() =>
     isQb
       ? 'lscr.io/linuxserver/qbittorrent:5.2.3_v2.0.14-ls474'
@@ -272,8 +302,25 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
   const prevActiveOpsRef = useRef<Map<string, OperationSnapshot>>(new Map());
 
   const fetchLiveStatus = useCallback(async (): Promise<boolean> => {
+    const providerLabel = isQb ? 'qBittorrent' : 'Motrix';
     const ctx = resolveWorkbenchRuntimeContext(providerId);
     if (!ctx) {
+      setStatusLoadError(
+        formatDownloadLoadError(
+          `读取 ${providerLabel} 任务列表失败`,
+          '缺少下载后端会话上下文',
+          '请检查后端服务后重试。',
+        ),
+      );
+      if (!engineSnapshotRef.current) {
+        setEngineLoadError(
+          formatDownloadLoadError(
+            '无法探测本地容器与网络环境',
+            '缺少下载后端会话上下文',
+            '请检查插件服务后重试。',
+          ),
+        );
+      }
       return false;
     }
     statusRequestRef.current?.abort();
@@ -283,6 +330,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     const taskChange = taskChangeRef.current;
     setLoadingStatus(true);
     setLoadingTaskList(true);
+    setStatusLoadError(null);
+    setEngineLoadError(null);
     const applyOperations = (rawOps: unknown) => {
       if (!Array.isArray(rawOps)) {
         return;
@@ -310,7 +359,13 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         }),
       onStatusResolved: (res) => {
         if (!res.ok || !res.data || res.data.ok !== true) {
-          setNotice(res.error ?? `读取${isQb ? ' qBittorrent' : ' Motrix'} 状态失败。`);
+          const statusErr = formatDownloadLoadError(
+            `读取 ${providerLabel} 任务列表失败`,
+            res.error,
+            '请检查后端服务后重试。',
+          );
+          setStatusLoadError(statusErr);
+          setNotice(statusErr);
           return false;
         }
         const payload = res.data;
@@ -331,10 +386,21 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         setNasDirectories(dirs);
         setSavePath((prev) => (prev && dirs.includes(prev) ? prev : prev || dirs[0] || ''));
         setLiveLoaded(true);
+        setStatusLoadError(null);
         if (taskChange === taskChangeRef.current) {
           applyOperations(payload.operations);
         }
         return true;
+      },
+      onStatusRejected: (reason) => {
+        const errMsg = reason instanceof Error ? reason.message : undefined;
+        const statusErr = formatDownloadLoadError(
+          `读取 ${providerLabel} 任务列表失败`,
+          errMsg,
+          '请检查后端服务后重试。',
+        );
+        setStatusLoadError(statusErr);
+        setNotice(statusErr);
       },
       onTaskListSettled: () => {
         setLoadingTaskList(false);
@@ -346,14 +412,42 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
           }
           const normalizedEng = normalizeDownloadEngineStatusPayload(engRes.data, providerId);
           if (normalizedEng) {
+            engineSnapshotRef.current = normalizedEng;
             setEngineSnapshot(normalizedEng);
+            setEngineLoadError(null);
             setEngineImageInput((prev) =>
               prev.trim()
                 ? prev
                 : normalizedEng.managedEngine.image || normalizedEng.managedEngine.defaultImage,
             );
+            return;
           }
+          setEngineLoadError(
+            formatDownloadLoadError(
+              '无法探测本地容器与网络环境',
+              '受管引擎状态数据格式异常',
+              '请检查插件服务后重试。',
+            ),
+          );
+          return;
         }
+        setEngineLoadError(
+          formatDownloadLoadError(
+            '无法探测本地容器与网络环境',
+            engRes.error,
+            '请检查插件服务后重试。',
+          ),
+        );
+      },
+      onEngineRejected: (reason) => {
+        const errMsg = reason instanceof Error ? reason.message : undefined;
+        setEngineLoadError(
+          formatDownloadLoadError(
+            '无法探测本地容器与网络环境',
+            errMsg,
+            '请检查插件服务后重试。',
+          ),
+        );
       },
       onAllSettled: () => {
         statusRequestRef.current = null;
@@ -377,12 +471,15 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
     setSavePath('');
     setNotice(null);
     setLiveLoaded(false);
+    setStatusLoadError(null);
+    setEngineLoadError(null);
     setPoolReady(false);
     setNasDirectories(EMPTY_NAS_DIRECTORIES);
     setDirLoadError(null);
     setDeleteModalTask(null);
     setDeleteWithFilesChecked(true);
     setDeleteTaskError(null);
+    engineSnapshotRef.current = null;
     setEngineSnapshot(null);
     setEngineImageInput(
       isQb
@@ -563,6 +660,7 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
         setOrphanTasks(normalizeDownloadOrphanTasks(payload.orphanTasks));
         setPoolReady(Boolean(payload.poolReady));
         setLiveLoaded(true);
+        setStatusLoadError(null);
         return hasActiveDownloadTasks(nextTasks);
       }
       return true;
@@ -628,7 +726,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       } else if (res.data.engineStatus) {
         const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
         if (nextSnap) {
+          engineSnapshotRef.current = nextSnap;
           setEngineSnapshot(nextSnap);
+          setEngineLoadError(null);
         }
       }
       scheduleNotificationRefresh();
@@ -661,7 +761,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       if (res.data.engineStatus) {
         const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
         if (nextSnap) {
+          engineSnapshotRef.current = nextSnap;
           setEngineSnapshot(nextSnap);
+          setEngineLoadError(null);
         }
       }
       await fetchLiveStatus();
@@ -693,7 +795,9 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
       if (res.data.engineStatus) {
         const nextSnap = normalizeDownloadEngineStatusPayload(res.data.engineStatus, providerId);
         if (nextSnap) {
+          engineSnapshotRef.current = nextSnap;
           setEngineSnapshot(nextSnap);
+          setEngineLoadError(null);
         }
       }
       await fetchLiveStatus();
@@ -1101,7 +1205,11 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
             <div>
               <h3 className="hg-dm-panel-title">
                 {!engineSnapshot
-                  ? '受管下载引擎 · 正在探测本地容器与网络环境'
+                  ? engineLoadError
+                    ? '受管下载引擎 · 状态探测失败'
+                    : loadingStatus
+                      ? '受管下载引擎 · 正在探测本地容器与网络环境'
+                      : '受管下载引擎 · 尚未探测本地容器与网络环境'
                   : engineSnapshot.managedEngine.status === 'external_conflict'
                     ? `受管下载引擎 · 检测到外部同名容器 ${engineSnapshot.managedEngine.containerName}（已拒绝接管）`
                     : engineSnapshot.managedEngine.running
@@ -1232,6 +1340,27 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               </button>
             </div>
           </div>
+          {engineLoadError ? (
+            <div
+              className="hg-modal-danger-box hg-inline-alert-row"
+              role="alert"
+              data-testid="download-engine-load-error"
+            >
+              <div className="hg-inline-alert-main">
+                <HyperGlassIcon name="alert-triangle" size={16} className="hg-inline-alert-icon" />
+                <span className="hg-inline-alert-text">{engineLoadError}</span>
+              </div>
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm hg-inline-alert-action"
+                disabled={loadingStatus || mutationBusy}
+                onClick={() => void fetchLiveStatus()}
+                data-testid="download-engine-retry-btn"
+              >
+                {loadingStatus ? '探测中…' : '重试探测'}
+              </button>
+            </div>
+          ) : null}
           {engineSnapshot?.managedEngine.idleIoHardening.needsRedeploy &&
           engineSnapshot.managedEngine.idleIoHardening.summary ? (
             <p
@@ -1382,16 +1511,39 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
 
         {/* Task List with Type B Task Completion Progress Bars */}
         <div className="hg-dm-docker-list" data-testid="download-task-list">
-          <WorkbenchListState
-            isLoading={loadingTaskList}
-            isLoaded={liveLoaded}
-            isEmpty={visibleTasks.length === 0}
-            loadingText="正在读取下载引擎任务列表…"
-            errorText="尚未获取到下载引擎任务列表，请刷新重试。"
-            emptyText="当前筛选条件下暂无下载任务。"
-            testId="download-live-empty-state"
-          >
-            {visibleTasks.map((task) => {
+          {statusLoadError ? (
+            <div
+              className="hg-modal-danger-box hg-inline-alert-row"
+              role="alert"
+              style={{ marginTop: 0 }}
+              data-testid="download-status-load-error"
+            >
+              <div className="hg-inline-alert-main">
+                <HyperGlassIcon name="alert-triangle" size={16} className="hg-inline-alert-icon" />
+                <span className="hg-inline-alert-text">{statusLoadError}</span>
+              </div>
+              <button
+                type="button"
+                className="hg-btn hg-btn-sm hg-inline-alert-action"
+                disabled={loadingStatus || mutationBusy}
+                onClick={() => void fetchLiveStatus()}
+                data-testid="download-status-retry-btn"
+              >
+                {loadingStatus ? '加载中…' : '重新加载'}
+              </button>
+            </div>
+          ) : null}
+          {!statusLoadError || visibleTasks.length > 0 ? (
+            <WorkbenchListState
+              isLoading={loadingTaskList}
+              isLoaded={liveLoaded}
+              isEmpty={visibleTasks.length === 0}
+              loadingText="正在读取下载引擎任务列表…"
+              errorText="尚未获取到下载引擎任务列表，请刷新重试。"
+              emptyText="当前筛选条件下暂无下载任务。"
+              testId="download-live-empty-state"
+            >
+              {visibleTasks.map((task) => {
             const model = resolveDownloadTaskCardModel(task, providerId);
             return (
               <div
@@ -1540,7 +1692,8 @@ export const DownloadWorkbench: React.FC<DownloadWorkbenchProps> = ({
               </div>
             );
           })}
-          </WorkbenchListState>
+            </WorkbenchListState>
+          ) : null}
         </div>
       </section>
 
