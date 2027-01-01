@@ -6457,6 +6457,49 @@ class CloudSyncBackend:
             return int(prev_ckpt.get("offsetBytes", 0)), int(prev_ckpt.get("percent", 0))
         return 0, 0
 
+    def _guard_unconfirmed_shutdown_checkpoint_locked(
+        self,
+        worker_epoch: int,
+        account_id: str,
+        task_id: str,
+        run_seq: int,
+        *,
+        ledger_unflushed: bool,
+    ) -> tuple[bool, bool]:
+        cur_acct = self._state["accounts"].get(account_id)
+        if not (
+            isinstance(cur_acct, dict)
+            and worker_epoch == int(self._state["sessionEpoch"])
+            and self._state.get("activeAccountId") == account_id
+            and not cur_acct.get("schedulerFrozen")
+        ):
+            return False, False
+        cur_task = next((t for t in cur_acct.get("tasks", []) if t["id"] == task_id), None)
+        if not (
+            isinstance(cur_task, dict)
+            and int(cur_task.get("runSeq", 0)) == run_seq
+            and cur_task.get("status") in ("transferring", "confirming")
+            and not cur_task.get("serverConfirmedCompleted")
+        ):
+            return False, False
+        rolled_back = False
+        if ledger_unflushed:
+            ckpts = cur_acct.get("checkpoints")
+            prev_ckpt = ckpts.get(task_id) if isinstance(ckpts, dict) else None
+            cur_offset, cur_pct = self._resolve_confirmed_checkpoint_locked(
+                account_id,
+                cur_task,
+                prev_ckpt if isinstance(prev_ckpt, dict) else None,
+            )
+            if (
+                int(cur_task.get("checkpointOffsetBytes", 0)) != cur_offset
+                or int(cur_task.get("percent", 0)) != cur_pct
+            ):
+                cur_task["checkpointOffsetBytes"] = cur_offset
+                cur_task["percent"] = cur_pct
+                rolled_back = True
+        return True, rolled_back
+
     @contextlib.contextmanager
     def _pause_active_account_and_flush_under_lifecycle_lock(self) -> Iterator[bool]:
         pausing_acct: str | None = None
@@ -6479,23 +6522,51 @@ class CloudSyncBackend:
                     self._pausing_accounts.discard(pausing_acct)
 
     def close(self) -> None:
-        self._flush_active_ledger_unlocked()
         self._stop_event.set()
         self._wake_event.set()
         with self._lock:
             self._job_cond.notify_all()
+        flush_ok = self._flush_active_ledger_unlocked(allow_pausing=True)
         cur = threading.current_thread()
         for th in (self._worker_thread, self._scheduler_thread):
             if th is not None and th.is_alive() and th is not cur:
                 th.join(timeout=2.0)
 
-        # One final best-effort attempt for provider-rotated credentials.
+        # One final best-effort attempt for provider-rotated credentials and
+        # confirmed checkpoint persistence (or rollback) if a worker did not
+        # exit within join timeout.
         # If a lifecycle operation is already committing the state, let it finish.
         if self._lifecycle_lock.acquire(blocking=False):
             try:
                 with self._lock:
                     self._flush_all_task_history_locked()
-                    if any(acct.get("tokenPersistPending") for acct in self._state["accounts"].values()):
+                    has_pending_token = any(
+                        acct.get("tokenPersistPending") for acct in self._state["accounts"].values()
+                    )
+                    rolled_back = False
+                    persist_confirmed_progress = False
+                    active_job = getattr(self, "_active_job", None)
+                    if isinstance(active_job, tuple) and len(active_job) == 4:
+                        worker_epoch, account_id, task_id, run_seq = active_job
+                        active_guard = getattr(self, "_active_job_guard", None)
+                        active_guard_key = getattr(self, "_active_job_guard_key", None)
+                        ledger_unflushed = not flush_ok
+                        if active_guard is not None and active_guard_key == (account_id, task_id):
+                            ledger_unflushed = (
+                                ledger_unflushed
+                                or active_guard.has_unflushed_ledger_failure()
+                                or active_guard.has_pending_ledger_changes()
+                            )
+                        matched, rolled_back = self._guard_unconfirmed_shutdown_checkpoint_locked(
+                            worker_epoch,
+                            account_id,
+                            task_id,
+                            run_seq,
+                            ledger_unflushed=ledger_unflushed,
+                        )
+                        if matched and not ledger_unflushed:
+                            persist_confirmed_progress = True
+                    if has_pending_token or rolled_back or persist_confirmed_progress:
                         try:
                             self._persist_locked()
                         except (OSError, SecurityBoundaryError):
@@ -8407,9 +8478,11 @@ class CloudSyncBackend:
         task_id: str,
         run_seq: int,
     ) -> bool:
-        if self._stop_event.is_set():
-            return False
-        if account_id not in self._pausing_accounts and (account_id, task_id) not in self._pausing_tasks:
+        if (
+            not self._stop_event.is_set()
+            and account_id not in self._pausing_accounts
+            and (account_id, task_id) not in self._pausing_tasks
+        ):
             return False
         if worker_epoch != int(self._state["sessionEpoch"]) or self._state.get("activeAccountId") != account_id:
             return False
@@ -9659,23 +9732,22 @@ class CloudSyncBackend:
                     self._active_job = None
                     self._job_cond.notify_all()
                 if dirty_progress and self._stop_event.is_set():
-                    cur_acct = self._state["accounts"].get(account_id)
-                    if (
-                        isinstance(cur_acct, dict)
-                        and worker_epoch == int(self._state["sessionEpoch"])
-                        and self._state.get("activeAccountId") == account_id
-                        and not cur_acct.get("schedulerFrozen")
-                    ):
-                        cur_task = next((t for t in cur_acct.get("tasks", []) if t["id"] == task_id), None)
-                        if (
-                            isinstance(cur_task, dict)
-                            and int(cur_task.get("runSeq", 0)) == run_seq
-                            and cur_task.get("status") == "transferring"
-                        ):
-                            try:
-                                self._persist_locked()
-                            except (OSError, SecurityBoundaryError):
-                                pass
+                    ledger_unflushed = (
+                        job_io_guard.has_unflushed_ledger_failure()
+                        or job_io_guard.has_pending_ledger_changes()
+                    )
+                    matched, _ = self._guard_unconfirmed_shutdown_checkpoint_locked(
+                        worker_epoch,
+                        account_id,
+                        task_id,
+                        run_seq,
+                        ledger_unflushed=ledger_unflushed,
+                    )
+                    if matched:
+                        try:
+                            self._persist_locked()
+                        except (OSError, SecurityBoundaryError):
+                            pass
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
