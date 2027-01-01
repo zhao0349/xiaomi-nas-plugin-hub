@@ -75,7 +75,7 @@ from ..operations import (
     run_streaming_command,
     save_operation_state_snapshot,
 )
-from ..root_approval import PENDING_TTL_SEC as HOST_PRIVILEGE_PENDING_TTL_SEC, RootApprovalStore
+from ..root_approval import PENDING_TTL_SEC, RootApprovalStore
 from ..security import (
     DataPoolSandbox,
     SecurityBoundaryError,
@@ -95,6 +95,8 @@ try:
     from .. import log_utils as _dk_log_utils
 except ImportError:  # pragma: no cover - isolated fallback
     _dk_log_utils = None  # type: ignore[assignment]
+
+HOST_PRIVILEGE_PENDING_TTL_SEC = PENDING_TTL_SEC
 
 
 def _dk_log(level: int, event: str, *, persist: bool = False, **fields: Any) -> None:
@@ -763,7 +765,10 @@ def _parse_yaml_scalar(raw_val: str) -> Any:
                 pos += 1
         return "".join(chars)
 
-    if raw_val.startswith(("&", "*", "!", "|", ">")) or any(c in raw_val for c in ("{", "}", "[", "]")):
+    scalar_syntax_check = re.sub(r"\$\{[A-Za-z_][A-Za-z0-9_]{0,127}(?::?-[^{}$]*)?\}", "", raw_val)
+    if raw_val.startswith(("&", "*", "!", "|", ">")) or any(
+        c in scalar_syntax_check for c in ("{", "}", "[", "]")
+    ):
         raise SecurityBoundaryError(
             "UNSUPPORTED_COMPOSE_SYNTAX",
             "安全审计禁止在 YAML 中混用流式集合、锚点别名、自定义标签或多行块标量；请使用标准缩进 YAML 或纯 JSON",
@@ -1799,6 +1804,306 @@ def _audit_service_environment(
     )
 
 
+COMPOSE_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+COMPOSE_SECRET_KEY_RE = re.compile(
+    r"(?:^|_)(?:PASS|PASSWORD|PASSWD|SECRET|TOKEN|KEY|APIKEY|CREDENTIAL|AUTH|PRIVATE|CERT|COOKIE|DSN)(?:$|_)",
+    re.IGNORECASE,
+)
+MAX_COMPOSE_ENV_ENTRIES = 256
+MAX_COMPOSE_ENV_VALUE_LEN = 8192
+COMPOSE_ACTION_ALLOWED = frozenset({"start", "stop", "restart"})
+
+
+def is_compose_secret_key(key: str) -> bool:
+    return bool(COMPOSE_SECRET_KEY_RE.search(key or ""))
+
+
+def validate_compose_env_map(
+    raw_env: Any,
+    *,
+    existing_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Validate stack-scoped .env entries supplied via dict or [{key, value, keepExisting?}] list."""
+    if raw_env is None:
+        return dict(existing_env or {})
+    clean: dict[str, str] = {}
+    if isinstance(raw_env, dict):
+        items: list[tuple[Any, Any, bool]] = [(k, v, False) for k, v in raw_env.items()]
+    elif isinstance(raw_env, list):
+        items = []
+        for idx, row in enumerate(raw_env):
+            if not isinstance(row, dict):
+                raise SecurityBoundaryError(
+                    "INVALID_COMPOSE_ENV",
+                    f"环境变量列表第 {idx + 1} 项必须为对象",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            items.append((row.get("key"), row.get("value"), bool(row.get("keepExisting"))))
+    else:
+        raise SecurityBoundaryError(
+            "INVALID_COMPOSE_ENV",
+            "env 字段必须为键值对象或变量项列表",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+
+    if len(items) > MAX_COMPOSE_ENV_ENTRIES:
+        raise SecurityBoundaryError(
+            "INVALID_COMPOSE_ENV",
+            f"单个编排栈最多支持 {MAX_COMPOSE_ENV_ENTRIES} 个 .env 环境变量",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+
+    prior = existing_env or {}
+    for raw_key, raw_val, keep_existing in items:
+        if not isinstance(raw_key, str) or not COMPOSE_ENV_KEY_RE.fullmatch(raw_key.strip()):
+            raise SecurityBoundaryError(
+                "INVALID_COMPOSE_ENV",
+                f"非法环境变量名称: {raw_key!r}（仅允许字母/下划线开头及字母/数字/下划线）",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        key = raw_key.strip()
+        if keep_existing and key in prior:
+            val_str = prior[key]
+        else:
+            if raw_val is None:
+                val_str = ""
+            elif isinstance(raw_val, bool):
+                val_str = "true" if raw_val else "false"
+            elif isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+                if isinstance(raw_val, float) and not math.isfinite(raw_val):
+                    raise SecurityBoundaryError(
+                        "INVALID_COMPOSE_ENV",
+                        f"环境变量 {key} 的值必须为有限标量",
+                        int(HTTPStatus.BAD_REQUEST),
+                    )
+                val_str = str(raw_val)
+            elif isinstance(raw_val, str):
+                val_str = raw_val
+            else:
+                raise SecurityBoundaryError(
+                    "INVALID_COMPOSE_ENV",
+                    f"环境变量 {key} 的值必须为字符串或标量",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+        if "\x00" in val_str or "\r" in val_str or "\n" in val_str:
+            raise SecurityBoundaryError(
+                "INVALID_COMPOSE_ENV",
+                f"环境变量 {key} 不允许包含换行符或空字节",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if len(val_str) > MAX_COMPOSE_ENV_VALUE_LEN:
+            raise SecurityBoundaryError(
+                "INVALID_COMPOSE_ENV",
+                f"环境变量 {key} 的长度超出上限（{MAX_COMPOSE_ENV_VALUE_LEN} 字符）",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        clean[key] = val_str
+    return clean
+
+
+def serialize_compose_env(env_map: dict[str, str]) -> bytes:
+    """Serialize stack-scoped .env map to deterministic private KEY=VALUE lines."""
+    lines: list[str] = []
+    for key in sorted(env_map.keys()):
+        val = env_map[key]
+        if (
+            val == ""
+            or val != val.strip()
+            or any(ch in val for ch in ('"', "'", "\\", "#", " ", "\t", "$"))
+        ):
+            encoded = json.dumps(val, ensure_ascii=False)
+        else:
+            encoded = val
+        lines.append(f"{key}={encoded}")
+    return ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+
+
+def parse_compose_env_text(raw_text: str) -> dict[str, str]:
+    """Parse stack-scoped private .env text strictly without consulting host environment."""
+    result: dict[str, str] = {}
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in stripped:
+            continue
+        raw_key, raw_val = stripped.split("=", 1)
+        key = raw_key.strip()
+        if not COMPOSE_ENV_KEY_RE.fullmatch(key):
+            continue
+        val_part = raw_val.strip()
+        if len(val_part) >= 2 and val_part[0] == '"' and val_part[-1] == '"':
+            try:
+                parsed = json.loads(val_part)
+                if isinstance(parsed, str):
+                    val_part = parsed
+            except ValueError:
+                val_part = val_part[1:-1]
+        elif len(val_part) >= 2 and val_part[0] == "'" and val_part[-1] == "'":
+            val_part = val_part[1:-1]
+        if "\x00" in val_part or "\r" in val_part or "\n" in val_part:
+            continue
+        result[key] = val_part
+    return result
+
+
+def read_compose_env_file(env_path: Path) -> dict[str, str]:
+    if env_path.is_symlink():
+        raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈 .env 文件禁止为符号链接")
+    if not env_path.is_file():
+        return {}
+    try:
+        raw = env_path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    return parse_compose_env_text(raw)
+
+
+def format_compose_env_entries(env_map: dict[str, str], *, reveal: bool = False) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for key in sorted(env_map.keys()):
+        val = env_map[key]
+        secret = is_compose_secret_key(key)
+        masked = bool(secret and not reveal)
+        entries.append(
+            {
+                "key": key,
+                "value": "" if masked else val,
+                "secret": secret,
+                "masked": masked,
+            }
+        )
+    return entries
+
+
+def _resolve_compose_string_vars(text: str, env_vars: dict[str, str], path: str) -> str:
+    """Resolve ${VAR}, ${VAR:-default}, ${VAR-default}, and $$ strictly from stack env_vars."""
+    if "$" not in text:
+        return text
+    out: list[str] = []
+    idx = 0
+    length = len(text)
+    while idx < length:
+        ch = text[idx]
+        if ch != "$":
+            out.append(ch)
+            idx += 1
+            continue
+        if idx + 1 >= length:
+            raise SecurityBoundaryError(
+                "COMPOSE_INTERPOLATION_DENIED",
+                f"编排字段 ({path}) 包含未转义的 $ 符号；如需字面量 $ 请使用 $$ 转义",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        nxt = text[idx + 1]
+        if nxt == "$":
+            out.append("$")
+            idx += 2
+            continue
+        if nxt != "{":
+            raise SecurityBoundaryError(
+                "COMPOSE_INTERPOLATION_DENIED",
+                f"编排字段 ({path}) 仅支持 ${{VAR}} 或 ${{VAR:-default}} 形式引用栈内 .env 变量，禁止裸 $VAR 语法",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        close_idx = text.find("}", idx + 2)
+        if close_idx == -1:
+            raise SecurityBoundaryError(
+                "COMPOSE_INTERPOLATION_DENIED",
+                f"编排字段 ({path}) 包含未闭合的变量插值表达式",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        expr = text[idx + 2 : close_idx]
+        if not expr:
+            raise SecurityBoundaryError(
+                "COMPOSE_INTERPOLATION_DENIED",
+                f"编排字段 ({path}) 包含空的变量插值表达式 ${{}}",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if ":-" in expr:
+            var_name, default_val = expr.split(":-", 1)
+            mode = "default_if_empty"
+        elif "-" in expr and not any(op in expr.split("-", 1)[0] for op in (":", "?", "+")):
+            var_name, default_val = expr.split("-", 1)
+            mode = "default_if_unset"
+        else:
+            var_name, default_val = expr, None
+            mode = "required"
+
+        if not COMPOSE_ENV_KEY_RE.fullmatch(var_name):
+            raise SecurityBoundaryError(
+                "COMPOSE_INTERPOLATION_DENIED",
+                f"编排字段 ({path}) 包含不支持或非法的变量插值语法 ${{{expr}}}",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if default_val is not None and "$" in default_val:
+            raise SecurityBoundaryError(
+                "COMPOSE_INTERPOLATION_DENIED",
+                f"编排字段 ({path}) 的默认值中禁止嵌套变量插值",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+
+        if mode == "required":
+            if var_name not in env_vars:
+                raise SecurityBoundaryError(
+                    "COMPOSE_INTERPOLATION_DENIED",
+                    f"编排字段 ({path}) 引用了未定义的变量 ${{{var_name}}}，请在当前编排栈的 .env 变量中配置（禁止读取宿主机环境变量）",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            resolved = env_vars[var_name]
+        elif mode == "default_if_empty":
+            val = env_vars.get(var_name)
+            resolved = val if (val is not None and val != "") else (default_val or "")
+        else:
+            resolved = env_vars[var_name] if var_name in env_vars else (default_val or "")
+
+        out.append(resolved)
+        idx = close_idx + 1
+    return "".join(out)
+
+
+def _resolve_compose_env_interpolation(
+    node: Any,
+    env_vars: dict[str, str],
+    path: str = "$",
+    depth: int = 0,
+) -> Any:
+    """Recursively resolve ${VAR} and ${VAR:-default} strictly against stack env_vars before auditing."""
+    if depth > 64 or (isinstance(node, float) and not math.isfinite(node)):
+        raise SecurityBoundaryError("INVALID_COMPOSE_YAML", "Compose 超出嵌套上限或含有非有限数值", 400)
+    if isinstance(node, str):
+        return _resolve_compose_string_vars(node, env_vars, path)
+    if isinstance(node, list):
+        return [
+            _resolve_compose_env_interpolation(item, env_vars, f"{path}[{idx}]", depth + 1)
+            for idx, item in enumerate(node)
+        ]
+    if isinstance(node, dict):
+        resolved_dict: dict[Any, Any] = {}
+        for key, val in node.items():
+            key_str = str(key)
+            resolved_key = _resolve_compose_string_vars(key_str, env_vars, f"{path}.<key>")
+            resolved_dict[resolved_key] = _resolve_compose_env_interpolation(
+                val, env_vars, f"{path}.{resolved_key}", depth + 1
+            )
+        return resolved_dict
+    return node
+
+
+def _escape_compose_dollars(node: Any) -> Any:
+    """Escape literal '$' as '$$' in canonical compose.yaml so Docker Compose CLI never reads host env."""
+    if isinstance(node, str):
+        return node.replace("$", "$$") if "$" in node else node
+    if isinstance(node, list):
+        return [_escape_compose_dollars(item) for item in node]
+    if isinstance(node, dict):
+        return {
+            (k.replace("$", "$$") if isinstance(k, str) and "$" in k else k): _escape_compose_dollars(v)
+            for k, v in node.items()
+        }
+    return node
+
+
 def _reject_compose_interpolation(node: Any, path: str = "$", depth: int = 0) -> None:
     """Reject unescaped Docker Compose `$VAR` / `${...}` interpolation while allowing `$$` literal escapes."""
     if depth > 64 or (isinstance(node, float) and not math.isfinite(node)):
@@ -2329,10 +2634,14 @@ def audit_and_rewrite_compose_yaml(
     allow_host_privilege: bool = False,
     out_host_privilege_findings: list[dict[str, Any]] | None = None,
     targets_include_protected_container: Callable[[list[str]], bool] | None = None,
+    env_vars: dict[str, str] | None = None,
 ) -> str:
     """Parse Compose YAML/JSON into an AST, enforce host boundaries, and emit canonical JSON."""
     doc = parse_compose_document(yaml_text)
-    _reject_compose_interpolation(doc)
+    if env_vars is not None:
+        doc = _resolve_compose_env_interpolation(doc, env_vars)
+    else:
+        _reject_compose_interpolation(doc)
 
     unexpected_top = set(doc.keys()) - ALLOWED_COMPOSE_TOP_KEYS
     if unexpected_top:
@@ -2660,7 +2969,8 @@ def audit_and_rewrite_compose_yaml(
             sandbox.ensure_host_dir(logical_dir, validate_new_segments=False)
 
     sanitized_doc["services"] = clean_services
-    return json.dumps(sanitized_doc, ensure_ascii=False, indent=2) + "\n"
+    output_doc = _escape_compose_dollars(sanitized_doc) if env_vars is not None else sanitized_doc
+    return json.dumps(output_doc, ensure_ascii=False, indent=2) + "\n"
 
 
 _DOCKER_TS_RE = re.compile(
@@ -3573,6 +3883,8 @@ class DockerCtlBackend:
         "container_upgrade": "docker-container-upgrade-operation-card",
         "compose_engine_install": "docker-compose-engine-operation-card",
         "compose_up": "docker-compose-up-operation-card",
+        "compose_pull": "docker-compose-pull-operation-card",
+        "compose_down": "docker-compose-down-operation-card",
     }
 
     def _report_operation_notification(self, op_view: dict[str, Any] | None) -> None:
@@ -3611,6 +3923,10 @@ class DockerCtlBackend:
             return "docker:compose-engine", "安装受管 Compose 引擎", "校验下载地址与目录"
         if kind == "compose_up":
             return f"docker:compose:{target}", f"部署 Compose 栈 {target}", "校验 Compose 配置"
+        if kind == "compose_pull":
+            return f"docker:compose:{target}", f"拉取并更新 Compose 栈 {target}", "校验 Compose 配置"
+        if kind == "compose_down":
+            return f"docker:compose:{target}", f"清理 Compose 栈 {target}", "准备停止并清理容器与网络"
         return f"docker:{kind}:{target}", target or kind, "准备执行"
 
     @staticmethod
@@ -4239,10 +4555,74 @@ class DockerCtlBackend:
             images.sort(key=lambda x: x["createdAtMs"], reverse=True)
         return images
 
-    def list_compose_stacks(self) -> list[dict[str, Any]]:
+    @staticmethod
+    def _summarize_stack_containers(
+        stack_name: str,
+        containers_snapshot: list[dict[str, Any]],
+    ) -> tuple[str, int, int, list[dict[str, Any]]]:
+        target_key = stack_name.strip().lower()
+        linked: list[dict[str, Any]] = []
+        running_count = 0
+        for item in containers_snapshot:
+            if not isinstance(item, dict):
+                continue
+            proj = str(item.get("composeProject") or "").strip().lower()
+            if proj != target_key:
+                continue
+            state = str(item.get("state") or "exited").strip().lower()
+            if state == "running":
+                running_count += 1
+            linked.append(
+                {
+                    "id": str(item.get("id") or ""),
+                    "name": str(item.get("name") or ""),
+                    "image": str(item.get("image") or ""),
+                    "state": state,
+                    "statusText": str(item.get("statusText") or item.get("status") or ""),
+                    "ports": str(item.get("ports") or "-"),
+                }
+            )
+        total_count = len(linked)
+        if total_count == 0:
+            status = "empty"
+        elif running_count == total_count:
+            status = "running"
+        elif running_count > 0:
+            status = "partial"
+        else:
+            status = "stopped"
+        return status, running_count, total_count, linked
+
+    @staticmethod
+    def _count_compose_services(compose_file: Path) -> int:
+        try:
+            raw = compose_file.read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("services"), dict):
+                return len(parsed["services"])
+        except (OSError, ValueError):
+            pass
+        return 0
+
+    def _safe_containers_snapshot(
+        self,
+        containers_snapshot: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        if containers_snapshot is not None:
+            return containers_snapshot
+        try:
+            return self.list_containers()
+        except Exception:
+            return []
+
+    def list_compose_stacks(
+        self,
+        containers_snapshot: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         stacks: list[dict[str, Any]] = []
         if not self.compose_dir.is_dir():
             return stacks
+        live_containers = self._safe_containers_snapshot(containers_snapshot)
         for child in sorted(self.compose_dir.iterdir(), key=lambda p: p.name):
             with self._get_stack_meta_lock(child.name):
                 try:
@@ -4251,15 +4631,32 @@ class DockerCtlBackend:
                     yml = child / "compose.yaml"
                     candidate_yml = child / "compose.candidate.yaml"
                     uncommitted = child / ".uncommitted"
+                    env_file = child / ".env"
                     if (
                         yml.is_file()
                         and not yml.is_symlink()
                         and not uncommitted.exists()
                         and not uncommitted.is_symlink()
                     ):
+                        status, running_count, total_count, linked = self._summarize_stack_containers(
+                            child.name, live_containers
+                        )
+                        env_count = 0
+                        if env_file.is_file() and not env_file.is_symlink():
+                            try:
+                                env_count = len(read_compose_env_file(env_file))
+                            except SecurityBoundaryError:
+                                env_count = 0
                         entry: dict[str, Any] = {
                             "name": child.name,
                             "updatedAt": int(yml.stat().st_mtime),
+                            "status": status,
+                            "serviceCount": self._count_compose_services(yml),
+                            "runningCount": running_count,
+                            "totalCount": total_count,
+                            "hasEnv": env_count > 0,
+                            "envCount": env_count,
+                            "containers": linked,
                         }
                         if candidate_yml.is_file() and not candidate_yml.is_symlink():
                             entry["pendingUpdate"] = True
@@ -5264,7 +5661,7 @@ class DockerCtlBackend:
             container_inspect=container_inspect,
             pre_inspected_inventory={"volume": volumes_raw, "network": networks_raw},
         )
-        stacks = self.list_compose_stacks()
+        stacks = self.list_compose_stacks(containers_snapshot=containers)
         return {
             "ok": True,
             "containers": containers,
@@ -5484,14 +5881,76 @@ class DockerCtlBackend:
         finally:
             self.invalidate_overview_cache()
 
-    def get_container_logs(self, *, container_id: str, tail: int = 200) -> dict[str, Any]:
+    _LOG_SINCE_UNIX_RE = re.compile(r"^\d{1,12}(?:\.\d{1,9})?$")
+    _LOG_SINCE_ISO_RE = re.compile(
+        r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})?$"
+    )
+    _LOG_SINCE_DURATION_RE = re.compile(r"^(?:\d+(?:ms|s|m|h))+$")
+
+    @classmethod
+    def _validate_log_since(cls, since: str | None) -> str | None:
+        if since is None:
+            return None
+        cleaned = str(since).strip()
+        if not cleaned:
+            return None
+        if cleaned.startswith("-") or len(cleaned) > 64:
+            raise SecurityBoundaryError(
+                "INVALID_SINCE",
+                "since 参数格式无效，不允许以短横线开头或超过长度限制",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if cls._LOG_SINCE_UNIX_RE.match(cleaned) or cls._LOG_SINCE_DURATION_RE.match(cleaned):
+            return cleaned
+        if cls._LOG_SINCE_ISO_RE.match(cleaned):
+            try:
+                # Truncate fractional seconds to 6 digits for Python <3.11 compatibility if needed
+                iso_candidate = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+                iso_candidate = re.sub(r"(\.\d{6})\d+", r"\1", iso_candidate)
+                datetime.datetime.fromisoformat(iso_candidate)
+            except ValueError as exc:
+                raise SecurityBoundaryError(
+                    "INVALID_SINCE",
+                    "since 参数不是有效的时间值",
+                    int(HTTPStatus.BAD_REQUEST),
+                ) from exc
+            return cleaned
+        raise SecurityBoundaryError(
+            "INVALID_SINCE",
+            "since 参数仅支持 RFC3339 时间、Unix 时间戳或相对时长（如 10m）",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+
+    def get_container_logs(
+        self,
+        *,
+        container_id: str,
+        tail: int = 200,
+        timestamps: bool = False,
+        since: str | None = None,
+    ) -> dict[str, Any]:
         target = self._validate_container_ref(container_id)
         bounded_tail = max(1, min(500, int(tail)))
-        rc, out, err = self.cmd_runner([self.docker_bin, "logs", "--tail", str(bounded_tail), target], 10.0)
+        cleaned_since = self._validate_log_since(since)
+        cmd = [self.docker_bin, "logs", "--tail", str(bounded_tail)]
+        if timestamps:
+            cmd.append("--timestamps")
+        if cleaned_since is not None:
+            cmd.extend(["--since", cleaned_since])
+        cmd.append(target)
+        fetched_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rc, out, err = self.cmd_runner(cmd, 10.0)
         if rc != 0:
             raise classify_docker_cli_error(err)
         combined = (out + ("\n" + err if err else "")).strip()
-        return {"ok": True, "containerId": target, "logs": combined[-65536:]}
+        truncated = len(combined) > 65536
+        return {
+            "ok": True,
+            "containerId": target,
+            "logs": combined[-65536:],
+            "truncated": truncated,
+            "fetchedAt": fetched_at,
+        }
 
     def _pull_docker_image_with_progress(
         self,
@@ -5874,16 +6333,57 @@ class DockerCtlBackend:
                     )
 
     @staticmethod
+    def _validate_stack_name(stack_name: str) -> str:
+        cleaned_stack = (stack_name or "").strip().lower()
+        if not STACK_NAME_RE.fullmatch(cleaned_stack):
+            raise SecurityBoundaryError(
+                "INVALID_STACK_NAME",
+                "Compose 编排栈名称仅允许小写字母、数字、连字符和下划线（2~64 字符）",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        return cleaned_stack
+
+    def _load_existing_stack_env(self, stack_name: str) -> dict[str, str]:
+        stack_path = self.compose_dir / stack_name
+        if not stack_path.is_dir() or stack_path.is_symlink():
+            return {}
+        return read_compose_env_file(stack_path / ".env")
+
+    def _require_compose_engine(self) -> tuple[dict[str, Any], list[str], bool]:
+        self._invalidate_compose_probe_cache()
+        engine_payload, compose_cmd_prefix, native_probe_err = self._probe_compose_engine()
+        if compose_cmd_prefix is None:
+            if engine_payload.get("managedInstalled") and not engine_payload.get("managedTrusted", True):
+                raise SecurityBoundaryError(
+                    "COMPOSE_ENGINE_UNTRUSTED",
+                    str(
+                        engine_payload.get("managedUntrustedReason")
+                        or "当前受管 Compose 二进制未通过可信摘要校验，已禁止执行编排操作"
+                    ),
+                    int(HTTPStatus.FORBIDDEN),
+                )
+            classified = classify_docker_cli_error(native_probe_err, "__UNCLASSIFIED__")
+            if classified.code != "__UNCLASSIFIED__":
+                raise classified
+            raise SecurityBoundaryError(
+                "COMPOSE_ENGINE_MISSING",
+                "当前设备未检测到可用的 Docker Compose 引擎，请先在「Compose 编排」页安装受管 Compose 引擎后再操作。",
+                int(HTTPStatus.CONFLICT),
+            )
+        return engine_payload, compose_cmd_prefix, engine_payload["source"] == "managed_binary"
+
+    @staticmethod
     def _build_compose_confirm_error(
         *,
         stack_name: str,
         findings: list[dict[str, Any]],
+        action_kind: str = "compose_up",
     ) -> HostPrivilegeConfirmationRequired:
         return HostPrivilegeConfirmationRequired(
-            f"Compose 编排栈 {stack_name} 使用了超出普通模式边界的宿主级能力，请核对风险清单并明确确认后再部署",
+            f"Compose 编排栈 {stack_name} 使用了超出普通模式边界的宿主级能力，请核对风险清单并明确确认后再继续",
             findings=findings,
             warning=HOST_PRIVILEGE_BOUNDARY_WARNING,
-            action_kind="compose_up",
+            action_kind=action_kind,
             extra={"stackName": stack_name},
         )
 
@@ -5893,10 +6393,13 @@ class DockerCtlBackend:
         stack_name: str,
         yaml_text: str,
         confirm_host_privilege: bool,
+        env_vars: dict[str, str] | None = None,
+        action_kind: str = "compose_up",
     ) -> tuple[str, list[str], list[dict[str, Any]], bool]:
         allow_priv = self.is_host_privilege_enabled()
         pending_host_dirs: list[str] = []
         findings: list[dict[str, Any]] = []
+        resolved_env = {} if env_vars is None else dict(env_vars)
         try:
             safe_yaml = audit_and_rewrite_compose_yaml(
                 yaml_text,
@@ -5907,13 +6410,18 @@ class DockerCtlBackend:
                 allow_host_privilege=allow_priv,
                 out_host_privilege_findings=findings,
                 targets_include_protected_container=self._targets_include_protected_container,
+                env_vars=resolved_env,
             )
         except SecurityBoundaryError as exc:
             _dk_log(logging.WARNING, "compose_audit_rejected", stack=stack_name, error_code=exc.code)
             raise
         if findings and not confirm_host_privilege:
             _dk_log(logging.WARNING, "compose_audit_rejected", stack=stack_name, error_code="HOST_PRIVILEGE_CONFIRM_REQUIRED")
-            raise self._build_compose_confirm_error(stack_name=stack_name, findings=findings)
+            raise self._build_compose_confirm_error(
+                stack_name=stack_name,
+                findings=findings,
+                action_kind=action_kind,
+            )
         return safe_yaml, pending_host_dirs, findings, allow_priv
 
     def deploy_compose_stack(
@@ -5921,18 +6429,16 @@ class DockerCtlBackend:
         *,
         stack_name: str,
         yaml_text: str,
+        env_vars: Any = None,
         confirm_host_privilege: bool = False,
         _operation_id: str | None = None,
         _semaphore_held: bool = False,
         _preaudited: tuple[str, list[str], list[dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
-        cleaned_stack = (stack_name or "").strip().lower()
-        if not STACK_NAME_RE.fullmatch(cleaned_stack):
-            raise SecurityBoundaryError(
-                "INVALID_STACK_NAME",
-                "Compose 编排栈名称仅允许小写字母、数字、连字符和下划线（2~64 字符）",
-                int(HTTPStatus.BAD_REQUEST),
-            )
+        cleaned_stack = self._validate_stack_name(stack_name)
+        existing_env = self._load_existing_stack_env(cleaned_stack)
+        resolved_env = validate_compose_env_map(env_vars, existing_env=existing_env)
+
         pre_safe: str | None = None
         pre_pending: list[str] = []
         pre_findings: list[dict[str, Any]] = []
@@ -5946,14 +6452,17 @@ class DockerCtlBackend:
                 stack_name=cleaned_stack,
                 yaml_text=yaml_text,
                 confirm_host_privilege=confirm_host_privilege,
+                env_vars=resolved_env,
             )
 
         with self._get_stack_lock(cleaned_stack):
             if not _semaphore_held and not self._pull_semaphore.acquire(timeout=0.01):
-                active_view = self._find_active_operation(kinds=("pull_image", "compose_up", "container_upgrade"))
+                active_view = self._find_active_operation(
+                    kinds=("pull_image", "compose_up", "compose_pull", "compose_down", "container_upgrade")
+                )
                 raise OperationConflictError(
                     "PULL_IN_PROGRESS",
-                    "当前已有镜像拉取、容器升级或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                    "当前已有镜像拉取、容器升级或编排任务正在占用网络与存储带宽，请等待其完成后再试",
                     int(HTTPStatus.TOO_MANY_REQUESTS),
                     active_operation=active_view,
                 )
@@ -5991,6 +6500,7 @@ class DockerCtlBackend:
                             stack_name=cleaned_stack,
                             yaml_text=yaml_text,
                             confirm_host_privilege=confirm_host_privilege,
+                            env_vars=resolved_env,
                         )
                     )
 
@@ -6005,9 +6515,15 @@ class DockerCtlBackend:
                 stack_existed_before = stack_path.exists() or stack_path.is_symlink()
                 stack_dir: Path | None = None
                 compose_file = stack_path / "compose.yaml"
+                source_file = stack_path / "compose.source.yaml"
+                env_file = stack_path / ".env"
                 candidate_file = stack_path / "compose.candidate.yaml"
+                source_candidate_file = stack_path / "compose.source.candidate.yaml"
+                env_candidate_file = stack_path / ".env.candidate"
                 uncommitted_marker = stack_path / ".uncommitted"
                 attempt_file: Path | None = None
+                source_attempt_file: Path | None = None
+                env_attempt_file: Path | None = None
                 had_prior_candidate = False
                 had_prior_uncommitted = False
                 is_committed_prior = False
@@ -6015,13 +6531,17 @@ class DockerCtlBackend:
 
                 def _rollback_compose() -> None:
                     if stack_dir is not None:
-                        if attempt_file is not None and not attempt_file.is_symlink():
-                            attempt_file.unlink(missing_ok=True)
-                        if not had_prior_candidate and not candidate_file.is_symlink():
-                            candidate_file.unlink(missing_ok=True)
+                        for af in (attempt_file, source_attempt_file, env_attempt_file):
+                            if af is not None and not af.is_symlink():
+                                af.unlink(missing_ok=True)
+                        if not had_prior_candidate:
+                            for cf in (candidate_file, source_candidate_file, env_candidate_file):
+                                if not cf.is_symlink():
+                                    cf.unlink(missing_ok=True)
                         if not is_committed_prior:
-                            if not compose_file.is_symlink():
-                                compose_file.unlink(missing_ok=True)
+                            for committed_f in (compose_file, source_file, env_file):
+                                if not committed_f.is_symlink():
+                                    committed_f.unlink(missing_ok=True)
                             if not had_prior_uncommitted and not uncommitted_marker.is_symlink():
                                 uncommitted_marker.unlink(missing_ok=True)
                             if not stack_existed_before or not any(stack_dir.iterdir()):
@@ -6055,9 +6575,24 @@ class DockerCtlBackend:
 
                         stack_dir = ensure_private_dir(stack_path, mode=0o700)
                         compose_file = stack_dir / "compose.yaml"
+                        source_file = stack_dir / "compose.source.yaml"
+                        env_file = stack_dir / ".env"
                         candidate_file = stack_dir / "compose.candidate.yaml"
+                        source_candidate_file = stack_dir / "compose.source.candidate.yaml"
+                        env_candidate_file = stack_dir / ".env.candidate"
                         uncommitted_marker = stack_dir / ".uncommitted"
-                        if compose_file.is_symlink() or candidate_file.is_symlink() or uncommitted_marker.is_symlink():
+                        if any(
+                            p.is_symlink()
+                            for p in (
+                                compose_file,
+                                source_file,
+                                env_file,
+                                candidate_file,
+                                source_candidate_file,
+                                env_candidate_file,
+                                uncommitted_marker,
+                            )
+                        ):
                             raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
                         had_prior_candidate = candidate_file.exists()
                         had_prior_uncommitted = uncommitted_marker.exists()
@@ -6066,35 +6601,35 @@ class DockerCtlBackend:
                             atomic_write_private_bytes(uncommitted_marker, b"pending\n", mode=0o600)
 
                         if had_prior_candidate:
-                            attempt_file = stack_dir / f".compose.attempt.{secrets.token_hex(6)}.yaml"
-                            if attempt_file.is_symlink():
+                            token = secrets.token_hex(6)
+                            attempt_file = stack_dir / f".compose.attempt.{token}.yaml"
+                            source_attempt_file = stack_dir / f".compose.source.attempt.{token}.yaml"
+                            env_attempt_file = stack_dir / f".env.attempt.{token}"
+                            if any(p.is_symlink() for p in (attempt_file, source_attempt_file, env_attempt_file)):
                                 raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
                         else:
                             attempt_file = candidate_file
+                            source_attempt_file = source_candidate_file
+                            env_attempt_file = env_candidate_file
 
                         atomic_write_private_bytes(attempt_file, safe_yaml.encode("utf-8"), mode=0o600)
-
-                    self._invalidate_compose_probe_cache()
-                    engine_payload, compose_cmd_prefix, native_probe_err = self._probe_compose_engine()
-                    if compose_cmd_prefix is None:
-                        if engine_payload.get("managedInstalled") and not engine_payload.get("managedTrusted", True):
-                            raise SecurityBoundaryError(
-                                "COMPOSE_ENGINE_UNTRUSTED",
-                                str(
-                                    engine_payload.get("managedUntrustedReason")
-                                    or "当前受管 Compose 二进制未通过可信摘要校验，已禁止执行编排部署"
-                                ),
-                                int(HTTPStatus.FORBIDDEN),
-                            )
-                        classified = classify_docker_cli_error(native_probe_err, "__UNCLASSIFIED__")
-                        if classified.code != "__UNCLASSIFIED__":
-                            raise classified
-                        raise SecurityBoundaryError(
-                            "COMPOSE_ENGINE_MISSING",
-                            "当前设备未检测到可用的 Docker Compose 引擎，请先在「Compose 编排」页安装受管 Compose 引擎后再部署。",
-                            int(HTTPStatus.CONFLICT),
+                        atomic_write_private_bytes(
+                            source_attempt_file,
+                            (yaml_text if yaml_text.endswith("\n") else yaml_text + "\n").encode("utf-8"),
+                            mode=0o600,
                         )
-                    managed_engine = engine_payload["source"] == "managed_binary"
+                        if resolved_env:
+                            atomic_write_private_bytes(
+                                env_attempt_file,
+                                serialize_compose_env(resolved_env),
+                                mode=0o600,
+                            )
+                        else:
+                            if not env_attempt_file.is_symlink():
+                                env_attempt_file.unlink(missing_ok=True)
+                            env_attempt_file = None
+
+                    _, compose_cmd_prefix, managed_engine = self._require_compose_engine()
                     with self._compose_engine_lock if managed_engine else nullcontext():
                         if managed_engine:
                             trusted, _, reason, _, _ = self._verify_managed_compose_binary()
@@ -6105,12 +6640,14 @@ class DockerCtlBackend:
                                 raise SecurityBoundaryError(
                                     "HOST_PRIVILEGE_REQUIRED", "部署前宿主级权限已撤销", 403,
                                 )
-                            # Ordinary stacks can proceed only after rechecking both
-                            # syntax and live named-volume ownership without exceptions.
                             audit_and_rewrite_compose_yaml(
-                                yaml_text, self.sandbox, stack_name=cleaned_stack,
-                                create_host_dirs=False, allow_host_privilege=False,
+                                yaml_text,
+                                self.sandbox,
+                                stack_name=cleaned_stack,
+                                create_host_dirs=False,
+                                allow_host_privilege=False,
                                 targets_include_protected_container=self._targets_include_protected_container,
+                                env_vars=resolved_env,
                             )
                             self._verify_compose_volume_ownership(cleaned_stack, json.loads(safe_yaml))
                         self._update_operation_progress(
@@ -6135,22 +6672,53 @@ class DockerCtlBackend:
                         compose_up_succeeded = True
                         try:
                             os.replace(attempt_file, compose_file)
+                            if source_attempt_file is not None and source_attempt_file.is_file():
+                                os.replace(source_attempt_file, source_file)
+                            if env_attempt_file is not None and env_attempt_file.is_file():
+                                os.replace(env_attempt_file, env_file)
+                            elif not resolved_env and not env_file.is_symlink():
+                                env_file.unlink(missing_ok=True)
                             if os.name == "nt":
-                                try:
-                                    os.chmod(compose_file, 0o600)
-                                except OSError:
-                                    pass
-                            if attempt_file != candidate_file and not candidate_file.is_symlink():
-                                candidate_file.unlink(missing_ok=True)
+                                for f_perm in (compose_file, source_file, env_file):
+                                    if f_perm.is_file():
+                                        try:
+                                            os.chmod(f_perm, 0o600)
+                                        except OSError:
+                                            pass
+                            if attempt_file != candidate_file:
+                                for cf in (candidate_file, source_candidate_file, env_candidate_file):
+                                    if not cf.is_symlink():
+                                        cf.unlink(missing_ok=True)
                             if not uncommitted_marker.is_symlink():
                                 uncommitted_marker.unlink(missing_ok=True)
-                            for stale_attempt in stack_dir.glob(".compose.attempt.*.yaml"):
-                                if not stale_attempt.is_symlink():
-                                    stale_attempt.unlink(missing_ok=True)
+                            for pattern in (".compose.attempt.*.yaml", ".compose.source.attempt.*.yaml", ".env.attempt.*"):
+                                for stale in stack_dir.glob(pattern):
+                                    if not stale.is_symlink():
+                                        stale.unlink(missing_ok=True)
                         except OSError as exc:
                             if attempt_file != candidate_file and attempt_file.is_file() and not candidate_file.is_symlink():
                                 try:
                                     os.replace(attempt_file, candidate_file)
+                                except OSError:
+                                    pass
+                            if (
+                                source_attempt_file is not None
+                                and source_attempt_file != source_candidate_file
+                                and source_attempt_file.is_file()
+                                and not source_candidate_file.is_symlink()
+                            ):
+                                try:
+                                    os.replace(source_attempt_file, source_candidate_file)
+                                except OSError:
+                                    pass
+                            if (
+                                env_attempt_file is not None
+                                and env_attempt_file != env_candidate_file
+                                and env_attempt_file.is_file()
+                                and not env_candidate_file.is_symlink()
+                            ):
+                                try:
+                                    os.replace(env_attempt_file, env_candidate_file)
                                 except OSError:
                                     pass
                             raise SecurityBoundaryError(
@@ -6208,26 +6776,26 @@ class DockerCtlBackend:
         *,
         stack_name: str,
         yaml_text: str,
+        env_vars: Any = None,
         confirm_host_privilege: bool = False,
         wait_timeout_sec: float | None = None,
     ) -> tuple[int, dict[str, Any]]:
-        cleaned_stack = (stack_name or "").strip().lower()
-        if not STACK_NAME_RE.fullmatch(cleaned_stack):
-            raise SecurityBoundaryError(
-                "INVALID_STACK_NAME",
-                "Compose 编排栈名称仅允许小写字母、数字、连字符和下划线（2~64 字符）",
-                int(HTTPStatus.BAD_REQUEST),
-            )
+        cleaned_stack = self._validate_stack_name(stack_name)
+        existing_env = self._load_existing_stack_env(cleaned_stack)
+        resolved_env = validate_compose_env_map(env_vars, existing_env=existing_env)
         safe_yaml, pending_host_dirs, findings, allow_priv = self._audit_compose_for_deploy(
             stack_name=cleaned_stack,
             yaml_text=yaml_text,
             confirm_host_privilege=confirm_host_privilege,
+            env_vars=resolved_env,
         )
         if not self._pull_semaphore.acquire(timeout=0.01):
-            active_view = self._find_active_operation(kinds=("pull_image", "compose_up", "container_upgrade"))
+            active_view = self._find_active_operation(
+                kinds=("pull_image", "compose_up", "compose_pull", "compose_down", "container_upgrade")
+            )
             raise OperationConflictError(
                 "PULL_IN_PROGRESS",
-                "当前已有镜像拉取、容器升级或编排部署任务正在占用网络与存储带宽，请等待其完成后再试",
+                "当前已有镜像拉取、容器升级或编排任务正在占用网络与存储带宽，请等待其完成后再试",
                 int(HTTPStatus.TOO_MANY_REQUESTS),
                 active_operation=active_view,
             )
@@ -6239,10 +6807,562 @@ class DockerCtlBackend:
             runner_fn=lambda op_id: self.deploy_compose_stack(
                 stack_name=cleaned_stack,
                 yaml_text=yaml_text,
+                env_vars=resolved_env,
                 confirm_host_privilege=confirm_host_privilege,
                 _operation_id=op_id,
                 _semaphore_held=True,
                 _preaudited=(safe_yaml, pending_host_dirs, findings, allow_priv),
+            ),
+        )
+
+    def get_compose_stack(
+        self,
+        *,
+        stack_name: str,
+        reveal_env: bool = False,
+    ) -> dict[str, Any]:
+        cleaned_stack = self._validate_stack_name(stack_name)
+        stack_dir = self.compose_dir / cleaned_stack
+        with self._get_stack_meta_lock(cleaned_stack):
+            if stack_dir.is_symlink():
+                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
+            compose_file = stack_dir / "compose.yaml"
+            source_file = stack_dir / "compose.source.yaml"
+            candidate_file = stack_dir / "compose.candidate.yaml"
+            source_candidate_file = stack_dir / "compose.source.candidate.yaml"
+            env_file = stack_dir / ".env"
+            uncommitted_marker = stack_dir / ".uncommitted"
+            if any(
+                p.is_symlink()
+                for p in (
+                    compose_file,
+                    source_file,
+                    candidate_file,
+                    source_candidate_file,
+                    env_file,
+                    uncommitted_marker,
+                )
+            ):
+                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
+            if not stack_dir.is_dir() or not compose_file.is_file() or uncommitted_marker.exists():
+                raise SecurityBoundaryError(
+                    "COMPOSE_STACK_NOT_FOUND",
+                    f"未找到已提交的 Compose 编排栈：{cleaned_stack}",
+                    int(HTTPStatus.NOT_FOUND),
+                )
+            has_source = source_file.is_file()
+            yaml_content = (source_file if has_source else compose_file).read_text(encoding="utf-8")
+            pending_update = candidate_file.is_file()
+            candidate_yaml: str | None = None
+            if pending_update:
+                cand_src = source_candidate_file if source_candidate_file.is_file() else candidate_file
+                try:
+                    candidate_yaml = cand_src.read_text(encoding="utf-8")
+                except OSError:
+                    candidate_yaml = None
+            env_map = read_compose_env_file(env_file) if env_file.is_file() else {}
+            updated_at = int(compose_file.stat().st_mtime)
+            service_count = self._count_compose_services(compose_file)
+
+        live_containers = self._safe_containers_snapshot()
+        status, running_count, total_count, linked = self._summarize_stack_containers(cleaned_stack, live_containers)
+        stack_summary: dict[str, Any] = {
+            "name": cleaned_stack,
+            "updatedAt": updated_at,
+            "status": status,
+            "serviceCount": service_count,
+            "runningCount": running_count,
+            "totalCount": total_count,
+            "hasEnv": len(env_map) > 0,
+            "envCount": len(env_map),
+            "containers": linked,
+        }
+        if pending_update:
+            stack_summary["pendingUpdate"] = True
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "stack": stack_summary,
+            "yaml": yaml_content,
+            "hasSourceYaml": has_source,
+            "pendingUpdate": pending_update,
+            "env": format_compose_env_entries(env_map, reveal=reveal_env),
+        }
+        if candidate_yaml is not None:
+            payload["candidateYaml"] = candidate_yaml
+        return payload
+
+    def compose_stack_action(
+        self,
+        *,
+        stack_name: str,
+        action: str,
+    ) -> dict[str, Any]:
+        cleaned_stack = self._validate_stack_name(stack_name)
+        cleaned_action = (action or "").strip().lower()
+        if cleaned_action not in COMPOSE_ACTION_ALLOWED:
+            raise SecurityBoundaryError(
+                "INVALID_COMPOSE_ACTION",
+                "Compose 操作仅支持 start、stop 或 restart",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        with self._get_stack_lock(cleaned_stack):
+            stack_dir = self.compose_dir / cleaned_stack
+            compose_file = stack_dir / "compose.yaml"
+            uncommitted_marker = stack_dir / ".uncommitted"
+            if stack_dir.is_symlink() or compose_file.is_symlink() or uncommitted_marker.is_symlink():
+                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
+            if not stack_dir.is_dir() or not compose_file.is_file() or uncommitted_marker.exists():
+                raise SecurityBoundaryError(
+                    "COMPOSE_STACK_NOT_FOUND",
+                    f"未找到已提交的 Compose 编排栈：{cleaned_stack}",
+                    int(HTTPStatus.NOT_FOUND),
+                )
+            _, compose_cmd_prefix, managed_engine = self._require_compose_engine()
+            with self._compose_engine_lock if managed_engine else nullcontext():
+                if managed_engine:
+                    trusted, _, reason, _, _ = self._verify_managed_compose_binary()
+                    if not trusted:
+                        raise SecurityBoundaryError("COMPOSE_ENGINE_UNTRUSTED", reason, int(HTTPStatus.FORBIDDEN))
+                rc, _, err = self.cmd_runner(
+                    [*compose_cmd_prefix, "-f", str(compose_file), "-p", cleaned_stack, cleaned_action],
+                    90.0,
+                )
+            if rc != 0:
+                raise classify_docker_cli_error(err, "COMPOSE_ACTION_FAILED")
+            self.invalidate_overview_cache()
+        containers = self._safe_containers_snapshot()
+        stacks = self.list_compose_stacks(containers_snapshot=containers)
+        _dk_log(logging.INFO, "compose_action_ok", stack=cleaned_stack, action=cleaned_action, persist=True)
+        return {
+            "ok": True,
+            "stackName": cleaned_stack,
+            "action": cleaned_action,
+            "composeStacks": stacks,
+            "containers": containers,
+        }
+
+    def _read_saved_stack_inputs(self, cleaned_stack: str) -> tuple[str, dict[str, str]]:
+        stack_dir = self.compose_dir / cleaned_stack
+        with self._get_stack_meta_lock(cleaned_stack):
+            compose_file = stack_dir / "compose.yaml"
+            source_file = stack_dir / "compose.source.yaml"
+            env_file = stack_dir / ".env"
+            uncommitted_marker = stack_dir / ".uncommitted"
+            if any(p.is_symlink() for p in (stack_dir, compose_file, source_file, env_file, uncommitted_marker)):
+                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
+            if not stack_dir.is_dir() or not compose_file.is_file() or uncommitted_marker.exists():
+                raise SecurityBoundaryError(
+                    "COMPOSE_STACK_NOT_FOUND",
+                    f"未找到已提交的 Compose 编排栈：{cleaned_stack}",
+                    int(HTTPStatus.NOT_FOUND),
+                )
+            yaml_text = (source_file if source_file.is_file() else compose_file).read_text(encoding="utf-8")
+            env_map = read_compose_env_file(env_file) if env_file.is_file() else {}
+            return yaml_text, env_map
+
+    def pull_compose_stack(
+        self,
+        *,
+        stack_name: str,
+        confirm_host_privilege: bool = False,
+        _operation_id: str | None = None,
+        _semaphore_held: bool = False,
+        _preaudited: tuple[str, list[str], list[dict[str, Any]], bool, str, dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        cleaned_stack = self._validate_stack_name(stack_name)
+        if _preaudited is not None:
+            pre_safe, raw_pending, raw_findings, pre_allow_priv, yaml_text, env_map = _preaudited
+            pre_pending = list(raw_pending)
+            pre_findings = list(raw_findings)
+        else:
+            yaml_text, env_map = self._read_saved_stack_inputs(cleaned_stack)
+            pre_safe, pre_pending, pre_findings, pre_allow_priv = self._audit_compose_for_deploy(
+                stack_name=cleaned_stack,
+                yaml_text=yaml_text,
+                confirm_host_privilege=confirm_host_privilege,
+                env_vars=env_map,
+                action_kind="compose_pull",
+            )
+
+        with self._get_stack_lock(cleaned_stack):
+            if not _semaphore_held and not self._pull_semaphore.acquire(timeout=0.01):
+                active_view = self._find_active_operation(
+                    kinds=("pull_image", "compose_up", "compose_pull", "compose_down", "container_upgrade")
+                )
+                raise OperationConflictError(
+                    "PULL_IN_PROGRESS",
+                    "当前已有镜像拉取、容器升级或编排任务正在占用网络与存储带宽，请等待其完成后再试",
+                    int(HTTPStatus.TOO_MANY_REQUESTS),
+                    active_operation=active_view,
+                )
+
+            op_id = _operation_id
+            owns_op = False
+            try:
+                if op_id is None:
+                    op_id, _ = self._create_operation(kind="compose_pull", target=cleaned_stack)
+                    owns_op = True
+            except Exception:
+                if not _semaphore_held:
+                    self._pull_semaphore.release()
+                raise
+
+            try:
+                self._update_operation_progress(
+                    op_id,
+                    stage="校验 Compose 配置与安全策略",
+                    progress_mode="indeterminate",
+                    detail=f"编排栈：{cleaned_stack}",
+                )
+                live_host_priv = self.is_host_privilege_enabled()
+                if pre_safe is not None and live_host_priv == pre_allow_priv and not pre_findings:
+                    safe_yaml = pre_safe
+                    pending_host_dirs = list(pre_pending)
+                    host_priv_findings: list[dict[str, Any]] = []
+                else:
+                    safe_yaml, pending_host_dirs, host_priv_findings, live_host_priv = (
+                        self._audit_compose_for_deploy(
+                            stack_name=cleaned_stack,
+                            yaml_text=yaml_text,
+                            confirm_host_privilege=confirm_host_privilege,
+                            env_vars=env_map,
+                            action_kind="compose_pull",
+                        )
+                    )
+                self._verify_compose_volume_ownership(
+                    cleaned_stack,
+                    json.loads(safe_yaml),
+                    allow_host_privilege=live_host_priv,
+                )
+
+                stack_dir = self.compose_dir / cleaned_stack
+                compose_file = stack_dir / "compose.yaml"
+                attempt_file = stack_dir / f".compose.pull.{secrets.token_hex(6)}.yaml"
+                try:
+                    with self._get_stack_meta_lock(cleaned_stack):
+                        if stack_dir.is_symlink() or compose_file.is_symlink() or attempt_file.is_symlink():
+                            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
+                        for logical_dir in pending_host_dirs:
+                            self.sandbox.ensure_host_dir(logical_dir, validate_new_segments=False)
+                        atomic_write_private_bytes(attempt_file, safe_yaml.encode("utf-8"), mode=0o600)
+
+                    _, compose_cmd_prefix, managed_engine = self._require_compose_engine()
+                    with self._compose_engine_lock if managed_engine else nullcontext():
+                        if managed_engine:
+                            trusted, _, reason, _, _ = self._verify_managed_compose_binary()
+                            if not trusted:
+                                raise SecurityBoundaryError("COMPOSE_ENGINE_UNTRUSTED", reason, int(HTTPStatus.FORBIDDEN))
+                        if live_host_priv and not self.is_host_privilege_enabled():
+                            if host_priv_findings:
+                                raise SecurityBoundaryError("HOST_PRIVILEGE_REQUIRED", "拉取更新前宿主级权限已撤销", 403)
+                            audit_and_rewrite_compose_yaml(
+                                yaml_text,
+                                self.sandbox,
+                                stack_name=cleaned_stack,
+                                create_host_dirs=False,
+                                allow_host_privilege=False,
+                                targets_include_protected_container=self._targets_include_protected_container,
+                                env_vars=env_map,
+                            )
+                            self._verify_compose_volume_ownership(cleaned_stack, json.loads(safe_yaml))
+
+                        self._update_operation_progress(
+                            op_id,
+                            stage="拉取编排镜像",
+                            progress_mode="indeterminate",
+                            detail=f"正在执行 {cleaned_stack} compose pull",
+                        )
+                        rc_pull, _, err_pull = self.cmd_runner(
+                            [*compose_cmd_prefix, "-f", str(attempt_file), "-p", cleaned_stack, "pull"],
+                            300.0,
+                        )
+                        if rc_pull != 0:
+                            raise classify_docker_cli_error(err_pull, "COMPOSE_PULL_FAILED")
+
+                        if live_host_priv and not self.is_host_privilege_enabled() and host_priv_findings:
+                            raise SecurityBoundaryError("HOST_PRIVILEGE_REQUIRED", "重建部署前宿主级权限已撤销", 403)
+
+                        self._update_operation_progress(
+                            op_id,
+                            stage="重建并启动编排容器",
+                            progress_mode="indeterminate",
+                            detail=f"正在执行 {cleaned_stack} compose up -d",
+                        )
+                        rc_up, _, err_up = self.cmd_runner(
+                            [*compose_cmd_prefix, "-f", str(attempt_file), "-p", cleaned_stack, "up", "-d"],
+                            180.0,
+                        )
+                        if rc_up != 0:
+                            raise classify_docker_cli_error(err_up, "COMPOSE_DEPLOY_FAILED")
+
+                    with self._get_stack_meta_lock(cleaned_stack):
+                        os.replace(attempt_file, compose_file)
+                finally:
+                    if not attempt_file.is_symlink():
+                        attempt_file.unlink(missing_ok=True)
+
+                containers = self._safe_containers_snapshot()
+                stacks = self.list_compose_stacks(containers_snapshot=containers)
+                res = {
+                    "ok": True,
+                    "stackName": cleaned_stack,
+                    "composeStacks": stacks,
+                    "containers": containers,
+                    "operationId": op_id,
+                    "operationStatus": "succeeded",
+                }
+                if owns_op:
+                    self._finish_operation_success(op_id, res)
+                _dk_log(
+                    logging.INFO,
+                    "compose_pull_ok",
+                    stack=cleaned_stack,
+                    host_privilege=bool(host_priv_findings),
+                    persist=True,
+                )
+                return res
+            except Exception as exc:
+                _dk_log(
+                    logging.ERROR,
+                    "compose_pull_failed",
+                    stack=cleaned_stack,
+                    error_code=getattr(exc, "code", None),
+                    exc_type=type(exc).__name__,
+                    persist=True,
+                )
+                if owns_op and op_id is not None:
+                    self._finish_operation_error(op_id, exc)
+                raise
+            finally:
+                if not _semaphore_held:
+                    self._pull_semaphore.release()
+
+    def start_compose_pull_operation(
+        self,
+        *,
+        stack_name: str,
+        confirm_host_privilege: bool = False,
+        wait_timeout_sec: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        cleaned_stack = self._validate_stack_name(stack_name)
+        yaml_text, env_map = self._read_saved_stack_inputs(cleaned_stack)
+        safe_yaml, pending_host_dirs, findings, allow_priv = self._audit_compose_for_deploy(
+            stack_name=cleaned_stack,
+            yaml_text=yaml_text,
+            confirm_host_privilege=confirm_host_privilege,
+            env_vars=env_map,
+            action_kind="compose_pull",
+        )
+        if not self._pull_semaphore.acquire(timeout=0.01):
+            active_view = self._find_active_operation(
+                kinds=("pull_image", "compose_up", "compose_pull", "compose_down", "container_upgrade")
+            )
+            raise OperationConflictError(
+                "PULL_IN_PROGRESS",
+                "当前已有镜像拉取、容器升级或编排任务正在占用网络与存储带宽，请等待其完成后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=active_view,
+            )
+        return self._run_tracked_operation(
+            kind="compose_pull",
+            target=cleaned_stack,
+            wait_timeout_sec=wait_timeout_sec,
+            release_slot=self._pull_semaphore.release,
+            runner_fn=lambda op_id: self.pull_compose_stack(
+                stack_name=cleaned_stack,
+                confirm_host_privilege=confirm_host_privilege,
+                _operation_id=op_id,
+                _semaphore_held=True,
+                _preaudited=(safe_yaml, pending_host_dirs, findings, allow_priv, yaml_text, env_map),
+            ),
+        )
+
+    def down_compose_stack(
+        self,
+        *,
+        stack_name: str,
+        remove_config: bool = False,
+        _operation_id: str | None = None,
+        _semaphore_held: bool = False,
+    ) -> dict[str, Any]:
+        cleaned_stack = self._validate_stack_name(stack_name)
+        with self._get_stack_lock(cleaned_stack):
+            if not _semaphore_held and not self._pull_semaphore.acquire(timeout=0.01):
+                active_view = self._find_active_operation(
+                    kinds=("pull_image", "compose_up", "compose_pull", "compose_down", "container_upgrade")
+                )
+                raise OperationConflictError(
+                    "PULL_IN_PROGRESS",
+                    "当前已有镜像拉取、容器升级或编排任务正在占用网络与存储带宽，请等待其完成后再试",
+                    int(HTTPStatus.TOO_MANY_REQUESTS),
+                    active_operation=active_view,
+                )
+
+            op_id = _operation_id
+            owns_op = False
+            try:
+                if op_id is None:
+                    op_id, _ = self._create_operation(kind="compose_down", target=cleaned_stack)
+                    owns_op = True
+            except Exception:
+                if not _semaphore_held:
+                    self._pull_semaphore.release()
+                raise
+
+            try:
+                stack_dir = self.compose_dir / cleaned_stack
+                compose_file = stack_dir / "compose.yaml"
+                uncommitted_marker = stack_dir / ".uncommitted"
+                if stack_dir.is_symlink() or compose_file.is_symlink() or uncommitted_marker.is_symlink():
+                    raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
+                if not stack_dir.is_dir() or not compose_file.is_file() or uncommitted_marker.exists():
+                    raise SecurityBoundaryError(
+                        "COMPOSE_STACK_NOT_FOUND",
+                        f"未找到已提交的 Compose 编排栈：{cleaned_stack}",
+                        int(HTTPStatus.NOT_FOUND),
+                    )
+
+                # Defense-in-depth: never allow compose down to touch protected system container miot_central
+                current_containers = self._safe_containers_snapshot()
+                for c in current_containers:
+                    if (
+                        str(c.get("composeProject") or "").strip().lower() == cleaned_stack
+                        and (c.get("protectedSystem") or is_protected_container_name(str(c.get("name") or "")))
+                    ):
+                        raise SecurityBoundaryError(
+                            "PROTECTED_CONTAINER",
+                            "禁止清理包含系统核心容器 miot_central 的编排栈",
+                            int(HTTPStatus.FORBIDDEN),
+                        )
+
+                _, compose_cmd_prefix, managed_engine = self._require_compose_engine()
+                with self._compose_engine_lock if managed_engine else nullcontext():
+                    if managed_engine:
+                        trusted, _, reason, _, _ = self._verify_managed_compose_binary()
+                        if not trusted:
+                            raise SecurityBoundaryError("COMPOSE_ENGINE_UNTRUSTED", reason, int(HTTPStatus.FORBIDDEN))
+                    self._update_operation_progress(
+                        op_id,
+                        stage="停止并清理编排容器与网络",
+                        progress_mode="indeterminate",
+                        detail=f"正在执行 {cleaned_stack} compose down（保留持久化数据卷）",
+                    )
+                    # Guardrail: NEVER pass --volumes or -v to compose down.
+                    rc, _, err = self.cmd_runner(
+                        [*compose_cmd_prefix, "-f", str(compose_file), "-p", cleaned_stack, "down", "--remove-orphans"],
+                        120.0,
+                    )
+                if rc != 0:
+                    raise classify_docker_cli_error(err, "COMPOSE_DOWN_FAILED")
+
+                if remove_config:
+                    self._update_operation_progress(
+                        op_id,
+                        stage="移除编排栈托管配置",
+                        progress_mode="indeterminate",
+                        detail=f"正在移除 {cleaned_stack} 的本地编排文件与 .env",
+                    )
+                    with self._get_stack_meta_lock(cleaned_stack):
+                        known_files = (
+                            "compose.yaml",
+                            "compose.source.yaml",
+                            ".env",
+                            "compose.candidate.yaml",
+                            "compose.source.candidate.yaml",
+                            ".env.candidate",
+                            ".uncommitted",
+                        )
+                        for fname in known_files:
+                            fpath = stack_dir / fname
+                            if fpath.is_symlink():
+                                raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
+                            fpath.unlink(missing_ok=True)
+                        for pattern in (".compose.attempt.*.yaml", ".compose.source.attempt.*.yaml", ".compose.pull.*.yaml", ".env.attempt.*"):
+                            for stale in stack_dir.glob(pattern):
+                                if not stale.is_symlink():
+                                    stale.unlink(missing_ok=True)
+                        try:
+                            stack_dir.rmdir()
+                        except OSError:
+                            pass
+
+                containers = self._safe_containers_snapshot()
+                stacks = self.list_compose_stacks(containers_snapshot=containers)
+                res = {
+                    "ok": True,
+                    "stackName": cleaned_stack,
+                    "removedConfig": bool(remove_config),
+                    "composeStacks": stacks,
+                    "containers": containers,
+                    "operationId": op_id,
+                    "operationStatus": "succeeded",
+                }
+                if owns_op:
+                    self._finish_operation_success(op_id, res)
+                _dk_log(
+                    logging.INFO,
+                    "compose_down_ok",
+                    stack=cleaned_stack,
+                    remove_config=bool(remove_config),
+                    persist=True,
+                )
+                return res
+            except Exception as exc:
+                _dk_log(
+                    logging.ERROR,
+                    "compose_down_failed",
+                    stack=cleaned_stack,
+                    error_code=getattr(exc, "code", None),
+                    exc_type=type(exc).__name__,
+                    persist=True,
+                )
+                if owns_op and op_id is not None:
+                    self._finish_operation_error(op_id, exc)
+                raise
+            finally:
+                if not _semaphore_held:
+                    self._pull_semaphore.release()
+
+    def start_compose_down_operation(
+        self,
+        *,
+        stack_name: str,
+        remove_config: bool = False,
+        wait_timeout_sec: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        cleaned_stack = self._validate_stack_name(stack_name)
+        stack_dir = self.compose_dir / cleaned_stack
+        compose_file = stack_dir / "compose.yaml"
+        uncommitted_marker = stack_dir / ".uncommitted"
+        if stack_dir.is_symlink() or compose_file.is_symlink() or uncommitted_marker.is_symlink():
+            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "编排栈目录包含非法符号链接")
+        if not stack_dir.is_dir() or not compose_file.is_file() or uncommitted_marker.exists():
+            raise SecurityBoundaryError(
+                "COMPOSE_STACK_NOT_FOUND",
+                f"未找到已提交的 Compose 编排栈：{cleaned_stack}",
+                int(HTTPStatus.NOT_FOUND),
+            )
+        if not self._pull_semaphore.acquire(timeout=0.01):
+            active_view = self._find_active_operation(
+                kinds=("pull_image", "compose_up", "compose_pull", "compose_down", "container_upgrade")
+            )
+            raise OperationConflictError(
+                "PULL_IN_PROGRESS",
+                "当前已有镜像拉取、容器升级或编排任务正在占用网络与存储带宽，请等待其完成后再试",
+                int(HTTPStatus.TOO_MANY_REQUESTS),
+                active_operation=active_view,
+            )
+        return self._run_tracked_operation(
+            kind="compose_down",
+            target=cleaned_stack,
+            wait_timeout_sec=wait_timeout_sec,
+            release_slot=self._pull_semaphore.release,
+            runner_fn=lambda op_id: self.down_compose_stack(
+                stack_name=cleaned_stack,
+                remove_config=remove_config,
+                _operation_id=op_id,
+                _semaphore_held=True,
             ),
         )
 
@@ -7192,6 +8312,20 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                 {"ok": True, "composeEngine": self.dk_server.backend.detect_compose_engine(force=force_refresh)},
             )
             return
+        if sub_path == "/api/compose/stack":
+            if not self._require_auth(mutate=False):
+                return
+            stack_name = (params.get("name", [""])[0] or "").strip()
+            raw_reveal = (params.get("reveal", ["0"])[0] or "0").strip().lower()
+            reveal_env = raw_reveal in {"1", "true", "yes"}
+            self._send_json(
+                HTTPStatus.OK,
+                self.dk_server.backend.get_compose_stack(
+                    stack_name=stack_name,
+                    reveal_env=reveal_env,
+                ),
+            )
+            return
         if sub_path == "/api/host-privilege":
             if not self._require_auth(mutate=False):
                 return
@@ -7222,7 +8356,36 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
                     "tail 参数必须为整数",
                     int(HTTPStatus.BAD_REQUEST),
                 ) from exc
-            self._send_json(HTTPStatus.OK, self.dk_server.backend.get_container_logs(container_id=cid, tail=tail))
+            raw_timestamps = (params.get("timestamps", [""])[0] or "").strip()
+            if not raw_timestamps:
+                timestamps = False
+            elif raw_timestamps.startswith("-"):
+                raise SecurityBoundaryError(
+                    "INVALID_TIMESTAMPS",
+                    "timestamps 参数仅允许 0 / 1 / true / false",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            elif raw_timestamps.lower() in {"1", "true"}:
+                timestamps = True
+            elif raw_timestamps.lower() in {"0", "false"}:
+                timestamps = False
+            else:
+                raise SecurityBoundaryError(
+                    "INVALID_TIMESTAMPS",
+                    "timestamps 参数仅允许 0 / 1 / true / false",
+                    int(HTTPStatus.BAD_REQUEST),
+                )
+            raw_since = (params.get("since", [""])[0] or "").strip()
+            since = self.dk_server.backend._validate_log_since(raw_since) if raw_since else None
+            self._send_json(
+                HTTPStatus.OK,
+                self.dk_server.backend.get_container_logs(
+                    container_id=cid,
+                    tail=tail,
+                    timestamps=timestamps,
+                    since=since,
+                ),
+            )
             return
         super().handle_api_get(base_prefix, sub_path, query)
 
@@ -7445,20 +8608,97 @@ class DockerCtlRequestHandler(ZeroTrustPluginRequestHandler):
             if not self._require_auth(mutate=True):
                 return
             body = self._read_json_object(
-                allowed_keys={"stackName", "yaml", "waitTimeoutSec", "confirmHostPrivilege"},
+                allowed_keys={"stackName", "yaml", "env", "waitTimeoutSec", "confirmHostPrivilege"},
             )
             wait_sec = self._opt_nonneg_float(body, "waitTimeoutSec")
             confirm_hp = self._opt_bool(body, "confirmHostPrivilege", default=False)
+            raw_env = body.get("env") if "env" in body else None
             try:
                 status_code, res = self.dk_server.backend.start_compose_deploy_operation(
                     stack_name=self._req_str(body, "stackName", default=""),
                     yaml_text=self._req_str(body, "yaml", default=""),
+                    env_vars=raw_env,
                     confirm_host_privilege=confirm_hp,
                     wait_timeout_sec=wait_sec,
                 )
             except HostPrivilegeConfirmationRequired as exc:
                 self._send_json(exc.status, exc.to_payload())
                 return
+            except OperationConflictError as exc:
+                self._send_json(
+                    exc.status,
+                    {
+                        "ok": False,
+                        "errorCode": exc.code,
+                        "error": exc.message,
+                        **({"activeOperation": exc.active_operation} if exc.active_operation else {}),
+                    },
+                )
+                return
+            self._send_json(status_code, res)
+            return
+
+        if sub_path == "/api/compose/action":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(
+                max_bytes=4096,
+                allowed_keys={"stackName", "action"},
+            )
+            res = self.dk_server.backend.compose_stack_action(
+                stack_name=self._req_str(body, "stackName", default=""),
+                action=self._req_str(body, "action", default=""),
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if sub_path == "/api/compose/pull":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(
+                max_bytes=4096,
+                allowed_keys={"stackName", "waitTimeoutSec", "confirmHostPrivilege"},
+            )
+            wait_sec = self._opt_nonneg_float(body, "waitTimeoutSec")
+            confirm_hp = self._opt_bool(body, "confirmHostPrivilege", default=False)
+            try:
+                status_code, res = self.dk_server.backend.start_compose_pull_operation(
+                    stack_name=self._req_str(body, "stackName", default=""),
+                    confirm_host_privilege=confirm_hp,
+                    wait_timeout_sec=wait_sec,
+                )
+            except HostPrivilegeConfirmationRequired as exc:
+                self._send_json(exc.status, exc.to_payload())
+                return
+            except OperationConflictError as exc:
+                self._send_json(
+                    exc.status,
+                    {
+                        "ok": False,
+                        "errorCode": exc.code,
+                        "error": exc.message,
+                        **({"activeOperation": exc.active_operation} if exc.active_operation else {}),
+                    },
+                )
+                return
+            self._send_json(status_code, res)
+            return
+
+        if sub_path == "/api/compose/down":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(
+                max_bytes=4096,
+                allowed_keys={"stackName", "removeConfig", "waitTimeoutSec"},
+            )
+            wait_sec = self._opt_nonneg_float(body, "waitTimeoutSec")
+            remove_cfg = self._opt_bool(body, "removeConfig", default=False)
+            try:
+                status_code, res = self.dk_server.backend.start_compose_down_operation(
+                    stack_name=self._req_str(body, "stackName", default=""),
+                    remove_config=remove_cfg,
+                    wait_timeout_sec=wait_sec,
+                )
             except OperationConflictError as exc:
                 self._send_json(
                     exc.status,

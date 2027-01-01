@@ -29,7 +29,7 @@ import time
 from ..security import SecurityBoundaryError
 from .nvr_media_process import limited_command
 from .nvr_mp4 import inspect_mp4, media_identity
-from .nvr_renditions import MOV_INPUT_OPTIONS, VOD_LIMIT, _open_directory, _size, open_regular
+from .nvr_renditions import MOV_INPUT_OPTIONS, VOD_LIMIT, _open_directory, open_regular
 
 try:
     from .. import log_utils as _log_utils
@@ -738,6 +738,21 @@ class Preparations:
         if media_identity(info) != job.export_identity:
             raise _error('NVR_EXPORT_CONFLICT', '导出文件已发生变化')
         return info
+
+    def locked_recording_ids(self):
+        """Return recording IDs referenced by active or still-leased preparation jobs."""
+        with self.lock:
+            self._expire()
+            locked = set()
+            for job in self.jobs.values():
+                if job.cancel.is_set():
+                    continue
+                if job.state in ('queued', 'running') or (job.state == 'ready' and job.refs):
+                    for rec in job.records:
+                        rec_id = rec.get('id') if isinstance(rec, dict) else None
+                        if rec_id:
+                            locked.add(rec_id)
+            return locked
 
     def close(self):
         self.closed.set()

@@ -90,6 +90,11 @@ MAX_VERIFIED_MANIFEST_BYTES = 8 * 1024 * 1024
 MAX_CLEANUP_MANIFEST_BYTES = 8 * 1024 * 1024
 MAX_ENGINE_RESPONSE_BYTES = 16 * 1024 * 1024
 MAX_CANCELLED_PENDING_ENTRIES = 1024
+MAX_BATCH_ITEMS = 50
+MAX_TORRENT_FILE_BYTES = 2 * 1024 * 1024
+MAX_TORRENT_REQUEST_BYTES = 16 * 1024 * 1024
+MAX_BATCH_URI_REQUEST_BYTES = 256 * 1024
+MAX_SPEED_SCHEDULE_WINDOWS = 168
 MIN_DATA_PARTITION_FREE_BYTES = 768 * 1024 * 1024
 ENGINE_IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]{1,255}$")
 ENGINE_OP_ID_RE = re.compile(r"^dl-op-[0-9a-f]{12}$")
@@ -468,10 +473,219 @@ class DownloadEngineDriver(Protocol):
     """Loopback RPC/WebAPI adapter for qBittorrent or Motrix Server."""
 
     def add_uri(self, uri: str, host_save_dir: Path, task_name: str) -> str: ...
+    def add_torrent(self, torrent_bytes: bytes, filename: str, host_save_dir: Path, task_name: str) -> str: ...
     def apply_action(self, engine_gid: str, action: str) -> None: ...
     def apply_speed_limits(self, download_mib: int, upload_mib: int) -> None: ...
     def query_task_completion(self, engine_gid: str) -> dict[str, Any]: ...
     def query_tasks_batch(self, engine_gids: list[str]) -> dict[str, dict[str, Any]]: ...
+
+
+def _sanitize_torrent_filename(raw_name: str, fallback_index: int = 1) -> str:
+    leaf = PurePosixPath(str(raw_name or "").replace("\\", "/")).name
+    cleaned = re.sub(r'[\x00-\x1f\x7f"\\/;]+', "_", leaf).strip(" .")
+    if not cleaned:
+        cleaned = f"upload-{fallback_index}.torrent"
+    if not cleaned.lower().endswith(".torrent"):
+        cleaned = f"{cleaned}.torrent"
+    return cleaned[:160]
+
+
+def _bencode_decode_at(data: bytes, offset: int, depth: int = 0) -> tuple[Any, int, tuple[int, int] | None]:
+    """Decode one bencoded value starting at `offset`, returning (value, next_offset, info_span)."""
+    if depth > 64 or offset >= len(data):
+        raise ValueError("invalid bencode")
+    tok = data[offset : offset + 1]
+    if tok == b"i":
+        end = data.find(b"e", offset + 1)
+        if end < 0:
+            raise ValueError("unterminated bencode int")
+        num_bytes = data[offset + 1 : end]
+        if not num_bytes or num_bytes == b"-0" or (len(num_bytes) > 1 and num_bytes.startswith(b"0")) or num_bytes.startswith(b"-0"):
+            raise ValueError("invalid bencode int")
+        if num_bytes.startswith(b"-"):
+            if len(num_bytes) == 1 or not num_bytes[1:].isdigit():
+                raise ValueError("invalid bencode int")
+        elif not num_bytes.isdigit():
+            raise ValueError("invalid bencode int")
+        return int(num_bytes), end + 1, None
+    if tok == b"l":
+        cur = offset + 1
+        items: list[Any] = []
+        while cur < len(data) and data[cur : cur + 1] != b"e":
+            val, cur, _ = _bencode_decode_at(data, cur, depth + 1)
+            items.append(val)
+        if cur >= len(data) or data[cur : cur + 1] != b"e":
+            raise ValueError("unterminated bencode list")
+        return items, cur + 1, None
+    if tok == b"d":
+        cur = offset + 1
+        mapping: dict[bytes, Any] = {}
+        info_span: tuple[int, int] | None = None
+        while cur < len(data) and data[cur : cur + 1] != b"e":
+            key, cur, _ = _bencode_decode_at(data, cur, depth + 1)
+            if not isinstance(key, bytes):
+                raise ValueError("bencode dict key must be bytes")
+            val_start = cur
+            val, cur, _ = _bencode_decode_at(data, cur, depth + 1)
+            if depth == 0 and key == b"info":
+                info_span = (val_start, cur)
+            mapping[key] = val
+        if cur >= len(data) or data[cur : cur + 1] != b"e":
+            raise ValueError("unterminated bencode dict")
+        return mapping, cur + 1, info_span
+    if b"0" <= tok <= b"9":
+        colon = data.find(b":", offset)
+        if colon < 0:
+            raise ValueError("missing bencode string colon")
+        len_bytes = data[offset:colon]
+        if not len_bytes.isdigit() or (len(len_bytes) > 1 and len_bytes.startswith(b"0")):
+            raise ValueError("invalid bencode string length")
+        slen = int(len_bytes)
+        end = colon + 1 + slen
+        if end > len(data):
+            raise ValueError("truncated bencode string")
+        return data[colon + 1 : end], end, None
+    raise ValueError("unexpected bencode token")
+
+
+def _parse_torrent_metadata(raw_bytes: bytes) -> tuple[str | None, str | None]:
+    """Validate bencoded .torrent payload and return (info_hash_hex, embedded_name)."""
+    if not raw_bytes or len(raw_bytes) > MAX_TORRENT_FILE_BYTES:
+        raise SecurityBoundaryError(
+            "INVALID_TORRENT_FILE",
+            "种子文件为空或超出 2 MiB 大小限制",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if not raw_bytes.startswith(b"d") or not raw_bytes.endswith(b"e"):
+        raise SecurityBoundaryError(
+            "INVALID_TORRENT_FILE",
+            "无效的 .torrent 种子文件头（非合法 Bencode 字典）",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    try:
+        root, end_offset, info_span = _bencode_decode_at(raw_bytes, 0, 0)
+    except ValueError as exc:
+        raise SecurityBoundaryError(
+            "INVALID_TORRENT_FILE",
+            "无效的 .torrent 种子文件格式",
+            int(HTTPStatus.BAD_REQUEST),
+        ) from exc
+    if end_offset != len(raw_bytes) or not isinstance(root, dict):
+        raise SecurityBoundaryError(
+            "INVALID_TORRENT_FILE",
+            "无效的 .torrent 种子文件结构",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    info = root.get(b"info")
+    if not isinstance(info, dict) or info_span is None:
+        raise SecurityBoundaryError(
+            "INVALID_TORRENT_FILE",
+            "种子文件缺少必需的 info 元数据字典",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    info_hash = hashlib.sha1(raw_bytes[info_span[0] : info_span[1]]).hexdigest().lower()
+    raw_name = info.get(b"name.utf-8") or info.get(b"name")
+    embedded_name: str | None = None
+    if isinstance(raw_name, bytes) and raw_name:
+        decoded = raw_name.decode("utf-8", errors="replace").strip()
+        if decoded:
+            embedded_name = decoded
+    return info_hash, embedded_name
+
+
+def _default_speed_schedule(default_dl: int, default_ul: int) -> dict[str, Any]:
+    return {
+        "enabled": False,
+        "altDownloadLimitMib": max(5, min(500, default_dl // 2)),
+        "altUploadLimitMib": max(1, min(200, max(1, default_ul // 2))),
+        "windows": [],
+    }
+
+
+def _normalize_speed_schedule(raw: Any, default_dl: int, default_ul: int) -> dict[str, Any]:
+    fallback = _default_speed_schedule(default_dl, default_ul)
+    if not isinstance(raw, dict):
+        return fallback
+    enabled = bool(raw.get("enabled", False))
+    alt_dl = max(5, min(500, _safe_int(raw.get("altDownloadLimitMib"), fallback["altDownloadLimitMib"])))
+    alt_ul = max(1, min(200, _safe_int(raw.get("altUploadLimitMib"), fallback["altUploadLimitMib"])))
+    windows: list[dict[str, int]] = []
+    raw_windows = raw.get("windows")
+    if isinstance(raw_windows, list):
+        for item in raw_windows[:MAX_SPEED_SCHEDULE_WINDOWS]:
+            if not isinstance(item, dict):
+                continue
+            day = _safe_int(item.get("day"), -1)
+            start_h = _safe_int(item.get("startHour"), -1)
+            end_h = _safe_int(item.get("endHour"), -1)
+            if 0 <= day <= 6 and 0 <= start_h <= 23 and 1 <= end_h <= 24 and start_h < end_h:
+                windows.append({"day": day, "startHour": start_h, "endHour": end_h})
+    return {
+        "enabled": enabled,
+        "altDownloadLimitMib": alt_dl,
+        "altUploadLimitMib": alt_ul,
+        "windows": windows,
+    }
+
+
+def _validate_speed_schedule(
+    *,
+    enabled: Any,
+    alt_download_limit_mib: Any,
+    alt_upload_limit_mib: Any,
+    windows: Any,
+) -> dict[str, Any]:
+    if not isinstance(enabled, bool):
+        raise SecurityBoundaryError("INVALID_SCHEDULE", "enabled 必须为布尔值", int(HTTPStatus.BAD_REQUEST))
+    if isinstance(alt_download_limit_mib, bool) or not isinstance(alt_download_limit_mib, int):
+        raise SecurityBoundaryError("INVALID_LIMIT", "备用下载限速必须为整数 MiB/s", int(HTTPStatus.BAD_REQUEST))
+    if not (5 <= alt_download_limit_mib <= 500):
+        raise SecurityBoundaryError(
+            "LIMIT_OUT_OF_RANGE",
+            "备用下载限速范围需在 5 到 500 MiB/s 之间",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if isinstance(alt_upload_limit_mib, bool) or not isinstance(alt_upload_limit_mib, int):
+        raise SecurityBoundaryError("INVALID_LIMIT", "备用上传限速必须为整数 MiB/s", int(HTTPStatus.BAD_REQUEST))
+    if not (1 <= alt_upload_limit_mib <= 200):
+        raise SecurityBoundaryError(
+            "LIMIT_OUT_OF_RANGE",
+            "备用上传限速范围需在 1 到 200 MiB/s 之间",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    if not isinstance(windows, list):
+        raise SecurityBoundaryError("INVALID_SCHEDULE", "windows 必须为时段数组", int(HTTPStatus.BAD_REQUEST))
+    if len(windows) > MAX_SPEED_SCHEDULE_WINDOWS:
+        raise SecurityBoundaryError(
+            "INVALID_SCHEDULE",
+            f"每周限速时段最多支持 {MAX_SPEED_SCHEDULE_WINDOWS} 条",
+            int(HTTPStatus.BAD_REQUEST),
+        )
+    clean_windows: list[dict[str, int]] = []
+    for item in windows:
+        if not isinstance(item, dict):
+            raise SecurityBoundaryError("INVALID_SCHEDULE", "限速时段条目格式无效", int(HTTPStatus.BAD_REQUEST))
+        day = item.get("day")
+        start_h = item.get("startHour")
+        end_h = item.get("endHour")
+        if (
+            isinstance(day, bool) or not isinstance(day, int) or not (0 <= day <= 6)
+            or isinstance(start_h, bool) or not isinstance(start_h, int) or not (0 <= start_h <= 23)
+            or isinstance(end_h, bool) or not isinstance(end_h, int) or not (1 <= end_h <= 24)
+            or start_h >= end_h
+        ):
+            raise SecurityBoundaryError(
+                "INVALID_SCHEDULE",
+                "限速时段需满足 day∈[0,6] 且 0 ≤ startHour < endHour ≤ 24",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        clean_windows.append({"day": day, "startHour": start_h, "endHour": end_h})
+    return {
+        "enabled": enabled,
+        "altDownloadLimitMib": alt_download_limit_mib,
+        "altUploadLimitMib": alt_upload_limit_mib,
+        "windows": clean_windows,
+    }
 
 
 def _extract_btih_hex(uri: str) -> str | None:
@@ -1055,6 +1269,41 @@ class MotrixServerRpcDriver:
             )
         return task_id
 
+    def add_torrent(self, torrent_bytes: bytes, filename: str, host_save_dir: Path, task_name: str) -> str:
+        effective_save_dir = _host_dir_to_container_path(
+            host_save_dir,
+            self.host_data_root,
+            self.container_download_root,
+        )
+        safe_filename = _sanitize_torrent_filename(filename)
+        req_payload: dict[str, Any] = {
+            "type": "bt",
+            "payload": {
+                "kind": "torrent",
+                "torrentBase64": base64.b64encode(torrent_bytes).decode("ascii"),
+                "filename": safe_filename,
+            },
+            "selectedFiles": [],
+            "saveDir": effective_save_dir,
+            "displayName": task_name,
+        }
+        res = self._call_command("command:createTask", [req_payload])
+        if not isinstance(res, dict):
+            raise SecurityBoundaryError(
+                "ENGINE_RPC_ERROR",
+                "Motrix Server 未返回有效的种子任务创建结果",
+                int(HTTPStatus.BAD_GATEWAY),
+            )
+        outcome = str(res.get("outcome") or "").strip()
+        task_id = str(res.get("taskId") or "").strip()
+        if outcome not in ("created", "reused", "rechecked") or not task_id:
+            raise SecurityBoundaryError(
+                "ENGINE_RPC_ERROR",
+                f"Motrix Server 未能接纳该种子任务 ({outcome or 'unknown'})",
+                int(HTTPStatus.BAD_GATEWAY),
+            )
+        return task_id
+
     def apply_action(self, engine_gid: str, action: str) -> None:
         if not engine_gid:
             raise SecurityBoundaryError("ENGINE_RPC_ERROR", "任务缺少 Motrix 任务标识", int(HTTPStatus.CONFLICT))
@@ -1431,6 +1680,8 @@ class QbittorrentWebApiDriver:
         path: str,
         form_fields: dict[str, Any] | None = None,
         *,
+        raw_body: bytes | None = None,
+        content_type: str | None = None,
         allow_404_fallback: bool = False,
         mark_add_rejected: bool = False,
     ) -> tuple[int, bytes]:
@@ -1453,9 +1704,16 @@ class QbittorrentWebApiDriver:
                     raise
             auth_gen = self._login_gen
 
-        data = urllib.parse.urlencode(form_fields).encode("utf-8") if form_fields is not None else (b"" if method == "POST" else None)
+        if raw_body is not None:
+            data: bytes | None = raw_body
+        elif form_fields is not None:
+            data = urllib.parse.urlencode(form_fields).encode("utf-8")
+        else:
+            data = b"" if method == "POST" else None
         headers = {"Referer": self.api_url}
-        if form_fields is not None or method == "POST":
+        if content_type is not None:
+            headers["Content-Type"] = content_type
+        elif form_fields is not None or method == "POST":
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         req = urllib.request.Request(f"{self.api_url}{path}", data=data, headers=headers, method=method)
         try:
@@ -1653,6 +1911,78 @@ class QbittorrentWebApiDriver:
                 time.sleep(self.poll_interval_sec)
 
         # The engine accepted the URL, but the torrent may not have arrived yet.
+        return f"{PENDING_TAG_PREFIX}{corr_tag}"
+
+    def add_torrent(
+        self,
+        torrent_bytes: bytes,
+        filename: str,
+        host_save_dir: Path,
+        task_name: str,
+        *,
+        correlation_tag: str | None = None,
+        info_hash: str | None = None,
+    ) -> str:
+        corr_tag = (correlation_tag or "").strip() or f"xmhub-{secrets.token_hex(8)}"
+        safe_filename = _sanitize_torrent_filename(filename)
+        effective_save_path = _host_dir_to_container_path(
+            host_save_dir,
+            self.host_data_root,
+            self.container_download_root,
+        )
+        boundary = f"----xmhub-torrent-{secrets.token_hex(12)}"
+        parts: list[bytes] = []
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="torrents"; filename="{safe_filename}"\r\n'
+            f"Content-Type: application/x-bittorrent\r\n\r\n".encode("utf-8")
+            + torrent_bytes
+            + b"\r\n"
+        )
+        for field_name, field_value in (
+            ("savepath", effective_save_path),
+            ("rename", task_name),
+            ("tags", corr_tag),
+        ):
+            parts.append(
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{field_name}"\r\n\r\n'
+                f"{field_value}\r\n".encode("utf-8")
+            )
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+        multipart_body = b"".join(parts)
+
+        _, body = self._request(
+            "POST",
+            "/api/v2/torrents/add",
+            raw_body=multipart_body,
+            content_type=f"multipart/form-data; boundary={boundary}",
+            mark_add_rejected=True,
+        )
+        is_pending, added_ids = self._check_add_response(body)
+        if added_ids:
+            return added_ids[0]
+        clean_hash = (info_hash or "").strip().lower() or None
+        if clean_hash is not None and not is_pending:
+            return clean_hash
+
+        for attempt in range(self.poll_attempts):
+            resolved = self._resolve_tag_to_hash(corr_tag)
+            if resolved:
+                return resolved
+            if clean_hash is not None:
+                _, raw_by_hash = self._request(
+                    "GET", f"/api/v2/torrents/info?hashes={urllib.parse.quote(clean_hash)}"
+                )
+                parsed_h = self._parse_json_response(raw_by_hash, "[]")
+                if isinstance(parsed_h, list) and any(
+                    isinstance(item, dict) and str(item.get("hash") or "").strip().lower() == clean_hash
+                    for item in parsed_h
+                ):
+                    return clean_hash
+            if attempt + 1 < self.poll_attempts and self.poll_interval_sec > 0:
+                time.sleep(self.poll_interval_sec)
+
         return f"{PENDING_TAG_PREFIX}{corr_tag}"
 
     def apply_action(self, engine_gid: str, action: str) -> None:
@@ -2468,6 +2798,9 @@ class DownloadBackend:
         self._wake_reconciler = threading.Event()
         self._reconcile_poll_sec = max(0.02, float(reconcile_poll_sec))
         self._needs_persist_flush = False
+        self._applied_speed_mode: str | None = None
+        self._applied_speed_limits: tuple[int, int] | None = None
+        self._speed_schedule_apply_error: str | None = None
         self._state = self._load_state()
         dirty_init = bool(self._state.pop("_promotedPendingSubmissions", False))
         if self._state.pop("_migratedLegacyState", False):
@@ -2489,9 +2822,18 @@ class DownloadBackend:
                 self._state = init_prev_state
             else:
                 self._purge_task_artifacts_locked(init_cleanup_ids)
+        if bool((self._state.get("speedSchedule") or {}).get("enabled")):
+            try:
+                self._apply_active_speed_schedule_locked(force=True)
+            except Exception:
+                _dl_log(self.provider_id, logging.WARNING, "speed_schedule_startup_apply_failed")
         self._reconciler_thread: threading.Thread | None = None
         if start_reconciler:
-            if self._state.get("cancelledPending") or self._state.get("pendingFileCleanup"):
+            if (
+                self._state.get("cancelledPending")
+                or self._state.get("pendingFileCleanup")
+                or bool((self._state.get("speedSchedule") or {}).get("enabled"))
+            ):
                 self._wake_reconciler.set()
             self._reconciler_thread = threading.Thread(
                 target=self._reconciler_loop,
@@ -2548,7 +2890,16 @@ class DownloadBackend:
                     self._state = prev_state
                 else:
                     self._purge_task_artifacts_locked(cleanup_ids)
-                has_pending = bool(self._state.get("cancelledPending") or self._state.get("pendingFileCleanup"))
+                if bool((self._state.get("speedSchedule") or {}).get("enabled")):
+                    try:
+                        self._apply_active_speed_schedule_locked()
+                    except Exception:
+                        _dl_log(self.provider_id, logging.WARNING, "speed_schedule_reconcile_failed")
+                has_pending = bool(
+                    self._state.get("cancelledPending")
+                    or self._state.get("pendingFileCleanup")
+                    or (self._state.get("speedSchedule") or {}).get("enabled")
+                )
                 if not has_pending:
                     self._wake_reconciler.clear()
             if has_pending:
@@ -2924,6 +3275,7 @@ class DownloadBackend:
             return {
                 "downloadLimitMib": max(5, min(500, _safe_int(loaded.get("downloadLimitMib"), default_dl))),
                 "uploadLimitMib": max(1, min(200, _safe_int(loaded.get("uploadLimitMib"), default_ul))),
+                "speedSchedule": _normalize_speed_schedule(loaded.get("speedSchedule"), default_dl, default_ul),
                 "tasks": tasks,
                 "cancelledPending": cancelled_pending,
                 "pendingFileCleanup": pending_file_cleanup,
@@ -2933,6 +3285,7 @@ class DownloadBackend:
         return {
             "downloadLimitMib": default_dl,
             "uploadLimitMib": default_ul,
+            "speedSchedule": _default_speed_schedule(default_dl, default_ul),
             "tasks": [],
             "cancelledPending": [],
             "pendingFileCleanup": [],
@@ -4060,6 +4413,101 @@ class DownloadBackend:
             raise
         self._purge_task_artifacts_locked(cleanup_ids)
 
+    def _evaluate_speed_schedule_locked(self) -> tuple[str, int, int]:
+        base_dl = int(self._state["downloadLimitMib"])
+        base_ul = int(self._state["uploadLimitMib"])
+        schedule = self._state.get("speedSchedule")
+        if not isinstance(schedule, dict) or not schedule.get("enabled"):
+            return "default", base_dl, base_ul
+        now_local = time.localtime(self.wall_clock())
+        wday = int(now_local.tm_wday)
+        hour = int(now_local.tm_hour)
+        for win in schedule.get("windows") or []:
+            if not isinstance(win, dict):
+                continue
+            if (
+                int(win.get("day", -1)) == wday
+                and int(win.get("startHour", -1)) <= hour < int(win.get("endHour", -1))
+            ):
+                return (
+                    "alternative",
+                    int(schedule.get("altDownloadLimitMib", base_dl)),
+                    int(schedule.get("altUploadLimitMib", base_ul)),
+                )
+        return "default", base_dl, base_ul
+
+    def _apply_active_speed_schedule_locked(self, *, force: bool = False) -> bool:
+        mode, eff_dl, eff_ul = self._evaluate_speed_schedule_locked()
+        target_limits = (eff_dl, eff_ul)
+        if not force and self._applied_speed_mode == mode and self._applied_speed_limits == target_limits:
+            self._speed_schedule_apply_error = None
+            return False
+        try:
+            self.driver.apply_speed_limits(eff_dl, eff_ul)
+        except Exception as exc:
+            self._speed_schedule_apply_error = (
+                exc.message
+                if isinstance(exc, SecurityBoundaryError) and exc.message
+                else (str(exc) or "定时限速下发下载引擎失败")
+            )
+            raise
+        self._applied_speed_mode = mode
+        self._applied_speed_limits = target_limits
+        self._speed_schedule_apply_error = None
+        return True
+
+    def _speed_schedule_status_fields_locked(self) -> dict[str, Any]:
+        base_dl = int(self._state["downloadLimitMib"])
+        base_ul = int(self._state["uploadLimitMib"])
+        schedule = copy.deepcopy(
+            self._state.get("speedSchedule")
+            or _default_speed_schedule(base_dl, base_ul)
+        )
+        target_mode, target_dl, target_ul = self._evaluate_speed_schedule_locked()
+        enabled = bool(schedule.get("enabled"))
+        if enabled:
+            if (
+                self._applied_speed_mode in ("default", "alternative")
+                and self._applied_speed_limits is not None
+            ):
+                confirmed_mode: str = self._applied_speed_mode
+                confirmed_limits: dict[str, int] | None = {
+                    "downloadLimitMib": self._applied_speed_limits[0],
+                    "uploadLimitMib": self._applied_speed_limits[1],
+                }
+            else:
+                confirmed_mode = "unknown"
+                confirmed_limits = None
+            if self._speed_schedule_apply_error:
+                sync_status = "error"
+            elif (
+                confirmed_limits is not None
+                and confirmed_mode == target_mode
+                and self._applied_speed_limits == (target_dl, target_ul)
+            ):
+                sync_status = "synced"
+            else:
+                sync_status = "pending"
+        else:
+            confirmed_mode = "default"
+            confirmed_limits = {
+                "downloadLimitMib": base_dl,
+                "uploadLimitMib": base_ul,
+            }
+            sync_status = "error" if self._speed_schedule_apply_error else "synced"
+        return {
+            "speedSchedule": schedule,
+            "activeSpeedMode": confirmed_mode,
+            "effectiveSpeedLimits": confirmed_limits,
+            "scheduledSpeedMode": target_mode,
+            "scheduledSpeedLimits": {
+                "downloadLimitMib": target_dl,
+                "uploadLimitMib": target_ul,
+            },
+            "speedScheduleSyncStatus": sync_status,
+            "speedScheduleError": self._speed_schedule_apply_error,
+        }
+
     def _reconcile_live_tasks_locked(self, *, poll_cancelled: bool = True) -> list[dict[str, Any]] | None:
         snapshot = self._capture_reconcile_snapshot_locked()
         fetched = self._fetch_reconcile_snapshot(snapshot, fetch_engine_list=bool(snapshot["tasks"]))
@@ -4106,6 +4554,7 @@ class DownloadBackend:
                 raise_on_error=False,
                 prefetched_tasks=orphan_prefetched,
             )
+        schedule_fields = self._speed_schedule_status_fields_locked()
         return {
             "ok": True,
             "providerId": self.provider_id,
@@ -4114,6 +4563,7 @@ class DownloadBackend:
                 "downloadLimitMib": int(self._state["downloadLimitMib"]),
                 "uploadLimitMib": int(self._state["uploadLimitMib"]),
             },
+            **schedule_fields,
             "tasks": filtered,
             "totalCount": len(all_views),
             "orphanTasks": orphan_tasks,
@@ -4193,7 +4643,17 @@ class DownloadBackend:
 
             prev_dl = int(self._state["downloadLimitMib"])
             prev_ul = int(self._state["uploadLimitMib"])
-            self.driver.apply_speed_limits(next_dl, next_ul)
+            schedule = self._state.get("speedSchedule")
+            if isinstance(schedule, dict) and schedule.get("enabled"):
+                active_mode, _, _ = self._evaluate_speed_schedule_locked()
+            else:
+                active_mode = "default"
+            applied_to_driver = active_mode == "default"
+            if applied_to_driver:
+                self.driver.apply_speed_limits(next_dl, next_ul)
+                self._applied_speed_mode = "default"
+                self._applied_speed_limits = (next_dl, next_ul)
+                self._speed_schedule_apply_error = None
             self._state["downloadLimitMib"] = next_dl
             self._state["uploadLimitMib"] = next_ul
             try:
@@ -4201,12 +4661,56 @@ class DownloadBackend:
             except Exception:
                 self._state["downloadLimitMib"] = prev_dl
                 self._state["uploadLimitMib"] = prev_ul
-                try:
-                    self.driver.apply_speed_limits(prev_dl, prev_ul)
-                except Exception:
-                    _dl_log(self.provider_id, logging.ERROR, "speed_limits_rollback_failed", persist=True)
+                if applied_to_driver:
+                    try:
+                        self.driver.apply_speed_limits(prev_dl, prev_ul)
+                        self._applied_speed_limits = (prev_dl, prev_ul)
+                    except Exception:
+                        _dl_log(self.provider_id, logging.ERROR, "speed_limits_rollback_failed", persist=True)
                 raise
             return {"downloadLimitMib": next_dl, "uploadLimitMib": next_ul}
+
+    def update_speed_schedule(
+        self,
+        *,
+        enabled: bool,
+        alt_download_limit_mib: int,
+        alt_upload_limit_mib: int,
+        windows: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        validated = _validate_speed_schedule(
+            enabled=enabled,
+            alt_download_limit_mib=alt_download_limit_mib,
+            alt_upload_limit_mib=alt_upload_limit_mib,
+            windows=windows,
+        )
+        with self._lock:
+            prev_schedule = copy.deepcopy(self._state.get("speedSchedule"))
+            prev_mode = self._applied_speed_mode
+            prev_limits = self._applied_speed_limits
+            prev_error = self._speed_schedule_apply_error
+            _, prev_eff_dl, prev_eff_ul = self._evaluate_speed_schedule_locked()
+            self._state["speedSchedule"] = validated
+            next_mode, next_eff_dl, next_eff_ul = self._evaluate_speed_schedule_locked()
+            try:
+                self.driver.apply_speed_limits(next_eff_dl, next_eff_ul)
+                self._applied_speed_mode = next_mode
+                self._applied_speed_limits = (next_eff_dl, next_eff_ul)
+                self._speed_schedule_apply_error = None
+                self._persist_locked()
+            except Exception:
+                self._state["speedSchedule"] = prev_schedule
+                self._applied_speed_mode = prev_mode
+                self._applied_speed_limits = prev_limits
+                self._speed_schedule_apply_error = prev_error
+                try:
+                    self.driver.apply_speed_limits(prev_eff_dl, prev_eff_ul)
+                except Exception:
+                    _dl_log(self.provider_id, logging.ERROR, "speed_schedule_rollback_failed", persist=True)
+                raise
+            if validated["enabled"]:
+                self._wake_reconciler.set()
+            return self._speed_schedule_status_fields_locked()
 
     def _enqueue_cancelled_pending_locked(
         self,
@@ -4572,6 +5076,408 @@ class DownloadBackend:
                         self._needs_persist_flush = True
                 _rollback_created_save_dirs()
                 raise
+
+    def create_tasks_batch(self, *, source_uris: list[Any], save_path: str) -> dict[str, Any]:
+        if not isinstance(source_uris, list) or len(source_uris) == 0:
+            raise SecurityBoundaryError("INVALID_BATCH_SIZE", "批量下载链接列表不能为空", int(HTTPStatus.BAD_REQUEST))
+        if len(source_uris) > MAX_BATCH_ITEMS:
+            raise SecurityBoundaryError(
+                "BATCH_LIMIT_EXCEEDED",
+                f"单次最多支持批量添加 {MAX_BATCH_ITEMS} 条下载链接",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        # Validate save_path upfront so forbidden paths fail immediately.
+        self.sandbox.normalize_logical_and_host_path(save_path)
+        results: list[dict[str, Any]] = []
+        created_tasks: list[dict[str, Any]] = []
+        for idx, raw_uri in enumerate(source_uris):
+            uri_str = raw_uri if isinstance(raw_uri, str) else ""
+            if not isinstance(raw_uri, str) or not raw_uri.strip():
+                results.append(
+                    {
+                        "index": idx,
+                        "sourceUri": uri_str,
+                        "ok": False,
+                        "error": "下载链接必须为非空字符串",
+                        "errorCode": "INVALID_DOWNLOAD_URI",
+                    }
+                )
+                continue
+            try:
+                task = self.create_task(source_uri=uri_str, save_path=save_path)
+            except SecurityBoundaryError as exc:
+                results.append(
+                    {
+                        "index": idx,
+                        "sourceUri": uri_str.strip(),
+                        "ok": False,
+                        "error": exc.message,
+                        "errorCode": exc.code,
+                    }
+                )
+            else:
+                created_tasks.append(task)
+                results.append({"index": idx, "sourceUri": uri_str.strip(), "ok": True, "task": task})
+        return {
+            "ok": True,
+            "createdCount": len(created_tasks),
+            "failedCount": len(results) - len(created_tasks),
+            "tasks": created_tasks,
+            "results": results,
+        }
+
+    def _create_single_torrent_task(
+        self,
+        *,
+        torrent_bytes: bytes,
+        filename: str,
+        save_path: str,
+        fallback_index: int = 1,
+    ) -> dict[str, Any]:
+        info_hash, embedded_name = _parse_torrent_metadata(torrent_bytes)
+        norm_save_path, host_save_dir = self.sandbox.normalize_logical_and_host_path(save_path)
+        safe_filename = _sanitize_torrent_filename(filename, fallback_index=fallback_index)
+        stem_fallback = safe_filename[:-8] if safe_filename.lower().endswith(".torrent") else safe_filename
+        inferred_name = _sanitize_inferred_name(embedded_name or stem_fallback, fallback_index)
+        synthetic_uri = f"magnet:?xt=urn:btih:{info_hash}" if info_hash else ""
+
+        add_torrent_fn = getattr(self.driver, "add_torrent", None)
+        if not callable(add_torrent_fn):
+            raise SecurityBoundaryError(
+                "ENGINE_UNSUPPORTED",
+                "当前下载引擎驱动不支持上传 .torrent 种子文件",
+                int(HTTPStatus.NOT_IMPLEMENTED),
+            )
+
+        with self._lock:
+            self._reconcile_live_tasks_locked(poll_cancelled=False)
+            if info_hash is not None:
+                for existing in self._state["tasks"]:
+                    existing_gid = str(existing.get("engineGid") or "").lower()
+                    existing_btih = _extract_btih_hex(str(existing.get("sourceUri") or ""))
+                    if existing_gid == info_hash or existing_btih == info_hash:
+                        raise SecurityBoundaryError(
+                            "DUPLICATE_DOWNLOAD_TASK",
+                            "相同的种子任务已在下载队列中，请勿重复添加",
+                            int(HTTPStatus.CONFLICT),
+                        )
+
+            self._check_cancel_capacity_locked()
+            preexisting_target = _snapshot_preexisting_target(host_save_dir / inferred_name)
+            created_at_ns = time.time_ns()
+            prefix = "qb" if self.provider_id == "qbittorrent" else "mx"
+            task_id = f"{prefix}-task-{secrets.token_hex(6)}"
+            peers_default = (
+                "正在检索 DHT 与 Tracker 节点"
+                if self.provider_id == "qbittorrent"
+                else "Motrix Server 多通道握手中"
+            )
+            task = {
+                "id": task_id,
+                "engineGid": f"{PENDING_TAG_PREFIX}{'0' * 40}",
+                "name": inferred_name,
+                "sourceUri": synthetic_uri,
+                "sizeText": "待解析",
+                "expectedBytes": 0,
+                "totalBytes": 0,
+                "downloadedBytes": 0,
+                "downloadedSizeText": "0 B",
+                "createdAtNs": created_at_ns,
+                "preexistingTarget": preexisting_target,
+                "downloadSpeedText": "0 B/s",
+                "uploadSpeedText": "0 B/s",
+                "etaText": "种子文件已提交 · 正在连接节点",
+                "percent": 0,
+                "serverConfirmedCompleted": False,
+                "status": "transferring",
+                "category": "downloading",
+                "engineStatus": "",
+                "savePath": norm_save_path,
+                "peersText": peers_default,
+            }
+            projected_state = {**self._state, "tasks": [task, *self._state["tasks"]]}
+            projected_encoded = (
+                json.dumps(projected_state, ensure_ascii=False, separators=(",", ":")) + "\n"
+            ).encode("utf-8")
+            if len(projected_encoded) > MAX_DOWNLOAD_STATE_BYTES:
+                raise SecurityBoundaryError(
+                    "STATE_CAPACITY_EXCEEDED",
+                    "下载任务状态超出单文件安全存储上限，请先清理历史任务",
+                    int(HTTPStatus.CONFLICT),
+                )
+
+            self.sandbox.ensure_pool_ready()
+            _, pre_host_target = self.sandbox.normalize_logical_and_host_path(norm_save_path)
+            rel_save_segs = pre_host_target.relative_to(self.sandbox.data_root).parts
+            probe_dir = self.sandbox.data_root
+            created_save_dirs: list[Path] = []
+            for seg in rel_save_segs:
+                probe_dir = probe_dir / seg
+                if not probe_dir.exists() and not probe_dir.is_symlink():
+                    created_save_dirs.append(probe_dir)
+
+            def _rollback_created_save_dirs() -> None:
+                for created_dir in reversed(created_save_dirs):
+                    try:
+                        if not created_dir.is_symlink():
+                            created_dir.rmdir()
+                    except OSError:
+                        pass
+
+            try:
+                norm_save_path, host_save_dir = self.sandbox.ensure_host_dir(norm_save_path)
+                task["savePath"] = norm_save_path
+                preexisting_entries, snapshot_complete = _snapshot_save_dir_entries(host_save_dir)
+                existing_engine_gids = {
+                    str(t.get("engineGid") or "")
+                    for t in self._state["tasks"]
+                    if str(t.get("engineGid") or "")
+                }
+                supports_corr = bool(getattr(self.driver, "supports_correlation_tag", False))
+                corr_tag = f"xmhub-{secrets.token_hex(8)}" if supports_corr else ""
+                pre_pending_gid = f"{PENDING_TAG_PREFIX}{corr_tag}" if supports_corr else ""
+                if supports_corr:
+                    prev_subs = list(self._state.get("pendingSubmissions") or [])
+                    self._state["pendingSubmissions"] = [
+                        *prev_subs,
+                        {
+                            "id": task_id,
+                            "pendingGid": pre_pending_gid,
+                            "savePath": norm_save_path,
+                            "cancelledAt": int(self.wall_clock()),
+                        },
+                    ]
+                    try:
+                        self._persist_locked()
+                    except Exception:
+                        if prev_subs:
+                            self._state["pendingSubmissions"] = prev_subs
+                        else:
+                            self._state.pop("pendingSubmissions", None)
+                        raise
+
+                try:
+                    if supports_corr:
+                        engine_gid = str(
+                            add_torrent_fn(
+                                torrent_bytes,
+                                safe_filename,
+                                host_save_dir,
+                                inferred_name,
+                                correlation_tag=corr_tag,
+                                info_hash=info_hash,
+                            )
+                            or ""
+                        )
+                    else:
+                        engine_gid = str(
+                            add_torrent_fn(torrent_bytes, safe_filename, host_save_dir, inferred_name) or ""
+                        )
+                except SecurityBoundaryError as add_exc:
+                    _dl_log(
+                        self.provider_id,
+                        logging.WARNING,
+                        "engine_rpc_failed",
+                        op="add_torrent",
+                        task_id=task_id,
+                        error_code=add_exc.code,
+                    )
+                    if supports_corr:
+                        rem_subs = [
+                            s for s in (self._state.get("pendingSubmissions") or []) if s.get("id") != task_id
+                        ]
+                        if rem_subs:
+                            self._state["pendingSubmissions"] = rem_subs
+                        else:
+                            self._state.pop("pendingSubmissions", None)
+                        if not getattr(add_exc, "add_rejected", False) and add_exc.code != "ENGINE_UNCONFIGURED":
+                            self._enqueue_cancelled_pending_locked(
+                                task_id=task_id,
+                                pending_gid=pre_pending_gid,
+                                norm_save_path=norm_save_path,
+                            )
+                        else:
+                            try:
+                                self._persist_locked()
+                            except Exception:
+                                self._needs_persist_flush = True
+                    raise
+                except Exception as add_exc:
+                    _dl_log(
+                        self.provider_id,
+                        logging.WARNING,
+                        "engine_rpc_failed",
+                        op="add_torrent",
+                        task_id=task_id,
+                        exc_type=type(add_exc).__name__,
+                    )
+                    if supports_corr:
+                        rem_subs = [
+                            s for s in (self._state.get("pendingSubmissions") or []) if s.get("id") != task_id
+                        ]
+                        if rem_subs:
+                            self._state["pendingSubmissions"] = rem_subs
+                        else:
+                            self._state.pop("pendingSubmissions", None)
+                        self._enqueue_cancelled_pending_locked(
+                            task_id=task_id,
+                            pending_gid=pre_pending_gid,
+                            norm_save_path=norm_save_path,
+                        )
+                    raise
+
+                if supports_corr:
+                    rem_subs = [
+                        s for s in (self._state.get("pendingSubmissions") or []) if s.get("id") != task_id
+                    ]
+                    if rem_subs:
+                        self._state["pendingSubmissions"] = rem_subs
+                    else:
+                        self._state.pop("pendingSubmissions", None)
+
+                engine_gid = engine_gid.strip()
+                if not engine_gid:
+                    if supports_corr:
+                        self._enqueue_cancelled_pending_locked(
+                            task_id=task_id,
+                            pending_gid=pre_pending_gid,
+                            norm_save_path=norm_save_path,
+                        )
+                    raise SecurityBoundaryError(
+                        "ENGINE_RPC_ERROR",
+                        "下载引擎未返回有效的种子任务标识",
+                        int(HTTPStatus.BAD_GATEWAY),
+                    )
+                if not engine_gid.startswith(PENDING_TAG_PREFIX) and engine_gid in existing_engine_gids:
+                    if supports_corr:
+                        try:
+                            self._persist_locked()
+                        except Exception:
+                            self._needs_persist_flush = True
+                    raise SecurityBoundaryError(
+                        "DUPLICATE_DOWNLOAD_TASK",
+                        "该种子任务已存在于引擎队列中，请勿重复添加",
+                        int(HTTPStatus.CONFLICT),
+                    )
+                task["engineGid"] = engine_gid
+                task["etaText"] = (
+                    "引擎已接单 · 正在解析种子文件"
+                    if engine_gid.startswith(PENDING_TAG_PREFIX)
+                    else "正在建立连接…"
+                )
+                try:
+                    self._save_task_snapshot_locked(task_id, preexisting_entries, snapshot_complete)
+                    self._state["tasks"].insert(0, task)
+                    self._persist_locked()
+                except Exception:
+                    self._state["tasks"] = [t for t in self._state["tasks"] if t["id"] != task_id]
+                    self._delete_task_artifacts_locked(task_id)
+                    deleted_immediately = self._rollback_newly_added_engine_task_locked(
+                        engine_gid, existing_engine_gids, task_id, norm_save_path
+                    )
+                    if supports_corr and deleted_immediately:
+                        try:
+                            self._persist_locked()
+                        except Exception:
+                            self._needs_persist_flush = True
+                    raise
+                _dl_log(self.provider_id, logging.INFO, "download_torrent_task_created", task_id=task_id)
+                return self._public_task_view(task)
+            except Exception:
+                _rollback_created_save_dirs()
+                raise
+
+    def create_torrent_tasks(self, *, torrents: list[Any], save_path: str) -> dict[str, Any]:
+        if not isinstance(torrents, list) or len(torrents) == 0:
+            raise SecurityBoundaryError("INVALID_BATCH_SIZE", "请至少上传一个 .torrent 种子文件", int(HTTPStatus.BAD_REQUEST))
+        if len(torrents) > MAX_BATCH_ITEMS:
+            raise SecurityBoundaryError(
+                "BATCH_LIMIT_EXCEEDED",
+                f"单次最多支持上传 {MAX_BATCH_ITEMS} 个 .torrent 种子文件",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        self.sandbox.normalize_logical_and_host_path(save_path)
+        max_b64_len = (MAX_TORRENT_FILE_BYTES * 4 // 3) + 16
+        results: list[dict[str, Any]] = []
+        created_tasks: list[dict[str, Any]] = []
+        for idx, item in enumerate(torrents):
+            if not isinstance(item, dict):
+                results.append(
+                    {
+                        "index": idx,
+                        "filename": "",
+                        "ok": False,
+                        "error": "种子文件条目格式无效",
+                        "errorCode": "INVALID_TORRENT_FILE",
+                    }
+                )
+                continue
+            raw_fname = item.get("filename")
+            fname = str(raw_fname).strip() if isinstance(raw_fname, str) else ""
+            raw_b64 = item.get("contentBase64")
+            if not isinstance(raw_b64, str) or not raw_b64.strip():
+                results.append(
+                    {
+                        "index": idx,
+                        "filename": fname,
+                        "ok": False,
+                        "error": "缺少种子文件 Base64 内容",
+                        "errorCode": "INVALID_TORRENT_FILE",
+                    }
+                )
+                continue
+            compact_b64 = "".join(raw_b64.split())
+            if len(compact_b64) > max_b64_len:
+                results.append(
+                    {
+                        "index": idx,
+                        "filename": fname,
+                        "ok": False,
+                        "error": "单个 .torrent 文件超出 2 MiB 大小限制",
+                        "errorCode": "TORRENT_TOO_LARGE",
+                    }
+                )
+                continue
+            try:
+                torrent_bytes = base64.b64decode(compact_b64, validate=True)
+            except Exception:
+                results.append(
+                    {
+                        "index": idx,
+                        "filename": fname,
+                        "ok": False,
+                        "error": "种子文件 Base64 编码无效",
+                        "errorCode": "INVALID_TORRENT_FILE",
+                    }
+                )
+                continue
+            try:
+                task = self._create_single_torrent_task(
+                    torrent_bytes=torrent_bytes,
+                    filename=fname,
+                    save_path=save_path,
+                    fallback_index=idx + 1,
+                )
+            except SecurityBoundaryError as exc:
+                results.append(
+                    {
+                        "index": idx,
+                        "filename": fname,
+                        "ok": False,
+                        "error": exc.message,
+                        "errorCode": exc.code,
+                    }
+                )
+            else:
+                created_tasks.append(task)
+                results.append({"index": idx, "filename": fname, "ok": True, "task": task})
+        return {
+            "ok": True,
+            "createdCount": len(created_tasks),
+            "failedCount": len(results) - len(created_tasks),
+            "tasks": created_tasks,
+            "results": results,
+        }
 
     def report_engine_progress(
         self,
@@ -5778,6 +6684,59 @@ class DownloadBackend:
             self._purge_task_artifacts_locked(del_cleanup_ids)
             return {"ok": True, "deletedTaskId": task_id, "deferredFileCleanup": True}
 
+    def bulk_mutate_tasks(self, *, task_ids: list[Any], action: str) -> dict[str, Any]:
+        if action not in ("pause", "resume"):
+            raise SecurityBoundaryError(
+                "INVALID_ACTION",
+                "批量操作仅支持 pause 或 resume",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        if not isinstance(task_ids, list) or len(task_ids) == 0:
+            raise SecurityBoundaryError("INVALID_BATCH_SIZE", "批量操作的任务列表不能为空", int(HTTPStatus.BAD_REQUEST))
+        deduped_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in task_ids:
+            if not isinstance(raw_id, str) or not raw_id.strip():
+                raise SecurityBoundaryError("INVALID_TASK_ID", "任务标识必须为非空字符串", int(HTTPStatus.BAD_REQUEST))
+            tid = raw_id.strip()
+            if tid not in seen:
+                seen.add(tid)
+                deduped_ids.append(tid)
+        if len(deduped_ids) > MAX_BATCH_ITEMS:
+            raise SecurityBoundaryError(
+                "BATCH_LIMIT_EXCEEDED",
+                f"单次批量操作最多支持 {MAX_BATCH_ITEMS} 个任务",
+                int(HTTPStatus.BAD_REQUEST),
+            )
+        results: list[dict[str, Any]] = []
+        updated_tasks: list[dict[str, Any]] = []
+        for tid in deduped_ids:
+            try:
+                res = self.mutate_task(task_id=tid, action=action)
+            except SecurityBoundaryError as exc:
+                results.append(
+                    {
+                        "taskId": tid,
+                        "ok": False,
+                        "error": exc.message,
+                        "errorCode": exc.code,
+                    }
+                )
+            else:
+                task_view = res.get("task")
+                if isinstance(task_view, dict):
+                    updated_tasks.append(task_view)
+                results.append({"taskId": tid, "ok": True, **({"task": task_view} if isinstance(task_view, dict) else {})})
+        succeeded = sum(1 for r in results if r.get("ok"))
+        return {
+            "ok": True,
+            "action": action,
+            "succeededCount": succeeded,
+            "failedCount": len(results) - succeeded,
+            "tasks": updated_tasks,
+            "results": results,
+        }
+
     def clear_orphan_tasks(self, *, delete_temp_files: bool = False) -> dict[str, Any]:
         with self._lock:
             self._reconcile_live_tasks_locked()
@@ -6842,7 +7801,7 @@ class DownloadBackend:
                 if not (status_engine["metadataPresent"] and state_matches(status_engine, True) and status_engine["ownershipVerified"]):
                     raise SecurityBoundaryError("ENGINE_DEPLOY_FAILED", "新引擎最终状态未通过确认。", 502)
                 confirm_candidate()
-            except Exception as exc:
+            except Exception:
                 try:
                     if metadata_attempted:
                         if old_meta is None:
@@ -7244,6 +8203,21 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True, "speedLimits": limits})
             return
 
+        if sub_path == "/api/limits/schedule":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(
+                allowed_keys={"enabled", "altDownloadLimitMib", "altUploadLimitMib", "windows"}
+            )
+            res = self.dl_server.backend.update_speed_schedule(
+                enabled=body.get("enabled"),
+                alt_download_limit_mib=body.get("altDownloadLimitMib"),
+                alt_upload_limit_mib=body.get("altUploadLimitMib"),
+                windows=body.get("windows"),
+            )
+            self._send_json(HTTPStatus.OK, {"ok": True, **res})
+            return
+
         if sub_path == "/api/directories/mkdir":
             if not self._require_auth(mutate=True):
                 return
@@ -7272,6 +8246,48 @@ class DownloadRequestHandler(ZeroTrustPluginRequestHandler):
                 save_path=self._opt_str(body, "savePath"),
             )
             self._send_json(HTTPStatus.OK, {"ok": True, "task": task})
+            return
+
+        if sub_path == "/api/tasks/batch":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(
+                max_bytes=MAX_BATCH_URI_REQUEST_BYTES,
+                allowed_keys={"sourceUris", "savePath"},
+            )
+            res = self.dl_server.backend.create_tasks_batch(
+                source_uris=body.get("sourceUris"),  # type: ignore[arg-type]
+                save_path=self._opt_str(body, "savePath"),
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if sub_path == "/api/tasks/torrent":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(
+                max_bytes=MAX_TORRENT_REQUEST_BYTES,
+                allowed_keys={"torrents", "savePath"},
+            )
+            res = self.dl_server.backend.create_torrent_tasks(
+                torrents=body.get("torrents"),  # type: ignore[arg-type]
+                save_path=self._opt_str(body, "savePath"),
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if sub_path == "/api/tasks/bulk-action":
+            if not self._require_auth(mutate=True):
+                return
+            body = self._read_json_object(
+                max_bytes=64 * 1024,
+                allowed_keys={"taskIds", "action"},
+            )
+            res = self.dl_server.backend.bulk_mutate_tasks(
+                task_ids=body.get("taskIds"),  # type: ignore[arg-type]
+                action=self._opt_str(body, "action"),
+            )
+            self._send_json(HTTPStatus.OK, res)
             return
 
         if sub_path == "/api/tasks/action":

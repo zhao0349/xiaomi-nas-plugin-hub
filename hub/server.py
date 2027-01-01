@@ -3,15 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import base64
-import hashlib
 import html as html_lib
 import http.client
 import ipaddress
 import json
 import logging
 import math
-import mimetypes
 import os
 import re
 import secrets
@@ -21,7 +18,6 @@ import socketserver
 import ssl
 import stat
 import subprocess
-import sys
 import threading
 import time
 from http import HTTPStatus
@@ -67,7 +63,7 @@ from .updater import HubUpdater
 from .version import HUB_VERSION
 from .native_entry import (
     UnixConnection,
-    WEB_APP_PROJECTION_PATTERN, WEBAPP_PROXY_SOCKET,
+    WEBAPP_PROXY_SOCKET,
     _load_bridged_app_runtime, _norm_uid, page_request, plugin_socket_path,
 )
 from .nvr_transport import relay as relay_media_stream, revoke_native_media
@@ -136,6 +132,9 @@ _PASSTHROUGH_PLUGIN_ERROR_CODES = frozenset(
         "INSTALL_CANCELLED",
         "INSTALL_NOT_CANCELLABLE",
         "PREVIEW_EXPIRED",
+        "INVALID_SERVICE_ACTION",
+        "PLUGIN_SERVICE_UNAVAILABLE",
+        "PLUGIN_SERVICE_CONTROL_FAILED",
     }
 )
 
@@ -3365,7 +3364,8 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
             self._handle_notifications_post(req_path.removeprefix("/api/notifications/"))
             return
         if req_path not in ("/api/install", "/api/uninstall", "/api/native-projection", "/api/plugin/clear-cache",
-                            "/api/plugin/clean-data", "/api/install/preview", "/api/install/manual",
+                            "/api/plugin/clean-data", "/api/plugin/start", "/api/plugin/stop", "/api/plugin/restart",
+                            "/api/install/preview", "/api/install/manual",
                             "/api/install/discard", "/api/install/cancel"):
             self._drain_small_request_body()
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
@@ -3569,6 +3569,16 @@ class HubRequestHandler(ZeroTrustHttpHandlerMixin, BaseHTTPRequestHandler):
             op_title = f"{'固定' if proj_enabled else '取消固定'}原生入口 {pkg_id}"
             op_stage = "更新原生应用入口投影"
             op_runner = lambda _op_id: self.hub_server.installer.set_native_projection(pkg_id, enabled=proj_enabled)
+        elif req_path in ("/api/plugin/start", "/api/plugin/stop", "/api/plugin/restart"):
+            svc_action = req_path.rsplit("/", 1)[-1]
+            svc_verb = {"start": "启动", "stop": "停止", "restart": "重启"}[svc_action]
+            op_kind = f"plugin_{svc_action}"
+            op_scopes = [f"plugin:{pkg_id}"]
+            op_title = f"{svc_verb}插件 {pkg_id}"
+            op_stage = f"{svc_verb}插件服务"
+            op_runner = lambda _op_id, _action=svc_action: self.hub_server.installer.control_plugin_service(
+                pkg_id, _action
+            )
         else:
             op_kind = "plugin_clear_cache"
             op_scopes = [f"plugin:{pkg_id}"]
