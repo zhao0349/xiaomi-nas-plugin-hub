@@ -20,6 +20,7 @@
     "hub/download_labels.py",
     "hub/http_delivery.py",
     "hub/security.py",
+    "hub/service_cli.py",
     "hub/notification_reporter.py",
     "hub/operations.py",
     "hub/services/download_service.py"

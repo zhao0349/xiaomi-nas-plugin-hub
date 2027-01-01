@@ -31,6 +31,7 @@
     "hub/log_utils.py",
     "hub/http_delivery.py",
     "hub/security.py",
+    "hub/service_cli.py",
     "hub/services/webdav_service.py",
     "hub/services/webdav_share.py",
     "hub/services/webdav_remote.py",
