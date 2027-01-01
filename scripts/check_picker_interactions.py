@@ -122,8 +122,9 @@ import { newDiagnosticsQuery } from './frontend/src/lib/diagnosticsClient';
 import { WorkbenchShell } from './frontend/src/workbenches/WorkbenchShell';
 // The production stylesheet includes the shared controls and the cloud backup filter overrides.
 import css from './adapters/micloudbackup/ui/styles.css';
+import nvrTimelineCss from './frontend/src/workbenches/nvr/nvrTimeline.css';
 const root = location.pathname.endsWith('shadow.html') ? document.body.attachShadow({mode:'open'}) : document.body;
-root.appendChild(document.createElement('style')).textContent = css;
+root.appendChild(document.createElement('style')).textContent = css + '\\n' + nvrTimelineCss;
 __WAIT_FOR_JS__
 // Record popup and anchor navigation locally, including clicks inside the ShadowRoot.
 window.authNavigation = [];
@@ -206,6 +207,26 @@ function NvrStageFixture() {
     <div aria-hidden="true"><button id="nvr-fs-aria-hidden">Hidden</button></div>
   </NvrFullscreenStage>;
 }
+function NvrFullscreenBarFixture() {
+  const controls = useNvrFullscreen();
+  const [playing, setPlaying] = useState(true);
+  const [muted, setMuted] = useState(false);
+  return <NvrFullscreenStage controls={controls} paused={!playing} data-testid="nvr-fs-bar-stage"
+    bar={{
+      playing,
+      canPlay: true,
+      onTogglePlay: () => setPlaying(v => !v),
+      mute: { muted, onToggleMute: () => setMuted(v => !v) },
+      fullscreen: {
+        active: controls.fullscreen,
+        onToggle: () => void controls.toggleFullscreen(),
+        testId: 'nvr-fs-bar-trigger',
+      },
+      scrubber: { currentTime: 12, duration: 120, onSeek: () => {} },
+    }}>
+    <div style={{ width: '100%', height: 240, background: '#1e293b' }} />
+  </NvrFullscreenStage>;
+}
 function App() {
   const [modal, setModal] = useState('');
   const [diagQuery, setDiagQuery] = useState(()=>({...newDiagnosticsQuery(), scope:'all'}));
@@ -243,6 +264,7 @@ function App() {
     <NvrRecordingModePicker ctx={{basePath:'/fixture'}} camera={{id:'demo',recordingMode:'motion',motionSensitivity:'medium'}}
       disabled={false} onUpdated={()=>{}}/>
     <NvrStageFixture/>
+    <NvrFullscreenBarFixture/>
     <Wheel allDisabled={false}/><Wheel allDisabled={true}/>
     <DesktopCases/>
     {modal==='folder' && <FolderBrowserModal modalId="folder" title="Folder" storageLabel="Test"
@@ -623,6 +645,22 @@ def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
         wait("!q('[data-testid=nvr-fs-stage]')?.classList.contains('is-nvr-fullscreen')")
         check_focus('#nvr-fs-trigger')
 
+        # Touch/rotated NVR fullscreen bar disables blur layers and keeps the fallback scrim visible.
+        js("q('[data-testid=nvr-fs-bar-trigger]').click()")
+        wait("q('[data-testid=nvr-fs-bar-stage]')?.classList.contains('is-nvr-fullscreen') && "
+             "q('[data-testid=nvr-fs-bar-stage]')?.classList.contains('is-nvr-touch') && "
+             "!!q('[data-testid=nvr-fs-bar-stage]')?.getAttribute('data-nvr-rotate')")
+        wait("""(()=>{
+          const stage = q('[data-testid=nvr-fs-bar-stage]');
+          const blur = stage?.querySelector('.nvr-player-bar-blur-layers');
+          const scrim = stage?.querySelector('.nvr-player-bar-scrim');
+          if (!blur || !scrim) return false;
+          const bcs = getComputedStyle(blur), scs = getComputedStyle(scrim);
+          return bcs.display === 'none' && scs.backgroundImage.includes('linear-gradient(') && parseFloat(scs.opacity) > 0;
+        })()""")
+        press('Escape')
+        wait("!q('[data-testid=nvr-fs-bar-stage]')?.classList.contains('is-nvr-fullscreen')")
+
         wheel = '[role=listbox][aria-label=wheel]'
         log = 'r.querySelectorAll("output")[0].textContent'
         height = js(f'{select(wheel)}.querySelector("[role=option]").offsetHeight')
@@ -693,6 +731,146 @@ def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
         press('Enter')
         wait("r.activeElement?.getAttribute('role') === 'listbox'")
         press('Escape')
+
+        # NVR fullscreen playback bar visual & interaction states (desktop blur, fallback scrim, hidden bar).
+        js("Object.defineProperty(document,'fullscreenEnabled',{configurable:true,get:()=>false})")
+        js("q('[data-testid=nvr-fs-bar-trigger]').click()")
+        wait("q('[data-testid=nvr-fs-bar-stage]')?.classList.contains('is-nvr-fullscreen') && "
+             "!!q('[data-testid=nvr-fs-bar-stage] .nvr-player-bar.is-fullscreen.is-shown')")
+        # 1) Desktop normal: progressive blur layers active and scrim rendered; ancestor bar has no backdrop-filter.
+        normal_scrim_bg = js("""(()=>{
+          const stage = q('[data-testid=nvr-fs-bar-stage]');
+          const bar = stage.querySelector('.nvr-player-bar.is-fullscreen.is-shown');
+          const blurWrap = stage.querySelector('.nvr-player-bar-blur-layers');
+          const layers = stage.querySelectorAll('.nvr-player-bar-blur-layer');
+          const scrim = stage.querySelector('.nvr-player-bar-scrim');
+          if (!bar || !blurWrap || layers.length === 0 || !scrim) return '';
+          const barCs = getComputedStyle(bar);
+          const wrapCs = getComputedStyle(blurWrap);
+          const lastLayerCs = getComputedStyle(layers[layers.length - 1]);
+          const scrimCs = getComputedStyle(scrim);
+          if (bar.hasAttribute('inert') || barCs.visibility !== 'visible' || barCs.pointerEvents !== 'auto') return '';
+          if (barCs.backdropFilter !== 'none') return '';
+          if (wrapCs.display !== 'block') return '';
+          if (!lastLayerCs.backdropFilter.includes('blur(') || lastLayerCs.backdropFilter === 'blur(0px)') return '';
+          if (!scrimCs.backgroundImage.includes('linear-gradient(') || parseFloat(scrimCs.opacity) <= 0) return '';
+          return scrimCs.backgroundImage;
+        })()""")
+        assert normal_scrim_bg, f'{filename}: desktop NVR fullscreen bar blur/scrim check failed'
+        # 2a) Glass fallback capability: blur layers hidden and scrim switches to fallback gradient.
+        js("document.documentElement.setAttribute('data-glass-capability', 'fallback')")
+        wait(f"""(()=>{{
+          const stage = q('[data-testid=nvr-fs-bar-stage]');
+          const blurWrap = stage.querySelector('.nvr-player-bar-blur-layers');
+          const scrim = stage.querySelector('.nvr-player-bar-scrim');
+          const wrapCs = getComputedStyle(blurWrap), scrimCs = getComputedStyle(scrim);
+          return wrapCs.display === 'none' && scrimCs.backgroundImage.includes('linear-gradient(') &&
+            parseFloat(scrimCs.opacity) > 0 && scrimCs.backgroundImage !== {json.dumps(normal_scrim_bg)};
+        }})()""")
+        js("document.documentElement.removeAttribute('data-glass-capability')")
+        wait("getComputedStyle(q('[data-testid=nvr-fs-bar-stage] .nvr-player-bar-blur-layers')).display === 'block'")
+        # 2b) prefers-reduced-transparency: reduce hides blur layers and uses fallback scrim.
+        cdp.call('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-reduced-transparency', 'value': 'reduce'}]})
+        wait(f"""(()=>{{
+          const stage = q('[data-testid=nvr-fs-bar-stage]');
+          const blurWrap = stage.querySelector('.nvr-player-bar-blur-layers');
+          const scrim = stage.querySelector('.nvr-player-bar-scrim');
+          const wrapCs = getComputedStyle(blurWrap), scrimCs = getComputedStyle(scrim);
+          return wrapCs.display === 'none' && scrimCs.backgroundImage.includes('linear-gradient(') &&
+            parseFloat(scrimCs.opacity) > 0 && scrimCs.backgroundImage !== {json.dumps(normal_scrim_bg)};
+        }})()""")
+        cdp.call('Emulation.setEmulatedMedia', {'features': []})
+        wait("getComputedStyle(q('[data-testid=nvr-fs-bar-stage] .nvr-player-bar-blur-layers')).display === 'block'")
+        # 2c) prefers-reduced-motion: reduce disables fullscreen bar transitions and default restores them.
+        assert js("""(()=>{
+          const stage = q('[data-testid=nvr-fs-bar-stage]');
+          const bar = stage.querySelector('.nvr-player-bar.is-fullscreen.is-shown');
+          const leaves = [
+            bar?.querySelector(':scope > .nvr-player-track'),
+            bar?.querySelector(':scope > .nvr-player-actions'),
+            bar?.querySelector('.nvr-player-bar-scrim'),
+            bar?.querySelector('.nvr-player-bar-blur-layer'),
+          ];
+          if (!bar || leaves.some(el => !el)) return false;
+          if (getComputedStyle(bar).transitionProperty === 'none') return false;
+          return leaves.every(el => {
+            const cs = getComputedStyle(el);
+            return cs.transitionProperty !== 'none' && parseFloat(cs.transitionDuration) >= 0.1;
+          });
+        })()"""), f'{filename}: desktop NVR fullscreen bar missing default transitions'
+        cdp.call('Emulation.setEmulatedMedia', {'features': [{'name': 'prefers-reduced-motion', 'value': 'reduce'}]})
+        wait("""(()=>{
+          const stage = q('[data-testid=nvr-fs-bar-stage]');
+          const bar = stage.querySelector('.nvr-player-bar.is-fullscreen.is-shown');
+          const targets = [
+            bar,
+            bar?.querySelector(':scope > .nvr-player-track'),
+            bar?.querySelector(':scope > .nvr-player-actions'),
+            bar?.querySelector('.nvr-player-bar-scrim'),
+            bar?.querySelector('.nvr-player-bar-blur-layer'),
+          ];
+          if (targets.some(el => !el)) return false;
+          return targets.every(el => {
+            const cs = getComputedStyle(el);
+            return cs.transitionProperty === 'none' && parseFloat(cs.transitionDuration) <= 0.001;
+          });
+        })()""")
+        cdp.call('Emulation.setEmulatedMedia', {'features': []})
+        wait("""(()=>{
+          const stage = q('[data-testid=nvr-fs-bar-stage]');
+          const bar = stage.querySelector('.nvr-player-bar.is-fullscreen.is-shown');
+          const leaves = [
+            bar?.querySelector(':scope > .nvr-player-track'),
+            bar?.querySelector(':scope > .nvr-player-actions'),
+            bar?.querySelector('.nvr-player-bar-scrim'),
+            bar?.querySelector('.nvr-player-bar-blur-layer'),
+          ];
+          if (!bar || leaves.some(el => !el)) return false;
+          if (getComputedStyle(bar).transitionProperty === 'none') return false;
+          return leaves.every(el => {
+            const cs = getComputedStyle(el);
+            return cs.transitionProperty !== 'none' && parseFloat(cs.transitionDuration) >= 0.1;
+          });
+        })()""")
+        # 3) Hidden control bar: non-focusable & non-clickable; pointer activity reveals and restores interaction.
+        # Move pointer away from the bottom bar so auto-hide (3s) can engage.
+        cdp.call('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': 20, 'y': 20})
+        wait("""(()=>{
+          const bar = q('[data-testid=nvr-fs-bar-stage] .nvr-player-bar.is-fullscreen.is-hidden');
+          return !!bar && getComputedStyle(bar).visibility === 'hidden';
+        })()""")
+        assert js("""(()=>{
+          const stage = q('[data-testid=nvr-fs-bar-stage]');
+          const bar = stage.querySelector('.nvr-player-bar.is-fullscreen.is-hidden');
+          const btn = stage.querySelector('[data-testid=nvr-fs-bar-trigger]');
+          if (!bar || !btn) return false;
+          const barCs = getComputedStyle(bar);
+          if (!bar.hasAttribute('inert') || bar.getAttribute('aria-hidden') !== 'true') return false;
+          if (barCs.visibility !== 'hidden' || barCs.pointerEvents !== 'none') return false;
+          btn.focus();
+          if (r.activeElement === btn) return false;
+          const rect = btn.getBoundingClientRect();
+          const hit = r.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          return !hit || !bar.contains(hit);
+        })()"""), f'{filename}: hidden NVR fullscreen bar remained focusable or clickable'
+        # Reveal bar via pointer movement and confirm focusability & hit-testing recover.
+        cdp.call('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': 40, 'y': 40})
+        wait("!!q('[data-testid=nvr-fs-bar-stage] .nvr-player-bar.is-fullscreen.is-shown')")
+        assert js("""(()=>{
+          const stage = q('[data-testid=nvr-fs-bar-stage]');
+          const bar = stage.querySelector('.nvr-player-bar.is-fullscreen.is-shown');
+          const btn = stage.querySelector('[data-testid=nvr-fs-bar-trigger]');
+          if (!bar || !btn) return false;
+          const barCs = getComputedStyle(bar);
+          if (bar.hasAttribute('inert') || barCs.visibility !== 'visible' || barCs.pointerEvents !== 'auto') return false;
+          btn.focus();
+          if (r.activeElement !== btn) return false;
+          const rect = btn.getBoundingClientRect();
+          const hit = r.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          return !!hit && (hit === btn || btn.contains(hit));
+        })()"""), f'{filename}: revealed NVR fullscreen bar did not restore focus or hit-testing'
+        press('Escape')
+        wait("!q('[data-testid=nvr-fs-bar-stage]')?.classList.contains('is-nvr-fullscreen')")
 
         # Delayed service responses exercise the actual controls while they are busy.
         js("""(window.rebuildStarts=0, window.fetch=async (path,init)=>{
@@ -1000,6 +1178,7 @@ def _run_picker_pass(cdp: CDPClient, filename: str, fixture_url: str) -> None:
         wait(f'{select(add)}?.getAttribute("aria-label")==="新建备份任务"')
         # A filtered account keeps the accent border when expanded or keyboard-focused.
         account_filter = '[data-testid=mcb-account-filter-trigger]'
+        wait(f'!!{select(account_filter)}')
         focus(account_filter)
         press('Enter')
         wait("!!q('[data-testid=mcb-account-filter-option-a]')")
