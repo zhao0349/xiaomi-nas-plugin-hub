@@ -7,7 +7,8 @@ import json
 import re
 import shutil
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
+from collections.abc import Sequence
 from urllib.parse import urlsplit
 
 from .signing import (

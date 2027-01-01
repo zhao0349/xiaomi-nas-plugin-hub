@@ -49,7 +49,8 @@ import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape as _xml_escape
 from http import HTTPStatus
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Iterator, Protocol
+from typing import Any, BinaryIO, Protocol
+from collections.abc import Callable, Iterator
 
 from ..security import (
     DataPoolSandbox,

@@ -37,7 +37,8 @@ import urllib.parse
 import urllib.request
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Protocol
+from typing import Any, Protocol
+from collections.abc import Callable
 
 from ..download_labels import MANAGED_CONTAINER_LABEL_KEY, MANAGED_PROVIDER_LABEL_KEY
 from ..notification_reporter import HubNotificationReporter

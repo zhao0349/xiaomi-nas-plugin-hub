@@ -19,7 +19,8 @@ import urllib.error
 import urllib.request
 from contextlib import suppress
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any
+from collections.abc import Callable, Sequence
 from urllib.parse import quote, urljoin, urlsplit
 
 from .manifest import (

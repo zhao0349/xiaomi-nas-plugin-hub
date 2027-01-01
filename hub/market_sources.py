@@ -16,7 +16,7 @@ import ssl
 import tempfile
 import threading
 import time
-from typing import Sequence
+from collections.abc import Sequence
 from urllib.parse import urlsplit
 import zipfile
 import zlib
