@@ -14,6 +14,12 @@ on:
         description: Publish the signed release (leave unchecked for a rehearsal)
         type: boolean
         default: false
+      manifest_format:
+        description: Plugin catalog manifest format (compat for legacy Hub <=1.6.1 + new Hub; declarative for new Hub catalog-v2)
+        type: choice
+        required: false
+        default: compat
+        options: [compat, declarative]
 
 permissions:
   contents: read
@@ -96,9 +102,10 @@ jobs:
         env:
           TARGET: ${{ inputs.target }}
           PUBLISH: ${{ inputs.publish }}
+          MANIFEST_FORMAT: ${{ inputs.manifest_format || 'compat' }}
         run: |
           set -euo pipefail
-          options=()
+          options=(--manifest-format "$MANIFEST_FORMAT")
           if [[ "$PUBLISH" != true ]]; then
             options+=(--rehearsal)
           fi
@@ -122,12 +129,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PUBLISH: ${{ inputs.publish }}
           TARGET: ${{ inputs.target }}
+          MANIFEST_FORMAT: ${{ inputs.manifest_format || 'compat' }}
         run: |
           set -euo pipefail
           umask 077
           key=$(mktemp "$RUNNER_TEMP/xmhub-key.XXXXXXXX")
           trap 'rm -f -- "$key"' EXIT
-          options=()
+          options=(--manifest-format "$MANIFEST_FORMAT")
           if [[ "$PUBLISH" == true ]]; then
             printf '%s\n' "$XMHUB_RELEASE_SIGNING_KEY" > "$key"
             unset XMHUB_RELEASE_SIGNING_KEY
@@ -184,6 +192,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET: ${{ inputs.target }}
+          MANIFEST_FORMAT: ${{ inputs.manifest_format || 'compat' }}
         run: |
           gh auth setup-git
-          python3 scripts/actions_release.py publish --target "$TARGET" --output "$RUNNER_TEMP/signed"
+          python3 scripts/actions_release.py publish --target "$TARGET" --manifest-format "$MANIFEST_FORMAT" --output "$RUNNER_TEMP/signed"

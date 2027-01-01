@@ -20,7 +20,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from hub.manifest import catalog_document, load_verified_catalog, validate_manifest
+from hub.manifest import (
+    DECLARATIVE_MANIFEST_KEYS,
+    LEGACY_V16_MANIFEST_FALLBACKS,
+    MANIFEST_FORMAT_COMPAT,
+    MANIFEST_FORMAT_DECLARATIVE,
+    MANIFEST_FORMATS,
+    catalog_document,
+    load_verified_catalog,
+    validate_legacy_v16_manifest_keys,
+    validate_manifest,
+)
 from hub.mirror_transport import DEFAULT_GITHUB_MIRROR_PREFIXES
 from hub.signing import (
     pack_deterministic_zip,
@@ -149,7 +159,10 @@ def build_plugin_bundle(
     release_tag: str | None = None,
     allow_missing_songloft: bool = False,
     songloft_assets: Path | None = None,
+    manifest_format: str = MANIFEST_FORMAT_COMPAT,
 ) -> dict[str, Any]:
+    if manifest_format not in MANIFEST_FORMATS:
+        raise RuntimeError(f"Unsupported manifest_format: {manifest_format!r}")
     spec = json.loads((adapter_dir / "spec.json").read_text(encoding="utf-8"))
     if release_tag is None:
         release_tag = f"plugin-{spec['id']}-v{spec['version']}"
@@ -241,7 +254,18 @@ def build_plugin_bundle(
                     raise RuntimeError(f"spec.json {key} for {spec['id']!r} must be a JSON boolean")
                 if (key == "autoUpdate" and spec[key] is False) or (key == "suppressUpdate" and spec[key] is True):
                     manifest[key] = spec[key]
+        # Always validate the full declarative spec metadata before emitting either format.
         validate_manifest(manifest)
+        if manifest_format == MANIFEST_FORMAT_COMPAT:
+            has_declarative = bool(DECLARATIVE_MANIFEST_KEYS & manifest.keys())
+            if has_declarative and spec["id"] not in LEGACY_V16_MANIFEST_FALLBACKS:
+                raise RuntimeError(
+                    f"Plugin {spec['id']!r} requires declarative manifest support and cannot be built in compat format"
+                )
+            for key in DECLARATIVE_MANIFEST_KEYS:
+                manifest.pop(key, None)
+            validate_legacy_v16_manifest_keys(manifest)
+            validate_manifest(manifest)
         (stage / "manifest.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
@@ -340,7 +364,10 @@ def build_catalog(
     release_tag: str | None = None,
     allow_missing_songloft: bool = False,
     songloft_assets: Path | None = None,
+    manifest_format: str = MANIFEST_FORMAT_COMPAT,
 ) -> dict[str, Any]:
+    if manifest_format not in MANIFEST_FORMATS:
+        raise RuntimeError(f"Unsupported manifest_format: {manifest_format!r}")
     if output_dir.is_symlink():
         raise RuntimeError(f"Output path must not be a symlink: {output_dir}")
     output_dir = output_dir.resolve()
@@ -393,9 +420,15 @@ def build_catalog(
                     allow_missing_songloft=allow_missing_songloft,
                     songloft_assets=songloft_assets,
                     release_tag=release_tag,
+                    manifest_format=manifest_format,
                 )
             )
-        catalog = catalog_document(packages, int(time.time()), github_mirrors=DEFAULT_GITHUB_MIRROR_PREFIXES)
+        catalog = catalog_document(
+            packages,
+            int(time.time()),
+            github_mirrors=DEFAULT_GITHUB_MIRROR_PREFIXES,
+            manifest_format=manifest_format,
+        )
         catalog_path = staging_dir / "catalog.json"
         catalog_path.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         sign_detached(catalog_path, signing_key_resolved, staging_dir / "catalog.json.sig")
@@ -436,20 +469,29 @@ def build_catalog(
 
 
 PLUGINS_RELEASE_TAG = "plugins"
+DECLARATIVE_PLUGINS_RELEASE_TAG = "plugins-v2"
 
 
 def build_plugin_release(
     plugin_id: str, release_tag: str, signing_key: Path, output_dir: Path, *,
     rclone_bin: Path | None = None, mibee_nvr_bin: Path | None = None,
     songloft_assets: Path | None = None,
+    manifest_format: str = MANIFEST_FORMAT_COMPAT,
 ) -> dict[str, Any]:
     """Produce a single complete .mihub and its catalog entry from this checkout."""
+    if manifest_format not in MANIFEST_FORMATS:
+        raise ValueError(f"Unsupported manifest_format: {manifest_format!r}")
     if plugin_id not in ALL_PLUGIN_IDS:
         raise ValueError(f"Unknown plugin adapter {plugin_id!r}")
     spec = json.loads((REPO_ROOT / "adapters" / plugin_id / "spec.json").read_text(encoding="utf-8"))
     legacy_tag = f"plugin-{plugin_id}-v{spec['version']}"
-    if spec["id"] != plugin_id or release_tag not in {PLUGINS_RELEASE_TAG, legacy_tag}:
-        raise ValueError(f"Expected release tag {PLUGINS_RELEASE_TAG!r} or {legacy_tag!r} for {plugin_id}")
+    allowed_tags = (
+        {DECLARATIVE_PLUGINS_RELEASE_TAG, PLUGINS_RELEASE_TAG, legacy_tag}
+        if manifest_format == MANIFEST_FORMAT_DECLARATIVE
+        else {PLUGINS_RELEASE_TAG, legacy_tag}
+    )
+    if spec["id"] != plugin_id or release_tag not in allowed_tags:
+        raise ValueError(f"Expected release tag in {sorted(allowed_tags)} for {plugin_id}")
     if output_dir.is_symlink() or (output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir()))):
         raise ValueError("Use a new or empty plugin release output directory")
     output_dir = output_dir.resolve()
@@ -459,7 +501,8 @@ def build_plugin_release(
         catalog = work / "catalog"
         info = build_catalog(catalog, signing_key, adapters_root=REPO_ROOT / "adapters",
                              plugin_ids=[plugin_id], release_tag=release_tag,
-                             rclone_bin=rclone_bin, mibee_nvr_bin=mibee_nvr_bin, songloft_assets=songloft_assets)
+                             rclone_bin=rclone_bin, mibee_nvr_bin=mibee_nvr_bin, songloft_assets=songloft_assets,
+                             manifest_format=manifest_format)
         require_p256_public_key(catalog / "repository-public.pem")
         verify_release_catalog(catalog, repo_root=None)
         package = info["catalog"]["packages"][0]
@@ -482,6 +525,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--create-key", action="store_true", help="Create signing key if missing")
     parser.add_argument("--output", type=Path, required=True, help="Output catalog directory")
     parser.add_argument("--release-tag", help="GitHub Release tag containing the signed .mihub")
+    parser.add_argument(
+        "--manifest-format",
+        choices=MANIFEST_FORMATS,
+        default=MANIFEST_FORMAT_COMPAT,
+        help="Bundle manifest format: compat (v1.6.1+ compatible, default) or declarative (new Hub only)",
+    )
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--release-plugin", metavar="ID", help="Build one release attachment and package-entry.json")
     selection.add_argument(
@@ -520,7 +569,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("Plugin releases require the existing issuer key and all declared dependencies")
         package = build_plugin_release(args.release_plugin, args.release_tag, signing_key, args.output,
                                        rclone_bin=args.rclone_bin, mibee_nvr_bin=args.mibee_nvr_bin,
-                                       songloft_assets=args.songloft_assets)
+                                       songloft_assets=args.songloft_assets,
+                                       manifest_format=args.manifest_format)
         print(f"Built {package['assetName']} for {package['releaseTag']} in {args.output}")
         return 0
     if signing_key is None:
@@ -547,6 +597,7 @@ def main(argv: list[str] | None = None) -> int:
         songloft_assets=args.songloft_assets,
         plugin_ids=plugin_ids,
         release_tag=args.release_tag,
+        manifest_format=args.manifest_format,
     )
     key_action = "created" if info["keyCreated"] else "reused"
     print(

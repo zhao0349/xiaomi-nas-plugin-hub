@@ -70,7 +70,7 @@ REQUIRED_MANIFEST_KEYS = {
     "healthPath",
     "registry",
 }
-OPTIONAL_MANIFEST_KEYS = {
+LEGACY_V16_OPTIONAL_MANIFEST_KEYS = {
     "requirements",
     "firstPartySocketBridge",
     "category",
@@ -81,13 +81,42 @@ OPTIONAL_MANIFEST_KEYS = {
     "minDataVersion",
     "autoUpdate",
     "suppressUpdate",
+}
+DECLARATIVE_MANIFEST_KEYS = frozenset({
     "bridge",
     "lanRouting",
     "lifecycle",
     "diagnostics",
     "logging",
-}
+})
+OPTIONAL_MANIFEST_KEYS = LEGACY_V16_OPTIONAL_MANIFEST_KEYS | DECLARATIVE_MANIFEST_KEYS
+MANIFEST_FORMAT_COMPAT = "compat"
+MANIFEST_FORMAT_DECLARATIVE = "declarative"
+MANIFEST_FORMATS = (MANIFEST_FORMAT_COMPAT, MANIFEST_FORMAT_DECLARATIVE)
 DATA_VERSION_MIN_HUB_VERSION = "1.3.4"
+
+
+def is_legacy_v16_compatible_manifest(data: Mapping[str, Any]) -> bool:
+    """Return True iff the manifest uses only keys accepted by Hub v1.6.1."""
+    if not isinstance(data, Mapping):
+        return False
+    keys = set(data.keys())
+    return REQUIRED_MANIFEST_KEYS.issubset(keys) and keys.issubset(
+        REQUIRED_MANIFEST_KEYS | LEGACY_V16_OPTIONAL_MANIFEST_KEYS
+    )
+
+
+def validate_legacy_v16_manifest_keys(data: Mapping[str, Any]) -> None:
+    """Fail closed if a manifest contains keys that Hub v1.6.1 rejects during installation."""
+    if not isinstance(data, Mapping):
+        raise SignatureError("Manifest must be a JSON object")
+    keys = set(data.keys())
+    missing = REQUIRED_MANIFEST_KEYS - keys
+    extra = keys - (REQUIRED_MANIFEST_KEYS | LEGACY_V16_OPTIONAL_MANIFEST_KEYS)
+    if missing or extra:
+        raise SignatureError(
+            f"Invalid manifest keys for v1.6.1 compatibility: missing={sorted(missing)}, unexpected={sorted(extra)}"
+        )
 
 # Bounded v1.6.x compatibility fallback for already-installed manifests that
 # predate the declarative bridge/lanRouting/lifecycle/diagnostics/logging keys.
@@ -570,7 +599,10 @@ def catalog_document(
     generated_at: int,
     *,
     github_mirrors: Sequence[str] | None = None,
+    manifest_format: str | None = None,
 ) -> dict[str, Any]:
+    if manifest_format is not None and manifest_format not in MANIFEST_FORMATS:
+        raise ValueError(f"Unsupported catalog manifestFormat: {manifest_format!r}")
     document: dict[str, Any] = {
         "schemaVersion": 1,
         "name": "Xiaomi NAS Plugin Hub",
@@ -578,6 +610,8 @@ def catalog_document(
         "categories": [{"id": key, "label": label} for key, label in CATEGORY_LABELS.items()],
         "packages": packages,
     }
+    if manifest_format == MANIFEST_FORMAT_DECLARATIVE:
+        document["manifestFormat"] = MANIFEST_FORMAT_DECLARATIVE
     if github_mirrors is not None:
         document["githubMirrors"] = validate_github_mirrors(github_mirrors)
     return document
@@ -1233,6 +1267,9 @@ def load_verified_catalog(catalog_dir: Path, public_key: Path) -> dict[str, Any]
         raise SignatureError(f"Failed to parse catalog.json: {exc}") from exc
     if not isinstance(catalog, dict) or catalog.get("schemaVersion") != 1:
         raise SignatureError("Unsupported catalog schemaVersion")
+    catalog_manifest_format = catalog.get("manifestFormat")
+    if catalog_manifest_format is not None and catalog_manifest_format not in MANIFEST_FORMATS:
+        raise SignatureError(f"Unsupported catalog manifestFormat: {catalog_manifest_format!r}")
     if "githubMirrors" in catalog:
         try:
             catalog["githubMirrors"] = validate_github_mirrors(catalog["githubMirrors"])
@@ -1249,6 +1286,17 @@ def load_verified_catalog(catalog_dir: Path, public_key: Path) -> dict[str, Any]
         if pkg_id in seen_ids:
             raise SignatureError(f"Duplicate package id in catalog: {pkg_id}")
         seen_ids.add(pkg_id)
+        pkg_manifest_format = pkg.get("manifestFormat")
+        if pkg_manifest_format is not None:
+            if pkg_manifest_format not in MANIFEST_FORMATS:
+                raise SignatureError(f"Invalid package manifestFormat for {pkg_id}: {pkg_manifest_format!r}")
+            if (
+                pkg_manifest_format == MANIFEST_FORMAT_DECLARATIVE
+                and catalog_manifest_format != MANIFEST_FORMAT_DECLARATIVE
+            ):
+                raise SignatureError(
+                    f"Compatible catalog cannot advertise declarative-only package {pkg_id}"
+                )
         if not SHA256_RE.fullmatch(str(pkg.get("sha256", ""))):
             raise SignatureError(f"Invalid package sha256 for {pkg_id}")
         if "iconSha256" in pkg and not SHA256_RE.fullmatch(str(pkg["iconSha256"])):

@@ -22,9 +22,11 @@ from typing import Any, BinaryIO, Callable, Sequence
 from urllib.parse import urlsplit
 
 from .installer import HubError, HubInstaller
-from .manifest import MAX_PACKAGE_BYTES, PLUGIN_ID_RE, validate_manifest
+from .manifest import MANIFEST_FORMAT_DECLARATIVE, MAX_PACKAGE_BYTES, PLUGIN_ID_RE, validate_manifest
 from .market_sources import MarketSources, OFFICIAL, RAW_CATALOG, Source, open_static_url
 from .mirror_transport import (
+    COMPAT_CATALOG_BRANCH,
+    DECLARATIVE_CATALOG_BRANCH,
     TransferCancelledError,
     _call_opener,
     download_with_auto_source,
@@ -258,7 +260,7 @@ class PluginDistribution:
                 fields = ("id", "name", "version", "summary", "category", "categoryLabel", "port", "pluginId", "uiKey",
                           "channel", "navigation", "bundle", "signature", "sha256", "releaseTag", "assetSize",
                           "assetName", "iconSha256", "firstPartySocketBridge", "entry", "extension",
-                          "dataVersion", "minDataVersion", "autoUpdate", "suppressUpdate")
+                          "dataVersion", "minDataVersion", "autoUpdate", "suppressUpdate", "manifestFormat")
                 entry = {field: pkg[field] for field in fields if field in pkg}
                 entry.update(sourceId=source.id, sourceName=source.name, sourceFingerprint=source.fingerprint,
                              icon=f"icons/{pkg['id']}.png")
@@ -313,8 +315,13 @@ class PluginDistribution:
                             raise ValueError("Icon digest mismatch")
                         return candidate
 
+                    icon_branch = (
+                        DECLARATIVE_CATALOG_BRANCH
+                        if catalog.get("manifestFormat") == MANIFEST_FORMAT_DECLARATIVE
+                        else COMPAT_CATALOG_BRANCH
+                    )
                     _, raced, _ = race_verified_metadata(
-                        source.icon_urls(filename, github_mirrors=mirrors),
+                        source.icon_urls(filename, github_mirrors=mirrors, catalog_branch=icon_branch),
                         fetch_verified_icon,
                         freshness_key=lambda _payload: 0,
                     )

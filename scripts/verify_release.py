@@ -20,7 +20,14 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from hub.manifest import CATEGORY_LABELS, load_verified_catalog, validate_manifest
+from hub.manifest import (
+    CATEGORY_LABELS,
+    MANIFEST_FORMAT_COMPAT,
+    MANIFEST_FORMAT_DECLARATIVE,
+    load_verified_catalog,
+    validate_legacy_v16_manifest_keys,
+    validate_manifest,
+)
 from hub.signing import (
     extract_verified_bundle,
     find_openssl,
@@ -425,6 +432,16 @@ def verify_release_catalog(
         except (OSError, ValueError):
             upstreams_assets = {}
 
+    catalog_doc = integrity.get("catalog")
+    if not isinstance(catalog_doc, dict) and (catalog_dir / "catalog.json").is_file():
+        try:
+            catalog_doc = json.loads((catalog_dir / "catalog.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            catalog_doc = {}
+    catalog_manifest_format = (
+        (catalog_doc or {}).get("manifestFormat") if isinstance(catalog_doc, dict) else None
+    ) or MANIFEST_FORMAT_COMPAT
+
     for pkg in packages:
         pkg_id = pkg["id"]
         spec = _load_adapter_spec(source_root, pkg_id)
@@ -476,6 +493,10 @@ def verify_release_catalog(
             if zf.testzip() is not None:
                 raise VerificationError(f"Corrupted ZIP archive: {pkg['bundle']}")
             archive_names = set(zf.namelist())
+            if "manifest.json" in archive_names:
+                manifest_data = validate_manifest(json.loads(zf.read("manifest.json")))
+                if catalog_manifest_format != MANIFEST_FORMAT_DECLARATIVE:
+                    validate_legacy_v16_manifest_keys(manifest_data)
             missing_pinned = sorted(
                 member_name
                 for member_name, pinfo in pinned_entries.items()

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 from hub import diagnostics as diag_mod
@@ -16,20 +17,28 @@ from hub import log_utils
 from hub import native_entry
 from hub.installer import HubInstaller
 from hub.manifest import (
+    DECLARATIVE_MANIFEST_KEYS,
     LEGACY_V16_MANIFEST_FALLBACKS,
+    MANIFEST_FORMAT_COMPAT,
+    MANIFEST_FORMAT_DECLARATIVE,
     RESERVED_FIRST_PARTY_PROJECTION_IDS,
     RESERVED_FIRST_PARTY_PROJECTION_KEYS,
     RESERVED_FIRST_PARTY_SOCKETS,
     RESERVED_FIRST_PARTY_UNITS,
+    is_legacy_v16_compatible_manifest,
+    load_verified_catalog,
     resolve_manifest_bridge,
     resolve_manifest_diagnostics,
     resolve_manifest_lan_routing,
     resolve_manifest_lifecycle,
     resolve_manifest_logging,
+    validate_legacy_v16_manifest_keys,
     validate_manifest,
 )
-from hub.signing import SignatureError
-from scripts import verify_release
+from hub.market_sources import MarketSources, OFFICIAL
+from hub.mirror_transport import GITHUB_RAW_CATALOG, GITHUB_RAW_CATALOG_V2
+from hub.signing import SignatureError, sign_detached
+from scripts import build_catalog, prepare_catalog_branch, verify_release
 from tests._helpers import REPO_ROOT, build_sample_catalog
 
 FIRST_PARTY_IDS = tuple(LEGACY_V16_MANIFEST_FALLBACKS.keys())
@@ -468,6 +477,148 @@ class DeclarativeManifestContractTest(unittest.TestCase):
                 m_untrusted, plugin_id="thirdpartyapp", signature_status="unsigned"
             )["persistent"]
         )
+
+    def test_old_hub_v161_offline_compatibility_with_compat_and_declarative_catalogs(self) -> None:
+        """Offline 'old Hub + new catalog' contract:
+        - compat catalog (default / refs/heads/catalog) produces 11/11 bundles accepted by Hub v1.6.1 AND new Hub.
+        - declarative catalog (refs/heads/catalog-v2) marks manifestFormat='declarative' before download/install,
+          produces 11/11 bundles with declarative sections for new Hub, and is rejected fail-closed by compat channel.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            key = root / "signing.pem"
+            compat_dir = root / "catalog-compat"
+            decl_dir = root / "catalog-declarative"
+
+            compat_info = build_catalog.build_catalog(
+                compat_dir,
+                key,
+                create_key=True,
+                allow_missing_rclone=True,
+                allow_missing_mibee_nvr=True,
+                allow_missing_songloft=True,
+                manifest_format=MANIFEST_FORMAT_COMPAT,
+            )
+            decl_info = build_catalog.build_catalog(
+                decl_dir,
+                key,
+                create_key=False,
+                allow_missing_rclone=True,
+                allow_missing_mibee_nvr=True,
+                allow_missing_songloft=True,
+                manifest_format=MANIFEST_FORMAT_DECLARATIVE,
+            )
+
+            # 1. Compat catalog stays v1.6.1-compatible at catalog & bundle levels (11/11 pass).
+            compat_catalog = compat_info["catalog"]
+            self.assertNotIn("manifestFormat", compat_catalog)
+            self.assertEqual(len(compat_catalog["packages"]), 11)
+            verify_release.verify_release_catalog(
+                compat_dir,
+                allow_missing_rclone=True,
+                allow_missing_mibee_nvr=True,
+                allow_missing_songloft=True,
+            )
+            pub_key = compat_dir / "repository-public.pem"
+            for pkg in compat_catalog["packages"]:
+                pid = pkg["id"]
+                self.assertNotIn("manifestFormat", pkg)
+                asset = compat_dir / "bundles" / pkg["assetName"]
+                with zipfile.ZipFile(asset) as envelope, zipfile.ZipFile(envelope.open("package.zip")) as bundle:
+                    manifest = json.loads(bundle.read("manifest.json"))
+                # Old Hub v1.6.1 parser accepts 11/11 compat bundles (no bridge/lanRouting/lifecycle/diagnostics/logging).
+                self.assertTrue(is_legacy_v16_compatible_manifest(manifest), f"{pid} compat manifest broke v1.6.1")
+                validate_legacy_v16_manifest_keys(manifest)
+                # New Hub also accepts 11/11 compat bundles and resolves identical metadata via fallback.
+                validate_manifest(manifest, for_install=True)
+                spec = json.loads((REPO_ROOT / "adapters" / pid / "spec.json").read_text(encoding="utf-8"))
+                decl_manifest = validate_manifest(_spec_to_manifest(spec), for_install=True)
+                self.assertEqual(
+                    resolve_manifest_bridge(manifest, app_id=pid),
+                    resolve_manifest_bridge(decl_manifest, app_id=pid),
+                )
+                self.assertEqual(
+                    resolve_manifest_lifecycle(manifest, plugin_id=pid),
+                    resolve_manifest_lifecycle(decl_manifest, plugin_id=pid),
+                )
+                # Compat catalog branch helper accepts compat assets.
+                entry, _ = prepare_catalog_branch.entry_from_asset(
+                    asset, pkg["releaseTag"], pub_key, pkg["channel"], manifest_format=MANIFEST_FORMAT_COMPAT
+                )
+                self.assertNotIn("manifestFormat", entry)
+
+            # 2. Declarative catalog is explicitly distinguishable before download/install (11/11 pass on new Hub).
+            decl_catalog = decl_info["catalog"]
+            self.assertEqual(decl_catalog.get("manifestFormat"), MANIFEST_FORMAT_DECLARATIVE)
+            self.assertEqual(len(decl_catalog["packages"]), 11)
+            verify_release.verify_release_catalog(
+                decl_dir,
+                allow_missing_rclone=True,
+                allow_missing_mibee_nvr=True,
+                allow_missing_songloft=True,
+            )
+            for pkg in decl_catalog["packages"]:
+                pid = pkg["id"]
+                self.assertEqual(pkg.get("manifestFormat"), MANIFEST_FORMAT_DECLARATIVE)
+                asset = decl_dir / "bundles" / pkg["assetName"]
+                with zipfile.ZipFile(asset) as envelope, zipfile.ZipFile(envelope.open("package.zip")) as bundle:
+                    manifest = json.loads(bundle.read("manifest.json"))
+                self.assertTrue(bool(DECLARATIVE_MANIFEST_KEYS & manifest.keys()))
+                self.assertFalse(is_legacy_v16_compatible_manifest(manifest))
+                with self.assertRaises(SignatureError):
+                    validate_legacy_v16_manifest_keys(manifest)
+                validate_manifest(manifest, for_install=True)
+                # Fail-closed: compat catalog branch MUST reject declarative .mihub assets.
+                with self.assertRaises(SignatureError):
+                    prepare_catalog_branch.entry_from_asset(
+                        asset, pkg["releaseTag"], pub_key, pkg["channel"], manifest_format=MANIFEST_FORMAT_COMPAT
+                    )
+                # Declarative catalog branch accepts declarative .mihub assets.
+                entry, _ = prepare_catalog_branch.entry_from_asset(
+                    asset, pkg["releaseTag"], pub_key, pkg["channel"], manifest_format=MANIFEST_FORMAT_DECLARATIVE
+                )
+                self.assertEqual(entry.get("manifestFormat"), MANIFEST_FORMAT_DECLARATIVE)
+
+            # 3. Fail-closed: compat catalog.json cannot advertise a declarative-only package entry.
+            mixed_dir = root / "catalog-mixed"
+            mixed_dir.mkdir()
+            mixed_doc = copy.deepcopy(compat_catalog)
+            mixed_doc["packages"][0]["manifestFormat"] = MANIFEST_FORMAT_DECLARATIVE
+            (mixed_dir / "catalog.json").write_text(json.dumps(mixed_doc), encoding="utf-8")
+            sign_detached(mixed_dir / "catalog.json", key, mixed_dir / "catalog.json.sig")
+            with self.assertRaises(SignatureError):
+                load_verified_catalog(mixed_dir, pub_key)
+
+            # 4. New Hub MarketSources prefers catalog-v2 (declarative) when available and falls back to catalog (compat).
+            installer_root = root / "nas-root"
+            installer = HubInstaller(compat_dir, pub_key, "u10001", installer_root, execute_system=False)
+            compat_urls = {
+                f"{GITHUB_RAW_CATALOG}/catalog.json": (compat_dir / "catalog.json").read_bytes(),
+                f"{GITHUB_RAW_CATALOG}/catalog.json.sig": (compat_dir / "catalog.json.sig").read_bytes(),
+            }
+            both_urls = {
+                **compat_urls,
+                f"{GITHUB_RAW_CATALOG_V2}/catalog.json": (decl_dir / "catalog.json").read_bytes(),
+                f"{GITHUB_RAW_CATALOG_V2}/catalog.json.sig": (decl_dir / "catalog.json.sig").read_bytes(),
+            }
+
+            def _make_reader(url_map: dict[str, bytes]):
+                def _read(url: str, _limit: int, **_kwargs) -> bytes:
+                    if url not in url_map:
+                        raise OSError(f"404 {url}")
+                    return url_map[url]
+                return _read
+
+            sources_fallback = MarketSources(installer, _make_reader(compat_urls), _make_reader({}))
+            official = next(s for s in sources_fallback.list() if s.id == OFFICIAL)
+            doc_compat, err_compat = sources_fallback.snapshot(official, force=True)
+            self.assertIsNone(err_compat)
+            self.assertNotIn("manifestFormat", doc_compat)
+
+            sources_v2 = MarketSources(installer, _make_reader(both_urls), _make_reader({}))
+            doc_v2, err_v2 = sources_v2.snapshot(official, force=True)
+            self.assertIsNone(err_v2)
+            self.assertEqual(doc_v2.get("manifestFormat"), MANIFEST_FORMAT_DECLARATIVE)
 
 
 if __name__ == "__main__":

@@ -17,12 +17,17 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from hub.manifest import (
     CATEGORY_LABELS,
+    DECLARATIVE_MANIFEST_KEYS,
     DEFAULT_GITHUB_MIRROR_PREFIXES,
+    MANIFEST_FORMAT_COMPAT,
+    MANIFEST_FORMAT_DECLARATIVE,
+    MANIFEST_FORMATS,
     MAX_PACKAGE_BYTES,
     catalog_document,
     compare_semver,
     load_verified_catalog,
     validate_github_mirrors,
+    validate_legacy_v16_manifest_keys,
     validate_manifest,
 )
 from hub.signing import SignatureError, public_key_der_sha256, sha256_digest, sign_detached, validated_bundle_entries, verify_detached
@@ -53,15 +58,19 @@ def package_entry(manifest: dict, *, tag: str, asset_size: int, bundle_sha256: s
         **({"minDataVersion": manifest["minDataVersion"]} if "minDataVersion" in manifest else {}),
         **({"autoUpdate": False} if manifest.get("autoUpdate") is False else {}),
         **({"suppressUpdate": True} if manifest.get("suppressUpdate") is True else {}),
+        **({"manifestFormat": MANIFEST_FORMAT_DECLARATIVE} if (DECLARATIVE_MANIFEST_KEYS & manifest.keys()) else {}),
     }
 
 
 PLUGINS_RELEASE_TAG = "plugins"
+DECLARATIVE_PLUGINS_RELEASE_TAG = "plugins-v2"
 
 
 def entry_from_asset(asset: Path, tag: str | None, public_key: Path, channel: str | None,
-                     *, external: bool = False) -> tuple[dict, bytes]:
+                     *, external: bool = False, manifest_format: str = MANIFEST_FORMAT_COMPAT) -> tuple[dict, bytes]:
     """Recover a signed plugin's catalog entry and icon from its stored Release attachment."""
+    if manifest_format not in MANIFEST_FORMATS:
+        raise ValueError(f"Unsupported catalog manifest format: {manifest_format!r}")
     size = asset.stat().st_size
     if not 0 < size <= MAX_PACKAGE_BYTES:
         raise ValueError("Invalid Release attachment size")
@@ -90,6 +99,8 @@ def entry_from_asset(asset: Path, tag: str | None, public_key: Path, channel: st
             if external:
                 validated_bundle_entries(archive)
             manifest = validate_manifest(json.loads(archive.read("manifest.json")))
+            if manifest_format == MANIFEST_FORMAT_COMPAT:
+                validate_legacy_v16_manifest_keys(manifest)
             icon = archive.read("icon")
         legacy_tag = f"plugin-{manifest['id']}-v{manifest['version']}"
         if external:
@@ -97,7 +108,12 @@ def entry_from_asset(asset: Path, tag: str | None, public_key: Path, channel: st
                 raise ValueError("Release tag differs from the signed plugin identity")
             resolved_tag = legacy_tag
         else:
-            if tag is not None and tag not in {PLUGINS_RELEASE_TAG, legacy_tag}:
+            allowed_tags = (
+                {DECLARATIVE_PLUGINS_RELEASE_TAG, PLUGINS_RELEASE_TAG, legacy_tag}
+                if manifest_format == MANIFEST_FORMAT_DECLARATIVE
+                else {PLUGINS_RELEASE_TAG, legacy_tag}
+            )
+            if tag is not None and tag not in allowed_tags:
                 raise ValueError("Release tag differs from the signed plugin identity")
             resolved_tag = tag or legacy_tag
         entry = package_entry(manifest, tag=resolved_tag, asset_size=size, bundle_sha256=sha256_digest(bundle),
@@ -115,20 +131,44 @@ def _strip_policy(entry: dict) -> dict:
     return {k: v for k, v in entry.items() if k not in _POLICY_FIELDS}
 
 
-def _verified_icon(entry: dict, asset: Path, tag: str, public_key: Path) -> bytes:
+def _verified_icon(
+    entry: dict,
+    asset: Path,
+    tag: str,
+    public_key: Path,
+    *,
+    manifest_format: str = MANIFEST_FORMAT_COMPAT,
+) -> bytes:
     for field in _POLICY_FIELDS:
         if field in entry and type(entry[field]) is not bool:
             raise ValueError(f"Catalog entry {field} must be a boolean")
-    actual, icon = entry_from_asset(asset, tag, public_key, entry["channel"])
+    actual, icon = entry_from_asset(asset, tag, public_key, entry["channel"], manifest_format=manifest_format)
     if _strip_policy(entry) != _strip_policy(actual):
         raise ValueError("Catalog entry differs from the signed plugin package")
     return icon
 
 
-def _read_index(directory: Path | None, public_key: Path) -> dict:
+def _read_index(
+    directory: Path | None,
+    public_key: Path,
+    *,
+    manifest_format: str = MANIFEST_FORMAT_COMPAT,
+) -> dict:
+    if manifest_format not in MANIFEST_FORMATS:
+        raise ValueError(f"Unsupported catalog manifest format: {manifest_format!r}")
     if directory is None:
-        return catalog_document([], 0, github_mirrors=DEFAULT_GITHUB_MIRROR_PREFIXES)
+        return catalog_document(
+            [],
+            0,
+            github_mirrors=DEFAULT_GITHUB_MIRROR_PREFIXES,
+            manifest_format=manifest_format,
+        )
     catalog = load_verified_catalog(directory, public_key)
+    actual_format = catalog.get("manifestFormat") or MANIFEST_FORMAT_COMPAT
+    if actual_format != manifest_format:
+        raise ValueError(
+            f"Catalog manifestFormat mismatch: expected {manifest_format!r}, got {actual_format!r}"
+        )
     if type(catalog.get("generatedAt")) is not int:
         raise ValueError("Catalog is missing its generation timestamp")
     if {path.name for path in directory.iterdir()} - {".git", "catalog.json", "catalog.json.sig", "icons"}:
@@ -173,25 +213,26 @@ def verify_batch_assets(
     assets: Sequence[Path],
     tag: str | Mapping[str, str],
     public_key: Path,
+    manifest_format: str = MANIFEST_FORMAT_COMPAT,
 ) -> list[dict]:
     """Verify supplied signed plugin assets against a candidate catalog and return their entries."""
     if not assets:
         raise ValueError("Expected at least one plugin asset for candidate verification")
-    proposed = _read_index(candidate, public_key)
+    proposed = _read_index(candidate, public_key, manifest_format=manifest_format)
     proposed_by_id = {entry["id"]: entry for entry in proposed["packages"]}
     seen_ids: set[str] = set()
     verified_entries: list[dict] = []
     for asset in assets:
         if isinstance(tag, Mapping):
-            prelim, _ = entry_from_asset(asset, None, public_key, None)
+            prelim, _ = entry_from_asset(asset, None, public_key, None, manifest_format=manifest_format)
             pid = prelim["id"]
             if pid not in tag:
                 raise ValueError(f"Missing expected release tag for plugin {pid}")
             expected_tag = tag[pid]
-            entry_from_asset(asset, expected_tag, public_key, None)
+            entry_from_asset(asset, expected_tag, public_key, None, manifest_format=manifest_format)
         else:
             expected_tag = tag
-            recovered, _ = entry_from_asset(asset, expected_tag, public_key, None)
+            recovered, _ = entry_from_asset(asset, expected_tag, public_key, None, manifest_format=manifest_format)
             pid = recovered["id"]
         if pid in seen_ids:
             raise ValueError(f"Duplicate plugin asset in batch candidate: {pid}")
@@ -199,7 +240,7 @@ def verify_batch_assets(
         entry = proposed_by_id.get(pid)
         if entry is None or entry.get("releaseTag") != expected_tag:
             raise ValueError("Expected exactly one plugin for the published release tag")
-        _verified_icon(entry, asset, expected_tag, public_key)
+        _verified_icon(entry, asset, expected_tag, public_key, manifest_format=manifest_format)
         verified_entries.append(entry)
     if isinstance(tag, Mapping) and seen_ids != set(tag):
         raise ValueError("Verified plugin assets do not match the expected plugin set")
@@ -213,11 +254,18 @@ def verify_batch_candidate(
     assets: Sequence[Path],
     tag: str | Mapping[str, str],
     public_key: Path,
+    manifest_format: str = MANIFEST_FORMAT_COMPAT,
 ) -> None:
     """Verify that a catalog candidate updates only the supplied signed plugin assets."""
-    previous = _read_index(current, public_key)
-    proposed = _read_index(candidate, public_key)
-    verified_entries = verify_batch_assets(candidate=candidate, assets=assets, tag=tag, public_key=public_key)
+    previous = _read_index(current, public_key, manifest_format=manifest_format)
+    proposed = _read_index(candidate, public_key, manifest_format=manifest_format)
+    verified_entries = verify_batch_assets(
+        candidate=candidate,
+        assets=assets,
+        tag=tag,
+        public_key=public_key,
+        manifest_format=manifest_format,
+    )
     expected = previous
     for entry in verified_entries:
         expected = _with_plugin(expected, entry)
@@ -238,11 +286,12 @@ def make_batch_candidate(
     public_key: Path,
     signing_key: Path,
     output: Path,
+    manifest_format: str = MANIFEST_FORMAT_COMPAT,
 ) -> None:
     """Sign a catalog candidate incorporating one or more plugin assets in a single commit."""
     if not items:
         raise ValueError("Expected at least one plugin item for candidate generation")
-    previous = _read_index(current, public_key)
+    previous = _read_index(current, public_key, manifest_format=manifest_format)
     proposed = previous
     icons_to_write: list[tuple[str, bytes]] = []
     seen_ids: set[str] = set()
@@ -259,7 +308,7 @@ def make_batch_candidate(
             expected_tag = tag
         if entry.get("releaseTag") != expected_tag:
             raise ValueError(f"Catalog entry releaseTag differs from expected tag for {pid}")
-        icon = _verified_icon(entry, asset, expected_tag, public_key)
+        icon = _verified_icon(entry, asset, expected_tag, public_key, manifest_format=manifest_format)
         updated = _with_plugin(proposed, entry)
         if updated is not proposed:
             proposed = updated
@@ -280,7 +329,7 @@ def make_batch_candidate(
             payload = stage / "catalog.json"
             payload.write_bytes((json.dumps(proposed, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
             sign_detached(payload, signing_key, stage / "catalog.json.sig")
-        _read_index(stage, public_key)
+        _read_index(stage, public_key, manifest_format=manifest_format)
         if output.exists():
             output.rmdir()  # Reuse an empty output directory, preserving any existing files.
         stage.rename(output)
