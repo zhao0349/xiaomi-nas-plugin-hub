@@ -1068,6 +1068,108 @@ class PluginSdkRuntimeHttpDeliveryTest(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
             self.assertIn("ISOLATED_OK", res.stdout)
 
+    def test_plugin_sdk_oversized_static_asset_streams_without_buffering_or_gzip(self) -> None:
+        from wsgiref.util import FileWrapper
+        from plugin_sdk import runtime as sdk_runtime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ui_dir = Path(tmp) / "ui"
+            ui_dir.mkdir()
+            # 9 MiB synthetic JS file exceeding the 8 MiB StaticAssetCache ceiling
+            chunk_unit = b"export const pad = '0123456789abcdef0123456789abcdef';\n"
+            target_size = 9 * 1024 * 1024
+            oversized_js = (chunk_unit * ((target_size // len(chunk_unit)) + 1))[:target_size]
+            self.assertGreater(len(oversized_js), http_delivery.DEFAULT_STATIC_CACHE_MAX_BYTES)
+            big_path = ui_dir / "big.js"
+            big_path.write_bytes(oversized_js)
+            small_js = ("export const small = 'cached-asset';\n" * 64).encode("utf-8")
+            (ui_dir / "small.js").write_bytes(small_js)
+
+            app = sdk_runtime.plugin_application("demo", "u10001", "tok-sdk-http", ui_dir, None)
+            prefix = "/plugin/u10001/demo/"
+
+            # Two sequential HEAD requests must not open/read the file, call static_cache.get, or gzip
+            with (
+                patch.object(Path, "read_bytes", side_effect=AssertionError("unexpected read_bytes on oversized HEAD")),
+                patch.object(Path, "open", side_effect=AssertionError("unexpected file open on oversized HEAD")),
+                patch.object(http_delivery, "compress_gzip", side_effect=AssertionError("unexpected gzip on oversized HEAD")),
+                patch.object(
+                    http_delivery.StaticAssetCache,
+                    "get",
+                    side_effect=AssertionError("unexpected static_cache.get on oversized HEAD"),
+                ),
+            ):
+                for accept_enc in ("identity", "gzip"):
+                    st_h, hdrs_h_list, body_h = self._call_wsgi(
+                        app,
+                        "HEAD",
+                        prefix + "big.js",
+                        headers={"Accept-Encoding": accept_enc},
+                    )
+                    hdrs_h = {k.lower(): v for k, v in hdrs_h_list}
+                    self.assertEqual(st_h, "200 OK")
+                    self.assertEqual(body_h, b"")
+                    self.assertEqual(hdrs_h.get("content-type"), "application/javascript; charset=utf-8")
+                    self.assertEqual(hdrs_h.get("content-length"), str(target_size))
+                    self.assertEqual(hdrs_h.get("cache-control"), http_delivery.REVALIDATE_CACHE_CONTROL)
+                    self.assertEqual(hdrs_h.get("x-content-type-options"), "nosniff")
+                    self.assertNotIn("content-encoding", hdrs_h)
+
+            # GET must stream via FileWrapper in bounded chunks without full-file read_bytes or gzip
+            with (
+                patch.object(Path, "read_bytes", side_effect=AssertionError("unexpected read_bytes on oversized GET")),
+                patch.object(http_delivery, "compress_gzip", side_effect=AssertionError("unexpected gzip on oversized GET")),
+                patch.object(
+                    http_delivery.StaticAssetCache,
+                    "get",
+                    side_effect=AssertionError("unexpected static_cache.get on oversized GET"),
+                ),
+            ):
+                captured_status: list[str] = []
+                captured_headers: list[tuple[str, str]] = []
+
+                def start_response(status_line: str, resp_headers: list[tuple[str, str]], _exc=None):
+                    captured_status.append(status_line)
+                    captured_headers[:] = list(resp_headers)
+
+                environ = {
+                    "REQUEST_METHOD": "GET",
+                    "PATH_INFO": prefix + "big.js",
+                    "QUERY_STRING": f"v={hashlib.sha256(oversized_js).hexdigest()[:16]}",
+                    "HTTP_ACCEPT_ENCODING": "gzip",
+                    "HTTP_X_XIAOMI_AUTHENTICATED_USER": "u10001",
+                    "HTTP_X_XIAOMI_PROXY_TOKEN": "tok-sdk-http",
+                }
+                body_iter = app(environ, start_response)
+                self.assertIsInstance(body_iter, FileWrapper)
+                chunks: list[bytes] = []
+                try:
+                    for chunk in body_iter:
+                        chunks.append(chunk)
+                finally:
+                    body_iter.close()
+
+                hdrs_g = {k.lower(): v for k, v in captured_headers}
+                self.assertEqual(captured_status, ["200 OK"])
+                self.assertEqual(hdrs_g.get("content-type"), "application/javascript; charset=utf-8")
+                self.assertEqual(hdrs_g.get("content-length"), str(target_size))
+                self.assertEqual(hdrs_g.get("cache-control"), http_delivery.REVALIDATE_CACHE_CONTROL)
+                self.assertEqual(hdrs_g.get("x-content-type-options"), "nosniff")
+                self.assertNotIn("content-encoding", hdrs_g)
+                self.assertGreater(len(chunks), 1)
+                self.assertLessEqual(max(len(c) for c in chunks), 8192)
+                self.assertEqual(b"".join(chunks), oversized_js)
+
+            # Small assets in the same app still use static_cache with gzip + ETag
+            st_sm, hdrs_sm_list, body_sm = self._call_wsgi(
+                app, "GET", prefix + "small.js", headers={"Accept-Encoding": "gzip"}
+            )
+            hdrs_sm = {k.lower(): v for k, v in hdrs_sm_list}
+            self.assertEqual(st_sm, "200 OK")
+            self.assertEqual(hdrs_sm.get("content-encoding"), "gzip")
+            self.assertTrue(hdrs_sm.get("etag", "").startswith('"'))
+            self.assertEqual(gzip.decompress(body_sm), small_js)
+
 
 if __name__ == "__main__":
     unittest.main()

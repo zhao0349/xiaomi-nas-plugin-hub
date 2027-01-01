@@ -11,6 +11,7 @@ import re
 import signal
 import socket
 import socketserver
+import stat
 import sys
 import threading
 import time
@@ -440,61 +441,118 @@ def plugin_application(plugin_id, owner, token, ui, backend, *, defer_update=Non
         if method not in ("GET", "HEAD"):
             return response(start, "405 Method Not Allowed", b"Method not allowed")
         file = (ui_root / (route or "index.html")).resolve()
-        if not file.is_relative_to(ui_root) or not file.is_file():
+        if not file.is_relative_to(ui_root):
             return response(start, "404 Not Found", b"Not found")
-        if static_cache is not None:
-            override_ct = "image/png" if file.suffix.lower() == ".png" else None
-            asset = static_cache.get(file, content_type=override_ct)
-            if asset is None:
-                return response(start, "404 Not Found", b"Not found")
-            query_string = environ.get("QUERY_STRING", "")
-            raw_path = f"{path}?{query_string}" if query_string else path
-            cache_control = (
-                _http_delivery.IMMUTABLE_CACHE_CONTROL
-                if _http_delivery.version_query_matches(raw_path, asset.sha256_hex)
-                else _http_delivery.REVALIDATE_CACHE_CONTROL
+        try:
+            st = file.stat()
+        except OSError:
+            return response(start, "404 Not Found", b"Not found")
+        if not stat.S_ISREG(st.st_mode):
+            return response(start, "404 Not Found", b"Not found")
+        override_ct = "image/png" if file.suffix.lower() == ".png" else None
+        tried_cache = False
+        if static_cache is not None and st.st_size <= static_cache.max_bytes:
+            tried_cache = True
+            asset = static_cache.get(
+                file,
+                content_type=override_ct,
+                max_file_bytes=static_cache.max_bytes,
             )
-            use_gzip = (
-                asset.gzip_bytes is not None
-                and asset.gzip_etag is not None
-                and _http_delivery.accepts_gzip(environ.get("HTTP_ACCEPT_ENCODING"))
-            )
-            selected_etag = asset.gzip_etag if use_gzip else asset.etag
-            if_none_match = environ.get("HTTP_IF_NONE_MATCH")
-            if if_none_match and _http_delivery.etag_matches(if_none_match, selected_etag):
-                start(
-                    "304 Not Modified",
-                    [
-                        ("Cache-Control", cache_control),
-                        ("ETag", selected_etag),
-                        ("Vary", "Accept-Encoding"),
-                        ("X-Content-Type-Options", "nosniff"),
-                    ],
+            if asset is not None:
+                query_string = environ.get("QUERY_STRING", "")
+                raw_path = f"{path}?{query_string}" if query_string else path
+                cache_control = (
+                    _http_delivery.IMMUTABLE_CACHE_CONTROL
+                    if _http_delivery.version_query_matches(raw_path, asset.sha256_hex)
+                    else _http_delivery.REVALIDATE_CACHE_CONTROL
                 )
-                return _CloseableBody()
-            body = asset.gzip_bytes if use_gzip else asset.raw_bytes
-            headers = [
-                ("Content-Type", asset.content_type),
-                ("Content-Length", str(len(body))),
-                ("Cache-Control", cache_control),
-                ("ETag", selected_etag),
-                ("Vary", "Accept-Encoding"),
-                ("X-Content-Type-Options", "nosniff"),
-            ]
-            if use_gzip:
-                headers.append(("Content-Encoding", "gzip"))
-            start("200 OK", headers)
-            return _CloseableBody() if method == "HEAD" else _CloseableBody((body,))
-        suffix = file.suffix.lower()
-        if suffix == ".svg":
-            mime_type = "image/svg+xml"
-        elif suffix == ".png":
-            mime_type = "image/png"
+                use_gzip = (
+                    asset.gzip_bytes is not None
+                    and asset.gzip_etag is not None
+                    and _http_delivery.accepts_gzip(environ.get("HTTP_ACCEPT_ENCODING"))
+                )
+                selected_etag = asset.gzip_etag if use_gzip else asset.etag
+                if_none_match = environ.get("HTTP_IF_NONE_MATCH")
+                if if_none_match and _http_delivery.etag_matches(if_none_match, selected_etag):
+                    start(
+                        "304 Not Modified",
+                        [
+                            ("Cache-Control", cache_control),
+                            ("ETag", selected_etag),
+                            ("Vary", "Accept-Encoding"),
+                            ("X-Content-Type-Options", "nosniff"),
+                        ],
+                    )
+                    return _CloseableBody()
+                body = asset.gzip_bytes if use_gzip else asset.raw_bytes
+                headers = [
+                    ("Content-Type", asset.content_type),
+                    ("Content-Length", str(len(body))),
+                    ("Cache-Control", cache_control),
+                    ("ETag", selected_etag),
+                    ("Vary", "Accept-Encoding"),
+                    ("X-Content-Type-Options", "nosniff"),
+                ]
+                if use_gzip:
+                    headers.append(("Content-Encoding", "gzip"))
+                start("200 OK", headers)
+                return _CloseableBody() if method == "HEAD" else _CloseableBody((body,))
+        if override_ct is not None:
+            mime_type = override_ct
+        elif _http_delivery is not None:
+            mime_type = _http_delivery.guess_static_mime(file)
         else:
-            mime_type = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
-        start("200 OK", [("Content-Type", mime_type), ("Content-Length", str(file.stat().st_size)),
-                         ("X-Content-Type-Options", "nosniff")])
-        return [] if method == "HEAD" else FileWrapper(file.open("rb"))
+            suffix = file.suffix.lower()
+            if suffix == ".svg":
+                mime_type = "image/svg+xml"
+            else:
+                mime_type = mimetypes.guess_type(file.name)[0] or "application/octet-stream"
+        cache_control = (
+            _http_delivery.REVALIDATE_CACHE_CONTROL
+            if _http_delivery is not None
+            else "private, no-cache"
+        )
+        if method == "HEAD":
+            head_st = st
+            if tried_cache:
+                try:
+                    head_st = file.stat()
+                except OSError:
+                    return response(start, "404 Not Found", b"Not found")
+                if not stat.S_ISREG(head_st.st_mode):
+                    return response(start, "404 Not Found", b"Not found")
+            start(
+                "200 OK",
+                [
+                    ("Content-Type", mime_type),
+                    ("Content-Length", str(head_st.st_size)),
+                    ("Cache-Control", cache_control),
+                    ("X-Content-Type-Options", "nosniff"),
+                ],
+            )
+            return _CloseableBody()
+        try:
+            fp = file.open("rb")
+        except OSError:
+            return response(start, "404 Not Found", b"Not found")
+        try:
+            file_st = os.fstat(fp.fileno())
+            if not stat.S_ISREG(file_st.st_mode):
+                fp.close()
+                return response(start, "404 Not Found", b"Not found")
+        except OSError:
+            fp.close()
+            return response(start, "404 Not Found", b"Not found")
+        start(
+            "200 OK",
+            [
+                ("Content-Type", mime_type),
+                ("Content-Length", str(file_st.st_size)),
+                ("Cache-Control", cache_control),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+        )
+        return FileWrapper(fp)
     return application
 
 
