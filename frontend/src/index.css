@@ -3,7 +3,8 @@
 :root,
 :root[data-theme="light"],
 :host,
-:host([data-theme="light"]) {
+:host([data-theme="light"]),
+.dm-shell[data-theme="light"] {
   color-scheme: light;
   --bg-canvas: #F2F5F9;
   --bg-ambient-1: rgba(22, 100, 255, 0.06);
@@ -158,7 +159,8 @@
 }
 
 :root[data-theme="dark"],
-:host([data-theme="dark"]) {
+:host([data-theme="dark"]),
+.dm-shell[data-theme="dark"] {
   color-scheme: dark;
   --bg-canvas: #0B0F17;
   --bg-ambient-1: rgba(59, 130, 246, 0.10);
