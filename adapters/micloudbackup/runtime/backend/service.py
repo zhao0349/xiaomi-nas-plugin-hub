@@ -4293,6 +4293,7 @@ class MiCloudBackupService:
         force_target: Path | None = None
         repair_mode: str | None = None
         before_commit_hook: Callable[[Path], None] | None = None
+        before_replace_hook: Callable[[Path], None] | None = None
         pending_archive: dict[str, Path | None] = {"path": None, "live_path": None}
         post_commit_prev_host: Path | None = None
         post_commit_prev_rel = ""
@@ -4405,7 +4406,31 @@ class MiCloudBackupService:
                             pending_archive["path"] = archived
                             pending_archive["live_path"] = final_path
 
+                    def _verify_live_matches_archive(final_path: Path) -> None:
+                        archived_path = pending_archive["path"]
+                        live_path = pending_archive["live_path"]
+                        if archived_path is None:
+                            if final_path.exists() or final_path.is_symlink():
+                                raise MiCloudError(
+                                    "REPAIR_TARGET_EXISTS",
+                                    "同步期间本地文件已变更，已保留当前本地文件，请稍后重试",
+                                    409,
+                                )
+                            return
+                        if (
+                            live_path != final_path
+                            or not _same_regular_file_bytes(
+                                final_path, archived_path, check_cancel=cancel_event
+                            )
+                        ):
+                            raise MiCloudError(
+                                "REPAIR_TARGET_EXISTS",
+                                "同步期间本地文件已变更，已保留当前本地文件与历史归档，请稍后重试",
+                                409,
+                            )
+
                     before_commit_hook = _archive_before_commit
+                    before_replace_hook = _verify_live_matches_archive
                     force_target = in_place_path
                     repair_mode = "overwrite"
                 else:
@@ -4475,6 +4500,7 @@ class MiCloudBackupService:
                         force_target_path=force_target,
                         repair_mode=repair_mode,
                         before_commit_hook=before_commit_hook,
+                        before_replace_hook=before_replace_hook,
                         path_allowed=_allowed,
                     )
                     committed = True

@@ -630,6 +630,7 @@ def _commit_zero_byte_drive_file(
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
     before_commit_hook: Callable[[Path], None] | None = None,
+    before_replace_hook: Callable[[Path], None] | None = None,
     path_allowed: Callable[[Path], bool] | None = None,
 ) -> dict[str, Any]:
     if cancel_event is not None and cancel_event.is_set():
@@ -718,6 +719,7 @@ def _commit_zero_byte_drive_file(
             owner_ids,
             cancel_event,
             overwrite=(repair_mode == "overwrite"),
+            before_replace_hook=before_replace_hook if repair_mode == "overwrite" else None,
         )
     finally:
         tmp_path.unlink(missing_ok=True)
@@ -760,6 +762,7 @@ def download_drive_file(
     force_target_path: Path | None = None,
     repair_mode: str | None = None,
     before_commit_hook: Callable[[Path], None] | None = None,
+    before_replace_hook: Callable[[Path], None] | None = None,
     path_allowed: Callable[[Path], bool] | None = None,
 ) -> dict[str, Any]:
     """Download, decrypt (E2EE/RC4), SHA-1 verify, and atomically publish a Drive file."""
@@ -778,6 +781,7 @@ def download_drive_file(
             force_target_path=force_target_path,
             repair_mode=repair_mode,
             before_commit_hook=before_commit_hook,
+            before_replace_hook=before_replace_hook,
             path_allowed=path_allowed,
         )
     return download_and_decrypt_kss_file(
@@ -800,6 +804,7 @@ def download_drive_file(
         force_target_path=force_target_path,
         repair_mode=repair_mode,
         before_commit_hook=before_commit_hook,
+        before_replace_hook=before_replace_hook,
         path_allowed=path_allowed,
     )
 
