@@ -2430,6 +2430,16 @@ main.hg-main:focus:not(:focus-visible) {
   word-break: break-word;
 }
 
+.hg-scrollable-region:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.hg-scrollable-region:focus-visible {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline-color, #1664FF);
+  outline-offset: var(--focus-outline-offset, 2px);
+  border-radius: 6px;
+}
+
 .hg-inline-alert-row {
   display: flex;
   flex-wrap: wrap;

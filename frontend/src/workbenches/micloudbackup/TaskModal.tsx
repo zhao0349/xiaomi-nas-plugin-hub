@@ -6,6 +6,7 @@ import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { focusIfLost } from '../../components/useModalKeyboardFocus';
 import { focusFirstInvalidField } from '../../lib/useFormValidation';
 import { HyperGlassNumberInput } from '../../components/HyperGlassNumberInput';
+import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { SegmentedControl } from '../../components/SegmentedControl';
 import { TimePicker } from '../../components/TimePicker';
 import {
@@ -1118,7 +1119,9 @@ export function TaskModal({
                 className="hg-modal-danger-box mcb-footer-alert is-attention-highlight"
                 data-testid="mcb-task-save-error"
               >
-                <p className="mcb-footer-alert-text">{error}</p>
+                <ScrollableRegion as="p" label="错误详情" className="mcb-footer-alert-text">
+                  {error}
+                </ScrollableRegion>
                 {errorDirTarget ? (
                   <div className="mcb-field-row">
                     <button
