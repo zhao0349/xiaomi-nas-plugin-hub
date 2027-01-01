@@ -37,6 +37,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
@@ -1311,6 +1312,7 @@ class DeviceMonitorBackend:
         shutdown_executor: Callable[[], None] | None = None,
         drive_ttl_sec: int = 300,
         docker_stats_ttl_sec: int = 10,
+        docker_version_ttl_sec: int = 300,
         history_interval_sec: int = 60,
         max_history_points: int = 1440,
         logger: logging.Logger | None = None,
@@ -1331,6 +1333,7 @@ class DeviceMonitorBackend:
         self.wall_clock = wall_clock
         self.drive_ttl_sec = drive_ttl_sec
         self.docker_stats_ttl_sec = docker_stats_ttl_sec
+        self.docker_version_ttl_sec = docker_version_ttl_sec
         self.history_interval_sec = history_interval_sec
         self.max_history_points = max_history_points
         self.history_file = state_dir / "history.json"
@@ -1348,6 +1351,7 @@ class DeviceMonitorBackend:
         self._drive_probe_lock = threading.Lock()
         self._drive_cache: dict[str, Any] | None = None
         self._drive_cache_clock: float | None = None
+        self._drive_refreshing: bool = False
 
         self._docker_lock = threading.Lock()
         self._docker_probe_lock = threading.Lock()
@@ -1357,6 +1361,9 @@ class DeviceMonitorBackend:
         self._docker_stats_wall_ms: int | None = None
         self._docker_payload_cache: dict[str, Any] | None = None
         self._docker_payload_clock: float | None = None
+        self._docker_version_cache: str | None = None
+        self._docker_version_clock: float | None = None
+        self._docker_refreshing: bool = False
 
         self._history_lock = threading.Lock()
         self._history: list[dict[str, Any]] = self._load_history()
@@ -1683,17 +1690,103 @@ class DeviceMonitorBackend:
                 "points": points,
             }
 
-    def collect_drives(self, force: bool = False) -> dict[str, Any]:
-        if not force:
-            now_bt = self.clock()
-            with self._drive_lock:
-                if (
-                    self._drive_cache is not None
-                    and self._drive_cache_clock is not None
-                    and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
-                ):
-                    return self._drive_cache
+    def _probe_single_drive(self, name: str, blk: dict[str, Any]) -> dict[str, Any]:
+        s_rc, s_out, _s_err = self.cmd_runner(
+            [self.smartctl_bin, "-n", "standby,0", "-H", "-A", "-i", "-j", f"/dev/{name}"],
+            8.0,
+        )
+        try:
+            smart = json.loads(s_out) if s_out.strip() else {}
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            smart = {}
+        if not isinstance(smart, dict):
+            smart = {}
 
+        standby = _is_smart_standby(s_rc, s_out, smart)
+        if not standby and s_rc not in (0, 2) and not smart:
+            _dm_log(self.logger, logging.WARNING, "drive_probe_failed", cmd="smartctl", device=name, rc=s_rc)
+        raw_cap = _as_dict(smart.get("user_capacity")).get("bytes")
+        if raw_cap is None:
+            raw_cap = blk.get("size")
+        if isinstance(raw_cap, bool):
+            cap_bytes: int | None = None
+        elif isinstance(raw_cap, int):
+            cap_bytes = raw_cap if raw_cap >= 0 else None
+        elif isinstance(raw_cap, float):
+            cap_bytes = int(raw_cap) if math.isfinite(raw_cap) and raw_cap >= 0 else None
+        elif isinstance(raw_cap, str) and raw_cap.isascii() and raw_cap.isdigit():
+            cap_bytes = int(raw_cap)
+        else:
+            cap_bytes = None
+
+        raw_temp = _as_dict(smart.get("temperature")).get("current")
+        temp_c: float | None = (
+            float(raw_temp)
+            if isinstance(raw_temp, (int, float))
+            and not isinstance(raw_temp, bool)
+            and math.isfinite(float(raw_temp))
+            else None
+        )
+        if temp_c is None:
+            nvme_temp = _as_dict(smart.get("nvme_smart_health_information_log")).get("temperature")
+            if (
+                isinstance(nvme_temp, (int, float))
+                and not isinstance(nvme_temp, bool)
+                and math.isfinite(float(nvme_temp))
+            ):
+                temp_c = float(nvme_temp)
+
+        raw_passed = None if standby else _as_dict(smart.get("smart_status")).get("passed")
+        smart_passed = raw_passed if type(raw_passed) is bool else None
+        smart_avail = bool(not standby and (smart_passed is not None or temp_c is not None))
+
+        raw_rot = smart.get("rotation_rate")
+        rot_rate = raw_rot if type(raw_rot) is int and raw_rot >= 0 else None
+
+        raw_poh = None if standby else _as_dict(smart.get("power_on_time")).get("hours")
+        if isinstance(raw_poh, bool):
+            poh_hours: int | None = None
+        elif isinstance(raw_poh, int):
+            poh_hours = raw_poh if raw_poh >= 0 else None
+        elif isinstance(raw_poh, float) and math.isfinite(raw_poh) and raw_poh >= 0:
+            poh_hours = int(raw_poh)
+        else:
+            poh_hours = None
+
+        return {
+            "device": f"/dev/{name}",
+            "model": str(smart.get("model_name") or blk.get("model") or "").strip() or "未知型号",
+            "serial": str(smart.get("serial_number") or blk.get("serial") or "").strip(),
+            "capacityBytes": cap_bytes,
+            "rotationRate": rot_rate,
+            "standby": standby,
+            "smartAvailable": smart_avail,
+            "smartPassed": smart_passed,
+            "temperatureCelsius": temp_c,
+            "powerOnHours": poh_hours,
+            "reallocatedSectors": _extract_ata_attr(smart, 5) if not standby else None,
+            "pendingSectors": _extract_ata_attr(smart, 197) if not standby else None,
+            "offlineUncorrectable": _extract_ata_attr(smart, 198) if not standby else None,
+            "crcErrors": _extract_ata_attr(smart, 199) if not standby else None,
+        }
+
+    def _drive_unavailable_payload(self) -> dict[str, Any]:
+        return {
+            "available": False,
+            "cachedAtMs": None,
+            "ttlSec": self.drive_ttl_sec,
+            "standbyProtected": True,
+            "items": [],
+        }
+
+    def _record_drive_failure(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._drive_lock:
+            if self._drive_cache is not None:
+                self._drive_cache = payload
+                self._drive_cache_clock = None
+        return payload
+
+    def _refresh_drives(self, force: bool = False) -> dict[str, Any]:
         with self._drive_probe_lock:
             if not force:
                 now_bt = self.clock()
@@ -1711,123 +1804,35 @@ class DeviceMonitorBackend:
             )
             if rc != 0 or not out.strip():
                 _dm_log(self.logger, logging.WARNING, "drive_probe_failed", cmd="lsblk", rc=rc)
-                return {
-                    "available": False,
-                    "cachedAtMs": None,
-                    "ttlSec": self.drive_ttl_sec,
-                    "standbyProtected": True,
-                    "items": [],
-                }
+                return self._record_drive_failure(self._drive_unavailable_payload())
 
             try:
                 parsed_lsblk = json.loads(out)
             except (json.JSONDecodeError, ValueError, RecursionError):
-                return {
-                    "available": False,
-                    "cachedAtMs": None,
-                    "ttlSec": self.drive_ttl_sec,
-                    "standbyProtected": True,
-                    "items": [],
-                }
+                return self._record_drive_failure(self._drive_unavailable_payload())
             block_devices = parsed_lsblk.get("blockdevices") if isinstance(parsed_lsblk, dict) else None
             if block_devices is None:
                 block_devices = []
             if not isinstance(block_devices, list):
-                return {
-                    "available": False,
-                    "cachedAtMs": None,
-                    "ttlSec": self.drive_ttl_sec,
-                    "standbyProtected": True,
-                    "items": [],
-                }
+                return self._record_drive_failure(self._drive_unavailable_payload())
 
-            items: list[dict[str, Any]] = []
+            disks: list[tuple[str, dict[str, Any]]] = []
             for blk in block_devices:
                 if not isinstance(blk, dict):
                     continue
                 name = str(blk.get("name") or "")
                 if blk.get("type") != "disk" or not PHYSICAL_DISK_RE.fullmatch(name):
                     continue
-                s_rc, s_out, _s_err = self.cmd_runner(
-                    [self.smartctl_bin, "-n", "standby,0", "-H", "-A", "-i", "-j", f"/dev/{name}"],
-                    8.0,
-                )
-                try:
-                    smart = json.loads(s_out) if s_out.strip() else {}
-                except (json.JSONDecodeError, ValueError, RecursionError):
-                    smart = {}
-                if not isinstance(smart, dict):
-                    smart = {}
+                disks.append((name, blk))
 
-                standby = _is_smart_standby(s_rc, s_out, smart)
-                if not standby and s_rc not in (0, 2) and not smart:
-                    _dm_log(self.logger, logging.WARNING, "drive_probe_failed", cmd="smartctl", device=name, rc=s_rc)
-                raw_cap = _as_dict(smart.get("user_capacity")).get("bytes")
-                if raw_cap is None:
-                    raw_cap = blk.get("size")
-                if isinstance(raw_cap, bool):
-                    cap_bytes: int | None = None
-                elif isinstance(raw_cap, int):
-                    cap_bytes = raw_cap if raw_cap >= 0 else None
-                elif isinstance(raw_cap, float):
-                    cap_bytes = int(raw_cap) if math.isfinite(raw_cap) and raw_cap >= 0 else None
-                elif isinstance(raw_cap, str) and raw_cap.isascii() and raw_cap.isdigit():
-                    cap_bytes = int(raw_cap)
-                else:
-                    cap_bytes = None
-
-                raw_temp = _as_dict(smart.get("temperature")).get("current")
-                temp_c: float | None = (
-                    float(raw_temp)
-                    if isinstance(raw_temp, (int, float))
-                    and not isinstance(raw_temp, bool)
-                    and math.isfinite(float(raw_temp))
-                    else None
-                )
-                if temp_c is None:
-                    nvme_temp = _as_dict(smart.get("nvme_smart_health_information_log")).get("temperature")
-                    if (
-                        isinstance(nvme_temp, (int, float))
-                        and not isinstance(nvme_temp, bool)
-                        and math.isfinite(float(nvme_temp))
-                    ):
-                        temp_c = float(nvme_temp)
-
-                raw_passed = None if standby else _as_dict(smart.get("smart_status")).get("passed")
-                smart_passed = raw_passed if type(raw_passed) is bool else None
-                smart_avail = bool(not standby and (smart_passed is not None or temp_c is not None))
-
-                raw_rot = smart.get("rotation_rate")
-                rot_rate = raw_rot if type(raw_rot) is int and raw_rot >= 0 else None
-
-                raw_poh = None if standby else _as_dict(smart.get("power_on_time")).get("hours")
-                if isinstance(raw_poh, bool):
-                    poh_hours: int | None = None
-                elif isinstance(raw_poh, int):
-                    poh_hours = raw_poh if raw_poh >= 0 else None
-                elif isinstance(raw_poh, float) and math.isfinite(raw_poh) and raw_poh >= 0:
-                    poh_hours = int(raw_poh)
-                else:
-                    poh_hours = None
-
-                items.append(
-                    {
-                        "device": f"/dev/{name}",
-                        "model": str(smart.get("model_name") or blk.get("model") or "").strip() or "未知型号",
-                        "serial": str(smart.get("serial_number") or blk.get("serial") or "").strip(),
-                        "capacityBytes": cap_bytes,
-                        "rotationRate": rot_rate,
-                        "standby": standby,
-                        "smartAvailable": smart_avail,
-                        "smartPassed": smart_passed,
-                        "temperatureCelsius": temp_c,
-                        "powerOnHours": poh_hours,
-                        "reallocatedSectors": _extract_ata_attr(smart, 5) if not standby else None,
-                        "pendingSectors": _extract_ata_attr(smart, 197) if not standby else None,
-                        "offlineUncorrectable": _extract_ata_attr(smart, 198) if not standby else None,
-                        "crcErrors": _extract_ata_attr(smart, 199) if not standby else None,
-                    }
-                )
+            if not disks:
+                items: list[dict[str, Any]] = []
+            elif len(disks) == 1:
+                items = [self._probe_single_drive(disks[0][0], disks[0][1])]
+            else:
+                max_workers = min(4, len(disks))
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    items = list(executor.map(lambda pair: self._probe_single_drive(pair[0], pair[1]), disks))
 
             finish_bt = self.clock()
             cached_at_ms = int(self.wall_clock() * 1000)
@@ -1842,6 +1847,50 @@ class DeviceMonitorBackend:
                 self._drive_cache = payload
                 self._drive_cache_clock = finish_bt
             return payload
+
+    def _start_drive_refresh_thread(self) -> None:
+        def _worker() -> None:
+            try:
+                self._refresh_drives(force=False)
+            except Exception:
+                _dm_log(self.logger, logging.WARNING, "drive_bg_refresh_failed", exc_info=True)
+            finally:
+                with self._drive_lock:
+                    self._drive_refreshing = False
+
+        try:
+            threading.Thread(
+                target=_worker,
+                name="dm-drive-refresh",
+                daemon=True,
+            ).start()
+        except Exception:
+            with self._drive_lock:
+                self._drive_refreshing = False
+            raise
+
+    def collect_drives(self, force: bool = False) -> dict[str, Any]:
+        if not force:
+            now_bt = self.clock()
+            stale_payload: dict[str, Any] | None = None
+            start_refresh = False
+            with self._drive_lock:
+                if self._drive_cache is not None:
+                    if (
+                        self._drive_cache_clock is not None
+                        and (now_bt - self._drive_cache_clock) < self.drive_ttl_sec
+                    ):
+                        return self._drive_cache
+                    stale_payload = self._drive_cache
+                    if not self._drive_refreshing:
+                        self._drive_refreshing = True
+                        start_refresh = True
+            if stale_payload is not None:
+                if start_refresh:
+                    self._start_drive_refresh_thread()
+                return stale_payload
+
+        return self._refresh_drives(force=force)
 
     def _get_docker_stats(self) -> tuple[dict[str, dict[str, str]], int | None]:
         now_bt = self.clock()
@@ -1899,35 +1948,47 @@ class DeviceMonitorBackend:
                 self._docker_stats_wall_ms = wall_ms
             return stats_map, wall_ms
 
-    def collect_docker(self, force: bool = False) -> dict[str, Any]:
-        if not force:
+    def _refresh_docker(self, force: bool = False) -> dict[str, Any]:
+        with self._docker_collect_lock:
             now_bt = self.clock()
             with self._docker_lock:
                 if (
-                    self._docker_payload_cache is not None
+                    not force
+                    and self._docker_payload_cache is not None
                     and self._docker_payload_clock is not None
                     and (now_bt - self._docker_payload_clock) < self.docker_stats_ttl_sec
                 ):
                     return self._docker_payload_cache
+                version_fresh = (
+                    not force
+                    and self._docker_version_cache is not None
+                    and self._docker_version_clock is not None
+                    and (now_bt - self._docker_version_clock) < self.docker_version_ttl_sec
+                )
+                cached_version = self._docker_version_cache if version_fresh else None
 
-        with self._docker_collect_lock:
-            if not force:
-                now_bt = self.clock()
-                with self._docker_lock:
-                    if (
-                        self._docker_payload_cache is not None
-                        and self._docker_payload_clock is not None
-                        and (now_bt - self._docker_payload_clock) < self.docker_stats_ttl_sec
-                    ):
-                        return self._docker_payload_cache
+            if version_fresh:
+                rc, out, _err = self.cmd_runner(
+                    [self.docker_bin, "ps", "-a", "--format", "{{json .}}"],
+                    5.0,
+                )
+                ver_rc, ver_out = 0, ""
+            else:
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    ver_future = executor.submit(
+                        self.cmd_runner,
+                        [self.docker_bin, "version", "--format", "{{.Server.Version}}"],
+                        3.0,
+                    )
+                    rc, out, _err = self.cmd_runner(
+                        [self.docker_bin, "ps", "-a", "--format", "{{json .}}"],
+                        5.0,
+                    )
+                    ver_rc, ver_out, _ = ver_future.result()
 
-            rc, out, _err = self.cmd_runner(
-                [self.docker_bin, "ps", "-a", "--format", "{{json .}}"],
-                5.0,
-            )
             if rc != 0:
                 _dm_log(self.logger, logging.WARNING, "docker_probe_failed", cmd="docker_ps", rc=rc)
-                return {
+                error_payload = {
                     "available": False,
                     "cachedAtMs": None,
                     "statsTtlSec": self.docker_stats_ttl_sec,
@@ -1937,6 +1998,26 @@ class DeviceMonitorBackend:
                     "counts": {"total": 0, "running": 0, "exited": 0, "other": 0},
                     "containers": [],
                 }
+                with self._docker_lock:
+                    self._docker_version_cache = None
+                    self._docker_version_clock = None
+                    if self._docker_payload_cache is not None:
+                        self._docker_payload_cache = error_payload
+                        self._docker_payload_clock = None
+                return error_payload
+
+            if version_fresh:
+                version = cached_version
+            else:
+                version = ver_out.strip() if ver_rc == 0 and ver_out.strip() else None
+                ver_bt = self.clock()
+                with self._docker_lock:
+                    if version is not None:
+                        self._docker_version_cache = version
+                        self._docker_version_clock = ver_bt
+                    else:
+                        self._docker_version_cache = None
+                        self._docker_version_clock = None
 
             raw_containers: list[dict[str, Any]] = []
             container_aliases: list[list[str]] = []
@@ -1990,12 +2071,6 @@ class DeviceMonitorBackend:
                             None,
                         )
 
-            ver_rc, ver_out, _ = self.cmd_runner(
-                [self.docker_bin, "version", "--format", "{{.Server.Version}}"],
-                3.0,
-            )
-            version = ver_out.strip() if ver_rc == 0 and ver_out.strip() else None
-
             payload = {
                 "available": True,
                 "cachedAtMs": cached_ms,
@@ -2012,12 +2087,70 @@ class DeviceMonitorBackend:
                 self._docker_payload_clock = finish_bt
             return payload
 
+    def _start_docker_refresh_thread(self) -> None:
+        def _worker() -> None:
+            try:
+                self._refresh_docker(force=False)
+            except Exception:
+                _dm_log(self.logger, logging.WARNING, "docker_bg_refresh_failed", exc_info=True)
+            finally:
+                with self._docker_lock:
+                    self._docker_refreshing = False
+
+        try:
+            threading.Thread(
+                target=_worker,
+                name="dm-docker-refresh",
+                daemon=True,
+            ).start()
+        except Exception:
+            with self._docker_lock:
+                self._docker_refreshing = False
+            raise
+
+    def collect_docker(self, force: bool = False) -> dict[str, Any]:
+        if not force:
+            now_bt = self.clock()
+            stale_payload: dict[str, Any] | None = None
+            start_refresh = False
+            with self._docker_lock:
+                if self._docker_payload_cache is not None:
+                    if (
+                        self._docker_payload_clock is not None
+                        and (now_bt - self._docker_payload_clock) < self.docker_stats_ttl_sec
+                    ):
+                        return self._docker_payload_cache
+                    stale_payload = self._docker_payload_cache
+                    if not self._docker_refreshing:
+                        self._docker_refreshing = True
+                        start_refresh = True
+            if stale_payload is not None:
+                if start_refresh:
+                    self._start_docker_refresh_thread()
+                return stale_payload
+
+        return self._refresh_docker(force=force)
+
     def get_details(self, history_cursor: str | None = None) -> dict[str, Any]:
+        with self._drive_lock:
+            drives_cold = self._drive_cache is None
+        with self._docker_lock:
+            docker_cold = self._docker_payload_cache is None
+
+        if not drives_cold and not docker_cold:
+            drives = self.collect_drives()
+            docker = self.collect_docker()
+        else:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                docker_future = executor.submit(self.collect_docker)
+                drives = self.collect_drives()
+                docker = docker_future.result()
+
         return {
             "ok": True,
             "sampledAtMs": int(self.wall_clock() * 1000),
-            "drives": self.collect_drives(),
-            "docker": self.collect_docker(),
+            "drives": drives,
+            "docker": docker,
             "history": self.get_history(cursor=history_cursor),
         }
 
