@@ -1,11 +1,5 @@
 /* Docker workbench styles. */
 
-.hg-pill-standby {
-  background: var(--status-standby-bg);
-  color: var(--status-standby-text);
-  border-color: var(--border-hairline);
-}
-
 .hg-docker-container-row {
   display: grid;
   grid-template-columns: minmax(260px, 1fr) 176px 268px;

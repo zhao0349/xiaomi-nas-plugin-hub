@@ -1962,6 +1962,7 @@ from {
   border-color: rgba(239, 68, 68, 0.28);
 }
 
+.hg-pill-standby,
 .hg-pill-neutral {
   background: var(--status-standby-bg);
   color: var(--status-standby-text);
