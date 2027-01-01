@@ -23,6 +23,7 @@ export interface InteractiveChartProps {
 const DEFAULT_CHART_WIDTH = 760;
 const DESKTOP_CHART_HEIGHT = 230;
 const MOBILE_CHART_HEIGHT = 195;
+const DEFAULT_MAX_GAP_MS = 180_000;
 
 const InteractiveChartBase: React.FC<InteractiveChartProps> = ({
   points,
@@ -105,9 +106,14 @@ const InteractiveChartBase: React.FC<InteractiveChartProps> = ({
     };
   }, []);
 
+  const maxGapMs =
+    Number.isFinite(intervalSec) && intervalSec > 0
+      ? Math.max(DEFAULT_MAX_GAP_MS, intervalSec * 1000 * 2.5)
+      : DEFAULT_MAX_GAP_MS;
+
   const geometry = useMemo(
-    () => deriveChartGeometry(points, activeMetric, chartWidth, chartHeight),
-    [points, activeMetric, chartWidth, chartHeight],
+    () => deriveChartGeometry(points, activeMetric, chartWidth, chartHeight, maxGapMs),
+    [points, activeMetric, chartWidth, chartHeight, maxGapMs],
   );
 
   const activePoint = useMemo(
