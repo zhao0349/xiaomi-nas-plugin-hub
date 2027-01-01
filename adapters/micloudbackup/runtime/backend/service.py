@@ -21,10 +21,10 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from hub.security import DataPoolSandbox, SecurityBoundaryError, atomic_write_private_json, read_regular_file_bytes
 
