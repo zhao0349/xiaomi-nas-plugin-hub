@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { InlineConfirmPopover } from './InlineConfirmPopover';
 
 interface Source {
   id: string;
@@ -14,6 +15,32 @@ export interface SourceConfirmation {
   action: RestrictedAction;
   trigger: HTMLButtonElement;
 }
+
+export function getMarketSourceActionAria(options: {
+  sourceId: string;
+  sourceEnabled: boolean;
+  developerEnabled: boolean;
+  confirmation: Pick<SourceConfirmation, 'id' | 'action'> | null;
+  removeId: string;
+}): {
+  toggleHasPopup: 'dialog' | undefined;
+  toggleExpanded: boolean | undefined;
+  removeHasPopup: 'dialog' | undefined;
+  removeExpanded: boolean;
+} {
+  const disableUsesDialog = options.sourceEnabled && !options.developerEnabled;
+  const removeUsesDialog = !options.developerEnabled;
+  return {
+    toggleHasPopup: disableUsesDialog ? 'dialog' : undefined,
+    toggleExpanded: disableUsesDialog
+      ? options.confirmation?.id === options.sourceId && options.confirmation.action === 'disable'
+      : undefined,
+    removeHasPopup: removeUsesDialog ? 'dialog' : undefined,
+    removeExpanded: removeUsesDialog
+      ? options.confirmation?.id === options.sourceId && options.confirmation.action === 'remove'
+      : options.removeId === options.sourceId,
+  };
+}
 interface Props {
   hubUrl: (path: string) => string;
   buildHeaders: (json: boolean, csrf: boolean) => Record<string, string>;
@@ -24,23 +51,22 @@ interface Props {
   disabled: boolean;
   developerEnabled: boolean;
   refreshMode: () => Promise<'DISABLED' | 'PENDING' | 'ENABLED' | null>;
-  confirmation: SourceConfirmation | null;
-  setConfirmation: (confirmation: SourceConfirmation | null) => void;
 }
 
 export function MarketSourcesPanel({
   hubUrl, buildHeaders, onAuthExpired, refresh, action, setAction, disabled, developerEnabled, refreshMode,
-  confirmation, setConfirmation,
 }: Props) {
   const [sources, setSources] = useState<Source[]>([]);
   const [url, setUrl] = useState('');
   const [candidate, setCandidate] = useState<Source | null>(null);
   const [removeId, setRemoveId] = useState('');
+  const [confirmation, setConfirmation] = useState<SourceConfirmation | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const cardRef = useRef<HTMLDivElement>(null);
+  const confirmTriggerRef = useRef<HTMLButtonElement | null>(null);
   const removeTrigger = useRef<HTMLButtonElement | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
+  const popoverId = useId();
   const busy = loading || disabled;
 
   const request = useCallback(async (action: string, payload?: object, signal?: AbortSignal) => {
@@ -78,21 +104,6 @@ export function MarketSourcesPanel({
     return () => controller.abort();
   }, [request]);
 
-  useEffect(() => {
-    if (!confirmation || action) return;
-    const { trigger } = confirmation;
-    const dialog = trigger.closest('.hg-modal-dialog');
-    const outside = (event: PointerEvent) => {
-      const path = event.composedPath();
-      if (dialog && path.includes(dialog) && !path.includes(trigger) && cardRef.current && !path.includes(cardRef.current)) {
-        setConfirmation(null);
-      }
-    };
-    const doc = trigger.ownerDocument;
-    doc.addEventListener('pointerdown', outside, true);
-    return () => doc.removeEventListener('pointerdown', outside, true);
-  }, [confirmation, action, setConfirmation]);
-
   async function run(action: string, payload: object) {
     setAction(action);
     setError('');
@@ -103,8 +114,8 @@ export function MarketSourcesPanel({
         setSources(result.sources);
         setRemoveId('');
         setConfirmation(null);
-        if (confirmation || removeId) requestAnimationFrame(() => {
-          const trigger = confirmation?.trigger || removeTrigger.current;
+        if (removeId) requestAnimationFrame(() => {
+          const trigger = removeTrigger.current;
           (trigger?.isConnected && !trigger.disabled ? trigger : heading.current)?.focus();
         });
         if (action === 'add') { setCandidate(null); setUrl(''); }
@@ -130,13 +141,22 @@ export function MarketSourcesPanel({
     }
     setRemoveId('');
     setError('');
+    confirmTriggerRef.current = trigger;
     setConfirmation({id, action, trigger});
   }
 
   return <section aria-labelledby="hg-custom-sources-title" className="hg-custom-install-section hg-sources">
       <h3 id="hg-custom-sources-title" ref={heading} tabIndex={-1}>自定义源</h3>
       {!developerEnabled && <p>添加或重新启用软件源需要开启开发者模式。已启用的源可继续使用，也可停用或移除。</p>}
-      {sources.map(source => <section key={source.id} className="hg-source-item">
+      {sources.map(source => {
+        const actionAria = getMarketSourceActionAria({
+          sourceId: source.id,
+          sourceEnabled: source.enabled,
+          developerEnabled,
+          confirmation,
+          removeId,
+        });
+        return <section key={source.id} className="hg-source-item">
         <strong>{source.name}</strong>
         <small>{source.url}</small>
         <small>SHA-256 指纹 <code>{source.fingerprint || '不可用'}</code></small>
@@ -156,29 +176,65 @@ export function MarketSourcesPanel({
           {source.enabled && <button type="button" className="hg-btn hg-btn-glass" disabled={busy || removeId === source.id}
             onClick={() => void run('refresh', {id: source.id})}>刷新清单</button>}
           {source.id !== 'official' && <>
-            <button type="button" className="hg-btn hg-btn-glass" disabled={busy || removeId === source.id || (!source.enabled && !developerEnabled)}
-              onClick={e => source.enabled ? void changeSource('disable', source.id, e.currentTarget) : void run('enable', {id: source.id})}>{source.enabled ? '停用' : '启用'}</button>
-            <button type="button" className="hg-btn hg-btn-glass" disabled={busy || removeId === source.id}
+            <button
+              type="button"
+              className="hg-btn hg-btn-glass"
+              disabled={busy || removeId === source.id || (!source.enabled && !developerEnabled)}
+              aria-haspopup={actionAria.toggleHasPopup}
+              aria-expanded={actionAria.toggleExpanded}
+              onClick={e => source.enabled ? void changeSource('disable', source.id, e.currentTarget) : void run('enable', {id: source.id})}
+            >{source.enabled ? '停用' : '启用'}</button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-glass"
+              disabled={busy || removeId === source.id}
+              aria-haspopup={actionAria.removeHasPopup}
+              aria-expanded={actionAria.removeExpanded}
               onClick={e => {
                 removeTrigger.current = e.currentTarget;
                 if (developerEnabled) setRemoveId(source.id);
                 else void changeSource('remove', source.id, e.currentTarget);
-              }}>移除</button>
+              }}
+            >移除</button>
           </>}
-          {confirmation?.id === source.id && <div className="hg-install-confirm hg-source-confirm" ref={cardRef}
-            role="dialog" aria-label={`${confirmation.action === 'disable' ? '停用' : '删除'}「${source.name}」`}>
-            <p>{confirmation.action === 'disable'
-              ? '检测到当前已关闭开发者模式，停用三方源后，若想重新启用，需先启用开发者模式，确认吗？'
-              : '检测到当前已关闭开发者模式，删除三方源后，若想重新添加，需先启用开发者模式，确认吗？'}</p>
-            <div className="hg-install-confirm-actions">
-              <button type="button" className="hg-btn hg-btn-glass" autoFocus disabled={busy}
-                onClick={() => { setConfirmation(null); confirmation.trigger.focus(); }}>取消</button>
-              <button type="button" className="hg-btn hg-btn-danger" disabled={busy}
-                onClick={() => void run(confirmation.action, {id: source.id})}>{confirmation.action === 'disable' ? '确认停用' : '确认删除'}</button>
-            </div>
-          </div>}
+          <InlineConfirmPopover
+            isOpen={confirmation?.id === source.id}
+            layerId={`market-source-confirm-${popoverId}-${source.id}`}
+            ariaLabel={`${confirmation?.action === 'disable' ? '停用' : '删除'}「${source.name}」`}
+            className="hg-source-confirm"
+            triggerRef={confirmTriggerRef}
+            fallbackFocusRef={heading}
+            disabled={busy}
+            onDismiss={() => setConfirmation(null)}
+          >
+            {({ dismiss }) => (
+              <>
+                <p>{confirmation?.action === 'disable'
+                  ? '检测到当前已关闭开发者模式，停用三方源后，若想重新启用，需先启用开发者模式，确认吗？'
+                  : '检测到当前已关闭开发者模式，删除三方源后，若想重新添加，需先启用开发者模式，确认吗？'}</p>
+                <div className="hg-install-confirm-actions">
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-glass"
+                    data-autofocus="true"
+                    disabled={busy}
+                    onClick={dismiss}
+                  >取消</button>
+                  <button
+                    type="button"
+                    className="hg-btn hg-btn-danger"
+                    disabled={busy}
+                    onClick={() => {
+                      if (confirmation) void run(confirmation.action, {id: source.id});
+                    }}
+                  >{confirmation?.action === 'disable' ? '确认停用' : '确认删除'}</button>
+                </div>
+              </>
+            )}
+          </InlineConfirmPopover>
         </div>
-      </section>)}
+      </section>;
+      })}
       <form onSubmit={event => {
         event.preventDefault();
         if (!busy && developerEnabled) void run('preview', {url: url.trim()});

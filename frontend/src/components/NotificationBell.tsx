@@ -1,7 +1,10 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
 import {
+  NOTIFICATION_RETENTION_HINT,
   formatNotificationRelativeTime,
+  getNotificationClearActionCopy,
   isNotificationActive,
+  isPlainTextNotification,
   type NotificationItem,
 } from '../lib/notificationCenter';
 import { CountBadge } from './CountBadge';
@@ -11,9 +14,8 @@ import { useNotificationCenter } from './NotificationCenterProvider';
 import { ProgressBar } from './ProgressBar';
 import { useModalKeyboardFocus } from './useModalKeyboardFocus';
 
-const STATUS_BADGE_MAP: Record<
-  NotificationItem['status'],
-  { label: string; pillClass: string }
+const STATUS_BADGE_MAP: Partial<
+  Record<NotificationItem['status'], { label: string; pillClass: string }>
 > = {
   queued: { label: '排队中', pillClass: 'hg-pill-system' },
   running: { label: '进行中', pillClass: 'hg-pill-system' },
@@ -45,7 +47,8 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
-  const panelId = `hg-notification-panel-${useId()}`;
+  const baseId = useId();
+  const panelId = `hg-notification-panel-${baseId}`;
   const [confirmCancelId, setConfirmCancelId] = useState<string | null>(null);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [clearingAll, setClearingAll] = useState<boolean>(false);
@@ -104,6 +107,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
       return next;
     });
   };
+  const clearAction = getNotificationClearActionCopy(summary);
 
   return (
     <div
@@ -168,6 +172,8 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
                 type="button"
                 className="hg-btn hg-btn-glass hg-btn-sm"
                 disabled={clearingAll}
+                title={clearAction.title}
+                aria-label={clearAction.ariaLabel}
                 data-testid="hg-notification-clear-all-btn"
                 onClick={async () => {
                   setClearingAll(true);
@@ -178,7 +184,7 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
                   }
                 }}
               >
-                清空已结束
+                {clearAction.label}
               </button>
             ) : null}
           </div>
@@ -191,9 +197,10 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
             ) : (
               notifications.map((item) => {
                 const active = isNotificationActive(item);
+                const isNotice = isPlainTextNotification(item);
                 const badge = STATUS_BADGE_MAP[item.status];
                 const isDeterminate =
-                  item.progressMode === 'determinate' && item.percent !== null;
+                  !isNotice && item.progressMode === 'determinate' && item.percent !== null;
                 const canCancelDownload =
                   active &&
                   item.actionKind === 'hub_cancel_download' &&
@@ -219,12 +226,15 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
                     className={`hg-op-progress-card hg-notif-item is-${item.status}`}
                     data-testid={item.testId || `notification-item-${item.id}`}
                     data-notification-id={item.id}
-                    data-operation-status={item.status}
+                    data-notification-kind={isNotice ? 'notice' : 'task'}
+                    data-operation-status={isNotice ? undefined : item.status}
                   >
                     <div className="hg-op-progress-head">
                       <div className="hg-op-progress-title-row">
                         {active ? (
                           <HyperGlassIcon name="spinner" size={15} className="hg-spin" />
+                        ) : isNotice ? (
+                          <HyperGlassIcon name="info-circle" size={15} />
                         ) : item.status === 'succeeded' ? (
                           <HyperGlassIcon name="check-circle" size={15} />
                         ) : (
@@ -235,9 +245,11 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
 
                       <div className="hg-notif-item-badges">
                         <span className="hg-notif-owner-chip">{item.ownerLabel}</span>
-                        <span className={`hg-dm-status-pill ${badge.pillClass}`}>
-                          {badge.label}
-                        </span>
+                        {badge ? (
+                          <span className={`hg-dm-status-pill ${badge.pillClass}`}>
+                            {badge.label}
+                          </span>
+                        ) : null}
                       </div>
                     </div>
 
@@ -393,6 +405,10 @@ export const NotificationBell: React.FC<NotificationBellProps> = ({
                 );
               })
             )}
+          </div>
+
+          <div className="hg-notif-popover-foot" data-testid="hg-notification-retention-note">
+            {NOTIFICATION_RETENTION_HINT}
           </div>
         </div>
       ) : null}
