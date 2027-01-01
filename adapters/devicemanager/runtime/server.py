@@ -16,7 +16,6 @@ Provides:
 from __future__ import annotations
 
 import argparse
-import contextlib
 import copy
 import hashlib
 import hmac
@@ -30,7 +29,6 @@ import re
 import ipaddress
 import secrets
 import shutil
-import signal
 import socket
 import socketserver
 import stat
@@ -40,24 +38,19 @@ import threading
 import time
 from datetime import datetime
 from http import HTTPStatus
-from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
+from collections.abc import Callable
 from urllib.parse import parse_qs, unquote, urlparse
 from urllib.request import Request as _UrlRequest, urlopen as _url_open
-
-try:
-    import grp
-except ImportError:  # pragma: no cover - Windows
-    grp = None  # type: ignore[assignment]
 
 _dm_resolved = Path(__file__).resolve()
 _dm_candidates = [_dm_resolved.parent / "_vendor"]
 if len(_dm_resolved.parents) > 3:
     _dm_candidates.append(_dm_resolved.parents[3])
 for _dm_cand in _dm_candidates:
-    if (_dm_cand / "hub" / "log_utils.py").is_file():
+    if (_dm_cand / "hub" / "security.py").is_file() or (_dm_cand / "hub" / "log_utils.py").is_file():
         if str(_dm_cand) not in sys.path:
             sys.path.insert(0, str(_dm_cand))
         break
@@ -73,6 +66,23 @@ except ImportError:  # pragma: no cover - fallback when vendored notification_re
     _HubNotificationReporter = None  # type: ignore[assignment]
 
 from hub import http_delivery as _dm_http_delivery
+from hub.security import (
+    NON_ADMIN_ROLES,
+    SecurityBoundaryError,
+    ZeroTrustPluginRequestHandler,
+    account_in_admin_users as _account_in_admin_users,
+    ensure_private_dir as _hub_ensure_private_dir,
+    extract_cookie_value as _extract_cookie_value,
+    is_authorized_admin_dn,
+    normalize_admin_users as _normalize_admin_users,
+    prepare_unix_socket_path as _hub_prepare_unix_socket_path,
+    read_regular_file_bytes as _hub_read_regular_file_bytes,
+    read_stream_with_deadline as _read_stream_with_deadline,
+    reject_overloaded_http_request as _reject_overloaded_http_request,
+    resolve_socket_gid,
+    sigterm_shutdown_context as _sigterm_shutdown_context,
+    validate_http_header_part as _validate_http_header_part,
+)
 
 
 def _dm_log(
@@ -120,82 +130,15 @@ WEBHOOK_MAX_CONCURRENT = 4
 WEBHOOK_URL_MAX_LEN = 512
 
 
-def resolve_socket_gid(socket_group: str | int | None) -> int | None:
-    if socket_group is None:
-        return None
-    if isinstance(socket_group, int):
-        return socket_group
-    group_str = str(socket_group).strip()
-    if not group_str:
-        return None
-    if group_str.isdigit():
-        return int(group_str)
-    if grp is None:
-        raise RuntimeError(f"POSIX group resolution is unavailable for {group_str!r}")
-    try:
-        return grp.getgrnam(group_str).gr_gid
-    except KeyError as exc:
-        raise KeyError(f"Unknown socket group: {group_str!r}") from exc
-
-
 def prepare_unix_socket_path(
     socket_path: str | Path,
     socket_group: str | int | None = None,
 ) -> Path:
-    sock_file = Path(socket_path)
-    sock_dir = sock_file.parent
-    gid = resolve_socket_gid(socket_group)
-    is_private_socket = isinstance(socket_group, str) and not socket_group.strip()
-    dir_mode = 0o700 if is_private_socket else 0o750
-
-    try:
-        st = os.lstat(sock_file)
-    except FileNotFoundError:
-        st = None
-    if st is not None and not stat.S_ISSOCK(st.st_mode):
-        raise FileExistsError(
-            f"Refusing to remove existing non-socket path: {sock_file}"
-        )
-
-    missing_dirs: list[Path] = []
-    curr = sock_dir
-    while not curr.exists() and not curr.is_symlink():
-        missing_dirs.append(curr)
-        if curr.parent == curr:
-            break
-        curr = curr.parent
-
-    if missing_dirs:
-        for new_dir in reversed(missing_dirs):
-            new_dir.mkdir(mode=dir_mode, exist_ok=False)
-            if gid is not None and hasattr(os, "chown"):
-                os.chown(new_dir, -1, gid)
-            try:
-                os.chmod(new_dir, dir_mode)
-            except OSError:
-                pass
-    else:
-        try:
-            dir_st = os.lstat(sock_dir)
-        except OSError as exc:
-            raise NotADirectoryError(f"Socket parent is not a directory: {sock_dir}") from exc
-        if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
-            raise NotADirectoryError(f"Socket parent is not a directory: {sock_dir}")
-        runtime_dir_env = os.environ.get("RUNTIME_DIRECTORY", "").strip()
-        dedicated_dirs = {Path(DEFAULT_UNIX_SOCKET).parent}
-        if runtime_dir_env:
-            dedicated_dirs.update(Path(p) for p in runtime_dir_env.split(":") if p)
-        if sock_dir in dedicated_dirs:
-            if gid is not None and hasattr(os, "chown"):
-                os.chown(sock_dir, -1, gid)
-            try:
-                os.chmod(sock_dir, dir_mode)
-            except OSError:
-                pass
-
-    if st is not None:
-        sock_file.unlink()
-    return sock_file
+    return _hub_prepare_unix_socket_path(
+        socket_path,
+        socket_group=socket_group,
+        default_dedicated_socket=DEFAULT_UNIX_SOCKET,
+    )
 
 
 def _default_boottime() -> float:
@@ -264,77 +207,17 @@ def _default_statvfs_reader(mount_path: Path, proc_root: Path = Path("/proc")) -
 
 
 def _ensure_private_dir(dir_path: Path) -> None:
-    missing: list[Path] = []
-    curr = dir_path
-    while True:
-        try:
-            lst = os.lstat(curr)
-            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISDIR(lst.st_mode):
-                raise OSError(f"Refusing unsafe state directory: {curr}")
-            break
-        except NotADirectoryError as exc:
-            raise OSError(f"Refusing unsafe state directory: {curr}") from exc
-        except FileNotFoundError:
-            missing.append(curr)
-            if curr.parent == curr:
-                break
-            curr = curr.parent
-    for new_dir in reversed(missing):
-        new_dir.mkdir(mode=0o700, exist_ok=True)
-        lst_new = os.lstat(new_dir)
-        if stat.S_ISLNK(lst_new.st_mode) or not stat.S_ISDIR(lst_new.st_mode):
-            raise OSError(f"Refusing symlinked state directory: {new_dir}")
-        try:
-            os.chmod(new_dir, 0o700)
-        except OSError:
-            pass
     try:
-        os.chmod(dir_path, 0o700)
-    except OSError:
-        pass
+        _hub_ensure_private_dir(dir_path)
+    except SecurityBoundaryError as exc:
+        raise OSError(str(exc)) from exc
 
 
 def _read_regular_file_bytes(path: Path, max_bytes: int = 1024 * 1024) -> bytes:
-    lst = os.lstat(path)
-    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
-        raise OSError(f"Refusing non-regular file: {path}")
-    if os.name != "nt" and lst.st_nlink != 1:
-        raise OSError(f"Refusing hard-linked sensitive file: {path}")
-    if lst.st_size > max_bytes:
-        raise OSError(f"Sensitive file exceeds size bound: {path}")
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
-    if hasattr(os, "O_BINARY"):
-        flags |= getattr(os, "O_BINARY")
-    fd = os.open(path, flags)
     try:
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode):
-            raise OSError("Opened descriptor is not a regular file")
-        if os.name != "nt" and (
-            fst.st_nlink != 1 or fst.st_ino != lst.st_ino or fst.st_dev != lst.st_dev
-        ):
-            raise OSError("File changed during open")
-        if fst.st_size > max_bytes:
-            raise OSError("Sensitive file exceeds size bound")
-        chunks: list[bytes] = []
-        remaining = max_bytes + 1
-        while remaining > 0:
-            buf = os.read(fd, min(65536, remaining))
-            if not buf:
-                break
-            chunks.append(buf)
-            remaining -= len(buf)
-        data = b"".join(chunks)
-        if len(data) > max_bytes:
-            raise OSError("Sensitive file exceeds size bound")
-        return data
-    finally:
-        os.close(fd)
+        return _hub_read_regular_file_bytes(path, max_bytes=max_bytes)
+    except SecurityBoundaryError as exc:
+        raise OSError(str(exc)) from exc
 
 
 def _atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
@@ -3733,9 +3616,6 @@ def copy_snapshot(obj: dict[str, Any]) -> dict[str, Any]:
     return json.loads(json.dumps(obj))
 
 
-NON_ADMIN_ROLES = {"guest", "member", "viewer", "readonly", "user", "subaccount"}
-
-
 def parse_plugin_route(raw_path: str) -> tuple[str, str, str | None]:
     """Parse optional `/plugin/<uid>/devicemanager` prefix into (base_prefix, sub_path, route_user)."""
     try:
@@ -3755,292 +3635,6 @@ def normalize_plugin_route(raw_path: str) -> tuple[str, str]:
     """Strip optional `/plugin/<uid>/devicemanager` prefix and return (base_prefix, sub_path)."""
     base_prefix, sub_path, _ = parse_plugin_route(raw_path)
     return base_prefix, sub_path
-
-
-def _extract_cookie_value(raw_cookie: str | None, cookie_name: str) -> str | None:
-    if not raw_cookie or not cookie_name:
-        return None
-    if any((ord(c) < 32 and c != "\t") or ord(c) == 127 for c in raw_cookie):
-        return None
-    try:
-        parsed = SimpleCookie(raw_cookie)
-        morsel = parsed.get(cookie_name)
-        if morsel is not None:
-            val = morsel.value
-            if any(ord(c) < 32 or ord(c) == 127 for c in val) or ";" in val:
-                return None
-            return val
-    except CookieError:
-        pass
-    for segment in raw_cookie.split(";"):
-        if "=" not in segment:
-            continue
-        k, v = segment.split("=", 1)
-        if k.strip() != cookie_name:
-            continue
-        cleaned = v.strip()
-        if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
-            cleaned = cleaned[1:-1]
-        if any(ord(c) < 32 or ord(c) == 127 for c in cleaned) or ";" in cleaned:
-            return None
-        return cleaned
-    return None
-
-
-def _normalize_admin_users(admin_users: set[str] | list[str] | tuple[str, ...] | None, user_id: str) -> set[str]:
-    raw_owner = (user_id or "u10001").strip() or "u10001"
-    base_uid = raw_owner if raw_owner.startswith("u") else f"u{raw_owner}"
-    base_num = base_uid.lstrip("u")
-    if admin_users is None:
-        return {base_uid, base_num}
-    normalized: set[str] = set()
-    for raw in admin_users:
-        entry = str(raw).strip()
-        if not entry:
-            continue
-        normalized.add(entry)
-        if re.fullmatch(r"u?[0-9]+", entry):
-            num = entry.lstrip("u")
-            normalized.add(f"u{num}")
-            normalized.add(num)
-    return normalized
-
-
-def _account_in_admin_users(account: str | None, admin_users: set[str]) -> bool:
-    cleaned = (account or "").strip()
-    if not cleaned:
-        return False
-    if cleaned in admin_users:
-        return True
-    if re.fullmatch(r"u?[0-9]+", cleaned):
-        num = cleaned.lstrip("u")
-        return (f"u{num}" in admin_users) or (num in admin_users)
-    return False
-
-
-def _split_dn_tokens(dn: str) -> list[str]:
-    tokens: list[str] = []
-    buf: list[str] = []
-    in_quote = False
-    escaped = False
-    for ch in dn:
-        if escaped:
-            buf.append("\\")
-            buf.append(ch)
-            escaped = False
-            continue
-        if ch == "\\":
-            escaped = True
-            continue
-        if ch == '"':
-            in_quote = not in_quote
-            buf.append(ch)
-            continue
-        if not in_quote and ch in (",", "/", ";", "+"):
-            tok = "".join(buf).strip()
-            if tok:
-                tokens.append(tok)
-            buf.clear()
-            continue
-        buf.append(ch)
-    if escaped:
-        buf.append("\\")
-    tok = "".join(buf).strip()
-    if tok:
-        tokens.append(tok)
-    return tokens
-
-
-def _unescape_dn_value(raw_val: str) -> str:
-    val = raw_val.strip()
-    if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
-        val = val[1:-1].strip()
-    out: list[str] = []
-    idx = 0
-    n = len(val)
-    while idx < n:
-        ch = val[idx]
-        if ch == "\\" and idx + 1 < n:
-            nxt = val[idx + 1]
-            if idx + 2 < n and nxt in "0123456789abcdefABCDEF" and val[idx + 2] in "0123456789abcdefABCDEF":
-                byte_val = int(val[idx + 1 : idx + 3], 16)
-                if 0x20 <= byte_val < 0x7F:
-                    out.append(chr(byte_val))
-                    idx += 3
-                    continue
-            out.append(nxt)
-            idx += 2
-            continue
-        out.append(ch)
-        idx += 1
-    return "".join(out).strip()
-
-
-def is_authorized_admin_dn(
-    dn: str,
-    user_id: str,
-    admin_users: set[str] | None = None,
-) -> bool:
-    uid_num = user_id[1:] if user_id.startswith("u") else user_id
-    if not uid_num:
-        return False
-    norm_user = user_id if user_id.startswith("u") else f"u{uid_num}"
-    if admin_users is not None and not _account_in_admin_users(norm_user, admin_users):
-        return False
-    cns: list[str] = []
-    for tok in _split_dn_tokens(dn):
-        if "=" not in tok:
-            continue
-        raw_k, raw_v = tok.split("=", 1)
-        attr = raw_k.strip().upper()
-        val = _unescape_dn_value(raw_v)
-        if attr in ("OU", "ROLE"):
-            if val.lower() in NON_ADMIN_ROLES:
-                return False
-        elif attr == "CN":
-            cns.append(val)
-    if not cns:
-        return False
-    valid_exact = {
-        norm_user,
-        uid_num,
-        f"nas.{uid_num}",
-        f"nas.{norm_user}",
-        f"admin.{uid_num}",
-        f"admin.{norm_user}",
-    }
-    valid_prefixes = (
-        f"nas.{uid_num}.",
-        f"nas.{norm_user}.",
-        f"admin.{uid_num}.",
-        f"admin.{norm_user}.",
-    )
-    return all(cn in valid_exact or cn.startswith(valid_prefixes) for cn in cns)
-
-
-@contextlib.contextmanager
-def _sigterm_shutdown_context() -> Iterator[tuple[threading.Event, Callable[[Any | None], None], list[bool]]]:
-    """Install a main-thread-only SIGTERM handler that wakes `serve_forever()` cleanly."""
-    stop_requested = threading.Event()
-    active_box: list[Any] = [None]
-    dispatched_box: list[bool] = [False]
-    installed = False
-    prev_handler: Any = None
-
-    def _register(srv: Any | None) -> None:
-        if srv is None:
-            active_box[0] = None
-            return
-        if stop_requested.is_set():
-            return
-        active_box[0] = srv
-        if stop_requested.is_set() and not dispatched_box[0]:
-            active_box[0] = None
-
-    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
-        def _on_sigterm(_signum: int, _frame: Any) -> None:
-            stop_requested.set()
-            srv_obj = active_box[0]
-            if srv_obj is not None:
-                active_box[0] = None
-                dispatched_box[0] = True
-                threading.Thread(
-                    target=srv_obj.shutdown,
-                    name="sigterm-shutdown",
-                    daemon=True,
-                ).start()
-
-        prev_handler = signal.getsignal(signal.SIGTERM)
-        signal.signal(signal.SIGTERM, _on_sigterm)
-        installed = True
-    try:
-        yield stop_requested, _register, dispatched_box
-    finally:
-        active_box[0] = None
-        if installed:
-            signal.signal(signal.SIGTERM, prev_handler)
-
-
-def _read_stream_with_deadline(
-    rfile: Any,
-    conn: Any,
-    length: int,
-    *,
-    timeout_sec: float,
-) -> bytes:
-    """Read up to `length` bytes from `rfile` bounded by a total monotonic deadline."""
-    if length <= 0:
-        return b""
-    has_timeout_api = conn is not None and hasattr(conn, "settimeout")
-    prev_timeout = (
-        conn.gettimeout() if conn is not None and hasattr(conn, "gettimeout") else None
-    )
-    deadline = time.monotonic() + float(timeout_sec)
-    chunks: list[bytes] = []
-    remaining = length
-    first_iter = True
-    try:
-        read_fn = rfile.read1 if callable(getattr(type(rfile), "read1", None)) else rfile.read
-        while remaining > 0:
-            if has_timeout_api:
-                if first_iter:
-                    conn.settimeout(float(timeout_sec))
-                    first_iter = False
-                else:
-                    rem_sec = deadline - time.monotonic()
-                    if rem_sec <= 0.0:
-                        raise TimeoutError("Request body read deadline exceeded")
-                    conn.settimeout(max(0.05, rem_sec))
-            elif not first_iter and time.monotonic() >= deadline:
-                raise TimeoutError("Request body read deadline exceeded")
-            else:
-                first_iter = False
-            chunk = read_fn(remaining)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-            if remaining > 0 and time.monotonic() >= deadline:
-                raise TimeoutError("Request body read deadline exceeded")
-    finally:
-        if has_timeout_api:
-            try:
-                conn.settimeout(prev_timeout)
-            except Exception:
-                pass
-    return b"".join(chunks)
-
-
-def _reject_overloaded_http_request(server: socketserver.BaseServer, request: Any) -> None:
-    """Reject excess concurrent HTTP connections with 503 without spawning a new thread (0-swap RAM guard)."""
-    body = (
-        b'{"ok":false,"errorCode":"SERVER_BUSY",'
-        b'"error":"\xe5\xb9\xb6\xe5\x8f\x91\xe8\xaf\xb7\xe6\xb1\x82\xe6\x95\xb0\xe5\xb7\xb2\xe8\xbe\xbe\xe7\xa1\xac\xe4\xbb\xb6\xe4\xbf\x9d\xe6\x8a\xa4\xe4\xb8\x8a\xe9\x99\x90\xef\xbc\x8c\xe8\xaf\xb7\xe7\xa8\x8d\xe5\x90\x8e\xe9\x87\x8d\xe8\xaf\x95"}\n'
-    )
-    resp = (
-        b"HTTP/1.1 503 Service Unavailable\r\n"
-        b"Content-Type: application/json; charset=utf-8\r\n"
-        + f"Content-Length: {len(body)}\r\n".encode("ascii")
-        + b"Cache-Control: no-store\r\n"
-        b"Retry-After: 2\r\n"
-        b"Connection: close\r\n\r\n"
-        + body
-    )
-    try:
-        request.settimeout(2.0)
-        request.sendall(resp)
-    except OSError:
-        pass
-    finally:
-        server.shutdown_request(request)
-
-
-def _validate_http_header_part(value: str, *, label: str = "header") -> str:
-    """Reject CR, LF, and NUL in HTTP header names or values (fail-closed)."""
-    text = str(value)
-    if "\r" in text or "\n" in text or "\x00" in text:
-        raise ValueError(f"Invalid HTTP {label}: control characters prohibited")
-    return text.replace("\r", "").replace("\n", "")
 
 
 class DeviceManagerHTTPServer(ThreadingHTTPServer):
@@ -4556,17 +4150,7 @@ class DeviceManagerRequestHandler(BaseHTTPRequestHandler):
         return False
 
     def _header_values(self, name: str) -> list[str]:
-        hdrs = self.headers
-        if hasattr(hdrs, "get_all"):
-            return [str(v) for v in (hdrs.get_all(name) or [])]
-        val = hdrs.get(name)
-        if val is None:
-            lower = name.lower()
-            for k, v in hdrs.items():
-                if str(k).lower() == lower:
-                    return [str(v)]
-            return []
-        return [str(val)]
+        return ZeroTrustPluginRequestHandler._header_values(self, name)
 
     def _drain_small_request_body(self, max_bytes: int = 65536) -> None:
         try:
