@@ -29,6 +29,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
 
       - name: Check the change range and classify its paths
         id: scope
@@ -252,26 +253,38 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Set up Python (Shard 1 lint and test cache)
+        if: ${{ matrix.shard == 1 }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            companion/pcbackup/requirements-build.txt
+            .github/requirements-lint.txt
+
       - name: Set up Python
+        if: ${{ matrix.shard != 1 }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: companion/pcbackup/requirements-build.txt
 
-      - name: Install build-time PNG verification dependency
+      - name: Install pinned Python verification dependencies
+        env:
+          SHARD_INDEX: ${{ matrix.shard }}
         run: |
           grep -i '^pillow==' companion/pcbackup/requirements-build.txt > "$RUNNER_TEMP/pillow.lock"
-          python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/pillow.lock"
+          install_args=(-r "$RUNNER_TEMP/pillow.lock")
+          if [[ "${SHARD_INDEX}" == "1" ]]; then
+            install_args+=(-r .github/requirements-lint.txt)
+          fi
+          python -m pip install --require-hashes --only-binary=:all: "${install_args[@]}"
 
       - name: Run Python lint (Ruff)
         if: ${{ matrix.shard == 1 }}
-        run: |
-          cat > "$RUNNER_TEMP/ruff.lock" <<'EOF'
-          ruff==0.17.6 --hash=sha256:aa3b08254a732acba246891089a152c47c5733dc36b8ecb76ce8602f8326e5e4
-          EOF
-          python -m pip install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/ruff.lock"
-          ruff check hub scripts companion plugin_sdk tests
+        run: ruff check hub scripts companion plugin_sdk tests
 
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
@@ -473,14 +486,32 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
 
+      - name: Cache Noto CJK fonts for browser checks
+        id: noto_cjk_cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/share/fonts/noto-cjk
+          key: fonts-noto-cjk-${{ runner.os }}-${{ runner.arch }}-v1
+
       - name: Install frontend dependencies and prepare CJK fonts
+        env:
+          FONT_CACHE_HIT: ${{ steps.noto_cjk_cache.outputs.cache-hit }}
         run: |
           (
+            if [[ "${FONT_CACHE_HIT}" == "true" ]]; then
+              if ! fc-cache -f; then
+                echo "Font cache refresh failed; checking installed fonts"
+              fi
+            fi
             if ! fc-list :lang=zh | grep . >/dev/null; then
               sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk || {
                 sudo apt-get update -qq
                 sudo apt-get install -y -qq --no-install-recommends fonts-noto-cjk
               }
+              if [[ -d /usr/share/fonts/opentype/noto ]]; then
+                mkdir -p "$HOME/.local/share/fonts/noto-cjk"
+                cp -a /usr/share/fonts/opentype/noto/. "$HOME/.local/share/fonts/noto-cjk/"
+              fi
             fi
           ) &
           font_job=$!
