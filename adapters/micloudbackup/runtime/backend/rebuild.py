@@ -162,15 +162,93 @@ def _checked_path(sandbox: DataPoolSandbox, root: Path, logical_root: str, rel: 
     return candidate
 
 
-def _check_root_aliases(sandbox: DataPoolSandbox, root: Path) -> None:
+class _DirSmbIndex:
+    """Per-run read-only directory SMB alias index scoped to one apply_validated_root call."""
+
+    __slots__ = ("_dirs", "_keys")
+
+    def __init__(self) -> None:
+        self._dirs: dict[Path, tuple[tuple[int, ...], dict[str, set[str]]]] = {}
+        self._keys: dict[str, str] = {}
+
+    def key_of(self, name: str) -> str:
+        key = self._keys.get(name)
+        if key is None:
+            key = drive_smb_name_key(name)
+            self._keys[name] = key
+        return key
+
+    def path_key(self, rel_path: str) -> tuple[str, ...]:
+        return tuple(self.key_of(p) for p in rel_path.split("/"))
+
+    def invalidate(self, directory: Path) -> None:
+        self._dirs.pop(directory, None)
+
+    def ensure_fresh(
+        self,
+        directory: Path,
+        *,
+        stamp: tuple[int, ...] | None = None,
+        force_refresh: bool = False,
+    ) -> dict[str, set[str]]:
+        current_stamp = _stamp(directory.lstat()) if stamp is None else stamp
+        if not force_refresh:
+            cached = self._dirs.get(directory)
+            if cached is not None and cached[0] == current_stamp:
+                return cached[1]
+        self._dirs.pop(directory, None)
+        names_by_key: dict[str, set[str]] = {}
+        with os.scandir(directory) as iterator:
+            for entry in iterator:
+                names_by_key.setdefault(self.key_of(entry.name), set()).add(entry.name)
+        if _stamp(directory.lstat()) == current_stamp:
+            self._dirs[directory] = (current_stamp, names_by_key)
+        return names_by_key
+
+    def has_alias(self, names_by_key: dict[str, set[str]], segment: str) -> bool:
+        matches = names_by_key.get(self.key_of(segment))
+        return bool(matches) and any(name != segment for name in matches)
+
+    def require_no_alias(
+        self,
+        directory: Path,
+        segment: str,
+        *,
+        stamp: tuple[int, ...] | None = None,
+        force_refresh: bool = False,
+        message: str,
+        code: str = "REBUILD_FAILED",
+    ) -> None:
+        names_by_key = self.ensure_fresh(directory, stamp=stamp, force_refresh=force_refresh)
+        if self.has_alias(names_by_key, segment):
+            raise RebuildError(message, code=code)
+
+
+def _check_root_aliases(
+    sandbox: DataPoolSandbox,
+    root: Path,
+    *,
+    dir_index: _DirSmbIndex | None = None,
+    force_refresh: bool = False,
+) -> None:
     parent = sandbox.data_root
     for segment in root.relative_to(parent).parts:
         try:
-            with os.scandir(parent) as entries:
-                if any(e.name != segment and drive_smb_name_key(e.name) == drive_smb_name_key(segment)
-                       for e in entries):
-                    raise RebuildError("SMB-equivalent root path has different physical spelling")
+            if dir_index is not None:
+                dir_index.require_no_alias(
+                    parent,
+                    segment,
+                    force_refresh=force_refresh,
+                    message="SMB-equivalent root path has different physical spelling",
+                )
+            else:
+                with os.scandir(parent) as entries:
+                    if any(e.name != segment and drive_smb_name_key(e.name) == drive_smb_name_key(segment)
+                           for e in entries):
+                        raise RebuildError("SMB-equivalent root path has different physical spelling")
         except FileNotFoundError:
+            if dir_index is not None:
+                dir_index.invalidate(parent)
             return
         parent = parent / segment
 
@@ -418,26 +496,50 @@ def plan_rebuild(
                        root_stamp, tuple(entries), tuple(issues), excluded_subtree)
 
 
-def _destination_path(sandbox: DataPoolSandbox, plan: RebuildPlan, rel: str,
-                      parents: dict[str, tuple[int, ...]]) -> Path:
+def _destination_path(
+    sandbox: DataPoolSandbox,
+    plan: RebuildPlan,
+    rel: str,
+    parents: dict[str, tuple[int, ...]],
+    *,
+    dir_index: _DirSmbIndex | None = None,
+) -> Path:
     path = _checked_path(sandbox, plan.host_root, plan.logical_root, rel)
     parts = rel.split("/")
     for n in range(len(parts)):
         parent_rel = "/".join(parts[:n])
         parent = _checked_path(sandbox, plan.host_root, plan.logical_root, parent_rel)
-        if _stamp(parent.lstat())[:3] != parents[parent_rel][:3]:
+        parent_stamp = _stamp(parent.lstat())
+        if parent_stamp[:3] != parents[parent_rel][:3]:
             raise RebuildError("parent directory changed since confirmation", code="REBUILD_CHANGED")
-        key = drive_smb_name_key(parts[n])
-        with os.scandir(parent) as iterator:
-            aliases = [e.name for e in iterator if drive_smb_name_key(e.name) == key]
-        if any(alias != parts[n] for alias in aliases) or len(aliases) > 1:
-            raise RebuildError("SMB-equivalent name appeared", code="REBUILD_CHANGED")
+        if dir_index is not None:
+            dir_index.require_no_alias(
+                parent,
+                parts[n],
+                stamp=parent_stamp,
+                message="SMB-equivalent name appeared",
+                code="REBUILD_CHANGED",
+            )
+        else:
+            key = drive_smb_name_key(parts[n])
+            with os.scandir(parent) as iterator:
+                aliases = [e.name for e in iterator if drive_smb_name_key(e.name) == key]
+            if any(alias != parts[n] for alias in aliases) or len(aliases) > 1:
+                raise RebuildError("SMB-equivalent name appeared", code="REBUILD_CHANGED")
     return path
 
 
-def _validate_destination(sandbox: DataPoolSandbox, plan: RebuildPlan, rel: str,
-                          expected: LocalEntry | None, parents: dict[str, tuple[int, ...]], *, cancel_event=None) -> Path:
-    path = _destination_path(sandbox, plan, rel, parents)
+def _validate_destination(
+    sandbox: DataPoolSandbox,
+    plan: RebuildPlan,
+    rel: str,
+    expected: LocalEntry | None,
+    parents: dict[str, tuple[int, ...]],
+    *,
+    cancel_event=None,
+    dir_index: _DirSmbIndex | None = None,
+) -> Path:
+    path = _destination_path(sandbox, plan, rel, parents, dir_index=dir_index)
     try:
         actual = _stat_entry(path, rel)
     except FileNotFoundError:
@@ -560,10 +662,11 @@ def apply_validated_root(
             entry = replace(entry, local=hashed)
         inspected.append((entry, action))
     actions = inspected
+    dir_index = _DirSmbIndex()
     local = {e.rel_path: e.local for e, _ in actions if e.local is not None}
     parents = {p: item.stamp for p, item in local.items() if item.kind == "directory"}
-    local_keys = {_key(rel): rel for rel in local}
-    unavailable = {_key(e.rel_path) for e in plan.entries if e.cloud is not None}
+    local_keys = {dir_index.path_key(rel): rel for rel in local}
+    unavailable = {dir_index.path_key(e.rel_path) for e in plan.entries if e.cloud is not None}
     verified: list[VerifiedItem] = []
     retained: list[str] = []
 
@@ -588,23 +691,34 @@ def apply_validated_root(
             raise RebuildError("rebuild cancelled", code="REBUILD_CANCELLED")
         check_ownership(plan.logical_root)
         sandbox.ensure_pool_ready()
-        _check_root_aliases(sandbox, plan.host_root)
+        _check_root_aliases(sandbox, plan.host_root, dir_index=dir_index)
         if "" not in parents:
             if plan.root_stamp is not None:
                 parents[""] = plan.root_stamp
             else:
                 if plan.host_root.exists() or plan.host_root.is_symlink():
                     raise RebuildError("root appeared since scan", code="REBUILD_CHANGED")
-                sandbox.ensure_host_dir(plan.logical_root)
+                try:
+                    sandbox.ensure_host_dir(plan.logical_root)
+                finally:
+                    ancestor = sandbox.data_root
+                    for segment in plan.host_root.relative_to(sandbox.data_root).parts:
+                        dir_index.invalidate(ancestor)
+                        ancestor = ancestor / segment
                 parents[""] = _stamp(plan.host_root.lstat())
         path_parts = rel.split("/")[:-1]
         for n in range(1, len(path_parts) + 1):
             part = "/".join(path_parts[:n])
             if part in parents:
                 continue
-            _validate_destination(sandbox, plan, part, None, parents, cancel_event=cancel_event)
+            _validate_destination(
+                sandbox, plan, part, None, parents, cancel_event=cancel_event, dir_index=dir_index,
+            )
             path = _checked_path(sandbox, plan.host_root, plan.logical_root, part)
-            sandbox.ensure_host_dir(plan.logical_root + "/" + part, validate_new_segments=False)
+            try:
+                sandbox.ensure_host_dir(plan.logical_root + "/" + part, validate_new_segments=False)
+            finally:
+                dir_index.invalidate(path.parent)
             parents[part] = _stamp(path.lstat())
 
     @contextmanager
@@ -615,9 +729,14 @@ def apply_validated_root(
         try:
             with source as stream:
                 ensure_parent(rel)
-                target = _validate_destination(sandbox, plan, rel, expected, parents, cancel_event=cancel_event)
+                target = _validate_destination(
+                    sandbox, plan, rel, expected, parents, cancel_event=cancel_event, dir_index=dir_index,
+                )
                 owner_ids = sandbox.data_owner_ids()
-                staging_dir = _ensure_staging_dir(target.parent, owner_ids)
+                try:
+                    staging_dir = _ensure_staging_dir(target.parent, owner_ids)
+                finally:
+                    dir_index.invalidate(target.parent)
                 fd, name = tempfile.mkstemp(prefix=".xmhub-rebuild-", suffix=".drive.tmp", dir=staging_dir)
                 staged = Path(name)
                 with os.fdopen(fd, "wb") as output:
@@ -636,9 +755,14 @@ def apply_validated_root(
 
             def publish() -> LocalEntry:
                 ensure_parent(rel)
-                _validate_destination(sandbox, plan, rel, expected, parents, cancel_event=cancel_event)
+                _validate_destination(
+                    sandbox, plan, rel, expected, parents, cancel_event=cancel_event, dir_index=dir_index,
+                )
                 before = _stat_entry(staged, rel)
-                _publish_verified_file(staged, target, owner_ids, cancel_event, overwrite=expected is not None)
+                try:
+                    _publish_verified_file(staged, target, owner_ids, cancel_event, overwrite=expected is not None)
+                finally:
+                    dir_index.invalidate(target.parent)
                 written = _stat_entry(target, rel)
                 # Rename publishes the existing verified inode; the NAS fallback
                 # copies to a new inode and must still verify that copied content.
@@ -659,6 +783,8 @@ def apply_validated_root(
                     staging_dir.rmdir()
                 except OSError:
                     pass
+                finally:
+                    dir_index.invalidate(staging_dir.parent)
 
     # Plan derived destinations before writing even the first unrelated file.
     # Reserve *all* required archive directories before assigning any file name.
@@ -667,7 +793,7 @@ def apply_validated_root(
             parts = ["_history", *entry.rel_path.split("/")[:-1]]
             for n in range(1, len(parts) + 1):
                 directory = "/".join(parts[:n])
-                key = _key(directory)
+                key = dir_index.path_key(directory)
                 spelling = local_keys.get(key)
                 if spelling is not None and (spelling != directory or local[spelling].kind != "directory"):
                     raise RebuildError("archive directory is blocked: " + directory)
@@ -702,7 +828,7 @@ def apply_validated_root(
             suffix = ".rebuild-" + digest[:12] + (f"-{n}" if n else "")
             segment = drive_disambiguated_segment(name, suffix, is_folder=False)
             candidate = f"{parent}/{segment}" if parent else segment
-            key = _key(candidate)
+            key = dir_index.path_key(candidate)
             if key in unavailable or (
                 action == "keep_both" and allow_copy_destination is not None
                 and not allow_copy_destination(c, candidate)
@@ -715,7 +841,7 @@ def apply_validated_root(
                     if allow_copy_destination is not None and not allow_copy_destination(child.cloud, dest):
                         break
                     _checked_path(sandbox, plan.host_root, plan.logical_root, dest)
-                    k = _key(dest)
+                    k = dir_index.path_key(dest)
                     old = inspect_candidate(dest)
                     if k in unavailable or (k in local_keys and (not old or old.kind != "file" or
                             (old.size, old.sha1) != (child.cloud.size, child.cloud.sha1))):
@@ -740,7 +866,7 @@ def apply_validated_root(
             _checked_path(sandbox, plan.host_root, plan.logical_root, candidate)
             for child_path, dest, old in linked:
                 companion_copies[child_path] = (dest, old)
-                unavailable.add(_key(dest))
+                unavailable.add(dir_index.path_key(dest))
             copies[rel] = candidate, existing
             unavailable.add(key)
             break
@@ -770,7 +896,10 @@ def apply_validated_root(
                 retained.append(rel)
             if current_sidecar:
                 ensure_parent(destination)
-                _validate_destination(sandbox, plan, destination, current_sidecar, parents, cancel_event=cancel_event)
+                _validate_destination(
+                    sandbox, plan, destination, current_sidecar, parents,
+                    cancel_event=cancel_event, dir_index=dir_index,
+                )
                 written = current_sidecar
             else:
                 raw = fetch(c)
@@ -786,14 +915,21 @@ def apply_validated_root(
         if c.kind == "directory":
             if entry.status == "cloud_only":
                 ensure_parent(rel)
-                _validate_destination(sandbox, plan, rel, None, parents, cancel_event=cancel_event)
+                _validate_destination(
+                    sandbox, plan, rel, None, parents, cancel_event=cancel_event, dir_index=dir_index,
+                )
                 path = _checked_path(sandbox, plan.host_root, plan.logical_root, rel)
-                sandbox.ensure_host_dir(plan.logical_root + "/" + rel, validate_new_segments=False)
+                try:
+                    sandbox.ensure_host_dir(plan.logical_root + "/" + rel, validate_new_segments=False)
+                finally:
+                    dir_index.invalidate(path.parent)
                 parents[rel] = _stamp(path.lstat())
             continue
         if action == "identical":
             ensure_parent(rel)
-            _validate_destination(sandbox, plan, rel, l, parents, cancel_event=cancel_event)
+            _validate_destination(
+                sandbox, plan, rel, l, parents, cancel_event=cancel_event, dir_index=dir_index,
+            )
             remember(_verified(c, rel, l))
             continue
         # Download and verify before writing history or replacing the original.
@@ -801,18 +937,25 @@ def apply_validated_root(
         destination = rel
         if action == "keep_both":
             ensure_parent(rel)
-            _validate_destination(sandbox, plan, rel, l, parents, cancel_event=cancel_event)
+            _validate_destination(
+                sandbox, plan, rel, l, parents, cancel_event=cancel_event, dir_index=dir_index,
+            )
             destination, existing = copies[rel]
             if existing is not None and rel not in recheck_copies:
                 ensure_parent(destination)
-                _validate_destination(sandbox, plan, destination, existing, parents, cancel_event=cancel_event)
+                _validate_destination(
+                    sandbox, plan, destination, existing, parents,
+                    cancel_event=cancel_event, dir_index=dir_index,
+                )
                 remember(_verified(c, destination, existing))
                 retained.append(rel)
                 continue
             expected = existing
         # Opening a provider is deliberately after validation of its destination.
         ensure_parent(destination)
-        _validate_destination(sandbox, plan, destination, expected, parents, cancel_event=cancel_event)
+        _validate_destination(
+            sandbox, plan, destination, expected, parents, cancel_event=cancel_event, dir_index=dir_index,
+        )
         try:
             raw = fetch(c)
             source = io.BytesIO(raw) if isinstance(raw, bytes) else raw
@@ -821,22 +964,32 @@ def apply_validated_root(
             with stage(destination, source, size=c.size, sha1=c.sha1,
                        expected=expected, cloud_entry=c) as (publish, staged_item):
                 if action == "keep_cloud":
-                    path = _validate_destination(sandbox, plan, rel, l, parents, cancel_event=cancel_event)
+                    path = _validate_destination(
+                        sandbox, plan, rel, l, parents, cancel_event=cancel_event, dir_index=dir_index,
+                    )
                     archive, existing_archive = copies[rel]
                     if existing_archive is None:
                         with stage(archive, _history_source(path, l), size=l.size, sha1=l.sha1) as (save, _):
                             save()
                     else:
                         ensure_parent(archive)
-                        _validate_destination(sandbox, plan, archive, existing_archive, parents, cancel_event=cancel_event)
+                        _validate_destination(
+                            sandbox, plan, archive, existing_archive, parents,
+                            cancel_event=cancel_event, dir_index=dir_index,
+                        )
                     retained.append(archive)
                 if action == "keep_both":
-                    _validate_destination(sandbox, plan, rel, l, parents, cancel_event=cancel_event)
+                    _validate_destination(
+                        sandbox, plan, rel, l, parents, cancel_event=cancel_event, dir_index=dir_index,
+                    )
                     retained.append(rel)
                 if rel in recheck_copies:
                     if (staged_item.size, staged_item.sha1) != (expected.size, expected.sha1):
                         raise RebuildError("existing transformed copy does not match the verified output; resolve manually")
-                    _validate_destination(sandbox, plan, destination, expected, parents, cancel_event=cancel_event)
+                    _validate_destination(
+                        sandbox, plan, destination, expected, parents,
+                        cancel_event=cancel_event, dir_index=dir_index,
+                    )
                     written = expected
                 else:
                     written = publish()
@@ -859,12 +1012,40 @@ def apply_validated_root(
     # Re-check every verified file before publishing any verified records.
     check_ownership(plan.logical_root)
     sandbox.ensure_pool_ready()
-    for item in verified:
-        ensure_parent(item.rel_path)
-        path = _destination_path(sandbox, plan, item.rel_path, parents)
-        actual = _stat_entry(path, item.rel_path)
-        if actual.kind != "file" or actual.stamp != item.stamp:
-            raise RebuildError("verified file changed before ledger write", code="REBUILD_CHANGED")
+    if verified:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RebuildError("rebuild cancelled", code="REBUILD_CANCELLED")
+        _check_root_aliases(sandbox, plan.host_root, dir_index=dir_index, force_refresh=True)
+        checked_parents: dict[str, dict[str, set[str]]] = {}
+        checked_dir_aliases: set[str] = set()
+        for item in verified:
+            parts = item.rel_path.split("/")
+            for n in range(len(parts)):
+                parent_rel = "/".join(parts[:n])
+                if parent_rel not in checked_parents:
+                    parent = _checked_path(sandbox, plan.host_root, plan.logical_root, parent_rel)
+                    parent_stamp = _stamp(parent.lstat())
+                    if parent_rel not in parents or parent_stamp[:3] != parents[parent_rel][:3]:
+                        raise RebuildError("parent directory changed since confirmation", code="REBUILD_CHANGED")
+                    checked_parents[parent_rel] = dir_index.ensure_fresh(
+                        parent, stamp=parent_stamp, force_refresh=True,
+                    )
+                if n < len(parts) - 1:
+                    child_rel = "/".join(parts[:n + 1])
+                    if child_rel not in checked_dir_aliases:
+                        if dir_index.has_alias(checked_parents[parent_rel], parts[n]):
+                            raise RebuildError("SMB-equivalent name appeared", code="REBUILD_CHANGED")
+                        checked_dir_aliases.add(child_rel)
+        for item in verified:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RebuildError("rebuild cancelled", code="REBUILD_CANCELLED")
+            path = _checked_path(sandbox, plan.host_root, plan.logical_root, item.rel_path)
+            parent_rel = item.rel_path.rpartition("/")[0]
+            if dir_index.has_alias(checked_parents[parent_rel], path.name):
+                raise RebuildError("SMB-equivalent name appeared", code="REBUILD_CHANGED")
+            actual = _stat_entry(path, item.rel_path)
+            if actual.kind != "file" or actual.stamp != item.stamp:
+                raise RebuildError("verified file changed before ledger write", code="REBUILD_CHANGED")
     verified_paths = {item.rel_path for item in verified}
     result = RebuildResult(tuple(verified), tuple(dict.fromkeys(p for p in retained if p not in verified_paths)))
     if cancel_event is not None and cancel_event.is_set():

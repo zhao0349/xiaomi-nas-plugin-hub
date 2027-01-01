@@ -7,38 +7,32 @@ import os
 from pathlib import Path
 from typing import Iterable
 
-# Positive trigger rules audited against the Windows companion build/E2E
-# closure, frontend build gate, and scripts/ui_smoke_walkthrough.py.
-# Missing or empty diff info safely falls back to running all checks.
-WINDOWS_FILES = frozenset(
-    {
-        ".gitattributes",
-        ".github/release-signing.pub",
-        ".github/workflows/ci.yml",
-        "LICENSE",
-        "adapters/devicemanager/assets/devicemanager.png",
-        "hub/services/__init__.py",
-        "hub/services/pcbackup_service.py",
-        "scripts/build_pcbackup_companion.py",
-        "scripts/ci_classify_scope.py",
-        "scripts/e2e_pcbackup_windows_exe.py",
-        "scripts/verify_pcbackup_companion.py",
-        "tests/_helpers.py",
-        "tests/_pcbackup_tls.py",
-        "tests/test_pcbackup_companion.py",
-    }
-)
+try:
+    from scripts.ci_classify_windows_scope import (
+        WINDOWS_FILES as WINDOWS_FILES,
+        classify_windows_scope,
+        needs_windows as needs_windows,
+    )
+except ImportError:  # pragma: no cover - direct script execution
+    from ci_classify_windows_scope import (  # type: ignore[no-redef]
+        WINDOWS_FILES as WINDOWS_FILES,
+        classify_windows_scope,
+        needs_windows as needs_windows,
+    )
 
+# Positive trigger rules audited against the frontend build gate and
+# scripts/ui_smoke_walkthrough.py. Windows companion rules live in
+# scripts/ci_classify_windows_scope.py so frontend/UI smoke rule edits do not
+# trigger Windows builds.
+# Missing or empty diff info safely falls back to running all checks.
 UI_SMOKE_FILES = frozenset(
     {
         ".github/workflows/ci.yml",
         ".nvmrc",
         "adapters/devicemanager/runtime/server.py",
-        "adapters/micloudbackup/ui/styles.css",
         "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
         "package.json",
         "package-lock.json",
-        "scripts/check_picker_interactions.py",
         "scripts/chromium_cdp.py",
         "scripts/ci_classify_scope.py",
         "scripts/ui_smoke_walkthrough.py",
@@ -59,6 +53,8 @@ UI_SMOKE_DIRS = (
 
 UI_SMOKE_EXCLUDED_FILES = frozenset(
     {
+        "frontend/src/workbenches/MiCloudBackupWorkbench.tsx",
+        "frontend/src/workbenches/SongloftWorkbench.tsx",
         "hub/cli.py",
         "hub/services/xiaomi_auth.py",
         "hub/services/xiaomi_crypto.py",
@@ -67,14 +63,16 @@ UI_SMOKE_EXCLUDED_FILES = frozenset(
 )
 
 # Songloft and MiCloudBackup are not mounted in scripts/ui_smoke_walkthrough.py.
-# (adapters/micloudbackup/ui/styles.css is listed in UI_SMOKE_FILES because
-# scripts/check_picker_interactions.py imports it directly.)
+# Their UI components and adapters/micloudbackup/ui/styles.css are covered by
+# scripts/check_picker_interactions.py in verify-frontend instead.
 # If either plugin is mounted later, editing scripts/ui_smoke_walkthrough.py
 # triggers UI smoke and the corresponding exclusion should be removed in the
 # same change.
 UI_SMOKE_EXCLUDED_DIRS = (
     "adapters/songloft/",
     "adapters/micloudbackup/",
+    "frontend/src/workbenches/micloudbackup/",
+    "frontend/src/workbenches/songloft/",
 )
 
 FRONTEND_FILES = frozenset(
@@ -85,6 +83,8 @@ FRONTEND_FILES = frozenset(
         "adapters/qbittorrent/licenses/qbittorrent-tray.svg",
         "package.json",
         "package-lock.json",
+        "scripts/check_picker_interactions.py",
+        "scripts/chromium_cdp.py",
         "scripts/ci_classify_scope.py",
         "tests/test_frontend_build_gate.py",
         "tsconfig.json",
@@ -104,22 +104,12 @@ def _matches_adapter_subdir(path: str, subdirs: tuple[str, ...]) -> bool:
     return len(parts) >= 4 and parts[0] == "adapters" and bool(parts[1]) and parts[2] in subdirs
 
 
-def needs_windows(path: str) -> bool:
-    if path in WINDOWS_FILES or path.startswith("companion/"):
-        return True
-    if path.startswith("adapters/pcbackup/"):
-        return not path.startswith("adapters/pcbackup/ui/")
-    # Shared Hub core modules & metadata under hub/ (excluding hub/web/
-    # and unrelated plugin services under hub/services/).
-    if path.startswith("hub/") and not path.startswith(("hub/web/", "hub/services/")):
-        return True
-    return False
-
-
 def needs_ui_smoke(path: str) -> bool:
     if path in UI_SMOKE_FILES:
         return True
     if path in UI_SMOKE_EXCLUDED_FILES or path.startswith(UI_SMOKE_EXCLUDED_DIRS):
+        return False
+    if path.startswith("frontend/") and path.endswith((".test.ts", ".test.tsx")):
         return False
     if path.startswith(UI_SMOKE_DIRS):
         return True
@@ -143,34 +133,29 @@ def classify_validation_scope(
     docs_only: bool,
     paths: Iterable[str] | None,
 ) -> dict[str, bool]:
-    force_full = (
-        event_name in {"workflow_dispatch", "merge_group"}
-        or ref_name.startswith("refs/tags/")
+    path_list = None if paths is None else [p for p in paths if p]
+    win_scope = classify_windows_scope(
+        event_name=event_name,
+        ref_name=ref_name,
+        docs_only=docs_only,
+        paths=path_list,
     )
+    force_full = win_scope["force_full"]
+    windows_needed = win_scope["windows_needed"]
     is_main_push = event_name == "push" and ref_name == "refs/heads/main"
 
     if force_full:
-        windows_needed = True
         ui_smoke_needed = True
         frontend_needed = True
     elif docs_only:
-        windows_needed = False
         ui_smoke_needed = False
         frontend_needed = False
-    elif paths is None:
-        windows_needed = True
+    elif path_list is None or not path_list:
         ui_smoke_needed = True
         frontend_needed = True
     else:
-        path_list = [p for p in paths if p]
-        if not path_list:
-            windows_needed = True
-            ui_smoke_needed = True
-            frontend_needed = True
-        else:
-            windows_needed = any(needs_windows(path) for path in path_list)
-            ui_smoke_needed = any(needs_ui_smoke(path) for path in path_list)
-            frontend_needed = any(needs_frontend(path) for path in path_list)
+        ui_smoke_needed = any(needs_ui_smoke(path) for path in path_list)
+        frontend_needed = any(needs_frontend(path) for path in path_list)
 
     if is_main_push:
         ui_smoke_needed = True
