@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from hub.notification_reporter import HubNotificationReporter
 from hub.services.download_service import DownloadBackend, DownloadHTTPServer
 from scripts.chromium_cdp import CDPClient, find_chromium_binary
 
@@ -213,12 +214,14 @@ class DownloadWorkbenchLoadErrorsTest(unittest.TestCase):
             (pool_mount / "u10001" / "data" / "Downloads").mkdir(parents=True, exist_ok=True)
             proxy_token = "test-download-load-error-token"
 
+            qb_rep = HubNotificationReporter("qbittorrent", "qBittorrent", enabled=False)
             qb_backend = DownloadBackend(
                 provider_id="qbittorrent",
                 state_dir=root / "qb_state",
                 pool_mount=pool_mount,
                 owner_id="u10001",
                 driver=_StubDownloadDriver(),
+                notification_reporter=qb_rep,
             )
             qb_backend.create_task(
                 source_uri="magnet:?xt=urn:btih:8a9f40c21b3e7741a9c0021b88f1e45d9910a2c1&dn=Ubuntu-24.04.iso",
@@ -239,12 +242,14 @@ class DownloadWorkbenchLoadErrorsTest(unittest.TestCase):
                 **kw_proxy,
             )
 
+            mx_rep = HubNotificationReporter("motrix", "Motrix", enabled=False)
             mx_backend = DownloadBackend(
                 provider_id="motrix",
                 state_dir=root / "mx_state",
                 pool_mount=pool_mount,
                 owner_id="u10001",
                 driver=_StubDownloadDriver(),
+                notification_reporter=mx_rep,
             )
             mx_backend.create_task(
                 source_uri="https://example.org/releases/Debian-12.iso",
@@ -471,6 +476,10 @@ class DownloadWorkbenchLoadErrorsTest(unittest.TestCase):
                 for srv in servers:
                     srv.shutdown()
                     srv.server_close()
+                qb_backend.close()
+                mx_backend.close()
+                qb_rep.close(timeout=2.0)
+                mx_rep.close(timeout=2.0)
 
 
 if __name__ == "__main__":

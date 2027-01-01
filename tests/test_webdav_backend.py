@@ -396,7 +396,7 @@ class WebdavBackendTest(unittest.TestCase):
                         self.assertNotIn("super-secret-dav-password-2026", " ".join(cli_args))
                     self.assertEqual(backend.run_or_delete_task(task_id=tid, action="delete")["deletedTaskId"], tid)
             finally:
-                copy_release.set(); srv.shutdown(); srv.server_close()
+                copy_release.set(); srv.shutdown(); srv.server_close(); backend.close()
 
     def test_rclone_stall_watchdog_bounded_flags_and_stop_abort(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -33,6 +33,7 @@ from hub import log_utils
 from hub.deploy import _deploy_lock
 from hub.installer import HubError, HubInstaller
 from hub.native_entry import hub_log_settings_path, page_request, plugin_socket_path
+from hub.notification_reporter import HubNotificationReporter
 from hub.security import (
     BoundedRevocationStore,
     DataPoolSandbox,
@@ -933,9 +934,11 @@ class HubServerTest(unittest.TestCase):
             root = Path(tmp)
             pool_dir = root / "pool0"
             (pool_dir / "u10001/data").mkdir(parents=True)
+            dk_rep = HubNotificationReporter("dockerctl", "Docker 控制台", enabled=False)
+            dk_backend = DockerCtlBackend(state_dir=root / "dk-s", compose_dir=root / "dk-c", pool_mount=pool_dir, owner_id="u10001", cmd_runner=lambda a, _t=5.0: (0, "", ""), require_pool_ready=False, notification_reporter=dk_rep)
             dk_srv = DockerCtlHTTPServer(
                 ("127.0.0.1", 0),
-                backend=DockerCtlBackend(state_dir=root / "dk-s", compose_dir=root / "dk-c", pool_mount=pool_dir, owner_id="u10001", cmd_runner=lambda a, _t=5.0: (0, "", ""), require_pool_ready=False),
+                backend=dk_backend,
                 ui_dir=REPO_ROOT / "adapters/dockerctl/ui", user_id="u10001", trusted_proxy=True, cgi_proxy_token="valid-lan-tok-2026", dev=False,
             )
             start_test_server(dk_srv)
@@ -947,6 +950,8 @@ class HubServerTest(unittest.TestCase):
                 self.assertEqual(_raw_http_get(p, base_p, [("X-Xiaomi-Authenticated-User", "u10001"), ("X-Xiaomi-LAN-Proxy-Token", "valid-lan-tok-2026")]), 200)
             finally:
                 dk_srv.shutdown(); dk_srv.server_close()
+                dk_backend.close()
+                dk_rep.close(timeout=2.0)
 
     def test_https_lan_listener_cert_lifecycle_and_shared_security_state(self) -> None:
         unit_text = (REPO_ROOT / "adapters/hub-store/xiaomi-plugin-hub.service").read_text(encoding="utf-8")
@@ -1142,12 +1147,17 @@ class HubServerTest(unittest.TestCase):
             cloud_gw = _LoopbackCloudGateway()
 
             with self.subTest("in_process_session_token_plugins_ui_closures"):
+                reporters = [
+                    HubNotificationReporter("dockerctl", "Docker 控制台", enabled=False),
+                    HubNotificationReporter("qbittorrent", "qBittorrent", enabled=False),
+                    HubNotificationReporter("motrix", "Motrix", enabled=False),
+                ]
                 servers = [
-                    ("dockerctl", DockerCtlHTTPServer(("127.0.0.1", 0), backend=DockerCtlBackend(state_dir=work / "dk-st", compose_dir=work / "dk-cp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda a, _t=5.0: (0, "", "")), ui_dir=REPO_ROOT / "adapters/dockerctl/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Dockerctl-Session", "/api/overview", "/api/containers/action"),
+                    ("dockerctl", DockerCtlHTTPServer(("127.0.0.1", 0), backend=DockerCtlBackend(state_dir=work / "dk-st", compose_dir=work / "dk-cp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda a, _t=5.0: (0, "", ""), notification_reporter=reporters[0]), ui_dir=REPO_ROOT / "adapters/dockerctl/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Dockerctl-Session", "/api/overview", "/api/containers/action"),
                     ("pcbackup", PcBackupHTTPServer(("127.0.0.1", 0), backend=PcBackupBackend(state_dir=work / "pcb-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/pcbackup/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Pcbackup-Session", "/api/status", "/api/jobs"),
                     ("webdav", WebdavHTTPServer(("127.0.0.1", 0), backend=WebdavBackend(state_dir=work / "wd-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/webdav/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Webdav-Session", "/api/status", "/api/tasks"),
-                    ("qbittorrent", DownloadHTTPServer(("127.0.0.1", 0), backend=DownloadBackend(provider_id="qbittorrent", state_dir=work / "qb-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/qbittorrent/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Qbittorrent-Session", "/api/status?filter=all", "/api/tasks"),
-                    ("motrix", DownloadHTTPServer(("127.0.0.1", 0), backend=DownloadBackend(provider_id="motrix", state_dir=work / "mx-st", pool_mount=pool_mount, owner_id="u10001"), ui_dir=REPO_ROOT / "adapters/motrix/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Motrix-Session", "/api/status?filter=all", "/api/tasks"),
+                    ("qbittorrent", DownloadHTTPServer(("127.0.0.1", 0), backend=DownloadBackend(provider_id="qbittorrent", state_dir=work / "qb-st", pool_mount=pool_mount, owner_id="u10001", notification_reporter=reporters[1]), ui_dir=REPO_ROOT / "adapters/qbittorrent/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Qbittorrent-Session", "/api/status?filter=all", "/api/tasks"),
+                    ("motrix", DownloadHTTPServer(("127.0.0.1", 0), backend=DownloadBackend(provider_id="motrix", state_dir=work / "mx-st", pool_mount=pool_mount, owner_id="u10001", notification_reporter=reporters[2]), ui_dir=REPO_ROOT / "adapters/motrix/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Motrix-Session", "/api/status?filter=all", "/api/tasks"),
                     ("115sync", CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="115sync", state_dir=work / "115-st", pool_mount=pool_mount, owner_id="u10001", gateway=cloud_gw), ui_dir=REPO_ROOT / "adapters/115sync/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-115sync-Session", "/api/status", "/api/appid/verify"),
                     ("aliyundrivesync", CloudSyncHTTPServer(("127.0.0.1", 0), backend=CloudSyncBackend(provider_id="aliyundrivesync", state_dir=work / "ali-st", pool_mount=pool_mount, owner_id="u10001", gateway=cloud_gw), ui_dir=REPO_ROOT / "adapters/aliyundrivesync/ui", user_id="u10001", dev=False, trusted_proxy=True), "X-Aliyundrivesync-Session", "/api/status", "/api/appid/verify"),
                 ]
@@ -1170,6 +1180,11 @@ class HubServerTest(unittest.TestCase):
                 finally:
                     for _, s, _, _, _ in servers:
                         s.shutdown(); s.server_close()
+                        close_fn = getattr(getattr(s, "backend", None), "close", None)
+                        if callable(close_fn):
+                            close_fn()
+                    for rep in reporters:
+                        rep.close(timeout=2.0)
 
             if os.name == "posix":
                 with self.subTest("posix_installed_services_cgi_and_lan_cookie_proxy"):
