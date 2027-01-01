@@ -8,6 +8,8 @@ import {
   buildPluginMetadataRows,
   buildPluginMutationPayload,
   derivePluginCardModel,
+  executePluginInfoRefresh,
+  executePluginServiceControl,
   filterCatalogPackages,
   formatCleanDataSuccessToast,
   formatHubOperationSuccessToast,
@@ -17,8 +19,10 @@ import {
   formatUninstallSuccessToast,
   getResidualCleanOptions,
   getUninstallCleanOptions,
+  normalizeServiceStatus,
   partitionOfficialApps,
   type CatalogPackage,
+  type PluginInfoDetail,
 } from './pluginCardState';
 
 const samplePackages: CatalogPackage[] = [
@@ -532,6 +536,267 @@ test('buildPluginMetadataRows shows factual author/license/source metadata witho
   assert.equal(officialFallback.fields.some(([label]) => label === '使用条件' || label === '已测范围' || label === '运行条件'), false);
 
   assert.deepEqual(buildPluginMetadataRows(null, false), { fields: [], sourceUrl: null });
+});
+
+test('derivePluginCardModel maps active, inactive, failed, and transitional serviceStatus while preserving upgrade indicators', () => {
+  const baseInstalled = samplePackages[0];
+  const runningVm = derivePluginCardModel({ ...baseInstalled, serviceStatus: 'active' });
+  assert.equal(runningVm.badgeLabel, '运行中');
+  assert.equal(runningVm.badgeTone, 'ok');
+  assert.equal(runningVm.serviceBadge, null);
+
+  const stoppedVm = derivePluginCardModel({ ...baseInstalled, serviceStatus: 'inactive' });
+  assert.equal(stoppedVm.badgeLabel, '已停止');
+  assert.equal(stoppedVm.badgeTone, 'standby');
+  assert.equal(stoppedVm.serviceBadge, null);
+
+  const failedVm = derivePluginCardModel({ ...baseInstalled, serviceStatus: 'failed' });
+  assert.equal(failedVm.badgeLabel, '运行异常');
+  assert.equal(failedVm.badgeTone, 'danger');
+  assert.equal(failedVm.serviceBadge, null);
+
+  const unknownVm = derivePluginCardModel({ ...baseInstalled, serviceStatus: 'unknown' });
+  assert.equal(unknownVm.badgeLabel, '已安装');
+  assert.equal(unknownVm.badgeTone, 'ok');
+
+  // update_available preserves upgrade badge and inline upgrade action alongside live serviceBadge
+  const updateStoppedVm = derivePluginCardModel({ ...samplePackages[1], serviceStatus: 'inactive' });
+  assert.equal(updateStoppedVm.badgeLabel, '可升级');
+  assert.equal(updateStoppedVm.badgeTone, 'warn');
+  assert.equal(updateStoppedVm.versionInlineAction.kind, 'upgrade');
+  assert.deepEqual(updateStoppedVm.serviceBadge, { state: 'inactive', label: '已停止', tone: 'standby' });
+
+  const updateFailedVm = derivePluginCardModel({ ...samplePackages[1], serviceStatus: 'failed' });
+  assert.equal(updateFailedVm.badgeTone, 'warn');
+  assert.deepEqual(updateFailedVm.serviceBadge, { state: 'failed', label: '运行异常', tone: 'danger' });
+
+  // PluginCard renders both badges for update_available + serviceStatus and keeps external read-only
+  const html = renderToStaticMarkup(
+    React.createElement(PluginCard, {
+      pkg: { ...samplePackages[1], serviceStatus: 'failed' },
+      iconUrl: '',
+      busyAction: null,
+      onCancelDownload: async () => {},
+      onInstallOrUpdate: () => {},
+      onRequestUninstall: () => {},
+      onControlService: () => {},
+      onToggleProjection: () => {},
+      onOpenInfo: () => {},
+      onOpenPlugin: () => {},
+      onShowSignature: () => {},
+    }),
+  );
+  assert.match(html, /运行异常/);
+  assert.match(html, /可升级/);
+
+  // Service operation success toasts
+  assert.equal(
+    formatHubOperationSuccessToast(
+      { kind: 'plugin_start', target: 'dockerctl', title: '启动插件 dockerctl' },
+      { pluginName: 'Docker 控制台' },
+    ),
+    '已启动「Docker 控制台」服务',
+  );
+  assert.equal(
+    formatHubOperationSuccessToast(
+      { kind: 'plugin_stop', target: 'dockerctl', title: '停止插件 dockerctl' },
+      { pluginName: 'Docker 控制台' },
+    ),
+    '已停止「Docker 控制台」服务',
+  );
+  assert.equal(
+    formatHubOperationSuccessToast(
+      { kind: 'plugin_restart', target: 'dockerctl', title: '重启插件 dockerctl' },
+      { pluginName: 'Docker 控制台' },
+    ),
+    '已重启「Docker 控制台」服务',
+  );
+});
+
+test('failed service control best-effort refreshes catalog and open plugin info while preserving operation error', async () => {
+  const pkg = { ...samplePackages[0], serviceStatus: 'active' };
+  let catalogPkg: CatalogPackage = { ...pkg };
+  let modalDetail: PluginInfoDetail | null = {
+    id: pkg.id,
+    name: pkg.name,
+    version: pkg.version,
+    installedVersion: pkg.installedVersion,
+    category: pkg.category,
+    categoryLabel: pkg.categoryLabel,
+    summary: pkg.summary,
+    icon: pkg.icon,
+    status: pkg.status,
+    statusLabel: pkg.statusLabel,
+    managed: true,
+    channel: 'stable',
+    installedAt: 1700000000,
+    installSource: '官方源',
+    signatureVerified: true,
+    port: pkg.port,
+    service: 'xmhub-devicemanager.service',
+    serviceStatus: 'active',
+    unixSocket: null,
+    nativeProjected: false,
+    nativeProjectionAvailable: true,
+    nativeProjectionKey: null,
+    nativeProjectionUrl: null,
+    installDir: '/data/plugin/devicemanager/src',
+    dataDirs: [],
+    externalUserDataNote: '',
+    canClearCache: false,
+    storage: null,
+  };
+  let serviceError: { pluginId: string; message: string } | null = null;
+  let busy: string | null = null;
+  const toasts: string[] = [];
+  const catalogModes: Array<'refresh' | 'silent'> = [];
+  const infoRefreshIds: string[] = [];
+  const infoRequestRef: { current: AbortController | null } = { current: null };
+  let infoLoading = false;
+  let infoError: string | null = null;
+
+  await executePluginServiceControl({
+    pkg,
+    action: 'restart',
+    sendRequest: async () => ({
+      status: 500,
+      ok: false,
+      body: { ok: false, error: '重启服务失败，请稍后重试' },
+    }),
+    extractActiveOperation: () => null,
+    clearServiceError: (id) => {
+      if (serviceError?.pluginId === id) serviceError = null;
+    },
+    setBusy: (_id, act) => {
+      busy = act;
+    },
+    clearBusy: () => {
+      busy = null;
+    },
+    onAuthExpired: () => {
+      throw new Error('unexpected auth expiry');
+    },
+    recordIncomingOperation: () => {},
+    recordPendingOperationMeta: () => {},
+    applyServiceStatusToDetail: () => {},
+    refreshCatalog: (mode) => {
+      catalogModes.push(mode);
+      catalogPkg = { ...catalogPkg, serviceStatus: 'failed' };
+    },
+    refreshOpenPluginInfo: (id) => {
+      infoRefreshIds.push(id);
+      void executePluginInfoRefresh({
+        pkgId: id,
+        showLoading: false,
+        requestRef: infoRequestRef,
+        fetchInfo: async () => ({
+          status: 200,
+          ok: true,
+          body: { ok: true, plugin: { ...modalDetail!, serviceStatus: 'failed' } },
+        }),
+        setLoading: (v) => {
+          infoLoading = v;
+        },
+        setDetail: (d) => {
+          modalDetail = d;
+        },
+        setError: (e) => {
+          infoError = e;
+        },
+        onAuthExpired: () => {},
+      });
+    },
+    setServiceError: (pluginId, message) => {
+      serviceError = { pluginId, message };
+    },
+    showToast: (msg) => {
+      toasts.push(msg);
+    },
+  });
+
+  // Allow microtasks from best-effort info refresh to settle
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(busy, null);
+  assert.deepEqual(catalogModes, ['silent']);
+  assert.deepEqual(infoRefreshIds, [pkg.id]);
+  assert.equal(derivePluginCardModel(catalogPkg).badgeLabel, '运行异常');
+  assert.equal(modalDetail?.serviceStatus, 'failed');
+  assert.equal(normalizeServiceStatus(modalDetail?.serviceStatus), 'failed');
+  assert.equal(infoLoading, false);
+  assert.equal(infoError, null);
+  assert.deepEqual(serviceError, { pluginId: pkg.id, message: '重启服务失败，请稍后重试' });
+  assert.deepEqual(toasts, ['重启服务失败，请稍后重试']);
+});
+
+test('silent plugin info refresh superseding initial loading request still clears loading on 503', async () => {
+  const requestRef: { current: AbortController | null } = { current: null };
+  let loading = false;
+  let detail: PluginInfoDetail | null = null;
+  let error: string | null = null;
+
+  let resolveFirst!: (resp: { status: number; ok: boolean; body: null }) => void;
+  let firstSignal!: AbortSignal;
+  const firstFetchPromise = executePluginInfoRefresh({
+    pkgId: 'devicemanager',
+    showLoading: true,
+    requestRef,
+    fetchInfo: (_id, signal) => {
+      firstSignal = signal;
+      return new Promise((resolve) => {
+        resolveFirst = resolve;
+      });
+    },
+    setLoading: (v) => {
+      loading = v;
+    },
+    setDetail: (d) => {
+      detail = d;
+    },
+    setError: (e) => {
+      error = e;
+    },
+    onAuthExpired: () => {},
+  });
+
+  assert.equal(loading, true);
+  assert.equal(detail, null);
+
+  // Background 202 operation finishes and triggers silent refresh (showLoading: false), aborting request #1
+  let resolveSecond!: (resp: { status: number; ok: boolean; body: { ok: false; error: string } }) => void;
+  const secondFetchPromise = executePluginInfoRefresh({
+    pkgId: 'devicemanager',
+    showLoading: false,
+    requestRef,
+    fetchInfo: () =>
+      new Promise((resolve) => {
+        resolveSecond = resolve;
+      }),
+    setLoading: (v) => {
+      loading = v;
+    },
+    setDetail: (d) => {
+      detail = d;
+    },
+    setError: (e) => {
+      error = e;
+    },
+    onAuthExpired: () => {},
+  });
+
+  assert.equal(firstSignal.aborted, true);
+  // Resolving aborted request #1 must not clear loading while request #2 is still in flight
+  resolveFirst({ status: 200, ok: true, body: null });
+  await firstFetchPromise;
+  assert.equal(loading, true);
+  assert.equal(error, null);
+
+  // Request #2 fails with 503; loading must be cleared so modal displays error instead of infinite spinner
+  resolveSecond({ status: 503, ok: false, body: { ok: false, error: '服务暂时不可用' } });
+  await secondFetchPromise;
+  assert.equal(loading, false);
+  assert.equal(detail, null);
+  assert.equal(error, '服务暂时不可用');
 });
 
 test('filterCatalogPackages supports statusFilter, sourceFilter, sortBy, and preserves 3-arg compatibility', () => {
