@@ -7,12 +7,15 @@ import type { PluginCardBusyAction } from '../components/PluginCard';
 import { PluginRequirements } from '../components/PluginRequirements';
 import {
   assertNever,
+  describeServiceStatus,
   formatInstalledTime,
   formatStorageBytes,
   getResidualCleanOptions,
   getUninstallCleanOptions,
+  normalizeServiceStatus,
   type CatalogPackage,
   type PluginCleanMode,
+  type PluginServiceAction,
 } from '../lib/pluginCardState';
 import type { HubStackedModalsController } from './useHubStackedModals';
 
@@ -28,6 +31,7 @@ export interface HubStackedModalsProps {
     pkg: CatalogPackage,
     cleanMode?: PluginCleanMode,
   ) => Promise<boolean>;
+  onControlService: (pkg: CatalogPackage, action: PluginServiceAction) => void;
 }
 
 export const HubStackedModals: React.FC<HubStackedModalsProps> = ({
@@ -38,6 +42,7 @@ export const HubStackedModals: React.FC<HubStackedModalsProps> = ({
   resolveIsExternalPlugin,
   runCleanPluginData,
   runPluginMutation,
+  onControlService,
 }) => {
   return (
     <ModalStackHost
@@ -85,7 +90,14 @@ export const HubStackedModals: React.FC<HubStackedModalsProps> = ({
           if (!info) {
             return null;
           }
-          const clearingCache = resolveEffectiveBusyAction(pkg.id) === 'cache';
+          const pluginBusy = resolveEffectiveBusyAction(pkg.id);
+          const clearingCache = pluginBusy === 'cache';
+          const serviceDesc = describeServiceStatus(info.serviceStatus);
+          const normalizedInfoSvc = normalizeServiceStatus(info.serviceStatus);
+          const serviceErrorForPkg =
+            controller.pluginServiceError && controller.pluginServiceError.pluginId === pkg.id
+              ? controller.pluginServiceError.message
+              : null;
           const st = info.storage;
           return (
             <div className="hg-plugin-info-wrap" data-testid={`hg-plugin-info-modal-${pkg.id}`}>
@@ -146,9 +158,96 @@ export const HubStackedModals: React.FC<HubStackedModalsProps> = ({
                 <div className="hg-plugin-info-row">
                   <span>运行状态 / 端口</span>
                   <strong className="tabular-nums">
-                    {info.serviceStatus} · 端口 {info.port}
+                    {serviceDesc ? (
+                      <span
+                        className={`hg-status-label hg-tone-${serviceDesc.tone}`}
+                        data-service-status={serviceDesc.state}
+                      >
+                        {serviceDesc.label}
+                      </span>
+                    ) : (
+                      <span>{info.serviceStatus}</span>
+                    )}
+                    {' · '}端口 {info.port}
                   </strong>
                 </div>
+                {info.managed && (
+                  <>
+                    <div className="hg-plugin-service-controls" data-testid={`hg-modal-service-controls-${pkg.id}`}>
+                      <button
+                        type="button"
+                        className="hg-btn hg-btn-glass hg-btn-sm"
+                        data-testid={`hg-modal-service-start-${pkg.id}`}
+                        disabled={
+                          pluginBusy !== null ||
+                          normalizedInfoSvc === 'active' ||
+                          normalizedInfoSvc === 'reloading' ||
+                          normalizedInfoSvc === 'activating'
+                        }
+                        onClick={() => onControlService(pkg, 'start')}
+                      >
+                        {pluginBusy === 'start' ? (
+                          <>
+                            <HyperGlassIcon name="spinner" size={14} className="hg-spin" />
+                            <span>启动中…</span>
+                          </>
+                        ) : (
+                          <>
+                            <HyperGlassIcon name="play" size={14} />
+                            <span>启动</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className="hg-btn hg-btn-glass hg-btn-sm"
+                        data-testid={`hg-modal-service-stop-${pkg.id}`}
+                        disabled={
+                          pluginBusy !== null ||
+                          normalizedInfoSvc === 'inactive' ||
+                          normalizedInfoSvc === 'deactivating'
+                        }
+                        onClick={() => onControlService(pkg, 'stop')}
+                      >
+                        {pluginBusy === 'stop' ? (
+                          <>
+                            <HyperGlassIcon name="spinner" size={14} className="hg-spin" />
+                            <span>停止中…</span>
+                          </>
+                        ) : (
+                          <>
+                            <HyperGlassIcon name="stop-square" size={14} />
+                            <span>停止</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className="hg-btn hg-btn-glass hg-btn-sm"
+                        data-testid={`hg-modal-service-restart-${pkg.id}`}
+                        disabled={pluginBusy !== null}
+                        onClick={() => onControlService(pkg, 'restart')}
+                      >
+                        {pluginBusy === 'restart' ? (
+                          <>
+                            <HyperGlassIcon name="spinner" size={14} className="hg-spin" />
+                            <span>重启中…</span>
+                          </>
+                        ) : (
+                          <>
+                            <HyperGlassIcon name="refresh" size={14} />
+                            <span>重启</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    {serviceErrorForPkg && (
+                      <div className="hg-plugin-service-error" role="alert">
+                        {serviceErrorForPkg}
+                      </div>
+                    )}
+                  </>
+                )}
                 {info.unixSocket && (
                   <div className="hg-plugin-info-row">
                     <span>Unix Socket</span>

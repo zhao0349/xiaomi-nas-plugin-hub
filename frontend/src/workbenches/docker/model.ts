@@ -1,5 +1,9 @@
 import type { AdaptivePickerOption } from "../../lib/pluginWorkbenches";
 import {
+  normalizeDockerComposeStackItem,
+  type DockerComposeStackItem,
+} from './composeModel';
+import {
   normalizeDockerNetworksPayload,
   normalizeDockerVolumesPayload,
   type DockerNetworkItem,
@@ -101,12 +105,6 @@ export interface DockerImageItem {
   inUse: boolean;
 }
 
-export interface DockerComposeStackItem {
-  name: string;
-  updatedAt: number;
-  pendingUpdate?: boolean;
-}
-
 export interface DockerUnconfirmedComposeDeploymentItem {
   name: string;
   kind: 'create' | 'update';
@@ -174,7 +172,7 @@ interface DockerHostPrivilegeFinding {
 }
 
 export interface DockerHostPrivilegeConfirmPayload {
-  actionKind: 'compose_up' | 'compose_engine_install';
+  actionKind: 'compose_up' | 'compose_pull' | 'compose_engine_install';
   message: string;
   warning: string;
   findings: DockerHostPrivilegeFinding[];
@@ -456,7 +454,7 @@ function normalizeDockerFindingsList(rawFindings: unknown): DockerHostPrivilegeF
 
 export function parseHostPrivilegeConfirmPayload(
   raw: unknown,
-  fallbackActionKind: 'compose_up' | 'compose_engine_install',
+  fallbackActionKind: 'compose_up' | 'compose_pull' | 'compose_engine_install',
 ): DockerHostPrivilegeConfirmPayload | null {
   if (!raw || typeof raw !== 'object') {
     return null;
@@ -466,7 +464,9 @@ export function parseHostPrivilegeConfirmPayload(
     return null;
   }
   const actionKind =
-    obj.actionKind === 'compose_engine_install' || obj.actionKind === 'compose_up'
+    obj.actionKind === 'compose_engine_install' ||
+    obj.actionKind === 'compose_up' ||
+    obj.actionKind === 'compose_pull'
       ? obj.actionKind
       : fallbackActionKind;
   const findings = normalizeDockerFindingsList(obj.findings);
@@ -725,17 +725,7 @@ export function normalizeDockerOverviewPayload(data: unknown): DockerOverviewSna
   const composeStacks: DockerComposeStackItem[] = Array.isArray(obj.composeStacks)
     ? obj.composeStacks
         .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-        .map((raw) => {
-          const updatedAt = Number(raw.updatedAt ?? 0);
-          const entry: DockerComposeStackItem = {
-            name: String(raw.name ?? ''),
-            updatedAt: Number.isFinite(updatedAt) ? updatedAt : 0,
-          };
-          if (raw.pendingUpdate === true) {
-            entry.pendingUpdate = true;
-          }
-          return entry;
-        })
+        .map((raw) => normalizeDockerComposeStackItem(raw))
         .filter((s) => Boolean(s.name))
     : [];
   const unconfirmedComposeDeployments: DockerUnconfirmedComposeDeploymentItem[] = Array.isArray(

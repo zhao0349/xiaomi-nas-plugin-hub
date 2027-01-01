@@ -19,12 +19,14 @@ export interface ContainersTabProps {
   liveSnapshotLoaded: boolean;
   selectedIds: string[];
   mutationBusy: boolean;
+  composeStackLoading: boolean;
   hasActivePullOrComposeOp: boolean;
   onToggleSelectContainer: (id: string) => void;
   onOpenLogs: (container: DockerContainerItem) => void;
   onToggleContainerState: (container: DockerContainerItem) => void;
   onOpenProtectedRestart: (container: DockerContainerItem) => void;
   onOpenUpgrade: (container: DockerContainerItem) => void;
+  onManageComposeStack: (stackName: string) => void;
   onOpenRemoveContainer: (container: DockerContainerItem) => void;
   onRestartPolicyChange: (id: string, nextPolicy: DockerRestartPolicy) => void;
 }
@@ -36,12 +38,14 @@ export const ContainersTab: React.FC<ContainersTabProps> = ({
   liveSnapshotLoaded,
   selectedIds,
   mutationBusy,
+  composeStackLoading,
   hasActivePullOrComposeOp,
   onToggleSelectContainer,
   onOpenLogs,
   onToggleContainerState,
   onOpenProtectedRestart,
   onOpenUpgrade,
+  onManageComposeStack,
   onOpenRemoveContainer,
   onRestartPolicyChange,
 }) => (
@@ -211,21 +215,36 @@ export const ContainersTab: React.FC<ContainersTabProps> = ({
                   <span>重启</span>
                 </button>
               ) : null}
-              <button
-                id={`docker-upgrade-btn-${container.name}`}
-                type="button"
-                className="hg-btn"
-                disabled={!upgradeEligibility.supported || mutationBusy || hasActivePullOrComposeOp}
-                title={
-                  upgradeEligibility.reason ||
-                  '拉取目标镜像并按原配置安全重建升级容器（自动核验健康并保留回滚能力）'
-                }
-                onClick={() => onOpenUpgrade(container)}
-                data-testid={`docker-upgrade-btn-${container.name}`}
-              >
-                <HyperGlassIcon name="upgrade-arrow" size={15} />
-                <span>升级</span>
-              </button>
+              {container.composeProject ? (
+                <button
+                  id={`docker-upgrade-btn-${container.name}`}
+                  type="button"
+                  className="hg-btn"
+                  disabled={mutationBusy || composeStackLoading}
+                  title={`跳转到「Compose 编排」页管理编排栈 ${container.composeProject}`}
+                  onClick={() => onManageComposeStack(container.composeProject!)}
+                  data-testid={`docker-upgrade-btn-${container.name}`}
+                >
+                  <HyperGlassIcon name="compose-topology" size={15} />
+                  <span>管理栈</span>
+                </button>
+              ) : (
+                <button
+                  id={`docker-upgrade-btn-${container.name}`}
+                  type="button"
+                  className="hg-btn"
+                  disabled={!upgradeEligibility.supported || mutationBusy || hasActivePullOrComposeOp}
+                  title={
+                    upgradeEligibility.reason ||
+                    '拉取目标镜像并按原配置安全重建升级容器（自动核验健康并保留回滚能力）'
+                  }
+                  onClick={() => onOpenUpgrade(container)}
+                  data-testid={`docker-upgrade-btn-${container.name}`}
+                >
+                  <HyperGlassIcon name="upgrade-arrow" size={15} />
+                  <span>升级</span>
+                </button>
+              )}
               <button
                 id={`docker-remove-container-btn-${container.name}`}
                 type="button"

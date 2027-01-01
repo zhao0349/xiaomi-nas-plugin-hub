@@ -1,5 +1,5 @@
 import type React from 'react';
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { PluginCardBusyAction } from '../components/PluginCard';
 import { copyTextToClipboard } from '../lib/clipboard';
 import {
@@ -24,6 +24,7 @@ import {
 import { dispatchNasDownload, type NasPreparedNativeFile } from '../lib/nasDownload';
 import { extractActiveOperationFromPayload, type OperationSnapshot } from '../lib/operationState';
 import {
+  executePluginInfoRefresh,
   formatStorageBytes,
   getResidualCleanOptions,
   type CatalogPackage,
@@ -86,8 +87,10 @@ export function useHubStackedModals({
   const [residualCleanMode, setResidualCleanMode] = useState<'config' | 'all'>('config');
   const [pluginInfoDetail, setPluginInfoDetail] = useState<PluginInfoDetail | null>(null);
   const pluginInfoRequest = useRef<AbortController | null>(null);
+  const pluginInfoOpenIdRef = useRef<string | null>(null);
   const [pluginInfoLoading, setPluginInfoLoading] = useState<boolean>(false);
   const [pluginInfoError, setPluginInfoError] = useState<string | null>(null);
+  const [pluginServiceError, setPluginServiceError] = useState<{ pluginId: string; message: string } | null>(null);
   const [storageExpanded, setStorageExpanded] = useState<boolean>(false);
   const [diagnosticsQuery, setDiagnosticsQuery] = useState<DiagnosticsQuery>(() => newDiagnosticsQuery());
   const [diagnosticsSnapshot, setDiagnosticsSnapshot] = useState<ScopedDiagnosticsSnapshot | null>(null);
@@ -100,11 +103,41 @@ export function useHubStackedModals({
     text: string;
   } | null>(null);
 
+  const refreshPluginInfo = useCallback(
+    async (pkgId: string, showLoading: boolean) => {
+      await executePluginInfoRefresh({
+        pkgId,
+        showLoading,
+        requestRef: pluginInfoRequest,
+        fetchInfo: async (id, signal) => {
+          const resp = await fetch(hubUrl(`api/plugin/info?id=${encodeURIComponent(id)}`), {
+            method: 'GET',
+            signal,
+            credentials: 'same-origin',
+            headers: buildAuthedHeaders(false, false),
+          });
+          const body = (await resp.json().catch(() => null)) as {
+            ok?: boolean;
+            plugin?: PluginInfoDetail;
+            error?: string;
+          } | null;
+          return { status: resp.status, ok: resp.ok, body };
+        },
+        setLoading: setPluginInfoLoading,
+        setDetail: setPluginInfoDetail,
+        setError: setPluginInfoError,
+        onAuthExpired: clearAuthSession,
+      });
+    },
+    [buildAuthedHeaders, clearAuthSession, hubUrl],
+  );
+
   const handleOpenPluginInfo = useCallback(
     async (pkg: CatalogPackage, triggerId: string) => {
-      pluginInfoRequest.current?.abort();
+      pluginInfoOpenIdRef.current = pkg.id;
       setPluginInfoDetail(null);
       setPluginInfoError(null);
+      setPluginServiceError(null);
       setStorageExpanded(false);
       setModalState((prev) =>
         pushModal(prev, {
@@ -114,42 +147,40 @@ export function useHubStackedModals({
           payload: { kind: 'info', pkg },
         }),
       );
+      await refreshPluginInfo(pkg.id, true);
+    },
+    [refreshPluginInfo],
+  );
 
-      const request = new AbortController();
-      pluginInfoRequest.current = request;
-      setPluginInfoLoading(true);
-      try {
-        const resp = await fetch(hubUrl(`api/plugin/info?id=${encodeURIComponent(pkg.id)}`), {
-          method: 'GET',
-          signal: request.signal,
-          credentials: 'same-origin',
-          headers: buildAuthedHeaders(false, false),
-        });
-        const body = (await resp.json().catch(() => null)) as {
-          ok?: boolean;
-          plugin?: PluginInfoDetail;
-          error?: string;
-        } | null;
-        if (request.signal.aborted) return;
-        if (resp.status === 401) {
-          const authMsg = body?.error || '登录会话已失效，请重新验证管理员身份';
-          clearAuthSession(authMsg);
-          setPluginInfoError(authMsg);
-          return;
-        }
-        if (!resp.ok || !body?.ok || !body.plugin) {
-          throw new Error(body?.error || '获取插件详细信息失败');
-        }
-        setPluginInfoDetail(body.plugin);
-      } catch (err) {
-        if (!request.signal.aborted) {
-          setPluginInfoError(err instanceof Error ? err.message : '加载插件详细信息失败');
-        }
-      } finally {
-        if (!request.signal.aborted) setPluginInfoLoading(false);
+  const clearServiceError = useCallback((id: string) => {
+    setPluginServiceError((prev) => (prev?.pluginId === id ? null : prev));
+  }, []);
+
+  const setServiceError = useCallback((id: string, message: string) => {
+    setPluginServiceError({ pluginId: id, message });
+  }, []);
+
+  const applyServiceStatusToDetail = useCallback((id: string, serviceStatus: string) => {
+    setPluginInfoDetail((prev) => (prev && prev.id === id ? { ...prev, serviceStatus } : prev));
+  }, []);
+
+  const refreshOpenPluginInfo = useCallback(
+    (id: string) => {
+      if (pluginInfoOpenIdRef.current === id) {
+        void refreshPluginInfo(id, false);
       }
     },
-    [buildAuthedHeaders, clearAuthSession, hubUrl],
+    [refreshPluginInfo],
+  );
+
+  const refreshOpenPluginInfoIfMatches = useCallback(
+    (targetIds: readonly string[]) => {
+      const openInfoId = pluginInfoOpenIdRef.current;
+      if (openInfoId && targetIds.includes(openInfoId)) {
+        void refreshPluginInfo(openInfoId, false);
+      }
+    },
+    [refreshPluginInfo],
   );
 
   const handleClearPluginCache = useCallback(
@@ -513,6 +544,9 @@ export function useHubStackedModals({
 
   const topModalEntry = modalState.stack[modalState.stack.length - 1];
   const topModalPayload = topModalEntry?.payload;
+  useEffect(() => {
+    pluginInfoOpenIdRef.current = topModalPayload?.kind === 'info' ? topModalPayload.pkg.id : null;
+  }, [topModalPayload]);
   const isModalBusy = Boolean(
     (topModalPayload && 'pkg' in topModalPayload && busyByPluginId[topModalPayload.pkg.id]) ||
       (topModalPayload?.kind === 'diagnostics' && (diagnosticsLoading || diagnosticsDownloading)),
@@ -527,6 +561,7 @@ export function useHubStackedModals({
     pluginInfoDetail,
     pluginInfoLoading,
     pluginInfoError,
+    pluginServiceError,
     storageExpanded,
     setStorageExpanded,
     diagnosticsQuery,
@@ -537,6 +572,11 @@ export function useHubStackedModals({
     diagnosticsDownloadNotice,
     isModalBusy,
     handleOpenPluginInfo,
+    clearServiceError,
+    setServiceError,
+    applyServiceStatusToDetail,
+    refreshOpenPluginInfo,
+    refreshOpenPluginInfoIfMatches,
     handleClearPluginCache,
     handleRequestUninstall,
     handleRequestCleanData,

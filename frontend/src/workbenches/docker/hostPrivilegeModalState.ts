@@ -1,3 +1,4 @@
+import type { ComposeSubmittedDraftSnapshot } from '../../lib/composeDraftState';
 import type {
   DockerHostPrivilegeChallenge,
   DockerHostPrivilegeConfirmPayload,
@@ -34,6 +35,8 @@ export interface HostPrivConfirmState {
   payload: DockerHostPrivilegeConfirmPayload;
   stackName?: string;
   yaml?: string;
+  envPayload?: Array<{ key: string; value: string; keepExisting?: boolean }>;
+  submittedDraft?: ComposeSubmittedDraftSnapshot;
   customUrl?: string;
   customSha256?: string;
 }

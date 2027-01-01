@@ -1,7 +1,26 @@
+import {
+  addComposeDraftEnvRow,
+  applyComposeEnvRevealUpdate,
+  buildComposeEnvPayload,
+  createComposeDraftFromDetail,
+  createComposeSubmittedDraftSnapshot,
+  createEmptyComposeDraft,
+  inferComposeStackName,
+  isComposeDraftDirty,
+  reconcileComposeDraftAfterDeploy,
+  removeComposeDraftEnvRow,
+  updateComposeDraftEnvRow,
+  updateComposeDraftStackName,
+  updateComposeDraftYaml,
+  type ComposeDraftState,
+  type ComposeSubmittedDraftSnapshot,
+  type PendingComposeSwitchAction,
+} from '../lib/composeDraftState';
 import { mergeOperationDetails, mergeOverviewOperations } from '../lib/dockerOperationState';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../components/AdaptivePicker';
 import { ConfirmActionModal, useConfirmAction } from '../components/ConfirmActionModal';
+import { HyperGlassCheckbox } from '../components/HyperGlassCheckbox';
 import { HyperGlassIcon } from '../components/HyperGlassIcon';
 import { HyperGlassModal } from '../components/HyperGlassModal';
 import { useNotificationCenter } from '../components/NotificationCenterProvider';
@@ -39,7 +58,6 @@ import {
   resolveDockerTabRefreshScope,
   sortDockerImages,
   type DockerComposeEngineStatus,
-  type DockerComposeStackItem,
   type DockerContainerItem,
   type DockerHostPrivilegeStatus,
   type DockerImageItem,
@@ -51,7 +69,9 @@ import {
 } from './docker/model';
 import {
   filterSelectedContainerIds,
+  normalizeDockerComposeStackDetail,
   shouldConfirmComposeStackNameSwitch,
+  type DockerComposeStackItem,
 } from './docker/composeModel';
 import {
   normalizeDockerNetworksPayload,
@@ -113,6 +133,24 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [composeStacks, setComposeStacks] = useState<DockerComposeStackItem[]>(
     () => initialLiveSnapshot?.composeStacks ?? [],
   );
+  const [composeDraft, setComposeDraft] = useState<ComposeDraftState>(() =>
+    createEmptyComposeDraft(),
+  );
+  const [composeStackLoading, setComposeStackLoading] = useState(false);
+  const [pendingComposeSwitch, setPendingComposeSwitch] =
+    useState<PendingComposeSwitchAction | null>(null);
+  const [composeDownTarget, setComposeDownTarget] = useState<DockerComposeStackItem | null>(null);
+  const [composeDownRemoveConfig, setComposeDownRemoveConfig] = useState(false);
+  const composeEnvRowSeqRef = useRef(0);
+  const composeLoadSeqRef = useRef(0);
+  const selectedComposeStack = composeDraft.selectedStack;
+  const composeStackName = composeDraft.stackName;
+  const composeYaml = composeDraft.yaml;
+  const composeEnvRows = composeDraft.envRows;
+  const composeEnvRevealed = composeDraft.envRevealed;
+  const composeStackHasSourceYaml = composeDraft.hasSourceYaml;
+  const composeStackPendingCandidate = composeDraft.pendingCandidate;
+  const composeDraftDirty = useMemo(() => isComposeDraftDirty(composeDraft), [composeDraft]);
   const [unconfirmedComposeDeployments, setUnconfirmedComposeDeployments] = useState<
     DockerUnconfirmedComposeDeploymentItem[]
   >(() => initialLiveSnapshot?.unconfirmedComposeDeployments ?? []);
@@ -131,8 +169,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   const [liveSnapshotLoaded, setLiveSnapshotLoaded] = useState<boolean>(
     () => initialLiveSnapshot !== null,
   );
-  const [composeStackName, setComposeStackName] = useState('');
-  const [composeYaml, setComposeYaml] = useState('');
   const { refresh: refreshNotifications, summary: notifSummary, toast } = useNotificationCenter();
   const notifActiveCountRef = useRef<number>(notifSummary.activeCount);
   notifActiveCountRef.current = notifSummary.activeCount;
@@ -217,9 +253,11 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     Map<
       string,
       {
-        kind: 'compose_up' | 'compose_engine_install';
+        kind: 'compose_up' | 'compose_pull' | 'compose_down' | 'compose_engine_install';
         stackName?: string;
         yaml?: string;
+        envPayload?: Array<{ key: string; value: string; keepExisting?: boolean }>;
+        submittedDraft?: ComposeSubmittedDraftSnapshot;
         customUrl?: string;
         customSha256?: string;
         confirmedSha256?: string;
@@ -325,8 +363,9 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     setComposeCustomSha256('');
     setLiveSnapshotLoaded(initialLiveSnapshot !== null);
     setSelectedIds([]);
-    setComposeStackName('');
-    setComposeYaml('');
+    composeLoadSeqRef.current += 1;
+    setComposeDraft(createEmptyComposeDraft());
+    setPendingComposeSwitch(null);
     overviewControllerRef.current?.abort();
     overviewControllerRef.current = null;
     imagesControllerRef.current?.abort();
@@ -767,17 +806,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     );
   };
 
-  const inferStackName = useCallback((): string => {
-    const manual = composeStackName.trim().toLowerCase();
-    if (manual) {
-      return manual;
-    }
-    const nameMatch = composeYaml.match(/^name[ \t]*:[ \t]*['"]?([A-Za-z0-9][A-Za-z0-9_-]{1,63})['"]?[ \t]*(?:#.*)?\r?$/m);
-    if (nameMatch) {
-      return nameMatch[1].toLowerCase();
-    }
-    return '';
-  }, [composeStackName, composeYaml]);
+  const inferStackName = useCallback(
+    (): string => inferComposeStackName(composeStackName, composeYaml),
+    [composeStackName, composeYaml],
+  );
 
   const recordIncomingOperation = useCallback((op: OperationSnapshot) => {
     trackActiveOperation(op);
@@ -864,8 +896,18 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 : operation.detail || `容器 ${operation.target} 升级完成`;
             setStatusNotice(summary);
           } else if (operation.kind === 'compose_up') {
+            if (pendingCtx?.submittedDraft) {
+              const submitted = pendingCtx.submittedDraft;
+              setComposeDraft((prev) => reconcileComposeDraftAfterDeploy(prev, submitted));
+            }
             refreshScope = mergeRefreshScope(refreshScope, 'overview');
             setStatusNotice(`已验证并部署 Compose 编排栈：${operation.target}`);
+          } else if (operation.kind === 'compose_pull') {
+            refreshScope = mergeRefreshScope(refreshScope, 'overview');
+            setStatusNotice(`已完成 Compose 编排栈拉取与更新：${operation.target}`);
+          } else if (operation.kind === 'compose_down') {
+            refreshScope = mergeRefreshScope(refreshScope, 'overview');
+            setStatusNotice(`已停止并清理 Compose 编排栈：${operation.target}（数据卷已保留）`);
           } else if (operation.kind === 'compose_engine_install') {
             refreshScope = mergeRefreshScope(refreshScope, 'compose_engine');
             setComposeCustomOpen(false);
@@ -875,20 +917,30 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
           }
         } else if (
           operation.errorCode === 'HOST_PRIVILEGE_CONFIRM_REQUIRED' &&
-          (operation.kind === 'compose_up' || operation.kind === 'compose_engine_install')
+          (operation.kind === 'compose_up' ||
+            operation.kind === 'compose_pull' ||
+            operation.kind === 'compose_engine_install')
         ) {
           const fallbackKind =
-            operation.kind === 'compose_engine_install' ? 'compose_engine_install' : 'compose_up';
+            operation.kind === 'compose_engine_install'
+              ? 'compose_engine_install'
+              : operation.kind === 'compose_pull'
+                ? 'compose_pull'
+                : 'compose_up';
           const confirmPayload = parseHostPrivilegeConfirmPayload(res.data, fallbackKind);
           if (
             confirmPayload && (!pendingCtx?.confirmHostPrivilege ||
               needsNewComposeDigestConfirmation(confirmPayload, pendingCtx.confirmedSha256)) &&
-            (operation.kind === 'compose_engine_install' || pendingCtx?.yaml)
+            (operation.kind === 'compose_engine_install' ||
+              operation.kind === 'compose_pull' ||
+              pendingCtx?.yaml)
           ) {
             setHostPrivConfirm({
               payload: confirmPayload,
-              stackName: pendingCtx?.stackName,
+              stackName: pendingCtx?.stackName ?? operation.target,
               yaml: pendingCtx?.yaml,
+              envPayload: pendingCtx?.envPayload,
+              submittedDraft: pendingCtx?.submittedDraft,
               customUrl: pendingCtx?.customUrl,
               customSha256: pendingCtx?.customSha256,
             });
@@ -952,7 +1004,10 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
   }, [fetchLiveComposeEngine, fetchLiveImages, fetchLiveOverview, hasTrackedOperations, refreshNotifications, scheduleNotificationRefresh]);
 
   const activePullOrComposeOp = useMemo(
-    () => findConflictingOperation(operations, { kinds: ['pull_image', 'compose_up', 'container_upgrade'] }),
+    () =>
+      findConflictingOperation(operations, {
+        kinds: ['pull_image', 'compose_up', 'compose_pull', 'compose_down', 'container_upgrade'],
+      }),
     [operations],
   );
   const activeComposeEngineOp = useMemo(
@@ -1091,29 +1146,6 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       return next.length === prev.length ? prev : next;
     });
   }, [containers, containerStackFilter]);
-
-  const applyComposeStackNameFill = useCallback((stackName: string) => {
-    setComposeStackName(stackName);
-    setStatusNotice(`已仅填入编排栈名「${stackName}」（当前 YAML 内容未变动，不会自动读取已有配置）`);
-    if (typeof document !== 'undefined') {
-      const inputEl = document.getElementById('docker-compose-stack-name-input');
-      if (inputEl instanceof HTMLInputElement) {
-        inputEl.focus();
-        inputEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }
-    }
-  }, [setStatusNotice]);
-
-  const handleRequestComposeStackNameFill = useCallback(
-    (stackName: string) => {
-      if (shouldConfirmComposeStackNameSwitch(composeStackName, stackName, composeYaml)) {
-        setPendingStackNameFill(stackName);
-        return;
-      }
-      applyComposeStackNameFill(stackName);
-    },
-    [applyComposeStackNameFill, composeStackName, composeYaml],
-  );
 
   const handleBatchContainerAction = async (action: 'start' | 'stop' | 'restart') => {
     const targetIds = visibleSelectedIds;
@@ -1265,11 +1297,413 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
     }
   };
 
+  const nextComposeEnvRowId = () => {
+    composeEnvRowSeqRef.current += 1;
+    return `env-${composeEnvRowSeqRef.current}`;
+  };
+
+  const loadComposeStackDetail = async (
+    stackName: string,
+    opts?: { switchTab?: boolean; skipDirtyGuard?: boolean },
+  ) => {
+    const cleaned = stackName.trim().toLowerCase();
+    if (!cleaned) {
+      return;
+    }
+    if (!opts?.skipDirtyGuard && isComposeDraftDirty(composeDraft)) {
+      setPendingComposeSwitch({
+        kind: 'load',
+        stackName: cleaned,
+        switchTab: Boolean(opts?.switchTab),
+      });
+      return;
+    }
+    if (opts?.switchTab) {
+      setActiveTab('compose');
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatBackendUnavailableMessage(`读取 Compose 编排栈 ${cleaned}`));
+      return;
+    }
+    const reqSeq = ++composeLoadSeqRef.current;
+    setComposeStackLoading(true);
+    try {
+      const res = await workbenchApiGet<Record<string, unknown>>(
+        ctx,
+        `/api/compose/stack?name=${encodeURIComponent(cleaned)}`,
+      );
+      if (reqSeq !== composeLoadSeqRef.current) {
+        return;
+      }
+      if (!res.ok || !res.data) {
+        const errCode =
+          res.data && typeof res.data.errorCode === 'string' ? res.data.errorCode : '';
+        if (errCode === 'COMPOSE_STACK_NOT_FOUND') {
+          setComposeDraft(createEmptyComposeDraft(cleaned));
+          setStatusNotice(
+            `编排栈「${cleaned}」尚未由本控制台纳管；已初始化空白草稿，请粘贴其 docker-compose.yml 后部署接管`,
+          );
+          return;
+        }
+        setStatusNotice(res.error || `读取 Compose 编排栈 ${cleaned} 失败`);
+        return;
+      }
+      const detail = normalizeDockerComposeStackDetail(res.data);
+      if (!detail) {
+        setStatusNotice(`解析 Compose 编排栈 ${cleaned} 详情失败`);
+        return;
+      }
+      setComposeDraft(createComposeDraftFromDetail(detail, false, nextComposeEnvRowId));
+      setStatusNotice(`已加载 Compose 编排栈：${detail.stack.name}`);
+    } finally {
+      if (reqSeq === composeLoadSeqRef.current) {
+        setComposeStackLoading(false);
+      }
+    }
+  };
+
+  const handleNewComposeStack = (opts?: { skipDirtyGuard?: boolean }) => {
+    if (!opts?.skipDirtyGuard && isComposeDraftDirty(composeDraft)) {
+      setPendingComposeSwitch({ kind: 'new' });
+      return;
+    }
+    composeLoadSeqRef.current += 1;
+    setComposeDraft(createEmptyComposeDraft(''));
+    setStatusNotice('已切换为新建 Compose 编排栈');
+  };
+
+  const handleConfirmPendingComposeSwitch = () => {
+    const action = pendingComposeSwitch;
+    setPendingComposeSwitch(null);
+    if (!action) {
+      return;
+    }
+    if (action.kind === 'new') {
+      handleNewComposeStack({ skipDirtyGuard: true });
+      return;
+    }
+    void loadComposeStackDetail(action.stackName, {
+      switchTab: action.switchTab,
+      skipDirtyGuard: true,
+    });
+  };
+
+  const applyComposeStackNameFill = useCallback(
+    (stackName: string) => {
+      setComposeDraft((prev) => updateComposeDraftStackName(prev, stackName));
+      setStatusNotice(
+        `已仅填入编排栈名「${stackName}」（当前 YAML 与草稿内容未变动，不会自动读取已有配置）`,
+      );
+      if (typeof document !== 'undefined') {
+        const inputEl = document.getElementById('docker-compose-stack-name-input');
+        if (inputEl instanceof HTMLInputElement) {
+          inputEl.focus();
+          inputEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }
+    },
+    [setStatusNotice],
+  );
+
+  const handleRequestComposeStackNameFill = useCallback(
+    (stackName: string) => {
+      if (shouldConfirmComposeStackNameSwitch(composeStackName, stackName, composeYaml)) {
+        setPendingStackNameFill(stackName);
+        return;
+      }
+      applyComposeStackNameFill(stackName);
+    },
+    [applyComposeStackNameFill, composeStackName, composeYaml],
+  );
+
+  const handleAddComposeEnvRow = () => {
+    const rowId = nextComposeEnvRowId();
+    setComposeDraft((prev) => addComposeDraftEnvRow(prev, rowId));
+  };
+
+  const handleUpdateComposeEnvRow = (
+    rowId: string,
+    field: 'key' | 'value',
+    nextVal: string,
+  ) => {
+    setComposeDraft((prev) => updateComposeDraftEnvRow(prev, rowId, field, nextVal));
+  };
+
+  const handleRemoveComposeEnvRow = (rowId: string) => {
+    setComposeDraft((prev) => removeComposeDraftEnvRow(prev, rowId));
+  };
+
+  const handleToggleComposeEnvReveal = async () => {
+    const nextReveal = !composeDraft.envRevealed;
+    const targetStack = composeDraft.selectedStack;
+    if (!targetStack) {
+      setComposeDraft((prev) => applyComposeEnvRevealUpdate(prev, null, nextReveal));
+      return;
+    }
+    if (!nextReveal) {
+      setComposeDraft((prev) => applyComposeEnvRevealUpdate(prev, null, false));
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatBackendUnavailableMessage(`读取 Compose 编排栈 ${targetStack} 密钥`));
+      return;
+    }
+    const reqSeq = ++composeLoadSeqRef.current;
+    setComposeStackLoading(true);
+    try {
+      const res = await workbenchApiGet<Record<string, unknown>>(
+        ctx,
+        `/api/compose/stack?name=${encodeURIComponent(targetStack)}&reveal=1`,
+      );
+      if (reqSeq !== composeLoadSeqRef.current) {
+        return;
+      }
+      if (!res.ok || !res.data) {
+        setStatusNotice(res.error || `读取 Compose 编排栈 ${targetStack} 密钥失败`);
+        return;
+      }
+      const detail = normalizeDockerComposeStackDetail(res.data);
+      if (!detail) {
+        setStatusNotice(`解析 Compose 编排栈 ${targetStack} 密钥失败`);
+        return;
+      }
+      setComposeDraft((prev) => {
+        if (prev.selectedStack !== targetStack) {
+          return prev;
+        }
+        return applyComposeEnvRevealUpdate(prev, detail.env, true);
+      });
+    } finally {
+      if (reqSeq === composeLoadSeqRef.current) {
+        setComposeStackLoading(false);
+      }
+    }
+  };
+
+  const handleComposeStackAction = async (
+    stackName: string,
+    action: 'start' | 'stop' | 'restart',
+  ) => {
+    const labelMap: Record<'start' | 'stop' | 'restart', string> = {
+      start: '启动',
+      stop: '停止',
+      restart: '重启',
+    };
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatBackendUnavailableMessage(`${labelMap[action]} Compose 编排栈 ${stackName}`));
+      return;
+    }
+    setMutationBusy(true);
+    setStatusNotice(`正在${labelMap[action]} Compose 栈 ${stackName}…`);
+    try {
+      const res = await workbenchApiPost<Record<string, unknown>>(ctx, '/api/compose/action', {
+        stackName,
+        action,
+      });
+      if (!res.ok) {
+        setStatusNotice(res.error || `${labelMap[action]} Compose 栈 ${stackName} 失败`);
+        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        return;
+      }
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setStatusNotice(`已${labelMap[action]} Compose 编排栈：${stackName}`);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleRedeployComposeStack = async (stackName: string) => {
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatBackendUnavailableMessage(`重新部署 Compose 编排栈 ${stackName}`));
+      return;
+    }
+    setMutationBusy(true);
+    setStatusNotice(`正在读取已保存配置并重新部署 Compose 栈 ${stackName}…`);
+    let delegated = false;
+    try {
+      const res = await workbenchApiGet<Record<string, unknown>>(
+        ctx,
+        `/api/compose/stack?name=${encodeURIComponent(stackName)}`,
+      );
+      const detail = res.ok ? normalizeDockerComposeStackDetail(res.data) : null;
+      if (!res.ok || !detail || !detail.yaml.trim()) {
+        setStatusNotice(res.error || `无法读取已保存的 Compose 配置：${stackName}`);
+        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        return;
+      }
+      const savedEnv = detail.env.map((entry) => ({
+        key: entry.key,
+        value: entry.value,
+        ...(entry.masked ? { keepExisting: true } : {}),
+      }));
+      delegated = true;
+      await handleDeployCompose({
+        stackNameOverride: stackName,
+        yamlOverride: detail.yaml,
+        envOverride: savedEnv,
+      });
+    } finally {
+      if (!delegated) {
+        setMutationBusy(false);
+      }
+    }
+  };
+
+  const handlePullComposeStack = async (
+    stackName: string,
+    opts?: { confirmHostPrivilege?: boolean },
+  ) => {
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatBackendUnavailableMessage(`拉取并更新 Compose 编排栈 ${stackName}`));
+      return;
+    }
+    setMutationBusy(true);
+    setStatusNotice(`正在拉取镜像并更新 Compose 栈 ${stackName}…`);
+    try {
+      const res = await workbenchApiPost<
+        Record<string, unknown> & {
+          ok?: boolean;
+          accepted?: boolean;
+          operationId?: string;
+          operationStatus?: string;
+        }
+      >(ctx, '/api/compose/pull', {
+        stackName,
+        confirmHostPrivilege: Boolean(opts?.confirmHostPrivilege),
+        waitTimeoutSec: 0.4,
+      });
+      if (!res.ok || !res.data) {
+        const conflictOp = extractActiveOperationFromPayload(res.data);
+        if (conflictOp) {
+          recordIncomingOperation(conflictOp);
+        } else {
+          scheduleNotificationRefresh();
+        }
+        const confirmPayload = parseHostPrivilegeConfirmPayload(res.data, 'compose_pull');
+        if (confirmPayload && !opts?.confirmHostPrivilege) {
+          setHostPrivConfirm({
+            payload: confirmPayload,
+            stackName,
+          });
+          setStatusNotice('检测到高权限 Compose 能力，请核对风险弹窗并确认后拉取更新');
+          return;
+        }
+        setStatusNotice(res.error || `拉取更新 Compose 栈 ${stackName} 失败`);
+        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        return;
+      }
+      if (res.data.accepted || (res.data.operationId && res.data.operationStatus !== 'succeeded')) {
+        const acceptedOp = extractActiveOperationFromPayload(res.data);
+        if (acceptedOp) {
+          pendingOpContextRef.current.set(acceptedOp.operationId, {
+            kind: 'compose_pull',
+            stackName,
+            confirmHostPrivilege: Boolean(opts?.confirmHostPrivilege),
+          });
+          recordIncomingOperation(acceptedOp);
+        }
+        setStatusNotice(`已转入后台拉取并更新 Compose 栈：${stackName}`);
+        return;
+      }
+      scheduleNotificationRefresh();
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setStatusNotice(`已完成 Compose 编排栈拉取与更新：${stackName}`);
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
+  const handleConfirmComposeDown = async () => {
+    const target = composeDownTarget;
+    if (!target) {
+      return;
+    }
+    const ctx = resolveWorkbenchRuntimeContext('dockerctl');
+    if (!ctx) {
+      setStatusNotice(formatBackendUnavailableMessage(`清理 Compose 编排栈 ${target.name}`));
+      return;
+    }
+    const removeConfig = composeDownRemoveConfig;
+    setMutationBusy(true);
+    setStatusNotice(`正在停止并清理 Compose 栈 ${target.name}…`);
+    try {
+      const res = await workbenchApiPost<
+        Record<string, unknown> & {
+          ok?: boolean;
+          accepted?: boolean;
+          operationId?: string;
+          operationStatus?: string;
+        }
+      >(ctx, '/api/compose/down', {
+        stackName: target.name,
+        removeConfig,
+        waitTimeoutSec: 0.4,
+      });
+      if (!res.ok || !res.data) {
+        const conflictOp = extractActiveOperationFromPayload(res.data);
+        if (conflictOp) {
+          recordIncomingOperation(conflictOp);
+        }
+        setStatusNotice(res.error || `清理 Compose 栈 ${target.name} 失败`);
+        await fetchLiveOverview({ clearNoticeOnSuccess: false });
+        return;
+      }
+      setComposeDownTarget(null);
+      setComposeDownRemoveConfig(false);
+      if (removeConfig && selectedComposeStack === target.name) {
+        composeLoadSeqRef.current += 1;
+        setComposeDraft(createEmptyComposeDraft(''));
+      }
+      if (res.data.accepted || (res.data.operationId && res.data.operationStatus !== 'succeeded')) {
+        const acceptedOp = extractActiveOperationFromPayload(res.data);
+        if (acceptedOp) {
+          pendingOpContextRef.current.set(acceptedOp.operationId, {
+            kind: 'compose_down',
+            stackName: target.name,
+          });
+          recordIncomingOperation(acceptedOp);
+        }
+        setStatusNotice(`已转入后台清理 Compose 栈：${target.name}`);
+        return;
+      }
+      scheduleNotificationRefresh();
+      await fetchLiveOverview({ clearNoticeOnSuccess: false });
+      setStatusNotice(
+        removeConfig
+          ? `已停止并移除 Compose 编排栈及配置：${target.name}（数据卷已保留）`
+          : `已停止并清理 Compose 编排栈容器与网络：${target.name}（配置与数据卷已保留）`,
+      );
+    } finally {
+      setMutationBusy(false);
+    }
+  };
+
   const handleDeployCompose = async (
-    opts?: { confirmHostPrivilege?: boolean; stackNameOverride?: string; yamlOverride?: string },
+    opts?: {
+      confirmHostPrivilege?: boolean;
+      stackNameOverride?: string;
+      yamlOverride?: string;
+      envOverride?: Array<{ key: string; value: string; keepExisting?: boolean }>;
+      submittedDraftOverride?: ComposeSubmittedDraftSnapshot;
+    },
   ) => {
     const resolvedStack = (opts?.stackNameOverride ?? inferStackName()).trim().toLowerCase();
     const targetYaml = opts?.yamlOverride ?? composeYaml;
+    const targetEnv = opts?.envOverride ?? buildComposeEnvPayload(composeEnvRows);
+    const isEditorDraftDeploy =
+      opts?.stackNameOverride === undefined &&
+      opts?.yamlOverride === undefined &&
+      opts?.envOverride === undefined;
+    const submittedDraft: ComposeSubmittedDraftSnapshot | null =
+      opts?.submittedDraftOverride ??
+      (isEditorDraftDeploy
+        ? createComposeSubmittedDraftSnapshot(composeDraft, resolvedStack)
+        : null);
     const ctx = resolveWorkbenchRuntimeContext('dockerctl');
     if (!ctx) {
       setStatusNotice(
@@ -1294,6 +1728,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       >(ctx, '/api/compose/up', {
         stackName: resolvedStack,
         yaml: targetYaml,
+        env: targetEnv,
         confirmHostPrivilege: Boolean(opts?.confirmHostPrivilege),
         waitTimeoutSec: 0.4,
       });
@@ -1310,6 +1745,8 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             payload: confirmPayload,
             stackName: resolvedStack,
             yaml: targetYaml,
+            envPayload: targetEnv,
+            submittedDraft: submittedDraft ?? undefined,
           });
           setStatusNotice('检测到高权限 Compose 能力，请核对风险弹窗并确认后执行');
           return;
@@ -1325,12 +1762,17 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
             kind: 'compose_up',
             stackName: resolvedStack,
             yaml: targetYaml,
+            envPayload: targetEnv,
+            submittedDraft: submittedDraft ?? undefined,
             confirmHostPrivilege: Boolean(opts?.confirmHostPrivilege),
           });
           recordIncomingOperation(acceptedOp);
         }
         setStatusNotice(`已转入后台部署 Compose 栈：${resolvedStack}`);
         return;
+      }
+      if (submittedDraft) {
+        setComposeDraft((prev) => reconcileComposeDraftAfterDeploy(prev, submittedDraft));
       }
       scheduleNotificationRefresh();
       await fetchLiveOverview({ clearNoticeOnSuccess: false });
@@ -1476,10 +1918,19 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
       });
       return;
     }
+    if (current.payload.actionKind === 'compose_pull') {
+      const targetStack = current.stackName ?? current.payload.stackName ?? '';
+      if (targetStack) {
+        await handlePullComposeStack(targetStack, { confirmHostPrivilege: true });
+      }
+      return;
+    }
     await handleDeployCompose({
       confirmHostPrivilege: true,
       stackNameOverride: current.stackName ?? current.payload.stackName,
       yamlOverride: current.yaml,
+      envOverride: current.envPayload,
+      submittedDraftOverride: current.submittedDraft,
     });
   };
 
@@ -1888,9 +2339,13 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               liveSnapshotLoaded={liveSnapshotLoaded}
               selectedIds={selectedIds}
               mutationBusy={mutationBusy}
+              composeStackLoading={composeStackLoading}
               hasActivePullOrComposeOp={Boolean(activePullOrComposeOp)}
               onToggleSelectContainer={toggleSelectContainer}
               onOpenLogs={handleOpenLogsModal}
+              onManageComposeStack={(stackName) =>
+                void loadComposeStackDetail(stackName, { switchTab: true })
+              }
               onToggleContainerState={(container) => void handleToggleContainerState(container)}
               onOpenProtectedRestart={handleOpenProtectedRestartModal}
               onOpenUpgrade={handleOpenUpgradeModal}
@@ -1991,12 +2446,28 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 });
               }}
               composeStackName={composeStackName}
-              onChangeComposeStackName={setComposeStackName}
+              onChangeComposeStackName={(nextName) =>
+                setComposeDraft((prev) => updateComposeDraftStackName(prev, nextName))
+              }
               composeYaml={composeYaml}
-              onChangeComposeYaml={setComposeYaml}
+              onChangeComposeYaml={(nextYaml) =>
+                setComposeDraft((prev) => updateComposeDraftYaml(prev, nextYaml))
+              }
+              selectedComposeStack={selectedComposeStack}
+              composeStackLoading={composeStackLoading}
+              composeDraftDirty={composeDraftDirty}
+              composeStackHasSourceYaml={composeStackHasSourceYaml}
+              composeStackPendingCandidate={composeStackPendingCandidate}
+              composeEnvRows={composeEnvRows}
+              composeEnvRevealed={composeEnvRevealed}
               composeStacks={composeStacks}
               unconfirmedComposeDeployments={unconfirmedComposeDeployments}
               containers={containers}
+              onNewComposeStack={() => handleNewComposeStack()}
+              onLoadComposeStackDetail={(stackName) => void loadComposeStackDetail(stackName)}
+              onLoadCandidateYaml={(candidateYaml) =>
+                setComposeDraft((prev) => updateComposeDraftYaml(prev, candidateYaml))
+              }
               onRequestComposeStackNameFill={handleRequestComposeStackNameFill}
               onInspectComposeStackContainers={(stackName) => {
                 setContainerStackFilter(stackName);
@@ -2005,6 +2476,19 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
                 );
                 setActiveTab('containers');
               }}
+              onRedeployComposeStack={(stackName) => void handleRedeployComposeStack(stackName)}
+              onComposeStackAction={(stackName, action) =>
+                void handleComposeStackAction(stackName, action)
+              }
+              onPullComposeStack={(stackName) => void handlePullComposeStack(stackName)}
+              onRequestComposeDown={(stack) => {
+                setComposeDownRemoveConfig(false);
+                setComposeDownTarget(stack);
+              }}
+              onToggleComposeEnvReveal={() => void handleToggleComposeEnvReveal()}
+              onAddComposeEnvRow={handleAddComposeEnvRow}
+              onUpdateComposeEnvRow={handleUpdateComposeEnvRow}
+              onRemoveComposeEnvRow={handleRemoveComposeEnvRow}
               onDeployCompose={() => void handleDeployCompose()}
             />
           ) : null}
@@ -2134,6 +2618,115 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
 
       <ConfirmActionModal {...confirmAction.modalProps} />
 
+      {/* 3-Zone Compose Stack Clean (down) Confirmation Modal */}
+      <HyperGlassModal
+        isOpen={composeDownTarget !== null}
+        modalId="docker-compose-down-modal"
+        title={composeDownTarget ? `清理 Compose 编排栈 · ${composeDownTarget.name}` : '清理 Compose 编排栈'}
+        subtitle="将停止并移除该编排栈创建的容器与专属网络，默认保留所有命名数据卷与 NAS 目录数据"
+        size="default"
+        triggerElementId={
+          composeDownTarget ? `docker-compose-down-btn-${composeDownTarget.name}` : undefined
+        }
+        closeDisabled={mutationBusy}
+        backdropTestId="docker-compose-down-modal"
+        closeAriaLabel="关闭清理编排栈弹窗"
+        onClose={() => {
+          if (!mutationBusy) {
+            setComposeDownTarget(null);
+            setComposeDownRemoveConfig(false);
+          }
+        }}
+        footer={({ onRequestClose }) => (
+          <>
+            <button type="button" className="hg-btn" disabled={mutationBusy} onClick={onRequestClose}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-danger"
+              disabled={mutationBusy || Boolean(activePullOrComposeOp)}
+              onClick={() => void handleConfirmComposeDown()}
+              data-testid="docker-compose-down-confirm-btn"
+            >
+              <span>{mutationBusy ? '正在提交清理…' : '确认清理编排栈'}</span>
+            </button>
+          </>
+        )}
+      >
+        {composeDownTarget ? (
+          <div className="hg-workbench-stack" style={{ gap: 12 }}>
+            <div className="hg-modal-info-box">
+              <div>
+                <strong>数据安全保护：</strong>
+                执行 <code>docker compose down --remove-orphans</code> 仅移除该编排栈的容器与网络，绝不传递{' '}
+                <code>--volumes</code>，也不会删除 <code>/nas/pool0</code> 下的用户持久化数据。
+              </div>
+              <div style={{ marginTop: 6 }}>
+                当前状态：服务 {composeDownTarget.serviceCount ?? 0} 个 · 运行中容器{' '}
+                {composeDownTarget.runningCount ?? 0}/{composeDownTarget.totalCount ?? 0} 个
+              </div>
+            </div>
+            <HyperGlassCheckbox
+              id="docker-compose-down-remove-config-checkbox"
+              checked={composeDownRemoveConfig}
+              disabled={mutationBusy}
+              onChange={setComposeDownRemoveConfig}
+              label="清理完成后同时删除已保存的 Compose 配置文件与栈内 .env 文件（仅清理配置文件，不影响 NAS 数据卷）"
+              testId="docker-compose-down-remove-config-checkbox"
+            />
+          </div>
+        ) : null}
+      </HyperGlassModal>
+
+      {/* Unsaved Compose Draft Switch Confirmation Modal */}
+      <HyperGlassModal
+        isOpen={pendingComposeSwitch !== null}
+        modalId="docker-compose-switch-confirm-modal"
+        title="放弃未保存的 Compose 草稿？"
+        subtitle="当前编排栈存在尚未部署的 YAML 或环境变量修改，切换目标后将被清空"
+        size="default"
+        closeDisabled={composeStackLoading}
+        backdropTestId="docker-compose-switch-confirm-modal"
+        closeAriaLabel="关闭切换编排栈确认弹窗"
+        onClose={() => setPendingComposeSwitch(null)}
+        footer={({ onRequestClose }) => (
+          <>
+            <button
+              type="button"
+              className="hg-btn"
+              onClick={onRequestClose}
+              data-testid="docker-compose-switch-cancel-btn"
+            >
+              保留当前草稿
+            </button>
+            <button
+              type="button"
+              className="hg-btn hg-btn-danger"
+              onClick={handleConfirmPendingComposeSwitch}
+              data-testid="docker-compose-switch-confirm-btn"
+            >
+              放弃草稿并切换
+            </button>
+          </>
+        )}
+      >
+        {pendingComposeSwitch ? (
+          <div className="hg-modal-info-box">
+            {pendingComposeSwitch.kind === 'new' ? (
+              <div>
+                当前草稿（{composeStackName.trim() || selectedComposeStack || '未命名编排栈'}）包含未提交的修改。确定放弃当前草稿并新建空白编排栈吗？
+              </div>
+            ) : (
+              <div>
+                当前草稿（{composeStackName.trim() || selectedComposeStack || '未命名编排栈'}）包含未提交的修改。确定放弃当前草稿并切换至编排栈「
+                <code>{pendingComposeSwitch.stackName}</code>」吗？
+              </div>
+            )}
+          </div>
+        ) : null}
+      </HyperGlassModal>
+
       {/* Compose Stack Name Switch Confirmation Modal */}
       <HyperGlassModal
         isOpen={pendingStackNameFill !== null}
@@ -2177,7 +2770,7 @@ export const DockerWorkbench: React.FC<DockerWorkbenchProps> = ({
               </div>
               <div style={{ marginTop: 6 }}>
                 继续后仅会将栈名改为「<strong>{pendingStackNameFill}</strong>」，
-                <strong>不会</strong>载入该栈现有的 <code>docker-compose.yml</code>，当前 YAML 草稿会原样保留。请确认是否继续，避免误将当前草稿部署到新目标栈。
+                <strong>不会</strong>载入该栈现有的 <code>docker-compose.yml</code>，当前 YAML 与环境变量草稿会原样保留。请确认是否继续，避免误将当前草稿部署到新目标栈。
               </div>
             </div>
           </div>

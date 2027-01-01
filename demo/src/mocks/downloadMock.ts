@@ -1,4 +1,12 @@
-import type { DownloadTaskItem } from '../../../frontend/src/workbenches/download/model';
+import {
+  inferDownloadTaskName,
+  type DownloadTaskItem,
+} from '../../../frontend/src/workbenches/download/model';
+import {
+  normalizeDownloadSpeedSchedule,
+  type DownloadSpeedMode,
+  type DownloadSpeedSchedule,
+} from '../../../frontend/src/workbenches/download/speedScheduleModel';
 import {
   errorResponse,
   jsonResponse,
@@ -13,6 +21,12 @@ export class DownloadMock implements DemoEndpointHandler {
   private directories: string[] = [];
   private downloadLimitMib = 80;
   private uploadLimitMib = 20;
+  private speedSchedule: DownloadSpeedSchedule = {
+    enabled: false,
+    altDownloadLimitMib: 40,
+    altUploadLimitMib: 10,
+    windows: [],
+  };
   private running = true;
   private exists = true;
   private bridgeNatActive = true;
@@ -32,6 +46,7 @@ export class DownloadMock implements DemoEndpointHandler {
     const isQb = this.providerId === 'qbittorrent';
     this.downloadLimitMib = isQb ? 80 : 120;
     this.uploadLimitMib = isQb ? 20 : 30;
+    this.speedSchedule = normalizeDownloadSpeedSchedule(null, this.downloadLimitMib, this.uploadLimitMib);
     this.running = true;
     this.exists = true;
     this.bridgeNatActive = true;
@@ -192,9 +207,30 @@ export class DownloadMock implements DemoEndpointHandler {
     };
   }
 
+  private evaluateActiveSpeedMode(): { mode: DownloadSpeedMode; dl: number; ul: number } {
+    if (!this.speedSchedule.enabled) {
+      return { mode: 'default', dl: this.downloadLimitMib, ul: this.uploadLimitMib };
+    }
+    const now = new Date();
+    const wday = (now.getDay() + 6) % 7; // Mon=0..Sun=6
+    const hour = now.getHours();
+    const matched = this.speedSchedule.windows.some(
+      (w) => w.day === wday && w.startHour <= hour && hour < w.endHour,
+    );
+    if (matched) {
+      return {
+        mode: 'alternative',
+        dl: this.speedSchedule.altDownloadLimitMib,
+        ul: this.speedSchedule.altUploadLimitMib,
+      };
+    }
+    return { mode: 'default', dl: this.downloadLimitMib, ul: this.uploadLimitMib };
+  }
+
   handle(req: DemoRequestContext): Response {
     const p = req.path;
     if (p === '/api/status' && req.method === 'GET') {
+      const eff = this.evaluateActiveSpeedMode();
       return jsonResponse({
         ok: true,
         providerId: this.providerId,
@@ -203,6 +239,19 @@ export class DownloadMock implements DemoEndpointHandler {
           downloadLimitMib: this.downloadLimitMib,
           uploadLimitMib: this.uploadLimitMib,
         },
+        speedSchedule: this.speedSchedule,
+        activeSpeedMode: eff.mode,
+        effectiveSpeedLimits: {
+          downloadLimitMib: eff.dl,
+          uploadLimitMib: eff.ul,
+        },
+        scheduledSpeedMode: eff.mode,
+        scheduledSpeedLimits: {
+          downloadLimitMib: eff.dl,
+          uploadLimitMib: eff.ul,
+        },
+        speedScheduleSyncStatus: 'synced',
+        speedScheduleError: null,
         tasks: this.tasks,
         orphanTasks: [],
         directories: this.directories,
@@ -276,6 +325,147 @@ export class DownloadMock implements DemoEndpointHandler {
           downloadLimitMib: this.downloadLimitMib,
           uploadLimitMib: this.uploadLimitMib,
         },
+      });
+    }
+    if (p === '/api/limits/schedule' && req.method === 'POST') {
+      const body = req.bodyJson<{
+        enabled?: unknown;
+        altDownloadLimitMib?: unknown;
+        altUploadLimitMib?: unknown;
+        windows?: unknown;
+      }>();
+      if (typeof body.enabled !== 'boolean') {
+        return errorResponse('enabled must be a boolean', 400);
+      }
+      this.speedSchedule = normalizeDownloadSpeedSchedule(body, this.downloadLimitMib, this.uploadLimitMib);
+      const eff = this.evaluateActiveSpeedMode();
+      return jsonResponse({
+        ok: true,
+        speedSchedule: this.speedSchedule,
+        activeSpeedMode: eff.mode,
+        effectiveSpeedLimits: {
+          downloadLimitMib: eff.dl,
+          uploadLimitMib: eff.ul,
+        },
+        scheduledSpeedMode: eff.mode,
+        scheduledSpeedLimits: {
+          downloadLimitMib: eff.dl,
+          uploadLimitMib: eff.ul,
+        },
+        speedScheduleSyncStatus: 'synced',
+        speedScheduleError: null,
+      });
+    }
+    if (p === '/api/tasks/batch' && req.method === 'POST') {
+      const body = req.bodyJson<{ sourceUris?: unknown; savePath?: string }>();
+      if (!Array.isArray(body.sourceUris) || body.sourceUris.length === 0 || body.sourceUris.length > 50) {
+        return errorResponse('sourceUris must contain 1..50 entries', 400);
+      }
+      const created: DownloadTaskItem[] = [];
+      const results = body.sourceUris.map((raw, idx) => {
+        const uri = typeof raw === 'string' ? raw.trim() : '';
+        if (!uri) {
+          return { index: idx, sourceUri: '', ok: false, error: '下载链接不能为空', errorCode: 'INVALID_DOWNLOAD_URI' };
+        }
+        const task: DownloadTaskItem = {
+          id: `${this.providerId}-task-${Date.now()}-${idx}`,
+          name: inferDownloadTaskName(uri, this.tasks.length + idx + 1),
+          sourceUri: uri,
+          sizeText: '1.20 GiB',
+          downloadedSizeText: '120 MiB',
+          downloadSpeedText: '24.5 MiB/s',
+          uploadSpeedText: '1.2 MiB/s',
+          etaText: '剩余 44 秒',
+          percent: 10,
+          serverConfirmedCompleted: false,
+          status: 'transferring',
+          category: 'downloading',
+          savePath: String(body.savePath || this.directories[0]),
+          peersText: '8 个节点',
+        };
+        this.tasks.unshift(task);
+        created.push(task);
+        return { index: idx, sourceUri: uri, ok: true, task };
+      });
+      return jsonResponse({
+        ok: true,
+        createdCount: created.length,
+        failedCount: results.length - created.length,
+        tasks: created,
+        results,
+      });
+    }
+    if (p === '/api/tasks/torrent' && req.method === 'POST') {
+      const body = req.bodyJson<{ torrents?: unknown; savePath?: string }>();
+      if (!Array.isArray(body.torrents) || body.torrents.length === 0 || body.torrents.length > 50) {
+        return errorResponse('torrents must contain 1..50 entries', 400);
+      }
+      const created: DownloadTaskItem[] = [];
+      const results = body.torrents.map((raw, idx) => {
+        const entry = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+        const filename = typeof entry.filename === 'string' ? entry.filename.trim() : `upload-${idx + 1}.torrent`;
+        const b64 = typeof entry.contentBase64 === 'string' ? entry.contentBase64.trim() : '';
+        if (!b64) {
+          return { index: idx, filename, ok: false, error: '缺少种子文件内容', errorCode: 'INVALID_TORRENT_FILE' };
+        }
+        const task: DownloadTaskItem = {
+          id: `${this.providerId}-torrent-${Date.now()}-${idx}`,
+          name: filename.replace(/\.torrent$/i, '') || `torrent-${idx + 1}`,
+          sourceUri: '',
+          sizeText: '820 MiB',
+          downloadedSizeText: '0 B',
+          downloadSpeedText: '18.2 MiB/s',
+          uploadSpeedText: '0.8 MiB/s',
+          etaText: '种子文件已提交 · 正在连接节点',
+          percent: 5,
+          serverConfirmedCompleted: false,
+          status: 'transferring',
+          category: 'downloading',
+          savePath: String(body.savePath || this.directories[0]),
+          peersText: '6 个节点',
+        };
+        this.tasks.unshift(task);
+        created.push(task);
+        return { index: idx, filename, ok: true, task };
+      });
+      return jsonResponse({
+        ok: true,
+        createdCount: created.length,
+        failedCount: results.length - created.length,
+        tasks: created,
+        results,
+      });
+    }
+    if (p === '/api/tasks/bulk-action' && req.method === 'POST') {
+      const body = req.bodyJson<{ taskIds?: unknown; action?: string }>();
+      if (body.action !== 'pause' && body.action !== 'resume') {
+        return errorResponse('bulk action must be pause or resume', 400);
+      }
+      if (!Array.isArray(body.taskIds) || body.taskIds.length === 0 || body.taskIds.length > 50) {
+        return errorResponse('taskIds must contain 1..50 entries', 400);
+      }
+      const updatedTasks: DownloadTaskItem[] = [];
+      const results = body.taskIds.map((rawId) => {
+        const tid = typeof rawId === 'string' ? rawId : '';
+        const found = this.tasks.find((t) => t.id === tid);
+        if (!found) {
+          return { taskId: tid, ok: false, error: '下载任务不存在', errorCode: 'TASK_NOT_FOUND' };
+        }
+        const next: DownloadTaskItem =
+          body.action === 'pause'
+            ? { ...found, status: 'paused', category: 'stopped', downloadSpeedText: '0 B/s', etaText: '已暂停' }
+            : { ...found, status: 'transferring', category: 'downloading', downloadSpeedText: '31.2 MiB/s', etaText: '下载恢复中' };
+        this.tasks = this.tasks.map((t) => (t.id === tid ? next : t));
+        updatedTasks.push(next);
+        return { taskId: tid, ok: true, task: next };
+      });
+      return jsonResponse({
+        ok: true,
+        action: body.action,
+        succeededCount: updatedTasks.length,
+        failedCount: results.length - updatedTasks.length,
+        tasks: updatedTasks,
+        results,
       });
     }
     if (p === '/api/tasks' && req.method === 'POST') {
