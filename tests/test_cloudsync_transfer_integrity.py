@@ -592,18 +592,22 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
         import http.server
         import threading
 
-        cloud_bytes = b"older-cloud-notes-v1"
-        cloud_sha1 = hashlib.sha1(cloud_bytes).hexdigest()
+        cloud_bytes_v1 = b"older-cloud-notes-v1"
+        cloud_sha1_v1 = hashlib.sha1(cloud_bytes_v1).hexdigest()
+        cloud_bytes_v2 = b"updated-cloud-notes-v2-different-payload"
+        cloud_sha1_v2 = hashlib.sha1(cloud_bytes_v2).hexdigest()
+        active_cloud = {"bytes": cloud_bytes_v1, "sha1": cloud_sha1_v1}
         local_edited = b"locally-edited-nas-notes-v2"
         dl_hits: list[str] = []
 
         class _TransferHandler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 dl_hits.append(self.path)
+                payload = active_cloud["bytes"]
                 self.send_response(200)
-                self.send_header("Content-Length", str(len(cloud_bytes)))
+                self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(cloud_bytes)
+                self.wfile.write(payload)
 
             def log_message(self, _fmt: str, *_args) -> None:
                 pass
@@ -615,6 +619,8 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
         dl_url = f"http://127.0.0.1:{port}/download/notes.txt"
         try:
             for provider in ("115sync", "aliyundrivesync"):
+                active_cloud["bytes"] = cloud_bytes_v1
+                active_cloud["sha1"] = cloud_sha1_v1
                 with self.subTest(provider=provider), tempfile.TemporaryDirectory() as temp:
                     root = Path(temp)
                     if provider == "115sync":
@@ -640,6 +646,8 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                         guard: cloud.TransferIoGuard,
                         part_factory,
                     ) -> dict:
+                        cur_bytes = active_cloud["bytes"]
+                        cur_sha1 = active_cloud["sha1"]
                         state_factory = lambda k: state_dir / f"{k}.json"
                         if provider == "115sync":
                             with (
@@ -653,15 +661,15 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                                             "fc": "1",
                                             "fid": "fid-notes",
                                             "pc": "pc-notes",
-                                            "fs": len(cloud_bytes),
-                                            "sha1": cloud_sha1,
+                                            "fs": len(cur_bytes),
+                                            "sha1": cur_sha1,
                                         }
                                     ],
                                 ),
                                 patch.object(
                                     adapter,
                                     "_request_115",
-                                    return_value=({}, {"fid-notes": {"url": dl_url, "sha1": cloud_sha1}}),
+                                    return_value=({}, {"fid-notes": {"url": dl_url, "sha1": cur_sha1}}),
                                 ),
                             ):
                                 return adapter.execute_download(
@@ -688,9 +696,9 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                                                 "name": "notes.txt",
                                                 "type": "file",
                                                 "file_id": "fid-notes",
-                                                "size": len(cloud_bytes),
+                                                "size": len(cur_bytes),
                                                 "content_hash_name": "sha1",
-                                                "content_hash": cloud_sha1,
+                                                "content_hash": cur_sha1,
                                             }
                                         ]
                                     }
@@ -738,16 +746,44 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     self.assertTrue(res_keep["completed"])
                     self.assertEqual(res_keep.get("conflictCount"), 1)
                     self.assertEqual((d_keep / "notes.txt").read_bytes(), local_edited)
-                    self.assertEqual((d_keep / "notes.conflict.txt").read_bytes(), cloud_bytes)
+                    self.assertEqual((d_keep / "notes.conflict.txt").read_bytes(), cloud_bytes_v1)
                     self.assertFalse(orphan_part.exists())
                     self.assertEqual(list(d_keep.glob("*.part")), [])
 
-                    # Second keep_both run produces collision-free notes.conflict-2.txt
-                    res_keep2 = run_adapter(
+                    # Second keep_both run with unchanged remote content reuses notes.conflict.txt without extra copies
+                    hits_before_reuse = len(dl_hits)
+                    res_keep_reuse = run_adapter(
                         d_keep, s_keep, conflict_policy="keep_both", guard=cloud.TransferIoGuard(), part_factory=part_factory
                     )
-                    self.assertEqual(res_keep2.get("conflictCount"), 1)
-                    self.assertEqual((d_keep / "notes.conflict-2.txt").read_bytes(), cloud_bytes)
+                    self.assertTrue(res_keep_reuse["completed"])
+                    self.assertNotIn("conflictCount", res_keep_reuse)
+                    self.assertEqual(len(dl_hits), hits_before_reuse)
+                    self.assertFalse((d_keep / "notes.conflict-2.txt").exists())
+
+                    # Third keep_both run when remote content changes creates collision-free notes.conflict-2.txt
+                    active_cloud["bytes"] = cloud_bytes_v2
+                    active_cloud["sha1"] = cloud_sha1_v2
+                    res_keep_changed = run_adapter(
+                        d_keep, s_keep, conflict_policy="keep_both", guard=cloud.TransferIoGuard(), part_factory=part_factory
+                    )
+                    self.assertTrue(res_keep_changed["completed"])
+                    self.assertEqual(res_keep_changed.get("conflictCount"), 1)
+                    self.assertEqual((d_keep / "notes.txt").read_bytes(), local_edited)
+                    self.assertEqual((d_keep / "notes.conflict.txt").read_bytes(), cloud_bytes_v1)
+                    self.assertEqual((d_keep / "notes.conflict-2.txt").read_bytes(), cloud_bytes_v2)
+
+                    # Fourth keep_both run with unchanged v2 reuses notes.conflict-2.txt without creating -3
+                    hits_before_reuse_v2 = len(dl_hits)
+                    res_keep_reuse_v2 = run_adapter(
+                        d_keep, s_keep, conflict_policy="keep_both", guard=cloud.TransferIoGuard(), part_factory=part_factory
+                    )
+                    self.assertTrue(res_keep_reuse_v2["completed"])
+                    self.assertNotIn("conflictCount", res_keep_reuse_v2)
+                    self.assertEqual(len(dl_hits), hits_before_reuse_v2)
+                    self.assertFalse((d_keep / "notes.conflict-3.txt").exists())
+
+                    active_cloud["bytes"] = cloud_bytes_v1
+                    active_cloud["sha1"] = cloud_sha1_v1
 
                     # 2. skip leaves local file untouched, removes stale .part, and does not download
                     d_skip, s_skip = root / "skip_nas", root / "skip_state"
@@ -776,13 +812,123 @@ class CloudSyncTransferIntegrityTest(unittest.TestCase):
                     )
                     self.assertTrue(res_ov["completed"])
                     self.assertNotIn("conflictCount", res_ov)
-                    self.assertEqual((d_ov / "notes.txt").read_bytes(), cloud_bytes)
+                    self.assertEqual((d_ov / "notes.txt").read_bytes(), cloud_bytes_v1)
                     self.assertFalse((d_ov / "notes.conflict.txt").exists())
                     self.assertEqual(list(d_ov.glob("*.part")), [])
         finally:
             srv.shutdown()
             srv.server_close()
             srv_thread.join(timeout=3)
+
+    def test_conflict_copy_fallback_handles_short_writes_and_preserves_part_on_failure(self):
+        import errno
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            dest = root / "notes.txt"
+            dest.write_bytes(b"local-content")
+            payload = b"abcdefghijklmnopqrstuvwxyz0123456789-conflict-payload"
+            digest = hashlib.sha1(payload).hexdigest()
+            guard = cloud.TransferIoGuard()
+            real_os_write = os.write
+
+            # 1. Hardlink unsupported + normal POSIX short writes completes full copy and removes .part
+            part_short = root / ".short.part"
+            part_short.write_bytes(payload)
+            write_calls = 0
+
+            def short_write(fd: int, data) -> int:
+                nonlocal write_calls
+                write_calls += 1
+                chunk = bytes(data)[:5]
+                return real_os_write(fd, chunk)
+
+            with (
+                patch.object(cloud.os, "link", side_effect=OSError(errno.EOPNOTSUPP, "hardlink unsupported")),
+                patch.object(cloud.os, "write", side_effect=short_write),
+            ):
+                self.assertTrue(
+                    guard.verify_and_commit_part(
+                        part_short,
+                        dest,
+                        expected_size=len(payload),
+                        expected_sha1_lower=digest,
+                        conflict_policy="keep_both",
+                    )
+                )
+            self.assertGreater(write_calls, 1)
+            self.assertEqual(guard.last_commit_result, ("conflict_kept_both", root / "notes.conflict.txt"))
+            self.assertEqual((root / "notes.conflict.txt").read_bytes(), payload)
+            self.assertFalse(part_short.exists())
+
+            # 2. Publish-time reuse (even when caller has no pre-listing SHA-1) claims existing matching copy
+            part_same = root / ".same.part"
+            part_same.write_bytes(payload)
+            self.assertTrue(
+                guard.verify_and_commit_part(
+                    part_same,
+                    dest,
+                    expected_size=len(payload),
+                    expected_sha1_lower="",
+                    conflict_policy="keep_both",
+                )
+            )
+            self.assertEqual(guard.last_commit_result, ("unchanged", root / "notes.conflict.txt"))
+            self.assertFalse(part_same.exists())
+            self.assertFalse((root / "notes.conflict-2.txt").exists())
+
+            # 3. Zero-byte write / write failure cleans up incomplete candidate and preserves verified .part
+            payload_v2 = b"new-cloud-payload-for-failure-test"
+            digest_v2 = hashlib.sha1(payload_v2).hexdigest()
+            part_fail = root / ".fail.part"
+            part_fail.write_bytes(payload_v2)
+
+            def zero_after_first(fd: int, data) -> int:
+                if len(data) == len(payload_v2):
+                    return real_os_write(fd, bytes(data)[:4])
+                return 0
+
+            with (
+                patch.object(cloud.os, "link", side_effect=OSError(errno.EOPNOTSUPP, "hardlink unsupported")),
+                patch.object(cloud.os, "write", side_effect=zero_after_first),
+                self.assertRaises(OSError),
+            ):
+                guard.verify_and_commit_part(
+                    part_fail,
+                    dest,
+                    expected_size=len(payload_v2),
+                    expected_sha1_lower=digest_v2,
+                    conflict_policy="keep_both",
+                )
+            self.assertTrue(part_fail.exists())
+            self.assertEqual(part_fail.read_bytes(), payload_v2)
+            self.assertFalse((root / "notes.conflict-2.txt").exists())
+
+            # 4. Length mismatch cleans up incomplete candidate and preserves verified .part
+            real_fstat = os.fstat
+            part_fd_ino = part_fail.stat().st_ino
+
+            def truncated_fstat(fd: int):
+                st = real_fstat(fd)
+                if st.st_ino != part_fd_ino and st.st_size == len(payload_v2):
+                    return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, len(payload_v2) - 1, st.st_atime, st.st_mtime, st.st_ctime))
+                return st
+
+            with (
+                patch.object(cloud.os, "link", side_effect=OSError(errno.EOPNOTSUPP, "hardlink unsupported")),
+                patch.object(cloud.os, "fstat", side_effect=truncated_fstat),
+                self.assertRaises(OSError),
+            ):
+                guard.verify_and_commit_part(
+                    part_fail,
+                    dest,
+                    expected_size=len(payload_v2),
+                    expected_sha1_lower=digest_v2,
+                    conflict_policy="keep_both",
+                )
+            self.assertTrue(part_fail.exists())
+            self.assertEqual(part_fail.read_bytes(), payload_v2)
+            self.assertFalse((root / "notes.conflict-2.txt").exists())
 
     def test_backend_job_orphan_partial_unrecords_partial_artifacts_and_reports_conflict_count(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -218,16 +218,24 @@ def _append_bounded_private_bytes(
                 "云同步状态元数据序列化体积超出安全读写上限",
                 int(HTTPStatus.BAD_REQUEST),
             )
-        written = 0
-        while written < len(to_write):
-            n = os.write(fd, to_write[written:])
-            if n <= 0:
-                raise OSError("short write while appending private journal file")
-            written += n
+        _write_all_fd(fd, to_write, context="appending private journal file")
         os.fsync(fd)
         return int(fst.st_size + len(to_write))
     finally:
         os.close(fd)
+
+
+def _write_all_fd(fd: int, data: bytes | bytearray | memoryview, *, context: str = "file descriptor") -> int:
+    """Write all bytes in `data` to `fd`, retrying on short writes and failing on zero-byte writes."""
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError(f"short write while {context}")
+        written += n
+    return written
 
 
 def _apply_ledger_journal_op(
@@ -611,6 +619,76 @@ def _build_conflict_candidate(dest_file: Path, attempt: int) -> Path:
     return dest_file.parent / name
 
 
+def _candidate_matches_verified(
+    candidate: Path,
+    *,
+    expected_size: int,
+    verified_sha1_lower: str,
+    is_live: Callable[[], bool] | None = None,
+) -> bool:
+    """Check without following symlinks whether an existing conflict candidate matches size and SHA-1."""
+    if not verified_sha1_lower:
+        return False
+    try:
+        lst = os.lstat(candidate)
+    except OSError:
+        return False
+    if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+        return False
+    if int(lst.st_size) != int(expected_size):
+        return False
+    try:
+        with _open_regular_file_rb(candidate) as existing:
+            fst = os.fstat(existing.fileno())
+            if int(fst.st_ino) != int(lst.st_ino) or int(fst.st_size) != int(expected_size):
+                return False
+            hasher = hashlib.sha1()
+            while True:
+                if is_live is not None and not is_live():
+                    return False
+                buf = existing.read(TRANSFER_CHUNK_BYTES)
+                if not buf:
+                    break
+                hasher.update(buf)
+            return hasher.hexdigest().lower() == verified_sha1_lower
+    except (OSError, SecurityBoundaryError):
+        return False
+
+
+def _find_matching_conflict_copy(
+    dest_file: Path,
+    *,
+    expected_size: int,
+    verified_sha1_lower: str,
+    is_live: Callable[[], bool] | None = None,
+) -> Path | None:
+    """Return an existing regular conflict sibling matching size & SHA-1, never following symlinks."""
+    if not verified_sha1_lower:
+        return None
+    for attempt in range(1, 1000):
+        if is_live is not None and not is_live():
+            return None
+        candidate = _build_conflict_candidate(dest_file, attempt)
+        try:
+            lst = os.lstat(candidate)
+        except FileNotFoundError:
+            break
+        except OSError:
+            continue
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+            continue
+        if int(lst.st_size) != int(expected_size):
+            continue
+        if _candidate_matches_verified(
+            candidate,
+            expected_size=expected_size,
+            verified_sha1_lower=verified_sha1_lower,
+            is_live=is_live,
+        ):
+            return candidate
+    return None
+
+
 def _apply_published_permissions_and_sync(
     fd: int,
     final_path: Path,
@@ -656,10 +734,13 @@ def _publish_conflict_copy(
     owner_ids: tuple[int, int] | None,
     *,
     provider_id: str = "",
-) -> Path:
+    verified_sha1_lower: str = "",
+    is_live: Callable[[], bool] | None = None,
+) -> tuple[Path, bool]:
     fd = part.fileno()
     os.fsync(fd)
     _require_same_file(os.lstat(part_path), verified)
+    expected_size = int(verified.st_size)
     no_hardlink_errnos = {
         errno.EPERM,
         errno.EXDEV,
@@ -680,6 +761,14 @@ def _publish_conflict_copy(
         try:
             os.link(part_path, candidate)
         except FileExistsError:
+            if _candidate_matches_verified(
+                candidate,
+                expected_size=expected_size,
+                verified_sha1_lower=verified_sha1_lower,
+                is_live=is_live,
+            ):
+                _safe_unlink_regular_file(part_path)
+                return candidate, True
             continue
         except OSError as exc:
             if exc.errno not in no_hardlink_errnos:
@@ -687,29 +776,50 @@ def _publish_conflict_copy(
             try:
                 cfd = os.open(candidate, excl_flags, 0o600)
             except FileExistsError:
+                if _candidate_matches_verified(
+                    candidate,
+                    expected_size=expected_size,
+                    verified_sha1_lower=verified_sha1_lower,
+                    is_live=is_live,
+                ):
+                    _safe_unlink_regular_file(part_path)
+                    return candidate, True
                 continue
             try:
                 part.seek(0)
+                copied_bytes = 0
                 while True:
                     chunk = part.read(TRANSFER_CHUNK_BYTES)
                     if not chunk:
                         break
-                    os.write(cfd, chunk)
+                    copied_bytes += _write_all_fd(cfd, chunk, context="writing conflict copy")
+                _require_same_file(os.fstat(fd), verified)
+                if copied_bytes != expected_size:
+                    raise OSError(
+                        f"conflict copy byte count mismatch ({copied_bytes}/{expected_size} B)"
+                    )
                 os.fsync(cfd)
+                written_size = int(os.fstat(cfd).st_size)
+                if written_size != expected_size:
+                    raise OSError(
+                        f"conflict copy persisted size mismatch ({written_size}/{expected_size} B)"
+                    )
                 _apply_published_permissions_and_sync(cfd, candidate, owner_ids, provider_id=provider_id)
             except Exception:
-                os.close(cfd)
                 try:
-                    _safe_unlink_regular_file(candidate)
-                except OSError:
-                    pass
+                    os.close(cfd)
+                finally:
+                    try:
+                        _safe_unlink_regular_file(candidate)
+                    except OSError:
+                        pass
                 raise
             os.close(cfd)
             _safe_unlink_regular_file(part_path)
-            return candidate
+            return candidate, False
         _apply_published_permissions_and_sync(fd, candidate, owner_ids, provider_id=provider_id)
         _safe_unlink_regular_file(part_path)
-        return candidate
+        return candidate, False
     raise CloudProviderError("local_file_changed", "无法为冲突文件分配唯一副本名称")
 
 
@@ -740,15 +850,26 @@ def _publish_download(
                 _safe_unlink_regular_file(part_path)
                 return ("skipped", dest_file)
             if conflict_policy == "keep_both":
-                conflict_path = _publish_conflict_copy(
+                reused_conflict = _find_matching_conflict_copy(
+                    dest_file,
+                    expected_size=int(verified.st_size),
+                    verified_sha1_lower=verified_sha1_lower,
+                    is_live=is_live,
+                )
+                if reused_conflict is not None:
+                    _safe_unlink_regular_file(part_path)
+                    return ("unchanged", reused_conflict)
+                conflict_path, reused = _publish_conflict_copy(
                     part,
                     part_path,
                     dest_file,
                     verified,
                     owner_ids,
                     provider_id=provider_id,
+                    verified_sha1_lower=verified_sha1_lower,
+                    is_live=is_live,
                 )
-                return ("conflict_kept_both", conflict_path)
+                return ("unchanged" if reused else "conflict_kept_both", conflict_path)
     # Verify and publish while the part is still private; only the complete file
     # acquires the owner's public download mode. Own chmod/chown no longer alter
     # ctime before the last integrity check.
@@ -3729,6 +3850,52 @@ class Open115TransferAdapter:
                     if not dl_ledger_state.remove_completed(rel_posix):
                         return {"aborted": True, "offsetBytes": global_cursor}
 
+                if effective_conflict_policy == "keep_both":
+                    dest_lstat_kb_115: os.stat_result | None = None
+                    try:
+                        dest_lstat_kb_115 = os.lstat(dest_file)
+                    except FileNotFoundError:
+                        dest_lstat_kb_115 = None
+                    if dest_lstat_kb_115 is not None:
+                        if stat.S_ISLNK(dest_lstat_kb_115.st_mode):
+                            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
+                        if stat.S_ISREG(dest_lstat_kb_115.st_mode):
+                            conflict_sha1_115 = (
+                                entry_sha1
+                                if re.fullmatch(r"[0-9a-f]{40}", entry_sha1) is not None
+                                else (
+                                    rec_sha1_115
+                                    if isinstance(done_rec, dict)
+                                    and str(done_rec.get("fileId") or "") == entry_fid
+                                    and int(done_rec.get("size", -1)) == f_size
+                                    and re.fullmatch(r"[0-9a-f]{40}", rec_sha1_115) is not None
+                                    else ""
+                                )
+                            )
+                            if conflict_sha1_115:
+                                matched_conflict_115 = _find_matching_conflict_copy(
+                                    dest_file,
+                                    expected_size=f_size,
+                                    verified_sha1_lower=conflict_sha1_115,
+                                    is_live=guard.is_live,
+                                )
+                                if not guard.is_live():
+                                    return {"aborted": True, "offsetBytes": global_cursor}
+                                if matched_conflict_115 is not None:
+                                    if not guard.discard_partial_file(partial_file_factory(rel_posix)):
+                                        return {"aborted": True, "offsetBytes": global_cursor}
+                                    if rel_posix in partial_files:
+                                        partial_files.pop(rel_posix, None)
+                                        if not dl_ledger_state.flush_header_if_changed():
+                                            return {"aborted": True, "offsetBytes": global_cursor}
+                                    global_cursor += f_size
+                                    pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
+                                    if pct_done != last_skip_pct:
+                                        last_skip_pct = pct_done
+                                        if not progress_callback(pct_done, global_cursor, False):
+                                            return {"aborted": True, "offsetBytes": global_cursor}
+                                    continue
+
                 if effective_conflict_policy == "skip":
                     dest_lstat_115: os.stat_result | None = None
                     try:
@@ -4701,6 +4868,52 @@ class AliyunDriveOpenTransferAdapter:
                 if rel_posix in completed_files:
                     if not ali_dl_ledger.remove_completed(rel_posix):
                         return {"aborted": True, "offsetBytes": global_cursor}
+
+                if effective_conflict_policy == "keep_both":
+                    dest_lstat_kb_ali: os.stat_result | None = None
+                    try:
+                        dest_lstat_kb_ali = os.lstat(dest_file)
+                    except FileNotFoundError:
+                        dest_lstat_kb_ali = None
+                    if dest_lstat_kb_ali is not None:
+                        if stat.S_ISLNK(dest_lstat_kb_ali.st_mode):
+                            raise SecurityBoundaryError("SYMLINK_FORBIDDEN", "目标文件被替换为非法符号链接")
+                        if stat.S_ISREG(dest_lstat_kb_ali.st_mode):
+                            conflict_sha1_ali = (
+                                entry_sha1
+                                if re.fullmatch(r"[0-9a-f]{40}", entry_sha1) is not None
+                                else (
+                                    rec_sha1_ali
+                                    if isinstance(done_rec, dict)
+                                    and str(done_rec.get("fileId") or "") == entry_fid
+                                    and int(done_rec.get("size", -1)) == f_size
+                                    and re.fullmatch(r"[0-9a-f]{40}", rec_sha1_ali) is not None
+                                    else ""
+                                )
+                            )
+                            if conflict_sha1_ali:
+                                matched_conflict_ali = _find_matching_conflict_copy(
+                                    dest_file,
+                                    expected_size=f_size,
+                                    verified_sha1_lower=conflict_sha1_ali,
+                                    is_live=guard.is_live,
+                                )
+                                if not guard.is_live():
+                                    return {"aborted": True, "offsetBytes": global_cursor}
+                                if matched_conflict_ali is not None:
+                                    if not guard.discard_partial_file(partial_file_factory(rel_posix)):
+                                        return {"aborted": True, "offsetBytes": global_cursor}
+                                    if rel_posix in partial_files:
+                                        partial_files.pop(rel_posix, None)
+                                        if not ali_dl_ledger.flush_header_if_changed():
+                                            return {"aborted": True, "offsetBytes": global_cursor}
+                                    global_cursor += f_size
+                                    pct_done = min(99, int(global_cursor * 100 // max(1, total_bytes)))
+                                    if pct_done != last_skip_pct:
+                                        last_skip_pct = pct_done
+                                        if not progress_callback(pct_done, global_cursor, False):
+                                            return {"aborted": True, "offsetBytes": global_cursor}
+                                    continue
 
                 if effective_conflict_policy == "skip":
                     dest_lstat_ali: os.stat_result | None = None
