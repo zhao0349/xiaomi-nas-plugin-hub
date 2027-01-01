@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AdaptivePicker } from '../../components/AdaptivePicker';
 import { HyperGlassModal } from '../../components/HyperGlassModal';
 import { focusIfLost, hasOpenTransientModalLayer } from '../../components/useModalKeyboardFocus';
@@ -118,17 +118,36 @@ function FailedRow({ item, showRecoveryGuidance = true }: { item: MiCloudFailedI
   </>;
 }
 
-export function FailedItemsModal({ task, onClose, onSubmitted, onLocateTask, triggerElementId }: {
+export function FailedItemsModal({
+  task,
+  onClose,
+  onSubmitted,
+  onLocateTask,
+  triggerElementId,
+  initialSnapshot,
+  initialDefaultAction = '',
+  initialOverrides,
+}: {
   task: MiCloudTaskSummary;
   onClose: () => void;
   onSubmitted: (message: string) => void;
   onLocateTask?: () => void;
   triggerElementId?: string;
+  initialSnapshot?: FailedResponse;
+  initialDefaultAction?: MiCloudRebuildDecision | '';
+  initialOverrides?: ReadonlyMap<string, MiCloudRebuildDecision>;
 }) {
+  const conflictErrorIdPrefix = useId();
   const [offset, setOffset] = useState(0);
-  const [knownConflicts, setKnownConflicts] = useState<Map<string, MiCloudFailedItem>>(() => new Map());
-  const [loading, setLoading] = useState(true);
-  const [snapshot, setSnapshot] = useState<FailedResponse | null>(null);
+  const [knownConflicts, setKnownConflicts] = useState<Map<string, MiCloudFailedItem>>(() => {
+    const initial = new Map<string, MiCloudFailedItem>();
+    for (const item of initialSnapshot?.items ?? []) {
+      if (isRebuildConflict(item)) initial.set(item.itemId, item);
+    }
+    return initial;
+  });
+  const [loading, setLoading] = useState(() => !initialSnapshot);
+  const [snapshot, setSnapshot] = useState<FailedResponse | null>(() => initialSnapshot ?? null);
   const [error, setError] = useState('');
   const [errorSeq, setErrorSeq] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -136,8 +155,10 @@ export function FailedItemsModal({ task, onClose, onSubmitted, onLocateTask, tri
   const clearButtonRef = useRef<HTMLButtonElement | null>(null);
   const clearCancelButtonRef = useRef<HTMLButtonElement | null>(null);
   const request = useRef(false);
-  const [defaultAction, setDefaultAction] = useState<MiCloudRebuildDecision | ''>('');
-  const [overrides, setOverrides] = useState<Map<string, MiCloudRebuildDecision>>(() => new Map());
+  const [defaultAction, setDefaultAction] = useState<MiCloudRebuildDecision | ''>(initialDefaultAction);
+  const [overrides, setOverrides] = useState<Map<string, MiCloudRebuildDecision>>(
+    () => new Map(initialOverrides),
+  );
 
   function showError(message: string) {
     setError(message);
@@ -341,7 +362,7 @@ export function FailedItemsModal({ task, onClose, onSubmitted, onLocateTask, tri
           {task.runtimeState !== 'idle' && <p className="mcb-field-hint">任务正在执行或排队，完成后可处理失败项。</p>}
           {task.rebuildPending && <p className="mcb-field-hint">请先继续并完成初次重建，再处理冲突或重试普通失败项。</p>}
           {conflictCount > 0 && <section className="mcb-form-stack">
-            <strong>重建冲突项（{conflictCount}）</strong>
+            <h3 className="mcb-section-heading">重建冲突项（{conflictCount}）</h3>
             <p className="mcb-field-hint">覆盖为云端版本前会备份旧文件；保留本地不会改写原文件；保留两者会另存云端副本。</p>
             <AdaptivePicker variant="dual-line" sheetTitle="批量处理全部重建冲突项" ariaLabel="批量处理全部重建冲突项"
               testId="mcb-rebuild-bulk-choice" value={defaultAction} disabled={conflictDisabled}
@@ -353,31 +374,39 @@ export function FailedItemsModal({ task, onClose, onSubmitted, onLocateTask, tri
               <p className="mcb-field-hint">当前页显示 {conflicts.length} / {conflictCount} 项，可翻页设置更多单项例外。</p>
             )}
             <div className="mcb-failed-list">
-              {conflicts.map(item => (
-                <div key={item.itemId} className="mcb-failed-row" data-testid="mcb-rebuild-conflict-row">
-                  <FailedRow item={item} showRecoveryGuidance={false} />
-                  {item.anchorItemId && <span className="mcb-field-hint">
-                    关联主文件：{knownConflicts.get(item.anchorItemId)?.relPath || item.anchorItemId}。若主文件也有冲突，两项须采用相同方式。
-                  </span>}
-                  {!!item.dependsOnItemIds?.length && <span className="mcb-field-hint">
-                    选择「覆盖为云端版本」或「保留两者」时，请先处理仍有冲突的关联附件，或在本次一并选择。关联附件：
-                    {item.dependsOnItemIds.map(id => knownConflicts.get(id)?.relPath || id).join('、')}。
-                  </span>}
-                  <AdaptivePicker variant="dual-line" sheetTitle="单项冲突处理方式"
-                    ariaLabel={`${item.relPath || item.fileName} 的处理方式`} testId={`mcb-rebuild-choice-${item.itemId}`}
-                    value={overrides.get(item.itemId) ?? ''} disabled={conflictDisabled}
-                    options={[{ value: '' as const, label: defaultAction ? '使用批量选择' : '暂不处理' },
-                      ...CHOICES.filter(choice => allowedChoices(item).includes(choice.value))]}
-                    onChange={value => setOverrides(previous => {
-                      const next = new Map(previous);
-                      if (value) next.set(item.itemId, value);
-                      else next.delete(item.itemId);
-                      return next;
-                    })} />
-                  {defaultAction && !allowedChoices(item).includes(overrides.get(item.itemId) || defaultAction)
-                    ? <p className="mcb-field-error">此项不支持当前批量选择，请指定单项处理方式。</p> : null}
-                </div>
-              ))}
+              {conflicts.map((item, index) => {
+                const isRowInvalid = Boolean(
+                  defaultAction && !allowedChoices(item).includes(overrides.get(item.itemId) || defaultAction),
+                );
+                const rowErrorId = `${conflictErrorIdPrefix}-conflict-error-${index}`;
+                return (
+                  <div key={item.itemId} className="mcb-failed-row" data-testid="mcb-rebuild-conflict-row">
+                    <FailedRow item={item} showRecoveryGuidance={false} />
+                    {item.anchorItemId && <span className="mcb-field-hint">
+                      关联主文件：{knownConflicts.get(item.anchorItemId)?.relPath || item.anchorItemId}。若主文件也有冲突，两项须采用相同方式。
+                    </span>}
+                    {!!item.dependsOnItemIds?.length && <span className="mcb-field-hint">
+                      选择「覆盖为云端版本」或「保留两者」时，请先处理仍有冲突的关联附件，或在本次一并选择。关联附件：
+                      {item.dependsOnItemIds.map(id => knownConflicts.get(id)?.relPath || id).join('、')}。
+                    </span>}
+                    <AdaptivePicker variant="dual-line" sheetTitle="单项冲突处理方式"
+                      ariaLabel={`${item.relPath || item.fileName} 的处理方式`} testId={`mcb-rebuild-choice-${item.itemId}`}
+                      aria-invalid={isRowInvalid || undefined}
+                      aria-describedby={isRowInvalid ? rowErrorId : undefined}
+                      value={overrides.get(item.itemId) ?? ''} disabled={conflictDisabled}
+                      options={[{ value: '' as const, label: defaultAction ? '使用批量选择' : '暂不处理' },
+                        ...CHOICES.filter(choice => allowedChoices(item).includes(choice.value))]}
+                      onChange={value => setOverrides(previous => {
+                        const next = new Map(previous);
+                        if (value) next.set(item.itemId, value);
+                        else next.delete(item.itemId);
+                        return next;
+                      })} />
+                    {isRowInvalid
+                      ? <p id={rowErrorId} className="mcb-field-error">此项不支持当前批量选择，请指定单项处理方式。</p> : null}
+                  </div>
+                );
+              })}
             </div>
             {overrides.size > 0 && <p className="mcb-field-hint">已选择 {overrides.size} 个单项处理方式（含其他页）。</p>}
             {defaultAction && !requestBody && <p role="alert" className="mcb-field-error">
@@ -387,7 +416,7 @@ export function FailedItemsModal({ task, onClose, onSubmitted, onLocateTask, tri
           </section>}
           {ordinaryCount > 0 && (
             <section className="mcb-form-stack">
-              <strong>普通同步失败项（{ordinaryCount}）</strong>
+              <h3 className="mcb-section-heading">普通同步失败项（{ordinaryCount}）</h3>
               {ordinary.length < ordinaryCount && <p className="mcb-field-hint">当前页显示 {ordinary.length} / {ordinaryCount} 项。</p>}
               <div className="mcb-failed-list">
                 {ordinary.map(item => <div key={item.itemId} className="mcb-failed-row"><FailedRow item={item} /></div>)}
