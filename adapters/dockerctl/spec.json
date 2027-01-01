@@ -32,6 +32,42 @@
   "nginx": "xiaomi-dockerctl.conf",
   "healthPath": "/healthz",
   "firstPartySocketBridge": true,
+  "bridge": {
+    "socketPath": "/run/xiaomi-dockerctl/http.sock",
+    "sessionHeader": "X-Dockerctl-Session",
+    "sessionCookie": "xiaomi_dockerctl_session",
+    "projectionKey": "xmhubdockerctl",
+    "projectionId": 11102,
+    "routeMaxBodyBytes": {
+      "/api/compose/up": 262144
+    },
+    "routeTimeouts": {
+      "/api/images/pull": 75,
+      "/api/compose/up": 75,
+      "/api/containers/upgrade": 75,
+      "/api/containers/upgrade/recover": 75
+    }
+  },
+  "lifecycle": {
+    "bootRestoreBefore": true,
+    "cleanTargets": {
+      "config": [
+        "/data/backup/plugins/dockerctl/state"
+      ],
+      "all": [
+        "/data/backup/plugins/dockerctl/compose",
+        "/data/plugin/dockerctl/bin"
+      ]
+    },
+    "watermarkResetScope": "config"
+  },
+  "diagnostics": {
+    "unit": "xiaomi-dockerctl.service",
+    "persistentLog": true
+  },
+  "logging": {
+    "persistent": true
+  },
   "registry": {
     "icon": "/icon/dockerctl.icon?v=1.0.4",
     "progress": "100",

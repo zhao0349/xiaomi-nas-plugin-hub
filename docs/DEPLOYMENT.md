@@ -45,7 +45,7 @@ Hub 安装包的外层签名覆盖安装器、Hub 运行时以及随包的市场
 
 早期联合 Release 及历史单插件 Release 中的签名附件仍可从对应标签获取；精简发版流程后，市场会统一根据在线签名清单中各插件记录的标签按需拉取安装。
 
-当新版 Hub 依赖某款第一方插件同步更新时，应先发布对应插件并核对公开签名清单已生效后再发布 Hub，以确保 Hub 安装包随带的清单同步包含新版插件；若同一源码提交附带 `docs/releases/<标签>.md`（如 `v1.6.1.md`、`sdk-v1.6.0.md` 或 `plugin-nvr-v0.1.2.md`），发行流程会自动将其附入对应 Release 的版本说明中。
+当新版 Hub 依赖某款第一方插件同步更新时，应先发布对应插件并核对公开签名清单已生效后再发布 Hub，以确保 Hub 安装包随带的清单同步包含新版插件；若同一源码提交附带 `docs/releases/<标签>.md`（如 [`v1.6.1.md`](releases/v1.6.1.md)、[`sdk-v1.6.1.md`](releases/sdk-v1.6.1.md) 或 [`plugin-nvr-v0.1.2.md`](releases/plugin-nvr-v0.1.2.md)），发行流程会自动将其附入对应 Release 的版本说明中。
 
 所有正式发行均通过 GitHub 的 **Actions → Release → Run workflow**（选择 `main`）统一完成。默认以演练模式运行，使用临时密钥构建并校验对应产物（可从运行详情页下载试跑产出）；勾选 `publish` 后才执行正式发布，调用受保护 `release` 环境内的 `XMHUB_RELEASE_SIGNING_KEY` 完成签名，并在公开附件后立即匿名回读校验。[Actions 发版工作流](../.github/workflows/release.yml)
 
@@ -57,6 +57,21 @@ Hub 安装包的外层签名覆盖安装器、Hub 运行时以及随包的市场
 GitHub Release 页面会列出各上传附件的 SHA-256 摘要，并自动为对应标签生成仓库源码归档；镜像用户也可从发行说明中的源码链接取得对应版本的前端、插件、Windows 伴侣源码、依赖锁文件、构建脚本与补丁。各组件固定上游源码、重建及重链接说明均随附于组件文档中，正式发布前请务必以接收者身份核实链接和匿名下载权限。[授权范围](../COPYING.md) · [组件再分发说明](UPSTREAMS.md)
 
 勾选 `publish` 正式构建出的安装包（`xmhub-bootstrap.tar.gz`、第一方插件 `.mihub`、独立 SDK `.pyz` 与 Windows 伴侣便携 ZIP）还会由 GitHub Actions 签发 SLSA Build Provenance Attestation，并托管在仓库的 **Actions → Attestations** 页面中，不会向 Release 增加额外附件（演练运行、纯复用旧附件及纯策略更新不签发新的构建证明）。NAS 端与安装脚本继续离线校验官方 P-256 分离签名；需要额外核验供应链构建出处时，可在装有 GitHub CLI 的电脑上执行 `gh attestation verify <文件> -R zhao0349/xiaomi-nas-plugin-hub`。
+
+#### SDK 与示例插件的发布顺序
+
+1. 将 SDK 的打包输入、脚手架模板、[可复用工作流](../.github/workflows/publish-extension.yml)和 `plugin_sdk/VERSION` 的递增一起合入 `main`。SDK 和 Hub 的版本独立。选择 `plugin-sdk` 先演练，检查版本查询和两个模板的 `init`、`check`，无需预先创建标签。
+2. 演练通过后在同一提交上执行正式发布。流程会核对远端 `sdk-vX.Y.Z` 标签指向当前提交，确认该标签下的工作流可复用，再公开并回读签名附件。若标签已指向其他提交，请递增版本，不能移动旧标签。
+3. 切换示例仓库前还要独立验证。以下命令在 Hub 仓库运行，以首个包含工作流的 SDK 1.6.2 为例，检查远端标签中的文件，下载并验签同版附件。版本输出必须与标签相同。
+
+   ```sh
+   git fetch --no-tags origin refs/tags/sdk-v1.6.2
+   git show FETCH_HEAD:.github/workflows/publish-extension.yml
+   python scripts/download_plugin_sdk.py 1.6.2 --output ../xmhub-plugin.pyz
+   python ../xmhub-plugin.pyz --version
+   ```
+
+4. 确认标签里的 `workflow_call` 接受 `sdk_version` 和 `PLUGIN_SOURCE_SIGNING_KEY`，再合入[便笺](https://github.com/zhao0349/xmhub-quicknote)和[录像容量计算器](https://github.com/zhao0349/xmhub-storage-calculator)的工作流改动。每个插件要用各自的软件源密钥和新插件版本[独立发布](EXTENSION_DEVELOPMENT.md#从-github-actions-发布单个插件)。此前请保留既有发布入口，SDK 1.6.1 仍支持手动打包和生成清单。
 
 ### 同步发行产物到 CNB 与动态加速源维护
 

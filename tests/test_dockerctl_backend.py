@@ -121,6 +121,17 @@ def _host_privilege_cli(state_dir: Path, *args: str, uid: int = 0) -> tuple[int,
 
 
 class DockerCtlBackendTest(unittest.TestCase):
+    def _make_backend(self, **kwargs: Any) -> DockerCtlBackend:
+        # Only the dedicated notification test supplies an active reporter.
+        reporter = kwargs.get("notification_reporter")
+        if reporter is None:
+            reporter = HubNotificationReporter("dockerctl", "Docker 控制台", enabled=False)
+            kwargs["notification_reporter"] = reporter
+        self.addCleanup(reporter.close, 2.0)
+        backend = DockerCtlBackend(**kwargs)
+        self.addCleanup(backend.close)
+        return backend
+
     def test_storage_topology_http_lifecycle_and_container_ownership(self) -> None:
         core_volume = "7" * 64
         volumes = {name: {"Name": name, "Driver": "local", "Scope": "local", "Mountpoint": "/vol/" + name,
@@ -170,7 +181,7 @@ class DockerCtlBackendTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            backend = DockerCtlBackend(state_dir=root / "state", compose_dir=root / "compose", pool_mount=root, cmd_runner=runner)
+            backend = self._make_backend(state_dir=root / "state", compose_dir=root / "compose", pool_mount=root, cmd_runner=runner)
             ui = root / "ui"
             ui.mkdir()
             (ui / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
@@ -289,7 +300,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, "Jellyfin server ready on 8096\n", ""
                 return 0, "", ""
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "dk-state",
                 compose_dir=root / "dk-compose",
                 pool_mount=pool_mount,
@@ -429,7 +440,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 1, "", f"Error response from daemon: get {vid}: no such volume"
                 return 0, "", ""
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "dk-state",
                 compose_dir=root / "dk-compose",
                 pool_mount=pool_mount,
@@ -450,10 +461,10 @@ class DockerCtlBackendTest(unittest.TestCase):
                     ("HOST_NAMESPACE_DENIED", "services:\n  app:\n    image: alpine\n    network_mode: host\n"),
                     ("DANGEROUS_CAPABILITY_DENIED", "services:\n  app:\n    image: alpine\n    cap_add:\n      - SYS_ADMIN\n"),
                     ("DANGEROUS_CAPABILITY_DENIED", "services:\n  app:\n    image: alpine\n    cap_add:\n      - CAP_NET_ADMIN\n"),
-                    ("COMPOSE_INTERPOLATION_DENIED", '{"services":{"app":{"image":"alpine","cap_add":["${PR30_MISSING:-SYS_ADMIN}"]}}}'),
+                    ("DANGEROUS_CAPABILITY_DENIED", '{"services":{"app":{"image":"alpine","cap_add":["${PR30_MISSING:-SYS_ADMIN}"]}}}'),
                     ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    cap_add:\n      - $PR30_MISSING\n"),
-                    ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    security_opt:\n      - '${OPT:-seccomp:unconfined}'\n"),
-                    ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    volumes:\n      - '/nas/pool0/u10001/data/${ESCAPE:-../../../etc}:/data'\n"),
+                    ("SECURITY_OPT_DOWNGRADE_DENIED", "services:\n  app:\n    image: alpine\n    security_opt:\n      - '${OPT:-seccomp:unconfined}'\n"),
+                    ("SYSTEM_MOUNT_DENIED", "services:\n  app:\n    image: alpine\n    volumes:\n      - '/nas/pool0/u10001/data/${ESCAPE:-../../../etc}:/data'\n"),
                     ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    environment:\n      - GATEWAY_PROXY_TOKEN\n"),
                     ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    environment:\n      GATEWAY_PROXY_TOKEN: null\n"),
                     ("COMPOSE_INTERPOLATION_DENIED", "services:\n  app:\n    image: alpine\n    environment:\n      HUB_SESSION_SECRET:\n"),
@@ -519,16 +530,20 @@ class DockerCtlBackendTest(unittest.TestCase):
                         executed_images.append(str(doc["services"]["app"]["image"]))
                 return 0, "", ""
 
-            dk_s = DockerCtlBackend(state_dir=root / "s-st", compose_dir=root / "s-cmp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=serial_runner, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
+            dk_s = self._make_backend(state_dir=root / "s-st", compose_dir=root / "s-cmp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=serial_runner, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
             errs: list[Exception] = []
             t1 = threading.Thread(target=lambda: self._capture_deploy(dk_s, "edge", "name: edge\nservices:\n  app:\n    image: alpine:3.20\n", errs))
             t2 = threading.Thread(target=lambda: self._capture_deploy(dk_s, "edge", "name: edge\nservices:\n  app:\n    image: alpine:3.21\n", errs))
             t1.start()
-            self.assertTrue(first_up_entered.wait(timeout=3.0))
-            t2.start()
-            time.sleep(0.08)
-            release_first_up.set()
-            t1.join(timeout=5.0); t2.join(timeout=5.0)
+            try:
+                self.assertTrue(first_up_entered.wait(timeout=3.0))
+                t2.start()
+                time.sleep(0.08)
+            finally:
+                release_first_up.set()
+                t1.join(timeout=5.0)
+                if t2.ident is not None:
+                    t2.join(timeout=5.0)
             self.assertEqual((errs, executed_images), ([], ["alpine:3.20", "alpine:3.21"]))
 
     def test_compose_candidate_commit_and_enospc_rollback(self) -> None:
@@ -553,7 +568,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                         return 1, "", "compose startup error"
                 return 0, "", ""
 
-            dk = DockerCtlBackend(state_dir=root / "rb-st", compose_dir=cmp_dir, pool_mount=pool_mount, owner_id="u10001", cmd_runner=rb_runner, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
+            dk = self._make_backend(state_dir=root / "rb-st", compose_dir=cmp_dir, pool_mount=pool_mount, owner_id="u10001", cmd_runner=rb_runner, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
             y1 = "name: media\nservices:\n  app:\n    image: alpine:3.20\n"
             y2 = "name: media\nservices:\n  app:\n    image: alpine:3.21\n"
             y3 = "name: media\nservices:\n  app:\n    image: alpine:3.22\n"
@@ -573,9 +588,12 @@ class DockerCtlBackendTest(unittest.TestCase):
             mode[0] = "gate_fail"
             th = threading.Thread(target=lambda: self._capture_deploy(dk, "brand-new", "name: brand-new\nservices:\n  app:\n    image: alpine:3.20\n"))
             th.start()
-            self.assertTrue(entered_new.wait(timeout=3.0))
-            self.assertEqual([s["name"] for s in dk.list_compose_stacks()], ["media"])
-            release_new.set(); th.join(timeout=4.0)
+            try:
+                self.assertTrue(entered_new.wait(timeout=3.0))
+                self.assertEqual([s["name"] for s in dk.list_compose_stacks()], ["media"])
+            finally:
+                release_new.set()
+                th.join(timeout=4.0)
             self.assertFalse((cmp_dir / "brand-new").exists())
 
             mode[0] = "ok"
@@ -617,17 +635,23 @@ class DockerCtlBackendTest(unittest.TestCase):
             kill_cmp, kill_st = root / "kill-cmp", root / "kill-st"
             y1 = "name: media\nservices:\n  app:\n    image: alpine:3.20\n"
             y2 = "name: media\nservices:\n  app:\n    image: alpine:3.21\n"
-            dk_k1 = DockerCtlBackend(state_dir=kill_st, compose_dir=kill_cmp, pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda _a, _t: (0, "", ""), native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
+            dk_k1 = self._make_backend(state_dir=kill_st, compose_dir=kill_cmp, pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda _a, _t: (0, "", ""), native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
             dk_k1.deploy_compose_stack(stack_name="media", yaml_text=y1)
             kv1_bytes = (kill_cmp / "media" / "compose.yaml").read_bytes()
             worker_code = (
                 "import sys, time\nfrom pathlib import Path\nfrom hub.services.dockerctl_service import DockerCtlBackend\n"
+                "from hub.notification_reporter import HubNotificationReporter\n"
                 "ready = Path(sys.argv[1])\n"
                 "def hang(argv, _t):\n"
                 "    if '-f' in argv and 'up' in argv:\n"
                 "        ready.write_text(argv[argv.index('-f') + 1], encoding='utf-8'); time.sleep(30)\n"
                 "    return 0, '', ''\n"
-                "DockerCtlBackend(state_dir=Path(sys.argv[2]), compose_dir=Path(sys.argv[3]), pool_mount=Path(sys.argv[4]), owner_id='u10001', cmd_runner=hang, native_compose_plugin_finder=lambda: '/usr/libexec/docker/cli-plugins/docker-compose').deploy_compose_stack(stack_name=sys.argv[5], yaml_text=sys.argv[6])\n"
+                "reporter = HubNotificationReporter('dockerctl', 'Docker 控制台', enabled=False)\n"
+                "backend = DockerCtlBackend(state_dir=Path(sys.argv[2]), compose_dir=Path(sys.argv[3]), pool_mount=Path(sys.argv[4]), owner_id='u10001', cmd_runner=hang, native_compose_plugin_finder=lambda: '/usr/libexec/docker/cli-plugins/docker-compose', notification_reporter=reporter)\n"
+                "try:\n"
+                "    backend.deploy_compose_stack(stack_name=sys.argv[5], yaml_text=sys.argv[6])\n"
+                "finally:\n"
+                "    backend.close(); reporter.close()\n"
             )
             for flag_name, sname, syml in (("up.flag", "media", y2), ("new.flag", "fresh", "name: fresh\nservices:\n  web:\n    image: nginx:1.27\n")):
                 flag_f = root / flag_name
@@ -643,7 +667,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     if proc.poll() is None:
                         proc.kill(); proc.wait(timeout=5.0)
 
-            dk_k2 = DockerCtlBackend(state_dir=kill_st, compose_dir=kill_cmp, pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda _a, _t: (0, "", ""), native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
+            dk_k2 = self._make_backend(state_dir=kill_st, compose_dir=kill_cmp, pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda _a, _t: (0, "", ""), native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
             self.assertEqual((kill_cmp / "media" / "compose.yaml").read_bytes(), kv1_bytes)
             self.assertEqual([(u["name"], u["kind"]) for u in dk_k2.list_unconfirmed_compose_deployments()], [("fresh", "create"), ("media", "update")])
             dk_k2.deploy_compose_stack(stack_name="media", yaml_text=y2)
@@ -802,7 +826,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 dest_tmp.write_bytes(payload)
                 return override or hashlib.sha256(payload).hexdigest(), len(payload), url
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "dk-st", compose_dir=compose_dir, compose_bin_dir=compose_bin_dir, pool_mount=pool_mount, owner_id="u10001",
                 cmd_runner=fake_runner, external_compose_which=lambda: ext_path[0], compose_downloader=fake_dl, http_long_op_wait_sec=5.0,
                 trusted_compose_sha256s={arm64_sha}, native_compose_plugin_finder=lambda: native_path[0],
@@ -811,7 +835,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             valid_yaml = "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - /nas/pool0/u10001/data/app:/app:ro\n"
 
             with self.subTest("native_finder_bypasses_docker_config_and_missing_engine_fails_closed"):
-                self.assertEqual(DockerCtlBackend(state_dir=root / "dk0", compose_dir=compose_dir, compose_bin_dir=compose_bin_dir, pool_mount=pool_mount, owner_id="u10001")._trusted_compose_sha256s, TRUSTED_COMPOSE_ARM64_SHA256S)
+                self.assertEqual(self._make_backend(state_dir=root / "dk0", compose_dir=compose_dir, compose_bin_dir=compose_bin_dir, pool_mount=pool_mount, owner_id="u10001")._trusted_compose_sha256s, TRUSTED_COMPOSE_ARM64_SHA256S)
                 with mock.patch.dict("os.environ", {"HOME": "/tmp/evil-home", "DOCKER_CONFIG": "/tmp/custom-dcfg"}, clear=False):
                     self.assertEqual(dk._default_find_trusted_native_compose_plugin(), "/usr/libexec/docker/cli-plugins/docker-compose")
                 self.assertEqual((dk.detect_compose_engine()["available"], recorded_cmds), (False, []))
@@ -832,7 +856,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     dk.start_compose_engine_install_operation(source_mode="custom", custom_url="https://releases.example.com/c", expected_sha256=x86_sha, wait_timeout_sec=1.0)
                 self.assertEqual(ctx_ut_op.exception.code, "COMPOSE_UNTRUSTED_DIGEST")
 
-                dk_x86 = DockerCtlBackend(state_dir=root / "dk-x86", compose_dir=compose_dir, compose_bin_dir=compose_bin_dir, pool_mount=pool_mount, owner_id="u10001", cmd_runner=fake_runner, compose_downloader=fake_dl, trusted_compose_sha256s={x86_sha})
+                dk_x86 = self._make_backend(state_dir=root / "dk-x86", compose_dir=compose_dir, compose_bin_dir=compose_bin_dir, pool_mount=pool_mount, owner_id="u10001", cmd_runner=fake_runner, compose_downloader=fake_dl, trusted_compose_sha256s={x86_sha})
                 dl_payload[0] = (x86_elf, None)
                 with self.assertRaises(SecurityBoundaryError) as ctx_arch:
                     dk_x86.install_compose_engine(source_mode="custom", custom_url="https://releases.example.com/c", expected_sha256=x86_sha)
@@ -959,7 +983,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             root = Path(tmp)
             unmounted_stub = root / "unmounted-pool"
             unmounted_stub.mkdir()
-            dk_unm = DockerCtlBackend(
+            dk_unm = self._make_backend(
                 state_dir=root / "unm-st", compose_dir=root / "unm-cmp", pool_mount=unmounted_stub, owner_id="u10001",
                 cmd_runner=lambda _a, _t: (0, "", ""), require_pool_mount=True, mount_checker=lambda _p: False,
                 native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose",
@@ -970,15 +994,12 @@ class DockerCtlBackendTest(unittest.TestCase):
 
             pool_mount = root / "nas" / "pool0"
             (pool_mount / "u10001" / "data").mkdir(parents=True)
-            dk_to = DockerCtlBackend(
+            dk_to = self._make_backend(
                 state_dir=root / "to-st", compose_dir=root / "to-cmp", pool_mount=pool_mount, owner_id="u10001",
                 cmd_runner=lambda cmd, _t: (0, json.dumps({"ID": "abc123456789", "Names": "app1", "Image": "nginx:1.25", "State": "running", "Status": "Up", "Ports": ""}) + "\n", "") if cmd[1] == "ps" else (_ for _ in ()).throw(SecurityBoundaryError("COMMAND_TIMEOUT", "timeout", 504)) if cmd[1] in ("stats", "inspect", "container") else (0, "", ""),
             )
-            try:
-                ctrs = dk_to.list_containers()
-                self.assertEqual((len(ctrs), ctrs[0]["restartPolicy"]), (1, "no"))
-            finally:
-                dk_to.close()
+            ctrs = dk_to.list_containers()
+            self.assertEqual((len(ctrs), ctrs[0]["restartPolicy"]), (1, "no"))
 
     def test_async_compose_operations_pull_singleflight_and_overview_lite(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1011,7 +1032,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, json.dumps({"ID": "sha256:" + "9" * 64, "Repository": "alpine", "Tag": "3.20", "Size": "7MB", "CreatedAt": "2026-11-01 00:00:00 +0000 UTC"}) + "\n", ""
                 return 0, "", ""
 
-            dk_op = DockerCtlBackend(state_dir=root / "op-st", compose_dir=root / "op-cmp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=op_runner, wall_clock=clock, http_long_op_wait_sec=0.05, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
+            dk_op = self._make_backend(state_dir=root / "op-st", compose_dir=root / "op-cmp", pool_mount=pool_mount, owner_id="u10001", cmd_runner=op_runner, wall_clock=clock, http_long_op_wait_sec=0.05, native_compose_plugin_finder=lambda: "/usr/libexec/docker/cli-plugins/docker-compose")
             ui_dir = root / "op-ui"
             ui_dir.mkdir(parents=True)
             (ui_dir / "index.html").write_text('<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">', encoding="utf-8")
@@ -1158,7 +1179,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             st_dir = root / "dk-state"
             now_sec = [time.time()]
             monotonic_sec = [0.0]
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=st_dir, compose_dir=root / "dk-compose", pool_mount=root, owner_id="u10001",
                 cmd_runner=lambda _a, _t: (0, "", ""), wall_clock=lambda: now_sec[0],
                 monotonic_clock=lambda: monotonic_sec[0], host_privilege_euid_getter=lambda: 0,
@@ -1312,7 +1333,7 @@ class DockerCtlBackendTest(unittest.TestCase):
             st_dir = root / "dk-st"
             cmp_dir = root / "dk-cmp"
             out_of_sandbox_posix = "/opt/xmhub-nonexistent-host-bind"
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=st_dir,
                 compose_dir=cmp_dir,
                 pool_mount=pool_mount,
@@ -1675,7 +1696,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 dest_tmp.write_bytes(data)
                 return hashlib.sha256(data).hexdigest(), len(data), url
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=st_dir,
                 compose_dir=cmp_dir,
                 compose_bin_dir=bin_dir,
@@ -1957,7 +1978,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     dest.write_bytes(release_elf)
                     return release_sha, len(release_elf), "https://example.com/compose"
 
-                dk = DockerCtlBackend(
+                dk = self._make_backend(
                     state_dir=st_dir,
                     compose_dir=cmp_dir,
                     pool_mount=pool_mount,
@@ -2050,7 +2071,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     },
                     mode=0o600,
                 )
-                dk_rec = DockerCtlBackend(state_dir=rec_dir, compose_dir=root / "cmp-rec", pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda _a, _t: (0, "", ""))
+                dk_rec = self._make_backend(state_dir=rec_dir, compose_dir=root / "cmp-rec", pool_mount=pool_mount, owner_id="u10001", cmd_runner=lambda _a, _t: (0, "", ""))
                 ops_rec = dk_rec.list_operations()
                 self.assertEqual(len(ops_rec), 1)
                 self.assertEqual((ops_rec[0]["operationStatus"], ops_rec[0]["errorCode"], ops_rec[0]["percent"]), ("interrupted", "INTERRUPTED_BY_RESTART", None))
@@ -2292,7 +2313,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, "\n".join(lines) + "\n", ""
                 return 0, "", ""
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "state",
                 compose_dir=root / "compose",
                 pool_mount=pool_mount,
@@ -2401,7 +2422,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     ), ""
                 return 0, "", ""
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "state",
                 compose_dir=root / "compose",
                 pool_mount=pool_mount,
@@ -2555,7 +2576,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 }
                 eng = self._build_fake_engine(c_seed, i_seed, health_sequence=seq)
                 clock = [0.0]
-                bk = DockerCtlBackend(
+                bk = self._make_backend(
                     state_dir=root / f"st-{len(seq)}-{running}-{secrets.token_hex(3)}",
                     compose_dir=root / f"cmp-{secrets.token_hex(3)}",
                     pool_mount=pool_mount,
@@ -2737,7 +2758,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 )
 
             eng1 = make_recover_engine()
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=st_dir,
                 compose_dir=root / "compose",
                 pool_mount=pool_mount,
@@ -2892,7 +2913,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     old: {"Id": old, "Name": "/web-backup",
                           "State": {"Running": True, "Status": status, flag: True}},
                 }, {})
-                dk = DockerCtlBackend(state_dir=root / "state", compose_dir=root / "compose",
+                dk = self._make_backend(state_dir=root / "state", compose_dir=root / "compose",
                                       pool_mount=root, owner_id="u10001", engine_client=eng,
                                       cmd_runner=lambda _args, _timeout: (0, "", ""))
                 dk._save_container_upgrade_tx({"transactionId": tx_id, "containerName": "web",
@@ -2916,7 +2937,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 a: {"Id": a, "Name": "/one", "State": {"Running": False, "Status": "exited"}},
                 c: {"Id": c, "Name": "/two", "State": {"Running": True}},
             }, {})
-            dk = DockerCtlBackend(state_dir=root / "state", compose_dir=root / "compose",
+            dk = self._make_backend(state_dir=root / "state", compose_dir=root / "compose",
                                   pool_mount=root, owner_id="u10001", engine_client=eng,
                                   cmd_runner=lambda _args, _timeout: (0, "", ""))
             for tx_id, name, orig_id, new_id in [(one, "one", a, ""), (two, "two", b, c)]:
@@ -3008,15 +3029,13 @@ class DockerCtlBackendTest(unittest.TestCase):
                 tcp_address=("127.0.0.1", port),
                 progress_min_interval_sec=0.0,
             )
-            self.addCleanup(rep.close, 2.0)
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=state_dir,
                 compose_dir=compose_dir,
                 pool_mount=pool_mount,
                 notification_reporter=rep,
                 require_pool_ready=False,
             )
-            self.addCleanup(dk.close)
 
             self.assertTrue(rep.flush(timeout=2.0))
             boot_ids = {i["id"]: i for i in center.list_visible()}
@@ -3056,6 +3075,344 @@ class DockerCtlBackendTest(unittest.TestCase):
             self.assertTrue(rep.flush(timeout=2.0))
             failed_items = {i["id"]: i for i in center.list_visible()}
             self.assertEqual(failed_items[f"dockerctl:op:{fail_op_id}"]["status"], "failed")
+
+    def test_compose_scoped_env_resolution_and_host_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            sandbox = DataPoolSandbox(pool_mount=pool_mount, owner_id="u10001")
+
+            # 1. Valid ${VAR} and ${VAR:-default} resolve strictly from stack env_vars before AST audit
+            src_yaml = (
+                "# Community template comment\n"
+                "services:\n"
+                "  app:\n"
+                "    image: alpine:${APP_TAG:-3.20}\n"
+                "    ports:\n"
+                "      - '${APP_PORT}:80'\n"
+                "    volumes:\n"
+                "      - /nas/pool0/u10001/data/${APP_DIR}:/data\n"
+                "    environment:\n"
+                "      TZ: ${TZ}\n"
+                "      PUID: '${PUID:-1000}'\n"
+                "      DB_PASS: '${DB_PASS}'\n"
+                "      PRICE: '$$99'\n"
+            )
+            env_map = {
+                "APP_PORT": "8095",
+                "APP_DIR": "Apps/demo-app",
+                "TZ": "Asia/Shanghai",
+                "DB_PASS": "s3cr$t!pass",
+            }
+            canonical = audit_and_rewrite_compose_yaml(
+                src_yaml,
+                sandbox,
+                stack_name="demo-app",
+                create_host_dirs=False,
+                env_vars=env_map,
+            )
+            parsed = json.loads(canonical)
+            svc = parsed["services"]["app"]
+            self.assertEqual(svc["image"], "alpine:3.20")
+            self.assertEqual(svc["ports"], ["8095:80"])
+            self.assertEqual(svc["environment"]["TZ"], "Asia/Shanghai")
+            self.assertEqual(svc["environment"]["PUID"], "1000")
+            # Literal $ inside resolved env value and $$ in YAML must be escaped as $$ in canonical compose.yaml
+            self.assertEqual(svc["environment"]["DB_PASS"], "s3cr$$t!pass")
+            self.assertEqual(svc["environment"]["PRICE"], "$$99")
+
+            # 2. Host process os.environ must NEVER leak into Compose variable resolution
+            with mock.patch.dict(os.environ, {"HOST_ONLY_SECRET": "leaked_secret_val"}, clear=False):
+                with self.assertRaises(SecurityBoundaryError) as ctx_undef:
+                    audit_and_rewrite_compose_yaml(
+                        "services:\n  app:\n    image: alpine:3.20\n    environment:\n      SECRET: '${HOST_ONLY_SECRET}'\n",
+                        sandbox,
+                        stack_name="demo-app",
+                        create_host_dirs=False,
+                        env_vars={"TZ": "UTC"},
+                    )
+                self.assertEqual(ctx_undef.exception.code, "COMPOSE_INTERPOLATION_DENIED")
+
+            # 3. Security violations introduced AFTER variable expansion are rejected by AST auditor
+            with self.assertRaises(SecurityBoundaryError) as ctx_bak:
+                audit_and_rewrite_compose_yaml(
+                    "services:\n  app:\n    image: alpine:3.20\n    volumes:\n      - '${TARGET_HOST_PATH}:/data'\n",
+                    sandbox,
+                    stack_name="demo-app",
+                    create_host_dirs=False,
+                    env_vars={"TARGET_HOST_PATH": "/nas/pool0/u10001/bak"},
+                )
+            self.assertEqual(ctx_bak.exception.code, "PROTECTED_HOST_PATH_DENIED")
+
+            with self.assertRaises(SecurityBoundaryError) as ctx_cap:
+                audit_and_rewrite_compose_yaml(
+                    "services:\n  app:\n    image: alpine:3.20\n    cap_add:\n      - '${CAP_NAME}'\n",
+                    sandbox,
+                    stack_name="demo-app",
+                    create_host_dirs=False,
+                    env_vars={"CAP_NAME": "SYS_ADMIN"},
+                )
+            self.assertEqual(ctx_cap.exception.code, "DANGEROUS_CAPABILITY_DENIED")
+
+            # 4. External env_file remains rejected
+            with self.assertRaises(SecurityBoundaryError) as ctx_ef:
+                audit_and_rewrite_compose_yaml(
+                    "services:\n  app:\n    image: alpine:3.20\n    env_file:\n      - /etc/environment\n",
+                    sandbox,
+                    stack_name="demo-app",
+                    create_host_dirs=False,
+                    env_vars={},
+                )
+            self.assertEqual(ctx_ef.exception.code, "UNSUPPORTED_COMPOSE_FIELD")
+
+    def test_compose_stack_lifecycle_read_action_pull_down_and_source_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            (pool_mount / "u10001" / "data").mkdir(parents=True)
+            compose_dir = root / "compose"
+            state_dir = root / "state"
+            recorded_cmds: list[list[str]] = []
+            container_state = {"running": True, "present": True}
+
+            def fake_runner(cmd: list[str], timeout: float) -> tuple[int, str, str]:
+                recorded_cmds.append(list(cmd))
+                exe = Path(cmd[0]).name if cmd else ""
+                if exe == "docker" and len(cmd) > 1 and cmd[1] == "compose" and "version" in cmd:
+                    return 0, "Docker Compose version v2.40.3\n", ""
+                if exe == "docker" and len(cmd) > 1 and cmd[1] == "ps":
+                    if not container_state["present"]:
+                        return 0, "", ""
+                    st = "running" if container_state["running"] else "exited"
+                    row = json.dumps({
+                        "ID": "aaa111222333444",
+                        "Names": "media-app-1",
+                        "Image": "alpine:3.20",
+                        "State": st,
+                        "Status": "Up 10 minutes" if container_state["running"] else "Exited (0) 1 minute ago",
+                        "Ports": "0.0.0.0:8096->80/tcp",
+                    })
+                    return 0, row + "\n", ""
+                if exe == "docker" and len(cmd) > 1 and cmd[1] == "stats":
+                    return 0, "", ""
+                if exe == "docker" and len(cmd) > 2 and cmd[1] == "container" and cmd[2] == "inspect":
+                    return (
+                        0,
+                        json.dumps({
+                            "id": "aaa111222333444",
+                            "restartPolicy": "unless-stopped",
+                            "labels": {"com.docker.compose.project": "media-app"},
+                            "image": "sha256:abc",
+                            "mounts": [],
+                            "networks": {},
+                            "state": {
+                                "Status": "running" if container_state["running"] else "exited",
+                                "Running": container_state["running"],
+                            },
+                        })
+                        + "\n",
+                        "",
+                    )
+                if exe == "docker" and len(cmd) > 1 and cmd[1] == "inspect":
+                    return 0, "aaa111222333444|unless-stopped|media-app|false|false|sha256:abc\n", ""
+                if "compose" in cmd:
+                    if "stop" in cmd:
+                        container_state["running"] = False
+                    elif "start" in cmd or "restart" in cmd or "up" in cmd:
+                        container_state["present"] = True
+                        container_state["running"] = True
+                    elif "down" in cmd:
+                        container_state["present"] = False
+                        container_state["running"] = False
+                    return 0, "ok\n", ""
+                return 0, "", ""
+
+            dk = self._make_backend(
+                state_dir=state_dir,
+                compose_dir=compose_dir,
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=fake_runner,
+                http_long_op_wait_sec=2.0,
+            )
+            dk._probe_compose_engine = lambda *, force=False: (  # type: ignore[method-assign]
+                {"available": True, "source": "native_plugin", "version": "v2.40.3"},
+                ["docker", "compose"],
+                "",
+            )
+
+            ui_dir = root / "dk-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            srv = DockerCtlHTTPServer(
+                ("127.0.0.1", 0),
+                backend=dk,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            start_test_server(srv)
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            toks = _bootstrap_http_tokens(srv.server_address[1])
+            base = toks["base"]
+            hdrs = {"X-Dockerctl-Session": toks["sess"], "X-CSRF-Token": toks["csrf"]}
+            get_hdrs = {"X-Dockerctl-Session": toks["sess"]}
+
+            def _get_json(url: str) -> tuple[int, dict[str, Any]]:
+                req = urllib.request.Request(url, headers=get_hdrs)
+                try:
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as err:
+                    return err.code, json.loads(err.read().decode("utf-8"))
+
+            # 1. Deploy stack with user-authored YAML + scoped .env (including secret)
+            source_yaml = (
+                "# Media stack template\n"
+                "services:\n"
+                "  app:\n"
+                "    image: alpine:${TAG:-3.20}\n"
+                "    ports:\n"
+                "      - '${PORT}:80'\n"
+                "    environment:\n"
+                "      TZ: ${TZ}\n"
+                "      API_TOKEN: ${API_TOKEN}\n"
+            )
+            st_up, body_up = _http_post_json(
+                f"{base}/api/compose/up",
+                {
+                    "stackName": "media-app",
+                    "yaml": source_yaml,
+                    "env": {"PORT": "8096", "TZ": "Asia/Shanghai", "API_TOKEN": "tok-super-secret"},
+                    "waitTimeoutSec": 2.0,
+                },
+                hdrs,
+            )
+            self.assertEqual(st_up, 200, body_up)
+            self.assertTrue(body_up["ok"])
+
+            # Verify private 0600 files on disk
+            stack_dir = compose_dir / "media-app"
+            self.assertTrue((stack_dir / "compose.source.yaml").is_file())
+            self.assertTrue((stack_dir / ".env").is_file())
+            if os.name != "nt":
+                self.assertEqual(stat.S_IMODE((stack_dir / ".env").stat().st_mode), 0o600)
+                self.assertEqual(stat.S_IMODE((stack_dir / "compose.source.yaml").stat().st_mode), 0o600)
+
+            # 2. Enriched /api/overview includes status, counts, and linked containers
+            st_ov, ov = _get_json(f"{base}/api/overview")
+            self.assertEqual(st_ov, 200)
+            stack_entry = next(s for s in ov["composeStacks"] if s["name"] == "media-app")
+            self.assertEqual(stack_entry["status"], "running")
+            self.assertEqual(stack_entry["serviceCount"], 1)
+            self.assertEqual(stack_entry["runningCount"], 1)
+            self.assertEqual(stack_entry["totalCount"], 1)
+            self.assertTrue(stack_entry["hasEnv"])
+            self.assertEqual(stack_entry["envCount"], 3)
+            self.assertEqual(stack_entry["containers"][0]["name"], "media-app-1")
+
+            # 3. GET /api/compose/stack preserves source YAML and masks secrets by default
+            st_get, detail = _get_json(f"{base}/api/compose/stack?name=media-app")
+            self.assertEqual(st_get, 200)
+            self.assertTrue(detail["hasSourceYaml"])
+            self.assertIn("# Media stack template", detail["yaml"])
+            self.assertIn("${API_TOKEN}", detail["yaml"])
+            env_by_key = {e["key"]: e for e in detail["env"]}
+            self.assertEqual(env_by_key["TZ"]["value"], "Asia/Shanghai")
+            self.assertFalse(env_by_key["TZ"]["masked"])
+            self.assertTrue(env_by_key["API_TOKEN"]["secret"])
+            self.assertTrue(env_by_key["API_TOKEN"]["masked"])
+            self.assertEqual(env_by_key["API_TOKEN"]["value"], "")
+
+            # Explicit reveal=1 returns actual secret
+            st_rev, detail_rev = _get_json(f"{base}/api/compose/stack?name=media-app&reveal=1")
+            self.assertEqual(st_rev, 200)
+            env_rev = {e["key"]: e for e in detail_rev["env"]}
+            self.assertEqual(env_rev["API_TOKEN"]["value"], "tok-super-secret")
+            self.assertFalse(env_rev["API_TOKEN"]["masked"])
+
+            # Updating with keepExisting preserves masked secret without revealing
+            st_keep, _ = _http_post_json(
+                f"{base}/api/compose/up",
+                {
+                    "stackName": "media-app",
+                    "yaml": source_yaml,
+                    "env": [
+                        {"key": "PORT", "value": "8097"},
+                        {"key": "TZ", "value": "UTC"},
+                        {"key": "API_TOKEN", "value": "", "keepExisting": True},
+                    ],
+                    "waitTimeoutSec": 2.0,
+                },
+                hdrs,
+            )
+            self.assertEqual(st_keep, 200)
+            _, detail_after = _get_json(f"{base}/api/compose/stack?name=media-app&reveal=1")
+            env_after = {e["key"]: e for e in detail_after["env"]}
+            self.assertEqual(env_after["API_TOKEN"]["value"], "tok-super-secret")
+            self.assertEqual(env_after["PORT"]["value"], "8097")
+
+            # 4. POST /api/compose/action (stop / start / restart)
+            st_stop, body_stop = _http_post_json(f"{base}/api/compose/action", {"stackName": "media-app", "action": "stop"}, hdrs)
+            self.assertEqual(st_stop, 200)
+            self.assertEqual(body_stop["action"], "stop")
+            self.assertEqual(body_stop["composeStacks"][0]["status"], "stopped")
+
+            st_start, body_start = _http_post_json(f"{base}/api/compose/action", {"stackName": "media-app", "action": "start"}, hdrs)
+            self.assertEqual(st_start, 200)
+            self.assertEqual(body_start["composeStacks"][0]["status"], "running")
+
+            st_bad_act, body_bad_act = _http_post_json(f"{base}/api/compose/action", {"stackName": "media-app", "action": "rm"}, hdrs)
+            self.assertEqual(st_bad_act, 400)
+            self.assertEqual(body_bad_act["errorCode"], "INVALID_COMPOSE_ACTION")
+
+            # 5. POST /api/compose/pull runs pull then up -d with operation tracking
+            recorded_cmds.clear()
+            st_pull, body_pull = _http_post_json(
+                f"{base}/api/compose/pull",
+                {"stackName": "media-app", "waitTimeoutSec": 2.0},
+                hdrs,
+            )
+            self.assertEqual(st_pull, 200, body_pull)
+            self.assertEqual(body_pull["operationStatus"], "succeeded")
+            compose_subcmds = [c[-1] if c[-1] in ("pull", "up", "-d") else c for c in recorded_cmds if "compose" in c]
+            self.assertTrue(any("pull" in c for c in recorded_cmds if "compose" in c))
+            self.assertTrue(any("up" in c and "-d" in c for c in recorded_cmds if "compose" in c))
+            self.assertTrue(compose_subcmds)
+
+            # 6. POST /api/compose/down never passes --volumes or -v; supports removeConfig=False and True
+            recorded_cmds.clear()
+            st_down1, body_down1 = _http_post_json(
+                f"{base}/api/compose/down",
+                {"stackName": "media-app", "removeConfig": False, "waitTimeoutSec": 2.0},
+                hdrs,
+            )
+            self.assertEqual(st_down1, 200, body_down1)
+            self.assertFalse(body_down1["removedConfig"])
+            down_cmds = [c for c in recorded_cmds if "down" in c]
+            self.assertEqual(len(down_cmds), 1)
+            self.assertNotIn("--volumes", down_cmds[0])
+            self.assertNotIn("-v", down_cmds[0])
+            self.assertTrue((stack_dir / "compose.yaml").is_file())
+
+            st_down2, body_down2 = _http_post_json(
+                f"{base}/api/compose/down",
+                {"stackName": "media-app", "removeConfig": True, "waitTimeoutSec": 2.0},
+                hdrs,
+            )
+            self.assertEqual(st_down2, 200, body_down2)
+            self.assertTrue(body_down2["removedConfig"])
+            self.assertFalse(stack_dir.exists())
+            self.assertEqual(body_down2["composeStacks"], [])
+
+            st_404, body_404 = _get_json(f"{base}/api/compose/stack?name=media-app")
+            self.assertEqual(st_404, 404)
+            self.assertEqual(body_404["errorCode"], "COMPOSE_STACK_NOT_FOUND")
 
     def test_overview_dedupes_container_inspect_and_pending_upgrades_without_engine_calls(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -3129,7 +3486,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 return 0, "", ""
 
             fake_engine = self._build_fake_engine({}, {})
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "state",
                 compose_dir=root / "compose",
                 pool_mount=pool_mount,
@@ -3137,7 +3494,6 @@ class DockerCtlBackendTest(unittest.TestCase):
                 cmd_runner=runner,
                 engine_client=fake_engine,
             )
-            self.addCleanup(dk.close)
             dk._save_container_upgrade_tx({
                 "transactionId": "dk-upg-abcdef012345",
                 "containerName": "web",
@@ -3197,7 +3553,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, "Docker Compose version v2.40.3\n", ""
                 return 0, "", ""
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "state",
                 compose_dir=root / "compose",
                 compose_bin_dir=bin_dir,
@@ -3212,7 +3568,6 @@ class DockerCtlBackendTest(unittest.TestCase):
                 overview_cache_ttl_sec=0.0,
                 compose_probe_cache_ttl_sec=30.0,
             )
-            self.addCleanup(dk.close)
 
             with mock.patch.object(
                 dockerctl_service,
@@ -3313,7 +3668,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, json.dumps([{"Id": "b" * 64, "Name": "bridge", "Driver": "bridge", "Scope": "local"}]), ""
                 return 0, "", ""
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "state",
                 compose_dir=root / "compose",
                 pool_mount=pool_mount,
@@ -3323,14 +3678,15 @@ class DockerCtlBackendTest(unittest.TestCase):
                 external_compose_which=lambda: None,
                 overview_cache_ttl_sec=2.0,
             )
-            self.addCleanup(dk.close)
 
             # 1. Concurrent get_overview calls coalesce into a single backend probe pass.
             with ThreadPoolExecutor(max_workers=4) as caller_pool:
                 futs = [caller_pool.submit(dk.get_overview) for _ in range(4)]
-                self.assertTrue(ps_started.wait(timeout=5.0))
-                time.sleep(0.03)
-                ps_release.set()
+                try:
+                    self.assertTrue(ps_started.wait(timeout=5.0))
+                    time.sleep(0.03)
+                finally:
+                    ps_release.set()
                 results = [f.result(timeout=5.0) for f in futs]
 
             self.assertEqual(ps_calls[0], 1)
@@ -3407,7 +3763,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                 encoding="utf-8",
             )
             fake_docker.chmod(0o755)
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 docker_bin=str(fake_docker),
                 state_dir=root / "state",
                 compose_dir=root / "compose",
@@ -3417,7 +3773,6 @@ class DockerCtlBackendTest(unittest.TestCase):
                 external_compose_which=lambda: None,
                 overview_cache_ttl_sec=0.0,
             )
-            self.addCleanup(dk.close)
             overview = dk.get_overview()
             self.assertEqual(len(overview["containers"]), 30)
             self.assertTrue(all(c["composeProject"] == "stack" for c in overview["containers"]))
@@ -3471,7 +3826,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                         return 0, "", ""
                     return 0, "", ""
 
-                dk = DockerCtlBackend(
+                dk = self._make_backend(
                     state_dir=root / "state",
                     compose_dir=root / "compose",
                     pool_mount=pool_mount,
@@ -3481,7 +3836,6 @@ class DockerCtlBackendTest(unittest.TestCase):
                     external_compose_which=lambda: None,
                     overview_cache_ttl_sec=0.0,
                 )
-                self.addCleanup(dk.close)
 
                 if expected_code is not None:
                     with self.assertRaises(SecurityBoundaryError) as ctx:
@@ -3520,7 +3874,7 @@ class DockerCtlBackendTest(unittest.TestCase):
                     return 0, "Docker Compose version v2.40.3\n", ""
                 return 0, "", ""
 
-            dk = DockerCtlBackend(
+            dk = self._make_backend(
                 state_dir=root / "state",
                 compose_dir=root / "compose",
                 compose_bin_dir=bin_dir,
@@ -3534,7 +3888,6 @@ class DockerCtlBackendTest(unittest.TestCase):
                 host_privilege_euid_getter=lambda: 0,
                 compose_probe_cache_ttl_sec=30.0,
             )
-            self.addCleanup(dk.close)
 
             ui_dir = root / "dk-ui"
             ui_dir.mkdir(parents=True)
@@ -3591,6 +3944,106 @@ class DockerCtlBackendTest(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_container_logs_timestamps_since_validation_and_truncation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool_mount = root / "nas" / "pool0"
+            pool_mount.mkdir(parents=True)
+            recorded_cmds: list[list[str]] = []
+            log_output = ["line-1\nline-2\n"]
+
+            def runner(cmd: list[str], timeout: float) -> tuple[int, str, str]:
+                recorded_cmds.append(list(cmd))
+                if len(cmd) >= 2 and cmd[1] == "logs":
+                    return 0, log_output[0], ""
+                return 0, "", ""
+
+            dk = self._make_backend(
+                state_dir=root / "dk-state",
+                compose_dir=root / "dk-compose",
+                pool_mount=pool_mount,
+                owner_id="u10001",
+                cmd_runner=runner,
+                require_pool_ready=False,
+            )
+
+            ui_dir = root / "dk-ui"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "index.html").write_text(
+                '<meta name="csrf" content="__CSRF_TOKEN__"><meta name="sess" content="__SESSION_TOKEN__">',
+                encoding="utf-8",
+            )
+            srv = DockerCtlHTTPServer(
+                ("127.0.0.1", 0),
+                backend=dk,
+                ui_dir=ui_dir,
+                user_id="u10001",
+                trusted_proxy=True,
+            )
+            start_test_server(srv)
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            toks = _bootstrap_http_tokens(srv.server_address[1])
+            hdrs = {"X-Dockerctl-Session": toks["sess"]}
+
+            def _get_json(path: str) -> tuple[int, dict[str, Any]]:
+                req = urllib.request.Request(f"{toks['base']}{path}", headers=hdrs, method="GET")
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as err:
+                    return err.code, json.loads(err.read().decode("utf-8"))
+
+            with self.subTest("default_request_returns_truncated_false_and_fetched_at"):
+                recorded_cmds.clear()
+                st, body = _get_json("/api/containers/logs?id=jellyfin-hw&tail=100")
+                self.assertEqual(st, 200)
+                self.assertEqual(body["ok"], True)
+                self.assertEqual(body["containerId"], "jellyfin-hw")
+                self.assertEqual(body["logs"], "line-1\nline-2")
+                self.assertEqual(body["truncated"], False)
+                self.assertRegex(body["fetchedAt"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+                self.assertEqual(recorded_cmds[-1], ["/data/docker/docker", "logs", "--tail", "100", "jellyfin-hw"])
+
+            with self.subTest("timestamps_and_valid_since_passed_to_docker_cli"):
+                for since_val in ("2026-12-30T10:15:30Z", "1700000000", "10m"):
+                    recorded_cmds.clear()
+                    q = urllib.parse.urlencode({"id": "jellyfin-hw", "tail": "200", "timestamps": "1", "since": since_val})
+                    st, body = _get_json(f"/api/containers/logs?{q}")
+                    self.assertEqual(st, 200)
+                    self.assertEqual(body["ok"], True)
+                    self.assertEqual(
+                        recorded_cmds[-1],
+                        ["/data/docker/docker", "logs", "--tail", "200", "--timestamps", "--since", since_val, "jellyfin-hw"],
+                    )
+
+                recorded_cmds.clear()
+                st, _ = _get_json("/api/containers/logs?id=jellyfin-hw&timestamps=false")
+                self.assertEqual(st, 200)
+                self.assertNotIn("--timestamps", recorded_cmds[-1])
+
+            with self.subTest("invalid_parameters_and_leading_dashes_rejected_with_400"):
+                for bad_query, exp_code in (
+                    ("id=jellyfin-hw&tail=abc", "INVALID_TAIL"),
+                    ("id=jellyfin-hw&timestamps=yes", "INVALID_TIMESTAMPS"),
+                    ("id=jellyfin-hw&timestamps=--follow", "INVALID_TIMESTAMPS"),
+                    ("id=jellyfin-hw&since=-10m", "INVALID_SINCE"),
+                    ("id=jellyfin-hw&since=--follow", "INVALID_SINCE"),
+                    ("id=jellyfin-hw&since=not-a-timestamp", "INVALID_SINCE"),
+                    ("id=jellyfin-hw&since=2026-99-99T99:99:99Z", "INVALID_SINCE"),
+                ):
+                    recorded_cmds.clear()
+                    st, body = _get_json(f"/api/containers/logs?{bad_query}")
+                    self.assertEqual((st, body.get("errorCode")), (400, exp_code), msg=bad_query)
+                    self.assertEqual(recorded_cmds, [], msg=bad_query)
+
+            with self.subTest("truncated_flag_true_when_output_exceeds_65536_chars"):
+                log_output[0] = "A" * 70000
+                st, body = _get_json("/api/containers/logs?id=jellyfin-hw&tail=500")
+                self.assertEqual(st, 200)
+                self.assertEqual(body["truncated"], True)
+                self.assertEqual(len(body["logs"]), 65536)
 
 
 if __name__ == "__main__":

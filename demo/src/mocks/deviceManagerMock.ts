@@ -1,5 +1,14 @@
 import type { DetailsSnapshotPayload, LiveSnapshotPayload } from '../../../frontend/src/DeviceManagerApp';
-import type { HistoryPoint, UpsSnapshot } from '../../../frontend/src/lib/deviceManagerState';
+import {
+  createDefaultAlertRules,
+  createDefaultSmartSchedule,
+  type AlertRulesConfig,
+  type HistoryPoint,
+  type SmartActiveTest,
+  type SmartScheduleConfig,
+  type SmartTestHistoryItem,
+  type UpsSnapshot,
+} from '../../../frontend/src/lib/deviceManagerState';
 import { errorResponse, jsonResponse, type DemoEndpointHandler, type DemoRequestContext } from './types';
 
 function makeHistoryPoints(nowMs: number): HistoryPoint[] {
@@ -31,6 +40,22 @@ export class DeviceManagerMock implements DemoEndpointHandler {
   private tick = 0;
   private historyBase: HistoryPoint[] = makeHistoryPoints(Date.now());
   private upsWatchWaiters: Set<() => void> = new Set();
+  private activeSmartTests: Record<string, SmartActiveTest> = {};
+  private smartHistory: SmartTestHistoryItem[] = [
+    {
+      id: 'demo-st-1',
+      device: '/dev/sda',
+      model: 'ST8000VN004 IronWolf 8TB',
+      testType: 'short',
+      source: 'scheduled',
+      status: 'passed',
+      startedAtMs: Date.now() - 3 * 86400 * 1000,
+      finishedAtMs: Date.now() - 3 * 86400 * 1000 + 120_000,
+      detail: 'Completed without error',
+    },
+  ];
+  private smartSchedule: SmartScheduleConfig = createDefaultSmartSchedule();
+  private alertRules: AlertRulesConfig = createDefaultAlertRules();
 
   reset(): void {
     this.policyEnabled = true;
@@ -38,6 +63,9 @@ export class DeviceManagerMock implements DemoEndpointHandler {
     this.pairedClientId = '';
     this.tick = 0;
     this.historyBase = makeHistoryPoints(Date.now());
+    this.activeSmartTests = {};
+    this.smartSchedule = createDefaultSmartSchedule();
+    this.alertRules = createDefaultAlertRules();
     this.notifyUpsWatchers();
   }
 
@@ -149,6 +177,16 @@ export class DeviceManagerMock implements DemoEndpointHandler {
         },
       },
       ups: this.buildUpsSnapshot(nowMs),
+      alertSummary: {
+        activeCount: 0,
+        criticalCount: 0,
+        warningCount: 0,
+        activeAlerts: [],
+      },
+      smartTestSummary: {
+        activeCount: Object.keys(this.activeSmartTests).length,
+        activeDevices: Object.keys(this.activeSmartTests).sort(),
+      },
     };
   }
 
@@ -293,6 +331,16 @@ export class DeviceManagerMock implements DemoEndpointHandler {
         maxPoints: 48,
         points: this.historyBase,
       },
+      smartTests: {
+        active: { ...this.activeSmartTests },
+        history: [...this.smartHistory],
+        schedule: { ...this.smartSchedule },
+      },
+      alerts: {
+        rules: { ...this.alertRules },
+        activeAlerts: [],
+        recentEvents: [],
+      },
     };
   }
 
@@ -347,6 +395,80 @@ export class DeviceManagerMock implements DemoEndpointHandler {
         return jsonResponse({ ok: true, sampledAtMs: nowMs, ups: this.buildUpsSnapshot(nowMs) });
       }
       return this.waitUpsWatch(req.signal);
+    }
+    if (req.path === '/api/smart/test' && req.method === 'POST') {
+      const body = req.bodyJson<{ device?: string; action?: string; confirmWake?: boolean }>();
+      const device = String(body.device ?? '').trim();
+      const action = String(body.action ?? '').trim();
+      if (!device || !['short', 'long', 'abort'].includes(action)) {
+        return errorResponse('无效的 SMART 自检参数', 400);
+      }
+      if (action === 'abort') {
+        const cur = this.activeSmartTests[device];
+        delete this.activeSmartTests[device];
+        if (cur) {
+          this.smartHistory.unshift({
+            id: cur.id,
+            device,
+            model: cur.model,
+            testType: cur.testType,
+            source: cur.source,
+            status: 'aborted',
+            startedAtMs: cur.startedAtMs,
+            finishedAtMs: Date.now(),
+            detail: '已由管理员手动中止',
+          });
+        }
+        return jsonResponse({
+          ok: true,
+          result: { aborted: true, device },
+          smartTests: { active: { ...this.activeSmartTests }, history: [...this.smartHistory], schedule: { ...this.smartSchedule } },
+        });
+      }
+      if (device === '/dev/sdb' && !body.confirmWake) {
+        return jsonResponse(
+          { ok: false, errorCode: 'STANDBY_CONFIRM_REQUIRED', standby: true, powerState: 'standby', device, error: `硬盘 ${device} 当前处于休眠状态，请确认唤醒后再启动 SMART 自检` },
+          409,
+        );
+      }
+      const nowMs = Date.now();
+      const estSec = action === 'short' ? 120 : 3600;
+      this.activeSmartTests[device] = {
+        id: `demo-st-${nowMs}`,
+        device,
+        model: device === '/dev/nvme0n1' ? 'YMTC PC300 512GB' : 'ST8000VN004 IronWolf 8TB',
+        testType: action as 'short' | 'long',
+        source: 'manual',
+        status: 'running',
+        startedAtMs: nowMs,
+        updatedAtMs: nowMs,
+        progressPercent: 15,
+        estimatedDurationSec: estSec,
+        remainingSec: Math.round(estSec * 0.85),
+        detail: `正在执行 ${action === 'short' ? '快速' : '扩展'}自检`,
+      };
+      return jsonResponse({
+        ok: true,
+        result: { skipped: false, test: this.activeSmartTests[device] },
+        smartTests: { active: { ...this.activeSmartTests }, history: [...this.smartHistory], schedule: { ...this.smartSchedule } },
+      });
+    }
+    if (req.path === '/api/smart/schedule' && req.method === 'POST') {
+      const body = req.bodyJson<SmartScheduleConfig>();
+      this.smartSchedule = { ...body };
+      return jsonResponse({
+        ok: true,
+        schedule: { ...this.smartSchedule },
+        smartTests: { active: { ...this.activeSmartTests }, history: [...this.smartHistory], schedule: { ...this.smartSchedule } },
+      });
+    }
+    if (req.path === '/api/alerts/rules' && req.method === 'POST') {
+      const body = req.bodyJson<AlertRulesConfig>();
+      this.alertRules = { ...body };
+      return jsonResponse({
+        ok: true,
+        alerts: { rules: { ...this.alertRules }, activeAlerts: [], recentEvents: [] },
+      });
     }
     if (req.path === '/api/ups/pairing') {
       if (req.method === 'GET') {
