@@ -4,6 +4,7 @@ import type { FrontendHostChannel } from '../lib/navigation';
 import {
   buildLanDirectUrl,
   formatOpenModeLabel,
+  formatWebAppSectionSubCopy,
   isProxyOpenMode,
   type WebAppCardItem,
 } from '../lib/webApps';
@@ -13,6 +14,8 @@ import { SrOnly } from './SrOnly';
 
 export interface WebAppSectionProps {
   apps: WebAppCardItem[];
+  totalCount?: number;
+  searchQuery?: string;
   loading: boolean;
   busyKey: string | null;
   hostChannel: FrontendHostChannel;
@@ -276,6 +279,8 @@ const WebAppCard: React.FC<WebAppCardProps> = ({
 
 export const WebAppSection: React.FC<WebAppSectionProps> = ({
   apps,
+  totalCount,
+  searchQuery = '',
   loading,
   busyKey,
   hostChannel,
@@ -290,6 +295,13 @@ export const WebAppSection: React.FC<WebAppSectionProps> = ({
     triggerId: string;
   } | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const hasActiveSearch = searchQuery.trim().length > 0;
+  const sectionSubCopy = formatWebAppSectionSubCopy({
+    hasActiveSearch,
+    matchedCount: apps.length,
+    totalCount,
+    loading,
+  });
 
   return (
     <section
@@ -301,11 +313,7 @@ export const WebAppSection: React.FC<WebAppSectionProps> = ({
         <div className="hg-webapp-heading-group">
           <h2 className="hg-webapp-section-title">自定义 Web 应用卡片</h2>
           <span className="hg-webapp-section-sub tabular-nums">
-            {apps.length > 0
-              ? `已配置 ${apps.length} 个入口，可按需固定到小米原生桌面`
-              : loading
-                ? '正在读取已保存的自定义 Web 应用卡片…'
-                : '将宿主机第三方 Docker 或本地 Web 服务一键投射到小米原生桌面'}
+            {sectionSubCopy}
           </span>
         </div>
         <button
@@ -320,19 +328,21 @@ export const WebAppSection: React.FC<WebAppSectionProps> = ({
       </div>
 
       {apps.length === 0 ? (
-        <div className="hg-webapp-empty-strip" data-testid="webapp-empty-strip">
-          <div className="hg-webapp-empty-icon" aria-hidden="true">
-            <HyperGlassIcon name="docker-box" size={20} />
-          </div>
-          <div className="hg-webapp-empty-copy">
-            <div className="hg-webapp-empty-title">暂无自定义 Web 应用卡片</div>
-            <div className="hg-webapp-empty-desc">
-              {loading
-                ? '正在读取已保存的自定义 Web 应用卡片…'
-                : '点击右上角「添加 Web 应用卡片」，即可自动发现本机 Docker 容器或填写 127.0.0.1 本地端口，支持内置反代与局域网引导双模式。'}
+        hasActiveSearch ? null : (
+          <div className="hg-webapp-empty-strip" data-testid="webapp-empty-strip">
+            <div className="hg-webapp-empty-icon" aria-hidden="true">
+              <HyperGlassIcon name="docker-box" size={20} />
+            </div>
+            <div className="hg-webapp-empty-copy">
+              <div className="hg-webapp-empty-title">暂无自定义 Web 应用卡片</div>
+              <div className="hg-webapp-empty-desc">
+                {loading
+                  ? '正在读取已保存的自定义 Web 应用卡片…'
+                  : '点击右上角「添加 Web 应用卡片」，即可自动发现本机 Docker 容器或填写 127.0.0.1 本地端口，支持内置反代与局域网引导双模式。'}
+              </div>
             </div>
           </div>
-        </div>
+        )
       ) : (
         <div id="webAppGrid" className="hg-plugin-grid" data-testid="webapp-grid">
           {apps.map((card) => (
