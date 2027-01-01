@@ -18,6 +18,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfoNotFoundError
 
+from hub.notification_reporter import HubNotificationReporter
 from hub.nvr_transport import FlvStreamNormalizer
 from hub.security import DataPoolSandbox, SecurityBoundaryError
 from hub.services.nvr_media import CHUNK, MAX_MANIFEST, PLAYLIST_FETCH_WORKERS, NvrMedia, inspect_original
@@ -100,7 +101,9 @@ class NvrMediaTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.engine = RecordingIndex(Path(tmp.name))
         self.addCleanup(self.engine.db.close)
-        self.media = NvrMedia(self.engine, self.engine.sandbox)
+        media_rep = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
+        self.addCleanup(media_rep.close, 2.0)
+        self.media = NvrMedia(self.engine, self.engine.sandbox, notification_reporter=media_rep)
         self.addCleanup(self.media.close)
         cam_dir = self.engine.directory / "cam"
         cam_dir.mkdir()
@@ -308,7 +311,9 @@ class NvrMediaTests(unittest.TestCase):
             self.engine.db.execute("UPDATE recordings SET format='h264' WHERE id='first'")
         with self.assertRaises(sqlite3.IntegrityError), self.engine.db:
             self.engine.db.execute("DELETE FROM recordings WHERE id='first'")
-        restarted = NvrMedia(self.engine, self.engine.sandbox)
+        restarted_rep = HubNotificationReporter("nvr", "摄像头录像", enabled=False)
+        self.addCleanup(restarted_rep.close, 2.0)
+        restarted = NvrMedia(self.engine, self.engine.sandbox, notification_reporter=restarted_rep)
         self.addCleanup(restarted.close)
         self.assertIsNone(restarted.history.bounds(cam)["firstStart"])
         self.assertEqual(restarted.history.list({**cam, "date": "2026-01-01"})["total"], 0)
